@@ -355,7 +355,9 @@ masks URL credentials, GitHub tokens, `Authorization` header values, credential
 query parameters (`?token=`, `api_key=`, …) and the secrets the Controller knows
 of. A log path that is a symbolic link, FIFO or directory is never read. The
 excerpt is kept with the build: `nest execution status`, `GetExecution`
-(`EnvironmentBuild.log_tail`) and the Console show it, with the build's failure
+(`EnvironmentBuild.log_tail`) and the Console show it (the Console in colour: the
+stored excerpt keeps ANSI colour sequences, which the SDK, the CLI and gRPC status
+details strip), with the build's failure
 reason, to whoever may read the run's output; others see the build's state. The attempt itself records no Slurm job for a failed build; the
 build job's ID stays with the build.
 

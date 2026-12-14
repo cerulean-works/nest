@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import signal
 import threading
@@ -13,6 +14,7 @@ import cloudpickle
 import grpc
 import psycopg
 
+from . import config_file
 from . import function_name as nest_function
 from . import python_version as nest_python
 from ._logging import (
@@ -21,6 +23,7 @@ from ._logging import (
     get_logger,
     register_secret,
     request_context,
+    strip_sgr,
 )
 from .accounting import AccountingCollector
 from .admission import (
@@ -269,7 +272,7 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
     tail = exc.log_tail if isinstance(exc, SlurmJobError) else None
     if tail:
         # Only to this caller, whose call it was: the attempt records the message alone.
-        details += f"\nLast lines of the environment build log:\n{tail}"
+        details += f"\nLast lines of the environment build log:\n{strip_sgr(tail)}"
     context.abort(status or exc.status, _status_details(details))
 
 
@@ -3645,9 +3648,21 @@ def main():
     """
     configure_logging()
     try:
-        config = load_controller_config()
+        settings = config_file.resolve(os.environ)
     except ConfigError as exc:
         logger.error("%s", exc)
+        raise SystemExit(2) from None
+    # The file's values join the process environment where it leaves them unset, so
+    # every reader (logging, workers, child processes) sees one configuration.
+    config_file.apply(settings, os.environ)
+    configure_logging()
+    logger.info("Controller configuration file %s", settings.describe())
+    for message in config_file.warnings(settings):
+        logger.warning("Configuration warning: %s", message)
+    try:
+        config = load_controller_config(settings.environ)
+    except ConfigError as exc:
+        logger.error("%s", ConfigError(settings.annotate(exc.problems)))
         raise SystemExit(2) from None
     for message in config.warnings:
         logger.warning("Configuration warning: %s", message)
@@ -3814,4 +3829,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from .controller_cli import main as cli
+
+    # Passes this module's own `main`, so `python -m` does not import it a second time.
+    raise SystemExit(cli(serve=main))

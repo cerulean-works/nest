@@ -954,6 +954,13 @@ class _Handler(BaseHTTPRequestHandler):
     def _describe(self):
         grant = self._browser_grant()
         if grant is None:
+            refresh = self._read_cookie(self.app.refresh_cookie)
+            if refresh and self.app.sessions.is_refreshable(hash_token(refresh), kind="browser"):
+                # The access token has lapsed but its refresh session is still valid (checked,
+                # not rotated). Answering 200 lets the Console refresh without a 401 in the
+                # browser console; the answer carries no identity.
+                self._json(HTTPStatus.OK, {"refresh_needed": True})
+                return
             self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthenticated"})
             return
         user = self.app.sign_in.identities.get_user(grant.session.user_id)
@@ -1915,6 +1922,12 @@ class _Handler(BaseHTTPRequestHandler):
             # Names of the members the caller may already see, so pages need no IDs.
             names = self.app.sign_in.identities.display_names([m.user_id for m in listed])
             members = [_member_json(m, names.get(m.user_id)) for m in listed]
+            # Owners and Admins only: the day each member was last active, nothing finer.
+            activity = service.member_activity(who, pid)
+            if activity is not None:
+                for member, row in zip(listed, members, strict=True):
+                    seen = activity.get(member.user_id)
+                    row["last_active_on"] = seen.isoformat() if seen else None
             self._json(HTTPStatus.OK, {"members": members})
         elif action == "members":
             # Exactly one of `user_id` and `email` (stage 2: the Console adds by email).

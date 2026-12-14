@@ -1549,6 +1549,18 @@ class ConsoleBrowserTests(_BrowserBase):
         self.assertEqual(self.refused, [])
         self.assert_clean()
 
+    def test_cold_load_without_a_hint_after_expiry_logs_no_console_error(self):
+        self.sign_in()
+        self.expire_access_token()
+        # A session older than the hint: no expiry cookie at all.
+        self.context.clear_cookies(name="nest_access_exp")
+        self.refused.clear()
+        self.page.reload()
+        self.page.get_by_role("heading", name=HOME, level=1).wait_for()
+        self.page.get_by_role("button", name=re.compile("^Account: ")).wait_for()
+        self.assertEqual(self.refused, [])
+        self.assert_clean()
+
     def test_a_failed_proactive_refresh_still_surfaces(self):
         self.sign_in()
         self.expire_access_token()

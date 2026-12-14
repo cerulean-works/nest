@@ -54,6 +54,7 @@ import math
 import os
 import re
 import stat
+import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from email.headerregistry import Address
@@ -225,7 +226,32 @@ the switch back is setting it to `False`."""
 
 CONNECTION_PROFILES = ("hosted", "local")
 """`NEST_PROFILE` values: `hosted` (Cerulean-hosted Nest over its public gateway) or
-`local` (the local Controller, or the one `NEST_CONTROLLER_ADDRESS` names)."""
+`local` (the local Controller, or the one `NEST_CONTROLLER_ADDRESS` names). Either
+name, or a profile of the client configuration file ([`config.apply_client_profile`])."""
+
+CLIENT_PROFILE_KEYS = MappingProxyType(
+    {
+        "controller_address": "NEST_CONTROLLER_ADDRESS",
+        "controller_tls": "NEST_CONTROLLER_TLS",
+        "controller_tls_ca_file": "NEST_CONTROLLER_TLS_CA_FILE",
+        "auth_url": "NEST_AUTH_URL",
+        "project_id": "NEST_PROJECT_ID",
+        "rpc_timeout": "NEST_RPC_TIMEOUT",
+        "partition": "NEST_PARTITION",
+        "gpu_type": "NEST_GPU_TYPE",
+        "progress": "NEST_PROGRESS",
+    }
+)
+"""The keys a profile of `~/.config/nest/config.toml` may set, each the setting it
+replaces. Secrets such as `NEST_SERVICE_TOKEN` stay in the environment."""
+
+_ENDPOINT_PROFILE_KEYS = (
+    "controller_address",
+    "controller_tls",
+    "controller_tls_ca_file",
+    "auth_url",
+)
+_PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 
 PROGRESS_MODES = ("auto", "plain", "off")
 """`NEST_PROGRESS` values: how a blocking remote call reports its progress on
@@ -313,6 +339,9 @@ SHAPE_FIELDS = (
     "ENV_BUILD_PARTITION",
     "ENV_LINK_MODE",
     "ENV_BUILD_APPTAINER",
+    "ENV_BUILD_EXCLUDE",
+    "ENV_BUILD_CONSTRAINT",
+    "WORKER_EXCLUDE",
 )
 """Suffixes of a Platform's optional site values for job shapes; see `PlatformProfile`."""
 
@@ -720,6 +749,128 @@ def _apptainer_command(value: str) -> bool:
     return bool(_APPTAINER_COMMAND.fullmatch(value)) and ".." not in value.split("/")
 
 
+_HOSTLIST_ITEM = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]|\[[0-9,-]+\])*")
+_HOSTLIST_RANGES = re.compile(r"\[([0-9,-]+)\]")
+"""An `ENV_BUILD_EXCLUDE`: a Slurm hostlist such as `gpu[01-04,07],cpu12`."""
+_FEATURE_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+_FEATURE_COUNT = re.compile(r"\*[1-9][0-9]{0,5}")
+_FEATURE_OPERATORS = "&|^"
+_MAX_PLACEMENT_LENGTH = 1024
+
+
+def _split_hostlist(value: str) -> list[str] | None:
+    """The comma-separated items of a hostlist, not splitting inside `[...]`."""
+    items, depth, start = [], 0, 0
+    for index, char in enumerate(value):
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+        if depth < 0 or depth > 1:
+            return None
+        if char == "," and depth == 0:
+            items.append(value[start:index])
+            start = index + 1
+    if depth != 0:
+        return None
+    items.append(value[start:])
+    return items
+
+
+def _hostlist_ranges(item: str) -> list[tuple[int, int]] | None:
+    """The `(low, high)` numeric ranges in `item`'s brackets, or `None` if one is invalid."""
+    ranges = []
+    for body in _HOSTLIST_RANGES.findall(item):
+        for part in body.split(","):
+            low, sep, high = part.partition("-")
+            if not low.isdigit() or (sep and not high.isdigit()):
+                return None
+            if int(low) > int(high or low):
+                return None
+            ranges.append((int(low), int(high or low)))
+    return ranges
+
+
+def _hostlist(value: str) -> bool:
+    """Whether `value` is a valid `ENV_BUILD_EXCLUDE` (see `_HOSTLIST_ITEM`)."""
+    if len(value) > _MAX_PLACEMENT_LENGTH:
+        return False
+    items = _split_hostlist(value)
+    return bool(items) and all(
+        _HOSTLIST_ITEM.fullmatch(item) and _hostlist_ranges(item) is not None for item in items
+    )
+
+
+def hostlist_contains(value: str, node: str) -> bool:
+    """Whether the valid hostlist `value` names `node` (numeric ranges are expanded)."""
+    for item in _split_hostlist(value) or ():
+        pattern, position = "", 0
+        for match in _HOSTLIST_RANGES.finditer(item):
+            pattern += re.escape(item[position : match.start()]) + r"(\d+)"
+            position = match.end()
+        found = re.fullmatch(pattern + re.escape(item[position:]), node)
+        if found is None:
+            continue
+        brackets = _HOSTLIST_RANGES.findall(item)
+        if all(
+            any(low <= int(digits) <= high for low, high in _hostlist_ranges(f"[{body}]") or ())
+            for digits, body in zip(found.groups(), brackets, strict=True)
+        ):
+            return True
+    return False
+
+
+def _feature_expression(value: str) -> bool:
+    """
+    Whether `value` is a valid `ENV_BUILD_CONSTRAINT`, a Slurm feature expression:
+
+    ```
+    constraint := '[' expr ']' | expr
+    expr       := term (('&' | '|' | '^') term)*
+    term       := (name | '(' expr ')') ('*' count)?
+    ```
+
+    with `name` letters, digits, `_`, `.` and `-`, and a positive `count`. Nothing a
+    shell treats specially is accepted.
+    """
+    if not value or len(value) > _MAX_PLACEMENT_LENGTH:
+        return False
+    if value[0] == "[" and value[-1] == "]":
+        value = value[1:-1]
+    position = 0
+
+    def expression(depth: int) -> bool:
+        nonlocal position
+        if not term(depth):
+            return False
+        while position < len(value) and value[position] in _FEATURE_OPERATORS:
+            position += 1
+            if not term(depth):
+                return False
+        return True
+
+    def term(depth: int) -> bool:
+        nonlocal position
+        if position < len(value) and value[position] == "(":
+            if depth >= 8:
+                return False
+            position += 1
+            if not expression(depth + 1) or position >= len(value) or value[position] != ")":
+                return False
+            position += 1
+        else:
+            name = _FEATURE_NAME.match(value, position)
+            if name is None:
+                return False
+            position = name.end()
+        count = _FEATURE_COUNT.match(value, position)
+        if count is not None:
+            position = count.end()
+        return True
+
+    return expression(0) and position == len(value)
+
+
 CPU_ONLY_POLICIES = ("refuse", "hold_gpu")
 """Values of `<prefix>CPU_ONLY_ON_GPU_PARTITION`: what a CPU-only call (`gpu=0`) gets
 on a partition other than the Platform's `CPU_PARTITION`."""
@@ -798,6 +949,15 @@ class JobShapePolicy:
             executable the environment build runs, an absolute path or a command name
             looked up on the build node's `PATH`. Defaults to `apptainer`. The build
             fails before `uv sync`, naming the node, when it is not found there.
+        env_build_exclude (`str | None`): `<prefix>ENV_BUILD_EXCLUDE`: a Slurm
+            hostlist passed to the environment build job only, as `--exclude`.
+        env_build_constraint (`str | None`): `<prefix>ENV_BUILD_CONSTRAINT`: a Slurm
+            feature expression passed to the environment build job only, as
+            `--constraint`.
+        worker_exclude (`str | None`): `<prefix>WORKER_EXCLUDE`: a Slurm hostlist
+            passed to every worker job, as `--exclude`, for nodes where a worker
+            cannot run (for example, no `apptainer`). A user's options never add to
+            or override it. Environment builds use `ENV_BUILD_EXCLUDE` instead.
     """
 
     cpus_per_node: int | None = None
@@ -812,6 +972,9 @@ class JobShapePolicy:
     env_build_partition: str | None = None
     env_link_mode: str = DEFAULT_ENV_LINK_MODE
     env_build_apptainer: str = DEFAULT_ENV_BUILD_APPTAINER
+    env_build_exclude: str | None = None
+    env_build_constraint: str | None = None
+    worker_exclude: str | None = None
     memory_per_cpu_mb: int | None = None
     cpu_partition: str | None = None
     cpu_only_on_gpu_partition: str = DEFAULT_CPU_ONLY_POLICY
@@ -826,6 +989,21 @@ class JobShapePolicy:
             raise ValueError(
                 "env_build_apptainer must be an absolute path or a command name, got "
                 f"{self.env_build_apptainer!r}"
+            )
+        if self.env_build_exclude is not None and not _hostlist(self.env_build_exclude):
+            raise ValueError(
+                f"env_build_exclude must be a Slurm node list, got {self.env_build_exclude!r}"
+            )
+        if self.env_build_constraint is not None and not _feature_expression(
+            self.env_build_constraint
+        ):
+            raise ValueError(
+                "env_build_constraint must be a Slurm feature expression, got "
+                f"{self.env_build_constraint!r}"
+            )
+        if self.worker_exclude is not None and not _hostlist(self.worker_exclude):
+            raise ValueError(
+                f"worker_exclude must be a Slurm node list, got {self.worker_exclude!r}"
             )
         if self.cpu_only_on_gpu_partition not in CPU_ONLY_POLICIES:
             raise ValueError(
@@ -846,6 +1024,9 @@ class JobShapePolicy:
             "env_build_partition": self.env_build_partition,
             "env_link_mode": self.env_link_mode,
             "env_build_apptainer": self.env_build_apptainer,
+            "env_build_exclude": self.env_build_exclude,
+            "env_build_constraint": self.env_build_constraint,
+            "worker_exclude": self.worker_exclude,
             "memory_per_cpu_mb": self.memory_per_cpu_mb,
             "cpu_partition": self.cpu_partition,
             "cpu_only_on_gpu_partition": self.cpu_only_on_gpu_partition,
@@ -2850,6 +3031,27 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
             f"{apptainer[:120]!r}"
         )
         apptainer = DEFAULT_ENV_BUILD_APPTAINER
+    build_exclude = reader.get(prefix + "ENV_BUILD_EXCLUDE")
+    if build_exclude is not None and not _hostlist(build_exclude):
+        reader.fail(
+            f"{prefix}ENV_BUILD_EXCLUDE must be a Slurm node list such as gpu[01-04],cpu12, "
+            f"got {build_exclude[:120]!r}"
+        )
+        build_exclude = None
+    build_constraint = reader.get(prefix + "ENV_BUILD_CONSTRAINT")
+    if build_constraint is not None and not _feature_expression(build_constraint):
+        reader.fail(
+            f"{prefix}ENV_BUILD_CONSTRAINT must be a Slurm feature expression such as "
+            f"a100&ib, got {build_constraint[:120]!r}"
+        )
+        build_constraint = None
+    worker_exclude = reader.get(prefix + "WORKER_EXCLUDE")
+    if worker_exclude is not None and not _hostlist(worker_exclude):
+        reader.fail(
+            f"{prefix}WORKER_EXCLUDE must be a Slurm node list such as gpu[01-04],cpu12, "
+            f"got {worker_exclude[:120]!r}"
+        )
+        worker_exclude = None
     return JobShapePolicy(
         cpus_per_node=cpus_per_node,
         memory_per_gpu_mb=memory_mb,
@@ -2863,6 +3065,9 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
         env_build_partition=build_partition,
         env_link_mode=link_mode,
         env_build_apptainer=apptainer,
+        env_build_exclude=build_exclude,
+        env_build_constraint=build_constraint,
+        worker_exclude=worker_exclude,
         memory_per_cpu_mb=memory_per_cpu_mb,
         cpu_only_on_gpu_partition=reader.choice(
             prefix + "CPU_ONLY_ON_GPU_PARTITION",
@@ -4712,7 +4917,7 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
     Raises:
         [`config.ConfigError`]: Listing every invalid setting.
     """
-    reader = _Reader(environ)
+    reader = _Reader(apply_client_profile(environ))
     profile_choice = reader.get("NEST_PROFILE")
     if profile_choice is not None:
         profile_choice = profile_choice.lower()
@@ -4934,6 +5139,192 @@ def _keepalive_timeout(reader: _Reader) -> float:
 def default_preferences_file(environ: Mapping[str, str] | None = None) -> str:
     """Returns `$XDG_CONFIG_HOME/nest/preferences.json`, or under `~/.config`."""
     return os.path.join(os.path.dirname(default_credentials_file(environ)), "preferences.json")
+
+
+def default_client_config_file(environ: Mapping[str, str] | None = None) -> str:
+    """Returns `$XDG_CONFIG_HOME/nest/config.toml`, or under `~/.config`."""
+    return os.path.join(os.path.dirname(default_credentials_file(environ)), "config.toml")
+
+
+@dataclass(frozen=True)
+class ClientProfiles:
+    """
+    The client configuration file: named connection profiles and the selected one.
+
+    Attributes:
+        path (`str`): The file read, which need not exist.
+        selected (`str | None`): Its top-level `profile`, set by `nest profile use`.
+        profiles (`Mapping[str, Mapping[str, str]]`): Each profile's settings, by
+            environment variable name.
+    """
+
+    path: str
+    selected: str | None
+    profiles: Mapping[str, Mapping[str, str]]
+
+
+def load_client_profiles(environ: Mapping[str, str] | None = None) -> ClientProfiles:
+    """
+    Reads and validates `~/.config/nest/config.toml` ([`config.default_client_config_file`]).
+
+    A missing file has no profiles. Unknown keys, a profile named `hosted` or `local`
+    (built in) and a selection naming no profile are errors.
+
+    Raises:
+        [`config.ConfigError`]: Listing every problem, each naming the file.
+    """
+    path = default_client_config_file(environ)
+    try:
+        with open(path, "rb") as handle:
+            data = tomllib.load(handle)
+    except FileNotFoundError:
+        return ClientProfiles(path, None, MappingProxyType({}))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError([f"{path}: {exc}"]) from None
+    problems: list[str] = []
+    for key in sorted(set(data) - {"profile", "profiles"}):
+        problems.append(f"{path}: unknown key {key!r}; only profile and [profiles.<name>]")
+    selected = data.get("profile")
+    if selected is not None and not isinstance(selected, str):
+        problems.append(f"{path}: profile must be a string")
+        selected = None
+    tables = data.get("profiles", {})
+    if not isinstance(tables, dict):
+        problems.append(f"{path}: profiles must be tables, as [profiles.<name>]")
+        tables = {}
+    profiles: dict[str, Mapping[str, str]] = {}
+    for name, table in tables.items():
+        where = f"{path}: [profiles.{name}]"
+        if not _PROFILE_NAME.fullmatch(name):
+            problems.append(f"{where}: a name is lowercase letters, digits, - and _")
+            continue
+        if name in CONNECTION_PROFILES:
+            problems.append(f"{where}: {name} is built in and cannot be redefined")
+            continue
+        if not isinstance(table, dict):
+            problems.append(f"{where} must be a table")
+            continue
+        settings: dict[str, str] = {}
+        for key, value in table.items():
+            env = CLIENT_PROFILE_KEYS.get(key)
+            if env is None:
+                problems.append(
+                    f"{where}: unknown key {key!r}; one of {', '.join(CLIENT_PROFILE_KEYS)}"
+                )
+            elif isinstance(value, bool):
+                settings[env] = "true" if value else "false"
+            elif isinstance(value, (str, int, float)):
+                settings[env] = str(value)
+            else:
+                problems.append(f"{where}: {key} must be a string, number or boolean")
+        profiles[name] = MappingProxyType(settings)
+    if selected is not None:
+        selected = selected.strip().lower()
+        if selected not in profiles and selected not in CONNECTION_PROFILES:
+            problems.append(
+                f"{path}: profile {selected!r} is not hosted, local or a defined profile"
+            )
+    if problems:
+        raise ConfigError(problems)
+    return ClientProfiles(path, selected or None, MappingProxyType(profiles))
+
+
+def save_client_profile(path: str, name: str) -> None:
+    """
+    Sets the top-level `profile` of the client configuration file to `name`.
+
+    Only that line changes. The file is created (in a directory only its owner can
+    read) when missing, written through a symlink with its mode kept, and replaced
+    atomically only once the result reads back with `name` selected.
+
+    Raises:
+        [`config.ConfigError`]: The edited file would not select `name`.
+    """
+    target = os.path.realpath(path)
+    try:
+        with open(target, encoding="utf-8") as handle:
+            lines = handle.read().splitlines(keepends=True)
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+    except FileNotFoundError:
+        lines, mode = [], None
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += "\n"
+    entry = f'profile = "{name}"\n'
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("["):
+            lines.insert(index, entry)
+            break
+        if re.match(r"\s*profile\s*=", line):
+            lines[index] = entry
+            break
+    else:
+        lines.append(entry)
+    text = "".join(lines)
+    try:
+        selected = tomllib.loads(text).get("profile")
+    except tomllib.TOMLDecodeError as exc:
+        selected = exc
+    if selected != name:
+        raise ConfigError(
+            [f"{path}: could not set profile = {name!r} without changing the rest; edit it by hand"]
+        )
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    temporary = f"{target}.{os.getpid()}.tmp"
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        if mode is not None:
+            os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def apply_client_profile(environ: Mapping[str, str] | None = None) -> Mapping[str, str]:
+    """
+    Returns the environment with the selected client profile's settings filled in.
+
+    `NEST_PROFILE` selects a profile, else the file's `profile` (saved by `nest
+    profile use`), which then counts as `NEST_PROFILE`. `hosted` and `local` are
+    built in. A defined profile's settings fill each setting the environment leaves
+    blank, so the environment overrides it key by key, but never mixes Controllers:
+    when the profile sets the Controller or sign-in origin, any of those settings in
+    the environment too is an error. No file, or no selection, changes nothing.
+
+    Raises:
+        [`config.ConfigError`]: The file is invalid, or the selection names no profile.
+    """
+    environ = os.environ if environ is None else environ
+    reader = _Reader(environ)
+    file = load_client_profiles(environ)
+    chosen = reader.get("NEST_PROFILE")
+    if chosen is None and file.selected is not None:
+        # `nest profile use` saved it: the same as NEST_PROFILE.
+        chosen = file.selected
+        environ = {**environ, "NEST_PROFILE": chosen}
+    if chosen is None or chosen.lower() in CONNECTION_PROFILES:
+        return environ
+    name = chosen.lower()
+    profile = file.profiles.get(name)
+    if profile is None:
+        defined = ", ".join(["hosted", "local", *file.profiles])
+        raise ConfigError(
+            [f"NEST_PROFILE must be one of {defined}, got {chosen!r} (profiles: {file.path})"]
+        )
+    endpoint = [CLIENT_PROFILE_KEYS[key] for key in _ENDPOINT_PROFILE_KEYS]
+    in_env = [env for env in endpoint if reader.get(env) is not None]
+    if in_env and any(env in profile for env in endpoint):
+        message = (
+            f"Profile {name} sets the Controller and sign-in origin; unset "
+            f"{', '.join(in_env)}, or choose another profile"
+        )
+        raise ConfigError([message])
+    merged = {key: value for key, value in environ.items() if key != "NEST_PROFILE"}
+    for env, value in profile.items():
+        if reader.get(env) is None:
+            merged[env] = value
+    return merged
 
 
 def is_hosted_gateway(address: str) -> bool:
@@ -5159,7 +5550,7 @@ def load_cli_auth_config(
     Raises:
         [`config.ConfigError`]: Listing every invalid setting.
     """
-    reader = _Reader(environ)
+    reader = _Reader(apply_client_profile(environ))
     origin, source = resolve_auth_url(reader, url=url, hosted=True)
     path = reader.get("NEST_CLI_CREDENTIALS_FILE") or default_credentials_file(reader.environ)
     if not os.path.isabs(path):
@@ -5205,6 +5596,9 @@ CHILD_EXCLUDED_SETTINGS = (
     "NEST_DATABASE_SSLCERT_DATA",
     "NEST_SMTP_CA",
     PLATFORMS_ENV,
+    # The configuration file's inline content (`nest.config_file`): the deployment's
+    # whole shape, of which children need nothing that its own variables do not carry.
+    "NEST_CONFIG_TOML",
 )
 """Settings removed from the environment of every child process the Controller starts."""
 

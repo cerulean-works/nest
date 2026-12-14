@@ -280,28 +280,32 @@ Controller, which takes precedence over the hosted default:
 ## Use a self-hosted Nest
 
 For a Nest your organization runs, the operator gives you its sign-in origin and
-Controller address. Use them instead of the hosted profile:
+Controller address. Save them as a profile in `~/.config/nest/config.toml`
+(`$XDG_CONFIG_HOME/nest/config.toml` when that is set), on every system:
+
+```toml
+[profiles.work]
+auth_url = "https://nest.example.com"
+controller_address = "controller.example.com:50051"
+controller_tls = true            # false only on a trusted private network
+```
+
+Then choose it, in any shell:
 
 ```bash
-unset NEST_PROFILE NEST_CONTROLLER_TLS_CA_FILE NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
-export NEST_AUTH_URL="https://nest.example.com"   # or: nest login --url https://nest.example.com
-export NEST_CONTROLLER_ADDRESS="controller.example.com:50051"
-export NEST_CONTROLLER_TLS=true                   # false only on a trusted private network
+nest profile use work            # nest profile use hosted switches back
 ```
 
-In PowerShell:
+The choice holds in every shell, so there is nothing to export. `NEST_*` settings
+in the environment still win over the profile key by key, but an old
+`NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, `NEST_CONTROLLER_TLS_CA_FILE` or
+`NEST_AUTH_URL` left in a shell is refused by name rather than mixed with the
+profile: remove it from your shell's startup file and open a new terminal. See [Connection profiles](configuration#connection-profiles).
 
-```powershell
-Remove-Item env:NEST_PROFILE, env:NEST_CONTROLLER_TLS_CA_FILE, env:NEST_HOSTED_SESSION_ADDRESS, env:NEST_PROJECT_ID -ErrorAction SilentlyContinue
-$env:NEST_AUTH_URL = "https://nest.example.com"   # or: nest login --url https://nest.example.com
-$env:NEST_CONTROLLER_ADDRESS = "controller.example.com:50051"
-$env:NEST_CONTROLLER_TLS = "true"                 # "false" only on a trusted private network
-```
-
-For a private CA, also set `NEST_CONTROLLER_TLS_CA_FILE=/path/to/ca.pem`. Then
-follow steps 1 to 4, installing the SDK version your operator names. With `NEST_AUTH_URL` set, `nest login`, `nest auth status`,
-`nest logout` and `.remote()` all use that Nest, and the Cerulean-hosted sign-in
-is never contacted. Without it, a Controller other than the hosted one receives
+For a private CA, also add `controller_tls_ca_file = "/path/to/ca.pem"`. Then
+follow steps 1 to 4, installing the SDK version your operator names. With the
+profile in use, `nest login`, `nest auth status`, `nest logout` and `.remote()`
+all use that Nest, and the Cerulean-hosted sign-in is never contacted. Without it, a Controller other than the hosted one receives
 no session at all. See [Sign-in origin](configuration#sign-in-origin).
 
 ## Local development flow (no session)
@@ -325,20 +329,18 @@ $env:NEST_CONTROLLER_BIND = "127.0.0.1:50051"
 uv run python -m nest.controller
 ```
 
+In a new terminal, without another Nest's `NEST_*` settings:
+
 ```bash
-# terminal 2: unset the shared Controller's settings first
-unset NEST_PROFILE NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE \
-      NEST_AUTH_URL NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
-export NEST_PROFILE=local    # the local Controller, not the hosted default
-uv run python main.py
+# terminal 2
+NEST_PROFILE=local uv run python main.py   # or once: nest profile use local
 ```
 
 In PowerShell:
 
 ```powershell
-# terminal 2: clear the shared Controller's settings first
-Remove-Item env:NEST_PROFILE, env:NEST_CONTROLLER_ADDRESS, env:NEST_CONTROLLER_TLS, env:NEST_CONTROLLER_TLS_CA_FILE, env:NEST_AUTH_URL, env:NEST_HOSTED_SESSION_ADDRESS, env:NEST_PROJECT_ID -ErrorAction SilentlyContinue
-$env:NEST_PROFILE = "local"    # the local Controller, not the hosted default
+# terminal 2
+$env:NEST_PROFILE = "local"
 uv run python main.py
 ```
 

@@ -148,8 +148,26 @@ class UserDeletionBlockedError(Exception):
 _USER_COLUMNS = (
     "u.id, u.display_name, u.email, u.status, u.created_at, u.disabled_at, u.deleted_at, "
     "COALESCE(array_agg(r.role ORDER BY r.role) FILTER (WHERE r.role IS NOT NULL), "
-    "'{}'::text[]) AS platform_roles"
+    "'{}'::text[]) AS platform_roles, "
+    "(SELECT max(i.last_login_at) FROM user_identities i WHERE i.user_id = u.id) "
+    "AS last_sign_in_at"
 )
+
+
+_SIGN_IN_KEY = (
+    "COALESCE((SELECT max(i.last_login_at) FROM user_identities i WHERE i.user_id = u.id), "
+    "'-infinity'::timestamptz)"
+)
+"""The directory's sort key by sign-in for the User row `u`: never signed in sorts earliest."""
+
+_AFTER_SIGN_IN_KEY = (
+    "(SELECT COALESCE(max(i.last_login_at), '-infinity'::timestamptz), %(after)s::uuid "
+    "FROM user_identities i WHERE i.user_id = %(after)s)"
+)
+"""The same key, and ID, for the `after` cursor's User."""
+
+USER_SORTS = ("joined", "last_sign_in")
+"""How the User directory can be ordered: oldest first, or latest sign-in first."""
 
 
 @dataclass(frozen=True)
@@ -170,6 +188,8 @@ class DirectoryUser:
         platform_roles (`tuple[str, ...]`): Assigned platform roles, effective
             only while the User is active. A deleted User has none.
         deleted_at (`datetime | None`): When the User was deleted.
+        last_sign_in_at (`datetime | None`): Their latest sign-in through any of
+            their identities; `None` if they never signed in.
     """
 
     id: UUID
@@ -180,6 +200,63 @@ class DirectoryUser:
     disabled_at: datetime | None
     platform_roles: tuple[str, ...]
     deleted_at: datetime | None = None
+    last_sign_in_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class SignInIdentity:
+    """
+    One of a User's sign-in identities, as administration shows it: the issuer and
+    when it was last used. Never the subject.
+
+    Attributes:
+        issuer (`str`): OIDC issuer, such as `https://accounts.google.com`.
+        created_at (`datetime`): When it was linked.
+        last_login_at (`datetime | None`): Its latest sign-in.
+    """
+
+    issuer: str
+    created_at: datetime
+    last_login_at: datetime | None
+
+
+@dataclass(frozen=True)
+class ActiveSession:
+    """
+    One of a User's sessions that is neither revoked nor expired. No ID, secret
+    or hash.
+
+    Attributes:
+        kind (`str`): `browser` (Console) or `cli`.
+        created_at (`datetime`): When it started, or was last refreshed into
+            this session.
+        last_used_at (`datetime | None`): Its last recorded use, if any.
+        expires_at (`datetime`): When it ends unless refreshed.
+    """
+
+    kind: str
+    created_at: datetime
+    last_used_at: datetime | None
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class UserActivity:
+    """
+    When a User signed in and was last active, for platform administrators.
+
+    Attributes:
+        identities (`tuple[SignInIdentity, ...]`): Their identities, latest
+            sign-in first.
+        last_active_at (`datetime | None`): The latest of their sign-ins and
+            session use (see [`db.IdentityStore.last_active`]).
+        active_sessions (`tuple[ActiveSession, ...]`): Their live sessions,
+            newest first.
+    """
+
+    identities: tuple[SignInIdentity, ...]
+    last_active_at: datetime | None
+    active_sessions: tuple[ActiveSession, ...]
 
 
 @dataclass(frozen=True)
@@ -522,9 +599,11 @@ class AdminService:
         email: str | None = None,
         search: str | None = None,
         deleted: bool = False,
+        sort: str = "joined",
     ) -> Page[DirectoryUser]:
         """
-        The User directory, oldest first. `email` keeps only Users whose last
+        The User directory, oldest first, or with `sort="last_sign_in"` latest
+        sign-in first and those who never signed in last. `email` keeps only Users whose last
         verified address matches, ignoring case; `search` only those whose name or
         address contains it, ignoring case, for finding a person without their ID.
         Deleted Users are left out, so they appear in no listing or picker built
@@ -532,8 +611,10 @@ class AdminService:
 
         Raises:
             `ValueError`: If `search` has fewer than [`authz.MIN_SEARCH`]
-                non-space characters.
+                non-space characters, or `sort` is not one of [`authz.USER_SORTS`].
         """
+        if sort not in USER_SORTS:
+            raise ValueError(f"sort must be one of {', '.join(USER_SORTS)}")
         limit = _limit(limit)
         cursor_id = as_uuid(after, "after") if after else None
         wanted = email.strip().lower() if email else None
@@ -542,17 +623,25 @@ class AdminService:
             self._admin(principal, "admin.user.list", "list Users") as conn,
             transaction(self.database, conn, "list Users") as cursor,
         ):
+            if sort == "joined":
+                order = "u.created_at, u.id"
+                resume = (
+                    "(u.created_at, u.id) > (SELECT created_at, id FROM users WHERE id = %(after)s)"
+                )
+            else:
+                # Latest sign-in first, never-signed-in last: the cursor User's key, read now.
+                order = f"{_SIGN_IN_KEY} DESC, u.id DESC"
+                resume = f"({_SIGN_IN_KEY}, u.id) < {_AFTER_SIGN_IN_KEY}"
             rows = cursor.execute(
                 f"SELECT {_USER_COLUMNS} FROM users u "
                 "LEFT JOIN platform_role_assignments r ON r.user_id = u.id "
-                "WHERE (%(after)s::uuid IS NULL OR (u.created_at, u.id) > "
-                "       (SELECT created_at, id FROM users WHERE id = %(after)s)) "
+                f"WHERE (%(after)s::uuid IS NULL OR {resume}) "
                 "AND (u.status = 'deleted') = %(deleted)s "
                 "AND (%(email)s::text IS NULL OR lower(u.email) = %(email)s) "
                 "AND (%(term)s::text IS NULL "
                 "     OR lower(coalesce(u.display_name, '')) LIKE %(like)s ESCAPE '\\' "
                 "     OR lower(coalesce(u.email, '')) LIKE %(like)s ESCAPE '\\') "
-                "GROUP BY u.id ORDER BY u.created_at, u.id LIMIT %(limit)s",
+                f"GROUP BY u.id ORDER BY {order} LIMIT %(limit)s",
                 {
                     "after": cursor_id,
                     "deleted": deleted,
@@ -586,6 +675,40 @@ class AdminService:
         if row is None:
             raise LookupError("No such User")
         return self._user(row)
+
+    def user_activity(self, principal: Principal, user_id: UUID | str) -> UserActivity:
+        """
+        When a User signed in through each identity, when they were last active, and
+        their live sessions (neither revoked nor expired). Never a subject, session
+        ID, token or hash.
+
+        Raises:
+            `LookupError`: If there is no such User.
+        """
+        uid = as_uuid(user_id, "user_id")
+        with (
+            self._admin(principal, "admin.user.read", "read a User's activity") as conn,
+            transaction(self.database, conn, "read a User's activity") as cursor,
+        ):
+            if cursor.execute("SELECT 1 FROM users WHERE id = %s", (uid,)).fetchone() is None:
+                raise LookupError("No such User")
+            identities = cursor.execute(
+                "SELECT issuer, created_at, last_login_at FROM user_identities "
+                "WHERE user_id = %s ORDER BY last_login_at DESC NULLS LAST, id",
+                (uid,),
+            ).fetchall()
+            sessions = cursor.execute(
+                "SELECT kind, created_at, last_used_at, expires_at FROM user_sessions "
+                "WHERE user_id = %s AND revoked_at IS NULL AND expires_at > now() "
+                "ORDER BY created_at DESC, id",
+                (uid,),
+            ).fetchall()
+            last = self.identities.last_active([uid], conn=conn).get(uid)
+        return UserActivity(
+            identities=tuple(SignInIdentity(**row) for row in identities),
+            last_active_at=last,
+            active_sessions=tuple(ActiveSession(**row) for row in sessions),
+        )
 
     def user_memberships(self, principal: Principal, user_id: UUID | str) -> list[UserMembership]:
         """
@@ -1128,6 +1251,7 @@ class AdminService:
             disabled_at=row["disabled_at"],
             platform_roles=tuple(row["platform_roles"]),
             deleted_at=row["deleted_at"],
+            last_sign_in_at=row["last_sign_in_at"],
         )
 
     # Projects ----------------------------------------------------------------

@@ -10,8 +10,8 @@ session, identity subject, host, port, host key or HPC credential is returned.
 
 | Method | Route | Does |
 | --- | --- | --- |
-| `GET` | `/api/admin/users?limit&after&email&q&deleted` | User directory (`deleted=true`: deleted Users only) |
-| `GET` | `/api/admin/users/<user-id>` | One User, deleted ones included |
+| `GET` | `/api/admin/users?limit&after&email&q&deleted&sort` | User directory (`deleted=true`: deleted Users only; `sort=last_sign_in`: latest sign-in first) |
+| `GET` | `/api/admin/users/<user-id>` | One User, deleted ones included, with their sign-ins, last activity and live sessions |
 | `GET` | `/api/admin/users/<user-id>/projects` | Their live Projects and roles |
 | `POST` | `/api/admin/users/<user-id>/platform-admin/grant`, `/revoke` | Another User's `platform_admin` role |
 | `GET` | `/api/admin/users/<user-id>/role-events?limit` | Their platform role history (platform audit log) |
@@ -74,6 +74,14 @@ Refusals: `403 forbidden` with `reason` `browser_only`, `platform_admin_required
 `owner_by_transfer_only` (all recorded in the security audit log), `404 not_found`
 (no such live Project), `409 already_member` and `400 invalid_request`.
 
+Every User answer carries `last_sign_in_at`, their latest sign-in through any
+identity (`null`: never). The single-User read adds `identities` (`issuer`,
+`created_at`, `last_login_at`; never the subject), `last_active_at` (the latest of
+their sign-ins and session use, only as precise as the last session refresh) and
+`active_sessions` (`kind`, `created_at`, `last_used_at`, `expires_at` of each
+session neither revoked nor expired; no ID, token or hash). Their sign-ins are the
+audit log's `session.created` events with them as `target_user_id`.
+
 `changes=true` on the audit log returns changes only: events whose name ends in
 `.list`, `.read`, `.policy` or `.preview` (reads) are left out before `limit`
 applies ([`audit.READ_EVENT_PATTERN`]).
@@ -107,6 +115,7 @@ from ..authz import (
     ProjectMember,
     ProjectSummary,
     ProviderPolicy,
+    UserActivity,
     UserMembership,
 )
 from ..authz.email_test import (
@@ -206,6 +215,31 @@ def user_json(user: DirectoryUser) -> dict[str, object]:
         "disabled_at": _iso(user.disabled_at),
         "deleted_at": _iso(user.deleted_at),
         "platform_roles": list(user.platform_roles),
+        "last_sign_in_at": _iso(user.last_sign_in_at),
+    }
+
+
+def activity_json(activity: UserActivity) -> dict[str, object]:
+    """A User's sign-ins, last activity and live sessions: no subject, session ID or secret."""
+    return {
+        "identities": [
+            {
+                "issuer": i.issuer,
+                "created_at": _iso(i.created_at),
+                "last_login_at": _iso(i.last_login_at),
+            }
+            for i in activity.identities
+        ],
+        "last_active_at": _iso(activity.last_active_at),
+        "active_sessions": [
+            {
+                "kind": s.kind,
+                "created_at": _iso(s.created_at),
+                "last_used_at": _iso(s.last_used_at),
+                "expires_at": _iso(s.expires_at),
+            }
+            for s in activity.active_sessions
+        ],
     }
 
 
@@ -526,10 +560,13 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             email=query("email"),
             search=query("q"),
             deleted=_flag(query("deleted"), "deleted"),
+            sort=query("sort") or "joined",
         )
         handler._json(HTTPStatus.OK, _page(page, "users", user_json))
     elif route == ("users", "{id}"):
-        handler._json(HTTPStatus.OK, user_json(service.get_user(who, parts[1])))
+        user = service.get_user(who, parts[1])
+        activity = service.user_activity(who, parts[1])
+        handler._json(HTTPStatus.OK, {**user_json(user), **activity_json(activity)})
     elif route == ("users", "{id}", "projects"):
         memberships = service.user_memberships(who, parts[1])
         # Each Project as the listing shows it: Owner, members and readiness, batched.

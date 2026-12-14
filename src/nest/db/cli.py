@@ -122,6 +122,7 @@ from psycopg.conninfo import conninfo_to_dict
 from .._logging import configure_logging
 from ..audit import AuditLog
 from ..config import ConfigError, load_database_config
+from ..config_file import resolve as resolve_config_file
 from ..errors import DatabaseUnavailableError
 from . import service_cli
 from ._transaction import audit_context, transaction
@@ -1438,7 +1439,12 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     configure_logging()
     try:
-        config = load_database_config()
+        # The Controller's configuration file supplies the [database] options too.
+        settings = resolve_config_file()
+        try:
+            config = load_database_config(settings.environ)
+        except ConfigError as exc:
+            raise ConfigError(settings.annotate(exc.problems)) from None
     except ConfigError as exc:
         print(exc, file=sys.stderr)
         return 2

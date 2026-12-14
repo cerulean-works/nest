@@ -34,6 +34,14 @@ def register_secret(value: str) -> None:
             _secrets.add(part.strip())
 
 
+_SGR_SEQUENCE = re.compile(r"\x1b\[[0-9;:]*m")
+
+
+def strip_sgr(text):
+    """`text` without ANSI SGR colour sequences (`ESC [ … m`), for output that is not the Console."""
+    return _SGR_SEQUENCE.sub("", text)
+
+
 def redact(text):
     """`text` with every registered secret (see `register_secret`) masked as `***`."""
     for secret in sorted(_secrets, key=len, reverse=True):

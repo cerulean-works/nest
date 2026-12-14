@@ -87,6 +87,7 @@ class PolicyMatrixTests(unittest.TestCase):
             # action, target: allowed roles
             (Action.PROJECT_UPDATE, Target()): {"owner", "admin"},
             (Action.PROJECT_AUDIT_READ, Target()): {"owner", "admin"},
+            (Action.MEMBER_ACTIVITY_READ, Target()): {"owner", "admin"},
             (Action.PROJECT_DELETE, Target()): {"owner"},
             (Action.PROJECT_TRANSFER, Target()): {"owner"},
             (Action.MEMBER_INVITE, Target(new_role="admin")): {"owner", "admin"},

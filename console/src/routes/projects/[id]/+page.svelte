@@ -25,7 +25,7 @@
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { change } from '#lib/change.ts';
-	import { describe, INELIGIBLE, title, when, day } from '#lib/messages.ts';
+	import { describe, INELIGIBLE, title, when, day, calendarDay } from '#lib/messages.ts';
 	import { labelOf, MANAGERS, supportLabel } from '#lib/projects.ts';
 	import type { Member } from '#lib/types.ts';
 	import type { PageProps } from './$types';
@@ -147,6 +147,19 @@
 		{ id: 'name', label: 'Member', minWidth: 160, cell: nameCell },
 		{ id: 'role', label: 'Role', cell: roleCell },
 		{ id: 'added', label: 'Added', from: 'sm', align: 'end', format: (m) => day(m.created_at) },
+		// Only where the server sent it (Owners and Admins): a date, never sessions or sign-ins.
+		...(members.some((m) => m.last_active_on !== undefined)
+			? [
+					{
+						id: 'active',
+						label: 'Last active',
+						from: 'md' as const,
+						align: 'end' as const,
+						format: (m: Member) =>
+							m.last_active_on === null ? 'Never' : calendarDay(m.last_active_on)
+					}
+				]
+			: []),
 		...(manager
 			? [{ id: 'actions', label: '', align: 'end' as const, minWidth: 170, cell: actionsCell }]
 			: [])

@@ -14,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTROLLER_SETTINGS = {
+    "NEST_CONFIG_TOML",
     "NEST_CONTROLLER_BIND",
     "NEST_EXECUTOR",
     "NEST_SLURM_HOST",
@@ -49,6 +50,9 @@ CONTROLLER_SETTINGS = {
     "NEST_SLURM_ENV_BUILD_PARTITION",
     "NEST_SLURM_ENV_LINK_MODE",
     "NEST_SLURM_ENV_BUILD_APPTAINER",
+    "NEST_SLURM_ENV_BUILD_EXCLUDE",
+    "NEST_SLURM_ENV_BUILD_CONSTRAINT",
+    "NEST_SLURM_WORKER_EXCLUDE",
     "NEST_SSH_MODES_ALLOWED",
     "NEST_SSH_KNOWN_HOSTS",
     "NEST_SSH_KNOWN_HOSTS_DATA",
@@ -399,12 +403,29 @@ def check_local_db_tls_configs():
     assert labels["works.cerulean.nest.postgres-tls-cert"] == "none", "renewal recreates"
 
 
+def check_dokploy_config_file(dokploy):
+    """#393: nest.toml reaches the Controller and migrate as inline content. Compose
+    cannot mount inline content into a read-only service, so it is a variable."""
+    assert not dokploy["services"]["controller"].get("configs")
+    assert "nest_config" not in (dokploy.get("configs") or {})
+    configured = render(
+        "compose.dokploy.yaml",
+        profiles=("migrate",),
+        NEST_TAILSCALE_AUTHKEY="",
+        NEST_CONFIG_TOML="[database]\npool_max_size = 4\n",
+    )
+    for name in ("controller", "migrate"):
+        environment = configured["services"][name]["environment"]
+        assert "pool_max_size" in environment["NEST_CONFIG_TOML"], name
+
+
 def check_dokploy(dokploy):
     """The environment-first file needs no host file and keeps state in volumes."""
     services = dokploy["services"]
     assert set(services) == {"controller", "tailscale"}, "Optional services need a profile"
     controller, sidecar = services["controller"], services["tailscale"]
     assert not controller.get("volumes"), "The Controller must not need a host mount"
+    check_dokploy_config_file(dokploy)
     assert not controller.get("ports") and not sidecar.get("ports")
     assert not controller.get("secrets"), "Controller must not receive the Auth Key"
     assert not set(controller["environment"]) & SIDECAR_ONLY
@@ -456,7 +477,10 @@ def check_dokploy(dokploy):
     assert full["secrets"]["nest_database_password"]["environment"] == "NEST_DATABASE_PASSWORD"
     assert not postgres.get("ports"), "No host port: the server has no TLS"
     assert postgres["volumes"][0]["source"] == "postgres-data"
-    assert all(k.startswith("NEST_DATABASE_") for k in migrate["environment"])
+    # The configuration file content holds no secret; nest-db reads only [database].
+    assert all(
+        k.startswith("NEST_DATABASE_") or k == "NEST_CONFIG_TOML" for k in migrate["environment"]
+    )
     assert migrate["command"] == ["nest-db", "upgrade"]
     assert not migrate.get("secrets")
     assert full["services"]["controller"]["environment"]["NEST_DATABASE_PASSWORD"] == (

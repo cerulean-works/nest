@@ -166,6 +166,8 @@ reference:
     sections:
       - local: configuration
         title: Environment variables and defaults
+      - local: controller-config-file
+        title: Controller configuration file
       - local: api/config
         title: Configuration loaders
       - local: security

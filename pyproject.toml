@@ -19,6 +19,7 @@ dependencies = [
 [project.scripts]
 nest = "nest.cli:main"
 nest-db = "nest.db.cli:main"
+nest-controller = "nest.controller_cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.0,<0.14.0"]

@@ -26,11 +26,14 @@
 	let error = $state<string | null>(null);
 	/** `deleted` lists deleted users only, as history; they're hidden everywhere else. */
 	let view = $state<'current' | 'deleted'>('current');
+	/** `last_sign_in`: latest sign-in first, those who never signed in last (server-side). */
+	let sort = $state<'joined' | 'last_sign_in'>('joined');
 	const listing = $derived(shown ?? data.first);
 
 	async function fetchPage(text: string, after: string | null): Promise<Listing | null> {
 		const params = ['limit=50'];
 		if (view === 'deleted') params.push('deleted=true');
+		if (sort !== 'joined') params.push(`sort=${sort}`);
 		if (text) params.push(`q=${q(text)}`);
 		if (after) params.push(`after=${q(after)}`);
 		const id = ++latest;
@@ -65,6 +68,12 @@
 		void search(term);
 	}
 
+	function order(next: 'joined' | 'last_sign_in') {
+		if (sort === next) return;
+		sort = next;
+		void search(term);
+	}
+
 	async function more() {
 		const from = listing;
 		if (!from?.next_after) return;
@@ -84,6 +93,13 @@
 		{ id: 'email', label: 'Email', from: 'sm', format: (u) => u.email ?? '' },
 		{ id: 'status', label: 'Status', width: 110, cell: statusCell },
 		{ id: 'roles', label: 'Service role', from: 'sm', width: 140, cell: rolesCell },
+		{
+			id: 'signed-in',
+			label: 'Last sign-in',
+			from: 'md',
+			align: 'end',
+			format: (u) => (u.last_sign_in_at ? day(u.last_sign_in_at) : 'Never')
+		},
 		{ id: 'joined', label: 'Joined', from: 'lg', align: 'end', format: (u) => day(u.created_at) }
 	];
 </script>
@@ -120,6 +136,20 @@
 				aria-pressed={view === 'deleted'}
 				onclick={() => show('deleted')}>Deleted</Button
 			>
+			<div class="ml-auto flex gap-1" role="group" aria-label="Sort users by">
+				<Button
+					size="sm"
+					variant={sort === 'joined' ? 'secondary' : 'ghost'}
+					aria-pressed={sort === 'joined'}
+					onclick={() => order('joined')}>Joined</Button
+				>
+				<Button
+					size="sm"
+					variant={sort === 'last_sign_in' ? 'secondary' : 'ghost'}
+					aria-pressed={sort === 'last_sign_in'}
+					onclick={() => order('last_sign_in')}>Last sign-in</Button
+				>
+			</div>
 		</div>
 		{#if view === 'deleted'}
 			<p class="mb-3 max-w-2xl text-body text-muted-foreground" data-testid="deleted-view">

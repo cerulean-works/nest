@@ -3,10 +3,12 @@
 This page is the reference for every Nest setting, for users of the SDK and CLI
 and for operators of a Controller.
 
-Nest is configured only through environment variables. The same names work for a
+Nest is configured through environment variables. The same names work for a
 native process (`python -m nest.controller`), Docker Compose, and Dokploy. No project
-checkout, YAML or JSON configuration file, or `.env` file is required: Compose reads
-`.env` only as a convenience, and a native process reads only its own environment.
+checkout or `.env` file is required: Compose reads `.env` only as a convenience, and
+a native process reads only its own environment. A Controller can instead read its
+non-secret settings from a TOML file, with each environment variable still
+overriding its key; see [Controller configuration file](controller-config-file).
 Credentials can be given directly in the environment or as files; see
 [Credential sources](#credential-sources). They never belong in the repository.
 
@@ -96,6 +98,51 @@ environment. Prefer the file form where a secret-file mount is available; see
 Set these in the process running your Nest application. They do not configure
 where the Controller listens. Invalid client settings raise `nest.config.ConfigError`
 (a `ValueError`) from `.remote()`.
+
+### Connection profiles
+
+Instead of exporting the settings above in every shell, save them as named
+profiles in `$XDG_CONFIG_HOME/nest/config.toml`, or `~/.config/nest/config.toml`,
+and choose one with `nest profile use <name>` (saved in the file, for every shell)
+or `NEST_PROFILE=<name>` (for one process). `nest profile list` marks the one in
+use. `hosted` and `local` are built in and cannot be redefined:
+
+```toml
+profile = "main"                 # written by `nest profile use main`
+
+[profiles.main]                  # Main, the development deployment, over the Tailnet
+auth_url = "https://main.nest.cerulean.works"
+controller_address = "nest-controller.tail8e5ba1.ts.net:50051"
+controller_tls = false
+
+[profiles.work]                  # your organization's own Nest
+auth_url = "https://nest.example.com"
+controller_address = "controller.example.com:50051"
+controller_tls = true
+project_id = "<project-id>"
+```
+
+| Key | Replaces |
+| --- | --- |
+| `controller_address` | `NEST_CONTROLLER_ADDRESS` |
+| `controller_tls` | `NEST_CONTROLLER_TLS` |
+| `controller_tls_ca_file` | `NEST_CONTROLLER_TLS_CA_FILE` |
+| `auth_url` | `NEST_AUTH_URL` |
+| `project_id` | `NEST_PROJECT_ID` |
+| `rpc_timeout` | `NEST_RPC_TIMEOUT` |
+| `partition` | `NEST_PARTITION` |
+| `gpu_type` | `NEST_GPU_TYPE` |
+| `progress` | `NEST_PROGRESS` |
+
+A profile's values are checked exactly as the variables they replace. Any other key,
+including a secret such as `NEST_SERVICE_TOKEN`, is an error: secrets stay in the
+environment, and sessions stay in `credentials.json`, one per sign-in origin, so
+switching profiles never signs you out. A profile saved with `nest profile use`
+counts as `NEST_PROFILE`. A `NEST_*` variable set in the environment wins over the
+profile, key by key, but the Controller and its sign-in origin never mix: when the
+profile sets `controller_address`, `controller_tls`, `controller_tls_ca_file` or
+`auth_url`, setting any of those variables too is an error that names them. With
+no file, or no profile chosen, nothing changes.
 
 ### Command-line sign-in
 
@@ -293,6 +340,8 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, `_INTERCONNECT_PREFLIGHT_TIMEOUT` | `warn`, `60` | See [Interconnect preflight](#interconnect-preflight). |
 | `NEST_PLATFORM_<ID>_ENV_BUILD_GPUS`, `_ENV_BUILD_CPUS`, `_ENV_BUILD_PARTITION` | `0`, `4`, unset | The environment build job's allocation; see [Environment build](#environment-build). |
 | `NEST_PLATFORM_<ID>_ENV_LINK_MODE` | `copy` | `copy` or `hardlink`; see [Environment build](#environment-build). |
+| `NEST_PLATFORM_<ID>_WORKER_EXCLUDE` | unset | Nodes every worker job avoids (`--exclude`); worker jobs only, see `NEST_SLURM_WORKER_EXCLUDE`. |
+| `NEST_PLATFORM_<ID>_ENV_BUILD_EXCLUDE`, `_ENV_BUILD_CONSTRAINT` | unset | Nodes the environment build job avoids and the features it requires; see [Environment build](#environment-build). |
 | `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER` | `apptainer` | The Apptainer executable the build runs; see [Environment build](#environment-build). |
 | `NEST_PLATFORM_<ID>_OPERATOR` | Unset | Operator label: lowercase letters, digits, `.`, `-` and `_`, at most 64. Input is lowercased. |
 | `NEST_PLATFORM_<ID>_NAME` | Unset | Display name, 1 to 100 printable characters. |
@@ -469,6 +518,9 @@ other job; a call's `gpu` and `cpu` never change them.
 | `NEST_SLURM_ENV_BUILD_PARTITION` | Unset | Partition for the build, such as a CPU partition. Unset, the build runs on the call's partition (the one it selected with `partition=`, or the Platform's `PARTITION`). Set, it replaces that partition for the build only; the account stays the one admission authorized, and the worker keeps the call's partition. Its nodes must have the same CPU architecture (`uname -m`) as the login and worker nodes and see the same work directory and image: the runtime cache is keyed on the architecture, so a mismatch fails every cache miss with `Environment build completed but cache is not ready`. Same characters as `PARTITION`. |
 | `NEST_SLURM_ENV_LINK_MODE` | `copy` | How the build puts packages from the uv cache into the environment. `copy` gives each environment its own copy, so each package is stored about twice. `hardlink` stores it once; where the filesystem cannot hardlink, uv warns in the build log and copies. Verify it on the Platform's filesystem before relying on it. See [Environment disk use](deploy#environment-disk-use). |
 | `NEST_SLURM_ENV_BUILD_APPTAINER` | `apptainer` | The Apptainer executable the build runs: an absolute path on the build nodes (such as `/usr/bin/apptainer`), or a command name looked up on the build job's `PATH`. A batch job gets no login shell, so a `module load` or a `PATH` entry from the login node's shell profile may be missing on a compute node. The build checks it before anything else and, when it is not found, fails with `apptainer not found on <node>` (exit status 4) instead of running `uv sync`. Letters, digits, `.`, `_`, `+`, `-` and, in a path, `/`; no `..`. Build only: the worker job still runs `apptainer` from its `PATH`. See [Apptainer on the build nodes](deploy#apptainer-on-the-build-nodes). |
+| `NEST_SLURM_ENV_BUILD_EXCLUDE` | Unset | A Slurm node list (such as `gpu[01-04,07],cpu12`) passed to the build job as `--exclude`, for nodes where the build cannot run, for example because `apptainer` is not installed there. Build only: a user's own jobs never get it. Refused at startup unless every comma-separated item starts with a letter or digit and holds letters, digits, `.`, `_`, `-` and `[n-m,k]` numeric ranges with `n` not above `m` (at most 1024 characters). When a build fails with `apptainer not found on <node>`, the Controller logs the node and the error suggests adding that node to this setting (only the build script's own line counts). |
+| `NEST_SLURM_WORKER_EXCLUDE` | Unset | A Slurm node list (same grammar and 1024-character limit as `NEST_SLURM_ENV_BUILD_EXCLUDE`) passed to every worker job as `--exclude`, for nodes where a worker cannot run, for example because `apptainer` is not installed there. Worker jobs only; environment builds use `NEST_SLURM_ENV_BUILD_EXCLUDE`, so set both when the same nodes are bad for both. Users cannot add to, change or override it: a user's `slurm=` options never carry an exclude or node list. Refused at startup when invalid. When a worker job ends with exit code 127 on a single, plain node name that is not already listed here, the Controller logs that node and suggests adding it; 127 alone does not prove `apptainer` is missing (any command not found exits 127), so check the job log first. |
+| `NEST_SLURM_ENV_BUILD_CONSTRAINT` | Unset | A Slurm feature expression (such as `a100&ib` or `(a100\|h100)&ib`) passed to the build job as `--constraint`, to require a feature that the nodes with the tooling share. Build only. Refused at startup unless it parses as Slurm feature names joined with `&`, `\|` and `^`, with parentheses, `*count` (a positive number) after a name or group, and an optional outer `[...]`; no other characters (not `?`). |
 
 Nest never changes a partition, account or resource count on its own: the build
 runs exactly where and with what these settings say, and a site that refuses it

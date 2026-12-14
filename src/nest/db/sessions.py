@@ -162,6 +162,23 @@ class SessionStore:
             return None
         return AccessGrant(session=_session(row), access_expires_at=row["access_expires_at"])
 
+    def is_refreshable(self, refresh_hash: bytes, *, kind: str | None = None) -> bool:
+        """
+        Whether a refresh would be accepted now for this refresh secret: its session is
+        unrevoked and unexpired and its User active. Read-only: nothing rotates, so a
+        rotated, replayed or revoked secret is `False`.
+        """
+        if len(refresh_hash) != 32:
+            return False
+        with transaction(self.database, None, "check a refresh session") as cursor:
+            row = cursor.execute(
+                "SELECT 1 FROM user_sessions s JOIN users u ON u.id = s.user_id "
+                "WHERE s.token_hash = %s AND s.revoked_at IS NULL AND s.expires_at > now() "
+                "AND u.status = 'active' AND (%s::text IS NULL OR s.kind = %s::text)",
+                (refresh_hash, kind, kind),
+            ).fetchone()
+        return row is not None
+
     def rotate(
         self,
         refresh_hash: bytes,

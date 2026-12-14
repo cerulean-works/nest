@@ -15,7 +15,15 @@ from .. import partition_discovery as discovery
 from .. import python_version as nest_python
 from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation, redact
-from ..config import DEFAULT_PARTITION, JobShapePolicy, load_log_level, slurm_job_name
+from ..config import (
+    DEFAULT_PARTITION,
+    JobShapePolicy,
+    _feature_expression,
+    _hostlist,
+    hostlist_contains,
+    load_log_level,
+    slurm_job_name,
+)
 from ..config import ENVIRONMENT_BUILD_TIME as _ENVIRONMENT_BUILD_TIME
 from ..errors import (
     ExecutionTimeoutError,
@@ -742,6 +750,11 @@ def environment_id(pyproject_toml: bytes, uv_lock: bytes) -> str:
     return hasher.hexdigest()
 
 
+_APPTAINER_MISSING = re.compile(
+    r"^error: apptainer not found on ([A-Za-z0-9][A-Za-z0-9._-]{0,252}) \(looked for ", re.MULTILINE
+)
+
+
 def environment_build_allocation(
     policy: JobShapePolicy, gpu: int = 0, cpu: int = 0, partition: str | None = None
 ) -> tuple[int, int, str | None]:
@@ -985,7 +998,23 @@ BUILD_LOG_TAIL_LINES = 40
 BUILD_LOG_TAIL_CHARS = 2000
 """Most characters a build log excerpt keeps."""
 
-_TERMINAL_CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f]")
+_SGR = re.compile(r"\x1b\[[0-9;:]*m")
+"""A colour/weight sequence (`ESC [ … m`): the one terminal sequence a build log keeps (#381)."""
+_TERMINAL_CONTROL = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"  # CSI, SGR included (kept by `_strip_terminal_control`)
+    r"|\x1b[\]PX^_][^\x07\x1b\n]*(?:\x07|\x1b\\)?"  # OSC (links too), DCS, SOS, PM, APC
+    r"|\x1b[ -/]*[0-~]?"  # other escapes, or a lone ESC
+    r"|[\x00-\x08\x0b-\x1f\x7f]"
+)
+
+
+def _strip_terminal_control(text: str, *, keep_sgr: bool) -> str:
+    """`text` without terminal control sequences; SGR colour sequences stay when `keep_sgr`."""
+    return _TERMINAL_CONTROL.sub(
+        lambda m: m.group(0) if keep_sgr and _SGR.fullmatch(m.group(0)) else "", text
+    )
+
+
 _URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@")
 _GITHUB_TOKEN = re.compile(r"(gh[opsur]_|github_pat_)[A-Za-z0-9_]+")
 _AUTHORIZATION_HEADER = re.compile(r"(?im)\b((?:proxy-)?authorization\s*[:=]\s*)\S.*$")
@@ -1015,7 +1044,8 @@ def build_log_excerpt(
     build script masks them, as are `Authorization` header values and credential
     query parameters (`?token=`, `&password=`, `api_key=` and the like), and every
     secret this Controller knows of (see
-    [`_logging.redact`]) as `***`. Terminal control sequences are removed.
+    [`_logging.redact`]) as `***`. Terminal control sequences are removed, except
+    SGR colour sequences (`ESC [ … m`), which the Console renders (#381).
 
     Args:
         data (`bytes`): The end of the log as read.
@@ -1035,17 +1065,34 @@ def build_log_excerpt(
     text = data.decode("utf-8", errors="replace")
     if truncated:
         text = text.partition("\n")[2]
-    text = _TERMINAL_CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
-    for path in sorted({p.rstrip("/") for p in paths if p and p.strip("/")}, key=len, reverse=True):
-        text = text.replace(path, "<workdir>")
-    text = _HOME_DIRECTORY.sub(r"/\1/<user>", text)
-    for name in sorted({n for n in names if n and len(n) > 1}, key=len, reverse=True):
-        text = re.sub(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", "<hidden>", text)
-    text = _URL_USERINFO.sub(r"\1***@", text)
-    text = _GITHUB_TOKEN.sub(r"\1***", text)
-    text = _AUTHORIZATION_HEADER.sub(r"\1***", text)
-    text = _QUERY_CREDENTIAL.sub(r"\1***", text)
-    text = redact(text)
+
+    def mask(text: str) -> str:
+        for path in sorted(
+            {p.rstrip("/") for p in paths if p and p.strip("/")}, key=len, reverse=True
+        ):
+            text = text.replace(path, "<workdir>")
+        text = _HOME_DIRECTORY.sub(r"/\1/<user>", text)
+        for name in sorted({n for n in names if n and len(n) > 1}, key=len, reverse=True):
+            text = re.sub(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", "<hidden>", text)
+        text = _URL_USERINFO.sub(r"\1***@", text)
+        text = _GITHUB_TOKEN.sub(r"\1***", text)
+        text = _AUTHORIZATION_HEADER.sub(r"\1***", text)
+        text = _QUERY_CREDENTIAL.sub(r"\1***", text)
+        text = redact(text)
+        return text
+
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    plain = mask(_strip_terminal_control(text, keep_sgr=False))
+    # Colour is kept (#381) only where masking leaves the same visible text: a secret that a colour
+    # sequence splits is not found in the coloured line, so that line falls back to the plain one.
+    coloured = mask(_strip_terminal_control(text, keep_sgr=True)).split("\n")
+    plain_lines = plain.split("\n")
+    if len(coloured) == len(plain_lines):
+        text = "\n".join(
+            c if _SGR.sub("", c) == p else p for c, p in zip(coloured, plain_lines, strict=True)
+        )
+    else:
+        text = plain
     lines = [line.rstrip() for line in text.split("\n")]
     while lines and not lines[-1]:
         lines.pop()
@@ -1055,7 +1102,7 @@ def build_log_excerpt(
     while lines and not lines[0]:
         lines.pop(0)
     if not lines:
-        last = text.strip()[-BUILD_LOG_TAIL_CHARS:]
+        last = plain.strip()[-BUILD_LOG_TAIL_CHARS:]
         return last or None
     return "\n".join(lines)
 
@@ -1668,6 +1715,8 @@ class SlurmBackend:
         allocation_options: tuple[str, ...] = (),
         comment: str | None = None,
         no_gpu: bool = False,
+        exclude: str | None = None,
+        constraint: str | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1799,6 +1848,17 @@ class SlurmBackend:
 
         if cpu > 0:
             args.append(f"--cpus-per-task={cpu}")
+
+        # Platform placement settings (`ENV_BUILD_*` for the build, `WORKER_EXCLUDE` for the
+        # worker); a user's options never reach them: `allocation_options` is a closed list.
+        if exclude is not None:
+            if not _hostlist(exclude):
+                raise ValueError("Invalid Slurm node list")
+            args.append(f"--exclude={exclude}")
+        if constraint is not None:
+            if not _feature_expression(constraint):
+                raise ValueError("Invalid Slurm feature expression")
+            args.append(f"--constraint={constraint}")
 
         if memory_mb is not None:
             if memory_mb < 1:
@@ -2947,6 +3007,9 @@ class SlurmBackend:
 
         # Only passed when set: a CPU-only job on the CPU partition holds no GPU.
         no_gpu = {"no_gpu": True} if shape.gpus_per_node == 0 else {}
+        # Only passed when set; the operator's exclude, which no user option can change.
+        worker_exclude = self.config.shape.worker_exclude
+        placement = {"exclude": worker_exclude} if worker_exclude is not None else {}
         # Submit Slurm job exactly once; an ambiguous outcome is reported, not retried.
         try:
             if shape.distributed:
@@ -2967,6 +3030,7 @@ class SlurmBackend:
                     allocation_options=allocation_options,
                     comment=submission_tag,
                     **no_gpu,
+                    **placement,
                 )
             else:
                 job_id = self._submit_pinned(
@@ -2985,6 +3049,7 @@ class SlurmBackend:
                     allocation_options=allocation_options,
                     comment=submission_tag,
                     **no_gpu,
+                    **placement,
                 )
         except SubmissionUnknownError as exc:
             logger.error(
@@ -3537,6 +3602,8 @@ class SlurmBackend:
             partition=partition,
             # The build script sets its own limit; the worker job default is often too short.
             inherit_time=False,
+            exclude=self.config.shape.env_build_exclude,
+            constraint=self.config.shape.env_build_constraint,
             script_args=(
                 env_id,
                 self.config.worker_workdir,
@@ -3577,6 +3644,50 @@ class SlurmBackend:
             truncated=window.offset > 0,
             paths=tuple(p for p in (config.worker_workdir, config.work_root) if p),
             names=tuple(n for n in (account, config.account, config.ssh_user) if n),
+        )
+
+    def _suggest_exclude(self, job_id: int, log_tail: str | None) -> str | None:
+        """
+        Records the node of the build script's own `apptainer not found on <node>` line in
+        the Controller log and, when the Platform's `ENV_BUILD_EXCLUDE` lacks it, adds a line to
+        the excerpt suggesting `ENV_BUILD_EXCLUDE`.
+        """
+        match = _APPTAINER_MISSING.search(log_tail or "")
+        if match is None:
+            return log_tail
+        node = match.group(1)
+        logger.warning("Environment build found no apptainer job_id=%s node=%s", job_id, node)
+        exclude = self.config.shape.env_build_exclude
+        if exclude is not None and hostlist_contains(exclude, node):
+            return log_tail
+        verb = "add" if exclude is not None else "set"
+        return (
+            f"{log_tail}\nhint: to keep builds off this node, {verb} {node} in the Platform's "
+            "ENV_BUILD_EXCLUDE (NEST_SLURM_ENV_BUILD_EXCLUDE or "
+            "NEST_PLATFORM_<ID>_ENV_BUILD_EXCLUDE)."
+        )
+
+    def suggest_worker_exclude(self, record: SlurmJobAccounting) -> str | None:
+        """
+        The operator hint for a worker that exited 127 (command not found, such as a
+        missing `apptainer`): the node it ran on and the `WORKER_EXCLUDE` to set or
+        extend. `None` when the exit was not 127, the node is unknown, or the
+        Platform's `WORKER_EXCLUDE` already names it. Only a single, plain node name
+        is suggested; a node list is left to the operator.
+        """
+        if parse_exit_code(record.exit_code) != (127, 0):
+            return None
+        node = (record.node_list or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", node):
+            return None
+        exclude = self.config.shape.worker_exclude
+        if exclude is not None and hostlist_contains(exclude, node):
+            return None
+        verb = "add" if exclude is not None else "set"
+        return (
+            f"worker job {record.job_id} exited 127 on node {node}; if the command not found "
+            f"is apptainer, {verb} {node} in the Platform's WORKER_EXCLUDE "
+            "(NEST_SLURM_WORKER_EXCLUDE or NEST_PLATFORM_<ID>_WORKER_EXCLUDE)."
         )
 
     @operation(logger, "Slurm wait_environment")
@@ -3875,6 +3986,7 @@ class SlurmBackend:
             # Slurm reported a final failure state; any other error leaves the
             # build's outcome unknown, so nothing more is reported.
             exc.log_tail = self.build_log_tail(job_id, account=account)
+            exc.log_tail = self._suggest_exclude(job_id, exc.log_tail)
             if progress is not None:
                 progress.failed(str(exc), exc.log_tail)
             raise
