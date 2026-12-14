@@ -567,9 +567,11 @@ class ConfigFileSettingsTests(unittest.TestCase):
     def test_container_paths_without_a_file_suffix_are_not_failures(self):
         for toml in (
             '[ssh]\nknown_hosts = "/run/secrets/known_hosts"\n',
-            '[database]\nurl = "postgresql://nest@db.example/nest"\nsslmode = "verify-full"\n'
-            'sslrootcert = "/run/secrets/ca"\nsslcert = "/run/secrets/c"\n'
-            'sslkey = "/run/secrets/k"\n',
+            (
+                '[database]\nurl = "postgresql://nest@db.example/nest"\nsslmode = "verify-full"\n'
+                'sslrootcert = "/run/secrets/ca"\nsslcert = "/run/secrets/c"\n'
+                'sslkey = "/run/secrets/k"\n'
+            ),
         ):
             with self.subTest(toml):
                 _, checks = self.settings({"NEST_CONFIG_TOML": toml})
