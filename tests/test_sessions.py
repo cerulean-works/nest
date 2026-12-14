@@ -596,6 +596,19 @@ class BrowserSessionHTTPTests(PostgresTestCase):
         self.assertEqual(self.describe(browser)[0], 401)
         self.assertEqual(self.post(browser, REFRESH_PATH)[0], 401)
 
+    def test_lapsed_access_token_with_a_valid_refresh_asks_for_a_refresh(self):
+        browser = self.login()
+        with connect(self.url) as conn:
+            conn.execute(
+                "UPDATE session_access_tokens SET created_at = now() - interval '1 hour', "
+                "expires_at = now() - interval '1 s'"
+            )
+        self.assertEqual(self.describe(browser), (200, {"refresh_needed": True}))
+        # Only a check: the refresh session is not rotated and still refreshes.
+        self.assertEqual(self.describe(browser), (200, {"refresh_needed": True}))
+        self.assertEqual(self.post(browser, REFRESH_PATH)[0], 200)
+        self.assertEqual(self.describe(browser)[0], 200)
+
     def test_logout_invalidates_and_clears(self):
         browser = self.login()
         copy = Browser()
