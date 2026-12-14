@@ -509,35 +509,78 @@ def apply_config_file(values: dict[str, str], shell: dict[str, str]) -> list[Che
         resolution = module.resolve(dict(values))
     except module.ConfigError as error:
         hint = ""
-        if "NEST_CONFIG_TOML" not in shell:
+        if values.get("NEST_CONFIG_TOML") and "NEST_CONFIG_TOML" not in shell:
             hint = (
                 "\nA multi-line NEST_CONFIG_TOML in .env is not read here: write it as one "
                 "single-quoted line with \\n between lines"
             )
         return problems + [Check("settings", "FAIL", str(error) + hint)]
+    problems += config_check_problems(module, resolution)
+    merge_file_values(values, resolution, SETTINGS)
+    return problems
+
+
+def config_check_problems(module, resolution) -> list[Check]:
+    """What `nest-controller config check` adds to the loader's own errors: the
+    Controller's value validation of the effective settings. Only the problems that
+    name a setting taken from the file are reported, since the rest of the Controller's
+    environment is not here; a file path inside the Controller container (a
+    certificate, key or secret file) cannot be read on this host and is not one."""
+    config = _nest_config()
+    if config is None:
+        return []
+    try:
+        config.load_controller_config(resolution.environ)
+    except config.ConfigError as error:
+        found = [
+            annotated
+            for original, annotated in zip(
+                error.problems, resolution.annotate(error.problems), strict=True
+            )
+            if annotated != original and "is not a readable file" not in annotated
+        ]
+        return [Check("settings", "FAIL", p) for p in found]
+    return []
+
+
+def merge_file_values(values: dict[str, str], resolution, names: Sequence[str]) -> None:
+    """Adds the file's values for `names` that `values` leaves unset. A file Platform's
+    login nodes, account and work directory join `NEST_PLATFORMS_ENV`, except one
+    that variable already sets (the Controller refuses both; `config_check_problems`
+    reports it)."""
     existing = values.get("NEST_PLATFORMS_ENV", "").replace("\\n", "\n").splitlines()
-    platform_lines = []
-    for name, value in resolution.from_file.items():
+    lines = []
+    for name in resolution.from_file:
         value = resolution.environ[name].strip()
-        if name in SETTINGS and value and not values.get(name, "").strip():
+        if name in names and value and not values.get(name, "").strip():
             values[name] = value
         elif PLATFORM_KEY.fullmatch(name) and value:
-            if any(line.strip().startswith(f"{name}=") for line in existing):
-                problems.append(
-                    Check(
-                        "settings",
-                        "FAIL",
-                        f"{name} is set both in NEST_PLATFORMS_ENV and in the configuration "
-                        "file's [[platforms]]; the Controller refuses that",
-                    )
-                )
-            else:
-                platform_lines.append(f"{name}={value}")
-    if platform_lines:
+            taken = re.compile(rf"\s*(export\s+)?{name}\s*=")
+            if not any(taken.match(line) for line in existing):
+                lines.append(f"{name}={value}")
+    if lines:
         values["NEST_PLATFORMS_ENV"] = "\n".join(
-            filter(None, [values.get("NEST_PLATFORMS_ENV", ""), *platform_lines])
+            filter(None, [values.get("NEST_PLATFORMS_ENV", ""), *lines])
         )
-    return problems
+
+
+def peer_hpc_settings(container: dict) -> dict[str, str] | None:
+    """A running deployment's HPC settings with its inline `NEST_CONFIG_TOML` resolved by
+    the same loader. `None` when they cannot be known: it names a configuration file
+    (a path in its own container), Nest cannot be imported here, or its TOML is invalid."""
+    env = container_env(container, (*HPC_SETTINGS, *CONFIG_SOURCE_SETTINGS))
+    if env.get("NEST_CONFIG_FILE", "").strip():
+        return None
+    if env.get("NEST_CONFIG_TOML", "").strip():
+        module = _nest_module("config_file")
+        if module is None:
+            return None
+        try:
+            resolution = module.resolve(dict(env))
+        except module.ConfigError:
+            return None
+        merge_file_values(env, resolution, HPC_SETTINGS)
+    return {k: v for k, v in env.items() if k in HPC_SETTINGS}
 
 
 def setting_name(name: str) -> str:
@@ -1904,12 +1947,16 @@ def check_isolation(
         return checks
     shared_dirs, shared_accounts, unknown = [], [], []
     for controller in others("controller"):
-        settings_of = container_env(controller, HPC_SETTINGS)
+        settings_of = peer_hpc_settings(controller)
+        label = f"{_project(controller)}{'' if _running(controller) else ' (stopped)'}"
+        if settings_of is None:
+            # Its configuration file cannot be read from here: never assumed isolated.
+            unknown.append(label)
+            continue
         settings_of["NEST_PLATFORMS_ENV"] = "\n".join(
             filter(None, [settings_of.get("NEST_PLATFORMS_ENV", ""), platform_lines(controller)])
         )
         theirs = hpc_targets(settings_of)
-        label = f"{_project(controller)}{'' if _running(controller) else ' (stopped)'}"
         if not theirs:
             # A Controller whose targets cannot be read is never assumed isolated.
             unknown.append(label)

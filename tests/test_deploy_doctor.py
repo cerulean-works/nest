@@ -519,6 +519,30 @@ class ConfigFileSettingsTests(unittest.TestCase):
         self.assertEqual(checks["settings"].status, "FAIL")
         self.assertIn("NEST_PLATFORM_A_WORKDIR", checks["settings"].detail)
 
+    def test_semantic_errors_fail_like_config_check(self):
+        _, checks = self.settings({"NEST_CONFIG_TOML": '[slurm]\nworker_exclude = "gpu[04-01]"\n'})
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("slurm.worker_exclude", checks["settings"].detail)
+
+    def test_container_only_file_paths_are_not_failures(self):
+        _, checks = self.settings(
+            {
+                "NEST_CONFIG_TOML": '[tls]\ncert_file = "/etc/nest/tls.crt"\nkey_file = "/etc/nest/tls.key"\n'
+            }
+        )
+        self.assertNotIn("settings", checks)
+
+    def test_duplicate_platform_forms_fail(self):
+        toml = '[[platforms]]\nid = "a"\nworkdir = "/w/file"\n'
+        for text in (
+            "NEST_PLATFORMS=a",
+            "export NEST_PLATFORM_A_WORKDIR = /w/env",
+            "NEST_PLATFORM_A_WORKDIR=/w/env",
+        ):
+            with self.subTest(text):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml, "NEST_PLATFORMS_ENV": text})
+                self.assertEqual(checks["settings"].status, "FAIL")
+
     def test_invalid_file_fails_like_config_check(self):
         _, checks = self.settings({"NEST_CONFIG_TOML": "[grpc]\nbogus = 1\n"})
         self.assertEqual(checks["settings"].status, "FAIL")
