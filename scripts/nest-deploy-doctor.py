@@ -395,10 +395,11 @@ class Docker:
         return self.run(["docker", "exec", *(["--detach"] if detach else []), container_id, *argv])
 
 
-def read_env_file(path: str | None) -> dict[str, tuple[str, bool]]:
+def read_env_file(path: str | None, all_nest: bool = False) -> dict[str, tuple[str, bool]]:
     """Reads the KEY=VALUE lines of the settings this tool checks, without expanding
     anything: one pair of quotes removed. Each value comes with whether Compose would
-    interpolate it (a `$` outside single quotes), which this tool does not evaluate."""
+    interpolate it (a `$` outside single quotes), which this tool does not evaluate.
+    With `all_nest`, every `NEST_*` variable is kept, for the Controller's own validation."""
     values: dict[str, tuple[str, bool]] = {}
     if not path:
         return values
@@ -418,7 +419,7 @@ def read_env_file(path: str | None) -> dict[str, tuple[str, bool]]:
                 value = value[1:-1]
             elif " #" in value:
                 value = value.split(" #", 1)[0].rstrip()
-            if key in SETTINGS:
+            if key in SETTINGS or (all_nest and key.startswith("NEST_")):
                 interpolated = "$" in value and not literal
                 # Only whether a secret is set is kept, never what it is.
                 masked = "set" if key in SECRET_SETTINGS and value.strip() else value
@@ -432,7 +433,7 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
     `.env` file, even when it is empty. An empty or unset value then takes the
     file's default, as `${NAME:-default}` does. A `.env` value that Compose would
     interpolate is refused, not guessed."""
-    from_file = read_env_file(env_file)
+    from_file = read_env_file(env_file, all_nest=True)
     values: dict[str, str] = {}
     checks: list[Check] = []
     overridden = []
@@ -459,7 +460,16 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
             continue
         if value.strip():
             values[key] = "set" if key in SECRET_SETTINGS else value.strip()
-    checks += apply_config_file(values, environ)
+    # Every NEST_* variable the Controller would see, for its value validation.
+    others = {
+        k: v
+        for k, (v, interpolated) in from_file.items()
+        if k.startswith("NEST_") and not interpolated
+    }
+    for k, v in environ.items():
+        if k.startswith("NEST_"):
+            others[k] = v
+    checks += apply_config_file(values, environ, others)
     if overridden:
         checks.append(
             Check(
@@ -473,7 +483,9 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
     return values, checks
 
 
-def apply_config_file(values: dict[str, str], shell: dict[str, str]) -> list[Check]:
+def apply_config_file(
+    values: dict[str, str], shell: dict[str, str], others: dict[str, str] | None = None
+) -> list[Check]:
     """Adds the Controller's configuration file to `values`, resolved by the
     Controller's own loader (`nest.config_file`): built-in default < file < non-empty
     variable. Only when `NEST_CONFIG_FILE` or `NEST_CONFIG_TOML` is set, since the
@@ -515,25 +527,33 @@ def apply_config_file(values: dict[str, str], shell: dict[str, str]) -> list[Che
                 "single-quoted line with \\n between lines"
             )
         return problems + [Check("settings", "FAIL", str(error) + hint)]
-    problems += config_check_problems(module, resolution)
+    problems += config_check_problems(module, values, others or {})
     merge_file_values(values, resolution, SETTINGS)
     return problems
 
 
-def config_check_problems(module, resolution) -> list[Check]:
+def config_check_problems(module, values: dict[str, str], others: dict[str, str]) -> list[Check]:
     """What `nest-controller config check` adds to the loader's own errors: the
-    Controller's value validation of the effective settings. Only the problems that
-    name a setting taken from the file are reported, since the rest of the Controller's
-    environment is not here; a file path inside the Controller container (a
-    certificate, key or secret file) cannot be read on this host and is not one."""
+    Controller's value validation of the effective settings. The environment is every
+    non-empty `NEST_*` variable of the shell and `.env`, secrets replaced by a
+    placeholder (never printed). Only the problems that name a setting taken from the
+    file are reported; a file path inside the Controller container (a certificate,
+    key or secret file) cannot be read on this host and is not one. Values the
+    Controller echoes are cut off."""
     config = _nest_config()
     if config is None:
+        return []
+    environ = {k: ("x" if _secret_name(module, k) else v) for k, v in others.items() if v.strip()}
+    environ.update({k: v for k, v in values.items() if v.strip()})
+    try:
+        resolution = module.resolve(environ)
+    except module.ConfigError:
         return []
     try:
         config.load_controller_config(resolution.environ)
     except config.ConfigError as error:
         found = [
-            annotated
+            re.sub(r", got .*$", " (value not shown)", annotated)
             for original, annotated in zip(
                 error.problems, resolution.annotate(error.problems), strict=True
             )
@@ -541,6 +561,16 @@ def config_check_problems(module, resolution) -> list[Check]:
         ]
         return [Check("settings", "FAIL", p) for p in found]
     return []
+
+
+def _secret_name(module, name: str) -> bool:
+    """Whether `name` holds a secret, which the validation sees only as a placeholder."""
+    entry = module.BY_ENV.get(name)
+    return (
+        (entry is not None and entry.secret)
+        or (name in module.SECRET_SETTINGS and name != "NEST_DATABASE_URL")
+        or name.endswith(("_PASSWORD", "_SECRET", "_AUTHKEY"))
+    )
 
 
 def merge_file_values(values: dict[str, str], resolution, names: Sequence[str]) -> None:
@@ -564,12 +594,24 @@ def merge_file_values(values: dict[str, str], resolution, names: Sequence[str]) 
         )
 
 
+def default_config_mounted(container: dict) -> bool:
+    """Whether a mount covers the Controller's default configuration file path, whose
+    content this tool does not read."""
+    module = _nest_module("config_file")
+    path = module.DEFAULT_CONFIG_FILE if module else "/etc/nest/nest.toml"
+    for mount in container.get("Mounts") or []:
+        target = str(mount.get("Destination") or "").rstrip("/")
+        if path == target or path.startswith(target + "/"):
+            return True
+    return False
+
+
 def peer_hpc_settings(container: dict) -> dict[str, str] | None:
     """A running deployment's HPC settings with its inline `NEST_CONFIG_TOML` resolved by
     the same loader. `None` when they cannot be known: it names a configuration file
     (a path in its own container), Nest cannot be imported here, or its TOML is invalid."""
     env = container_env(container, (*HPC_SETTINGS, *CONFIG_SOURCE_SETTINGS))
-    if env.get("NEST_CONFIG_FILE", "").strip():
+    if env.get("NEST_CONFIG_FILE", "").strip() or default_config_mounted(container):
         return None
     if env.get("NEST_CONFIG_TOML", "").strip():
         module = _nest_module("config_file")

@@ -710,8 +710,21 @@ class IsolationPreflightTests(unittest.TestCase):
         )
         file_only = {k: v for k, v in RELEASE_ENV.items() if k not in moved}
         file_only["NEST_CONFIG_TOML"] = self.RELEASE_TOML
-        override = {**file_only, "NEST_GRPC_TRUSTED_PROXIES": "10.253.251.3/32"}
+        wrong = self.RELEASE_TOML.replace("10.253.251.3/32", "10.253.251.9/32")
+        file_only["NEST_CONFIG_TOML"] = self.RELEASE_TOML
+        override = {
+            **file_only,
+            "NEST_CONFIG_TOML": wrong,
+            "NEST_GRPC_TRUSTED_PROXIES": "10.253.251.3/32",
+        }
         _, env_checks = self.preflight(main_deployment(), RELEASE_ENV)
+        # The override matters: the same wrong file without it reaches another verdict.
+        _, wrong_checks = self.preflight(
+            main_deployment(), {**file_only, "NEST_CONFIG_TOML": wrong}
+        )
+        self.assertNotEqual(
+            {k: v[0] for k, v in wrong_checks.items()}, {k: v[0] for k, v in env_checks.items()}
+        )
         for label, env in (("file only", file_only), ("override", override)):
             with self.subTest(label):
                 _, checks = self.preflight(main_deployment(), env)
@@ -726,6 +739,17 @@ class IsolationPreflightTests(unittest.TestCase):
         }
         _, checks = self.preflight(main_deployment(controller_env=peer))
         self.assertEqual(checks["hpc_workdir"][0], "FAIL", checks["hpc_workdir"][1])
+
+    def test_a_peer_with_the_default_file_mounted_is_inconclusive_not_pass(self):
+        peer = {"NEST_SLURM_ACCOUNT": "acct-not-printed"}
+        for destination in ("/etc/nest/nest.toml", "/etc/nest"):
+            with self.subTest(destination):
+                deployment = main_deployment(controller_env=peer)
+                for c in deployment:
+                    if "controller" in c["Name"] and "grpc" not in c["Name"]:
+                        c["Mounts"] = [{"Destination": destination, "Source": "/srv/x"}]
+                _, checks = self.preflight(deployment)
+                self.assertEqual(checks["hpc_workdir"][0], "WARN", checks["hpc_workdir"][1])
 
     def test_a_peer_with_a_config_file_is_inconclusive_not_pass(self):
         peer = {"NEST_SLURM_ACCOUNT": "acct-not-printed", "NEST_CONFIG_FILE": "/etc/x/nest.toml"}

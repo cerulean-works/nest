@@ -532,6 +532,29 @@ class ConfigFileSettingsTests(unittest.TestCase):
         )
         self.assertNotIn("settings", checks)
 
+    def test_variables_outside_the_checked_settings_count(self):
+        """Review of #413: a secret and a redirect URL in the environment complete a
+        Google sign-in that the file configures; no false FAIL."""
+        toml = '[auth.google]\nclient_id = "id.apps.example"\n'
+        env = {
+            "NEST_CONFIG_TOML": toml,
+            "NEST_GOOGLE_CLIENT_SECRET": "s3cret-not-printed",
+            "NEST_GOOGLE_REDIRECT_URL": "https://nest.example.org/cb",
+            "NEST_DATABASE_URL": "postgresql://nest@db.example/nest",
+            "NEST_DATABASE_PASSWORD": "pw-not-printed",
+        }
+        _, checks = self.settings(env)
+        self.assertNotIn("settings", checks, checks.get("settings"))
+        del env["NEST_GOOGLE_CLIENT_SECRET"]
+        _, checks = self.settings(env)
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertNotIn("s3cret", checks["settings"].detail)
+
+    def test_variable_fixes_an_invalid_file_value(self):
+        toml = '[slurm]\nworker_exclude = "gpu[04-01]"\n'
+        _, checks = self.settings({"NEST_CONFIG_TOML": toml, "NEST_SLURM_WORKER_EXCLUDE": "gpu01"})
+        self.assertNotIn("settings", checks)
+
     def test_duplicate_platform_forms_fail(self):
         toml = '[[platforms]]\nid = "a"\nworkdir = "/w/file"\n'
         for text in (

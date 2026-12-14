@@ -507,7 +507,7 @@ deprecation warning naming each variable the file could hold. To move:
    `nest-controller config check` (including the Controller's value checks on the file's
    keys; paths inside the Controller container are not checked). It resolves a
    running peer's inline `NEST_CONFIG_TOML` the same way, and treats a peer that
-   names `NEST_CONFIG_FILE` as not comparable (WARN). Run it from a checkout, or with Nest installed.
+   names `NEST_CONFIG_FILE`, or has a file mounted at `/etc/nest/nest.toml`, as not comparable (WARN). Run it from a checkout, or with Nest installed.
 6. Restart (in Dokploy, **Deploy**) and confirm the startup log line
    `Controller configuration file NEST_CONFIG_TOML (inline)` (Dokploy) or
    `Controller configuration file /etc/nest/nest.toml` (a file), then
