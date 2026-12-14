@@ -567,7 +567,12 @@ def config_check_problems(module, values: dict[str, str], others: dict[str, str]
         for k, v in reader.environ.items():
             if k == "NEST_PLATFORMS_ENV":
                 continue
-            is_path = (k in paths or PATH_SETTING.search(k)) and v.strip().startswith("/")
+            # The Controller opens a JSON-content path as written, relative or not, so
+            # every one is replaced; other paths only when absolute (it checks that).
+            is_path = bool(v.strip()) and (
+                bool(JSON_CONTENT_NAME.search(k))
+                or ((k in paths or PATH_SETTING.search(k)) and v.strip().startswith("/"))
+            )
             checked[k] = placeholder.name if is_path else v
         try:
             config.load_controller_config(checked)
@@ -594,6 +599,9 @@ def config_check_problems(module, values: dict[str, str], others: dict[str, str]
             )
         found.append(text)
     return [Check("settings", "FAIL", p) for p in found]
+
+
+JSON_CONTENT_NAME = re.compile(r"(?<![A-Z0-9])(GPU_TYPES|SLURM_PROFILES)_FILE$")
 
 
 def json_content_error(problem: str) -> bool:

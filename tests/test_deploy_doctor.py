@@ -648,6 +648,34 @@ class ConfigFileSettingsTests(unittest.TestCase):
         self.assertIn("NEST_PLATFORM_A_GPU_TYPES_FILE", checks["settings"].detail)
         self.assertIn("both in NEST_PLATFORMS_ENV", checks["settings"].detail)
 
+    def test_relative_json_paths_never_reach_the_host(self):
+        legacy = (
+            '[slurm]\\ngpu_types_file = "inventory.json"\\nslurm_profiles_file = "profiles.json"\\n'
+        )
+        named = (
+            self.JSON_FILES[1]
+            .replace("/run/gt.json", "inventory.json")
+            .replace("/run/sp.json", "profiles.json")
+        )
+        packed = (
+            "NEST_PLATFORMS=lab\\nNEST_PLATFORM_LAB_LOGIN_NODES=h\\nNEST_PLATFORM_LAB_WORKDIR=/w\\n"
+            "NEST_PLATFORM_LAB_GPU_TYPES_FILE=inventory.json"
+        )
+        config = doctor._nest_config()
+        for env in (
+            {"NEST_CONFIG_TOML": legacy},
+            {"NEST_CONFIG_TOML": named},
+            {"NEST_CONFIG_TOML": "[grpc]\\nmax_workers = 8\\n", "NEST_PLATFORMS_ENV": packed},
+        ):
+            with self.subTest(env):
+                with mock.patch.object(
+                    config._Reader, "_file_text", autospec=True, return_value=""
+                ) as read:
+                    _, checks = self.settings(env)
+                paths = [call.args[2] for call in read.call_args_list]
+                self.assertFalse({"inventory.json", "profiles.json"} & set(paths))
+                self.assertNotIn("settings", checks, checks.get("settings"))
+
     def test_packed_platform_paths_are_never_read_from_the_host(self):
         """A partial migration keeps the Platforms in NEST_PLATFORMS_ENV."""
         packed = (
