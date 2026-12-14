@@ -157,9 +157,18 @@ function probe(fetch: typeof globalThis.fetch): Promise<void> {
 export async function read<T>(fetch: typeof globalThis.fetch, path: string): Promise<T | null> {
 	await renewAhead(fetch);
 	let response = await send(fetch, 'GET', path);
-	if (response.status === 401 && (await refresh(fetch))) response = await send(fetch, 'GET', path);
+	let body = response.ok ? await response.json().catch(() => ({})) : null;
+	// `/auth/session` answers 200 `refresh_needed` for a lapsed access token: the same as a 401,
+	// and never returned as the User's session.
+	const lapsed = response.status === 401 || body?.refresh_needed === true;
+	if (lapsed) {
+		if (!(await refresh(fetch))) return null;
+		response = await send(fetch, 'GET', path);
+		body = response.ok ? await response.json().catch(() => ({})) : null;
+		if (body?.refresh_needed === true) return null;
+	}
 	if (response.status === 401) return null;
-	const body = await response.json().catch(() => ({}));
+	body ??= await response.json().catch(() => ({}));
 	if (!response.ok) throw new ApiError(response.status, body?.error ?? null, body?.reason ?? null);
 	return body as T;
 }
