@@ -558,15 +558,25 @@ def config_check_problems(module, values: dict[str, str], others: dict[str, str]
         placeholder.write("x\n")
         placeholder.flush()
         paths = _path_settings(module)
-        checked = {
-            k: (placeholder.name if k in paths and v.startswith("/") else v)
-            for k, v in resolution.environ.items()
-        }
+        checked: dict[str, str] = {}
+        conflicts = []
+        for k, v in resolution.environ.items():
+            if JSON_CONTENT_FILE.search(k) and v.strip():
+                # Its content is JSON the Controller checks in its own container: not
+                # read here, but a second (inline) source is still a conflict.
+                if resolution.environ.get(k.removesuffix("_FILE"), "").strip():
+                    conflicts.append(f"Set only one of {k.removesuffix('_FILE')} and {k}")
+                continue
+            is_path = (k in paths or PATH_SETTING.search(k)) and v.startswith("/")
+            checked[k] = placeholder.name if is_path else v
         try:
             config.load_controller_config(checked)
         except config.ConfigError as error:
             problems = error.problems
         else:
+            problems = []
+        problems = [*problems, *conflicts]
+        if not problems:
             return []
     held = {**resolution.from_file, **resolution.overridden}
     found = []
@@ -585,6 +595,11 @@ def config_check_problems(module, values: dict[str, str], others: dict[str, str]
         found.append(text)
     return [Check("settings", "FAIL", p) for p in found]
 
+
+JSON_CONTENT_FILE = re.compile(r"(?<![A-Z0-9])(GPU_TYPES|SLURM_PROFILES)_FILE$")
+PATH_SETTING = re.compile(r"(?<!NEST_CONFIG)(?<!NEST_PLATFORMS_ENV)_FILE$")
+"""Settings that hold a path in the Controller container: a stub would not parse as
+JSON, so those two are left to the Controller; any other `*_FILE` gets a placeholder file."""
 
 UNREADABLE = ("is not a readable file", "cannot be read as", "is readable by other users")
 """Problems the placeholder file stands in for: this host cannot read the container's file."""

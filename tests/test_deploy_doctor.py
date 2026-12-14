@@ -590,6 +590,43 @@ class ConfigFileSettingsTests(unittest.TestCase):
                 _, checks = self.settings({"NEST_CONFIG_TOML": toml, **env})
                 self.assertEqual(checks["settings"].status, "FAIL")
 
+    JSON_FILES = (
+        '[slurm]\ngpu_types_file = "/run/gt.json"\nslurm_profiles_file = "/run/sp.json"\n',
+        (
+            '[[platforms]]\nid = "a"\nlogin_nodes = "h"\nworkdir = "/w"\n'
+            'gpu_types_file = "/run/gt.json"\nslurm_profiles_file = "/run/sp.json"\n'
+        ),
+    )
+
+    def test_json_content_file_paths_are_left_to_the_controller(self):
+        for toml in self.JSON_FILES:
+            with self.subTest(toml):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml})
+                self.assertNotIn("settings", checks, checks.get("settings"))
+
+    def test_json_content_files_never_read_a_host_path(self):
+        config = doctor._nest_config()
+        for toml in self.JSON_FILES:
+            with self.subTest(toml):
+                with mock.patch.object(
+                    config._Reader, "_file_text", autospec=True, return_value="{}"
+                ) as read:
+                    self.settings({"NEST_CONFIG_TOML": toml})
+                paths = [call.args[2] for call in read.call_args_list]
+                self.assertNotIn("/run/gt.json", paths)
+                self.assertNotIn("/run/sp.json", paths)
+
+    def test_json_content_file_and_inline_still_conflict(self):
+        cases = (
+            ('[slurm]\ngpu_types_file = "/run/gt.json"\n', {"NEST_SLURM_GPU_TYPES": "{}"}),
+            (self.JSON_FILES[1], {"NEST_PLATFORM_A_GPU_TYPES": "{}"}),
+        )
+        for toml, env in cases:
+            with self.subTest(toml):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml, **env})
+                self.assertEqual(checks["settings"].status, "FAIL")
+                self.assertIn("Set only one of", checks["settings"].detail)
+
     def test_file_paths_are_never_opened_here(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "pw"
