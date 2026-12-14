@@ -128,6 +128,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import importlib
 import ipaddress
 import json
 import re
@@ -191,6 +192,7 @@ HPC_SETTINGS = (
 )
 
 SECRET_SETTINGS = ("NEST_DATABASE_PASSWORD",)
+CONFIG_SOURCE_SETTINGS = ("NEST_CONFIG_FILE", "NEST_CONFIG_TOML")
 
 DATABASE_TLS_SETTINGS = (
     "NEST_DATABASE_TLS_REQUIRED",
@@ -235,6 +237,9 @@ SETTINGS = (
     "NEST_SERVICE_SESSION_LIMIT_MAX",
     "NEST_GOOGLE_CLIENT_ID",
     "NEST_CONTROLLER_AUTH",
+    # The Controller's configuration file (nest.config_file): its values join these.
+    "NEST_CONFIG_FILE",
+    "NEST_CONFIG_TOML",
 )
 
 Runner = Callable[[Sequence[str]], "Result"]
@@ -454,6 +459,7 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
             continue
         if value.strip():
             values[key] = "set" if key in SECRET_SETTINGS else value.strip()
+    checks += apply_config_file(values)
     if overridden:
         checks.append(
             Check(
@@ -465,6 +471,52 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
             )
         )
     return values, checks
+
+
+def apply_config_file(values: dict[str, str]) -> list[Check]:
+    """Adds the Controller's configuration file to `values`, resolved by the
+    Controller's own loader (`nest.config_file`): built-in default < file < non-empty
+    variable. Only when `NEST_CONFIG_FILE` or `NEST_CONFIG_TOML` is set, since the
+    Controller's default file lives in its container. File keys fill only the
+    checked settings that are unset; a file Platform's login nodes, account and work
+    directory join `NEST_PLATFORMS_ENV`. An invalid file fails with the messages of
+    `nest-controller config check`."""
+    if not any(values.get(k, "").strip() for k in CONFIG_SOURCE_SETTINGS):
+        return []
+    module = _nest_module("config_file")
+    if module is None:
+        return [
+            Check(
+                "settings",
+                "FAIL",
+                "NEST_CONFIG_FILE or NEST_CONFIG_TOML is set but Nest cannot be imported here "
+                "to read it; run this from a checkout or with Nest installed",
+            )
+        ]
+    try:
+        resolution = module.resolve(dict(values))
+    except module.ConfigError as error:
+        return [Check("settings", "FAIL", str(error))]
+    platform_lines = []
+    for name, value in resolution.from_file.items():
+        value = resolution.environ[name].strip()
+        if name in SETTINGS and value and not values.get(name, "").strip():
+            values[name] = value
+        elif PLATFORM_KEY.fullmatch(name) and value:
+            platform_lines.append(f"{name}={value}")
+    if platform_lines:
+        values["NEST_PLATFORMS_ENV"] = "\n".join(
+            filter(None, [values.get("NEST_PLATFORMS_ENV", ""), *platform_lines])
+        )
+    return []
+
+
+def setting_name(name: str) -> str:
+    """`name` with the configuration file key that holds it, for a message that says
+    what is missing: `NEST_DATABASE_URL (nest.toml key database.url)`."""
+    module = _nest_module("config_file")
+    entry = module.BY_ENV.get(name) if module else None
+    return f"{name} (nest.toml key {entry.key})" if entry else name
 
 
 IPV4_MAPPED_NETWORK = ipaddress.IPv6Network("::ffff:0:0/96")
@@ -1189,7 +1241,7 @@ def database_host_check(
 
     url = values.get("NEST_DATABASE_URL", "")
     if not url:
-        return Check("database_host", "SKIP", "NEST_DATABASE_URL is unset")
+        return Check("database_host", "SKIP", f"{setting_name('NEST_DATABASE_URL')} is unset")
     try:
         host = (urllib.parse.urlsplit(url).hostname or "").lower()
     except ValueError:
@@ -1322,6 +1374,11 @@ DATABASE_FILES_NOT_CHECKED = (
 
 def _nest_config():
     """`nest.config` of this checkout, else an installed Nest, else `None`."""
+    return _nest_module("config")
+
+
+def _nest_module(name: str):
+    """`nest.<name>` of this checkout, else an installed Nest, else `None`."""
     import os
 
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "src")
@@ -1330,9 +1387,7 @@ def _nest_config():
         added = [p for p in extra if p not in sys.path]
         sys.path[:0] = added
         try:
-            from nest import config
-
-            return config
+            return importlib.import_module(f"nest.{name}")
         except (ImportError, SyntaxError):
             sys.modules.pop("nest", None)
         finally:
@@ -1404,7 +1459,7 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     ]
     url = values.get("NEST_DATABASE_URL", "")
     if not url:
-        return Check("database_tls", "SKIP", "NEST_DATABASE_URL is unset")
+        return Check("database_tls", "SKIP", f"{setting_name('NEST_DATABASE_URL')} is unset")
     try:
         parts = urllib.parse.urlsplit(url)
         host = (parts.hostname or "").lower()
@@ -1442,7 +1497,9 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
                 "database connection may be unencrypted and unverified (libpq sslmode=prefer). "
                 "See docs/source/database-tls.md",
             )
-        return Check("database_tls", "SKIP", "NEST_DATABASE_TLS_REQUIRED is not set")
+        return Check(
+            "database_tls", "SKIP", f"{setting_name('NEST_DATABASE_TLS_REQUIRED')} is not set"
+        )
     loader_problems = nest_database_problems(values)
     if loader_problems is None:
         problems = database_tls_client_problems(values, parts, query)
@@ -1811,7 +1868,8 @@ def check_isolation(
             Check(
                 "hpc_workdir",
                 "SKIP",
-                "no NEST_SLURM_*, NEST_PLATFORMS_ENV or platforms file target to compare",
+                f"no {setting_name('NEST_SLURM_WORKDIR')}, NEST_SLURM_ACCOUNT, "
+                "NEST_PLATFORMS_ENV ([[platforms]]) or platforms file target to compare",
             )
         )
         return checks

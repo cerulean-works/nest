@@ -445,6 +445,67 @@ class WaitMigrateTests(unittest.TestCase):
         )
 
 
+class ConfigFileSettingsTests(unittest.TestCase):
+    """The doctor resolves settings as the Controller does (#412): built-in default <
+    configuration file < non-empty variable, through `nest.config_file`."""
+
+    TOML = (
+        '[grpc]\ntrusted_proxies = ["172.31.250.2"]\n'
+        '[database]\nurl = "postgresql://nest@db.example/nest"\n'
+        '[slurm]\nworkdir = "/work/nest"\naccount = "acct"\n'
+    )
+
+    def settings(self, environ):
+        values, checks = doctor.settings(None, environ)
+        return values, {c.name: c for c in checks}
+
+    def test_env_only_is_unchanged(self):
+        values, checks = self.settings({"NEST_GRPC_TRUSTED_PROXIES": "10.0.0.1"})
+        self.assertEqual(values, {"NEST_GRPC_TRUSTED_PROXIES": "10.0.0.1"})
+        self.assertEqual(checks, {})
+
+    def test_file_only_supplies_the_moved_settings(self):
+        values, checks = self.settings({"NEST_CONFIG_TOML": self.TOML})
+        self.assertEqual(checks, {})
+        self.assertEqual(values["NEST_GRPC_TRUSTED_PROXIES"], "172.31.250.2")
+        self.assertEqual(values["NEST_DATABASE_URL"], "postgresql://nest@db.example/nest")
+        self.assertEqual(values["NEST_SLURM_WORKDIR"], "/work/nest")
+
+    def test_config_file_path_is_read_too(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "nest.toml"
+            path.write_text(self.TOML)
+            values, _ = self.settings({"NEST_CONFIG_FILE": str(path)})
+        self.assertEqual(values["NEST_SLURM_ACCOUNT"], "acct")
+
+    def test_variable_overrides_the_file(self):
+        values, _ = self.settings(
+            {"NEST_CONFIG_TOML": self.TOML, "NEST_GRPC_TRUSTED_PROXIES": "10.0.0.1"}
+        )
+        self.assertEqual(values["NEST_GRPC_TRUSTED_PROXIES"], "10.0.0.1")
+        self.assertEqual(values["NEST_SLURM_WORKDIR"], "/work/nest")
+
+    def test_empty_variable_leaves_the_file_value(self):
+        values, _ = self.settings({"NEST_CONFIG_TOML": self.TOML, "NEST_SLURM_WORKDIR": ""})
+        self.assertEqual(values["NEST_SLURM_WORKDIR"], "/work/nest")
+
+    def test_file_platform_joins_the_hpc_targets(self):
+        toml = '[[platforms]]\nid = "a"\nlogin_nodes = "h1"\naccount = "x"\nworkdir = "/w/a"\n'
+        values, _ = self.settings({"NEST_CONFIG_TOML": toml})
+        self.assertEqual(doctor.hpc_targets(values), [("A", frozenset({"h1"}), "x", "/w/a")])
+
+    def test_invalid_file_fails_like_config_check(self):
+        _, checks = self.settings({"NEST_CONFIG_TOML": "[grpc]\nbogus = 1\n"})
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("bogus", checks["settings"].detail)
+
+    def test_skip_names_file_key_and_variable(self):
+        check = doctor.database_tls_check({}, set())
+        self.assertEqual(check.status, "SKIP")
+        self.assertIn("NEST_DATABASE_URL", check.detail)
+        self.assertIn("database.url", check.detail)
+
+
 class PreflightTests(unittest.TestCase):
     def preflight(self, environ, networks=(), routes=None, traefik=None, project="nest"):
         fake = FakeDocker(networks=networks, routes=routes, traefik=traefik)
