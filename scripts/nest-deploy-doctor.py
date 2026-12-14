@@ -651,6 +651,8 @@ def setting_name(name: str) -> str:
     """`name` with the configuration file key that holds it, for a message that says
     what is missing: `NEST_DATABASE_URL (nest.toml key database.url)`."""
     module = _nest_module("config_file")
+    if name == "NEST_PLATFORMS_ENV":
+        return f"{name} (nest.toml [[platforms]])"
     entry = module.BY_ENV.get(name) if module else None
     return f"{name} (nest.toml key {entry.key})" if entry else name
 
@@ -1737,7 +1739,12 @@ def service_execution_check(values: dict[str, str]) -> Check:
         )
     if mode != "enabled":
         exchange = "workload exchange settings valid" if audience else "exchange off"
-        return Check("service_execution", "SKIP", f"disabled; {exchange}")
+        return Check(
+            "service_execution",
+            "SKIP",
+            f"{setting_name('NEST_SERVICE_EXECUTION')} is not enabled; {exchange} "
+            f"(exchange: {setting_name('NEST_WORKLOAD_OIDC_AUDIENCE')})",
+        )
     return Check(
         "service_execution",
         "PASS",
@@ -2004,8 +2011,8 @@ def check_isolation(
             Check(
                 "hpc_workdir",
                 "SKIP",
-                f"no {setting_name('NEST_SLURM_WORKDIR')}, NEST_SLURM_ACCOUNT, "
-                "NEST_PLATFORMS_ENV ([[platforms]]) or platforms file target to compare",
+                f"no {setting_name('NEST_SLURM_WORKDIR')}, {setting_name('NEST_SLURM_ACCOUNT')}, "
+                f"{setting_name('NEST_PLATFORMS_ENV')} or platforms file target to compare",
             )
         )
         return checks

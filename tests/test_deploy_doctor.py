@@ -597,6 +597,14 @@ class ConfigFileSettingsTests(unittest.TestCase):
         self.assertEqual(checks["settings"].status, "FAIL")
         self.assertIn("bogus", checks["settings"].detail)
 
+    def test_every_skip_names_file_key_and_variable(self):
+        skip = doctor.service_execution_check({})
+        self.assertEqual(skip.status, "SKIP")
+        for text in ("NEST_SERVICE_EXECUTION", "service_execution", "NEST_WORKLOAD_OIDC_AUDIENCE"):
+            self.assertIn(text, skip.detail)
+        self.assertIn("slurm.account", doctor.setting_name("NEST_SLURM_ACCOUNT"))
+        self.assertIn("[[platforms]]", doctor.setting_name("NEST_PLATFORMS_ENV"))
+
     def test_skip_names_file_key_and_variable(self):
         check = doctor.database_tls_check({}, set())
         self.assertEqual(check.status, "SKIP")
