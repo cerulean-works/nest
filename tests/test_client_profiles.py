@@ -142,6 +142,41 @@ class ClientProfileTests(unittest.TestCase):
         self.assertIn("* local", out)
         self.assertIn("  main", out)
 
+    def test_profile_use_after_a_last_line_without_newline(self):
+        # Review of #406: the entry was appended onto the last line.
+        for text in ("# my profiles", 'profile = "main"\n' + MAIN.rstrip() + "\n# end"):
+            with self.subTest(text=text):
+                self.write(text)
+                status, _, err = self.run_cli("profile", "use", "local")
+                self.assertEqual(status, 0, err)
+                self.assertEqual(load_client_profiles(self.env()).selected, "local")
+        self.write(MAIN.rstrip())
+        self.run_cli("profile", "use", "main")
+        self.assertEqual(
+            load_client_profiles(self.env()).profiles["main"]["NEST_PROJECT_ID"], PROJECT
+        )
+
+    def test_profile_use_keeps_a_symlink_and_the_mode(self):
+        real = Path(self.home.name, "dotfiles.toml")
+        real.write_text(MAIN)
+        real.chmod(0o600)
+        self.path.parent.mkdir()
+        self.path.symlink_to(real)
+        status, _, err = self.run_cli("profile", "use", "main")
+        self.assertEqual(status, 0, err)
+        self.assertTrue(self.path.is_symlink())
+        self.assertEqual(real.stat().st_mode & 0o777, 0o600)
+        self.assertIn('profile = "main"', real.read_text())
+
+    def test_profile_use_refuses_an_edit_it_cannot_make_safely(self):
+        # A multi-line value the line edit cannot replace: never write a wrong file.
+        text = 'profile = """\nmain"""\n' + MAIN
+        self.write(text)
+        status, _, err = self.run_cli("profile", "use", "local")
+        self.assertEqual(status, 2)
+        self.assertIn("edit it by hand", err)
+        self.assertEqual(self.path.read_text(), text)
+
     def test_profile_use_creates_the_file_and_refuses_unknown_names(self):
         status, _, _ = self.run_cli("profile", "use", "local")
         self.assertEqual(status, 0)

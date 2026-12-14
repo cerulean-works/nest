@@ -5214,14 +5214,22 @@ def save_client_profile(path: str, name: str) -> None:
     """
     Sets the top-level `profile` of the client configuration file to `name`.
 
-    Only that line changes; the file is created (in a directory only its owner can
-    read) when missing, and replaced atomically.
+    Only that line changes. The file is created (in a directory only its owner can
+    read) when missing, written through a symlink with its mode kept, and replaced
+    atomically only once the result reads back with `name` selected.
+
+    Raises:
+        [`config.ConfigError`]: The edited file would not select `name`.
     """
+    target = os.path.realpath(path)
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(target, encoding="utf-8") as handle:
             lines = handle.read().splitlines(keepends=True)
+        mode = stat.S_IMODE(os.stat(target).st_mode)
     except FileNotFoundError:
-        lines = []
+        lines, mode = [], None
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += "\n"
     entry = f'profile = "{name}"\n'
     for index, line in enumerate(lines):
         if line.lstrip().startswith("["):
@@ -5232,11 +5240,26 @@ def save_client_profile(path: str, name: str) -> None:
             break
     else:
         lines.append(entry)
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    temporary = f"{path}.{os.getpid()}.tmp"
-    with open(temporary, "w", encoding="utf-8") as handle:
-        handle.writelines(lines)
-    os.replace(temporary, path)
+    text = "".join(lines)
+    try:
+        selected = tomllib.loads(text).get("profile")
+    except tomllib.TOMLDecodeError as exc:
+        selected = exc
+    if selected != name:
+        raise ConfigError(
+            [f"{path}: could not set profile = {name!r} without changing the rest; edit it by hand"]
+        )
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    temporary = f"{target}.{os.getpid()}.tmp"
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        if mode is not None:
+            os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def apply_client_profile(environ: Mapping[str, str] | None = None) -> Mapping[str, str]:
