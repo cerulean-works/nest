@@ -54,6 +54,7 @@ import math
 import os
 import re
 import stat
+import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from email.headerregistry import Address
@@ -225,7 +226,32 @@ the switch back is setting it to `False`."""
 
 CONNECTION_PROFILES = ("hosted", "local")
 """`NEST_PROFILE` values: `hosted` (Cerulean-hosted Nest over its public gateway) or
-`local` (the local Controller, or the one `NEST_CONTROLLER_ADDRESS` names)."""
+`local` (the local Controller, or the one `NEST_CONTROLLER_ADDRESS` names). Either
+name, or a profile of the client configuration file ([`config.apply_client_profile`])."""
+
+CLIENT_PROFILE_KEYS = MappingProxyType(
+    {
+        "controller_address": "NEST_CONTROLLER_ADDRESS",
+        "controller_tls": "NEST_CONTROLLER_TLS",
+        "controller_tls_ca_file": "NEST_CONTROLLER_TLS_CA_FILE",
+        "auth_url": "NEST_AUTH_URL",
+        "project_id": "NEST_PROJECT_ID",
+        "rpc_timeout": "NEST_RPC_TIMEOUT",
+        "partition": "NEST_PARTITION",
+        "gpu_type": "NEST_GPU_TYPE",
+        "progress": "NEST_PROGRESS",
+    }
+)
+"""The keys a profile of `~/.config/nest/config.toml` may set, each the setting it
+replaces. Secrets such as `NEST_SERVICE_TOKEN` stay in the environment."""
+
+_ENDPOINT_PROFILE_KEYS = (
+    "controller_address",
+    "controller_tls",
+    "controller_tls_ca_file",
+    "auth_url",
+)
+_PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 
 PROGRESS_MODES = ("auto", "plain", "off")
 """`NEST_PROGRESS` values: how a blocking remote call reports its progress on
@@ -4872,7 +4898,7 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
     Raises:
         [`config.ConfigError`]: Listing every invalid setting.
     """
-    reader = _Reader(environ)
+    reader = _Reader(apply_client_profile(environ))
     profile_choice = reader.get("NEST_PROFILE")
     if profile_choice is not None:
         profile_choice = profile_choice.lower()
@@ -5094,6 +5120,192 @@ def _keepalive_timeout(reader: _Reader) -> float:
 def default_preferences_file(environ: Mapping[str, str] | None = None) -> str:
     """Returns `$XDG_CONFIG_HOME/nest/preferences.json`, or under `~/.config`."""
     return os.path.join(os.path.dirname(default_credentials_file(environ)), "preferences.json")
+
+
+def default_client_config_file(environ: Mapping[str, str] | None = None) -> str:
+    """Returns `$XDG_CONFIG_HOME/nest/config.toml`, or under `~/.config`."""
+    return os.path.join(os.path.dirname(default_credentials_file(environ)), "config.toml")
+
+
+@dataclass(frozen=True)
+class ClientProfiles:
+    """
+    The client configuration file: named connection profiles and the selected one.
+
+    Attributes:
+        path (`str`): The file read, which need not exist.
+        selected (`str | None`): Its top-level `profile`, set by `nest profile use`.
+        profiles (`Mapping[str, Mapping[str, str]]`): Each profile's settings, by
+            environment variable name.
+    """
+
+    path: str
+    selected: str | None
+    profiles: Mapping[str, Mapping[str, str]]
+
+
+def load_client_profiles(environ: Mapping[str, str] | None = None) -> ClientProfiles:
+    """
+    Reads and validates `~/.config/nest/config.toml` ([`config.default_client_config_file`]).
+
+    A missing file has no profiles. Unknown keys, a profile named `hosted` or `local`
+    (built in) and a selection naming no profile are errors.
+
+    Raises:
+        [`config.ConfigError`]: Listing every problem, each naming the file.
+    """
+    path = default_client_config_file(environ)
+    try:
+        with open(path, "rb") as handle:
+            data = tomllib.load(handle)
+    except FileNotFoundError:
+        return ClientProfiles(path, None, MappingProxyType({}))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError([f"{path}: {exc}"]) from None
+    problems: list[str] = []
+    for key in sorted(set(data) - {"profile", "profiles"}):
+        problems.append(f"{path}: unknown key {key!r}; only profile and [profiles.<name>]")
+    selected = data.get("profile")
+    if selected is not None and not isinstance(selected, str):
+        problems.append(f"{path}: profile must be a string")
+        selected = None
+    tables = data.get("profiles", {})
+    if not isinstance(tables, dict):
+        problems.append(f"{path}: profiles must be tables, as [profiles.<name>]")
+        tables = {}
+    profiles: dict[str, Mapping[str, str]] = {}
+    for name, table in tables.items():
+        where = f"{path}: [profiles.{name}]"
+        if not _PROFILE_NAME.fullmatch(name):
+            problems.append(f"{where}: a name is lowercase letters, digits, - and _")
+            continue
+        if name in CONNECTION_PROFILES:
+            problems.append(f"{where}: {name} is built in and cannot be redefined")
+            continue
+        if not isinstance(table, dict):
+            problems.append(f"{where} must be a table")
+            continue
+        settings: dict[str, str] = {}
+        for key, value in table.items():
+            env = CLIENT_PROFILE_KEYS.get(key)
+            if env is None:
+                problems.append(
+                    f"{where}: unknown key {key!r}; one of {', '.join(CLIENT_PROFILE_KEYS)}"
+                )
+            elif isinstance(value, bool):
+                settings[env] = "true" if value else "false"
+            elif isinstance(value, (str, int, float)):
+                settings[env] = str(value)
+            else:
+                problems.append(f"{where}: {key} must be a string, number or boolean")
+        profiles[name] = MappingProxyType(settings)
+    if selected is not None:
+        selected = selected.strip().lower()
+        if selected not in profiles and selected not in CONNECTION_PROFILES:
+            problems.append(
+                f"{path}: profile {selected!r} is not hosted, local or a defined profile"
+            )
+    if problems:
+        raise ConfigError(problems)
+    return ClientProfiles(path, selected or None, MappingProxyType(profiles))
+
+
+def save_client_profile(path: str, name: str) -> None:
+    """
+    Sets the top-level `profile` of the client configuration file to `name`.
+
+    Only that line changes. The file is created (in a directory only its owner can
+    read) when missing, written through a symlink with its mode kept, and replaced
+    atomically only once the result reads back with `name` selected.
+
+    Raises:
+        [`config.ConfigError`]: The edited file would not select `name`.
+    """
+    target = os.path.realpath(path)
+    try:
+        with open(target, encoding="utf-8") as handle:
+            lines = handle.read().splitlines(keepends=True)
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+    except FileNotFoundError:
+        lines, mode = [], None
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += "\n"
+    entry = f'profile = "{name}"\n'
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("["):
+            lines.insert(index, entry)
+            break
+        if re.match(r"\s*profile\s*=", line):
+            lines[index] = entry
+            break
+    else:
+        lines.append(entry)
+    text = "".join(lines)
+    try:
+        selected = tomllib.loads(text).get("profile")
+    except tomllib.TOMLDecodeError as exc:
+        selected = exc
+    if selected != name:
+        raise ConfigError(
+            [f"{path}: could not set profile = {name!r} without changing the rest; edit it by hand"]
+        )
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    temporary = f"{target}.{os.getpid()}.tmp"
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        if mode is not None:
+            os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def apply_client_profile(environ: Mapping[str, str] | None = None) -> Mapping[str, str]:
+    """
+    Returns the environment with the selected client profile's settings filled in.
+
+    `NEST_PROFILE` selects a profile, else the file's `profile` (saved by `nest
+    profile use`), which then counts as `NEST_PROFILE`. `hosted` and `local` are
+    built in. A defined profile's settings fill each setting the environment leaves
+    blank, so the environment overrides it key by key, but never mixes Controllers:
+    when the profile sets the Controller or sign-in origin, any of those settings in
+    the environment too is an error. No file, or no selection, changes nothing.
+
+    Raises:
+        [`config.ConfigError`]: The file is invalid, or the selection names no profile.
+    """
+    environ = os.environ if environ is None else environ
+    reader = _Reader(environ)
+    file = load_client_profiles(environ)
+    chosen = reader.get("NEST_PROFILE")
+    if chosen is None and file.selected is not None:
+        # `nest profile use` saved it: the same as NEST_PROFILE.
+        chosen = file.selected
+        environ = {**environ, "NEST_PROFILE": chosen}
+    if chosen is None or chosen.lower() in CONNECTION_PROFILES:
+        return environ
+    name = chosen.lower()
+    profile = file.profiles.get(name)
+    if profile is None:
+        defined = ", ".join(["hosted", "local", *file.profiles])
+        raise ConfigError(
+            [f"NEST_PROFILE must be one of {defined}, got {chosen!r} (profiles: {file.path})"]
+        )
+    endpoint = [CLIENT_PROFILE_KEYS[key] for key in _ENDPOINT_PROFILE_KEYS]
+    in_env = [env for env in endpoint if reader.get(env) is not None]
+    if in_env and any(env in profile for env in endpoint):
+        message = (
+            f"Profile {name} sets the Controller and sign-in origin; unset "
+            f"{', '.join(in_env)}, or choose another profile"
+        )
+        raise ConfigError([message])
+    merged = {key: value for key, value in environ.items() if key != "NEST_PROFILE"}
+    for env, value in profile.items():
+        if reader.get(env) is None:
+            merged[env] = value
+    return merged
 
 
 def is_hosted_gateway(address: str) -> bool:
@@ -5319,7 +5531,7 @@ def load_cli_auth_config(
     Raises:
         [`config.ConfigError`]: Listing every invalid setting.
     """
-    reader = _Reader(environ)
+    reader = _Reader(apply_client_profile(environ))
     origin, source = resolve_auth_url(reader, url=url, hosted=True)
     path = reader.get("NEST_CLI_CREDENTIALS_FILE") or default_credentials_file(reader.environ)
     if not os.path.isabs(path):

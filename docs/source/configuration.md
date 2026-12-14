@@ -99,6 +99,51 @@ Set these in the process running your Nest application. They do not configure
 where the Controller listens. Invalid client settings raise `nest.config.ConfigError`
 (a `ValueError`) from `.remote()`.
 
+### Connection profiles
+
+Instead of exporting the settings above in every shell, save them as named
+profiles in `$XDG_CONFIG_HOME/nest/config.toml`, or `~/.config/nest/config.toml`,
+and choose one with `nest profile use <name>` (saved in the file, for every shell)
+or `NEST_PROFILE=<name>` (for one process). `nest profile list` marks the one in
+use. `hosted` and `local` are built in and cannot be redefined:
+
+```toml
+profile = "main"                 # written by `nest profile use main`
+
+[profiles.main]                  # Main, the development deployment, over the Tailnet
+auth_url = "https://main.nest.cerulean.works"
+controller_address = "nest-controller.tail8e5ba1.ts.net:50051"
+controller_tls = false
+
+[profiles.work]                  # your organization's own Nest
+auth_url = "https://nest.example.com"
+controller_address = "controller.example.com:50051"
+controller_tls = true
+project_id = "<project-id>"
+```
+
+| Key | Replaces |
+| --- | --- |
+| `controller_address` | `NEST_CONTROLLER_ADDRESS` |
+| `controller_tls` | `NEST_CONTROLLER_TLS` |
+| `controller_tls_ca_file` | `NEST_CONTROLLER_TLS_CA_FILE` |
+| `auth_url` | `NEST_AUTH_URL` |
+| `project_id` | `NEST_PROJECT_ID` |
+| `rpc_timeout` | `NEST_RPC_TIMEOUT` |
+| `partition` | `NEST_PARTITION` |
+| `gpu_type` | `NEST_GPU_TYPE` |
+| `progress` | `NEST_PROGRESS` |
+
+A profile's values are checked exactly as the variables they replace. Any other key,
+including a secret such as `NEST_SERVICE_TOKEN`, is an error: secrets stay in the
+environment, and sessions stay in `credentials.json`, one per sign-in origin, so
+switching profiles never signs you out. A profile saved with `nest profile use`
+counts as `NEST_PROFILE`. A `NEST_*` variable set in the environment wins over the
+profile, key by key, but the Controller and its sign-in origin never mix: when the
+profile sets `controller_address`, `controller_tls`, `controller_tls_ca_file` or
+`auth_url`, setting any of those variables too is an error that names them. With
+no file, or no profile chosen, nothing changes.
+
 ### Command-line sign-in
 
 | Variable | Default | Behavior |

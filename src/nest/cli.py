@@ -102,9 +102,12 @@ from .config import (
     LEGACY_HOSTED_AUTH_URLS,
     MAIN_AUTH_URL,
     ConfigError,
+    apply_client_profile,
     is_hosted_controller,
     load_cli_auth_config,
     load_client_config,
+    load_client_profiles,
+    save_client_profile,
 )
 from .errors import ProjectSelectionError
 from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES, error_text
@@ -213,6 +216,15 @@ def _parser() -> argparse.ArgumentParser:
         help="an eligible Project's ID, or a name only one eligible Project has",
     )
     project_actions.add_parser("forget", help="forget the saved Project")
+    profiles = commands.add_parser(
+        "profile", aliases=["profiles"], help="list or choose the connection profile"
+    )
+    profile_actions = profiles.add_subparsers(dest="action", required=True)
+    profile_actions.add_parser("list", help="list the profiles, marking the one in use")
+    use_profile = profile_actions.add_parser(
+        "use", help="save the profile the SDK and CLI use, in ~/.config/nest/config.toml"
+    )
+    use_profile.add_argument("name", metavar="NAME", help="hosted, local or a defined profile")
     partitions = commands.add_parser(
         "partitions",
         aliases=["partition"],
@@ -457,7 +469,7 @@ def _warn_legacy_origin(config) -> None:
 def _warn_custom_controller(config) -> None:
     """Says when the hosted session being created will not reach the configured
     Controller, which receives only the session of the origin NEST_AUTH_URL names."""
-    address = os.environ.get("NEST_CONTROLLER_ADDRESS", "").strip()
+    address = apply_client_profile().get("NEST_CONTROLLER_ADDRESS", "").strip()
     if config.url_source == "hosted default" and address and not is_hosted_controller(address):
         print(
             f"nest: NEST_CONTROLLER_ADDRESS={address} is not the hosted Controller, so the "
@@ -465,6 +477,34 @@ def _warn_custom_controller(config) -> None:
             "NEST_AUTH_URL to its sign-in address.",
             file=sys.stderr,
         )
+
+
+def _profiles(args) -> int:
+    """Lists the connection profiles, or saves the selected one."""
+    file = load_client_profiles()
+    names = ["hosted", "local", *file.profiles]
+    chosen = os.environ.get("NEST_PROFILE", "").strip().lower() or None
+    if args.action == "use":
+        name = args.name.strip().lower()
+        if name not in names:
+            print(
+                f"nest: {args.name!r} is not a profile: one of {', '.join(names)} "
+                f"(define others in {file.path})",
+                file=sys.stderr,
+            )
+            return 2
+        save_client_profile(file.path, name)
+        print(f"Using profile {name} ({file.path}).")
+        if chosen is not None and chosen != name:
+            print(f"nest: NEST_PROFILE={chosen} is set here and wins; unset it.", file=sys.stderr)
+        return 0
+    current = chosen or file.selected
+    for name in names:
+        print(f"{'*' if name == current else ' '} {name}")
+    source = "NEST_PROFILE" if chosen else file.path if file.selected else None
+    if source:
+        print(f"selected by {source}")
+    return 0
 
 
 def _projects(args) -> int:
@@ -1373,6 +1413,12 @@ def main(argv: list[str] | None = None) -> int:
             plain = isinstance(exc, grpc.RpcError) and not isinstance(exc, RuntimeError)
             print(f"nest: {_rpc_text(exc) if plain else exc}", file=sys.stderr)
             return 1
+    if args.command in ("profile", "profiles"):
+        try:
+            return _profiles(args)
+        except (ConfigError, OSError) as exc:
+            print(f"nest: {exc}", file=sys.stderr)
+            return 2
     if args.command in ("projects", "project", "partitions", "partition", "gpu-types", "gpu-type"):
         try:
             if args.command.startswith("gpu-type"):
