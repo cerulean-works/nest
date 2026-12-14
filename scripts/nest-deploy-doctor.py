@@ -557,8 +557,9 @@ def config_check_problems(module, values: dict[str, str], others: dict[str, str]
     with tempfile.NamedTemporaryFile("w", suffix=".placeholder") as placeholder:
         placeholder.write("x\n")
         placeholder.flush()
+        paths = _path_settings(module)
         checked = {
-            k: (placeholder.name if k.endswith("_FILE") and k != "NEST_CONFIG_FILE" else v)
+            k: (placeholder.name if k in paths and v.startswith("/") else v)
             for k, v in resolution.environ.items()
         }
         try:
@@ -571,7 +572,7 @@ def config_check_problems(module, values: dict[str, str], others: dict[str, str]
     found = []
     for problem in problems:
         names = [n for n in module._NAME.findall(problem) if n in held]
-        if not names or any(n.endswith("_FILE") for n in names):
+        if not names or any(m in problem for m in UNREADABLE):
             continue
         text = re.sub(r", got .*$", " (value not shown)", problem)
         for name in names:
@@ -583,6 +584,19 @@ def config_check_problems(module, values: dict[str, str], others: dict[str, str]
             )
         found.append(text)
     return [Check("settings", "FAIL", p) for p in found]
+
+
+UNREADABLE = ("is not a readable file", "cannot be read as", "is readable by other users")
+"""Problems the placeholder file stands in for: this host cannot read the container's file."""
+
+
+def _path_settings(module) -> set[str]:
+    """The settings that hold a file path inside the Controller container: every `*_file`
+    key, and the path form of each secret that has an inline `*_data` form (`known_hosts`,
+    the database `sslrootcert`, `sslcert` and `sslkey`)."""
+    names = {s.env for s in module.SETTINGS if s.key.endswith("_file")}
+    names |= {module.BY_KEY[s.file_key].env for s in module.SETTINGS if s.file_key}
+    return names - {"NEST_CONFIG_FILE", "NEST_PLATFORMS_ENV_FILE"}
 
 
 def _secret_name(module, name: str) -> bool:

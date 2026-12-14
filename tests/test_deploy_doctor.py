@@ -564,6 +564,30 @@ class ConfigFileSettingsTests(unittest.TestCase):
         self.assertIn("slurm.worker_exclude", checks["settings"].detail)
         self.assertNotIn("gpu[04-01]", checks["settings"].detail)
 
+    def test_container_paths_without_a_file_suffix_are_not_failures(self):
+        for toml in (
+            '[ssh]\nknown_hosts = "/run/secrets/known_hosts"\n',
+            '[database]\nurl = "postgresql://nest@db.example/nest"\nsslmode = "verify-full"\n'
+            'sslrootcert = "/run/secrets/ca"\nsslcert = "/run/secrets/c"\n'
+            'sslkey = "/run/secrets/k"\n',
+        ):
+            with self.subTest(toml):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml})
+                self.assertNotIn("settings", checks, checks.get("settings"))
+
+    def test_source_conflicts_and_pairing_with_a_file_path_still_fail(self):
+        cases = {
+            "inline and file": (
+                '[tls]\ncert_file = "/etc/nest/a"\nkey_file = "/etc/nest/b"\n',
+                {"NEST_TLS_CERT": "inline"},
+            ),
+            "unpaired": ('[tls]\ncert_file = "/etc/nest/a"\n', {}),
+        }
+        for label, (toml, env) in cases.items():
+            with self.subTest(label):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml, **env})
+                self.assertEqual(checks["settings"].status, "FAIL")
+
     def test_file_paths_are_never_opened_here(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "pw"
