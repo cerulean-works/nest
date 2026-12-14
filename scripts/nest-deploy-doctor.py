@@ -535,32 +535,54 @@ def apply_config_file(
 def config_check_problems(module, values: dict[str, str], others: dict[str, str]) -> list[Check]:
     """What `nest-controller config check` adds to the loader's own errors: the
     Controller's value validation of the effective settings. The environment is every
-    non-empty `NEST_*` variable of the shell and `.env`, secrets replaced by a
-    placeholder (never printed). Only the problems that name a setting taken from the
-    file are reported; a file path inside the Controller container (a certificate,
-    key or secret file) cannot be read on this host and is not one. Values the
-    Controller echoes are cut off."""
+    non-empty `NEST_*` variable of the shell and `.env`, as Compose forces
+    `NEST_EXECUTOR=slurm`, with secrets replaced by a placeholder and every `*_FILE`
+    path (inside the Controller container, never read here) by a placeholder file. Only
+    the problems that name a setting the file holds are reported, whether the file's
+    value or a variable overriding it is the invalid one; those about a `*_FILE` path
+    are not checked. Values the Controller echoes are cut off; nothing is printed that
+    the validation read."""
     config = _nest_config()
     if config is None:
         return []
-    environ = {k: ("x" if _secret_name(module, k) else v) for k, v in others.items() if v.strip()}
-    environ.update({k: v for k, v in values.items() if v.strip()})
+    merged = {**others, **{k: v for k, v in values.items() if v.strip()}}
+    environ = {k: ("x" if _secret_name(module, k) else v) for k, v in merged.items() if v.strip()}
+    environ.setdefault("NEST_EXECUTOR", "slurm")
     try:
         resolution = module.resolve(environ)
-    except module.ConfigError:
-        return []
-    try:
-        config.load_controller_config(resolution.environ)
-    except config.ConfigError as error:
-        found = [
-            re.sub(r", got .*$", " (value not shown)", annotated)
-            for original, annotated in zip(
-                error.problems, resolution.annotate(error.problems), strict=True
+    except module.ConfigError as error:
+        return [Check("settings", "FAIL", str(error))]
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".placeholder") as placeholder:
+        placeholder.write("x\n")
+        placeholder.flush()
+        checked = {
+            k: (placeholder.name if k.endswith("_FILE") and k != "NEST_CONFIG_FILE" else v)
+            for k, v in resolution.environ.items()
+        }
+        try:
+            config.load_controller_config(checked)
+        except config.ConfigError as error:
+            problems = error.problems
+        else:
+            return []
+    held = {**resolution.from_file, **resolution.overridden}
+    found = []
+    for problem in problems:
+        names = [n for n in module._NAME.findall(problem) if n in held]
+        if not names or any(n.endswith("_FILE") for n in names):
+            continue
+        text = re.sub(r", got .*$", " (value not shown)", problem)
+        for name in names:
+            where = "overrides" if name in resolution.overridden else "from"
+            text = re.sub(
+                rf"(?<![A-Z0-9_]){name}(?![A-Z0-9_])",
+                f"{name} ({where} {resolution.label} {held[name]})",
+                text,
             )
-            if annotated != original and "is not a readable file" not in annotated
-        ]
-        return [Check("settings", "FAIL", p) for p in found]
-    return []
+        found.append(text)
+    return [Check("settings", "FAIL", p) for p in found]
 
 
 def _secret_name(module, name: str) -> bool:

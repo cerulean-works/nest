@@ -555,6 +555,32 @@ class ConfigFileSettingsTests(unittest.TestCase):
         _, checks = self.settings({"NEST_CONFIG_TOML": toml, "NEST_SLURM_WORKER_EXCLUDE": "gpu01"})
         self.assertNotIn("settings", checks)
 
+    def test_invalid_override_of_a_valid_file_value_fails(self):
+        toml = '[slurm]\nworker_exclude = "gpu01"\n'
+        _, checks = self.settings(
+            {"NEST_CONFIG_TOML": toml, "NEST_SLURM_WORKER_EXCLUDE": "gpu[04-01]"}
+        )
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("slurm.worker_exclude", checks["settings"].detail)
+        self.assertNotIn("gpu[04-01]", checks["settings"].detail)
+
+    def test_file_paths_are_never_opened_here(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pw"
+            path.write_text("host-copy-not-printed\n")
+            toml = (
+                f'[database]\nurl = "postgresql://nest@db.example/nest"\npassword_file = "{path}"\n'
+            )
+            config = doctor._nest_config()
+            with mock.patch.object(
+                config._Reader, "_file_text", autospec=True, return_value="x"
+            ) as read:
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml})
+            paths = [call.args[2] for call in read.call_args_list]
+            self.assertTrue(paths)
+            self.assertNotIn(str(path), paths)
+        self.assertNotIn("host-copy", str(checks))
+
     def test_duplicate_platform_forms_fail(self):
         toml = '[[platforms]]\nid = "a"\nworkdir = "/w/file"\n'
         for text in (
