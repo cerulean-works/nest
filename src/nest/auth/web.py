@@ -954,6 +954,13 @@ class _Handler(BaseHTTPRequestHandler):
     def _describe(self):
         grant = self._browser_grant()
         if grant is None:
+            refresh = self._read_cookie(self.app.refresh_cookie)
+            if refresh and self.app.sessions.is_refreshable(hash_token(refresh), kind="browser"):
+                # The access token has lapsed but its refresh session is still valid (checked,
+                # not rotated). Answering 200 lets the Console refresh without a 401 in the
+                # browser console; the answer carries no identity.
+                self._json(HTTPStatus.OK, {"refresh_needed": True})
+                return
             self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthenticated"})
             return
         user = self.app.sign_in.identities.get_user(grant.session.user_id)

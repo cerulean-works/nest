@@ -132,17 +132,43 @@ async function renewAhead(fetch: typeof globalThis.fetch): Promise<void> {
 	if (typeof document === 'undefined') return;
 	const hint = document.cookie.split('; ').find((c) => c.startsWith('nest_access_exp='));
 	const expires = Number(hint?.slice('nest_access_exp='.length));
-	if (!expires || expires - (Date.now() - clockAhead) / 1000 > EXPIRY_MARGIN_S) return;
+	if (!expires) return probe(fetch);
+	if (expires - (Date.now() - clockAhead) / 1000 > EXPIRY_MARGIN_S) return;
 	await refresh(fetch).catch(() => false);
+}
+
+let probed: Promise<void> | null = null;
+
+/**
+ * With no expiry hint (a session older than the hint), asks `/auth/session` once per page: with
+ * a lapsed access token and a refresh cookie it answers 200 `refresh_needed` instead of a 401, so
+ * the refresh runs before any request that would log one. Best effort, like `renewAhead`.
+ */
+function probe(fetch: typeof globalThis.fetch): Promise<void> {
+	probed ??= (async () => {
+		const response = await send(fetch, 'GET', '/auth/session');
+		const body = response.ok ? await response.json().catch(() => null) : null;
+		if (body?.refresh_needed) await refresh(fetch);
+	})().catch(() => undefined);
+	return probed;
 }
 
 /** A GET of `path`, refreshing the session once on a 401. Null when signed out; throws otherwise. */
 export async function read<T>(fetch: typeof globalThis.fetch, path: string): Promise<T | null> {
 	await renewAhead(fetch);
 	let response = await send(fetch, 'GET', path);
-	if (response.status === 401 && (await refresh(fetch))) response = await send(fetch, 'GET', path);
+	let body = response.ok ? await response.json().catch(() => ({})) : null;
+	// `/auth/session` answers 200 `refresh_needed` for a lapsed access token: the same as a 401,
+	// and never returned as the User's session.
+	const lapsed = response.status === 401 || body?.refresh_needed === true;
+	if (lapsed) {
+		if (!(await refresh(fetch))) return null;
+		response = await send(fetch, 'GET', path);
+		body = response.ok ? await response.json().catch(() => ({})) : null;
+		if (body?.refresh_needed === true) return null;
+	}
 	if (response.status === 401) return null;
-	const body = await response.json().catch(() => ({}));
+	body ??= await response.json().catch(() => ({}));
 	if (!response.ok) throw new ApiError(response.status, body?.error ?? null, body?.reason ?? null);
 	return body as T;
 }
