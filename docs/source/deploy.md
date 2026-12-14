@@ -308,11 +308,25 @@ Fix it with one of these Platform settings (see
   `ENV_BUILD_CONSTRAINT` (`--constraint`) instead requires a node feature that
   the good nodes share.
 
-`ENV_BUILD_APPTAINER`, `ENV_BUILD_EXCLUDE` and `ENV_BUILD_CONSTRAINT` apply to the environment build only. The worker job
-(`scripts/worker.sbatch`) still runs `apptainer` from the batch job's `PATH` and has
-no such setting, so every node a call's worker may land on also needs `apptainer` on
-that `PATH`; a node without it fails the call with `apptainer: command not found` in
-the job log.
+`ENV_BUILD_APPTAINER`, `ENV_BUILD_EXCLUDE` and `ENV_BUILD_CONSTRAINT` apply to the
+environment build only. The worker job (`scripts/worker.sbatch`) still runs `apptainer`
+from the batch job's `PATH`, so every node a call's worker may land on also needs
+`apptainer` on that `PATH`; a node without it fails the call with
+`apptainer: command not found` (exit 127) in the job log.
+
+`WORKER_EXCLUDE` (`NEST_SLURM_WORKER_EXCLUDE` or `NEST_PLATFORM_<ID>_WORKER_EXCLUDE`)
+keeps worker jobs off such nodes: a Slurm node list passed to every worker `sbatch` as
+`--exclude`, and to nothing else. Set it alongside `ENV_BUILD_EXCLUDE` when the same
+nodes are bad for both. Users cannot add to or override it. When a worker job ends with
+exit code 127 on a single node that `WORKER_EXCLUDE` does not already list, the
+Controller logs that node and suggests adding it. Exit 127 means only that a command was
+not found, not necessarily `apptainer`, so check the job log before excluding a node.
+
+| Setting | Environment build | Worker job |
+| --- | --- | --- |
+| `ENV_BUILD_EXCLUDE` | `--exclude` | not applied |
+| `ENV_BUILD_CONSTRAINT` | `--constraint` | not applied |
+| `WORKER_EXCLUDE` | not applied | `--exclude` |
 
 ### Worker bundle
 

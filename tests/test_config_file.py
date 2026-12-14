@@ -279,6 +279,19 @@ class PrecedenceTests(FileTestCase):
         default = load_controller_config({})
         self.assertNotEqual(default.bind, config.bind)
 
+    def test_the_legacy_slurm_worker_exclude_is_a_key_the_environment_overrides(self):
+        text = "[slurm]\nhost = 'hpc'\naccount = 'a'\nworker_exclude = 'gpu[01-02]'\n"
+        resolution = self.resolve(text)
+        self.assertEqual(resolution.from_file["NEST_SLURM_WORKER_EXCLUDE"], "slurm.worker_exclude")
+        provider = load_controller_config(resolution.environ).provider
+        assert provider is not None
+        self.assertEqual(provider.shape.worker_exclude, "gpu[01-02]")
+        override = self.resolve(text, NEST_SLURM_WORKER_EXCLUDE="cpu7")
+        provider = load_controller_config(override.environ).provider
+        assert provider is not None
+        self.assertEqual(provider.shape.worker_exclude, "cpu7")
+        self.assertEqual(override.overridden, {"NEST_SLURM_WORKER_EXCLUDE": "slurm.worker_exclude"})
+
     def test_warnings_list_names_never_values(self):
         resolution = self.resolve(
             self.TEXT,
@@ -326,6 +339,7 @@ class PrecedenceTests(FileTestCase):
             "NEST_PLATFORM_LAB_PARTITION_GPU_LONG_CPUS_PER_NODE": "8",
             "NEST_PLATFORM_LAB_ENV_BUILD_EXCLUDE": "gpu[01-04],cpu12",
             "NEST_PLATFORM_LAB_ENV_BUILD_CONSTRAINT": "h200",
+            "NEST_PLATFORM_LAB_WORKER_EXCLUDE": "gpu[05-06]",
             "NEST_PLATFORM_CAMPUS_SSH_MODE": "B",
             "NEST_PLATFORM_CAMPUS_SSH_USER": "svc",
             "NEST_PLATFORM_CAMPUS_LOGIN_NODES": "campus.example.edu",
@@ -348,6 +362,7 @@ partition = "gpu"
 partitions = ["gpu-long"]
 env_build_exclude = "gpu[01-04],cpu12"
 env_build_constraint = "h200"
+worker_exclude = "gpu[05-06]"
 
 [platforms.partition_settings.gpu-long]
 max_time = "2-00:00:00"
@@ -372,6 +387,8 @@ name = "Campus cluster"
         self.assertEqual(
             (lab.env_build_exclude, lab.env_build_constraint), ("gpu[01-04],cpu12", "h200")
         )
+        # #410's worker exclude likewise.
+        self.assertEqual(lab.worker_exclude, "gpu[05-06]")
         # One variable of the environment form still overrides the file's value.
         override = self.resolve(text, **environ, NEST_PLATFORM_LAB_ACCOUNT="other")
         self.assertEqual(load_controller_config(override.environ).platforms["lab"].account, "other")
