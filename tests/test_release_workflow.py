@@ -13,19 +13,30 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 RELEASE = WORKFLOWS / "release.yml"
 RELEASING = ROOT / "docs" / "source" / "releasing.md"
 
-_spec = importlib.util.spec_from_file_location(
-    "release_checks", ROOT / "scripts" / "release" / "release_checks.py"
+CHECKS = ROOT / "scripts" / "release" / "release_checks.py"
+# The Controller image runs the tests without the repository's workflows and scripts.
+requires_repository = unittest.skipUnless(
+    RELEASE.is_file() and RELEASING.is_file() and CHECKS.is_file(),
+    "requires the repository's workflows, docs and release scripts",
 )
-assert _spec and _spec.loader
-checks = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(checks)
+
+
+def load_checks():
+    spec = importlib.util.spec_from_file_location("release_checks", CHECKS)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+checks: Any = load_checks() if CHECKS.is_file() else None
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
@@ -76,6 +87,7 @@ def all_passed() -> list[dict]:
     return [run(name, id=i) for i, name in enumerate(checks.REQUIRED_WORKFLOWS)]
 
 
+@requires_repository
 class RequiredWorkflowsTests(unittest.TestCase):
     def test_every_workflow_that_runs_on_a_push_to_main_is_required(self):
         names = {}
@@ -138,6 +150,7 @@ class RequiredWorkflowsTests(unittest.TestCase):
 WHEEL, SDIST = "cerulean_nest-1.0-py3-none-any.whl", "cerulean_nest-1.0.tar.gz"
 
 
+@requires_repository
 class PyPIPlanTests(unittest.TestCase):
     LOCAL: ClassVar[dict[str, str]] = {WHEEL: "a" * 64, SDIST: "b" * 64}
 
@@ -181,6 +194,7 @@ class PyPIPlanTests(unittest.TestCase):
             self.assertIn(f"| `{name}` | `{digest}` |", section)
 
 
+@requires_repository
 class WorkflowTests(unittest.TestCase):
     def test_it_runs_only_by_hand(self):
         self.assertEqual(keys(block(RELEASE.read_text(), "on", 0), 2), ["workflow_dispatch"])
@@ -240,6 +254,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn(forbidden, text)
 
 
+@requires_repository
 class DocsTests(unittest.TestCase):
     def test_releasing_names_the_required_workflows(self):
         section = RELEASING.read_text().split("## The Release workflow", 1)[1]
