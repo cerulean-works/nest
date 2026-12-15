@@ -32,7 +32,7 @@ the `release` branch at
 own version of the docs.
 
 **What users install:** the [Quickstart](quickstart) and
-[Install Nest](installation) install the release `v0.1.0a6` once it is listed on
+[Install Nest](installation) install the release `v0.1.0a5` once it is listed on
 the Releases page; nobody installs it before it is listed there. Developers install the
 development build from `main`, labeled as such. Before `v0.1.0a5`, members of the
 hosted Early Access pilot installed the Early Access commit `5aeb74a` (no
@@ -388,6 +388,14 @@ verified **before** the tag, as release-specific gates.
    on it and it needs the usual reviews. Add the rest of the release-prep changes
    to the branch (checklist step 2). Merging it publishes nothing. Closing it and
    deleting the branch drops the release.
+
+   **The first release on PyPI** is the one exception. The docs still install the
+   last tag in `GIT_ONLY_TAGS` from Git (`nest @ git+…@<tag>`), and `set_version.py` moves only
+   `cerulean-nest==` pins. So that release's branch changes the release installs
+   to `cerulean-nest==<version>` by hand, with the example `pyproject.toml` and
+   `uv.lock` entries and the move from the Git install. The docs tests fail until
+   it does: for a version after the tags in `GIT_ONLY_TAGS`
+   (`nest.auth.console`), they expect the PyPI install.
 2. **`publish`** takes the full SHA of one commit and its version, once the
    candidate is accepted (checklist steps 3–5). It publishes nothing unless all of
    these hold:

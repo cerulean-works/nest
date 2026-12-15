@@ -13,7 +13,9 @@ historical mention such as "From `v0.1.0a5` on, the hosted profile is the defaul
 stays as written. It also starts the release notes: `docs/release-notes/unreleased.md`,
 if there is one, becomes `v<new>.md`. Anything else the release needs (the notes'
 gates and status, the README's Early Access paragraph) is added to the release pull
-request before it is merged; its docs tests fail until it is.
+request before it is merged; its docs tests fail until it is. That includes, once,
+the first release on PyPI: the docs install `v0.1.0a5` from Git, which this script
+does not rewrite (docs/source/releasing.md, "The Release workflow").
 """
 
 import sys

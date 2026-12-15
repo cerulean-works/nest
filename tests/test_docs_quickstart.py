@@ -45,8 +45,18 @@ def release_tag() -> str:
     return "v" + tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
 
 
+def release_spec() -> str:
+    """The release's requirement: from Git for a tag that predates PyPI
+    (`nest.auth.console.GIT_ONLY_TAGS`), else `cerulean-nest==<version>` from PyPI."""
+    from nest.auth.console import GIT_ONLY_TAGS
+
+    if release_tag() in GIT_ONLY_TAGS:
+        return f"nest @ git+https://github.com/cerulean-works/nest@{release_tag()}"
+    return f"cerulean-nest=={release_tag().removeprefix('v')}"
+
+
 def release_install() -> str:
-    return f'uv add "cerulean-nest=={release_tag().removeprefix("v")}"'
+    return f'uv add "{release_spec()}"'
 
 
 FENCE = re.compile(r"```(\w*)\n(.*?)```", re.DOTALL)
@@ -178,7 +188,7 @@ class QuickstartTests(unittest.TestCase):
         example = (ROOT / "examples" / "hosted_remote.py").read_text()
         self.assertIn("@nest.remote(cpu=1)\ndef compute(x):", example)
         self.assertIn("return x * 2", example)
-        self.assertIn(f"cerulean-nest=={release_tag().removeprefix('v')}", example)
+        self.assertIn(release_spec(), example)
         self.assertNotIn(EARLY_ACCESS_PIN, example)
 
 

@@ -39,8 +39,13 @@ EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
 
 
 def release_install() -> str:
-    """The release install this checkout's docs give: `cerulean-nest==<package version>`."""
+    """The release install this checkout's docs give: `@v<package version>` for a tag that
+    predates PyPI (`nest.auth.console.GIT_ONLY_TAGS`), else `cerulean-nest==<version>`."""
+    from nest.auth.console import GIT_ONLY_TAGS
+
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    if f"v{version}" in GIT_ONLY_TAGS:
+        return f"cerulean-works/nest@v{version}"
     return f"cerulean-nest=={version}"
 
 
