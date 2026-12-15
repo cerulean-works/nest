@@ -1,0 +1,628 @@
+name: Release
+
+# Two manual steps, each run by hand on main (Actions > Release > Run workflow).
+# Nothing here runs on a push or a merge, and the workflow never pushes to main.
+#
+# 1. prepare: sets the version on a new branch `release/v<version>`, pushes the branch
+#    and stops. A maintainer opens the pull request into main from it, as for any other
+#    change, so the usual checks and reviews run on it.
+# 2. publish: after that pull request is merged and the candidate is accepted, publishes
+#    exactly one commit, given by its SHA and version. It refuses unless the commit is
+#    the head of main, its pyproject.toml names that version, and every workflow in
+#    REQUIRED_WORKFLOWS (scripts/release/release_checks.py) succeeded on it. Then, in
+#    the `pypi` environment, it tags the commit `v<version>` and uploads the files it
+#    built from that commit to PyPI (checking main's head and the required workflows
+#    again first). The GitHub Release, with the files' sha256 digests, comes last,
+#    then the tag's own workflows (TAG_WORKFLOWS), which the run waits for.
+#
+# A re-run of publish for the same SHA and version finishes what is missing: it skips
+# files PyPI already has with the same sha256 (a different one fails the run), keeps a
+# tag that already names the commit (a tag on another commit fails the run), never
+# moves or re-creates a tag, and starts each tag workflow whose newest run on the tag
+# is missing or failed.
+#
+# The maintainer configures, outside this workflow and before the first publish: the
+# `pypi` environment and its protection rules (required reviewers, deployments only
+# from main), and the PyPI trusted publisher for this repository, this workflow file
+# and that environment. This workflow neither creates nor changes them, and does not
+# assume how they are set; see docs/source/releasing.md, "The Release workflow".
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: prepare (push release/v<version>) or publish (an exact commit of main)
+        type: choice
+        options: [prepare, publish]
+        default: prepare
+      version:
+        description: The version without the leading v (e.g. 0.1.0a7). Required to publish; to prepare, leave empty to use the bump
+        type: string
+        required: false
+      bump:
+        description: prepare only, when no version is given - the part of the version to bump
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      sha:
+        description: publish only - the full SHA of the commit to publish (the head of main)
+        type: string
+        required: false
+
+permissions: {}
+
+# One release at a time; a release in progress is never cancelled.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # The PyPI distribution.
+  DIST: cerulean-nest
+  # Run from a clean environment with only the built wheel installed (optional).
+  SMOKE_TEST: nest --version
+  # Run with `<old> <new>` after `uv version` sets a new version, to move the pins
+  # that name the current release (optional).
+  VERSION_HOOK: scripts/release/set_version.py
+  # The publish checks, and the list of workflows that must pass (REQUIRED_WORKFLOWS).
+  CHECKS: scripts/release/release_checks.py
+  # `<NOTES_DIR>/v<version>.md` starts the GitHub Release text when it exists;
+  # otherwise GitHub generates notes from the merged pull requests (optional).
+  NOTES_DIR: docs/release-notes
+  # Workflows to start on the tag this workflow creates, as a pushed tag would have.
+  TAG_WORKFLOWS: docs.yml hpc-runtime-image.yml
+  # Exact versions of the tools the release runs.
+  UV_VERSION: "0.13.14"
+  PACKAGING: packaging==26.4
+  TWINE: twine==7.0.0
+
+jobs:
+  prepare:
+    name: Push the release branch
+    if: inputs.action == 'prepare'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Check the run's branch
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Run Release from main, not $GITHUB_REF_NAME."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+
+      - name: Choose the version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          current=$(uv version --short)
+          if [ -n "$VERSION" ]; then
+            next=${VERSION#v}
+          else
+            next=$(uv version --bump "$BUMP" --dry-run --short)
+          fi
+          uv run --no-project --quiet --with "$PACKAGING" python - "$current" "$next" <<'PY'
+          import subprocess
+          import sys
+
+          from packaging.version import InvalidVersion, Version
+
+          current, wanted = sys.argv[1:]
+          try:
+              version = Version(wanted)
+          except InvalidVersion:
+              sys.exit(f"::error::{wanted!r} is not a PEP 440 version.")
+          if str(version) != wanted:
+              sys.exit(f"::error::Write {wanted} in its normal form, {version}.")
+          if version <= Version(current):
+              sys.exit(f"::error::{wanted} is not newer than {current}, the version on main.")
+          tags = subprocess.run(
+              ["git", "tag", "--list", "v*"], capture_output=True, text=True, check=True
+          ).stdout.split()
+          released = []
+          for tag in tags:
+              try:
+                  released.append(Version(tag[1:]))
+              except InvalidVersion:
+                  pass
+          if released and version <= max(released):
+              sys.exit(f"::error::{wanted} is not newer than the latest release, v{max(released)}.")
+          PY
+          if git ls-remote --exit-code --heads origin "release/v$next" >/dev/null; then
+            echo "::error::The branch release/v$next already exists: merge or close its pull request, or delete the branch, first."
+            exit 1
+          fi
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          echo "next=$next" >> "$GITHUB_OUTPUT"
+
+      - name: Set the version
+        env:
+          CURRENT: ${{ steps.version.outputs.current }}
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          uv version "$NEXT" --no-sync
+          if [ -n "$VERSION_HOOK" ]; then
+            uv run --no-project python "$VERSION_HOOK" "$CURRENT" "$NEXT"
+          fi
+          git add --all
+          git status --short
+
+      # Only a branch: opening the pull request is left to a maintainer, so it is an
+      # ordinary pull request with the ordinary checks and reviews.
+      - name: Push the branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          branch="release/v$NEXT"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --create "$branch"
+          git commit --message "chore(release): v$NEXT"
+          git push "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$branch"
+          {
+            echo "Pushed \`$branch\` with the version \`$NEXT\`."
+            echo
+            echo "Next: [open its pull request into main]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch?expand=1),"
+            echo "add what the release needs (for example \`$NOTES_DIR/v$NEXT.md\`), and merge it after its checks and reviews."
+            echo "Merging publishes nothing: run Release again with \`publish\`, this version and the merge commit's SHA."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    name: Check the commit to publish
+    if: inputs.action == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.inputs.outputs.version }}
+      sha: ${{ steps.inputs.outputs.sha }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Check the inputs and the run's commit
+        id: inputs
+        env:
+          VERSION: ${{ inputs.version }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Run Release from main, not $GITHUB_REF_NAME."
+            exit 1
+          fi
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sha must be a full 40-character commit SHA in lower case."
+            exit 1
+          fi
+          if [ -z "$VERSION" ] || [ "$VERSION" != "${VERSION#v}" ]; then
+            echo "::error::version is required, without the leading v."
+            exit 1
+          fi
+          # The run uses this workflow as it is in the commit to publish.
+          if [ "$GITHUB_SHA" != "$SHA" ]; then
+            echo "::error::This run is on $GITHUB_SHA, not $SHA: main has moved. Run it again on main with main's head."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Check the commit is the head of main
+        env:
+          SHA: ${{ steps.inputs.outputs.sha }}
+        run: |
+          head=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          if [ "$head" != "$SHA" ]; then
+            echo "::error::$SHA is not the head of main ($head)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.inputs.outputs.sha }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+
+      - name: Check the version in pyproject.toml
+        id: version
+        env:
+          VERSION: ${{ steps.inputs.outputs.version }}
+          SHA: ${{ steps.inputs.outputs.sha }}
+        run: |
+          current=$(uv version --short)
+          if [ "$current" != "$VERSION" ]; then
+            echo "::error::pyproject.toml at $SHA names $current, not $VERSION."
+            exit 1
+          fi
+          uv run --no-project --quiet --with "$PACKAGING" python - "$VERSION" <<'PY' >> "$GITHUB_OUTPUT"
+          import sys
+
+          from packaging.version import InvalidVersion, Version
+
+          (version,) = sys.argv[1:]
+          try:
+              parsed = Version(version)
+          except InvalidVersion:
+              sys.exit(f"::error::{version!r} is not a PEP 440 version.")
+          if str(parsed) != version:
+              sys.exit(f"::error::{version} is not in its normal form, {parsed}.")
+          print(f"prerelease={str(parsed.is_prerelease).lower()}")
+          PY
+
+      - name: Check the tag
+        env:
+          VERSION: ${{ steps.inputs.outputs.version }}
+          SHA: ${{ steps.inputs.outputs.sha }}
+        run: |
+          # The peeled commit of an annotated tag (`^{}`) comes after the tag itself.
+          tagged=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/v$VERSION" "refs/tags/v$VERSION^{}" | tail -n 1 | cut -f1)
+          if [ -z "$tagged" ]; then
+            echo "\`v$VERSION\` does not exist yet." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$tagged" = "$SHA" ]; then
+            echo "\`v$VERSION\` already names $SHA: this run finishes that release." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::v$VERSION already names $tagged, not $SHA. A tag is never moved."
+            exit 1
+          fi
+
+      - name: Check the required workflows passed on the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.inputs.outputs.sha }}
+          VERSION: ${{ steps.inputs.outputs.version }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" \
+            --jq '.workflow_runs[]' | jq --slurp . > "$RUNNER_TEMP/runs.json"
+          uv run --no-project python "$CHECKS" required-runs "$SHA" "$RUNNER_TEMP/runs.json"
+          echo "Publishing \`$SHA\` as \`$VERSION\`." >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build the commit
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+
+      # Only uv runs in this job, so nothing else can touch what is uploaded.
+      - name: Build
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+            echo "::error::Checked out $(git rev-parse HEAD), not $SHA."
+            exit 1
+          fi
+          # The commit's time, so a re-run builds the same bytes and the sha256 check
+          # against files PyPI already has passes.
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) uv build --no-sources --out-dir dist
+          rm -f dist/.gitignore
+          (cd dist && sha256sum -- *) | tee "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  check:
+    name: Check the distributions
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+
+      - name: Check the distributions
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          uv tool run --quiet --from "$TWINE" twine check --strict dist/*.whl dist/*.tar.gz
+          uv run --no-project --quiet python - dist <<'PY'
+          import email
+          import os
+          import sys
+          import tarfile
+          import zipfile
+
+          dist, version, name = sys.argv[1], os.environ["VERSION"], os.environ["DIST"]
+          found = []
+          for file in sorted(f for f in os.listdir(dist) if f.endswith((".whl", ".tar.gz"))):
+              path = os.path.join(dist, file)
+              if file.endswith(".whl"):
+                  with zipfile.ZipFile(path) as wheel:
+                      (meta,) = [n for n in wheel.namelist() if n.endswith(".dist-info/METADATA")]
+                      metadata = email.message_from_bytes(wheel.read(meta))
+              else:
+                  with tarfile.open(path) as sdist:
+                      (meta,) = [m for m in sdist.getmembers() if m.name.count("/") == 1 and m.name.endswith("/PKG-INFO")]
+                      metadata = email.message_from_bytes(sdist.extractfile(meta).read())
+              found.append((file, metadata["Name"], metadata["Version"]))
+          for file, dist_name, dist_version in found:
+              print(f"{file}: {dist_name} {dist_version}")
+              if (dist_name, dist_version) != (name, version):
+                  sys.exit(f"::error::{file} is {dist_name} {dist_version}, not {name} {version}.")
+          if len(found) != 2:
+              sys.exit(f"::error::Expected one wheel and one sdist, found {len(found)} files.")
+          PY
+          if [ -n "$SMOKE_TEST" ]; then
+            uv venv --quiet "$RUNNER_TEMP/smoke"
+            uv pip install --quiet --python "$RUNNER_TEMP/smoke" dist/*.whl
+            # A shell, not the default `bash -e`, so the smoke test's words are split.
+            env -i PATH="$RUNNER_TEMP/smoke/bin:/usr/bin:/bin" HOME="$RUNNER_TEMP" sh -c "$SMOKE_TEST"
+          fi
+
+  pypi:
+    name: Tag and publish to PyPI
+    needs: [verify, build, check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # The maintainer's protection rules on this environment decide who may approve
+    # the job and from which refs; PyPI's trusted publisher accepts only this
+    # workflow in this environment. Nothing irreversible happens before it.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/${{ env.DIST }}/${{ needs.verify.outputs.version }}/
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+
+      # The approval may come long after `verify`, and this job can be re-run alone:
+      # check again, just before tagging, that the commit is main's head and that
+      # the newest run of every required workflow on it still succeeded.
+      - name: Check the commit and its required workflows again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          head=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          if [ "$head" != "$SHA" ]; then
+            echo "::error::$SHA is no longer the head of main ($head)."
+            exit 1
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" \
+            --jq '.workflow_runs[]' | jq --slurp . > "$RUNNER_TEMP/runs.json"
+          uv run --no-project python "$CHECKS" required-runs "$SHA" "$RUNNER_TEMP/runs.json"
+
+      - name: Tag the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          tag="v$VERSION"
+          tagged() {
+            git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n 1 | cut -f1
+          }
+          found=$(tagged)
+          if [ -z "$found" ]; then
+            # Creating a ref fails if it already exists, so a tag is never moved.
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$tag" -f "sha=$SHA" >/dev/null || true
+            found=$(tagged)
+          fi
+          if [ "$found" != "$SHA" ]; then
+            echo "::error::$tag names ${found:-nothing}, not $SHA."
+            exit 1
+          fi
+          echo "\`$tag\` names \`$SHA\`." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Choose the files PyPI does not have yet
+        id: plan
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          status=$(curl --silent --show-error --output "$RUNNER_TEMP/pypi.json" --write-out '%{http_code}' \
+            "https://pypi.org/pypi/$DIST/$VERSION/json")
+          case "$status" in
+            200) ;;
+            404) : > "$RUNNER_TEMP/pypi.json" ;;
+            *) echo "::error::PyPI answered $status for $DIST $VERSION."; exit 1 ;;
+          esac
+          uv run --no-project python "$CHECKS" pypi-plan dist "$RUNNER_TEMP/pypi.json" > "$RUNNER_TEMP/upload"
+          cat "$RUNNER_TEMP/upload"
+          if [ -s "$RUNNER_TEMP/upload" ]; then
+            echo "upload=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "PyPI already has every file of \`$DIST $VERSION\`, with the same sha256." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Trusted publishing: no token is stored here. `--check-url` also skips a file
+      # PyPI received since the check above, if its contents are the same.
+      - name: Publish
+        if: steps.plan.outputs.upload == 'true'
+        run: |
+          mapfile -t files < "$RUNNER_TEMP/upload"
+          uv publish --trusted-publishing always --check-url https://pypi.org/simple/ "${files[@]/#/dist/}"
+
+  github-release:
+    name: Publish the GitHub Release
+    needs: [verify, pypi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Create the release, or add its missing files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          tag="v$VERSION"
+          files=(dist/*.whl dist/*.tar.gz dist/SHA256SUMS)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # Never replace a published file: one that is already there must be identical.
+            existing="$RUNNER_TEMP/existing"
+            mkdir -p "$existing"
+            for file in "${files[@]}"; do
+              name=$(basename "$file")
+              if gh release download "$tag" --pattern "$name" --dir "$existing" 2>/dev/null; then
+                if ! cmp --silent "$file" "$existing/$name"; then
+                  echo "::error::$tag already has a different $name."
+                  exit 1
+                fi
+              else
+                gh release upload "$tag" "$file"
+              fi
+            done
+            echo "The release \`$tag\` already existed; added its missing files." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          notes="$RUNNER_TEMP/notes.md"
+          if [ -n "$NOTES_DIR" ] && [ -f "$NOTES_DIR/$tag.md" ]; then
+            cat "$NOTES_DIR/$tag.md" > "$notes"
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+              -f "tag_name=$tag" --jq .body > "$notes"
+          fi
+          printf '\n' >> "$notes"
+          uv run --no-project python "$CHECKS" digests dist >> "$notes"
+          args=(--verify-tag --title "$tag" --notes-file "$notes")
+          if [ "$PRERELEASE" = true ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$tag" "${args[@]}" "${files[@]}"
+          echo "Published [\`$tag\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag) and [\`$DIST $VERSION\`](https://pypi.org/project/$DIST/$VERSION/)." >> "$GITHUB_STEP_SUMMARY"
+
+  tag-workflows:
+    name: Run the tag's workflows
+    # A tag created with GITHUB_TOKEN starts no workflow, so this job starts each of
+    # TAG_WORKFLOWS on the tag, unless its newest run there succeeded or is running,
+    # and waits for it. It runs on every attempt, so a re-run finishes a release
+    # whose workflows never started or failed; it fails unless every one succeeded.
+    needs: [verify, github-release]
+    runs-on: ubuntu-24.04
+    # HPC runtime image's promote job alone may wait 45 minutes for main's image.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Start the missing or failed ones and wait for them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          tag="v$VERSION"
+          declare -A started
+          while :; do
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" \
+              --jq '.workflow_runs[]' | jq --slurp . > "$RUNNER_TEMP/runs.json"
+            waiting=0
+            for workflow in $TAG_WORKFLOWS; do
+              read -r state run < <(uv run --no-project python "$CHECKS" tag-workflow "$workflow" "$tag" "$SHA" "$RUNNER_TEMP/runs.json")
+              if [ -n "${started[$workflow]:-}" ] && [ "$run" = "${started[$workflow]}" ]; then
+                # Started by this job, and its run is not listed yet.
+                waiting=1
+                continue
+              fi
+              case "$state" in
+                success)
+                  echo "$workflow: run $run on $tag succeeded." ;;
+                running)
+                  waiting=1 ;;
+                missing|failed)
+                  if [ -n "${started[$workflow]:-}" ]; then
+                    echo "::error::$workflow: run $run on $tag, started by this job, $state. Fix it, then re-run this job."
+                    exit 1
+                  fi
+                  gh workflow run "$workflow" --ref "$tag"
+                  # Remember the newest run before this one, to wait for the new run.
+                  started[$workflow]=$run
+                  echo "$workflow: $state on $tag (run $run); started it."
+                  waiting=1 ;;
+                *)
+                  echo "::error::$workflow: could not read its state on $tag."
+                  exit 1 ;;
+              esac
+            done
+            if [ "$waiting" -eq 0 ]; then
+              break
+            fi
+            sleep 30
+          done
+          for workflow in $TAG_WORKFLOWS; do
+            echo "\`$workflow\` succeeded on \`$tag\`." >> "$GITHUB_STEP_SUMMARY"
+          done

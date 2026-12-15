@@ -6,6 +6,25 @@
 > changes merged without an entry here (`git log --first-parent v0.1.0a5..<candidate>`),
 > and adds the release's gates and status.
 
+## Install from PyPI
+
+- **The distribution is renamed `cerulean-nest`** (#370), the name Nest is published
+  under on PyPI from this release: `nest` belongs to another PyPI project. The
+  package you import and the `nest` and `nest-db` commands are unchanged. The
+  release-prep pull request moves the docs' release installs to
+  `cerulean-nest==<version>`. The development build is now
+  `cerulean-nest @ git+https://github.com/cerulean-works/nest@main`: uv refuses a
+  `nest @ git+…@main` requirement once `main` builds `cerulean-nest`. The tags
+  `v0.1.0a1` to `v0.1.0a5` still install only from Git, as
+  `nest @ git+https://github.com/cerulean-works/nest@<tag>`. Both distributions
+  install the same `nest` package, so remove the old one first
+  (`uv remove nest`, or `pip uninstall nest`).
+- **Releases are made by the `Release` workflow** (`.github/workflows/release.yml`),
+  only by hand: `prepare` pushes the version change as `release/v<version>` for an
+  ordinary pull request, and `publish` publishes one exact commit of `main` to PyPI
+  and as a GitHub Release, after its required workflows passed and the `pypi`
+  environment's approval (see [Release checklist](../source/releasing.md)).
+
 ## SDK
 
 - **Connection profiles.** Named profiles in `~/.config/nest/config.toml`

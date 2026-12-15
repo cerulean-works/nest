@@ -308,7 +308,7 @@ def link_nest(bootstrap_dir: Path) -> None:
 
     Beside it, a link to the package's `.dist-info` directory installed next to it
     (the bundle's), under either distribution name ([`worker.NEST_DISTRIBUTIONS`]),
-    so `nest.__version__` and `importlib.metadata.version("nest")` report the
+    so `nest.__version__` and `importlib.metadata.version` report the
     worker's version there instead of `0+unknown` (#395). A package with no
     `.dist-info` beside it (a source checkout) gets none. Links cost no copy per
     call. A retry in the same directory replaces them, and drops a `.dist-info`

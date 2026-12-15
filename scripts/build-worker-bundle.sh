@@ -45,7 +45,7 @@ install=(
     --python-platform "$platform" --python-version "$python_version"
 )
 "${install[@]}" --require-hashes --requirement "$work/requirements.txt"
-"${install[@]}" "$work"/dist/nest-*.whl
+"${install[@]}" "$work"/dist/cerulean_nest-*.whl
 
 # Console scripts carry the build host's interpreter path, and uv's install lock
 # and per-install records (the temporary wheel path, cache timestamps) differ
