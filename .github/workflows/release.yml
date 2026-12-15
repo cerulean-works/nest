@@ -11,13 +11,15 @@ name: Release
 #    the head of main, its pyproject.toml names that version, and every workflow in
 #    REQUIRED_WORKFLOWS (scripts/release/release_checks.py) succeeded on it. Then, in
 #    the `pypi` environment, it tags the commit `v<version>` and uploads the files it
-#    built from that commit to PyPI. The GitHub Release, with the files' sha256
-#    digests, comes last.
+#    built from that commit to PyPI (checking main's head and the required workflows
+#    again first). The GitHub Release, with the files' sha256 digests, comes last,
+#    then the tag's own workflows (TAG_WORKFLOWS), which the run waits for.
 #
 # A re-run of publish for the same SHA and version finishes what is missing: it skips
 # files PyPI already has with the same sha256 (a different one fails the run), keeps a
-# tag that already names the commit (a tag on another commit fails the run) and never
-# moves or re-creates a tag.
+# tag that already names the commit (a tag on another commit fails the run), never
+# moves or re-creates a tag, and starts each tag workflow whose newest run on the tag
+# is missing or failed.
 #
 # The maintainer configures, outside this workflow and before the first publish: the
 # `pypi` environment and its protection rules (required reviewers, deployments only
@@ -318,7 +320,9 @@ jobs:
             echo "::error::Checked out $(git rev-parse HEAD), not $SHA."
             exit 1
           fi
-          uv build --no-sources --out-dir dist
+          # The commit's time, so a re-run builds the same bytes and the sha256 check
+          # against files PyPI already has passes.
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) uv build --no-sources --out-dir dist
           rm -f dist/.gitignore
           (cd dist && sha256sum -- *) | tee "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" dist/SHA256SUMS
@@ -399,6 +403,7 @@ jobs:
       url: https://pypi.org/project/${{ env.DIST }}/${{ needs.verify.outputs.version }}/
     permissions:
       contents: write
+      actions: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -416,9 +421,12 @@ jobs:
           version: ${{ env.UV_VERSION }}
           python-version: "3.14"
 
-      # The approval may come long after `verify`: check again just before tagging.
-      - name: Check the commit is still the head of main
+      # The approval may come long after `verify`, and this job can be re-run alone:
+      # check again, just before tagging, that the commit is main's head and that
+      # the newest run of every required workflow on it still succeeded.
+      - name: Check the commit and its required workflows again
         env:
+          GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.verify.outputs.sha }}
         run: |
           head=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
@@ -426,6 +434,9 @@ jobs:
             echo "::error::$SHA is no longer the head of main ($head)."
             exit 1
           fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" \
+            --jq '.workflow_runs[]' | jq --slurp . > "$RUNNER_TEMP/runs.json"
+          uv run --no-project python "$CHECKS" required-runs "$SHA" "$RUNNER_TEMP/runs.json"
 
       - name: Tag the commit
         env:
@@ -503,7 +514,6 @@ jobs:
           version: ${{ env.UV_VERSION }}
 
       - name: Create the release, or add its missing files
-        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.verify.outputs.version }}
@@ -544,18 +554,75 @@ jobs:
             args+=(--prerelease)
           fi
           gh release create "$tag" "${args[@]}" "${files[@]}"
-          echo "created=true" >> "$GITHUB_OUTPUT"
           echo "Published [\`$tag\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag) and [\`$DIST $VERSION\`](https://pypi.org/project/$DIST/$VERSION/)." >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Start the tag's workflows
-        # A tag created with GITHUB_TOKEN starts no workflow, so start them once, with
-        # the release.
-        if: steps.release.outputs.created == 'true' && env.TAG_WORKFLOWS != ''
+  tag-workflows:
+    name: Run the tag's workflows
+    # A tag created with GITHUB_TOKEN starts no workflow, so this job starts each of
+    # TAG_WORKFLOWS on the tag, unless its newest run there succeeded or is running,
+    # and waits for it. It runs on every attempt, so a re-run finishes a release
+    # whose workflows never started or failed; it fails unless every one succeeded.
+    needs: [verify, github-release]
+    runs-on: ubuntu-24.04
+    # HPC runtime image's promote job alone may wait 45 minutes for main's image.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Start the missing or failed ones and wait for them
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.verify.outputs.version }}
+          SHA: ${{ needs.verify.outputs.sha }}
         run: |
+          tag="v$VERSION"
+          declare -A started
+          while :; do
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" \
+              --jq '.workflow_runs[]' | jq --slurp . > "$RUNNER_TEMP/runs.json"
+            waiting=0
+            for workflow in $TAG_WORKFLOWS; do
+              read -r state run < <(uv run --no-project python "$CHECKS" tag-workflow "$workflow" "$tag" "$SHA" "$RUNNER_TEMP/runs.json")
+              if [ -n "${started[$workflow]:-}" ] && [ "$run" = "${started[$workflow]}" ]; then
+                # Started by this job, and its run is not listed yet.
+                waiting=1
+                continue
+              fi
+              case "$state" in
+                success)
+                  echo "$workflow: run $run on $tag succeeded." ;;
+                running)
+                  waiting=1 ;;
+                missing|failed)
+                  if [ -n "${started[$workflow]:-}" ]; then
+                    echo "::error::$workflow: run $run on $tag, started by this job, $state. Fix it, then re-run this job."
+                    exit 1
+                  fi
+                  gh workflow run "$workflow" --ref "$tag"
+                  # Remember the newest run before this one, to wait for the new run.
+                  started[$workflow]=$run
+                  echo "$workflow: $state on $tag (run $run); started it."
+                  waiting=1 ;;
+                *)
+                  echo "::error::$workflow: could not read its state on $tag."
+                  exit 1 ;;
+              esac
+            done
+            if [ "$waiting" -eq 0 ]; then
+              break
+            fi
+            sleep 30
+          done
           for workflow in $TAG_WORKFLOWS; do
-            gh workflow run "$workflow" --ref "v$VERSION"
-            echo "Started \`$workflow\` on \`v$VERSION\`." >> "$GITHUB_STEP_SUMMARY"
+            echo "\`$workflow\` succeeded on \`$tag\`." >> "$GITHUB_STEP_SUMMARY"
           done

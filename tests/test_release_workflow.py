@@ -137,6 +137,19 @@ class RequiredWorkflowsTests(unittest.TestCase):
                 (problem,) = checks.required_run_problems(runs, SHA)
                 self.assertIn("Tests: no run", problem)
 
+    def test_a_successful_run_rerun_since_counts_as_its_new_attempt(self):
+        # A re-run keeps the run's ID and created_at; its status is the new attempt's.
+        for status, conclusion in (("in_progress", None), ("completed", "failure")):
+            with self.subTest(status=status, conclusion=conclusion):
+                runs = [
+                    r | {"status": status, "conclusion": conclusion, "run_attempt": 2}
+                    if r["name"] == "Tests"
+                    else r
+                    for r in all_passed()
+                ]
+                (problem,) = checks.required_run_problems(runs, SHA)
+                self.assertIn("Tests:", problem)
+
     def test_the_newest_run_of_a_workflow_decides(self):
         old_pass = run("Tests", id=1, created_at="2026-12-15T00:00:00Z")
         new_fail = run("Tests", id=2, created_at="2026-12-15T01:00:00Z", conclusion="failure")
@@ -145,6 +158,59 @@ class RequiredWorkflowsTests(unittest.TestCase):
         self.assertIn("run 2 concluded failure", problem)
         new_pass = run("Tests", id=3, created_at="2026-12-15T02:00:00Z")
         self.assertEqual(checks.required_run_problems([new_fail, new_pass, *others], SHA), [])
+
+
+def tag_run(workflow: str, **fields) -> dict:
+    return {
+        "id": 10,
+        "path": f".github/workflows/{workflow}",
+        "head_branch": "v1.0",
+        "head_sha": SHA,
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-15T00:00:00Z",
+    } | fields
+
+
+@requires_repository
+class TagWorkflowTests(unittest.TestCase):
+    def state(self, runs: list[dict]) -> tuple[str, int]:
+        return checks.tag_workflow_state(runs, "docs.yml", "v1.0", SHA)
+
+    def test_no_run_on_the_tag_is_missing(self):
+        self.assertEqual(self.state([]), ("missing", 0))
+        # Runs of the commit on main, of another workflow or of another tag don't count.
+        for field, value in (
+            ("head_branch", "main"),
+            ("path", ".github/workflows/tests.yml"),
+            ("head_sha", "f" * 40),
+            ("event", "pull_request"),
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(
+                    self.state([tag_run("docs.yml", **{field: value})]), ("missing", 0)
+                )
+
+    def test_the_newest_run_decides(self):
+        failed = tag_run("docs.yml", id=1, conclusion="failure")
+        self.assertEqual(self.state([failed]), ("failed", 1))
+        running = tag_run(
+            "docs.yml", id=2, created_at="2026-12-15T01:00:00Z", status="queued", conclusion=None
+        )
+        self.assertEqual(self.state([failed, running]), ("running", 2))
+        passed = tag_run("docs.yml", id=3, created_at="2026-12-15T02:00:00Z")
+        self.assertEqual(self.state([failed, running, passed]), ("success", 3))
+
+    def test_a_pushed_tag_and_a_ref_qualified_path_count(self):
+        run = tag_run("docs.yml", event="push", path=".github/workflows/docs.yml@refs/tags/v1.0")
+        self.assertEqual(self.state([run]), ("success", 10))
+
+    def test_skipped_or_cancelled_is_not_success(self):
+        for conclusion in ("skipped", "cancelled", "neutral", "timed_out"):
+            with self.subTest(conclusion=conclusion):
+                run = tag_run("docs.yml", conclusion=conclusion)
+                self.assertEqual(self.state([run])[0], "failed")
 
 
 WHEEL, SDIST = "cerulean_nest-1.0-py3-none-any.whl", "cerulean_nest-1.0.tar.gz"
@@ -237,11 +303,34 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("force", pypi)
         self.assertIn("pypi-plan", pypi)
 
-    def test_the_github_release_comes_last(self):
+    def test_the_approval_boundary_rechecks_main_and_the_required_workflows(self):
+        pypi = jobs()["pypi"]
+        self.assertIn("actions: read", pypi)
+        tag = pypi.index("name: Tag the commit")
+        self.assertLess(pypi.index('[ "$head" != "$SHA" ]'), tag)
+        self.assertLess(pypi.index('required-runs "$SHA"'), tag)
+
+    def test_the_github_release_comes_after_pypi(self):
         release = jobs()["github-release"]
         self.assertIn("needs: [verify, pypi]", release)
         self.assertIn("--verify-tag", release)
         self.assertIn('"$CHECKS" digests dist', release)
+        # The tag's workflows are not started here, where an existing release would
+        # skip them.
+        self.assertNotIn("gh workflow run", release)
+
+    def test_every_attempt_reconciles_and_waits_for_the_tag_workflows(self):
+        job = jobs()["tag-workflows"]
+        self.assertIn("needs: [verify, github-release]", job)
+        self.assertNotIn("if:", job.split("steps:", 1)[0])
+        self.assertIn("tag-workflow", job)
+        self.assertIn('gh workflow run "$workflow" --ref "$tag"', job)
+        # Fails visibly when a run it started fails, and only stops once all succeeded.
+        self.assertIn("exit 1", job)
+        self.assertIn('if [ "$waiting" -eq 0 ]; then', job)
+        self.assertEqual(
+            block(job, "permissions", 4).split(), ["contents:", "read", "actions:", "write"]
+        )
 
     def test_builds_check_out_the_exact_commit(self):
         for name in ("build", "pypi", "github-release"):

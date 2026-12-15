@@ -16,6 +16,11 @@ the job that holds the PyPI upload token, so it installs nothing.
         (`/pypi/<project>/<version>/json`), or an empty file if PyPI has no such
         release yet.
 
+    release_checks.py tag-workflow <workflow file> <tag> <sha> <runs.json>
+        Prints the state of the newest run of `<workflow file>` (e.g. docs.yml) on the
+        tag `<tag>` at `<sha>`, then its run ID: `success`, `running`, `failed` or
+        `missing` (no run, ID 0).
+
     release_checks.py digests <dist dir>
         Prints the Markdown section that records the files' sha256 digests in the
         GitHub Release.
@@ -65,6 +70,25 @@ def required_run_problems(runs: list[dict], sha: str, required=REQUIRED_WORKFLOW
     return problems
 
 
+def tag_workflow_state(runs: list[dict], workflow: str, tag: str, sha: str) -> tuple[str, int]:
+    """The newest run of `workflow` (a file in .github/workflows) on `tag` at `sha`:
+    (`success` | `running` | `failed` | `missing`, its ID or 0)."""
+    mine = [
+        run
+        for run in runs
+        if (run.get("path") or "").split("@", 1)[0] == f".github/workflows/{workflow}"
+        and run.get("head_branch") == tag
+        and run.get("head_sha") == sha
+        and run.get("event") in ("push", "workflow_dispatch")
+    ]
+    if not mine:
+        return "missing", 0
+    run = max(mine, key=lambda r: (r.get("created_at") or "", r.get("id") or 0))
+    if run.get("status") != "completed":
+        return "running", run["id"]
+    return ("success" if run.get("conclusion") == "success" else "failed"), run["id"]
+
+
 def read_sums(dist: Path) -> dict[str, str]:
     """`SHA256SUMS`, as file name -> sha256."""
     sums = {}
@@ -112,6 +136,12 @@ def main(argv: list[str]) -> int:
             upload, problems = pypi_plan(local, json.loads(text) if text else None)
             if not problems:
                 print("\n".join(upload))
+        case ["tag-workflow", workflow, tag, sha, runs_file]:
+            state, run_id = tag_workflow_state(
+                json.loads(Path(runs_file).read_text()), workflow, tag, sha
+            )
+            print(state, run_id)
+            return 0
         case ["digests", dist]:
             print(digests_section(read_sums(Path(dist))))
             return 0

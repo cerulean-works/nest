@@ -413,12 +413,15 @@ verified **before** the tag, as release-specific gates.
    It then builds the wheel and sdist from the SHA in a job that runs nothing but
    uv, and checks them in another (names, versions, `twine check`, a smoke install,
    `SHA256SUMS`). The `pypi` job runs in the `pypi` environment, so it waits for
-   that environment's protection rules. It checks again that the SHA is still the
-   head of `main`, creates the tag `v<version>` at the SHA, and uploads the files to
-   PyPI with trusted publishing. Last, it creates the GitHub Release from
+   that environment's protection rules. After the approval it checks again that
+   the SHA is still the head of `main` and that the newest run of every required
+   workflow on it still succeeded (a run re-run during the wait counts). Then it
+   creates the tag `v<version>` at the SHA and uploads the files to PyPI with
+   trusted publishing. Next it creates the GitHub Release from
    `docs/release-notes/v<version>.md`, with the files and a table of their sha256
-   digests, and starts `Docs` and `HPC runtime image` on the tag. A tag created with
-   `GITHUB_TOKEN` starts no workflow by itself.
+   digests. Last, it runs `Docs` and `HPC runtime image` on the tag, since a tag
+   created with `GITHUB_TOKEN` starts no workflow by itself, and waits for them: the
+   run fails unless both succeed on the tag.
 
 **Re-running `publish`** for the same SHA and version finishes a partial release:
 
@@ -427,7 +430,14 @@ verified **before** the tag, as release-specific gates.
 - a tag that already names the SHA is kept. A tag on any other commit fails the
   run. The workflow never moves, deletes or re-creates a tag;
 - a GitHub Release that already exists gets its missing files, and fails the run
-  if one of its files differs.
+  if one of its files differs;
+- `Docs` or `HPC runtime image` is started on the tag again if its newest run there
+  is missing or failed. One that succeeded or is still running is not started
+  twice. If only that last job failed, re-running it alone is enough.
+
+The build sets `SOURCE_DATE_EPOCH` to the commit's time, so a re-run builds the same
+files. If PyPI's copy still differed, the sha256 check would stop the run rather
+than replace it.
 
 The SHA must still be the head of `main`. If `main` has moved on, finish the release
 by hand from the run's artifacts, or publish a new version.
