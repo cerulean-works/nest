@@ -2035,7 +2035,7 @@ class ConnectAPITests(_ConsoleBase):
         self.assertEqual(status, 200, body)
         self.assertEqual(
             body["install"],
-            f"uv add 'nest @ git+https://github.com/cerulean-works/nest@{revision}'",
+            f"uv add 'cerulean-nest @ git+https://github.com/cerulean-works/nest@{revision}'",
         )
         self.assertEqual((body["install_ref"], body["build_revision"]), ("revision", revision))
         server.connect = dataclasses.replace(server.connect, install_ref="v0.1.0a5")

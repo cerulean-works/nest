@@ -671,7 +671,7 @@ class ConsoleInstallRefTests(unittest.TestCase):
         payload = connect_payload(google.console, "https://nest.example.com", None)
         self.assertEqual(
             payload["install"],
-            f"uv add 'nest @ git+https://github.com/cerulean-works/nest@{revision}'",
+            f"uv add 'cerulean-nest @ git+https://github.com/cerulean-works/nest@{revision}'",
         )
         self.assertEqual(
             (payload["install_ref"], payload["build_revision"]), ("revision", revision)
