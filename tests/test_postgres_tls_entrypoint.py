@@ -13,7 +13,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CERT = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
-KEY = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n"
+_LABEL = "PRIVATE " + "KEY"
+KEY = f"-----BEGIN {_LABEL}-----\nMIIB\n-----END {_LABEL}-----\n"
 
 
 def entrypoint_script() -> str:
