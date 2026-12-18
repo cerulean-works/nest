@@ -3,9 +3,10 @@ name: Release
 # Two manual steps, each run by hand on main (Actions > Release > Run workflow).
 # Nothing here runs on a push or a merge, and the workflow never pushes to main.
 #
-# 1. prepare: sets the version on a new branch `release/v<version>`, pushes the branch
-#    and stops. A maintainer opens the pull request into main from it, as for any other
-#    change, so the usual checks and reviews run on it.
+# 1. prepare: sets the version on a new branch `release/v<version>`, pushes the branch,
+#    opens its pull request into main and stops. The pull request is opened with
+#    GITHUB_TOKEN, so no checks run on it (it only bumps the version); it needs the
+#    usual review, and a maintainer merges it.
 # 2. publish: after that pull request is merged and the candidate is accepted, publishes
 #    exactly one commit, given by its SHA and version. It refuses unless the commit is
 #    the head of main, its pyproject.toml names that version, and every workflow in
@@ -31,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: prepare (push release/v<version>) or publish (an exact commit of main)
+        description: prepare (open the release/v<version> pull request) or publish (an exact commit of main)
         type: choice
         options: [prepare, publish]
         default: prepare
@@ -78,12 +79,13 @@ env:
 
 jobs:
   prepare:
-    name: Push the release branch
+    name: Open the release pull request
     if: inputs.action == 'prepare'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write
+      pull-requests: write
     steps:
       - name: Check the run's branch
         run: |
@@ -160,9 +162,10 @@ jobs:
           git add --all
           git status --short
 
-      # Only a branch: opening the pull request is left to a maintainer, so it is an
-      # ordinary pull request with the ordinary checks and reviews.
-      - name: Push the branch
+      # The pull request is opened with GITHUB_TOKEN, so no workflow runs on it: it only
+      # changes the version. It still needs the usual review, and merging it publishes
+      # nothing.
+      - name: Push the branch and open its pull request
         env:
           GH_TOKEN: ${{ github.token }}
           NEXT: ${{ steps.version.outputs.next }}
@@ -173,11 +176,15 @@ jobs:
           git switch --create "$branch"
           git commit --message "chore(release): v$NEXT"
           git push "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$branch"
+          url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            --title "chore(release): v$NEXT" \
+            --body "Sets the version to \`$NEXT\`, prepared by the [Release workflow]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
+
+          Merging publishes nothing: afterwards, run Release with \`publish\`, the version \`$NEXT\` and the merge commit's SHA.")
           {
-            echo "Pushed \`$branch\` with the version \`$NEXT\`."
+            echo "Opened $url from \`$branch\` with the version \`$NEXT\`."
             echo
-            echo "Next: [open its pull request into main]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch?expand=1),"
-            echo "add what the release needs (for example \`$NOTES_DIR/v$NEXT.md\`), and merge it after its checks and reviews."
+            echo "Add what the release needs to the branch (for example \`$NOTES_DIR/v$NEXT.md\`), and merge it after its review."
             echo "Merging publishes nothing: run Release again with \`publish\`, this version and the merge commit's SHA."
           } >> "$GITHUB_STEP_SUMMARY"
 

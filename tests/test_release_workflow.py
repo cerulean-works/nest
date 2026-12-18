@@ -2,7 +2,7 @@
 The Release workflow (`.github/workflows/release.yml`) and its publish checks
 (`scripts/release/release_checks.py`), as `docs/source/releasing.md` describes them.
 
-`prepare` only pushes a branch; `publish` runs only by hand, for one exact commit that
+`prepare` pushes a branch and opens its pull request; `publish` runs only by hand, for one exact commit that
 is the head of main, after every required workflow succeeded on it, and only its
 `pypi` environment job can upload. These tests read the workflow as text (no YAML
 parser is a dependency) and run the checks' logic on recorded API shapes.
@@ -265,21 +265,24 @@ class WorkflowTests(unittest.TestCase):
     def test_it_runs_only_by_hand(self):
         self.assertEqual(keys(block(RELEASE.read_text(), "on", 0), 2), ["workflow_dispatch"])
 
-    def test_prepare_only_pushes_a_release_branch(self):
+    def test_prepare_pushes_a_release_branch_and_opens_its_pull_request(self):
         prepare = jobs()["prepare"]
         self.assertIn("if: inputs.action == 'prepare'", prepare)
         self.assertEqual(
-            block(prepare, "permissions", 4).split(), ["contents:", "write"], "no PR rights"
+            block(prepare, "permissions", 4).split(),
+            ["contents:", "write", "pull-requests:", "write"],
         )
-        self.assertNotIn("gh pr", prepare)
         (push,) = re.findall(r"git push .*", prepare)
         self.assertIn('"HEAD:refs/heads/$branch"', push)
         self.assertIn('branch="release/v$NEXT"', prepare)
+        (create,) = re.findall(r"gh pr create .*", prepare)
+        self.assertIn('--base main --head "$branch"', create)
 
-    def test_no_job_can_open_or_approve_a_pull_request(self):
+    def test_only_prepare_can_open_a_pull_request_and_none_can_approve_or_merge(self):
         text = RELEASE.read_text()
-        self.assertNotIn("pull-requests:", text)
-        self.assertNotIn("gh pr ", text)
+        holders = [name for name, job in jobs().items() if "pull-requests:" in job]
+        self.assertEqual(holders, ["prepare"])
+        self.assertEqual(re.findall(r"gh pr (\w+)", text), ["create"])
 
     def test_publish_starts_with_the_checks_of_the_exact_commit(self):
         verify = jobs()["verify"]
