@@ -26,6 +26,7 @@ def entrypoint_script() -> str:
     return "\n".join(line[8:] for line in lines).replace("$$", "$")
 
 
+@unittest.skipUnless((ROOT / "compose.dokploy.yaml").is_file(), "needs the repository checkout")
 class EntrypointModeTests(unittest.TestCase):
     def run_entrypoint(self, key_mode: int, cert_mode: int = 0o444):
         with tempfile.TemporaryDirectory() as tmp:
