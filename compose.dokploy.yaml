@@ -287,6 +287,24 @@ services:
           echo "nest-postgres: set both NEST_POSTGRES_TLS_CERT and NEST_POSTGRES_TLS_KEY, or neither" >&2
           exit 64
         fi
+        # The source modes depend on the Compose version (`mode: 0400` is applied to
+        # content-sourced configs by 5.7.1 but not by 5.8.1, which leaves 0620), and
+        # read-only config mounts cannot be chmodded here. Fail closed if the key is
+        # readable by group or other; warn on any other group/other bit. The installed
+        # copies below are 0700/0600 either way.
+        keyperm=$$(stat -c %A "$$key")
+        case $$keyperm in
+          ????r*|???????r*)
+            echo "nest-postgres: $$key is readable by group or other ($$keyperm); refusing to start" >&2
+            exit 64 ;;
+        esac
+        for f in "$$cert" "$$key"; do
+          perm=$$(stat -c %A "$$f")
+          case $$(printf %s "$$perm" | cut -c6-7,9-10) in
+            ----) ;;
+            *) echo "nest-postgres: warning: $$f has mode $$perm (group/other write or execute); the installed copies are enforced" >&2 ;;
+          esac
+        done
         tls=/run/nest-postgres-tls
         umask 077
         sed 's/\\n/\n/g' "$$cert" > "$$tls/server.crt"

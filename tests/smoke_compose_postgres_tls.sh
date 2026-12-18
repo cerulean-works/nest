@@ -180,7 +180,11 @@ log_has postgres 'nest-postgres: TLS required for TCP connections' \
     test "$(stat -c %a:%U /run/nest-postgres-tls/server.key)" = 600:postgres
     test "$(stat -c %a /run/nest-postgres-tls)" = 700
     for f in server.crt server.key; do
-        test "$(stat -c %a:%U:%F "/run/nest-postgres-tls-source/$f")" = "400:root:regular file"
+        # 0400 on Compose 5.7.1, 0620 on 5.8.1; never readable by group or other.
+        case "$(stat -c %a:%U:%F "/run/nest-postgres-tls-source/$f")" in
+            400:root:"regular file" | 620:root:"regular file") ;;
+            *) exit 1 ;;
+        esac
     done
     test "$(psql -U nest -d nest -tAc "SHOW ssl")" = on
     test "$(psql -U nest -d nest -tAc "SHOW ssl_min_protocol_version")" = TLSv1.2
