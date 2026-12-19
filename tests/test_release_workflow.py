@@ -262,6 +262,20 @@ class PyPIPlanTests(unittest.TestCase):
 
 @requires_repository
 class WorkflowTests(unittest.TestCase):
+    def test_every_action_in_every_workflow_is_pinned_to_a_commit_sha(self):
+        """A branch or floating tag is mutable: only a local path or a full SHA may run."""
+        pinned = re.compile(r"^[\w.-]+/[\w.-]+(/[\w./-]+)?@[0-9a-f]{40}$")
+        unpinned = []
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                match = re.match(r"^\s*(?:-\s+)?uses:\s*(\S+)", line)
+                if not match:
+                    continue
+                ref = match.group(1).strip("\"'")
+                if not (ref.startswith("./") or pinned.match(ref)):
+                    unpinned.append(f"{path.name}:{number}: {ref}")
+        self.assertEqual(unpinned, [])
+
     def test_it_runs_only_by_hand(self):
         self.assertEqual(keys(block(RELEASE.read_text(), "on", 0), 2), ["workflow_dispatch"])
 
