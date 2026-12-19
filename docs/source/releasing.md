@@ -5,7 +5,7 @@ from `main` and lists what to check before creating the next pre-release tag.
 Creating a tag, changing the package version, publishing a release and deploying
 are explicit maintainer and operator actions; nothing in this repository does them
 on its own initiative. The [Release workflow](#the-release-workflow) only prepares
-the version change as a branch for an ordinary pull request, and publishes only
+the version change as a pull request that a maintainer merges, and publishes only
 the exact commit and version a maintainer asks it to, after the `pypi`
 environment's approval.
 
@@ -383,9 +383,11 @@ verified **before** the tag, as release-specific gates.
    sets the version with `uv version`, moves the docs' release pins with
    `scripts/release/set_version.py` (which also turns
    `docs/release-notes/unreleased.md` into `v<version>.md`), pushes the result as
-   the branch `release/v<version>`, and stops. A maintainer opens the pull request
-   from that branch into `main`, as an ordinary contributor: the usual checks run
-   on it and it needs the usual reviews. Add the rest of the release-prep changes
+   the branch `release/v<version>`, opens its pull request into `main`, and stops.
+   The workflow opens the pull request with its `GITHUB_TOKEN`, so no checks run
+   on it: it only changes the version, and `main`'s checks run on the merge
+   commit, which `publish` requires. It needs the usual review, and a maintainer
+   merges it. Add the rest of the release-prep changes
    to the branch (checklist step 2). Merging it publishes nothing. Closing it and
    deleting the branch drops the release.
 
@@ -446,7 +448,7 @@ Merging the release pull request into `main` redeploys the Main deployment like 
 other merge. The Release deployment is unaffected: it changes only when an operator
 presses Deploy (see [Release branch docs](#release-branch-docs)).
 
-**Set up by the maintainer, before the first `publish`.** The workflow does not
+**Set up by the maintainer, before the first run.** The workflow does not
 create, change or check these settings:
 
 1. A GitHub environment named `pypi`, with the protection the maintainer decides:
@@ -456,8 +458,11 @@ create, change or check these settings:
    workflow file `release.yml` and the environment `pypi` (a *pending publisher*
    until the first upload).
 
-The workflow needs no other setting: no repository-wide permission for Actions to
-create or approve pull requests, and no ruleset bypass. It pushes the
-`release/v<version>` branch and creates the tag with its own `GITHUB_TOKEN`; if a
-ruleset refuses either, that run fails, and a refused tag fails `publish` before
+3. Under *Settings* > *Actions* > *General*, **Allow GitHub Actions to create and
+   approve pull requests**, so that `prepare` can open the release pull request.
+   No job of the workflow approves or merges a pull request.
+
+The workflow needs no ruleset bypass. It pushes the `release/v<version>` branch,
+opens its pull request and creates the tag with its own `GITHUB_TOKEN`; if a
+setting or ruleset refuses any of them, that run fails, and a refused tag fails `publish` before
 anything is uploaded.
