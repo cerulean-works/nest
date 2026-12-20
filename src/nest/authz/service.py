@@ -478,6 +478,44 @@ class ProjectService:
             )
         return {uid: at.astimezone(UTC).date() for uid, at in seen.items()}
 
+    def member_emails(self, principal: Principal, project_id: UUID | str) -> dict[UUID, str] | None:
+        """
+        The email address of each of the Project's live members who has one, for its
+        Owner and Admins and for a platform administrator holding live support
+        access to it, through a browser session. `None` for anyone else, who sees no
+        email at all: a description for the members listing, not a refusal, so
+        nothing is recorded. A platform administrator with no role in the Project
+        gets nothing here either (see [`authz.AdminService.join_as_support`]).
+        """
+        pid = as_uuid(project_id, "project_id")
+        with (
+            self.database.connection() as conn,
+            transaction(self.database, conn, "read members' emails") as cursor,
+        ):
+            role = Authorizer.role_in(cursor, pid, principal.user_id)
+            if not decide(principal, role, Action.MEMBER_EMAIL_READ):
+                support = (
+                    role is not None
+                    and principal.session_kind == "browser"
+                    and cursor.execute(
+                        "SELECT 1 FROM project_memberships m "
+                        f"WHERE m.project_id = %s AND m.user_id = %s AND {LIVE_MEMBERSHIP} "
+                        "AND m.support_expires_at IS NOT NULL",
+                        (pid, principal.user_id),
+                    ).fetchone()
+                    is not None
+                    and is_platform_admin(cursor, principal.user_id)
+                )
+                if not support:
+                    return None
+            rows = cursor.execute(
+                "SELECT u.id, u.email FROM project_memberships m "
+                "JOIN users u ON u.id = m.user_id "
+                f"WHERE m.project_id = %s AND {LIVE_MEMBERSHIP} AND u.email IS NOT NULL",
+                (pid,),
+            ).fetchall()
+        return {row["id"]: row["email"] for row in rows}
+
     def audit_history(
         self,
         principal: Principal,

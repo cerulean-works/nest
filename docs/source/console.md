@@ -22,7 +22,7 @@ use, but hiding a control changes nothing on the server.
 | Connect | `/console#/connect` | Any signed-in User | Copyable install, connection, sign-in and `nest projects use` commands for the Project chosen on the page |
 | Your projects | `/console#/projects` | Any signed-in User | Searchable list with a role filter, your role and whether each Project can run here; platform administrators also get *New project* |
 | New project | `/console#/projects/new` | `platform_admin` | A name and an Owner found by searching names and email addresses. The old address `#/admin/new` opens this page |
-| Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin add members by email, change roles and remove, and see the date each member was last active; non-Owners leave |
+| Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin also see each member's email address (and search by name or email, and sort by either), add members by email, change roles and remove, and see the date each member was last active; Members and Viewers see no email; non-Owners leave |
 | Project: executions | `/console#/projects/<id>/executions`, `…/executions/<execution ID>` | Every role (every run's metadata); its submitter, Owner and Admins read its output; the submitter cancels | The Project's runs on this Controller's Platform with filters and pages; one run's state, attempt timeline, environment digests, log and result status; cancel your own live run (see [See your Executions in the browser](console-executions)) |
 | Project: invitations | `/console#/projects/<id>/invitations` | Owner, Admin | Email invitations (invite, resend, revoke) and Invite Links (create, revoke) |
 | Project: activity | `/console#/projects/<id>/activity` | Owner, Admin | Recent membership changes (Project audit) |
@@ -121,11 +121,13 @@ Who sees what is decided by the server on every request:
 | Who | Where | What |
 | --- | --- | --- |
 | Platform administrators | **Platform > Users** and a user's page | Last sign-in in the list, sortable (latest first, *Never* last); on a user's page, last sign-in per identity (issuer and time), last active, their active sessions (Console or CLI, created, last used, expires; revoked and expired ones left out) and a link to their sign-ins in the security audit log |
-| A Project's Owner and Admins | The Project's **Members** page | *Last active* as a date only (UTC), for that Project's members only |
-| Members and Viewers | Nowhere | No activity of other people |
+| A Project's Owner and Admins | The Project's **Members** page | *Last active* as a date only (UTC), and each member's *Email* address, for that Project's members only |
+| A platform administrator with live support access to the Project | The Project's **Members** page | The *Email* column only, not *Last active*. A platform administrator with no role in the Project gets no Project page and no emails; support access is the way in |
+| Members and Viewers | Nowhere | No activity and no email address of other people: the members API leaves out the `email` field, not just the column |
 
 No token, session ID, hash or identity subject is shown or sent. The Members date
-is sent only to an Owner or Admin signed in to the Console, not to CLI sessions.
+and email addresses are sent only to an Owner or Admin (or support access) signed in to the Console,
+not to CLI sessions. Addresses are not written to logs, metrics or audit details by this page.
 
 ## Add a member by email
 
