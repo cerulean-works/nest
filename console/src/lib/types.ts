@@ -16,6 +16,11 @@ export interface Member {
 	 * Owner and Admins: absent for everyone else.
 	 */
 	last_active_on?: string | null;
+	/**
+	 * Their email address. Sent only to the Project's Owner and Admins (and a platform administrator
+	 * with support access): absent, not null, for everyone else.
+	 */
+	email?: string | null;
 }
 
 /** A Project as `GET /api/projects/<id>` answers it, with the caller's role. */

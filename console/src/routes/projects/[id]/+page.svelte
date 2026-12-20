@@ -23,10 +23,10 @@
 	import { ROLE_HINT, ROLE_OPTIONS } from '#lib/components/project/roles.ts';
 	import ShownOnce from '#lib/components/project/ShownOnce.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
-	import Table, { type Column } from '#lib/components/Table.svelte';
+	import MembersTable from '#lib/components/project/MembersTable.svelte';
 	import { change } from '#lib/change.ts';
-	import { describe, INELIGIBLE, title, when, day, calendarDay } from '#lib/messages.ts';
-	import { labelOf, MANAGERS, supportLabel } from '#lib/projects.ts';
+	import { describe, INELIGIBLE, title, when } from '#lib/messages.ts';
+	import { labelOf, MANAGERS, memberName } from '#lib/projects.ts';
 	import type { Member } from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
@@ -46,7 +46,7 @@
 	);
 	const e = $derived(eligibility(data.connect, data.id));
 	const path = $derived(`/api/projects/${q(data.id)}`);
-	const nameOf = (m: Member) => m.display_name || 'Unnamed user';
+	const nameOf = memberName;
 
 	// Connect offers the last Project opened here first.
 	$effect(() => {
@@ -141,48 +141,7 @@
 		await invalidate(SHELL);
 		await goto(resolve('/projects'));
 	}
-
-	// Managers get the row's actions, in a last column with nothing in its header.
-	const columns = $derived<Column<Member>[]>([
-		{ id: 'name', label: 'Member', minWidth: 160, cell: nameCell },
-		{ id: 'role', label: 'Role', cell: roleCell },
-		{ id: 'added', label: 'Added', from: 'sm', align: 'end', format: (m) => day(m.created_at) },
-		// Only where the server sent it (Owners and Admins): a date, never sessions or sign-ins.
-		...(members.some((m) => m.last_active_on !== undefined)
-			? [
-					{
-						id: 'active',
-						label: 'Last active',
-						from: 'md' as const,
-						align: 'end' as const,
-						format: (m: Member) =>
-							m.last_active_on === null ? 'Never' : calendarDay(m.last_active_on)
-					}
-				]
-			: []),
-		...(manager
-			? [{ id: 'actions', label: '', align: 'end' as const, minWidth: 170, cell: actionsCell }]
-			: [])
-	]);
 </script>
-
-{#snippet nameCell(m: Member)}
-	<span class="min-w-0 truncate" data-cell-hint>
-		<span class="font-medium">{nameOf(m)}</span>
-		{#if m.user_id === me}<span class="text-muted-foreground"> (you)</span>{/if}
-	</span>
-{/snippet}
-
-{#snippet roleCell(m: Member)}
-	<span class="min-w-0 truncate" data-cell-hint>
-		{title(m.role)}
-		{#if supportLabel(m.support_expires_at)}
-			<span class="text-muted-foreground" data-testid="support-access">
-				{supportLabel(m.support_expires_at)}
-			</span>
-		{/if}
-	</span>
-{/snippet}
 
 {#snippet actionsCell(m: Member)}
 	{#if m.role !== 'owner' && m.user_id !== me}
@@ -239,7 +198,7 @@
 			</div>
 		{/if}
 
-		<Table class="mt-6" label="Project members" {columns} rows={members} key={(m) => m.user_id} />
+		<MembersTable {members} {me} actions={manager ? actionsCell : undefined} />
 
 		{#if manager}
 			<Section title="Add a member" id="add-h">

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Project } from './api.ts';
-import { labelOf, supportLabel, UUID } from './projects.ts';
+import { labelOf, matchesMember, supportLabel, UUID } from './projects.ts';
 
 const project = (id: string, name: string): Project => ({ id, name, role: 'member' });
 
@@ -50,5 +50,19 @@ describe('supportLabel', () => {
 	it('is nothing for an ordinary membership', () => {
 		expect(supportLabel(null)).toBeNull();
 		expect(supportLabel(undefined)).toBeNull();
+	});
+});
+
+describe('matchesMember', () => {
+	const ada = { display_name: 'Ada Lovelace', email: 'Ada@Example.org' };
+	it('matches name or email, ignoring case and surrounding space', () => {
+		expect(matchesMember(ada, '')).toBe(true);
+		expect(matchesMember(ada, ' lovel ')).toBe(true);
+		expect(matchesMember(ada, 'example.ORG')).toBe(true);
+		expect(matchesMember(ada, 'bob')).toBe(false);
+	});
+	it('copes with a missing name or email', () => {
+		expect(matchesMember({ display_name: null }, 'x')).toBe(false);
+		expect(matchesMember({ display_name: null, email: 'x@y.z' }, 'x@y')).toBe(true);
 	});
 });
