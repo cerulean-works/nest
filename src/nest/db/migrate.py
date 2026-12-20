@@ -36,6 +36,11 @@ MIGRATION_LOCK_ID = 0x4E455354_4D494752
 
 _FILENAME = re.compile(r"(\d{4})_([a-z0-9_]+)\.sql")
 
+GUARD_MIGRATION = "controller_requirements"
+"""Name of the migration that creates `controller_requirements`."""
+
+_REQUIREMENT = re.compile(r"[a-z][a-z0-9_]{0,62}")
+
 _CREATE_TABLE = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version     integer PRIMARY KEY,
@@ -100,6 +105,9 @@ class SchemaStatus:
         requirements (`dict[str, str | None]`): Rows of `controller_requirements`,
             each requirement with the Nest version that wrote it, if recorded.
         supported (`frozenset[str]`): Requirements this code supports.
+        guard_problems (`list[str]`): Why `controller_requirements` could not be
+            read although its migration is applied: missing, unreadable or
+            holding a malformed row. Any of these refuses the database.
     """
 
     migrations: list[Migration]
@@ -107,6 +115,7 @@ class SchemaStatus:
     initialized: bool = True
     requirements: dict[str, str | None] = field(default_factory=dict)
     supported: frozenset[str] = SUPPORTED_REQUIREMENTS
+    guard_problems: list[str] = field(default_factory=list)
 
     @property
     def unsupported(self) -> list[str]:
@@ -180,7 +189,8 @@ class SchemaStatus:
         """Actionable descriptions of everything that makes the schema unusable."""
         if not self.initialized:
             return ["The database has no Nest schema; run `nest-db upgrade`"]
-        problems = [self._unsupported_problem(r) for r in self.unsupported]
+        problems = list(self.guard_problems)
+        problems += [self._unsupported_problem(r) for r in self.unsupported]
         problems += self.history_problems
         if self.pending:
             problems.append(
@@ -257,14 +267,53 @@ def _applied(conn: psycopg.Connection) -> tuple[bool, dict[int, AppliedMigration
     return True, {row[0]: AppliedMigration(*row) for row in rows}
 
 
-def _requirements(conn: psycopg.Connection) -> dict[str, str | None]:
+_RESTORE = "; restore the database from a backup taken with this release or later"
+
+
+def _requirements(
+    conn: psycopg.Connection, migrations: list[Migration], applied: dict[int, AppliedMigration]
+) -> tuple[dict[str, str | None], list[str]]:
+    """
+    Reads `controller_requirements`, failing closed.
+
+    The table may only be absent while its migration is not applied (an older
+    schema, or this code predates it). Once applied, a missing table, a failed read
+    or a malformed row is a problem, never an empty guard.
+    """
+    guard = next((m for m in migrations if m.name == GUARD_MIGRATION), None)
     exists = conn.execute("SELECT to_regclass('controller_requirements') IS NOT NULL").fetchone()
     if not exists or not exists[0]:
-        return {}
-    rows = conn.execute(
-        "SELECT requirement, added_by_version FROM controller_requirements"
-    ).fetchall()
-    return {row[0]: row[1] for row in rows}
+        if guard is None or guard.version not in applied:
+            return {}, []
+        return {}, [
+            f"`controller_requirements` is missing although migration {guard.label} is "
+            "applied, so this Controller cannot tell which features the database needs" + _RESTORE
+        ]
+    try:
+        with conn.transaction():
+            rows = conn.execute(
+                "SELECT requirement, added_by_version FROM controller_requirements"
+            ).fetchall()
+    except psycopg.Error as exc:
+        detail = " ".join(str(exc).split())
+        return {}, [f"`controller_requirements` cannot be read ({detail})" + _RESTORE]
+    requirements: dict[str, str | None] = {}
+    malformed = 0
+    for requirement, version in rows:
+        if (
+            not isinstance(requirement, str)
+            or not _REQUIREMENT.fullmatch(requirement)
+            or not (version is None or isinstance(version, str))
+        ):
+            malformed += 1
+            continue
+        requirements[requirement] = version
+    if malformed:
+        return requirements, [
+            f"`controller_requirements` holds {malformed} malformed row(s), so this "
+            "Controller cannot tell which features the database needs" + _RESTORE
+        ]
+    return requirements, []
 
 
 def schema_status(
@@ -288,11 +337,13 @@ def schema_status(
     """
     migrations = load_migrations() if migrations is None else migrations
     initialized, applied = _applied(conn)
-    requirements = _requirements(conn) if initialized else {}
+    requirements, guard_problems = (
+        _requirements(conn, migrations, applied) if initialized else ({}, [])
+    )
     if not conn.autocommit:
         conn.rollback()
     supported = SUPPORTED_REQUIREMENTS if supported is None else supported
-    return SchemaStatus(migrations, applied, initialized, requirements, supported)
+    return SchemaStatus(migrations, applied, initialized, requirements, supported, guard_problems)
 
 
 def _lock(conn: psycopg.Connection, timeout: float) -> None:

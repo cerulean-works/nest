@@ -214,6 +214,53 @@ class GuardTests(PostgresTestCase):
         )
         self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
 
+    def assert_refused(self, message: str) -> None:
+        """Verification, the Controller and `nest-db status` all refuse with `message`."""
+        with connect(self.url) as conn, self.assertRaises(MigrationError) as raised:
+            verify(conn)
+        self.assertIn(message, str(raised.exception))
+        result = self.run_controller()
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(message, result.stderr)
+        self.assertNotIn("Controller listening", result.stderr)
+        status = subprocess.run(
+            [sys.executable, "-m", "nest.db.cli", "status"],
+            env=controller_environment(NEST_DATABASE_URL=self.url),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(status.returncode, 1, status.stderr)
+        self.assertIn(message, status.stderr)
+
+    def test_a_missing_guard_table_refuses_startup(self):
+        # Dropping the table to unblock a rollback must not turn the guard off.
+        with connect(self.url) as conn:
+            conn.execute("DROP TABLE controller_requirements")
+        self.assert_refused(
+            f"`controller_requirements` is missing although migration {GUARD} is applied"
+        )
+
+    def test_an_unreadable_guard_table_refuses_startup(self):
+        with connect(self.url) as conn:
+            conn.execute("ALTER TABLE controller_requirements DROP COLUMN added_by_version")
+        self.assert_refused("`controller_requirements` cannot be read")
+
+    def test_malformed_requirement_rows_refuse_startup(self):
+        with connect(self.url) as conn:
+            conn.execute(
+                "ALTER TABLE controller_requirements "
+                "DROP CONSTRAINT controller_requirements_pkey, "
+                "DROP CONSTRAINT controller_requirements_requirement_check, "
+                "ALTER COLUMN requirement DROP NOT NULL"
+            )
+            conn.execute(
+                "INSERT INTO controller_requirements (requirement) "
+                "VALUES (NULL), ('Not A Name'), ('platform_config_db')"
+            )
+        self.assert_refused("`controller_requirements` holds 2 malformed row(s)")
+
     def test_requirement_names_are_constrained(self):
         for bad in ("", "Transport", "1st", "has space", "x" * 64):
             with (
@@ -240,10 +287,14 @@ class UpgradeTests(PostgresTestCase):
             self.assertEqual(
                 conn.execute("SELECT count(*) FROM controller_requirements").fetchone(), (0,)
             )
-            # Before the table exists, status reads no requirement instead of failing.
+        # Before the guard migration is applied, the missing table is no problem:
+        # only the pending migration is reported, and the older chain is current.
         with connect(self.database()) as conn:
             upgrade(conn, chain[:at])
-            self.assertEqual(schema_status(conn, chain[:at]).requirements, {})
+            pending = schema_status(conn, chain[: at + 1])
+            self.assertEqual((pending.requirements, pending.guard_problems), ({}, []))
+            self.assertEqual([m.label for m in pending.pending], [GUARD])
+            verify(conn, chain[:at])
 
 
 if __name__ == "__main__":

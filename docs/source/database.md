@@ -499,7 +499,9 @@ version refuses to start on the new schema, as for every migration.
 **Rollback.** Nest has no down-migrations. Restore the backup taken before the
 upgrade and deploy the older version. While the table is empty, nothing else is
 lost beyond what was written after the upgrade. Dropping the table by hand instead
-is not supported: the `schema_migrations` row and checksum would no longer match.
+does not unblock anything: once 0044 is applied, a missing, unreadable or malformed
+`controller_requirements` refuses the database like an unsupported requirement
+(see [Controller requirements](#controller-requirements)).
 
 #### 0042: Abandoned admission
 
@@ -947,9 +949,21 @@ can check a rollback target with its own image before you switch to it.
 `nest-db upgrade` is not blocked by an unknown requirement, because upgrading to a
 version that supports it is the fix.
 
+The guard fails closed. Once 0044 is applied, a missing table (for example dropped
+by hand, or lost in an inconsistent restore), a table that cannot be read, or a
+malformed row is reported the same way and the Controller exits with status 3.
+Restore the database from a backup taken with this release or later. A database
+whose 0044 is still pending only reports the pending migration.
+
 To roll back below the version that wrote a requirement, first remove it with the
 command its feature provides, which refuses while data still depends on it, then
-deploy the older version. A Controller that predates the table (before 0044)
+deploy the older version. Only someone with the `nest-db` (schema owner)
+credentials can run that command; never remove a row with a hand-written `DELETE`.
+
+The check runs at startup only. A Controller that is already running when a newer
+one writes a requirement keeps serving, so the feature that writes a requirement's
+first row must first make sure that every serving Controller supports it (#431
+Phase 3). A Controller that predates the table (before 0044)
 cannot read it; it refuses the newer schema anyway, so a rollback below 0044 is a
 backup restore, as for every migration.
 
