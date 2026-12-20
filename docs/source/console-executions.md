@@ -417,9 +417,12 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   `.nest-sweep-<name>.<random>/f`, opens it once and checks it through that
   descriptor, and destroys the bytes through the same descriptor, so a file
   put under any of its names after the check is never what is destroyed. A
+  file with another hard link anywhere is kept (`mismatch linked`), since
+  destroying it would empty that link too, and so is a read-only one. A
   file that does not match is linked back to its name (or, if something took
   that name meanwhile, left in its `.nest-sweep-` directory for an operator).
-  An interrupted sweep is finished or restored by the next one. Each run is
+  An interrupted sweep is finished or restored by the next one; a file whose
+  destruction had begun is never restored. Each run is
   claimed by one Controller at a time (renewed before every deletion and
   checked when the outcome is recorded), and every claim has a newer
   generation: before deleting anything the sweep records it in the attempt
@@ -427,7 +430,8 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   it, and the login node refuses every later step of an older generation. So a
   Controller that paused past its claim deletes nothing once another has taken
   the run over, and replicas never sweep the same run. The sweep needs
-  `flock` (util-linux) on the login node.
+  `flock` (util-linux) on the login node, with locks on the work directory's
+  file system that exclude across login nodes (not Lustre's `localflock`).
   replicas never sweep the same run. A mismatch anywhere keeps every
   remaining file of that run for good (`sweep_refused` in the log); an error
   reaching the store, the database or the login node deletes nothing more and

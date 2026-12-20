@@ -901,6 +901,48 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.assertEqual(self.delete(), "mismatch quarantine-busy")
         self.assertTrue(os.path.exists(self.path) and os.path.exists(f"{quarantine}/f"))
 
+    def test_a_sweep_interrupted_after_destroying_never_restores_an_empty_file(self):
+        real = self.backend._ssh_bounded
+        self.race("nest-sweep-truncated", "exit 1")  # The connection drops here.
+        with self.assertRaises(InfrastructureError):
+            self.delete()
+        self.assertFalse(os.path.exists(self.path))
+        self.backend._ssh_bounded = real
+        self.assertEqual(self.delete(), "deleted")
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(self.quarantines(), [])
+
+    def test_a_sweep_interrupted_before_destroying_is_finished_by_the_next(self):
+        real = self.backend._ssh_bounded
+        self.race("nest-sweep-marked", "exit 1")
+        with self.assertRaises(InfrastructureError):
+            self.delete()
+        self.backend._ssh_bounded = real
+        # Not destroyed yet: checked again, then deleted.
+        self.assertEqual(self.delete(b"the OUTPUT\n"), "mismatch digest")
+        # A marked quarantine is never put back, even when it does not match.
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(len(self.quarantines()), 1)
+        self.assertEqual(self.delete(), "deleted")
+        self.assertEqual(self.quarantines(), [])
+
+    def test_a_file_with_another_hard_link_is_kept(self):
+        elsewhere = os.path.join(self.root, "elsewhere.out")
+        os.link(self.path, elsewhere)
+        self.assertEqual(self.delete(), "mismatch linked")
+        for path in (self.path, elsewhere):
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), b"the output\n")
+        self.assertEqual(self.quarantines(), [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes read-only files")
+    def test_a_read_only_file_is_restored_and_refused(self):
+        os.chmod(self.path, 0o444)
+        self.assertEqual(self.delete(), "mismatch read-only")
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"the output\n")
+        self.assertEqual(self.quarantines(), [])
+
     def fence(self, generation: int) -> str:
         return self.backend.sweep_fence(self.root, "e/attempts/1", generation=generation)
 

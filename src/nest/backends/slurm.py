@@ -2562,20 +2562,24 @@ class SlurmBackend:
            it, `.nest-sweep-<name>.<random>/f` (`mktemp -d`, then a rename into
            it). Anything put at the old name afterwards is not touched.
         3. It opens what it moved, read-write, once, and checks through that
-           descriptor: a regular file, the same size, device, inode and
-           nanosecond times as the moved name before and after hashing, and
-           exactly that size and sha256.
-        4. It destroys the bytes through that descriptor (truncating the inode
-           it hashed, by `/proc/$$/fd/3`), not by any name, so a file swapped in
-           under a name after the check is never what is destroyed. Only then
-           does it remove the emptied name and directory, and only while the name
-           is still that inode.
+           descriptor: a writable regular file, the same size, device, inode,
+           link count and nanosecond times as the moved name before and after
+           hashing, exactly that size and sha256, and no other hard link
+           (`linked`), since destroying the inode empties every link to it.
+        4. It marks the quarantine directory (`t`), then destroys the bytes
+           through that descriptor (truncating the inode it hashed, by
+           `/proc/$$/fd/3`), not by any name, so a file swapped in under a name
+           after the check is never what is destroyed. Only then does it remove
+           the emptied name and directory, and only while the name is still
+           that inode.
 
         On a mismatch it puts the file back with `ln -P`, which never replaces a
         file that took the old name meanwhile (then the file stays in its
         quarantine directory for an operator). A sweep interrupted after step 2
         is finished or restored by the next: one quarantine directory and no
         file at the old name are checked the same way; more than one is refused.
+        A marked quarantine is never restored: its file is removed when it is
+        empty (the destruction finished) and otherwise kept for an operator.
 
         Returns:
             `str`: `deleted`; `missing` when there is no such file (any more);
@@ -2624,26 +2628,39 @@ class SlurmBackend:
             'mv -- "$n" "$qd/f" || exit 1; '
             "else [ $c -eq 0 ] && { echo 'nest-sweep missing'; exit 0; }; "
             "[ $c -eq 1 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
-            'e "$qd/f" || { rmdir -- "$qd" 2>/dev/null; echo \'nest-sweep missing\'; exit 0; }; '
+            'e "$qd/f" || { rm -f -- "$qd/t"; rmdir -- "$qd" 2>/dev/null; '
+            "echo 'nest-sweep missing'; exit 0; }; "
+            # Marked: an earlier sweep verified this file and began destroying
+            # it. Its emptied inode is never put back under the old name.
+            'if test -e "$qd/t" && test -f "$qd/f" && ! test -L "$qd/f" '
+            f'&& ! test -s "$qd/f" && [ {size} -gt 0 ]; then '
+            'rm -f -- "$qd/f" "$qd/t" && rmdir -- "$qd"; '
+            "echo 'nest-sweep deleted'; exit 0; fi; "
             'fi; q="$qd/f"; '
             ": nest-sweep-quarantined; "
-            'k() { ln -P -- "$q" "$n" 2>/dev/null && { rm -f -- "$q"; rmdir -- "$qd"; }; '
+            'k() { ! test -e "$qd/t" && ln -P -- "$q" "$n" 2>/dev/null '
+            '&& { rm -f -- "$q"; rmdir -- "$qd"; }; '
             'echo "nest-sweep mismatch $1"; exit 0; }; '
             '{ test -f "$q" && ! test -L "$q"; } || k not-a-file; '
-            'exec 3<>"$q" 2>/dev/null || k unreadable; '
-            f"b=$(stat -L -c '%s %d:%i %y %z' {fd}) || exit 1; "
-            "o=$(stat -c '%s %d:%i %y %z' -- \"$q\" 2>/dev/null) || k gone; "
+            'test -w "$q" || k read-only; '
+            '{ command exec 3<>"$q"; } 2>/dev/null || k unreadable; '
+            f"b=$(stat -L -c '%s %d:%i %h %y %z' {fd}) || exit 1; "
+            "o=$(stat -c '%s %d:%i %h %y %z' -- \"$q\" 2>/dev/null) || k gone; "
             '[ "$b" = "$o" ] || k changed; '
             "h=$(sha256sum <&3) || exit 1; h=${h%% *}; "
-            "o=$(stat -c '%s %d:%i %y %z' -- \"$q\" 2>/dev/null) || k gone; "
+            "o=$(stat -c '%s %d:%i %h %y %z' -- \"$q\" 2>/dev/null) || k gone; "
             '[ "$b" = "$o" ] || k changed; '
             f'set -- $b; i=$2; [ "$1" = {size} ] && [ "$h" = {sha256} ] || k digest; '
+            '[ "$3" = 1 ] || k linked; '
             ": nest-sweep-verified; "
+            ': > "$qd/t" || exit 1; '
+            ": nest-sweep-marked; "
             f": > {fd} || exit 1; "
+            ": nest-sweep-truncated; "
             f"set -- $(stat -L -c '%s %d:%i' {fd}); "
             '[ "$1" = 0 ] && [ "$2" = "$i" ] || exit 1; '
             '[ "$(stat -c \'%d:%i\' -- "$q" 2>/dev/null)" = "$i" ] '
-            '&& rm -f -- "$q" && rmdir -- "$qd" 2>/dev/null; '
+            '&& rm -f -- "$q" "$qd/t" && rmdir -- "$qd" 2>/dev/null; '
             "echo 'nest-sweep deleted'"
         )
         return self._sweep_answer(command, job_id)
