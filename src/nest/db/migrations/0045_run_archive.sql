@@ -37,9 +37,10 @@
 -- Nothing here expires: the archive is kept forever (maintainer decision 3 on
 -- #431), and no cluster file is deleted by this phase.
 --
--- Additive: no existing row or column changes. Rolling back the Controller below
--- this migration needs nothing; an older Controller ignores these tables. To
--- remove them, drop the four tables (see "Run archive" in the docs).
+-- Additive: no existing row or column changes. To stop archiving, set
+-- NEST_ARCHIVE_BACKEND=none; the tables stay. Running an older Controller means
+-- restoring the pre-upgrade backup, as for every migration (see "0045: Run
+-- archive" in the database docs).
 
 CREATE TABLE run_archive_jobs (
     attempt_id      bigint PRIMARY KEY REFERENCES execution_attempts (id) ON DELETE CASCADE,

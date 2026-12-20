@@ -373,10 +373,10 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   S3-compatible backend comes in a later phase.
 
 Migration `0045_run_archive` adds four tables (`run_archive_jobs`,
-`run_log_excerpts`, `run_artifacts`, `run_log_streams`). They stay empty with
-the archive off. A Controller from before the migration ignores them, so rolling
-the Controller back needs nothing. To remove them, stop every Controller, then
-drop the four tables and delete the archive directory.
+`run_log_excerpts`, `run_artifacts`, `run_log_streams`), empty while the archive
+is off. To stop archiving, set `NEST_ARCHIVE_BACKEND=none` and restart: reads go
+to the cluster only again. See [0045: Run archive](database#0045-run-archive)
+for upgrade and rollback.
 
 The routes behind the page are `GET /api/projects/<id>/executions` (with
 `state`, `created_after`, `created_before`, `mine`, `limit` and `page_token`),

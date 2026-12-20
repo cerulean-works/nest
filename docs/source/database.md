@@ -478,6 +478,7 @@ and a database upgraded release by release end with the same schema.
 | 0040 | `support_access` | **Support access (#335):** `project_memberships.support_expires_at` and `support_reason`, set exactly together on a platform administrator's time-limited support membership (never `owner`, expiry at most seven days after the write, both fixed once written); `project_audit_events.support_expires_at`; `platform_audit_events` events `support_access_granted`, `support_access_role_changed` and `support_access_ended`, and the security audit events `project.support_access.*`, all written by triggers. An expired grant grants nothing from its expiry; every Controller's recovery sweep deletes it. Revoking `platform_admin` deletes the holder's support grants. When an `admin` support grant ends or drops below `admin`, its pending invitations and Invite Links are revoked. Additive: every existing membership keeps NULL |
 | 0041 | `attempt_worker_sbatch_at` | **Worker sbatch time (#352):** nullable `execution_attempts.worker_sbatch_at`, set once when the Controller passes the sbatch fence immediately before the worker's own sbatch (not an environment build's): when submission began, not proof Slurm accepted a job. Additive; existing attempts keep NULL and no time is estimated |
 | 0042 | `abandoned_admission` | **Abandoned admissions are settled (#349):** `executions.error_kind`, `admission_abandoned` only while the execution is `failed` with no attempt (check `executions_error_kind`); `pending` may become `failed` only with it, and a retry back to `active` clears it and records `execution.revived` in the security audit log (triggers `executions_audit_settled` and `executions_audit_revived` record both moves in the same transaction). The 0014 transition and lifecycle functions are replaced to allow exactly this. A partial index on `executions (updated_at) WHERE status = 'pending'`. Changes no existing row: the Controller's recovery sweep settles `pending` executions with no attempt older than `NEST_ADMISSION_ABANDON_AFTER` |
+| 0045 | `run_archive` | **Run archive, Phase 1 (#392, #431):** `run_archive_jobs` (the archiver's queue: one row per final Mode A attempt with a Slurm job, `pending`, `archived` or `failed`), `run_log_excerpts` (at most 64 KiB of each log stream, masked when written), `run_artifacts` (each archived object's key, size, sha256 and `verified_at`: log segments, stream manifests, results, source archives; never `input.pkl`) and `run_log_streams` (each stream's `complete`, `complete_truncated` with its gap, or `incomplete` with a reason). Written only with `NEST_ARCHIVE_BACKEND` set; empty otherwise. Additive: no existing row changes |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -486,6 +487,21 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0045: Run archive
+
+**Upgrade.** `nest-db upgrade` creates four new tables, `run_archive_jobs`,
+`run_log_excerpts`, `run_artifacts` and `run_log_streams`, and their indexes. No
+existing table is locked, and no row is changed. Stop every Controller, back up,
+run `nest-db upgrade` and `nest-db verify`, and start the new version; the
+previous version refuses to start on the new schema. With `NEST_ARCHIVE_BACKEND`
+unset (`none`) the tables stay empty and nothing else changes. See
+[Run archive](console-executions#for-operators-run-archive).
+
+**Rollback.** To stop archiving, set `NEST_ARCHIVE_BACKEND=none` and restart:
+every read goes to the cluster again, and the tables stay as they are. To run
+the older version, restore the backup taken before the upgrade, as for every
+migration. Dropping the tables by hand is not supported.
 
 #### 0042: Abandoned admission
 
