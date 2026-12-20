@@ -209,7 +209,11 @@ export interface ExecutionDetail {
 		read_worker_log: boolean;
 		cancel: boolean;
 		build_log: boolean;
-		/** Why the worker and build log tabs are left out, as their routes refuse: `null` when offered. */
+		/**
+		 * Why the worker log tab, and the build log tab with it unless `build_log`, is left out, as
+		 * the routes refuse: `platform_admin_required`, `scope`, or `role` (the worker log of a run
+		 * from before separate output holds its output too). `null` when offered.
+		 */
 		platform_logs_refused: string | null;
 	};
 	output: {

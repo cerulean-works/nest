@@ -276,6 +276,16 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
     context.abort(status or exc.status, _status_details(details))
 
 
+def _holds_output(attempt) -> bool:
+    """Whether an attempt's worker log also holds the function's output: it has a
+    Slurm job and its worker predates protocol 5 (#287)."""
+    return (
+        attempt is not None
+        and attempt.slurm_job_id is not None
+        and not separates_output(attempt.worker_protocol)
+    )
+
+
 def _abort_denied(context, exc: AccessDeniedError | ServiceDeniedError, what: str):
     """
     Aborts a refused RPC without revealing what the caller may not see: a Project
@@ -2152,9 +2162,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         execution_id: str,
         *,
         audited: dict[str, object] | None = None,
+        holds_output: bool = False,
     ) -> dict:
         """
         Checks a read of an execution's worker job log (#287); returns its record.
+        With `holds_output` (an attempt from before separate output), the caller
+        also needs the output's permission (`PERMISSION_DENIED` `role`).
         An active `platform_admin` with any role in the execution's Project reads
         it (#430, [`authz.ExecutionAccess.authorize_platform_log`]); anyone else
         who may open the execution is `PERMISSION_DENIED`
@@ -2180,7 +2193,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             nonlocal record
             record = admission.registry.execution_owner(execution_id)
             access.authorize_platform_log(
-                user, record, execution_id, read="worker_log", audited=audited
+                user,
+                record,
+                execution_id,
+                read="worker_log",
+                audited=audited,
+                holds_output=holds_output,
             )
 
         try:
@@ -2958,8 +2976,13 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         }
         if rank is not None:
             audited["rank"] = rank
+        # The worker log of an attempt from before separate output holds the
+        # function's output too, so it also needs the output's permission (#430).
+        holds_output = stream == "worker" and _holds_output(attempt)
         if stream == "worker":
-            record = self._authorize_worker_log(context, principal, execution_id, audited=audited)
+            record = self._authorize_worker_log(
+                context, principal, execution_id, audited=audited, holds_output=holds_output
+            )
         else:
             record = self._authorize_execution(
                 context, principal, Action.RUN_READ, execution_id, audited=audited, output=True
@@ -2969,6 +2992,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         state = self._observed_status(context, record, exit_code=False)
         _, attempt = self._latest(context, record)
         refuse_inoperable(attempt)  # It may have got its Slurm job meanwhile.
+        if stream == "worker" and not holds_output and _holds_output(attempt):
+            self._authorize_worker_log(context, principal, execution_id, holds_output=True)
         job_id = attempt.slurm_job_id if attempt is not None else None
         answer = execution_pb2.ExecutionLog(
             execution_id=execution_id,

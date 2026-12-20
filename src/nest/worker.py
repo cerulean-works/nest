@@ -205,8 +205,15 @@ def main() -> int:
         with outcome.publish(output_path) as f:
             cloudpickle.dump(result, f)
 
-    except Exception as exc:
-        logger.exception("User function failed job_dir=%s", input_path.parent)
+    except Exception as exc:  # noqa: BLE001 - any failure becomes the error record
+        # Only the type: the worker log is not the function's output, and a
+        # platform administrator may read it without reading the output (#430).
+        # The message and traceback go to the error record and the output.
+        logger.error(
+            "User function failed job_dir=%s error_type=%s",
+            input_path.parent,
+            outcome.error_type_of(exc),
+        )
         _write_error(output_path, exc, source_dir)
         return _raised_status()
 
@@ -550,8 +557,8 @@ def _write_error(output_path: Path, exc: BaseException, source_dir: Path | None 
     Writes the remote error record for `exc`, with its traceback as its user sees
     it ([`user_output.format_exception`]: without the worker's frames or host
     paths), as the result, then the `raised` outcome sidecar. A rank of a
-    distributed call names itself in the message. The worker log keeps the
-    complete traceback.
+    distributed call names itself in the message. The worker log names only
+    the exception's type (#430).
     """
     error = {
         "__nest_remote_error_v1__": True,

@@ -371,12 +371,16 @@ class ExecutionConsole:
         execution_id: str,
         stream: str,
         audited: dict[str, object] | None = None,
+        *,
+        holds_output: bool = False,
     ):
         """
         The execution's record once reading `stream` is allowed: `output` needs
         `artifact.read_sensitive` (its submitter, an Owner or an Admin; `403`
         `role` otherwise); `worker` and `build` need an active `platform_admin`
-        with any Project role (`403 platform_admin_required` otherwise, #430).
+        with any Project role (`403 platform_admin_required` otherwise, #430),
+        and the output's own permission too when `holds_output` (the worker log
+        of an attempt from before separate output; `403 role` otherwise).
         """
         if stream == "output":
             return self._record(
@@ -389,6 +393,7 @@ class ExecutionConsole:
             execution_id,
             read="worker_log" if stream == "worker" else "build_log",
             audited=audited,
+            holds_output=holds_output,
         )
         assert record is not None
         return record
@@ -437,8 +442,11 @@ class ExecutionConsole:
             if read_worker_log
             else (session.reason if not session else "platform_admin_required")
         )
-        cancel = bool(decide(who, role, Action.RUN_CANCEL, target)) and not status.terminal
         build_log = read_worker_log and execution.kind == "execution"
+        if read_worker_log and not read_output and _holds_output(latest):
+            # Its worker log holds its output too (#430): the build log stays offered.
+            read_worker_log, platform_logs_refused = False, "role"
+        cancel = bool(decide(who, role, Action.RUN_CANCEL, target)) and not status.terminal
         owners = bool(session_allows(who, Action.MEMBER_LIST))
         name = self._owner_name(execution) if owners else None
         services = (
@@ -559,6 +567,9 @@ class ExecutionConsole:
             rank = rank or 0
         elif rank is not None:
             raise ValueError("rank applies to the output of a distributed call only")
+        # The worker log of an attempt from before separate output holds the
+        # function's output too, so it also needs the output's permission (#430).
+        holds_output = stream == "worker" and _holds_output(attempt)
         # Recorded before anything is read, and refused when it cannot be.
         # Authorizing again also covers access revoked meanwhile.
         audited: dict[str, object] = {
@@ -569,10 +580,15 @@ class ExecutionConsole:
         }
         if rank is not None:
             audited["rank"] = rank
-        record = self._log_record(who, project_id, execution_id, stream, audited)
+        record = self._log_record(
+            who, project_id, execution_id, stream, audited, holds_output=holds_output
+        )
         state = observed_status(admission, record, exit_code=False)
         _, attempt = latest_attempt(admission, record)
         self._refuse_inoperable(admission, attempt)
+        if stream == "worker" and not holds_output and _holds_output(attempt):
+            # It got its Slurm job meanwhile.
+            self._log_record(who, project_id, execution_id, stream, holds_output=True)
         job_id = attempt.slurm_job_id if attempt is not None else None
 
         def shown(status: str, text: str = "", offset: int = 0, size: int = 0) -> LogView:
@@ -836,6 +852,16 @@ def _ci_run(cursor: Any, execution: Execution) -> dict[str, Any] | None:
             execution.created_at,
         ),
     ).fetchone()
+
+
+def _holds_output(attempt: Attempt | None) -> bool:
+    """Whether an attempt's worker log also holds the function's output: it has a
+    Slurm job and its worker predates [`outcome.USER_OUTPUT_PROTOCOL`]."""
+    return (
+        attempt is not None
+        and attempt.slurm_job_id is not None
+        and not separates_output(attempt.worker_protocol)
+    )
 
 
 def _build_log_view(

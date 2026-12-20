@@ -162,7 +162,9 @@ def test_remote_user_error_preserves_error_and_logs_traceback(controller, caplog
     assert "Remote execution failed elapsed_ms=" in caplog.text
     output = capfd.readouterr().err
     assert "User function failed" in output
-    assert "Traceback (most recent call last)" in output
+    assert "error_type=builtins.ValueError" in output
+    # The job log is the worker log: no message or traceback of the function's (#430).
+    assert "worker failure marker" not in output
     request_id = next(r.request_id for r in caplog.records if r.name == "nest.client")
     assert "request_id=" + request_id in output
 
@@ -207,6 +209,8 @@ def test_isolated_user_interpreter_uses_bootstrap_and_request_id(tmp_path, faile
         assert value["__nest_remote_error_v1__"] is True
         assert value["type"] == "builtins.RuntimeError"
         assert "User function failed" in result.stderr
+        assert "error_type=builtins.RuntimeError" in result.stderr
+        assert "isolated failure marker" not in result.stderr
     else:
         assert value == 42
     assert "nest.user_runner" in result.stderr

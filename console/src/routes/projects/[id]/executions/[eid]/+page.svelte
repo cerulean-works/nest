@@ -90,6 +90,8 @@
 	function platformLogsNote(reason: string): string {
 		if (reason === 'platform_admin_required')
 			return 'The Worker log and Environment build log need the Platform administrator role, with a role in this Project or support access.';
+		if (reason === 'role')
+			return 'This run’s Worker log also holds its output (it ran before worker protocol 5), which is visible to the submitter and Project admins.';
 		if (reason === 'scope')
 			return 'The Worker log and Environment build log need a session that may read sensitive logs; this one may not.';
 		return 'The Worker log and Environment build log aren’t available to this session.';

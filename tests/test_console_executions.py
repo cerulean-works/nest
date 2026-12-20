@@ -43,6 +43,7 @@ from nest.auth import (
     start_auth_service,
 )
 from nest.auth.executions_api import LOG_VIEW_BYTES
+from nest.authz import AccessDeniedError
 from nest.authz.ci_access import CIAccessService, CIAccessSettings
 from nest.backends.slurm import SlurmBackend
 from nest.config import WorkloadIdentityConfig, load_controller_config
@@ -892,6 +893,20 @@ class LogTests(_ConsoleExecutionsBase):
             (code, answer), (403, {"error": "forbidden", "reason": "platform_admin_required"})
         )
         self.assertEqual(len(self.console_reads()), 2)
+        # A platform admin whose account is no longer active reads nothing, whatever
+        # their session: the role is read with the User's status on every check.
+        self.make_admin(self.admin)
+        record = self.admission.registry.execution_owner(execution_id)
+        self.access.authorize_platform_log(
+            browser(self.admin), record, execution_id, read="worker_log"
+        )
+        self.sql(
+            "UPDATE users SET status = 'disabled', disabled_at = now() WHERE id = %s", self.admin
+        )
+        with self.assertRaises(AccessDeniedError):
+            self.access.authorize_platform_log(
+                browser(self.admin), record, execution_id, read="worker_log"
+            )
 
     def test_registered_secrets_are_masked_in_the_worker_log(self):
         canary = "nest-canary-" + secrets.token_hex(12)
@@ -931,6 +946,30 @@ class LogTests(_ConsoleExecutionsBase):
         self.make_admin()
         log = self.ok("GET", self.path(execution_id, "/logs?stream=worker"), self.member)
         self.assertEqual(log["text"], "old output\n")
+        # That worker log holds the output, so a platform admin who may not read
+        # the output doesn't read it either (#430): `role`, and the tab says why.
+        self.make_admin(self.viewer)
+        code, answer = self.api("GET", self.path(execution_id, "/logs?stream=worker"), self.viewer)
+        self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
+        permissions = self.ok("GET", self.path(execution_id), self.viewer)["permissions"]
+        self.assertEqual(
+            (
+                permissions["read_worker_log"],
+                permissions["build_log"],
+                permissions["platform_logs_refused"],
+            ),
+            (False, True, "role"),
+        )
+        self.ok("GET", self.path(execution_id, "/build-log"), self.viewer)
+        [denied] = self.sql(
+            "SELECT reason, details FROM security_audit_events WHERE outcome = 'denied' "
+            "AND event = 'artifact.read_sensitive' AND actor_user_id = %s",
+            self.viewer,
+        )
+        self.assertEqual(
+            (denied["reason"], denied["details"]["read"], denied["details"]["holds_output"]),
+            ("role", "worker_log", True),
+        )
 
     def test_registered_secrets_are_masked(self):
         canary = "nest-canary-" + secrets.token_hex(12)

@@ -18,7 +18,7 @@ the API. The server decides on every route, using the Controller's own checks:
 | --- | --- | --- | --- | --- | --- |
 | List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name | every run | every run | every run | every run | never refused |
 | Read a run's **Output** (stdout and stderr), result and error text (`artifact.read_sensitive`) | every run | every run | own runs | no | `403`, `role` |
-| Read the **Worker log** and **Environment build log** (active Platform administrators only) | every run | every run | every run | every run | `403`, `platform_admin_required` |
+| Read the **Worker log** and **Environment build log** (active Platform administrators only) | every run | every run | every run | every run | `403`, `platform_admin_required`; `role` for a run before worker protocol 5 |
 | Cancel a run (`run.cancel`) | own runs | own runs | own runs | no | `403`, `role` or `not_own_run` |
 
 Without a role in the Project, every row is refused with `404 not_found`,
@@ -48,8 +48,14 @@ administrator may (the Worker log and the Environment build log).
   or not they may read the run's Output. A Platform administrator who is a
   Member sees both tabs on another member's run, and the Output still says it is
   visible to the submitter and Project admins. Everyone else is refused with
-  `403 forbidden` (`platform_admin_required`). The worker log of a run before
-  worker protocol 5 also holds the function's output (see below).
+  `403 forbidden` (`platform_admin_required`).
+- The Worker log never gives away the Output. A run before worker protocol 5
+  keeps its output in the worker log, so its Worker log also needs permission
+  to read the Output (`403 forbidden`, `role`); the page says why the tab is
+  missing, and the Environment build log stays offered. A function that raises
+  leaves only its exception's type in the worker log (`User function failed
+  ... error_type=...`); the message and traceback go to the Output and the
+  result.
 - Someone who isn't a member of the Project gets "not available" for its runs,
   exactly as for a run that doesn't exist (`404`). That includes a Platform
   administrator: being one carries no Project permission, so Platform
@@ -230,7 +236,7 @@ When no log can be shown, the page says why:
 | The Slurm job left no log file | The run ended and its output file doesn't exist: the job never wrote one (for example, cancelled while queued), or it was removed since (see below) |
 | The HPC login node couldn't be reached | The Controller couldn't read it now; nothing is guessed. Try again |
 | A batch job writes its output wherever its own script says | Batch jobs have no worker log |
-| This run started before Nest kept a function's output apart | Its worker is protocol 4 or earlier, before protocol 5: the output is only in the worker log, which only Platform administrators see |
+| This run started before Nest kept a function's output apart | Its worker is protocol 4 or earlier, before protocol 5: the output is only in the worker log, which only Platform administrators who may also read the Output see |
 
 ## For operators: Slurm accounting
 

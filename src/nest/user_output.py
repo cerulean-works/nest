@@ -16,7 +16,7 @@ extensions and child processes the function starts is captured too.
 An exception the function raises is shown to its user (in this file and in the
 remote error record the SDK raises) by [`user_output.format_exception`]: without
 the worker's own frames and with no path of the HPC host (#327). The worker log
-keeps the complete traceback.
+names only its type, never its message or traceback (#430).
 
 This module needs only the standard library: `user_runner.py` loads it from the
 bootstrap directory inside the user's own interpreter.

@@ -84,8 +84,15 @@ def _execute(input_path, output_path, cloudpickle, outcome, logger, user_output)
         with outcome.publish(output_path) as f:
             cloudpickle.dump(result, f)
 
-    except Exception as exc:
-        logger.exception("User function failed job_dir=%s", input_path.parent)
+    except Exception as exc:  # noqa: BLE001 - any failure becomes the error record
+        # Only the type: the worker log is not the function's output, and a
+        # platform administrator may read it without reading the output (#430).
+        # The message and traceback go to the error record and the output.
+        logger.error(
+            "User function failed job_dir=%s error_type=%s",
+            input_path.parent,
+            outcome.error_type_of(exc),
+        )
         rank = (
             f"rank {os.environ.get('RANK')} of {os.environ.get('WORLD_SIZE')}: "
             if outcome.distributed()

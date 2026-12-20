@@ -375,6 +375,7 @@ class ExecutionAccess:
         *,
         read: str,
         audited: Mapping[str, object] | None = None,
+        holds_output: bool = False,
     ) -> JobAccess:
         """
         Checks a read reserved for Platform administrators: an execution's whole
@@ -399,10 +400,16 @@ class ExecutionAccess:
                 caller's Project role would also have allowed the run's output
                 (`platform_admin_only` is `true` when only the platform role
                 allowed this read).
+            holds_output (`bool`, *optional*): The log also holds the run's output:
+                the worker log of an attempt whose worker predates
+                [`outcome.USER_OUTPUT_PROTOCOL`]. Then the caller also needs
+                `artifact.read_sensitive`, as for the output itself (`role`
+                otherwise, recorded with `read`).
 
         Raises:
-            [`authz.AccessDeniedError`]: Not found, the session's reason, or
-                `platform_admin_required`.
+            [`authz.AccessDeniedError`]: Not found, the session's reason,
+                `platform_admin_required`, or `role` for a log that holds the
+                output.
             [`errors.DatabaseUnavailableError`]: If the role cannot be read, or a
                 required record cannot be written.
         """
@@ -430,6 +437,17 @@ class ExecutionAccess:
                 details,
             )
             raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
+        by_role = self.reads_output(principal, access.record)
+        if holds_output and not by_role:
+            decision = Decision(False, "role")
+            self.authorizer.denied(
+                principal,
+                str(Action.ARTIFACT_READ_SENSITIVE),
+                project_id,
+                decision.reason,
+                {**details, "holds_output": True},
+            )
+            raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
         if audited is not None:
             self._record(
                 Action.RUN_READ,
@@ -440,7 +458,7 @@ class ExecutionAccess:
                 details={
                     **ident,
                     **audited,
-                    "platform_admin_only": not self.reads_output(principal, access.record),
+                    "platform_admin_only": not by_role,
                 },
                 required=True,
             )

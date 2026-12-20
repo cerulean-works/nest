@@ -389,6 +389,29 @@ class LogTests(_LogBase):
         self.assertEqual(self.reads(), [])
         self.make_admin()
         self.assertIn(b"old run output", self.worker_log(execution_id).data)
+        # It holds the output, so a platform admin who is a viewer may not read it (#430).
+        viewer = self.identities.create_user(display_name="viewer").id
+        self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
+        self.make_admin(viewer)
+        refused = self.refused(lambda: self.worker_log(execution_id, token=self.token(viewer)))
+        self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertIn("role", refused.details())
+        self.assertNotIn("platform_admin_required", refused.details())
+
+    def test_a_raising_function_leaves_no_message_in_the_worker_log(self):
+        def fails():
+            raise ValueError("secret-ish detail 9b2e")
+
+        execution_id, _ = self.finished(fails)
+        viewer = self.identities.create_user(display_name="viewer").id
+        self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
+        self.make_admin(viewer)
+        # A platform admin who is a viewer reads the worker log (#430): the failure's
+        # type is there, its message and traceback only in the output and the result.
+        worker = self.worker_log(execution_id, token=self.token(viewer)).data
+        self.assertIn(b"error_type=builtins.ValueError", worker)
+        self.assertNotIn(b"secret-ish detail 9b2e", worker)
+        self.assertIn(b"secret-ish detail 9b2e", self.log(execution_id).data)
 
     def test_a_distributed_call_has_one_output_per_rank(self):
         def rank():
