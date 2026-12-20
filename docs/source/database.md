@@ -478,6 +478,7 @@ and a database upgraded release by release end with the same schema.
 | 0040 | `support_access` | **Support access (#335):** `project_memberships.support_expires_at` and `support_reason`, set exactly together on a platform administrator's time-limited support membership (never `owner`, expiry at most seven days after the write, both fixed once written); `project_audit_events.support_expires_at`; `platform_audit_events` events `support_access_granted`, `support_access_role_changed` and `support_access_ended`, and the security audit events `project.support_access.*`, all written by triggers. An expired grant grants nothing from its expiry; every Controller's recovery sweep deletes it. Revoking `platform_admin` deletes the holder's support grants. When an `admin` support grant ends or drops below `admin`, its pending invitations and Invite Links are revoked. Additive: every existing membership keeps NULL |
 | 0041 | `attempt_worker_sbatch_at` | **Worker sbatch time (#352):** nullable `execution_attempts.worker_sbatch_at`, set once when the Controller passes the sbatch fence immediately before the worker's own sbatch (not an environment build's): when submission began, not proof Slurm accepted a job. Additive; existing attempts keep NULL and no time is estimated |
 | 0042 | `abandoned_admission` | **Abandoned admissions are settled (#349):** `executions.error_kind`, `admission_abandoned` only while the execution is `failed` with no attempt (check `executions_error_kind`); `pending` may become `failed` only with it, and a retry back to `active` clears it and records `execution.revived` in the security audit log (triggers `executions_audit_settled` and `executions_audit_revived` record both moves in the same transaction). The 0014 transition and lifecycle functions are replaced to allow exactly this. A partial index on `executions (updated_at) WHERE status = 'pending'`. Changes no existing row: the Controller's recovery sweep settles `pending` executions with no attempt older than `NEST_ADMISSION_ABANDON_AFTER` |
+| 0044 | `controller_requirements` | **Forward guard (#431):** `controller_requirements`, the features this database needs from every Controller that serves it (see [Controller requirements](#controller-requirements)). Created empty; nothing in this release writes it. Additive |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -486,6 +487,21 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0044: Controller requirements
+
+**Upgrade.** `nest-db upgrade` creates the empty table `controller_requirements`
+(`requirement`, `added_at`, `added_by_version`). No existing row changes and no
+row is written, so the Controller behaves exactly as before. Back up, run
+`nest-db upgrade` and `nest-db verify`, and start the new version; the previous
+version refuses to start on the new schema, as for every migration.
+
+**Rollback.** Nest has no down-migrations. Restore the backup taken before the
+upgrade and deploy the older version. While the table is empty, nothing else is
+lost beyond what was written after the upgrade. Dropping the table by hand instead
+does not unblock anything: once 0044 is applied, a missing, unreadable or malformed
+`controller_requirements` refuses the database like an unsupported requirement
+(see [Controller requirements](#controller-requirements)).
 
 #### 0042: Abandoned admission
 
@@ -906,6 +922,50 @@ Controller image it is on the `PATH`; from a checkout use `uv run nest-db`.
 | 1 | The schema is not current (pending, modified or unknown migrations), or a migration failed. |
 | 2 | Invalid configuration, such as an unset `NEST_DATABASE_URL`. |
 | 3 | The database is unreachable or rejected the connection. |
+
+### Controller requirements
+
+`controller_requirements` is the forward guard. Each row names a feature the
+database needs from every Controller that serves it, for example
+`platform_config_db` or `transport_agent` (see the
+[Nest agent design](nest-agent-design#rollback)). The feature writes its row in the
+same transaction as the first data that depends on it, with the Nest version that
+wrote it. This release supports no requirement and writes none.
+
+A Controller reads the table at startup, together with the schema check. If a row
+names a requirement its build does not support, it logs the requirement and exits
+with status 3 instead of serving:
+
+```text
+The database requires `transport_agent` (written by Nest 0.3.0), which this Nest
+version does not support; deploy a Nest version that supports it (0.3.0 or later).
+Rolling back below it is not supported while it is listed: see "Controller
+requirements" in the database docs
+```
+
+`nest-db verify` and `nest-db status` report the same problem and exit 1, so you
+can check a rollback target with its own image before you switch to it.
+`nest-db status` lists each requirement as `required` (supported) or `UNKNOWN`.
+`nest-db upgrade` is not blocked by an unknown requirement, because upgrading to a
+version that supports it is the fix.
+
+The guard fails closed. Once 0044 is applied, a missing table (for example dropped
+by hand, or lost in an inconsistent restore), a table that cannot be read, or a
+malformed row is reported the same way and the Controller exits with status 3.
+Restore the database from a backup taken with this release or later. A database
+whose 0044 is still pending only reports the pending migration.
+
+To roll back below the version that wrote a requirement, first remove it with the
+command its feature provides, which refuses while data still depends on it, then
+deploy the older version. Only someone with the `nest-db` (schema owner)
+credentials can run that command; never remove a row with a hand-written `DELETE`.
+
+The check runs at startup only. A Controller that is already running when a newer
+one writes a requirement keeps serving, so the feature that writes a requirement's
+first row must first make sure that every serving Controller supports it (#431
+Phase 3). A Controller that predates the table (before 0044)
+cannot read it; it refuses the newer schema anyway, so a rollback below 0044 is a
+backup restore, as for every migration.
 
 ### Deploy or upgrade Nest
 

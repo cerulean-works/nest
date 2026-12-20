@@ -1525,6 +1525,9 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"{state:8} {migration.label}")
                 for unknown in status.unknown:
                     print(f"{'UNKNOWN':8} {unknown.version:04d}_{unknown.name}")
+                for requirement in sorted(status.requirements):
+                    state = "required" if requirement in status.supported else "UNKNOWN"
+                    print(f"{state:8} requirement {requirement}")
             for problem in status.problems:
                 print(problem, file=sys.stderr)
             if status.ok and args.command == "verify":
