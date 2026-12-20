@@ -1444,6 +1444,10 @@ class RunSweeper:
         )
         if fenced == "fenced":
             raise LeaseLost("A newer sweep fenced this attempt")
+        if fenced == "mismatch fence":
+            # The fence cannot be read or trusted, so an older claim's command is
+            # not positively fenced out: settle nothing, try again later.
+            raise ArchiveError("attempt directory fence is unusable, try again")
         if fenced.startswith("mismatch"):
             raise SweepRefused(f"attempt directory {fenced}")
         for copy in self.index.sweep_copies(job.attempt_id):
@@ -1472,6 +1476,8 @@ class RunSweeper:
                 swept += copy.size
             elif outcome == "fenced":
                 raise LeaseLost("A newer sweep fenced this attempt")
+            elif outcome == "mismatch fence":
+                raise ArchiveError(f"{label}: attempt directory fence is unusable, try again")
             elif outcome in ("mismatch unreadable", "mismatch gone"):
                 # It could not be opened or vanished: nothing says it is another
                 # file, so try again later rather than refuse.

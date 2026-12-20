@@ -577,7 +577,7 @@ class SweeperTests(unittest.TestCase):
 
     def test_a_file_that_vanished_or_was_unreadable_is_retried_not_refused(self):
         e = "a" * 32
-        for answer in ("mismatch gone", "mismatch unreadable"):
+        for answer in ("mismatch gone", "mismatch unreadable", "mismatch fence"):
             with self.subTest(answer=answer):
                 backend = _SweepBackend({f"{e}/attempts/1/user.out": answer})
                 index = _SweepIndex([_job()], {1: [self.log("output", b"output\n")]})
@@ -642,7 +642,9 @@ class SweeperTests(unittest.TestCase):
         e = "a" * 32
         for answer, recorded in (
             ("fenced", {}),  # A newer claim fenced it: this one is lost.
-            ("mismatch fence", {1: (0, "attempt directory mismatch fence")}),
+            # An unusable fence fences nothing out: retried, never settled.
+            ("mismatch fence", {}),
+            ("mismatch path", {1: (0, "attempt directory mismatch path")}),
         ):
             with self.subTest(answer=answer):
                 index = _SweepIndex([_job(sweep_generation=4)], {1: copies})
@@ -834,6 +836,14 @@ class DeleteVerifiedFileTests(unittest.TestCase):
             self.assertEqual(f.read(), b"")
         with open(os.path.join(kept, "f"), "rb") as f:
             self.assertEqual(f.read(), b"UNVERIFIED")
+
+    def test_a_restore_never_enters_a_directory_that_took_the_old_name(self):
+        self.race("nest-sweep-quarantined", f"mkdir {self.path}")
+        self.assertEqual(self.delete(b"the OUTPUT\n"), "mismatch digest")
+        self.assertEqual(os.listdir(self.path), [])
+        (quarantine,) = self.quarantines()
+        with open(os.path.join(self.attempt, quarantine, "f"), "rb") as f:
+            self.assertEqual(f.read(), b"the output\n")
 
     def test_a_restore_never_replaces_a_file_that_took_the_old_name(self):
         self.race("nest-sweep-quarantined", f"printf newer > {self.path}")

@@ -432,6 +432,10 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   the run over, and replicas never sweep the same run. The sweep needs
   `flock` (util-linux) on the login node, with locks on the work directory's
   file system that exclude across login nodes (not Lustre's `localflock`).
+  An unreadable fence is retried, never settled as a refusal. The fence, lock
+  and quarantine guard against Nest's own Controllers acting late; they do not
+  defend against processes running as the HPC identity, which in Mode A can
+  already change or delete any run file.
   replicas never sweep the same run. A mismatch anywhere keeps every
   remaining file of that run for good (`sweep_refused` in the log); an error
   reaching the store, the database or the login node deletes nothing more and

@@ -2573,13 +2573,18 @@ class SlurmBackend:
            the emptied name and directory, and only while the name is still
            that inode.
 
-        On a mismatch it puts the file back with `ln -P`, which never replaces a
-        file that took the old name meanwhile (then the file stays in its
-        quarantine directory for an operator). A sweep interrupted after step 2
+        On a mismatch it puts the file back with `ln -P -T`, which never replaces
+        a file or enters a directory that took the old name meanwhile (then the
+        file stays in its quarantine directory for an operator). A sweep interrupted after step 2
         is finished or restored by the next: one quarantine directory and no
         file at the old name are checked the same way; more than one is refused.
         A marked quarantine is never restored: its file is removed when it is
         empty (the destruction finished) and otherwise kept for an operator.
+
+        The fence, lock and quarantine guard against Nest's own Controllers
+        acting late (a paused or partitioned sweeper, an interrupted command).
+        They are not a defence against processes running as the HPC identity,
+        which in Mode A can already change or delete any run file.
 
         Returns:
             `str`: `deleted`; `missing` when there is no such file (any more);
@@ -2638,7 +2643,7 @@ class SlurmBackend:
             "echo 'nest-sweep deleted'; exit 0; fi; "
             'fi; q="$qd/f"; '
             ": nest-sweep-quarantined; "
-            'k() { ! test -e "$qd/t" && ln -P -- "$q" "$n" 2>/dev/null '
+            'k() { ! test -e "$qd/t" && ln -P -T -- "$q" "$n" 2>/dev/null '
             '&& { rm -f -- "$q"; rmdir -- "$qd"; }; '
             'echo "nest-sweep mismatch $1"; exit 0; }; '
             '{ test -f "$q" && ! test -L "$q"; } || k not-a-file; '
