@@ -20,6 +20,7 @@ from uuid import uuid4
 
 import cloudpickle
 import grpc
+from test_detached import payload
 from test_execution_logs import _LogBase, chatty, say
 from test_registry_admission import browser
 
@@ -28,6 +29,7 @@ from nest.archive import ArchiveError, ArchiveReader, LocalArchiveStore, RunArch
 from nest.auth.executions_api import ExecutionConsole
 from nest.authz import AccessDeniedError, Principal
 from nest.db.archive import ArchiveConflict, ArchivedObject, ArchiveIndex, LeaseLost
+from nest.proto import execution_pb2
 
 
 class _ArchiveBase(_LogBase):
@@ -270,6 +272,64 @@ class ProvenanceTests(_ArchiveBase):
         self.assertEqual(refused.code(), grpc.StatusCode.UNAVAILABLE)
         self.assertIn("archive_unavailable", refused.details())
 
+    def submit_env(self, name, token=None, project=None) -> str:
+        """A finished execution that built its own environment (`name` sets it apart)."""
+        request = execution_pb2.ExecuteRequest(payload=payload(say(f"{name} run")))
+        request.environment.CopyFrom(
+            execution_pb2.EnvironmentFiles(
+                pyproject_toml=(
+                    f'[project]\nname = "{name}"\nversion = "0"\nrequires-python = ">=3.10"\n'
+                ).encode(),
+                uv_lock=b"version = 1\n",
+            )
+        )
+        status = self.stub.SubmitExecution(
+            request,
+            timeout=30,
+            metadata=self.metadata(token, project=project, x_nest_idempotency_key=uuid4().hex),
+        )
+        self.idle()
+        self.get(status.execution_id, token=token)
+        return status.execution_id
+
+    def build_of(self, execution_id) -> dict:
+        [row] = self.sql(
+            "SELECT b.slurm_job_id, b.environment_id FROM attempt_environment_builds b "
+            "JOIN execution_attempts a ON a.id = b.attempt_id WHERE a.execution_id = %s",
+            execution_id,
+        )
+        return row
+
+    def test_a_reused_build_job_id_from_another_project_is_refused(self):
+        first = self.submit_env("alpha")
+        build = self.build_of(first)
+        self.assertIsNotNone(build["slurm_job_id"])
+        # Slurm hands the build's job ID to another Project's build of another
+        # environment, whose build log replaces this one under the same name.
+        (self.hpc.state / "next-job-id").write_text(str(build["slurm_job_id"]))
+        second = self.submit_env("beta", token=self.token_outsider, project=self.other)
+        reused = self.build_of(second)
+        self.assertEqual(reused["slurm_job_id"], build["slurm_job_id"])
+        self.assertNotEqual(reused["environment_id"], build["environment_id"])
+        build_log = self.hpc.base / f"env-{build['slurm_job_id']}.out"
+        build_log.write_bytes(b"beta's private build log\n")
+        self.assertEqual(self.archiver().archive(), 2)
+        rows = self.sql("SELECT state, reason FROM run_log_streams WHERE stream = 'build'")
+        self.assertEqual(
+            [(r["state"], r["reason"]) for r in rows], [("incomplete", "provenance_mismatch")] * 2
+        )
+        self.assertEqual([o for o in self.objects() if o["object_key"].startswith("builds/")], [])
+        self.assertFalse(self.sql("SELECT 1 FROM run_log_excerpts WHERE stream = 'build'"))
+        self.assertEqual([j["status"] for j in self.archive_jobs()], ["failed", "failed"])
+        # A platform admin's read of it from the archive answers archive_unavailable.
+        self.enable()
+        build_log.unlink()
+        self.make_admin()
+        console = ExecutionConsole(self.access, self.admission, None)
+        admin = Principal(self.member, "cli", frozenset({"jobs:run"}))
+        with self.assertRaises(ArchiveError):
+            console.build_log(admin, self.project, first, limit=4096)
+
     def test_a_worker_log_written_outside_its_jobs_time_is_refused(self):
         _, done = self.finished(say("old log"))
         stale = time.time() - 10 * 86400  # Before the job was submitted.
@@ -350,12 +410,29 @@ class ResultFallbackTests(_ArchiveBase):
         refused = self.refused(lambda: self.result(execution_id))
         self.assertEqual(refused.code(), grpc.StatusCode.UNAVAILABLE)
         self.assertIn("archive_unavailable", refused.details())
-        # Access revoked since: refused before anything is read or recorded.
-        reads = len(self.audited_reads())
-        self.projects.remove_member(browser(self.owner), self.project, self.member)
-        refused = self.refused(lambda: self.result(execution_id))
+
+    def test_access_revoked_before_the_fallback_is_refused_before_the_archive_is_read(self):
+        execution_id, _ = self.archived()
+        self.enable()
+        self.result_path(execution_id).unlink()
+        backend = self.admission.backend
+        probe = backend.read_artifact_window
+
+        def revoke_then_probe(*args, **kw):
+            # Revoked after GetExecutionResult's first check, before the fallback's.
+            self.projects.remove_member(browser(self.owner), self.project, self.member)
+            return probe(*args, **kw)
+
+        with (
+            mock.patch.object(backend, "read_artifact_window", side_effect=revoke_then_probe),
+            mock.patch.object(self.store, "get_range", wraps=self.store.get_range) as read,
+        ):
+            refused = self.refused(lambda: self.result(execution_id))
         self.assertEqual(refused.code(), grpc.StatusCode.NOT_FOUND)
-        self.assertEqual(len(self.audited_reads()), reads)
+        read.assert_not_called()
+        self.assertEqual(
+            [r for r in self.audited_reads() if r["details"].get("source") == "archive"], []
+        )
 
 
 class FallbackReadTests(_ArchiveBase):
