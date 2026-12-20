@@ -1236,6 +1236,15 @@ def _print_status(status) -> None:
     print(f"  evidence:   {status.evidence}")
 
 
+_LOG_SOURCE_NOTES = {
+    "archive": "nest: the cluster log is gone; reading the run archive's copy",
+    "excerpt": (
+        "nest: the cluster log is gone; showing the masked excerpt Nest kept, "
+        "which leaves out the middle of a long log"
+    ),
+}
+
+
 def _log_json(log) -> str:
     import base64
 
@@ -1250,6 +1259,7 @@ def _log_json(log) -> str:
             "state": log.state,
             "terminal": log.terminal,
             "stream": log.stream,
+            "source": log.source,
             "text": log.text,
             "data_base64": base64.b64encode(log.data).decode(),
         }
@@ -1356,11 +1366,15 @@ def _execution(args) -> int:
     log = job.logs(args.tail, offset=args.offset, stream=stream, rank=args.rank)
     interval = max(args.interval, 0.5)
     first = True
+    noted: set[str] = set()
     while True:
         if args.json:
             if first or log.data or log.complete:
                 print(_log_json(log), flush=True)
         elif log.data:
+            if log.source in _LOG_SOURCE_NOTES and log.source not in noted:
+                noted.add(log.source)
+                print(_LOG_SOURCE_NOTES[log.source], file=sys.stderr, flush=True)
             sys.stdout.buffer.write(log.data)
             sys.stdout.buffer.flush()
         if not args.follow:

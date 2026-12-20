@@ -1,0 +1,565 @@
+"""
+The run archive's queue and index, and log excerpts (migration 0045; #392, #431
+Phase 1).
+
+Each Platform's archiver ([`archive.RunArchiver`]) queues the final attempts of
+its Platform that have no row yet, claims due rows for a lease
+([`db.archive.ArchiveIndex.claim`]), and for each records the log excerpts, the
+archived and verified objects and the state of each log stream, then marks the
+row `archived`, or retries it with backoff until it is `failed`. Reads
+([`archive.ArchiveReader`]) use only verified objects. Large bytes never go into
+PostgreSQL: the index names objects in the archive store.
+
+Every time is the database's own clock, so replicas agree on what is due.
+
+A claim is fenced: it gives its rows a new lease token, and every write for a row
+(an excerpt, an object, a stream, renewing the lease, marking it archived,
+retrying or refusing it) goes ahead only while the row is still pending under
+that token, holding the row against a new claim until it commits. An archiver
+whose lease ran out and was claimed again by another writes nothing more
+([`db.archive.LeaseLost`]). A write that meets a row recorded already with other
+metadata is refused ([`db.archive.ArchiveConflict`]) instead of silently kept.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any
+from uuid import UUID, uuid4
+
+from ._transaction import transaction
+from .accounting import _CONTROLLER_OPERABLE
+from .executions import FINAL_ATTEMPT_STATUSES
+
+if TYPE_CHECKING:
+    from .connection import Database
+
+__all__ = [
+    "ARCHIVE_STATUSES",
+    "LOG_STATES",
+    "ArchiveConflict",
+    "ArchiveIndex",
+    "ArchiveJob",
+    "ArchivedObject",
+    "ArchivedStream",
+    "LeaseLost",
+    "LogExcerpt",
+]
+
+
+class LeaseLost(Exception):
+    """The archiver's claim on a row ended: it was claimed again, or finished."""
+
+
+class ArchiveConflict(ValueError):
+    """A row is recorded already with other metadata than a write brings."""
+
+
+ARCHIVE_STATUSES = ("pending", "archived", "failed")
+"""A queued attempt is `pending` (due or retrying), `archived` or `failed`."""
+
+LOG_STATES = ("complete", "complete_truncated", "incomplete")
+"""A stream's state: every byte archived, all but a recorded gap, or nothing
+(with a reason)."""
+
+_MAX_ERROR = 500
+_MAX_BACKOFF_DOUBLINGS = 20
+
+
+@dataclass(frozen=True)
+class ArchiveJob:
+    """
+    One claimed queue row, with what the archiver needs to read the attempt.
+
+    Attributes:
+        attempt_id (`int`), execution_id (`str`), attempt_number (`int`): The attempt.
+        project_id (`UUID`), platform_id (`UUID`): Its Project and Platform, for keys.
+        slurm_job_id (`int`): Its worker job.
+        status (`str`), error_kind (`str | None`): Its final status, to tell whether
+            it left a result.
+        worker_protocol (`int | None`): Its worker's protocol.
+        nodes (`Any`): The `nodes` a distributed call asked for, as requested;
+            empty or `None` for a single process.
+        build_job_id (`int | None`), environment_id (`str | None`): Its environment
+            build's Slurm job and lock, when a build job ran.
+        tries (`int`): Earlier tries that did not finish it.
+        lease_token (`UUID | None`): The claim's token, which every write for the
+            row must carry.
+        created_at (`datetime | None`): When the attempt was made.
+        worker_from (`datetime | None`): When its worker's sbatch began (or its
+            first sbatch, or its creation, when that was not recorded).
+        finished_at (`datetime | None`): When it ended (or was last updated).
+        build_from (`datetime | None`), build_until (`datetime | None`): When its
+            build job was queued and ended.
+        job_shared (`bool`): Another attempt of the Platform has its Slurm job
+            ID, so a file named by that ID cannot be told apart.
+        build_shared (`bool`): A build of another environment on the Platform has
+            its build job's ID.
+    """
+
+    attempt_id: int
+    execution_id: str
+    attempt_number: int
+    project_id: UUID
+    platform_id: UUID
+    slurm_job_id: int
+    status: str
+    error_kind: str | None
+    worker_protocol: int | None
+    nodes: Any
+    build_job_id: int | None
+    environment_id: str | None
+    tries: int
+    lease_token: UUID | None = None
+    created_at: datetime | None = None
+    worker_from: datetime | None = None
+    finished_at: datetime | None = None
+    build_from: datetime | None = None
+    build_until: datetime | None = None
+    job_shared: bool = False
+    build_shared: bool = False
+
+    @property
+    def distributed(self) -> bool:
+        return bool(self.nodes)
+
+
+@dataclass(frozen=True)
+class LogExcerpt:
+    """
+    The head and tail of one log stream, masked when written.
+
+    Attributes:
+        size (`int`): The file's size when it was read.
+        head (`str`): Its first bytes (at most 64 KiB, or the whole file when it
+            is at most 128 KiB), decoded and masked.
+        tail (`str`): Its last bytes from `tail_offset`, decoded and masked; empty
+            when the head holds the whole file.
+        tail_offset (`int`): Where the tail starts in the file.
+    """
+
+    size: int
+    head: str
+    tail: str
+    tail_offset: int
+
+
+@dataclass(frozen=True)
+class ArchivedObject:
+    """One verified object: `size` bytes at `object_key`, starting at `byte_offset`
+    of its stream (`0` for a manifest or result)."""
+
+    object_key: str
+    size: int
+    sha256: str
+    byte_offset: int = 0
+
+    @property
+    def end(self) -> int:
+        return self.byte_offset + self.size
+
+
+@dataclass(frozen=True)
+class ArchivedStream:
+    """
+    A log stream's archived state.
+
+    Attributes:
+        state (`str`): One of [`db.archive.LOG_STATES`].
+        reason (`str | None`): Why an `incomplete` stream is.
+        size (`int | None`): The file's size when it was archived.
+        gap (`tuple[int, int] | None`): The bytes not archived, for
+            `complete_truncated`.
+        segments (`tuple[ArchivedObject, ...]`): Its verified log segments, in
+            order.
+    """
+
+    state: str
+    reason: str | None
+    size: int | None
+    gap: tuple[int, int] | None
+    segments: tuple[ArchivedObject, ...] = ()
+
+    @property
+    def readable(self) -> bool:
+        return self.state != "incomplete" and bool(self.segments)
+
+
+class ArchiveIndex:
+    """The run archive's queue, index and excerpts of every Platform. Controller-internal."""
+
+    def __init__(self, database: Database):
+        self.database = database
+
+    # Queue -----------------------------------------------------------------
+
+    def claim(self, platform_id: UUID | str, *, limit: int, lease: timedelta) -> list[ArchiveJob]:
+        """
+        Queues the Platform's final attempts that have no row yet (newest first,
+        at most `limit` per call), then claims up to `limit` due rows for `lease`.
+
+        Only an attempt the Controller reads with its own credentials is queued
+        (Mode A, no HPC binding, not `user_owned`), of an `execution` (a batch
+        job's output is wherever its script writes), with a Slurm job ID. Claimed
+        rows are due again after `lease`, so a Controller that stops mid-batch
+        leaves them due, never lost; rows another replica is claiming are skipped.
+        """
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        with transaction(self.database, None, "claim run archive jobs") as cursor:
+            cursor.execute(
+                "INSERT INTO run_archive_jobs (attempt_id, platform_id) "
+                "SELECT a.id, a.platform_id FROM execution_attempts a "
+                "JOIN executions e USING (execution_id) "
+                "WHERE a.platform_id = %(platform)s AND a.status = ANY(%(final)s) "
+                "AND a.slurm_job_id IS NOT NULL AND e.kind = 'execution' "
+                f"AND {_CONTROLLER_OPERABLE} "
+                "AND NOT EXISTS (SELECT 1 FROM run_archive_jobs j WHERE j.attempt_id = a.id) "
+                "ORDER BY a.id DESC LIMIT %(limit)s ON CONFLICT (attempt_id) DO NOTHING",
+                {"platform": platform_id, "final": list(FINAL_ATTEMPT_STATUSES), "limit": limit},
+            )
+            rows = cursor.execute(
+                "SELECT j.attempt_id, a.execution_id, a.attempt_number, e.project_id, "
+                "a.platform_id, a.slurm_job_id, a.status, a.error_kind, a.worker_protocol, "
+                "e.requested_options -> 'nodes' AS nodes, "
+                "b.slurm_job_id AS build_job_id, b.environment_id, j.tries, "
+                "a.created_at, "
+                "COALESCE(a.worker_sbatch_at, a.sbatch_started_at, a.created_at) AS worker_from, "
+                "COALESCE(a.finished_at, a.updated_at) AS finished_at, "
+                "b.queued_at AS build_from, COALESCE(b.finished_at, b.updated_at) AS build_until, "
+                "EXISTS (SELECT 1 FROM execution_attempts o WHERE o.platform_id = a.platform_id "
+                "AND o.slurm_job_id = a.slurm_job_id AND o.id <> a.id) AS job_shared, "
+                "(b.slurm_job_id IS NOT NULL AND EXISTS (SELECT 1 FROM attempt_environment_builds "
+                "ob JOIN execution_attempts oa ON oa.id = ob.attempt_id "
+                "WHERE oa.platform_id = a.platform_id AND ob.slurm_job_id = b.slurm_job_id "
+                "AND ob.environment_id <> b.environment_id)) AS build_shared "
+                "FROM run_archive_jobs j "
+                "JOIN execution_attempts a ON a.id = j.attempt_id "
+                "JOIN executions e ON e.execution_id = a.execution_id "
+                "LEFT JOIN attempt_environment_builds b ON b.attempt_id = a.id "
+                "AND b.source <> 'cache_hit' AND b.slurm_job_id IS NOT NULL "
+                "WHERE j.platform_id = %(platform)s AND j.status = 'pending' "
+                "AND j.next_attempt_at <= now() "
+                "ORDER BY j.next_attempt_at, j.attempt_id LIMIT %(limit)s "
+                "FOR UPDATE OF j SKIP LOCKED",
+                {"platform": platform_id, "limit": limit},
+            ).fetchall()
+            token = uuid4()
+            if rows:
+                cursor.execute(
+                    "UPDATE run_archive_jobs SET next_attempt_at = now() + %s, updated_at = now(), "
+                    "lease_token = %s WHERE attempt_id = ANY(%s)",
+                    (lease, token, [row["attempt_id"] for row in rows]),
+                )
+        return [ArchiveJob(**row, lease_token=token) for row in rows]
+
+    @staticmethod
+    def _fence(cursor, attempt_id: int, token: UUID | None) -> None:
+        """
+        Holds a row this archiver still claims until the transaction ends (a new
+        claim skips it meanwhile), or raises [`db.archive.LeaseLost`].
+        """
+        row = cursor.execute(
+            "SELECT 1 FROM run_archive_jobs WHERE attempt_id = %s AND status = 'pending' "
+            "AND lease_token = %s FOR SHARE",
+            (attempt_id, token),
+        ).fetchone()
+        if row is None:
+            raise LeaseLost(f"The archive lease on attempt {attempt_id} ended")
+
+    def renew(self, attempt_id: int, token: UUID | None, lease: timedelta) -> None:
+        """Extends a claimed row's lease, or raises [`db.archive.LeaseLost`]."""
+        with transaction(self.database, None, "renew a run archive lease") as cursor:
+            row = cursor.execute(
+                "UPDATE run_archive_jobs SET next_attempt_at = now() + %s, updated_at = now() "
+                "WHERE attempt_id = %s AND status = 'pending' AND lease_token = %s "
+                "RETURNING attempt_id",
+                (lease, attempt_id, token),
+            ).fetchone()
+        if row is None:
+            raise LeaseLost(f"The archive lease on attempt {attempt_id} ended")
+
+    def archived(self, attempt_id: int, token: UUID | None) -> bool:
+        """Marks a row this archiver claims `archived`; returns whether it still did."""
+        with transaction(self.database, None, "mark a run archived") as cursor:
+            row = cursor.execute(
+                "UPDATE run_archive_jobs SET status = 'archived', archived_at = now(), "
+                "updated_at = now(), last_error = NULL, lease_token = NULL "
+                "WHERE attempt_id = %s AND status = 'pending' AND lease_token = %s "
+                "RETURNING attempt_id",
+                (attempt_id, token),
+            ).fetchone()
+        return row is not None
+
+    def refuse(self, attempt_id: int, token: UUID | None, error: str) -> bool:
+        """
+        Marks a row this archiver claims `failed` at once, for a reason retrying
+        cannot change (such as files whose provenance does not match the attempt);
+        returns whether it still claimed it.
+        """
+        with transaction(self.database, None, "refuse a run archive job") as cursor:
+            row = cursor.execute(
+                "UPDATE run_archive_jobs SET status = 'failed', tries = tries + 1, "
+                "last_error = %s, updated_at = now(), lease_token = NULL "
+                "WHERE attempt_id = %s AND status = 'pending' AND lease_token = %s "
+                "RETURNING attempt_id",
+                (error[:_MAX_ERROR], attempt_id, token),
+            ).fetchone()
+        return row is not None
+
+    def retry(
+        self,
+        attempt_id: int,
+        token: UUID | None,
+        error: str,
+        *,
+        backoff: timedelta,
+        max_backoff: timedelta,
+        max_tries: int,
+    ) -> str | None:
+        """
+        Records a try that did not archive a pending row: due again after
+        `backoff` doubled per earlier try (at most `max_backoff`), or `failed`
+        once it has had `max_tries`.
+
+        Returns:
+            `str | None`: The row's status now, or `None` when this archiver no
+                longer claimed it.
+        """
+        with transaction(self.database, None, "retry a run archive job") as cursor:
+            row = cursor.execute(
+                "UPDATE run_archive_jobs SET tries = tries + 1, last_error = %(error)s, "
+                "updated_at = now(), lease_token = NULL, "
+                "status = CASE WHEN tries + 1 >= %(max)s THEN 'failed' ELSE 'pending' END, "
+                "next_attempt_at = now() + LEAST(%(backoff)s * power(2, LEAST(tries, "
+                "%(doublings)s)), %(cap)s) "
+                "WHERE attempt_id = %(attempt)s AND status = 'pending' "
+                "AND lease_token = %(token)s RETURNING status",
+                {
+                    "error": error[:_MAX_ERROR],
+                    "max": max_tries,
+                    "backoff": backoff,
+                    "doublings": _MAX_BACKOFF_DOUBLINGS,
+                    "cap": max_backoff,
+                    "attempt": attempt_id,
+                    "token": token,
+                },
+            ).fetchone()
+        return row["status"] if row else None
+
+    def backlog(self, platform_id: UUID | str) -> tuple[int, int]:
+        """How many rows of a Platform are pending, and how many `failed`."""
+        with transaction(self.database, None, "read the run archive backlog") as cursor:
+            row = cursor.execute(
+                "SELECT count(*) FILTER (WHERE status = 'pending') AS pending, "
+                "count(*) FILTER (WHERE status = 'failed') AS failed "
+                "FROM run_archive_jobs WHERE platform_id = %s",
+                (platform_id,),
+            ).fetchone()
+        assert row is not None
+        return row["pending"], row["failed"]
+
+    # Writes ------------------------------------------------------------------
+
+    def record_excerpt(
+        self,
+        attempt_id: int,
+        token: UUID | None,
+        stream: str,
+        rank: int | None,
+        excerpt: LogExcerpt,
+    ) -> None:
+        """
+        Keeps a stream's excerpt. One kept already stays as it is, if it was of
+        the same file length and cut (its masked text may differ, as secrets are
+        registered); otherwise [`db.archive.ArchiveConflict`].
+        """
+        with transaction(self.database, None, "record a log excerpt") as cursor:
+            self._fence(cursor, attempt_id, token)
+            row = cursor.execute(
+                "INSERT INTO run_log_excerpts "
+                "(attempt_id, stream, rank, size, head, tail, tail_offset) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING 1",
+                (
+                    attempt_id,
+                    stream,
+                    rank,
+                    excerpt.size,
+                    excerpt.head,
+                    excerpt.tail,
+                    excerpt.tail_offset,
+                ),
+            ).fetchone()
+            if row is None:
+                kept = cursor.execute(
+                    "SELECT size, tail_offset FROM run_log_excerpts WHERE attempt_id = %s "
+                    "AND stream = %s AND rank IS NOT DISTINCT FROM %s",
+                    (attempt_id, stream, rank),
+                ).fetchone()
+                if kept is None or (kept["size"], kept["tail_offset"]) != (
+                    excerpt.size,
+                    excerpt.tail_offset,
+                ):
+                    raise ArchiveConflict("A different excerpt of this stream is kept already")
+
+    def record_object(
+        self,
+        attempt_id: int,
+        token: UUID | None,
+        kind: str,
+        stream: str | None,
+        rank: int | None,
+        obj: ArchivedObject,
+        *,
+        segment: bool,
+    ) -> None:
+        """
+        Indexes an object whose size and sha256 the store has just verified. A
+        segment (`kind` `log`) keeps its `byte_offset`; a `manifest`, `result` or
+        `source` has none. One indexed already stays as it is if it is the same
+        object; otherwise [`db.archive.ArchiveConflict`].
+        """
+        offset = obj.byte_offset if segment else None
+        with transaction(self.database, None, "index an archived object") as cursor:
+            self._fence(cursor, attempt_id, token)
+            row = cursor.execute(
+                "INSERT INTO run_artifacts "
+                "(attempt_id, class, stream, rank, byte_offset, size, sha256, object_key, "
+                "verified_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now()) "
+                "ON CONFLICT DO NOTHING RETURNING 1",
+                (attempt_id, kind, stream, rank, offset, obj.size, obj.sha256, obj.object_key),
+            ).fetchone()
+            if row is None:
+                kept = cursor.execute(
+                    "SELECT size, sha256, object_key FROM run_artifacts WHERE attempt_id = %s "
+                    "AND class = %s AND stream IS NOT DISTINCT FROM %s "
+                    "AND rank IS NOT DISTINCT FROM %s AND byte_offset IS NOT DISTINCT FROM %s",
+                    (attempt_id, kind, stream, rank, offset),
+                ).fetchone()
+                if kept is None or (kept["size"], kept["sha256"], kept["object_key"]) != (
+                    obj.size,
+                    obj.sha256,
+                    obj.object_key,
+                ):
+                    raise ArchiveConflict("A different object is indexed here already")
+
+    def record_stream(
+        self,
+        attempt_id: int,
+        token: UUID | None,
+        stream: str,
+        rank: int | None,
+        *,
+        state: str,
+        reason: str | None = None,
+        size: int | None = None,
+        gap: tuple[int, int] | None = None,
+        sha256: str | None = None,
+        manifest_key: str | None = None,
+    ) -> None:
+        """
+        Records a stream's state. One recorded already stays as it is if it is the
+        same; otherwise [`db.archive.ArchiveConflict`].
+        """
+        if state not in LOG_STATES:
+            raise ValueError(f"Unknown log state {state!r}")
+        values = (
+            state,
+            reason,
+            size,
+            gap[0] if gap else None,
+            gap[1] if gap else None,
+            sha256,
+            manifest_key,
+        )
+        with transaction(self.database, None, "record a log stream") as cursor:
+            self._fence(cursor, attempt_id, token)
+            row = cursor.execute(
+                "INSERT INTO run_log_streams "
+                "(attempt_id, stream, rank, state, reason, size, gap_start, gap_end, sha256, "
+                "manifest_key) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT DO NOTHING RETURNING 1",
+                (attempt_id, stream, rank, *values),
+            ).fetchone()
+            if row is None:
+                kept = cursor.execute(
+                    "SELECT state, reason, size, gap_start, gap_end, sha256, manifest_key "
+                    "FROM run_log_streams WHERE attempt_id = %s AND stream = %s "
+                    "AND rank IS NOT DISTINCT FROM %s",
+                    (attempt_id, stream, rank),
+                ).fetchone()
+                if kept is None or tuple(kept.values()) != values:
+                    raise ArchiveConflict("This stream is recorded already with another state")
+
+    # Reads -------------------------------------------------------------------
+
+    def excerpt(self, attempt_id: int, stream: str, rank: int | None) -> LogExcerpt | None:
+        """A stream's excerpt, or `None` when none was kept."""
+        with transaction(self.database, None, "read a log excerpt") as cursor:
+            row = cursor.execute(
+                "SELECT size, head, tail, tail_offset FROM run_log_excerpts "
+                "WHERE attempt_id = %s AND stream = %s AND rank IS NOT DISTINCT FROM %s",
+                (attempt_id, stream, rank),
+            ).fetchone()
+        return LogExcerpt(**row) if row else None
+
+    def stream(self, attempt_id: int, stream: str, rank: int | None) -> ArchivedStream | None:
+        """A stream's archived state and verified segments, or `None` when not archived."""
+        with transaction(self.database, None, "read an archived log stream") as cursor:
+            row = cursor.execute(
+                "SELECT state, reason, size, gap_start, gap_end FROM run_log_streams "
+                "WHERE attempt_id = %s AND stream = %s AND rank IS NOT DISTINCT FROM %s",
+                (attempt_id, stream, rank),
+            ).fetchone()
+            if row is None:
+                return None
+            segments = cursor.execute(
+                "SELECT object_key, size, sha256, byte_offset FROM run_artifacts "
+                "WHERE attempt_id = %s AND class = 'log' AND stream = %s "
+                "AND rank IS NOT DISTINCT FROM %s AND verified_at IS NOT NULL "
+                "ORDER BY byte_offset",
+                (attempt_id, stream, rank),
+            ).fetchall()
+        gap = (row["gap_start"], row["gap_end"]) if row["gap_start"] is not None else None
+        return ArchivedStream(
+            row["state"],
+            row["reason"],
+            row["size"],
+            gap,
+            tuple(ArchivedObject(**s) for s in segments),
+        )
+
+    def result(self, attempt_id: int) -> ArchivedObject | None:
+        """An attempt's verified archived result, or `None`."""
+        with transaction(self.database, None, "read an archived result") as cursor:
+            row = cursor.execute(
+                "SELECT object_key, size, sha256 FROM run_artifacts "
+                "WHERE attempt_id = %s AND class = 'result' AND verified_at IS NOT NULL",
+                (attempt_id,),
+            ).fetchone()
+        return ArchivedObject(**row) if row else None
+
+    def has_log(self, attempt_id: int, stream: str, rank: int | None) -> str | None:
+        """
+        Where a missing cluster log can be read from: `archive` (a readable
+        archived stream), `excerpt`, or `None`. Reads nothing from the store.
+        """
+        with transaction(self.database, None, "find an archived log") as cursor:
+            row: dict[str, Any] | None = cursor.execute(
+                "SELECT EXISTS (SELECT 1 FROM run_log_streams s WHERE s.attempt_id = %(a)s "
+                "AND s.stream = %(s)s AND s.rank IS NOT DISTINCT FROM %(r)s "
+                "AND (s.reason = 'provenance_mismatch' OR (s.state <> 'incomplete' "
+                "AND EXISTS (SELECT 1 FROM run_artifacts o "
+                "WHERE o.attempt_id = s.attempt_id AND o.class = 'log' AND o.stream = s.stream "
+                "AND o.rank IS NOT DISTINCT FROM s.rank)))) AS archived, "
+                "EXISTS (SELECT 1 FROM run_log_excerpts x WHERE x.attempt_id = %(a)s "
+                "AND x.stream = %(s)s AND x.rank IS NOT DISTINCT FROM %(r)s) AS excerpt",
+                {"a": attempt_id, "s": stream, "r": rank},
+            ).fetchone()
+        assert row is not None
+        if row["archived"]:
+            return "archive"
+        if row["excerpt"]:
+            return "excerpt"
+        return None

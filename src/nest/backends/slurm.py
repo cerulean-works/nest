@@ -590,16 +590,27 @@ class LogWindow:
         offset (`int`): Where `data` starts in the file.
         size (`int`): The file's size when it was read. Smaller than `offset` only
             when the read started past the end, such as after the file was replaced.
+        end (`int | None`): Where the next read continues when `data` is not the
+            file's bytes one for one, such as a masked excerpt; `None` for a plain
+            read.
+        identity (`str | None`): The file read, as `device:inode:mtime:ctime`
+            (seconds) on the login node, so a reader of several windows can tell
+            the file was replaced or rewritten between them; `None` when unknown.
+        age (`int | None`): Seconds since the file was last modified, by the login
+            node's clock; `None` when unknown.
     """
 
     data: bytes
     offset: int
     size: int
+    end: int | None = None
+    identity: str | None = None
+    age: int | None = None
 
     @property
     def next_offset(self) -> int:
-        """Where the next read continues: `offset + len(data)`."""
-        return self.offset + len(self.data)
+        """Where the next read continues: `end`, or else `offset + len(data)`."""
+        return self.offset + len(self.data) if self.end is None else self.end
 
 
 def _pending_detail(info: SlurmJobInfo) -> str:
@@ -2154,7 +2165,10 @@ class SlurmBackend:
     MAX_LOG_BYTES = 1024 * 1024
     """Most bytes [`backends.slurm.SlurmBackend.read_log_window`] returns at once."""
 
-    _LOG_HEADER = re.compile(rb"nest-log ([0-9]{1,19}) ([0-9]{1,19})\n")
+    _LOG_HEADER = re.compile(
+        rb"nest-log ([0-9]{1,19}) ([0-9]{1,19})"
+        rb"(?: ([0-9]{1,20}:[0-9]{1,20}:[0-9]{1,19}:[0-9]{1,19}) (-?[0-9]{1,19}))?\n"
+    )
 
     @operation(logger, "Slurm read_log_window")
     def read_log_window(
@@ -2281,6 +2295,63 @@ class SlurmBackend:
             job_id=job_id,
         )
 
+    ARCHIVED_FILES: ClassVar[tuple[str, ...]] = ("output.pkl", nest_source.ARCHIVE_FILE)
+    """The files of an attempt's artifact directory the run archive copies (#392):
+    its serialized result and its source archive. Never `input.pkl`, which may hold
+    user data."""
+
+    @operation(logger, "Slurm read_artifact_window")
+    def read_artifact_window(
+        self,
+        execution_id: str,
+        attempt: int,
+        name: str,
+        *,
+        job_id: int | None = None,
+        offset: int = 0,
+        limit: int = DEFAULT_LOG_BYTES,
+    ) -> LogWindow | None:
+        """
+        Reads a bounded part of one of an attempt's
+        [`backends.slurm.SlurmBackend.ARCHIVED_FILES`] in its own artifact directory
+        ([`backends.slurm.SlurmBackend.attempt_dir`]), for the run archive (#392).
+        Read-only, and never unpickled or extracted.
+
+        The path and the checks are those of
+        [`backends.slurm.SlurmBackend.read_output_window`]: only a validated
+        execution ID, an integer and a name from the fixed list become part of it,
+        and a path that is not a regular file, or is a symbolic link, is reported
+        as no file.
+
+        Returns:
+            [`backends.slurm.LogWindow`] or `None`: The bytes read, or `None` when
+                the file does not exist (yet, or any more).
+
+        Raises:
+            `ValueError`: If an argument is invalid, `name` is not in the list, or
+                `work_root` is missing.
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote read fails.
+        """
+        if name not in self.ARCHIVED_FILES:
+            raise ValueError(f"The run archive does not read {name!r}")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= self.MAX_LOG_BYTES:
+            raise ValueError(f"limit must be between 1 and {self.MAX_LOG_BYTES}")
+        if type(attempt) is not int:
+            raise ValueError("Invalid attempt number")
+        self.attempt_dir(execution_id, attempt)  # Validates both, and work_root.
+        assert self.config.work_root is not None
+        self._require_session(Operation.RESULT, job_id)
+        return self._read_window(
+            self.config.work_root,
+            f"{execution_id}/attempts/{attempt}/{name}",
+            offset=offset,
+            limit=limit,
+            job_id=job_id,
+        )
+
     _RELATIVE_LOG_PATH = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 
     def _read_window(
@@ -2309,12 +2380,13 @@ class SlurmBackend:
             'test -f "$p" || exit 0; '
             'exec 3<"$p" 2>/dev/null || exit 0; '
             f'test -f {fd} && [ "$(readlink {fd})" = "$p" ] || exit 0; '
-            f"s=$(stat -L -c %s {fd}) || exit 1; s=$((s)); st={start}; "
-            'printf \'nest-log %s %s\\n\' "$s" "$st"; '
+            f"m=$(stat -L -c '%s %d:%i:%Y:%Z %Y' {fd}) || exit 1; set -- $m; "
+            f"s=$(($1)); st={start}; a=$(( $(date +%s) - $3 )); "
+            'printf \'nest-log %s %s %s %s\\n\' "$s" "$st" "$2" "$a"; '
             f'if [ "$st" -lt "$s" ]; then tail -c +$((st + 1)) <&3 | head -c {limit}; fi'
         )
         try:
-            output = self._ssh_bounded(command, limit + 64)
+            output = self._ssh_bounded(command, limit + 256)
         except InfrastructureError as exc:
             exc.job_id = job_id
             raise
@@ -2326,11 +2398,13 @@ class SlurmBackend:
                 "The login node answered something other than a log window", job_id=job_id
             )
         size, begin = int(header.group(1)), int(header.group(2))
+        identity = header.group(3).decode() if header.group(3) else None
+        age = int(header.group(4)) if header.group(4) else None
         data = output[header.end() :][:limit]
         # A file that grew between measuring and reading is at least that long.
         if data:
             size = max(size, begin + len(data))
-        return LogWindow(data=data, offset=begin, size=size)
+        return LogWindow(data=data, offset=begin, size=size, identity=identity, age=age)
 
     _ACCOUNTING_FIELDS: ClassVar[tuple[str, ...]] = (
         "JobID",

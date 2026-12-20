@@ -238,6 +238,10 @@ class ExecutionLog:
             reaches `size`, no more output follows.
         stream (`str`): `output` or `worker`; `legacy` from a Controller that
             predates separate logs, whose only log is the worker job log.
+        source (`str`): Where `data` came from: `cluster`; `archive`, the run
+            archive's copy once the cluster file is gone; or `excerpt`, the masked
+            head and tail the database keeps, which leaves out the middle of a long
+            log. `cluster` from a Controller that predates the archive.
     """
 
     execution_id: str
@@ -250,6 +254,7 @@ class ExecutionLog:
     state: str = ""
     terminal: bool = False
     stream: str = "output"
+    source: str = "cluster"
 
     @property
     def text(self) -> str:
@@ -283,6 +288,7 @@ class ExecutionLog:
             terminal=log.terminal,
             # An older Controller sends no stream: its only log is the worker job log.
             stream=log.stream or "legacy",
+            source=log.source or "cluster",
         )
 
 

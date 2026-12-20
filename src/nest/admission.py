@@ -233,6 +233,7 @@ from .slurm_options import (
 from .slurm_options import resolve as resolve_slurm_options
 
 if TYPE_CHECKING:
+    from .archive import ArchiveReader
     from .submission_reconcile import SubmissionReconciler
 
 logger = get_logger("nest.admission")
@@ -875,6 +876,9 @@ class RegistryAdmission:
         # Job IDs sbatch returned that could not be recorded yet, by attempt ID.
         self._unrecorded: dict[int, int] = {}
         self._unrecorded_lock = threading.Lock()
+        # The run archive's reads (#392), set by the Controller when
+        # NEST_ARCHIVE_BACKEND is configured; `None` reads only the cluster.
+        self.archive: ArchiveReader | None = None
 
     def cache_architecture(self, partition: str) -> str | None:
         """

@@ -2142,6 +2142,11 @@ Seconds a `pending` execution without an attempt stays unchanged before the
 recovery sweep settles it `failed` (`admission_abandoned`, #349).
 """
 MIN_ADMISSION_ABANDON_AFTER = 3600.0
+DEFAULT_ARCHIVE_INTERVAL = 60.0
+"""Seconds between the run archiver's batches (#392)."""
+DEFAULT_ARCHIVE_BATCH = 20
+"""Most final attempts one run archive batch archives."""
+MAX_ARCHIVE_BATCH = 500
 MAX_ADMISSION_ABANDON_AFTER = 30 * 86400.0
 
 
@@ -2221,6 +2226,13 @@ class ControllerConfig:
             directory the Controller delivers to its Platforms (see
             [`worker_bundle.WorkerBundle`]). Unset runs the Platforms' legacy
             `project/` checkouts.
+        archive_backend (`str`): `NEST_ARCHIVE_BACKEND`: `none` (the default: no
+            run archive, every log is read from the cluster) or `local` (see
+            [`archive.LocalArchiveStore`]; development and tests only).
+        archive_local_dir (`str | None`): `NEST_ARCHIVE_LOCAL_DIR`, the local
+            backend's directory.
+        archive_interval (`float`), archive_batch (`int`): `NEST_ARCHIVE_INTERVAL`
+            and `NEST_ARCHIVE_BATCH` (see [`archive.RunArchiver`]).
 
     `providers`, `default_provider`, and `provider` are deprecated read-only aliases
     of `platforms`, `default_platform`, and `platform`.
@@ -2262,6 +2274,10 @@ class ControllerConfig:
     accounting_deadline: float = DEFAULT_ACCOUNTING_DEADLINE
     submission_reconcile: bool = True
     admission_abandon_after: float = DEFAULT_ADMISSION_ABANDON_AFTER
+    archive_backend: str = "none"
+    archive_local_dir: str | None = None
+    archive_interval: float = DEFAULT_ARCHIVE_INTERVAL
+    archive_batch: int = DEFAULT_ARCHIVE_BATCH
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -2337,6 +2353,10 @@ class ControllerConfig:
             "accounting_deadline": self.accounting_deadline,
             "submission_reconcile": self.submission_reconcile,
             "admission_abandon_after": self.admission_abandon_after,
+            "archive_backend": self.archive_backend,
+            "archive_local_dir": self.archive_local_dir,
+            "archive_interval": self.archive_interval,
+            "archive_batch": self.archive_batch,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -4253,6 +4273,9 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
             environment_timeout=float(timeouts["environment_timeout"] or 0),
             result_timeout=float(timeouts["result_timeout"] or 0),
         )
+    archive_backend, archive_local_dir, archive_interval, archive_batch = _archive(
+        reader, execution_registry, database
+    )
     _reserved(reader)
 
     if reader.problems:
@@ -4288,8 +4311,57 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         accounting_deadline=accounting_deadline,
         submission_reconcile=submission_reconcile,
         admission_abandon_after=admission_abandon_after,
+        archive_backend=archive_backend,
+        archive_local_dir=archive_local_dir,
+        archive_interval=archive_interval,
+        archive_batch=archive_batch,
         **timeouts,
     )
+
+
+def _archive(
+    reader: _Reader, execution_registry: str, database: DatabaseConfig | None
+) -> tuple[str, str | None, float, int]:
+    """
+    Reads the run archive's settings (#392): `NEST_ARCHIVE_BACKEND` (`none`, the
+    default, or `local`), the local backend's `NEST_ARCHIVE_LOCAL_DIR` (an
+    existing absolute directory), and the archiver's interval and batch. An archive needs the Execution Registry, whose final attempts it archives.
+
+    Until #431 Phase 2 (lease expiry, file identity, attempt provenance) is
+    merged, an archive is refused unless `NEST_ARCHIVE_ALLOW_UNSAFE` is set, for
+    development and test deployments only.
+    """
+    from .archive import ARCHIVE_BACKENDS
+
+    backend = reader.choice("NEST_ARCHIVE_BACKEND", ARCHIVE_BACKENDS, "none")
+    local_dir = reader.get("NEST_ARCHIVE_LOCAL_DIR")
+    interval = reader.seconds("NEST_ARCHIVE_INTERVAL", DEFAULT_ARCHIVE_INTERVAL)
+    batch = reader.integer("NEST_ARCHIVE_BATCH", DEFAULT_ARCHIVE_BATCH, 1)
+    if batch > MAX_ARCHIVE_BATCH:
+        reader.fail(f"NEST_ARCHIVE_BATCH must be at most {MAX_ARCHIVE_BATCH}, got {batch}")
+    if backend == "local":
+        if local_dir is None:
+            reader.fail("NEST_ARCHIVE_BACKEND=local needs NEST_ARCHIVE_LOCAL_DIR")
+        elif not (os.path.isabs(local_dir) and os.path.isdir(local_dir)):
+            reader.fail(
+                f"NEST_ARCHIVE_LOCAL_DIR must name an existing absolute directory, got {local_dir!r}"
+            )
+    elif local_dir is not None:
+        reader.fail("NEST_ARCHIVE_LOCAL_DIR needs NEST_ARCHIVE_BACKEND=local")
+    if backend != "none" and (execution_registry != "required" or database is None):
+        reader.fail(
+            f"NEST_ARCHIVE_BACKEND={backend} needs NEST_EXECUTION_REGISTRY=required and "
+            "a database: the run archive archives the registry's final attempts"
+        )
+    allow_unsafe = reader.boolean("NEST_ARCHIVE_ALLOW_UNSAFE")
+    if backend != "none" and not allow_unsafe:
+        reader.fail(
+            f"NEST_ARCHIVE_BACKEND={backend} is not safe to enable yet: do not enable the run "
+            "archive on a deployment until the #431 Phase 2 items (lease expiry, file identity, "
+            "attempt provenance) are merged. Only on a development or test deployment, set "
+            "NEST_ARCHIVE_ALLOW_UNSAFE=1"
+        )
+    return backend, local_dir, interval, batch
 
 
 def _merge_platforms_env(reader: _Reader) -> None:

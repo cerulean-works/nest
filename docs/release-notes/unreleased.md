@@ -49,6 +49,26 @@
   Platforms and settings, agent transport) write their requirement, so this must
   be in a deployed release first. See *Controller requirements*.
 
+## Run archive
+
+- **Run archive, Phase 1 (#392, #431).** Do not enable it on a deployment until
+  the #431 Phase 2 items (lease expiry, file identity, attempt provenance) are
+  merged: until then the Controller refuses to start with an archive unless
+  `NEST_ARCHIVE_ALLOW_UNSAFE=1` (development and tests only). Off by default: with
+  `NEST_ARCHIVE_BACKEND=none` nothing changes. With `local` (development and
+  tests only), a background archiver copies each finished Mode A run's output,
+  worker and build logs, result and source archive (never `input.pkl`) into
+  `NEST_ARCHIVE_LOCAL_DIR`, verified by size and sha256, with a manifest per log
+  stream (256 MiB per stream: head and tail, gap recorded), and keeps a masked
+  excerpt of at most 64 KiB per stream in the database. Reads fall back to the
+  archive, then the excerpt, only when the cluster file is missing, under the
+  same access rules. `run.read` audit events gain `source` (`cluster`, `archive`
+  or `excerpt`), and so do `GetExecutionLog` (field 11), the SDK's
+  `ExecutionLog.source`, `nest execution logs` (a note on stderr, `source` in
+  `--json`) and the Console's log routes. Nothing is deleted from the cluster and nothing in the archive
+  expires. Database migration `0045_run_archive` adds four tables, empty while
+  the archive is off. See *For operators: run archive*.
+
 ## Platforms
 
 - **Platforms whose compute nodes have no network (#435, Phase 1).** A new
