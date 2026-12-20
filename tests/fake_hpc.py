@@ -109,7 +109,7 @@ def build_worker_bundle(
     # beside the package (#395).
     from importlib import metadata
 
-    installed = metadata.distribution("nest")
+    installed = metadata.distribution("cerulean-nest")
     info = directory / "site" / f"{distribution.replace('-', '_')}-{installed.version}.dist-info"
     info.mkdir()
     text = installed.read_text("METADATA") or ""

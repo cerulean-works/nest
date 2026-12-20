@@ -128,6 +128,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import importlib
 import ipaddress
 import json
 import re
@@ -191,6 +192,7 @@ HPC_SETTINGS = (
 )
 
 SECRET_SETTINGS = ("NEST_DATABASE_PASSWORD",)
+CONFIG_SOURCE_SETTINGS = ("NEST_CONFIG_FILE", "NEST_CONFIG_TOML")
 
 DATABASE_TLS_SETTINGS = (
     "NEST_DATABASE_TLS_REQUIRED",
@@ -235,6 +237,9 @@ SETTINGS = (
     "NEST_SERVICE_SESSION_LIMIT_MAX",
     "NEST_GOOGLE_CLIENT_ID",
     "NEST_CONTROLLER_AUTH",
+    # The Controller's configuration file (nest.config_file): its values join these.
+    "NEST_CONFIG_FILE",
+    "NEST_CONFIG_TOML",
 )
 
 Runner = Callable[[Sequence[str]], "Result"]
@@ -390,10 +395,11 @@ class Docker:
         return self.run(["docker", "exec", *(["--detach"] if detach else []), container_id, *argv])
 
 
-def read_env_file(path: str | None) -> dict[str, tuple[str, bool]]:
+def read_env_file(path: str | None, all_nest: bool = False) -> dict[str, tuple[str, bool]]:
     """Reads the KEY=VALUE lines of the settings this tool checks, without expanding
     anything: one pair of quotes removed. Each value comes with whether Compose would
-    interpolate it (a `$` outside single quotes), which this tool does not evaluate."""
+    interpolate it (a `$` outside single quotes), which this tool does not evaluate.
+    With `all_nest`, every `NEST_*` variable is kept, for the Controller's own validation."""
     values: dict[str, tuple[str, bool]] = {}
     if not path:
         return values
@@ -413,7 +419,7 @@ def read_env_file(path: str | None) -> dict[str, tuple[str, bool]]:
                 value = value[1:-1]
             elif " #" in value:
                 value = value.split(" #", 1)[0].rstrip()
-            if key in SETTINGS:
+            if key in SETTINGS or (all_nest and key.startswith("NEST_")):
                 interpolated = "$" in value and not literal
                 # Only whether a secret is set is kept, never what it is.
                 masked = "set" if key in SECRET_SETTINGS and value.strip() else value
@@ -427,7 +433,7 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
     `.env` file, even when it is empty. An empty or unset value then takes the
     file's default, as `${NAME:-default}` does. A `.env` value that Compose would
     interpolate is refused, not guessed."""
-    from_file = read_env_file(env_file)
+    from_file = read_env_file(env_file, all_nest=True)
     values: dict[str, str] = {}
     checks: list[Check] = []
     overridden = []
@@ -454,6 +460,16 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
             continue
         if value.strip():
             values[key] = "set" if key in SECRET_SETTINGS else value.strip()
+    # Every NEST_* variable the Controller would see, for its value validation.
+    others = {
+        k: v
+        for k, (v, interpolated) in from_file.items()
+        if k.startswith("NEST_") and not interpolated
+    }
+    for k, v in environ.items():
+        if k.startswith("NEST_"):
+            others[k] = v
+    checks += apply_config_file(values, environ, others)
     if overridden:
         checks.append(
             Check(
@@ -465,6 +481,225 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
             )
         )
     return values, checks
+
+
+def apply_config_file(
+    values: dict[str, str], shell: dict[str, str], others: dict[str, str] | None = None
+) -> list[Check]:
+    """Adds the Controller's configuration file to `values`, resolved by the
+    Controller's own loader (`nest.config_file`): built-in default < file < non-empty
+    variable. Only when `NEST_CONFIG_FILE` or `NEST_CONFIG_TOML` is set, since the
+    Controller's default file lives in its container. File keys fill only the
+    checked settings that are unset; a file Platform's login nodes, account and work
+    directory join `NEST_PLATFORMS_ENV`. An invalid file fails with the messages of
+    `nest-controller config check`."""
+    problems: list[Check] = []
+    if values.get("NEST_CONFIG_FILE") and "NEST_CONFIG_FILE" not in shell:
+        # No Compose file passes it to the Controller, so a path in `.env` is never read there.
+        del values["NEST_CONFIG_FILE"]
+        problems.append(
+            Check(
+                "settings",
+                "FAIL",
+                "NEST_CONFIG_FILE is set in the .env file, which no Compose file passes to the "
+                "Controller; use NEST_CONFIG_TOML there, or give the candidate path in the shell",
+            )
+        )
+    if not any(values.get(k, "").strip() for k in CONFIG_SOURCE_SETTINGS):
+        return problems
+    module = _nest_module("config_file")
+    if module is None:
+        return problems + [
+            Check(
+                "settings",
+                "FAIL",
+                "NEST_CONFIG_FILE or NEST_CONFIG_TOML is set but Nest cannot be imported here "
+                "to read it; run this from a checkout or with Nest installed",
+            )
+        ]
+    try:
+        resolution = module.resolve(dict(values))
+    except module.ConfigError as error:
+        hint = ""
+        if values.get("NEST_CONFIG_TOML") and "NEST_CONFIG_TOML" not in shell:
+            hint = (
+                "\nA multi-line NEST_CONFIG_TOML in .env is not read here: write it as one "
+                "single-quoted line with \\n between lines"
+            )
+        return problems + [Check("settings", "FAIL", str(error) + hint)]
+    problems += config_check_problems(module, values, others or {})
+    merge_file_values(values, resolution, SETTINGS)
+    return problems
+
+
+def config_check_problems(module, values: dict[str, str], others: dict[str, str]) -> list[Check]:
+    """What `nest-controller config check` adds to the loader's own errors: the
+    Controller's value validation of the effective settings. The environment is every
+    non-empty `NEST_*` variable of the shell and `.env`, as Compose forces
+    `NEST_EXECUTOR=slurm`, with secrets replaced by a placeholder and every `*_FILE`
+    path (inside the Controller container, never read here) by a placeholder file. Only
+    the problems that name a setting the file holds are reported, whether the file's
+    value or a variable overriding it is the invalid one; those about a `*_FILE` path
+    are not checked. Values the Controller echoes are cut off; nothing is printed that
+    the validation read."""
+    config = _nest_config()
+    if config is None:
+        return []
+    merged = {**others, **{k: v for k, v in values.items() if v.strip()}}
+    environ = {k: ("x" if _secret_name(module, k) else v) for k, v in merged.items() if v.strip()}
+    environ.setdefault("NEST_EXECUTOR", "slurm")
+    try:
+        resolution = module.resolve(environ)
+    except module.ConfigError as error:
+        return [Check("settings", "FAIL", str(error))]
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".placeholder") as placeholder:
+        placeholder.write("x\n")
+        placeholder.flush()
+        paths = _path_settings(module)
+        checked: dict[str, str] = {}
+        # The packed Platform lines become variables first, by the Controller's own
+        # merge, so their paths are sanitized like any other and a duplicate is reported.
+        reader = config._Reader(dict(resolution.environ))
+        config._merge_platforms_env(reader)
+        conflicts = list(reader.problems)
+        for k, v in reader.environ.items():
+            if k == "NEST_PLATFORMS_ENV":
+                continue
+            # The Controller opens a JSON-content path as written, relative or not, so
+            # every one is replaced; other paths only when absolute (it checks that).
+            is_path = bool(v.strip()) and (
+                bool(JSON_CONTENT_NAME.search(k))
+                or ((k in paths or PATH_SETTING.search(k)) and v.strip().startswith("/"))
+            )
+            checked[k] = placeholder.name if is_path else v
+        try:
+            config.load_controller_config(checked)
+        except config.ConfigError as error:
+            problems = error.problems
+        else:
+            problems = []
+        problems = [*problems, *conflicts]
+        if not problems:
+            return []
+    held = {**resolution.from_file, **resolution.overridden}
+    found = []
+    for problem in problems:
+        names = [n for n in module._NAME.findall(problem) if n in held]
+        if not names or any(m in problem for m in UNREADABLE) or json_content_error(problem):
+            continue
+        text = re.sub(r", got .*$", " (value not shown)", problem)
+        for name in names:
+            where = "overrides" if name in resolution.overridden else "from"
+            text = re.sub(
+                rf"(?<![A-Z0-9_]){name}(?![A-Z0-9_])",
+                f"{name} ({where} {resolution.label} {held[name]})",
+                text,
+            )
+        found.append(text)
+    return [Check("settings", "FAIL", p) for p in found]
+
+
+JSON_CONTENT_NAME = re.compile(r"(?<![A-Z0-9])(GPU_TYPES|SLURM_PROFILES)_FILE$")
+
+
+def json_content_error(problem: str) -> bool:
+    """Whether `problem` is about the JSON a `GPU_TYPES_FILE` or `SLURM_PROFILES_FILE`
+    holds (`<NAME>: ...`, `<NAME> is not valid JSON ...`). The placeholder stands in for the
+    file, so those are the Controller's to check in its container; source and namespace
+    errors (`Set only one of`, `NEST_PLATFORMS replaces ...`) are kept."""
+    return bool(
+        re.search(r"NEST_[A-Z0-9_]*(GPU_TYPES|SLURM_PROFILES)_FILE(:| is not valid JSON)", problem)
+    )
+
+
+PATH_SETTING = re.compile(r"(?<!NEST_CONFIG)(?<!NEST_PLATFORMS_ENV)_FILE$")
+"""Settings that hold a path in the Controller container: any `*_FILE` gets a placeholder file."""
+
+UNREADABLE = ("is not a readable file", "cannot be read as", "is readable by other users")
+"""Problems the placeholder file stands in for: this host cannot read the container's file."""
+
+
+def _path_settings(module) -> set[str]:
+    """The settings that hold a file path inside the Controller container: every `*_file`
+    key, and the path form of each secret that has an inline `*_data` form (`known_hosts`,
+    the database `sslrootcert`, `sslcert` and `sslkey`)."""
+    names = {s.env for s in module.SETTINGS if s.key.endswith("_file")}
+    names |= {module.BY_KEY[s.file_key].env for s in module.SETTINGS if s.file_key}
+    return names - {"NEST_CONFIG_FILE", "NEST_PLATFORMS_ENV_FILE"}
+
+
+def _secret_name(module, name: str) -> bool:
+    """Whether `name` holds a secret, which the validation sees only as a placeholder."""
+    entry = module.BY_ENV.get(name)
+    return (
+        (entry is not None and entry.secret)
+        or (name in module.SECRET_SETTINGS and name != "NEST_DATABASE_URL")
+        or name.endswith(("_PASSWORD", "_SECRET", "_AUTHKEY"))
+    )
+
+
+def merge_file_values(values: dict[str, str], resolution, names: Sequence[str]) -> None:
+    """Adds the file's values for `names` that `values` leaves unset. A file Platform's
+    login nodes, account and work directory join `NEST_PLATFORMS_ENV`, except one
+    that variable already sets (the Controller refuses both; `config_check_problems`
+    reports it)."""
+    existing = values.get("NEST_PLATFORMS_ENV", "").replace("\\n", "\n").splitlines()
+    lines = []
+    for name in resolution.from_file:
+        value = resolution.environ[name].strip()
+        if name in names and value and not values.get(name, "").strip():
+            values[name] = value
+        elif PLATFORM_KEY.fullmatch(name) and value:
+            taken = re.compile(rf"\s*(export\s+)?{name}\s*=")
+            if not any(taken.match(line) for line in existing):
+                lines.append(f"{name}={value}")
+    if lines:
+        values["NEST_PLATFORMS_ENV"] = "\n".join(
+            filter(None, [values.get("NEST_PLATFORMS_ENV", ""), *lines])
+        )
+
+
+def default_config_mounted(container: dict) -> bool:
+    """Whether a mount covers the Controller's default configuration file path, whose
+    content this tool does not read."""
+    module = _nest_module("config_file")
+    path = module.DEFAULT_CONFIG_FILE if module else "/etc/nest/nest.toml"
+    for mount in container.get("Mounts") or []:
+        target = str(mount.get("Destination") or "").rstrip("/")
+        if path == target or path.startswith(target + "/"):
+            return True
+    return False
+
+
+def peer_hpc_settings(container: dict) -> dict[str, str] | None:
+    """A running deployment's HPC settings with its inline `NEST_CONFIG_TOML` resolved by
+    the same loader. `None` when they cannot be known: it names a configuration file
+    (a path in its own container), Nest cannot be imported here, or its TOML is invalid."""
+    env = container_env(container, (*HPC_SETTINGS, *CONFIG_SOURCE_SETTINGS))
+    if env.get("NEST_CONFIG_FILE", "").strip() or default_config_mounted(container):
+        return None
+    if env.get("NEST_CONFIG_TOML", "").strip():
+        module = _nest_module("config_file")
+        if module is None:
+            return None
+        try:
+            resolution = module.resolve(dict(env))
+        except module.ConfigError:
+            return None
+        merge_file_values(env, resolution, HPC_SETTINGS)
+    return {k: v for k, v in env.items() if k in HPC_SETTINGS}
+
+
+def setting_name(name: str) -> str:
+    """`name` with the configuration file key that holds it, for a message that says
+    what is missing: `NEST_DATABASE_URL (nest.toml key database.url)`."""
+    module = _nest_module("config_file")
+    if name == "NEST_PLATFORMS_ENV":
+        return f"{name} (nest.toml [[platforms]])"
+    entry = module.BY_ENV.get(name) if module else None
+    return f"{name} (nest.toml key {entry.key})" if entry else name
 
 
 IPV4_MAPPED_NETWORK = ipaddress.IPv6Network("::ffff:0:0/96")
@@ -1189,7 +1424,7 @@ def database_host_check(
 
     url = values.get("NEST_DATABASE_URL", "")
     if not url:
-        return Check("database_host", "SKIP", "NEST_DATABASE_URL is unset")
+        return Check("database_host", "SKIP", f"{setting_name('NEST_DATABASE_URL')} is unset")
     try:
         host = (urllib.parse.urlsplit(url).hostname or "").lower()
     except ValueError:
@@ -1322,6 +1557,11 @@ DATABASE_FILES_NOT_CHECKED = (
 
 def _nest_config():
     """`nest.config` of this checkout, else an installed Nest, else `None`."""
+    return _nest_module("config")
+
+
+def _nest_module(name: str):
+    """`nest.<name>` of this checkout, else an installed Nest, else `None`."""
     import os
 
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "src")
@@ -1330,9 +1570,7 @@ def _nest_config():
         added = [p for p in extra if p not in sys.path]
         sys.path[:0] = added
         try:
-            from nest import config
-
-            return config
+            return importlib.import_module(f"nest.{name}")
         except (ImportError, SyntaxError):
             sys.modules.pop("nest", None)
         finally:
@@ -1404,7 +1642,7 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     ]
     url = values.get("NEST_DATABASE_URL", "")
     if not url:
-        return Check("database_tls", "SKIP", "NEST_DATABASE_URL is unset")
+        return Check("database_tls", "SKIP", f"{setting_name('NEST_DATABASE_URL')} is unset")
     try:
         parts = urllib.parse.urlsplit(url)
         host = (parts.hostname or "").lower()
@@ -1442,7 +1680,9 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
                 "database connection may be unencrypted and unverified (libpq sslmode=prefer). "
                 "See docs/source/database-tls.md",
             )
-        return Check("database_tls", "SKIP", "NEST_DATABASE_TLS_REQUIRED is not set")
+        return Check(
+            "database_tls", "SKIP", f"{setting_name('NEST_DATABASE_TLS_REQUIRED')} is not set"
+        )
     loader_problems = nest_database_problems(values)
     if loader_problems is None:
         problems = database_tls_client_problems(values, parts, query)
@@ -1544,7 +1784,12 @@ def service_execution_check(values: dict[str, str]) -> Check:
         )
     if mode != "enabled":
         exchange = "workload exchange settings valid" if audience else "exchange off"
-        return Check("service_execution", "SKIP", f"disabled; {exchange}")
+        return Check(
+            "service_execution",
+            "SKIP",
+            f"{setting_name('NEST_SERVICE_EXECUTION')} is not enabled; {exchange} "
+            f"(exchange: {setting_name('NEST_WORKLOAD_OIDC_AUDIENCE')})",
+        )
     return Check(
         "service_execution",
         "PASS",
@@ -1811,18 +2056,23 @@ def check_isolation(
             Check(
                 "hpc_workdir",
                 "SKIP",
-                "no NEST_SLURM_*, NEST_PLATFORMS_ENV or platforms file target to compare",
+                f"no {setting_name('NEST_SLURM_WORKDIR')}, {setting_name('NEST_SLURM_ACCOUNT')}, "
+                f"{setting_name('NEST_PLATFORMS_ENV')} or platforms file target to compare",
             )
         )
         return checks
     shared_dirs, shared_accounts, unknown = [], [], []
     for controller in others("controller"):
-        settings_of = container_env(controller, HPC_SETTINGS)
+        settings_of = peer_hpc_settings(controller)
+        label = f"{_project(controller)}{'' if _running(controller) else ' (stopped)'}"
+        if settings_of is None:
+            # Its configuration file cannot be read from here: never assumed isolated.
+            unknown.append(label)
+            continue
         settings_of["NEST_PLATFORMS_ENV"] = "\n".join(
             filter(None, [settings_of.get("NEST_PLATFORMS_ENV", ""), platform_lines(controller)])
         )
         theirs = hpc_targets(settings_of)
-        label = f"{_project(controller)}{'' if _running(controller) else ' (stopped)'}"
         if not theirs:
             # A Controller whose targets cannot be read is never assumed isolated.
             unknown.append(label)

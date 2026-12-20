@@ -80,19 +80,19 @@ but it moves with every merge. It is for developers and operators of the Main
 deployment. Do not use it with the hosted Early Access profile:
 
 ```bash
-uv add "nest @ git+https://github.com/cerulean-works/nest@main"
+uv add "cerulean-nest @ git+https://github.com/cerulean-works/nest@main"
 ```
 
 ```toml
 # pyproject.toml
 [tool.uv.sources]
-nest = { git = "https://github.com/cerulean-works/nest", rev = "main" }
+cerulean-nest = { git = "https://github.com/cerulean-works/nest", rev = "main" }
 ```
 
 ```toml
 # uv.lock
 [[package]]
-name = "nest"
+name = "cerulean-nest"
 version = "0.1.0a5"
 source = { git = "https://github.com/cerulean-works/nest?rev=main#<commit>" }
 ```
@@ -115,6 +115,16 @@ of them has no `nest` command and sends no session, so an authenticated
 Controller refuses it. They also all report version `0.1.0a1`. Do not use them
 with a shared Controller. See [Release checklist](releasing).
 
+**The distribution name.** The development build is the distribution
+`cerulean-nest`, the name Nest is published under on PyPI from its next release
+(`nest` belongs to another PyPI project). The tags up to `v0.1.0a5` build a
+distribution named `nest`, so they install as
+`nest @ git+https://github.com/cerulean-works/nest@<tag>`. Both install the same
+`nest` package and command, so a project that has one must remove it before adding
+the other: for example `uv remove nest` before
+`uv add "cerulean-nest @ git+https://github.com/cerulean-works/nest@main"` (with pip,
+`pip uninstall nest`).
+
 ### Install with pip
 
 Without uv, install the release `v0.1.0a5` from the
@@ -125,8 +135,8 @@ virtual environment:
 pip install "git+https://github.com/cerulean-works/nest.git@v0.1.0a5"
 ```
 
-The development build is `pip install "git+https://github.com/cerulean-works/nest.git@main"`,
-and `pip install --upgrade --force-reinstall "git+https://github.com/cerulean-works/nest.git@main"`
+The development build is `pip install "cerulean-nest @ git+https://github.com/cerulean-works/nest.git@main"`,
+and `pip install --upgrade --force-reinstall "cerulean-nest @ git+https://github.com/cerulean-works/nest.git@main"`
 updates it.
 
 ## Update the SDK
@@ -140,21 +150,23 @@ to when the lock was last resolved. `uv sync` and `uv run` keep installing that
 commit, however much `main` has moved since. Refresh the pin explicitly:
 
 ```bash
-uv lock --upgrade-package nest
+uv lock --upgrade-package cerulean-nest
 uv sync
 ```
 
 ```text
-Updated nest v0.1.0a5 (2b2b5f19) -> v0.1.0a5 (cd756014)
+Updated cerulean-nest v0.1.0a5 (2b2b5f19) -> v0.1.0a5 (cd756014)
 ```
 
 The version string changes only when a maintainer bumps it, so many commits of
 `main` report the same version (`0.1.0a5` in the example). Compare commits, not
-versions. Show the commit your environment runs:
+versions. Show the commit your environment runs (for a release tag, the
+distribution is `nest`, not `cerulean-nest`; see
+[The distribution name](#releases-and-main)):
 
 ```bash
-grep -A2 '^name = "nest"' uv.lock
-uv run python -c "import importlib.metadata as m, json; print(json.loads(m.distribution('nest').read_text('direct_url.json'))['vcs_info']['commit_id'])"
+grep -A2 '^name = "cerulean-nest"' uv.lock
+uv run python -c "import importlib.metadata as m, json; print(json.loads(m.distribution('cerulean-nest').read_text('direct_url.json'))['vcs_info']['commit_id'])"
 ```
 
 Update when your operator announces a Controller upgrade, and whenever a call is
@@ -170,7 +182,7 @@ Three separately deployed pieces must be compatible:
 
 | Piece | Who updates it | How to see its version |
 | --- | --- | --- |
-| **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package nest` | The commit in `uv.lock`, as above; `uv run nest --version` works on commits after the `v0.1.0a5` tag (it reports the last released version until the next bump) |
+| **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package cerulean-nest` for the development build (`nest` for a release tag) | The commit in `uv.lock`, as above; `uv run nest --version` works on commits after the `v0.1.0a5` tag (it reports the last released version until the next bump) |
 | **Controller** (the gRPC service, sign-in listener and database schema) | The operator, by redeploying the Controller and running `nest-db upgrade` | Ask the operator; `nest-db status` shows the schema |
 | **HPC runtime image** (`images/uv-python314.sif`) | The operator, on the cluster | [Build and roll out the HPC runtime image](runtime-image) |
 

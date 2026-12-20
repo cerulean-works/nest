@@ -132,8 +132,14 @@ record.
    Also record the host's `docker compose version`, and that the source files are
    root-only regular files on that version:
    `dc exec -T postgres stat -c '%a %U %F %n' /run/nest-postgres-tls-source/server.crt /run/nest-postgres-tls-source/server.key`
-   prints `400 root regular file` for both (this has been checked on Compose
-   v5.7.1 only).
+   prints `root regular file` for both, with mode `400` (Compose v5.7.1, which
+   applies `mode: 0400` to content-sourced configs) or `620` (Compose v5.8.1, which
+   does not and leaves `0620`). Both are accepted: the files are root-owned, and the
+   entrypoint enforces the result. It refuses to start (exit 64, `readable by group
+   or other`) if the key is readable by group or other, warns on group or other
+   write or execute bits such as `0620`, and installs the copies the server uses
+   with fixed modes: `/run/nest-postgres-tls` is `0700` and `server.key` is `0600`,
+   both owned by `postgres`, whatever the source modes were.
 2. `migrate` log: `Schema is at version ... (already current)` on
    `postgresql://nest@nest-postgres-<deployment>:5432/nest`, exit 0.
 3. `dc run --rm --no-deps migrate nest-db tls-status`: exit 0 with `sslmode:
@@ -218,8 +224,8 @@ Server side (`compose.dokploy.yaml`, `postgres` service, profile `local-db`):
 
   The data volume's own `pg_hba.conf` and `postgresql.conf` are not edited, so
   removing the two settings restores the previous server exactly.
-- The certificate and key arrive as Compose configs: root-only (`0400`) files in
-  the container, never in its environment or `docker inspect`. They are still in
+- The certificate and key arrive as Compose configs: root-owned files in
+  the container (`0400` or, on Compose 5.8.x, `0620`; see check 1), never in its environment or `docker inspect`. They are still in
   the Dokploy `.env`, as every other credential of the application is. Unset, each
   is the placeholder `none`: an empty Compose config would instead bind-mount the
   project directory, with its `.env`, into the container.

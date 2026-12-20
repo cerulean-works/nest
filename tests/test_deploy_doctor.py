@@ -445,6 +445,316 @@ class WaitMigrateTests(unittest.TestCase):
         )
 
 
+class ConfigFileSettingsTests(unittest.TestCase):
+    """The doctor resolves settings as the Controller does (#412): built-in default <
+    configuration file < non-empty variable, through `nest.config_file`."""
+
+    TOML = (
+        '[grpc]\ntrusted_proxies = ["172.31.250.2"]\n'
+        '[database]\nurl = "postgresql://nest@db.example/nest"\n'
+        '[slurm]\nworkdir = "/work/nest"\naccount = "acct"\n'
+    )
+
+    def settings(self, environ):
+        values, checks = doctor.settings(None, environ)
+        return values, {c.name: c for c in checks}
+
+    def test_env_only_is_unchanged(self):
+        values, checks = self.settings({"NEST_GRPC_TRUSTED_PROXIES": "10.0.0.1"})
+        self.assertEqual(values, {"NEST_GRPC_TRUSTED_PROXIES": "10.0.0.1"})
+        self.assertEqual(checks, {})
+
+    def test_file_only_supplies_the_moved_settings(self):
+        values, checks = self.settings({"NEST_CONFIG_TOML": self.TOML})
+        self.assertEqual(checks, {})
+        self.assertEqual(values["NEST_GRPC_TRUSTED_PROXIES"], "172.31.250.2")
+        self.assertEqual(values["NEST_DATABASE_URL"], "postgresql://nest@db.example/nest")
+        self.assertEqual(values["NEST_SLURM_WORKDIR"], "/work/nest")
+
+    def test_config_file_path_is_read_too(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "nest.toml"
+            path.write_text(self.TOML)
+            values, _ = self.settings({"NEST_CONFIG_FILE": str(path)})
+        self.assertEqual(values["NEST_SLURM_ACCOUNT"], "acct")
+
+    def test_variable_overrides_the_file(self):
+        values, _ = self.settings(
+            {"NEST_CONFIG_TOML": self.TOML, "NEST_GRPC_TRUSTED_PROXIES": "10.0.0.1"}
+        )
+        self.assertEqual(values["NEST_GRPC_TRUSTED_PROXIES"], "10.0.0.1")
+        self.assertEqual(values["NEST_SLURM_WORKDIR"], "/work/nest")
+
+    def test_empty_variable_leaves_the_file_value(self):
+        values, _ = self.settings({"NEST_CONFIG_TOML": self.TOML, "NEST_SLURM_WORKDIR": ""})
+        self.assertEqual(values["NEST_SLURM_WORKDIR"], "/work/nest")
+
+    def test_file_platform_joins_the_hpc_targets(self):
+        toml = '[[platforms]]\nid = "a"\nlogin_nodes = "h1"\naccount = "x"\nworkdir = "/w/a"\n'
+        values, _ = self.settings({"NEST_CONFIG_TOML": toml})
+        self.assertEqual(doctor.hpc_targets(values), [("A", frozenset({"h1"}), "x", "/w/a")])
+
+    def test_config_file_path_in_env_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = Path(directory) / ".env"
+            env.write_text("NEST_CONFIG_FILE=/srv/nest.toml\n")
+            values, checks = doctor.settings(str(env), {})
+        self.assertNotIn("NEST_CONFIG_FILE", values)
+        self.assertEqual(checks[0].status, "FAIL")
+        self.assertIn("NEST_CONFIG_TOML", checks[0].detail)
+
+    def test_multiline_toml_in_env_file_hint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = Path(directory) / ".env"
+            env.write_text("NEST_CONFIG_TOML=\"[grpc]\ntrusted_proxies = ['1.2.3.4']\"\n")
+            _, checks = doctor.settings(str(env), {})
+        self.assertEqual(checks[0].status, "FAIL")
+        self.assertIn("single-quoted line", checks[0].detail)
+
+    def test_platform_in_file_and_platforms_env_fails(self):
+        toml = '[[platforms]]\nid = "a"\nworkdir = "/w/file"\n'
+        _, checks = self.settings(
+            {"NEST_CONFIG_TOML": toml, "NEST_PLATFORMS_ENV": "NEST_PLATFORM_A_WORKDIR=/w/env"}
+        )
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("NEST_PLATFORM_A_WORKDIR", checks["settings"].detail)
+
+    def test_semantic_errors_fail_like_config_check(self):
+        _, checks = self.settings({"NEST_CONFIG_TOML": '[slurm]\nworker_exclude = "gpu[04-01]"\n'})
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("slurm.worker_exclude", checks["settings"].detail)
+
+    def test_container_only_file_paths_are_not_failures(self):
+        _, checks = self.settings(
+            {
+                "NEST_CONFIG_TOML": '[tls]\ncert_file = "/etc/nest/tls.crt"\nkey_file = "/etc/nest/tls.key"\n'
+            }
+        )
+        self.assertNotIn("settings", checks)
+
+    def test_variables_outside_the_checked_settings_count(self):
+        """Review of #413: a secret and a redirect URL in the environment complete a
+        Google sign-in that the file configures; no false FAIL."""
+        toml = '[auth.google]\nclient_id = "id.apps.example"\n'
+        env = {
+            "NEST_CONFIG_TOML": toml,
+            "NEST_GOOGLE_CLIENT_SECRET": "s3cret-not-printed",
+            "NEST_GOOGLE_REDIRECT_URL": "https://nest.example.org/cb",
+            "NEST_DATABASE_URL": "postgresql://nest@db.example/nest",
+            "NEST_DATABASE_PASSWORD": "pw-not-printed",
+        }
+        _, checks = self.settings(env)
+        self.assertNotIn("settings", checks, checks.get("settings"))
+        del env["NEST_GOOGLE_CLIENT_SECRET"]
+        _, checks = self.settings(env)
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertNotIn("s3cret", checks["settings"].detail)
+
+    def test_variable_fixes_an_invalid_file_value(self):
+        toml = '[slurm]\nworker_exclude = "gpu[04-01]"\n'
+        _, checks = self.settings({"NEST_CONFIG_TOML": toml, "NEST_SLURM_WORKER_EXCLUDE": "gpu01"})
+        self.assertNotIn("settings", checks)
+
+    def test_invalid_override_of_a_valid_file_value_fails(self):
+        toml = '[slurm]\nworker_exclude = "gpu01"\n'
+        _, checks = self.settings(
+            {"NEST_CONFIG_TOML": toml, "NEST_SLURM_WORKER_EXCLUDE": "gpu[04-01]"}
+        )
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("slurm.worker_exclude", checks["settings"].detail)
+        self.assertNotIn("gpu[04-01]", checks["settings"].detail)
+
+    def test_container_paths_without_a_file_suffix_are_not_failures(self):
+        for toml in (
+            '[ssh]\nknown_hosts = "/run/secrets/known_hosts"\n',
+            (
+                '[database]\nurl = "postgresql://nest@db.example/nest"\nsslmode = "verify-full"\n'
+                'sslrootcert = "/run/secrets/ca"\nsslcert = "/run/secrets/c"\n'
+                'sslkey = "/run/secrets/k"\n'
+            ),
+        ):
+            with self.subTest(toml):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml})
+                self.assertNotIn("settings", checks, checks.get("settings"))
+
+    def test_source_conflicts_and_pairing_with_a_file_path_still_fail(self):
+        cases = {
+            "inline and file": (
+                '[tls]\ncert_file = "/etc/nest/a"\nkey_file = "/etc/nest/b"\n',
+                {"NEST_TLS_CERT": "inline"},
+            ),
+            "unpaired": ('[tls]\ncert_file = "/etc/nest/a"\n', {}),
+        }
+        for label, (toml, env) in cases.items():
+            with self.subTest(label):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml, **env})
+                self.assertEqual(checks["settings"].status, "FAIL")
+
+    JSON_FILES = (
+        '[slurm]\ngpu_types_file = "/run/gt.json"\nslurm_profiles_file = "/run/sp.json"\n',
+        (
+            '[[platforms]]\nid = "a"\nlogin_nodes = "h"\nworkdir = "/w"\n'
+            'gpu_types_file = "/run/gt.json"\nslurm_profiles_file = "/run/sp.json"\n'
+        ),
+    )
+
+    def test_json_content_file_paths_are_left_to_the_controller(self):
+        for toml in self.JSON_FILES:
+            with self.subTest(toml):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml})
+                self.assertNotIn("settings", checks, checks.get("settings"))
+
+    def test_json_content_files_never_read_a_host_path(self):
+        config = doctor._nest_config()
+        for toml in self.JSON_FILES:
+            with self.subTest(toml):
+                with mock.patch.object(
+                    config._Reader, "_file_text", autospec=True, return_value="{}"
+                ) as read:
+                    self.settings({"NEST_CONFIG_TOML": toml})
+                paths = [call.args[2] for call in read.call_args_list]
+                self.assertNotIn("/run/gt.json", paths)
+                self.assertNotIn("/run/sp.json", paths)
+
+    def test_json_content_file_and_inline_still_conflict(self):
+        cases = (
+            ('[slurm]\ngpu_types_file = "/run/gt.json"\n', {"NEST_SLURM_GPU_TYPES": "{}"}),
+            (self.JSON_FILES[1], {"NEST_PLATFORM_A_GPU_TYPES": "{}"}),
+        )
+        for toml, env in cases:
+            with self.subTest(toml):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml, **env})
+                self.assertEqual(checks["settings"].status, "FAIL")
+                self.assertIn("Set only one of", checks["settings"].detail)
+
+    def test_legacy_json_file_variable_beside_a_named_platform_fails(self):
+        _, checks = self.settings(
+            {
+                "NEST_CONFIG_TOML": self.JSON_FILES[1],
+                "NEST_SLURM_GPU_TYPES_FILE": "/run/secrets/gpu.json",
+            }
+        )
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("NEST_SLURM_GPU_TYPES_FILE", checks["settings"].detail)
+
+    def test_packed_duplicate_of_a_file_held_json_path_fails(self):
+        _, checks = self.settings(
+            {
+                "NEST_CONFIG_TOML": self.JSON_FILES[1],
+                "NEST_PLATFORMS_ENV": "NEST_PLATFORM_A_GPU_TYPES_FILE=/run/other.json",
+            }
+        )
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("NEST_PLATFORM_A_GPU_TYPES_FILE", checks["settings"].detail)
+        self.assertIn("both in NEST_PLATFORMS_ENV", checks["settings"].detail)
+
+    def test_relative_json_paths_never_reach_the_host(self):
+        legacy = (
+            '[slurm]\\ngpu_types_file = "inventory.json"\\nslurm_profiles_file = "profiles.json"\\n'
+        )
+        named = (
+            self.JSON_FILES[1]
+            .replace("/run/gt.json", "inventory.json")
+            .replace("/run/sp.json", "profiles.json")
+        )
+        packed = (
+            "NEST_PLATFORMS=lab\\nNEST_PLATFORM_LAB_LOGIN_NODES=h\\nNEST_PLATFORM_LAB_WORKDIR=/w\\n"
+            "NEST_PLATFORM_LAB_GPU_TYPES_FILE=inventory.json"
+        )
+        config = doctor._nest_config()
+        for env in (
+            {"NEST_CONFIG_TOML": legacy},
+            {"NEST_CONFIG_TOML": named},
+            {"NEST_CONFIG_TOML": "[grpc]\\nmax_workers = 8\\n", "NEST_PLATFORMS_ENV": packed},
+        ):
+            with self.subTest(env):
+                with mock.patch.object(
+                    config._Reader, "_file_text", autospec=True, return_value=""
+                ) as read:
+                    _, checks = self.settings(env)
+                paths = [call.args[2] for call in read.call_args_list]
+                self.assertFalse({"inventory.json", "profiles.json"} & set(paths))
+                self.assertNotIn("settings", checks, checks.get("settings"))
+
+    def test_packed_platform_paths_are_never_read_from_the_host(self):
+        """A partial migration keeps the Platforms in NEST_PLATFORMS_ENV."""
+        packed = (
+            "NEST_PLATFORMS=lab\\nNEST_PLATFORM_LAB_LOGIN_NODES=h\\nNEST_PLATFORM_LAB_WORKDIR=/w\\n"
+            "NEST_PLATFORM_LAB_GPU_TYPES_FILE=/run/secrets/inventory.json\\n"
+            "NEST_PLATFORM_LAB_SSH_IDENTITY_FILE=/run/secrets/id"
+        )
+        config = doctor._nest_config()
+        with mock.patch.object(
+            config._Reader, "_file_text", autospec=True, return_value="x"
+        ) as read:
+            _, checks = self.settings(
+                {"NEST_CONFIG_TOML": "[grpc]\\nmax_workers = 8\\n", "NEST_PLATFORMS_ENV": packed}
+            )
+        self.assertNotIn("settings", checks, checks.get("settings"))
+        paths = [call.args[2] for call in read.call_args_list]
+        self.assertNotIn("/run/secrets/inventory.json", paths)
+
+    def test_whitespace_padded_credential_path_is_not_read(self):
+        config = doctor._nest_config()
+        with mock.patch.object(
+            config._Reader, "_file_text", autospec=True, return_value="x"
+        ) as read:
+            self.settings(
+                {
+                    "NEST_CONFIG_TOML": '[database]\\nurl = "postgresql://nest@db.example/nest"\\n'
+                    'password_file = " /etc/hostname"\\n'
+                }
+            )
+        self.assertNotIn("/etc/hostname", [call.args[2] for call in read.call_args_list])
+
+    def test_file_paths_are_never_opened_here(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pw"
+            path.write_text("host-copy-not-printed\n")
+            toml = (
+                f'[database]\nurl = "postgresql://nest@db.example/nest"\npassword_file = "{path}"\n'
+            )
+            config = doctor._nest_config()
+            with mock.patch.object(
+                config._Reader, "_file_text", autospec=True, return_value="x"
+            ) as read:
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml})
+            paths = [call.args[2] for call in read.call_args_list]
+            self.assertTrue(paths)
+            self.assertNotIn(str(path), paths)
+        self.assertNotIn("host-copy", str(checks))
+
+    def test_duplicate_platform_forms_fail(self):
+        toml = '[[platforms]]\nid = "a"\nworkdir = "/w/file"\n'
+        for text in (
+            "NEST_PLATFORMS=a",
+            "export NEST_PLATFORM_A_WORKDIR = /w/env",
+            "NEST_PLATFORM_A_WORKDIR=/w/env",
+        ):
+            with self.subTest(text):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml, "NEST_PLATFORMS_ENV": text})
+                self.assertEqual(checks["settings"].status, "FAIL")
+
+    def test_invalid_file_fails_like_config_check(self):
+        _, checks = self.settings({"NEST_CONFIG_TOML": "[grpc]\nbogus = 1\n"})
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("bogus", checks["settings"].detail)
+
+    def test_every_skip_names_file_key_and_variable(self):
+        skip = doctor.service_execution_check({})
+        self.assertEqual(skip.status, "SKIP")
+        for text in ("NEST_SERVICE_EXECUTION", "service_execution", "NEST_WORKLOAD_OIDC_AUDIENCE"):
+            self.assertIn(text, skip.detail)
+        self.assertIn("slurm.account", doctor.setting_name("NEST_SLURM_ACCOUNT"))
+        self.assertIn("[[platforms]]", doctor.setting_name("NEST_PLATFORMS_ENV"))
+
+    def test_skip_names_file_key_and_variable(self):
+        check = doctor.database_tls_check({}, set())
+        self.assertEqual(check.status, "SKIP")
+        self.assertIn("NEST_DATABASE_URL", check.detail)
+        self.assertIn("database.url", check.detail)
+
+
 class PreflightTests(unittest.TestCase):
     def preflight(self, environ, networks=(), routes=None, traefik=None, project="nest"):
         fake = FakeDocker(networks=networks, routes=routes, traefik=traefik)

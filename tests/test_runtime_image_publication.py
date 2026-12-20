@@ -289,7 +289,8 @@ class RuntimeImageWorkflowTests(unittest.TestCase):
         for path in WORKFLOWS.glob("*.y*ml"):
             with self.subTest(workflow=path.name):
                 self.assertNotIn("pull_request_target", path.read_text())
-                self.assertNotIn("workflow_run", path.read_text())
+                # The `workflow_run` event, not the API's `workflow_runs` list.
+                self.assertNotRegex(path.read_text(), r"\bworkflow_run\b")
 
     def test_default_permissions_are_empty(self):
         self.assertRegex(self.text, r"(?m)^permissions: \{\}$")

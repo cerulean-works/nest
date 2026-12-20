@@ -4,13 +4,16 @@ This page is for maintainers. It explains how a tagged Early Access release diff
 from `main` and lists what to check before creating the next pre-release tag.
 Creating a tag, changing the package version, publishing a release and deploying
 are explicit maintainer and operator actions; nothing in this repository does them
-on its own initiative.
+on its own initiative. The [Release workflow](#the-release-workflow) only prepares
+the version change as a pull request that a maintainer merges, and publishes only
+the exact commit and version a maintainer asks it to, after the `pypi`
+environment's approval.
 
 ## Four kinds of version
 
 | Kind | Where it lives | What it tells you |
 | --- | --- | --- |
-| **Source package version** | `version` in `pyproject.toml` (and the `nest` entry of `uv.lock`) | The version string Python reports. It is changed only by a reviewed commit, so many commits share it |
+| **Source package version** | `version` in `pyproject.toml` (and the `cerulean-nest` entry of `uv.lock`) | The version string Python reports. It is changed only by a reviewed pull request (the [Release workflow](#the-release-workflow) prepares its branch), so many commits share it |
 | **Release tag** | A `v*` Git tag and its GitHub Release | An immutable commit that a maintainer chose to publish |
 | **Commit** | The SHA pinned in a user's `uv.lock`, or the Controller's checkout | What is actually installed or running. Compare commits, not version strings |
 | **Deployed revision** | The commit, schema and HPC runtime digest of a running Controller | Ask the operator; `nest-db status` shows the schema and [the runtime image page](runtime-image) shows the digest |
@@ -151,6 +154,7 @@ host's redirect configuration, outside this repository, as part of step 3.
 | `Docs` (`.github/workflows/docs.yml`) | Builds and publishes a separate docs version for the tag |
 | `HPC runtime image` (`.github/workflows/hpc-runtime-image.yml`) | Adds the tag to the digest `main` already published for that commit; fails if the commit is not on `main` or its `sha-` image is missing (see [Published images](runtime-image#published-images)) |
 | Dokploy (configured outside this repository) | Nothing. The Release application deploys the head of the `release` branch, only when the operator presses Deploy (see [Release branch docs](#release-branch-docs)). It is a separate Compose application from the Main deployment, which follows `main` |
+| `Release` (`.github/workflows/release.yml`) | Nothing: it runs only by hand. Its `publish` creates the tag itself, then starts `Docs` and `HPC runtime image` on it, since a tag created with `GITHUB_TOKEN` starts no workflow (see [The Release workflow](#the-release-workflow)) |
 | `Tests` (`.github/workflows/tests.yml`) | Runs the test suite again on the tagged commit |
 | `Controller container`, `Code Quality` | Not triggered by tags; they run on `main` and pull requests |
 
@@ -180,7 +184,7 @@ order below follows from that.
      [Quickstart](quickstart), [Connect to Cerulean-hosted Nest](hosted-connection),
      the docs landing page and the README. Each first says to check that the
      target is listed on the Releases page, then gives the pinned command
-     `uv add "nest @ git+https://github.com/cerulean-works/nest@<target-tag>"` as
+     `uv add "cerulean-nest==<target-version>"` as
      the ordinary install (see [How `main` and tagged docs differ](#how-main-and-tagged-docs-differ)),
      with the example `uv.lock` entry and upgrade output that show the version
      string;
@@ -333,16 +337,23 @@ For `v0.1.0a5`, the tag waits for all of these:
 
 **The tag.**
 
-6. **Pushes the tag** on the commit checked in step 3, and publishes the GitHub
-   Release as a pre-release.
+6. **Publishes the commit checked in step 3** with the
+   [Release workflow](#the-release-workflow)'s `publish`, given that commit's SHA
+   and `v<version>`'s version, which `pyproject.toml` must already name (set by
+   the release-prep pull request). The commit must still be the head of `main`.
+   The `pypi` environment's reviewer approves the run only after steps 3–5 have
+   passed on that SHA. The run tags it `v<version>`, publishes it to PyPI, and
+   then publishes the GitHub Release (a pre-release for an `a`, `b` or `rc`
+   version). Merging the release-prep pull request publishes nothing.
 
 **After the tag.**
 
 7. **Verifies the published release:** the tag's docs version exists and its
    Install page shows the pinned command for this tag (the docs site is behind
    Cloudflare Access, so a signed-in operator makes this check); a fresh
-   `uv add "nest @ git+https://github.com/cerulean-works/nest@<tag>"` resolves in
-   `uv.lock` to the commit verified before the tag, installs the package version
+   `uv add "cerulean-nest==<version>"` installs from PyPI the wheel the `Release`
+   workflow built from the commit verified before the tag (its sha256 matches the
+   one the GitHub Release records), installs the package version
    that matches the tag, and `uv run nest --help` works; the same install from a
    clean client completes the hosted run checked before the tag; the runtime image
    tag points at the reviewed digest; and the operator confirms the deployed
@@ -361,3 +372,97 @@ Pushing a tag does not switch on the hosted profile default
 those are separate, reviewed actions in the [rollout runbook](hosted-rollout).
 When a release depends on them, as `v0.1.0a5` does, they are completed and
 verified **before** the tag, as release-specific gates.
+
+## The Release workflow
+
+`.github/workflows/release.yml` runs only by hand (*Actions* > *Release* >
+*Run workflow*, on `main`). No push, merge or tag starts it, and it never pushes to
+`main`. It has two actions.
+
+1. **`prepare`** takes a bump (`patch`, `minor` or `major`) or an exact version. It
+   sets the version with `uv version`, moves the docs' release pins with
+   `scripts/release/set_version.py` (which also turns
+   `docs/release-notes/unreleased.md` into `v<version>.md`), pushes the result as
+   the branch `release/v<version>`, opens its pull request into `main`, and stops.
+   The workflow opens the pull request with its `GITHUB_TOKEN`, so no checks run
+   on it: it only changes the version, and `main`'s checks run on the merge
+   commit, which `publish` requires. It needs the usual review, and a maintainer
+   merges it. Add the rest of the release-prep changes
+   to the branch (checklist step 2). Merging it publishes nothing. Closing it and
+   deleting the branch drops the release.
+
+   **The first release on PyPI** is the one exception. The docs still install the
+   last tag in `GIT_ONLY_TAGS` from Git (`nest @ git+…@<tag>`), and `set_version.py` moves only
+   `cerulean-nest==` pins. So that release's branch changes the release installs
+   to `cerulean-nest==<version>` by hand, with the example `pyproject.toml` and
+   `uv.lock` entries and the move from the Git install. The docs tests fail until
+   it does: for a version after the tags in `GIT_ONLY_TAGS`
+   (`nest.auth.console`), they expect the PyPI install.
+2. **`publish`** takes the full SHA of one commit and its version, once the
+   candidate is accepted (checklist steps 3–5). It publishes nothing unless all of
+   these hold:
+   - the run is on `main` and the SHA is the head of `main`, so the workflow that
+     runs is the one in that commit;
+   - `pyproject.toml` at the SHA names that version;
+   - `v<version>` does not exist yet, or already names that SHA;
+   - every workflow in `REQUIRED_WORKFLOWS` (`scripts/release/release_checks.py`:
+     `Tests`, `Code Quality`, `Console`, `Docs`, `Controller container`,
+     `HPC runtime image`) has a run for the push of that SHA to `main` that
+     concluded `success`. A missing, unfinished, skipped, neutral or failed run
+     blocks publishing; the run does not wait. `tests/test_release_workflow.py`
+     fails if a workflow that runs on a push to `main` is not in the list.
+
+   It then builds the wheel and sdist from the SHA in a job that runs nothing but
+   uv, and checks them in another (names, versions, `twine check`, a smoke install,
+   `SHA256SUMS`). The `pypi` job runs in the `pypi` environment, so it waits for
+   that environment's protection rules. After the approval it checks again that
+   the SHA is still the head of `main` and that the newest run of every required
+   workflow on it still succeeded (a run re-run during the wait counts). Then it
+   creates the tag `v<version>` at the SHA and uploads the files to PyPI with
+   trusted publishing. Next it creates the GitHub Release from
+   `docs/release-notes/v<version>.md`, with the files and a table of their sha256
+   digests. Last, it runs `Docs` and `HPC runtime image` on the tag, since a tag
+   created with `GITHUB_TOKEN` starts no workflow by itself, and waits for them: the
+   run fails unless both succeed on the tag.
+
+**Re-running `publish`** for the same SHA and version finishes a partial release:
+
+- a file PyPI already has is skipped if its sha256 matches the new build, and fails
+  the run if it does not;
+- a tag that already names the SHA is kept. A tag on any other commit fails the
+  run. The workflow never moves, deletes or re-creates a tag;
+- a GitHub Release that already exists gets its missing files, and fails the run
+  if one of its files differs;
+- `Docs` or `HPC runtime image` is started on the tag again if its newest run there
+  is missing or failed. One that succeeded or is still running is not started
+  twice. If only that last job failed, re-running it alone is enough.
+
+The build sets `SOURCE_DATE_EPOCH` to the commit's time, so a re-run builds the same
+files. If PyPI's copy still differed, the sha256 check would stop the run rather
+than replace it.
+
+The SHA must still be the head of `main`. If `main` has moved on, finish the release
+by hand from the run's artifacts, or publish a new version.
+
+Merging the release pull request into `main` redeploys the Main deployment like any
+other merge. The Release deployment is unaffected: it changes only when an operator
+presses Deploy (see [Release branch docs](#release-branch-docs)).
+
+**Set up by the maintainer, before the first run.** The workflow does not
+create, change or check these settings:
+
+1. A GitHub environment named `pypi`, with the protection the maintainer decides:
+   required reviewers who approve each publish, and deployments only from `main`
+   (and release tags, if wanted).
+2. On PyPI, a trusted publisher for `cerulean-nest` bound to this repository, the
+   workflow file `release.yml` and the environment `pypi` (a *pending publisher*
+   until the first upload).
+
+3. Under *Settings* > *Actions* > *General*, **Allow GitHub Actions to create and
+   approve pull requests**, so that `prepare` can open the release pull request.
+   No job of the workflow approves or merges a pull request.
+
+The workflow needs no ruleset bypass. It pushes the `release/v<version>` branch,
+opens its pull request and creates the tag with its own `GITHUB_TOKEN`; if a
+setting or ruleset refuses any of them, that run fails, and a refused tag fails `publish` before
+anything is uploaded.
