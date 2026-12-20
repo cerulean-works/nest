@@ -482,7 +482,7 @@ and a database upgraded release by release end with the same schema.
 | 0045 | `run_archive` | **Run archive, Phase 1 (#392, #431):** `run_archive_jobs` (the archiver's queue: one row per final Mode A attempt with a Slurm job, `pending`, `archived` or `failed`), `run_log_excerpts` (at most 64 KiB of each log stream, masked when written), `run_artifacts` (each archived object's key, size, sha256 and `verified_at`: log segments, stream manifests, results, source archives; never `input.pkl`) and `run_log_streams` (each stream's `complete`, `complete_truncated` with its gap, or `incomplete` with a reason). Written only with `NEST_ARCHIVE_BACKEND` set; empty otherwise. Additive: no existing row changes |
 | 0046 | `config_versions` | **Runtime settings storage (#428):** `config_versions`, immutable numbered versions of the non-secret settings documents (the deployment's `console` and `limits` sections; one per Platform later, #436 Phase 3), each with its schema version, actor, reason and time; `controller_replicas` and `config_drift_reports`, each Controller's lease and its per-section drift report (see [Runtime settings](#runtime-settings)). Storing a version registers its forward-guard requirements. Nothing in this release writes a version. Additive |
 | 0047 | `attempt_log_paths` | **Attempt-specific log paths (#431 Phase 2):** `execution_attempts.worker_log_in_attempt` and `build_log_in_attempt`, set once when the Controller passes the attempt's sbatch fence for the worker or the environment build, saying that `sbatch --output` put that job's log in the attempt's own directory (`<attempt dir>/worker-<job>.out`, `env-<job>.out`) instead of the work directory under its Slurm job ID alone. Reads use the recorded place; the run archive copies a worker or build log only when its flag is set. Additive: existing attempts keep `false` |
-| 0048 | `run_archive_sweep` | **Verified sweep (#431 Phase 2):** `run_archive_jobs.sweep_status` (`swept` or `refused`), `swept_at`, `swept_bytes` and `sweep_error`, recorded once per archived attempt by the sweep while it holds the attempt's claim (`sweep_token`, `sweep_lease_until`, renewed before every deletion) (`NEST_ARCHIVE_SWEEP`, off by default), and a partial index of archived attempts not swept yet. Written only with the sweep on. Additive: existing rows keep NULL |
+| 0048 | `run_archive_sweep` | **Verified sweep (#431 Phase 2):** `run_archive_jobs.sweep_status` (`swept` or `refused`), `swept_at`, `swept_bytes` and `sweep_error`, recorded once per archived attempt by the sweep while it holds the attempt's claim (`sweep_token`, `sweep_lease_until`, renewed before every deletion, and `sweep_generation`, raised by every claim and fenced on the login node) (`NEST_ARCHIVE_SWEEP`, off by default), and a partial index of archived attempts not swept yet. Written only with the sweep on. Additive: existing rows keep NULL |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -494,9 +494,10 @@ revoking a Project's grant removes its account links and default Platform.
 
 #### 0048: Run archive sweep
 
-**Upgrade.** `nest-db upgrade` adds six nullable columns, four checks and a
-partial index to `run_archive_jobs`; no row is rewritten and every existing row
-reads as not swept. Nothing is deleted from the cluster unless
+**Upgrade.** `nest-db upgrade` adds six nullable columns, one `bigint NOT NULL
+DEFAULT 0` column (`sweep_generation`), four table checks and a partial index to
+`run_archive_jobs`; PostgreSQL stores the default without rewriting the table,
+and every existing row reads as not swept. Nothing is deleted from the cluster unless
 `NEST_ARCHIVE_SWEEP=true` and `NEST_RETENTION_DAYS` are set.
 
 **Rollback.** Restore the backup taken before the upgrade, as for every

@@ -1313,8 +1313,12 @@ class RunSweeper:
     renewed, under a row lock checked against the database's clock, before each
     deletion; the outcome is recorded only while it is still held. So two
     Controllers never sweep one attempt at once, and a sweeper whose claim ran
-    out (or was refused by another) deletes nothing more. The lease is far
-    longer than one remote command, which the transport's timeout bounds.
+    out (or was refused by another) deletes nothing more. Each claim also
+    carries a higher generation, which its first remote step records beside
+    the attempt's files ([`backends.slurm.SlurmBackend.sweep_fence`]); every
+    later step runs under a lock there and is refused for an older generation,
+    so even a sweeper paused after its last renewal deletes nothing once
+    another has taken the attempt over.
 
     Args:
         index ([`db.archive.ArchiveIndex`]): The index.
@@ -1431,6 +1435,17 @@ class RunSweeper:
             [`db.archive.LeaseLost`]: If the claim on the attempt ended.
         """
         swept = 0
+        root, fence = self.backend.attempt_fence_path(job.execution_id, job.attempt_number)
+        # Fence the attempt on the login node before anything else, so no remote
+        # step of an older claim can happen after this one's outcome.
+        self.index.renew_sweep(job.attempt_id, job.sweep_token, self.lease)
+        fenced = self.backend.sweep_fence(
+            root, fence, generation=job.sweep_generation, job_id=job.slurm_job_id
+        )
+        if fenced == "fenced":
+            raise LeaseLost("A newer sweep fenced this attempt")
+        if fenced.startswith("mismatch"):
+            raise SweepRefused(f"attempt directory {fenced}")
         for copy in self.index.sweep_copies(job.attempt_id):
             where = self._path(job, copy)
             if where is None:
@@ -1442,16 +1457,24 @@ class RunSweeper:
                 self._verify(copy)
             except SweepRefused as exc:
                 raise SweepRefused(f"{label}: {exc}", swept) from None
-            # Still this sweeper's, right before the one write.
+            # Still this sweeper's, right before the one write; the login node
+            # refuses it anyway once a newer claim has fenced the attempt.
             self.index.renew_sweep(job.attempt_id, job.sweep_token, self.lease)
             outcome = self.backend.delete_verified_file(
-                *where, size=copy.size, sha256=copy.sha256, job_id=job.slurm_job_id
+                *where,
+                fence=fence,
+                generation=job.sweep_generation,
+                size=copy.size,
+                sha256=copy.sha256,
+                job_id=job.slurm_job_id,
             )
             if outcome == "deleted":
                 swept += copy.size
+            elif outcome == "fenced":
+                raise LeaseLost("A newer sweep fenced this attempt")
             elif outcome in ("mismatch unreadable", "mismatch gone"):
-                # It passed the rename but could not be read or vanished: nothing
-                # says it is another file, so try again later rather than refuse.
+                # It could not be opened or vanished: nothing says it is another
+                # file, so try again later rather than refuse.
                 raise ArchiveError(f"{label}: cluster copy {outcome.split()[1]}, try again")
             elif outcome != "missing":
                 raise SweepRefused(f"{label}: cluster copy {outcome}", swept)

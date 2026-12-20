@@ -955,6 +955,56 @@ class SweepTests(_ArchiveBase):
         [job] = self.archive_jobs()
         self.assertEqual((job["sweep_status"], job["sweep_token"]), ("swept", None))
 
+    def test_a_sweeper_paused_after_renewing_is_fenced_out_by_a_takeover(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        self.age()
+        sweeper = self.sweeper()
+        [stale] = self.index.claim_sweep(
+            self.admission.platform_id, retention=timedelta(days=30), limit=10, lease=sweeper.lease
+        )
+        renew = self.index.renew_sweep
+        renewals = []
+
+        def renew_then_pause(attempt_id, token, lease):
+            renew(attempt_id, token, lease)
+            renewals.append(token)
+            if len(renewals) != 2:
+                return
+            # The stale sweeper renewed right before its first deletion, then
+            # paused past its lease: another Controller takes the attempt over,
+            # fences it and records a refusal before the stale one resumes.
+            self.sql("UPDATE run_archive_jobs SET sweep_lease_until = now() - interval '1 second'")
+            [taken] = self.index.claim_sweep(
+                self.admission.platform_id,
+                retention=timedelta(days=30),
+                limit=10,
+                lease=sweeper.lease,
+            )
+            self.assertGreater(taken.sweep_generation, stale.sweep_generation)
+            root, fence = self.backend.attempt_fence_path(execution_id, 1)
+            self.assertEqual(
+                self.backend.sweep_fence(root, fence, generation=taken.sweep_generation),
+                "fence",
+            )
+            self.assertTrue(
+                self.index.record_sweep(
+                    taken.attempt_id, taken.sweep_token, swept_bytes=0, refused="x"
+                )
+            )
+
+        with (
+            mock.patch.object(self.index, "renew_sweep", side_effect=renew_then_pause),
+            self.assertRaises(LeaseLost),
+        ):
+            sweeper.sweep_attempt(stale)
+        self.assertEqual(len(renewals), 2)
+        # The login node refused the stale deletion: every file is still there.
+        for name in ("output", "worker", "result"):
+            self.assertTrue(files[name].exists(), name)
+        [job] = self.archive_jobs()
+        self.assertEqual(job["sweep_status"], "refused")
+
     def test_a_refusal_ends_the_attempts_sweep_for_every_controller(self):
         execution_id, done = self.archived(chatty())
         files = self.files(execution_id, done)

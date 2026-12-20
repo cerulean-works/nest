@@ -226,6 +226,8 @@ class SweepJob:
             [`db.archive.ArchiveJob`].
         sweep_token (`UUID | None`): The sweep claim's token, which every renewal
             and the outcome must carry.
+        sweep_generation (`int`): The claim's fencing token on the login node:
+            higher than every earlier claim's.
     """
 
     attempt_id: int
@@ -236,6 +238,7 @@ class SweepJob:
     worker_log_in_attempt: bool
     build_log_in_attempt: bool
     sweep_token: UUID | None = None
+    sweep_generation: int = 0
 
 
 class ArchiveIndex:
@@ -459,9 +462,11 @@ class ArchiveIndex:
                 "ORDER BY j.archived_at, j.attempt_id LIMIT %(limit)s "
                 "FOR UPDATE OF j SKIP LOCKED), "
                 "claimed AS (UPDATE run_archive_jobs j SET sweep_token = %(token)s, "
-                "sweep_lease_until = clock_timestamp() + %(lease)s, updated_at = now() "
-                "FROM due WHERE j.attempt_id = due.attempt_id RETURNING j.attempt_id) "
-                "SELECT c.attempt_id, a.execution_id, a.attempt_number, a.slurm_job_id, "
+                "sweep_lease_until = clock_timestamp() + %(lease)s, "
+                "sweep_generation = j.sweep_generation + 1, updated_at = now() "
+                "FROM due WHERE j.attempt_id = due.attempt_id "
+                "RETURNING j.attempt_id, j.sweep_generation) "
+                "SELECT c.attempt_id, c.sweep_generation, a.execution_id, a.attempt_number, a.slurm_job_id, "
                 "b.slurm_job_id AS build_job_id, a.worker_log_in_attempt, "
                 "a.build_log_in_attempt "
                 "FROM claimed c JOIN execution_attempts a ON a.id = c.attempt_id "

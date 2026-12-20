@@ -24,8 +24,11 @@
 -- row under a new sweep_token until sweep_lease_until, renews it (locking the
 -- row and checking token and expiry against clock_timestamp()) before each
 -- deletion, and records the outcome only while it still holds the claim. Two
--- Controllers never sweep one attempt at once, and one whose claim ran out
--- deletes nothing more.
+-- Controllers never sweep one attempt at once. Each claim also takes the next
+-- sweep_generation, a fencing token the login node keeps beside the attempt's
+-- files: every remote step of the sweep runs under a lock there and is refused
+-- once a newer generation has fenced the attempt, so a sweeper whose claim ran
+-- out while it was paused deletes nothing more, even after its last renewal.
 --
 -- Additive: existing rows keep NULL (not swept). To stop sweeping, unset
 -- NEST_ARCHIVE_SWEEP; the columns stay. Running an older Controller means
@@ -38,6 +41,7 @@ ALTER TABLE run_archive_jobs
     ADD COLUMN sweep_error text CHECK (length(sweep_error) <= 500),
     ADD COLUMN sweep_token uuid,
     ADD COLUMN sweep_lease_until timestamptz,
+    ADD COLUMN sweep_generation bigint NOT NULL DEFAULT 0 CHECK (sweep_generation >= 0),
     ADD CONSTRAINT run_archive_jobs_sweep_archived
         CHECK (sweep_status IS NULL OR status = 'archived'),
     ADD CONSTRAINT run_archive_jobs_sweep_recorded

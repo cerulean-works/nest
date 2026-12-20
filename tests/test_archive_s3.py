@@ -439,11 +439,18 @@ class _SweepBackend:
     def __init__(self, answers: dict[str, str] | None = None):
         self.answers = answers or {}
         self.deleted: list[tuple[str, int, str]] = []
+        self.fenced: list[tuple[str, int]] = []
         real = object.__new__(SlurmBackend)
         real.config = mock.Mock(work_root="/w/jobs", worker_workdir="/w")
         self.archived_file_path = real.archived_file_path
+        self.attempt_fence_path = real.attempt_fence_path
 
-    def delete_verified_file(self, root, relative, *, size, sha256, job_id=None):
+    def sweep_fence(self, root, fence, *, generation, job_id=None):
+        self.fenced.append((fence, generation))
+        return self.answers.get(fence, "fence")
+
+    def delete_verified_file(self, root, relative, *, fence, generation, size, sha256, job_id=None):
+        assert relative.startswith(fence + "/") and (fence, generation) in self.fenced
         self.deleted.append((relative, size, sha256))
         return self.answers.get(relative, "deleted")
 
@@ -457,6 +464,8 @@ def _job(attempt_id=1, **kw) -> SweepJob:
         "build_job_id": None,
         "worker_log_in_attempt": True,
         "build_log_in_attempt": False,
+        "sweep_token": uuid4(),
+        "sweep_generation": 1,
     }
     return SweepJob(**{**fields, **kw})
 
@@ -625,7 +634,30 @@ class SweeperTests(unittest.TestCase):
         copies = [self.log("output", b"output\n"), self.log("worker", b"worker\n")]
         index, backend = _SweepIndex([_job()], {1: copies}), _SweepBackend()
         self.sweeper(index, backend).sweep()
-        self.assertEqual((index.renewals, len(backend.deleted)), (2, 2))
+        # Once before fencing the attempt, then before each deletion.
+        self.assertEqual((index.renewals, len(backend.deleted)), (3, 2))
+
+    def test_the_attempt_is_fenced_before_anything_is_deleted(self):
+        copies = [self.log("output", b"output\n")]
+        e = "a" * 32
+        for answer, recorded in (
+            ("fenced", {}),  # A newer claim fenced it: this one is lost.
+            ("mismatch fence", {1: (0, "attempt directory mismatch fence")}),
+        ):
+            with self.subTest(answer=answer):
+                index = _SweepIndex([_job(sweep_generation=4)], {1: copies})
+                backend = _SweepBackend({f"{e}/attempts/1": answer})
+                self.sweeper(index, backend).sweep()
+                self.assertEqual(backend.fenced, [(f"{e}/attempts/1", 4)])
+                self.assertEqual((backend.deleted, index.recorded), ([], recorded))
+
+    def test_a_deletion_fenced_by_a_newer_claim_records_nothing(self):
+        copies = [self.log("output", b"output\n"), self.log("worker", b"worker\n")]
+        e = "a" * 32
+        index = _SweepIndex([_job()], {1: copies})
+        backend = _SweepBackend({f"{e}/attempts/1/user.out": "fenced"})
+        self.sweeper(index, backend).sweep()
+        self.assertEqual((len(backend.deleted), index.recorded), (1, {}))
 
     def test_ranks_map_to_their_own_files(self):
         copy = self.log("output", b"rank output\n", rank=3)
@@ -685,20 +717,41 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         with open(self.path, "wb") as f:
             f.write(b"the output\n")
 
-    def delete(self, data: bytes = b"the output\n", relative="e/attempts/1/user.out", root=None):
+    def delete(
+        self,
+        data: bytes = b"the output\n",
+        relative="e/attempts/1/user.out",
+        root=None,
+        generation=1,
+    ):
         return self.backend.delete_verified_file(
-            root or self.root, relative, size=len(data), sha256=sha(data)
+            root or self.root,
+            relative,
+            fence="e/attempts/1",
+            generation=generation,
+            size=len(data),
+            sha256=sha(data),
         )
+
+    @property
+    def attempt(self) -> str:
+        return os.path.join(self.root, "e", "attempts", "1")
+
+    def quarantines(self) -> list[str]:
+        return sorted(n for n in os.listdir(self.attempt) if n.startswith(".nest-sweep-"))
 
     def test_the_archived_file_is_deleted(self):
         self.assertEqual(self.delete(), "deleted")
         self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(self.quarantines(), [])
         self.assertEqual(self.delete(), "missing")
 
     def test_other_bytes_are_kept(self):
         self.assertEqual(self.delete(b"the OUTPUT\n"), "mismatch digest")
         self.assertEqual(self.delete(b"the output"), "mismatch digest")
-        self.assertTrue(os.path.exists(self.path))
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"the output\n")
+        self.assertEqual(self.quarantines(), [])
 
     def test_a_symbolic_link_is_never_followed_or_removed(self):
         target = os.path.join(self.root, "elsewhere")
@@ -720,6 +773,7 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         os.unlink(self.path)
         os.mkdir(self.path)
         self.assertEqual(self.delete(), "mismatch not-a-file")
+        self.assertTrue(os.path.isdir(self.path))
 
     def test_an_unresolvable_root_deletes_nothing(self):
         with self.assertRaises(InfrastructureError):
@@ -728,11 +782,19 @@ class DeleteVerifiedFileTests(unittest.TestCase):
 
     def test_invalid_arguments_are_refused_before_any_command(self):
         self.backend._ssh_bounded = mock.Mock()
-        for relative in ("../x", "e/../../x", "e/a b", "/abs"):
+        for relative in ("../x", "e/../../x", "e/a b", "/abs", "e/x", "e/attempts/1/.hidden"):
             with self.subTest(relative=relative), self.assertRaises(ValueError):
                 self.delete(relative=relative)
-        with self.assertRaises(ValueError):
-            self.backend.delete_verified_file(self.root, "e/x", size=1, sha256="nothex")
+        for kwargs in ({"sha256": "nothex"}, {"generation": 0}, {"fence": "../e"}):
+            arguments: dict[str, Any] = {
+                "fence": "e/attempts/1",
+                "generation": 1,
+                "size": 1,
+                "sha256": "0" * 64,
+                **kwargs,
+            }
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                self.backend.delete_verified_file(self.root, "e/attempts/1/x", **arguments)
         self.backend._ssh_bounded.assert_not_called()
 
     def race(self, marker: str, step: str) -> None:
@@ -750,14 +812,40 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.assertEqual(self.delete(), "deleted")
         with open(self.path, "rb") as f:
             self.assertEqual(f.read(), b"other")
+        self.assertEqual(self.quarantines(), [])
 
     def test_a_quarantined_file_replaced_before_its_check_is_kept(self):
-        replacement = os.path.join(self.root, "e", "attempts", "1", ".nest-sweep-user.out")
-        self.race("nest-sweep-quarantined", f"rm -f {replacement}; printf other > {replacement}")
+        self.race("nest-sweep-quarantined", 'rm -f -- "$q"; printf other > "$q"')
         self.assertEqual(self.delete(), "mismatch digest")
         # Restored under its own name, not deleted.
         with open(self.path, "rb") as f:
             self.assertEqual(f.read(), b"other")
+        self.assertEqual(self.quarantines(), [])
+
+    def test_a_quarantined_file_replaced_after_its_check_is_not_what_is_destroyed(self):
+        # lkw50197's reproduction: after the check, the verified file is renamed
+        # away and unverified bytes take its quarantine name.
+        self.race("nest-sweep-verified", 'mv -- "$q" "$q.original"; printf UNVERIFIED > "$q"')
+        self.assertEqual(self.delete(), "deleted")
+        (quarantine,) = self.quarantines()
+        kept = os.path.join(self.attempt, quarantine)
+        # The checked inode lost its bytes; the replacement is untouched.
+        with open(os.path.join(kept, "f.original"), "rb") as f:
+            self.assertEqual(f.read(), b"")
+        with open(os.path.join(kept, "f"), "rb") as f:
+            self.assertEqual(f.read(), b"UNVERIFIED")
+
+    def test_a_restore_never_replaces_a_file_that_took_the_old_name(self):
+        self.race("nest-sweep-quarantined", f"printf newer > {self.path}")
+        self.assertEqual(self.delete(b"the OUTPUT\n"), "mismatch digest")
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"newer")
+        # The original stays in its quarantine directory for an operator.
+        (quarantine,) = self.quarantines()
+        with open(os.path.join(self.attempt, quarantine, "f"), "rb") as f:
+            self.assertEqual(f.read(), b"the output\n")
+        # And a later sweep refuses rather than pick between them.
+        self.assertEqual(self.delete(b"newer"), "mismatch quarantine-busy")
 
     def test_a_directory_swapped_above_the_file_after_the_check_is_not_followed(self):
         # After the check, the attempt's directory is renamed away and a link to
@@ -773,25 +861,91 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         )
         self.assertEqual(self.delete(), "deleted")
         # The checked file, in the pinned directory, is gone; the other is untouched.
-        self.assertFalse(os.path.exists(os.path.join(attempts, "moved", ".nest-sweep-user.out")))
-        self.assertFalse(os.path.exists(os.path.join(attempts, "moved", "user.out")))
+        moved = os.listdir(os.path.join(attempts, "moved"))
+        self.assertFalse([n for n in moved if n.startswith(".nest-sweep-") or n == "user.out"])
         self.assertTrue(os.path.exists(os.path.join(other, "user.out")))
 
+    def interrupt(self) -> str:
+        """Leaves the file quarantined, as if the connection dropped after the rename."""
+        quarantine = os.path.join(self.attempt, ".nest-sweep-user.out.AbCd1234")
+        os.mkdir(quarantine)
+        os.rename(self.path, os.path.join(quarantine, "f"))
+        return quarantine
+
     def test_an_interrupted_sweep_is_finished_or_restored_by_the_next(self):
-        quarantined = os.path.join(self.root, "e", "attempts", "1", ".nest-sweep-user.out")
-        os.rename(self.path, quarantined)  # As if the connection dropped after the rename.
+        self.interrupt()
         self.assertEqual(self.delete(b"the OUTPUT\n"), "mismatch digest")
         self.assertTrue(os.path.exists(self.path))  # Restored.
-        os.rename(self.path, quarantined)
+        self.assertEqual(self.quarantines(), [])
+        self.interrupt()
         self.assertEqual(self.delete(), "deleted")
-        self.assertFalse(os.path.exists(quarantined) or os.path.exists(self.path))
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(self.quarantines(), [])
 
-    def test_a_busy_quarantine_name_keeps_both(self):
-        quarantined = os.path.join(self.root, "e", "attempts", "1", ".nest-sweep-user.out")
-        with open(quarantined, "wb") as f:
-            f.write(b"something")
+    def test_an_empty_quarantine_directory_is_cleaned_up(self):
+        quarantine = self.interrupt()
+        os.unlink(os.path.join(quarantine, "f"))
+        self.assertEqual(self.delete(), "missing")
+        self.assertEqual(self.quarantines(), [])
+
+    def test_more_than_one_quarantine_is_refused(self):
+        first = self.interrupt()
+        os.mkdir(first.replace("AbCd1234", "EfGh5678"))
         self.assertEqual(self.delete(), "mismatch quarantine-busy")
-        self.assertTrue(os.path.exists(self.path) and os.path.exists(quarantined))
+        self.assertTrue(os.path.exists(os.path.join(first, "f")))
+
+    def test_a_file_beside_a_leftover_quarantine_keeps_both(self):
+        quarantine = self.interrupt()
+        with open(self.path, "wb") as f:
+            f.write(b"the output\n")
+        self.assertEqual(self.delete(), "mismatch quarantine-busy")
+        self.assertTrue(os.path.exists(self.path) and os.path.exists(f"{quarantine}/f"))
+
+    def fence(self, generation: int) -> str:
+        return self.backend.sweep_fence(self.root, "e/attempts/1", generation=generation)
+
+    def test_an_older_generation_is_fenced_out(self):
+        self.assertEqual(self.fence(2), "fence")
+        with open(os.path.join(self.attempt, ".nest-sweep.fence")) as f:
+            self.assertEqual(f.read(), "2\n")
+        self.assertEqual(self.fence(1), "fenced")
+        self.assertEqual(self.delete(generation=1), "fenced")
+        self.assertTrue(os.path.exists(self.path))
+        # The same or a newer generation goes ahead.
+        self.assertEqual(self.fence(2), "fence")
+        self.assertEqual(self.delete(generation=3), "deleted")
+        self.assertEqual(self.fence(2), "fenced")
+
+    def test_a_fence_that_cannot_be_trusted_is_refused(self):
+        mark = os.path.join(self.attempt, ".nest-sweep.fence")
+        with open(mark, "w") as f:
+            f.write("not a number\n")
+        self.assertEqual(self.fence(1), "mismatch fence")
+        self.assertEqual(self.delete(), "mismatch fence")
+        os.unlink(mark)
+        os.symlink(os.path.join(self.root, "elsewhere"), mark)
+        self.assertEqual(self.delete(), "mismatch fence")
+        self.assertTrue(os.path.exists(self.path))
+
+    def test_a_missing_attempt_directory_is_missing(self):
+        __import__("shutil").rmtree(self.attempt)
+        self.assertEqual(self.fence(1), "missing")
+        self.assertEqual(self.delete(), "missing")
+
+    def test_the_lock_serializes_remote_steps(self):
+        # While another step holds the lock, a sweep waits for it.
+        lock = os.path.join(self.attempt, ".nest-sweep.lock")
+        holder = subprocess.Popen(
+            ["flock", lock, "sh", "-c", "printf 2 > .nest-sweep.fence; sleep 1"],
+            cwd=self.attempt,
+        )
+        self.addCleanup(holder.wait)
+        deadline = __import__("time").monotonic() + 5
+        while not os.path.exists(os.path.join(self.attempt, ".nest-sweep.fence")):
+            self.assertLess(__import__("time").monotonic(), deadline)
+            __import__("time").sleep(0.01)
+        self.assertEqual(self.delete(generation=1), "fenced")
+        self.assertTrue(os.path.exists(self.path))
 
     def test_an_unexpected_answer_is_an_error(self):
         self.backend._ssh_bounded = lambda command, limit: b"something else\n"

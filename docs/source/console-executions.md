@@ -412,12 +412,22 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   is still a regular file, reached without a symbolic link, of exactly that
   size and sha256, unchanged while hashed. The login node never deletes by a
   path it has not just checked: it works inside the file's directory (reached
-  without a symbolic link, and pinned as its working directory), renames the
-  file to `.nest-sweep-<name>` beside itself, checks what it renamed, and only
-  then unlinks it; a file that does not match is renamed back (or, if
-  something took its name, left as `.nest-sweep-<name>`). An interrupted sweep
-  is finished by the next one. Each run is claimed by one Controller at a time
-  (renewed before every deletion and checked when the outcome is recorded), so
+  without a symbolic link, and pinned as its working directory), moves the
+  file into a new private directory beside it,
+  `.nest-sweep-<name>.<random>/f`, opens it once and checks it through that
+  descriptor, and destroys the bytes through the same descriptor, so a file
+  put under any of its names after the check is never what is destroyed. A
+  file that does not match is linked back to its name (or, if something took
+  that name meanwhile, left in its `.nest-sweep-` directory for an operator).
+  An interrupted sweep is finished or restored by the next one. Each run is
+  claimed by one Controller at a time (renewed before every deletion and
+  checked when the outcome is recorded), and every claim has a newer
+  generation: before deleting anything the sweep records it in the attempt
+  directory's `.nest-sweep.fence`, under `flock` on `.nest-sweep.lock` beside
+  it, and the login node refuses every later step of an older generation. So a
+  Controller that paused past its claim deletes nothing once another has taken
+  the run over, and replicas never sweep the same run. The sweep needs
+  `flock` (util-linux) on the login node.
   replicas never sweep the same run. A mismatch anywhere keeps every
   remaining file of that run for good (`sweep_refused` in the log); an error
   reaching the store, the database or the login node deletes nothing more and
