@@ -188,12 +188,18 @@ class BuildTagTests(unittest.TestCase):
                 f"{self.OTHER} refs/tags/v0.1.0b2\n^{self.OTHER}\n"
             )
             self.assertEqual(self.tag(Path(tmp)), "v0.1.0a2\n")
+            # A non-release tag peeling to the commit is not named after the tag above it.
+            (git / "packed-refs").write_text(
+                f"{self.OTHER} refs/tags/v0.1.0a1\n^{self.OTHER}\n"
+                f"{self.OTHER} refs/tags/nightly\n^{self.COMMIT}\n"
+            )
+            self.assertEqual(self.tag(Path(tmp)), "")
 
     def test_the_build_argument_wins_and_only_a_release_tag_is_recorded(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(self.tag(Path(tmp)), "")  # No checkout.
             self.assertEqual(self.tag(Path(tmp), given="v0.1.0b1"), "v0.1.0b1\n")
-            for bad in ("main", "v1", "v0.1.0b1;id", "$(id)", "0.1.0"):
+            for bad in ("main", "v1", "v0.1.0b1;id", "$(id)", "0.1.0", "evil;id\nv0.1.0"):
                 with self.subTest(given=bad):
                     self.assertEqual(self.tag(Path(tmp), given=bad), "")
             self.assertEqual(self.tag(Path(tmp), revision="", given="v0.1.0"), "v0.1.0\n")

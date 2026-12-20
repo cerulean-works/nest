@@ -29,13 +29,15 @@ if [ -z "$tag" ] && [ "${#revision}" -eq 40 ]; then
     fi
     if [ -z "$tag" ] && [ -f "$git/packed-refs" ]; then
         tag=$(awk -v rev="$revision" '
-            $2 ~ /^refs\/tags\/v/ { name = substr($2, 11); if ($1 == rev) { print name; exit } }
-            /^\^/ { if (substr($1, 2) == rev && name != "") { print name; exit } }
-            !/^\^/ && $2 !~ /^refs\/tags\// { name = "" }
+            /^\^/ { if (substr($1, 2) == rev && name != "") { print name; exit } next }
+            { name = ""; if ($2 ~ /^refs\/tags\/v/) { name = substr($2, 11); if ($1 == rev) { print name; exit } } }
         ' "$git/packed-refs")
     fi
 fi
 
+case "$tag" in
+*[!A-Za-z0-9.]*) tag="" ;;
+esac
 if printf '%s\n' "$tag" | grep -Eq "$pattern"; then
     printf '%s\n' "$tag"
 fi

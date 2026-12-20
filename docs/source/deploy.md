@@ -68,7 +68,8 @@ When that commit is exactly a release tag (`v*`), the image also records the tag
 `docker/build-tag.sh`, or from `--build-arg NEST_BUILD_TAG=<tag>`), and the
 entrypoint sets `NEST_BUILD_TAG`. The Console then defaults its install ref to it
 unless `NEST_CONSOLE_INSTALL_REF` or `install_ref` is set. Untagged builds record
-nothing and keep `main`.
+nothing and keep `main`. The same commit built before and after it is tagged
+therefore gives different images.
 
 The Controller listens on the configured network address.
 
