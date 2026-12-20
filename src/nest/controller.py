@@ -254,12 +254,12 @@ _METADATA_VALUE = re.compile(r"[\x21-\x7e]{1,200}")
 """Pending reasons sent as metadata: short and printable ASCII, as gRPC requires."""
 
 
-def _network_metadata(admission) -> tuple[tuple[str, str], ...]:
+def _network_metadata(backend) -> tuple[tuple[str, str], ...]:
     """
-    The metadata that tells the SDK an admitted call's Platform has no compute network
-    (#435), so it warns once: `nest-compute-network: none`, or nothing for `full`.
+    The metadata that tells the SDK a call's Platform has no compute network (#435),
+    so it warns once: `nest-compute-network: none`, or nothing for `full`.
     """
-    config = getattr(admission.backend, "config", None)
+    config = getattr(backend, "config", None)
     if getattr(config, "compute_network", None) == NO_NETWORK:
         return ((COMPUTE_NETWORK_METADATA, NO_NETWORK),)
     return ()
@@ -1090,7 +1090,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         self._abandon_if_gone(context, admission_service, admission, step)
         try:
             context.send_initial_metadata(
-                ((EXECUTION_ID_METADATA, admission.execution_id), *_network_metadata(admission))
+                (
+                    (EXECUTION_ID_METADATA, admission.execution_id),
+                    *_network_metadata(admission.backend),
+                )
             )
         except grpc.RpcError:
             # The client went away between the check and the send.
@@ -1804,10 +1807,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             backend = self._require_slurm_backend(context)
             self._check_cpu_only_legacy(request, context, backend)
             self._require_legacy_authority(context, principal, attribution, execution_id)
-            if backend.config.compute_network == NO_NETWORK:
+            network = _network_metadata(backend)
+            if network:
                 # Before the work, so the SDK warns while it waits (#435).
                 with contextlib.suppress(grpc.RpcError):
-                    context.send_initial_metadata(((COMPUTE_NETWORK_METADATA, NO_NETWORK),))
+                    context.send_initial_metadata(network)
             job_dir = None
             if self.jobs is not None:
                 try:
@@ -2439,7 +2443,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             handed_off = True
             logger.info("Detached execution accepted execution_id=%s", admission.execution_id)
             context.set_trailing_metadata(
-                ((EXECUTION_ID_METADATA, admission.execution_id), *_network_metadata(admission))
+                (
+                    (EXECUTION_ID_METADATA, admission.execution_id),
+                    *_network_metadata(admission.backend),
+                )
             )
             return execution_status(admission.execution, admission.attempt, "recorded")
         finally:

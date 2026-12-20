@@ -63,11 +63,14 @@ _UNSET: Any = object()
 
 _PLATFORM_COLUMNS = (
     "id, slug, display_name, operator_name, scheduler, source, status, is_default, "
-    "created_at, updated_at, disabled_at, compute_network"
+    "created_at, updated_at, disabled_at, "
+    # Added by 0043; read through to_jsonb so code runs on an older schema too.
+    "COALESCE(to_jsonb(hpc_platforms) ->> 'compute_network', 'full') AS compute_network"
 )
 _P_PLATFORM_COLUMNS = (
     "p.id, p.slug, p.display_name, p.operator_name, p.scheduler, p.source, p.status, "
-    "p.is_default, p.created_at, p.updated_at, p.disabled_at, p.compute_network"
+    "p.is_default, p.created_at, p.updated_at, p.disabled_at, "
+    "COALESCE(to_jsonb(p) ->> 'compute_network', 'full') AS compute_network"
 )
 _NODE_COLUMNS = (
     "id, platform_id, host, port, transport_modes, priority, status, host_key_pin_ref, "
@@ -973,7 +976,8 @@ class PlatformStore:
         self, cursor: psycopg.Cursor[dict[str, Any]], profile: PlatformProfile
     ) -> UUID:
         row = cursor.execute(
-            "SELECT id, source FROM hpc_platforms WHERE slug = %s FOR NO KEY UPDATE",
+            "SELECT id, source, COALESCE(to_jsonb(hpc_platforms) ->> 'compute_network', "
+            "'full') AS compute_network FROM hpc_platforms WHERE slug = %s FOR NO KEY UPDATE",
             (profile.id,),
         ).fetchone()
         if row is not None and row["source"] != "env":
@@ -986,9 +990,9 @@ class PlatformStore:
         display_name = profile.display_name or profile.id
         if row is None:
             row = cursor.execute(
-                "INSERT INTO hpc_platforms (slug, display_name, operator_name, source, "
-                "compute_network) VALUES (%s, %s, %s, 'env', %s) RETURNING id",
-                (profile.id, display_name, profile.operator, profile.compute_network),
+                "INSERT INTO hpc_platforms (slug, display_name, operator_name, source) "
+                "VALUES (%s, %s, %s, 'env') RETURNING id, 'full' AS compute_network",
+                (profile.id, display_name, profile.operator),
             ).fetchone()
             assert row is not None
         else:
@@ -997,20 +1001,17 @@ class PlatformStore:
             cursor.execute(
                 "UPDATE hpc_platforms SET status = 'active', disabled_at = NULL, "
                 "display_name = %s, operator_name = COALESCE(%s, operator_name), "
-                "compute_network = %s, "
                 "updated_at = now() WHERE id = %s AND (status <> 'active' "
                 "OR display_name IS DISTINCT FROM %s "
-                "OR operator_name IS DISTINCT FROM COALESCE(%s, operator_name) "
-                "OR compute_network IS DISTINCT FROM %s)",
-                (
-                    display_name,
-                    profile.operator,
-                    profile.compute_network,
-                    row["id"],
-                    display_name,
-                    profile.operator,
-                    profile.compute_network,
-                ),
+                "OR operator_name IS DISTINCT FROM COALESCE(%s, operator_name))",
+                (display_name, profile.operator, row["id"], display_name, profile.operator),
+            )
+        if row["compute_network"] != profile.compute_network:
+            # Written only when it changes, so a schema before 0043 (where every
+            # Platform is `full`) is never asked for the column.
+            cursor.execute(
+                "UPDATE hpc_platforms SET compute_network = %s, updated_at = now() WHERE id = %s",
+                (profile.compute_network, row["id"]),
             )
         platform_id: UUID = row["id"]
         pin = ENVIRONMENT_HOST_KEY_PIN if profile.ssh_mode == "B" else None
