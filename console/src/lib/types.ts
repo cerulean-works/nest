@@ -123,6 +123,11 @@ export interface Connect {
 		evaluated: boolean;
 		projects: { id: string; eligible: boolean; reasons: string[] }[];
 	};
+	/**
+	 * Whether the compute nodes of this Controller's Platform reach the network (#435): `none`
+	 * when they don't. Null or absent where the server can't say (or predates it).
+	 */
+	compute_network?: 'full' | 'none' | null;
 }
 
 // Administration (`/api/admin`) ---------------------------------------------------------------

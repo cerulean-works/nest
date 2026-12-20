@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import re
@@ -75,6 +76,7 @@ from .backends.slurm import (
     submission_tag,
     worker_shape,
 )
+from .compute_network import COMPUTE_NETWORK_METADATA, NO_NETWORK
 from .config import (
     AUTO_PARTITION,
     ConfigError,
@@ -250,6 +252,17 @@ def _status_details(message: str) -> str:
 
 _METADATA_VALUE = re.compile(r"[\x21-\x7e]{1,200}")
 """Pending reasons sent as metadata: short and printable ASCII, as gRPC requires."""
+
+
+def _network_metadata(admission) -> tuple[tuple[str, str], ...]:
+    """
+    The metadata that tells the SDK an admitted call's Platform has no compute network
+    (#435), so it warns once: `nest-compute-network: none`, or nothing for `full`.
+    """
+    config = getattr(admission.backend, "config", None)
+    if getattr(config, "compute_network", None) == NO_NETWORK:
+        return ((COMPUTE_NETWORK_METADATA, NO_NETWORK),)
+    return ()
 
 
 def _abort_infrastructure(
@@ -1076,7 +1089,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         step = "the execution ID was sent"
         self._abandon_if_gone(context, admission_service, admission, step)
         try:
-            context.send_initial_metadata(((EXECUTION_ID_METADATA, admission.execution_id),))
+            context.send_initial_metadata(
+                ((EXECUTION_ID_METADATA, admission.execution_id), *_network_metadata(admission))
+            )
         except grpc.RpcError:
             # The client went away between the check and the send.
             error = ClientGoneError(
@@ -1789,6 +1804,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             backend = self._require_slurm_backend(context)
             self._check_cpu_only_legacy(request, context, backend)
             self._require_legacy_authority(context, principal, attribution, execution_id)
+            if backend.config.compute_network == NO_NETWORK:
+                # Before the work, so the SDK warns while it waits (#435).
+                with contextlib.suppress(grpc.RpcError):
+                    context.send_initial_metadata(((COMPUTE_NETWORK_METADATA, NO_NETWORK),))
             job_dir = None
             if self.jobs is not None:
                 try:
@@ -2419,7 +2438,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
             handed_off = True
             logger.info("Detached execution accepted execution_id=%s", admission.execution_id)
-            context.set_trailing_metadata(((EXECUTION_ID_METADATA, admission.execution_id),))
+            context.set_trailing_metadata(
+                ((EXECUTION_ID_METADATA, admission.execution_id), *_network_metadata(admission))
+            )
             return execution_status(admission.execution, admission.attempt, "recorded")
         finally:
             if not handed_off:
@@ -3252,6 +3273,7 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             time=profile.time,
             shape=profile.shape,
             platform_id=profile.id,
+            compute_network=profile.compute_network,
             work_root=f"{workdir.rstrip('/')}/jobs" if workdir else None,
             worker_workdir=workdir,
             ssh_timeout=config.ssh_timeout,

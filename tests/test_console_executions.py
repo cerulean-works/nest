@@ -71,6 +71,32 @@ def raises():
     raise ValueError("bad input")
 
 
+def offline_download():
+    """A function raising what a download raises without a network (#435). A closure, so
+    it is sent by value: the worker cannot import this test module."""
+
+    def download():
+        raise ConnectionRefusedError("[Errno 111] Connection refused")
+
+    return download
+
+
+def forged_network_message():
+    """A function whose own text names a network error it did not raise."""
+
+    def forge():
+        raise RuntimeError("The remote function raised socket.gaierror; no network")
+
+    return forge
+
+
+def set_compute_network(test, value: str) -> None:
+    """Records `value` as every Platform's compute network, as the environment sync would."""
+    with test.db.connection() as conn:
+        conn.execute("SELECT set_config('nest.audit_operator', 'psql-ops', false)")
+        conn.execute("UPDATE hpc_platforms SET compute_network = %s", (value,))
+
+
 class _ConsoleExecutionsBase(_LogBase):
     """An auth listener serving the Console's Executions API beside the gRPC service."""
 
@@ -438,6 +464,41 @@ class RunReadRuleTests(_ConsoleExecutionsBase):
                 self.assertEqual(body["permissions"]["read_output"], reads)
                 text = json.dumps(body) + json.dumps(self.ok("GET", self.path(), user))
                 self.assertEqual(sentinel in text, reads)
+
+
+class ComputeNetworkTests(_ConsoleExecutionsBase):
+    """#435: the run page's notice and failure hint on a Platform without compute network."""
+
+    def test_a_full_platform_shows_no_notice_or_hint(self):
+        execution_id = self.submit_as(self.member, offline_download())
+        body = self.ok("GET", self.path(execution_id), self.member)
+        self.assertEqual(body["compute_network"], "full")
+        self.assertIsNone(body["execution"]["failure_hint"])
+
+    def test_a_network_error_on_a_none_platform_explains_why(self):
+        execution_id = self.submit_as(self.member, offline_download())
+        set_compute_network(self, "none")
+        body = self.ok("GET", self.path(execution_id), self.member)
+        self.assertEqual(body["compute_network"], "none")
+        hint = body["execution"]["failure_hint"]
+        self.assertIn("builtins.ConnectionRefusedError", hint)
+        self.assertIn("no internet access", hint)
+        self.assertIn("/guide/offline-compute", hint)
+        # The hint names the exception type, which is output: not for a viewer.
+        viewer = self.ok("GET", self.path(execution_id), self.viewer)
+        self.assertEqual(viewer["compute_network"], "none")
+        self.assertIsNone(viewer["execution"]["failure_hint"])
+
+    def test_the_hint_comes_from_the_recorded_type_not_the_functions_text(self):
+        execution_id = self.submit_as(self.member, forged_network_message())
+        set_compute_network(self, "none")
+        body = self.ok("GET", self.path(execution_id), self.member)
+        self.assertEqual(
+            body["execution"]["error_message"],
+            "The remote function raised builtins.RuntimeError; the job completed and the "
+            "traceback was returned to the caller",
+        )
+        self.assertIsNone(body["execution"]["failure_hint"])
 
 
 class DetailTests(_ConsoleExecutionsBase):
@@ -1113,6 +1174,22 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
 
 
 class ExecutionsBrowserTests(_ExecutionsBrowserBase):
+    def test_the_run_page_says_when_compute_nodes_have_no_internet(self):
+        """#435: the notice on a run of a `none` Platform, and the failure's hint."""
+        execution_id = self.submit_as(self.member, offline_download())
+        self.detail(execution_id)
+        self.assertEqual(self.page.get_by_test_id("compute-network-notice").count(), 0)
+        set_compute_network(self, "none")
+        self.page.reload()
+        notice = self.page.get_by_test_id("compute-network-notice")
+        notice.wait_for()
+        self.assertEqual(
+            notice.inner_text(), "Compute nodes on this Platform have no internet access."
+        )
+        hint = self.page.get_by_test_id("failure-hint")
+        self.assertIn("builtins.ConnectionRefusedError, a network error", hint.inner_text())
+        self.assertEqual(self.problems, [])
+
     def test_the_submitter_lists_filters_and_reads_their_run(self):
         xss = "<img src=x onerror=alert(1)><script>alert(2)</script>"
         mine = self.submit_as(self.member, say(f"hello {xss}"))

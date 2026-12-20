@@ -20,9 +20,18 @@ LINK_MODE="${3:-copy}"
 # The Controller's ENV_BUILD_APPTAINER for this Platform: an absolute path, or a
 # command name looked up on this node's PATH.
 APPTAINER="${4:-apptainer}"
+# The Controller's COMPUTE_NETWORK for this Platform: full, or none when compute nodes
+# have no network. On none, uv sync runs offline, from the deployment's uv cache only,
+# so a build that needs downloads fails at once (exit 5) instead of hanging (#435).
+NETWORK="${5:-full}"
 
 if [[ "$LINK_MODE" != hardlink && "$LINK_MODE" != copy ]]; then
     echo "Link mode must be hardlink or copy: $LINK_MODE"
+    exit 1
+fi
+
+if [[ "$NETWORK" != full && "$NETWORK" != none ]]; then
+    echo "Compute network must be full or none: $NETWORK"
     exit 1
 fi
 
@@ -228,13 +237,27 @@ else
             export GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentityAgent=none -o PubkeyAuthentication=no -o HostbasedAuthentication=no -o GSSAPIAuthentication=no"
             unset SSH_AUTH_SOCK GIT_ASKPASS SSH_ASKPASS
 
+            # No network on the compute nodes: never try to reach an index or a Git host.
+            if [ "$4" = none ]; then export UV_OFFLINE=1; fi
+
             # The rest of the arguments: the packages the worker supplies.
-            shift 3
+            shift 4
             for package; do set -- "$@" --no-install-package "$package"; shift; done
             uv sync --frozen --no-dev --no-install-project "$@"
-        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" "${SUPPLIED_PACKAGES[@]}" 2>&1 | redact || status=$?
+        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" "$NETWORK" "${SUPPLIED_PACKAGES[@]}" 2>&1 | redact || status=$?
 
     rm -rf "$BUILD_HOME"
+
+    if (( status != 0 )) && [[ "$NETWORK" == none ]]; then
+        rm -rf "$RUNTIME_DIR/.venv"
+        echo "error: uv sync failed with exit status $status, with the network disabled." >&2
+        echo "hint: this Platform's compute nodes have no network, so the build installs" >&2
+        echo "hint: only packages already in this deployment's uv cache; it cannot download" >&2
+        echo "hint: any others. See the Nest guide 'Run where compute nodes have no network'." >&2
+        echo "Environment build failed; the runtime was not marked ready." >&2
+        # The Controller reads this exit status from Slurm accounting, never this log.
+        exit 5
+    fi
 
     if (( status != 0 )); then
         rm -rf "$RUNTIME_DIR/.venv"

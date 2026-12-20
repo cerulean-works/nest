@@ -19,6 +19,7 @@
 	import { change } from '#lib/change.ts';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
+	import ComputeNetworkNotice from '#lib/components/platform/ComputeNetworkNotice.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import {
 		accessPeople,
@@ -292,6 +293,7 @@
 		{#if refreshError}
 			<Notice tone="warn" class="mb-4">{refreshError} Showing the state last read.</Notice>
 		{/if}
+		<ComputeNetworkNotice computeNetwork={detail.compute_network} class="mb-4" />
 		{#if run.state === 'UNKNOWN'}
 			<Notice tone="warn" class="mb-4">
 				Nest can’t tell whether Slurm accepted this run: its answer never arrived. It is never
@@ -318,6 +320,12 @@
 					<span class={CODE}>{run.error_kind}</span>
 					{#if run.error_message}
 						<span class="w-full min-w-0 break-words whitespace-pre-wrap">{run.error_message}</span>
+					{/if}
+					{#if run.failure_hint}
+						<span
+							class="w-full min-w-0 break-words text-muted-foreground"
+							data-testid="failure-hint">{run.failure_hint}</span
+						>
 					{/if}
 				</Property>
 			{/if}

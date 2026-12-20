@@ -160,3 +160,9 @@ export function when(iso: string | null | undefined): string {
 				minute: '2-digit'
 			});
 }
+
+/** What the Console says about a Platform whose compute nodes have no network (#435). */
+export const COMPUTE_NETWORK_NOTICE = 'Compute nodes on this Platform have no internet access.';
+
+/** The user guide on running where compute nodes have no network. */
+export const COMPUTE_NETWORK_DOCS = 'https://docs.cerulean.works/nest/main/guide/offline-compute';

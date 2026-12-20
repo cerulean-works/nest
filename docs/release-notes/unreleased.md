@@ -22,3 +22,19 @@
   An image built from exactly a `v*` tag (checkout or `NEST_BUILD_TAG` build
   argument) records that tag too. Main and untagged builds keep `main`; the file
   and the environment still win.
+
+## Platforms
+
+- **Platforms whose compute nodes have no network (#435, Phase 1).** A new
+  per-Platform setting, `NEST_PLATFORM_<ID>_COMPUTE_NETWORK=full|none`
+  (`NEST_SLURM_COMPUTE_NETWORK` in the single-Platform form), defaults to `full`,
+  so existing Platforms are unchanged. It is validated at startup and recorded with
+  the Platform: database migration `0043_platform_compute_network` adds
+  `hpc_platforms.compute_network` (`full` for every existing row). On `none`, the
+  Console's *Connect* and run pages say the compute nodes have no internet access,
+  the Platforms API and `nest platforms` report it, the SDK warns once per session,
+  environment builds run `uv sync` offline and fail fast (exit status 5, read from
+  Slurm accounting) when they need downloads, and a recognised network error gets a
+  hint from its recorded exception type. The build script takes a fifth argument,
+  so deploy `scripts/` (the worker bundle) of the same commit. See *Run where
+  compute nodes have no network*.
