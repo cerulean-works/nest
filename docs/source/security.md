@@ -195,7 +195,8 @@ Mode A SSH configuration that weakens host-key checking is refused.
 
 The Controller database (see [Store Controller records in PostgreSQL](database))
 holds job metadata, not payloads or credentials. Connect to it with
-`NEST_DATABASE_SSLMODE=verify-full` and a CA, keep its password in
+`NEST_DATABASE_SSLMODE=verify-full` and a CA (with `compose.dokploy.yaml`'s
+`local-db`, the deployment's own internal CA does this by default), keep its password in
 `NEST_DATABASE_PASSWORD_FILE` or `NEST_DATABASE_PASSWORD` rather than the URL, and
 store backups encrypted.
 Nest redacts the URL's password and query string in every error and log line.
@@ -203,6 +204,16 @@ The optional `local-db` Compose profile reads a generated password from a file
 and publishes PostgreSQL on `127.0.0.1` only, with no setting to change the
 interface, because it has no TLS. Do not override its `ports` to publish it more
 widely; databases other hosts reach need `verify-full` TLS.
+
+Each `compose.dokploy.yaml` deployment with `local-db` has its own internal database
+CA, whose private key is kept in a volume on the Docker host that only its
+`postgres-tls` service mounts. This relaxes the earlier rule that a CA key stays off
+the host, and only for this internal database TLS (decided 2026-12-20, #432). The
+database is reachable only on the deployment's own internal network, the certificate
+proves only that the server is that deployment's PostgreSQL, and no CA verifies
+another deployment's database. Public gRPC certificates, and an operator CA used to
+override the internal one, are unchanged: their CA keys stay off the host. See
+[Security scope](database-tls#security-scope-the-internal-ca-key-stays-on-the-host).
 
 Optional email delivery (see [Send email with SMTP](email)) always uses STARTTLS
 or implicit TLS with a verified certificate, and never falls back to plaintext.

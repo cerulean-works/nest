@@ -22,6 +22,21 @@
   An image built from exactly a `v*` tag (checkout or `NEST_BUILD_TAG` build
   argument) records that tag too. Main and untagged builds keep `main`; the file
   and the environment still win.
+- **Platform administrators read the Worker log and Environment build log with
+  any Project role** (#430), as the docs said, not only when they may also read
+  the run's Output. Output stays with the submitter and Project admins (`403
+  role`); a missing platform role is `403 platform_admin_required`; a
+  non-member, platform administrator or not, still gets `404` and joins with
+  support access. The run page says why a log tab is missing.
+- **Worker protocol 7: the worker log no longer holds the call's error text.**
+  A function that raises, calls `sys.exit("...")` or raises any other
+  `BaseException` leaves only the exception's type in the job log; the message
+  and traceback go to the Output and the error record. `sys.exit()` and other
+  `BaseException`s are now recorded as the call raising them. A run of an
+  earlier worker (protocol 6 or older, including `v0.1.0b1`'s) logged the whole
+  exception, so its Worker log also needs permission to read the Output.
+  Update a legacy `project/` checkout's `scripts/worker.sbatch` and Nest code
+  together; a Controller with a worker bundle runs protocol 7 itself.
 
 ## Platforms
 

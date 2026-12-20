@@ -133,6 +133,7 @@ CONTROLLER_SETTINGS = {
     "NEST_DATABASE_SSLROOTCERT_DATA",
     "NEST_DATABASE_SSLCERT_DATA",
     "NEST_DATABASE_SSLKEY_DATA",
+    "NEST_DATABASE_INTERNAL_CA_FILE",
     "NEST_SMTP_CA",
     "NEST_GOOGLE_CLIENT_ID",
     "NEST_GOOGLE_CLIENT_SECRET",
@@ -398,9 +399,53 @@ def check_local_db_tls_configs():
             f"config {name} renders with no source"
         )
     postgres = local_db["services"]["postgres"]
-    assert not postgres.get("volumes", [])[1:], "only the data volume"
+    data, internal = postgres["volumes"]
+    # #432: the internal CA changes only the container; the existing cluster's volume,
+    # mount point and initialization settings stay exactly as before.
+    assert (data["type"], data["source"], data["target"]) == (
+        "volume",
+        "postgres-data",
+        "/var/lib/postgresql/data",
+    ), "the data volume"
+    assert postgres["image"] == "postgres:17.12-bookworm"
+    assert postgres["environment"] == {
+        "POSTGRES_DB": "nest",
+        "POSTGRES_USER": "nest",
+        "POSTGRES_PASSWORD_FILE": "/run/secrets/nest_database_password",
+        "POSTGRES_INITDB_ARGS": "--encoding=UTF8 --locale=C.UTF-8 --auth-host=scram-sha-256",
+    }
+    assert local_db["volumes"]["postgres-data"]["name"] == local_db["name"] + "_postgres-data"
+    assert (internal["source"], internal["read_only"]) == ("postgres-tls", True)
     labels = postgres["labels"]
     assert labels["works.cerulean.nest.postgres-tls-cert"] == "none", "renewal recreates"
+    check_local_db_internal_ca(local_db)
+
+
+def check_local_db_internal_ca(local_db):
+    """#432: the internal CA's keys stay in a volume only postgres-tls mounts; the
+    server reads its certificate read-only, the clients only the CA certificates."""
+    services = local_db["services"]
+    issuer = services["postgres-tls"]
+    assert issuer["network_mode"] == "none" and issuer["read_only"]
+    assert issuer["cap_drop"] == ["ALL"] and issuer["cap_add"] == ["CHOWN"]
+    assert issuer["environment"]["NEST_POSTGRES_TLS_OVERRIDE"] == ""
+    assert not {k for k in issuer["environment"] if "KEY" in k or k == "NEST_POSTGRES_TLS_CERT"}
+    assert services["postgres"]["depends_on"]["postgres-tls"]["condition"] == "service_healthy"
+    mounts = {
+        name: {(v["source"], v.get("read_only", False)) for v in service.get("volumes", [])}
+        for name, service in services.items()
+    }
+    for name, volumes in mounts.items():
+        if name != "postgres-tls":
+            assert not {source for source, _ in volumes} & {"postgres-tls-ca"}, name
+    assert ("postgres-tls-trust", True) in mounts["controller"]
+    override = render(
+        "compose.dokploy.yaml",
+        profiles=("local-db",),
+        NEST_TAILSCALE_AUTHKEY="",
+        NEST_POSTGRES_TLS_CERT="-----BEGIN CERTIFICATE-----",
+    )["services"]["postgres-tls"]["environment"]
+    assert override["NEST_POSTGRES_TLS_OVERRIDE"] == "true", "only whether it is set"
 
 
 def check_dokploy_config_file(dokploy):
@@ -424,7 +469,16 @@ def check_dokploy(dokploy):
     services = dokploy["services"]
     assert set(services) == {"controller", "tailscale"}, "Optional services need a profile"
     controller, sidecar = services["controller"], services["tailscale"]
-    assert not controller.get("volumes"), "The Controller must not need a host mount"
+    # No host mount: only the local-db internal CA certificates, read-only (#432).
+    [trust] = controller["volumes"]
+    assert (trust["type"], trust["source"], trust["read_only"]) == (
+        "volume",
+        "postgres-tls-trust",
+        True,
+    )
+    assert controller["environment"]["NEST_DATABASE_INTERNAL_CA_FILE"] == (
+        trust["target"] + "/ca.crt"
+    )
     check_dokploy_config_file(dokploy)
     assert not controller.get("ports") and not sidecar.get("ports")
     assert not controller.get("secrets"), "Controller must not receive the Auth Key"
@@ -468,7 +522,13 @@ def check_dokploy(dokploy):
         NEST_DATABASE_PASSWORD="p@ss:/w?rd#1",
         NEST_DATABASE_URL="postgresql://nest@postgres:5432/nest",
     )
-    assert set(full["services"]) == {"controller", "tailscale", "postgres", "migrate"}
+    assert set(full["services"]) == {
+        "controller",
+        "tailscale",
+        "postgres",
+        "postgres-tls",
+        "migrate",
+    }
     postgres, migrate = full["services"]["postgres"], full["services"]["migrate"]
     assert "POSTGRES_PASSWORD" not in postgres["environment"]
     assert (
@@ -528,6 +588,7 @@ def check_no_checkout_mounts():
         "controller",
         "migrate",
         "postgres",
+        "postgres-tls",
         "tailscale",
         "grpc-gateway",
         "grpc-certificate-publisher",

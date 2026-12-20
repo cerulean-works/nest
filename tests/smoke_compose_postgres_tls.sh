@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Verified TLS for the local-db PostgreSQL of compose.dokploy.yaml (#127,
-# docs/source/database-tls.md), with the real postgres image, migrate and Controller:
+# The operator override of verified TLS for the local-db PostgreSQL of
+# compose.dokploy.yaml (#127, #432, docs/source/database-tls.md), with the real
+# postgres image, migrate and Controller. The internal CA, the default, and its
+# rotation are tests/smoke_compose_postgres_internal_ca.sh.
 #
-#   1. an existing plaintext deployment with records (today's Main and Release),
-#      whose postgres container gets no host directory (the unset TLS configs are
+#   1. a deployment on the internal CA with records and no TLS setting, whose
+#      postgres container gets no host directory (the unset TLS configs are
 #      placeholder files, never a bind mount of the project and its .env);
-#   2. TLS enabled on that same volume: the server requires TLS for TCP, migrate and
+#   2. the operator's certificate, key and CA (today's Main and Release) on that same
+#      volume: the server requires TLS for TCP, migrate and
 #      the Controller connect with verify-full and NEST_DATABASE_TLS_REQUIRED=true,
 #      pg_stat_ssl shows every Controller connection encrypted, `nest-db tls-status`
 #      passes, and the records, the data volume's own pg_hba.conf and
@@ -14,9 +17,9 @@
 #      server key pair are each refused;
 #   2b. renewal: a new certificate and key, deployed with a plain `up -d` as Dokploy
 #      does, recreate the server, which then serves the new certificate;
-#   3. rollback: the Controller still requiring TLS refuses the plaintext server
-#      (fail closed), and the full rollback brings back the original deployment
-#      with its records;
+#   3. the switch back to the internal CA: with the operator's CA still set the
+#      clients refuse the server (fail closed); with all three removed the deployment
+#      is back on the internal CA with its records;
 #   4. a fresh deployment started with TLS from the first boot.
 #
 # Needs Docker, openssl and the image in NEST_CONTROLLER_IMAGE. Contacts no real
@@ -70,7 +73,7 @@ pki "$fixture/release" nest-postgres-release
 password="smoke-$(openssl rand -hex 12)"
 oneline() { awk '{printf "%s\\n", $0}' "$1"; }
 
-write_env() { # plain|tls|tls-client-only
+write_env() { # internal|tls|tls-client-only
     {
         printf "NEST_DATABASE_PASSWORD='%s'\n" "$password"
         printf "NEST_DATABASE_REQUIRED='true'\n"
@@ -79,7 +82,7 @@ write_env() { # plain|tls|tls-client-only
         printf "NEST_CONTROLLER_ALLOW_PLAINTEXT='true'\n"
         printf "NEST_TAILSCALE_AUTHKEY=''\n"
         case $1 in
-        plain)
+        internal)
             printf "NEST_DATABASE_URL='postgresql://nest@postgres:5432/nest'\n"
             ;;
         tls | tls-client-only)
@@ -119,7 +122,7 @@ controller_up() {
 # As a Dokploy deploy does: no --force-recreate, so only a changed service
 # definition recreates the container.
 postgres_up() {
-    "${compose[@]}" up -d --no-build --pull missing --no-deps --wait --wait-timeout 120 postgres
+    "${compose[@]}" up -d --pull missing --no-deps --wait --wait-timeout 180 postgres-tls postgres
 }
 postgres_id() { "${compose[@]}" ps --quiet postgres; }
 fingerprint() { openssl x509 -noout -fingerprint -sha256 -in "$1"; }
@@ -129,16 +132,16 @@ served_fingerprint() {
         'openssl s_client -starttls postgres -connect 127.0.0.1:5432 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256'
 }
 
-# --- 1. Today's plaintext deployment, with a record --------------------------------
-write_env plain
+# --- 1. A deployment on the internal CA, with a record -------------------------------
+write_env internal
 "${compose[@]}" config --quiet
 postgres_up
 migrate
 psql_local "INSERT INTO provider_profiles (id, ssh_mode, login_nodes, account, partition, time_limit)
             VALUES ('tlssmoke', 'A', ARRAY['login1'], 'acct', 'dev', '00:05:00')"
 controller_up
-log_has controller 'Database connected .* tls=off tls_required=false' \
-    || fail "the plaintext baseline did not log tls=off"
+log_has controller 'Database connected .* sslmode=verify-full tls=TLSv1\.[23]/.* tls_required=false' \
+    || fail "the internal CA baseline did not log a verified connection"
 before=$(data_files)
 # No host directory in the database container: the unset TLS configs must be
 # placeholder files. An empty config content would bind-mount the project
@@ -159,7 +162,7 @@ PY
 ' || fail "unset TLS configs are not placeholder files"
 record() { psql_local "SELECT id, account FROM provider_profiles WHERE id = 'tlssmoke'"; }
 test "$(record)" = "tlssmoke|acct" || fail "baseline record missing"
-echo "PASS: plaintext baseline with a record (tls=off); no host directory in postgres"
+echo "PASS: internal CA baseline with a record (verify-full); no host directory in postgres"
 
 # --- 2. TLS on the existing volume ------------------------------------------------
 write_env tls
@@ -174,8 +177,11 @@ assert "POSTGRES_TLS" not in json.dumps(postgres.get("environment", {})), "key n
 print("PASS: rendered TLS deployment publishes no port; the key is a config file, not env")
 PY
 postgres_up
-log_has postgres 'nest-postgres: TLS required for TCP connections' \
-    || fail "the server did not enable TLS"
+log_has postgres 'TLS required for TCP connections (certificate from NEST_POSTGRES_TLS_CERT)' \
+    || fail "the server did not use the operator's certificate"
+# The override takes the internal CA away from the clients: only the operator's CA.
+"${compose[@]}" exec -T postgres-tls test ! -e /var/lib/nest-database-ca/ca.crt \
+    || fail "the clients still have the internal CA under an operator override"
 "${compose[@]}" exec -T postgres sh -euc '
     test "$(stat -c %a:%U /run/nest-postgres-tls/server.key)" = 600:postgres
     test "$(stat -c %a /run/nest-postgres-tls)" = 700
@@ -268,23 +274,27 @@ controller_up
 test "$(record)" = "tlssmoke|acct" || fail "the record did not survive the renewal"
 echo "PASS: renewal by plain redeploy recreates postgres and serves the new certificate"
 
-# --- 3. Rollback ------------------------------------------------------------------
-# The server without TLS, the Controller still requiring it: refused, never plaintext.
+# --- 3. Back to the internal CA (docs/source/database-tls.md, "Switch") -----------
+# The server's pair removed but the operator's CA still set: the clients verify the
+# internal CA's certificate against the operator's CA and refuse it, never weaker.
 write_env tls-client-only
 "${compose[@]}" stop controller
 postgres_up
-refused=$(migrate nest-db verify 2>&1) && fail "TLS-required client used a plaintext server"
-grep -q 'server does not support SSL' <<<"$refused" || fail "unexpected refusal: $refused"
-echo "PASS: TLS-required clients refuse the server once TLS is off (fail closed)"
-write_env plain
+refused=$(migrate nest-db verify 2>&1) && fail "the operator's CA accepted the internal certificate"
+grep -q 'certificate verify failed' <<<"$refused" || fail "unexpected refusal: $refused"
+echo "PASS: a half-done switch is refused by the clients (fail closed)"
+write_env internal
 postgres_up
 migrate nest-db verify
 controller_up
-log_has controller 'tls=off tls_required=false' \
-    || fail "the rolled-back Controller did not connect"
-test "$(record)" = "tlssmoke|acct" || fail "the record did not survive the rollback"
-test "$(data_files)" = "$before" || fail "the rollback left the data volume changed"
-echo "PASS: rollback to the original plaintext deployment; records and volume intact"
+internal_fp=$("${compose[@]}" exec -T postgres-tls sh -c \
+    'openssl x509 -noout -fingerprint -sha256 -in /var/lib/nest-postgres-tls/current/server.crt')
+test "$(served_fingerprint)" = "$internal_fp" || fail "not the internal CA's certificate again"
+log_has controller 'sslmode=verify-full tls=TLSv1\.[23]/.* tls_required=false' \
+    || fail "the switched-back Controller did not connect"
+test "$(record)" = "tlssmoke|acct" || fail "the record did not survive the switch"
+test "$(data_files)" = "$before" || fail "the switch left the data volume changed"
+echo "PASS: back on the internal CA; records and volume intact"
 
 # --- 4. A fresh deployment with TLS from the first boot ---------------------------
 "${compose[@]}" down --timeout 20 --volumes

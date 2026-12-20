@@ -23,11 +23,13 @@ mount and you want credentials kept out of process environments (see
 | --- | --- | --- | --- |
 | `controller` | Always | gRPC on `:50051`, Google sign-in on `:8080` when enabled. Read-only filesystem; `/tmp` and `~/.ssh` are tmpfs. | None. Regenerated from the environment at every start. |
 | `tailscale` | Always | Tailscale Serve forwards `nest-controller:50051` on your Tailnet to the Controller; SOCKS5 `tailscale:1055` for Mode A SSH through the Tailnet. | `tailscale-state` volume: the node identity and keys. |
-| `postgres` | `local-db` profile | PostgreSQL 17 for this deployment only, with no host port. | `postgres-data` volume. |
+| `postgres` | `local-db` profile | PostgreSQL 17 for this deployment only, with no host port. Requires verified TLS for every TCP connection. | `postgres-data` volume. |
+| `postgres-tls` | `local-db` profile | This deployment's internal database CA: issues the server certificate, reissues it before it expires, and gives the Controller and `migrate` the CA certificate. No network. See [Verify the database connection with TLS](database-tls). | `postgres-tls-ca` (CA key, this service only), `postgres-tls` (server certificates), `postgres-tls-trust` (CA certificates for the clients) volumes. |
 | `migrate` | `migrate` profile | Runs `nest-db upgrade` once before the Controller starts. With no pending migration it changes nothing. | None. |
 
 The Controller waits for the sidecar to be healthy and, when their profiles are
 enabled, for PostgreSQL to be healthy and for `migrate` to finish successfully.
+PostgreSQL waits for `postgres-tls` to have a valid certificate.
 A failed migration stops the deployment before the Controller starts.
 
 ## Configure Dokploy
@@ -83,8 +85,9 @@ COMPOSE_PROFILES='local-db,migrate'
 # With local-db the server is `postgres`. For an external server, use its URL with
 # NEST_DATABASE_SSLMODE='verify-full' and NEST_DATABASE_SSLROOTCERT_DATA, and drop
 # local-db from COMPOSE_PROFILES.
-# Hosted deployments add verified TLS to local-db (NEST_POSTGRES_TLS_* and
-# NEST_DATABASE_TLS_REQUIRED): see docs/source/database-tls.md.
+# local-db has verified TLS from this deployment's own internal CA, with no
+# setting; hosted deployments also require it: NEST_DATABASE_TLS_REQUIRED='true'.
+# See docs/source/database-tls.md.
 NEST_DATABASE_URL='postgresql://nest@postgres:5432/nest'
 NEST_DATABASE_PASSWORD='generate-with: openssl rand -hex 32'
 NEST_DATABASE_REQUIRED='true'
@@ -187,7 +190,7 @@ redeploy at all. See
 | --- | --- | --- | --- | --- |
 | Database password | `NEST_DATABASE_PASSWORD` | `NEST_DATABASE_PASSWORD_FILE` | Controller, `migrate`; PostgreSQL as a Compose secret file | None. libpq receives it as a keyword, never inside the URL. |
 | Database CA, client certificate, client key | `NEST_DATABASE_SSLROOTCERT_DATA`, `_SSLCERT_DATA`, `_SSLKEY_DATA` | `NEST_DATABASE_SSLROOTCERT`, `_SSLCERT`, `_SSLKEY` | Controller, `migrate` | `/tmp/nest-db-tls-*/` (`0700`, files `0600`), rewritten each start. |
-| `local-db` server certificate and key | `NEST_POSTGRES_TLS_CERT`, `NEST_POSTGRES_TLS_KEY` | None | PostgreSQL, as root-owned Compose config files | `/run/nest-postgres-tls/` tmpfs (`0700`, key `0600` for `postgres`), rewritten each start. See [Verify the database connection with TLS](database-tls). |
+| `local-db` server certificate and key | None: issued by the deployment's internal CA (`postgres-tls`) | `NEST_POSTGRES_TLS_CERT`, `NEST_POSTGRES_TLS_KEY`, an operator override set together with `NEST_DATABASE_SSLROOTCERT_DATA` | PostgreSQL: internal from the `postgres-tls` volume, read-only; override as root-owned Compose config files | Internal: key `0600` for `postgres`, reissued before it expires. Override: `/run/nest-postgres-tls/` tmpfs (`0700`, key `0600` for `postgres`), rewritten each start. See [Verify the database connection with TLS](database-tls). |
 | Google client secret | `NEST_GOOGLE_CLIENT_SECRET` | `NEST_GOOGLE_CLIENT_SECRET_FILE` | Controller | None. |
 | SMTP password, SMTP CA | `NEST_SMTP_PASSWORD`, `NEST_SMTP_CA` | `NEST_SMTP_PASSWORD_FILE`, `NEST_SMTP_CA_FILE` | Controller | None. |
 | gRPC TLS certificate and key | `NEST_TLS_CERT`, `NEST_TLS_KEY` | `NEST_TLS_CERT_FILE`, `NEST_TLS_KEY_FILE` | Controller | None. gRPC reads the PEM bytes directly. |
@@ -245,6 +248,7 @@ These rules apply to every pair of direct and file settings:
 | --- | --- | --- |
 | PostgreSQL data: Users, Projects, Platforms, Slurm accounts, the Execution Registry, sessions, audit log | `postgres-data` volume, or your external database | All Controller state, including executions that are still running and their recovery records. |
 | Tailscale node identity and preferences | `tailscale-state` volume | Losing it enrolls a new node with a new address and drops existing shares. Never copy it to a second running instance. |
+| The `local-db` internal CA and server certificates | `postgres-tls-ca`, `postgres-tls`, `postgres-tls-trust` volumes | The CA the Controller verifies the database with. Losing them only makes a new CA on the next start (a short outage while `postgres` restarts); never copy them to another deployment. |
 | Operator-supplied credentials (database password, keys, certificates, client secret) | Dokploy Environment (`.env` on the Dokploy host) | Static: re-read at every start. Generated copies live in tmpfs and disappear with the container. |
 
 Nest has no dynamically managed SSH keys. The Mode B key is a static operator
@@ -277,6 +281,8 @@ tailscale serve status --json
 # host: the migration finished, nothing is stuck, the network settings are consistent
 python3 scripts/nest-deploy-doctor.py migrate-status --project <appName>
 python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file .env
+# host, with local-db: the internal CA's modes, certificate lifetime and names
+python3 scripts/nest-deploy-doctor.py database-tls-runtime --project <appName>
 ```
 
 Then follow *Start, migrate state, and verify* in

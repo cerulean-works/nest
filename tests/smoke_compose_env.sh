@@ -62,12 +62,17 @@ python3 - "$rendered" <<'PY'
 import json, sys
 config = json.loads(sys.argv[1])
 controller = config["services"]["controller"]
-assert not controller.get("volumes"), "no host mounts for the Controller"
+# No host mount: only the local-db internal CA certificates, a named volume (#432).
+assert [(v["type"], v["source"], v["read_only"]) for v in controller.get("volumes", [])] == [
+    ("volume", "postgres-tls-trust", True)
+], "no host mounts for the Controller"
 assert not any(s.get("ports") for s in config["services"].values()), "no host ports"
 print("PASS: rendered environment-only deployment has no Controller mounts or host ports")
 PY
 
 # PostgreSQL initializes with the password from the environment-sourced secret.
+# The local-db internal CA's image (#432), built from the checkout.
+"${compose[@]}" build --quiet postgres-tls
 "${compose[@]}" up -d --no-build --wait --wait-timeout 120 postgres
 container=$("${compose[@]}" ps --quiet postgres)
 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$container" | grep -q '^POSTGRES_PASSWORD=' \

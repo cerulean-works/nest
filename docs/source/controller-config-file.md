@@ -297,6 +297,7 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `sslrootcert` | `NEST_DATABASE_SSLROOTCERT` | string |
 | `sslcert` | `NEST_DATABASE_SSLCERT` | string |
 | `sslkey` | `NEST_DATABASE_SSLKEY` | string |
+| `internal_ca_file` | `NEST_DATABASE_INTERNAL_CA_FILE` | string |
 | `pool_min_size` | `NEST_DATABASE_POOL_MIN_SIZE` | integer |
 | `pool_max_size` | `NEST_DATABASE_POOL_MAX_SIZE` | integer |
 | `connect_timeout` | `NEST_DATABASE_CONNECT_TIMEOUT` | number |

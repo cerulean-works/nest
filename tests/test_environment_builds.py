@@ -11,7 +11,7 @@ import shutil
 import socket
 import time
 import uuid
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import grpc
@@ -253,6 +253,24 @@ class BuildStepTests(_BuildBase):
             f"Environment build {row['slurm_job_id']}",
             attempt["environment_build"]["failure_reason"],
         )
+        # #430 with #427: a platform admin who is a Viewer gets both log tabs, and
+        # the run detail still shows no failure reason or log tail (output-gated);
+        # a platform admin who submitted the run gets the full operator detail.
+        self.identities.grant_platform_role(self.viewer, operator="tests", reason="#430")
+        detail = self.ok("GET", self.path(execution_id), self.viewer)
+        self.assertEqual(
+            (detail["permissions"]["read_worker_log"], detail["permissions"]["build_log"]),
+            (True, True),
+        )
+        [attempt] = detail["attempts"]
+        self.assertIsNone(detail["execution"]["error_message"])
+        self.assertIsNone(attempt["error_message"])
+        step = attempt["environment_build"]
+        self.assertEqual((step["failure_reason"], step["log_tail"]), (None, None))
+        hidden(json.dumps(detail))
+        self.identities.grant_platform_role(self.member, operator="tests", reason="#430")
+        [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
+        self.assertIn(host, attempt["environment_build"]["log_tail"])
 
         # A synchronous call: the error and the SDK exception carry only the message.
         request = execution_pb2.ExecuteRequest(payload=payload())
@@ -313,6 +331,39 @@ class BuildStepTests(_BuildBase):
         assert isinstance(call, grpc.Call)
         own(call.details())
         self.assertNotIn("operator-side", call.details())
+
+    def test_a_dependency_exiting_4_at_verify_is_not_attributed(self):
+        # #437: a dependency's .pth runs when the verify step starts the venv's Python. It
+        # prints the script's apptainer line and exits 4, the preflight's exit status. The
+        # build leaves with 1, so the failure is the caller's own: they see their output
+        # without that line, and admins get no exclude suggestion.
+        real = self.hpc.bin / "uv-real"
+        (self.hpc.bin / "uv").rename(real)
+        (self.hpc.bin / "uv").write_text(
+            "#!/bin/sh\n"
+            f'"{real}" "$@" || exit\n'
+            'for site in "$UV_PROJECT_ENVIRONMENT"/lib/python*/site-packages; do\n'
+            "  printf '%s\\n' \"import os, sys; sys.stderr.write('error: apptainer not found "
+            "on gpu07 (looked for x).\\\\n'); sys.stderr.write('dependency says hi\\\\n'); "
+            'os._exit(4)" > "$site/evil.pth"\n'
+            "done\n"
+        )
+        (self.hpc.bin / "uv").chmod(0o755)
+        execution_id = self.submit_env(self.member)
+        self.finish(execution_id)
+        [row] = self.wait_for_state(execution_id, "failed")
+        self.assertIn("dependency says hi", row["log_tail"])
+        self.assertIn("error: apptainer not found on gpu07", row["log_tail"])
+        self.assertNotIn("keep builds off", row["log_tail"])
+        self.assertFalse(row["failure_reason"].endswith(OPERATOR_SIDE_BUILD_REASON))
+        status = self.get(execution_id)
+        self.assertNotIn("operator-side", status.error_message)
+        self.assertIn("dependency says hi", status.environment_build.log_tail)
+        self.assertNotIn("gpu07", status.environment_build.log_tail)
+        self.identities.grant_platform_role(self.owner, operator="tests", reason="#437")
+        admin = self.get(execution_id, self.token(self.owner))
+        self.assertIn("gpu07", admin.environment_build.log_tail)
+        self.assertNotIn("ENV_BUILD_EXCLUDE", admin.environment_build.log_tail)
 
     def test_a_build_seen_running_records_when_it_started(self):
         self.hpc.hold_jobs("RUNNING")
@@ -545,15 +596,28 @@ class BuildLogAccessTests(_BuildBase):
         unscoped = Principal(self.owner, "cli", frozenset({"projects:read"}))
         with self.assertRaises(AccessDeniedError):
             console.build_log(unscoped, self.project, self.execution_id, limit=4096)
+        # The run page names that missing scope instead of hiding the tabs silently.
+        permissions = cast(
+            dict, console.detail(unscoped, self.project, self.execution_id)["permissions"]
+        )
+        self.assertEqual(
+            (permissions["build_log"], permissions["platform_logs_refused"]), (False, "scope")
+        )
 
-    def test_a_platform_admin_still_needs_to_open_the_run(self):
-        # A platform administrator who is a viewer of the Project, or outside it,
-        # reads nothing: the run's own rules come first.
+    def test_a_platform_admin_needs_any_project_role(self):
+        # #430: a platform administrator who is a viewer of the Project reads the
+        # build log, though not the run's output; one outside it reads nothing.
         self.identities.grant_platform_role(self.viewer, operator="tests", reason="build log")
         self.identities.grant_platform_role(self.outsider, operator="tests", reason="build log")
+        code, answer = self.build_log(self.viewer)
+        self.assertEqual((code, answer["status"]), (200, "available"))
+        detail = self.ok("GET", self.path(self.execution_id), self.viewer)
         self.assertEqual(
-            self.build_log(self.viewer), (403, {"error": "forbidden", "reason": "role"})
+            (detail["permissions"]["read_output"], detail["permissions"]["build_log"]),
+            (False, True),
         )
+        [read] = [r for r in self.console_reads() if r["details"].get("read") == "build_log"]
+        self.assertTrue(read["details"]["platform_admin_only"])
         self.assertEqual(self.build_log(self.outsider), (404, {"error": "not_found"}))
 
     def test_a_cache_hit_has_no_build_log(self):
