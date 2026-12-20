@@ -1,0 +1,1123 @@
+"""Approval-gated submission, budget rules and sacct reconciliation of the Slurm
+launch-setting benchmark (benchmarks/slurm-profiles), against FakeHpc. No real
+Slurm command runs: `sbatch`, `srun`, `sacct` and `scontrol` are FakeHpc's shims."""
+
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+import shlex
+import subprocess
+import sys
+import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from fake_hpc import FakeHpc
+
+ROOT = Path(__file__).resolve().parents[1]
+BENCH = ROOT / "benchmarks" / "slurm-profiles"
+HARNESS = BENCH / "nest_bench.py"
+
+if not HARNESS.is_file():
+    raise unittest.SkipTest("requires the repository's benchmarks/")
+
+spec = importlib.util.spec_from_file_location("nest_bench_approval", HARNESS)
+assert spec is not None and spec.loader is not None
+bench = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = bench
+spec.loader.exec_module(bench)
+
+PLATFORM = "example-gpu"
+CANDIDATE: dict = {}
+RUNNER: list = []
+
+
+def sha256_of(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def make_candidate(directory, *, exit_code=None):
+    """
+    A runtime file and environment lock on disk, and a runner that uses both: the
+    runtime is a wrapper script standing in for `apptainer exec <sif>`; it drops
+    `--project <environment>` and runs the harness with this Python.
+    """
+    directory = Path(directory)
+    environment = directory / "environment"
+    environment.mkdir(parents=True, exist_ok=True)
+    runtime = directory / "runtime.sh"
+    body = (
+        f"exit {exit_code}"
+        if exit_code is not None
+        else f'exec {shlex.quote(sys.executable)} -I "$@"'
+    )
+    runtime.write_text(f"#!/bin/sh\nshift 2\n{body}\n")
+    lock = environment / "uv.lock"
+    lock.write_text("version = 1\n")
+    candidate = {
+        "nest_commit": "a" * 40,
+        "runtime_image": "sha256:" + "c" * 64,
+        "runtime_file": {"path": str(runtime), "sha256": sha256_of(runtime)},
+        "environment_lock": {"path": str(lock), "sha256": sha256_of(lock)},
+    }
+    return candidate, ["/bin/sh", str(runtime), "--project", str(environment)]
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _candidate_files(tmp_path_factory):
+    candidate, runner = make_candidate(tmp_path_factory.mktemp("candidate"))
+    CANDIDATE.update(candidate)
+    RUNNER[:] = runner
+
+
+def profile():
+    value = json.loads((BENCH / "profiles" / "nano4-h200.json").read_text())
+    value["platform"] = PLATFORM
+    value["description"] = "Placeholder Platform for tests."
+    value["applicability"] = {"partition": {"value": "gpu-partition", "origin": "assumed"}}
+    return bench.validate_profile(value)
+
+
+def matrix(**changes):
+    value = {
+        "schema": bench.MATRIX_SCHEMA,
+        "name": "example-binding",
+        "profile": "profile.json",
+        "candidate": dict(CANDIDATE),
+        "allocation": {
+            "partition": "gpu-partition",
+            "account": "bench-account",
+            "nodes": 1,
+            "gpus_per_node": 2,
+            "cpus_per_task": 2,
+            "memory": "8G",
+            "time": "00:10:00",
+        },
+        "runner": list(RUNNER),
+        "workloads": [{"name": "probe"}],
+        "variants": [
+            {"name": "native", "srun": {}},
+            {"name": "cores", "srun": {"cpu_bind": "cores"}},
+        ],
+        "baseline": "native",
+        "jobs": 2,
+        "rounds": 1,
+        "warmup": 0,
+        "trials": 1,
+        "budget": {"max_jobs": 2, "max_gpu_hours": 1},
+    }
+    value.update(changes)
+    return value
+
+
+def plan_of(value=None):
+    return bench.build_plan(value or matrix(), profile(), harness_sha256="0" * 64)
+
+
+def approval_of(plan, **changes):
+    fields = {
+        "approver": "operator",
+        "approved_at": now(),
+        "expires_at": now() + timedelta(days=1),
+        "claims_dir": "/placeholder/claims",
+    }
+    fields.update(changes)
+    return bench.build_approval(plan, **fields)
+
+
+def harness(*args, env=None):
+    return subprocess.run(
+        [sys.executable, "-I", str(HARNESS), *map(str, args)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def now():
+    return datetime.now(UTC).replace(microsecond=0)
+
+
+@pytest.fixture
+def hpc(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # never the real claims directory
+    fake = FakeHpc(tmp_path / "hpc", nvidia_driver=False, project_checkout=False)
+    fake.accounting_from_request()
+    return fake
+
+
+def planned(tmp_path, value=None):
+    """A plan directory written by the CLI, as the operator makes it."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "profile.json").write_text(json.dumps(profile()))
+    (tmp_path / "matrix.json").write_text(json.dumps(value or matrix()))
+    out = tmp_path / "plan"
+    done = harness("plan", tmp_path / "matrix.json", "--out", out)
+    assert done.returncode == 0, done.stderr
+    return out, json.loads((out / "plan.json").read_text())
+
+
+def approve(
+    tmp_path, plan_dir, *, approved_at=None, expires=None, name="approval.json", claims=None
+):
+    approved_at = approved_at or now() - timedelta(hours=1)
+    expires = expires or now() + timedelta(days=1)
+    path = tmp_path / name
+    done = harness(
+        "approve",
+        "--plan",
+        plan_dir / "plan.json",
+        "--approver",
+        "operator",
+        "--approved-at",
+        bench.format_time(approved_at),
+        "--expires",
+        bench.format_time(expires),
+        "--claims-dir",
+        claims or claims_of(tmp_path),
+        "--out",
+        path,
+    )
+    assert done.returncode == 0, done.stderr
+    return path, json.loads(path.read_text())
+
+
+def claims_of(tmp_path):
+    return tmp_path / "claims"
+
+
+def submit(hpc, plan_dir, approval_path, digest):
+    env = {**os.environ, **hpc.controller_settings()}
+    return harness(
+        "submit",
+        "--plan",
+        plan_dir / "plan.json",
+        "--approval",
+        approval_path,
+        "--approval-digest",
+        digest,
+        "--poll-seconds",
+        "0.01",
+        "--max-wait-hours",
+        "0.001",
+        env=env,
+    )
+
+
+def reconcile(hpc, plan_dir, approval_path):
+    env = {**os.environ, **hpc.controller_settings()}
+    return harness(
+        "reconcile", "--plan", plan_dir / "plan.json", "--approval", approval_path, env=env
+    )
+
+
+# ---------------------------------------------------------------- happy path
+
+
+def test_approved_plan_runs_reconciles_and_reports_on_fake_hpc(tmp_path, hpc):
+    plan_dir, plan = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    assert approval["plan"] == plan["digest"]
+    assert approval["platform"] == PLATFORM
+    assert approval["budget"] == {"jobs": 2, "nodes_per_job": 1, "max_gpu_hours": 1}
+
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 0, done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    assert ledger["finished"] is True and ledger["stopped"] is None
+    assert ledger["approval"] == approval["digest"]
+    assert [e["state"] for e in ledger["entries"]] == ["COMPLETED", "COMPLETED"]
+
+    # One job at a time, with the plan's allocation on the command line and never
+    # --exclusive; the scripts that ran are the planned ones.
+    calls = hpc.calls("sbatch")
+    assert [c["script"] for c in calls] == [None, None]  # the script goes on stdin
+    for index, call in enumerate(calls):
+        assert call["flags"] == ["--parsable", *bench.sbatch_options(plan, index)]
+        assert "--no-requeue" in call["flags"]
+        assert not any(flag.startswith("--exclusive") for flag in call["flags"])
+        assert call["cwd"] == str(plan_dir)
+        spooled = (hpc.state / f"job-{call['job_id']}.sbatch").read_text()
+        assert spooled == bench.render_job(plan, index)
+
+    done = reconcile(hpc, plan_dir, approval_path)
+    assert done.returncode == 0, done.stderr
+    assert all("--duplicates" in c["argv"] for c in hpc.calls("sacct"))
+    accounting = json.loads((plan_dir / "accounting.json").read_text())
+    assert accounting["reconciled"] is True, accounting["problems"]
+    assert [j["alloc_tres"] for j in accounting["jobs"]] == ["cpu=4,mem=8G,node=1,gres/gpu=2"] * 2
+    # Two jobs of one second on two GPUs each.
+    assert accounting["gpu_hours_used"] == 0.0012  # 4 GPU-seconds, rounded up
+
+    report_path = tmp_path / "report.json"
+    done = harness(
+        "report",
+        "--plan",
+        plan_dir / "plan.json",
+        "--results",
+        plan_dir / "results",
+        "--accounting",
+        plan_dir / "accounting.json",
+        "--out",
+        report_path,
+    )
+    assert done.returncode == 0, done.stderr
+    report = json.loads(report_path.read_text())
+    assert report["schema"] == "nest.bench.report/v2"
+    assert report["verdict"] == "ok" and report["problems"] == []
+    assert report["plan"] == plan["digest"]
+    assert report["candidate"] == CANDIDATE
+    assert report["harness_sha256"] == plan["harness_sha256"]
+    assert report["approval"]["digest"] == approval["digest"]
+    assert report["accounting"]["digest"] == accounting["digest"]
+    job_ids = [entry["job_id"] for entry in ledger["entries"]]
+    assert [p["job_id"] for p in report["provenance"]] == job_ids
+    assert all(p["state"] == "COMPLETED" for p in report["provenance"])
+    assert sorted(report["jobs"]) == job_ids
+    for variant in ("native", "cores"):
+        assert report["variants"][variant]["status"] in ("ok", "binding-not-effective")
+        assert report["variants"][variant]["steps"]["complete"] == 2
+
+
+# ---------------------------------------------------------------- approval refusals
+
+
+def test_submit_refuses_without_an_approval_and_with_another_digest(tmp_path, hpc):
+    plan_dir, _ = planned(tmp_path)
+    done = submit(hpc, plan_dir, tmp_path / "missing.json", "sha256:" + "0" * 64)
+    assert done.returncode == 2 and "Cannot read" in done.stderr
+    approval_path, _ = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, "sha256:" + "e" * 64)
+    assert done.returncode == 2 and "is not the approved" in done.stderr
+    assert hpc.calls("sbatch") == []
+    assert not (plan_dir / "submissions.json").exists()
+
+
+def test_submit_refuses_an_approval_of_another_plan(tmp_path, hpc):
+    plan_dir, _ = planned(tmp_path)
+    other_dir, _ = planned(tmp_path / "other", matrix(rounds=2))
+    approval_path, approval = approve(tmp_path, other_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 2 and "an edited or different plan" in done.stderr
+    assert hpc.calls("sbatch") == []
+
+
+def test_submit_refuses_an_expired_or_future_approval(tmp_path, hpc):
+    plan_dir, _ = planned(tmp_path)
+    expired_path, expired = approve(
+        tmp_path,
+        plan_dir,
+        approved_at=now() - timedelta(days=2),
+        expires=now() - timedelta(minutes=1),
+        name="expired.json",
+    )
+    done = submit(hpc, plan_dir, expired_path, expired["digest"])
+    assert done.returncode == 2 and "not in force" in done.stderr
+    future_path, future = approve(
+        tmp_path,
+        plan_dir,
+        approved_at=now() + timedelta(hours=1),
+        expires=now() + timedelta(days=1),
+        name="future.json",
+    )
+    done = submit(hpc, plan_dir, future_path, future["digest"])
+    assert done.returncode == 2 and "not in force" in done.stderr
+    assert hpc.calls("sbatch") == []
+
+
+def test_an_edited_approval_is_refused(tmp_path, hpc):
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    edited = dict(approval, expires_at=bench.format_time(now() + timedelta(days=30)))
+    approval_path.write_text(json.dumps(edited))
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 2 and "must not be edited" in done.stderr
+    assert hpc.calls("sbatch") == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("platform", "other-gpu", "for Platform other-gpu"),
+        ("budget", {"jobs": 2, "nodes_per_job": 1, "max_gpu_hours": 5}, "approved budget"),
+        ("budget", {"jobs": 3, "nodes_per_job": 1, "max_gpu_hours": 1}, "approved budget"),
+    ],
+)
+def test_check_approval_binds_platform_and_budget(field, value, message):
+    plan = plan_of()
+    approval = approval_of(
+        plan,
+        approver="operator",
+        approved_at=now(),
+        expires_at=now() + timedelta(days=1),
+    )
+    body = {k: v for k, v in approval.items() if k != "digest"}
+    body[field] = value
+    body["digest"] = bench.digest(body)
+    with pytest.raises(bench.BenchError, match=message):
+        bench.check_approval(plan, bench.validate_approval(body))
+
+
+def test_approval_needs_a_real_candidate_and_a_sane_window():
+    plan = plan_of(matrix(candidate={"nest_commit": "a" * 40}))
+    with pytest.raises(
+        bench.BenchError, match="no candidate runtime_image or runtime_file or environment_lock"
+    ):
+        approval_of(
+            plan, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
+        )
+    no_lock = plan_of(
+        matrix(candidate={k: v for k, v in CANDIDATE.items() if k != "environment_lock"})
+    )
+    with pytest.raises(bench.BenchError, match="no candidate environment_lock"):
+        approval_of(
+            no_lock, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
+        )
+    with pytest.raises(bench.BenchError, match="must be after"):
+        approval_of(plan_of(), approver="operator", approved_at=now(), expires_at=now())
+    with pytest.raises(bench.BenchError, match="approving operator"):
+        approval_of(
+            plan_of(), approver=" ", approved_at=now(), expires_at=now() + timedelta(days=1)
+        )
+
+
+def test_synthetic_plans_cannot_be_approved():
+    synthetic = bench.validate_profile(
+        json.loads((BENCH / "profiles" / "synthetic-contrast.json").read_text())
+    )
+    value = matrix()
+    value["allocation"].update(gpus_per_node=0, memory=None)
+    value["workloads"] = [{"name": "probe"}]
+    value["variants"] = [{"name": "native", "srun": {}}]
+    value["budget"] = {"max_jobs": 2, "max_gpu_hours": 0}
+    plan = bench.build_plan(value, synthetic, harness_sha256="0" * 64)
+    with pytest.raises(bench.BenchError, match="synthetic"):
+        approval_of(
+            plan, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
+        )
+
+
+def test_an_edited_job_script_or_harness_is_refused(tmp_path, hpc):
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    script = plan_dir / "job-1.sbatch"
+    original = script.read_text()
+    script.write_text(original.replace("#!/bin/bash\n", "#!/bin/bash\n#SBATCH --exclusive\n"))
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 2 and "must not be edited" in done.stderr
+    script.write_text(original)
+    with open(plan_dir / "nest_bench.py", "a") as harness_copy:
+        harness_copy.write("\n# edited\n")
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 2 and "not the harness" in done.stderr
+    assert hpc.calls("sbatch") == []
+
+
+def test_files_edited_during_the_run_stop_it_before_the_next_sbatch(tmp_path, hpc, monkeypatch):
+    """Before each job, submit checks the plan directory and the approval again."""
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    for name, value in hpc.controller_settings().items():
+        monkeypatch.setenv(name, value)
+    calls = []
+
+    def clock():
+        calls.append(None)
+        if len(calls) == 3:  # after job 0 ran, before job 1 is submitted
+            (plan_dir / "job-1.sbatch").write_text("#!/bin/bash\n#SBATCH --exclusive\nexit 0\n")
+        return now()
+
+    ledger = bench.submit_plan(
+        plan_dir, approval_path, approval["digest"], poll_seconds=0.01, now=clock
+    )
+    assert [e["state"] for e in ledger["entries"]] == ["COMPLETED"]
+    assert (
+        ledger["stopped"].startswith("before job 1:") and "must not be edited" in ledger["stopped"]
+    )
+    assert len(hpc.calls("sbatch")) == 1
+
+
+def test_an_approval_expiring_between_jobs_stops_the_run(tmp_path, hpc, monkeypatch):
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    for name, value in hpc.controller_settings().items():
+        monkeypatch.setenv(name, value)
+    times = iter([now(), now(), now() + timedelta(days=2)])
+    ledger = bench.submit_plan(
+        plan_dir,
+        approval_path,
+        approval["digest"],
+        poll_seconds=0.01,
+        now=lambda: next(times),
+    )
+    assert "the approval expired before job 1" in ledger["stopped"]
+    assert len(hpc.calls("sbatch")) == 1
+
+
+def test_a_queued_job_refuses_to_run_from_a_changed_plan_directory(tmp_path):
+    """The job script checks the harness and plan.json SHA-256 before any step, so an
+    edit after submission (while the job waits in the queue) never runs."""
+    plan_dir, plan = planned(tmp_path)
+    script = bench.render_job(plan, 0)
+    env = {"PATH": os.environ["PATH"], "SLURM_SUBMIT_DIR": str(plan_dir), "SLURM_JOB_ID": "7"}
+    with open(plan_dir / "nest_bench.py", "a") as harness_copy:
+        harness_copy.write("\n# edited\n")
+    done = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 1
+    assert "the plan directory changed after planning" in done.stderr
+    assert not (plan_dir / "results").exists()
+
+
+def test_a_hand_made_plan_is_revalidated_before_approval_and_submission(tmp_path, hpc):
+    plan_dir, plan = planned(tmp_path)
+    forged = {k: v for k, v in plan.items() if k != "digest"}
+    forged["name"] = "x\n#SBATCH --exclusive"
+    forged["digest"] = bench.digest(forged)
+    (plan_dir / "plan.json").write_text(json.dumps(forged))
+    done = harness(
+        "approve",
+        "--plan",
+        plan_dir / "plan.json",
+        "--approver",
+        "operator",
+        "--expires",
+        bench.format_time(now() + timedelta(days=1)),
+        "--out",
+        tmp_path / "approval.json",
+    )
+    assert done.returncode == 2 and "lowercase name" in done.stderr
+    approval = approval_of(
+        forged, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
+    )
+    (tmp_path / "forged-approval.json").write_text(json.dumps(approval))
+    done = submit(hpc, plan_dir, tmp_path / "forged-approval.json", approval["digest"])
+    assert done.returncode == 2 and "lowercase name" in done.stderr
+    assert hpc.calls("sbatch") == []
+
+
+def unit_run(jobs=(100, 101), submitted_at=None):
+    """A plan, its approval and a finished ledger for `jobs`, without FakeHpc."""
+    plan = plan_of()
+    approval = approval_of(
+        plan, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
+    )
+    submitted_at = submitted_at or now() + timedelta(minutes=5)
+    ledger = {
+        "schema": bench.SUBMISSIONS_SCHEMA,
+        "plan": plan["digest"],
+        "approval": approval["digest"],
+        "scrubbed_environment": [],
+        "slurm_conf": None,
+        "entries": [
+            {
+                "index": i,
+                "job_id": job,
+                "cluster": "cluster",
+                "submitted_at": bench.format_time(submitted_at),
+                "argv": ["sbatch", "--parsable", *bench.sbatch_options(plan, i)],
+                "state": "COMPLETED",
+                "problems": [],
+            }
+            for i, job in enumerate(jobs)
+        ],
+        "stopped": None,
+        "finished": True,
+    }
+    return plan, approval, ledger, str(int(submitted_at.timestamp()))
+
+
+def unit_row(plan, job, index, submit, **changes):
+    row = {
+        "JobIDRaw": str(job),
+        "Submit": submit,
+        "State": "COMPLETED",
+        "ExitCode": "0:0",
+        "ElapsedRaw": "60",
+        "Account": "bench-account",
+        "Partition": "gpu-partition",
+        "QOS": "normal",
+        "AllocTRES": "cpu=4,mem=8G,node=1,gres/gpu=2",
+        "NodeList": "node1",
+        "Cluster": "cluster",
+        "JobName": f"nest-bench-{plan['name']}-{index}",
+        "User": "operator",
+    }
+    row.update(changes)
+    return row
+
+
+def test_reconcile_ignores_an_older_job_under_a_reused_id_and_needs_epoch_times():
+    plan, approval, ledger, epoch = unit_run()
+    old = str(int(epoch) - 30 * 86400)
+    rows = [
+        unit_row(plan, 100, 0, old),
+        unit_row(plan, 100, 0, epoch),
+        unit_row(plan, 101, 1, epoch),
+    ]
+    accounting = bench.reconcile_accounting(plan, approval, ledger, rows)
+    assert accounting["reconciled"] is True, accounting["problems"]
+    assert [j["records"] for j in accounting["jobs"]] == [1, 1]
+    iso = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, "2026-01-01T00:00:00")]
+    accounting = bench.reconcile_accounting(plan, approval, ledger, iso)
+    assert any("epoch seconds" in p for p in accounting["problems"])
+    late = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, str(int(epoch) + 86400))]
+    accounting = bench.reconcile_accounting(plan, approval, ledger, late)
+    assert any("not this submission's" in p for p in accounting["problems"])
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"ExitCode": "1:0"}, "exit code '1:0'"),
+        ({"ExitCode": "0:9"}, "exit code '0:9'"),
+        ({"JobName": "something-else"}, "job name 'something-else'"),
+        ({"Cluster": "other"}, "cluster 'other'"),
+        ({"AllocTRES": "cpu=4,node=1,gres/gpu=2,gres/gpu=2"}, "repeats gres/gpu"),
+        ({"AllocTRES": "cpu=4,node=1,gres/gpu=two"}, "is not a count"),
+        ({"AllocTRES": "cpu=4,node=1,,gres/gpu=2"}, "malformed AllocTRES"),
+        ({"User": "someone-else"}, "different Slurm users"),
+    ],
+)
+def test_reconcile_refuses_wrong_or_malformed_accounting(changes, message):
+    plan, approval, ledger, epoch = unit_run()
+    rows = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, epoch, **changes)]
+    accounting = bench.reconcile_accounting(plan, approval, ledger, rows)
+    assert accounting["reconciled"] is False
+    assert any(message in p for p in accounting["problems"]), accounting["problems"]
+
+
+def test_reconcile_refuses_an_inconsistent_ledger():
+    plan, approval, ledger, epoch = unit_run(jobs=(42, 42))
+    rows = [unit_row(plan, 42, 0, epoch)]
+    problems = bench.reconcile_accounting(plan, approval, ledger, rows)["problems"]
+    assert any("share a Slurm job ID" in p for p in problems)
+    plan, approval, ledger, epoch = unit_run()
+    rows = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, epoch)]
+    ledger["finished"] = False
+    problems = bench.reconcile_accounting(plan, approval, ledger, rows)["problems"]
+    assert "the run did not finish" in problems
+    ledger["finished"] = True
+    ledger["entries"][1]["argv"] = ["sbatch", "--parsable", "--exclusive"]
+    problems = bench.reconcile_accounting(plan, approval, ledger, rows)["problems"]
+    assert any("not the planned one" in p for p in problems)
+
+
+def test_load_submissions_checks_types(tmp_path):
+    _, _, ledger, _ = unit_run()
+    ledger["entries"][0]["job_id"] = "100"
+    path = tmp_path / "submissions.json"
+    path.write_text(json.dumps(ledger))
+    with pytest.raises(bench.BenchError, match="job_id must be a positive integer"):
+        bench.load_submissions(path)
+    path.write_text(json.dumps(ledger).replace('"100"', "NaN"))
+    with pytest.raises(bench.BenchError, match="NaN is not valid JSON"):
+        bench.load_submissions(path)
+
+
+def test_report_flags_results_swapped_between_planned_jobs(tmp_path, hpc):
+    plan_dir, approval_path, jobs = submitted(tmp_path, hpc)
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    results = plan_dir / "results"
+    for job, index in zip(jobs, (1, 0), strict=True):
+        (results / str(job) / "job-index").write_text(f"{index}\n")
+        for record_path in (results / str(job)).glob("*.json"):
+            record = json.loads(record_path.read_text())
+            record["job_index"] = index
+            record_path.write_text(json.dumps(record))
+    done = report_of(plan_dir)
+    assert done.returncode == 1
+    assert any("different planned job" in p for p in json.loads(done.stdout)["problems"])
+
+
+def test_a_plan_directory_is_submitted_at_most_once(tmp_path, hpc):
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    assert submit(hpc, plan_dir, approval_path, approval["digest"]).returncode == 0
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 2 and "already submitted" in done.stderr
+    assert len(hpc.calls("sbatch")) == 2
+    # Replaying the approval from a pristine copy of the plan directory is refused too.
+    copy_dir = tmp_path / "copy"
+    planned_copy, _ = planned(copy_dir)
+    done = submit(hpc, planned_copy, approval_path, approval["digest"])
+    assert done.returncode == 2 and "was already submitted" in done.stderr
+    assert len(hpc.calls("sbatch")) == 2
+    # The ledger is created exclusively, so a concurrent run that finds it fails too.
+    other_dir, _ = planned(tmp_path / "other")
+    other_path, other = approve(tmp_path, other_dir, name="other.json")
+    (other_dir / "submissions.json").write_text("")
+    done = submit(hpc, other_dir, other_path, other["digest"])
+    assert done.returncode == 2 and "already submitted" in done.stderr
+    assert len(hpc.calls("sbatch")) == 2
+
+
+def test_the_claims_directory_is_bound_into_the_approval(tmp_path, hpc):
+    """A copied plan directory cannot reuse a GO by claiming somewhere else."""
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    assert approval["claims_dir"] == str(claims_of(tmp_path).resolve())
+    assert submit(hpc, plan_dir, approval_path, approval["digest"]).returncode == 0
+    assert len(hpc.calls("sbatch")) == 2
+    copy_dir, _ = planned(tmp_path / "copy")
+    # submit takes no claims directory of its own ...
+    env = {**os.environ, **hpc.controller_settings()}
+    done = harness(
+        "submit",
+        "--plan",
+        copy_dir / "plan.json",
+        "--approval",
+        approval_path,
+        "--approval-digest",
+        approval["digest"],
+        "--claims-dir",
+        tmp_path / "elsewhere",
+        env=env,
+    )
+    assert done.returncode == 2 and "--claims-dir" in done.stderr
+    # ... and an approval naming another one is a different record, not the GO's.
+    elsewhere_path, elsewhere = approve(
+        tmp_path, copy_dir, name="elsewhere.json", claims=tmp_path / "elsewhere"
+    )
+    assert elsewhere["digest"] != approval["digest"]
+    done = submit(hpc, copy_dir, elsewhere_path, approval["digest"])
+    assert done.returncode == 2 and "not the approved" in done.stderr
+    # An approval record edited to point elsewhere no longer matches its digest.
+    edited = dict(approval, claims_dir=str(tmp_path / "elsewhere"))
+    (tmp_path / "edited.json").write_text(json.dumps(edited))
+    done = submit(hpc, copy_dir, tmp_path / "edited.json", approval["digest"])
+    assert done.returncode == 2 and "does not match its digest" in done.stderr
+    assert len(hpc.calls("sbatch")) == 2
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_concurrent_submits_of_one_approval_claim_it_once(tmp_path, hpc):
+    plan_dir, plan = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    copy_dir, _ = planned(tmp_path / "copy")
+    claim = bench.claim_plan(plan, approval, plan_dir, now())
+    assert json.loads(claim.read_text())["approval"] == approval["digest"]
+    with pytest.raises(bench.BenchError, match="already submitted"):
+        bench.claim_plan(plan, approval, copy_dir, now())
+    claim.unlink()
+
+    env = {**os.environ, **hpc.controller_settings()}
+    command = [sys.executable, "-I", str(HARNESS), "submit", "--approval", str(approval_path)]
+    command += ["--approval-digest", approval["digest"], "--poll-seconds", "0.01"]
+    runs = [
+        subprocess.Popen(
+            [*command, "--plan", str(directory / "plan.json")],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        for directory in (plan_dir, copy_dir)
+    ]
+    outcomes = sorted((run.wait(), run.communicate()[1]) for run in runs)
+    assert [code for code, _ in outcomes] == [0, 2]
+    assert "was already submitted" in outcomes[1][1]
+    assert len(hpc.calls("sbatch")) == 2  # the winner's two jobs only
+
+
+@pytest.mark.parametrize("change", ["edited", "removed"])
+def test_an_approval_file_changed_mid_run_stops_before_the_next_sbatch(
+    tmp_path, hpc, monkeypatch, change
+):
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    for name, value in hpc.controller_settings().items():
+        monkeypatch.setenv(name, value)
+    calls = []
+
+    def clock():
+        calls.append(None)
+        if len(calls) == 3:  # after job 0 ran, before job 1 is submitted
+            if change == "removed":
+                approval_path.unlink()
+            else:
+                body = {k: v for k, v in approval.items() if k != "digest"}
+                body["note"] = "widened after the GO"
+                body["digest"] = bench.digest(body)
+                approval_path.write_text(json.dumps(body))
+        return now()
+
+    ledger = bench.submit_plan(
+        plan_dir, approval_path, approval["digest"], poll_seconds=0.01, now=clock
+    )
+    assert [e["state"] for e in ledger["entries"]] == ["COMPLETED"]
+    assert ledger["stopped"].startswith("before job 1:")
+    expected = "Cannot read" if change == "removed" else "not the approved"
+    assert expected in ledger["stopped"]
+    assert len(hpc.calls("sbatch")) == 1
+
+
+@pytest.mark.parametrize("which", ["runtime_file", "environment_lock"])
+def test_a_candidate_file_replaced_after_approval_is_refused(tmp_path, hpc, which):
+    candidate, runner = make_candidate(tmp_path / "candidate")
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    path = Path(candidate[which]["path"])
+    original = path.read_bytes()
+    path.write_bytes(original + b"# replaced\n")
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 2
+    assert f"candidate {which} {path} has SHA-256" in done.stderr
+    path.unlink()
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 2 and "is missing" in done.stderr
+    assert hpc.calls("sbatch") == []
+    # approve verifies the files too: a plan whose runtime changed is not approvable.
+    path.write_bytes(original + b"# replaced\n")
+    done = harness(
+        "approve",
+        "--plan",
+        plan_dir / "plan.json",
+        "--approver",
+        "operator",
+        "--expires",
+        bench.format_time(now() + timedelta(days=1)),
+        "--out",
+        tmp_path / "late.json",
+    )
+    assert done.returncode == 2 and f"candidate {which}" in done.stderr
+
+
+def test_a_candidate_file_replaced_between_jobs_stops_the_run(tmp_path, hpc, monkeypatch):
+    candidate, runner = make_candidate(tmp_path / "candidate")
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    for name, value in hpc.controller_settings().items():
+        monkeypatch.setenv(name, value)
+    lock = Path(candidate["environment_lock"]["path"])
+    calls = []
+
+    def clock():
+        calls.append(None)
+        if len(calls) == 3:
+            lock.write_text("version = 2\n")
+        return now()
+
+    ledger = bench.submit_plan(
+        plan_dir, approval_path, approval["digest"], poll_seconds=0.01, now=clock
+    )
+    assert [e["state"] for e in ledger["entries"]] == ["COMPLETED"]
+    assert ledger["stopped"].startswith("before job 1: candidate environment_lock")
+    assert len(hpc.calls("sbatch")) == 1
+
+
+def test_a_queued_job_refuses_to_run_with_a_replaced_runtime(tmp_path):
+    """The job checks the candidate files' SHA-256 before any step, so a runtime
+    or lock replaced while the job waits in the queue never runs."""
+    candidate, runner = make_candidate(tmp_path / "candidate")
+    plan_dir, plan = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    script = bench.render_job(plan, 0)
+    assert candidate["runtime_file"]["sha256"] in script
+    assert candidate["environment_lock"]["sha256"] in script
+    runtime = Path(candidate["runtime_file"]["path"])
+    runtime.write_text("#!/bin/sh\necho swapped\n")
+    env = {"PATH": os.environ["PATH"], "SLURM_SUBMIT_DIR": str(plan_dir), "SLURM_JOB_ID": "7"}
+    done = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 1
+    assert "the candidate runtime or environment lock changed" in done.stderr
+    assert not (plan_dir / "results").exists()
+
+
+def test_the_runner_must_use_the_candidate_runtime_and_environment():
+    for runner, what in (
+        ([sys.executable, "-I"], "runtime file"),
+        (["/bin/sh", CANDIDATE["runtime_file"]["path"], sys.executable], "environment lock"),
+    ):
+        with pytest.raises(bench.BenchError, match=f"does not use the candidate {what}"):
+            approval_of(plan_of(matrix(runner=runner)))
+
+
+# ---------------------------------------------------------------- budget rules
+
+
+def test_plan_refuses_more_than_four_nodes_and_exclusive():
+    value = matrix()
+    value["allocation"]["nodes"] = 5
+    with pytest.raises(bench.BenchError, match="nodes must be at most 4"):
+        plan_of(value)
+    value = matrix()
+    value["allocation"]["exclusive"] = True
+    with pytest.raises(bench.BenchError, match="exclusive is not permitted"):
+        plan_of(value)
+    value = matrix(budget={"max_jobs": 2, "max_gpu_hours": 64})
+    value["allocation"]["nodes"] = 4
+    assert plan_of(value)["allocation"]["nodes"] == 4
+
+
+def test_plan_refuses_a_gpu_hour_overrun_or_an_unstated_cap():
+    with pytest.raises(bench.BenchError, match="above the budget's 0.5"):
+        plan_of(matrix(budget={"max_jobs": 2, "max_gpu_hours": 0.5}))
+    with pytest.raises(bench.BenchError, match="max_gpu_hours must state a finite"):
+        plan_of(matrix(budget={"max_jobs": 2, "max_gpu_hours": None}))
+    with pytest.raises(bench.BenchError, match="missing field"):
+        plan_of(matrix(budget={"max_jobs": 2}))
+
+
+def test_check_budget_rechecks_the_plan_before_submission():
+    plan = plan_of()
+    bench.check_budget(plan)
+    wide = copy.deepcopy(plan)
+    wide["allocation"]["nodes"] = 8
+    with pytest.raises(bench.BenchError, match="above the limit of 4"):
+        bench.check_budget(wide)
+    long = copy.deepcopy(plan)
+    long["allocation"]["time"] = "10:00:00"
+    with pytest.raises(bench.BenchError, match="above its cap"):
+        bench.check_budget(long)
+    uncapped = copy.deepcopy(plan)
+    uncapped["budget"]["max_gpu_hours"] = None
+    with pytest.raises(bench.BenchError, match="states no finite GPU-hour cap"):
+        bench.check_budget(uncapped)
+
+
+# ---------------------------------------------------------------- reconciliation
+
+
+def submitted(tmp_path, hpc):
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 0, done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    return plan_dir, approval_path, [e["job_id"] for e in ledger["entries"]]
+
+
+def report_of(plan_dir):
+    return harness(
+        "report",
+        "--plan",
+        plan_dir / "plan.json",
+        "--results",
+        plan_dir / "results",
+        "--accounting",
+        plan_dir / "accounting.json",
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"AllocTRES": "cpu=4,mem=8G,node=1,gres/gpu=8"}, "holds 8 GPU(s), planned 2"),
+        ({"AllocTRES": "cpu=4,mem=8G,node=2,gres/gpu=2"}, "node=2, planned 1"),
+        ({"AllocTRES": "cpu=1,mem=8G,node=1,gres/gpu=2"}, "cpu=1, planned at least 4"),
+        ({"State": "FAILED", "ExitCode": "1:0"}, "ended FAILED"),
+        ({"State": "RUNNING"}, "not finished"),
+        ({"State": "CANCELLED by 0"}, "ended CANCELLED"),
+        ({"Account": "other-account"}, "account 'other-account'"),
+        ({"Partition": "other-partition"}, "partition 'other-partition'"),
+        ({"ElapsedRaw": "601"}, "above the 600 s time limit"),
+        ({"ElapsedRaw": ""}, "no elapsed time"),
+    ],
+)
+def test_reconcile_flags_accounting_mismatches(tmp_path, hpc, fields, message):
+    plan_dir, approval_path, jobs = submitted(tmp_path, hpc)
+    hpc.set_accounting(jobs[1], **fields)
+    done = reconcile(hpc, plan_dir, approval_path)
+    assert done.returncode == 1
+    accounting = json.loads((plan_dir / "accounting.json").read_text())
+    assert accounting["reconciled"] is False
+    assert any(message in problem for problem in accounting["problems"]), accounting["problems"]
+    report = report_of(plan_dir)
+    assert report.returncode == 1
+    result = json.loads(report.stdout)
+    assert result["verdict"] == "failed"
+    assert {v["status"] for v in result["variants"].values()} <= {"unreconciled", "failed"}
+    assert {v.get("summary") for v in result["variants"].values()} <= {None, "not-comparable"}
+
+
+def test_reconcile_flags_a_job_missing_from_accounting_or_requeued(tmp_path, hpc):
+    plan_dir, approval_path, jobs = submitted(tmp_path, hpc)
+    hpc.hide_accounting(jobs[0])
+    hpc.requeue(jobs[1], after_seconds=30)
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 1
+    problems = json.loads((plan_dir / "accounting.json").read_text())["problems"]
+    assert any("not in Slurm accounting" in p for p in problems)
+    assert any("2 accounting records" in p for p in problems)
+
+
+def test_reconcile_flags_gpu_hours_above_the_approved_cap(tmp_path, hpc):
+    plan_dir, approval_path, jobs = submitted(tmp_path, hpc)
+    # Each job within its time limit: 2 x 600 s x 2 GPUs is inside the 1 GPU-hour cap.
+    for job in jobs:
+        hpc.set_accounting(job, ElapsedRaw="600")
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    # A requeued run is accounted too, and its GPU-hours count toward the cap.
+    hpc.requeue(jobs[0], after_seconds=30)
+    hpc.requeue(jobs[1], after_seconds=30)
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 1
+    accounting = json.loads((plan_dir / "accounting.json").read_text())
+    assert accounting["gpu_hours_used"] == 1.3334  # 4800 GPU-seconds, rounded up
+    assert any("over budget: 1.3334 GPU-hours" in p for p in accounting["problems"])
+    assert json.loads(report_of(plan_dir).stdout)["verdict"] == "failed"
+
+
+def test_a_stopped_run_is_unreconciled_and_nothing_is_retried(tmp_path, hpc):
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    hpc.hold_jobs("FAILED")
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1 and "ended FAILED" in done.stderr
+    assert len(hpc.calls("sbatch")) == 1  # stopped after the first failure
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    assert ledger["finished"] is False
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 1
+    problems = json.loads((plan_dir / "accounting.json").read_text())["problems"]
+    assert any("never submitted" in p for p in problems)
+    assert any("the run stopped" in p for p in problems)
+
+
+def test_a_job_whose_state_stays_unknown_stops_the_run(tmp_path, hpc):
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    hpc.hold_jobs("PENDING", "Priority")
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1 and "state still unknown" in done.stderr
+    assert len(hpc.calls("sbatch")) == 1
+
+
+def test_a_failed_sbatch_stops_with_an_unknown_outcome(tmp_path, hpc):
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    (hpc.bin / "sbatch").write_text(
+        "#!/bin/sh\necho 'sbatch: error: Batch job submission failed' >&2\nexit 1\n"
+    )
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1 and "outcome is unknown" in done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    assert [e["job_id"] for e in ledger["entries"]] == [None]
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 1
+    problems = json.loads((plan_dir / "accounting.json").read_text())["problems"]
+    assert any("submission outcome unknown" in p for p in problems)
+
+
+def test_report_flags_results_from_jobs_outside_the_submissions(tmp_path, hpc):
+    plan_dir, approval_path, _ = submitted(tmp_path, hpc)
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    stray = plan_dir / "results" / "4242"
+    stray.mkdir()
+    (stray / "job-index").write_text("0\n")
+    done = report_of(plan_dir)
+    assert done.returncode == 1
+    report = json.loads(done.stdout)
+    assert report["verdict"] == "failed"
+    assert any("not submitted under the approval" in p for p in report["problems"])
+
+
+def test_report_refuses_an_edited_accounting_record(tmp_path, hpc):
+    plan_dir, approval_path, _ = submitted(tmp_path, hpc)
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    path = plan_dir / "accounting.json"
+    accounting = json.loads(path.read_text())
+    accounting["gpu_hours_used"] = 0
+    path.write_text(json.dumps(accounting))
+    done = report_of(plan_dir)
+    assert done.returncode == 2 and "must not be edited" in done.stderr
+
+
+# ---------------------------------------------------------------- per-job stop conditions
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"AllocTRES": "cpu=4,mem=8G,node=1,gres/gpu=8"}, "holds 8 GPU(s), planned 2"),
+        ({"ExitCode": "0:15"}, "exit code '0:15'"),
+        ({"Account": "other-account"}, "account 'other-account'"),
+    ],
+)
+def test_a_job_failing_reconciliation_stops_before_the_next_sbatch(tmp_path, hpc, fields, message):
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    hpc.set_accounting(1000, **fields)  # FakeHpc's first job ID
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1 and message in done.stderr
+    assert len(hpc.calls("sbatch")) == 1
+
+
+def test_a_failed_step_fails_the_job_and_stops_the_run(tmp_path, hpc):
+    candidate, runner = make_candidate(tmp_path / "failing", exit_code=1)
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1 and "ended FAILED" in done.stderr
+    assert len(hpc.calls("sbatch")) == 1
+
+
+def test_a_broken_rank_layout_stops_the_run(tmp_path, hpc):
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    hpc.gpu_environment(CUDA_VISIBLE_DEVICES="0")  # each rank sees one of its two GPUs
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1 and "expected all 2" in done.stderr
+    assert len(hpc.calls("sbatch")) == 1
+
+
+def test_scheduler_variables_never_reach_sbatch(tmp_path, hpc):
+    plan_dir, _ = planned(tmp_path)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    env = {
+        **os.environ,
+        **hpc.controller_settings(),
+        "SBATCH_EXCLUSIVE": "1",
+        "SBATCH_ARRAY_INX": "0-99",
+        "SLURM_CLUSTERS": "other",
+        "SLURM_CONF": "/placeholder/slurm.conf",  # which cluster: kept, and recorded
+    }
+    done = harness(
+        "submit",
+        "--plan",
+        plan_dir / "plan.json",
+        "--approval",
+        approval_path,
+        "--approval-digest",
+        approval["digest"],
+        "--poll-seconds",
+        "0.01",
+        env=env,
+    )
+    assert done.returncode == 0, done.stderr
+    assert all(call["scheduler_env"] == ["SLURM_CONF"] for call in hpc.calls("sbatch"))
+    assert all(call["scheduler_env"] == ["SLURM_CONF"] for call in hpc.calls("sacct"))
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    assert {"SBATCH_EXCLUSIVE", "SBATCH_ARRAY_INX", "SLURM_CLUSTERS"} <= set(
+        ledger["scrubbed_environment"]
+    )
+    assert "SLURM_CONF" not in ledger["scrubbed_environment"]
+    assert ledger["slurm_conf"] == "/placeholder/slurm.conf"
+
+
+def test_the_reserved_bound_is_conservative_and_finite():
+    # Slurm rounds a 2-second limit up to a minute: 2 GPUs x 60 s, not 2 x 2 s.
+    value = matrix(jobs=1, budget={"max_jobs": 1, "max_gpu_hours": 1})
+    value["allocation"]["time"] = "00:00:02"
+    assert plan_of(value)["budget"]["gpu_hours_reserved"] == 0.034
+    value["budget"]["max_gpu_hours"] = 0.01
+    with pytest.raises(bench.BenchError, match="reserves up to 0.034"):
+        plan_of(value)
+    with pytest.raises(bench.BenchError, match="finite"):
+        plan_of(matrix(budget={"max_jobs": 2, "max_gpu_hours": float("inf")}))
+
+
+def test_a_cpu_only_plan_cannot_be_approved():
+    value = matrix()
+    value["allocation"]["gpus_per_node"] = 0
+    value["budget"] = {"max_jobs": 2, "max_gpu_hours": 0}
+    with pytest.raises(bench.BenchError, match="without GPUs cannot be approved"):
+        approval_of(
+            plan_of(value),
+            approver="operator",
+            approved_at=now(),
+            expires_at=now() + timedelta(days=1),
+        )

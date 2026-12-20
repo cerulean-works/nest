@@ -21,6 +21,7 @@ Owner.
 | --- | --- | --- | --- | --- |
 | See the Project, its members, Runs and ordinary artifacts | yes | yes | yes | yes |
 | Change settings (the name), read the audit history | yes | yes | no | no |
+| See each member's email address (Console and API, browser sessions only) | yes | yes | no | no |
 | Invite or add an `admin`, `member` or `viewer` | yes | yes | no | no |
 | List, resend and revoke invitations and Invite Links | yes | yes | no | no |
 | Change a non-Owner member's role among those three | yes | yes | no | no |
@@ -195,7 +196,7 @@ under `/api/projects`. Browsers authenticate with the session cookie, and their
 | `POST /api/projects/<id>/rename` | `name` | Renames it |
 | `POST /api/projects/<id>/delete` | | Deletes it |
 | `POST /api/projects/<id>/transfer` | `user_id`, optional `previous_owner_role` | Transfers ownership |
-| `GET /api/projects/<id>/members` | | Lists members, Owner first; `support_expires_at` is set for support access. For Owners and Admins through the Console, each member also has `last_active_on`: the UTC date they were last active (`null`: never) |
+| `GET /api/projects/<id>/members` | | Lists members, Owner first; `support_expires_at` is set for support access. For Owners and Admins through the Console, each member also has `last_active_on`: the UTC date they were last active (`null`: never), and `email` (absent for everyone else, never `null` for them; also sent to a platform administrator with live support access) |
 | `POST /api/projects/<id>/members` | `role` and exactly one of `user_id`, `email` | Adds an existing User, by ID or by verified email address |
 | `POST /api/projects/<id>/members/<user_id>/role` | `role` | Changes a role |
 | `POST /api/projects/<id>/members/<user_id>/remove` | | Removes a member, or leaves |

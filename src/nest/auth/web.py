@@ -1939,6 +1939,11 @@ class _Handler(BaseHTTPRequestHandler):
                 for member, row in zip(listed, members, strict=True):
                     seen = activity.get(member.user_id)
                     row["last_active_on"] = seen.isoformat() if seen else None
+            # Owners, Admins and platform support only: the address, else no key at all.
+            emails = service.member_emails(who, pid)
+            if emails is not None:
+                for member, row in zip(listed, members, strict=True):
+                    row["email"] = emails.get(member.user_id)
             self._json(HTTPStatus.OK, {"members": members})
         elif action == "members":
             # Exactly one of `user_id` and `email` (stage 2: the Console adds by email).

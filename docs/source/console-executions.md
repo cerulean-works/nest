@@ -221,8 +221,11 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   Nest never treats a cancellation request as proof that Slurm cancelled the run.
 
 Every log read from the Console is recorded in the security audit log as
-`run.read` with `read: output`, `read: worker_log` or `read: build_log` and
-`via: console` before anything is read. A worker log or build log read also
+`run.read` with `read: output`, `read: worker_log` or `read: build_log`,
+`via: console` and `source: cluster` before anything is read. With a
+[run archive](#for-operators-run-archive), a read of a missing cluster file
+that falls back is recorded again, with `source: archive` or `source:
+excerpt`, before the archive is read. A worker log or build log read also
 records `platform_admin_only: true` when only the Platform administrator role
 allowed it, because the reader's Project role doesn't open the run's Output. A
 refused worker log or build log read is recorded as a denied
@@ -319,13 +322,80 @@ read, with the transport's timeout. Both paths come from the recorded execution,
 attempt and Slurm job IDs; nothing in the request names them.
 
 Nest never deletes these files. `NEST_RETENTION_DAYS` is still reserved and has
-no effect (see [Configuration](configuration)). A log therefore stays readable
+no effect (see [Configuration](configuration)); when it gets one, it will govern
+these cluster copies only, never the [run archive](#for-operators-run-archive). A log therefore stays readable
 until something else removes it: an operator's cleanup, or the HPC site's purge
 policy for the work directory's file system. After that, the run's page shows
 "The Slurm job left no log file" and keeps every other recorded detail of the run.
 The registry records stay until the operator removes them. To keep logs for a
 fixed time, run your own cleanup of `worker-*.out` files older than that time.
-Environment build logs (`env-*.out`) follow the same rules.
+Environment build logs (`env-*.out`) follow the same rules. A Controller with
+a [run archive](#for-operators-run-archive) still shows the log once the file
+is gone.
+
+## For operators: run archive
+
+> [!WARNING]
+> Do not enable the run archive on a deployment until #431 Phase 2 items (lease
+> expiry, file identity, attempt provenance) are merged. Until then the
+> Controller refuses to start with `NEST_ARCHIVE_BACKEND` set unless
+> `NEST_ARCHIVE_ALLOW_UNSAFE=1`, which is for development and test deployments
+> only.
+
+Off by default. With `NEST_ARCHIVE_BACKEND` set (see
+[Configuration](configuration#controller)), the Controller keeps a copy of each
+finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
+
+- **What.** For every attempt that ended `succeeded`, `failed` or `cancelled`
+  with a Slurm job, on this Controller's Platform, run as the Controller's own
+  identity: the function's output (`user.out`, every rank of a distributed
+  call), the worker log, the environment build log, the result (`output.pkl`)
+  and the source archive (`source.tar.gz`). Never `input.pkl`, which may hold
+  user data. A batch job (`SubmitJob`) is not archived.
+- **How.** A background archiver reads each file through the same SSH channel
+  and bounded reads as the Console, a batch every `NEST_ARCHIVE_INTERVAL`
+  seconds, newest runs first (enabling it also archives earlier finished runs,
+  a batch at a time). Each object is written, then verified against the store
+  by size and sha256 before it is recorded. A log stream is stored as segments
+  of at most 4 MiB, each checked against its sha256 on every read, with a
+  verified manifest listing them. A stream longer than 256 MiB keeps its first
+  and last 128 MiB, and the manifest records the gap. A result or source
+  archive larger than that stays only on the cluster. A file is archived only
+  once it has been unmodified for a few seconds and stays the same file while
+  it is read. The worker and build logs are named by a Slurm job ID, which
+  Slurm can reuse: such a log is archived only if no other run on the Platform
+  has that ID and the file was written during its job, otherwise nothing of it
+  is kept, the run is logged as `archive_refused`, and a read of that log from
+  the archive answers `archive_unavailable`. Two Controllers never archive the
+  same run at once: each claim is fenced, and a Controller whose claim ran out
+  writes nothing more. A failed run is retried with backoff; after 10 tries it
+  is logged as `archive_failed`.
+- **Excerpts.** The database also keeps up to 64 KiB of each log stream (the
+  whole file, or its first and last 32 KiB, cut to whole lines), with every
+  secret the Controller registered masked when written and again when shown.
+- **Reads.** The cluster file is always read first. Only when it is missing
+  does a read fall back to the archived copy, then to the excerpt, for the
+  Console's log views, `GetExecutionLog` (`source` in the answer) and
+  `GetExecutionResult`. An excerpt read gives its head, then its tail, and
+  `next_offset` skips what it leaves out, so a follower stops at the end. A
+  result read from the archive is authorized again and recorded (`run.read`,
+  `read: result`, `source: archive`) first. The same access rules apply whatever the source: the
+  output stays with its submitter and the Project's Owners and Admins, the
+  worker and build logs with Platform administrators who have a Project role.
+  An archive that cannot be read now is `503 archive_unavailable`
+  (`UNAVAILABLE` over gRPC); nothing else is guessed.
+- **Retention.** Nothing in the archive expires, and the archive deletes no
+  cluster file. Removing cluster copies once their archive is verified is a
+  later phase.
+- **Backend.** `local` writes into `NEST_ARCHIVE_LOCAL_DIR` and is for
+  development and tests only: it is not a durable deployment archive. An
+  S3-compatible backend comes in a later phase.
+
+Migration `0045_run_archive` adds four tables (`run_archive_jobs`,
+`run_log_excerpts`, `run_artifacts`, `run_log_streams`), empty while the archive
+is off. To stop archiving, set `NEST_ARCHIVE_BACKEND=none` and restart: reads go
+to the cluster only again. See [0045: Run archive](database#0045-run-archive)
+for upgrade and rollback.
 
 The routes behind the page are `GET /api/projects/<id>/executions` (with
 `state`, `created_after`, `created_before`, `mine`, `limit` and `page_token`),

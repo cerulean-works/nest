@@ -164,6 +164,14 @@ SETTINGS: tuple[FileKey, ...] = (
         ("admission_abandon_after", "NEST_ADMISSION_ABANDON_AFTER", "number"),
     ),
     *_keys(
+        "archive",
+        ("backend", "NEST_ARCHIVE_BACKEND"),
+        ("local_dir", "NEST_ARCHIVE_LOCAL_DIR"),
+        ("interval", "NEST_ARCHIVE_INTERVAL", "number"),
+        ("batch", "NEST_ARCHIVE_BATCH", "integer"),
+        ("allow_unsafe", "NEST_ARCHIVE_ALLOW_UNSAFE", "boolean"),
+    ),
+    *_keys(
         "tls",
         ("cert_file", "NEST_TLS_CERT_FILE"),
         ("key_file", "NEST_TLS_KEY_FILE"),

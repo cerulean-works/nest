@@ -3,15 +3,19 @@
 Reproducible Slurm launch-setting benchmark for Nest performance profiles (#167).
 
 Standalone and standard-library only, so it runs on a login node, inside the HPC
-runtime image or in a test, without installing Nest. It never submits, cancels or
-inspects jobs on its own: `plan` writes batch scripts an operator submits after
-separate approval, `run` executes inside one `srun` task of such a script, and
-`report` aggregates what the tasks wrote.
+runtime image or in a test, without installing Nest. `plan` writes batch scripts,
+`approve` writes the operator's approval record for one plan digest, `submit` runs
+`sbatch` for an approved plan only (one job at a time, never retrying), `run`
+executes inside one `srun` task, `reconcile` checks every submitted job against
+`sacct`, and `report` aggregates what the tasks wrote. It never cancels jobs.
 
     nest_bench.py validate-profile PROFILE.json
     nest_bench.py plan MATRIX.json --out DIR
+    nest_bench.py approve --plan DIR/plan.json --approver NAME --expires T --out APPROVAL
+    nest_bench.py submit --plan DIR/plan.json --approval APPROVAL --approval-digest D
     nest_bench.py run --plan DIR/plan.json --results DIR --variant V --workload W --round R
-    nest_bench.py report --plan DIR/plan.json --results DIR [--out report.json]
+    nest_bench.py reconcile --plan DIR/plan.json --approval APPROVAL
+    nest_bench.py report --plan DIR/plan.json --results DIR --accounting DIR/accounting.json
 
 Every variant of a plan runs in the same allocation, interleaved in a rotated order,
 so allocation, nodes and workload stay constant while only the `srun` step options
@@ -34,17 +38,66 @@ import shlex
 import shutil
 import socket
 import statistics
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 MATRIX_SCHEMA = "nest.bench.matrix/v1"
-PLAN_SCHEMA = "nest.bench.plan/v1"
+PLAN_SCHEMA = "nest.bench.plan/v2"
 RECORD_SCHEMA = "nest.bench.record/v1"
-REPORT_SCHEMA = "nest.bench.report/v1"
+REPORT_SCHEMA = "nest.bench.report/v2"
 PROFILE_SCHEMA = "nest.bench.profile/v1"
+APPROVAL_SCHEMA = "nest.bench.approval/v1"
+SUBMISSIONS_SCHEMA = "nest.bench.submissions/v1"
+ACCOUNTING_SCHEMA = "nest.bench.accounting/v1"
+
+MAX_NODES_PER_JOB = 4
+"""Stage B budget rule: no benchmark job may span more than four nodes."""
+TERMINAL_STATES = (
+    "COMPLETED",
+    "FAILED",
+    "TIMEOUT",
+    "CANCELLED",
+    "OUT_OF_MEMORY",
+    "NODE_FAIL",
+    "PREEMPTED",
+    "BOOT_FAIL",
+    "DEADLINE",
+    "REVOKED",
+)
+ACCOUNTING_FIELDS = (
+    "JobIDRaw",
+    "Submit",
+    "State",
+    "ExitCode",
+    "ElapsedRaw",
+    "Account",
+    "Partition",
+    "QOS",
+    "AllocTRES",
+    "NodeList",
+    "Cluster",
+    "JobName",
+    "User",
+)
+"""The `sacct -X --duplicates` fields every submitted job is reconciled against."""
+SBATCH_TIMEOUT = 120
+"""Seconds `submit` waits for `sbatch` to answer."""
+SCHEDULER_ENVIRONMENT = ("SBATCH_", "SLURM_", "SALLOC_", "SRUN_", "SACCT_")
+"""Prefixes of variables that change what `sbatch` requests or what `sacct` reads
+(`SBATCH_EXCLUSIVE`, `SBATCH_ARRAY_INX`, `SLURM_CLUSTERS`, ...). `submit` and
+`reconcile` run Slurm commands without them."""
+KEPT_ENVIRONMENT = ("SLURM_CONF",)
+"""Kept: `SLURM_CONF` selects the login node's own Slurm configuration; without it
+the commands could fall back to a default configuration for another cluster. The
+ledger records its value."""
+SUBMIT_CLOCK_SKEW = 300
+"""Seconds an accounting `Submit` may precede the ledger's submission time (clock
+skew); an older record under the same job ID is a reused ID, not this job."""
 
 WORKLOADS = ("probe", "cpu-triad", "gpu-matmul", "nccl-allreduce")
 """`probe` records layout only; the others also measure."""
@@ -101,6 +154,8 @@ _SLURM_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _SLURM_TIME = re.compile(r"^(?:(\d+)-)?(\d{1,2}):(\d{2}):(\d{2})$")
 _SLURM_SIZE = re.compile(r"^([1-9]\d*)([KMGT]?)$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+_COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 DEFAULT_THRESHOLD = 0.03
 """Smallest median change reported as an improvement or regression (3 %)."""
@@ -123,9 +178,13 @@ def digest(value: Any) -> str:
     return "sha256:" + hashlib.sha256(canonical_json(value).encode()).hexdigest()
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not valid JSON")
+
+
 def _load_json(path: Path) -> Any:
     try:
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(), parse_constant=_reject_constant)
     except (OSError, ValueError) as error:
         raise _fail(f"Cannot read {path}: {error}") from error
 
@@ -147,6 +206,18 @@ def _positive_int(where: str, value: Any, *, maximum: int | None = None, zero: b
         raise _fail(f"{where} must be a {'non-negative' if zero else 'positive'} integer")
     if maximum is not None and value > maximum:
         raise _fail(f"{where} must be at most {maximum}")
+    return value
+
+
+def _cap(where: str, value: Any) -> float:
+    """A stated, finite, non-negative GPU-hour cap."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise _fail(f"{where} must state a finite, non-negative number of GPU-hours")
     return value
 
 
@@ -378,8 +449,13 @@ def _allocation(value: Any) -> Allocation:
         "matrix.allocation",
         value,
         ("partition", "account", "nodes", "gpus_per_node", "cpus_per_task", "time"),
-        ("qos", "memory"),
+        ("qos", "memory", "exclusive"),
     )
+    if value.get("exclusive", False) is not False:
+        raise _fail(
+            "matrix.allocation.exclusive is not permitted: benchmark jobs never request "
+            "--exclusive, so they share nodes as approved and stay inside the GPU budget"
+        )
     if value["account"] is None:
         raise _fail(
             "matrix.allocation.account must be set to the operator-approved Slurm "
@@ -398,7 +474,7 @@ def _allocation(value: Any) -> Allocation:
         partition=value["partition"],
         account=value["account"],
         qos=value.get("qos"),
-        nodes=_positive_int("matrix.allocation.nodes", value["nodes"], maximum=64),
+        nodes=_positive_int("matrix.allocation.nodes", value["nodes"], maximum=MAX_NODES_PER_JOB),
         gpus_per_node=_positive_int(
             "matrix.allocation.gpus_per_node", value["gpus_per_node"], maximum=16, zero=True
         ),
@@ -493,7 +569,7 @@ def build_plan(matrix: Any, profile: dict, *, harness_sha256: str) -> dict:
             "trials",
             "budget",
         ),
-        ("description", "threshold"),
+        ("description", "threshold", "candidate"),
     )
     if matrix["schema"] != MATRIX_SCHEMA:
         raise _fail(f"matrix.schema must be {MATRIX_SCHEMA}")
@@ -577,15 +653,10 @@ def build_plan(matrix: Any, profile: dict, *, harness_sha256: str) -> dict:
         or not (0 < threshold < 1)
     ):
         raise _fail("matrix.threshold must be a fraction between 0 and 1")
+    candidate = _candidate(matrix.get("candidate"))
     budget = _expect_keys("matrix.budget", matrix["budget"], ("max_jobs", "max_gpu_hours"))
     max_jobs = _positive_int("matrix.budget.max_jobs", budget["max_jobs"])
-    max_gpu_hours = budget["max_gpu_hours"]
-    if (
-        isinstance(max_gpu_hours, bool)
-        or not isinstance(max_gpu_hours, (int, float))
-        or (max_gpu_hours < 0)
-    ):
-        raise _fail("matrix.budget.max_gpu_hours must be a non-negative number")
+    max_gpu_hours = _cap("matrix.budget.max_gpu_hours", budget["max_gpu_hours"])
 
     runnable = [v for v in variants if v["support"] != "unsupported"]
     sequences = williams_sequences(len(runnable))
@@ -603,11 +674,14 @@ def build_plan(matrix: Any, profile: dict, *, harness_sha256: str) -> dict:
         )
     used = jobs * rounds
 
-    hours = slurm_seconds(allocation.time) / 3600
-    gpu_hours = round(jobs * allocation.nodes * allocation.gpus_per_node * hours, 3)
+    gpu_hours = gpu_hours_reserved(
+        jobs, allocation.nodes, allocation.gpus_per_node, allocation.time
+    )
     if jobs > max_jobs:
         raise _fail(f"The plan needs {jobs} job(s), above the budget's {max_jobs}")
-    if gpu_hours > max_gpu_hours:
+    if reserved_gpu_seconds(jobs, allocation.nodes, allocation.gpus_per_node, allocation.time) > (
+        max_gpu_hours * 3600
+    ):
         raise _fail(
             f"The plan reserves up to {gpu_hours} GPU-hours, above the budget's {max_gpu_hours}"
         )
@@ -617,6 +691,7 @@ def build_plan(matrix: Any, profile: dict, *, harness_sha256: str) -> dict:
         "name": matrix["name"],
         "description": matrix.get("description", ""),
         "harness_sha256": harness_sha256,
+        "candidate": candidate,
         "profile": {
             "platform": profile["platform"],
             "profile": profile["profile"],
@@ -659,12 +734,14 @@ def build_plan(matrix: Any, profile: dict, *, harness_sha256: str) -> dict:
             "max_jobs": max_jobs,
             "gpu_hours_reserved": gpu_hours,
             "max_gpu_hours": max_gpu_hours,
+            "max_nodes_per_job": MAX_NODES_PER_JOB,
+            "exclusive": False,
             "note": "Upper bound: every job may hold its whole time limit. CPU-only "
             "requests can still hold a GPU where the partition defaults one.",
         },
-        "authorization": "Not authorized. This plan is a proposal; submitting it needs "
-        "separate operator approval of the exact budget, Platform, "
-        "partition, account and identity.",
+        "authorization": "Not authorized by itself. `submit` runs it only with an "
+        "unexpired nest.bench.approval/v1 record bound to this plan's digest, "
+        "Platform and budget.",
     }
     plan["digest"] = digest(plan)
     return plan
@@ -694,10 +771,13 @@ def srun_argv(plan: dict, variant: dict) -> list:
     return argv
 
 
-def render_job(plan: dict, index: int) -> str:
-    """One batch script running every step of job `index` in its rotated order."""
+def sbatch_options(plan: dict, index: int) -> list:
+    """
+    The allocation of job `index`, as `#SBATCH` directives and as the options
+    `submit` passes to `sbatch`. Never `--exclusive`, always `--no-requeue`: see
+    `check_budget`.
+    """
     allocation = plan["allocation"]
-    variants = {v["name"]: v for v in plan["variants"]}
     directives = [
         f"--job-name=nest-bench-{plan['name']}-{index}",
         f"--account={allocation['account']}",
@@ -707,6 +787,8 @@ def render_job(plan: dict, index: int) -> str:
         f"--cpus-per-task={allocation['cpus_per_task']}",
         f"--time={allocation['time']}",
         "--output=nest-bench-%j.out",
+        # Slurm must never rerun a benchmark job on its own (no retries, §4.3).
+        "--no-requeue",
     ]
     if allocation["qos"]:
         directives.insert(3, f"--qos={allocation['qos']}")
@@ -714,6 +796,37 @@ def render_job(plan: dict, index: int) -> str:
         directives.append(f"--gpus-per-node={allocation['gpus_per_node']}")
     if allocation["memory"]:
         directives.append(f"--mem={allocation['memory']}")
+    return directives
+
+
+def _candidate_check(plan: dict) -> list:
+    """Script lines checking the candidate runtime file and lock before any step."""
+    files = [plan["candidate"][key] for key in CANDIDATE_FILES if plan["candidate"].get(key)]
+    if not files:
+        return []
+    pairs = " ".join(f"{f['sha256']} {shlex.quote(f['path'])}" for f in files)
+    return [
+        (
+            f'printf "%s  %s\\n" {pairs} | sha256sum -c --status - || '
+            '{ echo "nest-bench: the candidate runtime or environment lock changed" >&2; exit 1; }'
+        )
+    ]
+
+
+def plan_file_text(plan: dict) -> str:
+    """`plan.json` exactly as `plan` writes it."""
+    return json.dumps(plan, indent=2, sort_keys=True) + "\n"
+
+
+def render_job(plan: dict, index: int) -> str:
+    """
+    One batch script running every step of job `index` in its rotated order. Before
+    any step it checks that the plan directory's harness and `plan.json` are the
+    planned ones, so a copy edited after submission never runs under the approval.
+    """
+    plan_sha = hashlib.sha256(plan_file_text(plan).encode()).hexdigest()
+    variants = {v["name"]: v for v in plan["variants"]}
+    directives = sbatch_options(plan, index)
     lines = (
         ["#!/bin/bash"]
         + [f"#SBATCH {d}" for d in directives]
@@ -721,6 +834,12 @@ def render_job(plan: dict, index: int) -> str:
             f"# Plan {plan['digest']} job {index}. Generated by nest_bench.py; do not edit.",
             "set -euo pipefail",
             'HERE="${SLURM_SUBMIT_DIR:?run with sbatch from the plan directory}"',
+            (
+                f'printf "%s  %s\\n" {plan["harness_sha256"]} "$HERE/nest_bench.py" '
+                f'{plan_sha} "$HERE/plan.json" | sha256sum -c --status - || '
+                '{ echo "nest-bench: the plan directory changed after planning" >&2; exit 1; }'
+            ),
+            *_candidate_check(plan),
             'RESULTS="$HERE/results/$SLURM_JOB_ID"',
             'mkdir -p "$RESULTS/nccl"',
             '{ srun --version; apptainer --version || true; } > "$RESULTS/versions.txt" 2>&1 || true',
@@ -730,6 +849,7 @@ def render_job(plan: dict, index: int) -> str:
             "export MASTER_ADDR",
             f'echo {shlex.quote(str(index))} > "$RESULTS/job-index"',
             f"export NEST_BENCH_JOB_INDEX={index}",
+            "failed=0",
         ]
     )
     if plan["profile"]["synthetic"]:
@@ -758,8 +878,10 @@ def render_job(plan: dict, index: int) -> str:
                 f"--workload {shlex.quote(item['workload'])} --round {item['round']} || status=$?"
             ),
             f'echo {shlex.quote(label)} "$status" >> "$RESULTS/steps.txt"',
+            '[ "$status" -eq 0 ] || failed=1',
         ]
-    lines.append('echo "nest-bench job finished"')
+    # A failed step fails the job, so `submit` stops before the next one.
+    lines += ['echo "nest-bench job finished"', 'exit "$failed"']
     return "\n".join(lines) + "\n"
 
 
@@ -776,7 +898,7 @@ def write_plan(matrix_path: Path, out: Path) -> dict:
         raise _fail(f"{out} is not empty; plans are never overwritten")
     shutil.copyfile(harness, out / "nest_bench.py")
     (out / "profile.json").write_text(json.dumps(profile, indent=2, sort_keys=True) + "\n")
-    (out / "plan.json").write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+    (out / "plan.json").write_text(plan_file_text(plan))
     for index in range(len(plan["jobs"])):
         (out / f"job-{index}.sbatch").write_text(render_job(plan, index))
     return plan
@@ -791,6 +913,371 @@ def load_plan(path: Path) -> dict:
         raise _fail(f"{path} does not match its digest; plans must not be edited")
     plan["digest"] = claimed
     return plan
+
+
+def reserved_gpu_seconds(jobs: int, nodes: int, gpus_per_node: int, time_limit: str) -> int:
+    """
+    The most GPU-seconds `jobs` jobs can hold: each may run its whole time limit,
+    which Slurm rounds up to whole minutes.
+    """
+    minutes = -(-slurm_seconds(time_limit) // 60)
+    return jobs * nodes * gpus_per_node * minutes * 60
+
+
+def gpu_hours_reserved(jobs: int, nodes: int, gpus_per_node: int, time_limit: str) -> float:
+    """`reserved_gpu_seconds` in GPU-hours, rounded up to 0.001."""
+    return math.ceil(reserved_gpu_seconds(jobs, nodes, gpus_per_node, time_limit) / 3.6) / 1000
+
+
+CANDIDATE_FILES = ("runtime_file", "environment_lock")
+"""Files a candidate names by absolute path and SHA-256: the runtime the runner
+executes (for example the local SIF, whose hash differs from the OCI digest) and
+the benchmark environment's lock file."""
+
+
+def _candidate_file(where: str, value: Any) -> dict | None:
+    if value is None:
+        return None
+    value = _expect_keys(where, value, ("path", "sha256"))
+    path = value["path"]
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or set(path) & {"\n", "\r", "\0"}
+        or len(path) > 4096
+    ):
+        raise _fail(f"{where}.path must be an absolute path on one line")
+    if not isinstance(value["sha256"], str) or not re.match(r"^[0-9a-f]{64}$", value["sha256"]):
+        raise _fail(f"{where}.sha256 must be 64 lowercase hex digits")
+    return {"path": path, "sha256": value["sha256"]}
+
+
+def _candidate(value: Any) -> dict:
+    """
+    The candidate a plan measures: the Nest commit, the runtime image's OCI digest
+    (provenance), and the runtime file and environment lock by path and SHA-256,
+    which `approve`, `submit` and every job verify on disk.
+    """
+    keys = ("nest_commit", "runtime_image", *CANDIDATE_FILES)
+    value = _expect_keys("matrix.candidate", {} if value is None else value, (), keys)
+    candidate = {key: value.get(key) for key in keys}
+    commit = candidate["nest_commit"]
+    if commit is not None and not (isinstance(commit, str) and _COMMIT.match(commit)):
+        raise _fail("matrix.candidate.nest_commit must be a full 40-character commit SHA")
+    image = candidate["runtime_image"]
+    if image is not None and not (isinstance(image, str) and _DIGEST.match(image)):
+        raise _fail("matrix.candidate.runtime_image must be a sha256:<64 hex> digest")
+    for key in CANDIDATE_FILES:
+        candidate[key] = _candidate_file(f"matrix.candidate.{key}", candidate[key])
+    return candidate
+
+
+def _file_sha256(path: Path) -> str | None:
+    digest_ = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest_.update(block)
+    except OSError:
+        return None
+    return digest_.hexdigest()
+
+
+def verify_candidate_files(plan: dict) -> None:
+    """The runtime file and environment lock on disk are the approved bytes."""
+    for key in CANDIDATE_FILES:
+        item = plan["candidate"][key]
+        found = _file_sha256(Path(item["path"]))
+        if found != item["sha256"]:
+            raise _fail(
+                f"candidate {key} {item['path']} "
+                + ("is missing" if found is None else f"has SHA-256 {found}, not the approved one")
+            )
+
+
+def check_budget(plan: dict) -> None:
+    """
+    The Stage B budget rules, checked again from the (digest-verified) plan right
+    before submission: at most `MAX_NODES_PER_JOB` nodes per job, no `--exclusive`,
+    and a stated GPU-hour cap the plan's worst case fits in.
+    """
+    allocation, budget = plan["allocation"], plan["budget"]
+    if allocation["nodes"] > MAX_NODES_PER_JOB:
+        raise _fail(
+            f"The plan asks for {allocation['nodes']} nodes per job, above the "
+            f"limit of {MAX_NODES_PER_JOB}"
+        )
+    for index in range(len(plan["jobs"])):
+        options = sbatch_options(plan, index)
+        if any(option.startswith("--exclusive") for option in options):
+            raise _fail(f"Job {index} would request --exclusive, which is not permitted")
+        if "--no-requeue" not in options:
+            raise _fail(f"Job {index} would let Slurm requeue it; benchmark jobs are never rerun")
+    try:
+        cap = _cap("budget.max_gpu_hours", budget.get("max_gpu_hours"))
+    except BenchError:
+        raise _fail("The plan states no finite GPU-hour cap (budget.max_gpu_hours)") from None
+    shape = (allocation["nodes"], allocation["gpus_per_node"], allocation["time"])
+    reserved = gpu_hours_reserved(len(plan["jobs"]), *shape)
+    if reserved_gpu_seconds(len(plan["jobs"]), *shape) > cap * 3600:
+        raise _fail(f"The plan reserves up to {reserved} GPU-hours, above its cap of {cap}")
+    if len(plan["jobs"]) > budget["max_jobs"]:
+        raise _fail(
+            f"The plan has {len(plan['jobs'])} jobs, above its limit of {budget['max_jobs']}"
+        )
+
+
+def parse_time(where: str, value: Any) -> datetime:
+    """A UTC timestamp written as `YYYY-MM-DDTHH:MM:SSZ`."""
+    try:
+        return datetime.strptime(value, _TIME_FORMAT).replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError) as error:
+        raise _fail(f"{where} must be a UTC time such as 2026-01-31T09:00:00Z") from error
+
+
+def format_time(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime(_TIME_FORMAT)
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def approval_budget(plan: dict) -> dict:
+    """The budget an approval of `plan` states: what the plan itself says it may use."""
+    return {
+        "jobs": len(plan["jobs"]),
+        "nodes_per_job": plan["allocation"]["nodes"],
+        "max_gpu_hours": plan["budget"]["max_gpu_hours"],
+    }
+
+
+def _check_plan_approvable(plan: dict) -> None:
+    if plan["profile"]["synthetic"]:
+        raise _fail(
+            "A plan for a synthetic profile describes no real Platform and cannot be approved"
+        )
+    if not plan["allocation"]["gpus_per_node"]:
+        raise _fail(
+            "A plan without GPUs cannot be approved: on a GPU partition Slurm may still "
+            "allocate a default GPU, so its GPU budget is not bounded (CPU-only tuning is "
+            "out of scope for Stage B)"
+        )
+    candidate = plan.get("candidate") or {}
+    missing = [
+        key for key in ("nest_commit", "runtime_image", *CANDIDATE_FILES) if not candidate.get(key)
+    ]
+    if missing:
+        raise _fail(
+            "The plan names no candidate " + " or ".join(missing) + "; set matrix.candidate "
+            "so the approval and report are bound to what was measured"
+        )
+    # The runner must execute the approved runtime file and use the environment the
+    # approved lock describes, so the hashes checked are the ones that run.
+    runtime = candidate["runtime_file"]["path"]
+    environment = str(Path(candidate["environment_lock"]["path"]).parent)
+    for what, word in (("runtime file", runtime), ("environment lock's directory", environment)):
+        if word not in plan["runner"]:
+            raise _fail(f"The runner does not use the candidate {what} {word} as one of its words")
+    check_budget(plan)
+
+
+def build_approval(
+    plan: dict,
+    *,
+    approver: str,
+    approved_at: datetime,
+    expires_at: datetime,
+    claims_dir: str,
+    note: str = "",
+) -> dict:
+    """
+    The operator's approval record for exactly one plan, its Platform and budget,
+    and the one claims directory that records whether it was used.
+    """
+    _check_plan_approvable(plan)
+    approval = {
+        "schema": APPROVAL_SCHEMA,
+        "approver": approver,
+        "plan": plan["digest"],
+        "platform": plan["profile"]["platform"],
+        "budget": approval_budget(plan),
+        "claims_dir": claims_dir,
+        "approved_at": format_time(approved_at),
+        "expires_at": format_time(expires_at),
+        "note": note,
+    }
+    approval["digest"] = digest(approval)
+    return validate_approval(approval)
+
+
+def _verify_digest(where: str, value: dict) -> dict:
+    body = {key: item for key, item in value.items() if key != "digest"}
+    if value.get("digest") != digest(body):
+        raise _fail(f"{where} does not match its digest; it must not be edited")
+    return value
+
+
+def validate_approval(value: Any) -> dict:
+    approval = _expect_keys(
+        "approval",
+        value,
+        (
+            "schema",
+            "approver",
+            "plan",
+            "platform",
+            "budget",
+            "claims_dir",
+            "approved_at",
+            "expires_at",
+            "digest",
+        ),
+        ("note",),
+    )
+    claims = approval["claims_dir"]
+    if (
+        not isinstance(claims, str)
+        or not claims.startswith("/")
+        or set(claims) & {"\n", "\r", "\0"}
+    ):
+        raise _fail("approval.claims_dir must be an absolute path on one line")
+    if approval["schema"] != APPROVAL_SCHEMA:
+        raise _fail(f"approval.schema must be {APPROVAL_SCHEMA}")
+    approver = approval["approver"]
+    if (
+        not isinstance(approver, str)
+        or not approver.strip()
+        or len(approver) > 128
+        or (set(approver) & {"\n", "\r", "\0"})
+    ):
+        raise _fail("approval.approver must name the approving operator on one line")
+    if not isinstance(approval["plan"], str) or not _DIGEST.match(approval["plan"]):
+        raise _fail("approval.plan must be a plan digest")
+    if not isinstance(approval["platform"], str) or not _NAME.match(approval["platform"]):
+        raise _fail("approval.platform must be a lowercase Platform ID")
+    budget = _expect_keys(
+        "approval.budget", approval["budget"], ("jobs", "nodes_per_job", "max_gpu_hours")
+    )
+    _positive_int("approval.budget.jobs", budget["jobs"])
+    _positive_int(
+        "approval.budget.nodes_per_job", budget["nodes_per_job"], maximum=MAX_NODES_PER_JOB
+    )
+    _cap("approval.budget.max_gpu_hours", budget["max_gpu_hours"])
+    approved = parse_time("approval.approved_at", approval["approved_at"])
+    expires = parse_time("approval.expires_at", approval["expires_at"])
+    if expires <= approved:
+        raise _fail("approval.expires_at must be after approval.approved_at")
+    return _verify_digest("The approval", approval)
+
+
+def load_approval(path: Path) -> dict:
+    return validate_approval(_load_json(path))
+
+
+def check_approval(plan: dict, approval: dict) -> None:
+    """Refuses an approval that is not for exactly this plan, Platform and budget."""
+    _check_plan_approvable(plan)
+    if approval["plan"] != plan["digest"]:
+        raise _fail(
+            f"The approval is for plan {approval['plan']}, not {plan['digest']}; "
+            "an edited or different plan needs a new approval"
+        )
+    if approval["platform"] != plan["profile"]["platform"]:
+        raise _fail(
+            f"The approval is for Platform {approval['platform']}, "
+            f"not {plan['profile']['platform']}"
+        )
+    if approval["budget"] != approval_budget(plan):
+        raise _fail(
+            f"The approved budget {canonical_json(approval['budget'])} does not match the "
+            f"plan's {canonical_json(approval_budget(plan))}"
+        )
+
+
+def approval_in_force(approval: dict, at: datetime) -> bool:
+    return (
+        parse_time("approval.approved_at", approval["approved_at"])
+        <= at
+        < parse_time("approval.expires_at", approval["expires_at"])
+    )
+
+
+def check_plan_reproducible(plan: dict, profile: dict) -> None:
+    """
+    Refuses a plan that `build_plan` would not produce from its own fields and
+    profile: every field is validated again, so a hand-made `plan.json` with a
+    self-consistent digest cannot carry an unchecked name, runner or option.
+    """
+    if plan.get("schema") != PLAN_SCHEMA:
+        raise _fail(f"The plan is not a {PLAN_SCHEMA} plan")
+    profile = validate_profile(profile)
+    if digest(profile) != plan["profile"]["digest"]:
+        raise _fail("profile.json is not the profile the plan was made with")
+    allocation = plan["allocation"]
+    matrix = {
+        "schema": MATRIX_SCHEMA,
+        "name": plan["name"],
+        "description": plan["description"],
+        "profile": "profile.json",
+        "candidate": plan["candidate"],
+        "allocation": {
+            key: allocation[key]
+            for key in (
+                "partition",
+                "account",
+                "qos",
+                "nodes",
+                "gpus_per_node",
+                "cpus_per_task",
+                "memory",
+                "time",
+            )
+        },
+        "runner": plan["runner"],
+        "workloads": plan["workloads"],
+        "variants": [
+            {"name": v["name"], "srun": v["srun"], "note": v["note"]} for v in plan["variants"]
+        ],
+        "baseline": plan["baseline"],
+        "jobs": len(plan["jobs"]),
+        "rounds": plan["rounds"],
+        "warmup": plan["warmup"],
+        "trials": plan["trials"],
+        "threshold": plan["threshold"],
+        "budget": {
+            "max_jobs": plan["budget"]["max_jobs"],
+            "max_gpu_hours": plan["budget"]["max_gpu_hours"],
+        },
+    }
+    rebuilt = build_plan(matrix, profile, harness_sha256=plan["harness_sha256"])
+    if rebuilt["digest"] != plan["digest"]:
+        raise _fail("The plan is not what `plan` produces from its own fields; make a new plan")
+
+
+def load_checked_plan(directory: Path) -> dict:
+    """A plan directory's `plan.json`, re-validated against its `profile.json`."""
+    plan = load_plan(directory / "plan.json")
+    try:
+        check_plan_reproducible(plan, _load_json(directory / "profile.json"))
+    except (KeyError, TypeError, AttributeError) as error:
+        raise _fail(f"The plan is malformed: {error!r}") from error
+    return plan
+
+
+def verify_plan_directory(directory: Path, plan: dict) -> None:
+    """The plan directory holds the planned harness and unedited batch scripts."""
+    harness = directory / "nest_bench.py"
+    try:
+        harness_sha = hashlib.sha256(harness.read_bytes()).hexdigest()
+    except OSError as error:
+        raise _fail(f"Cannot read {harness}: {error}") from error
+    if harness_sha != plan["harness_sha256"]:
+        raise _fail(f"{harness} is not the harness the plan was made with")
+    for index in range(len(plan["jobs"])):
+        script = directory / f"job-{index}.sbatch"
+        if _read(script) != render_job(plan, index):
+            raise _fail(f"{script} is missing or differs from the plan; scripts must not be edited")
 
 
 # ---------------------------------------------------------------- In-allocation probe
@@ -1123,6 +1610,617 @@ def run_step(
     return record, status
 
 
+# ---------------------------------------------------------------- Submission and accounting
+
+
+def _write_json(path: Path, value: Any) -> None:
+    """Writes atomically, so an interrupted run never leaves a half-written ledger."""
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    os.replace(temporary, path)
+
+
+def scheduler_environment() -> list:
+    """Names of variables in this environment that would change a Slurm command."""
+    return sorted(
+        k for k in os.environ if k.startswith(SCHEDULER_ENVIRONMENT) and k not in KEPT_ENVIRONMENT
+    )
+
+
+def _command(
+    argv: list,
+    *,
+    cwd: Path | None = None,
+    stdin: str | None = None,
+    extra_env: dict | None = None,
+    timeout: float = SBATCH_TIMEOUT,
+) -> tuple:
+    """
+    Runs a Slurm command without the scheduler variables of `SCHEDULER_ENVIRONMENT`,
+    so only its argv decides what it requests. Returns (exit status or None when it
+    did not finish, stdout, stderr).
+    """
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k in KEPT_ENVIRONMENT or not k.startswith(SCHEDULER_ENVIRONMENT)
+    }
+    env.update(extra_env or {})
+    try:
+        done = subprocess.run(
+            argv,
+            cwd=cwd,
+            input=stdin,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, "", str(error)
+    return done.returncode, done.stdout, done.stderr
+
+
+def sacct_rows(job_ids: list, fields: tuple = ACCOUNTING_FIELDS) -> list:
+    """
+    `sacct -X --duplicates` allocation records of `job_ids`, one dict per line.
+    `--duplicates` lists every run under a job ID (requeued runs, reused IDs), which
+    plain `sacct --jobs` hides. Times are epoch seconds (`SLURM_TIME_FORMAT=%s`).
+    """
+    if not job_ids:
+        return []
+    status, out, err = _command(
+        [
+            "sacct",
+            "-X",
+            "--duplicates",
+            "-n",
+            "-P",
+            "--jobs=" + ",".join(str(job) for job in job_ids),
+            "--format=" + ",".join(fields),
+        ],
+        extra_env={"SLURM_TIME_FORMAT": "%s"},
+    )
+    if status != 0:
+        raise _fail(f"sacct failed: {err.strip() or status}")
+    rows = []
+    for line in out.splitlines():
+        if line.strip():
+            values = line.split("|")
+            if len(values) != len(fields):
+                raise _fail(f"Unexpected sacct line: {line!r}")
+            rows.append(dict(zip(fields, values)))
+    return rows
+
+
+def _state(text: str) -> str:
+    """`CANCELLED by 123` → `CANCELLED`."""
+    return text.split()[0] if text.split() else ""
+
+
+def wait_for_job(
+    job_id: int, *, poll_seconds: float, max_wait_seconds: float, sleep: Any = time.sleep
+) -> tuple:
+    """
+    (terminal `sacct` state, the job's accounting records), or (`UNKNOWN`, []) once
+    the bounded wait runs out.
+    """
+    deadline = time.monotonic() + max_wait_seconds
+    while True:
+        try:
+            rows = [r for r in sacct_rows([job_id]) if r["JobIDRaw"] == str(job_id)]
+        except BenchError:
+            rows = []
+        if rows and _state(rows[-1]["State"]) in TERMINAL_STATES:
+            return _state(rows[-1]["State"]), rows
+        if time.monotonic() >= deadline:
+            return "UNKNOWN", []
+        sleep(poll_seconds)
+
+
+_TRES_PART = re.compile(r"^([a-z][a-z0-9_/:.-]*)=(\S+)$")
+
+
+def parse_tres(text: str) -> dict:
+    """
+    `cpu=24,mem=400G,node=1,gres/gpu=2` → {"cpu": "24", ...}. Refuses a malformed
+    part, a repeated key, or a non-integer CPU, node or GPU count.
+    """
+    tres: dict[str, str] = {}
+    for part in (text or "").split(","):
+        match = _TRES_PART.match(part)
+        if not match:
+            raise _fail(f"malformed AllocTRES part {part!r}")
+        key, value = match.groups()
+        if key in tres:
+            raise _fail(f"AllocTRES repeats {key}")
+        if (key in ("cpu", "node") or key.startswith("gres/gpu")) and not value.isdigit():
+            raise _fail(f"AllocTRES {key}={value} is not a count")
+        tres[key] = value
+    return tres
+
+
+def tres_gpus(tres: dict) -> int:
+    """Allocated GPUs: `gres/gpu`, else the sum of typed `gres/gpu:<type>` entries."""
+    if "gres/gpu" in tres:
+        return int(tres["gres/gpu"])
+    return sum(int(v) for k, v in tres.items() if k.startswith("gres/gpu:"))
+
+
+def _current_records(entry: dict, rows: list) -> list:
+    """The records of `entry`'s job ID, without earlier jobs that had the same ID."""
+    since = parse_time("submitted_at", entry["submitted_at"]).timestamp()
+    return [
+        r
+        for r in rows
+        if r["JobIDRaw"] == str(entry["job_id"])
+        and not (r["Submit"].isdigit() and int(r["Submit"]) < since - SUBMIT_CLOCK_SKEW)
+    ]
+
+
+def check_job(plan: dict, approval: dict, entry: dict, records: list) -> tuple:
+    """
+    One submitted job against the plan and its own `sacct` records: (job summary,
+    problems, GPU-seconds used). A job passes only with exactly one record that is
+    `COMPLETED` with exit code `0:0`, submitted when the ledger says, with the
+    planned job name, account, partition, QoS, nodes and GPUs (and at least the
+    planned CPUs), the cluster `sbatch` reported, and an elapsed time within the
+    limit.
+    """
+    allocation = plan["allocation"]
+    index, job_id = entry["index"], entry["job_id"]
+    where = f"job {index}" + (f" (Slurm job {job_id})" if job_id is not None else "")
+    problems = []
+    if entry["argv"] != ["sbatch", "--parsable", *sbatch_options(plan, index)]:
+        problems.append(f"{where}: the recorded sbatch command is not the planned one")
+    submitted = parse_time("submitted_at", entry["submitted_at"])
+    if not approval_in_force(approval, submitted):
+        problems.append(f"{where}: submitted outside the approval's validity")
+    job: dict[str, Any] = {
+        "index": index,
+        "job_id": job_id,
+        "cluster": entry["cluster"],
+        "submitted_at": entry["submitted_at"],
+        "records": len(records),
+    }
+    if job_id is None:
+        return job, problems + [f"{where}: submission outcome unknown (no job ID)"], 0
+    if not records:
+        return job, problems + [f"{where}: not in Slurm accounting"], 0
+    if len(records) > 1:
+        problems.append(f"{where}: {len(records)} accounting records (requeued or duplicated)")
+    row = records[-1]  # the latest run; earlier ones are requeued runs
+    state = _state(row["State"])
+    job.update(
+        state=state,
+        exit_code=row["ExitCode"],
+        account=row["Account"],
+        partition=row["Partition"],
+        qos=row["QOS"],
+        user=row["User"],
+        alloc_tres=row["AllocTRES"],
+        nodes=row["NodeList"],
+        elapsed_seconds=None,
+        gpu_hours=None,
+    )
+    since = submitted.timestamp()
+    for record in records:
+        stamp = record["Submit"]
+        if not stamp.isdigit():
+            problems.append(f"{where}: accounting gives no Submit time in epoch seconds")
+        elif int(stamp) > since + SUBMIT_CLOCK_SKEW + SBATCH_TIMEOUT:
+            problems.append(f"{where}: accounting Submit time is not this submission's")
+    if state != "COMPLETED":
+        problems.append(
+            f"{where}: "
+            + ("ended " if state in TERMINAL_STATES else "not finished: ")
+            + (row["State"] or "no state")
+        )
+    if row["ExitCode"] != "0:0":
+        problems.append(f"{where}: exit code {row['ExitCode']!r}, not 0:0")
+    expected_name = f"nest-bench-{plan['name']}-{index}"
+    if row["JobName"] != expected_name:
+        problems.append(f"{where}: job name {row['JobName']!r}, planned {expected_name!r}")
+    if entry["cluster"] is not None and row["Cluster"] != entry["cluster"]:
+        problems.append(
+            f"{where}: cluster {row['Cluster']!r}, sbatch reported {entry['cluster']!r}"
+        )
+    for key, field in (("account", "Account"), ("partition", "Partition")):
+        if row[field] != allocation[key]:
+            problems.append(f"{where}: {key} {row[field]!r}, planned {allocation[key]!r}")
+    if allocation["qos"] and row["QOS"] != allocation["qos"]:
+        problems.append(f"{where}: QoS {row['QOS']!r}, planned {allocation['qos']!r}")
+    want_gpus = allocation["nodes"] * allocation["gpus_per_node"]
+    want_cpus = allocation["nodes"] * allocation["tasks_per_node"] * allocation["cpus_per_task"]
+    gpu_seconds, seconds, gpus = 0, 0, None
+    for record in records:
+        try:
+            tres = parse_tres(record["AllocTRES"])
+        except BenchError as error:
+            problems.append(f"{where}: {error}")
+            gpus = None
+            continue
+        count = tres_gpus(tres)
+        if record is row:
+            gpus = count
+            if tres.get("node") != str(allocation["nodes"]):
+                problems.append(
+                    f"{where}: AllocTRES node={tres.get('node')}, planned {allocation['nodes']}"
+                )
+            if count != want_gpus:
+                problems.append(f"{where}: AllocTRES holds {count} GPU(s), planned {want_gpus}")
+            if int(tres.get("cpu", "0")) < want_cpus:
+                problems.append(
+                    f"{where}: AllocTRES cpu={tres.get('cpu')}, planned at least {want_cpus}"
+                )
+        elapsed = record["ElapsedRaw"]
+        if not elapsed.isdigit():
+            problems.append(f"{where}: no elapsed time in accounting")
+            continue
+        seconds += int(elapsed)
+        # Every accounted run counts toward the budget, including requeued ones.
+        gpu_seconds += int(elapsed) * count
+    limit = slurm_seconds(allocation["time"])
+    job["elapsed_seconds"] = seconds
+    job["gpu_hours"] = math.ceil(gpu_seconds / 0.36) / 10000
+    if seconds > -(-limit // 60) * 60:
+        problems.append(f"{where}: ran {seconds} s, above the {limit} s time limit")
+    if gpus is None:
+        problems.append(f"{where}: no usable AllocTRES")
+    return job, problems, gpu_seconds
+
+
+def check_job_results(plan: dict, results: Path, index: int) -> list:
+    """
+    What one job left in `results/<job>`: every planned step listed in `steps.txt`
+    in order with status 0, and each step's records complete, `ok` and within the
+    rank contract. Problems; empty when the job's evidence is usable.
+    """
+    planned = [f"{s['variant']}.{s['workload']}.{s['round']}" for s in plan["jobs"][index]]
+    lines = [line.split() for line in (_read(results / "steps.txt") or "").splitlines()]
+    problems = []
+    if [line[0] for line in lines if line] != planned:
+        problems.append("steps.txt does not list exactly the planned steps")
+    failed = [line[0] for line in lines if len(line) != 2 or line[1] != "0"]
+    if failed:
+        problems.append(f"step(s) {failed} failed")
+    variants = {v["name"]: v for v in plan["variants"]}
+    for step in plan["jobs"][index]:
+        label = f"{step['variant']}.{step['workload']}.{step['round']}"
+        records = []
+        for path in sorted(results.glob(f"{label}.rank*.json")):
+            try:
+                record = json.loads(path.read_text(), parse_constant=_reject_constant)
+            except ValueError:
+                problems.append(f"{label}: unreadable record {path.name}")
+                continue
+            if record.get("plan") != plan["digest"] or record.get("job_index") != index:
+                problems.append(f"{label}: record {path.name} is not this plan's job {index}")
+            elif record.get("status") != "ok":
+                problems.append(f"{label}: status {record.get('status')}")
+            records.append(record)
+        if len(records) != plan["allocation"]["world_size"]:
+            problems.append(
+                f"{label}: {len(records)} rank record(s), planned {plan['allocation']['world_size']}"
+            )
+            continue
+        violations, _ = check_layout(plan, variants[step["variant"]], records)
+        problems += [f"{label}: {v}" for v in violations]
+    return problems
+
+
+def claim_plan(plan: dict, approval: dict, directory: Path, at: datetime) -> Path:
+    """
+    Claims the plan once, durably, in the claims directory the approval names: a
+    second `submit` of the same approval, concurrent or from a copied plan
+    directory, fails here before any `sbatch`. The claim is fsynced, with its
+    directory, before it counts.
+    """
+    claims = Path(approval["claims_dir"])
+    claims.mkdir(parents=True, exist_ok=True)
+    path = claims / f"{plan['digest'].split(':', 1)[1]}.claim"
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        raise _fail(
+            f"Plan {plan['digest']} was already submitted ({path} exists); nothing is "
+            "resubmitted without a new plan, approval and GO"
+        ) from None
+    with os.fdopen(fd, "w") as claim:
+        claim.write(
+            canonical_json(
+                {
+                    "plan": plan["digest"],
+                    "approval": approval["digest"],
+                    "directory": str(directory.resolve()),
+                    "claimed_at": format_time(at),
+                }
+            )
+            + "\n"
+        )
+        claim.flush()
+        os.fsync(claim.fileno())
+    parent = os.open(claims, os.O_RDONLY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+    return path
+
+
+def _approvable_plan(directory: Path) -> dict:
+    """A re-validated plan whose candidate files on disk are the planned ones."""
+    plan = load_checked_plan(directory)
+    _check_plan_approvable(plan)
+    verify_candidate_files(plan)
+    return plan
+
+
+def default_claims() -> Path:
+    return Path.home() / ".nest-bench" / "claims"
+
+
+def _reload_approval(path: Path, approval_digest: str, plan: dict) -> dict:
+    """The approval file as it is now: unchanged, still the GO's, still for this plan."""
+    approval = load_approval(path)
+    if approval["digest"] != approval_digest:
+        raise _fail(
+            f"The approval's digest {approval['digest']} is not the approved {approval_digest}"
+        )
+    check_approval(plan, approval)
+    return approval
+
+
+def submit_plan(
+    directory: Path,
+    approval_path: Path,
+    approval_digest: str,
+    *,
+    poll_seconds: float = 60,
+    max_wait_seconds: float = 48 * 3600,
+    now: Any = utc_now,
+    sleep: Any = time.sleep,
+) -> dict:
+    """
+    Submits an approved plan's jobs one at a time and records each in
+    `submissions.json`. Refuses before any `sbatch` unless the approval file is the
+    one the GO named (`approval_digest`), matches the plan, is in force, the budget
+    rules hold, the candidate files are the approved ones and the plan has not been
+    claimed in the approval's claims directory. Before each job it reloads the
+    approval and checks the plan directory and candidate files again; after each
+    job it reconciles the job with `sacct`, checks its results and the remaining
+    budget, and stops at the first problem. Nothing is retried or resubmitted.
+    """
+    plan = load_checked_plan(directory)
+    approval = _reload_approval(approval_path, approval_digest, plan)
+    start = now()
+    if not approval_in_force(approval, start):
+        raise _fail(
+            f"The approval is not in force now (valid from {approval['approved_at']} "
+            f"until {approval['expires_at']})"
+        )
+    verify_plan_directory(directory, plan)
+    verify_candidate_files(plan)
+    check_budget(plan)
+    ledger_path = directory / "submissions.json"
+    if ledger_path.exists():
+        raise _fail(
+            f"{ledger_path} exists: this plan was already submitted, and nothing is "
+            "resubmitted without a new plan and approval"
+        )
+    claim_plan(plan, approval, directory, start)
+    try:
+        os.close(os.open(ledger_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+    except FileExistsError:
+        raise _fail(f"{ledger_path} appeared while claiming the plan") from None
+    ledger: dict[str, Any] = {
+        "schema": SUBMISSIONS_SCHEMA,
+        "plan": plan["digest"],
+        "approval": approval["digest"],
+        "scrubbed_environment": scheduler_environment(),
+        "slurm_conf": os.environ.get("SLURM_CONF"),
+        "entries": [],
+        "stopped": None,
+        "finished": False,
+    }
+    _write_json(ledger_path, ledger)
+    allocation = plan["allocation"]
+    per_job = reserved_gpu_seconds(
+        1, allocation["nodes"], allocation["gpus_per_node"], allocation["time"]
+    )
+    cap_seconds = approval["budget"]["max_gpu_hours"] * 3600
+    used = 0
+    for index in range(len(plan["jobs"])):
+        at = now()
+        try:
+            approval = _reload_approval(approval_path, approval_digest, plan)
+            if not approval_in_force(approval, at):
+                raise _fail(f"the approval expired before job {index} was submitted")
+            current = load_checked_plan(directory)
+            if current["digest"] != plan["digest"]:
+                raise _fail("plan.json changed during the run")
+            verify_plan_directory(directory, plan)
+            verify_candidate_files(plan)
+        except BenchError as error:
+            ledger["stopped"] = f"before job {index}: {error}"
+            break
+        # The script goes on stdin, rendered from the verified plan, so what Slurm
+        # spools is exactly the approved script whatever happens to the files.
+        argv = ["sbatch", "--parsable", *sbatch_options(plan, index)]
+        entry: dict[str, Any] = {
+            "index": index,
+            "job_id": None,
+            "cluster": None,
+            "submitted_at": format_time(at),
+            "argv": argv,
+            "state": None,
+            "problems": [],
+        }
+        # Recorded before sbatch runs, so a crash leaves an attempt of unknown outcome.
+        ledger["entries"].append(entry)
+        _write_json(ledger_path, ledger)
+        status, out, err = _command(argv, cwd=directory, stdin=render_job(plan, index))
+        job, _, cluster = (out.strip() if status == 0 else "").partition(";")
+        if not job.isdigit():
+            ledger["stopped"] = (
+                f"job {index}: sbatch failed or returned no job ID "
+                f"({(err or out).strip() or status}); its outcome is unknown, so check "
+                "squeue and sacct before anything else"
+            )
+            break
+        entry["job_id"], entry["cluster"] = int(job), cluster or None
+        _write_json(ledger_path, ledger)
+        entry["state"], rows = wait_for_job(
+            int(job), poll_seconds=poll_seconds, max_wait_seconds=max_wait_seconds, sleep=sleep
+        )
+        _, problems, gpu_seconds = check_job(plan, approval, entry, _current_records(entry, rows))
+        if entry["state"] == "UNKNOWN":
+            problems.insert(0, f"job {index}: state still unknown after the bounded wait")
+        if entry["state"] == "COMPLETED":
+            problems += [
+                f"job {index} results: {p}"
+                for p in check_job_results(plan, directory / "results" / job, index)
+            ]
+        used += gpu_seconds
+        remaining = len(plan["jobs"]) - index - 1
+        if used + remaining * per_job > cap_seconds:
+            problems.append(
+                f"{used / 3600:.4f} GPU-hours used, so the {remaining} remaining job(s) could "
+                f"exceed the approved {approval['budget']['max_gpu_hours']}"
+            )
+        entry["problems"] = problems
+        _write_json(ledger_path, ledger)
+        if problems:
+            ledger["stopped"] = f"job {index} (Slurm job {job}): " + "; ".join(problems)
+            break
+    else:
+        ledger["finished"] = True
+    _write_json(ledger_path, ledger)
+    return ledger
+
+
+def load_submissions(path: Path) -> dict:
+    """A `submissions.json` ledger, with every field's type checked."""
+    ledger = _expect_keys(
+        "submissions",
+        _load_json(path),
+        (
+            "schema",
+            "plan",
+            "approval",
+            "scrubbed_environment",
+            "slurm_conf",
+            "entries",
+            "stopped",
+            "finished",
+        ),
+    )
+    if ledger["schema"] != SUBMISSIONS_SCHEMA:
+        raise _fail(f"{path} is not a {SUBMISSIONS_SCHEMA} ledger")
+    if not isinstance(ledger["entries"], list) or not isinstance(ledger["finished"], bool):
+        raise _fail(f"{path}: entries must be a list and finished a boolean")
+    if ledger["stopped"] is not None and not isinstance(ledger["stopped"], str):
+        raise _fail(f"{path}: stopped must be a string or null")
+    for entry in ledger["entries"]:
+        entry = _expect_keys(
+            "submission",
+            entry,
+            ("index", "job_id", "cluster", "submitted_at", "argv", "state", "problems"),
+        )
+        _positive_int("submission.index", entry["index"], zero=True)
+        if entry["job_id"] is not None:
+            _positive_int("submission.job_id", entry["job_id"])
+        parse_time("submission.submitted_at", entry["submitted_at"])
+        if not isinstance(entry["argv"], list) or not all(
+            isinstance(w, str) for w in entry["argv"]
+        ):
+            raise _fail("submission.argv must be a list of strings")
+        for key in ("cluster", "state"):
+            if entry[key] is not None and not isinstance(entry[key], str):
+                raise _fail(f"submission.{key} must be a string or null")
+    return ledger
+
+
+def reconcile_accounting(plan: dict, approval: dict, ledger: dict, rows: list) -> dict:
+    """
+    Every submitted job against its `sacct` records (`check_job`), and the run as a
+    whole: one submission per planned job and distinct job IDs, a finished run, one
+    Slurm user for every job, and GPU-hours used within the approved cap.
+    """
+    check_approval(plan, approval)
+    if ledger["plan"] != plan["digest"] or ledger["approval"] != approval["digest"]:
+        raise _fail("The submissions ledger belongs to another plan or approval")
+    problems, jobs, used = [], [], 0
+    indexes = [e["index"] for e in ledger["entries"]]
+    ids = [e["job_id"] for e in ledger["entries"] if e["job_id"] is not None]
+    if len(set(indexes)) != len(indexes):
+        problems.append("a planned job was submitted more than once")
+    if len(set(ids)) != len(ids):
+        problems.append("two submissions share a Slurm job ID")
+    for entry in ledger["entries"]:
+        if not 0 <= entry["index"] < len(plan["jobs"]):
+            problems.append(f"submission index {entry['index']} is not a planned job")
+            continue
+        job, found, gpu_seconds = check_job(plan, approval, entry, _current_records(entry, rows))
+        jobs.append(job)
+        problems += found
+        used += gpu_seconds
+    missing = [i for i in range(len(plan["jobs"])) if i not in indexes]
+    if missing:
+        problems.append(f"planned job(s) {missing} were never submitted")
+    if len(ledger["entries"]) > approval["budget"]["jobs"]:
+        problems.append(
+            f"{len(ledger['entries'])} submissions, above the approved {approval['budget']['jobs']}"
+        )
+    if ledger["stopped"]:
+        problems.append(f"the run stopped: {ledger['stopped']}")
+    elif not ledger["finished"]:
+        problems.append("the run did not finish")
+    users = sorted({j["user"] for j in jobs if "user" in j})
+    if len(users) > 1:
+        problems.append(f"jobs ran as different Slurm users {users}")
+    used_hours = math.ceil(used / 0.36) / 10000
+    if used > approval["budget"]["max_gpu_hours"] * 3600:
+        problems.append(
+            f"over budget: {used_hours} GPU-hours used, above the approved "
+            f"{approval['budget']['max_gpu_hours']}"
+        )
+    accounting = {
+        "schema": ACCOUNTING_SCHEMA,
+        "plan": plan["digest"],
+        "harness_sha256": plan["harness_sha256"],
+        "candidate": plan["candidate"],
+        "approval": {
+            key: approval[key]
+            for key in ("digest", "approver", "platform", "budget", "approved_at", "expires_at")
+        },
+        "jobs": jobs,
+        "gpu_hours_used": used_hours,
+        "problems": problems,
+        "reconciled": not problems,
+    }
+    accounting["digest"] = digest(accounting)
+    return accounting
+
+
+def reconcile_plan(directory: Path, approval: dict) -> dict:
+    """Queries `sacct` for every job in `submissions.json` and reconciles them."""
+    plan = load_checked_plan(directory)
+    ledger = load_submissions(directory / "submissions.json")
+    ids = sorted({e["job_id"] for e in ledger["entries"] if e["job_id"] is not None})
+    accounting = reconcile_accounting(plan, approval, ledger, sacct_rows(ids))
+    _write_json(directory / "accounting.json", accounting)
+    return accounting
+
+
+def load_accounting(path: Path) -> dict:
+    accounting = _load_json(path)
+    if not isinstance(accounting, dict) or accounting.get("schema") != ACCOUNTING_SCHEMA:
+        raise _fail(f"{path} is not a {ACCOUNTING_SCHEMA} record")
+    return _verify_digest(str(path), accounting)
+
+
 # ---------------------------------------------------------------- Report
 
 _NCCL_CHANNEL = re.compile(r"via (P2P|SHM|NET|CollNet)(/[A-Za-z0-9_]+)?(?:/[^\s]*)?")
@@ -1325,7 +2423,50 @@ def reconcile_jobs(plan: dict, results: Path, records: list) -> dict:
     }
 
 
-def build_report(plan: dict, results: Path) -> dict:
+def _job_versions(results: Path, job_id: Any) -> list:
+    """The `srun --version` and `apptainer --version` lines a job saved."""
+    text = _read(results / str(job_id) / "versions.txt") or ""
+    return [line.strip() for line in text.splitlines() if line.strip()][:8]
+
+
+def check_accounting(
+    plan: dict, accounting: dict | None, result_jobs: set, observed_indexes: dict | None = None
+) -> list:
+    """Problems that keep the report from being evidence; empty when it may be used."""
+    if accounting is None:
+        return ["no sacct reconciliation: run `reconcile` and pass --accounting"]
+    if accounting["plan"] != plan["digest"]:
+        raise _fail(f"The accounting record is for plan {accounting['plan']}, not {plan['digest']}")
+    problems = list(accounting["problems"])
+    accounted = {j["job_id"] for j in accounting["jobs"]}
+    extra = sorted(result_jobs - accounted, key=str)
+    if extra:
+        problems.append(f"results from job(s) {extra} that were not submitted under the approval")
+    observed = observed_indexes or {}
+    swapped = sorted(
+        j["job_id"]
+        for j in accounting["jobs"]
+        if j["job_id"] in result_jobs and j["job_id"] not in observed.get(str(j["index"]), [])
+    )
+    if swapped:
+        problems.append(f"job(s) {swapped} left results for a different planned job")
+    silent = sorted(
+        j["job_id"]
+        for j in accounting["jobs"]
+        if j.get("state") == "COMPLETED" and j["job_id"] not in result_jobs
+    )
+    if silent:
+        problems.append(f"job(s) {silent} completed but left no results")
+    return problems
+
+
+def build_report(plan: dict, results: Path, accounting: dict | None = None) -> dict:
+    """
+    Aggregates a plan's records. The report is evidence (`verdict: ok`) only with an
+    `accounting` record that reconciled every submitted job against `sacct` within
+    the approved budget, and records that match those jobs; otherwise every variant
+    that would be `ok` is `unreconciled`.
+    """
     records = []
     for path in sorted(results.rglob("*.json")):
         try:
@@ -1338,6 +2479,19 @@ def build_report(plan: dict, results: Path) -> dict:
             raise _fail(f"{path} belongs to another plan ({record.get('plan')})")
         records.append(record)
     reconciliation = reconcile_jobs(plan, results, records)
+    result_jobs = {r["layout"].get("job_id") for r in records} | {
+        int(marker.parent.name)
+        for marker in results.rglob("job-index")
+        if marker.parent.name.isdigit()
+    }
+    problems = check_accounting(
+        plan, accounting, {j for j in result_jobs if j is not None}, reconciliation["observed"]
+    )
+    if not reconciliation["complete"]:
+        problems.append("the jobs that left results do not match the plan's job indexes")
+    if None in result_jobs:
+        problems.append("records without a Slurm job ID")
+    verdict = "ok" if not problems else "unreconciled" if accounting is None else "failed"
     steps: dict[tuple, list] = {}
     for record in records:
         key = (
@@ -1444,7 +2598,7 @@ def build_report(plan: dict, results: Path) -> dict:
             continue
         if entry["steps"]["failed"]:
             entry["status"] = "failed"
-        elif not reconciliation["complete"]:
+        elif verdict != "ok":
             entry["status"] = "unreconciled"
         elif entry["steps"]["unavailable"]:
             entry["status"] = "unavailable"
@@ -1500,9 +2654,28 @@ def build_report(plan: dict, results: Path) -> dict:
     environments = sorted({canonical_json(r["versions"]) for r in records})
     hosts = sorted({r["layout"]["hostname"] for r in records})
     rdma = sorted({d for r in records for d in r["layout"].get("rdma_devices_visible", [])})
+    provenance = [
+        {**job, "versions": _job_versions(results, job["job_id"])}
+        for job in (accounting["jobs"] if accounting else [])
+    ]
     report = {
         "schema": REPORT_SCHEMA,
         "plan": plan["digest"],
+        "verdict": verdict,
+        "problems": problems,
+        "harness_sha256": plan["harness_sha256"],
+        "candidate": plan["candidate"],
+        "approval": accounting["approval"] if accounting else None,
+        "accounting": (
+            {
+                "digest": accounting["digest"],
+                "reconciled": accounting["reconciled"],
+                "gpu_hours_used": accounting["gpu_hours_used"],
+            }
+            if accounting
+            else None
+        ),
+        "provenance": provenance,
         "name": plan["name"],
         "profile": plan["profile"],
         "allocation": plan["allocation"],
@@ -1517,9 +2690,10 @@ def build_report(plan: dict, results: Path) -> dict:
         "rdma_devices_visible": rdma,
         "variants": entries,
         "caveat": "Measurements apply only to this plan's Platform, allocation, runtime and "
-        "workloads. RDMA devices being visible does not show NCCL used them; see "
-        "each variant's nccl_transport. Terminal job states are not in this report: "
-        "reconcile every job ID with sacct.",
+        "workloads, and only when verdict is ok. RDMA devices being visible does not "
+        "show NCCL used them; see each variant's nccl_transport. Terminal job states "
+        "and AllocTRES under provenance come from sacct; allocations are what each job "
+        "saw when it started.",
     }
     report["digest"] = digest(report)
     return report
@@ -1542,9 +2716,34 @@ def main(argv: list | None = None) -> int:
     run.add_argument("--variant", required=True)
     run.add_argument("--workload", required=True)
     run.add_argument("--round", type=int, required=True)
+    approve = commands.add_parser("approve", help="Write the operator approval of one plan")
+    approve.add_argument("--plan", type=Path, required=True)
+    approve.add_argument("--approver", required=True)
+    approve.add_argument("--expires", required=True, help="UTC, such as 2026-01-31T09:00:00Z")
+    approve.add_argument("--approved-at", help="UTC; defaults to now")
+    approve.add_argument("--note", default="")
+    approve.add_argument(
+        "--claims-dir",
+        type=Path,
+        help="Persistent, operator-only directory where submit claims the plan once; "
+        "bound into the approval (default ~/.nest-bench/claims)",
+    )
+    approve.add_argument("--out", type=Path, required=True)
+    submit = commands.add_parser(
+        "submit", help="Submit an approved plan (sbatch, one job at a time)"
+    )
+    submit.add_argument("--plan", type=Path, required=True)
+    submit.add_argument("--approval", type=Path, required=True)
+    submit.add_argument("--approval-digest", required=True, help="The approval digest the GO names")
+    submit.add_argument("--poll-seconds", type=float, default=60)
+    submit.add_argument("--max-wait-hours", type=float, default=48)
+    reconcile = commands.add_parser("reconcile", help="Reconcile submitted jobs with sacct")
+    reconcile.add_argument("--plan", type=Path, required=True)
+    reconcile.add_argument("--approval", type=Path, required=True)
     report = commands.add_parser("report", help="Aggregate the records of a plan")
     report.add_argument("--plan", type=Path, required=True)
     report.add_argument("--results", type=Path, required=True)
+    report.add_argument("--accounting", type=Path)
     report.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
     try:
@@ -1570,18 +2769,65 @@ def main(argv: list | None = None) -> int:
                     f"Warning: jobs x rounds = {order['used']} is not a multiple of the "
                     f"{order['sequences']} variant orders; positions are not balanced."
                 )
+        elif args.command == "approve":
+            if args.out.exists():
+                raise _fail(f"{args.out} exists; approvals are never overwritten")
+            approved_at = (
+                parse_time("--approved-at", args.approved_at) if args.approved_at else utc_now()
+            )
+            approval = build_approval(
+                _approvable_plan(args.plan.parent),
+                approver=args.approver,
+                approved_at=approved_at,
+                expires_at=parse_time("--expires", args.expires),
+                claims_dir=str((args.claims_dir or default_claims()).expanduser().resolve()),
+                note=args.note,
+            )
+            _write_json(args.out, approval)
+            print(f"Approval {approval['digest']} of plan {approval['plan']} written to {args.out}")
+        elif args.command == "submit":
+            if args.poll_seconds <= 0 or args.max_wait_hours <= 0:
+                raise _fail("--poll-seconds and --max-wait-hours must be positive")
+            ledger = submit_plan(
+                args.plan.parent,
+                args.approval,
+                args.approval_digest,
+                poll_seconds=args.poll_seconds,
+                max_wait_seconds=args.max_wait_hours * 3600,
+            )
+            for entry in ledger["entries"]:
+                print(f"job {entry['index']}: Slurm job {entry['job_id']} {entry['state']}")
+            if not ledger["finished"]:
+                print(f"Stopped: {ledger['stopped']}", file=sys.stderr)
+                return 1
+            print("All planned jobs completed; run `reconcile` next.")
+        elif args.command == "reconcile":
+            accounting = reconcile_plan(args.plan.parent, load_approval(args.approval))
+            print(
+                f"Accounting {accounting['digest']}: {len(accounting['jobs'])} job(s), "
+                f"{accounting['gpu_hours_used']} GPU-hours used"
+            )
+            if not accounting["reconciled"]:
+                for problem in accounting["problems"]:
+                    print(f"Unreconciled: {problem}", file=sys.stderr)
+                return 1
         elif args.command == "run":
             _, status = run_step(
                 load_plan(args.plan), args.results, args.variant, args.workload, args.round
             )
             return status
         else:
-            result = build_report(load_plan(args.plan), args.results)
+            accounting = load_accounting(args.accounting) if args.accounting else None
+            result = build_report(load_plan(args.plan), args.results, accounting)
             text = json.dumps(result, indent=2, sort_keys=True) + "\n"
             if args.out:
                 args.out.write_text(text)
             else:
                 sys.stdout.write(text)
+            if result["verdict"] != "ok":
+                for problem in result["problems"]:
+                    print(f"Report {result['verdict']}: {problem}", file=sys.stderr)
+                return 1
     except BenchError as error:
         print(f"nest_bench: {error}", file=sys.stderr)
         return 2

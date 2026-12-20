@@ -479,6 +479,7 @@ and a database upgraded release by release end with the same schema.
 | 0041 | `attempt_worker_sbatch_at` | **Worker sbatch time (#352):** nullable `execution_attempts.worker_sbatch_at`, set once when the Controller passes the sbatch fence immediately before the worker's own sbatch (not an environment build's): when submission began, not proof Slurm accepted a job. Additive; existing attempts keep NULL and no time is estimated |
 | 0042 | `abandoned_admission` | **Abandoned admissions are settled (#349):** `executions.error_kind`, `admission_abandoned` only while the execution is `failed` with no attempt (check `executions_error_kind`); `pending` may become `failed` only with it, and a retry back to `active` clears it and records `execution.revived` in the security audit log (triggers `executions_audit_settled` and `executions_audit_revived` record both moves in the same transaction). The 0014 transition and lifecycle functions are replaced to allow exactly this. A partial index on `executions (updated_at) WHERE status = 'pending'`. Changes no existing row: the Controller's recovery sweep settles `pending` executions with no attempt older than `NEST_ADMISSION_ABANDON_AFTER` |
 | 0044 | `controller_requirements` | **Forward guard (#431):** `controller_requirements`, the features this database needs from every Controller that serves it (see [Controller requirements](#controller-requirements)). Created empty; nothing in this release writes it. Additive |
+| 0045 | `run_archive` | **Run archive, Phase 1 (#392, #431):** `run_archive_jobs` (the archiver's queue: one row per final Mode A attempt with a Slurm job, `pending`, `archived` or `failed`), `run_log_excerpts` (at most 64 KiB of each log stream, masked when written), `run_artifacts` (each archived object's key, size, sha256 and `verified_at`: log segments, stream manifests, results, source archives; never `input.pkl`) and `run_log_streams` (each stream's `complete`, `complete_truncated` with its gap, or `incomplete` with a reason). Written only with `NEST_ARCHIVE_BACKEND` set; empty otherwise. Additive: no existing row changes |
 | 0046 | `config_versions` | **Runtime settings storage (#428):** `config_versions`, immutable numbered versions of the non-secret settings documents (the deployment's `console` and `limits` sections; one per Platform later, #436 Phase 3), each with its schema version, actor, reason and time; `controller_replicas` and `config_drift_reports`, each Controller's lease and its per-section drift report (see [Runtime settings](#runtime-settings)). Storing a version registers its forward-guard requirements. Nothing in this release writes a version. Additive |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
@@ -496,10 +497,25 @@ revoking a Project's grant removes its account links and default Platform.
 [Runtime settings](#runtime-settings). No existing row changes and no settings
 version is written, so every setting keeps coming from the environment and
 `nest.toml`. After the upgrade, each Controller records its lease and drift report
-every 30 seconds. Needs 0045 (#444) first.
+every 30 seconds.
 
 **Rollback.** Restore the backup taken before the upgrade. While `config_versions`
 is empty, only heartbeats are lost.
+
+#### 0045: Run archive
+
+**Upgrade.** `nest-db upgrade` creates four new tables, `run_archive_jobs`,
+`run_log_excerpts`, `run_artifacts` and `run_log_streams`, and their indexes. No
+existing table is locked, and no row is changed. Stop every Controller, back up,
+run `nest-db upgrade` and `nest-db verify`, and start the new version; the
+previous version refuses to start on the new schema. With `NEST_ARCHIVE_BACKEND`
+unset (`none`) the tables stay empty and nothing else changes. See
+[Run archive](console-executions#for-operators-run-archive).
+
+**Rollback.** To stop archiving, set `NEST_ARCHIVE_BACKEND=none` and restart:
+every read goes to the cluster again, and the tables stay as they are. To run
+the older version, restore the backup taken before the upgrade, as for every
+migration. Dropping the tables by hand is not supported.
 
 #### 0044: Controller requirements
 

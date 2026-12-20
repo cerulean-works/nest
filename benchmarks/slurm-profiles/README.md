@@ -1,8 +1,10 @@
 # Slurm launch-setting benchmark
 
 A standalone harness for gathering evidence before Nest changes any Slurm launch
-default (#167). It plans, runs inside `srun` tasks, and reports; it never submits
-jobs. Running it on real hardware needs separate operator approval.
+default (#167). It plans, runs inside `srun` tasks, reconciles with `sacct`, and
+reports. It submits a plan only with an unexpired operator approval record bound
+to that plan's digest, Platform and budget (at most 4 nodes per job, no
+`--exclusive`, a stated GPU-hour cap), one job at a time, and never retries.
 
 - `nest_bench.py`: the harness (Python 3.9+, standard library only).
 - `matrix.nano4-h200.json`: draft matrix for one Nano4 H200 node; the account is
