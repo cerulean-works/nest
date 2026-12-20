@@ -1622,6 +1622,12 @@ class AdminService:
                 pid, platform, account, actor_user_id=principal.user_id, reason=why, conn=conn
             )
 
+    # Runtime settings ----------------------------------------------------------
+
+    def read_runtime_settings(self, principal: Principal) -> None:
+        """Checks that `principal` may read the runtime settings view (#428)."""
+        self._read(principal, "admin.settings.read", "read the runtime settings")
+
     # Provider approvals --------------------------------------------------------
 
     def provider_policy(self, principal: Principal) -> ProviderPolicy | None:

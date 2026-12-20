@@ -213,6 +213,7 @@ if TYPE_CHECKING:
     from ..admission import RegistryAdmission
     from ..mail import EmailService
     from ..rpc_guard import TokenBuckets
+    from ..settings_monitor import SettingsMonitor
 
 logger = get_logger("nest.auth.web")
 
@@ -2767,8 +2768,10 @@ class AuthHTTPServer(ThreadingHTTPServer):
         ci_access: CIAccessService | None = None,
         admission: RegistryAdmission | None = None,
         execution_limiter: TokenBuckets | None = None,
+        runtime_settings: SettingsMonitor | None = None,
     ):
         self.sign_in = sign_in
+        self.runtime_settings = runtime_settings
         self.eligibility = eligibility
         self.executions = (
             ExecutionConsole(eligibility, admission, execution_limiter)
@@ -2891,6 +2894,7 @@ def start_auth_service(
     admission_limits: AdmissionLimits | None = None,
     admission: RegistryAdmission | None = None,
     execution_limiter: TokenBuckets | None = None,
+    runtime_settings: SettingsMonitor | None = None,
 ) -> AuthService:
     """
     Starts the auth listener when Google sign-in is configured.
@@ -2920,6 +2924,8 @@ def start_auth_service(
             Execution Registry admission, for the Console's Executions pages.
         execution_limiter ([`rpc_guard.TokenBuckets`], *optional*): The per-User
             rate limit those pages' HPC-reaching routes share with the RPCs.
+        runtime_settings ([`settings_monitor.SettingsMonitor`], *optional*): The
+            Controller's runtime settings, for the Console's read-only view.
 
     Raises:
         `OSError`: If `NEST_AUTH_HTTP_BIND` cannot be bound.
@@ -2941,6 +2947,7 @@ def start_auth_service(
         admission_limits=admission_limits,
         admission=admission,
         execution_limiter=execution_limiter,
+        runtime_settings=runtime_settings,
     )
     thread = threading.Thread(target=server.serve_forever, name="nest-auth-http", daemon=True)
     thread.start()

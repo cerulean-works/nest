@@ -12,6 +12,9 @@
 - `nest-controller config show` prints every setting that is set, with the file key,
   the variable, where the value came from (`file`, `env`, `env (overrides file)`) and
   the value. Secrets are always redacted; the database URL's password and query too.
+  With `--database` it also reads the stored runtime settings (`NEST_DATABASE_URL`,
+  read-only): a field of a stored section shows the source `database vN`, or
+  `database vN (invalid)` and exits 2 when that version does not load.
 """
 
 from __future__ import annotations
@@ -21,8 +24,10 @@ import os
 import sys
 from collections.abc import Callable, Sequence
 
-from . import config_file
+from . import config_file, runtime_settings
 from .config import ConfigError, load_controller_config
+from .db.connection import DatabaseError
+from .runtime_settings import DEPLOYMENT, SECTIONS, SectionState, bootstrap_problems, evaluate
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -56,6 +61,11 @@ def _parser() -> argparse.ArgumentParser:
         if name == "show":
             action.add_argument("--all", action="store_true", help="Include unset settings")
             action.add_argument("--json", action="store_true", help="Print JSON")
+            action.add_argument(
+                "--database",
+                action="store_true",
+                help="Also read the stored runtime settings from NEST_DATABASE_URL (read-only)",
+            )
     return parser
 
 
@@ -103,15 +113,71 @@ def check(path: str | None, unset: Sequence[str] = ()) -> int:
     return 0
 
 
-def show(path: str | None, *, include_unset: bool, as_json: bool, unset: Sequence[str] = ()) -> int:
+def _stored(resolution: config_file.Resolution) -> dict[str, SectionState]:
+    """
+    Each deployment section as the Controller would load it from the database.
+
+    Raises:
+        [`config.ConfigError`]: If the configuration names no usable database.
+        [`db.DatabaseError`]: If the database cannot be read.
+    """
+    from .db import Database, schema_status
+    from .db.config_versions import ConfigVersionStore
+
+    config = load_controller_config(resolution.environ)
+    if config.database is None:
+        raise ConfigError(["--database needs NEST_DATABASE_URL"])
+    database = Database(config.database)
+    database.open()
+    try:
+        with database.connection() as conn:
+            unsupported = schema_status(conn).unsupported
+        stored = {
+            v.section: v
+            for v in ConfigVersionStore(database).current()
+            if v.scope == DEPLOYMENT and v.section in SECTIONS
+        }
+    finally:
+        database.close()
+    if unsupported:
+        print(
+            "warning: the database requires "
+            + ", ".join(f"`{r}`" for r in unsupported)
+            + ", which this Controller does not support; it would refuse to start",
+            file=sys.stderr,
+        )
+    baseline = bootstrap_problems(resolution.environ)
+    return {
+        name: evaluate(schema, stored.get(name), resolution.environ, baseline=baseline)
+        for name, schema in SECTIONS.items()
+    }
+
+
+def show(
+    path: str | None,
+    *,
+    include_unset: bool,
+    as_json: bool,
+    unset: Sequence[str] = (),
+    database: bool = False,
+) -> int:
     resolution = _resolve(path, unset)
     if resolution is None:
         return 2
-    rows = config_file.effective(resolution, include_unset=include_unset)
+    states: dict[str, SectionState] = {}
+    if database:
+        try:
+            states = _stored(resolution)
+        except (ConfigError, DatabaseError) as exc:
+            print(exc, file=sys.stderr)
+            return 2 if isinstance(exc, ConfigError) else 3
+    rows = runtime_settings.effective_rows(resolution, states, include_unset=include_unset)
     if not as_json:
         print(f"Configuration file: {resolution.describe()}")
     print(config_file.render(rows, as_json=as_json), flush=True)
     problems = _validate(resolution)
+    for state in states.values():
+        problems.extend(f"invalid stored setting: {p}" for p in state.problems)
     if problems:
         print(ConfigError(problems), file=sys.stderr)
         return 2
@@ -123,7 +189,13 @@ def main(argv: list[str] | None = None, *, serve: Callable[[], None] | None = No
     if args.command == "config":
         if args.action == "check":
             return check(args.file, args.unset)
-        return show(args.file, include_unset=args.all, as_json=args.json, unset=args.unset)
+        return show(
+            args.file,
+            include_unset=args.all,
+            as_json=args.json,
+            unset=args.unset,
+            database=args.database,
+        )
     if serve is None:
         from .controller import main as serve
     serve()

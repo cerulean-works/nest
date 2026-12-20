@@ -15,6 +15,7 @@ import cloudpickle
 import grpc
 import psycopg
 
+from . import __version__ as nest_version
 from . import config_file
 from . import function_name as nest_function
 from . import python_version as nest_python
@@ -148,6 +149,7 @@ from .outcome import (
 )
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
+from .settings_monitor import SettingsMonitor
 from .slurm_options import SlurmOptionError, SlurmOptions
 from .source import InvalidSourceError
 from .source import verify as verify_source
@@ -3817,6 +3819,9 @@ def main():
         logger.error("%s", exc)
         raise SystemExit(3) from None
     email = start_email_service(config.email, database)
+    # Stored runtime settings and this replica's heartbeat (#428). This release only
+    # reads them: the forward guard refuses a database that stores a section.
+    settings_monitor = SettingsMonitor(settings, database, nest_version=nest_version).start()
 
     guard = RpcGuard(config.rpc)
     server = build_server(config, guard)
@@ -3911,6 +3916,7 @@ def main():
             admission=admission,
             # One per-User budget for those pages' SSH-reaching routes and the RPCs.
             execution_limiter=guard.users,
+            runtime_settings=settings_monitor,
             workload=(
                 WorkloadExchange(config.workload, database)
                 if config.workload is not None and database is not None
@@ -3952,6 +3958,7 @@ def main():
             sweeper.stop()
         if collector is not None:
             collector.stop()
+        settings_monitor.stop()
         if auth is not None:
             auth.stop()
         if email.worker is not None:

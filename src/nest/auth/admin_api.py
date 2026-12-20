@@ -32,6 +32,7 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `GET` | `/api/admin/provider-approvals?provider&project_id&status&limit&after` | Provider approvals |
 | `POST` | `/api/admin/provider-approvals/approve`, `/revoke` | Provider approval |
 | `GET` | `/api/admin/provider-policy` | Where this Controller takes Provider approvals from |
+| `GET` | `/api/admin/settings` | Runtime settings: each deployment section's effective values and sources, stored versions and the replicas' drift reports (read-only) |
 | `GET` | `/api/admin/email` | Whether email delivery is on, its non-secret settings and the test limits |
 | `GET` | `/api/admin/email/tests` | Recent test messages, newest first |
 | `POST` | `/api/admin/email/tests` | Queue the fixed test message: `{"recipient", "request_id"}` |
@@ -165,6 +166,7 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("provider-approvals", "approve"): ("POST",),
     ("provider-approvals", "revoke"): ("POST",),
     ("provider-policy",): ("GET",),
+    ("settings",): ("GET",),
     ("audit",): ("GET",),
     ("email",): ("GET",),
     ("email", "tests"): ("GET", "POST"),
@@ -790,6 +792,15 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
         handler._json(HTTPStatus.OK, {"changed": changed, "policy": policy_json(service.policy)})
     elif route == ("provider-policy",):
         handler._json(HTTPStatus.OK, policy_json(service.provider_policy(who)))
+    elif route == ("settings",):
+        service.read_runtime_settings(who)
+        monitor = handler.app.runtime_settings
+        handler._json(
+            HTTPStatus.OK,
+            monitor.view()
+            if monitor is not None
+            else {"database": False, "sections": [], "replicas": []},
+        )
     else:
         before = query("before")
         page = service.audit_events(
