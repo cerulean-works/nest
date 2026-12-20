@@ -108,7 +108,15 @@ yet at that point.
 ### Precedence
 
 [#436's precedence table](https://github.com/cerulean-works/nest/pull/436) is the
-rule; this page does not redefine it. Read "Platform" there as "scope". In short:
+rule; this page does not redefine it. Read "Platform" there as "scope". The rule
+this page relies on, so the two pages can be checked against each other:
+
+> Before import, a scope is owned by env and file (default < file < env). After
+> import, the database owns the scope's runtime fields, and env and file values for
+> them are ignored with a drift warning. Fields outside the allowlist always stay
+> with their startup source.
+
+If #436 changes its table, this page changes with it. In detail:
 
 - A scope that was never imported is owned by env and file (default < file < env,
   as [today](controller-config-file#precedence)). The Console shows it read-only,
@@ -160,6 +168,25 @@ each with its type, validator and built-in default.
   and an alert. It never falls back to an earlier version or a cached copy, so an
   invalid write cannot bypass the transactional admission check. Console renders may
   show the last valid values with a banner, since they decide nothing.
+- **Validated with the current bootstrap.** A document is validated merged with the
+  *current* env and file values, on write and on every load, not only on its own.
+  Some checks depend on startup-only inputs, such as the sign-in origin for the
+  hosted-session check, or `NEST_BUILD_CHANNEL`, `NEST_BUILD_TAG` and
+  `NEST_BUILD_REVISION` for the install ref. So an env change, such as an origin
+  move, that makes a stored `console.*` value invalid is caught at the next load.
+- **Invalid at startup.** At startup there is no last valid copy, and earlier
+  versions may be invalid under the new env too. If an imported scope's current
+  version is invalid, the Controller still starts so admins can fix it. Admission
+  for that scope fails closed, as above. The Console's affected fields show
+  "invalid stored setting" with the named field and its error, instead of a value;
+  for the Connect panel, that means no install command. `config check` exits
+  non-zero and names the field. A platform admin repairs it by writing a new version
+  or reverting to one that validates.
+- **Database unreachable.** An imported scope never falls back to env or file:
+  that would revive values flagged as drifted. If the database is unreachable at
+  startup, the Controller behaves as with `NEST_DATABASE_REQUIRED` today: it does
+  not serve. If the database is lost later, admission already fails without it, and
+  Console renders keep the last loaded version with a banner.
 
 ## 3. Which settings move
 
@@ -194,6 +221,7 @@ database.
 | `NEST_LOG_LEVEL` | Startup-only for now (open question) | — |
 | `NEST_DATABASE_*` / `database.*` | Startup-only: needed before the database | — |
 | `NEST_CONFIG_FILE`, `NEST_CONFIG_TOML` | Startup-only: bootstrap | — |
+| `NEST_BUILD_CHANNEL`, `NEST_BUILD_TAG`, `NEST_BUILD_REVISION` | Build-time, baked into the image (#426); never in the database | — |
 | `NEST_CONTROLLER_BIND`, `NEST_AUTH_HTTP_BIND`, `NEST_GRPC_*` (workers, message sizes, rate limits, allowed peers, trusted proxies) | Startup-only: network | — |
 | `NEST_TLS_*`, `NEST_CONTROLLER_ALLOW_PLAINTEXT` | Startup-only: TLS | — |
 | `NEST_CONTROLLER_AUTH`, `NEST_GOOGLE_*`, `NEST_AUTH_*` TTLs and legacy origins, `NEST_PUBLIC_URL`, `NEST_WORKLOAD_*` | Startup-only: sign-in and trust | — |
@@ -265,6 +293,10 @@ never changes how a past run is described or retried.
   (`hosted_session_refusal`): the Console never shows an install command that points
   at a plaintext public address or mixes the hosted profile with a different
   Controller.
+- **Install ref not ahead of the deploy.** A stored `console.install_ref` is
+  refused when it names a release newer than the running Controller's version, on
+  write and on load. The rule "move it with the Release Deploy, never before" thus
+  holds on the DB path too. Left unset, the ref keeps following the image (#426).
 - **Display only.** The `console.*` settings change what the Connect panel shows,
   nothing else. They cannot turn on the hosted default (H09), approve a pilot User or
   change hosted pilot eligibility; those keep their own gates and storage.
@@ -310,7 +342,9 @@ between them. It makes a difference visible and cheap to remove:
 4. **Release checklist.** Before promoting, the operator diffs Release against
    Main's export; an unexplained difference blocks the promotion. In the v0.1.0b1
    case this would have listed `worker_exclude` and `env_build_exclude` as missing
-   on Release before the first remote call.
+   on Release before the first remote call. The checklist also confirms that
+   Release's install ref is either unset (following the image) or equals the release
+   being deployed.
 5. **New settings are visible.** A field added by a release is absent from every
    stored document, so it takes its built-in default with the source `default`. The
    Console marks it "not set (default)" on every scope, and the diff lists it, so an
@@ -331,6 +365,14 @@ between them. It makes a difference visible and cheap to remove:
    the deployment at their pace. `config check` reports which env and file keys are
    now ignored, so the cleanup can be checked before a restart.
 4. **Startup-only settings** stay in env or `nest.toml` permanently.
+5. **Operator tooling reads effective values.** For an imported scope,
+   `nest-deploy-doctor` (today `_platform_targets` reads `NEST_PLATFORM_*_ACCOUNT`,
+   `WORKDIR` and `LOGIN_NODES` from container env), `config check` and `config
+   show` take each field from its effective source, the database for runtime fields
+   and env or file for the rest. They report each env or file key that is now
+   ignored. The env templates (`deploy/environments/*.env.example`) stop describing
+   imported settings, such as the install ref, as redeploy changes. This ships
+   before any batch that moves `ACCOUNT` or `WORKDIR`.
 
 ## 7. Rollback
 
@@ -399,15 +441,18 @@ version):
    change to #436, the versioned allowlist schemas with upgrade functions, the
    read-only Console view of effective values and sources, `config show` source
    `database`, and the replica drift heartbeat.
-2. **Console connection display editable** (batch 1): import of the deployment
+2. **Operator tooling on effective values:** deploy-doctor, `config check` and
+   `config show` read imported scopes from the database and flag ignored env keys;
+   env templates updated. Before batches 2 and 3.
+3. **Console connection display editable** (batch 1): import of the deployment
    scope, the four `console.*` settings, `settings.changed` audit.
-3. **Platform excludes editable** (batch 2): `WORKER_EXCLUDE`, `ENV_BUILD_EXCLUDE`,
+4. **Platform excludes editable** (batch 2): `WORKER_EXCLUDE`, `ENV_BUILD_EXCLUDE`,
    `ENV_BUILD_CONSTRAINT` in the Platform document. Needs #436 Phase 3 Import.
-4. **Export, diff and import**, and the release checklist step.
-5. **Remaining Slurm placement fields** (batch 3).
-6. **Deployment limits** in the admission read (batch 3).
-7. **Hosted pilot approvals Console view** (batch 4; storage unchanged).
-8. **`nest-db settings` recovery commands.**
+5. **Export, diff and import**, and the release checklist step.
+6. **Remaining Slurm placement fields** (batch 3).
+7. **Deployment limits** in the admission read (batch 3).
+8. **Hosted pilot approvals Console view** (batch 4; storage unchanged).
+9. **`nest-db settings` recovery commands.**
 
 ### Acceptance tests (for the implementation issues)
 
@@ -418,7 +463,15 @@ version):
   Controller with the same effective values; a new field reports source `default`;
   a document newer than the Controller is refused.
 - **Invalid stored config:** a current version edited in SQL to an invalid value
-  makes admission refuse with `config_invalid`, not use a previous version.
+  makes admission refuse with `config_invalid`, not use a previous version. A stored
+  `console.*` value made invalid by an env change (sign-in origin, build channel) is
+  caught at the next load and at startup, and `config check` names it.
+- **Database down:** with an imported scope and the database unreachable at startup,
+  the Controller does not serve and does not fall back to env.
+- **Install ref:** a ref newer than the running version is refused on write and on
+  load; unset follows the image.
+- **Tooling:** after import, deploy-doctor probes the database's `ACCOUNT` and
+  `WORKDIR`, not stale env values, and lists the ignored env keys.
 - **Concurrency:** two edits on the same version, and a release racing an edit or an
   import, leave exactly one winner and one `version_conflict`.
 - **Stale env:** release is refused while any replica reports drift, including a
