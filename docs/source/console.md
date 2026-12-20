@@ -103,6 +103,26 @@ for the audit log, and see which Projects set limits of their own. Overriding a
 Project's limits is in the [privileged API](privileged-api), not the Console. See
 [Project usage limits and Platform ceilings](admission-limits#project-usage-limits-and-platform-ceilings).
 
+## Runtime settings
+
+*Platform → Runtime settings* (`GET /api/admin/settings`) shows, read-only, every
+setting a platform admin will later be able to change at run time (#428): the
+Console connection settings (`console.*`) and the deployment limits (`limits.*`).
+Each setting shows the value **in force** on this Controller and its source
+(`File (nest.toml)`, `Environment` or `Default`; a default shows as *Not set*), from the same code
+as `nest-controller config show`.
+
+Nothing imports a setting yet, so a section with a stored version (only a manual
+database edit can create one) is not applied by this Nest version: the page says
+so beside that section, keeps showing the environment's values as in force and adds
+a *Stored vN* column, with each value that differs from what is in force in full ink. A stored
+version that doesn't load is named with its problem in one line. Such a Controller
+refuses to start at its next restart (see [Runtime settings](database#runtime-settings)).
+
+*Replicas* lists every Controller sharing the database with its last heartbeat,
+Nest version and the fields it reports as differing from the stored version. A
+replica whose lease expired is marked *Stale*, and its drift as unknown.
+
 ## Last sign-in and last active
 
 The Console shows when people signed in and were last active from what Nest

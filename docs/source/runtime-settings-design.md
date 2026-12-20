@@ -1,7 +1,12 @@
 # Design: runtime settings in the database
 
 > [!WARNING]
-> **Design proposal; nothing on this page is implemented.** It covers
+> **Design proposal.** Only item 1 of the [phases](#9-phases-and-follow-up-issues)
+> is implemented: the shared `config_versions` table with the deployment's `console`
+> and `limits` sections, their schemas, `config show --database`, the read-only
+> Console page and the replica drift heartbeat (see
+> [Runtime settings](database#runtime-settings)). Nothing imports or edits a
+> setting yet. It covers
 > [#428](https://github.com/cerulean-works/nest/issues/428) (runtime-tunable
 > Controller settings managed from the Console) and supersedes
 > [#211](https://github.com/cerulean-works/nest/issues/211) (a `config/` directory

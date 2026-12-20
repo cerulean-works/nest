@@ -427,3 +427,72 @@ export interface AuditEvent {
 	reason: string | null;
 	note: string | null;
 }
+
+/** One field of a runtime settings section, from `GET /api/admin/settings`. */
+export interface RuntimeSettingField {
+	key: string;
+	env: string;
+	/** `database`, `default`, `file`, `env` or `env (overrides file)`. */
+	source: string;
+	/** What this replica has in force; `null` for a built-in default. */
+	value: string | number | boolean | null;
+	/** The stored version's value; `null` when unset, invalid or nothing is stored. */
+	stored: string | number | boolean | null;
+	safety: boolean;
+	/** This replica's env or file value differs from the stored one (it is ignored). */
+	drifted: boolean;
+}
+
+export interface RuntimeSettingSection {
+	scope: 'deployment' | 'platform';
+	section: string;
+	title: string;
+	schema_version: number;
+	/** `database` once a version is stored, else `bootstrap` (env and `nest.toml`). */
+	owner: 'database' | 'bootstrap';
+	/** Whether this Controller applies the stored version (else env and `nest.toml` stay in force). */
+	applied: boolean;
+	stored: {
+		version: number;
+		schema_version: number;
+		actor: string;
+		reason: string | null;
+		created_at: string | null;
+	} | null;
+	valid: boolean;
+	problems: string[];
+	fields: RuntimeSettingField[];
+}
+
+export interface ReplicaReport {
+	section: string;
+	document_version: number | null;
+	schema_version: number | null;
+	bootstrap_digest: string;
+	drifted_fields: string[];
+	reported_at: string | null;
+}
+
+export interface Replica {
+	replica_id: string;
+	this: boolean;
+	started_at: string | null;
+	heartbeat_at: string | null;
+	lease_expires_at: string | null;
+	live: boolean;
+	nest_version: string | null;
+	reports: ReplicaReport[];
+}
+
+/** `GET /api/admin/settings`: read-only. */
+export interface RuntimeSettings {
+	database: boolean;
+	configuration_file?: string;
+	loaded_at?: string | null;
+	stale?: boolean;
+	unsupported_sections?: string[];
+	replica_id?: string;
+	sections: RuntimeSettingSection[];
+	replicas_error?: string | null;
+	replicas: Replica[];
+}

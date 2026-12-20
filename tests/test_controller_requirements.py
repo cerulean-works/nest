@@ -235,9 +235,10 @@ class GuardTests(PostgresTestCase):
         self.assertIn(message, status.stderr)
 
     def test_a_missing_guard_table_refuses_startup(self):
-        # Dropping the table to unblock a rollback must not turn the guard off.
+        # Dropping the table to unblock a rollback must not turn the guard off. CASCADE
+        # also drops the config_versions foreign keys (0046), as an operator would.
         with connect(self.url) as conn:
-            conn.execute("DROP TABLE controller_requirements")
+            conn.execute("DROP TABLE controller_requirements CASCADE")
         self.assert_refused(
             f"`controller_requirements` is missing although migration {GUARD} is applied"
         )
@@ -251,7 +252,7 @@ class GuardTests(PostgresTestCase):
         with connect(self.url) as conn:
             conn.execute(
                 "ALTER TABLE controller_requirements "
-                "DROP CONSTRAINT controller_requirements_pkey, "
+                "DROP CONSTRAINT controller_requirements_pkey CASCADE, "
                 "DROP CONSTRAINT controller_requirements_requirement_check, "
                 "ALTER COLUMN requirement DROP NOT NULL"
             )
