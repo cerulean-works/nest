@@ -508,7 +508,8 @@ and each class has one rule:
   development and tests only. Settings live in the Controller config file
   ([#393](controller-config-file)); credentials only in env or `*_FILE`.
 - **Keys.** `runs/<project>/<execution>/<attempt>/{logs/<stream>[/rank-<r>]/<offset>,result/output.pkl,outputs/<name>}`;
-  build logs under `builds/<platform>/<lock>/<build>/` (see [Reads](#reads)).
+  a build log under the attempt that submitted the build (`logs/build`): a build
+  job ID Slurm hands out again never maps two logs to one key (see [Reads](#reads)).
   IDs only, no user-supplied names in prefixes; output names are validated.
 - **Index.** A `run_artifacts` table (one row per object or log segment):
   execution, attempt, class, stream, rank, offset, size, sha256, object key,
@@ -548,8 +549,8 @@ The source never changes who may read what:
   views also follow [#427](https://github.com/cerulean-works/nest/issues/427)
   (no node host names or `NEST_*` hints).
 - **Build logs.** A build belongs to a lock hash that several Projects may share.
-  Its log is archived once under `builds/<platform>/<lock>/<build>/` and is read
-  only through an attempt that used that build. The reading attempt's Project
+  Its log is archived once, under the attempt that submitted the build (whose
+  own directory it was written to), and is read only through that attempt. The reading attempt's Project
   rules apply, so access to the log never extends past who could read it today.
 
 ### Sweep and environment GC
