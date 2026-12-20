@@ -16,7 +16,7 @@ themselves are in the [Quickstart](quickstart).
 
 | Item | Value |
 | --- | --- |
-| SDK to install | Release `v0.1.0b1` from [PyPI](https://pypi.org/project/cerulean-nest/), once it is listed on the [Releases page](https://github.com/cerulean-works/nest/releases), as `cerulean-nest==0.1.0b1`, with Python 3.14 and uv. Until then, release `v0.1.0a5` from Git (package version `0.1.0a5`) |
+| SDK to install | Release `v0.1.0b1` from [PyPI](https://pypi.org/project/cerulean-nest/), once it is listed on the [Releases page](https://github.com/cerulean-works/nest/releases) and the Release Console's *Connect* page shows it, as `cerulean-nest==0.1.0b1`, with Python 3.14 and uv. Until then, release `v0.1.0a5` from Git (package version `0.1.0a5`) |
 | Sign-in and Console | `https://nest.cerulean.works` |
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
 | Connection setting | None: `v0.1.0a5` makes the hosted profile the SDK's default (H09, #90). The Early Access commit `5aeb74a` predates the hosted default and needs `export NEST_PROFILE=hosted` in each terminal |
@@ -33,7 +33,7 @@ you read this page.
 commit `5aeb74a`, confirmed on the Release deployment on 2026-11-29. It has no
 `.submit()`; replace it with the current release as described in
 [Install with uv](installation#install-with-uv): `cerulean-nest==0.1.0b1` once it is
-listed on PyPI and the Releases page, until then `@v0.1.0a5` from Git.
+listed on PyPI and the Releases page and the Release Console's *Connect* page shows it, until then `@v0.1.0a5` from Git.
 
 **Why not `@main`.** The development build `@main` moves with every merge and can
 be incompatible with the Release deployment, so it is no substitute.
@@ -226,8 +226,10 @@ so agree on a time with the operator first.
    Tailnet; nothing in this check needs it.
 2. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and follow
    the [Quickstart](quickstart) exactly, with no extra settings and no Project ID.
-3. Check the installed release. It must match the install you chose in the
-   Quickstart, and the release the Release deployment runs (ask the operator):
+3. Check the installed release. It must be the version the Release Console's
+   *Connect* page shows, which always matches what the Release deployment runs. If
+   PyPI lists `0.1.0b1` but the Connect page still shows `v0.1.0a5`, stay on
+   `v0.1.0a5` until Release moves:
 
    ```bash
    # 0.1.0b1 from PyPI, once it is listed there:
@@ -253,7 +255,7 @@ untested for you.
 If you installed the Early Access commit `5aeb74a` before `v0.1.0a5`, replace it with
 the current release, as described in [Install with uv](installation#install-with-uv).
 Once 0.1.0b1 is listed on PyPI and the
-[Releases page](https://github.com/cerulean-works/nest/releases), run `uv remove nest`,
+[Releases page](https://github.com/cerulean-works/nest/releases), and the Release Console's *Connect* page shows it, run `uv remove nest`,
 then `uv add "cerulean-nest==0.1.0b1"`; until then, change it in `pyproject.toml` to
 `v0.1.0a5`. Remove
 `export NEST_PROFILE=hosted` from your shell profile: `v0.1.0a5` and later use the

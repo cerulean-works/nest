@@ -24,7 +24,7 @@ API may change before 1.0. See [Hosted Early Access pilot](early-access).
 
 **[Run your first remote function in four steps](quickstart):** install, log in,
 write `main.py`, run, once `v0.1.0b1` is on [PyPI](https://pypi.org/project/cerulean-nest/) and listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases) (until then,
+[Releases page](https://github.com/cerulean-works/nest/releases), and the Release Console's *Connect* page shows it (until then,
 `v0.1.0a5` from Git; see [Install Nest](installation#install-with-uv)):
 
 ```bash

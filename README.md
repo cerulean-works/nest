@@ -21,8 +21,8 @@ approves your Project. See
 limits and troubleshooting.
 
 The Quickstart installs the beta `v0.1.0b1` (package version `0.1.0b1`), the first
-release on [PyPI](https://pypi.org/project/cerulean-nest/), once it is there and listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases). `v0.1.0a5` was the
+release on [PyPI](https://pypi.org/project/cerulean-nest/), once it is there, listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases), and the Release Console's *Connect* page shows it. `v0.1.0a5` was the
 first release with sign-in, `.remote()` and `.submit()`. The development build `@main` is for developers and the
 Main deployment, and can be incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
 `v0.1.0a4`) predate sign-in, so the authenticated Controller refuses them. See
@@ -38,7 +38,7 @@ terminal without `NEST_*` settings from another connection. No Tailscale,
 Controller address, certificate or Project ID is needed.
 
 **1. Install** the release `v0.1.0b1` from [PyPI](https://pypi.org/project/cerulean-nest/), once it is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases):
+[Releases page](https://github.com/cerulean-works/nest/releases) and the Release Console's *Connect* page shows it:
 
 ```bash
 uv init --python 3.14 hello-nest
@@ -46,9 +46,11 @@ cd hello-nest
 uv add "cerulean-nest==0.1.0b1"
 ```
 
-If `cerulean-nest` 0.1.0b1 is not on PyPI yet, the Release deployment and its
-users stay on `v0.1.0a5` from Git: in the same project directory, run this
-**instead of** the `uv add` line above (install one or the other, never both):
+Install the version the Release deployment runs: its Console's *Connect* page
+shows it. If `cerulean-nest` 0.1.0b1 is not on PyPI yet, or PyPI lists it but the
+Connect page still shows `v0.1.0a5`, stay on `v0.1.0a5` from Git until Release
+moves: in the same project directory, run this **instead of** the `uv add` line
+above (install one or the other, never both):
 
 ```bash
 uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"

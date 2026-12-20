@@ -15,8 +15,8 @@ the exact commit) in `uv.lock`.
 ## Install with uv
 
 These docs describe the release `v0.1.0b1`, the first beta and the first release on
-[PyPI](https://pypi.org/project/cerulean-nest/), and the SDK the hosted Early Access pilot installs once it is there and
-listed on the [Releases page](https://github.com/cerulean-works/nest/releases)
+[PyPI](https://pypi.org/project/cerulean-nest/), and the SDK the hosted Early Access pilot installs once it is there,
+listed on the [Releases page](https://github.com/cerulean-works/nest/releases), and the Release Console's *Connect* page shows it
 (`v0.1.0a5` was the first pre-release that includes sign-in). In a new or existing
 uv project:
 
@@ -43,9 +43,11 @@ version = "0.1.0b1"
 source = { registry = "https://pypi.org/simple" }
 ```
 
-If `cerulean-nest` 0.1.0b1 is not on PyPI yet, the Release deployment and its
-users stay on `v0.1.0a5` from Git: in the same project directory, run this
-**instead of** the `uv add` line above (install one or the other, never both):
+Install the version the Release deployment runs: its Console's *Connect* page
+shows it. If `cerulean-nest` 0.1.0b1 is not on PyPI yet, or PyPI lists it but the
+Connect page still shows `v0.1.0a5`, stay on `v0.1.0a5` from Git until Release
+moves: in the same project directory, run this **instead of** the `uv add` line
+above (install one or the other, never both):
 
 ```bash
 uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
@@ -82,8 +84,8 @@ or after the commit the Controller was deployed from (see
 ### Releases and `@main`
 
 **Release `v0.1.0b1`** (above) is what members of the hosted Early Access pilot
-and other users of the Release deployment install, once it is on [PyPI](https://pypi.org/project/cerulean-nest/) and
-listed on the [Releases page](https://github.com/cerulean-works/nest/releases).
+and other users of the Release deployment install, once it is on [PyPI](https://pypi.org/project/cerulean-nest/),
+listed on the [Releases page](https://github.com/cerulean-works/nest/releases), and the Release Console's *Connect* page shows it.
 Until then they stay on `v0.1.0a5`, installed from Git (see above).
 
 **Development build (`@main`).** `main` always exists and gets every fix first,
@@ -141,7 +143,7 @@ the other: for example `uv remove nest` before
 
 Without uv, install the release `v0.1.0b1` from PyPI into a Python 3.14 virtual
 environment once it is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases) (until then,
+[Releases page](https://github.com/cerulean-works/nest/releases) and the Release Console's *Connect* page shows it (until then,
 `pip install "git+https://github.com/cerulean-works/nest.git@v0.1.0a5"`):
 
 ```bash
@@ -157,7 +159,7 @@ updates it.
 Before `v0.1.0a5`, the hosted pilot installed the Early Access commit `5aeb74a`
 (no `.submit()`). To move from it, or from a Git tag up to `v0.1.0a5` (the
 distribution `nest`), to a release on PyPI, remove the old distribution first, once
-the release is listed on the [Releases page](https://github.com/cerulean-works/nest/releases):
+the release is listed on the [Releases page](https://github.com/cerulean-works/nest/releases) and the Release Console's *Connect* page shows it:
 
 ```bash
 uv remove nest

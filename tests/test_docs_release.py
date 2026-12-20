@@ -624,6 +624,8 @@ class PendingPyPIPathTests(unittest.TestCase):
                 between = " ".join(text[pin:fallback].split())
                 self.assertIn("not on PyPI yet", between)
                 self.assertIn("**instead of**", between)
+                # The switch follows the Release Console, not PyPI alone (#422).
+                self.assertIn("*Connect* page", between)
 
     def test_the_acceptance_check_verifies_both_installs(self):
         text = (DOCS / "early-access.md").read_text()
@@ -635,6 +637,31 @@ class PendingPyPIPathTests(unittest.TestCase):
         self.assertIn(f'version = "{self.fallback[1:]}"', step)
         self.assertIn(f"rev={self.fallback}", step)
         self.assertIn("Exactly one", step)
+        self.assertIn("*Connect* page", step)
+        self.assertIn("still shows", step)
+
+
+@requires_docs
+class ReleaseSwitchTests(unittest.TestCase):
+    def test_the_switch_is_never_gated_on_pypi_alone(self):
+        # #422: between publication and the Release deploy, PyPI already lists the
+        # release while the Release deployment still runs the previous one. Every
+        # condition that offers the release names the Release Console too.
+        if not on_pypi():
+            self.skipTest("installs from Git")
+        checked = 0
+        for page in user_facing_pages():
+            if page.suffix != ".md":
+                continue
+            # Link targets and version numbers would split sentences at their dots.
+            text = re.sub(r"\]\([^)]*\)", "]", " ".join(page.read_text().split()))
+            text = re.sub(r"(\d)\.(?=\d)", r"\1_", text)
+            for match in re.finditer(r"[^.]*\b[Oo]nce\b[^.]{0,60}PyPI[^.]*", text):
+                sentence = match.group(0)
+                checked += 1
+                with self.subTest(page=page.name, sentence=sentence[:80]):
+                    self.assertIn("Connect", sentence)
+        self.assertGreater(checked, 0)
 
 
 @requires_docs
