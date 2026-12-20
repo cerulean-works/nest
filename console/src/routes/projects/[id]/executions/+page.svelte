@@ -1,16 +1,8 @@
 <script lang="ts">
-	import {
-		Button,
-		Checkbox,
-		CopyButton,
-		EmptyState,
-		hint,
-		Label,
-		Select,
-		StateMark
-	} from '@cerulean-works/ui';
+	import { Button, CopyButton, EmptyState, hint, Select, StateMark } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { get, q, type Shell } from '#lib/api.ts';
+	import FilterToggle from '#lib/components/executions/FilterToggle.svelte';
 	import ResourcesCell from '#lib/components/executions/ResourcesCell.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
@@ -230,18 +222,17 @@
 					{#each RANGES as o (o.value)}<Select.Item value={o.value} label={o.label} />{/each}
 				</Select.Content>
 			</Select.Root>
-			<Label class="ml-2 font-normal text-subtle">
-				<Checkbox
-					bind:checked={
-						() => mine,
-						(on) => {
-							mine = on;
-							void read(null);
-						}
+			<FilterToggle
+				bind:pressed={
+					() => mine,
+					(on) => {
+						mine = on;
+						void read(null);
 					}
-				/>
+				}
+			>
 				Only mine
-			</Label>
+			</FilterToggle>
 		{/snippet}
 
 		<p class="mb-4 max-w-2xl text-body text-muted-foreground">
