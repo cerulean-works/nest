@@ -41,7 +41,7 @@ concurrency:
 
 jobs:
   build:
-    uses: cerulean-works/doc-builder/.github/workflows/build_docs.yml@main
+    uses: cerulean-works/doc-builder/.github/workflows/build_docs.yml@a9120ad15430cb0e0b56c8c568f8d31bb244e0be # main
     permissions:
       contents: read
     with:
@@ -69,7 +69,7 @@ jobs:
   # the `build` job's Release text. Nothing here downloads them.
   build-main-channel:
     if: github.event_name == 'pull_request'
-    uses: cerulean-works/doc-builder/.github/workflows/build_docs.yml@main
+    uses: cerulean-works/doc-builder/.github/workflows/build_docs.yml@a9120ad15430cb0e0b56c8c568f8d31bb244e0be # main
     permissions:
       contents: read
     with:
@@ -80,7 +80,13 @@ jobs:
   publish:
     needs: build
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    uses: cerulean-works/doc-builder/.github/workflows/publish_docs.yml@main
+    uses: cerulean-works/doc-builder/.github/workflows/publish_docs.yml@a9120ad15430cb0e0b56c8c568f8d31bb244e0be # main
+    # `pull-requests: write` is not used by this production publish: the called
+    # workflow's `production` job runs with `permissions: {}`. It stays only because
+    # GitHub checks every job of a called workflow against the caller's grant before
+    # the run starts, and doc-builder's `preview` job (never run from here, since this
+    # caller passes `environment: production`) requests it. Drop it once doc-builder
+    # splits the preview job out.
     permissions:
       actions: read
       pull-requests: write
