@@ -25,7 +25,13 @@ from test_execution_logs import _LogBase, chatty, say
 from test_registry_admission import browser
 
 from nest import _logging
-from nest.archive import ArchiveError, ArchiveReader, LocalArchiveStore, RunArchiver
+from nest.archive import (
+    ArchiveError,
+    ArchiveReader,
+    LocalArchiveStore,
+    ProvenanceRefused,
+    RunArchiver,
+)
 from nest.auth.executions_api import ExecutionConsole
 from nest.authz import AccessDeniedError, Principal
 from nest.db.archive import ArchiveConflict, ArchivedObject, ArchiveIndex, LeaseLost
@@ -330,6 +336,79 @@ class ProvenanceTests(_ArchiveBase):
         with self.assertRaises(ArchiveError):
             console.build_log(admin, self.project, first, limit=4096)
 
+    def run_row(self, execution_id) -> dict:
+        [row] = self.sql(
+            "SELECT e.state, e.finished_at, a.status, a.error_kind, a.finished_at AS ended "
+            "FROM executions e JOIN execution_attempts a USING (execution_id) "
+            "WHERE e.execution_id = %s",
+            execution_id,
+        )
+        return row
+
+    def test_an_untracked_reused_job_id_is_refused_and_the_run_is_untouched(self):
+        execution_id, done = self.finished(say("our run"))
+        before = (self.run_row(execution_id), self.get(execution_id).state)
+        # A job Nest never recorded got the same ID and wrote its own log there,
+        # inside our job's time: only the header tells it apart.
+        self.hpc.write_log(
+            done.slurm_job_id,
+            f"Nest worker job_id={done.slurm_job_id} execution_id={'f' * 32} request_id=none "
+            "environment_id=none\nsomeone else's log\n".encode(),
+        )
+        self.archiver().archive()
+        worker = self.streams()[("worker", None)]
+        self.assertEqual((worker["state"], worker["reason"]), ("incomplete", "provenance_mismatch"))
+        self.assertEqual([o for o in self.objects() if o["stream"] == "worker"], [])
+        self.assertEqual(self.archive_jobs()[0]["status"], "failed")
+        # Refusing the archive never changes the run.
+        self.assertEqual((self.run_row(execution_id), self.get(execution_id).state), before)
+
+    def test_a_worker_log_without_its_header_is_refused(self):
+        _, done = self.finished(say("headerless"))
+        self.hpc.write_log(done.slurm_job_id, b"a log from before the header\n")
+        self.archiver().archive()
+        worker = self.streams()[("worker", None)]
+        self.assertEqual((worker["state"], worker["reason"]), ("incomplete", "provenance_mismatch"))
+
+    def test_a_job_id_reused_after_the_claim_is_refused(self):
+        _, done = self.finished(say("claimed"))
+        [job] = self.index.claim(self.admission.platform_id, limit=10, lease=timedelta(hours=1))
+        # Slurm reuses the ID after the claim, before the log is read.
+        self.hpc.write_log(
+            done.slurm_job_id,
+            f"Nest worker job_id={done.slurm_job_id} execution_id={'e' * 32} request_id=none "
+            "environment_id=none\nArtifact directory: jobs/eeee/attempts/1\n".encode(),
+        )
+        with self.assertRaises(ProvenanceRefused):
+            self.archiver().archive_attempt(job)
+        worker = self.streams()[("worker", None)]
+        self.assertEqual((worker["state"], worker["reason"]), ("incomplete", "provenance_mismatch"))
+        self.assertFalse(self.sql("SELECT 1 FROM run_log_excerpts WHERE stream = 'worker'"))
+
+    def test_a_build_log_is_archived_only_with_its_own_header(self):
+        execution_id = self.submit_env("delta")
+        build = self.build_of(execution_id)
+        build_log = self.hpc.base / f"env-{build['slurm_job_id']}.out"
+        header = (
+            f"Nest environment build job_id={build['slurm_job_id']} "
+            f"environment_id={build['environment_id']}\n"
+        )
+        build_log.write_bytes(header.encode() + b"resolving\nbuilt\n")
+        self.archiver().archive()
+        self.assertEqual(self.streams()[("build", None)]["state"], "complete")
+        self.assertEqual(self.archive_jobs()[0]["status"], "archived")
+        # The same build's log without its header is refused.
+        other = self.submit_env("epsilon")
+        missing = self.hpc.base / f"env-{self.build_of(other)['slurm_job_id']}.out"
+        missing.write_bytes(b"resolving\nbuilt\n")
+        self.archiver().archive()
+        [row] = self.sql(
+            "SELECT s.state, s.reason FROM run_log_streams s JOIN execution_attempts a "
+            "ON a.id = s.attempt_id WHERE a.execution_id = %s AND s.stream = 'build'",
+            other,
+        )
+        self.assertEqual((row["state"], row["reason"]), ("incomplete", "provenance_mismatch"))
+
     def test_a_worker_log_written_outside_its_jobs_time_is_refused(self):
         _, done = self.finished(say("old log"))
         stale = time.time() - 10 * 86400  # Before the job was submitted.
@@ -370,6 +449,31 @@ class LeaseTests(_ArchiveBase):
         self.assertTrue(self.index.archived(again.attempt_id, again.lease_token))
         self.assertEqual(self.archive_jobs()[0]["status"], "archived")
         self.assertEqual(fresh.archive(), 0)
+
+    def test_an_expired_lease_writes_nothing_even_before_another_claims_it(self):
+        self.finished(say("expired"))
+        [job] = self.index.claim(self.admission.platform_id, limit=10, lease=timedelta(0))
+        # Nobody has claimed it again; the lease has simply run out.
+        with self.assertRaises(LeaseLost):
+            self.archiver().archive_attempt(job)
+        with self.assertRaises(LeaseLost):
+            self.index.renew(job.attempt_id, job.lease_token, timedelta(hours=1))
+        self.assertFalse(self.index.archived(job.attempt_id, job.lease_token))
+        self.assertFalse(self.index.refuse(job.attempt_id, job.lease_token, "late"))
+        self.assertIsNone(
+            self.index.retry(
+                job.attempt_id,
+                job.lease_token,
+                "late",
+                backoff=timedelta(seconds=1),
+                max_backoff=timedelta(seconds=1),
+                max_tries=10,
+            )
+        )
+        self.assertEqual(self.objects(), [])
+        self.assertFalse(self.sql("SELECT 1 FROM run_log_excerpts"))
+        [row] = self.archive_jobs()
+        self.assertEqual((row["status"], row["tries"]), ("pending", 0))
 
     def test_two_replicas_never_claim_the_same_attempt(self):
         self.finished()

@@ -15,8 +15,9 @@ Every time is the database's own clock, so replicas agree on what is due.
 A claim is fenced: it gives its rows a new lease token, and every write for a row
 (an excerpt, an object, a stream, renewing the lease, marking it archived,
 retrying or refusing it) goes ahead only while the row is still pending under
-that token, holding the row against a new claim until it commits. An archiver
-whose lease ran out and was claimed again by another writes nothing more
+that token and its lease has not run out, holding the row against a new claim
+until it commits. An archiver whose lease ran out writes nothing more, whether
+or not another has claimed the row since
 ([`db.archive.LeaseLost`]). A write that meets a row recorded already with other
 metadata is refused ([`db.archive.ArchiveConflict`]) instead of silently kept.
 """
@@ -262,7 +263,7 @@ class ArchiveIndex:
         """
         row = cursor.execute(
             "SELECT 1 FROM run_archive_jobs WHERE attempt_id = %s AND status = 'pending' "
-            "AND lease_token = %s FOR SHARE",
+            "AND lease_token = %s AND next_attempt_at > now() FOR SHARE",
             (attempt_id, token),
         ).fetchone()
         if row is None:
@@ -274,7 +275,7 @@ class ArchiveIndex:
             row = cursor.execute(
                 "UPDATE run_archive_jobs SET next_attempt_at = now() + %s, updated_at = now() "
                 "WHERE attempt_id = %s AND status = 'pending' AND lease_token = %s "
-                "RETURNING attempt_id",
+                "AND next_attempt_at > now() RETURNING attempt_id",
                 (lease, attempt_id, token),
             ).fetchone()
         if row is None:
@@ -287,7 +288,7 @@ class ArchiveIndex:
                 "UPDATE run_archive_jobs SET status = 'archived', archived_at = now(), "
                 "updated_at = now(), last_error = NULL, lease_token = NULL "
                 "WHERE attempt_id = %s AND status = 'pending' AND lease_token = %s "
-                "RETURNING attempt_id",
+                "AND next_attempt_at > now() RETURNING attempt_id",
                 (attempt_id, token),
             ).fetchone()
         return row is not None
@@ -303,7 +304,7 @@ class ArchiveIndex:
                 "UPDATE run_archive_jobs SET status = 'failed', tries = tries + 1, "
                 "last_error = %s, updated_at = now(), lease_token = NULL "
                 "WHERE attempt_id = %s AND status = 'pending' AND lease_token = %s "
-                "RETURNING attempt_id",
+                "AND next_attempt_at > now() RETURNING attempt_id",
                 (error[:_MAX_ERROR], attempt_id, token),
             ).fetchone()
         return row is not None
@@ -335,7 +336,7 @@ class ArchiveIndex:
                 "next_attempt_at = now() + LEAST(%(backoff)s * power(2, LEAST(tries, "
                 "%(doublings)s)), %(cap)s) "
                 "WHERE attempt_id = %(attempt)s AND status = 'pending' "
-                "AND lease_token = %(token)s RETURNING status",
+                "AND lease_token = %(token)s AND next_attempt_at > now() RETURNING status",
                 {
                     "error": error[:_MAX_ERROR],
                     "max": max_tries,

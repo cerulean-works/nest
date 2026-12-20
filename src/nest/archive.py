@@ -475,6 +475,21 @@ class _Part:
         return self.digest.hexdigest()
 
 
+def _header_matches(captured: _Captured, marker: bytes, expected: list[str]) -> bool:
+    """
+    Whether the head of a captured log has a line starting with `marker`, the
+    first of `expected` starts every such line (a requeued job may write its
+    header again), and each other of `expected` is a whole line there.
+    """
+    head = captured.parts[0]
+    data = head.file.read(EXCERPT_BYTES)
+    head.file.seek(0)
+    lines = data.split(b"\n")[:-1]  # A last line cut by the read is not whole.
+    headers = [line for line in lines if line.startswith(marker)]
+    first, *others = (e.encode() for e in expected)
+    return len(headers) == 1 and headers[0].startswith(first) and all(o in lines for o in others)
+
+
 def _tail(parts: list[_Part], length: int) -> tuple[bytes, int]:
     """The last `length` bytes of the trailing parts, which are contiguous, and
     where they start."""
@@ -636,12 +651,22 @@ class RunArchiver:
         The output, result and source are read from the attempt's own directory,
         named by its execution ID and attempt number, so they are its own. The
         worker and build logs are named by a Slurm job ID, which Slurm can hand
-        out again: such a log is archived only when no other attempt (or build of
-        another environment) of the Platform has that ID and the file was last
-        modified between the job's submission and a little after the attempt
-        ended. Otherwise nothing of it is kept, not even its excerpt, its stream
-        is recorded `incomplete` (`provenance_mismatch`), and the attempt is
-        refused ([`archive.ProvenanceRefused`]) once its other files are archived.
+        out again, so such a log is archived only when:
+
+        - its head carries exactly one Nest header, and it names this job and
+          this attempt: the worker's `Nest worker job_id=<job> execution_id=<id>`
+          and `Artifact directory: jobs/<id>/attempts/<n>` lines, or the build's
+          `Nest environment build job_id=<job> environment_id=<env>` line;
+        - no other attempt (or build of another environment) of the Platform has
+          that ID; and
+        - the file was last modified between the job's submission and a little
+          after the attempt ended.
+
+        Otherwise (a log without the header included) nothing of it is kept, not
+        even its excerpt, its stream is recorded `incomplete`
+        (`provenance_mismatch`), and the attempt's archive is refused
+        ([`archive.ProvenanceRefused`]) once its other files are archived. The run
+        itself is never changed.
 
         Raises:
             [`db.archive.LeaseLost`]: If another archiver claimed the attempt.
@@ -683,6 +708,19 @@ class RunArchiver:
                 job.slurm_job_id, offset=offset, limit=limit
             ),
             provenance=(job.worker_from, job.finished_at, job.job_shared),
+            header=(
+                b"Nest worker job_id=",
+                [
+                    f"Nest worker job_id={job.slurm_job_id} execution_id={job.execution_id} ",
+                    "Artifact directory: jobs/"
+                    + (
+                        f"{job.execution_id}/attempts/{job.attempt_number}"
+                        if job.worker_protocol is not None
+                        and job.worker_protocol >= WORKER_PROTOCOL
+                        else job.execution_id
+                    ),
+                ],
+            ),
             refused=refused,
         )
         if job.build_job_id is not None and job.environment_id is not None:
@@ -696,6 +734,15 @@ class RunArchiver:
                     build_job, offset=offset, limit=limit, job="environment"
                 ),
                 provenance=(job.build_from, job.build_until, job.build_shared),
+                header=(
+                    b"Nest environment build job_id=",
+                    [
+                        (
+                            f"Nest environment build job_id={build_job} "
+                            f"environment_id={job.environment_id}"
+                        )
+                    ],
+                ),
                 refused=refused,
             )
         # Only an attempt in its own directory: an older worker shares one per execution.
@@ -728,20 +775,24 @@ class RunArchiver:
         `cap` when it is longer. `None` when it does not exist.
 
         Every window must come from the same file, as the login node identifies
-        it (device, inode, modification and change times), at the same size, and
-        the file must have been unmodified for `settle` seconds when first read:
-        a file replaced or rewritten while it is read, even at the same size, is
-        refused rather than archived as a mix of two.
+        it (device, inode, modification and change times to the nanosecond), at
+        the same size and offset; one more read after the last window checks the
+        file is still that one; and the file must have been unmodified for
+        `settle` seconds when first read. A file replaced or rewritten while it is
+        read, even at the same size, is refused rather than archived as a mix of
+        two, and so is one the login node cannot identify.
 
         Raises:
-            [`archive.ArchiveError`]: If the file changed while it was read, or
-                was modified too recently.
+            [`archive.ArchiveError`]: If the file changed while it was read, was
+                modified too recently, or could not be identified.
         """
         chunk = self.backend.MAX_LOG_BYTES
         first = read(0, chunk)
         if first is None:
             return None
-        if first.age is not None and first.age < self.settle:
+        if first.identity is None or first.age is None:
+            raise ArchiveError("The file could not be identified on the login node")
+        if first.age < self.settle:
             raise ArchiveError("The file was modified too recently to archive")
         size, identity = first.size, first.identity
         kept = [(0, size)] if size <= cap else [(0, cap // 2), (size - (cap - cap // 2), size)]
@@ -778,6 +829,10 @@ class RunArchiver:
                     offset += len(data)
                     window = None
                 part.file.seek(0)
+            # Still the same file, unchanged, after the last window was read.
+            closing = read(0, 1)
+            if closing is None or (closing.size, closing.identity) != (size, identity):
+                raise ArchiveError("The file changed while it was archived")
         except BaseException:
             for part in parts:
                 part.file.close()
@@ -797,6 +852,7 @@ class RunArchiver:
         *,
         record_missing: bool = True,
         provenance: tuple[datetime | None, datetime | None, bool] | None = None,
+        header: tuple[bytes, list[str]] | None = None,
         refused: list[str] | None = None,
     ) -> bool:
         """
@@ -820,7 +876,10 @@ class RunArchiver:
                     reason="file_missing",
                 )
             return False
-        if provenance is not None and not self._provenance_matches(captured, provenance):
+        if provenance is not None and not (
+            self._provenance_matches(captured, provenance)
+            and (header is None or _header_matches(captured, *header))
+        ):
             for part in captured.parts:
                 part.file.close()
             self.index.record_stream(

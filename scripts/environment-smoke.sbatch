@@ -14,6 +14,9 @@
 set -euo pipefail
 
 ENV_ID="${1:?Missing environment ID}"
+# Names the job and environment this log belongs to, first, so the run archive can
+# tell it from another job's log under the same reused Slurm job ID (#431).
+printf 'Nest environment build job_id=%s environment_id=%s\n' "${SLURM_JOB_ID:-unknown}" "$ENV_ID"
 BASE="${2:?Missing Nest work directory}"
 # The Controller's ENV_LINK_MODE for this Platform.
 LINK_MODE="${3:-copy}"

@@ -263,15 +263,22 @@ class ArchivedFilesTests(unittest.TestCase):
 class _Cluster:
     """A file read in bounded windows, as the backend reads one over SSH."""
 
-    def __init__(self, data: bytes | None):
+    def __init__(self, data: bytes | None, identity: str | None = "1:2@t0@t0"):
         self.data = data
+        self.identity = identity
         self.reads: list[tuple[int, int]] = []
 
     def read(self, offset: int, limit: int) -> LogWindow | None:
         self.reads.append((offset, limit))
         if self.data is None:
             return None
-        return LogWindow(self.data[offset : offset + limit], offset, len(self.data))
+        return LogWindow(
+            self.data[offset : offset + limit],
+            offset,
+            len(self.data),
+            identity=self.identity,
+            age=None if self.identity is None else 60,
+        )
 
 
 def archiver(cap: int = 4 * EXCERPT_BYTES) -> RunArchiver:
@@ -354,6 +361,57 @@ class CaptureTests(unittest.TestCase):
 
         with self.assertRaises(ArchiveError):
             archiver(1024 * 1024)._capture(growing, 1024 * 1024)
+
+    def rewritten_after(self, reads: int) -> _Cluster:
+        """A file rewritten in place at the same size after `reads` reads."""
+        cluster = _Cluster(os.urandom(200 * 1024))
+        original = cluster.read
+
+        def read(offset, limit):
+            window = original(offset, limit)
+            if len(cluster.reads) == reads:
+                cluster.data, cluster.identity = os.urandom(200 * 1024), "1:2@t1@t1"
+            return window
+
+        cluster.read = read
+        return cluster
+
+    def test_a_same_size_rewrite_while_read_is_refused(self):
+        cluster = self.rewritten_after(1)  # Between the first and second window.
+        with self.assertRaises(ArchiveError):
+            archiver(1024 * 1024)._capture(cluster.read, 1024 * 1024)
+
+    def test_a_rewrite_during_the_last_window_is_refused(self):
+        windows = -(-200 * 1024 // (64 * 1024))  # The closing read comes after these.
+        cluster = self.rewritten_after(windows)
+        with self.assertRaises(ArchiveError):
+            archiver(1024 * 1024)._capture(cluster.read, 1024 * 1024)
+        self.assertEqual(len(cluster.reads), windows + 1)
+
+    def test_a_file_the_login_node_cannot_identify_is_refused(self):
+        with self.assertRaises(ArchiveError):
+            archiver()._capture(_Cluster(b"data", identity=None).read, 4 * EXCERPT_BYTES)
+
+    def test_the_identity_holds_nanoseconds_so_a_same_second_rewrite_shows(self):
+        import subprocess
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        path = os.path.join(root, "worker-1.out")
+        with open(path, "wb") as f:
+            f.write(b"first line\n")
+        backend = object.__new__(SlurmBackend)
+        backend._ssh_bounded = lambda command, limit: subprocess.run(
+            ["sh", "-c", command], capture_output=True, check=False
+        ).stdout[:limit]
+        before = backend._read_window(root, "worker-1.out", offset=0, limit=100, job_id=None)
+        with open(path, "r+b") as f:  # Same inode, same size, within the second.
+            f.write(b"FIRST")
+        after = backend._read_window(root, "worker-1.out", offset=0, limit=100, job_id=None)
+        assert before is not None and after is not None
+        self.assertEqual((before.size, after.size), (11, 11))
+        self.assertIsNotNone(before.identity)
+        self.assertNotEqual(before.identity, after.identity)
 
 
 class _Index:

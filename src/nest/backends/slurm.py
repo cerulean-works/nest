@@ -593,9 +593,10 @@ class LogWindow:
         end (`int | None`): Where the next read continues when `data` is not the
             file's bytes one for one, such as a masked excerpt; `None` for a plain
             read.
-        identity (`str | None`): The file read, as `device:inode:mtime:ctime`
-            (seconds) on the login node, so a reader of several windows can tell
-            the file was replaced or rewritten between them; `None` when unknown.
+        identity (`str | None`): The file read, as its device and inode and its
+            modification and change times to the nanosecond on the login node, so
+            a reader of several windows can tell the file was replaced or
+            rewritten between them; `None` when unknown.
         age (`int | None`): Seconds since the file was last modified, by the login
             node's clock; `None` when unknown.
     """
@@ -2167,7 +2168,7 @@ class SlurmBackend:
 
     _LOG_HEADER = re.compile(
         rb"nest-log ([0-9]{1,19}) ([0-9]{1,19})"
-        rb"(?: ([0-9]{1,20}:[0-9]{1,20}:[0-9]{1,19}:[0-9]{1,19}) (-?[0-9]{1,19}))?\n"
+        rb"(?: ([0-9]{1,20}:[0-9]{1,20}@[0-9:._@-]{1,80}) (-?[0-9]{1,19}))?\n"
     )
 
     @operation(logger, "Slurm read_log_window")
@@ -2380,9 +2381,11 @@ class SlurmBackend:
             'test -f "$p" || exit 0; '
             'exec 3<"$p" 2>/dev/null || exit 0; '
             f'test -f {fd} && [ "$(readlink {fd})" = "$p" ] || exit 0; '
-            f"m=$(stat -L -c '%s %d:%i:%Y:%Z %Y' {fd}) || exit 1; set -- $m; "
-            f"s=$(($1)); st={start}; a=$(( $(date +%s) - $3 )); "
-            'printf \'nest-log %s %s %s %s\\n\' "$s" "$st" "$2" "$a"; '
+            # %y and %z are the times to the nanosecond: "date time zone".
+            f"m=$(stat -L -c '%s %d:%i %y %z %Y' {fd}) || exit 1; set -- $m; "
+            f"s=$(($1)); st={start}; a=$(( $(date +%s) - $9 )); "
+            "printf 'nest-log %s %s %s@%s_%s@%s_%s %s\\n' "
+            '"$s" "$st" "$2" "$3" "$4" "$6" "$7" "$a"; '
             f'if [ "$st" -lt "$s" ]; then tail -c +$((st + 1)) <&3 | head -c {limit}; fi'
         )
         try:
