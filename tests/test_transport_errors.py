@@ -205,7 +205,10 @@ def test_an_unacknowledged_submission_says_how_to_check(controller, monkeypatch,
         nest_execution.submit_remote(lambda: None, Resources(), None)
     message = str(caught.value)
     assert UNKNOWN in message and CHECK in message
-    assert "900" not in message and "within 60 seconds" not in message
+    # The call's own deadline (NEST_RPC_TIMEOUT, 900 s) is not the one reported.
+    # Checked as a phrase: the message names a random port and a random execution key.
+    assert "900 seconds" not in message and "NEST_RPC_TIMEOUT" not in message
+    assert "within 60 seconds" not in message
     if status is None:
         assert "did not reply within 0.5 seconds" in message
 
