@@ -89,8 +89,8 @@ class SchemaTests(FileTestCase):
         }
         # `[[platforms]]` replaces these; the Tailscale key belongs to the sidecar.
         platforms = {"NEST_PLATFORMS", *config_file.REPLACED_BY_PLATFORMS}
-        # The image build sets NEST_BUILD_REVISION; an operator never configures it.
-        image = {"NEST_BUILD_REVISION"}
+        # The image build sets NEST_BUILD_REVISION and NEST_BUILD_TAG; an operator never configures it.
+        image = {"NEST_BUILD_REVISION", "NEST_BUILD_TAG", "NEST_BUILD_CHANNEL"}
         # The configuration file's own inline content is not a setting in it.
         image |= {config_file.CONFIG_TOML_ENV, config_file.CONFIG_FILE_ENV}
         outside = client | platforms | image | set(RESERVED_SETTINGS) | {"NEST_TAILSCALE_AUTHKEY"}
@@ -211,6 +211,30 @@ class ValidationTests(FileTestCase):
             self.resolve(f'[database]\npassword = "{CANARY}\n')
         self.assertIn("is not valid TOML", str(caught.exception))
         self.assertNotIn(CANARY, str(caught.exception))
+
+    def test_install_ref_precedence_is_image_tag_then_file_then_env(self):
+        # #424: the image's release tag (NEST_BUILD_TAG) is only the default.
+        def ref(environ: dict[str, str]) -> str:
+            resolution = config_file.resolve(
+                {
+                    "NEST_DATABASE_URL": "postgresql://nest@db.example.internal:5432/nest",
+                    "NEST_GOOGLE_CLIENT_ID": "id.apps.googleusercontent.com",
+                    "NEST_GOOGLE_CLIENT_SECRET": "x" * 24,
+                    "NEST_GOOGLE_REDIRECT_URL": "https://nest.example.com/auth/google/callback",
+                    **environ,
+                }
+            )
+            google = config.load_controller_config(resolution.environ).google
+            assert google is not None
+            return google.console.install_ref
+
+        text = "[console]\ninstall_ref = 'v0.1.0b2'\n"
+        toml = {config_file.CONFIG_TOML_ENV: text}
+        tag = {"NEST_BUILD_TAG": "v0.1.0b1"}
+        self.assertEqual(ref(tag), "v0.1.0b1")
+        self.assertEqual(ref({}), "main")
+        self.assertEqual(ref({**tag, **toml}), "v0.1.0b2")
+        self.assertEqual(ref({**tag, **toml, "NEST_CONSOLE_INSTALL_REF": "v0.1.0b3"}), "v0.1.0b3")
 
     def test_inline_content_is_read_like_a_file(self):
         text = "[controller]\nbind = '0.0.0.0:6000'\n[ssh]\ntimeout = 45\n"
