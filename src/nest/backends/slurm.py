@@ -771,6 +771,11 @@ _BUILD_STARTED = re.compile(r"^Environment cache (?:hit|miss)$", re.MULTILINE)
 """The line the build script prints once its operator-side checks passed: anything after it
 is the build's own output, including the caller's dependencies'."""
 
+PARTIAL_BUILD_LOG = "(the start of this build log is not shown)"
+"""The first line of a build log excerpt that lacks the log's start and would otherwise
+read as an operator-side failure: without its start, the excerpt cannot show the
+`Environment cache` line that separates the script's checks from the build's own output."""
+
 
 def operator_side_build_failure(log_tail: str | None) -> bool:
     """
@@ -780,19 +785,34 @@ def operator_side_build_failure(log_tail: str | None) -> bool:
     shown [`backends.slurm.operator_side_build_message`] instead. A failing `uv sync`
     is the caller's own lockfile or dependencies, even if its output mimics such a line,
     and so is a line printed after the script's checks passed (`Environment cache hit` or
-    `miss`), for a build that then timed out or was cancelled.
+    `miss`), for a build that then timed out or was cancelled. An excerpt without the
+    log's start ([`backends.slurm.PARTIAL_BUILD_LOG`]) is never operator-side: a real one
+    stops after a few lines, so its whole log is kept.
     """
-    if not log_tail or _USER_SIDE_BUILD_FAILURE.search(log_tail):
+    if (
+        not log_tail
+        or log_tail.startswith(PARTIAL_BUILD_LOG)
+        or _USER_SIDE_BUILD_FAILURE.search(log_tail)
+    ):
         return False
     return any(_before_build(log_tail, m) for m in _OPERATOR_SIDE_BUILD_FAILURE.finditer(log_tail))
+
+
+def _whole_log(window: LogWindow, excerpt: str | None) -> bool:
+    """Whether `excerpt` keeps every non-blank line of a log read from its start."""
+    if window.offset > 0 or excerpt is None:
+        return False
+    text = window.data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return sum(1 for line in text.split("\n") if line.strip()) == sum(
+        1 for line in excerpt.split("\n") if line.strip()
+    )
 
 
 def _before_build(log_tail: str, match: re.Match[str]) -> bool:
     """Whether `match` comes before the line the build script prints once its checks passed.
 
-    The excerpt is the log's last lines, so this is a best-effort reading of text the
-    build's own output can also contain, not proof of where a line came from. An
-    operator-side failure stops after a few lines, so its excerpt is never cut short.
+    Meaningful only for an excerpt that holds the whole log, as
+    [`backends.slurm.SlurmBackend.build_log_tail`] marks every other one that would match.
     """
     return _BUILD_STARTED.search(log_tail, 0, match.start()) is None
 
@@ -3695,12 +3715,17 @@ class SlurmBackend:
         if window is None or not window.data:
             return None
         config = self.config
-        return build_log_excerpt(
+        excerpt = build_log_excerpt(
             window.data,
             truncated=window.offset > 0,
             paths=tuple(p for p in (config.worker_workdir, config.work_root) if p),
             names=tuple(n for n in (account, config.account, config.ssh_user) if n),
         )
+        if operator_side_build_failure(excerpt) and not _whole_log(window, excerpt):
+            # Its start, with the line that ends the script's checks, is gone: what reads
+            # as the script's own line may be the build's output (#427).
+            excerpt = f"{PARTIAL_BUILD_LOG}\n{excerpt}"
+        return excerpt
 
     def _suggest_exclude(self, job_id: int, log_tail: str | None) -> str | None:
         """

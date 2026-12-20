@@ -8,12 +8,15 @@ keeps the detail. A failing `uv sync` is the caller's own and still shows its ou
 
 import logging
 import socket
+from unittest import mock
 
 import grpc
 import pytest
 from test_env_build_resources import _run_build_script
 
 from nest.backends.slurm import (
+    PARTIAL_BUILD_LOG,
+    LogWindow,
     SlurmBackend,
     SlurmConfig,
     operator_side_build_failure,
@@ -253,5 +256,54 @@ def test_a_real_missing_apptainer_gets_the_hint_only_operators_see(apptainer_mis
     # The tail as stored still reads as operator-side, so a member gets the message alone.
     assert operator_side_build_failure(out)
     status = withhold_operator_detail(_status(out))
+    assert status.environment_build.failure_reason == operator_side_build_message(EXECUTION_ID)
+    _no_operator_detail(str(status))
+
+
+def _tail_from_log(log: bytes, offset: int = 0, exclude: str | None = None) -> str | None:
+    """The stored tail as the backend makes it: the read log, its excerpt, the hint."""
+    backend = _backend(exclude)
+    window = LogWindow(data=log, offset=offset, size=offset + len(log))
+    with mock.patch.object(SlurmBackend, "read_log_window", return_value=window):
+        tail = backend.build_log_tail(7)
+    return backend._suggest_exclude(7, tail)
+
+
+LONG_BUILD = (
+    "Environment cache miss\n"
+    + "".join(f"Downloading package-{i}\n" for i in range(200))
+    + "error: apptainer not found on gpu07 (looked for 'apptainer').\n"
+    + "Downloading torch\n"
+)
+
+
+@pytest.mark.parametrize("offset", [0, 4096])
+def test_a_long_builds_mimicking_line_stays_the_callers_own(offset, caplog):
+    # #427 review: after 40 lines the Environment cache line is out of the excerpt. A
+    # dependency's line, in a build cancelled during uv sync, is still the caller's.
+    with caplog.at_level(logging.WARNING, logger="nest"):
+        tail = _tail_from_log(LONG_BUILD.encode(), offset)
+    assert tail is not None and tail.startswith(PARTIAL_BUILD_LOG + "\n")
+    assert "Environment cache" not in tail
+    assert "error: apptainer not found on gpu07" in tail
+    assert "ENV_BUILD_EXCLUDE" not in tail and "gpu07" not in caplog.text
+    assert not operator_side_build_failure(tail)
+    status = withhold_operator_detail(_status(tail))
+    assert status.environment_build.log_tail == tail
+    assert "operator-side" not in _abort(tail).details
+
+
+def test_a_long_build_without_such_a_line_is_not_marked():
+    log = "Environment cache miss\n" + "".join(f"Downloading {i}\n" for i in range(200))
+    tail = _tail_from_log(log.encode())
+    assert tail is not None and not tail.startswith(PARTIAL_BUILD_LOG)
+
+
+def test_a_real_missing_apptainer_log_is_whole_and_operator_side(apptainer_missing):
+    tail = _tail_from_log(apptainer_missing.encode())
+    assert tail is not None and not tail.startswith(PARTIAL_BUILD_LOG)
+    assert operator_side_build_failure(tail)
+    assert "ENV_BUILD_EXCLUDE" in tail  # for Platform administrators
+    status = withhold_operator_detail(_status(tail))
     assert status.environment_build.failure_reason == operator_side_build_message(EXECUTION_ID)
     _no_operator_detail(str(status))
