@@ -91,6 +91,10 @@ SCHEDULER_ENVIRONMENT = ("SBATCH_", "SLURM_", "SALLOC_", "SRUN_", "SACCT_")
 """Prefixes of variables that change what `sbatch` requests or what `sacct` reads
 (`SBATCH_EXCLUSIVE`, `SBATCH_ARRAY_INX`, `SLURM_CLUSTERS`, ...). `submit` and
 `reconcile` run Slurm commands without them."""
+KEPT_ENVIRONMENT = ("SLURM_CONF",)
+"""Kept: `SLURM_CONF` selects the login node's own Slurm configuration; without it
+the commands could fall back to a default configuration for another cluster. The
+ledger records its value."""
 SUBMIT_CLOCK_SKEW = 300
 """Seconds an accounting `Submit` may precede the ledger's submission time (clock
 skew); an older record under the same job ID is a reused ID, not this job."""
@@ -795,6 +799,20 @@ def sbatch_options(plan: dict, index: int) -> list:
     return directives
 
 
+def _candidate_check(plan: dict) -> list:
+    """Script lines checking the candidate runtime file and lock before any step."""
+    files = [plan["candidate"][key] for key in CANDIDATE_FILES if plan["candidate"].get(key)]
+    if not files:
+        return []
+    pairs = " ".join(f"{f['sha256']} {shlex.quote(f['path'])}" for f in files)
+    return [
+        (
+            f'printf "%s  %s\\n" {pairs} | sha256sum -c --status - || '
+            '{ echo "nest-bench: the candidate runtime or environment lock changed" >&2; exit 1; }'
+        )
+    ]
+
+
 def plan_file_text(plan: dict) -> str:
     """`plan.json` exactly as `plan` writes it."""
     return json.dumps(plan, indent=2, sort_keys=True) + "\n"
@@ -821,6 +839,7 @@ def render_job(plan: dict, index: int) -> str:
                 f'{plan_sha} "$HERE/plan.json" | sha256sum -c --status - || '
                 '{ echo "nest-bench: the plan directory changed after planning" >&2; exit 1; }'
             ),
+            *_candidate_check(plan),
             'RESULTS="$HERE/results/$SLURM_JOB_ID"',
             'mkdir -p "$RESULTS/nccl"',
             '{ srun --version; apptainer --version || true; } > "$RESULTS/versions.txt" 2>&1 || true',
@@ -910,25 +929,70 @@ def gpu_hours_reserved(jobs: int, nodes: int, gpus_per_node: int, time_limit: st
     return math.ceil(reserved_gpu_seconds(jobs, nodes, gpus_per_node, time_limit) / 3.6) / 1000
 
 
+CANDIDATE_FILES = ("runtime_file", "environment_lock")
+"""Files a candidate names by absolute path and SHA-256: the runtime the runner
+executes (for example the local SIF, whose hash differs from the OCI digest) and
+the benchmark environment's lock file."""
+
+
+def _candidate_file(where: str, value: Any) -> dict | None:
+    if value is None:
+        return None
+    value = _expect_keys(where, value, ("path", "sha256"))
+    path = value["path"]
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or set(path) & {"\n", "\r", "\0"}
+        or len(path) > 4096
+    ):
+        raise _fail(f"{where}.path must be an absolute path on one line")
+    if not isinstance(value["sha256"], str) or not re.match(r"^[0-9a-f]{64}$", value["sha256"]):
+        raise _fail(f"{where}.sha256 must be 64 lowercase hex digits")
+    return {"path": path, "sha256": value["sha256"]}
+
+
 def _candidate(value: Any) -> dict:
-    """The candidate a plan measures: Nest commit, runtime image and environment lock."""
-    value = _expect_keys(
-        "matrix.candidate",
-        {} if value is None else value,
-        (),
-        ("nest_commit", "runtime_image", "environment_lock"),
-    )
-    candidate = {
-        key: value.get(key) for key in ("nest_commit", "runtime_image", "environment_lock")
-    }
+    """
+    The candidate a plan measures: the Nest commit, the runtime image's OCI digest
+    (provenance), and the runtime file and environment lock by path and SHA-256,
+    which `approve`, `submit` and every job verify on disk.
+    """
+    keys = ("nest_commit", "runtime_image", *CANDIDATE_FILES)
+    value = _expect_keys("matrix.candidate", {} if value is None else value, (), keys)
+    candidate = {key: value.get(key) for key in keys}
     commit = candidate["nest_commit"]
     if commit is not None and not (isinstance(commit, str) and _COMMIT.match(commit)):
         raise _fail("matrix.candidate.nest_commit must be a full 40-character commit SHA")
-    for key in ("runtime_image", "environment_lock"):
-        item = candidate[key]
-        if item is not None and not (isinstance(item, str) and _DIGEST.match(item)):
-            raise _fail(f"matrix.candidate.{key} must be a sha256:<64 hex> digest")
+    image = candidate["runtime_image"]
+    if image is not None and not (isinstance(image, str) and _DIGEST.match(image)):
+        raise _fail("matrix.candidate.runtime_image must be a sha256:<64 hex> digest")
+    for key in CANDIDATE_FILES:
+        candidate[key] = _candidate_file(f"matrix.candidate.{key}", candidate[key])
     return candidate
+
+
+def _file_sha256(path: Path) -> str | None:
+    digest_ = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest_.update(block)
+    except OSError:
+        return None
+    return digest_.hexdigest()
+
+
+def verify_candidate_files(plan: dict) -> None:
+    """The runtime file and environment lock on disk are the approved bytes."""
+    for key in CANDIDATE_FILES:
+        item = plan["candidate"][key]
+        found = _file_sha256(Path(item["path"]))
+        if found != item["sha256"]:
+            raise _fail(
+                f"candidate {key} {item['path']} "
+                + ("is missing" if found is None else f"has SHA-256 {found}, not the approved one")
+            )
 
 
 def check_budget(plan: dict) -> None:
@@ -1001,22 +1065,36 @@ def _check_plan_approvable(plan: dict) -> None:
         )
     candidate = plan.get("candidate") or {}
     missing = [
-        key
-        for key in ("nest_commit", "runtime_image", "environment_lock")
-        if not candidate.get(key)
+        key for key in ("nest_commit", "runtime_image", *CANDIDATE_FILES) if not candidate.get(key)
     ]
     if missing:
         raise _fail(
             "The plan names no candidate " + " or ".join(missing) + "; set matrix.candidate "
             "so the approval and report are bound to what was measured"
         )
+    # The runner must execute the approved runtime file and use the environment the
+    # approved lock describes, so the hashes checked are the ones that run.
+    runtime = candidate["runtime_file"]["path"]
+    environment = str(Path(candidate["environment_lock"]["path"]).parent)
+    for what, word in (("runtime file", runtime), ("environment lock's directory", environment)):
+        if word not in plan["runner"]:
+            raise _fail(f"The runner does not use the candidate {what} {word} as one of its words")
     check_budget(plan)
 
 
 def build_approval(
-    plan: dict, *, approver: str, approved_at: datetime, expires_at: datetime, note: str = ""
+    plan: dict,
+    *,
+    approver: str,
+    approved_at: datetime,
+    expires_at: datetime,
+    claims_dir: str,
+    note: str = "",
 ) -> dict:
-    """The operator's approval record for exactly one plan, its Platform and budget."""
+    """
+    The operator's approval record for exactly one plan, its Platform and budget,
+    and the one claims directory that records whether it was used.
+    """
     _check_plan_approvable(plan)
     approval = {
         "schema": APPROVAL_SCHEMA,
@@ -1024,6 +1102,7 @@ def build_approval(
         "plan": plan["digest"],
         "platform": plan["profile"]["platform"],
         "budget": approval_budget(plan),
+        "claims_dir": claims_dir,
         "approved_at": format_time(approved_at),
         "expires_at": format_time(expires_at),
         "note": note,
@@ -1043,9 +1122,26 @@ def validate_approval(value: Any) -> dict:
     approval = _expect_keys(
         "approval",
         value,
-        ("schema", "approver", "plan", "platform", "budget", "approved_at", "expires_at", "digest"),
+        (
+            "schema",
+            "approver",
+            "plan",
+            "platform",
+            "budget",
+            "claims_dir",
+            "approved_at",
+            "expires_at",
+            "digest",
+        ),
         ("note",),
     )
+    claims = approval["claims_dir"]
+    if (
+        not isinstance(claims, str)
+        or not claims.startswith("/")
+        or set(claims) & {"\n", "\r", "\0"}
+    ):
+        raise _fail("approval.claims_dir must be an absolute path on one line")
     if approval["schema"] != APPROVAL_SCHEMA:
         raise _fail(f"approval.schema must be {APPROVAL_SCHEMA}")
     approver = approval["approver"]
@@ -1526,7 +1622,9 @@ def _write_json(path: Path, value: Any) -> None:
 
 def scheduler_environment() -> list:
     """Names of variables in this environment that would change a Slurm command."""
-    return sorted(k for k in os.environ if k.startswith(SCHEDULER_ENVIRONMENT))
+    return sorted(
+        k for k in os.environ if k.startswith(SCHEDULER_ENVIRONMENT) and k not in KEPT_ENVIRONMENT
+    )
 
 
 def _command(
@@ -1542,7 +1640,11 @@ def _command(
     so only its argv decides what it requests. Returns (exit status or None when it
     did not finish, stdout, stderr).
     """
-    env = {k: v for k, v in os.environ.items() if not k.startswith(SCHEDULER_ENVIRONMENT)}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k in KEPT_ENVIRONMENT or not k.startswith(SCHEDULER_ENVIRONMENT)
+    }
     env.update(extra_env or {})
     try:
         done = subprocess.run(
@@ -1808,12 +1910,14 @@ def check_job_results(plan: dict, results: Path, index: int) -> list:
     return problems
 
 
-def claim_plan(claims: Path, plan: dict, approval: dict, directory: Path, at: datetime) -> Path:
+def claim_plan(plan: dict, approval: dict, directory: Path, at: datetime) -> Path:
     """
-    Claims the plan once, durably, in the operator's claims directory: a second
-    `submit` of the same plan, concurrent or from a copied plan directory, fails
-    here before any `sbatch`.
+    Claims the plan once, durably, in the claims directory the approval names: a
+    second `submit` of the same approval, concurrent or from a copied plan
+    directory, fails here before any `sbatch`. The claim is fsynced, with its
+    directory, before it counts.
     """
+    claims = Path(approval["claims_dir"])
     claims.mkdir(parents=True, exist_ok=True)
     path = claims / f"{plan['digest'].split(':', 1)[1]}.claim"
     try:
@@ -1835,19 +1939,44 @@ def claim_plan(claims: Path, plan: dict, approval: dict, directory: Path, at: da
             )
             + "\n"
         )
+        claim.flush()
+        os.fsync(claim.fileno())
+    parent = os.open(claims, os.O_RDONLY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
     return path
+
+
+def _approvable_plan(directory: Path) -> dict:
+    """A re-validated plan whose candidate files on disk are the planned ones."""
+    plan = load_checked_plan(directory)
+    _check_plan_approvable(plan)
+    verify_candidate_files(plan)
+    return plan
 
 
 def default_claims() -> Path:
     return Path.home() / ".nest-bench" / "claims"
 
 
+def _reload_approval(path: Path, approval_digest: str, plan: dict) -> dict:
+    """The approval file as it is now: unchanged, still the GO's, still for this plan."""
+    approval = load_approval(path)
+    if approval["digest"] != approval_digest:
+        raise _fail(
+            f"The approval's digest {approval['digest']} is not the approved {approval_digest}"
+        )
+    check_approval(plan, approval)
+    return approval
+
+
 def submit_plan(
     directory: Path,
-    approval: dict,
+    approval_path: Path,
     approval_digest: str,
     *,
-    claims: Path | None = None,
     poll_seconds: float = 60,
     max_wait_seconds: float = 48 * 3600,
     now: Any = utc_now,
@@ -1855,19 +1984,16 @@ def submit_plan(
 ) -> dict:
     """
     Submits an approved plan's jobs one at a time and records each in
-    `submissions.json`. Refuses before any `sbatch` unless the approval is the one
-    the GO named (`approval_digest`), matches the plan, is in force, the budget
-    rules hold and the plan has not been claimed before (`claims`). Before each
-    job it checks the plan directory and the approval again; after each job it
-    reconciles the job with `sacct`, checks its results and the remaining budget,
-    and stops at the first problem. Nothing is retried or resubmitted.
+    `submissions.json`. Refuses before any `sbatch` unless the approval file is the
+    one the GO named (`approval_digest`), matches the plan, is in force, the budget
+    rules hold, the candidate files are the approved ones and the plan has not been
+    claimed in the approval's claims directory. Before each job it reloads the
+    approval and checks the plan directory and candidate files again; after each
+    job it reconciles the job with `sacct`, checks its results and the remaining
+    budget, and stops at the first problem. Nothing is retried or resubmitted.
     """
     plan = load_checked_plan(directory)
-    if approval["digest"] != approval_digest:
-        raise _fail(
-            f"The approval's digest {approval['digest']} is not the approved {approval_digest}"
-        )
-    check_approval(plan, approval)
+    approval = _reload_approval(approval_path, approval_digest, plan)
     start = now()
     if not approval_in_force(approval, start):
         raise _fail(
@@ -1875,6 +2001,7 @@ def submit_plan(
             f"until {approval['expires_at']})"
         )
     verify_plan_directory(directory, plan)
+    verify_candidate_files(plan)
     check_budget(plan)
     ledger_path = directory / "submissions.json"
     if ledger_path.exists():
@@ -1882,7 +2009,7 @@ def submit_plan(
             f"{ledger_path} exists: this plan was already submitted, and nothing is "
             "resubmitted without a new plan and approval"
         )
-    claim_plan(claims or default_claims(), plan, approval, directory, start)
+    claim_plan(plan, approval, directory, start)
     try:
         os.close(os.open(ledger_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
     except FileExistsError:
@@ -1892,6 +2019,7 @@ def submit_plan(
         "plan": plan["digest"],
         "approval": approval["digest"],
         "scrubbed_environment": scheduler_environment(),
+        "slurm_conf": os.environ.get("SLURM_CONF"),
         "entries": [],
         "stopped": None,
         "finished": False,
@@ -1906,13 +2034,14 @@ def submit_plan(
     for index in range(len(plan["jobs"])):
         at = now()
         try:
+            approval = _reload_approval(approval_path, approval_digest, plan)
             if not approval_in_force(approval, at):
                 raise _fail(f"the approval expired before job {index} was submitted")
             current = load_checked_plan(directory)
             if current["digest"] != plan["digest"]:
                 raise _fail("plan.json changed during the run")
             verify_plan_directory(directory, plan)
-            check_approval(plan, approval)
+            verify_candidate_files(plan)
         except BenchError as error:
             ledger["stopped"] = f"before job {index}: {error}"
             break
@@ -1981,6 +2110,7 @@ def load_submissions(path: Path) -> dict:
             "plan",
             "approval",
             "scrubbed_environment",
+            "slurm_conf",
             "entries",
             "stopped",
             "finished",
@@ -2592,6 +2722,12 @@ def main(argv: list | None = None) -> int:
     approve.add_argument("--expires", required=True, help="UTC, such as 2026-01-31T09:00:00Z")
     approve.add_argument("--approved-at", help="UTC; defaults to now")
     approve.add_argument("--note", default="")
+    approve.add_argument(
+        "--claims-dir",
+        type=Path,
+        help="Persistent, operator-only directory where submit claims the plan once; "
+        "bound into the approval (default ~/.nest-bench/claims)",
+    )
     approve.add_argument("--out", type=Path, required=True)
     submit = commands.add_parser(
         "submit", help="Submit an approved plan (sbatch, one job at a time)"
@@ -2599,11 +2735,6 @@ def main(argv: list | None = None) -> int:
     submit.add_argument("--plan", type=Path, required=True)
     submit.add_argument("--approval", type=Path, required=True)
     submit.add_argument("--approval-digest", required=True, help="The approval digest the GO names")
-    submit.add_argument(
-        "--claims-dir",
-        type=Path,
-        help="Operator-only directory recording each submitted plan (default ~/.nest-bench/claims)",
-    )
     submit.add_argument("--poll-seconds", type=float, default=60)
     submit.add_argument("--max-wait-hours", type=float, default=48)
     reconcile = commands.add_parser("reconcile", help="Reconcile submitted jobs with sacct")
@@ -2645,10 +2776,11 @@ def main(argv: list | None = None) -> int:
                 parse_time("--approved-at", args.approved_at) if args.approved_at else utc_now()
             )
             approval = build_approval(
-                load_checked_plan(args.plan.parent),
+                _approvable_plan(args.plan.parent),
                 approver=args.approver,
                 approved_at=approved_at,
                 expires_at=parse_time("--expires", args.expires),
+                claims_dir=str((args.claims_dir or default_claims()).expanduser().resolve()),
                 note=args.note,
             )
             _write_json(args.out, approval)
@@ -2658,9 +2790,8 @@ def main(argv: list | None = None) -> int:
                 raise _fail("--poll-seconds and --max-wait-hours must be positive")
             ledger = submit_plan(
                 args.plan.parent,
-                load_approval(args.approval),
+                args.approval,
                 args.approval_digest,
-                claims=args.claims_dir,
                 poll_seconds=args.poll_seconds,
                 max_wait_seconds=args.max_wait_hours * 3600,
             )

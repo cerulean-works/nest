@@ -460,14 +460,15 @@ and a variant is compared only when it and the baseline are both `ok`.
 ### 4.5 Report schema
 
 `nest.bench.report/v2` holds: plan digest, harness SHA-256, candidate (Nest
-commit, runtime image digest, environment lock), profile, allocation, baseline,
+commit, runtime image digest, and the runtime file and environment lock by path
+and SHA-256), profile, allocation, baseline,
 threshold, job IDs and their reconciliation against the plan, each job's
 `AllocTRES` and node list as seen at start, the variant order, hosts, software
 versions (Python, PyTorch, CUDA build, NCCL, NumPy), visible RDMA devices,
 per-variant statistics, outcomes and NCCL transport classification
 (`socket_fallback` flags a multi-node run that used only sockets), and the
 report's own digest. Stage B step 1 added: the approval record it ran under
-(`nest.bench.approval/v1`, bound to the plan digest, Platform and budget), the
+(`nest.bench.approval/v1`, bound to the plan digest, Platform, budget and claims directory), the
 digest of the `sacct` reconciliation (`nest.bench.accounting/v1`), per-job
 provenance (submission time, terminal state, exit code, `AllocTRES`, elapsed
 time, GPU-hours, `srun --version` and `apptainer --version`), and a `verdict`.
@@ -480,8 +481,8 @@ Stage B starts only after the operator approves every line below in the relevant
 HPC session.
 
 - [ ] Platform, partition, Slurm account, QoS, Nest Project and HPC identity.
-- [ ] Candidate Nest commit, harness SHA-256, runtime image digest and benchmark
-      environment lock.
+- [ ] Candidate Nest commit, harness SHA-256, runtime image digest, runtime file
+      SHA-256 and benchmark environment lock SHA-256.
 - [ ] Job count, including the environment build and dry-timing jobs
       (draft: 1 build + 1 dry timing + 2 Phase 1 + 1 Phase 2).
 - [ ] GPU-hour ceiling from `plan` (`budget.gpu_hours_reserved`, an upper bound)

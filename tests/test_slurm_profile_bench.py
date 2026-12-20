@@ -39,8 +39,20 @@ SYNTHETIC = bench.validate_profile(load("profiles/synthetic-contrast.json"))
 CANDIDATE = {
     "nest_commit": "a" * 40,
     "runtime_image": "sha256:" + "c" * 64,
-    "environment_lock": "sha256:" + "d" * 64,
+    "runtime_file": {"path": "/placeholder/runtime.sif", "sha256": "e" * 64},
+    "environment_lock": {"path": "/placeholder/environment/uv.lock", "sha256": "d" * 64},
 }
+RUNNER = [
+    "apptainer",
+    "exec",
+    "--nv",
+    "/placeholder/runtime.sif",
+    "uv",
+    "run",
+    "--project",
+    "/placeholder/environment",
+    "python3",
+]
 APPROVED_AT = datetime(2026, 1, 10, 9, 0, tzinfo=UTC)
 EXPIRES_AT = datetime(2026, 1, 12, 9, 0, tzinfo=UTC)
 
@@ -49,6 +61,7 @@ def matrix(**changes):
     value = load("matrix.nano4-h200.json")
     value["allocation"]["account"] = "test-account"
     value["candidate"] = dict(CANDIDATE)
+    value["runner"] = list(RUNNER)
     for key, item in changes.items():
         value[key] = item
     return value
@@ -467,7 +480,12 @@ def test_nccl_transport_distinguishes_ib_socket_and_p2p():
 
 
 def approval_for(plan, **changes):
-    fields = {"approver": "operator", "approved_at": APPROVED_AT, "expires_at": EXPIRES_AT}
+    fields = {
+        "approver": "operator",
+        "approved_at": APPROVED_AT,
+        "expires_at": EXPIRES_AT,
+        "claims_dir": "/placeholder/claims",
+    }
     fields.update(changes)
     return bench.build_approval(plan, **fields)
 
@@ -503,6 +521,7 @@ def ledger_for(plan, approval, jobs, *, stopped=None):
         "plan": plan["digest"],
         "approval": approval["digest"],
         "scrubbed_environment": [],
+        "slurm_conf": None,
         "entries": [
             {
                 "index": index,

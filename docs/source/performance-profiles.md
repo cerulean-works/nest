@@ -98,9 +98,9 @@ digest of what it reads and refuses an edited record.
 
 | Schema | Written by | Binds |
 | --- | --- | --- |
-| `nest.bench.plan/v2` | `plan` | The matrix as resolved: profile digest, harness SHA-256, `candidate` (Nest commit, runtime image digest, environment lock), allocation, variants, step order and `budget` (`max_jobs`, `max_gpu_hours`, `gpu_hours_reserved`, `max_nodes_per_job: 4`, `exclusive: false`) |
-| `nest.bench.approval/v1` | `approve` | `approver`, the plan digest, the Platform ID, the budget (`jobs`, `nodes_per_job`, `max_gpu_hours`, copied from the plan) and the validity window `approved_at` to `expires_at` (UTC) |
-| `nest.bench.submissions/v1` | `submit` | The plan and approval digests, and per planned job its index, Slurm job ID, submission time, `sbatch` command and terminal state; why the run stopped, if it did |
+| `nest.bench.plan/v2` | `plan` | The matrix as resolved: profile digest, harness SHA-256, `candidate` (Nest commit, runtime image digest, and the runtime file and environment lock by absolute path and SHA-256), runner, allocation, variants, step order and `budget` (`max_jobs`, `max_gpu_hours`, `gpu_hours_reserved`, `max_nodes_per_job: 4`, `exclusive: false`) |
+| `nest.bench.approval/v1` | `approve` | `approver`, the plan digest, the Platform ID, the budget (`jobs`, `nodes_per_job`, `max_gpu_hours`, copied from the plan), the operator's `claims_dir` and the validity window `approved_at` to `expires_at` (UTC) |
+| `nest.bench.submissions/v1` | `submit` | The plan and approval digests, the scheduler variables scrubbed, the `SLURM_CONF` kept, and per planned job its index, Slurm job ID, submission time, `sbatch` command and terminal state; why the run stopped, if it did |
 | `nest.bench.accounting/v1` | `reconcile` | The plan, harness, candidate and approval, and per job the `sacct` state, exit code, account, partition, QoS, `AllocTRES`, node list, elapsed time and GPU-hours, plus every problem found |
 | `nest.bench.report/v2` | `report` | Everything above that the measurements depend on: the plan digest, harness SHA-256, candidate, approval, accounting digest and per-job provenance, plus a `verdict` |
 
@@ -124,21 +124,33 @@ any `sbatch`:
 **Approval check.** `submit` refuses unless the approval's digest equals the
 `--approval-digest` given in the GO, the record is unedited, it names this plan's
 digest, Platform and exact budget, the time now is inside its validity window,
-the plan is not for a synthetic profile and it names a candidate Nest commit,
-runtime image and environment lock. Those candidate digests are the operator's
-attestation: the approver checks that the runner in the plan uses that image and
-lock before approving, since the harness cannot verify them itself. `approve`,
+the plan is not for a synthetic profile and it names a complete candidate. The
+approval is reloaded from its file and checked again before every `sbatch`, so an
+approval file edited or removed mid-run stops the run before the next job.
+
+**Candidate.** The candidate names the Nest commit and the runtime image's OCI
+digest as provenance, and two files by absolute path and SHA-256: `runtime_file`,
+the runtime the runner executes (for example the local SIF, whose hash differs
+from the OCI digest), and `environment_lock`, the benchmark environment's lock
+file. The runner must use both: the runtime file's path and the lock's directory
+must each be one of its words. `approve` refuses unless both files on disk have
+the planned hashes, `submit` checks them before the first and every later
+`sbatch`, and each job checks them again before its first step. A runtime or lock
+replaced after approval, between jobs or while a job waits in the queue never
+runs. `approve`,
 `submit` and `reconcile` re-validate every field of `plan.json` by rebuilding it
 from its own fields and `profile.json`. A hand-made plan with a self-consistent
 digest is therefore refused, and so is non-finite JSON (`NaN`, `Infinity`).
 `submit` refuses a plan directory whose harness copy or job scripts differ from
 the plan.
 
-**Single use.** A plan is submitted at most once. `submit` claims the plan digest
-by creating `<digest>.claim` exclusively in the operator's claims directory
-(`--claims-dir`, default `~/.nest-bench/claims`) before the first `sbatch`. Two
-concurrent runs, or a replay from a pristine copy of the plan directory, find
-the claim and stop. `submissions.json` is also created exclusively. Keep the
+**Single use.** A plan is submitted at most once. `approve` binds the operator's
+claims directory into the approval record (`approve --claims-dir`, default
+`~/.nest-bench/claims`), and `submit` takes no claims directory of its own: an
+approval naming another directory has another digest, which is not the GO's.
+Before the first `sbatch`, `submit` creates `<digest>.claim` exclusively in that
+directory and fsyncs the file and the directory. Two concurrent runs, or a replay
+from a pristine copy of the plan directory, find the claim and stop. `submissions.json` is also created exclusively. Keep the
 claims directory on persistent storage that only the operator's identity can
 write, and never delete a claim: a plan that must run again needs a new plan,
 approval and GO.
@@ -149,13 +161,15 @@ approval and GO.
   `SALLOC_*`, `SRUN_*` or `SACCT_*` variables. Variables such as
   `SBATCH_EXCLUSIVE`, `SBATCH_ARRAY_INX` or `SLURM_CLUSTERS` would otherwise
   change the request without changing any digest. The ledger lists the names it
-  scrubbed.
+  scrubbed. `SLURM_CONF` alone is kept, because it selects which cluster's
+  configuration the commands use; the ledger records its value.
 - It passes the plan's allocation as options and the batch script on standard
   input. The script is rendered from the verified plan, not read from disk.
-- Before each job it re-checks the approval's validity, `plan.json`, the harness
-  copy and the job scripts.
+- Before each job it reloads the approval file and re-checks its digest and
+  validity, `plan.json`, the harness copy, the job scripts and the candidate files.
 - Before its first step, each job checks the SHA-256 of the plan directory's
-  `nest_bench.py` and `plan.json` and exits if either changed. A failed step
+  `nest_bench.py` and `plan.json`, and of the candidate runtime file and
+  environment lock, and exits if any changed. A failed step
   fails the job.
 - `submit` records the job before and after `sbatch`. It keeps the cluster that
   `sbatch --parsable` reports, and polls `sacct` at `--poll-seconds` (default 60)
@@ -429,6 +443,10 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
               "--project", "/path/to/bench-env", "python"]
    ```
 
+   The runner must name the candidate runtime file (`/path/to/runtime.sif`) and
+   the directory of the candidate environment lock (`/path/to/bench-env`) as
+   words of their own.
+
    Do not use `--cleanenv` unless you pass `SLURM_*`, `MASTER_ADDR`,
    `MASTER_PORT`, `CUDA_VISIBLE_DEVICES` and the `NCCL_*` variables with `--env`.
    Building the benchmark environment is a job and counts toward the budget.
@@ -438,8 +456,8 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
    matrix's 72 steps in 45 minutes is a placeholder, not a measured fit.
 3. **Plan.** Copy the draft matrix in `benchmarks/slurm-profiles/`, set
    `allocation.account` to the approved account (planning refuses `null`), set
-   `candidate` to the exact Nest commit, runtime image digest and environment
-   lock, and adjust variants, `jobs`, `rounds`, `allocation.nodes` (at most 4) and
+   `candidate` to the exact Nest commit and runtime image digest, and the runtime
+   file and environment lock by absolute path and SHA-256 (`sha256sum`), and adjust variants, `jobs`, `rounds`, `allocation.nodes` (at most 4) and
    `budget` (`max_jobs` and the total `max_gpu_hours`) to the request. Then:
 
    ```bash
@@ -456,24 +474,25 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
 
    ```bash
    python3 /path/to/plan/nest_bench.py approve --plan /path/to/plan/plan.json \
-       --approver <operator> --expires 2026-01-31T09:00:00Z --out /path/to/approval.json
+       --approver <operator> --expires 2026-01-31T09:00:00Z \
+       --claims-dir /path/to/operator/claims --out /path/to/approval.json
    ```
 
-   It copies the plan digest, `<platform-id>` and budget from the plan and prints
-   the approval digest. The operator's GO names that digest. Keep the record with
+   It checks the candidate files on disk, copies the plan digest, `<platform-id>`
+   and budget from the plan, binds the claims directory and prints the approval
+   digest. The operator's GO names that digest. Keep the record with
    the plan directory; it is not a secret, but it stays operator-only like the
    report.
 5. **Submit, only after the GO**, on the login node with the approved identity:
 
    ```bash
    python3 /path/to/plan/nest_bench.py submit --plan /path/to/plan/plan.json \
-       --approval /path/to/approval.json --approval-digest sha256:<digest from the GO> \
-       --claims-dir /path/to/operator/claims
+       --approval /path/to/approval.json --approval-digest sha256:<digest from the GO>
    ```
 
    `submit` refuses before any `sbatch` if the approval does not match, has
-   expired or is not yet valid, the budget rules fail, or the plan was already
-   claimed. It submits one job at
+   expired or is not yet valid, the budget rules fail, a candidate file changed,
+   or the plan was already claimed in the approval's claims directory. It submits one job at
    a time and stops at the first failed or unknown submission or job. Do not
    resubmit or retry. A stopped run needs a new plan, approval and GO. If `submit`
    stopped because a job's state is unknown, check that job with `squeue` and
