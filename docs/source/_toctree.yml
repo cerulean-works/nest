@@ -125,6 +125,8 @@ guide:
     sections:
       - local: runtime-settings-design
         title: "Design: runtime settings in the database"
+      - local: performance-profiles-design
+        title: "Design: benchmark-driven Slurm performance profiles"
   - title: Contributing
     sections:
       - local: developing
