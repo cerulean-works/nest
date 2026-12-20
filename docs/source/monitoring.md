@@ -46,6 +46,7 @@ socket.
 | Sign-ins, `nest login` approvals, hosted pilot approval checks | `controller` | `nest_sign_in_total`, `nest_cli_approval_total`, `nest_pilot_approval_checks_total` |
 | Remote-call outcomes | `controller` | `nest_remote_calls_total` |
 | Environment builds, operator-side or user-side | `controller` | `nest_env_builds_total` |
+| Run archive, sweep, input.pkl deletion, environment GC, disk checks | `controller` | `nest_run_archive_total`, `nest_run_sweep_total`, `nest_input_deletions_total`, `nest_env_gc_total`, `nest_disk_checks_total` |
 | Certificate days left, public probe | `probe` (daily) | `nest_public_probe_*`, `nest_public_tls_certificate_days_left` |
 | Envoy requests, `RESOURCE_EXHAUSTED`, `UH`/`UF` | `gateway` | `nest_gateway_*` |
 | Controller `RPC refused` / `RPC rate-limited` | `controller` | `nest_controller_*` |
@@ -134,6 +135,28 @@ code runs), never from the build log, which the User's dependencies can write.
 Every other failure is `user`, for example `uv sync` failing on the User's
 dependencies. Members see an operator-side failure only as "contact the operator";
 the admin build log names the node.
+
+## Storage signals
+
+The run archive, the verified sweep and scratch maintenance (see
+[Run archive](console-executions#for-operators-run-archive) and
+[Scratch maintenance](console-executions#for-operators-scratch-maintenance))
+each write one bounded signal per outcome, counted with no run, path or host:
+
+- `nest_run_archive_total{outcome}`: `archived`, `retry` (a try that will be
+  retried), `failed` (stopped after its last try, `archive_failed`) or `refused`
+  (`archive_refused`, the logs' provenance).
+- `nest_run_sweep_total{outcome}`: `swept`, `refused` (`sweep_refused`, a copy
+  did not match) or `retry`.
+- `nest_input_deletions_total{outcome}`: `deleted`, `missing`, `refused` (not a
+  plain file in the attempt's own directory) or `retry`.
+- `nest_env_gc_total{outcome}`: `removed` and `runtime_removed` per environment
+  or runtime, `failed` per pass that did not finish.
+- `nest_disk_checks_total{level}`: `ok`, `high`, `critical` or `unknown`, one per
+  check of the fullest work file system.
+
+Each counts only while its feature is on. Platform administrators read the same
+totals per Platform from `GET /api/admin/platforms/<platform>/storage`.
 
 ## Public probe
 
@@ -270,6 +293,11 @@ The rules are defined once in `deploy/monitoring/nest_alerts.py`, which renders
 | `NestPilotApprovalUnavailable` | any pilot approval check was `unavailable` in 15 min | 0m | warning |
 | `NestRemoteCallPlatformFailuresHigh` | over 25% of attempts finished in 1 h failed with cause `platform` (or `other`), and there were at least 4 succeeded or failed | 15m | warning |
 | `NestEnvBuildOperatorFailure` | any environment build failed with side `operator` in 1 h | 0m | warning |
+| `NestRunArchiveFailed` | any run archive `failed` or `refused` in 1 h | 0m | warning |
+| `NestScratchRefused` | any sweep or input.pkl deletion `refused` in 1 h | 0m | warning |
+| `NestEnvGcFailed` | any environment GC pass `failed` in 26 h | 0m | warning |
+| `NestDiskHigh` | any disk check `high` or `critical` in 30 min | 0m | warning |
+| `NestDiskCritical` | any disk check `critical` in 30 min | 0m | critical |
 | `NestControllerSignalUnparsed` | any unknown `nest.signal` line in 1 h | 0m | warning |
 | `NestPublicProbeFailed` | the last probe failed any check | 1m | critical |
 | `NestPublicProbeStale` | no passing probe for 26 h | 10m | warning |
@@ -324,6 +352,13 @@ Why these bounds:
 - **Environment builds.** An operator-side failure always needs the operator (a
   build node without `apptainer`), so one fires. User-side failures are the User's
   dependencies and are only on the dashboard.
+
+- **Storage.** A run the archive gave up on, a refused sweep or input.pkl
+  deletion, and a failed GC pass all need an operator and never resolve on their
+  own, so one fires. Retries are normal and only on the dashboard. GC runs at
+  most daily, so its window is 26 hours. A disk check runs every scratch pass
+  (10 minutes by default); the 30-minute window holds the last few checks, so a
+  level that clears stops the alert within half an hour.
 
 Notifications carry the fixed summary and description of each rule and a link to
 this page: no templated value, label from a log, or address.
@@ -487,6 +522,8 @@ series from the textfile directory, and counting both doubles them.
 | Pilot approval checks | `sum by (result) (increase(nest_pilot_approval_checks_total{job="nest"}[1h]))` |
 | Remote calls | `sum by (outcome, cause) (increase(nest_remote_calls_total{job="nest"}[1h]))` |
 | Environment builds | `sum by (outcome, side) (increase(nest_env_builds_total{job="nest"}[6h]))` |
+| Run archive, sweep and input.pkl outcomes | `sum by (outcome) (increase(nest_run_archive_total{job="nest"}[6h]))`, and the same for `nest_run_sweep_total` and `nest_input_deletions_total` |
+| Disk checks | `sum by (level) (increase(nest_disk_checks_total{job="nest"}[1h]))` |
 | Certificate days left | `nest_public_tls_certificate_days_left{job="nest"}` |
 | Hours since a passing probe | `(time() - nest_public_probe_last_success_timestamp_seconds{job="nest"}) / 3600` |
 | Requests per minute by code | `sum by (code) (rate(nest_gateway_requests_total{job="nest"}[5m])) * 60` |

@@ -1292,6 +1292,40 @@ class BuildProgress:
         return self.started and not self.done
 
 
+ENVIRONMENT_USE_MARK = ".last-used"
+"""The file in an environment's directory whose modification time is its last use:
+renewed by every cache hit, read by environment GC."""
+ENVIRONMENT_GC_LOCK = ".gc.lock"
+"""The lock in `environments/` that cache hits hold shared and environment GC exclusively."""
+ENVIRONMENT_GC_TRASH = ".gc-trash"
+"""Where environment GC moves what it removes, under the lock, before deleting it."""
+MAX_LISTED_ENVIRONMENTS = 2000
+"""Most environments one GC pass lists and considers."""
+
+
+@dataclass
+class EnvironmentCollection:
+    """
+    What one environment GC pass did on the login node.
+
+    Attributes:
+        removed (`list[str]`): Environments removed whole.
+        runtimes (`list[tuple[str, str]]`): Stale runtimes removed, by environment
+            and runtime ID.
+        kept (`dict[str, str]`): Expired environments kept, with why: `unmarked`
+            (no use mark), `recent` (used within the period) or `absent`.
+        image_unreadable (`bool`): No runtime was considered: the image could not
+            be read, or was replaced within the period.
+        done (`bool`): The pass finished.
+    """
+
+    removed: list[str] = field(default_factory=list)
+    runtimes: list[tuple[str, str]] = field(default_factory=list)
+    kept: dict[str, str] = field(default_factory=dict)
+    image_unreadable: bool = False
+    done: bool = False
+
+
 class SlurmBackend:
     """
     The shared Slurm execution core: stages files and manages Slurm jobs.
@@ -3969,8 +4003,13 @@ class SlurmBackend:
             """
             quoted = [shlex.quote(paths[name]) for name in names]
 
+            # Under a shared lock environment GC takes exclusively, a found
+            # environment's use mark is renewed before it is used, so GC never
+            # removes an environment a submission has just found ready.
             command = (
+                f"{self._environment_use_lock()} && "
                 f"if [ -f {quoted[0]} ] && [ -f {quoted[1]} ]; then "
+                f"touch -- {shlex.quote(f'{env_dir}/{ENVIRONMENT_USE_MARK}')} && "
                 f"sha256sum {' '.join(quoted)}; "
                 f"fi"
             )
@@ -4374,6 +4413,234 @@ class SlurmBackend:
         digest = f"sha256:{lines[1]}"
         _RUNTIME_DIGESTS[cache_key] = (lines[0], digest)
         return digest
+
+    def _environments_dir(self) -> str:
+        if not self.config.worker_workdir:
+            raise ValueError("worker_workdir is not configured")
+        return f"{self.config.worker_workdir.rstrip('/')}/environments"
+
+    def _environment_use_lock(self) -> str:
+        """Shell holding a shared lock on `environments/.gc.lock` until the command ends."""
+        envs = shlex.quote(self._environments_dir())
+        wait = max(1, min(30, int(self.config.ssh_timeout / 2)))
+        return f"mkdir -p {envs} && exec 9>>{envs}/{ENVIRONMENT_GC_LOCK} && flock -s -w {wait} 9"
+
+    @operation(logger, "Slurm environment_ids")
+    def environment_ids(self) -> list[str]:
+        """
+        The environment directories under `worker_workdir/environments`, by name
+        (64 hexadecimal characters; anything else there is left out). At most
+        [`backends.slurm.MAX_LISTED_ENVIRONMENTS`].
+
+        Raises:
+            `ValueError`: If `worker_workdir` is missing.
+            [`errors.InfrastructureError`]: If the listing fails.
+        """
+        envs = shlex.quote(self._environments_dir())
+        self._require_session(Operation.PREPARE)
+        output = self._ssh_bounded(
+            f"cd -P -- {envs} 2>/dev/null || exit 0; for d in *; do "
+            'case "$d" in *[!0-9a-f]*) continue ;; esac; '
+            '[ ${#d} -eq 64 ] && test -d "$d" && ! test -L "$d" && printf "%s\\n" "$d"; '
+            "done | head -n " + str(MAX_LISTED_ENVIRONMENTS),
+            65 * MAX_LISTED_ENVIRONMENTS + 1,
+        )
+        return [line for line in output.decode().split() if re.fullmatch(r"[0-9a-f]{64}", line)]
+
+    _GC_LINE = re.compile(
+        r"nest-gc (removed|unmarked|recent|absent) ([0-9a-f]{64})"
+        r"|nest-gc runtime ([0-9a-f]{64}) ([0-9a-f]{64})"
+        r"|nest-gc (noroot|mismatch|busy|noimage|done)"
+    )
+
+    @operation(logger, "Slurm collect_environments")
+    def collect_environments(
+        self, *, expired: list[str], idle: list[str], days: int
+    ) -> EnvironmentCollection:
+        """
+        Removes unused environments and stale runtimes on the login node, the
+        one write environment GC makes (#431 Phase 2). The caller decides from
+        the database which environments are `expired` (removable whole) and
+        `idle` (their stale runtimes removable); this only checks the login
+        node's own evidence and fails closed:
+
+        - Everything happens under an exclusive `flock` on
+          `environments/.gc.lock`, which every cache hit holds shared while it
+          renews the environment's use mark (`.last-used`; see
+          [`backends.slurm.SlurmBackend.stage_environment_bytes`]). An `expired`
+          environment is removed only when that mark is a regular file last
+          renewed more than `days` days ago; one without the mark (never used by
+          a Controller that renews it) or with a fresh one is kept.
+        - A runtime (`<environment>/runtimes/<runtime ID>`) of an `idle`
+          environment is removed only when its ID is none of the current image's
+          (one per architecture in `gpu_types.ARCHITECTURES`, named as the build
+          and worker scripts name them) and the image itself was last replaced
+          more than `days` days ago, so no job of the old image can have started
+          since. Without a readable image no runtime is removed.
+        - A directory is moved into `environments/.gc-trash/` under the lock, and
+          deleted after the lock is released, in the background.
+
+        Returns:
+            [`backends.slurm.EnvironmentCollection`]: What was removed and kept.
+
+        Raises:
+            `ValueError`: If an ID or `days` is invalid, or `worker_workdir` is missing.
+            [`errors.InfrastructureError`]: If the command fails, the directory
+                cannot be resolved or the lock is busy.
+        """
+        for env in (*expired, *idle):
+            if not re.fullmatch(r"[0-9a-f]{64}", env):
+                raise ValueError("Invalid environment ID")
+        if type(days) is not int or days < 1:
+            raise ValueError("days must be a positive integer")
+        if len(expired) + len(idle) > MAX_LISTED_ENVIRONMENTS:
+            raise ValueError("Too many environments for one pass")
+        self._require_session(Operation.PREPARE)
+        environments = self._environments_dir()
+        envs = shlex.quote(environments)
+        image = shlex.quote(f"{environments.removesuffix('/environments')}/images/uv-python314.sif")
+        minutes = days * 1440
+        archs = " ".join(sorted(ARCHITECTURES))
+        wait = max(1, min(30, int(self.config.ssh_timeout / 2)))
+        lock, trash, mark = ENVIRONMENT_GC_LOCK, ENVIRONMENT_GC_TRASH, ENVIRONMENT_USE_MARK
+        command = (
+            f"cd -P -- {envs} 2>/dev/null || {{ echo 'nest-gc noroot'; exit 0; }}; "
+            f"{{ test -L {lock} || test -L {trash}; }} && {{ echo 'nest-gc mismatch'; exit 0; }}; "
+            "keep=; "
+            f'if test -r {image} && [ -n "$(find {image} -maxdepth 0 ! -cmin -{minutes} -print)" ]; '
+            f"then h=$(sha256sum < {image}) && h=${{h%% *}} && for a in {archs}; do "
+            """keep="$keep $(printf '%s:%s' "$h" "$a" | sha256sum | cut -d' ' -f1)"; """
+            "done || keep=; fi; "
+            "[ -n \"$keep\" ] || echo 'nest-gc noimage'; "
+            f"exec 9>>{lock} || exit 1; flock -x -w {wait} 9 || {{ echo 'nest-gc busy'; exit 0; }}; "
+            f"mkdir -p {trash} && t=$(mktemp -d {trash}/XXXXXXXX) || exit 1; "
+            f"for id in {' '.join(expired)}; do "
+            '{ test -d "$id" && ! test -L "$id"; } || { echo "nest-gc absent $id"; continue; }; '
+            f'm="$id/{mark}"; '
+            '{ test -f "$m" && ! test -L "$m"; } || { echo "nest-gc unmarked $id"; continue; }; '
+            f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] '
+            '|| { echo "nest-gc recent $id"; continue; }; '
+            'mv -- "$id" "$t/$id" && echo "nest-gc removed $id"; '
+            "done; "
+            'if [ -n "$keep" ]; then '
+            f"for id in {' '.join(idle)}; do "
+            '{ test -d "$id/runtimes" && ! test -L "$id" && ! test -L "$id/runtimes"; } '
+            "|| continue; "
+            'for r in "$id"/runtimes/*; do rid=${r##*/}; '
+            'case "$rid" in *[!0-9a-f]*) continue ;; esac; [ ${#rid} -eq 64 ] || continue; '
+            'case " $keep " in *" $rid "*) continue ;; esac; '
+            '{ test -d "$r" && ! test -L "$r"; } || continue; '
+            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" && echo "nest-gc runtime $id $rid"; '
+            "done; done; fi; "
+            "exec 9>&-; "
+            # Deleting can take long on a parallel file system: it runs on after
+            # this command answers, and a leftover from an interrupted one is
+            # deleted by a later pass.
+            f"old=$(find {trash} -mindepth 1 -maxdepth 1 -type d -mmin +1440 -print); "
+            'nohup rm -rf -- "$t" $old </dev/null >/dev/null 2>&1 & '
+            "echo 'nest-gc done'"
+        )
+        output = self._ssh_bounded(command, 200 * (len(expired) + len(idle)) + 4096)
+        result = EnvironmentCollection()
+        for raw in output.decode(errors="replace").splitlines():
+            found = self._GC_LINE.fullmatch(raw.strip())
+            if found is None:
+                raise InfrastructureError(
+                    "The login node answered something other than a GC result"
+                )
+            if found.group(1) == "removed":
+                result.removed.append(found.group(2))
+            elif found.group(1) is not None:
+                result.kept[found.group(2)] = found.group(1)
+            elif found.group(3) is not None:
+                result.runtimes.append((found.group(3), found.group(4)))
+            elif found.group(5) == "noimage":
+                result.image_unreadable = True
+            elif found.group(5) == "done":
+                result.done = True
+            elif found.group(5) == "noroot":
+                return result
+            else:
+                raise InfrastructureError(f"Environment GC refused: {found.group(5)}")
+        if not result.done:
+            raise InfrastructureError("Environment GC did not finish")
+        return result
+
+    _INPUT_ANSWER = re.compile(rb"nest-input (deleted|missing|noroot|mismatch [a-z-]{1,20})\n")
+
+    @operation(logger, "Slurm delete_input")
+    def delete_input(self, execution_id: str, attempt: int, *, job_id: int | None = None) -> str:
+        """
+        Deletes a final attempt's `input.pkl` (maintainer decision 6 on #431): only
+        a regular file of that name, in the attempt's own directory, whose
+        physical path must be exactly `<work_root>/<execution>/attempts/<n>` (no
+        symbolic link below `work_root`). Nothing else is removed.
+
+        Returns:
+            `str`: `deleted`, `missing` (no such file or directory), or
+                `mismatch <why>` when something else has the name or the path is
+                not the attempt's own; then nothing is removed.
+
+        Raises:
+            `ValueError`: If an argument is invalid or `work_root` is missing.
+            [`errors.InfrastructureError`]: If `work_root` cannot be resolved,
+                the command fails, or the login node answers something else.
+        """
+        root, relative = self.attempt_fence_path(execution_id, attempt)
+        self._require_session(Operation.PREPARE, job_id)
+        command = (
+            f"r=$(cd -P -- {shlex.quote(root)} 2>/dev/null && pwd -P) "
+            "|| { echo 'nest-input noroot'; exit 0; }; "
+            f'a="$r/{relative}"; '
+            "cd -P -- \"$a\" 2>/dev/null || { echo 'nest-input missing'; exit 0; }; "
+            '[ "$(pwd -P)" = "$a" ] || { echo \'nest-input mismatch path\'; exit 0; }; '
+            "if test -L input.pkl; then echo 'nest-input mismatch link'; "
+            "elif test -f input.pkl; then rm -f -- input.pkl && echo 'nest-input deleted'; "
+            "elif test -e input.pkl; then echo 'nest-input mismatch not-a-file'; "
+            "else echo 'nest-input missing'; fi"
+        )
+        try:
+            output = self._ssh_bounded(command, 256)
+        except InfrastructureError as exc:
+            exc.job_id = job_id
+            raise
+        answer = self._INPUT_ANSWER.fullmatch(output)
+        if answer is None:
+            raise InfrastructureError(
+                "The login node answered something other than an input deletion", job_id=job_id
+            )
+        result = answer.group(1).decode()
+        if result == "noroot":
+            raise InfrastructureError(
+                "The work directory could not be resolved on the login node", job_id=job_id
+            )
+        return result
+
+    @operation(logger, "Slurm disk_usage")
+    def disk_usage(self) -> int:
+        """
+        How full the fullest of the Platform's work file systems is
+        (`worker_workdir` and `work_root`), in percent as `df -P` reports it.
+
+        Raises:
+            `ValueError`: If neither directory is configured, or the answer is malformed.
+            [`errors.InfrastructureError`]: If `df` fails.
+        """
+        paths = sorted(
+            {p for p in (self.config.worker_workdir, self.config.work_root) if p is not None}
+        )
+        if not paths:
+            raise ValueError("No work directory is configured")
+        self._require_session(Operation.PREPARE)
+        output = self._ssh_bounded(
+            f"df -P -k -- {' '.join(shlex.quote(p) for p in paths)} | tail -n +2 | "
+            "awk '{print $5}'",
+            1024,
+        )
+        used = [int(v[:-1]) for v in output.decode().split() if re.fullmatch(r"[0-9]{1,3}%", v)]
+        if len(used) != len(paths) or any(v > 100 for v in used):
+            raise ValueError("Malformed disk usage")
+        return max(used)
 
     def environment_ready(self, env_dir: str, *, architecture: str | None = None) -> bool:
         """

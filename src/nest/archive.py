@@ -53,6 +53,7 @@ from datetime import timedelta
 from typing import IO, TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
+from . import signals
 from ._logging import get_logger, redact
 from .admission import REMOTE_APPLICATION_ERROR
 from .db.archive import (
@@ -853,6 +854,7 @@ class RunArchiver:
                 continue
             except ProvenanceRefused as exc:
                 if self.index.refuse(job.attempt_id, job.lease_token, str(exc)):
+                    signals.emit("archive", outcome="refused")
                     logger.error(
                         "archive_refused: run not archived execution_id=%s attempt=%s reason=%s",
                         job.execution_id,
@@ -878,6 +880,7 @@ class RunArchiver:
                     max_backoff=max(MAX_BACKOFF, timedelta(seconds=self.interval)),
                     max_tries=MAX_TRIES,
                 )
+                signals.emit("archive", outcome="failed" if status == "failed" else "retry")
                 if status == "failed":
                     logger.error(
                         "archive_failed: run not archived after %s tries execution_id=%s "
@@ -896,6 +899,7 @@ class RunArchiver:
                     )
                 continue
             if self.index.archived(job.attempt_id, job.lease_token):
+                signals.emit("archive", outcome="archived")
                 archived += 1
         if jobs:
             pending, failed = self.index.backlog(self.platform_id)
@@ -1382,6 +1386,7 @@ class RunSweeper:
                     job.attempt_id, job.sweep_token, swept_bytes=exc.swept_bytes, refused=str(exc)
                 ):
                     self._audit(job, exc.swept_bytes, refused=True)
+                    signals.emit("sweep", outcome="refused")
                     logger.error(
                         "sweep_refused: cluster files kept execution_id=%s attempt=%s reason=%s",
                         job.execution_id,
@@ -1397,6 +1402,7 @@ class RunSweeper:
                     if isinstance(exc, DatabaseError)
                     else f"{type(exc).__name__}: {exc}"
                 )
+                signals.emit("sweep", outcome="retry")
                 logger.warning(
                     "Run sweep try failed execution_id=%s attempt=%s reason=%s",
                     job.execution_id,
@@ -1406,6 +1412,7 @@ class RunSweeper:
                 continue
             if self.index.record_sweep(job.attempt_id, job.sweep_token, swept_bytes=swept):
                 self._audit(job, swept, refused=False)
+                signals.emit("sweep", outcome="swept")
                 logger.info(
                     "artifact.swept execution_id=%s attempt=%s bytes=%s",
                     job.execution_id,

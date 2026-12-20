@@ -134,6 +134,7 @@ from ..db.bootstrap import AuditEvent
 from ..db.limits import LIMIT_NAMES, PlatformCeiling, ProjectLimit, UsageTotals, max_value
 from ..db.platforms import Platform
 from ..db.projects import SUPPORT_MAX_DURATION, Project
+from ..db.scratch import StorageSummary
 from .ci_access_api import ADMIN_CI_ROUTES, admin_ci_access_api
 
 if TYPE_CHECKING:
@@ -160,6 +161,7 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("projects", "{id}", "limits"): ("GET", "POST"),
     ("platforms",): ("GET",),
     ("platforms", "{ref}", "accounts"): ("GET",),
+    ("platforms", "{ref}", "storage"): ("GET",),
     ("platforms", "{ref}", "ceilings"): ("POST",),
     ("limits",): ("GET",),
     ("provider-approvals",): ("GET",),
@@ -433,6 +435,23 @@ def project_limit_json(limit: ProjectLimit, names: dict[UUID, str]) -> dict[str,
         "locked": limit.locked,
         "updated_by": {"id": str(by), "display_name": names.get(by)} if by else None,
         "updated_at": _iso(limit.updated_at),
+    }
+
+
+def storage_json(summary: StorageSummary) -> dict[str, object]:
+    """A Platform's run storage health (#431 Phase 2): counts and the disk level."""
+    disk = summary.disk
+    return {
+        "archive": summary.archive,
+        "sweep": summary.sweep,
+        "input_deletion": summary.input_deletion,
+        "disk": None
+        if disk is None
+        else {
+            "level": disk.level,
+            "used_percent": disk.used_percent,
+            "checked_at": disk.checked_at.isoformat(),
+        },
     }
 
 
@@ -760,6 +779,8 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
     elif route == ("platforms",):
         platforms = service.list_platforms(who)
         handler._json(HTTPStatus.OK, {"platforms": [platform_json(p) for p in platforms]})
+    elif route == ("platforms", "{ref}", "storage"):
+        handler._json(HTTPStatus.OK, storage_json(service.platform_storage(who, parts[1])))
     elif route == ("platforms", "{ref}", "accounts"):
         accounts = service.list_accounts(who, parts[1])
         handler._json(HTTPStatus.OK, {"accounts": [account_json(a) for a in accounts]})

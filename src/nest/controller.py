@@ -117,6 +117,7 @@ from .db.accounting import AccountingQueue
 from .db.archive import ArchiveIndex
 from .db.executions import ListingTimeoutError, request_digest
 from .db.limits import UsageTotals
+from .db.scratch import ScratchIndex
 from .detached import (
     STATES,
     DetachedRunner,
@@ -159,6 +160,7 @@ from .outcome import (
 )
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
+from .scratch import DiskThresholds, ScratchMaintainer
 from .settings_monitor import SettingsMonitor
 from .slurm_options import SlurmOptionError, SlurmOptions
 from .source import InvalidSourceError
@@ -3908,6 +3910,47 @@ def build_archive(
     )
 
 
+SCRATCH_BATCH = 50
+"""Most input.pkl deletions one scratch maintenance pass makes."""
+
+
+def build_scratch(
+    config: ControllerConfig, database: Database | None, admission: RegistryAdmission | None
+) -> ScratchMaintainer | None:
+    """
+    Scratch maintenance of the served Platform (#431 Phase 2, PR C), or `None`
+    when none of its tasks is enabled (the default) or there is no Execution
+    Registry. Shares the admission's backend, and so its SSH transport.
+    """
+    enabled = config.input_delete_at_terminal or config.env_gc_days is not None
+    if not (enabled or config.disk_check) or admission is None or database is None:
+        return None
+    logger.info(
+        "Scratch maintenance platform_id=%s interval=%g input_delete=%s env_gc_days=%s disk=%s",
+        admission.platform_id,
+        config.scratch_interval,
+        "on" if config.input_delete_at_terminal else "off",
+        config.env_gc_days,
+        "on" if config.disk_check else "off",
+    )
+    return ScratchMaintainer(
+        ScratchIndex(database),
+        admission.backend,
+        admission.platform_id,
+        interval=config.scratch_interval,
+        batch=SCRATCH_BATCH,
+        delete_inputs=config.input_delete_at_terminal,
+        after_archive=config.archive_backend != "none",
+        env_gc_days=config.env_gc_days,
+        disk=(
+            DiskThresholds(config.disk_high_percent, config.disk_critical_percent)
+            if config.disk_check
+            else None
+        ),
+        audit=AuditLog(database),
+    )
+
+
 def build_server(config: ControllerConfig, guard: RpcGuard | None = None) -> grpc.Server:
     """
     The bounded gRPC server (H07): `max_workers` threads, at most
@@ -4073,6 +4116,7 @@ def main():
 
     collector = build_collector(config, database, admission)
     archiver = build_archive(config, database, admission)
+    scratch = build_scratch(config, database, admission)
 
     detached = DetachedRunner(DETACHED_PREPARATIONS) if admission is not None else None
     execution_pb2_grpc.add_ExecutionServiceServicer_to_server(
@@ -4113,6 +4157,8 @@ def main():
             collector.start()
         if archiver is not None:
             archiver.start()
+        if scratch is not None:
+            scratch.start()
         server.start()
         record_start(config, database)
         auth = start_auth_service(
@@ -4180,6 +4226,8 @@ def main():
         settings_monitor.stop()
         if archiver is not None:
             archiver.stop()
+        if scratch is not None:
+            scratch.stop()
         if auth is not None:
             auth.stop()
         if email.worker is not None:

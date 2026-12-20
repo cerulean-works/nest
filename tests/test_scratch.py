@@ -1,0 +1,662 @@
+"""Scratch maintenance (#431 Phase 2, PR C): input.pkl deletion at terminal,
+environment and runtime GC, and disk and failure reporting.
+
+The login node's half runs in a real shell against a temporary directory; the
+database's half runs against PostgreSQL and the `FakeHpc` login node (skipped
+without `NEST_TEST_DATABASE_URL`, required in CI).
+"""
+
+import hashlib
+import logging
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import ClassVar, cast
+from unittest import mock
+
+from test_detached import payload
+from test_execution_logs import _LogBase
+
+from nest.audit import AuditLog
+from nest.backends.slurm import ENVIRONMENT_USE_MARK, SlurmBackend, environment_id
+from nest.config import ConfigError, load_controller_config
+from nest.db.connection import DatabaseError
+from nest.db.scratch import InputJob, ScratchIndex
+from nest.errors import InfrastructureError
+from nest.gpu_types import ARCHITECTURES
+from nest.proto import execution_pb2
+from nest.scratch import DiskThresholds, ScratchMaintainer, disk_level
+
+EXECUTION = "0" * 31 + "1"
+PYPROJECT = b'[project]\nname = "demo"\nversion = "0"\nrequires-python = ">=3.10"\n'
+LOCK = b"version = 1\n"
+
+
+def old(path: Path, days: int = 40) -> None:
+    """Moves a file's access and modification times back by `days`."""
+    then = time.time() - days * 86400
+    os.utime(path, (then, then))
+
+
+class _Shell(unittest.TestCase):
+    """A backend whose login node is a real shell in a temporary directory."""
+
+    def make_backend(self, ssh_timeout: float = 60.0, env: dict | None = None) -> SlurmBackend:
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.workdir = self.root / "nest"
+        (self.workdir / "jobs").mkdir(parents=True)
+        (self.workdir / "images").mkdir()
+        self.image = self.workdir / "images" / "uv-python314.sif"
+        self.image.write_bytes(b"image")
+        backend = object.__new__(SlurmBackend)
+        backend.config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+            worker_workdir=str(self.workdir),
+            work_root=str(self.workdir / "jobs"),
+            ssh_timeout=ssh_timeout,
+        )
+        run_env = {**os.environ, **(env or {})}
+
+        def run(command, input=None):
+            done = subprocess.run(
+                ["sh", "-c", command], input=input, capture_output=True, env=run_env, check=False
+            )
+            if done.returncode:
+                raise InfrastructureError(f"remote command failed: {done.stderr!r}")
+            return done.stdout
+
+        backend._ssh = run
+        backend._ssh_bounded = lambda command, limit: run(command)[:limit]
+        backend._require_session = lambda operation, job_id=None: None
+        return backend
+
+
+class DeleteInputTests(_Shell):
+    """The login node's half of input.pkl deletion."""
+
+    def setUp(self):
+        self.backend = self.make_backend()
+        self.attempt = self.workdir / "jobs" / EXECUTION / "attempts" / "1"
+        self.attempt.mkdir(parents=True)
+        for name in ("input.pkl", "output.pkl", "user.out", "source.tar.gz"):
+            (self.attempt / name).write_bytes(name.encode())
+
+    def others(self) -> set[str]:
+        return {p.name for p in self.attempt.iterdir()} - {"input.pkl"}
+
+    def test_only_input_pkl_is_deleted(self):
+        before = self.others()
+        self.assertEqual(self.backend.delete_input(EXECUTION, 1), "deleted")
+        self.assertFalse((self.attempt / "input.pkl").exists())
+        self.assertEqual(self.others(), before)
+        self.assertEqual((self.attempt / "output.pkl").read_bytes(), b"output.pkl")
+        # Once gone, it stays a no-op.
+        self.assertEqual(self.backend.delete_input(EXECUTION, 1), "missing")
+
+    def test_another_attempts_input_is_never_touched(self):
+        second = self.attempt.parent / "2"
+        second.mkdir()
+        (second / "input.pkl").write_bytes(b"live")
+        self.assertEqual(self.backend.delete_input(EXECUTION, 1), "deleted")
+        self.assertEqual((second / "input.pkl").read_bytes(), b"live")
+
+    def test_a_missing_directory_is_missing(self):
+        self.assertEqual(self.backend.delete_input(EXECUTION, 3), "missing")
+
+    def test_a_symbolic_link_is_neither_followed_nor_removed(self):
+        target = self.root / "elsewhere"
+        target.write_bytes(b"keep")
+        (self.attempt / "input.pkl").unlink()
+        (self.attempt / "input.pkl").symlink_to(target)
+        self.assertEqual(self.backend.delete_input(EXECUTION, 1), "mismatch link")
+        self.assertTrue((self.attempt / "input.pkl").is_symlink())
+        self.assertEqual(target.read_bytes(), b"keep")
+
+    def test_a_directory_with_the_name_is_kept(self):
+        (self.attempt / "input.pkl").unlink()
+        (self.attempt / "input.pkl").mkdir()
+        self.assertEqual(self.backend.delete_input(EXECUTION, 1), "mismatch not-a-file")
+        self.assertTrue((self.attempt / "input.pkl").is_dir())
+
+    def test_an_attempt_directory_reached_through_a_link_is_refused(self):
+        real = self.root / "real"
+        shutil.move(str(self.attempt), real)
+        self.attempt.symlink_to(real)
+        self.assertEqual(self.backend.delete_input(EXECUTION, 1), "mismatch path")
+        self.assertTrue((real / "input.pkl").exists())
+
+    def test_ids_are_validated_before_anything_runs(self):
+        for execution, attempt in (("../x", 1), (EXECUTION, 0), (EXECUTION, "1")):
+            with self.assertRaises(ValueError):
+                self.backend.delete_input(execution, cast(int, attempt))
+
+    def test_an_unresolvable_work_root_is_an_error_not_missing(self):
+        self.backend.config.work_root = str(self.root / "gone")  # ty: ignore[invalid-assignment]
+        with self.assertRaises(InfrastructureError):
+            self.backend.delete_input(EXECUTION, 1)
+
+
+class EnvironmentGcShellTests(_Shell):
+    """The login node's half of environment and runtime GC."""
+
+    def setUp(self):
+        # Tests cannot move a change time back, so a shim `find` reads `-cmin`
+        # as `-mmin` and the image's age is set with its modification time.
+        shim = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, shim, True)
+        real = shutil.which("find")
+        (shim / "find").write_text(
+            "#!/bin/sh\n"
+            'for a; do shift; [ "$a" = -cmin ] && a=-mmin; set -- "$@" "$a"; done\n'
+            f'exec {real} "$@"\n'
+        )
+        (shim / "find").chmod(0o755)
+        self.backend = self.make_backend(
+            ssh_timeout=2, env={"PATH": f"{shim}:{os.environ['PATH']}"}
+        )
+        self.envs = self.workdir / "environments"
+        self.envs.mkdir()
+
+    def environment(self, name: str, *, marked=True, aged=True, runtimes=()) -> Path:
+        env_id = hashlib.sha256(name.encode()).hexdigest()
+        directory = self.envs / env_id
+        (directory / "runtimes").mkdir(parents=True)
+        (directory / "pyproject.toml").write_bytes(b"p")
+        for rid in runtimes:
+            (directory / "runtimes" / rid / ".venv").mkdir(parents=True)
+        if marked:
+            (directory / ENVIRONMENT_USE_MARK).touch()
+            if aged:
+                old(directory / ENVIRONMENT_USE_MARK)
+        return directory
+
+    def current_runtimes(self) -> set[str]:
+        image = hashlib.sha256(self.image.read_bytes()).hexdigest()
+        return {hashlib.sha256(f"{image}:{a}".encode()).hexdigest() for a in ARCHITECTURES}
+
+    def collect(self, expired=(), idle=(), days=30):
+        return self.backend.collect_environments(
+            expired=[d.name for d in expired], idle=[d.name for d in idle], days=days
+        )
+
+    def wait_deleted(self) -> None:
+        deadline = time.monotonic() + 10
+        trash = self.envs / ".gc-trash"
+        while time.monotonic() < deadline and any(trash.iterdir()):
+            time.sleep(0.05)
+
+    def test_an_expired_marked_environment_is_removed(self):
+        env = self.environment("a")
+        result = self.collect(expired=[env], idle=[env])
+        self.assertEqual(result.removed, [env.name])
+        self.assertFalse(env.exists())
+        self.wait_deleted()
+        self.assertEqual(list((self.envs / ".gc-trash").iterdir()), [])
+
+    def test_an_unmarked_or_recently_used_environment_is_kept(self):
+        unmarked = self.environment("u", marked=False)
+        recent = self.environment("r", aged=False)
+        result = self.collect(expired=[unmarked, recent])
+        self.assertEqual(result.removed, [])
+        self.assertEqual(result.kept, {unmarked.name: "unmarked", recent.name: "recent"})
+        self.assertTrue(unmarked.exists() and recent.exists())
+
+    def test_an_environment_not_named_is_never_touched(self):
+        named, other = self.environment("a"), self.environment("b")
+        self.collect(expired=[named], idle=[named])
+        self.assertTrue(other.exists())
+
+    def test_a_marker_that_is_a_link_does_not_count(self):
+        env = self.environment("l", marked=False)
+        target = self.root / "old-file"
+        target.touch()
+        old(target)
+        (env / ENVIRONMENT_USE_MARK).symlink_to(target)
+        self.assertEqual(self.collect(expired=[env]).kept, {env.name: "unmarked"})
+        self.assertTrue(env.exists())
+
+    def test_a_cache_hit_holding_the_lock_wins_and_nothing_is_removed(self):
+        env = self.environment("a")
+        holder = subprocess.Popen(
+            ["sh", "-c", f"exec 9>>{self.envs}/.gc.lock; flock -s 9; echo held; sleep 5"],
+            stdout=subprocess.PIPE,
+        )
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        assert holder.stdout is not None
+        self.assertEqual(holder.stdout.readline(), b"held\n")
+        with self.assertRaises(InfrastructureError):
+            self.collect(expired=[env], idle=[env])
+        self.assertTrue(env.exists())
+
+    def test_a_cache_hit_renews_the_mark_so_a_later_pass_keeps_it(self):
+        env_id = environment_id(PYPROJECT, LOCK)
+        directory = self.envs / env_id
+        directory.mkdir()
+        (directory / "pyproject.toml").write_bytes(PYPROJECT)
+        (directory / "uv.lock").write_bytes(LOCK)
+        (directory / ENVIRONMENT_USE_MARK).touch()
+        old(directory / ENVIRONMENT_USE_MARK)
+        self.assertEqual(
+            self.backend.stage_environment_bytes(pyproject_toml=PYPROJECT, uv_lock=LOCK),
+            str(directory),
+        )
+        self.assertLess(time.time() - (directory / ENVIRONMENT_USE_MARK).stat().st_mtime, 60)
+        result = self.collect(expired=[directory], idle=[directory])
+        self.assertEqual((result.removed, result.kept), ([], {env_id: "recent"}))
+        self.assertTrue(directory.exists())
+
+    def test_a_cache_miss_marks_the_environment_it_staged(self):
+        staged = self.backend.stage_environment_bytes(pyproject_toml=PYPROJECT, uv_lock=LOCK)
+        self.assertTrue((Path(staged) / ENVIRONMENT_USE_MARK).is_file())
+
+    def test_stale_runtimes_are_removed_and_current_ones_kept(self):
+        old(self.image)
+        current = sorted(self.current_runtimes())
+        stale = "f" * 64
+        env = self.environment("a", aged=False, runtimes=(*current, stale))
+        result = self.collect(idle=[env])
+        self.assertEqual(result.runtimes, [(env.name, stale)])
+        self.assertEqual(sorted(p.name for p in (env / "runtimes").iterdir()), current)
+
+    def test_no_runtime_is_removed_when_the_image_was_replaced_recently(self):
+        env = self.environment("a", aged=False, runtimes=("f" * 64,))
+        result = self.collect(idle=[env])
+        self.assertTrue(result.image_unreadable)
+        self.assertEqual(result.runtimes, [])
+        self.assertTrue((env / "runtimes" / ("f" * 64)).exists())
+
+    def test_no_runtime_is_removed_without_a_readable_image(self):
+        self.image.unlink()
+        env = self.environment("a", aged=False, runtimes=("f" * 64,))
+        self.assertTrue(self.collect(idle=[env]).image_unreadable)
+        self.assertTrue((env / "runtimes" / ("f" * 64)).exists())
+
+    def test_runtimes_of_an_environment_not_idle_are_kept(self):
+        old(self.image)
+        busy = self.environment("busy", aged=False, runtimes=("f" * 64,))
+        self.collect(idle=[])
+        self.assertTrue((busy / "runtimes" / ("f" * 64)).exists())
+
+    def test_listing_shows_environment_directories_only(self):
+        env = self.environment("a")
+        (self.envs / "not-an-id").mkdir()
+        (self.envs / ("a" * 64)).write_bytes(b"a file")
+        (self.envs / ("b" * 64)).symlink_to(env)
+        self.assertEqual(self.backend.environment_ids(), [env.name])
+
+    def test_invalid_arguments_are_refused_before_anything_runs(self):
+        with self.assertRaises(ValueError):
+            self.backend.collect_environments(expired=["../x"], idle=[], days=30)
+        with self.assertRaises(ValueError):
+            self.backend.collect_environments(expired=[], idle=[], days=0)
+
+
+class DiskUsageTests(_Shell):
+    def test_the_fullest_work_file_system_is_reported(self):
+        backend = self.make_backend()
+        used = backend.disk_usage()
+        self.assertTrue(0 <= used <= 100)
+
+    def test_levels(self):
+        thresholds = DiskThresholds(85, 95)
+        self.assertEqual(
+            [disk_level(v, thresholds) for v in (None, 10, 85, 94, 95, 100)],
+            ["unknown", "ok", "high", "high", "critical", "critical"],
+        )
+        with self.assertRaises(ValueError):
+            DiskThresholds(96, 95)
+
+
+class _FakeIndex:
+    def __init__(self, jobs=(), idle=(), expired=()):
+        self.jobs = list(jobs)
+        self.recorded: list[tuple] = []
+        self.disk: list[tuple] = []
+        self.idle, self.expired = set(idle), set(expired)
+
+    def due_inputs(self, platform_id, *, limit, after_archive):
+        return self.jobs[:limit]
+
+    def record_input(self, attempt_id, platform_id, outcome, detail=None):
+        self.recorded.append((attempt_id, outcome, detail))
+        return True
+
+    def collectable_environments(self, platform_id, found, *, days):
+        return self.idle & set(found), self.expired & set(found)
+
+    def record_disk(self, platform_id, level, used):
+        self.disk.append((level, used))
+
+
+class MaintainerTests(unittest.TestCase):
+    """The loop's decisions and signals, without a database or login node."""
+
+    def maintainer(self, index, backend, **kw):
+        return ScratchMaintainer(index, backend, uuid.uuid4(), interval=60, batch=10, **kw)
+
+    def signals(self):
+        return self.assertLogs("nest.signal", logging.INFO)
+
+    def test_each_answer_is_recorded_and_signalled_and_a_failed_try_stays_due(self):
+        jobs = [InputJob(i, EXECUTION, i, None) for i in (1, 2, 3, 4)]
+        answers = iter(["deleted", "missing", "mismatch link", InfrastructureError("unreachable")])
+
+        def delete_input(execution_id, attempt, job_id=None):
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        index = _FakeIndex(jobs)
+        backend = mock.Mock(delete_input=delete_input)
+        with self.signals() as logs:
+            self.assertEqual(self.maintainer(index, backend).delete_due_inputs(), 4)
+        self.assertEqual(
+            index.recorded, [(1, "deleted", None), (2, "missing", None), (3, "refused", "link")]
+        )
+        self.assertEqual(
+            [r.getMessage() for r in logs.records],
+            [
+                "signal input_delete outcome=deleted",
+                "signal input_delete outcome=missing",
+                "signal input_delete outcome=refused",
+                "signal input_delete outcome=retry",
+            ],
+        )
+
+    def test_nothing_runs_unless_enabled(self):
+        backend = mock.Mock()
+        self.maintainer(_FakeIndex([InputJob(1, EXECUTION, 1, None)]), backend).run_once()
+        self.assertEqual(backend.mock_calls, [])
+
+    def test_environment_gc_asks_the_login_node_only_about_idle_environments(self):
+        a, b, c = ("a" * 64, "b" * 64, "c" * 64)
+        backend = mock.Mock()
+        backend.environment_ids.return_value = [a, b, c]
+        backend.collect_environments.return_value = SimpleNamespace(
+            removed=[a], runtimes=[(b, "f" * 64)], kept={}, image_unreadable=False
+        )
+        index = _FakeIndex(idle={a, b}, expired={a})
+        audit = mock.Mock()
+        with self.signals() as logs:
+            removed = self.maintainer(index, backend, env_gc_days=30, audit=audit)
+            self.assertEqual(removed.collect_environments(), 2)
+        backend.collect_environments.assert_called_once_with(expired=[a], idle=[a, b], days=30)
+        self.assertEqual(
+            [r.getMessage() for r in logs.records],
+            ["signal env_gc outcome=removed", "signal env_gc outcome=runtime_removed"],
+        )
+        audit.record.assert_called_once()
+        self.assertEqual(
+            audit.record.call_args.kwargs["details"], {"environments": 1, "runtimes": 1}
+        )
+
+    def test_unknown_or_busy_environments_never_reach_the_login_node(self):
+        backend = mock.Mock()
+        backend.environment_ids.return_value = ["a" * 64]
+        self.assertEqual(
+            self.maintainer(_FakeIndex(), backend, env_gc_days=30).collect_environments(), 0
+        )
+        backend.collect_environments.assert_not_called()
+
+    def test_a_failed_gc_pass_is_signalled_and_runs_at_most_daily(self):
+        backend = mock.Mock()
+        backend.environment_ids.side_effect = InfrastructureError("unreachable")
+        maintainer = self.maintainer(_FakeIndex(), backend, env_gc_days=30)
+        with self.signals() as logs:
+            maintainer.run_once()
+            maintainer.run_once()
+        self.assertEqual([r.getMessage() for r in logs.records], ["signal env_gc outcome=failed"])
+        self.assertEqual(backend.environment_ids.call_count, 1)
+
+    def test_disk_levels_are_recorded_and_signalled(self):
+        backend = mock.Mock()
+        index = _FakeIndex()
+        maintainer = self.maintainer(index, backend, disk=DiskThresholds(85, 95))
+        with self.signals() as logs:
+            for answer in (50, 90, 99, InfrastructureError("unreachable")):
+                backend.disk_usage.side_effect = [answer]
+                maintainer.check_disk()
+        self.assertEqual(
+            index.disk, [("ok", 50), ("high", 90), ("critical", 99), ("unknown", None)]
+        )
+        self.assertEqual(
+            [r.getMessage() for r in logs.records],
+            [f"signal disk level={v}" for v in ("ok", "high", "critical", "unknown")],
+        )
+
+    def test_one_failing_task_does_not_stop_the_others(self):
+        backend = mock.Mock()
+        backend.disk_usage.return_value = 10
+        index = _FakeIndex()
+        index.due_inputs = mock.Mock(side_effect=DatabaseError("down"))
+        maintainer = self.maintainer(
+            index, backend, delete_inputs=True, disk=DiskThresholds(85, 95)
+        )
+        maintainer.run_once()
+        self.assertEqual(index.disk, [("ok", 10)])
+
+
+class SettingsTests(unittest.TestCase):
+    BASE: ClassVar[dict[str, str]] = {
+        "NEST_EXECUTOR": "slurm",
+        "NEST_SLURM_HOST": "login.example.org",
+        "NEST_SLURM_ACCOUNT": "acct",
+        "NEST_SLURM_PARTITION": "dev",
+        "NEST_SLURM_WORKDIR": "/work/nest",
+        "NEST_SLURM_SSH_USER": "nestop",
+        "NEST_SLURM_ALLOWED_HOSTS": "login.example.org",
+        "NEST_ALLOW_PLAINTEXT": "true",
+    }
+
+    def test_everything_is_off_by_default(self):
+        config = load_controller_config(self.BASE)
+        self.assertFalse(config.input_delete_at_terminal)
+        self.assertIsNone(config.env_gc_days)
+        self.assertFalse(config.disk_check)
+
+    def test_each_task_needs_the_registry(self):
+        for name, value in (
+            ("NEST_INPUT_DELETE_AT_TERMINAL", "true"),
+            ("NEST_ENV_GC_DAYS", "30"),
+            ("NEST_DISK_CHECK", "true"),
+        ):
+            with self.subTest(name=name), self.assertRaises(ConfigError) as caught:
+                load_controller_config({**self.BASE, name: value})
+            self.assertIn("NEST_EXECUTION_REGISTRY=required", str(caught.exception))
+
+    def test_invalid_values_are_refused(self):
+        for extra in (
+            {"NEST_ENV_GC_DAYS": "0"},
+            {"NEST_ENV_GC_DAYS": "x"},
+            {"NEST_DISK_HIGH_PERCENT": "96", "NEST_DISK_CRITICAL_PERCENT": "95"},
+            {"NEST_DISK_CRITICAL_PERCENT": "101"},
+            {"NEST_SCRATCH_INTERVAL": "0"},
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ConfigError):
+                load_controller_config({**self.BASE, **extra})
+
+
+class ScratchDatabaseTests(_LogBase):
+    """Against PostgreSQL and the fake login node, through real submissions."""
+
+    def setUp(self):
+        super().setUp()
+        self.index = ScratchIndex(self.db)
+
+    def maintainer(self, **kw) -> ScratchMaintainer:
+        return ScratchMaintainer(
+            self.index,
+            self.admission.backend,
+            self.admission.platform_id,
+            interval=60,
+            batch=50,
+            audit=AuditLog(self.db),
+            **kw,
+        )
+
+    def attempt_dir(self, execution_id, attempt=1) -> Path:
+        return Path(self.backend.attempt_dir(execution_id, attempt))
+
+    def deletions(self):
+        return self.sql("SELECT * FROM attempt_input_deletions ORDER BY attempt_id")
+
+    def submit_env(self, pyproject=PYPROJECT) -> str:
+        request = execution_pb2.ExecuteRequest(payload=payload())
+        request.environment.CopyFrom(
+            execution_pb2.EnvironmentFiles(pyproject_toml=pyproject, uv_lock=LOCK)
+        )
+        status = self.stub.SubmitExecution(
+            request, timeout=30, metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex)
+        )
+        return status.execution_id
+
+    def age_executions(self, days=31) -> None:
+        self.sql("UPDATE executions SET updated_at = now() - make_interval(days => %s)", days)
+
+    # input.pkl ---------------------------------------------------------------
+
+    def test_a_final_attempts_input_is_deleted_once_and_nothing_else(self):
+        execution_id, _ = self.finished()
+        directory = self.attempt_dir(execution_id)
+        self.assertTrue((directory / "input.pkl").exists())
+        others = {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()}
+        others.pop("input.pkl")
+        result = self.result(execution_id)
+        with self.assertLogs("nest.signal", logging.INFO) as logs:
+            self.assertEqual(self.maintainer(delete_inputs=True).delete_due_inputs(), 1)
+        self.assertIn("signal input_delete outcome=deleted", [r.getMessage() for r in logs.records])
+        self.assertFalse((directory / "input.pkl").exists())
+        self.assertEqual(
+            {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()}, others
+        )
+        # The result is unaffected.
+        self.assertEqual(self.result(execution_id).result, result.result)
+        [row] = self.deletions()
+        self.assertEqual((row["outcome"], row["detail"]), ("deleted", None))
+        # Recorded once: never due again.
+        self.assertEqual(self.maintainer(delete_inputs=True).delete_due_inputs(), 0)
+
+    def test_a_live_attempts_input_is_never_touched(self):
+        execution_id, _ = self.held_job("RUNNING")
+        directory = self.attempt_dir(execution_id)
+        self.assertTrue((directory / "input.pkl").exists())
+        self.assertEqual(self.maintainer(delete_inputs=True).delete_due_inputs(), 0)
+        self.assertTrue((directory / "input.pkl").exists())
+        self.assertEqual(self.deletions(), [])
+
+    def test_with_the_archive_on_it_waits_for_the_attempts_archive(self):
+        execution_id, _ = self.finished()
+        directory = self.attempt_dir(execution_id)
+        maintainer = self.maintainer(delete_inputs=True, after_archive=True)
+        self.assertEqual(maintainer.delete_due_inputs(), 0)
+        self.assertTrue((directory / "input.pkl").exists())
+        [attempt] = self.sql("SELECT id, platform_id FROM execution_attempts")
+        self.sql(
+            "INSERT INTO run_archive_jobs (attempt_id, platform_id) VALUES (%s, %s)",
+            attempt["id"],
+            attempt["platform_id"],
+        )
+        self.assertEqual(maintainer.delete_due_inputs(), 0)  # Still pending.
+        self.sql("UPDATE run_archive_jobs SET status = 'archived', archived_at = now()")
+        self.assertEqual(maintainer.delete_due_inputs(), 1)
+        self.assertFalse((directory / "input.pkl").exists())
+
+    def test_a_refusal_is_recorded_and_never_tried_again(self):
+        execution_id, _ = self.finished()
+        path = self.attempt_dir(execution_id) / "input.pkl"
+        path.unlink()
+        path.mkdir()
+        self.assertEqual(self.maintainer(delete_inputs=True).delete_due_inputs(), 1)
+        [row] = self.deletions()
+        self.assertEqual((row["outcome"], row["detail"]), ("refused", "not-a-file"))
+        self.assertTrue(path.is_dir())
+        self.assertEqual(self.maintainer(delete_inputs=True).delete_due_inputs(), 0)
+
+    def test_a_record_is_refused_for_an_attempt_that_is_not_final(self):
+        self.held_job("RUNNING")
+        [attempt] = self.sql("SELECT id, platform_id FROM execution_attempts")
+        self.assertFalse(self.index.record_input(attempt["id"], attempt["platform_id"], "deleted"))
+        self.assertEqual(self.deletions(), [])
+
+    # Environment GC ------------------------------------------------------------
+
+    def test_environments_are_classified_by_their_use(self):
+        done = self.submit_env()
+        self.idle()
+        self.get(done)
+        env_id = environment_id(PYPROJECT, LOCK)
+        unknown = "e" * 64
+        platform = self.admission.platform_id
+        idle, expired = self.index.collectable_environments(platform, [env_id, unknown], days=30)
+        self.assertEqual((idle, expired), ({env_id}, set()))
+        self.age_executions()
+        idle, expired = self.index.collectable_environments(platform, [env_id, unknown], days=30)
+        self.assertEqual((idle, expired), ({env_id}, {env_id}))
+        # A live execution asking for it makes it neither.
+        self.hpc.hold_jobs("RUNNING")
+        live = self.submit_env()
+        self.idle()
+        self.get(live)
+        self.age_executions()
+        self.assertEqual(
+            self.index.collectable_environments(platform, [env_id], days=30), (set(), set())
+        )
+        self.assertTrue(self.index.environment_live(env_id))
+
+    def test_gc_removes_an_expired_environment_and_keeps_a_live_ones(self):
+        done = self.submit_env()
+        self.idle()
+        self.get(done)
+        expired_dir = self.hpc.base / "environments" / environment_id(PYPROJECT, LOCK)
+        self.assertTrue(expired_dir.is_dir())
+        # Built once, then asked for again by an execution that stays running.
+        other = PYPROJECT + b"# other\n"
+        built = self.submit_env(other)
+        self.idle()
+        self.get(built)
+        self.hpc.hold_jobs("RUNNING")
+        live = self.submit_env(other)
+        self.idle()
+        self.get(live)
+        live_dir = self.hpc.base / "environments" / environment_id(other, LOCK)
+        self.assertTrue(live_dir.is_dir())
+        self.age_executions()
+        for directory in (expired_dir, live_dir):
+            old(directory / ENVIRONMENT_USE_MARK)
+        unknown_dir = self.hpc.base / "environments" / ("e" * 64)
+        unknown_dir.mkdir()
+        (unknown_dir / ENVIRONMENT_USE_MARK).touch()
+        old(unknown_dir / ENVIRONMENT_USE_MARK)
+        with self.assertLogs("nest.signal", logging.INFO) as logs:
+            self.assertEqual(self.maintainer(env_gc_days=30).collect_environments(), 1)
+        self.assertIn("signal env_gc outcome=removed", [r.getMessage() for r in logs.records])
+        self.assertFalse(expired_dir.exists())
+        self.assertTrue(live_dir.is_dir())
+        self.assertTrue(unknown_dir.is_dir())
+        [audit] = self.sql(
+            "SELECT outcome, details FROM security_audit_events "
+            "WHERE event = 'environment.collected'"
+        )
+        self.assertEqual(audit["outcome"], "succeeded")
+        self.assertEqual(audit["details"]["environments"], 1)
+
+    # Disk --------------------------------------------------------------------
+
+    def test_a_disk_check_is_recorded_for_the_storage_summary(self):
+        self.maintainer(disk=DiskThresholds(85, 95)).check_disk()
+        summary = self.index.summary(self.admission.platform_id)
+        assert summary.disk is not None
+        self.assertIn(summary.disk.level, ("ok", "high", "critical"))
+        self.assertEqual(summary.input_deletion, {"deleted": 0, "missing": 0, "refused": 0})
+
+
+if __name__ == "__main__":
+    unittest.main()

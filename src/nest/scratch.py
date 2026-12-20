@@ -1,0 +1,275 @@
+"""
+Scratch maintenance of one Platform's cluster storage (#431 Phase 2, PR C).
+
+Three tasks, each off by default, run by one daemon thread per served Platform
+([`scratch.ScratchMaintainer`]):
+
+- **input.pkl deletion** (`NEST_INPUT_DELETE_AT_TERMINAL`; maintainer decision 6
+  on #431): a final attempt's `input.pkl`, which may hold user data and is never
+  archived, is deleted from its own attempt directory. Never a live attempt's,
+  never the result or any other file, and with the run archive on, only after
+  the attempt's archive is no longer pending.
+- **Environment GC** (`NEST_ENV_GC_DAYS`): environments no execution has asked
+  for in that many days, and stale runtimes of environments no live execution
+  uses, are removed. The database decides what may be considered
+  ([`db.scratch.ScratchIndex.collectable_environments`]) and the login node's
+  own use mark, renewed by every cache hit under a shared lock, must agree
+  ([`backends.slurm.SlurmBackend.collect_environments`]). An environment this
+  database does not know, or one without a use mark, is never removed.
+- **Disk reports** (`NEST_DISK_CHECK`): how full the work file systems are,
+  as a level against `NEST_DISK_HIGH_PERCENT` and `NEST_DISK_CRITICAL_PERCENT`.
+
+Each outcome is a bounded `nest.signal` line ([`signals`]) for the monitor
+(#114); environment removals are also audited (`environment.collected`). Nothing
+here holds a path, host or secret in what it records.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from datetime import timedelta
+from typing import TYPE_CHECKING
+from uuid import UUID
+
+from . import signals
+from ._logging import get_logger
+from .db.connection import DatabaseError
+from .errors import InfrastructureError
+
+if TYPE_CHECKING:
+    from .audit import AuditLog
+    from .backends.slurm import SlurmBackend
+    from .db.scratch import ScratchIndex
+
+__all__ = ["DiskThresholds", "ScratchMaintainer", "disk_level"]
+
+logger = get_logger(__name__)
+
+ENV_GC_EVERY = timedelta(days=1)
+"""How often environment GC runs at most."""
+
+
+class DiskThresholds:
+    """`high` and `critical` percentages; `critical` is at least `high`."""
+
+    def __init__(self, high: int, critical: int):
+        if not 1 <= high <= critical <= 100:
+            raise ValueError("Disk thresholds must satisfy 1 <= high <= critical <= 100")
+        self.high = high
+        self.critical = critical
+
+
+def disk_level(used: int | None, thresholds: DiskThresholds) -> str:
+    """`ok`, `high`, `critical`, or `unknown` without a reading."""
+    if used is None:
+        return "unknown"
+    if used >= thresholds.critical:
+        return "critical"
+    if used >= thresholds.high:
+        return "high"
+    return "ok"
+
+
+def _reason(exc: Exception) -> str:
+    """A loggable reason without paths or the database's address."""
+    if isinstance(exc, InfrastructureError):
+        return f"{type(exc).__name__}: {exc.kind}"
+    return type(exc).__name__
+
+
+class ScratchMaintainer:
+    """
+    Runs the enabled scratch tasks for one Platform on a daemon thread. See the
+    module documentation.
+
+    Args:
+        index ([`db.scratch.ScratchIndex`]): Reads and records.
+        backend ([`backends.slurm.SlurmBackend`]): The served Platform's backend.
+        platform_id (`UUID`): The served Platform.
+        interval (`float`): Seconds between passes.
+        batch (`int`): Most input.pkl deletions one pass makes.
+        delete_inputs (`bool`): Delete final attempts' input.pkl.
+        after_archive (`bool`): The run archive is on: wait for each attempt's
+            archive to finish first.
+        env_gc_days (`int | None`): Environment GC's period; `None` is off.
+        disk (`DiskThresholds | None`): Check disk usage; `None` is off.
+        audit ([`audit.AuditLog`], *optional*): Records environment removals.
+    """
+
+    def __init__(
+        self,
+        index: ScratchIndex,
+        backend: SlurmBackend,
+        platform_id: UUID,
+        *,
+        interval: float,
+        batch: int,
+        delete_inputs: bool = False,
+        after_archive: bool = False,
+        env_gc_days: int | None = None,
+        disk: DiskThresholds | None = None,
+        audit: AuditLog | None = None,
+    ):
+        if interval <= 0 or batch < 1 or (env_gc_days is not None and env_gc_days < 1):
+            raise ValueError("interval, batch and env_gc_days must be positive")
+        self.index = index
+        self.backend = backend
+        self.platform_id = platform_id
+        self.interval = interval
+        self.batch = batch
+        self.delete_inputs = delete_inputs
+        self.after_archive = after_archive
+        self.env_gc_days = env_gc_days
+        self.disk = disk
+        self.audit = audit
+        self._last_gc: float | None = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="nest-scratch", daemon=True)
+
+    # input.pkl ---------------------------------------------------------------
+
+    def delete_due_inputs(self) -> int:
+        """
+        Deletes the input.pkl of each due final attempt, or records why not.
+
+        Returns:
+            `int`: How many attempts were due.
+        """
+        jobs = self.index.due_inputs(
+            self.platform_id, limit=self.batch, after_archive=self.after_archive
+        )
+        for job in jobs:
+            try:
+                answer = self.backend.delete_input(
+                    job.execution_id, job.attempt_number, job_id=job.slurm_job_id
+                )
+            except (InfrastructureError, ValueError) as exc:
+                signals.emit("input_delete", outcome="retry")
+                logger.warning(
+                    "input.pkl deletion try failed execution_id=%s attempt=%s reason=%s",
+                    job.execution_id,
+                    job.attempt_number,
+                    _reason(exc),
+                )
+                continue
+            outcome, detail = (
+                ("refused", answer.removeprefix("mismatch "))
+                if answer.startswith("mismatch")
+                else (answer, None)
+            )
+            if self.index.record_input(job.attempt_id, self.platform_id, outcome, detail):
+                signals.emit("input_delete", outcome=outcome)
+                log = logger.error if outcome == "refused" else logger.info
+                log(
+                    "input.pkl %s execution_id=%s attempt=%s%s",
+                    outcome,
+                    job.execution_id,
+                    job.attempt_number,
+                    f" reason={detail}" if detail else "",
+                )
+        return len(jobs)
+
+    # Environment GC ------------------------------------------------------------
+
+    def collect_environments(self) -> int:
+        """
+        Runs one environment GC pass.
+
+        Returns:
+            `int`: How many environments and runtimes were removed.
+        """
+        assert self.env_gc_days is not None
+        found = self.backend.environment_ids()
+        idle, expired = self.index.collectable_environments(
+            self.platform_id, found, days=self.env_gc_days
+        )
+        if not idle:
+            logger.info("Environment GC found=%s idle=0 removed=0", len(found))
+            return 0
+        result = self.backend.collect_environments(
+            expired=sorted(expired), idle=sorted(idle), days=self.env_gc_days
+        )
+        for _ in result.removed:
+            signals.emit("env_gc", outcome="removed")
+        for _ in result.runtimes:
+            signals.emit("env_gc", outcome="runtime_removed")
+        if self.audit is not None and (result.removed or result.runtimes):
+            self.audit.record(
+                "environment.collected",
+                "succeeded",
+                resource_type="platform",
+                resource_id=str(self.platform_id),
+                details={"environments": len(result.removed), "runtimes": len(result.runtimes)},
+            )
+        logger.info(
+            "Environment GC found=%s idle=%s expired=%s removed=%s runtimes_removed=%s "
+            "kept_unmarked=%s kept_recent=%s image=%s",
+            len(found),
+            len(idle),
+            len(expired),
+            len(result.removed),
+            len(result.runtimes),
+            sum(1 for why in result.kept.values() if why == "unmarked"),
+            sum(1 for why in result.kept.values() if why == "recent"),
+            "skipped" if result.image_unreadable else "checked",
+        )
+        return len(result.removed) + len(result.runtimes)
+
+    # Disk --------------------------------------------------------------------
+
+    def check_disk(self) -> str:
+        """Checks the work file systems and records and signals their level."""
+        assert self.disk is not None
+        try:
+            used: int | None = self.backend.disk_usage()
+        except (InfrastructureError, ValueError) as exc:
+            used = None
+            logger.warning("Disk check failed reason=%s", _reason(exc))
+        level = disk_level(used, self.disk)
+        signals.emit("disk", level=level)
+        self.index.record_disk(self.platform_id, level, used)
+        if level in ("high", "critical"):
+            logger.warning("disk_%s: work file system %s%% full", level, used)
+        return level
+
+    # Loop --------------------------------------------------------------------
+
+    def run_once(self) -> None:
+        """One pass of every enabled task; a failing task never stops the others."""
+        if self.disk is not None:
+            self._guarded("Disk check", self.check_disk)
+        if self.delete_inputs:
+            self._guarded("input.pkl deletion", self.delete_due_inputs)
+        now = time.monotonic()
+        if self.env_gc_days is not None and (
+            self._last_gc is None or now - self._last_gc >= ENV_GC_EVERY.total_seconds()
+        ):
+            self._last_gc = now
+            if not self._guarded("Environment GC", self.collect_environments):
+                signals.emit("env_gc", outcome="failed")
+
+    def _guarded(self, what: str, task) -> bool:
+        try:
+            task()
+        except (DatabaseError, InfrastructureError, ValueError) as exc:
+            logger.error("%s pass failed: %s", what, _reason(exc))
+            return False
+        except Exception:
+            # The loop must outlive one bad pass.
+            logger.exception("%s pass failed", what)
+            return False
+        return True
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            self.run_once()
+
+    def start(self) -> ScratchMaintainer:
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=5)

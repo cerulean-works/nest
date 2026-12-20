@@ -457,6 +457,32 @@ class ControllerSignalTests(unittest.TestCase):
         )
         self.assertEqual(counters, {"signal_unparsed": 6})
 
+    def test_storage_signals_are_counted_and_seeded(self):
+        counters = {}
+        monitor.count_controller(
+            [
+                signal("archive outcome=failed"),
+                signal("sweep outcome=refused"),
+                signal("input_delete outcome=deleted"),
+                signal("env_gc outcome=removed"),
+                signal("disk level=critical"),
+                signal("disk level=critical"),
+            ],
+            counters,
+        )
+        metrics = monitor.Metrics()
+        monitor.controller_metrics(counters, metrics)
+        samples = parse_textfile(metrics.render())
+        self.assertEqual(value(samples, "nest_run_archive_total", outcome="failed"), 1)
+        self.assertEqual(value(samples, "nest_run_archive_total", outcome="refused"), 0)
+        self.assertEqual(value(samples, "nest_run_sweep_total", outcome="refused"), 1)
+        self.assertEqual(value(samples, "nest_input_deletions_total", outcome="deleted"), 1)
+        self.assertEqual(value(samples, "nest_input_deletions_total", outcome="refused"), 0)
+        self.assertEqual(value(samples, "nest_env_gc_total", outcome="removed"), 1)
+        self.assertEqual(value(samples, "nest_env_gc_total", outcome="failed"), 0)
+        self.assertEqual(value(samples, "nest_disk_checks_total", level="critical"), 2)
+        self.assertEqual(value(samples, "nest_disk_checks_total", level="high"), 0)
+
     def test_every_failure_series_is_written_before_its_first_failure(self):
         metrics = monitor.Metrics()
         monitor.controller_metrics({}, metrics)
@@ -1583,6 +1609,66 @@ def pilot_cases():
                 _series(builds, "0x40", outcome="failed", side="operator"),
             ],
             [_alert("NestEnvBuildOperatorFailure", "12m", False)],
+        ),
+        _test(
+            _twice(
+                [
+                    _series("nest_run_archive_total", "0x10 1x30", outcome="failed"),
+                    _series("nest_run_archive_total", "0x40", outcome="refused"),
+                ]
+            ),
+            [_alert("NestRunArchiveFailed", "12m", True)],
+            [_grafana_query("NestRunArchiveFailed", "12m", 1)],
+        ),
+        # Retries and successes are normal.
+        _test(
+            [
+                _series("nest_run_archive_total", "0+1x40", outcome="archived"),
+                _series("nest_run_archive_total", "0+1x40", outcome="retry"),
+                _series("nest_run_archive_total", "0x40", outcome="failed"),
+                _series("nest_run_archive_total", "0x40", outcome="refused"),
+            ],
+            [_alert("NestRunArchiveFailed", "20m", False)],
+        ),
+        _test(
+            [
+                _series("nest_run_sweep_total", "0x40", outcome="refused"),
+                _series("nest_input_deletions_total", "0x10 1x30", outcome="refused"),
+            ],
+            [_alert("NestScratchRefused", "12m", True)],
+        ),
+        _test(
+            [
+                _series("nest_run_sweep_total", "0+1x40", outcome="swept"),
+                _series("nest_run_sweep_total", "0x40", outcome="refused"),
+                _series("nest_input_deletions_total", "0+1x40", outcome="deleted"),
+                _series("nest_input_deletions_total", "0x40", outcome="refused"),
+            ],
+            [_alert("NestScratchRefused", "20m", False)],
+        ),
+        _test(
+            [_series("nest_env_gc_total", "0x10 1x30", outcome="failed")],
+            [_alert("NestEnvGcFailed", "12m", True)],
+        ),
+        _test(
+            [
+                _series("nest_disk_checks_total", "0x10 1x30", level="high"),
+                _series("nest_disk_checks_total", "0x40", level="critical"),
+            ],
+            [
+                _alert("NestDiskHigh", "12m", True),
+                _alert("NestDiskCritical", "12m", False),
+            ],
+        ),
+        _test(
+            [
+                _series("nest_disk_checks_total", "0+1x40", level="ok"),
+                _series("nest_disk_checks_total", "0x10 1x30", level="critical"),
+            ],
+            [
+                _alert("NestDiskHigh", "12m", True),
+                _alert("NestDiskCritical", "12m", True),
+            ],
         ),
         _test(
             [_series("nest_controller_signal_unparsed_total", "0x10 1x30")],

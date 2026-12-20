@@ -175,6 +175,15 @@ SETTINGS: tuple[FileKey, ...] = (
         ("retention_days", "NEST_RETENTION_DAYS", "integer"),
     ),
     *_keys(
+        "scratch",
+        ("input_delete_at_terminal", "NEST_INPUT_DELETE_AT_TERMINAL", "boolean"),
+        ("env_gc_days", "NEST_ENV_GC_DAYS", "integer"),
+        ("disk_check", "NEST_DISK_CHECK", "boolean"),
+        ("disk_high_percent", "NEST_DISK_HIGH_PERCENT", "integer"),
+        ("disk_critical_percent", "NEST_DISK_CRITICAL_PERCENT", "integer"),
+        ("interval", "NEST_SCRATCH_INTERVAL", "number"),
+    ),
+    *_keys(
         "archive.s3",
         ("bucket", "NEST_ARCHIVE_S3_BUCKET"),
         ("region", "NEST_ARCHIVE_S3_REGION"),

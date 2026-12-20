@@ -75,6 +75,9 @@ OPERATOR_SIGN_IN_FAILURES = 3
 SIGN_IN_RATIO_WINDOW = "1h"
 SIGN_IN_FAILED_RATIO = 0.5
 MIN_SIGN_INS = 6
+STORAGE_WINDOW = "1h"
+ENV_GC_WINDOW = "26h"  # environment GC runs at most daily
+DISK_WINDOW = "30m"  # a disk check every scratch pass (10 min by default)
 REMOTE_CALL_WINDOW = "1h"
 REMOTE_CALL_PLATFORM_RATIO = 0.25
 MIN_REMOTE_CALLS = 4
@@ -196,6 +199,59 @@ RULES = (
         "status (no apptainer on the build node). Members were told to contact the "
         "operator; the admin build log names the node.",
         "environment-builds",
+    ),
+    Rule(
+        "NestRunArchiveFailed",
+        f'sum(increase(nest_run_archive_total{{outcome=~"failed|refused"}}[{STORAGE_WINDOW}])) > 0',
+        "0m",
+        "warning",
+        "A run was not archived",
+        "The run archive stopped retrying a run (archive_failed) or refused it for its "
+        "logs' provenance (archive_refused). Its cluster files are kept; the Controller "
+        "log names the run.",
+        "storage-signals",
+    ),
+    Rule(
+        "NestScratchRefused",
+        f'sum(increase(nest_run_sweep_total{{outcome="refused"}}[{STORAGE_WINDOW}])) '
+        f'+ sum(increase(nest_input_deletions_total{{outcome="refused"}}[{STORAGE_WINDOW}])) '
+        "> 0",
+        "0m",
+        "warning",
+        "The sweep or input.pkl deletion refused a run's files",
+        "A cluster copy did not match its archive (sweep_refused), or something other "
+        "than a plain file had the name input.pkl. Nothing more of that run is deleted; "
+        "an operator should look at its directory.",
+        "storage-signals",
+    ),
+    Rule(
+        "NestEnvGcFailed",
+        f'sum(increase(nest_env_gc_total{{outcome="failed"}}[{ENV_GC_WINDOW}])) > 0',
+        "0m",
+        "warning",
+        "An environment GC pass failed",
+        "The daily environment GC pass did not finish (the login node, the lock or the "
+        "database). Nothing more was removed; unused environments keep their space.",
+        "storage-signals",
+    ),
+    Rule(
+        "NestDiskHigh",
+        f'sum(increase(nest_disk_checks_total{{level=~"high|critical"}}[{DISK_WINDOW}])) > 0',
+        "0m",
+        "warning",
+        "A work file system is filling up",
+        "A disk check found a work file system at least NEST_DISK_HIGH_PERCENT full.",
+        "storage-signals",
+    ),
+    Rule(
+        "NestDiskCritical",
+        f'sum(increase(nest_disk_checks_total{{level="critical"}}[{DISK_WINDOW}])) > 0',
+        "0m",
+        "critical",
+        "A work file system is nearly full",
+        "A disk check found a work file system at least NEST_DISK_CRITICAL_PERCENT full: "
+        "new runs may fail to stage. Free space or enable environment GC.",
+        "storage-signals",
     ),
     Rule(
         "NestControllerSignalUnparsed",
@@ -539,6 +595,23 @@ PANELS = (
         "Environment builds by outcome and side (6 h)",
         "sum by (outcome, side) (increase(nest_env_builds_total[6h]))",
         "{{outcome}} {{side}}",
+    ),
+    Panel(
+        "Run archive, sweep and input.pkl outcomes (6 h)",
+        " or ".join(
+            f'label_replace(sum by (outcome) (increase({metric}[6h])), "task", "{task}", "", "")'
+            for task, metric in (
+                ("archive", "nest_run_archive_total"),
+                ("sweep", "nest_run_sweep_total"),
+                ("input", "nest_input_deletions_total"),
+            )
+        ),
+        "{{task}} {{outcome}}",
+    ),
+    Panel(
+        "Disk checks by level (1 h)",
+        "sum by (level) (increase(nest_disk_checks_total[1h]))",
+        "{{level}}",
     ),
     Panel(
         "Gateway requests per minute by code",

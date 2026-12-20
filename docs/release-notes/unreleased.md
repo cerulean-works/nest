@@ -121,6 +121,25 @@
   (`NEST_PLATFORM_<ID>_WORKDIR`) is now checked at startup for the characters an
   `sbatch --output` path allows. Database migration `0048_run_archive_sweep`
   adds the sweep's outcome to `run_archive_jobs`.
+- **Scratch maintenance and storage reporting, Phase 2 (#431).** Three
+  Controller tasks, each off by default and needing the Execution Registry:
+  `NEST_INPUT_DELETE_AT_TERMINAL=true` deletes each final attempt's
+  `input.pkl` (only that file, only in the attempt's own directory, never a
+  live attempt's; after its archive when the archive is on);
+  `NEST_ENV_GC_DAYS` removes environments unused for that many days and stale
+  runtimes, only when the database knows the environment, no live execution
+  asks for it, and its use mark on the login node (renewed by every cache hit
+  under a shared lock) is as old; `NEST_DISK_CHECK` reports how full the work
+  file systems are against `NEST_DISK_HIGH_PERCENT` and
+  `NEST_DISK_CRITICAL_PERCENT`. The run archive, the sweep and these tasks now
+  write bounded `nest.signal` lines that `scripts/nest-monitor.py` counts
+  (`nest_run_archive_total`, `nest_run_sweep_total`,
+  `nest_input_deletions_total`, `nest_env_gc_total`, `nest_disk_checks_total`),
+  and `GET /api/admin/platforms/<platform>/storage` gives platform
+  administrators the counts and the latest disk level. Cache hits now renew
+  `environments/<id>/.last-used`. Database migration
+  `0049_scratch_maintenance` adds `attempt_input_deletions` and
+  `platform_disk_reports`.
 
 ## Platforms
 

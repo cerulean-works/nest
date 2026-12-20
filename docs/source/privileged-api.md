@@ -62,6 +62,7 @@ credential.
 | `POST` | `/api/admin/projects/<id>/accounts/unlink` | `platform`, `account`, `reason` | `{"changed": true}` |
 | `GET` | `/api/admin/platforms` | | Every Platform, including disabled ones |
 | `GET` | `/api/admin/platforms/<platform>/accounts` | | Its registered Slurm accounts |
+| `GET` | `/api/admin/platforms/<platform>/storage` | | Its run storage health, counts only: `archive` (`pending`, `archived`, `failed`, `refused`), `sweep` (`swept`, `refused`), `input_deletion` (`deleted`, `missing`, `refused`) and `disk` (`level`, `used_percent`, `checked_at`; `null` before the first check). See [Scratch maintenance](console-executions#for-operators-scratch-maintenance) |
 | `GET` | `/api/admin/provider-approvals` | `provider`, `project_id`, `status`, `limit`, `after` | `{"provider_approvals": [...], "next_after"}` |
 | `POST` | `/api/admin/provider-approvals/approve`, `/revoke` | `provider`, `project_id`, `reason` | `{"changed": bool, "policy"}` |
 | `GET` | `/api/admin/provider-policy` | | `{"source", "provider", "approvals_effective"}` |

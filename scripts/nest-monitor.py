@@ -543,6 +543,11 @@ SIGNALS = {
         "cause": ("none", "application", "environment_build", "platform"),
     },
     "env_build": {"outcome": ("succeeded", "failed"), "side": ("none", "operator", "user")},
+    "archive": {"outcome": ("archived", "retry", "failed", "refused")},
+    "sweep": {"outcome": ("swept", "refused", "retry")},
+    "input_delete": {"outcome": ("deleted", "missing", "refused", "retry")},
+    "env_gc": {"outcome": ("removed", "runtime_removed", "failed")},
+    "disk": {"level": ("ok", "high", "critical", "unknown")},
 }
 SIGNAL_METRICS = {
     "sign_in": (
@@ -564,6 +569,26 @@ SIGNAL_METRICS = {
     "env_build": (
         "nest_env_builds_total",
         "Environment builds that reached a final state, by outcome and side (operator, user).",
+    ),
+    "archive": (
+        "nest_run_archive_total",
+        "Run archive tries per attempt, by outcome (failed and refused need an operator).",
+    ),
+    "sweep": (
+        "nest_run_sweep_total",
+        "Verified sweep tries per attempt, by outcome (refused needs an operator).",
+    ),
+    "input_delete": (
+        "nest_input_deletions_total",
+        "input.pkl deletions of final attempts, by outcome (refused needs an operator).",
+    ),
+    "env_gc": (
+        "nest_env_gc_total",
+        "Environments and stale runtimes removed by environment GC, and failed passes.",
+    ),
+    "disk": (
+        "nest_disk_checks_total",
+        "Disk checks of the work file systems, by the fullest one's level.",
     ),
 }
 FAILED_OUTCOMES = ("failed",)
