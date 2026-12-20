@@ -856,12 +856,14 @@ class SweepTests(_ArchiveBase):
     def test_a_failed_archive_is_never_swept_regardless_of_age(self):
         execution_id, done = self.archived(chatty())
         files = self.files(execution_id, done)
+        before = self.present(files)
+        self.assertLessEqual({"output", "worker", "result"}, before)
         self.sql(
             "UPDATE run_archive_jobs SET status = 'failed', archived_at = NULL, last_error = 'test'"
         )
         self.age(days=3650)
         self.assertEqual(self.sweeper(days=1).sweep(), 0)
-        self.assertTrue(all(path.exists() for path in files.values()))
+        self.assertEqual(self.present(files), before)
 
     def test_a_truncated_stream_keeps_its_cluster_file(self):
         execution_id, done = self.archived(chatty())
