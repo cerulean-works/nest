@@ -178,14 +178,18 @@ def test_approved_plan_runs_reconciles_and_reports_on_fake_hpc(tmp_path, hpc):
     # One job at a time, with the plan's allocation on the command line and never
     # --exclusive; the scripts that ran are the planned ones.
     calls = hpc.calls("sbatch")
-    assert [c["script"] for c in calls] == ["job-0.sbatch", "job-1.sbatch"]
+    assert [c["script"] for c in calls] == [None, None]  # the script goes on stdin
     for index, call in enumerate(calls):
         assert call["flags"] == ["--parsable", *bench.sbatch_options(plan, index)]
+        assert "--no-requeue" in call["flags"]
         assert not any(flag.startswith("--exclusive") for flag in call["flags"])
         assert call["cwd"] == str(plan_dir)
+        spooled = (hpc.state / f"job-{call['job_id']}.sbatch").read_text()
+        assert spooled == bench.render_job(plan, index)
 
     done = reconcile(hpc, plan_dir, approval_path)
     assert done.returncode == 0, done.stderr
+    assert all("--duplicates" in c["argv"] for c in hpc.calls("sacct"))
     accounting = json.loads((plan_dir / "accounting.json").read_text())
     assert accounting["reconciled"] is True, accounting["problems"]
     assert [j["alloc_tres"] for j in accounting["jobs"]] == ["cpu=4,mem=8G,node=1,gres/gpu=2"] * 2
@@ -303,9 +307,16 @@ def test_check_approval_binds_platform_and_budget(field, value, message):
 
 def test_approval_needs_a_real_candidate_and_a_sane_window():
     plan = plan_of(matrix(candidate={"nest_commit": "a" * 40}))
-    with pytest.raises(bench.BenchError, match="no candidate runtime_image"):
+    with pytest.raises(bench.BenchError, match="no candidate runtime_image or environment_lock"):
         bench.build_approval(
             plan, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
+        )
+    no_lock = plan_of(
+        matrix(candidate={k: v for k, v in CANDIDATE.items() if k != "environment_lock"})
+    )
+    with pytest.raises(bench.BenchError, match="no candidate environment_lock"):
+        bench.build_approval(
+            no_lock, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
         )
     with pytest.raises(bench.BenchError, match="must be after"):
         bench.build_approval(plan_of(), approver="operator", approved_at=now(), expires_at=now())
@@ -347,11 +358,120 @@ def test_an_edited_job_script_or_harness_is_refused(tmp_path, hpc):
     assert hpc.calls("sbatch") == []
 
 
+def test_files_edited_after_the_check_never_run_under_the_approval(tmp_path, hpc, monkeypatch):
+    """The script sbatch spools is rendered from the verified plan, and the job checks
+    the harness and plan.json before any step, however long after the check it runs."""
+    plan_dir, plan = planned(tmp_path)
+    _, approval = approve(tmp_path, plan_dir)
+    for name, value in hpc.controller_settings().items():
+        monkeypatch.setenv(name, value)
+    calls = []
+
+    def clock():
+        calls.append(None)
+        if len(calls) == 3:  # after job 0 ran, before job 1 is submitted
+            (plan_dir / "job-1.sbatch").write_text("#!/bin/bash\n#SBATCH --exclusive\nexit 0\n")
+            with open(plan_dir / "nest_bench.py", "a") as harness_copy:
+                harness_copy.write("\n# edited\n")
+        return now()
+
+    ledger = bench.submit_plan(plan_dir, approval, approval["digest"], poll_seconds=0.01, now=clock)
+    assert [e["state"] for e in ledger["entries"]] == ["COMPLETED", "FAILED"]
+    assert "ended FAILED" in ledger["stopped"]
+    second = ledger["entries"][1]["job_id"]
+    assert (hpc.state / f"job-{second}.sbatch").read_text() == bench.render_job(plan, 1)
+    assert "the plan directory changed after planning" in hpc.job_output(second)
+    assert not (plan_dir / "results" / str(second) / "steps.txt").exists()
+
+
+def test_a_hand_made_plan_is_revalidated_before_approval_and_submission(tmp_path, hpc):
+    plan_dir, plan = planned(tmp_path)
+    forged = {k: v for k, v in plan.items() if k != "digest"}
+    forged["name"] = "x\n#SBATCH --exclusive"
+    forged["digest"] = bench.digest(forged)
+    (plan_dir / "plan.json").write_text(json.dumps(forged))
+    done = harness(
+        "approve",
+        "--plan",
+        plan_dir / "plan.json",
+        "--approver",
+        "operator",
+        "--expires",
+        bench.format_time(now() + timedelta(days=1)),
+        "--out",
+        tmp_path / "approval.json",
+    )
+    assert done.returncode == 2 and "lowercase name" in done.stderr
+    approval = bench.build_approval(
+        forged, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
+    )
+    (tmp_path / "forged-approval.json").write_text(json.dumps(approval))
+    done = submit(hpc, plan_dir, tmp_path / "forged-approval.json", approval["digest"])
+    assert done.returncode == 2 and "lowercase name" in done.stderr
+    assert hpc.calls("sbatch") == []
+
+
+def test_reconcile_ignores_an_older_job_under_a_reused_id_and_needs_epoch_times():
+    plan = plan_of()
+    approval = bench.build_approval(
+        plan, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
+    )
+    submitted_at = now() + timedelta(minutes=5)
+    ledger = {
+        "schema": bench.SUBMISSIONS_SCHEMA,
+        "plan": plan["digest"],
+        "approval": approval["digest"],
+        "entries": [
+            {
+                "index": i,
+                "job_id": 100 + i,
+                "submitted_at": bench.format_time(submitted_at),
+                "argv": [],
+                "state": "COMPLETED",
+            }
+            for i in range(2)
+        ],
+        "stopped": None,
+        "finished": True,
+    }
+
+    def row(job, submit):
+        return {
+            "JobIDRaw": str(job),
+            "Submit": submit,
+            "State": "COMPLETED",
+            "ExitCode": "0:0",
+            "ElapsedRaw": "60",
+            "Account": "bench-account",
+            "Partition": "gpu-partition",
+            "QOS": "normal",
+            "AllocTRES": "cpu=4,mem=8G,node=1,gres/gpu=2",
+            "NodeList": "node1",
+        }
+
+    epoch = str(int(submitted_at.timestamp()))
+    old = str(int((submitted_at - timedelta(days=30)).timestamp()))
+    rows = [row(100, old), row(100, epoch), row(101, epoch)]
+    accounting = bench.reconcile_accounting(plan, approval, ledger, rows)
+    assert accounting["reconciled"] is True, accounting["problems"]
+    assert [j["records"] for j in accounting["jobs"]] == [1, 1]
+    iso = [row(100, epoch), row(101, "2026-01-01T00:00:00")]
+    accounting = bench.reconcile_accounting(plan, approval, ledger, iso)
+    assert any("epoch seconds" in p for p in accounting["problems"])
+
+
 def test_a_plan_directory_is_submitted_at_most_once(tmp_path, hpc):
     plan_dir, _ = planned(tmp_path)
     approval_path, approval = approve(tmp_path, plan_dir)
     assert submit(hpc, plan_dir, approval_path, approval["digest"]).returncode == 0
     done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 2 and "already submitted" in done.stderr
+    assert len(hpc.calls("sbatch")) == 2
+    # The ledger is created exclusively, so a concurrent run that finds it fails too.
+    other_dir, _ = planned(tmp_path / "other")
+    other_path, other = approve(tmp_path, other_dir, name="other.json")
+    (other_dir / "submissions.json").write_text("")
+    done = submit(hpc, other_dir, other_path, other["digest"])
     assert done.returncode == 2 and "already submitted" in done.stderr
     assert len(hpc.calls("sbatch")) == 2
 

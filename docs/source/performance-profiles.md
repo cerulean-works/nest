@@ -110,6 +110,8 @@ any `sbatch`:
 - At most 4 nodes per job (`allocation.nodes`).
 - No `--exclusive`. A matrix that sets `allocation.exclusive` is refused, and
   `submit` refuses a job script that differs from the planned one.
+- No requeue. Every job is submitted with `--no-requeue`, so Slurm never reruns
+  a preempted or failed benchmark job on its own.
 - An explicit total GPU-hour cap, `budget.max_gpu_hours`. The plan's worst case,
   where every job holds its whole time limit, must fit under it.
 
@@ -117,22 +119,34 @@ any `sbatch`:
 `--approval-digest` given in the GO, the record is unedited, it names this plan's
 digest, Platform and exact budget, the time now is inside its validity window
 (checked again before each job), the plan is not for a synthetic profile and it
-names a candidate Nest commit and runtime image. It also refuses a plan directory
-whose harness copy or job scripts differ from the plan, or that already has a
-`submissions.json`. A plan is submitted at most once.
+names a candidate Nest commit, runtime image and environment lock. `approve`,
+`submit` and `reconcile` also re-validate every field of `plan.json` by
+rebuilding it from its own fields and `profile.json`, so a hand-made plan with a
+self-consistent digest is refused. `submit` refuses a plan directory whose harness
+copy or job scripts differ from the plan, or that already has a
+`submissions.json` (created exclusively, so two concurrent runs cannot both
+submit). A plan is submitted at most once.
 
 **Submission.** One job at a time: `submit` passes the plan's allocation to
 `sbatch` as options (the same as the script's `#SBATCH` lines, so `sacct`'s
-`SubmitLine` shows it), records the job before and after `sbatch`, and polls
+`SubmitLine` shows it) and the batch script on standard input, rendered from the
+verified plan rather than read from disk, so what Slurm runs is the approved
+script even if a file changes while an earlier job runs. Before its first step,
+each job checks the SHA-256 of the plan directory's `nest_bench.py` and
+`plan.json` and exits if either changed. `submit` records the job before and
+after `sbatch`, and polls
 `sacct` at `--poll-seconds` (default 60) until the job ends, for at most
 `--max-wait-hours` (default 48). It stops at the first `sbatch` failure, missing
 job ID, job that does not end `COMPLETED`, or job whose state is still unknown
 when the wait runs out. It never retries, resubmits or cancels. A job still
 running when the wait runs out is left alone; check it with `squeue` and `sacct`.
 
-**Reconciliation.** `reconcile` queries `sacct -X` for every submitted job. A job
-is reconciled only when it has exactly one accounting record (a requeue adds
-one), ended `COMPLETED`, ran under the planned account, partition and QoS,
+**Reconciliation.** `reconcile` queries `sacct -X --duplicates` for every
+submitted job (without `--duplicates`, `sacct` shows only the latest run under a
+job ID and hides requeued runs), with times in epoch seconds. Records submitted
+more than five minutes before the job's ledger time belong to an earlier job with
+a reused ID and are ignored. A job is reconciled only when it has exactly one
+accounting record (a requeue adds one), ended `COMPLETED`, ran under the planned account, partition and QoS,
 `AllocTRES` shows the planned node count and GPUs and at least the planned CPUs,
 and `ElapsedRaw` is within the time limit. The run is unreconciled if a planned
 job was never submitted, a submission's outcome is unknown, a job was submitted

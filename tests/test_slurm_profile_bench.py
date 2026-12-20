@@ -479,6 +479,7 @@ def sacct_row(plan, job, **changes):
     cpus = nodes * allocation["tasks_per_node"] * allocation["cpus_per_task"]
     row = {
         "JobIDRaw": str(job),
+        "Submit": str(int((APPROVED_AT + timedelta(hours=1)).timestamp())),
         "State": "COMPLETED",
         "ExitCode": "0:0",
         "ElapsedRaw": "60",

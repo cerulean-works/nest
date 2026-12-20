@@ -15,7 +15,9 @@ then run unmodified:
   leaves a job out, as while slurmdbd lags; `FakeHpc.requeue` adds an earlier
   `REQUEUED` run and gives the final run a new `Submit`.
   `FakeHpc.accounting_from_request` makes `AllocTRES` follow the job's request
-  (nodes, tasks, CPUs, GPUs and memory) as Slurm records it, and
+  (nodes, tasks, CPUs, GPUs and memory) as Slurm records it, and lists a requeued
+  job's earlier runs only with `-D`/`--duplicates`, as real `sacct` does;
+  `SLURM_TIME_FORMAT=%s` prints times as epoch seconds;
   `FakeHpc.set_accounting` overrides any field of one job's allocation record.
 - `sbatch` emulates the node's GPU allocation: `--gpus-per-node` (typed or not), or the script's
   `#SBATCH --gpus-per-node` default, sets `SLURM_GPUS_ON_NODE`, `SLURM_JOB_GPUS`,
@@ -331,7 +333,8 @@ if args and args[0].startswith("--fake-run="):
 flags = []
 while args and args[0].startswith("--"):
     flags.append(args.pop(0))
-script, script_args = args[0], args[1:]
+# Without a script argument, sbatch reads the batch script from stdin, as Slurm does.
+script, script_args = (args[0], args[1:]) if args else (None, [])
 # Concurrent sbatch calls must each get a distinct job ID, as from Slurm.
 with open(STATE / "next-job-id", "a+") as counter:
     fcntl.flock(counter, fcntl.LOCK_EX)
@@ -345,7 +348,7 @@ hold = STATE / "hold-state"
 options = dict(flag[2:].split("=", 1) for flag in flags if "=" in flag)
 hold_reason = STATE / "hold-reason"
 spool = STATE / f"job-{job_id}.sbatch"
-spool.write_bytes(Path(script).read_bytes())
+spool.write_bytes(Path(script).read_bytes() if script else sys.stdin.buffer.read())
 info = {
     "partition": options.get("partition", ""),
     "account": options.get("account", ""),
@@ -355,9 +358,9 @@ info = {
     "reason": hold_reason.read_text() if hold_reason.exists() else "None",
     "gpus": options.get("gpus-per-node", "0"),
     # squeue's %o: the batch script's path.
-    "command": os.path.abspath(script),
+    "command": os.path.abspath(script) if script else "",
     # sacct's SubmitLine: the command line, words joined by single spaces.
-    "submit_line": " ".join(["sbatch", *flags, script, *script_args]),
+    "submit_line": " ".join(["sbatch", *flags, *([script] if script else []), *script_args]),
     "comment": options.get("comment", ""),
     "options": options,
     "args": script_args,
@@ -367,7 +370,7 @@ info = {
 (STATE / f"job-{job_id}.json").write_text(json.dumps(info))
 if hold.exists():
     state_file(job_id).write_text(hold.read_text())
-elif Path(script).name.startswith("pending"):
+elif script and Path(script).name.startswith("pending"):
     state_file(job_id).write_text("PENDING")
 else:
     run(job_id, info)
@@ -506,8 +509,23 @@ for job_id in job_flag(sys.argv[1:]).split(","):
     override = STATE / f"job-{job_id}.sacct.json"
     if override.exists():
         fields.update(json.loads(override.read_text()))
+    def formatted(record):
+        # sacct formats its times with SLURM_TIME_FORMAT; `%s` is epoch seconds.
+        if os.environ.get("SLURM_TIME_FORMAT") == "%s":
+            record = dict(record)
+            for name in ("Submit", "Start", "End"):
+                if record[name] != "Unknown":
+                    record[name] = str(int(datetime.datetime.strptime(
+                        record[name], "%Y-%m-%dT%H:%M:%S"
+                    ).replace(tzinfo=datetime.UTC).timestamp()))
+        return "|".join(record[field] for field in fmt.split(","))
     requeued = STATE / f"job-{job_id}.requeued"
-    if requeued.exists():
+    # Real sacct lists a requeued job's earlier runs only with -D/--duplicates. In
+    # FakeHpc.accounting_from_request mode the shim does the same; otherwise it lists
+    # them always, as earlier tests expect.
+    realistic = (STATE / "tres-from-request").exists()
+    duplicates = "-D" in sys.argv[1:] or "--duplicates" in sys.argv[1:]
+    if requeued.exists() and (duplicates or not realistic):
         # An earlier run Slurm requeued (FakeHpc.requeue): its own record, ended
         # when the final run's Submit was set.
         earlier_state, seconds = requeued.read_text().split()
@@ -520,17 +538,17 @@ for job_id in job_flag(sys.argv[1:]).split(","):
             "End": (submitted + ran_for).strftime("%Y-%m-%dT%H:%M:%S"),
             "NodeList": "fake-node2",
         }
-        print("|".join(earlier[field] for field in fmt.split(",")))
+        print(formatted(earlier))
         resubmitted = submitted + ran_for
         fields["Submit"] = resubmitted.strftime("%Y-%m-%dT%H:%M:%S")
         fields["Start"] = (resubmitted + started).strftime("%Y-%m-%dT%H:%M:%S")
         if final:
             fields["End"] = (resubmitted + started + ran).strftime("%Y-%m-%dT%H:%M:%S")
-    print("|".join(fields[field] for field in fmt.split(",")))
+    print(formatted(fields))
     if not allocations_only:
         step = {**fields, "JobID": f"{job_id}.batch", "JobIDRaw": f"{job_id}.batch",
                 "MaxRSS": "2048K", "AllocTRES": "cpu=1,mem=1G,node=1"}
-        print("|".join(step[field] for field in fmt.split(",")))
+        print(formatted(step))
 """,
     "scancel": """
 job_id = sys.argv[1]
@@ -1261,8 +1279,9 @@ class FakeHpc:
         )
 
     def accounting_from_request(self) -> None:
-        """Makes `sacct` report each job's `AllocTRES` from its request, as Slurm does:
-        CPUs for every task, the memory per node, the node count and every GPU."""
+        """Makes `sacct` report accounting as Slurm does: each job's `AllocTRES` from
+        its request (CPUs for every task, the memory per node, the node count and every
+        GPU), and a requeued job's earlier runs only with `-D`/`--duplicates`."""
         (self.state / "tres-from-request").write_text("")
 
     def set_accounting(self, job_id: int, **fields: str) -> None:
