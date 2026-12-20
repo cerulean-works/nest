@@ -101,6 +101,26 @@
   land, and `local` always needs it. Database migration
   `0047_attempt_log_paths` adds `execution_attempts.worker_log_in_attempt` and
   `build_log_in_attempt` (both `false` for existing attempts).
+- **S3 backend and verified sweep, Phase 2 (#431).** `NEST_ARCHIVE_BACKEND=s3`
+  archives into an S3-compatible bucket (`NEST_ARCHIVE_S3_BUCKET`, `_REGION`,
+  `_ENDPOINT`, `_PATH_STYLE`, `_PREFIX`, `_ACCESS_KEY_ID` and
+  `_SECRET_ACCESS_KEY[_FILE]`). It needs the new optional `s3` extra
+  (`cerulean-nest[s3]`, boto3), which the Controller image installs; nothing
+  imports it otherwise. Each object is sent with its sha256 and
+  `If-None-Match: *`, then verified by reading it back. `s3` starts without
+  `NEST_ARCHIVE_ALLOW_UNSAFE`; `local` still needs it. The verified sweep
+  (`NEST_ARCHIVE_SWEEP`, off by default) deletes a run's cluster copies of
+  files the archive holds whole, `NEST_RETENTION_DAYS` after the run ended and
+  was archived, only once the archived bytes and the cluster file both match
+  the recorded size and sha256; any mismatch keeps the run's remaining files
+  for good. It is not yet safe to enable: a Controller with the sweep on
+  refuses to start unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development
+  and test only) until its enablement gates, listed in the run archive
+  documentation, are resolved. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
+  sweep and has no effect without it. `NEST_SLURM_WORKDIR`
+  (`NEST_PLATFORM_<ID>_WORKDIR`) is now checked at startup for the characters an
+  `sbatch --output` path allows. Database migration `0048_run_archive_sweep`
+  adds the sweep's outcome to `run_archive_jobs`.
 
 ## Platforms
 

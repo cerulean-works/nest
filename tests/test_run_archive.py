@@ -26,7 +26,15 @@ from test_execution_logs import _LogBase, chatty, say
 from test_registry_admission import browser
 
 from nest import _logging
-from nest.archive import ArchiveError, ArchiveReader, LocalArchiveStore, RunArchiver, make_excerpt
+from nest.archive import (
+    ArchiveError,
+    ArchiveReader,
+    LocalArchiveStore,
+    RunArchiver,
+    RunSweeper,
+    make_excerpt,
+)
+from nest.audit import AuditLog
 from nest.auth.executions_api import ExecutionConsole
 from nest.authz import AccessDeniedError, Principal
 from nest.db.archive import ArchiveConflict, ArchivedObject, ArchiveIndex, LeaseLost
@@ -743,3 +751,272 @@ class FallbackReadTests(_ArchiveBase):
                 execution_id,
                 limit=4096,
             )
+
+
+class SweepTests(_ArchiveBase):
+    """
+    The verified sweep (#431 Phase 2, PR B) against PostgreSQL and the fake login
+    node: only an archived attempt past its retention is swept, and only the
+    cluster files whose archived copy and own bytes both match the index.
+    """
+
+    def sweeper(self, days: int = 30) -> RunSweeper:
+        return RunSweeper(
+            self.index,
+            self.store,
+            self.admission.backend,
+            self.admission.platform_id,
+            retention=timedelta(days=days),
+            batch=10,
+            audit=AuditLog(self.db),
+        )
+
+    def age(self, days: int = 31) -> None:
+        """Moves every attempt's end and archive back by `days`."""
+        self.sql(
+            "UPDATE execution_attempts SET updated_at = now() - make_interval(days => %s), "
+            "finished_at = CASE WHEN finished_at IS NULL THEN NULL "
+            "ELSE now() - make_interval(days => %s) END",
+            days,
+            days,
+        )
+        self.sql(
+            "UPDATE run_archive_jobs SET archived_at = now() - make_interval(days => %s) "
+            "WHERE archived_at IS NOT NULL",
+            days,
+        )
+
+    def files(self, execution_id, done) -> dict[str, Path]:
+        directory = Path(self.backend.attempt_dir(execution_id, 1))
+        return {
+            "output": self.output_path(execution_id),
+            "worker": self.log_path(done.slurm_job_id),
+            "result": directory / "output.pkl",
+            "source": directory / "source.tar.gz",
+            "input": directory / "input.pkl",
+        }
+
+    def swept_audits(self):
+        return self.sql(
+            "SELECT outcome, reason, resource_id, details FROM security_audit_events "
+            "WHERE event = 'artifact.swept' ORDER BY id"
+        )
+
+    @staticmethod
+    def present(files: dict[str, Path]) -> set[str]:
+        return {name for name, path in files.items() if path.exists()}
+
+    def test_an_attempt_not_old_enough_is_not_swept(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        before = self.present(files)
+        self.assertLessEqual({"output", "worker", "result"}, before)
+        self.age(days=29)
+        self.assertEqual(self.sweeper(days=30).sweep(), 0)
+        self.assertEqual(self.present(files), before)
+        [job] = self.archive_jobs()
+        self.assertIsNone(job["sweep_status"])
+
+    def test_an_aged_verified_attempt_is_swept_and_read_from_the_archive(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        sizes = {name: files[name].stat().st_size for name in ("output", "worker", "result")}
+        output = files["output"].read_bytes()
+        kept = self.present(files) & {"source", "input"}
+        self.age()
+        self.assertEqual(self.sweeper().sweep(), 1)
+        for name in ("output", "worker", "result"):
+            self.assertFalse(files[name].exists(), name)
+        # The source archive and input.pkl, where the run left them, are not this sweep's.
+        self.assertEqual(self.present(files), kept)
+        [job] = self.archive_jobs()
+        self.assertEqual(
+            (job["sweep_status"], job["swept_bytes"], job["sweep_error"]),
+            ("swept", sum(sizes.values()), None),
+        )
+        self.assertIsNotNone(job["swept_at"])
+        [audit] = self.swept_audits()
+        self.assertEqual((audit["outcome"], audit["resource_id"]), ("succeeded", execution_id))
+        self.assertEqual(audit["details"]["bytes"], sum(sizes.values()))
+        # Swept once: nothing is due again.
+        self.assertEqual(self.sweeper().sweep(), 0)
+        # Reads fall back to the verified archive.
+        self.enable()
+        log = self.log(execution_id)
+        self.assertEqual((log.data, log.source), (output, "archive"))
+
+    def test_an_unarchived_attempt_is_never_swept_regardless_of_age(self):
+        execution_id, done = self.finished(chatty())  # Final, but never archived.
+        files = self.files(execution_id, done)
+        before = self.present(files)
+        self.age(days=3650)
+        self.assertEqual(self.sweeper(days=1).sweep(), 0)
+        self.assertEqual(self.present(files), before)
+
+    def test_a_failed_archive_is_never_swept_regardless_of_age(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        before = self.present(files)
+        self.assertLessEqual({"output", "worker", "result"}, before)
+        self.sql(
+            "UPDATE run_archive_jobs SET status = 'failed', archived_at = NULL, last_error = 'test'"
+        )
+        self.age(days=3650)
+        self.assertEqual(self.sweeper(days=1).sweep(), 0)
+        self.assertEqual(self.present(files), before)
+
+    def test_a_truncated_stream_keeps_its_cluster_file(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        # As a stream longer than the cap: its archived copy is not whole.
+        self.sql(
+            "UPDATE run_log_streams SET state = 'complete_truncated', gap_start = 0, "
+            "gap_end = 0 WHERE stream = 'output'"
+        )
+        self.age()
+        self.assertEqual(self.sweeper().sweep(), 1)
+        self.assertTrue(files["output"].exists())
+        self.assertFalse(files["worker"].exists())
+        [job] = self.archive_jobs()
+        self.assertEqual(job["sweep_status"], "swept")
+
+    def test_a_cluster_file_changed_after_archiving_is_kept_and_the_attempt_refused(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        with files["output"].open("ab") as f:
+            f.write(b"written after the archive\n")
+        self.age()
+        self.assertEqual(self.sweeper().sweep(), 1)
+        # Refused at the first file: nothing of the attempt is deleted.
+        for name in ("output", "worker", "result"):
+            self.assertTrue(files[name].exists(), name)
+        [job] = self.archive_jobs()
+        self.assertEqual(job["sweep_status"], "refused")
+        self.assertIn("output: cluster copy mismatch digest", job["sweep_error"])
+        [audit] = self.swept_audits()
+        self.assertEqual((audit["outcome"], audit["reason"]), ("failed", "copy_mismatch"))
+        # Refused for good.
+        self.assertEqual(self.sweeper().sweep(), 0)
+
+    def test_an_archived_object_changed_in_the_store_is_refused(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        [segment] = [o for o in self.objects("log") if o["stream"] == "output"]
+        path = Path(self.root) / segment["object_key"]
+        path.chmod(0o600)
+        data = bytearray(path.read_bytes())
+        data[0] ^= 0xFF
+        path.write_bytes(bytes(data))
+        self.age()
+        self.sweeper().sweep()
+        self.assertTrue(files["output"].exists())
+        [job] = self.archive_jobs()
+        self.assertEqual(job["sweep_status"], "refused")
+
+    def test_two_controllers_never_sweep_one_attempt_at_once(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        self.age()
+        first, second = self.sweeper(), self.sweeper()
+        [job] = self.index.claim_sweep(
+            self.admission.platform_id, retention=timedelta(days=30), limit=10, lease=first.lease
+        )
+        # Held by the first: the second finds nothing to do.
+        self.assertEqual(second.sweep(), 0)
+        self.assertTrue(files["output"].exists())
+        self.assertGreater(first.sweep_attempt(job), 0)
+        self.assertTrue(self.index.record_sweep(job.attempt_id, job.sweep_token, swept_bytes=1))
+        self.assertEqual(second.sweep(), 0)
+
+    def test_a_sweeper_whose_claim_ran_out_deletes_nothing_more(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        self.age()
+        sweeper = self.sweeper()
+        [stale] = self.index.claim_sweep(
+            self.admission.platform_id, retention=timedelta(days=30), limit=10, lease=sweeper.lease
+        )
+        self.sql("UPDATE run_archive_jobs SET sweep_lease_until = now() - interval '1 second'")
+        # Another Controller takes it over.
+        [taken] = self.index.claim_sweep(
+            self.admission.platform_id, retention=timedelta(days=30), limit=10, lease=sweeper.lease
+        )
+        self.assertNotEqual(stale.sweep_token, taken.sweep_token)
+        with self.assertRaises(LeaseLost):
+            sweeper.sweep_attempt(stale)
+        for name in ("output", "worker", "result"):
+            self.assertTrue(files[name].exists(), name)
+        # The stale sweeper can record nothing, not even a refusal.
+        self.assertFalse(
+            self.index.record_sweep(stale.attempt_id, stale.sweep_token, swept_bytes=0, refused="x")
+        )
+        self.assertGreater(sweeper.sweep_attempt(taken), 0)
+        self.assertTrue(self.index.record_sweep(taken.attempt_id, taken.sweep_token, swept_bytes=1))
+        [job] = self.archive_jobs()
+        self.assertEqual((job["sweep_status"], job["sweep_token"]), ("swept", None))
+
+    def test_a_sweeper_paused_after_renewing_is_fenced_out_by_a_takeover(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        self.age()
+        sweeper = self.sweeper()
+        [stale] = self.index.claim_sweep(
+            self.admission.platform_id, retention=timedelta(days=30), limit=10, lease=sweeper.lease
+        )
+        renew = self.index.renew_sweep
+        renewals = []
+
+        def renew_then_pause(attempt_id, token, lease):
+            renew(attempt_id, token, lease)
+            renewals.append(token)
+            if len(renewals) != 2:
+                return
+            # The stale sweeper renewed right before its first deletion, then
+            # paused past its lease: another Controller takes the attempt over,
+            # fences it and records a refusal before the stale one resumes.
+            self.sql("UPDATE run_archive_jobs SET sweep_lease_until = now() - interval '1 second'")
+            [taken] = self.index.claim_sweep(
+                self.admission.platform_id,
+                retention=timedelta(days=30),
+                limit=10,
+                lease=sweeper.lease,
+            )
+            self.assertGreater(taken.sweep_generation, stale.sweep_generation)
+            root, fence = self.backend.attempt_fence_path(execution_id, 1)
+            self.assertEqual(
+                self.backend.sweep_fence(root, fence, generation=taken.sweep_generation),
+                "fence",
+            )
+            self.assertTrue(
+                self.index.record_sweep(
+                    taken.attempt_id, taken.sweep_token, swept_bytes=0, refused="x"
+                )
+            )
+
+        with (
+            mock.patch.object(self.index, "renew_sweep", side_effect=renew_then_pause),
+            self.assertRaises(LeaseLost),
+        ):
+            sweeper.sweep_attempt(stale)
+        self.assertEqual(len(renewals), 2)
+        # The login node refused the stale deletion: every file is still there.
+        for name in ("output", "worker", "result"):
+            self.assertTrue(files[name].exists(), name)
+        [job] = self.archive_jobs()
+        self.assertEqual(job["sweep_status"], "refused")
+
+    def test_a_refusal_ends_the_attempts_sweep_for_every_controller(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        self.age()
+        sweeper = self.sweeper()
+        [job] = self.index.claim_sweep(
+            self.admission.platform_id, retention=timedelta(days=30), limit=10, lease=sweeper.lease
+        )
+        self.assertTrue(
+            self.index.record_sweep(job.attempt_id, job.sweep_token, swept_bytes=0, refused="x")
+        )
+        with self.assertRaises(LeaseLost):
+            self.index.renew_sweep(job.attempt_id, job.sweep_token, sweeper.lease)
+        self.assertEqual(self.sweeper().sweep(), 0)
+        self.assertTrue(files["output"].exists())

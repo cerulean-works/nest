@@ -4,7 +4,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /usr/local/bin/uv
 WORKDIR /opt/nest
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src/ ./src/
-RUN uv sync --locked --no-dev --no-editable --compile-bytecode
+RUN uv sync --locked --no-dev --extra s3 --no-editable --compile-bytecode
 
 # The worker bundle the Controller delivers to its Platforms: the batch scripts and
 # this version of `nest` with its locked runtime dependencies, installed for the

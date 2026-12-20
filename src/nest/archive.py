@@ -24,15 +24,19 @@ goes to the cluster, as before. With a backend configured:
   rules as cluster reads, run after the same checks, and are audited with their
   `source`.
 
-No cluster file is ever deleted here (that is the sweep of Phase 2), nothing
-archived ever expires (maintainer decision 3 on #431), and large bytes never go
-into PostgreSQL. The local backend
+Nothing archived ever expires (maintainer decision 3 on #431), and large bytes
+never go into PostgreSQL. A cluster file is deleted only by the verified sweep
+([`archive.RunSweeper`], #431 Phase 2), which is off unless `NEST_ARCHIVE_SWEEP`
+is set, and then only once the archived copy and the cluster file have both
+been re-read and matched the recorded size and sha256. The durable backend is
+S3 ([`archive.S3ArchiveStore`]); the local backend
 ([`archive.LocalArchiveStore`]) is for development and tests: it is not a
 durable deployment archive.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import errno
 import hashlib
@@ -51,13 +55,22 @@ from uuid import UUID, uuid4
 
 from ._logging import get_logger, redact
 from .admission import REMOTE_APPLICATION_ERROR
-from .db.archive import ArchivedObject, ArchiveIndex, ArchiveJob, LeaseLost, LogExcerpt
+from .db.archive import (
+    ArchivedObject,
+    ArchiveIndex,
+    ArchiveJob,
+    LeaseLost,
+    LogExcerpt,
+    SweepCopy,
+    SweepJob,
+)
 from .db.connection import DatabaseError
 from .errors import InfrastructureError
 from .outcome import WORKER_PROTOCOL, separates_output
 from .source import ARCHIVE_FILE as SOURCE_FILE
 
 if TYPE_CHECKING:
+    from .audit import AuditLog
     from .backends.slurm import LogWindow, SlurmBackend
 
 __all__ = [
@@ -70,13 +83,16 @@ __all__ = [
     "LocalArchiveStore",
     "ObjectInfo",
     "RunArchiver",
+    "RunSweeper",
+    "S3ArchiveStore",
     "make_excerpt",
 ]
 
 logger = get_logger("nest.archive")
 
-ARCHIVE_BACKENDS = ("none", "local")
-"""`NEST_ARCHIVE_BACKEND` values: `none` (the default: no archive) and `local`."""
+ARCHIVE_BACKENDS = ("none", "local", "s3")
+"""`NEST_ARCHIVE_BACKEND` values: `none` (the default: no archive), `local`
+(development and tests only) and `s3`."""
 
 EXCERPT_BYTES = 64 * 1024
 """Most bytes of one stream's excerpt in the database (maintainer decision 4 on
@@ -96,7 +112,15 @@ SETTLE_SECONDS = 2
 """Seconds since a cluster file was last modified before it is archived, so a job
 still writing its log is left for a later batch. A file rewritten while it is read
 shows a new identity anyway: it carries the modification and change times to the
-nanosecond, checked at every window and once more after the last."""
+nanosecond, checked at every window and once more after the last.
+
+That identity is only as fine as the work filesystem's timestamps. One that keeps
+whole seconds (its `stat -c %y` always ends `.000000000`) cannot show a rewrite of
+the same size within the same second, and then only this settle time guards it,
+which holds while the clocks of the node writing the file and of the login node
+differ by less than it. ext4, XFS, GPFS and NFS with a nanosecond-capable server
+keep nanoseconds; the Phase 0 site check confirms the work filesystem does (see
+the Nest Agent design)."""
 
 MAX_ARCHIVED_RANKS = 1024
 """Most ranks of one distributed call whose output is archived."""
@@ -407,6 +431,265 @@ class LocalArchiveStore:
         return sorted(keys)
 
 
+class S3ArchiveStore:
+    """
+    An [`archive.ArchiveStore`] in an S3 bucket (`NEST_ARCHIVE_BACKEND=s3`): any
+    S3-compatible service, by endpoint, region, bucket and path-style or virtual
+    addressing, signed with SigV4. Needs the `s3` extra (`cerulean-nest[s3]`),
+    imported only when this backend is configured.
+
+    An object is checked against its declared size and sha256 before it is sent,
+    and sent with that sha256 (`x-amz-checksum-sha256`), which a store that
+    supports checksums verifies on receipt, and with `If-None-Match: *`, so it
+    never replaces an object already there: a key whose object exists already is
+    accepted only with the same bytes. Verification
+    ([`archive.S3ArchiveStore.head`]) does not trust what the store reports alone:
+    it reads the object back and hashes it, and refuses it if the store's own
+    checksum, when it reports one, disagrees. Credentials are passed to the
+    client only, never logged, and errors name the S3 error code alone.
+
+    Args:
+        bucket (`str`): The bucket.
+        region (`str`): The region it is signed for.
+        access_key_id (`str`), secret_access_key (`str`): The credentials.
+        endpoint_url (`str`, *optional*): An S3-compatible endpoint; AWS when unset.
+        path_style (`bool`, *optional*): Path-style addressing instead of virtual hosts.
+        prefix (`str`, *optional*): A key prefix inside the bucket, like an archive key.
+        client (*optional*): A ready S3 client, for tests.
+
+    Raises:
+        [`archive.ArchiveError`]: If the `s3` extra is not installed.
+    """
+
+    _READ_BYTES = SEGMENT_BYTES
+
+    def __init__(
+        self,
+        *,
+        bucket: str,
+        region: str,
+        access_key_id: str | None = None,
+        secret_access_key: str | None = None,
+        endpoint_url: str | None = None,
+        path_style: bool = False,
+        prefix: str | None = None,
+        client: Any = None,
+    ):
+        try:
+            import botocore.exceptions
+        except ImportError:
+            raise ArchiveError(
+                "NEST_ARCHIVE_BACKEND=s3 needs the s3 extra: install cerulean-nest[s3]"
+            ) from None
+        self._errors = (botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError)
+        self._client_error = botocore.exceptions.ClientError
+        self.bucket = bucket
+        self.prefix = check_key(prefix) if prefix else None
+        if client is None:
+            import boto3
+            from botocore.config import Config
+
+            client = boto3.client(
+                "s3",
+                region_name=region,
+                endpoint_url=endpoint_url,
+                aws_access_key_id=access_key_id,
+                aws_secret_access_key=secret_access_key,
+                config=Config(
+                    signature_version="s3v4",
+                    s3={"addressing_style": "path" if path_style else "virtual"},
+                    retries={"max_attempts": 5, "mode": "standard"},
+                    connect_timeout=10,
+                    read_timeout=60,
+                    # Only NEST_ARCHIVE_S3_ENDPOINT, which startup validates, names
+                    # the endpoint: never AWS_ENDPOINT_URL* or ~/.aws/config.
+                    ignore_configured_endpoint_urls=True,
+                    # Checksums are sent and checked here, explicitly, not by the SDK.
+                    request_checksum_calculation="when_required",
+                    response_checksum_validation="when_required",
+                ),
+            )
+        self._client = client
+
+    def _key(self, key: str) -> str:
+        check_key(key)
+        return f"{self.prefix}/{key}" if self.prefix else key
+
+    _SAFE_CODES = frozenset(
+        {
+            "AccessDenied",
+            "BadDigest",
+            "ConditionalRequestConflict",
+            "EntityTooLarge",
+            "ExpiredToken",
+            "InternalError",
+            "InvalidAccessKeyId",
+            "InvalidArgument",
+            "InvalidBucketName",
+            "InvalidDigest",
+            "InvalidRange",
+            "InvalidRequest",
+            "InvalidToken",
+            "NoSuchBucket",
+            "NoSuchKey",
+            "NotImplemented",
+            "PreconditionFailed",
+            "RequestTimeTooSkewed",
+            "RequestTimeout",
+            "ServiceUnavailable",
+            "SignatureDoesNotMatch",
+            "SlowDown",
+            "XAmzContentSHA256Mismatch",
+            "400",
+            "403",
+            "404",
+            "409",
+            "412",
+            "500",
+            "501",
+            "503",
+        }
+    )
+    """S3 error codes an error message may name. Any other code the endpoint sends
+    is reported as `unknown`: a misconfigured or hostile endpoint chooses that text."""
+
+    def _code(self, exc: Exception) -> str:
+        if isinstance(exc, self._client_error):
+            error = exc.response.get("Error", {})
+            code = str(error.get("Code") or "")
+            return code if code in self._SAFE_CODES else "unknown"
+        return type(exc).__name__
+
+    def _status(self, exc: Exception) -> int | None:
+        if isinstance(exc, self._client_error):
+            meta = exc.response.get("ResponseMetadata", {})
+            return meta.get("HTTPStatusCode")
+        return None
+
+    def put(self, key: str, data: IO[bytes], *, size: int, sha256: str) -> ObjectInfo:
+        full = self._key(key)
+        if type(size) is not int or size < 0:
+            raise ValueError("size must be a non-negative integer")
+        existing = self.head(key)
+        if existing is not None:
+            if (existing.size, existing.sha256) == (size, sha256):
+                return ObjectInfo(key, size, sha256)
+            raise ArchiveError("The archive already holds other content under this key")
+        with tempfile.SpooledTemporaryFile(_SPOOL_BYTES) as body:
+            digest, written = hashlib.sha256(), 0
+            while True:
+                # Never more than the declared size, plus one byte to tell.
+                chunk = data.read(min(1024 * 1024, size - written + 1))
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > size:
+                    break
+                digest.update(chunk)
+                body.write(chunk)
+            if (written, digest.hexdigest()) != (size, sha256):
+                raise ArchiveError("The object's bytes do not match its declared size and sha256")
+            body.seek(0)
+            try:
+                self._client.put_object(
+                    Bucket=self.bucket,
+                    Key=full,
+                    Body=body,
+                    ContentLength=size,
+                    ChecksumAlgorithm="SHA256",
+                    ChecksumSHA256=base64.b64encode(bytes.fromhex(sha256)).decode(),
+                    IfNoneMatch="*",
+                )
+            except self._errors as exc:
+                # Another writer put this key first: accepted only with the same bytes.
+                if self._status(exc) not in (409, 412):
+                    raise ArchiveError(
+                        f"The S3 archive could not write an object ({self._code(exc)})"
+                    ) from None
+                existing = self.head(key)
+                if existing is None or (existing.size, existing.sha256) != (size, sha256):
+                    raise ArchiveError(
+                        "The archive already holds other content under this key"
+                    ) from None
+        return ObjectInfo(key, size, sha256)
+
+    def get_range(self, key: str, offset: int, length: int) -> bytes:
+        if offset < 0 or length < 0:
+            raise ValueError("offset and length must not be negative")
+        if length == 0:
+            return b""
+        try:
+            response = self._client.get_object(
+                Bucket=self.bucket,
+                Key=self._key(key),
+                Range=f"bytes={offset}-{offset + length - 1}",
+            )
+            return response["Body"].read(length + 1)[:length]
+        except self._errors as exc:
+            code = self._code(exc)
+            if code == "InvalidRange":
+                return b""
+            if code in ("NoSuchKey", "404"):
+                raise ArchiveError("The archived object is missing") from None
+            raise ArchiveError(f"The S3 archive could not read an object ({code})") from None
+
+    def head(self, key: str) -> ObjectInfo | None:
+        full = self._key(key)
+        try:
+            meta = self._client.head_object(Bucket=self.bucket, Key=full, ChecksumMode="ENABLED")
+        except self._errors as exc:
+            if self._status(exc) == 404:
+                return None
+            raise ArchiveError(
+                f"The S3 archive could not look up an object ({self._code(exc)})"
+            ) from None
+        size = meta.get("ContentLength")
+        if type(size) is not int or size < 0:
+            raise ArchiveError("The S3 archive reported no size for an object")
+        digest, read = hashlib.sha256(), 0
+        try:
+            body = self._client.get_object(Bucket=self.bucket, Key=full)["Body"]
+            for chunk in iter(lambda: body.read(self._READ_BYTES), b""):
+                digest.update(chunk)
+                read += len(chunk)
+                if read > size:
+                    break
+        except self._errors as exc:
+            raise ArchiveError(
+                f"The S3 archive could not read an object ({self._code(exc)})"
+            ) from None
+        if read != size:
+            raise ArchiveError("An archived object's bytes do not match its reported size")
+        sha256 = digest.hexdigest()
+        reported = meta.get("ChecksumSHA256")
+        if reported is not None:
+            # Each object is one PutObject, so a checksum the store reports must be
+            # that object's full sha256; a composite (`...-N`), malformed or
+            # different one is refused, never skipped.
+            try:
+                digest = base64.b64decode(reported, validate=True)
+            except ValueError, TypeError:
+                digest = b""
+            if len(digest) != 32 or digest.hex() != sha256:
+                raise ArchiveError("An archived object's bytes do not match the store's checksum")
+        return ObjectInfo(key, size, sha256)
+
+    def list_prefix(self, prefix: str) -> list[str]:
+        full = self._key(prefix) + "/"
+        strip = len(self.prefix) + 1 if self.prefix else 0
+        keys = []
+        try:
+            for page in self._client.get_paginator("list_objects_v2").paginate(
+                Bucket=self.bucket, Prefix=full
+            ):
+                keys.extend(item["Key"][strip:] for item in page.get("Contents", ()))
+        except self._errors as exc:
+            raise ArchiveError(
+                f"The S3 archive could not list objects ({self._code(exc)})"
+            ) from None
+        return sorted(keys)
+
+
 def _fit(text: str, limit: int, *, keep_end: bool = False) -> str:
     """`text` cut to at most `limit` bytes of UTF-8, at a character boundary."""
     data = text.encode()
@@ -512,6 +795,8 @@ class RunArchiver:
             this archiver; defaults to an hour.
         settle (`int`, *optional*): Seconds a file must be unmodified before it
             is archived; [`archive.SETTLE_SECONDS`] unless a test sets 0.
+        sweeper ([`archive.RunSweeper`], *optional*): Run after each batch when
+            the sweep is enabled; `None` (the default) never deletes anything.
     """
 
     def __init__(
@@ -526,6 +811,7 @@ class RunArchiver:
         max_stream_bytes: int = MAX_STREAM_BYTES,
         lease: float = 3600.0,
         settle: int = SETTLE_SECONDS,
+        sweeper: RunSweeper | None = None,
     ):
         if interval <= 0 or batch < 1 or max_stream_bytes < 4 * EXCERPT_BYTES:
             raise ValueError("interval and batch must be positive, and the stream cap large enough")
@@ -538,6 +824,7 @@ class RunArchiver:
         self.max_stream_bytes = max_stream_bytes
         self.lease = timedelta(seconds=lease)
         self.settle = settle
+        self.sweeper = sweeper
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="nest-archive", daemon=True)
 
@@ -968,6 +1255,15 @@ class RunArchiver:
                 # The loop must outlive one bad batch; its rows stay queued.
                 logger.exception("Run archive batch failed")
             logger.debug("Run archive batch took %.3fs", time.monotonic() - started)
+            if self.sweeper is None or self._stop.is_set():
+                continue
+            try:
+                self.sweeper.sweep()
+            except DatabaseError as exc:
+                logger.error("Run sweep batch failed: %s", exc)
+            except Exception:
+                # The loop must outlive one bad batch; nothing more is deleted.
+                logger.exception("Run sweep batch failed")
 
     def start(self) -> RunArchiver:
         self._thread.start()
@@ -977,6 +1273,270 @@ class RunArchiver:
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout=5)
+
+
+class SweepRefused(Exception):
+    """
+    An archived copy or its cluster file did not match the recorded size and
+    sha256: nothing more of the attempt is ever swept.
+
+    Attributes:
+        swept_bytes (`int`): Bytes deleted for the attempt before the mismatch.
+    """
+
+    def __init__(self, message: str, swept_bytes: int = 0):
+        super().__init__(message)
+        self.swept_bytes = swept_bytes
+
+
+class RunSweeper:
+    """
+    Deletes the cluster copies of archived files (#431 Phase 2): off unless
+    `NEST_ARCHIVE_SWEEP=true`, and run by the archiver's thread after each batch.
+
+    An attempt is due once it is `archived` and `NEST_RETENTION_DAYS` have passed
+    since it ended and was archived ([`db.archive.ArchiveIndex.claim_sweep`]). Only
+    files the archive holds whole are swept: each `complete` log stream (never a
+    truncated or missing one) and the result, in the attempt's own directory. The
+    source archive and `input.pkl` are not swept here. For each file, the sweep
+    first reads every archived byte back from the store and checks each object's
+    and the whole file's size and sha256 against the index, then asks the login
+    node to delete the cluster file only if it is still a regular file of exactly
+    that size and sha256 ([`backends.slurm.SlurmBackend.delete_verified_file`]).
+
+    It fails closed: a mismatch anywhere refuses the attempt for good (recorded
+    `refused`, logged as `sweep_refused`) with nothing more deleted; an error
+    reaching the store, the database or the login node deletes nothing more and
+    leaves the attempt due for a later batch.
+
+    Each attempt is claimed for `lease` under its own token, and the claim is
+    renewed, under a row lock checked against the database's clock, before each
+    deletion; the outcome is recorded only while it is still held. So two
+    Controllers never sweep one attempt at once, and a sweeper whose claim ran
+    out (or was refused by another) deletes nothing more. Each claim also
+    carries a higher generation, which its first remote step records beside
+    the attempt's files ([`backends.slurm.SlurmBackend.sweep_fence`]); every
+    later step runs under a lock there and is refused for an older generation,
+    so even a sweeper paused after its last renewal deletes nothing once
+    another has taken the attempt over.
+
+    Args:
+        index ([`db.archive.ArchiveIndex`]): The index.
+        store ([`archive.ArchiveStore`]): Where the archived copies are.
+        backend ([`backends.slurm.SlurmBackend`]): The served Platform's backend.
+        platform_id (`UUID`): The served Platform.
+        retention (`timedelta`): How long after an attempt ended and was archived
+            its cluster copies are kept.
+        batch (`int`): Most attempts one batch sweeps.
+        lease (`timedelta`, *optional*): How long a claim on an attempt lasts
+            without renewal; ten minutes.
+        audit ([`audit.AuditLog`], *optional*): Records each attempt's outcome as
+            `artifact.swept` (`succeeded`, or `failed` with `copy_mismatch`).
+    """
+
+    def __init__(
+        self,
+        index: ArchiveIndex,
+        store: ArchiveStore,
+        backend: SlurmBackend,
+        platform_id: UUID,
+        *,
+        retention: timedelta,
+        batch: int,
+        lease: timedelta = timedelta(minutes=10),
+        audit: AuditLog | None = None,
+    ):
+        if retention <= timedelta(0) or batch < 1 or lease <= timedelta(0):
+            raise ValueError("retention, batch and lease must be positive")
+        self.lease = lease
+        self.audit = audit
+        self.index = index
+        self.store = store
+        self.backend = backend
+        self.platform_id = platform_id
+        self.retention = retention
+        self.batch = batch
+
+    def sweep(self) -> int:
+        """
+        Runs one batch: sweeps each due attempt, or refuses it.
+
+        Returns:
+            `int`: How many attempts were due.
+        """
+        jobs = self.index.claim_sweep(
+            self.platform_id, retention=self.retention, limit=self.batch, lease=self.lease
+        )
+        for job in jobs:
+            try:
+                swept = self.sweep_attempt(job)
+            except LeaseLost:
+                logger.warning(
+                    "Run sweep claim lost execution_id=%s attempt=%s",
+                    job.execution_id,
+                    job.attempt_number,
+                )
+                continue
+            except SweepRefused as exc:
+                if self.index.record_sweep(
+                    job.attempt_id, job.sweep_token, swept_bytes=exc.swept_bytes, refused=str(exc)
+                ):
+                    self._audit(job, exc.swept_bytes, refused=True)
+                    logger.error(
+                        "sweep_refused: cluster files kept execution_id=%s attempt=%s reason=%s",
+                        job.execution_id,
+                        job.attempt_number,
+                        exc,
+                    )
+                continue
+            except (ArchiveError, DatabaseError, InfrastructureError, OSError, ValueError) as exc:
+                reason = (
+                    f"{type(exc).__name__}: {exc.kind}"
+                    if isinstance(exc, InfrastructureError)
+                    else type(exc).__name__
+                    if isinstance(exc, DatabaseError)
+                    else f"{type(exc).__name__}: {exc}"
+                )
+                logger.warning(
+                    "Run sweep try failed execution_id=%s attempt=%s reason=%s",
+                    job.execution_id,
+                    job.attempt_number,
+                    reason,
+                )
+                continue
+            if self.index.record_sweep(job.attempt_id, job.sweep_token, swept_bytes=swept):
+                self._audit(job, swept, refused=False)
+                logger.info(
+                    "artifact.swept execution_id=%s attempt=%s bytes=%s",
+                    job.execution_id,
+                    job.attempt_number,
+                    swept,
+                )
+        return len(jobs)
+
+    def _audit(self, job: SweepJob, swept: int, *, refused: bool) -> None:
+        if self.audit is None:
+            return
+        self.audit.record(
+            "artifact.swept",
+            "failed" if refused else "succeeded",
+            resource_type="execution",
+            resource_id=job.execution_id,
+            reason="copy_mismatch" if refused else None,
+            details={"attempt": job.attempt_number, "bytes": swept},
+        )
+
+    def sweep_attempt(self, job: SweepJob) -> int:
+        """
+        Sweeps one attempt's verified copies; returns the bytes deleted.
+
+        Raises:
+            [`archive.SweepRefused`]: If a copy did not match.
+            [`db.archive.LeaseLost`]: If the claim on the attempt ended.
+        """
+        swept = 0
+        root, fence = self.backend.attempt_fence_path(job.execution_id, job.attempt_number)
+        # Fence the attempt on the login node before anything else, so no remote
+        # step of an older claim can happen after this one's outcome.
+        self.index.renew_sweep(job.attempt_id, job.sweep_token, self.lease)
+        fenced = self.backend.sweep_fence(
+            root, fence, generation=job.sweep_generation, job_id=job.slurm_job_id
+        )
+        if fenced == "fenced":
+            raise LeaseLost("A newer sweep fenced this attempt")
+        if fenced == "mismatch fence":
+            # The fence cannot be read or trusted, so an older claim's command is
+            # not positively fenced out: settle nothing, try again later.
+            raise ArchiveError("attempt directory fence is unusable, try again")
+        if fenced.startswith("mismatch"):
+            raise SweepRefused(f"attempt directory {fenced}")
+        for copy in self.index.sweep_copies(job.attempt_id):
+            where = self._path(job, copy)
+            if where is None:
+                continue
+            label = copy.kind if copy.stream is None else copy.stream
+            if copy.rank is not None:
+                label = f"{label}/rank-{copy.rank}"
+            try:
+                self._verify(copy)
+            except SweepRefused as exc:
+                raise SweepRefused(f"{label}: {exc}", swept) from None
+            # Still this sweeper's, right before the one write; the login node
+            # refuses it anyway once a newer claim has fenced the attempt.
+            self.index.renew_sweep(job.attempt_id, job.sweep_token, self.lease)
+            outcome = self.backend.delete_verified_file(
+                *where,
+                fence=fence,
+                generation=job.sweep_generation,
+                size=copy.size,
+                sha256=copy.sha256,
+                job_id=job.slurm_job_id,
+            )
+            if outcome == "deleted":
+                swept += copy.size
+            elif outcome == "fenced":
+                raise LeaseLost("A newer sweep fenced this attempt")
+            elif outcome == "mismatch fence":
+                raise ArchiveError(f"{label}: attempt directory fence is unusable, try again")
+            elif outcome in ("mismatch unreadable", "mismatch gone"):
+                # It could not be opened or vanished: nothing says it is another
+                # file, so try again later rather than refuse.
+                raise ArchiveError(f"{label}: cluster copy {outcome.split()[1]}, try again")
+            elif outcome != "missing":
+                raise SweepRefused(f"{label}: cluster copy {outcome}", swept)
+        return swept
+
+    def _path(self, job: SweepJob, copy: SweepCopy) -> tuple[str, str] | None:
+        """The cluster file of a copy, or `None` when it is not in the attempt's directory."""
+        if copy.kind == "result":
+            return self.backend.archived_file_path("result", job.execution_id, job.attempt_number)
+        if copy.stream == "output":
+            return self.backend.archived_file_path(
+                "output", job.execution_id, job.attempt_number, rank=copy.rank
+            )
+        if copy.stream == "worker" and job.worker_log_in_attempt:
+            return self.backend.archived_file_path(
+                "worker", job.execution_id, job.attempt_number, job_id=job.slurm_job_id
+            )
+        if copy.stream == "build" and job.build_log_in_attempt and job.build_job_id is not None:
+            return self.backend.archived_file_path(
+                "build", job.execution_id, job.attempt_number, job_id=job.build_job_id
+            )
+        return None
+
+    def _verify(self, copy: SweepCopy) -> None:
+        """
+        Reads every archived byte of a copy back from the store and checks it
+        against the index: objects contiguous from 0 to the file's size, each
+        object's size and sha256, and the whole file's.
+
+        Raises:
+            [`archive.SweepRefused`]: On any mismatch.
+            [`archive.ArchiveError`]: If the store cannot be read now.
+        """
+        whole, expected = hashlib.sha256(), 0
+        if not copy.objects:
+            raise SweepRefused("no archived object")
+        for obj in copy.objects:
+            if obj.byte_offset != expected:
+                raise SweepRefused("archived objects do not cover the file")
+            digest, offset = hashlib.sha256(), 0
+            while offset < obj.size:
+                chunk = self.store.get_range(
+                    obj.object_key, offset, min(SEGMENT_BYTES, obj.size - offset)
+                )
+                if not chunk:
+                    raise SweepRefused("an archived object is shorter than recorded")
+                digest.update(chunk)
+                whole.update(chunk)
+                offset += len(chunk)
+            if self.store.get_range(obj.object_key, obj.size, 1):
+                raise SweepRefused("an archived object is longer than recorded")
+            if digest.hexdigest() != obj.sha256:
+                raise SweepRefused("an archived object does not match its sha256")
+            expected += obj.size
+        if expected != copy.size or whole.hexdigest() != copy.sha256:
+            raise SweepRefused("the archived copy does not match the file's size and sha256")
 
 
 class ArchiveReader:

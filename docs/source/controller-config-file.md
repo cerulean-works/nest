@@ -213,6 +213,22 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `interval` | `NEST_ARCHIVE_INTERVAL` | number |
 | `batch` | `NEST_ARCHIVE_BATCH` | integer |
 | `allow_unsafe` | `NEST_ARCHIVE_ALLOW_UNSAFE` | boolean |
+| `sweep` | `NEST_ARCHIVE_SWEEP` | boolean |
+| `sweep_allow_unsafe` | `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE` | boolean |
+| `retention_days` | `NEST_RETENTION_DAYS` | integer |
+
+### `[archive.s3]`
+
+| Key | Variable | Type |
+| --- | --- | --- |
+| `bucket` | `NEST_ARCHIVE_S3_BUCKET` | string |
+| `region` | `NEST_ARCHIVE_S3_REGION` | string |
+| `endpoint` | `NEST_ARCHIVE_S3_ENDPOINT` | string |
+| `path_style` | `NEST_ARCHIVE_S3_PATH_STYLE` | boolean |
+| `prefix` | `NEST_ARCHIVE_S3_PREFIX` | string |
+| `access_key_id` | `NEST_ARCHIVE_S3_ACCESS_KEY_ID` | string |
+| `secret_access_key_file` | `NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE` | string |
+| `secret_access_key` | `NEST_ARCHIVE_S3_SECRET_ACCESS_KEY` | Secret: environment only; use `archive.s3.secret_access_key_file` |
 
 ### `[tls]`
 

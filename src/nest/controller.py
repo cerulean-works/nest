@@ -41,7 +41,15 @@ from .admission import (
     digest,
     missing_outcome,
 )
-from .archive import ArchiveError, ArchiveReader, LocalArchiveStore, RunArchiver
+from .archive import (
+    ArchiveError,
+    ArchiveReader,
+    ArchiveStore,
+    LocalArchiveStore,
+    RunArchiver,
+    RunSweeper,
+    S3ArchiveStore,
+)
 from .audit import AuditLog, audit_interface
 from .auth.web import start_auth_service
 from .auth.workload import WorkloadExchange
@@ -3846,20 +3854,48 @@ def build_archive(
     """
     if config.archive_backend == "none" or admission is None or database is None:
         return None
-    assert config.archive_local_dir is not None
-    store = LocalArchiveStore(config.archive_local_dir)
-    logger.warning(
-        "NEST_ARCHIVE_BACKEND=local: the run archive is a local directory, for development "
-        "and tests only; it is not a durable deployment archive"
-    )
+    store: ArchiveStore
+    if config.archive_backend == "s3":
+        s3 = config.archive_s3
+        assert s3 is not None
+        store = S3ArchiveStore(
+            bucket=s3.bucket,
+            region=s3.region,
+            access_key_id=s3.access_key_id,
+            secret_access_key=s3.secret_access_key.reveal(),
+            endpoint_url=s3.endpoint_url,
+            path_style=s3.path_style,
+            prefix=s3.prefix,
+        )
+    else:
+        assert config.archive_local_dir is not None
+        store = LocalArchiveStore(config.archive_local_dir)
+        logger.warning(
+            "NEST_ARCHIVE_BACKEND=local: the run archive is a local directory, for development "
+            "and tests only; it is not a durable deployment archive"
+        )
     index = ArchiveIndex(database)
     admission.archive = ArchiveReader(index, store)
+    sweeper = None
+    if config.archive_sweep:
+        assert config.retention_days is not None
+        sweeper = RunSweeper(
+            index,
+            store,
+            admission.backend,
+            admission.platform_id,
+            retention=timedelta(days=config.retention_days),
+            batch=config.archive_batch,
+            audit=AuditLog(database),
+        )
     logger.info(
-        "Run archiver platform_id=%s backend=%s interval=%g batch=%s",
+        "Run archiver platform_id=%s backend=%s interval=%g batch=%s sweep=%s retention_days=%s",
         admission.platform_id,
         config.archive_backend,
         config.archive_interval,
         config.archive_batch,
+        "on" if sweeper is not None else "off",
+        config.retention_days,
     )
     return RunArchiver(
         index,
@@ -3868,6 +3904,7 @@ def build_archive(
         admission.platform_id,
         interval=config.archive_interval,
         batch=config.archive_batch,
+        sweeper=sweeper,
     )
 
 

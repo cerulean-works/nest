@@ -62,6 +62,7 @@ from email.headerregistry import Address
 from email.utils import parseaddr
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from types import MappingProxyType
+from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -607,7 +608,6 @@ BOOTSTRAP_SETTINGS = ("NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL",)
 
 RESERVED_SETTINGS = (
     "NEST_AUTH_TOKEN_FILE",
-    "NEST_RETENTION_DAYS",
     "NEST_INTEGRATIONS",
 )
 """Settings reserved by the contract for features that do not exist yet."""
@@ -621,6 +621,7 @@ SECRET_SETTINGS = (
     "NEST_SMTP_PASSWORD",
     "NEST_GOOGLE_CLIENT_SECRET",
     "NEST_TAILSCALE_AUTHKEY",
+    "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY",
 )
 """Variables whose values are never echoed in errors or logs, and never passed to
 SSH, local workers, or other child processes (see [`config.child_environ`])."""
@@ -633,6 +634,10 @@ _PLATFORMS_ENV_KEY = re.compile(
 )
 
 _PROVIDER_ID = re.compile(r"[a-z][a-z0-9_]{0,31}")
+
+_WORKDIR_PART = re.compile(r"[A-Za-z0-9_.-]+")
+"""One component of an HPC work directory, as an `sbatch --output` path below it
+allows ([`backends.slurm`])."""
 _PLATFORM_ID = _PROVIDER_ID
 _OPERATOR = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?")
 _DISPLAY_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,100}")
@@ -2147,7 +2152,49 @@ DEFAULT_ARCHIVE_INTERVAL = 60.0
 DEFAULT_ARCHIVE_BATCH = 20
 """Most final attempts one run archive batch archives."""
 MAX_ARCHIVE_BATCH = 500
+MAX_RETENTION_DAYS = 36500
+"""Largest `NEST_RETENTION_DAYS`: a hundred years."""
 MAX_ADMISSION_ABANDON_AFTER = 30 * 86400.0
+
+_S3_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
+_S3_REGION = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+
+
+@dataclass(frozen=True)
+class ArchiveS3Config:
+    """
+    The S3 run archive backend's settings (`NEST_ARCHIVE_S3_*`; see
+    [`archive.S3ArchiveStore`]).
+
+    Attributes:
+        bucket (`str`), region (`str`): `NEST_ARCHIVE_S3_BUCKET` and `_REGION`.
+        endpoint_url (`str | None`): `NEST_ARCHIVE_S3_ENDPOINT`, an `https://` URL of
+            an S3-compatible service (`http://` only to a loopback address); AWS
+            when unset.
+        path_style (`bool`): `NEST_ARCHIVE_S3_PATH_STYLE`.
+        prefix (`str | None`): `NEST_ARCHIVE_S3_PREFIX`, a key prefix in the bucket.
+        access_key_id (`str`): `NEST_ARCHIVE_S3_ACCESS_KEY_ID`.
+        secret_access_key (`Secret`): `NEST_ARCHIVE_S3_SECRET_ACCESS_KEY`, or the
+            file named by `NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE`. Never logged.
+    """
+
+    bucket: str
+    region: str
+    access_key_id: str
+    secret_access_key: Secret
+    endpoint_url: str | None = None
+    path_style: bool = False
+    prefix: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        """The settings without the credentials."""
+        return {
+            "bucket": self.bucket,
+            "region": self.region,
+            "endpoint_url": self.endpoint_url,
+            "path_style": self.path_style,
+            "prefix": self.prefix,
+        }
 
 
 @dataclass(frozen=True)
@@ -2227,12 +2274,19 @@ class ControllerConfig:
             [`worker_bundle.WorkerBundle`]). Unset runs the Platforms' legacy
             `project/` checkouts.
         archive_backend (`str`): `NEST_ARCHIVE_BACKEND`: `none` (the default: no
-            run archive, every log is read from the cluster) or `local` (see
+            run archive, every log is read from the cluster), `s3` (see
+            [`archive.S3ArchiveStore`]) or `local` (see
             [`archive.LocalArchiveStore`]; development and tests only).
         archive_local_dir (`str | None`): `NEST_ARCHIVE_LOCAL_DIR`, the local
             backend's directory.
+        archive_s3 ([`config.ArchiveS3Config`] | `None`): The S3 backend's settings.
         archive_interval (`float`), archive_batch (`int`): `NEST_ARCHIVE_INTERVAL`
             and `NEST_ARCHIVE_BATCH` (see [`archive.RunArchiver`]).
+        archive_sweep (`bool`): `NEST_ARCHIVE_SWEEP`: delete verified cluster
+            copies of archived files (see [`archive.RunSweeper`]). Off by default.
+        retention_days (`int | None`): `NEST_RETENTION_DAYS`: days after an attempt
+            ended and was archived before the sweep deletes its cluster copies.
+            Has an effect only with `archive_sweep`, which requires it.
 
     `providers`, `default_provider`, and `provider` are deprecated read-only aliases
     of `platforms`, `default_platform`, and `platform`.
@@ -2276,8 +2330,11 @@ class ControllerConfig:
     admission_abandon_after: float = DEFAULT_ADMISSION_ABANDON_AFTER
     archive_backend: str = "none"
     archive_local_dir: str | None = None
+    archive_s3: ArchiveS3Config | None = None
     archive_interval: float = DEFAULT_ARCHIVE_INTERVAL
     archive_batch: int = DEFAULT_ARCHIVE_BATCH
+    archive_sweep: bool = False
+    retention_days: int | None = None
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -2355,8 +2412,11 @@ class ControllerConfig:
             "admission_abandon_after": self.admission_abandon_after,
             "archive_backend": self.archive_backend,
             "archive_local_dir": self.archive_local_dir,
+            "archive_s3": self.archive_s3.as_dict() if self.archive_s3 else None,
             "archive_interval": self.archive_interval,
             "archive_batch": self.archive_batch,
+            "archive_sweep": self.archive_sweep,
+            "retention_days": self.retention_days,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -2722,6 +2782,16 @@ def _slurm_fields(reader: _Reader, *, account: str, partition: str, time: str, w
     workdir_value = reader.get(workdir)
     if workdir_value is not None and not workdir_value.startswith("/"):
         reader.fail(f"{workdir} must be an absolute HPC path, got {workdir_value!r}")
+    elif workdir_value is not None and not all(
+        _WORKDIR_PART.fullmatch(part) and part not in (".", "..")
+        for part in workdir_value.rstrip("/").split("/")[1:]
+    ):
+        # Every attempt's `sbatch --output` is a path below it, and only these
+        # characters pass that check (#431): refused here, not at each submission.
+        reader.fail(
+            f"{workdir} may use only letters, digits, '_', '.' and '-' in each path "
+            f"component (no empty, '.' or '..' component), got {workdir_value!r}"
+        )
     return account_value, partition_value, time_value, workdir_value
 
 
@@ -4273,9 +4343,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
             environment_timeout=float(timeouts["environment_timeout"] or 0),
             result_timeout=float(timeouts["result_timeout"] or 0),
         )
-    archive_backend, archive_local_dir, archive_interval, archive_batch = _archive(
-        reader, execution_registry, database
-    )
+    archive = _archive(reader, execution_registry, database)
     _reserved(reader)
 
     if reader.problems:
@@ -4311,30 +4379,34 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         accounting_deadline=accounting_deadline,
         submission_reconcile=submission_reconcile,
         admission_abandon_after=admission_abandon_after,
-        archive_backend=archive_backend,
-        archive_local_dir=archive_local_dir,
-        archive_interval=archive_interval,
-        archive_batch=archive_batch,
+        **archive,
         **timeouts,
     )
 
 
 def _archive(
     reader: _Reader, execution_registry: str, database: DatabaseConfig | None
-) -> tuple[str, str | None, float, int]:
+) -> dict[str, Any]:
     """
-    Reads the run archive's settings (#392): `NEST_ARCHIVE_BACKEND` (`none`, the
-    default, or `local`), the local backend's `NEST_ARCHIVE_LOCAL_DIR` (an
-    existing absolute directory), and the archiver's interval and batch. An archive needs the Execution Registry, whose final attempts it archives.
+    Reads the run archive's settings (#392, #431): `NEST_ARCHIVE_BACKEND` (`none`,
+    the default, `s3` or `local`), the S3 backend's `NEST_ARCHIVE_S3_*` and the
+    local backend's `NEST_ARCHIVE_LOCAL_DIR` (an existing absolute directory), the
+    archiver's interval and batch, and the verified sweep (`NEST_ARCHIVE_SWEEP`,
+    off by default, which needs `NEST_RETENTION_DAYS`). An archive needs the
+    Execution Registry, whose final attempts it archives.
 
-    An archive is refused unless `NEST_ARCHIVE_ALLOW_UNSAFE` is set, for
-    development and test deployments only. The #431 Phase 2 gates (lease expiry,
-    nanosecond file identity, attempt-specific log paths) are in, but they are
-    not sufficient: the only backend, `local`, is not a durable deployment
-    archive, and the production backend and the verified sweep come in a later
-    change, which may lift the refusal for that backend only.
+    `local` is refused unless `NEST_ARCHIVE_ALLOW_UNSAFE` is set, for development
+    and test deployments only: it is not a durable deployment archive. `s3`, the
+    durable backend, needs no override (Commander decision on #452).
+
+    The sweep is refused unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE` is set, whatever
+    the backend, until its enablement gates are resolved (#453 review).
+
+    Returns:
+        `dict[str, Any]`: The `archive_*` and `retention_days` fields of
+            [`config.ControllerConfig`].
     """
-    from .archive import ARCHIVE_BACKENDS
+    from .archive import ARCHIVE_BACKENDS, check_key
 
     backend = reader.choice("NEST_ARCHIVE_BACKEND", ARCHIVE_BACKENDS, "none")
     local_dir = reader.get("NEST_ARCHIVE_LOCAL_DIR")
@@ -4351,20 +4423,145 @@ def _archive(
             )
     elif local_dir is not None:
         reader.fail("NEST_ARCHIVE_LOCAL_DIR needs NEST_ARCHIVE_BACKEND=local")
+    s3 = _archive_s3(reader, check_key) if backend == "s3" else None
+    if backend != "s3":
+        for name in _ARCHIVE_S3_SETTINGS:
+            if reader.get(name) is not None:
+                reader.fail(f"{name} needs NEST_ARCHIVE_BACKEND=s3")
     if backend != "none" and (execution_registry != "required" or database is None):
         reader.fail(
             f"NEST_ARCHIVE_BACKEND={backend} needs NEST_EXECUTION_REGISTRY=required and "
             "a database: the run archive archives the registry's final attempts"
         )
     allow_unsafe = reader.boolean("NEST_ARCHIVE_ALLOW_UNSAFE")
-    if backend != "none" and not allow_unsafe:
+    if backend == "local" and not allow_unsafe:
         reader.fail(
-            f"NEST_ARCHIVE_BACKEND={backend} is not safe to enable on a deployment yet: the "
-            "#431 Phase 2 gates are in, but the local backend is for development and tests "
-            "only, and the durable backend and the verified sweep are still to come. Only on a "
-            "development or test deployment, set NEST_ARCHIVE_ALLOW_UNSAFE=1"
+            "NEST_ARCHIVE_BACKEND=local is a local directory for development and tests, not "
+            "a durable deployment archive. Use NEST_ARCHIVE_BACKEND=s3 on a deployment; only "
+            "on a development or test deployment, set NEST_ARCHIVE_ALLOW_UNSAFE=1"
         )
-    return backend, local_dir, interval, batch
+    sweep = reader.boolean("NEST_ARCHIVE_SWEEP")
+    retention: int | None = None
+    raw = reader.get("NEST_RETENTION_DAYS")
+    if raw is not None:
+        if not raw.isdecimal() or not 1 <= int(raw) <= MAX_RETENTION_DAYS:
+            reader.fail(
+                f"NEST_RETENTION_DAYS must be a whole number of days from 1 to "
+                f"{MAX_RETENTION_DAYS}, got {raw!r}"
+            )
+        else:
+            retention = int(raw)
+    if sweep and backend == "none":
+        reader.fail("NEST_ARCHIVE_SWEEP needs a run archive: set NEST_ARCHIVE_BACKEND")
+    if sweep and raw is None:
+        reader.fail(
+            "NEST_ARCHIVE_SWEEP needs NEST_RETENTION_DAYS: how many days after an attempt "
+            "ended and was archived its cluster copies are kept. There is no default"
+        )
+    if sweep and not reader.boolean("NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE"):
+        reader.fail(
+            "NEST_ARCHIVE_SWEEP deletes cluster files and is not yet safe to enable: its "
+            "enablement gates are open (see the run archive documentation). Only on a "
+            "development or test deployment, set NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=1"
+        )
+    return {
+        "archive_backend": backend,
+        "archive_local_dir": local_dir,
+        "archive_s3": s3,
+        "archive_interval": interval,
+        "archive_batch": batch,
+        "archive_sweep": sweep,
+        "retention_days": retention,
+    }
+
+
+_ARCHIVE_S3_SETTINGS = (
+    "NEST_ARCHIVE_S3_BUCKET",
+    "NEST_ARCHIVE_S3_REGION",
+    "NEST_ARCHIVE_S3_ENDPOINT",
+    "NEST_ARCHIVE_S3_PATH_STYLE",
+    "NEST_ARCHIVE_S3_PREFIX",
+    "NEST_ARCHIVE_S3_ACCESS_KEY_ID",
+    "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY",
+    "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE",
+)
+"""The S3 run archive backend's settings."""
+
+
+def _archive_s3(reader: _Reader, check_key: Callable[[str], str]) -> ArchiveS3Config | None:
+    """
+    Reads `NEST_ARCHIVE_S3_*`. Bucket, region and both credentials are required;
+    the secret key comes from the environment or a file, and no message shows
+    it. The `s3` extra must be installed.
+    """
+    import importlib.util
+
+    before = len(reader.problems)
+    bucket = reader.get("NEST_ARCHIVE_S3_BUCKET")
+    region = reader.get("NEST_ARCHIVE_S3_REGION")
+    endpoint = reader.get("NEST_ARCHIVE_S3_ENDPOINT")
+    path_style = reader.boolean("NEST_ARCHIVE_S3_PATH_STYLE")
+    prefix = reader.get("NEST_ARCHIVE_S3_PREFIX")
+    access_key_id = reader.get("NEST_ARCHIVE_S3_ACCESS_KEY_ID")
+    secret_raw, secret_file, has_secret = reader.secret_source(
+        "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY", "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE"
+    )
+    if bucket is None:
+        reader.fail("NEST_ARCHIVE_BACKEND=s3 needs NEST_ARCHIVE_S3_BUCKET")
+    elif not _S3_BUCKET.fullmatch(bucket) or ".." in bucket:
+        reader.fail(f"NEST_ARCHIVE_S3_BUCKET is not a valid bucket name, got {bucket!r}")
+    if region is None:
+        reader.fail("NEST_ARCHIVE_BACKEND=s3 needs NEST_ARCHIVE_S3_REGION")
+    elif not _S3_REGION.fullmatch(region):
+        reader.fail(f"NEST_ARCHIVE_S3_REGION is not a valid region, got {region!r}")
+    if endpoint is not None:
+        parsed = urlsplit(endpoint)
+        loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+        if (
+            parsed.scheme not in ("https", "http")
+            or (parsed.scheme == "http" and not loopback)
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            reader.fail(
+                "NEST_ARCHIVE_S3_ENDPOINT must be an https:// URL with no path, user or query "
+                "(http:// only to a loopback address)"
+            )
+    if prefix is not None:
+        try:
+            check_key(prefix)
+        except ValueError:
+            reader.fail(
+                "NEST_ARCHIVE_S3_PREFIX must be a relative path of letters, digits, '_', '-' "
+                "and '.' (no component starting with '.')"
+            )
+    if access_key_id is None or not has_secret:
+        reader.fail(
+            "NEST_ARCHIVE_BACKEND=s3 needs NEST_ARCHIVE_S3_ACCESS_KEY_ID and "
+            "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE (recommended) or "
+            "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY"
+        )
+    if importlib.util.find_spec("boto3") is None:
+        reader.fail("NEST_ARCHIVE_BACKEND=s3 needs the s3 extra: install cerulean-nest[s3]")
+    if len(reader.problems) > before:
+        return None
+    if secret_file is not None:
+        secret_raw = reader._file_text("NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE", secret_file)
+    if secret_raw is None or bucket is None or region is None or access_key_id is None:
+        return None
+    return ArchiveS3Config(
+        bucket=bucket,
+        region=region,
+        access_key_id=access_key_id,
+        secret_access_key=Secret(secret_raw.strip()),
+        endpoint_url=endpoint.rstrip("/") if endpoint else None,
+        path_style=path_style,
+        prefix=prefix,
+    )
 
 
 def _merge_platforms_env(reader: _Reader) -> None:

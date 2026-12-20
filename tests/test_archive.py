@@ -733,9 +733,9 @@ class SettingsTests(unittest.TestCase):
         directory = tempfile.mkdtemp()
         self.addCleanup(os.rmdir, directory)
         local = {**self.BASE, "NEST_ARCHIVE_BACKEND": "local", "NEST_ARCHIVE_LOCAL_DIR": directory}
-        # The #431 Phase 2 gates are in, but `local` still needs the override.
+        # `local` always needs the override; only `s3` is lifted (test_archive_s3.py).
         problems = self.problems(local)
-        self.assertIn("not safe to enable on a deployment yet", problems)
+        self.assertIn("not a durable deployment archive", problems)
         self.assertIn("NEST_ARCHIVE_ALLOW_UNSAFE=1", problems)
         allowed = load_controller_config({**local, "NEST_ARCHIVE_ALLOW_UNSAFE": "1"})
         self.assertEqual(allowed.archive_backend, "local")
@@ -752,7 +752,8 @@ class SettingsTests(unittest.TestCase):
             "NEST_ARCHIVE_ALLOW_UNSAFE": "1",
         }
         for settings, message in (
-            ({**self.BASE, "NEST_ARCHIVE_BACKEND": "s3"}, "NEST_ARCHIVE_BACKEND must be one of"),
+            ({**self.BASE, "NEST_ARCHIVE_BACKEND": "gcs"}, "NEST_ARCHIVE_BACKEND must be one of"),
+            ({**self.BASE, "NEST_ARCHIVE_BACKEND": "s3"}, "needs NEST_ARCHIVE_S3_BUCKET"),
             ({**self.BASE, "NEST_ARCHIVE_BACKEND": "local"}, "needs NEST_ARCHIVE_LOCAL_DIR"),
             ({**local, "NEST_ARCHIVE_LOCAL_DIR": "relative"}, "existing absolute directory"),
             (

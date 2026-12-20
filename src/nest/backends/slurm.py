@@ -2405,6 +2405,271 @@ class SlurmBackend:
             job_id=job_id,
         )
 
+    def archived_file_path(
+        self,
+        kind: str,
+        execution_id: str,
+        attempt: int,
+        *,
+        rank: int | None = None,
+        job_id: int | None = None,
+    ) -> tuple[str, str]:
+        """
+        Where the run archive read one of an attempt's files, in the attempt's own
+        directory only: its function output (`output`, per `rank`), its worker or
+        environment build log (`worker`, `build`, named by `job_id`) or its result
+        (`result`). Runs no command.
+
+        Returns:
+            `tuple[str, str]`: `work_root` and the path below it.
+
+        Raises:
+            `ValueError`: If an argument is invalid or `work_root` is missing.
+        """
+        if type(attempt) is not int:
+            raise ValueError("Invalid attempt number")
+        self.attempt_dir(execution_id, attempt)  # Validates both, and work_root.
+        assert self.config.work_root is not None
+        relative = f"{execution_id}/attempts/{attempt}"
+        if kind == "output":
+            if rank is not None and (type(rank) is not int or not 0 <= rank <= outcome.MAX_RANK):
+                raise ValueError(f"rank must be an integer from 0 to {outcome.MAX_RANK}")
+            ranked = f"{relative}/ranks/{rank}" if rank is not None else relative
+            return self.config.work_root, f"{ranked}/{user_output.USER_OUTPUT_FILE}"
+        if kind in ("worker", "build"):
+            if job_id is None:
+                raise ValueError("A log's path needs its job ID")
+            job = "worker" if kind == "worker" else "environment"
+            return self.log_path(job_id, job=job, in_attempt=(execution_id, attempt))
+        if kind == "result":
+            return self.config.work_root, f"{relative}/output.pkl"
+        raise ValueError(f"Unknown archived file kind {kind!r}")
+
+    _SWEEP_ANSWER = re.compile(
+        rb"nest-sweep (deleted|missing|noroot|fence|fenced|mismatch [a-z-]{1,20})\n"
+    )
+
+    SWEEP_QUARANTINE = ".nest-sweep-"
+    """Prefix of the private directory a file is moved into, beside itself, while the
+    sweep checks it: `.nest-sweep-<name>.<random>/f`."""
+
+    SWEEP_FENCE = ".nest-sweep.fence"
+    """The file in an attempt's directory holding the newest sweep generation that
+    fenced it; `.nest-sweep.lock` beside it serializes every remote sweep step."""
+
+    def attempt_fence_path(self, execution_id: str, attempt: int) -> tuple[str, str]:
+        """`work_root` and an attempt's directory below it, where its sweep is fenced."""
+        if type(attempt) is not int:
+            raise ValueError("Invalid attempt number")
+        self.attempt_dir(execution_id, attempt)  # Validates both, and work_root.
+        assert self.config.work_root is not None
+        return self.config.work_root, f"{execution_id}/attempts/{attempt}"
+
+    def _sweep_prelude(self, root: str, fence: str, generation: int) -> str:
+        """
+        Shell that enters the attempt's directory `<root>/<fence>` (its physical path
+        must be exactly that: no symbolic link below `root`), holds
+        `.nest-sweep.lock` there until the command ends, and refuses (`fenced`) a
+        `generation` older than the one recorded in `.nest-sweep.fence`, which it
+        raises to `generation` otherwise. The working directory then pins the
+        attempt's directory whatever is renamed above it.
+        """
+        if not self._RELATIVE_LOG_PATH.fullmatch(fence) or ".." in fence.split("/"):
+            raise ValueError("Invalid attempt directory")
+        if type(generation) is not int or generation < 1:
+            raise ValueError("generation must be a positive integer")
+        lock, mark = ".nest-sweep.lock", self.SWEEP_FENCE
+        return (
+            f"r=$(cd -P -- {shlex.quote(root)} 2>/dev/null && pwd -P) "
+            "|| { echo 'nest-sweep noroot'; exit 0; }; "
+            f'a="$r/{fence}"; '
+            "cd -P -- \"$a\" 2>/dev/null || { echo 'nest-sweep missing'; exit 0; }; "
+            '[ "$(pwd -P)" = "$a" ] || { echo \'nest-sweep mismatch path\'; exit 0; }; '
+            f"{{ test -L {lock} || test -L {mark}; }} "
+            "&& { echo 'nest-sweep mismatch fence'; exit 0; }; "
+            f"exec 9>>{lock} || exit 1; flock -x -w 30 9 || exit 1; "
+            f"g=0; ! test -e {mark} || g=$(cat {mark}) || exit 1; "
+            "case $g in ''|*[!0-9]*) echo 'nest-sweep mismatch fence'; exit 0;; esac; "
+            f"[ \"$g\" -le {generation} ] || {{ echo 'nest-sweep fenced'; exit 0; }}; "
+            f'[ "$g" -eq {generation} ] || '
+            f"{{ printf '%s\\n' {generation} > {mark}.tmp && mv -f -- {mark}.tmp {mark}; }} "
+            "|| exit 1; "
+        )
+
+    def _sweep_answer(self, command: str, job_id: int | None) -> str:
+        try:
+            output = self._ssh_bounded(command, 256)
+        except InfrastructureError as exc:
+            exc.job_id = job_id
+            raise
+        answer = self._SWEEP_ANSWER.fullmatch(output)
+        if answer is None:
+            raise InfrastructureError(
+                "The login node answered something other than a sweep result", job_id=job_id
+            )
+        result = answer.group(1).decode()
+        if result == "noroot":
+            raise InfrastructureError(
+                "The work directory could not be resolved on the login node", job_id=job_id
+            )
+        return result
+
+    @operation(logger, "Slurm sweep_fence")
+    def sweep_fence(
+        self, root: str, fence: str, *, generation: int, job_id: int | None = None
+    ) -> str:
+        """
+        Fences an attempt's directory for sweep `generation` before anything else
+        of its sweep happens, so every remote step of an older generation is
+        refused from then on (#431 Phase 2).
+
+        Returns:
+            `str`: `fence`; `fenced` when a newer generation fenced it already;
+                `missing` when the directory is gone; or `mismatch <why>`.
+
+        Raises:
+            `ValueError`, [`errors.SessionUnavailableError`],
+            [`errors.InfrastructureError`]: As
+                [`backends.slurm.SlurmBackend.delete_verified_file`].
+        """
+        self._require_session(Operation.PREPARE, job_id)
+        command = self._sweep_prelude(root, fence, generation) + "echo 'nest-sweep fence'"
+        return self._sweep_answer(command, job_id)
+
+    @operation(logger, "Slurm delete_verified_file")
+    def delete_verified_file(
+        self,
+        root: str,
+        relative: str,
+        *,
+        fence: str,
+        generation: int,
+        size: int,
+        sha256: str,
+        job_id: int | None = None,
+    ) -> str:
+        """
+        Deletes the bytes of `<root>/<relative>` only when it is the file the run
+        archive holds, exactly `size` bytes with sha256 `sha256`. The one write the
+        run archive's sweep makes (#431 Phase 2). `relative` lies in the attempt's
+        directory `fence`.
+
+        1. The command runs fenced ([`backends.slurm.SlurmBackend.sweep_fence`]):
+           in the attempt's directory, pinned as its working directory, under
+           its lock, and refused (`fenced`) for an older `generation`.
+        2. Only when the name is a regular file (a symbolic link is neither
+           followed nor moved), it moves it into a new private directory beside
+           it, `.nest-sweep-<name>.<random>/f` (`mktemp -d`, then a rename into
+           it). Anything put at the old name afterwards is not touched.
+        3. It opens what it moved, read-write, once, and checks through that
+           descriptor: a writable regular file, the same size, device, inode,
+           link count and nanosecond times as the moved name before and after
+           hashing, exactly that size and sha256, and no other hard link
+           (`linked`), since destroying the inode empties every link to it.
+        4. It marks the quarantine directory (`t`), then destroys the bytes
+           through that descriptor (truncating the inode it hashed, by
+           `/proc/$$/fd/3`), not by any name, so a file swapped in under a name
+           after the check is never what is destroyed. Only then does it remove
+           the emptied name and directory, and only while the name is still
+           that inode.
+
+        On a mismatch it puts the file back with `ln -P -T`, which never replaces
+        a file or enters a directory that took the old name meanwhile (then the
+        file stays in its quarantine directory for an operator). A sweep interrupted after step 2
+        is finished or restored by the next: one quarantine directory and no
+        file at the old name are checked the same way; more than one is refused.
+        A marked quarantine is never restored: its file is removed when it is
+        empty (the destruction finished) and otherwise kept for an operator.
+
+        The fence, lock and quarantine guard against Nest's own Controllers
+        acting late (a paused or partitioned sweeper, an interrupted command).
+        They are not a defence against processes running as the HPC identity,
+        which in Mode A can already change or delete any run file.
+
+        Returns:
+            `str`: `deleted`; `missing` when there is no such file (any more);
+                `fenced` when a newer sweep generation fenced the attempt; or
+                `mismatch <why>` when there is one but it is not that file, which
+                is kept.
+
+        Raises:
+            `ValueError`: If an argument is invalid.
+            [`errors.SessionUnavailableError`]: If the transport cannot write now.
+            [`errors.InfrastructureError`]: If `root` cannot be resolved (the work
+                directory may be unmounted, so nothing is known), the remote
+                command fails, or the login node answers something else.
+        """
+        if not self._RELATIVE_LOG_PATH.fullmatch(relative) or ".." in relative.split("/"):
+            raise ValueError("Invalid file path")
+        if not relative.startswith(fence + "/"):
+            raise ValueError("The file is not in the attempt's directory")
+        sub, _, name = relative[len(fence) + 1 :].rpartition("/")
+        if name.startswith("."):
+            raise ValueError("Invalid file path")
+        if type(size) is not int or size < 0 or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise ValueError("size and sha256 must describe the archived file")
+        self._require_session(Operation.PREPARE, job_id)
+        fd = "/proc/$$/fd/3"
+        prefix = shlex.quote(f"{self.SWEEP_QUARANTINE}{name}.")
+        enter = (
+            f'd="$a/{sub}"; '
+            "cd -P -- \"$d\" 2>/dev/null || { echo 'nest-sweep missing'; exit 0; }; "
+            '[ "$(pwd -P)" = "$d" ] || { echo \'nest-sweep mismatch path\'; exit 0; }; '
+            if sub
+            else ""
+        )
+        command = (
+            self._sweep_prelude(fence=fence, root=root, generation=generation)
+            + enter
+            + f"n={shlex.quote(name)}; p={prefix}; "
+            'e() { test -e "$1" || test -L "$1"; }; '
+            'c=0; for x in ./"$p"*; do test -d "$x" && ! test -L "$x" '
+            "&& { c=$((c + 1)); qd=$x; }; done; "
+            'if e "$n"; then '
+            "[ $c -eq 0 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
+            '{ test -f "$n" && ! test -L "$n"; } '
+            "|| { echo 'nest-sweep mismatch not-a-file'; exit 0; }; "
+            'qd=$(mktemp -d "./${p}XXXXXXXX") || exit 1; '
+            'mv -- "$n" "$qd/f" || exit 1; '
+            "else [ $c -eq 0 ] && { echo 'nest-sweep missing'; exit 0; }; "
+            "[ $c -eq 1 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
+            'e "$qd/f" || { rm -f -- "$qd/t"; rmdir -- "$qd" 2>/dev/null; '
+            "echo 'nest-sweep missing'; exit 0; }; "
+            # Marked: an earlier sweep verified this file and began destroying
+            # it. Its emptied inode is never put back under the old name.
+            'if test -e "$qd/t" && test -f "$qd/f" && ! test -L "$qd/f" '
+            f'&& ! test -s "$qd/f" && [ {size} -gt 0 ]; then '
+            'rm -f -- "$qd/f" "$qd/t" && rmdir -- "$qd"; '
+            "echo 'nest-sweep deleted'; exit 0; fi; "
+            'fi; q="$qd/f"; '
+            ": nest-sweep-quarantined; "
+            'k() { ! test -e "$qd/t" && ln -P -T -- "$q" "$n" 2>/dev/null '
+            '&& { rm -f -- "$q"; rmdir -- "$qd"; }; '
+            'echo "nest-sweep mismatch $1"; exit 0; }; '
+            '{ test -f "$q" && ! test -L "$q"; } || k not-a-file; '
+            'test -w "$q" || k read-only; '
+            '{ command exec 3<>"$q"; } 2>/dev/null || k unreadable; '
+            f"b=$(stat -L -c '%s %d:%i %h %y %z' {fd}) || exit 1; "
+            "o=$(stat -c '%s %d:%i %h %y %z' -- \"$q\" 2>/dev/null) || k gone; "
+            '[ "$b" = "$o" ] || k changed; '
+            "h=$(sha256sum <&3) || exit 1; h=${h%% *}; "
+            "o=$(stat -c '%s %d:%i %h %y %z' -- \"$q\" 2>/dev/null) || k gone; "
+            '[ "$b" = "$o" ] || k changed; '
+            f'set -- $b; i=$2; [ "$1" = {size} ] && [ "$h" = {sha256} ] || k digest; '
+            '[ "$3" = 1 ] || k linked; '
+            ": nest-sweep-verified; "
+            ': > "$qd/t" || exit 1; '
+            ": nest-sweep-marked; "
+            f": > {fd} || exit 1; "
+            ": nest-sweep-truncated; "
+            f"set -- $(stat -L -c '%s %d:%i' {fd}); "
+            '[ "$1" = 0 ] && [ "$2" = "$i" ] || exit 1; '
+            '[ "$(stat -c \'%d:%i\' -- "$q" 2>/dev/null)" = "$i" ] '
+            '&& rm -f -- "$q" "$qd/t" && rmdir -- "$qd" 2>/dev/null; '
+            "echo 'nest-sweep deleted'"
+        )
+        return self._sweep_answer(command, job_id)
+
     _RELATIVE_LOG_PATH = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 
     def _read_window(
