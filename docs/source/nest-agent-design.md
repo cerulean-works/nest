@@ -9,7 +9,7 @@
 > whose compute nodes have no network) and Platform onboarding without a redeploy.
 > It aligns with [#428](https://github.com/cerulean-works/nest/issues/428)
 > (runtime settings in the database). Implementation follows in separate issues,
-> phase by phase (see [Phases](#phases)).
+> phase by phase (see [Phases](#4-phases)).
 
 This page is for maintainers and reviewers. It describes how Nest drops the
 Controller-owned SSH path (Mode A) and its Tailscale route, how logs and run
@@ -93,10 +93,10 @@ command ID, the attempt it is for, an idempotency key and an expiry:
 
 | Command | Agent action |
 | --- | --- |
-| `EnsureBundle` | Fetch the worker bundle by ID from the Controller, verify its `SHA256SUMS`, install it under `releases/` with today's lock-and-rename. |
+| `EnsureBundle` | Fetch the worker bundle by ID, verify it against the digest published for that Release (not only the `SHA256SUMS` the Controller sends; see [Controller compromise](#6-threat-model)), install it under `releases/` with today's lock-and-rename. |
 | `PrepareEnvironment` | Submit the environment build job for a lock hash, as the Controller does today. |
 | `StageAttempt` | Create `jobs/<execution>/attempts/<n>/`, fetch `input.pkl` and the source archive by digest, verify them. |
-| `Submit` | Render the batch script from the agent's own versioned template and the structured job spec, then `sbatch` with `--comment=nest-attempt:<execution>:<n>`. |
+| `Submit` | Check the attempt's pinned worker protocol is in the range the agent advertised, render the batch script from the agent's versioned template and the structured job spec, then `sbatch` with `--comment=nest-attempt:<execution>:<n>` (see [at-most-once](#at-most-once-sbatch)). |
 | `Cancel` | `scancel` the exact recorded job ID. |
 | `Reconcile` | Look for an attempt's job in `sacct` by its comment, as `SubmissionReconciler` does. |
 | `Sweep` | Delete named scratch classes of named attempts (see [Sweep](#sweep-and-environment-gc)). |
@@ -117,8 +117,13 @@ reservation is released only on proof.
 
 ### Identity and authentication
 
-1. **Enrolment.** The agent generates an Ed25519 key pair locally (private key
-   `0600` in its state directory, never sent). `Enroll` sends the token, the public
+1. **Enrolment.** The agent generates an Ed25519 key pair locally. The private
+   key and the journal live in a **login-node-local** state directory (`0700`,
+   files `0600`) that compute nodes do not mount, never in `$HOME` or the work
+   directory on the shared file system, which every job of the same account can
+   read. The service unit pins the host (`ConditionHost`). Phase 0 confirms that
+   such a persistent node-local path exists; without one, the Platform cannot run a
+   platform agent (see "Job impersonates the agent" in the [threat model](#6-threat-model)). `Enroll` sends the token, the public
    key and **self-reported** facts: UNIX user and UID, host name, Slurm version,
    agent version. The Controller burns the token in the same transaction and
    records the agent as `pending_approval`.
@@ -126,14 +131,23 @@ reservation is released only on proof.
    approves (or rejects) the agent. Approval binds `agent_id → platform_id` (UUID)
    and pins the approved UNIX user and UID. A token alone never activates an
    agent, so a stolen token yields at most a pending row an admin rejects.
-3. **Session.** `Connect` opens with a Controller nonce; the agent signs it with
-   its key; the Controller checks the key against the active agent row and
-   returns a session generation. Each reconnect signs a fresh nonce. No bearer
-   secret lives on disk except the private key.
+3. **Session.** `Connect` opens with a Controller nonce. The agent signs a
+   statement that binds the nonce to its `agent_id`, the Controller's deployment
+   ID (audience), a timestamp, and the TLS exporter value where the agent's TLS
+   session ends at the Controller. Behind a TLS-terminating gateway the exporter
+   is not available, so the binding is nonce, audience and a 60-second validity.
+   The Controller checks the signature against the active agent key and returns a
+   session generation. Each reconnect signs a fresh statement. No bearer secret
+   lives on disk except the private key. A session from a source address or host
+   name not seen before for that agent is allowed but alerted on and audited
+   (`platform.agent.session_new_source`).
 4. **Fencing.** One active session per agent. A new session bumps the generation;
    results or chunks tagged with an older generation are refused.
 5. **Rotation.** `nest agent rotate-key` sends a new public key signed by the old
-   one; the Controller records the next key version. Revocation (below) is
+   one. The new key is `pending` until a platform admin approves it; the old key
+   stays valid until then, so a stolen key cannot lock the real agent out by
+   rotating. Every request and decision is audited
+   (`platform.agent.key_rotation_requested`, `.key_rotated`). Revocation (below) is
    immediate and needs no agent cooperation.
 
 The agent's reported UNIX identity is a claim. For a platform agent, the admin's
@@ -141,6 +155,22 @@ approval against the Platform's documented service account is the evidence, as
 today's Mode A trusts the operator's SSH config. For user agents (Phase 7), the
 User's verified HPC binding ([HPC access](hpc-access#hpc-account-bindings)) must
 match, and a mismatch is refused.
+
+### Relation to Mode B and delegated execution (D13)
+
+- **Mode B** (User SSH Proxy: local OpenSSH through a Controller relay, the user's
+  own password and MFA) is unchanged. It needs the user at a terminal; a user agent
+  is the headless alternative for the same `user_owned` authority. Both can be
+  permitted on one Platform. Each attempt pins one of them and never falls back to
+  the other. The existing transport `B` (Controller-managed key SSH) keeps its
+  meaning until Mode A and it are retired together in Phase 8.
+- **Delegated execution** (Design Doc D13, proposed Mode C): an account owner's
+  user agent is the natural executor for a delegation, since it already runs under
+  the owner's identity. This design adds no delegation. A later D13 design would
+  add the delegation record and consent; the agent would only need to accept
+  attempts whose pinned delegation names its owner. The §5 isolation gate (no
+  arbitrary code under someone else's personal account without an approved threat
+  model) still applies.
 
 ### Execution path and existing guarantees
 
@@ -161,10 +191,15 @@ pass_sbatch_fence (row lock, as today) ─► send Submit(idempotency = attempt)
                                         else Reconcile by comment, else operator
 ```
 
-- **sbatch fence.** The fence is passed in the Controller before `Submit` leaves.
-  The agent writes `attempt → submitting` to its local journal before running
-  `sbatch`, then `attempt → job_id` after. A repeated `Submit` for a journalled
-  attempt returns the recorded job ID or `unknown`; it never runs `sbatch` twice.
+- **sbatch fence.** The fence is passed in the Controller before `Submit` leaves,
+  as today. See [at-most-once](#at-most-once-sbatch) for what happens after.
+- **Worker protocol.** The agent's hello advertises the worker-protocol range its
+  script template supports (today `outcome.WORKER_PROTOCOL` up to
+  `SUPPLIED_NEST_PROTOCOL = 6`). Admission refuses an attempt whose required
+  protocol (distributed, source, supplied Nest, ...) is outside the range of the
+  Platform's agent, with `agent_protocol_unsupported`, before anything is staged.
+  A new protocol becomes mandatory only after every agent of the Platform reports
+  it, following today's practice for workers.
 - **Restart recovery.** Controller restart: `RegistryAdmission.recover` is
   unchanged; attempts past the fence become `unknown` and are resolved by the
   agent's journal replay on its next `Connect`, then by `Reconcile`. Agent restart:
@@ -176,6 +211,26 @@ pass_sbatch_fence (row lock, as today) ─► send Submit(idempotency = attempt)
   and delivered on reconnect, as pending cancellations are re-signalled today.
 - **Limits.** Admission limits, Platform ceilings and Project grants apply before
   dispatch, exactly as now. Slurm stays the final authority.
+
+### At-most-once `sbatch`
+
+The guarantee does not rest on the agent's journal alone:
+
+- **Controller invariant.** `Submit` is sent **at most once** per fenced attempt
+  and never re-sent, by this Controller or another replica: sending it is recorded
+  in the same row lock that passes the fence. After `unknown`, only journal replay,
+  `Reconcile`, or an operator's `nest-db execution reconcile` resolves the attempt.
+- **Agent order.** On `Submit` the agent (1) refuses it if its expiry has passed,
+  journalling `expired, no sbatch`; (2) refuses it if the attempt is already in the
+  journal and replays the recorded outcome; (3) otherwise looks for a job with the
+  attempt's `--comment` in `squeue` and `sacct`, and reports it as found if there
+  is one; (4) only then journals `submitting`, runs `sbatch`, and journals the job
+  ID. Step 3 covers a lost or wiped journal, a replacement agent adopting
+  attempts, and a second process on another login node.
+- **Release proof.** Only an explicit journalled `no sbatch` (expired or refused
+  before step 4) releases the reservation. Expiry seen by the Controller, silence,
+  a lost stream, or `sacct` returning nothing (slurmdbd may lag) never does, as in
+  `SubmissionReconciler` today.
 
 ### Log persistence (required to ship the agent)
 
@@ -200,9 +255,9 @@ The #431 requirement, served by the [run archive](#2-one-storage-and-retention-m
    the Platform agent has been offline since 14:02; it will resume when the agent
    reconnects."
 6. **Reads.** `GetExecutionLog` and the Console's `/logs` and `/build-log` keep
-   today's access rules: the submitter, Project roles, the narrowed admin
-   worker/build-log access, and support access ([#335](https://github.com/cerulean-works/nest/issues/335)).
-   Each read is audited as `run.read`, with a new detail `source: archive | cluster | excerpt`.
+   today's access rules, per stream, whatever the source (cluster, archive or
+   excerpt); see [Reads](#reads). Each read is audited as `run.read`, with a new
+   detail `source: archive | cluster | excerpt`.
 7. **Mode A** keeps today's read-through until it is retired, and gains
    archive-on-terminal from Phase 1.
 
@@ -210,9 +265,9 @@ The #431 requirement, served by the [run archive](#2-one-storage-and-retention-m
 
 - The agent sends `agent_version` and `agent_protocol` in its hello. The
   Controller accepts a range `[min, max]` and answers `upgrade_required` outside
-  it. The worker protocol (`outcome.WORKER_PROTOCOL`, pinned per attempt) is
-  separate and unchanged: the agent only renders and submits the script for the
-  worker bundle the Controller names.
+  it. The worker protocol (pinned per attempt) is separate; the agent advertises
+  the range its template renders, and admission checks it (see
+  [Worker protocol](#execution-path-and-existing-guarantees)).
 - The Controller publishes the **recommended agent version** (from the Release's
   install ref) in the Console. `nest agent upgrade` installs it with `uv` and
   restarts the service. Automatic self-upgrade is off by default (site policy);
@@ -228,10 +283,11 @@ The #431 requirement, served by the [run archive](#2-one-storage-and-retention-m
 | --- | --- |
 | Agent down or network lost | New submissions refused (`agent_unavailable`); live jobs continue; status stale; logs backfilled on reconnect; Console and monitoring ([#114](https://github.com/cerulean-works/nest/issues/114)) alert after a grace period. |
 | Lost reply after `Submit` | Attempt `unknown`, reservation kept, journal replay then `Reconcile`. |
-| Two agent processes for one enrolment (shared home on two login nodes) | Session generation fencing: the older session is closed; host pinning via `ConditionHost`. |
+| Two agent processes for one enrolment | Session generation fencing: the older session is closed; the node-local key and `ConditionHost` make it unlikely; `Submit` checks Slurm by comment before `sbatch`. |
+| Journal lost or wiped | `Submit` checks Slurm by comment first; live attempts are rediscovered by `Reconcile`; log offsets restart from the archive's last acknowledged offset, which the Controller sends on `Connect`. |
 | Login node reboot, linger off | Agent stays down; Console shows offline; owner is told to enable linger with site approval. |
 | Site kills the process | Same as down. The agent never evades site limits. |
-| Controller rollback to a version without agent support | Agent gets `UNIMPLEMENTED`, retries with backoff; agent-transport attempts stay `unknown` until a capable Controller returns, then reconcile. See [Rollback](#rollback). |
+| Controller rollback | Guarded: an older Controller refuses to start on a database that needs agent support. See [Rollback](#rollback). |
 | Object store unavailable | Chunks buffer on the cluster (they are the files themselves); offsets stay unacknowledged; nothing is swept; `upload_failed` alert after retry budget. |
 
 ## 2. One storage and retention model
@@ -255,7 +311,8 @@ and each class has one rule:
   (endpoint, region, bucket, path-style, SigV4) for deployments, tested against a
   local S3-compatible server in CI. Settings live in the Controller config file
   ([#393](controller-config-file)); credentials only in env or `*_FILE`.
-- **Keys.** `runs/<project>/<execution>/<attempt>/{logs/<stream>[/rank-<r>]/<offset>,result/output.pkl,outputs/<name>}`.
+- **Keys.** `runs/<project>/<execution>/<attempt>/{logs/<stream>[/rank-<r>]/<offset>,result/output.pkl,outputs/<name>}`;
+  build logs under `builds/<platform>/<lock>/<build>/` (see [Reads](#reads)).
   IDs only, no user-supplied names in prefixes; output names are validated.
 - **Index.** A `run_artifacts` table (one row per object or log segment):
   execution, attempt, class, stream, rank, offset, size, sha256, object key,
@@ -281,6 +338,23 @@ and `nest result`: **cluster file** (Mode A, while it exists) → **archive** �
 **excerpt** (logs only). For agent Platforms the archive is the live source, since
 logs stream there during the run. The run page shows where the text came from and
 "Full log archived" or the `log_state` reason.
+
+The source never changes who may read what:
+
+- **Per-stream access.** `user.out` (file, archive or excerpt) stays readable by
+  the submitter and the Project's Owner and Admins, as today. Platform admins who
+  have a Project role read worker and build logs and their excerpts only, as
+  decided in [#433](https://github.com/cerulean-works/nest/issues/433). Non-members
+  get `404`; support access follows [#335](https://github.com/cerulean-works/nest/issues/335).
+- **Masking at read.** The archive holds raw bytes. Secret masking is applied on
+  every read, from any source, as the Console does for cluster reads today;
+  excerpts are masked when written and again when read. Member-facing build-log
+  views also follow [#427](https://github.com/cerulean-works/nest/issues/427)
+  (no node host names or `NEST_*` hints).
+- **Build logs.** A build belongs to a lock hash that several Projects may share.
+  Its log is archived once under `builds/<platform>/<lock>/<build>/` and is read
+  only through an attempt that used that build. The reading attempt's Project
+  rules apply, so access to the log never extends past who could read it today.
 
 ### Sweep and environment GC
 
@@ -439,10 +513,11 @@ Each phase ships alone and leaves Mode A working.
 
 | Phase | Content | Depends on |
 | --- | --- | --- |
-| **0. Site feasibility** | Written result, without infra identifiers: persistent user process on a login node, linger, outbound 443 to the Controller, outbound to the object store, policy on daemons. Go/no-go for Phase 4. | — |
+| **0. Site feasibility** | Written result, without infra identifiers: persistent user process on a login node, linger, outbound 443 to the Controller, outbound to the object store, policy on daemons, a persistent login-node-local directory that compute nodes do not mount. Go/no-go for Phase 4. | — |
 | **1. Archive foundation** (#392 a, b) | DB excerpts at terminal; `ArchiveStore` with the local backend; archive-on-terminal for Mode A with verification; fallback reads; `run.read` `source`. | — |
 | **2. S3 and sweep** (#392 c, d, e) | S3 backend; sweep of verified scratch; environment and runtime GC; `NEST_RETENTION_DAYS` given its meaning; disk and archive-failure reporting. | 1 |
-| **3. Platforms in the database** (#428-aligned) | `platform_config_versions`, Import, Console read-only then editable, hot reload, attempt pins config version. SSH-mode only. | — |
+| **2b. Forward guard** | `controller_requirements` table and the startup check (see [Rollback](#rollback)). Must be in a deployed release before Phase 3 writes its first row. | — |
+| **3. Platforms in the database** (#428-aligned) | `platform_config_versions`, Import, Console read-only then editable, hot reload, attempt pins config version. SSH-mode only. | 2b |
 | **4. Platform agent** | Agent CLI and service, `Enroll`/`Connect`/`PutArtifact`, tokens and approval, typed commands, journal, log streaming into the archive, Console Platforms and agents pages, `transport = agent`. Behind `NEST_AGENT=disabled|enabled`, default disabled. Main only. | 0, 1, 3 |
 | **5. Migrate Main, then Release** | [Migration](#5-migration-from-mode-a). Mode A deprecated; Tailscale sidecar optional. | 4 |
 | **6. Staging service** (#435 Phase 3) | Declared inputs prefetch, outputs and tracker push, per-Platform destination allowlist. | 4, 2 |
@@ -451,6 +526,9 @@ Each phase ships alone and leaves Mode A working.
 
 Phase 4 does not ship without log persistence: the agent can only be enabled on a
 Controller with an archive configured.
+
+After this design is approved, each phase is split into implementation issues for
+dispatch; this PR files none.
 
 ## 5. Migration from Mode A
 
@@ -471,32 +549,49 @@ Per Platform, Main first, then Release:
 ### Coexistence
 
 One Controller can serve Mode A Platforms and agent Platforms at the same time.
-Each attempt pins one transport; the Controller never switches a live attempt to
-the other path and never falls back from agent to SSH on failure.
+Each attempt pins one transport. The Controller never falls back from agent to SSH
+on failure, and a live attempt changes transport only through the explicit,
+audited flip-back below.
 
 ### Rollback
 
-- **Flip back.** Set the Platform's transport to `ssh` (new version). Because the
-  agent ran as Mode A's account in the same work directory and tags jobs with the
-  same `--comment`, the Controller can operate agent-submitted attempts over SSH:
-  status, cancel and reconciliation work as today. Archived logs stay readable.
-- **Controller rollback** to a release without agent support: agent attempts
-  cannot be operated; they become `unknown` with reservations kept, and are
-  resolved by `nest-db execution reconcile` or after rolling forward. Keep the
-  Tailscale path and SSH key in place until Phase 8 so this rollback stays possible.
-- **Schema.** New tables and columns are additive; an older Controller ignores
-  them. `transport = agent` rows are refused by an older Controller's admission
-  rather than misread.
+- **Flip back** (Platform level, Controller unchanged), in one audited
+  transaction (`platform.transport.flipped_back`):
+  1. Suspend the Platform's agents and bump their session generation, so they can
+     no longer poll, cancel, stream or submit for this Platform.
+  2. Write a config version with transport `ssh`.
+  3. Re-pin every live `agent` attempt of the Platform to `ssh`, recording the old
+     transport and agent on the attempt.
+
+  Because the agent ran as Mode A's account in the same work directory and tagged
+  jobs with the same `--comment`, the Controller then operates those attempts over
+  SSH: status, cancel and reconciliation work as today, and logs fall back to
+  cluster reads (archived segments stay readable). There is one writer per attempt
+  at every point.
+- **Controller rollback.** An older Controller predates `transport` and the new
+  `status` and cannot refuse them by itself. A **forward guard** therefore ships
+  in a release *before* Phase 3: a `controller_requirements` table listing
+  features a database needs (for example `platform_config_db`, `transport_agent`).
+  From that release on, a Controller refuses to start when the database lists a
+  feature it does not know. Phase 3 and Phase 4 add their entries when their first
+  row is written. Rolling back below the guard release is not supported once such
+  a row exists; this follows the existing expand, gate and cut-over steps
+  ([HPC access rollback](hpc-access#rollback)). To roll back further, an operator
+  first flips every Platform back to `ssh` and removes the entries with
+  `nest-db`, which refuses while any `agent` attempt is live.
+- Keep the Tailscale path and SSH key in place until Phase 8 so both rollbacks
+  stay possible. New tables and columns are additive.
 
 ## 6. Threat model
 
 | Threat | Impact | Mitigation |
 | --- | --- | --- |
-| **Agent host or account compromised** | Attacker holds the agent key and acts as that UNIX account. Equivalent to today's Mode A key theft, scoped to one Platform. | Key is per agent, per Platform, never reusable elsewhere. Typed commands only: the Controller cannot be driven to run arbitrary commands, and a forged agent can only return false results for its own attempts. Revoke in the Console; generation fencing ends live sessions. Every result and log segment records the agent that wrote it. |
+| **Agent host or account compromised** | Attacker holds the agent key and acts as that UNIX account: can forge state, accounting and logs for every attempt on that Platform, and run anything as the account. Comparable to today's Mode A key theft, scoped to one Platform. | Key is per agent, per Platform, never reusable elsewhere. Rotation needs admin approval. New-source sessions are alerted on. Revoke in the Console; generation fencing ends live sessions. Every result and log segment records the agent that wrote it. |
+| **Job impersonates the agent** (platform agent: jobs and agent share one UNIX account) | A user's job reads the agent key, connects from anywhere, fences out the real agent and forges transitions, accounting and logs for *other users'* attempts (settling them, releasing reservations early). Mode A never put a Controller credential where jobs could read it. | Key and journal on login-node-local storage that compute nodes do not mount, host-pinned. Sessions from new sources alerted and audited. Transitions must be monotonic and name the attempt's recorded job ID. **Residual risk:** a job running as the same account can usually log in to the login node and read the key anyway. Platform agents are therefore limited to the trusted cohort, like Mode A, where a job can already cancel or read other users' work as the shared account. User agents (Phase 7) remove the shared account. |
 | **Enrolment token theft or replay** | Attacker enrols their own agent. | Single use, 15-minute TTL, bound to one Platform, stored as a hash, never logged or shown again. Enrolment lands in `pending_approval`; the admin approves against the reported UNIX user, UID and host. Replay of a burned token is refused and audited. |
 | **Malicious cluster user** (another account on the same login node) | Reads or tampers with the agent's files or job files. | Agent state and work directory `0700`/`0600`, `UMask=0077`. Symlinks refused; paths derived from IDs. Integrity of staged inputs and results checked by sha256. Multi-user isolation of job payloads is the site's UNIX and Slurm boundary, as today. |
-| **Malicious Nest user** | Uses their job to reach other runs or the agent. | Their code runs as the Platform account in Mode A today; that trust boundary is unchanged for platform agents (trusted cohort only). User agents (Phase 7) move each user to their own UNIX identity. A job cannot send commands to the agent; the agent listens to nothing. |
-| **Controller compromise** | Attacker can dispatch to every connected agent. | Still bounded to the typed command set and to Slurm operations under each agent's account: no shell, no arbitrary paths, no network proxy. Agents validate every `Submit` against the Platform config version they last received and refuse options outside the Slurm profiles. Controller has no HPC SSH key once Mode A is retired. |
+| **Malicious Nest user** | Uses their job to reach other runs or the agent. | Their code runs as the Platform account in Mode A today; that trust boundary is unchanged for platform agents (trusted cohort only), plus the impersonation risk above. User agents (Phase 7) move each user to their own UNIX identity. The agent listens on no port. |
+| **Controller compromise** | **Full code execution as every connected agent's account**, the same blast radius as Mode A. The typed command set is not a boundary here: the Controller supplies `input.pkl` (a pickle), the source archive and the job spec, each of which runs code on compute nodes, and that code can read the agent's key. | Honest scope: no shell command, path or network proxy through the agent, but not a sandbox. Two bounds are kept: the agent verifies worker bundles against the digests published with the Release, independent of the Controller; and an optional operator-owned local policy file on the login node (allowed Slurm accounts, partitions and profiles) is checked on every `Submit`, so a Controller cannot widen them. Controller has no HPC SSH key once Mode A is retired. |
 | **Log and artefact confidentiality** | Logs and results leave the cluster. | TLS in transit; encryption at rest in the store (server-side if supported, else client-side with a Controller-held key). Store credentials only on the Controller; agents get per-object presigned URLs at most. Reads go through existing access rules and are audited as `run.read`. Excerpts mask secrets. |
 | **Log forgery** | An agent writes chunks for runs it did not execute. | Chunks accepted only from the pinned agent's current generation, for dispatched attempts, with contiguous offsets and hashes. The content itself is produced by the job under the same account, so Nest attests "written by agent X", not the truth of the text. |
 | **Network proxy through the agent** (#435) | Compute nodes reach networks the site deliberately closed. | Not offered. Only conceivable as a per-Platform opt-in with written site-operator approval, a destination allowlist and per-connection audit. |
@@ -534,3 +629,7 @@ For the maintainer:
     scheduler-managed agent or keeping Mode A for that Platform acceptable?
 11. **Console-created SSH Platforms.** Should the Console also create SSH-mode
     Platforms (credentials still in env), or only agent-mode ones (proposed)?
+12. **Node-local state.** Is a persistent login-node-local directory (outside the
+    shared file system) available on each target Platform? If not, is the
+    residual job-to-agent impersonation risk acceptable for the trusted cohort, or
+    must such Platforms wait for user agents?
