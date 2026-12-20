@@ -180,22 +180,34 @@ applies to both kinds of agent, so user agents never get weaker proof:
   Users today. For a user agent it is the User's own verified binding. A `claimed`
   binding, a typed name or the agent's `whoami` never counts.
 - **Proof that the enrolled key runs as that UID.** A verified binding says which
-  account the agent should be, not that the enrolled key runs as it. Activation
-  needs one of these, none of which passes through the agent's own reports:
+  account the agent should be, not that the enrolled key runs as it. Design Doc
+  §7 asks for the effective UID **and** Slurm accounting to be proven
+  independently, so activation needs **independent site accounting bound to the
+  enrolled key**:
+  1. The Controller sends `Probe` with a fresh nonce.
+  2. The agent signs `(nonce, agent_id, Platform UUID)` with its enrolled key and
+     submits a fixed zero-resource probe job (no user code) whose `--comment`
+     carries the nonce and that signature.
+  3. The Controller reads the job from Slurm accounting the site provides
+     **outside the agent** (an operator export or API), and checks that its owner
+     and UID equal the bound account and that the comment's signature verifies
+     against the enrolled key for this nonce.
 
-  | Evidence | How | Available |
-  | --- | --- | --- |
-  | `site_accounting` | The Controller asks the agent to submit a zero-resource probe job tagged with a Controller nonce (no user code). The job's owner and UID are then read from Slurm accounting the site provides **outside the agent** (an operator export or API). | Where the site offers it ([open question 13](#7-open-questions)) |
-  | `controller_ssh_challenge` | During migration only: the Controller writes a nonce to a `0600` file owned by the bound UID over its existing Mode A SSH channel; the agent must return it signed with its enrolled key. Only a process running as that UID (or root) can read it. | Platforms still on Mode A ([Migration](#5-migration-from-mode-a)) |
+  This ties the key holder to a job that independent accounting attributes to
+  the UID. A reported job ID or nonce alone proves nothing. The
+  `controller_ssh_challenge` (during migration, the agent signs a nonce the
+  Controller placed in a `0600` file over Mode A SSH) proves file access as the
+  UID. It is recorded as **supporting** evidence and does not replace
+  independent accounting.
 
   The agent's own `sacct` output is recorded as `agent_reported` and is **never**
-  activation evidence. Without independent evidence the agent stays
-  `pending_activation`; it is not used. Any other evidence kind (for example an
-  operator's attestation of the key fingerprint) needs a maintainer-approved change
-  to Design Doc §7 ([open question 14](#7-open-questions)). After activation, every
-  attempt's job owner in accounting is compared with the pinned binding (from the
-  independent source where there is one); a mismatch suspends the agent and is
-  audited.
+  activation evidence. Without independent accounting the agent stays
+  `pending_activation` and the Platform keeps Mode A. Any other evidence (for
+  example an operator's attestation of the key fingerprint, or the SSH challenge
+  alone) needs a maintainer-approved change to Design Doc §7
+  ([open question 14](#7-open-questions)). After activation, every attempt's job
+  owner is compared with the pinned binding using the same independent
+  accounting; a mismatch suspends the agent and is audited.
 - **Fail closed.** No verified binding, no independent evidence, a mismatch, or a
   binding that is revoked or replaced, leaves the agent inactive or suspends it.
   Nothing falls back to another identity.
@@ -229,8 +241,18 @@ receive:
 - **Command envelope:** command ID, kind, audience (`agent_id`, Platform UUID,
   Controller deployment ID), attempt (if any), generation, grant ID, and an
   **absolute** `not_after` in Controller time, at most 2 minutes after dispatch.
-  The agent measures its clock offset at session start and refuses every command
-  while the offset exceeds 5 seconds.
+  The agent measures its clock offset at session start and refuses work commands
+  while the offset exceeds 5 seconds. Control commands that only **reduce**
+  authority (`Stop`, `Pause`, `Quiesce`) skip the clock-offset and `not_after`
+  checks, so a skewed agent can still be stopped or quiesced. They still need a
+  valid grant, audience and generation, and they are idempotent.
+- **Grant key rotation.** The Controller rolls its grant key by sending, inside a
+  grant signed with the current key, the next public key and the time it takes
+  effect. The agent accepts both keys during the overlap, then only the new one.
+  If the grant key is compromised, rolling with it is not trusted: every agent
+  re-enrols with a new token and approval, which pins the new key. A compromised
+  grant key is already inside the Controller-compromise blast radius
+  ([Threat model](#6-threat-model)).
 - **Agent checks**, before any side effect and again immediately before the
   `sbatch`, `scancel` or delete call: audience and generation are its own, the
   kind is in the current grant, `not_after` has not passed, the attempt is known
@@ -666,7 +688,7 @@ Each phase ships alone and leaves Mode A working.
 
 | Phase | Content | Depends on |
 | --- | --- | --- |
-| **0. Site feasibility** | Written result, without infra identifiers: persistent user process on a login node, linger, outbound 443 to the Controller, outbound to the object store, policy on daemons, a persistent login-node-local directory that compute nodes do not mount. Go/no-go for Phase 4. | — |
+| **0. Site feasibility** | Written result, without infra identifiers: persistent user process on a login node, linger, outbound 443 to the Controller, outbound to the object store, policy on daemons, a persistent login-node-local directory that compute nodes do not mount, and whether Slurm accounting is available outside the agent (required for activation). Go/no-go for Phase 4. | — |
 | **1. Archive foundation** (#392 a, b) | DB excerpts at terminal; `ArchiveStore` with the local backend; archive-on-terminal for Mode A with verification; fallback reads; `run.read` `source`. | — |
 | **2. S3 and sweep** (#392 c, d, e) | S3 backend; sweep of verified scratch; environment and runtime GC; `NEST_RETENTION_DAYS` given its meaning; disk and archive-failure reporting. | 1 |
 | **2b. Forward guard** | `controller_requirements` table and the startup check (see [Rollback](#rollback)). Must be in a deployed release before Phase 3 writes its first row. | — |
@@ -691,8 +713,9 @@ Per Platform, Main first, then Release:
 1. **Import** the env Platform into the database (Phase 3). Nothing else changes.
 2. **Enrol a platform agent** on a login node under the **same UNIX account** Mode
    A uses, so the work directory, environments, bundles and running attempts stay
-   readable. Approve it; the Controller activates it with the
-   `controller_ssh_challenge` over the existing Mode A channel.
+   readable. Approve it. The Controller activates it from independent site
+   accounting, with the `controller_ssh_challenge` over the existing Mode A
+   channel as supporting evidence.
 3. **Switch** the Platform's transport to `agent` (a new config version, audited).
    New attempts go through the agent. Attempts pin their transport, so Mode A
    attempts already in flight stay on SSH until they finish.
@@ -731,20 +754,35 @@ audited flip-back below.
        has an acknowledged outcome) moves to `ssh` at once. The agent acts on
        Slurm only through commands, so nothing can still change it.
      - An attempt with an **outstanding command** (dispatched, outcome not
-       acknowledged) moves to `ssh` only after the `Quiesce` acknowledgement, or
-       once SSH `Reconcile` finds its job in a final Slurm state. "Not found" in
-       `sacct` is not proof. Until then it stays `unknown` with its reservation
-       kept, and SSH only reads (status and logs): no `sbatch`, `scancel` or
-       sweep on it.
-     - An outstanding `PrepareEnvironment` or `EnsureBundle` blocks SSH from
-       building that lock or installing that bundle until the same proof.
+       acknowledged) is released only by proof specific to that command. The
+       `Quiesce` acknowledgement, or an operator's verified fence (below),
+       releases any command. Otherwise:
+
+       | Outstanding command | What else releases it |
+       | --- | --- |
+       | `Submit` | SSH `Reconcile` finds the attempt's job by its comment, in any state: the one `sbatch` happened. "Not found" in `sacct` is not proof. |
+       | `Cancel` | Nothing needed: `scancel` of the exact job ID is idempotent, so SSH may also cancel. |
+       | `Reconcile` | Nothing needed: it only reads. |
+       | `Sweep`, `StageAttempt` | Nothing else. A final Slurm state says nothing about a delayed filesystem change. |
+       | `PrepareEnvironment`, `EnsureBundle` | Nothing else. They block SSH from building that lock or installing that bundle. |
+
+       Until released the attempt stays `unknown` (or keeps its final state, if
+       Slurm already reported one) with its reservation rules unchanged, and SSH
+       only reads: no `sbatch`, `scancel`, sweep, staging or other write to its
+       paths.
+     - **Verified fence.** If an agent never acknowledges, an operator may record
+       that it is fenced with `nest-db agent fence --evidence <ref>`, only after
+       independently confirming that the agent process is gone (for example the
+       site operator confirms the process was killed and the service disabled).
+       The record is audited, revokes the agent, and releases its outstanding
+       commands.
 
   Time is not proof. The absolute `not_after` and the agent's check before each
   side effect narrow the window, but a frozen process, a buffered message or a
-  Slurm call already sent can outlive any deadline. So only an acknowledgement or
-  Slurm evidence releases an attempt. If an agent never returns, its outstanding
-  attempts stay `unknown` until reconciled (by SSH evidence or `nest-db execution
-  reconcile`).
+  Slurm call already sent can outlive any deadline. So only an acknowledgement,
+  command-specific evidence or a verified fence releases an attempt. If an agent
+  never returns and nobody records a fence, its outstanding attempts stay as they
+  are, with SSH read-only.
 
   Because the agent ran as Mode A's account in the same work directory and tagged
   jobs with the same `--comment`, the Controller then operates those attempts over
@@ -758,7 +796,8 @@ audited flip-back below.
   fence; a buffered or delayed command arriving after `not_after`; an agent process
   frozen between its check and `sbatch` and resumed late; a `Submit` whose side
   effect is ambiguous; and SSH refusing write operations on an attempt with an
-  outstanding command.
+  outstanding command; and a job already final in Slurm while a delayed `Sweep` for
+  it is still outstanding, which must stay blocked.
 - **Controller rollback.** An older Controller predates `transport` and the new
   `status` and cannot refuse them by itself. A **forward guard** therefore ships
   in a release *before* Phase 3: a `controller_requirements` table listing
@@ -835,10 +874,10 @@ For the maintainer:
     shared file system) available on each target Platform? If not, is the
     residual job-to-agent impersonation risk acceptable for the trusted cohort, or
     must such Platforms wait for user agents?
-13. **Independent accounting.** Can the site provide Slurm accounting that does not
-    pass through the agent (an operator export or API), so the job-owner check is
-    independent evidence rather than `agent_reported`?
-14. **Other activation evidence.** Where neither independent accounting nor a Mode
-    A challenge exists (a new Console Platform), should Design Doc §7 accept an
-    operator's attestation of the agent's key fingerprint and UID, or must such
-    Platforms wait for independent accounting?
+13. **Independent accounting.** Can each target site provide Slurm accounting
+    that does not pass through the agent (an operator export or API), including
+    the job comment? It is required to activate an agent.
+14. **Other activation evidence.** Where the site offers no accounting outside the
+    agent, should Design Doc §7 be amended to accept the Mode A SSH challenge or an
+    operator's attestation of the agent's key fingerprint and UID? Or must such
+    Platforms keep Mode A until independent accounting exists?
