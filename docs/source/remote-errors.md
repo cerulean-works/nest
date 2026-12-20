@@ -32,6 +32,140 @@ A `gpu=` function whose allocated GPUs are unusable does not run; it raises
 `RemoteExecutionError` with `remote_type` `nest.gpu.GpuUnavailableError`. See
 [GPU errors](gpus#gpu-errors).
 
+## The remote traceback
+
+`remote_traceback`, the exception's message and the run's output (`nest execution
+logs`, the Console's Output tab) show the traceback as your function raised it:
+
+```text
+Traceback (most recent call last):
+  File "pkg/boom.py", line 10, in explode
+    return helper()
+  File "pkg/boom.py", line 5, in helper
+    return 1 / 0
+           ~~^~~
+ZeroDivisionError: division by zero
+```
+
+- **Only your frames.** The frames of Nest's worker that called your function
+  are left out. The worker log, which only Platform administrators read, keeps
+  the complete traceback.
+- **Paths relative to your project.** A file of the [source project](source-packaging)
+  Nest sent shows its path in the project and its lines, even for a function
+  defined in the script you ran. A file of the standard library or an
+  environment's packages shows its path there (`json/decoder.py`); any other
+  file shows only its name. No frame shows a path of the HPC host (the worker's
+  directory, the job's directory or a home directory).
+- **Your file's name, not your machine's paths.** A function sent by value (one
+  defined in the script you ran, a closure, a lambda) carries its file's path in
+  the project, or only the file's name when the file is outside the project or no
+  project is sent. Its lines are shown only from that same file as sent, when it
+  holds exactly that code; a file you edited after it was imported shows as
+  `boom.py (changed since it was imported)`, without lines. The call never carries a directory of your machine, also not
+  as the module's `__file__` that such a function's globals keep. Code compiled
+  from a string (`exec`, `python -`, a heredoc) has a name such as `<stdin>`
+  instead of a file: it shows the project file that holds exactly that code at
+  that line, when exactly one does, and otherwise the name as it is.
+- **A bounded message.** When the traceback is longer than 60 lines, the
+  exception's message shows its last 60 after a line saying how many were left
+  out; `remote_traceback` keeps them all.
+
+The SDK applies the same rules to a traceback from a worker that predates them,
+except that their frames' lines stay as that worker sent them. It leaves out only
+frames that follow such a worker's own entry frame, so a project file that happens
+to be named `nest/worker.py` is never dropped. Only file names are rewritten: the
+exception's own text (`remote_message`) is your code's and is never changed or
+redacted. If the worker cannot format a traceback, it sends only the exception's
+last line, as Python formats it.
+
+## Results that cannot be loaded locally
+
+`.remote()` and `job.result()` unpickle the function's return value in your
+Python. A value that refers to a module your Python lacks cannot be loaded, even
+though the remote call succeeded: for example, `torch.__version__` is a
+`TorchVersion` (a `str` subclass), so returning it to a client without torch fails.
+Nest raises `nest.errors.ResultLoadError` then, with the unpickling error as
+`exc.__cause__` and the missing module, if any, as `exc.module`:
+
+```text
+nest.errors.ResultLoadError: The remote call succeeded, but its result could not be
+loaded in this Python (ModuleNotFoundError: No module named 'torch'). The result
+refers to the module 'torch', which this Python cannot import: return plain Python
+types (str, int, float, list, dict) from the remote function, or install the trusted
+distribution that provides 'torch' here (its name may differ from the module's), at
+the version the remote environment uses.
+```
+
+Nothing failed remotely: the execution is `SUCCEEDED`, and progress shows the
+phases it passed before `The remote call succeeded after …, but its result could
+not be loaded here.` Return plain types (such as `str(torch.__version__)`), or
+install the package where you call from, at the remote environment's version. A
+module's name is not always its distribution's (`sklearn` is `scikit-learn`):
+install the one your project's dependencies name, from a source you trust.
+Loading a result still unpickles it, which runs code: accept results only from
+executions you trust.
+
+## Environment locked for another Nest
+
+In a project environment, `import nest` loads the Nest the Platform's worker runs,
+not the one `uv.lock` pins, which the build never installs (see
+[`nest` itself is supplied by the worker](project-dependencies)). When the lock
+pins `nest` and the environment lacks one of that Nest's dependencies, or has a
+version it excludes, the call does not run and raises `RemoteExecutionError` with
+`remote_type` `nest.errors.SuppliedNestRequirementsError`. The message names each
+unmet requirement. It is deterministic: update the lock to the Nest the Platform
+runs (`uv lock --upgrade-package <name>`, with the distribution name the message
+gives, or pin its commit), then call again.
+
+## Python version mismatch
+
+Nest unpickles a call only with the Python minor version of the client that
+pickled it (see [Python version](project-dependencies#python-version)). A mismatch
+fails early, as `nest.errors.PythonVersionMismatchError`, instead of as an
+unpickling or bytecode error:
+
+- **Before submission.** The project's `requires-python` in `pyproject.toml` or
+  `uv.lock` excludes your client's Python. `.remote()` and `.submit()` raise
+  `PythonVersionMismatchError`, a `ValueError`, and nothing is sent. The message
+  names the file and the specifier.
+- **On the worker.** The remote interpreter's major.minor differs from the one
+  your client recorded at submission. The call does not run and raises
+  `RemoteExecutionError` with `remote_type`
+  `nest.errors.PythonVersionMismatchError`. The message names both versions. The
+  Controller records it as an application failure, like any other remote
+  exception.
+- **The worker cannot verify the version.** The check fails closed: if the
+  environment's interpreter cannot be started, times out, fails or does not report
+  its version, or the client's recorded version cannot be read or is malformed,
+  the call does not run and raises `RemoteExecutionError` with `remote_type`
+  `nest.errors.PythonVersionUnverifiedError`. No mismatch was observed, so calling
+  again is safe. Releases before this type reported these cases as
+  `PythonVersionMismatchError`.
+
+To tell the two apart in a script, compare `exc.remote_type`: a mismatch is
+deterministic, so retrying it fails again. `PythonVersionUnverifiedError` is a
+subclass of `PythonVersionMismatchError`, but `remote_type` is a string that names
+only the exact class. The Controller records both as `remote_application_error`;
+the attempt's error message names the type.
+
+A call without a [project environment](project-dependencies) runs in the Platform's Nest worker, which has no
+`requires-python` of yours to change. For a mismatch there, call from a client on
+the Python minor version the message names, or ask the Platform operator to update
+the worker.
+
+To fix a mismatch in a project environment, set the project's `requires-python` to
+allow your client's Python minor version (for example `requires-python = ">=3.14"`),
+then run `uv lock`.
+The changed lock gives the environment a new ID, so the environment is rebuilt with
+the runtime image's Python. This also fixes an environment that an earlier Nest
+release built with another Python. That environment keeps its ID, and Nest reuses
+it until the lock changes. A patch-level bound such as `>=3.14.2` is accepted from
+any 3.14 client, because pickles are compatible within a minor version.
+
+A Controller refuses a request whose `python_version` field is not a major.minor
+such as `3.14` with `INVALID_ARGUMENT` (`nest-error-kind` `invalid_python_version`).
+The SDK always sends a valid one.
+
 ## Connection and Controller failures
 
 A remote Python exception is different from a failure to reach or run the
@@ -40,12 +174,14 @@ Controller:
 | Exception | What to inspect |
 | --- | --- |
 | `RemoteExecutionError` | The function's remote type, message, and traceback. |
+| `ResultLoadError` | The call succeeded, but its result could not be unpickled here; see [Results that cannot be loaded locally](#results-that-cannot-be-loaded-locally). |
 | `AuthenticationRequiredError` | The Controller needs a Nest session and none was accepted (`UNAUTHENTICATED`). See [Access and onboarding errors](#access-and-onboarding-errors). |
 | `RemoteAccessDeniedError` | The Controller's Project, Provider, Platform or Slurm account policy refused the call (`PERMISSION_DENIED` or `NOT_FOUND`). Nothing ran. |
 | `ConnectionError` | The connection to the Controller failed (`UNAVAILABLE`). The message is worded for your connection; see [Connection failures](#connection-failures). |
 | `InfrastructureError` subclasses | SSH, Slurm, or deadline failures; see the table below. |
 | `grpc.RpcError` | `exc.code()` and `exc.details()` for any other Controller failure. |
 | `OSError` | Whether the local project's `pyproject.toml` and `uv.lock` can be read. |
+| `PythonVersionMismatchError` | The project's `requires-python` excludes your client's Python; see [Python version mismatch](#python-version-mismatch). Nothing was sent. |
 | `ValueError` | Negative `gpu` or `cpu` counts, or an invalid client setting (`nest.config.ConfigError`), such as `NEST_RPC_TIMEOUT` or a `NEST_PROJECT_ID` that is not a UUID. |
 
 Both access errors are `PermissionError`s. Every access refusal happens before
@@ -81,11 +217,33 @@ connection never cancels a Slurm job:
 - In every other case the Controller may already have submitted a Slurm job that is
   still running, and the message says so. That includes a TLS error, a reset or a
   timeout on a connection that was already open, such as a `keepalive watchdog
-  timeout` while `.remote()` waits for a long job. Note the time of the call and
-  check with your operator before calling again, as after an `RpcTimeoutError`.
-- A call that only reads, such as listing your Projects before a call or in
-  `nest projects`, says instead that it is safe to try again. Detached-execution
-  calls (`status`, `logs`, `cancel`, ...) still show the job warning.
+  timeout` while `.remote()` waits for a long job. Check before calling again, as
+  [below](#after-a-lost-call).
+- A call that submits nothing, such as listing your Projects before a call or in
+  `nest projects`, or reading or cancelling a detached execution, says instead
+  that it is safe to try again.
+
+### After a lost call
+
+When a call that was sent ends with a transport error or a timeout, the message
+says whether the Controller had sent its execution ID:
+
+- **With an ID**, the message names it (and the progress line gives its Console
+  link when there is one). Check it with `nest execution status <ID>`.
+- **Without one**, the Controller may or may not have received the call. Run
+  `nest execution list`, which prints your Project's newest executions on that
+  Controller, before calling again. A call missing from that listing may still have
+  arrived. A detached submission's `SubmissionNotAcknowledgedError` is recovered
+  with its `recover()` or `nest.Execution.find(key)`, and has `execution_id` when a
+  failed send carried one.
+
+A gRPC status Nest does not turn into its own exception, such as `INTERNAL`, carries
+the same advice as a note on the `grpc.RpcError`.
+
+An `RpcTimeoutError` names the deadline of the request that failed. The capability
+check (`GetCapabilities`, 30 s), the Project listing (30 s at most) and status or
+log reads (60 s) have their own deadlines, which `NEST_RPC_TIMEOUT` does not
+raise. A failed capability check or Project listing submitted nothing.
 
 ## Access and onboarding errors
 
@@ -99,17 +257,23 @@ records the same reason for the operator.
 | --- | --- | --- | --- |
 | `UNAUTHENTICATED`: *requires a Nest session* | `AuthenticationRequiredError` | No sign-in origin applies to the Controller: `NEST_AUTH_URL` is unset in the process making the call and the Controller is not the hosted gateway (`NEST_PROFILE=hosted`; hosted users connecting by the MagicDNS name `nest-controller-release.tail8e5ba1.ts.net:50051` must set `NEST_AUTH_URL=https://nest.cerulean.works`); you never signed in, or the session expired (7 days), was revoked or belongs to another Nest; or your SDK predates session support | Set `NEST_AUTH_URL`; run `nest login` (the message names the origin), and check `nest auth status --check` says `accepted by Nest: yes`. If it does and the call is still refused, [update the SDK](installation#update-the-sdk) in the environment that runs the call. |
 | `ConfigError`: *NEST_PROJECT_ID must be a Project ID (a UUID)* | `ConfigError` (a `ValueError`), before any RPC | `NEST_PROJECT_ID` is set but is not a UUID, such as a Project name | Use the Project's `id`, not its name. |
-| `INVALID_ARGUMENT`: *Name the Project to run in with NEST_PROJECT_ID* | `grpc.RpcError` | `NEST_PROJECT_ID` is unset | [Find your Project ID](get-access#find-and-choose-your-projects) and export it. |
+| `INVALID_ARGUMENT`: *Name the Project to run in with NEST_PROJECT_ID* | `ControllerRefusalError` | `NEST_PROJECT_ID` is unset | [Find your Project ID](get-access#find-and-choose-your-projects) and export it. |
 | `NOT_FOUND`: *Project not found* | `RemoteAccessDeniedError` | The ID is wrong, you are not (or no longer) a member, or the Project was deleted. A Project you cannot see looks the same as one that does not exist | List your Projects and check the ID; ask an Owner or Admin to invite you. |
 | `PERMISSION_DENIED`: *Not allowed to run.submit: role* | `RemoteAccessDeniedError` | You are a Viewer | Ask an Owner or Admin for the `member` role. |
 | `PERMISSION_DENIED`: *Not allowed to run.submit: scope* | `RemoteAccessDeniedError` | The session lacks the `jobs:run` scope | Sign in again with `nest login`. |
 | `PERMISSION_DENIED`: *Not allowed to run.submit: provider_denied* | `RemoteAccessDeniedError` | The operator has not approved the Project for this Controller's Provider, or revoked the approval | Ask the operator or a platform administrator to [approve the Project for the Provider](project-onboarding#1-approve-the-project-for-the-provider). |
 | `NOT_FOUND`: *Platform not found* | `RemoteAccessDeniedError` | The Controller's HPC Platform is not granted to the Project, or is disabled | Ask the operator to [grant the Platform](project-onboarding). `nest platforms default --project-id ...` shows what is granted. |
-| `FAILED_PRECONDITION`: *... [none_authorized]*, *[ambiguous]*, *[default_unavailable]* | `grpc.RpcError` | No Platform is granted; several are and none is the default; or the Project's default Platform is disabled | Operator grants a Platform, or a Project Owner or Admin chooses the [default](platforms#choose-a-projects-default-platform). |
-| `FAILED_PRECONDITION`: *... [platform_not_served]* | `grpc.RpcError` | The Project's Platform is not the one this Controller submits to; Nest never runs it elsewhere | Use the Controller that serves that Platform, or change the Project's default. |
+| `FAILED_PRECONDITION`: *... [none_authorized]*, *[ambiguous]*, *[default_unavailable]* | `ControllerRefusalError` | No Platform is granted; several are and none is the default; or the Project's default Platform is disabled | Operator grants a Platform, or a Project Owner or Admin chooses the [default](platforms#choose-a-projects-default-platform). |
+| `FAILED_PRECONDITION`: *... [limit_walltime]*, *[limit_walltime_unbounded]*, *[limit_cpu_per_request]*, *[limit_gpu_per_request]*, *[limit_nodes_per_request]*, *[limit_memory_per_node]*, *[limit_batch_scripts_unbounded]* | `ControllerRefusalError` | One request asks for more than a per-request limit allows, or has no bound where one is required. Nothing is submitted to Slurm. The refusal can still be audited, and an Execution may exist without an attempt (see [Executions with no attempt](execution-registry#executions-with-no-attempt)), so a missing ID isn't proof that nothing was recorded | Lower the request (`time=`, `cpu=`, `gpu=`, `nodes=`, `memory=`); see [Admission limits](admission-limits). |
+| `RESOURCE_EXHAUSTED`: *... [limit_active_per_user]*, *[limit_active_per_project]*, *[limit_active_per_platform]*, *[limit_cpu_per_project]*, *[limit_gpu_per_project]*, *[limit_submissions_per_minute]*, *[limit_environment_builds]*, *[limit_detached_preparations]* | `ControllerRefusalError` | A concurrency, in-use or rate limit refuses the new work, or the Controller is already preparing as many detached runs as it allows | Wait for live runs to finish, or retry shortly; see [Admission limits](admission-limits). |
+| `FAILED_PRECONDITION`: *... [platform_not_served]* | `ControllerRefusalError` | The Project's Platform is not the one this Controller submits to; Nest never runs it elsewhere | Use the Controller that serves that Platform, or change the Project's default. |
 | `PERMISSION_DENIED`: *... [no_account]*, *[not_granted]* and other Slurm account reasons | `RemoteAccessDeniedError` | No Slurm account is linked to the Project on this Platform, or the account is not permitted for it | Ask the operator to [register and link a Slurm account](slurm-accounts#manage-accounts). |
 
-Every error in this table is raised before a Slurm job is submitted. `provider_denied`
+`ControllerRefusalError` is a `RuntimeError` and a `grpc.RpcError`: `exc.status` is the gRPC status name, `exc.reason` the stable `[reason]` the message ends with (such as `limit_walltime`; `None` if there is none), and `exc.code()` and `exc.details()` still work. The same class carries `ABORTED` and `ALREADY_EXISTS` refusals (`[outcome_unknown]`, `[attempt_in_flight]`, `[execution_closed]`), `INVALID_ARGUMENT` and `OUT_OF_RANGE`. Statuses the Controller does not classify, such as `INTERNAL` or `UNKNOWN`, are not converted; the CLI shows them as `CODE: details`.
+
+`ABORTED` with `[outcome_unknown]` or `[attempt_in_flight]` is not proof that no job exists: an earlier attempt may have reached Slurm. Do not resubmit blindly; check the execution (`nest execution status <id>`) first.
+
+Every other error in this table is raised before a Slurm job is submitted. `provider_denied`
 in particular means the Project is not approved for the Controller's Provider:
 with `NEST_PROVIDER_APPROVALS=database` the next submission after an approval
 succeeds, with no redeploy; with the startup-only `NEST_PROVIDER_ALLOWED_PROJECTS`
@@ -137,7 +301,7 @@ are also `TimeoutError`s.
 | `QueueTimeoutError` | `queue_timeout` | `DEADLINE_EXCEEDED` | The job (`exc.job_id`) never started before the polling deadline. The message and `exc.pending_reason` give Slurm's last pending reason. | Check or cancel `exc.job_id` first. It is still queued. |
 | `JobBlockedError` | `job_blocked` | `FAILED_PRECONDITION` | The job stayed pending for a reason it cannot outwait, such as `PartitionConfig`, so Nest stopped waiting early. A `QueueTimeoutError` subclass. See [Pending jobs](#pending-jobs). | Fix the cause first. The job is still queued unless the message says Nest cancelled it. |
 | `ExecutionTimeoutError` | `execution_timeout` | `DEADLINE_EXCEEDED` | The job started but did not finish before the polling deadline, or Slurm ended it with `TIMEOUT`. | Check `exc.job_id` first. It may still be running. |
-| `RpcTimeoutError` | (client-side) | `DEADLINE_EXCEEDED` | The client's `Execute` deadline (`NEST_RPC_TIMEOUT`, 900 s) expired. | Not blindly. The Controller may still have submitted or be waiting for a job. |
+| `RpcTimeoutError` | (client-side) | `DEADLINE_EXCEEDED`, or an `INTERNAL` stream reset with HTTP/2 code 0 (`RST_STREAM with error code 0`), at the deadline or at the gateway's 1200 s limit | The client's `Execute` deadline (`NEST_RPC_TIMEOUT`, 900 s) expired. Through the public gateway, the gateway can end the call at that same deadline by resetting the stream with code 0, which grpc reports as `INTERNAL`; the SDK reports that reset as this error too. The gateway also ends every call after 1200 s; a reset or `DEADLINE_EXCEEDED` there while `NEST_RPC_TIMEOUT` was longer is this error too, and its message says to set `NEST_RPC_TIMEOUT` to at most 1200 s. Any other `INTERNAL`, including a reset with another code or one whose details grpc words differently, stays a plain `grpc.RpcError`, even at the deadline. | Not blindly. The Controller may still have submitted or be waiting for a job. |
 | `SubmissionUnknownError` | `submission_unknown` | `UNKNOWN` | `sbatch` may have submitted a job, but Nest got no job ID: SSH timed out or dropped after `sbatch` started, or `sbatch` printed no ID. | Not blindly. See below. |
 | `SSHError` | `ssh_error` | `UNAVAILABLE` | SSH could not reach or log in to the login node before running the command. | Yes, after fixing connectivity, unless `exc.job_id` names a job that was already submitted. |
 | `RemoteCommandError` | `remote_command_error` | `INTERNAL` (`FAILED_PRECONDITION` for `SubmitJob` and `CancelJob`) | A remote command, such as a rejected `sbatch`, exited unsuccessfully. | Yes, after fixing the cause. |
@@ -169,7 +333,7 @@ only the function's value. Use the ID with the
 ```bash
 nest execution status 4795d3a88c544e069e0be05db9626b03         # state, Slurm job, exit code
 nest execution status 4795d3a88c544e069e0be05db9626b03 --wait  # until it is final
-nest execution logs 4795d3a88c544e069e0be05db9626b03 --follow  # the worker job's log
+nest execution logs 4795d3a88c544e069e0be05db9626b03 --follow  # what the function printed
 ```
 
 ```python

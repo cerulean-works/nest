@@ -234,8 +234,8 @@ for connecting the Controller, migrations, PostgreSQL upgrades, and backups.
 Keep the `ssh/` directory present (it can be empty), set `NEST_EXECUTOR=local`,
 and start the same Compose service. Calls then run in subprocesses inside the
 Controller container. Install additional dependencies in a custom image if the
-function needs packages beyond Nest's runtime dependencies; `project=` does not
-install environments in local mode.
+function needs packages beyond Nest's runtime dependencies; a call's
+dependency files do not install environments in local mode.
 
 ## Personal Tailnet access with a sidecar
 

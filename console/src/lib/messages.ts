@@ -28,19 +28,31 @@ export const ERRORS: Record<string, string> = {
 	email_disabled: 'Email delivery is off on this Nest, so nothing was sent.',
 	request_id_reused:
 		'That send was already used, so nothing was sent. Send again for a new message.',
-	rate_limited: 'Too many test emails for now. Try again later.',
+	rate_limited: 'Too many requests for now. Try again later.',
+	batch_too_large: 'Invite at most 50 addresses at a time.',
 	version_conflict:
 		'Someone changed this limit after you opened the page. The page now shows the current value: check it, then try again.',
 	above_platform_ceiling:
 		'That is above this Platform’s ceiling, which a platform administrator sets. Choose a lower value.',
 	invalid_limit: 'Enter a whole number, 1 or more, within the limit’s maximum.',
 	locked_by_platform_override:
-		'A platform administrator set this limit. Only a platform administrator can change or clear it.'
+		'A platform administrator set this limit. Only a platform administrator can change or clear it.',
+	executions_unavailable: 'This Nest doesn’t keep an Execution Registry, so it has no executions.',
+	hpc_unreachable:
+		'The HPC login node couldn’t be reached just now, so nothing was read. Try again shortly.',
+	execution_no_log:
+		'A batch job writes its output wherever its own script says; Nest doesn’t keep it.',
+	other_platform: 'This run is on another HPC Platform, so this Nest can’t read it.',
+	user_session_required:
+		'Reading this run needs the submitter’s own HPC session, which this Nest doesn’t have.',
+	listing_timeout: 'That listing reads too much history. Choose a shorter time range.',
+	log_unavailable: 'There is no log to download.'
 };
 
 /** Why a 403 refused. */
 export const REASONS: Record<string, string> = {
 	role: 'Your role doesn’t allow this.',
+	not_own_run: 'Only the member who submitted a run can cancel it.',
 	owner_only: 'Only the Project Owner can do this.',
 	owner_protected: 'The Owner’s membership can’t be changed or removed.',
 	owner_by_transfer_only: 'The Owner role can be given only by an ownership transfer.',
@@ -54,6 +66,8 @@ export const REASONS: Record<string, string> = {
 	self_deletion: 'You can’t delete yourself. Another platform administrator can.',
 	project_owner:
 		'They still own a Project. Only its current Owner can transfer it to another member, so a disabled Owner has to be re-enabled to do that first.',
+	last_project_admin:
+		'They are the only active Owner or Admin of a Project. Make another member an Admin there, or re-enable its Owner, first.',
 	last_org_admin:
 		'They are the only active admin of an Organization. Add another org admin there first.'
 };
@@ -93,6 +107,43 @@ export function day(iso: string | null | undefined): string {
 	return Number.isNaN(d.getTime())
 		? '—'
 		: d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+/** A calendar date the server sends as `YYYY-MM-DD` (UTC), as `day` shows dates. */
+export function calendarDay(date: string | null | undefined): string {
+	if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return '—';
+	const d = new Date(`${date}T00:00:00Z`);
+	return Number.isNaN(d.getTime())
+		? '—'
+		: d.toLocaleDateString(undefined, {
+				day: 'numeric',
+				month: 'short',
+				year: 'numeric',
+				timeZone: 'UTC'
+			});
+}
+
+/** A moment's time of day, as "14:05": shown under its `day` where a column is narrow. */
+export function clock(iso: string | null | undefined): string {
+	if (!iso) return '';
+	const d = new Date(iso);
+	return Number.isNaN(d.getTime())
+		? ''
+		: d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}
+
+/** A moment in one short line, as "11 Dec, 06:04": the full `when` goes in a tooltip. */
+export function short(iso: string | null | undefined): string {
+	if (!iso) return '—';
+	const d = new Date(iso);
+	return Number.isNaN(d.getTime())
+		? '—'
+		: d.toLocaleString(undefined, {
+				day: 'numeric',
+				month: 'short',
+				hour: '2-digit',
+				minute: '2-digit'
+			});
 }
 
 /** A moment, as "2 Dec 2026, 14:05". */

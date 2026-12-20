@@ -105,6 +105,21 @@ class ExecutionServiceStub:
                 request_serializer=nest_dot_proto_dot_execution__pb2.ListExecutionsRequest.SerializeToString,
                 response_deserializer=nest_dot_proto_dot_execution__pb2.ListExecutionsResponse.FromString,
                 _registered_method=True)
+        self.ListPartitions = channel.unary_unary(
+                '/nest.ExecutionService/ListPartitions',
+                request_serializer=nest_dot_proto_dot_execution__pb2.ListPartitionsRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.ListPartitionsResponse.FromString,
+                _registered_method=True)
+        self.ListGpuTypes = channel.unary_unary(
+                '/nest.ExecutionService/ListGpuTypes',
+                request_serializer=nest_dot_proto_dot_execution__pb2.ListGpuTypesRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.ListGpuTypesResponse.FromString,
+                _registered_method=True)
+        self.GetProjectLimits = channel.unary_unary(
+                '/nest.ExecutionService/GetProjectLimits',
+                request_serializer=nest_dot_proto_dot_execution__pb2.GetProjectLimitsRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.GetProjectLimitsResponse.FromString,
+                _registered_method=True)
 
 
 class ExecutionServiceServicer:
@@ -222,6 +237,44 @@ class ExecutionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ListPartitions(self, request, context):
+        """Lists the Slurm partitions a call may select on this Controller's Platform
+        (its default and the operator's <prefix>PARTITIONS), and which of them the
+        x-nest-project-id Project's Slurm accounts are entitled to. Read-only and
+        advisory: every call is admitted again. Needs run.read in the Project and
+        the Execution Registry; a service principal is refused.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListGpuTypes(self, request, context):
+        """Lists the GPU types the x-nest-project-id Project may require
+        (ExecuteRequest.gpu_type) on this Controller's Platform, from the
+        operator's capability inventory and the Project's current per-account
+        grants: only granted (partition, type) pairs, never the rest of the
+        inventory. Read-only and advisory: every call is admitted again. Needs
+        run.read in the Project and the Execution Registry; a service principal is
+        refused. A Controller without "gpu_type/v1" answers UNIMPLEMENTED or
+        FAILED_PRECONDITION.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetProjectLimits(self, request, context):
+        """Reports the limits admission enforces for the x-nest-project-id Project on
+        this Controller's Platform and what its live attempts hold now, so a
+        client that queues work can size what it sends. Read-only and advisory:
+        every call is admitted again, and the counts change as Runs start and
+        finish. A User needs run.read in the Project; a service principal needs its
+        run.read grant. Needs the Execution Registry. A Controller that predates
+        it answers UNIMPLEMENTED.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExecutionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -294,6 +347,21 @@ def add_ExecutionServiceServicer_to_server(servicer, server):
                     servicer.ListExecutions,
                     request_deserializer=nest_dot_proto_dot_execution__pb2.ListExecutionsRequest.FromString,
                     response_serializer=nest_dot_proto_dot_execution__pb2.ListExecutionsResponse.SerializeToString,
+            ),
+            'ListPartitions': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListPartitions,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.ListPartitionsRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.ListPartitionsResponse.SerializeToString,
+            ),
+            'ListGpuTypes': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListGpuTypes,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.ListGpuTypesRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.ListGpuTypesResponse.SerializeToString,
+            ),
+            'GetProjectLimits': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetProjectLimits,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.GetProjectLimitsRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.GetProjectLimitsResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -675,6 +743,87 @@ class ExecutionService:
             '/nest.ExecutionService/ListExecutions',
             nest_dot_proto_dot_execution__pb2.ListExecutionsRequest.SerializeToString,
             nest_dot_proto_dot_execution__pb2.ListExecutionsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListPartitions(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/ListPartitions',
+            nest_dot_proto_dot_execution__pb2.ListPartitionsRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.ListPartitionsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListGpuTypes(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/ListGpuTypes',
+            nest_dot_proto_dot_execution__pb2.ListGpuTypesRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.ListGpuTypesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetProjectLimits(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/GetProjectLimits',
+            nest_dot_proto_dot_execution__pb2.GetProjectLimitsRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.GetProjectLimitsResponse.FromString,
             options,
             channel_credentials,
             insecure,

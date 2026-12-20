@@ -1,7 +1,7 @@
 import { get } from '#lib/api.ts';
 import { adminGet, isAdmin, isChange, nameOf } from '#lib/components/admin/admin.ts';
 import { namesFor } from '#lib/components/admin/names.ts';
-import type { AuditEvent, DirectoryUser, Membership, RoleEvent } from '#lib/types.ts';
+import type { AuditEvent, DirectoryUserDetail, Membership, RoleEvent } from '#lib/types.ts';
 import type { PageLoad } from './$types';
 
 export const load: PageLoad = async ({ fetch, parent, params }) => {
@@ -13,7 +13,7 @@ export const load: PageLoad = async ({ fetch, parent, params }) => {
 			() => null
 		);
 	const [user, memberships, acted, targeted, roleEvents] = await Promise.all([
-		adminGet<DirectoryUser>(`/api/admin/users/${id}`, fetch),
+		adminGet<DirectoryUserDetail>(`/api/admin/users/${id}`, fetch),
 		get<{ memberships: Membership[] }>(`/api/admin/users/${id}/projects`, fetch).then(
 			(r) => r.memberships,
 			() => null

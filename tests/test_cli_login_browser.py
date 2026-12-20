@@ -68,6 +68,14 @@ class BrowserApprovalTests(_Flow):
         self.assertEqual(response.status, 200)
         self.assertEqual(response.headers["referrer-policy"], "same-origin")
         self.assertIn(code, self.page.content())
+        # The real page, under its real CSP, wears the Console's stylesheet and font.
+        self.page.evaluate("document.fonts.ready.then(() => true)")
+        styled = self.page.evaluate(
+            "() => [getComputedStyle(document.querySelector('.page-card')).backgroundColor,"
+            " document.fonts.check('16px \"Host Grotesk Variable\"')]"
+        )
+        self.assertNotEqual(styled[0], "rgba(0, 0, 0, 0)")
+        self.assertTrue(styled[1], "the Console's font did not load")
 
     def login_in_background(self) -> tuple[threading.Thread, dict[str, object], str]:
         thread, out, result = self.run_inline(

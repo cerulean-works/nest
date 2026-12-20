@@ -1,0 +1,1873 @@
+"""The Console's Executions API (G01/G02b): `/api/projects/<id>/executions` and below.
+
+Served by the real auth listener on the Controller's own `ExecutionAccess` and
+`RegistryAdmission`, against a real PostgreSQL and the `FakeHpc` login node, with
+executions submitted through the real gRPC `SubmitExecution` (as
+`test_execution_logs.py`). Each route must decide exactly as its RPC does:
+listing as `ListExecutions`, one execution as `GetExecution`, its log as
+`GetExecutionLog` (a sensitive artifact) and cancellation as `CancelExecution`,
+with no ID leaking across Projects and no registered secret in a log answer.
+"""
+
+import json
+import os
+import secrets
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import UTC, datetime, timedelta
+from typing import NoReturn, cast
+from unittest import mock
+
+import cloudpickle
+import grpc
+from fake_github_oidc import AUDIENCE, OWNER_ID, REF, REPOSITORY, REPOSITORY_ID, WORKFLOW
+from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
+from test_call_identity import FAKE_IMAGE_DIGEST
+from test_ci_access import FakeLookup
+from test_ci_access import body as ci_body
+from test_console import BROWSER_REQUIRED, _evidence
+from test_execution_logs import _LogBase, say
+from test_google_auth import free_port
+from test_registry_admission import OPS, browser
+from test_service_execution import RUN, _ServiceBase
+
+from nest import _logging, outcome
+from nest.accounting import AccountingCollector
+from nest.auth import (
+    INSECURE_SESSION_COOKIE,
+    GoogleSignIn,
+    WorkloadExchange,
+    WorkloadTokenVerifier,
+    executions_api,
+    start_auth_service,
+)
+from nest.auth.executions_api import LOG_VIEW_BYTES
+from nest.authz.ci_access import CIAccessService, CIAccessSettings
+from nest.backends.slurm import SlurmBackend
+from nest.config import WorkloadIdentityConfig, load_controller_config
+from nest.db.accounting import AccountingQueue
+from nest.db.identity import hash_token
+from nest.proto import execution_pb2
+from nest.rpc_guard import TokenBuckets
+
+try:
+    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import sync_playwright
+except ImportError:  # pragma: no cover - depends on the environment
+    sync_playwright = None
+
+
+def chatty(lines: int, width: int = 99):
+    def func():
+        for n in range(lines):
+            print(f"{n:08d} " + "x" * (width - 9), flush=True)
+        return lines
+
+    return func
+
+
+def raises():
+    raise ValueError("bad input")
+
+
+class _ConsoleExecutionsBase(_LogBase):
+    """An auth listener serving the Console's Executions API beside the gRPC service."""
+
+    def setUp(self):
+        super().setUp()
+        projects = self.projects
+        self.admin, self.viewer = (
+            self.identities.create_user(display_name=n).id for n in ("admin", "viewer")
+        )
+        projects.add_member(browser(self.owner), self.project, self.admin, "admin")
+        projects.add_member(browser(self.owner), self.project, self.viewer, "viewer")
+        self.http = self.listen(registry=True)
+        self.cookies: dict = {}
+
+    def listen(self, *, registry: bool, limiter=None):
+        """Starts an auth listener, with the Execution Registry admission or without."""
+        fake = FakeGoogle()
+        self.addCleanup(fake.close)
+        port = free_port()
+        self.base = f"http://127.0.0.1:{port}"
+        config = load_controller_config(
+            {
+                "NEST_DATABASE_URL": self.url,
+                "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
+                "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
+                "NEST_GOOGLE_REDIRECT_URL": f"{self.base}/auth/google/callback",
+                "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
+            }
+        ).google
+        assert config is not None
+        service = start_auth_service(
+            config,
+            self.db,
+            sign_in=GoogleSignIn(config, self.db, endpoints=fake.endpoints, timeout=5),
+            eligibility=self.access,
+            admission=self.admission if registry else None,
+            execution_limiter=limiter,
+        )
+        self.addCleanup(service.stop)
+        return service
+
+    def cookie(self, user_id) -> str:
+        """A browser session's access token for `user_id`, as its cookie carries it."""
+        if user_id not in self.cookies:
+            session = self.identities.create_session(
+                user_id,
+                kind="browser",
+                token_hash=hash_token(secrets.token_urlsafe()),
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+            access = secrets.token_urlsafe()
+            self.sessions.issue_access_token(
+                session.id, token_hash=hash_token(access), ttl_seconds=600
+            )
+            self.cookies[user_id] = access
+        return self.cookies[user_id]
+
+    def raw(self, method, path, user_id, *, origin="same"):
+        headers = {"Cookie": f"{INSECURE_SESSION_COOKIE}={self.cookie(user_id)}"}
+        data = None
+        if method == "POST":
+            data = b"{}"
+            headers["Content-Type"] = "application/json"
+            if origin is not None:
+                headers["Origin"] = self.base if origin == "same" else origin
+        request = urllib.request.Request(
+            self.base + path, data=data, method=method, headers=headers
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.status, response.headers, response.read()
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, exc.headers, exc.read()
+
+    def api(self, method, path, user_id, **kw) -> tuple[int, dict]:
+        status, _, body = self.raw(method, path, user_id, **kw)
+        return status, json.loads(body or b"{}")
+
+    def path(self, execution_id=None, rest="", project=None) -> str:
+        path = f"/api/projects/{project or self.project}/executions"
+        if execution_id:
+            path += f"/{execution_id}"
+        return path + rest
+
+    def ok(self, method, path, user_id, **kw) -> dict:
+        status, answer = self.api(method, path, user_id, **kw)
+        self.assertEqual(status, 200, answer)
+        return answer
+
+    def submit_as(self, user_id, func=lambda: 42) -> str:
+        """Submits as `user_id` and reads its status once, so the registry records the outcome."""
+        status = self.submit_detached(func=func, token=self.token(user_id))
+        self.idle()
+        self.get(status.execution_id)
+        return status.execution_id
+
+    def submit_named(self, user_id) -> str:
+        """Submits as a current SDK does, with its function name and Python version."""
+        status = self.stub.SubmitExecution(
+            execution_pb2.ExecuteRequest(
+                payload=cloudpickle.dumps((lambda: 42, (), {})),
+                python_version="3.14",
+                function=execution_pb2.FunctionName(module="train", qualname="Model.fit"),
+            ),
+            timeout=30,
+            metadata=self.metadata(self.token(user_id), x_nest_idempotency_key=secrets.token_hex()),
+        )
+        self.idle()
+        self.get(status.execution_id)
+        return status.execution_id
+
+    def console_reads(self):
+        return [
+            row for row in self.audited_reads() if (row["details"] or {}).get("via") == "console"
+        ]
+
+
+class ListingTests(_ConsoleExecutionsBase):
+    def test_every_role_lists_every_run_and_mine_narrows_it(self):
+        mine = self.submit_as(self.member, say("member's run"))
+        owners = self.submit_as(self.owner)
+        # One rule (#338): every role with run.read lists every run, as ListExecutions.
+        for user in (self.owner, self.admin, self.member, self.viewer):
+            with self.subTest(user=user):
+                answer = self.ok("GET", self.path(), user)
+                listed = [row["execution_id"] for row in answer["executions"]]
+                self.assertEqual(listed, [owners, mine])
+                self.assertEqual(answer["platform"], "nano")
+                self.assertIsNone(answer["next_page_token"])
+                self.assertIsNone(answer["reason"])
+                rpc = self.stub.ListExecutions(
+                    execution_pb2.ListExecutionsRequest(),
+                    timeout=30,
+                    metadata=self.metadata(self.token(user)),
+                )
+                self.assertEqual([e.status.execution_id for e in rpc.executions], listed)
+        # mine=1 narrows anyone's listing to their own.
+        for user, own in ((self.owner, [owners]), (self.member, [mine]), (self.viewer, [])):
+            with self.subTest(user=user, mine=True):
+                rows = self.ok("GET", self.path() + "?mine=1", user)["executions"]
+                self.assertEqual([r["execution_id"] for r in rows], own)
+        # Listing reads no output, so nothing is refused or recorded as a read.
+        denied = self.sql(
+            "SELECT event FROM security_audit_events "
+            "WHERE outcome = 'denied' AND actor_user_id = ANY(%s)",
+            [self.member, self.viewer],
+        )
+        self.assertEqual(denied, [])
+        rows = {r["execution_id"]: r for r in self.ok("GET", self.path(), self.owner)["executions"]}
+        row = rows[mine]
+        self.assertEqual(row["state"], "SUCCEEDED")
+        self.assertFalse(row["mine"])
+        self.assertTrue(rows[owners]["mine"])
+        self.assertEqual(
+            row["owner"], {"kind": "user", "user_id": str(self.member), "name": "member"}
+        )
+        self.assertTrue(row["detached"])
+        self.assertIsInstance(row["slurm_job_id"], int)
+        self.assertEqual(row["resources"]["partition"], "dev")
+        self.assertIn("cpu", row["resources"])
+        # Never shown: the account, HPC identity, work directory or script.
+        for hidden in ("account", "workdir", "script", "execution_authority"):
+            self.assertNotIn(hidden, row["resources"])
+
+    def test_a_project_without_the_platforms_grant_lists_nothing_and_says_why(self):
+        self.submit_as(self.member)
+        self.projects.add_member(browser(self.outsider), self.other, self.member, "viewer")
+        self.platforms.revoke_project(self.platform_id, self.other, **OPS)
+        # Its members (Owner or not) get an empty page that says why, not a 404.
+        for user in (self.outsider, self.member):
+            with self.subTest(user=user):
+                self.assertEqual(
+                    self.ok("GET", self.path(project=self.other), user),
+                    {
+                        "platform": "nano",
+                        "executions": [],
+                        "next_page_token": None,
+                        "reason": "platform_not_granted",
+                    },
+                )
+        # A non-member still learns nothing about it.
+        code, answer = self.api("GET", self.path(project=self.other), self.admin)
+        self.assertEqual((code, answer), (404, {"error": "not_found"}))
+        # A granted Project's listing has no reason.
+        self.assertIsNone(self.ok("GET", self.path(), self.member)["reason"])
+
+    def test_outsiders_and_other_projects_see_nothing(self):
+        self.submit_as(self.member)
+        status, answer = self.api("GET", self.path(), self.outsider)
+        self.assertEqual((status, answer), (404, {"error": "not_found"}))
+        # The outsider's own Project lists none of alpha's.
+        self.assertEqual(
+            self.ok("GET", self.path(project=self.other), self.outsider)["executions"], []
+        )
+        status, _ = self.api("GET", "/api/projects/not-a-uuid/executions", self.member)
+        self.assertEqual(status, 404)
+
+    def test_pages_and_filters(self):
+        ids = [self.submit_as(self.member) for _ in range(3)]
+        first = self.ok("GET", self.path() + "?limit=2", self.member)
+        self.assertEqual([r["execution_id"] for r in first["executions"]], ids[::-1][:2])
+        token = first["next_page_token"]
+        self.assertTrue(token)
+        second = self.ok("GET", self.path() + f"?limit=2&page_token={token}", self.member)
+        self.assertEqual([r["execution_id"] for r in second["executions"]], [ids[0]])
+        self.assertIsNone(second["next_page_token"])
+        self.assertEqual(
+            self.ok("GET", self.path() + "?state=FAILED,CANCELLED", self.member)["executions"], []
+        )
+        self.assertEqual(
+            len(self.ok("GET", self.path() + "?state=SUCCEEDED", self.member)["executions"]), 3
+        )
+        later = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
+        query = urllib.parse.quote(later)
+        self.assertEqual(
+            self.ok("GET", self.path() + f"?created_after={query}", self.member)["executions"], []
+        )
+        for query, message in (
+            ("limit=0", "limit"),
+            ("limit=201", "limit"),
+            ("limit=x", "invalid"),
+            ("state=DONE", "state"),
+            ("created_after=yesterday", "created_after"),
+            ("created_before=2026-12-01T00:00:00", "offset"),
+            ("page_token=bm90LWEtdG9rZW4=", "page_token"),
+        ):
+            with self.subTest(query=query):
+                status, answer = self.api("GET", self.path() + "?" + query, self.member)
+                self.assertEqual(status, 400, answer)
+                self.assertEqual(answer["error"], "invalid_request")
+                self.assertIn(message, answer.get("message", "invalid"))
+
+    def test_without_an_execution_registry_the_routes_say_so(self):
+        self.http.stop()
+        self.listen(registry=False)
+        status, answer = self.api("GET", self.path(), self.member)
+        self.assertEqual((status, answer), (409, {"error": "executions_unavailable"}))
+
+
+class RunReadRuleTests(_ConsoleExecutionsBase):
+    """
+    One rule for reading another member's run (#338), on every surface: the CLI's
+    `nest execution status` (`GetExecution`) and `nest execution logs`
+    (`GetExecutionLog`), the Console's run page and the API's output. Every role
+    sees a run's metadata; its output and result stay with its submitter and the
+    Project's Owner and Admins (`artifact.read_sensitive`); the worker log with
+    Platform administrators (#287); a non-member learns nothing (not found).
+    """
+
+    def test_each_surface_decides_the_same_for_each_role(self):
+        execution_id = self.submit_as(self.member, say("private 4f1a"))
+        other = self.identities.create_user(display_name="other").id
+        self.projects.add_member(browser(self.owner), self.project, other, "member")
+        roles = {
+            "submitter": (self.member, True, True),
+            "other member": (other, True, False),
+            "viewer": (self.viewer, True, False),
+            "admin": (self.admin, True, True),
+            "owner": (self.owner, True, True),
+            "non-member": (self.outsider, False, False),
+        }
+        for name, (user, sees, reads) in roles.items():
+            with self.subTest(role=name):
+                token = self.token(user)
+                # CLI `nest execution status`.
+                if sees:
+                    self.assertEqual(self.get(execution_id, token=token).state, "SUCCEEDED")
+                else:
+                    with self.assertRaises(grpc.RpcError) as raised:
+                        self.get(execution_id, token=token)
+                    self.assertEqual(
+                        cast(grpc.Call, raised.exception).code(), grpc.StatusCode.NOT_FOUND
+                    )
+                # CLI `nest execution logs` and the result.
+                for read in (self.log, self.result):
+                    if reads:
+                        read(execution_id, token=token)
+                        continue
+                    with self.assertRaises(grpc.RpcError) as raised:
+                        read(execution_id, token=token)
+                    self.assertEqual(
+                        cast(grpc.Call, raised.exception).code(),
+                        grpc.StatusCode.PERMISSION_DENIED if sees else grpc.StatusCode.NOT_FOUND,
+                    )
+                # The Console's run page.
+                code, detail = self.api("GET", self.path(execution_id), user)
+                if sees:
+                    self.assertEqual(code, 200)
+                    self.assertEqual(detail["execution"]["state"], "SUCCEEDED")
+                    self.assertIsNotNone(detail["execution"]["resources"])
+                    self.assertEqual(detail["permissions"]["read_output"], reads)
+                    self.assertFalse(detail["permissions"]["read_worker_log"])
+                    self.assertNotIn("private 4f1a", json.dumps(detail))
+                else:
+                    self.assertEqual((code, detail), (404, {"error": "not_found"}))
+                # The API's output, shown and downloaded.
+                for query in ("", "?download=1"):
+                    status, _, body = self.raw(
+                        "GET", self.path(execution_id, "/logs" + query), user
+                    )
+                    if reads:
+                        self.assertEqual(status, 200)
+                        self.assertIn(b"private 4f1a", body)
+                    elif sees:
+                        self.assertEqual(
+                            (status, json.loads(body)),
+                            (403, {"error": "forbidden", "reason": "role"}),
+                        )
+                    else:
+                        self.assertEqual((status, json.loads(body)), (404, {"error": "not_found"}))
+                # The worker log: Platform administrators only, whatever the role.
+                code, _ = self.api("GET", self.path(execution_id, "/logs?stream=worker"), user)
+                self.assertEqual(code, 403 if sees else 404)
+        # Seeing a run's metadata is not a read of its output: nothing is recorded as one.
+        readers = self.sql(
+            "SELECT actor_user_id FROM security_audit_events "
+            "WHERE event = 'run.read' AND outcome = 'succeeded' AND actor_user_id = ANY(%s)",
+            [other, self.viewer],
+        )
+        self.assertEqual(readers, [])
+
+    def test_a_failed_runs_error_text_is_output(self):
+        execution_id = self.submit_as(self.member, raises)
+        sentinel = "sentinel 7c2e: what the run wrote"
+        # Free-form text can carry anything the run or the scheduler wrote.
+        self.sql(
+            "UPDATE execution_attempts SET error_message = %s WHERE execution_id = %s",
+            sentinel,
+            execution_id,
+        )
+        other = self.identities.create_user(display_name="other").id
+        self.projects.add_member(browser(self.owner), self.project, other, "member")
+        roles = (
+            (self.member, True),
+            (self.owner, True),
+            (self.admin, True),
+            (other, False),
+            (self.viewer, False),
+        )
+        for user, reads in roles:
+            with self.subTest(user=user):
+                shown = sentinel if reads else ""
+                token = self.token(user)
+                # CLI `nest execution status`: the state and kind, the text only to readers.
+                status = self.get(execution_id, token=token)
+                self.assertEqual(status.state, "FAILED")
+                self.assertEqual(status.error_kind, "remote_application_error")
+                self.assertEqual(status.error_message, shown)
+                listed = self.stub.ListExecutions(
+                    execution_pb2.ListExecutionsRequest(),
+                    timeout=30,
+                    metadata=self.metadata(token),
+                )
+                [row] = [
+                    e.status for e in listed.executions if e.status.execution_id == execution_id
+                ]
+                self.assertEqual((row.error_kind, row.error_message), (status.error_kind, shown))
+                # The Console's run page and listing.
+                code, body = self.api("GET", self.path(execution_id), user)
+                self.assertEqual(code, 200)
+                self.assertEqual(body["execution"]["error_kind"], "remote_application_error")
+                self.assertEqual(body["execution"]["error_message"], shown or None)
+                self.assertEqual(body["attempts"][0]["error_message"], shown or None)
+                self.assertEqual(body["permissions"]["read_output"], reads)
+                text = json.dumps(body) + json.dumps(self.ok("GET", self.path(), user))
+                self.assertEqual(sentinel in text, reads)
+
+
+class DetailTests(_ConsoleExecutionsBase):
+    def test_a_run_shows_its_attempts_identity_and_what_the_caller_may_do(self):
+        execution_id = self.submit_as(self.member)
+        self.collect()
+        answer = self.ok("GET", self.path(execution_id), self.member)
+        execution = answer["execution"]
+        self.assertEqual(execution["execution_id"], execution_id)
+        self.assertEqual((execution["state"], execution["evidence"]), ("SUCCEEDED", "recorded"))
+        self.assertEqual((execution["exit_code"], execution["outcome"]), (0, "returned"))
+        [attempt] = answer["attempts"]
+        self.assertEqual(attempt["attempt"], 1)
+        self.assertEqual(attempt["state"], "SUCCEEDED")
+        # What the registry records: a call without environment files has no
+        # environment digest, and the worker protocol it was staged for.
+        self.assertIsNone(attempt["environment_digest"])
+        self.assertIsInstance(attempt["worker_protocol"], int)
+        # Sent without a function name or Python version (an older SDK): not recorded.
+        # The runtime image is the Controller's own finding.
+        self.assertEqual((execution["function"], execution["python_version"]), (None, None))
+        self.assertEqual((attempt["function"], attempt["python_version"]), (None, None))
+        self.assertEqual(attempt["runtime_digest"], FAKE_IMAGE_DIGEST)
+        self.assertIsNotNone(attempt["submitted_at"])
+        self.assertIsNotNone(attempt["finished_at"])
+        self.assertEqual(
+            answer["output"],
+            {"log": "available", "separated": True, "distributed": False, "result": "available"},
+        )
+        # Final: nobody may cancel; its submitter reads its output, not the worker log.
+        self.assertEqual(
+            answer["permissions"],
+            {"read_output": True, "read_worker_log": False, "cancel": False, "build_log": False},
+        )
+        # No environment files: no environment build step.
+        self.assertIsNone(attempt["environment_build"])
+        for user in (self.owner, self.admin):
+            with self.subTest(user=user):
+                seen = self.ok("GET", self.path(execution_id), user)
+                self.assertEqual(
+                    seen["permissions"],
+                    {
+                        "read_output": True,
+                        "read_worker_log": False,
+                        "cancel": False,
+                        "build_log": False,
+                    },
+                )
+        # A platform_admin who may read the run's output is offered the worker log.
+        self.make_admin(self.owner)
+        seen = self.ok("GET", self.path(execution_id), self.owner)
+        self.assertTrue(seen["permissions"]["read_worker_log"])
+        # A viewer, and a member who didn't submit it, see the same run (#338),
+        # but may not open its output, the worker log or the build log, or cancel it.
+        other = self.identities.create_user(display_name="other").id
+        self.projects.add_member(browser(self.owner), self.project, other, "member")
+        self.make_admin(other)
+        for user in (self.viewer, other):
+            with self.subTest(user=user):
+                seen = self.ok("GET", self.path(execution_id), user)
+                self.assertEqual(seen["execution"], {**execution, "mine": False})
+                self.assertEqual(seen["attempts"], answer["attempts"])
+                self.assertEqual(
+                    seen["permissions"],
+                    {
+                        "read_output": False,
+                        "read_worker_log": False,
+                        "cancel": False,
+                        "build_log": False,
+                    },
+                )
+                listed = self.ok("GET", self.path(), user)["executions"]
+                self.assertEqual([r["execution_id"] for r in listed], [execution_id])
+
+    def test_a_run_shows_its_function_python_and_runtime(self):
+        execution_id = self.submit_named(self.member)
+        answer = self.ok("GET", self.path(execution_id), self.member)
+        function = {"module": "train", "qualname": "Model.fit"}
+        self.assertEqual(answer["execution"]["function"], function)
+        self.assertEqual(answer["execution"]["python_version"], "3.14")
+        [attempt] = answer["attempts"]
+        self.assertEqual(
+            (attempt["function"], attempt["python_version"], attempt["runtime_digest"]),
+            (function, "3.14", FAKE_IMAGE_DIGEST),
+        )
+        [row] = self.ok("GET", self.path(), self.member)["executions"]
+        self.assertEqual((row["function"], row["python_version"]), (function, "3.14"))
+        # The function's name is run metadata: a viewer sees it too (#338).
+        seen = self.ok("GET", self.path(execution_id), self.viewer)
+        self.assertEqual(seen["execution"]["function"], function)
+        self.assertEqual(seen["attempts"][0]["function"], function)
+
+    def test_slurm_accounting_shows_after_collection_without_account_or_unix_user(self):
+        execution_id = self.submit_as(self.member)
+
+        def accounting_calls():
+            return [c for c in self.hpc.calls("ssh") if "sacct" in c["argv"][-1]]
+
+        # Not collected yet: queued, nothing reported. Polling the page and
+        # GetExecution while it is pending asks Slurm nothing: only the collector's
+        # bounded batches do.
+        before = len(accounting_calls())
+        for _ in range(10):
+            [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
+            self.assertEqual(attempt["accounting"]["status"], "pending")
+            self.assertIsNone(attempt["accounting"]["exit_code"])
+            self.assertFalse(self.get(execution_id).exit_code_known)
+        self.assertEqual(len(accounting_calls()), before)
+        AccountingCollector(
+            AccountingQueue(self.db),
+            self.admission.backend,
+            self.admission.platform_id,
+            interval=60,
+            batch=100,
+            deadline=86400,
+        ).collect()
+
+        def sacct(marker):
+            return [c for c in self.hpc.calls("ssh") if marker in c["argv"][-1]]
+
+        self.assertEqual(len(sacct("TZ=UTC sacct")), 1)
+        per_job = len(sacct("--format=JobID,"))
+        [recorded] = self.admission.registry.attempts(execution_id, project_id=self.project)
+        stored = AccountingQueue(self.db).get(recorded.id)
+        assert stored is not None and stored.raw_record
+        # The account and user as sacct printed them (fields 8 and 9), and as the
+        # attempt recorded them.
+        reported = stored.raw_record.splitlines()[0].split("|")[7:9]
+        named = [recorded.slurm_account, recorded.principal.unix_user, *reported]
+        secrets_ = {name for name in named if name}
+        self.assertEqual(len(secrets_), len(set(named)), named)
+        secrets_ |= {stored.raw_record.splitlines()[0], "raw_record"}
+        for user in (self.member, self.owner, self.admin):
+            with self.subTest(user=user):
+                status, _, body = self.raw("GET", self.path(execution_id), user)
+                self.assertEqual(status, 200)
+                accounting = json.loads(body)["attempts"][0]["accounting"]
+                self.assertEqual(
+                    (accounting["status"], accounting["slurm_state"], accounting["exit_code"]),
+                    ("recorded", "COMPLETED", "0:0"),
+                )
+                self.assertEqual(accounting["queue_wait_seconds"], 5)
+                self.assertEqual(accounting["elapsed_seconds"], 1)
+                self.assertEqual(
+                    (accounting["alloc_cpus"], accounting["alloc_memory_mb"]), (1, 1024)
+                )
+                self.assertEqual(accounting["total_cpu_seconds"], 0.5)
+                self.assertEqual(accounting["max_rss_bytes"], 2048 * 1024)
+                self.assertEqual(accounting["node_list"], "fake-node1")
+                # The Slurm account and HPC UNIX user never reach the browser,
+                # whatever the role, nor does the raw record that names them.
+                for secret in secrets_:
+                    self.assertNotIn(secret.encode(), body)
+        # GetExecution: the same fields, with the same omission, for every role
+        # that may read the run.
+        for user in (self.member, self.viewer):
+            with self.subTest(rpc=user):
+                status = self.get(execution_id, token=self.token(user))
+                self.assertEqual(status.accounting.status, "recorded")
+                self.assertEqual(status.accounting.queue_wait_seconds, 5)
+                self.assertEqual((status.exit_code_known, status.exit_code), (True, 0))
+                wire = status.SerializeToString()
+                for secret in secrets_:
+                    self.assertNotIn(secret.encode(), wire)
+        # The exit code now comes from the stored record: no per-job sacct call.
+        self.assertEqual(len(sacct("--format=JobID,")), per_job)
+        self.assertEqual(len(sacct("TZ=UTC sacct")), 1)
+
+    def test_a_requeued_runs_accounting_is_its_final_run(self):
+        execution_id = self.submit_as(self.member)
+        job_id = self.get(execution_id).slurm_job_id
+        # Slurm requeued it after an hour, for each way Slurm logs that: the final
+        # run has a new Submit, outside the attempt's sbatch window, and is the one
+        # attached, never the earlier run (fake-node2).
+        for state in ("REQUEUED", "PREEMPTED", "NODE_FAIL"):
+            with self.subTest(state):
+                self.sql(
+                    "DELETE FROM execution_attempt_accounting q USING execution_attempts a "
+                    "WHERE a.id = q.attempt_id AND a.execution_id = %s",
+                    execution_id,
+                )
+                self.sql(
+                    "INSERT INTO execution_attempt_accounting (attempt_id, platform_id, "
+                    "slurm_job_id) SELECT id, platform_id, slurm_job_id FROM execution_attempts "
+                    "WHERE execution_id = %s",
+                    execution_id,
+                )
+                self.hpc.requeue(job_id, after_seconds=3600, state=state)
+                self.collect()
+                [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
+                accounting = attempt["accounting"]
+                self.assertEqual(
+                    (accounting["status"], accounting["slurm_state"], accounting["node_list"]),
+                    ("recorded", "COMPLETED", "fake-node1"),
+                )
+                self.assertEqual(accounting["queue_wait_seconds"], 5)
+
+    def test_a_cancelling_uid_never_reaches_members(self):
+        execution_id = self.submit_as(self.member)
+        job_id = self.get(execution_id).slurm_job_id
+        # As sacct reports a job someone cancelled: the state names their UID.
+        self.hpc.set_job_state(job_id, "CANCELLED by 51234")
+        AccountingCollector(
+            AccountingQueue(self.db),
+            self.admission.backend,
+            self.admission.platform_id,
+            interval=60,
+            batch=100,
+            deadline=86400,
+        ).collect()
+        status, _, body = self.raw("GET", self.path(execution_id), self.member)
+        self.assertEqual(status, 200)
+        accounting = json.loads(body)["attempts"][0]["accounting"]
+        self.assertEqual(
+            (accounting["status"], accounting["slurm_state"]), ("recorded", "CANCELLED")
+        )
+        self.assertNotIn(b"51234", body)
+        wire = self.get(execution_id, token=self.token(self.viewer)).SerializeToString()
+        self.assertNotIn(b"51234", wire)
+
+    def test_a_raised_function_has_a_result_and_a_live_run_may_be_cancelled_by_its_submitter(self):
+        failed = self.submit_as(self.member, raises)
+        answer = self.ok("GET", self.path(failed), self.member)
+        self.assertEqual(answer["execution"]["state"], "FAILED")
+        self.assertEqual(answer["execution"]["error_kind"], "remote_application_error")
+        self.assertEqual(answer["output"]["result"], "available")
+        execution_id, _ = self.held_job()
+        live = self.ok("GET", self.path(execution_id), self.member)
+        self.assertEqual(live["execution"]["state"], "RUNNING")
+        self.assertEqual(live["execution"]["evidence"], "current")
+        self.assertEqual(live["output"]["result"], "pending")
+        self.assertTrue(live["permissions"]["cancel"])
+        # Cancelling is one's own: an Admin reads it but may not cancel it.
+        self.assertFalse(
+            self.ok("GET", self.path(execution_id), self.admin)["permissions"]["cancel"]
+        )
+
+    def test_no_id_leaks_across_projects(self):
+        status = self.submit_detached(token=self.token(self.outsider), project=self.other)
+        self.idle()
+        other = status.execution_id
+        # Through alpha's route, beta's execution does not exist, for every route.
+        for user in (self.owner, self.member, self.outsider):
+            for rest in ("", "/logs"):
+                with self.subTest(user=user, rest=rest):
+                    code, answer = self.api("GET", self.path(other, rest), user)
+                    self.assertEqual((code, answer), (404, {"error": "not_found"}))
+            code, _ = self.api("POST", self.path(other, "/cancel"), user)
+            self.assertEqual(code, 404)
+        # In its own Project, its owner sees it.
+        self.ok("GET", self.path(other, project=self.other), self.outsider)
+        for bad in ("UPPERCASE" * 4, "0" * 31, "../x"):
+            code, _ = self.api("GET", self.path() + "/" + bad, self.owner)
+            self.assertEqual(code, 404)
+        unknown = secrets.token_hex(16)
+        self.assertEqual(self.api("GET", self.path(unknown), self.owner)[0], 404)
+
+
+class LogTests(_ConsoleExecutionsBase):
+    def test_the_submitter_and_managers_read_it_and_a_viewer_is_refused(self):
+        execution_id = self.submit_as(self.member, say("hello <script>alert(1)</script>"))
+        for user in (self.member, self.owner, self.admin):
+            with self.subTest(user=user):
+                log = self.ok("GET", self.path(execution_id, "/logs"), user)
+                self.assertEqual((log["status"], log["stream"]), ("available", "output"))
+                # Text as written: the Console renders it as text, never markup.
+                self.assertEqual(log["text"], "hello <script>alert(1)</script>\n")
+                self.assertFalse(log["truncated"])
+                self.assertEqual((log["state"], log["terminal"]), ("SUCCEEDED", True))
+        code, answer = self.api("GET", self.path(execution_id, "/logs"), self.viewer)
+        self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
+        # A member reads only their own run's output.
+        owners = self.submit_as(self.owner)
+        code, answer = self.api("GET", self.path(owners, "/logs"), self.member)
+        self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
+        reads = self.console_reads()
+        self.assertEqual(len(reads), 3)
+        self.assertEqual(reads[0]["resource_id"], execution_id)
+        self.assertEqual(reads[0]["details"]["read"], "output")
+
+    def test_the_worker_log_is_for_platform_admins_only(self):
+        execution_id = self.submit_as(self.member, say("user line 51d2"))
+        worker = self.path(execution_id, "/logs?stream=worker")
+        # Project roles do not open it: not the submitter, an Owner or an Admin.
+        for user in (self.member, self.owner, self.admin):
+            with self.subTest(user=user):
+                code, answer = self.api("GET", worker, user)
+                self.assertEqual(
+                    (code, answer),
+                    (403, {"error": "forbidden", "reason": "platform_admin_required"}),
+                )
+        code, _ = self.api(
+            "GET", self.path(execution_id, "/logs?stream=worker&download=1"), self.member
+        )
+        self.assertEqual(code, 403)
+        self.assertEqual(self.console_reads(), [])
+        self.assertEqual(self.reads(), [])
+        # A platform_admin who may read the output reads the whole worker log.
+        self.make_admin(self.owner)
+        log = self.ok("GET", worker, self.owner)
+        self.assertEqual((log["status"], log["stream"]), ("available", "worker"))
+        self.assertIn("Worker finished successfully", log["text"])
+        self.assertNotIn("user line 51d2", log["text"])
+        status, headers, _ = self.raw(
+            "GET", self.path(execution_id, "/logs?stream=worker&download=1"), self.owner
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            headers["Content-Disposition"],
+            f'attachment; filename="execution-{execution_id}-worker.log"',
+        )
+        self.assertEqual(
+            [r["details"]["read"] for r in self.console_reads()], ["worker_log", "worker_log"]
+        )
+        # The request names a stream, never a path.
+        for query in (
+            "?stream=../worker",
+            "?stream=user.out",
+            "?rank=x",
+            "?rank=1",
+            "?rank=1000000",
+            "?rank=99999999",
+        ):
+            with self.subTest(query=query):
+                code, answer = self.api("GET", self.path(execution_id, "/logs" + query), self.owner)
+                self.assertEqual((code, answer["error"]), (400, "invalid_request"))
+
+    def test_the_platform_admin_role_alone_does_not_open_the_worker_log(self):
+        execution_id = self.submit_as(self.member, say("user line 7c1e"))
+        worker = self.path(execution_id, "/logs?stream=worker")
+        # A platform_admin who is a viewer of the Project may not read its output.
+        self.make_admin(self.viewer)
+        code, answer = self.api("GET", worker, self.viewer)
+        self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
+        # A platform_admin outside the Project: not found, here or through their own.
+        self.make_admin(self.outsider)
+        for path in (worker, self.path(execution_id, "/logs?stream=worker", project=self.other)):
+            with self.subTest(path=path):
+                code, _ = self.api("GET", path, self.outsider)
+                self.assertEqual(code, 404)
+        self.assertEqual(self.console_reads(), [])
+        self.assertEqual(self.reads(), [])
+        # A platform_admin whose session was revoked is signed out.
+        self.make_admin(self.owner)
+        self.ok("GET", worker, self.owner)
+        self.identities.revoke_user_sessions(self.owner)
+        code, _ = self.api("GET", worker, self.owner)
+        self.assertEqual(code, 401)
+        # Revoking the role closes it at once for a still-valid session.
+        self.cookies.pop(self.owner)
+        self.ok("GET", worker, self.owner)
+        self.identities.revoke_platform_role(self.owner, "platform_admin")
+        code, answer = self.api("GET", worker, self.owner)
+        self.assertEqual(
+            (code, answer), (403, {"error": "forbidden", "reason": "platform_admin_required"})
+        )
+        self.assertEqual(len(self.console_reads()), 2)
+
+    def test_registered_secrets_are_masked_in_the_worker_log(self):
+        canary = "nest-canary-" + secrets.token_hex(12)
+        _logging.register_secret(canary)
+        self.addCleanup(_logging._secrets.discard, canary)
+        execution_id = self.submit_as(self.member)
+        job_id = self.get(execution_id).slurm_job_id
+        self.log_path(job_id).write_text(f"platform line\ntoken={canary} done\n")
+        self.make_admin(self.owner)
+        log = self.ok("GET", self.path(execution_id, "/logs?stream=worker"), self.owner)
+        self.assertNotIn(canary, log["text"])
+        self.assertIn("token=*** done", log["text"])
+        status, _, body = self.raw(
+            "GET", self.path(execution_id, "/logs?stream=worker&download=1"), self.owner
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn(canary.encode(), body)
+
+    def test_a_run_from_before_separate_output_says_so(self):
+        self.hpc.use_legacy_checkout()
+        script = self.hpc.base / "project" / "scripts" / "worker.sbatch"
+        script.write_text(
+            script.read_text().replace(
+                f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}", "# nest-worker-protocol: 4"
+            )
+        )
+        execution_id = self.submit_as(self.member, say("old output"))
+        self.hpc.write_log(self.get(execution_id).slurm_job_id, b"old output\n")
+        detail = self.ok("GET", self.path(execution_id), self.member)
+        self.assertFalse(detail["output"]["separated"])
+        log = self.ok("GET", self.path(execution_id, "/logs"), self.member)
+        self.assertEqual((log["status"], log["text"]), ("not_separated", ""))
+        code, answer = self.api("GET", self.path(execution_id, "/logs?download=1"), self.member)
+        self.assertEqual(
+            (code, answer), (404, {"error": "log_unavailable", "status": "not_separated"})
+        )
+        self.make_admin()
+        log = self.ok("GET", self.path(execution_id, "/logs?stream=worker"), self.member)
+        self.assertEqual(log["text"], "old output\n")
+
+    def test_registered_secrets_are_masked(self):
+        canary = "nest-canary-" + secrets.token_hex(12)
+        _logging.register_secret(canary)
+        self.addCleanup(_logging._secrets.discard, canary)
+        execution_id = self.submit_as(self.member, say(f"token={canary} done"))
+        log = self.ok("GET", self.path(execution_id, "/logs"), self.member)
+        self.assertNotIn(canary, log["text"])
+        self.assertIn("token=*** done", log["text"])
+        status, _, body = self.raw("GET", self.path(execution_id, "/logs?download=1"), self.member)
+        self.assertEqual(status, 200)
+        self.assertNotIn(canary.encode(), body)
+
+    def test_a_multiline_key_is_masked_line_by_line_even_when_the_window_cuts_it(self):
+        key = "\n".join(
+            ["-----BEGIN OPENSSH " + "PRIVATE KEY-----"]
+            + [secrets.token_urlsafe(48) for _ in range(6)]
+            + ["-----END OPENSSH " + "PRIVATE KEY-----"]
+        )
+        _logging.register_secret(key)
+        lines = [line for line in key.splitlines() if len(line) >= 8]
+        self.addCleanup(lambda: [_logging._secrets.discard(x) for x in (key, *lines)])
+        execution_id = self.submit_as(self.member)
+        # The key straddles the start of the shown window: its first lines are cut off.
+        filler = b"f" * (LOG_VIEW_BYTES - 120) + b"\n"
+        self.output_path(execution_id).write_bytes(
+            b"x" * 4096 + b"\n" + key.encode() + b"\n" + filler
+        )
+        for path in (self.path(execution_id, "/logs"), self.path(execution_id, "/logs?download=1")):
+            with self.subTest(path=path):
+                status, _, body = self.raw("GET", path, self.member)
+                self.assertEqual(status, 200)
+                for line in key.splitlines()[1:-1]:
+                    self.assertNotIn(line.encode(), body)
+                    # Nor a part of one long enough to matter.
+                    self.assertNotIn(line[8:].encode(), body)
+
+    def test_a_live_logs_unfinished_last_line_waits_for_the_next_read(self):
+        execution_id, _ = self.held_job()
+        canary = "nest-canary-" + secrets.token_hex(12)
+        _logging.register_secret(canary)
+        self.addCleanup(_logging._secrets.discard, canary)
+        # The job is mid-write: half of the secret, no newline yet.
+        output = self.output_path(execution_id)
+        output.write_bytes(b"epoch 1\ntoken=" + canary[:16].encode())
+        log = self.ok("GET", self.path(execution_id, "/logs"), self.member)
+        self.assertEqual((log["text"], log["terminal"]), ("epoch 1\n", False))
+        output.write_bytes(f"epoch 1\ntoken={canary}\n".encode())
+        log = self.ok("GET", self.path(execution_id, "/logs"), self.member)
+        self.assertEqual(log["text"], "epoch 1\ntoken=***\n")
+
+    def test_a_long_log_is_cut_at_a_line_and_offered_as_a_download(self):
+        execution_id = self.submit_as(self.member, chatty(4000))  # 400,000 bytes printed
+        written = self.output_path(execution_id).read_bytes()
+        size = len(written)
+        self.assertGreaterEqual(size, 400_000)
+        log = self.ok("GET", self.path(execution_id, "/logs"), self.member)
+        self.assertTrue(log["truncated"])
+        self.assertEqual(log["size"], size)
+        self.assertLessEqual(len(log["text"]), LOG_VIEW_BYTES)
+        # Starts at a whole line, and the offset says where.
+        self.assertEqual(written[log["offset"] - 1 : log["offset"]], b"\n")
+        self.assertEqual(log["text"].encode(), written[log["offset"] :])
+        status, headers, body = self.raw(
+            "GET", self.path(execution_id, "/logs?download=1"), self.member
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+        self.assertEqual(
+            headers["Content-Disposition"],
+            f'attachment; filename="execution-{execution_id}-output.log"',
+        )
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(body, written)
+        # Past the download cap: a note says what was left out.
+        self.output_path(execution_id).write_bytes(
+            b"line\n" * (SlurmBackend.MAX_LOG_BYTES // 5 + 10)
+        )
+        status, _, body = self.raw("GET", self.path(execution_id, "/logs?download=1"), self.member)
+        self.assertEqual(status, 200)
+        self.assertTrue(body.startswith(b"[Nest: the first "))
+
+    def test_missing_unwritten_unstarted_and_unreachable_logs_are_told_apart(self):
+        execution_id = self.submit_as(self.member)
+        self.output_path(execution_id).unlink()
+        log = self.ok("GET", self.path(execution_id, "/logs"), self.member)
+        self.assertEqual((log["status"], log["text"]), ("missing", ""))
+        code, answer = self.api("GET", self.path(execution_id, "/logs?download=1"), self.member)
+        self.assertEqual((code, answer["error"]), (404, "log_unavailable"))
+
+        running, _ = self.held_job()
+        log = self.ok("GET", self.path(running, "/logs"), self.member)
+        self.assertEqual((log["status"], log["state"]), ("not_yet_written", "RUNNING"))
+
+        self.hpc.drop_ssh("tail -c")
+        code, answer = self.api("GET", self.path(running, "/logs"), self.member)
+        self.assertEqual((code, answer["error"]), (503, "hpc_unreachable"))
+
+    def test_no_slurm_job_yet_means_not_started(self):
+        gate = self.gate(SlurmBackend, "submit")
+        status = self.submit_detached()
+        self.assertTrue(gate.reached.wait(30))
+        log = self.ok("GET", self.path(status.execution_id, "/logs"), self.member)
+        self.assertEqual((log["status"], log["state"]), ("not_started", "PREPARING"))
+        gate.release.set()
+        self.idle()
+
+
+class RateLimitTests(_ConsoleExecutionsBase):
+    def test_routes_that_reach_the_hpc_system_share_the_users_rate_limit(self):
+        execution_id = self.submit_as(self.member)
+        self.http.stop()
+        # 6 calls a minute: a burst of 5, then one every 10 seconds. The clock stands still.
+        buckets = TokenBuckets(6, clock=lambda: 1000.0)
+        self.listen(registry=True, limiter=buckets)
+        reads = mock.patch.object(
+            SlurmBackend,
+            "read_output_window",
+            autospec=True,
+            side_effect=SlurmBackend.read_output_window,
+        )
+        counted = reads.start()
+        self.addCleanup(reads.stop)
+        for _ in range(4):
+            self.ok("GET", self.path(execution_id, "/logs"), self.member)
+        self.ok("GET", self.path(execution_id), self.member)
+        status, headers, body = self.raw("GET", self.path(execution_id, "/logs"), self.member)
+        self.assertEqual(status, 429)
+        self.assertEqual(json.loads(body)["error"], "rate_limited")
+        self.assertEqual(headers["Retry-After"], "10")
+        self.assertEqual(counted.call_count, 4)  # The refused read never reached SSH.
+        for path, method in (
+            (self.path(execution_id), "GET"),
+            (self.path(execution_id, "/cancel"), "POST"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.api(method, path, self.member)[0], 429)
+        # Another User has their own budget; the listing reaches no HPC and isn't counted.
+        self.ok("GET", self.path(execution_id), self.owner)
+        self.ok("GET", self.path(), self.member)
+        # The budget is the RPCs' too: the same buckets refuse this User there.
+        self.assertIsNotNone(buckets.allow(str(self.member)))
+
+
+class CancelTests(_ConsoleExecutionsBase):
+    def test_the_submitter_cancels_and_others_are_refused(self):
+        execution_id, job_id = self.held_job()
+        for user, reason in ((self.admin, "not_own_run"), (self.viewer, "role")):
+            with self.subTest(user=user):
+                code, answer = self.api("POST", self.path(execution_id, "/cancel"), user)
+                self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": reason}))
+        # A change must come from Nest's own pages.
+        code, _ = self.api(
+            "POST", self.path(execution_id, "/cancel"), self.member, origin="https://evil.example"
+        )
+        self.assertEqual(code, 403)
+        code, _ = self.api("GET", self.path(execution_id, "/cancel"), self.member)
+        self.assertEqual(code, 405)
+        self.assertEqual(self.hpc.calls("scancel"), [])
+        answer = self.ok("POST", self.path(execution_id, "/cancel"), self.member)
+        self.assertEqual(answer["outcome"], "CANCEL_REQUESTED")
+        self.assertTrue(answer["signalled"])
+        self.assertFalse(answer["terminal"])
+        self.assertEqual(len(self.hpc.calls("scancel")), 1)
+        # Repeated: nothing more is sent beyond what CancelExecution would send.
+        again = self.ok("POST", self.path(execution_id, "/cancel"), self.member)
+        self.assertEqual(again["outcome"], "CANCEL_REQUESTED")
+        self.hpc.set_job_state(job_id, "CANCELLED")
+        seen = self.ok("GET", self.path(execution_id), self.member)
+        self.assertEqual(seen["execution"]["state"], "CANCELLED")
+        self.assertTrue(seen["execution"]["cancel_requested"])
+        final = self.ok("POST", self.path(execution_id, "/cancel"), self.member)
+        self.assertEqual(final["outcome"], "ALREADY_FINAL")
+        events = self.sql(
+            "SELECT outcome, actor_user_id FROM security_audit_events "
+            "WHERE event = 'run.cancel' ORDER BY id"
+        )
+        self.assertIn(
+            ("succeeded", self.member), [(e["outcome"], e["actor_user_id"]) for e in events]
+        )
+
+
+class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
+    """The Executions pages in Chromium, signed in by session cookie. Skipped without
+    Playwright unless `NEST_TEST_BROWSER_REQUIRED=1`, like `test_console`."""
+
+    def setUp(self):
+        if sync_playwright is None:
+            self.unavailable("playwright is not installed")
+        super().setUp()
+        manager = sync_playwright().start()
+        self.addCleanup(manager.stop)
+        try:
+            chromium = manager.chromium.launch(
+                executable_path=os.environ.get("NEST_TEST_CHROMIUM") or None
+            )
+        except PlaywrightError as exc:
+            self.unavailable(f"Chromium cannot be launched: {exc}")
+        self.addCleanup(chromium.close)
+        self.chromium = chromium
+        self.problems: list[str] = []
+        self.requests: list[str] = []
+        self.page = self.open_as(self.member)
+
+    def unavailable(self, message: str) -> NoReturn:
+        if BROWSER_REQUIRED:
+            self.fail(f"NEST_TEST_BROWSER_REQUIRED=1 but {message}")
+        self.skipTest(message)
+
+    def open_as(self, user_id):
+        context = self.chromium.new_context()
+        self.addCleanup(context.close)
+        context.add_cookies(
+            [{"name": INSECURE_SESSION_COOKIE, "value": self.cookie(user_id), "url": self.base}]
+        )
+        page = context.new_page()
+        page.set_default_timeout(10_000)
+        page.on(
+            "console",
+            lambda m: (
+                self.problems.append(m.text)
+                if m.type in ("error", "warning")
+                and not m.text.startswith("Failed to load resource: the server responded")
+                else None
+            ),
+        )
+        page.on("pageerror", lambda e: self.problems.append(str(e)))
+        # The Console asks with its own dialogs; a browser `confirm()` would be a regression.
+        page.on("dialog", self.browser_dialog)
+        page.on("request", lambda r: self.requests.append(r.url.removeprefix(self.base)))
+        return page
+
+    def posted_cancels(self) -> list[str]:
+        return [r for r in self.requests if r.endswith("/cancel")]
+
+    def browser_dialog(self, dialog) -> None:
+        self.problems.append(f"dialog: {dialog.message}")
+        dialog.dismiss()
+
+    def go(self, route: str, heading: str, page=None):
+        page = page or self.page
+        page.goto(f"{self.base}/console#{route}")
+        page.get_by_role("heading", name=heading, level=1).wait_for()
+        return page
+
+    def listing(self, page=None):
+        return self.go(f"/projects/{self.project}/executions", "Executions", page)
+
+    def detail(self, execution_id, page=None):
+        return self.go(
+            f"/projects/{self.project}/executions/{execution_id}",
+            f"Execution {execution_id[:12]}",
+            page,
+        )
+
+    def pick(self, label: str, option: str):
+        """Chooses an option in one of the listing's filter menus."""
+        self.page.get_by_label(label).click()
+        self.page.get_by_role("option", name=option, exact=True).click()
+
+    def shoot(self, name: str, page=None):
+        page = page or self.page
+        for label, width in (("desktop", 1440), ("laptop", 1024), ("mobile", 390)):
+            page.set_viewport_size({"width": width, "height": 900})
+            page.wait_for_timeout(200)
+            page.screenshot(path=os.path.join(_evidence(), f"{name}-{label}.png"), full_page=True)
+            # The page column never scrolls sideways (#285): a wide table scrolls in its own box.
+            overflow = page.evaluate(
+                "Math.max(...[document.documentElement, document.getElementById('main')]"
+                ".map((e) => e.scrollWidth - e.clientWidth))"
+            )
+            self.assertLessEqual(overflow, 0, f"{name} scrolls sideways at {width} px")
+            # Nor does the document grow below the window: only the page's own pane scrolls.
+            below = page.evaluate("document.documentElement.scrollHeight - window.innerHeight")
+            self.assertLessEqual(below, 0, f"{name} stretches the document at {width} px")
+        page.set_viewport_size({"width": 1280, "height": 900})
+
+
+class ExecutionsBrowserTests(_ExecutionsBrowserBase):
+    def test_the_submitter_lists_filters_and_reads_their_run(self):
+        xss = "<img src=x onerror=alert(1)><script>alert(2)</script>"
+        mine = self.submit_as(self.member, say(f"hello {xss}"))
+        theirs = self.submit_as(self.owner)
+        # The Owner lists both runs and narrows them to their own.
+        owner = self.open_as(self.owner)
+        self.listing(owner)
+        listed = owner.get_by_role("table", name="Executions")
+        listed.get_by_role("link", name=mine[:12]).wait_for()
+        self.assertEqual(listed.get_by_role("row").count(), 3)  # the header and two runs
+        owner.get_by_label("Only mine").check()
+        listed.get_by_role("link", name=mine[:12]).wait_for(state="detached")
+        listed.get_by_role("link", name=theirs[:12]).wait_for()
+        # The member lists every run too (#338), and narrows them to their own.
+        self.listing()
+        table = self.page.get_by_role("table", name="Executions")
+        table.get_by_role("link", name=theirs[:12]).wait_for()
+        self.assertEqual(table.get_by_role("row").count(), 3)
+        self.page.get_by_label("Only mine").check()
+        table.get_by_role("link", name=theirs[:12]).wait_for(state="detached")
+        self.assertEqual(table.get_by_role("row").count(), 2)
+        self.page.get_by_label("Only mine").uncheck()
+        pages = self.page.get_by_role("group", name="Project pages")
+        self.assertEqual(
+            pages.get_by_role("link", name="Executions").get_attribute("aria-current"), "page"
+        )
+        self.pick("State", "Failed")
+        table.get_by_text("No Executions match these filters").wait_for()
+        self.pick("State", "All states")
+        table.get_by_role("link", name=mine[:12]).click()
+        self.page.get_by_role("heading", name=f"Execution {mine[:12]}", level=1).wait_for()
+        log = self.page.get_by_label("Function output")
+        log.wait_for()
+        # The markup is shown as text and never runs.
+        self.assertIn(f"hello {xss}", log.inner_text())
+        self.assertEqual(self.page.locator("pre img, pre script").count(), 0)
+        summary = self.page.get_by_label("Execution summary").inner_text()
+        self.assertIn("Succeeded", summary)
+        self.assertIn("Detached call (.submit())", summary)
+        self.page.get_by_text(f'nest.Execution.attach("{mine}").result()').wait_for()
+        download = self.page.get_by_role("link", name="Download output")
+        self.assertEqual(
+            download.get_attribute("href"),
+            f"/api/projects/{self.project}/executions/{mine}/logs?stream=output&download=1",
+        )
+        # Only a Platform administrator is offered the worker log.
+        self.assertEqual(self.page.get_by_role("tab", name="Worker log").count(), 0)
+        self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
+        self.shoot("executions-detail")
+        self.listing()
+        self.shoot("executions-list")
+        self.assertEqual(self.problems, [])
+
+    def rows(self, page, *changes: dict) -> list[str]:
+        """Lists the one real run once per change, each edited, under an ID of its own."""
+        execution_id = self.submit_as(self.member)
+        ids = [f"{n}{execution_id[1:]}" for n in range(len(changes))]
+
+        def answer(route):
+            response = route.fetch()
+            body = response.json()
+            [run] = body["executions"]
+            body["executions"] = [
+                {**run, "execution_id": i, **change} for i, change in zip(ids, changes, strict=True)
+            ]
+            route.fulfill(response=response, json=body)
+
+        page.route("**/executions?*", answer)
+        return ids
+
+    def test_the_list_says_why_a_run_failed_and_what_is_not_recorded(self):
+        ids = self.rows(
+            self.page,
+            {"state": "FAILED", "error_kind": "WORKER_LOST"},
+            {"state": "UNKNOWN", "slurm_job_id": None, "resources": {}},
+        )
+        self.listing()
+        table = self.page.get_by_role("table", name="Executions")
+        failed, unknown = (
+            table.get_by_role("row").filter(has=self.page.get_by_role("link", name=i[:12]))
+            for i in ids
+        )
+        # Columns: execution, state, accepted, duration, submitter, resources, Slurm job.
+        # The reason is text, which a screen reader reads without a pointer's hint.
+        self.assertIn("(WORKER_LOST)", failed.get_by_role("cell").nth(1).text_content() or "")
+        # An unknown run stays unknown, and no job or resources are made up for it.
+        self.assertEqual(
+            (unknown.get_by_role("cell").nth(1).text_content() or "").strip(), "Unknown"
+        )
+        self.assertEqual(unknown.get_by_role("cell").nth(5).inner_text().strip(), "—")
+        self.assertEqual(unknown.get_by_role("cell").nth(6).inner_text().strip(), "—")
+        # On a phone the state and its reason are still there, and the keyboard opens the run.
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        table.get_by_role("columnheader", name="Slurm job").wait_for(state="detached")
+        state = failed.get_by_role("cell").nth(1)
+        self.assertIn("Failed", state.inner_text())
+        self.assertIn("(WORKER_LOST)", state.text_content() or "")
+        link = failed.get_by_role("link", name=ids[0][:12])
+        link.focus()
+        self.page.keyboard.press("Enter")
+        self.page.wait_for_url(f"**/executions/{ids[0]}")
+
+    def test_the_list_is_usable_beside_the_sidebar_at_each_width(self):
+        ids = self.rows(
+            self.page,
+            {
+                "function": {"module": "train", "qualname": "Trainer.fit_with_a_long_name" * 3},
+                "state": "RUNNING",
+                "cancel_requested": True,
+                "slurm_job_id": 123456789,
+                "resources": {"gpus": 8, "gpu_type": "h100", "partition": "a-long-partition-name"},
+            },
+            {},
+        )
+        page = self.page
+        page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+        self.listing()
+        table = page.get_by_role("table", name="Executions")
+        rows = table.get_by_role("row")
+        for width in (1280, 1440, 1920):
+            page.set_viewport_size({"width": width, "height": 900})
+            for sidebar in ("open", "closed"):
+                with self.subTest(width=width, sidebar=sidebar):
+                    if sidebar == "closed":
+                        page.get_by_role("button", name="Hide sidebar").click()
+                    else:
+                        page.get_by_role("button", name="Hide sidebar").wait_for()
+                    page.wait_for_timeout(200)
+                    self.assertEqual(table.get_by_role("columnheader").count(), 7)
+                    # Every column fits: the table has nothing to scroll to, and the cells that
+                    # don't truncate (accepted, duration, Slurm job) show their whole value.
+                    self.assertLessEqual(
+                        table.evaluate(
+                            "t => t.parentElement.scrollWidth - t.parentElement.clientWidth"
+                        ),
+                        0,
+                    )
+                    for column in (2, 3, 6):
+                        cell = rows.nth(1).get_by_role("cell").nth(column)
+                        self.assertLessEqual(
+                            cell.evaluate("c => c.scrollWidth - c.clientWidth"), 0, column
+                        )
+                    # The copy button sits over the row's link: it copies and opens nothing.
+                    page.get_by_role("button", name=f"Copy execution ID {ids[0]}").click()
+                    self.assertEqual(page.evaluate("navigator.clipboard.readText()"), ids[0])
+                    self.assertTrue(page.url.endswith("/executions"), page.url)
+                    # The rest of the row opens the run.
+                    box = rows.nth(1).get_by_role("cell").nth(5).bounding_box()
+                    assert box is not None
+                    page.mouse.click(box["x"] + 20, box["y"] + box["height"] / 2)
+                    page.wait_for_url(f"**/executions/{ids[0]}")
+                    page.go_back()
+                    table.wait_for()
+                    if sidebar == "closed":
+                        page.get_by_role("button", name="Show sidebar").first.click()
+
+    def test_a_late_answer_for_the_last_filter_never_replaces_the_newest(self):
+        execution_id = self.submit_as(self.member)
+        self.listing()
+        table = self.page.get_by_role("table", name="Executions")
+        held = []
+        self.page.route("**/executions?*state=FAILED*", lambda route: held.append(route))
+        self.pick("State", "Failed")
+        # The newest filter's answer lands first; only then does the older one.
+        with self.page.expect_event(
+            "requestfinished", lambda request: "state=SUCCEEDED" in request.url
+        ):
+            self.pick("State", "Succeeded")
+        self.page.wait_for_timeout(500)
+        self.assertEqual(len(held), 1)
+        with self.page.expect_event(
+            "requestfinished", lambda request: "state=FAILED" in request.url
+        ):
+            held[0].fulfill(
+                json={"platform": "nano", "executions": [], "next_page_token": None, "reason": None}
+            )
+        self.page.wait_for_timeout(500)  # the page has had time to act on it
+        self.page.get_by_text("1 shown, filtered by succeeded").wait_for()
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_a_run_shows_what_it_ran_and_an_older_run_says_not_recorded(self):
+        named = self.submit_named(self.member)
+        older = self.submit_as(self.member)
+        # As a run from before 0030 reads: nothing recorded, the runtime digest too.
+        self.sql("ALTER TABLE execution_attempts DISABLE TRIGGER execution_attempts_runtime_digest")
+        try:
+            self.sql(
+                "UPDATE execution_attempts a SET runtime_digest = NULL FROM executions e "
+                "WHERE e.execution_id = a.execution_id AND e.execution_id = %s",
+                older,
+            )
+        finally:
+            self.sql(
+                "ALTER TABLE execution_attempts ENABLE TRIGGER execution_attempts_runtime_digest"
+            )
+        self.detail(named)
+        summary = self.page.get_by_label("Execution summary").inner_text()
+        self.assertIn("Model.fit", summary)
+        self.assertIn("train", summary)
+        self.assertIn("3.14", summary)
+        identity = self.page.get_by_role("region", name="Environment and runtime")
+        identity.get_by_text(FAKE_IMAGE_DIGEST).wait_for()
+        self.shoot("executions-detail-identity")
+        self.detail(older)
+        summary = self.page.get_by_label("Execution summary").inner_text()
+        self.assertEqual(summary.count("Not recorded"), 2)  # function and Python
+        identity = self.page.get_by_role("region", name="Environment and runtime")
+        self.assertIn("Not recorded", identity.inner_text())
+        self.listing()
+        table = self.page.get_by_role("table", name="Executions")
+        table.get_by_text("Model.fit").wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_a_finished_run_shows_its_slurm_accounting_once_collected(self):
+        execution_id = self.submit_as(self.member)
+        self.detail(execution_id)
+        section = self.page.get_by_role("region", name="Slurm accounting")
+        section.get_by_text("Waiting for Slurm’s accounting record").wait_for()
+        AccountingCollector(
+            AccountingQueue(self.db),
+            self.admission.backend,
+            self.admission.platform_id,
+            interval=60,
+            batch=100,
+            deadline=86400,
+        ).collect()
+        self.detail(execution_id)
+        section = self.page.get_by_role("region", name="Slurm accounting")
+        section.get_by_text("fake-node1").wait_for()
+        text = section.inner_text()
+        for shown in ("Queue wait", "5 s", "Run time", "1 s", "0:0", "COMPLETED", "1 allocated"):
+            self.assertIn(shown, text)
+        self.assertIn("1.0 GiB allocated · 2.0 MiB peak", text)
+        self.shoot("executions-detail-accounting")
+        self.assertEqual(self.problems, [])
+
+    def test_a_viewer_and_another_member_see_the_run_but_not_its_output(self):
+        execution_id = self.submit_as(self.member, say("private 0b7d"))
+        other = self.identities.create_user(display_name="other").id
+        self.projects.add_member(browser(self.owner), self.project, other, "member")
+        for user in (self.viewer, other):
+            with self.subTest(user=user):
+                page = self.open_as(user)
+                self.go(f"/projects/{self.project}", "Members", page)
+                pages = page.get_by_role("group", name="Project pages")
+                pages.get_by_role("link", name="Executions").click()
+                page.get_by_role("heading", name="Executions", level=1).wait_for()
+                table = page.get_by_role("table", name="Executions")
+                table.get_by_role("link", name=execution_id[:12]).click()
+                page.get_by_role(
+                    "heading", name=f"Execution {execution_id[:12]}", level=1
+                ).wait_for()
+                self.assertIn("Succeeded", page.get_by_label("Execution summary").inner_text())
+                page.get_by_text(
+                    "Output is visible to the submitter and Project admins."
+                ).wait_for()
+                self.assertEqual(page.get_by_label("Function output").count(), 0)
+                self.assertEqual(page.get_by_role("button", name="Cancel run").count(), 0)
+                self.assertNotIn("private 0b7d", page.content())
+        self.shoot("executions-detail-other-member", page)
+        self.assertFalse(any("/logs" in r for r in self.requests))
+        self.assertEqual(self.problems, [])
+
+    def test_a_project_without_the_platforms_grant_explains_its_empty_executions(self):
+        self.platforms.revoke_project(self.platform_id, self.other, **OPS)
+        page = self.open_as(self.outsider)
+        page.goto(f"{self.base}/console#/projects/{self.other}/executions")
+        page.get_by_role("heading", name="Executions", level=1).wait_for()
+        page.get_by_role("heading", name="Not set up to run here").wait_for()
+        self.assertIn("nano", page.get_by_text("isn’t granted").inner_text())
+        self.shoot("executions-not-granted", page)
+        # Revoked while the list is open: the next filter read says so too.
+        self.listing()
+        self.page.get_by_role("heading", name="No Executions yet").wait_for()
+        self.platforms.revoke_project(self.platform_id, self.project, **OPS)
+        self.pick("State", "Failed")
+        self.page.get_by_role("heading", name="Not set up to run here").wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_managers_read_any_runs_log_and_outsiders_see_nothing(self):
+        execution_id = self.submit_as(self.member, say("for the admins"))
+        for user in (self.owner, self.admin):
+            with self.subTest(user=user):
+                page = self.open_as(user)
+                self.detail(execution_id, page)
+                self.assertIn("for the admins", page.get_by_label("Function output").inner_text())
+                self.assertEqual(page.get_by_role("button", name="Cancel run").count(), 0)
+        page = self.open_as(self.outsider)
+        page.goto(f"{self.base}/console#/projects/{self.project}/executions/{execution_id}")
+        page.get_by_role("heading", name="Project not available", level=1).wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_a_platform_admin_switches_between_the_output_and_the_worker_log(self):
+        execution_id = self.submit_as(self.member, say("printed by the function"))
+        self.make_admin(self.owner)
+        page = self.open_as(self.owner)
+        self.detail(execution_id, page)
+        tabs = page.get_by_role("tablist", name="Logs")
+        self.assertEqual(
+            tabs.get_by_role("tab", name="Output").get_attribute("aria-selected"), "true"
+        )
+        output = page.get_by_label("Function output").inner_text()
+        self.assertIn("printed by the function", output)
+        self.assertNotIn("Worker finished successfully", output)
+        tabs.get_by_role("tab", name="Worker log").click()
+        worker = page.get_by_label("Worker log")
+        worker.wait_for()
+        self.assertIn("Worker finished successfully", worker.inner_text())
+        self.assertNotIn("printed by the function", worker.inner_text())
+        self.assertEqual(
+            page.get_by_role("link", name="Download worker log").get_attribute("href"),
+            f"/api/projects/{self.project}/executions/{execution_id}/logs?stream=worker&download=1",
+        )
+        self.shoot("executions-detail-worker-log", page)
+        self.assertEqual(self.problems, [])
+
+    def test_an_empty_project_says_how_runs_appear(self):
+        self.listing()
+        self.page.get_by_role("heading", name="No Executions yet").wait_for()
+        self.shoot("executions-empty")
+        self.assertEqual(self.problems, [])
+
+    def test_a_long_log_is_truncated_with_a_notice(self):
+        execution_id = self.submit_as(self.member, chatty(4000))
+        self.detail(execution_id)
+        self.page.get_by_text("Showing the last").wait_for()
+        text = self.page.get_by_label("Function output").inner_text()
+        self.assertRegex(text[:9], r"^\d{8} $")
+        self.assertLessEqual(len(text), LOG_VIEW_BYTES)
+        self.assertEqual(self.problems, [])
+
+    def test_a_refused_refresh_keeps_the_run_and_its_polling(self):
+        execution_id, _ = self.held_job()
+        self.detail(execution_id)
+        route = f"**/api/projects/{self.project}/executions/{execution_id}"
+        self.page.route(
+            route,
+            lambda r: r.fulfill(
+                status=429,
+                headers={"Retry-After": "10"},
+                content_type="application/json",
+                body=json.dumps({"error": "rate_limited", "limit": "user", "retry_after": 10}),
+            ),
+        )
+        self.page.get_by_role("button", name="Refresh").click()
+        self.page.get_by_text("Too many requests for now").wait_for()
+        # The run last read stays, with its actions.
+        self.assertIn("Running", self.page.get_by_label("Execution summary").inner_text())
+        self.page.get_by_role("button", name="Cancel run").wait_for()
+        self.page.unroute(route)
+        self.page.get_by_role("button", name="Refresh").click()
+        self.page.get_by_text("Too many requests for now").wait_for(state="detached")
+        self.assertEqual(self.problems, [])
+
+    def test_a_refresh_that_finds_access_gone_shows_the_run_as_gone(self):
+        execution_id, _ = self.held_job()
+        self.detail(execution_id)
+        # Removed from the Project meanwhile: the run is not found, like any other.
+        self.page.route(
+            f"**/api/projects/{self.project}/executions/{execution_id}",
+            lambda r: r.fulfill(
+                status=404, content_type="application/json", body=json.dumps({"error": "not_found"})
+            ),
+        )
+        self.page.get_by_role("button", name="Refresh").click()
+        self.page.get_by_role("heading", name="Project not available", level=1).wait_for()
+        self.assertEqual(self.page.get_by_label("Execution summary").count(), 0)
+        self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
+        self.assertEqual(self.problems, [])
+
+    def test_opening_another_run_in_the_same_tab_shows_that_run(self):
+        second = self.submit_as(self.member, say("the second run"))
+        first, _ = self.held_job()
+        self.detail(first)
+        self.page.get_by_role("button", name="Refresh").click()  # a run read in place
+        self.page.get_by_role("button", name="Cancel run").wait_for()
+        self.page.evaluate(f"location.hash = '#/projects/{self.project}/executions/{second}'")
+        self.page.get_by_role("heading", name=f"Execution {second[:12]}", level=1).wait_for()
+        summary = self.page.get_by_label("Execution summary")
+        summary.get_by_text(second).wait_for()
+        self.assertIn("Succeeded", summary.inner_text())
+        self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
+        self.assertIn("the second run", self.page.get_by_label("Function output").inner_text())
+        self.assertEqual(self.problems, [])
+
+    def test_a_late_answer_for_the_last_run_never_shows_in_the_next(self):
+        second = self.submit_as(self.member, say("the second run"))
+        first, _ = self.held_job()
+        self.detail(first)
+        held = []
+        route = f"**/api/projects/{self.project}/executions/{first}"
+        self.page.route(route, lambda r: held.append(r))  # answered only when released
+        self.page.get_by_role("button", name="Refresh").click()
+        for _ in range(50):
+            if held:
+                break
+            self.page.wait_for_timeout(100)
+        self.assertEqual(len(held), 1)
+        self.page.evaluate(f"location.hash = '#/projects/{self.project}/executions/{second}'")
+        self.page.get_by_role("heading", name=f"Execution {second[:12]}", level=1).wait_for()
+        # The first run's answer arrives now, after the second run is shown.
+        held[0].continue_()
+        self.page.wait_for_timeout(500)
+        summary = self.page.get_by_label("Execution summary")
+        self.assertIn(second, summary.inner_text())
+        self.assertNotIn(first, summary.inner_text())
+        self.assertIn("Succeeded", summary.inner_text())
+        self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
+        self.assertEqual(self.problems, [])
+
+    def test_leaving_a_run_with_the_cancel_dialog_open_cancels_nothing(self):
+        second = self.submit_as(self.member, say("the second run"))
+        first, _ = self.held_job()
+        self.detail(first)
+        self.page.get_by_role("button", name="Cancel run").click()
+        self.page.get_by_role("alertdialog").get_by_text("Cancel this run?").wait_for()
+        self.page.evaluate(f"location.hash = '#/projects/{self.project}/executions/{second}'")
+        self.page.get_by_role("heading", name=f"Execution {second[:12]}", level=1).wait_for()
+        self.assertEqual(self.page.get_by_role("alertdialog").count(), 0)
+        self.assertEqual(self.hpc.calls("scancel"), [])
+        self.assertEqual(self.posted_cancels(), [])
+        self.assertEqual(self.problems, [])
+
+    def test_the_submitter_cancels_a_running_run(self):
+        execution_id, _ = self.held_job()
+        self.detail(execution_id)
+        self.assertIn("Running", self.page.get_by_label("Execution summary").inner_text())
+        self.page.get_by_text("The job hasn’t written any output yet.").wait_for()
+        self.page.get_by_role("button", name="Cancel run").click()
+        dialog = self.page.get_by_role("alertdialog")
+        dialog.get_by_text("Cancel this run?").wait_for()
+        self.shoot("executions-cancel")
+        dialog.get_by_role("button", name="Cancel run").click()
+        dialog.wait_for(state="detached")
+        self.page.locator("[data-sonner-toast]").get_by_text("Cancellation requested.").wait_for()
+        self.assertEqual(len(self.hpc.calls("scancel")), 1)
+        # FakeHpc's scancel ends the job at once: the page shows the state Slurm reports.
+        self.page.get_by_label("Execution summary").get_by_text("Cancelled", exact=True).wait_for()
+        self.assertEqual(self.problems, [])
+
+
+class CISubmitterTests(_ServiceBase, _ConsoleExecutionsBase):
+    """A run a service principal submitted names its CI access, never the principal (#286)."""
+
+    def setUp(self):
+        super().setUp()
+        self.approver = self.identities.create_user(display_name="root").id
+
+    def approve(self, principal_id, policy_id, grant_id):
+        """Records an approved CI access request for `principal_id`, as an approval does."""
+        [row] = self.sql(
+            "INSERT INTO ci_access_requests (project_id, requested_by_user_id, repository, "
+            "repository_id, repository_owner_id, ref, workflow, event_names, capabilities, "
+            "platform_id, status, expires_at, decided_at, decided_by_user_id, decision_reason, "
+            "service_principal_id, trust_policy_id, grant_id) VALUES (%s, %s, %s, %s, %s, %s, "
+            "%s, ARRAY['push'], ARRAY['run.submit'], %s, 'approved', now() + interval '1 day', "
+            "now(), %s, 'ok', %s, %s, %s) RETURNING id",
+            self.project,
+            self.admin,
+            REPOSITORY,
+            REPOSITORY_ID,
+            OWNER_ID,
+            REF,
+            WORKFLOW,
+            self.platform_id,
+            self.approver,
+            principal_id,
+            policy_id,
+            grant_id,
+        )
+        return str(row["id"])
+
+    def submit_ci_run(self) -> str:
+        status = self.submit_ci()
+        self.idle()
+        self.get(status.execution_id, token=self.svc)
+        return status.execution_id
+
+    def owner_of(self, execution_id, user_id, *, detail=False) -> dict:
+        if detail:
+            return self.ok("GET", self.path(execution_id), user_id)["execution"]["owner"]
+        rows = self.ok("GET", self.path(), user_id)["executions"]
+        return next(r["owner"] for r in rows if r["execution_id"] == execution_id)
+
+    def test_a_ci_access_principal_is_named_by_its_repository_and_workflow(self):
+        request_id = self.approve(self.principal.id, self.policy.id, self.grant.id)
+        execution_id = self.submit_ci_run()
+        label = {"repository": REPOSITORY, "workflow": "nest.yml", "ref": REF}
+        for user in (self.owner, self.admin):
+            with self.subTest(user=user):
+                self.assertEqual(
+                    self.owner_of(execution_id, user),
+                    {
+                        "kind": "service",
+                        "user_id": None,
+                        "name": None,
+                        "ci": {**label, "request_id": request_id},
+                    },
+                )
+                self.assertEqual(
+                    self.owner_of(execution_id, user, detail=True)["ci"],
+                    {
+                        **label,
+                        "request_id": request_id,
+                        # The requester is a member; the approver is not, so is not named.
+                        "requested_by": "admin",
+                        "approved_by": None,
+                        "run_id": "3000001",
+                        "sha": "0" * 40,
+                    },
+                )
+        # An approver who is a member is named.
+        self.projects.add_member(browser(self.owner), self.project, self.approver, "viewer")
+        self.assertEqual(
+            self.owner_of(execution_id, self.owner, detail=True)["ci"]["approved_by"], "root"
+        )
+        # Never the principal's, trust policy's or grant's ID.
+        text = json.dumps(self.ok("GET", self.path(execution_id), self.owner))
+        text += json.dumps(self.ok("GET", self.path(), self.owner))
+        for hidden in (self.principal.id, self.policy.id, self.svc_session):
+            self.assertNotIn(str(hidden), text)
+        # The grant ID is a small integer, so its key is checked rather than its value.
+        for key in ("grant_id", "service_principal_id", "trust_policy_id", "session_id"):
+            self.assertNotIn(f'"{key}"', text)
+        # A member or viewer sees the run (#338) and which workflow submitted it,
+        # but nothing of its CI access: no request, requester, approver or run.
+        for user in (self.member, self.viewer):
+            with self.subTest(user=user):
+                self.assertEqual(
+                    self.owner_of(execution_id, user),
+                    {
+                        "kind": "service",
+                        "user_id": None,
+                        "name": None,
+                        "ci": {**label, "request_id": None},
+                    },
+                )
+                self.assertEqual(
+                    self.owner_of(execution_id, user, detail=True)["ci"],
+                    {
+                        **label,
+                        "request_id": None,
+                        "requested_by": None,
+                        "approved_by": None,
+                        "run_id": None,
+                        "sha": None,
+                    },
+                )
+                answer = self.ok("GET", self.path(execution_id), user)
+                self.assertFalse(answer["permissions"]["read_output"])
+
+    def test_revoked_ci_access_still_names_the_run_and_missing_provenance_is_null(self):
+        request_id = self.approve(self.principal.id, self.policy.id, self.grant.id)
+        execution_id = self.submit_ci_run()
+        self.sql(
+            "UPDATE ci_access_requests SET status = 'revoked', revoked_at = now(), "
+            "revoked_by_user_id = %s WHERE id = %s",
+            self.owner,
+            request_id,
+        )
+        # The run happened through that access: it keeps its label and link.
+        ci = self.owner_of(execution_id, self.owner, detail=True)["ci"]
+        self.assertEqual((ci["repository"], ci["request_id"]), (REPOSITORY, request_id))
+        self.assertEqual(ci["run_id"], "3000001")
+        # Without its admission's audit event, the GitHub run and commit are not known.
+        with mock.patch.object(executions_api, "_ci_run", return_value=None):
+            ci = self.owner_of(execution_id, self.owner, detail=True)["ci"]
+        self.assertEqual((ci["run_id"], ci["sha"]), (None, None))
+        self.assertEqual((ci["repository"], ci["requested_by"]), (REPOSITORY, "admin"))
+
+    def bearer(self, path, user_id, scope) -> tuple[int, dict]:
+        """`GET path` with a CLI session's bearer token, as `nest` sends it."""
+        request = urllib.request.Request(
+            self.base + path, headers={"Authorization": f"Bearer {self.token(user_id, scope)}"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, json.loads(exc.read() or b"{}")
+
+    def test_a_caller_who_may_not_see_ci_access_gets_the_label_only(self):
+        self.approve(self.principal.id, self.policy.id, self.grant.id)
+        execution_id = self.submit_ci_run()
+        # An Owner's CLI session reads runs, but CI access is browser-only: no
+        # request ID, GitHub run, commit or who requested and approved it.
+        label = {"repository": REPOSITORY, "workflow": "nest.yml", "ref": REF, "request_id": None}
+        status, answer = self.bearer(self.path(), self.owner, "projects:read jobs:run")
+        self.assertEqual(status, 200, answer)
+        [row] = answer["executions"]
+        self.assertEqual(row["owner"]["ci"], label)
+        status, answer = self.bearer(self.path(execution_id), self.owner, "projects:read jobs:run")
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(
+            answer["execution"]["owner"]["ci"],
+            {**label, "requested_by": None, "approved_by": None, "run_id": None, "sha": None},
+        )
+        # Without projects:read, no submitter is shown at all, as before.
+        status, answer = self.bearer(self.path(), self.owner, "jobs:run")
+        self.assertEqual(status, 200, answer)
+        self.assertIsNone(answer["executions"][0]["owner"])
+
+    def test_a_request_of_another_project_does_not_label_this_projects_run(self):
+        # The principal's CI access request belongs to another Project: a run
+        # here shows the principal's name, never that Project's request.
+        [row] = self.sql(
+            "INSERT INTO ci_access_requests (project_id, requested_by_user_id, repository, "
+            "repository_id, repository_owner_id, ref, workflow, event_names, capabilities, "
+            "platform_id, status, expires_at, decided_at, decided_by_user_id, decision_reason, "
+            "service_principal_id, trust_policy_id, grant_id) VALUES (%s, %s, 'other-org/x', "
+            "'1', '2', %s, %s, ARRAY['push'], ARRAY['run.submit'], %s, 'approved', "
+            "now() + interval '1 day', now(), %s, 'ok', %s, %s, %s) RETURNING id",
+            self.other,
+            self.outsider,
+            REF,
+            WORKFLOW,
+            self.platform_id,
+            self.approver,
+            self.principal.id,
+            self.policy.id,
+            self.grant.id,
+        )
+        execution_id = self.submit_ci_run()
+        expected = {"kind": "service", "user_id": None, "name": "nest-ci", "ci": None}
+        self.assertEqual(self.owner_of(execution_id, self.owner), expected)
+        self.assertEqual(self.owner_of(execution_id, self.owner, detail=True), expected)
+        text = json.dumps(self.ok("GET", self.path(execution_id), self.owner))
+        for hidden in ("other-org", str(row["id"])):
+            self.assertNotIn(hidden, text)
+
+    def test_an_operator_created_principal_is_named_by_its_name(self):
+        execution_id = self.submit_ci_run()
+        expected = {"kind": "service", "user_id": None, "name": "nest-ci", "ci": None}
+        self.assertEqual(self.owner_of(execution_id, self.owner), expected)
+        self.assertEqual(self.owner_of(execution_id, self.owner, detail=True), expected)
+
+
+class ApprovedCISubmitterTests(_ServiceBase, _ConsoleExecutionsBase):
+    """As `CISubmitterTests`, through a CI access request approved as the Console does: a
+    principal `CIAccessService.approve` creates, a real B09 exchange for it, and
+    a platform administrator (not a member) as the approver."""
+
+    def setUp(self):
+        super().setUp()
+        self.approver = self.identities.create_user(display_name="root").id
+        self.identities.grant_platform_role(self.approver, **OPS)
+        ci_access = CIAccessService(
+            self.db, settings=CIAccessSettings(AUDIENCE, True), lookup=FakeLookup()
+        )
+        self.request = ci_access.request(
+            browser(self.owner), self.project, ci_body(platform=str(self.platform_id))
+        )
+        self.approval = ci_access.approve(browser(self.approver), self.request.id, "CI for alpha")
+        self.ci_principal = self.approval.principal.id
+
+    owner_of = CISubmitterTests.owner_of
+    bearer = CISubmitterTests.bearer
+
+    def submit_approved(self, project=None) -> str:
+        verifier = WorkloadTokenVerifier(AUDIENCE, jwks_url=self.issuer.jwks_url, timeout=5)
+        exchange = WorkloadExchange(
+            WorkloadIdentityConfig(AUDIENCE, 600.0), self.db, verifier=verifier, audit=self.audit
+        )
+        token = exchange.exchange(self.issuer.mint(), str(self.ci_principal)).token
+        extra = {"project": str(project)} if project else {}
+        status = self.submit_ci(token=token, **extra)
+        self.idle()
+        self.get(status.execution_id, token=token)
+        return status.execution_id
+
+    def test_a_cli_session_of_the_owner_gets_the_label_only(self):
+        execution_id = self.submit_approved()
+        label = {"repository": REPOSITORY, "workflow": "nest.yml", "ref": REF}
+        # In the Owner's browser session: the request, its run and who asked.
+        self.assertEqual(
+            self.owner_of(execution_id, self.owner, detail=True)["ci"],
+            {
+                **label,
+                "request_id": str(self.request.id),
+                "requested_by": "owner",
+                # A platform administrator who is not a member is not named.
+                "approved_by": None,
+                "run_id": "3000001",
+                "sha": "0" * 40,
+            },
+        )
+        # In the same Owner's CLI session: CI access is browser-only, so neither
+        # the request nor who requested or approved it.
+        hidden = {**label, "request_id": None}
+        status, answer = self.bearer(self.path(), self.owner, "projects:read jobs:run")
+        self.assertEqual(status, 200, answer)
+        [row] = [r for r in answer["executions"] if r["execution_id"] == execution_id]
+        self.assertEqual(row["owner"]["ci"], hidden)
+        status, answer = self.bearer(self.path(execution_id), self.owner, "projects:read jobs:run")
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(
+            answer["execution"]["owner"]["ci"],
+            {**hidden, "requested_by": None, "approved_by": None, "run_id": None, "sha": None},
+        )
+        text = json.dumps(answer)
+        for secret in (str(self.request.id), str(self.ci_principal)):
+            self.assertNotIn(secret, text)
+
+    def test_a_run_in_another_project_does_not_show_this_projects_request(self):
+        # The principal alpha's approval created is also granted in beta: a run
+        # there shows only its name, never alpha's repository or request.
+        self.principals.grant(
+            self.ci_principal, self.other, RUN, platform_id=self.platform_id, **OPS
+        )
+        execution_id = self.submit_approved(project=self.other)
+        [principal] = self.sql(
+            "SELECT name FROM service_principals WHERE id = %s", self.ci_principal
+        )
+        expected = {"kind": "service", "user_id": None, "name": principal["name"], "ci": None}
+        rows = self.ok("GET", self.path(project=self.other), self.outsider)["executions"]
+        [row] = [r for r in rows if r["execution_id"] == execution_id]
+        self.assertEqual(row["owner"], expected)
+        answer = self.ok("GET", self.path(execution_id, project=self.other), self.outsider)
+        self.assertEqual(answer["execution"]["owner"], expected)
+        text = json.dumps([rows, answer])
+        for secret in (REPOSITORY, str(self.request.id), "3000001"):
+            self.assertNotIn(secret, text)
+        # Alpha's Owner can't read beta's run at all.
+        self.assertEqual(
+            self.api("GET", self.path(execution_id, project=self.other), self.owner)[0], 404
+        )
+
+
+class CISubmitterBrowserTests(_ServiceBase, _ExecutionsBrowserBase):
+    approve = CISubmitterTests.approve
+    submit_ci_run = CISubmitterTests.submit_ci_run
+
+    def setUp(self):
+        super().setUp()
+        self.approver = self.identities.create_user(display_name="root").id
+
+    def test_a_ci_run_names_its_repository_and_links_its_ci_access(self):
+        request_id = self.approve(self.principal.id, self.policy.id, self.grant.id)
+        execution_id = self.submit_ci_run()
+        label = f"CI · {REPOSITORY} (nest.yml)"
+        page = self.open_as(self.owner)
+        self.listing(page)
+        table = page.get_by_role("table", name="Executions")
+        link = table.get_by_role("link", name=label)
+        link.wait_for()
+        self.assertTrue(
+            link.get_attribute("href").endswith(f"/projects/{self.project}/ci-access/{request_id}")
+        )
+        self.assertEqual(page.get_by_text("CI workflow").count(), 0)
+        self.shoot("executions-ci-submitter", page)
+        self.detail(execution_id, page)
+        page.get_by_role("link", name=label).wait_for()
+        page.get_by_text("main · GitHub run 3000001 · commit 000000000000").wait_for()
+        page.get_by_text("Access requested by admin; approver not shown").wait_for()
+        self.shoot("execution-ci-submitter", page)
+        self.assertEqual(self.problems, [])

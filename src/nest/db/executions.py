@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -56,17 +57,29 @@ from psycopg.types.json import Jsonb
 from .._logging import get_logger
 from ..backends.slurm import new_execution_id
 from ..config import AdmissionLimits
+from ..gpu_types import GpuTypeLimit
 from ._transaction import as_uuid, transaction
+from .accounting import enqueue, queue_exists
 from .connection import Database
 from .hpc_access import AuthorityPin, effective_policy
 from .identity import lock_session_family
-from .limits import EffectiveLimit, effective_limits
+from .limits import (
+    EffectiveLimit,
+    UsageTotals,
+    effective_limits,
+    max_value,
+    project_usage,
+)
 from .platforms import DEFAULT_SSH_PORT, EndpointNotApprovedError, LoginEndpoint
+from .projects import LIVE_MEMBERSHIP
 
 logger = get_logger("nest.db.executions")
 
 EXECUTION_STATUSES = ("pending", "active", "succeeded", "failed", "cancelled")
-"""Logical execution states. `succeeded` and `cancelled` are final."""
+"""
+Logical execution states. `succeeded` and `cancelled` are final; `failed` is
+terminal until a retry starts a new attempt (back to `active`).
+"""
 
 ATTEMPT_STATUSES = (
     "submitting",
@@ -83,6 +96,12 @@ LIVE_ATTEMPT_STATUSES = ("submitting", "submitted", "running", "unknown")
 """Attempt states that hold an execution: no other attempt may start meanwhile."""
 
 FINAL_ATTEMPT_STATUSES = ("succeeded", "failed", "cancelled")
+
+ADMISSION_ABANDONED = "admission_abandoned"
+"""
+The `error_kind` of an execution settled `failed` because its admission never
+recorded an attempt (0042, see [`db.ExecutionRegistry.settle_abandoned`]).
+"""
 
 # Attempt states Slurm must have accepted, so they always carry a Slurm job ID.
 _NEEDS_SLURM_JOB = frozenset({"submitted", "running", "succeeded"})
@@ -102,7 +121,9 @@ _EXECUTION_COLUMNS = (
     "(to_jsonb(executions) ->> 'owner_service_principal_id')::uuid "
     "AS owner_service_principal_id, kind, "
     "idempotency_key, request_digest, requested_options, status, created_at, updated_at, "
-    "finished_at"
+    "finished_at, "
+    # Added by 0042. Read through to_jsonb so a database not yet upgraded reads NULL.
+    "to_jsonb(executions) ->> 'error_kind' AS error_kind"
 )
 _ATTEMPT_COLUMNS = (
     "a.id, a.execution_id, a.attempt_number, a.platform_id, p.slug AS platform_slug, "
@@ -124,12 +145,18 @@ _ATTEMPT_COLUMNS = (
     # Added by 0023, read the same way.
     "to_jsonb(a) ->> 'sbatch_fence' AS sbatch_fence, "
     "(to_jsonb(a) ->> 'sbatch_started_at')::timestamptz AS sbatch_started_at, "
+    # Added by 0041, read the same way.
+    "(to_jsonb(a) ->> 'worker_sbatch_at')::timestamptz AS worker_sbatch_at, "
     "(to_jsonb(a) ->> 'cancel_requested_at')::timestamptz AS cancel_requested_at, "
     "(to_jsonb(a) ->> 'cancel_requested_by')::uuid AS cancel_requested_by, "
     "(to_jsonb(a) ->> 'cancel_signalled_at')::timestamptz AS cancel_signalled_at, "
     # Added by 0026, read the same way.
     "(to_jsonb(a) ->> 'cancel_requested_by_service_principal_id')::uuid "
-    "AS cancel_requested_by_service_principal_id"
+    "AS cancel_requested_by_service_principal_id, "
+    # Added by 0030, read the same way.
+    "to_jsonb(a) ->> 'python_version' AS python_version, "
+    "to_jsonb(a) ->> 'function_module' AS function_module, "
+    "to_jsonb(a) ->> 'function_name' AS function_name"
 )
 _ATTEMPT_FROM = "execution_attempts a JOIN hpc_platforms p ON p.id = a.platform_id"
 # Restricts an attempt query to one Project; its parameter comes first.
@@ -160,6 +187,14 @@ class InvalidTransitionError(ExecutionRegistryError):
     """The attempt cannot move to the requested status from its current one."""
 
 
+class AlreadyFinalError(InvalidTransitionError):
+    """
+    The attempt is already in the final status requested, as when two paths (the
+    call's completion and a status sweep) settle the same outcome. Nothing was
+    changed; the first record stands.
+    """
+
+
 class PlatformUnavailableError(ExecutionRegistryError):
     """The Platform is unknown, disabled, or not granted to the execution's Project."""
 
@@ -173,6 +208,58 @@ class PartitionNotPermittedError(ExecutionRegistryError):
     The Slurm partition the call selected is no longer one the Project's account
     is entitled to on the Platform (migration 0028).
     """
+
+
+class GpuTypeNotPermittedError(ExecutionRegistryError):
+    """
+    The GPU type the call requires on its partition is no longer one the Project's
+    account is entitled to on the Platform (migration 0033).
+    """
+
+
+class SlurmGrantNotPermittedError(ExecutionRegistryError):
+    """
+    A Slurm grant the call's options were admitted under (a QoS, exclusive nodes or
+    a restricted profile) is no longer one the Project's account holds on the
+    Platform (migration 0035).
+    """
+
+
+@dataclass(frozen=True)
+class SlurmObservation:
+    """
+    What Slurm itself last reported about an attempt's allocation (migration 0035).
+    Every field Slurm did not report is `None`.
+
+    Attributes:
+        attempt_id (`int`): The attempt.
+        source (`str`): `squeue` or `sacct`.
+        observed_at (`datetime`): When the Controller read it.
+        partition, qos, account, node_list (`str | None`): As Slurm printed them.
+    """
+
+    attempt_id: int
+    source: str
+    observed_at: datetime
+    partition: str | None = None
+    qos: str | None = None
+    account: str | None = None
+    node_list: str | None = None
+
+
+_OBSERVED_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _observed(value: str | None, pattern: re.Pattern[str] | None = _OBSERVED_NAME) -> str | None:
+    """A reported value as stored: `None` when empty or not in the expected form."""
+    if value is None:
+        return None
+    value = value.strip()
+    if not value or value in ("(null)", "None"):
+        return None
+    if pattern is None:
+        return value[:2000]
+    return value if pattern.fullmatch(value) else None
 
 
 class ProviderNotApprovedError(ExecutionRegistryError):
@@ -248,6 +335,19 @@ class AdmissionLimitError(ExecutionRegistryError):
 
 
 @dataclass(frozen=True)
+class LimitUsage:
+    """
+    [`db.ExecutionRegistry.limit_usage`]: each enforced limit with what counts
+    against it (`None` for a per-request limit), and the Project's live use on
+    every Platform and on the asked one.
+    """
+
+    limits: tuple[tuple[EffectiveLimit, int | None], ...]
+    usage: UsageTotals
+    platform_usage: UsageTotals
+
+
+@dataclass(frozen=True)
 class Reservation:
     """
     What an attempt reserves while it is live.
@@ -268,6 +368,14 @@ class Reservation:
             `NEST_LIMIT_MEMORY_PER_NODE`; not a pooled
             quota, so not stored with the reservation (the attempt's options
             record it).
+        gpu_type (`str | None`): The logical GPU type its GPUs count against
+            ([`gpu_types.attributed_gpu_type`], 0034); `None` attributes them to
+            no type. Needs `gpu`.
+        build_partition (`str | None`), build_gpus (`int | None`): For a call with
+            an environment, the partition and GPUs per node of its environment
+            build as admitted, recorded with the reservation's limits (`build`) so
+            a per-type cap enabled later knows where a still-running build may
+            hold GPUs. `None` without an environment.
     """
 
     cpu: int = 0
@@ -276,6 +384,36 @@ class Reservation:
     bounded: bool = True
     nodes: int = 1
     memory_mb: int | None = None
+    gpu_type: str | None = None
+    build_partition: str | None = None
+    build_gpus: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.gpu_type is not None and self.gpu < 1:
+            raise ValueError("A reservation attributed to a GPU type needs GPUs")
+        if self.build_gpus is not None and self.build_gpus < 0:
+            raise ValueError("build_gpus must not be negative")
+
+
+@dataclass(frozen=True)
+class GpuTypeCap:
+    """
+    The operator's cap on one logical GPU type, with what admission counts against
+    it (0034): live reservations attributed to the type, and conservatively every
+    live GPU reservation attributed to no type whose attempt's partition offers
+    the type, isn't described by the inventory, or isn't recorded. That covers
+    attempts admitted before 0034, before the inventory or its limits, so a cap
+    never undercounts what Slurm may already have allocated.
+
+    Attributes:
+        limit ([`gpu_types.GpuTypeLimit`]): The bounds.
+        offered_on (`tuple[str, ...]`): Partitions the inventory offers the type on.
+        described (`tuple[str, ...]`): Every partition the inventory describes.
+    """
+
+    limit: GpuTypeLimit
+    offered_on: tuple[str, ...] = ()
+    described: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -506,7 +644,8 @@ def _check_submitter(
     member = cursor.execute(
         "SELECT 1 FROM project_memberships m "
         "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
-        "WHERE m.project_id = %s AND m.user_id = %s AND m.role = ANY(%s) FOR SHARE OF m",
+        "WHERE m.project_id = %s AND m.user_id = %s AND m.role = ANY(%s) "
+        f"AND {LIVE_MEMBERSHIP} FOR SHARE OF m",
         (project_id, submitter.user_id, _SUBMIT_ROLES),
     ).fetchone()
     if member is None:
@@ -527,6 +666,7 @@ _LIMIT_SOURCE_TEXT = {
     "deployment": "the limit of {limit}",
     "project": "the Project's own limit of {limit} (set by its Owners and Admins)",
     "platform_ceiling": "this Platform's ceiling of {limit} (set by a platform administrator)",
+    "gpu_type_inventory": "the operator's limit of {limit} for this GPU type",
 }
 
 _CHECK_ORDER = (
@@ -536,6 +676,8 @@ _CHECK_ORDER = (
     "active_per_platform",
     "cpu_per_project",
     "gpu_per_project",
+    "gpu_type_per_project",
+    "gpu_type_per_platform",
 )
 
 _REQUEST_LIMIT_TEXT = {
@@ -585,6 +727,119 @@ def _check_effective_request(effective: list[EffectiveLimit], reservation: Reser
             )
 
 
+@dataclass(frozen=True)
+class LimitPreflight:
+    """
+    A read-only snapshot of the effective limits (F02c) and the Project's live CPU
+    and GPU reservations, for choosing among candidate allocations before one is
+    admitted (E09 `partition="auto"`).
+
+    It filters only: nothing is reserved or locked past the read, and the one
+    chosen allocation is checked again, atomically, by
+    [`db.ExecutionRegistry.begin_attempt`]. A limit lowered or usage added after
+    the read refuses there, never admits more.
+
+    Attributes:
+        effective (`tuple[db.limits.EffectiveLimit, ...]`): The effective limits.
+        usage (`Mapping[str, int]`): `project_cpu`, `project_gpu`,
+            `project_platform_cpu` and `project_platform_gpu` of live attempts.
+    """
+
+    effective: tuple[EffectiveLimit, ...]
+    usage: Mapping[str, int]
+
+    def check(self, reservation: Reservation) -> None:
+        """
+        Refuses an allocation the effective per-request limits, or the per-Project
+        CPU and GPU limits with the snapshot's usage, would refuse.
+
+        Raises:
+            [`db.AdmissionLimitError`]: As [`db.ExecutionRegistry.begin_attempt`]
+                would for the same limit.
+        """
+        _check_effective_request(list(self.effective), reservation)
+        per_project = {
+            "cpu_per_project": ("cpu", reservation.cpu, "CPUs reserved by the Project"),
+            "gpu_per_project": ("gpu", reservation.gpu, "GPUs reserved by the Project"),
+        }
+        for limit in self.effective:
+            if limit.name not in per_project:
+                continue
+            column, requested, what = per_project[limit.name]
+            if limit.scope == "platform":
+                current = self.usage[f"project_platform_{column}"]
+                what += " on this Platform"
+            else:
+                current = self.usage[f"project_{column}"]
+            if requested and current + requested > limit.value:
+                above = _LIMIT_SOURCE_TEXT[limit.source].format(limit=limit.value)
+                raise AdmissionLimitError(
+                    limit.name,
+                    limit.value,
+                    int(current),
+                    requested,
+                    f"Admission limit reached: {what} would be {int(current) + requested}, "
+                    f"above {above}. Nothing was submitted; retry once a Run finishes",
+                    source=limit.source,
+                    scope=limit.scope,
+                )
+
+
+def _gpu_type_occupancy(
+    cursor: Any,
+    project_id: UUID,
+    platform_id: UUID,
+    gpu_type: str,
+    cap: GpuTypeCap,
+    *,
+    exclude_attempt: int | None = None,
+) -> dict[str, Any]:
+    """
+    What live reservations on the Platform count against a capped GPU type:
+    `project_gpu` (the Project's) and `gpu` (everyone's) GPUs attributed to it, or
+    unattributed on a partition that offers it, isn't described or isn't
+    recorded; and `unbounded`, how many of those are batch scripts, which may hold
+    more than they declared.
+
+    Whatever their attribution, the GPUs of a live attempt whose environment
+    build may still hold an allocation (a call with an environment whose build
+    isn't recorded as finished) count too, when the build's recorded partition
+    may allocate the type with GPUs, or when no build was recorded with the
+    reservation (admitted before builds were). Attribution covers only the
+    worker's partition, and the reservation holds `max(worker, build)` GPUs.
+    """
+    return cursor.execute(
+        "SELECT COALESCE(sum(r.gpu) FILTER (WHERE r.project_id = %(project)s), 0) "
+        "AS project_gpu, COALESCE(sum(r.gpu), 0) AS gpu, "
+        "count(*) FILTER (WHERE NOT r.bounded) AS unbounded "
+        "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
+        "JOIN executions e ON e.execution_id = a.execution_id "
+        "LEFT JOIN execution_attempt_options o ON o.attempt_id = a.id "
+        "AND o.name = 'partition' "
+        "LEFT JOIN attempt_environment_builds b ON b.attempt_id = a.id "
+        "WHERE r.platform_id = %(platform)s AND (r.gpu > 0 OR NOT r.bounded) "
+        "AND a.status = ANY(%(live)s) AND a.id IS DISTINCT FROM %(attempt)s "
+        "AND (r.gpu_type = %(gpu_type)s OR (r.gpu_type IS NULL AND ("
+        "o.value IS NULL OR o.value #>> '{}' = ANY(%(offered)s) "
+        "OR NOT o.value #>> '{}' = ANY(%(described)s))) "
+        "OR (e.requested_options ? 'environment_digest' "
+        "AND (b.state IS NULL OR b.state NOT IN ('succeeded', 'failed')) "
+        "AND (NOT r.limits ? 'build' OR ((r.limits #>> '{build,gpus}')::int > 0 AND ("
+        "r.limits #>> '{build,partition}' IS NULL "
+        "OR r.limits #>> '{build,partition}' = ANY(%(offered)s) "
+        "OR NOT r.limits #>> '{build,partition}' = ANY(%(described)s))))))",
+        {
+            "project": project_id,
+            "platform": platform_id,
+            "gpu_type": gpu_type,
+            "offered": list(cap.offered_on),
+            "described": list(cap.described),
+            "live": list(LIVE_ATTEMPT_STATUSES),
+            "attempt": exclude_attempt,
+        },
+    ).fetchone()
+
+
 def _reserve(
     cursor: Any,
     attempt_id: int,
@@ -592,10 +847,17 @@ def _reserve(
     platform_id: UUID,
     reservation: Reservation,
     limits: AdmissionLimits,
+    gpu_type_cap: GpuTypeCap | None = None,
 ) -> None:
     """
     Counts held reservations under the admission lock and records this attempt's,
     or raises [`db.AdmissionLimitError`] (rolling the attempt back).
+
+    With `gpu_type_cap`, the GPUs of live reservations on this Platform that may
+    hold the reservation's `gpu_type` are counted too (see [`db.GpuTypeCap`]):
+    the Project's (`gpu_type_per_project`) and everyone's
+    (`gpu_type_per_platform`). These caps come from the operator's inventory and
+    apply under either admission policy.
 
     The CPU, GPU, node, walltime and per-Project limits are the effective ones
     (F02c, [`db.limits.effective_limits`]): the smallest of the Project's own
@@ -699,6 +961,52 @@ def _reserve(
         checks.append(
             (limit.name, limit.value, current, requested, what, limit.source, limit.scope)
         )
+    if gpu_type_cap is not None and reservation.gpu_type is not None:
+        gpu_type_limit = gpu_type_cap.limit
+        typed = _gpu_type_occupancy(
+            cursor,
+            execution["project_id"],
+            platform_id,
+            reservation.gpu_type,
+            gpu_type_cap,
+            exclude_attempt=attempt_id,
+        )
+        name = reservation.gpu_type
+        if typed["unbounded"]:
+            # A live batch script admitted before the cap (or before 0034) may hold
+            # any number of these GPUs through its own #SBATCH directives, whatever
+            # it declared: nothing can be counted against the cap until it ends.
+            raise AdmissionLimitError(
+                "gpu_type_unbounded",
+                0,
+                int(typed["unbounded"]),
+                reservation.gpu,
+                f"Admission limit reached: {typed['unbounded']} live batch script(s) on "
+                f"this Platform may hold {name!r} GPUs beyond what they declared, so "
+                f"{name!r} GPUs can't be counted against the operator's limit. Nothing was "
+                "submitted; retry once they finish",
+                source="gpu_type_inventory",
+            )
+        for reason, bound, current, what, scope in (
+            (
+                "gpu_type_per_project",
+                gpu_type_limit.max_gpus_per_project,
+                typed["project_gpu"],
+                f"{name!r} GPUs reserved by the Project on this Platform",
+                "platform",
+            ),
+            (
+                "gpu_type_per_platform",
+                gpu_type_limit.max_gpus,
+                typed["gpu"],
+                f"{name!r} GPUs reserved on this Platform",
+                None,
+            ),
+        ):
+            if bound is not None:
+                checks.append(
+                    (reason, bound, current, reservation.gpu, what, "gpu_type_inventory", scope)
+                )
     # The order refusals were always reported in: the first exceeded limit names the reason.
     checks.sort(key=lambda check: _CHECK_ORDER.index(check[0]))
     for reason, bound, current, requested, what, source, scope in checks:
@@ -719,10 +1027,28 @@ def _reserve(
         "owner_user_id" if owner["service"] is None else "owner_service_principal_id"
     )
     recorded = {**limits.summary(), "effective": [limit.summary() for limit in effective]}
+    if reservation.build_gpus is not None:
+        recorded["build"] = {
+            "partition": reservation.build_partition,
+            "gpus": reservation.build_gpus,
+        }
+    if gpu_type_cap is not None and reservation.gpu_type is not None:
+        recorded["gpu_type"] = {
+            "gpu_type": reservation.gpu_type,
+            "max_gpus_per_project": gpu_type_cap.limit.max_gpus_per_project,
+            "max_gpus": gpu_type_cap.limit.max_gpus,
+        }
+    # The 0034 column only when there is a type, so an untyped reservation still
+    # records on a schema before it (upgrade tests).
+    typed_column: LiteralString = ", gpu_type" if reservation.gpu_type is not None else ""
+    typed_placeholder: LiteralString = ", %s" if reservation.gpu_type is not None else ""
+    typed_value: tuple[Any, ...] = (
+        (reservation.gpu_type,) if reservation.gpu_type is not None else ()
+    )
     cursor.execute(
         f"INSERT INTO execution_reservations (attempt_id, project_id, {owner_column}, "
-        "platform_id, cpu, gpu, walltime_seconds, bounded, limits) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        f"platform_id, cpu, gpu, walltime_seconds, bounded, limits{typed_column}) "
+        f"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s{typed_placeholder})",
         (
             attempt_id,
             execution["project_id"],
@@ -733,8 +1059,88 @@ def _reserve(
             _storable_walltime(reservation.walltime_seconds),
             reservation.bounded,
             _jsonb(recorded),
+            *typed_value,
         ),
     )
+
+
+@dataclass(frozen=True)
+class CallIdentity:
+    """
+    What the caller said it ran, recorded with an attempt for display only (0030).
+
+    It never selects what runs (the serialized call does) and is not part of the
+    request digest. Each value was validated by the Controller before admission.
+
+    Attributes:
+        python_version (`str`, *optional*): The client's Python major.minor.
+        function_module (`str`, *optional*): The called function's `__module__`.
+        function_name (`str`, *optional*): Its `__qualname__`. Given together with
+            `function_module`.
+    """
+
+    python_version: str | None = None
+    function_module: str | None = None
+    function_name: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.function_module is None) != (self.function_name is None):
+            raise ValueError("A function's module and name are recorded together")
+
+
+ENVIRONMENT_BUILD_STATES = ("pending", "running", "succeeded", "failed")
+"""States of an attempt's environment build (0032); the last two are final."""
+
+_FAILURE_REASON_LIMIT = 2000
+_LOG_TAIL_LIMIT = 4000
+
+
+@dataclass(frozen=True)
+class EnvironmentBuild:
+    """
+    An attempt's environment build step (0032), for display only.
+
+    Attributes:
+        attempt_id (`int`): The attempt.
+        environment_id (`str`): The environment's 64-hex directory name.
+        source (`str`): `cache_hit` (ready already, no job) or `build`.
+        state (`str`): One of [`db.executions.ENVIRONMENT_BUILD_STATES`].
+        slurm_job_id (`int | None`): The build job; `None` for a cache hit or
+            before `sbatch` answered.
+        queued_at, started_at, finished_at: When it was submitted (or the cache
+            was checked), first seen running, and finished.
+        failure_reason (`str | None`): Why it failed, for `failed` only.
+        log_tail (`str | None`): The sanitized last lines of a failed build's log
+            (0038, #234); `None` when none were read. Shown only to callers who may
+            read the execution's output.
+    """
+
+    attempt_id: int
+    environment_id: str
+    source: str
+    state: str
+    slurm_job_id: int | None
+    queued_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    failure_reason: str | None
+    log_tail: str | None = None
+
+    @property
+    def final(self) -> bool:
+        return self.state in ("succeeded", "failed")
+
+
+_BUILD_COLUMNS = (
+    "b.attempt_id, b.environment_id, b.source, b.state, b.slurm_job_id, b.queued_at, "
+    "b.started_at, b.finished_at, b.failure_reason, b.log_tail"
+)
+
+
+def _environment_id(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("Invalid environment ID")
+    return value
 
 
 @dataclass(frozen=True)
@@ -806,9 +1212,15 @@ class Execution:
         requested_options (`dict`): Options exactly as requested.
         status (`str`): One of [`db.executions.EXECUTION_STATUSES`].
         created_at, updated_at (`datetime`): Row timestamps.
-        finished_at (`datetime | None`): When it succeeded or was cancelled.
+        finished_at (`datetime | None`): When its latest attempt ended `succeeded`,
+            `failed` or `cancelled`, or when its abandoned admission was settled
+            (`error_kind`); cleared when a retry starts a new attempt. `None` while
+            `pending` or `active`.
         owner_service_principal_id (`UUID | None`): The service principal that
             owns it (D10), or `None` when a User does. Exactly one owner is set.
+        error_kind (`str | None`): `admission_abandoned` while it is `failed`
+            because its admission never recorded an attempt (see
+            [`db.ExecutionRegistry.settle_abandoned`]); `None` otherwise.
     """
 
     execution_id: str
@@ -823,6 +1235,7 @@ class Execution:
     updated_at: datetime
     finished_at: datetime | None
     owner_service_principal_id: UUID | None = None
+    error_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -850,6 +1263,9 @@ class Attempt:
         nodes (`tuple[str, ...]`): Allocated compute nodes, sorted.
         options (`dict[str, ResolvedOption]`): Resolved options by name.
         created_at, updated_at, submitted_at, finished_at: Timestamps.
+        call ([`db.executions.CallIdentity`]): The Python version and function
+            name the caller sent; empty for an attempt recorded before 0030 or
+            from an SDK that did not send them.
     """
 
     id: int
@@ -886,10 +1302,14 @@ class Attempt:
     for an attempt recorded before migration 0023 (see
     [`db.ExecutionRegistry.pass_sbatch_fence`])."""
     sbatch_started_at: datetime | None = None
+    worker_sbatch_at: datetime | None = None
+    """When the Controller passed the fence for the worker's own `sbatch` (0041);
+    `None` before it, and for an attempt recorded earlier, which is not estimated."""
     cancel_requested_at: datetime | None = None
     cancel_requested_by: UUID | None = None
     cancel_signalled_at: datetime | None = None
     cancel_requested_by_service_principal_id: UUID | None = None
+    call: CallIdentity = field(default_factory=lambda: CallIdentity())
 
     @property
     def no_sbatch_issued(self) -> bool:
@@ -971,6 +1391,7 @@ def _execution(row: dict[str, Any]) -> Execution:
         updated_at=row["updated_at"],
         finished_at=row["finished_at"],
         owner_service_principal_id=row.get("owner_service_principal_id"),
+        error_kind=row.get("error_kind"),
     )
 
 
@@ -1028,11 +1449,15 @@ def _attempt(
         worker_protocol=row.get("worker_protocol"),
         sbatch_fence=row.get("sbatch_fence"),
         sbatch_started_at=row.get("sbatch_started_at"),
+        worker_sbatch_at=row.get("worker_sbatch_at"),
         cancel_requested_at=row.get("cancel_requested_at"),
         cancel_requested_by=row.get("cancel_requested_by"),
         cancel_signalled_at=row.get("cancel_signalled_at"),
         cancel_requested_by_service_principal_id=row.get(
             "cancel_requested_by_service_principal_id"
+        ),
+        call=CallIdentity(
+            row.get("python_version"), row.get("function_module"), row.get("function_name")
         ),
     )
 
@@ -1198,6 +1623,124 @@ def _check_partition(
         )
 
 
+def _entitlement_pairs(
+    value: tuple[str, str] | tuple[tuple[str, str], ...] | None,
+) -> tuple[tuple[str, str], ...]:
+    """One `(partition, gpu_type)` pair, or several, as a tuple of pairs."""
+    if value is None:
+        return ()
+    pairs: list[tuple[str, str]] = []
+    if len(value) == 2 and all(isinstance(item, str) for item in value):
+        partition, gpu_type = value
+        pairs.append((str(partition), str(gpu_type)))
+    else:
+        for item in value:
+            partition, gpu_type = item
+            pairs.append((str(partition), str(gpu_type)))
+    return tuple(pairs)
+
+
+def _check_gpu_type(
+    cursor: Any,
+    endpoint: LoginEndpoint,
+    project_id: UUID,
+    slurm_account_id: int | None,
+    entitlement: tuple[str, str],
+) -> None:
+    """Re-checks an explicit GPU type's entitlement for the account, share-locking it."""
+    partition, gpu_type = entitlement
+    row = (
+        cursor.execute(
+            "SELECT 1 FROM project_platform_account_gpu_types WHERE project_id = %s "
+            "AND platform_id = %s AND slurm_account_id = %s AND partition = %s "
+            "AND gpu_type = %s FOR SHARE",
+            (project_id, endpoint.platform_id, slurm_account_id, partition, gpu_type),
+        ).fetchone()
+        if slurm_account_id is not None
+        else None
+    )
+    if row is None:
+        raise GpuTypeNotPermittedError(
+            f"The Project's Slurm account is not entitled to GPU type {gpu_type!r} on "
+            f"partition {partition!r} on the Platform"
+        )
+
+
+def _check_slurm_grant(
+    cursor: Any,
+    endpoint: LoginEndpoint,
+    project_id: UUID,
+    slurm_account_id: int | None,
+    grant: tuple[str, str],
+) -> None:
+    """Re-checks one Slurm grant of the account, share-locking it."""
+    option, value = grant
+    row = (
+        cursor.execute(
+            "SELECT 1 FROM project_platform_account_slurm_grants WHERE project_id = %s "
+            "AND platform_id = %s AND slurm_account_id = %s AND option = %s AND value = %s "
+            "FOR SHARE",
+            (project_id, endpoint.platform_id, slurm_account_id, option, value),
+        ).fetchone()
+        if slurm_account_id is not None
+        else None
+    )
+    if row is None:
+        raise SlurmGrantNotPermittedError(
+            f"The Project's Slurm account no longer holds the Slurm grant {option}={value!r} "
+            "on the Platform"
+        )
+
+
+def record_slurm_observation(
+    database: Database,
+    attempt_id: int,
+    source: str,
+    *,
+    partition: str | None = None,
+    qos: str | None = None,
+    account: str | None = None,
+    node_list: str | None = None,
+) -> bool:
+    """
+    Records what Slurm reported about an attempt's allocation, replacing the
+    previous observation, except that a `squeue` observation never replaces one
+    from `sacct` (Slurm's final record). Values not in a Slurm name's form are
+    dropped, never stored. Does nothing when Slurm reported nothing, or on a
+    database from before migration 0035.
+
+    Returns:
+        `bool`: Whether a row was written.
+    """
+    if source not in ("squeue", "sacct"):
+        raise ValueError(f"Unknown Slurm observation source {source!r}")
+    values = (
+        _observed(partition),
+        _observed(qos),
+        _observed(account),
+        _observed(node_list, None),
+    )
+    if not any(values):
+        return False
+    with transaction(database, None, "record a Slurm observation") as cursor:
+        present = cursor.execute(
+            "SELECT to_regclass('execution_attempt_slurm_observations') IS NOT NULL AS present"
+        ).fetchone()
+        if not (present and present["present"]):
+            return False
+        row = cursor.execute(
+            "INSERT INTO execution_attempt_slurm_observations (attempt_id, source, "
+            "partition, qos, account, node_list) VALUES (%s, %s, %s, %s, %s, %s) "
+            "ON CONFLICT (attempt_id) DO UPDATE SET source = EXCLUDED.source, "
+            "observed_at = now(), partition = EXCLUDED.partition, qos = EXCLUDED.qos, "
+            "account = EXCLUDED.account, node_list = EXCLUDED.node_list "
+            "WHERE execution_attempt_slurm_observations.source = 'squeue' "
+            "OR EXCLUDED.source = 'sacct' RETURNING attempt_id",
+            (attempt_id, source, *values),
+        ).fetchone()
+    return row is not None
+
+
 def _jsonb(value: Any) -> Jsonb:
     # Reject values PostgreSQL would store differently from what was given.
     json.dumps(value, allow_nan=False)
@@ -1340,13 +1883,17 @@ class ExecutionRegistry:
         source_digest: str | None = None,
         environment_digest: str | None = None,
         runtime_digest: str | None = None,
+        call: CallIdentity | None = None,
         provider: str | None = None,
         provider_revocations: str | None = None,
         submitter: Submitter | None = None,
         reservation: Reservation | None = None,
         limits: AdmissionLimits | None = None,
         authority: AuthorityPin | None = None,
-        partition_entitlement: str | None = None,
+        partition_entitlement: str | tuple[str, ...] | None = None,
+        gpu_type_entitlement: tuple[str, str] | tuple[tuple[str, str], ...] | None = None,
+        slurm_grants: tuple[tuple[str, str], ...] = (),
+        gpu_type_cap: GpuTypeCap | None = None,
     ) -> Attempt:
         """
         Durably records a new `submitting` attempt before anything is submitted.
@@ -1372,6 +1919,8 @@ class ExecutionRegistry:
             options (`Mapping[str, ResolvedOption]`): Every resolved option.
             source_digest, environment_digest, runtime_digest (`str`, *optional*):
                 `sha256:<hex>` digests of what is submitted.
+            call ([`db.executions.CallIdentity`], *optional*): The Python version
+                and function name the caller sent, recorded for display (0030).
             provider (`str`, *optional*): With durable Provider approvals, the
                 Provider whose approval of the Project is checked again here, and
                 share-locked like the Platform grant, so a revocation that commits
@@ -1435,7 +1984,22 @@ class ExecutionRegistry:
                 must still be entitled to it on the endpoint's Platform (0028), and
                 that row is share-locked like the account link, so a concurrent
                 `forbid-partition` either waits or refuses this attempt
-                ([`db.executions.PartitionNotPermittedError`]).
+                ([`db.executions.PartitionNotPermittedError`]). A tuple names every
+                non-default partition of an automatic placement's native
+                `--partition` list; each is checked.
+            gpu_type_entitlement (`tuple[str, str]`, *optional*): The `(partition,
+                gpu_type)` an explicit GPU type was admitted under. The charged
+                account must still be entitled to it (0033), share-locked the same
+                way ([`db.executions.GpuTypeNotPermittedError`]). A tuple of pairs
+                names one per submitted partition of an automatic placement.
+            slurm_grants (`tuple[tuple[str, str], ...]`, *optional*): The `(option,
+                value)` Slurm grants the call's resolved options need (0035). The
+                charged account must still hold each, share-locked the same way
+                ([`db.executions.SlurmGrantNotPermittedError`]).
+            gpu_type_cap ([`db.GpuTypeCap`], *optional*): The operator's cap on
+                the reservation's `gpu_type`, counted under the admission lock with
+                the other limits ([`db.AdmissionLimitError`] `gpu_type_per_project`
+                or `gpu_type_per_platform`). Needs `reservation`.
         """
         if (principal.binding_id is None) != (principal.binding_version is None):
             raise ValueError("binding_id and binding_version must be given together")
@@ -1514,13 +2078,30 @@ class ExecutionRegistry:
                 slurm_account_id,
                 slurm_account_origin,
             )
-            if partition_entitlement is not None:
+            partitions = (
+                (partition_entitlement,)
+                if isinstance(partition_entitlement, str)
+                else partition_entitlement or ()
+            )
+            for partition in partitions:
                 _check_partition(
                     cursor,
                     endpoint,
                     execution["project_id"],
                     slurm_account_id,
-                    partition_entitlement,
+                    partition,
+                )
+            for pair in _entitlement_pairs(gpu_type_entitlement):
+                _check_gpu_type(
+                    cursor,
+                    endpoint,
+                    execution["project_id"],
+                    slurm_account_id,
+                    pair,
+                )
+            for grant in slurm_grants:
+                _check_slurm_grant(
+                    cursor, endpoint, execution["project_id"], slurm_account_id, grant
                 )
             if authority is not None:
                 _check_authority(cursor, endpoint, execution, principal, authority)
@@ -1542,6 +2123,16 @@ class ExecutionRegistry:
                 "project_authority_policy_version"
             )
             authority_values: LiteralString = "" if authority is None else ", %s, %s, %s"
+            # Only when something was sent, so a call without it inserts as before 0030.
+            called = (
+                ()
+                if call is None or call == CallIdentity()
+                else (call.python_version, call.function_module, call.function_name)
+            )
+            call_columns: LiteralString = (
+                ", python_version, function_module, function_name" if called else ""
+            )
+            call_values: LiteralString = ", %s, %s, %s" if called else ""
             # The fence exists from 0023 on (the Controller always runs on the
             # current schema); an older database records the attempt unfenced.
             fenced = _has_fence(cursor)
@@ -1556,11 +2147,13 @@ class ExecutionRegistry:
                     environment_digest, runtime_digest"""
                 + fence_column
                 + authority_columns
+                + call_columns
                 + """)
                 SELECT %s, COALESCE(max(attempt_number), 0) + 1, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s"""
                 + fence_value
                 + authority_values
+                + call_values
                 + """
                 FROM execution_attempts WHERE execution_id = %s
                 RETURNING id
@@ -1584,6 +2177,7 @@ class ExecutionRegistry:
                     environment_digest,
                     runtime_digest,
                     *pinned,
+                    *called,
                     execution_id,
                 ),
             ).fetchone()
@@ -1606,9 +2200,17 @@ class ExecutionRegistry:
                     ],
                 )
             if reservation is not None and limits is not None:
-                _reserve(cursor, row["id"], execution, endpoint.platform_id, reservation, limits)
+                _reserve(
+                    cursor,
+                    row["id"],
+                    execution,
+                    endpoint.platform_id,
+                    reservation,
+                    limits,
+                    gpu_type_cap,
+                )
             cursor.execute(
-                "UPDATE executions SET status = 'active', updated_at = now() "
+                "UPDATE executions SET status = 'active', updated_at = now(), finished_at = NULL "
                 "WHERE execution_id = %s",
                 (execution_id,),
             )
@@ -1655,7 +2257,182 @@ class ExecutionRegistry:
                 "The worker protocol is recorded once, while the attempt is submitting"
             )
 
-    def pass_sbatch_fence(self, attempt_id: int) -> bool:
+    def record_runtime_digest(self, attempt_id: int, runtime_digest: str) -> bool:
+        """
+        Records the `sha256:<hex>` digest of the runtime image the attempt's job
+        will run in, once, while the attempt is still `submitting` (0030).
+
+        Returns:
+            `bool`: Whether it was recorded; `False` when the attempt is no longer
+                `submitting` or already has a digest.
+
+        Raises:
+            `ValueError`: If `runtime_digest` is not `sha256:` and 64 hex digits.
+        """
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", runtime_digest):
+            raise ValueError("Invalid runtime digest")
+        with transaction(self.database, None, "record an attempt's runtime digest") as cursor:
+            row = cursor.execute(
+                "UPDATE execution_attempts SET runtime_digest = %s, updated_at = now() "
+                "WHERE id = %s AND status = 'submitting' AND runtime_digest IS NULL "
+                "RETURNING id",
+                (runtime_digest, attempt_id),
+            ).fetchone()
+        return row is not None
+
+    # Environment builds (0032) ---------------------------------------------------
+    #
+    # Display-only records of an attempt's environment build. Each write is
+    # conditional, so a repeated or late one changes nothing and returns `False`.
+
+    def record_build_cache_hit(self, attempt_id: int, environment_id: str) -> bool:
+        """Records that the attempt's environment was ready already: no build job."""
+        environment = _environment_id(environment_id)
+        with transaction(self.database, None, "record an environment cache hit") as cursor:
+            row = cursor.execute(
+                "INSERT INTO attempt_environment_builds "
+                "(attempt_id, environment_id, source, state, finished_at) "
+                "VALUES (%s, %s, 'cache_hit', 'succeeded', now()) "
+                "ON CONFLICT (attempt_id) DO NOTHING RETURNING attempt_id",
+                (attempt_id, environment),
+            ).fetchone()
+        return row is not None
+
+    def record_build_submitting(self, attempt_id: int, environment_id: str) -> bool:
+        """Records that a build job's `sbatch` is about to run (`pending`, no job ID)."""
+        environment = _environment_id(environment_id)
+        with transaction(self.database, None, "record an environment build") as cursor:
+            row = cursor.execute(
+                "INSERT INTO attempt_environment_builds "
+                "(attempt_id, environment_id, source, state) "
+                "VALUES (%s, %s, 'build', 'pending') "
+                "ON CONFLICT (attempt_id) DO NOTHING RETURNING attempt_id",
+                (attempt_id, environment),
+            ).fetchone()
+        return row is not None
+
+    def record_build_submitted(self, attempt_id: int, slurm_job_id: int) -> bool:
+        """Records the build job's Slurm job ID, once."""
+        if type(slurm_job_id) is not int or slurm_job_id < 1:
+            raise ValueError("slurm_job_id must be a positive integer")
+        with transaction(self.database, None, "record an environment build job") as cursor:
+            row = cursor.execute(
+                "UPDATE attempt_environment_builds SET slurm_job_id = %s, updated_at = now() "
+                "WHERE attempt_id = %s AND source = 'build' AND slurm_job_id IS NULL "
+                "AND state IN ('pending', 'running') RETURNING attempt_id",
+                (slurm_job_id, attempt_id),
+            ).fetchone()
+        return row is not None
+
+    def record_build_running(self, attempt_id: int) -> bool:
+        """Records that the build job was first seen running."""
+        with transaction(self.database, None, "record an environment build start") as cursor:
+            row = cursor.execute(
+                "UPDATE attempt_environment_builds SET state = 'running', started_at = now(), "
+                "updated_at = now() WHERE attempt_id = %s AND state = 'pending' "
+                "RETURNING attempt_id",
+                (attempt_id,),
+            ).fetchone()
+        return row is not None
+
+    def record_build_finished(
+        self,
+        attempt_id: int,
+        *,
+        succeeded: bool,
+        reason: str | None = None,
+        log_tail: str | None = None,
+    ) -> bool:
+        """
+        Records the build's final state: `succeeded`, or `failed` with `reason`
+        (truncated to 2,000 characters) and, when it was read, the sanitized end
+        of its log, `log_tail` (its last 4,000 characters; 0038). A final build
+        never changes again.
+        """
+        if succeeded:
+            reason = log_tail = None
+        else:
+            reason = (reason or "").strip()[:_FAILURE_REASON_LIMIT] or "The build failed"
+            log_tail = (log_tail or "").strip()[-_LOG_TAIL_LIMIT:] or None
+        with transaction(self.database, None, "record an environment build outcome") as cursor:
+            row = cursor.execute(
+                "UPDATE attempt_environment_builds SET state = %s, failure_reason = %s, "
+                "log_tail = %s, finished_at = now(), updated_at = now() "
+                "WHERE attempt_id = %s AND source = 'build' AND state IN ('pending', 'running') "
+                "RETURNING attempt_id",
+                ("succeeded" if succeeded else "failed", reason, log_tail, attempt_id),
+            ).fetchone()
+        return row is not None
+
+    def environment_build(self, attempt_id: int) -> EnvironmentBuild | None:
+        """
+        One attempt's environment build, or `None`. Controller-internal: the caller
+        has already authorized the attempt's execution.
+        """
+        with transaction(self.database, None, "read an environment build") as cursor:
+            row = cursor.execute(
+                f"SELECT {_BUILD_COLUMNS} FROM attempt_environment_builds b "
+                "WHERE b.attempt_id = %s",
+                (attempt_id,),
+            ).fetchone()
+        return EnvironmentBuild(**row) if row else None
+
+    def record_slurm_observation(
+        self,
+        attempt_id: int,
+        source: str,
+        *,
+        partition: str | None = None,
+        qos: str | None = None,
+        account: str | None = None,
+        node_list: str | None = None,
+    ) -> bool:
+        """See [`db.executions.record_slurm_observation`]."""
+        return record_slurm_observation(
+            self.database,
+            attempt_id,
+            source,
+            partition=partition,
+            qos=qos,
+            account=account,
+            node_list=node_list,
+        )
+
+    def slurm_observation(self, attempt_id: int) -> SlurmObservation | None:
+        """
+        One attempt's last Slurm observation, or `None` (also on a database from
+        before migration 0035). Controller-internal: the caller has already
+        authorized the attempt's execution.
+        """
+        with transaction(self.database, None, "read a Slurm observation") as cursor:
+            present = cursor.execute(
+                "SELECT to_regclass('execution_attempt_slurm_observations') IS NOT NULL AS present"
+            ).fetchone()
+            if not (present and present["present"]):
+                return None
+            row = cursor.execute(
+                "SELECT attempt_id, source, observed_at, partition, qos, account, node_list "
+                "FROM execution_attempt_slurm_observations WHERE attempt_id = %s",
+                (attempt_id,),
+            ).fetchone()
+        return SlurmObservation(**row) if row else None
+
+    def environment_builds(
+        self, execution_id: str, *, project_id: UUID | str
+    ) -> dict[int, EnvironmentBuild]:
+        """The execution's environment builds by attempt ID; `{}` outside `project_id`."""
+        project = as_uuid(project_id, "project_id")
+        with transaction(self.database, None, "read environment builds") as cursor:
+            rows = cursor.execute(
+                f"SELECT {_BUILD_COLUMNS} FROM attempt_environment_builds b "
+                "JOIN execution_attempts a ON a.id = b.attempt_id "
+                "JOIN executions e ON e.execution_id = a.execution_id "
+                "WHERE a.execution_id = %s AND e.project_id = %s",
+                (execution_id, project),
+            ).fetchall()
+        return {row["attempt_id"]: EnvironmentBuild(**row) for row in rows}
+
+    def pass_sbatch_fence(self, attempt_id: int, *, worker: bool = False) -> bool:
         """
         Durably records, immediately before an `sbatch` (an environment build's or
         the worker's), that one may now run for the attempt.
@@ -1667,6 +2444,7 @@ class ExecutionRegistry:
         same lock, so either the fence passes first and the attempt is from then on
         treated as possibly submitted, or they win and no `sbatch` may follow.
         Passing it again (the worker after its environment build) is allowed.
+        With `worker`, the time is also kept as `worker_sbatch_at` (once).
 
         Returns:
             `bool`: Whether the caller may run `sbatch`. `False` means it must not:
@@ -1675,10 +2453,12 @@ class ExecutionRegistry:
         with transaction(self.database, None, "pass an attempt's sbatch fence") as cursor:
             row = cursor.execute(
                 "UPDATE execution_attempts SET sbatch_fence = 'passed', "
-                "sbatch_started_at = COALESCE(sbatch_started_at, now()), updated_at = now() "
+                "sbatch_started_at = COALESCE(sbatch_started_at, now()), "
+                "worker_sbatch_at = CASE WHEN %s THEN COALESCE(worker_sbatch_at, now()) "
+                "ELSE worker_sbatch_at END, updated_at = now() "
                 "WHERE id = %s AND status = 'submitting' AND cancel_requested_at IS NULL "
                 "AND sbatch_fence IS NOT NULL RETURNING id",
-                (attempt_id,),
+                (worker, attempt_id),
             ).fetchone()
         return row is not None
 
@@ -1881,8 +2661,13 @@ class ExecutionRegistry:
         checked under the row lock that makes the move, so an earlier snapshot or a
         concurrent observation can never shorten the wait.
 
-        A final status also updates the execution: `succeeded` and `cancelled` close
-        it, and `failed` leaves it open for a retry.
+        A final status also updates the execution and stamps its `finished_at`:
+        `succeeded` and `cancelled` close it, and `failed` leaves it open for a retry
+        (which clears `finished_at` again).
+
+        Repeating the final status the attempt already has changes nothing and
+        raises [`db.executions.AlreadyFinalError`], so a caller can tell a repeated
+        settlement from a conflicting one.
 
         `succeeded` needs a Slurm job ID, recorded earlier or given here (as when an
         `unknown` attempt is reconciled); `failed`, `cancelled` and `unknown` may
@@ -1890,9 +2675,10 @@ class ExecutionRegistry:
 
         Raises:
             [`db.executions.ExecutionNotFoundError`]: If the attempt does not exist.
-            [`db.executions.InvalidTransitionError`]: If the attempt is already final,
-                would be `succeeded` without a Slurm job ID, or (with `pending_for`)
-                is not pending, or not for long enough yet.
+            [`db.executions.AlreadyFinalError`]: If the attempt already has `status`.
+            [`db.executions.InvalidTransitionError`]: If the attempt is already final
+                with another status, would be `succeeded` without a Slurm job ID, or
+                (with `pending_for`) is not pending, or not for long enough yet.
         """
         if status not in (*FINAL_ATTEMPT_STATUSES, "unknown"):
             raise ValueError(f"Unknown final attempt status {status!r}")
@@ -1942,6 +2728,8 @@ class ExecutionRegistry:
             ).fetchone()
             if current is None:
                 raise ExecutionNotFoundError("The execution attempt does not exist")
+            if current["status"] in FINAL_ATTEMPT_STATUSES and status == current["status"]:
+                raise AlreadyFinalError(f"The attempt is already {status}")
             if pending_for is not None and not (
                 current["error_kind"] == "remote_outcome_pending" and current["aged"]
             ):
@@ -1969,10 +2757,17 @@ class ExecutionRegistry:
                 )
             row = cursor.execute(
                 f"UPDATE execution_attempts a SET status = %s, updated_at = now(), "
-                f"{assignments} WHERE a.id = %s RETURNING a.id",
+                f"{assignments} WHERE a.id = %s RETURNING a.id, a.platform_id, a.slurm_job_id",
                 (status, *params, attempt_id),
             ).fetchone()
             assert row is not None
+            if (
+                status in FINAL_ATTEMPT_STATUSES
+                and row["slurm_job_id"] is not None
+                and queue_exists(self.database, cursor)
+            ):
+                # Queued with the move, so no final attempt is ever left out (#263).
+                enqueue(cursor, row["id"], row["platform_id"], row["slurm_job_id"])
             node_list = sorted(set(nodes))
             if node_list:
                 cursor.executemany(
@@ -1984,8 +2779,8 @@ class ExecutionRegistry:
                 final = _EXECUTION_AFTER_ATTEMPT[status]
                 cursor.execute(
                     "UPDATE executions SET status = %s, updated_at = now(), "
-                    "finished_at = CASE WHEN %s THEN now() END WHERE execution_id = %s",
-                    (final, final in ("succeeded", "cancelled"), current["execution_id"]),
+                    "finished_at = now() WHERE execution_id = %s",
+                    (final, current["execution_id"]),
                 )
             attempt = self._load(cursor, row["id"])
         return attempt
@@ -2064,8 +2859,8 @@ class ExecutionRegistry:
                     final = _EXECUTION_AFTER_ATTEMPT[row["status"]]
                     cursor.execute(
                         "UPDATE executions SET status = %s, updated_at = now(), "
-                        "finished_at = CASE WHEN %s THEN now() END WHERE execution_id = %s",
-                        (final, final in ("succeeded", "cancelled"), row["execution_id"]),
+                        "finished_at = now() WHERE execution_id = %s",
+                        (final, row["execution_id"]),
                     )
             attempts = [self._load(cursor, row["id"]) for row in rows]
         for attempt in attempts:
@@ -2087,6 +2882,79 @@ class ExecutionRegistry:
                     attempt.platform_id,
                 )
         return attempts
+
+    ABANDON_BATCH = 100
+    """Most executions one [`db.ExecutionRegistry.settle_abandoned`] settles."""
+
+    def settle_abandoned(self, older_than: timedelta) -> list[Execution]:
+        """
+        Settles `pending` executions that have no attempt and were last updated
+        more than `older_than` ago: their admission stopped before recording an
+        attempt (the call was refused, the client went away or the Controller
+        restarted), so nothing was submitted for them. Each becomes `failed` with
+        error kind `admission_abandoned` and its `finished_at` set. A later retry
+        with the same idempotency key may still start its first attempt, as for
+        any failed execution.
+
+        One conditional `UPDATE` re-checks `pending` and the absence of an attempt
+        on each row it changes. An admission recording the first attempt holds the
+        execution's row lock (see [`db.ExecutionRegistry.begin_attempt`]): such a
+        row is skipped, or, when the admission commits first, no longer matches.
+        A row this sweep settles first is retried by that admission instead (a
+        trigger records `execution.revived`). Each settlement is recorded in the
+        security audit log as `execution.settled` by a trigger in the same
+        transaction, so none is ever settled without its record. An
+        execution with an attempt, or updated within `older_than`, is never
+        touched, and no row is deleted. Repeating the sweep changes nothing more.
+
+        At most `ABANDON_BATCH` executions, oldest first, are settled per call.
+
+        Controller-internal, like [`db.ExecutionRegistry.mark_interrupted`]: it
+        spans every Project and must never be exposed to a User.
+
+        Returns:
+            `list[Execution]`: The executions settled, as they now are.
+        """
+        if older_than <= timedelta(0):
+            raise ValueError("older_than must be positive")
+        with transaction(self.database, None, "settle abandoned executions") as cursor:
+            # Read by the 0042 trigger that audits each settlement in this transaction.
+            cursor.execute(
+                "SELECT set_config('nest.abandon_grace_seconds', %s, true)",
+                (str(int(older_than.total_seconds())),),
+            )
+            rows = cursor.execute(
+                f"""
+                UPDATE executions SET status = 'failed', error_kind = %s,
+                    finished_at = now(), updated_at = now()
+                WHERE execution_id IN (
+                    SELECT e.execution_id FROM executions e
+                    WHERE e.status = 'pending' AND e.updated_at < now() - %s
+                      AND NOT EXISTS (
+                          SELECT 1 FROM execution_attempts a
+                          WHERE a.execution_id = e.execution_id)
+                    ORDER BY e.updated_at, e.execution_id
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED)
+                  AND status = 'pending' AND updated_at < now() - %s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM execution_attempts a
+                      WHERE a.execution_id = executions.execution_id)
+                RETURNING {_EXECUTION_COLUMNS}
+                """,
+                (ADMISSION_ABANDONED, older_than, self.ABANDON_BATCH, older_than),
+            ).fetchall()
+        settled = sorted((_execution(row) for row in rows), key=lambda e: e.created_at)
+        for execution in settled:
+            logger.warning(
+                "Execution admission abandoned; settled failed execution_id=%s project_id=%s "
+                "kind=%s created_at=%s",
+                execution.execution_id,
+                execution.project_id,
+                execution.kind,
+                execution.created_at.isoformat(),
+            )
+        return settled
 
     def reconcile(
         self,
@@ -2175,6 +3043,7 @@ class ExecutionRegistry:
                 "(to_jsonb(r) ->> 'owner_service_principal_id')::uuid "
                 "AS owner_service_principal_id, r.platform_id, r.cpu, "
                 "r.gpu, r.walltime_seconds, r.bounded, r.limits, r.created_at, a.status, "
+                "to_jsonb(r) ->> 'gpu_type' AS gpu_type, "
                 "a.status = ANY(%s) AS held FROM execution_reservations r "
                 "JOIN execution_attempts a ON a.id = r.attempt_id WHERE r.attempt_id = %s",
                 (list(LIVE_ATTEMPT_STATUSES), attempt_id),
@@ -2288,6 +3157,34 @@ class ExecutionRegistry:
             ).fetchone()
         return row["kind"] if row else None
 
+    def limit_preflight(
+        self, project_id: UUID, platform_id: UUID, limits: AdmissionLimits
+    ) -> LimitPreflight:
+        """
+        Reads the effective limits of `project_id` on `platform_id` and the
+        Project's live CPU and GPU reservations, without the admission lock, to
+        filter candidate allocations (see [`db.LimitPreflight`]).
+        """
+        with transaction(self.database, None, "read admission limits") as cursor:
+            effective = effective_limits(cursor, project_id, platform_id, limits)
+            usage = cursor.execute(
+                "SELECT COALESCE(sum(r.cpu), 0) AS project_cpu, "
+                "COALESCE(sum(r.gpu), 0) AS project_gpu, "
+                "COALESCE(sum(r.cpu) FILTER (WHERE r.platform_id = %(platform)s), 0) "
+                "AS project_platform_cpu, "
+                "COALESCE(sum(r.gpu) FILTER (WHERE r.platform_id = %(platform)s), 0) "
+                "AS project_platform_gpu "
+                "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
+                "WHERE a.status = ANY(%(live)s) AND r.project_id = %(project)s",
+                {
+                    "project": project_id,
+                    "platform": platform_id,
+                    "live": list(LIVE_ATTEMPT_STATUSES),
+                },
+            ).fetchone()
+        # An aggregate without GROUP BY always returns one row.
+        return LimitPreflight(tuple(effective), {k: int(v) for k, v in (usage or {}).items()})
+
     def get_attempt(self, attempt_id: int) -> Attempt | None:
         """
         Returns one attempt by its record ID, or `None`. Controller-internal, for
@@ -2322,6 +3219,112 @@ class ExecutionRegistry:
             ).fetchall()
             return [self._load_attempt(cursor, row) for row in rows]
 
+    def gpu_type_usage(self, project_id: UUID | str, platform_id: UUID | str) -> dict[str, int]:
+        """
+        GPUs the Project's live attempts on the Platform hold, by the logical GPU
+        type their reservations are attributed to (0034); unattributed GPUs are
+        not counted.
+        """
+        project = as_uuid(project_id, "project_id")
+        platform = as_uuid(platform_id, "platform_id")
+        with transaction(self.database, None, "read GPU type usage") as cursor:
+            rows = cursor.execute(
+                "SELECT r.gpu_type, COALESCE(sum(r.gpu), 0) AS gpu "
+                "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
+                "WHERE r.project_id = %s AND r.platform_id = %s AND r.gpu_type IS NOT NULL "
+                "AND a.status = ANY(%s) GROUP BY r.gpu_type",
+                (project, platform, list(LIVE_ATTEMPT_STATUSES)),
+            ).fetchall()
+        return {row["gpu_type"]: int(row["gpu"]) for row in rows}
+
+    def gpu_type_occupancy(
+        self, project_id: UUID | str, platform_id: UUID | str, caps: Mapping[str, GpuTypeCap]
+    ) -> dict[str, int]:
+        """
+        For each capped GPU type, the Project's live GPUs admission counts against
+        its per-Project cap: those attributed to it and, conservatively,
+        unattributed ones that may be of it (see `begin_attempt`'s
+        `gpu_type_cap`).
+        """
+        project = as_uuid(project_id, "project_id")
+        platform = as_uuid(platform_id, "platform_id")
+        with transaction(self.database, None, "read GPU type occupancy") as cursor:
+            return {
+                name: int(_gpu_type_occupancy(cursor, project, platform, name, cap)["project_gpu"])
+                for name, cap in caps.items()
+            }
+
+    def limit_usage(
+        self,
+        project_id: UUID | str,
+        platform_id: UUID | str,
+        limits: AdmissionLimits | None,
+        *,
+        owner_user_id: UUID | str | None = None,
+        owner_service_principal_id: UUID | str | None = None,
+    ) -> LimitUsage:
+        """
+        The limits admission enforces for the Project on the Platform, each with
+        what counts against it now, and the Project's live use. Read in one
+        transaction with the same functions admission uses
+        ([`db.limits.effective_limits`], [`db.limits.project_usage`]).
+
+        Exactly one of `owner_user_id` and `owner_service_principal_id` names the
+        caller, whose own live attempts count against `active_per_user`. The
+        per-Platform cap on active Runs (`active_per_platform`) counts other
+        Projects, so it is not reported, nor are the submission rate and the
+        per-node memory limit. A deployment count limit left at its maximum is no
+        cap and has no entry. The deployment's walltime bound is reported whatever
+        its value: while enforced, it also refuses a submission with no bounded
+        time, so no value of it means uncapped. Without `limits` the Controller
+        enforces none, and only the use is reported.
+        """
+        if (owner_user_id is None) == (owner_service_principal_id is None):
+            raise ValueError("Name one owner")
+        project = as_uuid(project_id, "project_id")
+        platform = as_uuid(platform_id, "platform_id")
+        entries: list[tuple[EffectiveLimit, int | None]] = []
+        with transaction(self.database, None, "read a Project's limits and use") as cursor:
+            total, by_platform = project_usage(cursor, project)
+            here = by_platform.get(platform, UsageTotals())
+            if limits is None:
+                return LimitUsage((), total, here)
+            if limits.compute_quotas and limits.active_per_user < max_value("active_per_user"):
+                # As `_reserve` counts an owner's own live attempts.
+                column: LiteralString = (
+                    "r.owner_user_id"
+                    if owner_service_principal_id is None
+                    else "r.owner_service_principal_id"
+                )
+                held = cursor.execute(
+                    "SELECT count(*) AS n FROM execution_reservations r "
+                    "JOIN execution_attempts a ON a.id = r.attempt_id "
+                    f"WHERE {column} = %s AND a.status = ANY(%s)",
+                    (owner_user_id or owner_service_principal_id, list(LIVE_ATTEMPT_STATUSES)),
+                ).fetchone()
+                assert held is not None  # count(*) always answers one row
+                own = EffectiveLimit(
+                    "active_per_user", limits.active_per_user, "deployment", "caller"
+                )
+                entries.append((own, int(held["n"])))
+            for limit in effective_limits(cursor, project, platform, limits):
+                if (
+                    limit.source == "deployment"
+                    and limit.name != "walltime_seconds"
+                    and limit.value >= max_value(limit.name)
+                ):
+                    continue
+                in_use = None
+                if limit.scope != "request":
+                    usage = here if limit.scope == "platform" else total
+                    in_use = {
+                        "active_per_project": usage.active,
+                        "cpu_per_project": usage.cpu,
+                        "gpu_per_project": usage.gpu,
+                    }[limit.name]
+                entries.append((limit, in_use))
+        return LimitUsage(tuple(entries), total, here)
+
     def list_for_project(self, project_id: UUID | str, *, limit: int = 100) -> list[Execution]:
         """Returns a Project's executions, newest first."""
         project = as_uuid(project_id, "project_id")
@@ -2344,6 +3347,7 @@ class ExecutionRegistry:
         created_before: datetime | None = None,
         older_than: tuple[datetime, str] | None = None,
         owner_service_principal_id: UUID | str | None = None,
+        owner_user_id: UUID | str | None = None,
     ) -> list[ListedExecution]:
         """
         A Project's executions whose latest attempt is on `platform_id`, newest
@@ -2369,6 +3373,7 @@ class ExecutionRegistry:
                 skipped nor repeated.
             owner_service_principal_id (`UUID`, *optional*): Only those this service
                 principal owns.
+            owner_user_id (`UUID`, *optional*): Only those this User owns.
 
         Raises:
             ListingTimeoutError: The query ran past its 10 seconds.
@@ -2386,6 +3391,9 @@ class ExecutionRegistry:
                 if owner_service_principal_id is not None
                 else None
             ),
+            "user": (
+                as_uuid(owner_user_id, "owner_user_id") if owner_user_id is not None else None
+            ),
             "limit": limit,
         }
         # Only a service principal's listing names the 0026 column, as find_by_key does.
@@ -2393,6 +3401,9 @@ class ExecutionRegistry:
             "AND owner_service_principal_id = %(service)s "
             if owner_service_principal_id is not None
             else ""
+        )
+        user_filter: LiteralString = (
+            "AND owner_user_id = %(user)s " if owner_user_id is not None else ""
         )
         with transaction(self.database, None, "list executions") as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -2412,6 +3423,7 @@ class ExecutionRegistry:
                     "LEFT JOIN LATERAL (SELECT true AS member, u.display_name FROM users u "
                     "JOIN project_memberships m ON m.user_id = u.id "
                     "WHERE u.id = executions.owner_user_id AND m.project_id = executions.project_id "
+                    f"AND {LIVE_MEMBERSHIP} "
                     "AND u.status <> 'deleted') owner ON true "
                     "WHERE project_id = %(project)s AND latest_platform_id = %(platform)s "
                     "AND (%(statuses)s::text[] IS NULL OR latest_status = ANY(%(statuses)s)) "
@@ -2419,7 +3431,7 @@ class ExecutionRegistry:
                     "AND (%(before)s::timestamptz IS NULL OR created_at < %(before)s) "
                     "AND (%(older_at)s::timestamptz IS NULL "
                     "OR (created_at, execution_id) < (%(older_at)s, %(older_id)s::text)) "
-                    f"{service_filter}"
+                    f"{service_filter}{user_filter}"
                     "ORDER BY created_at DESC, execution_id DESC LIMIT %(limit)s",
                     params,
                 ).fetchall()

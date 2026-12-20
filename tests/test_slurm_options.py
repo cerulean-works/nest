@@ -198,8 +198,9 @@ def test_step_defaults_do_not_apply_to_a_single_process_call():
         ({"sbatch": {"cpu_bind": "cores"}}, "unknown"),
         ({"srun": {"qos": "normal"}}, "unknown"),
         ({"srun": {"gpus_per_task": "1"}}, "unsupported"),
-        ({"sbatch": {"exclusive": "true"}}, "unsupported"),
-        ({"sbatch": {"account": "chem"}}, "unsupported"),
+        # Allocation options are refused unless the profile lists them (native doesn't).
+        ({"sbatch": {"exclusive": "true"}}, "not_permitted"),
+        ({"sbatch": {"account": "chem"}}, "not_permitted"),
         ({"sbatch": {"partition": "gpu"}}, "portable"),
         ({"srun": {"partition": "gpu"}}, "portable"),
         ({"sbatch": {"gres": "gpu:8"}}, "unsupported"),
@@ -551,9 +552,9 @@ def test_malformed_distributions_are_invalid(value):
 
 
 def test_account_refusal_names_no_nonexistent_parameter():
-    error = refused("unsupported", {"sbatch": {"account": "x"}}, distributed=False)
+    error = refused("not_permitted", {"sbatch": {"account": "x"}}, distributed=False)
 
-    assert "not selectable per call" in str(error)
+    assert "may not be set on this Platform" in str(error)
     assert "account=" not in str(error)
 
 

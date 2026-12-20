@@ -49,10 +49,12 @@ Profiles and job records in an externally managed PostgreSQL database (see
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
 import stat
+import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from email.headerregistry import Address
@@ -61,9 +63,11 @@ from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from types import MappingProxyType
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import interconnect
 from ._logging import LOG_LEVELS, parse_log_level
+from .gpu_types import PlatformCapabilities, parse_gpu_type, parse_inventory
 from .runtime_files import (
     RuntimeFileError,
     check_ssh_config,
@@ -71,6 +75,9 @@ from .runtime_files import (
     private_directory,
     write_private_file,
 )
+from .slurm_options import DEFAULT_PROFILES as DEFAULT_SLURM_PROFILES
+from .slurm_options import NodeSize, SlurmProfiles
+from .slurm_options import parse_profiles as parse_slurm_profiles
 
 DEFAULT_CONTROLLER_BIND = "127.0.0.1:50051"
 """Listener address used when `NEST_CONTROLLER_BIND` is unset."""
@@ -219,14 +226,54 @@ the switch back is setting it to `False`."""
 
 CONNECTION_PROFILES = ("hosted", "local")
 """`NEST_PROFILE` values: `hosted` (Cerulean-hosted Nest over its public gateway) or
-`local` (the local Controller, or the one `NEST_CONTROLLER_ADDRESS` names)."""
+`local` (the local Controller, or the one `NEST_CONTROLLER_ADDRESS` names). Either
+name, or a profile of the client configuration file ([`config.apply_client_profile`])."""
+
+CLIENT_PROFILE_KEYS = MappingProxyType(
+    {
+        "controller_address": "NEST_CONTROLLER_ADDRESS",
+        "controller_tls": "NEST_CONTROLLER_TLS",
+        "controller_tls_ca_file": "NEST_CONTROLLER_TLS_CA_FILE",
+        "auth_url": "NEST_AUTH_URL",
+        "project_id": "NEST_PROJECT_ID",
+        "rpc_timeout": "NEST_RPC_TIMEOUT",
+        "partition": "NEST_PARTITION",
+        "gpu_type": "NEST_GPU_TYPE",
+        "progress": "NEST_PROGRESS",
+    }
+)
+"""The keys a profile of `~/.config/nest/config.toml` may set, each the setting it
+replaces. Secrets such as `NEST_SERVICE_TOKEN` stay in the environment."""
+
+_ENDPOINT_PROFILE_KEYS = (
+    "controller_address",
+    "controller_tls",
+    "controller_tls_ca_file",
+    "auth_url",
+)
+_PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+
+PROGRESS_MODES = ("auto", "plain", "off")
+"""`NEST_PROGRESS` values: how a blocking remote call reports its progress on
+stderr (see [`progress`]). `auto` (the default) draws one updating line on a
+terminal and prints plain lines elsewhere, `plain` always prints plain lines, and
+`off` prints nothing."""
+
 
 DEFAULT_HOSTED_KEEPALIVE = 30.0
-"""Seconds between HTTP/2 keepalive PINGs on a hosted connection, within a call
-(H06 contract: 30 to 60 seconds; the Controller accepts one every 20 seconds)."""
+"""Seconds between HTTP/2 keepalive PINGs on a connection through a Cerulean-hosted
+public gateway (H06 contract: 30 to 60 seconds; the Controller accepts one every 20
+seconds)."""
 
 MIN_KEEPALIVE = 20.0
 MAX_KEEPALIVE = 300.0
+
+DEFAULT_KEEPALIVE_TIMEOUT = 10.0
+"""Seconds the SDK waits for the answer to a keepalive PING before it closes the
+connection, failing the calls on it with `UNAVAILABLE`; the next call reconnects."""
+
+MIN_KEEPALIVE_TIMEOUT = 5.0
+MAX_KEEPALIVE_TIMEOUT = 60.0
 
 
 @dataclass(frozen=True)
@@ -281,12 +328,20 @@ LEGACY_PLATFORM_ID = LEGACY_PROVIDER_ID
 SHAPE_FIELDS = (
     "CPUS_PER_NODE",
     "MEMORY_PER_GPU",
+    "MEMORY_PER_CPU",
+    "CPU_PARTITION",
+    "CPU_ONLY_ON_GPU_PARTITION",
     "DISTRIBUTED_CPUS",
     "MAX_GPUS",
     "MAX_NODES",
     "ENV_BUILD_GPUS",
     "ENV_BUILD_CPUS",
     "ENV_BUILD_PARTITION",
+    "ENV_LINK_MODE",
+    "ENV_BUILD_APPTAINER",
+    "ENV_BUILD_EXCLUDE",
+    "ENV_BUILD_CONSTRAINT",
+    "WORKER_EXCLUDE",
 )
 """Suffixes of a Platform's optional site values for job shapes; see `PlatformProfile`."""
 
@@ -301,6 +356,10 @@ PLATFORM_FIELDS = (
     "OPERATOR",
     "NAME",
     "PARTITIONS",
+    "GPU_TYPES",
+    "GPU_TYPES_FILE",
+    "SLURM_PROFILES",
+    "SLURM_PROFILES_FILE",
     *SHAPE_FIELDS,
 )
 """Suffixes of the `NEST_PLATFORM_<ID>_*` settings that define one HPC Platform. A
@@ -356,6 +415,7 @@ DEFAULT_EMAIL_MAX_ATTEMPTS = 5
 DEFAULT_EMAIL_RETRY_DELAY = 60.0
 DEFAULT_EMAIL_RETRY_MAX_DELAY = 3600.0
 DEFAULT_EMAIL_POLL_INTERVAL = 15.0
+DEFAULT_EMAIL_TIMEZONE = "UTC"
 
 EMAIL_SETTINGS = (
     "NEST_EMAIL_ENABLED",
@@ -365,6 +425,7 @@ EMAIL_SETTINGS = (
     "NEST_EMAIL_RETRY_DELAY",
     "NEST_EMAIL_RETRY_MAX_DELAY",
     "NEST_EMAIL_POLL_INTERVAL",
+    "NEST_EMAIL_TIMEZONE",
     "NEST_SMTP_HOST",
     "NEST_SMTP_PORT",
     "NEST_SMTP_STARTTLS",
@@ -513,6 +574,7 @@ WORKLOAD_SETTINGS = (
     "NEST_WORKLOAD_OIDC_AUDIENCE",
     "NEST_WORKLOAD_TOKEN_TTL",
     "NEST_SERVICE_EXECUTION",
+    "NEST_SERVICE_SESSION_LIMIT_MAX",
 )
 """CI workload identity settings (B09, D10), read by [`config.load_controller_config`].
 `NEST_WORKLOAD_OIDC_AUDIENCE` enables the exchange; it needs Google sign-in (the
@@ -528,6 +590,12 @@ DEFAULT_WORKLOAD_TOKEN_TTL = 600.0
 
 MAX_WORKLOAD_TOKEN_TTL = 3600.0
 """Longest service session `NEST_WORKLOAD_TOKEN_TTL` may set: an hour."""
+
+DEFAULT_SERVICE_SESSION_LIMIT_MAX = 20
+"""Default of `NEST_SERVICE_SESSION_LIMIT_MAX`."""
+
+MAX_SERVICE_SESSION_LIMIT = 100
+"""Largest `max_active_sessions` a service principal may have (the schema's bound)."""
 
 BOOTSTRAP_SETTINGS = ("NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL",)
 """The one-time platform administrator bootstrap, read by
@@ -663,6 +731,152 @@ DEFAULT_ENV_BUILD_GPUS = 0
 """GPUs per node of an environment build when the Platform sets no `ENV_BUILD_GPUS`."""
 DEFAULT_ENV_BUILD_CPUS = 4
 """CPUs per task of an environment build when the Platform sets no `ENV_BUILD_CPUS`."""
+ENV_LINK_MODES = ("hardlink", "copy")
+"""How an environment build puts packages from the uv cache into a venv."""
+DEFAULT_ENV_LINK_MODE = "copy"
+"""`ENV_LINK_MODE` when the Platform sets none. `hardlink` is the operator's opt-in
+until it is verified on the Platform's filesystem."""
+DEFAULT_ENV_BUILD_APPTAINER = "apptainer"
+"""`ENV_BUILD_APPTAINER` when the Platform sets none: `apptainer` found on the build
+node's `PATH`."""
+_APPTAINER_COMMAND = re.compile(r"/[A-Za-z0-9._+/-]+|[A-Za-z0-9_][A-Za-z0-9._+-]*")
+"""An `ENV_BUILD_APPTAINER`: an absolute path, or a bare command name looked up on
+`PATH`, of characters safe to pass to the build script."""
+
+
+def _apptainer_command(value: str) -> bool:
+    """Whether `value` is a valid `ENV_BUILD_APPTAINER` (see `_APPTAINER_COMMAND`)."""
+    return bool(_APPTAINER_COMMAND.fullmatch(value)) and ".." not in value.split("/")
+
+
+_HOSTLIST_ITEM = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]|\[[0-9,-]+\])*")
+_HOSTLIST_RANGES = re.compile(r"\[([0-9,-]+)\]")
+"""An `ENV_BUILD_EXCLUDE`: a Slurm hostlist such as `gpu[01-04,07],cpu12`."""
+_FEATURE_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+_FEATURE_COUNT = re.compile(r"\*[1-9][0-9]{0,5}")
+_FEATURE_OPERATORS = "&|^"
+_MAX_PLACEMENT_LENGTH = 1024
+
+
+def _split_hostlist(value: str) -> list[str] | None:
+    """The comma-separated items of a hostlist, not splitting inside `[...]`."""
+    items, depth, start = [], 0, 0
+    for index, char in enumerate(value):
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+        if depth < 0 or depth > 1:
+            return None
+        if char == "," and depth == 0:
+            items.append(value[start:index])
+            start = index + 1
+    if depth != 0:
+        return None
+    items.append(value[start:])
+    return items
+
+
+def _hostlist_ranges(item: str) -> list[tuple[int, int]] | None:
+    """The `(low, high)` numeric ranges in `item`'s brackets, or `None` if one is invalid."""
+    ranges = []
+    for body in _HOSTLIST_RANGES.findall(item):
+        for part in body.split(","):
+            low, sep, high = part.partition("-")
+            if not low.isdigit() or (sep and not high.isdigit()):
+                return None
+            if int(low) > int(high or low):
+                return None
+            ranges.append((int(low), int(high or low)))
+    return ranges
+
+
+def _hostlist(value: str) -> bool:
+    """Whether `value` is a valid `ENV_BUILD_EXCLUDE` (see `_HOSTLIST_ITEM`)."""
+    if len(value) > _MAX_PLACEMENT_LENGTH:
+        return False
+    items = _split_hostlist(value)
+    return bool(items) and all(
+        _HOSTLIST_ITEM.fullmatch(item) and _hostlist_ranges(item) is not None for item in items
+    )
+
+
+def hostlist_contains(value: str, node: str) -> bool:
+    """Whether the valid hostlist `value` names `node` (numeric ranges are expanded)."""
+    for item in _split_hostlist(value) or ():
+        pattern, position = "", 0
+        for match in _HOSTLIST_RANGES.finditer(item):
+            pattern += re.escape(item[position : match.start()]) + r"(\d+)"
+            position = match.end()
+        found = re.fullmatch(pattern + re.escape(item[position:]), node)
+        if found is None:
+            continue
+        brackets = _HOSTLIST_RANGES.findall(item)
+        if all(
+            any(low <= int(digits) <= high for low, high in _hostlist_ranges(f"[{body}]") or ())
+            for digits, body in zip(found.groups(), brackets, strict=True)
+        ):
+            return True
+    return False
+
+
+def _feature_expression(value: str) -> bool:
+    """
+    Whether `value` is a valid `ENV_BUILD_CONSTRAINT`, a Slurm feature expression:
+
+    ```
+    constraint := '[' expr ']' | expr
+    expr       := term (('&' | '|' | '^') term)*
+    term       := (name | '(' expr ')') ('*' count)?
+    ```
+
+    with `name` letters, digits, `_`, `.` and `-`, and a positive `count`. Nothing a
+    shell treats specially is accepted.
+    """
+    if not value or len(value) > _MAX_PLACEMENT_LENGTH:
+        return False
+    if value[0] == "[" and value[-1] == "]":
+        value = value[1:-1]
+    position = 0
+
+    def expression(depth: int) -> bool:
+        nonlocal position
+        if not term(depth):
+            return False
+        while position < len(value) and value[position] in _FEATURE_OPERATORS:
+            position += 1
+            if not term(depth):
+                return False
+        return True
+
+    def term(depth: int) -> bool:
+        nonlocal position
+        if position < len(value) and value[position] == "(":
+            if depth >= 8:
+                return False
+            position += 1
+            if not expression(depth + 1) or position >= len(value) or value[position] != ")":
+                return False
+            position += 1
+        else:
+            name = _FEATURE_NAME.match(value, position)
+            if name is None:
+                return False
+            position = name.end()
+        count = _FEATURE_COUNT.match(value, position)
+        if count is not None:
+            position = count.end()
+        return True
+
+    return expression(0) and position == len(value)
+
+
+CPU_ONLY_POLICIES = ("refuse", "hold_gpu")
+"""Values of `<prefix>CPU_ONLY_ON_GPU_PARTITION`: what a CPU-only call (`gpu=0`) gets
+on a partition other than the Platform's `CPU_PARTITION`."""
+DEFAULT_CPU_ONLY_POLICY = "hold_gpu"
+"""`<prefix>CPU_ONLY_ON_GPU_PARTITION` when unset: a CPU-only call off the CPU partition
+holds the worker's default GPU, as before `CPU_PARTITION` existed."""
 
 
 @dataclass(frozen=True)
@@ -685,6 +899,25 @@ class JobShapePolicy:
         memory_per_gpu_mb (`int | None`): `<prefix>MEMORY_PER_GPU` (a Slurm size such
             as `200G`), in MiB. Each node of an execution requests `--mem` of its GPU
             count times this, for partitions with no memory default.
+        memory_per_cpu_mb (`int | None`): `<prefix>MEMORY_PER_CPU` (a Slurm size such
+            as `4G`), in MiB. Each node of a CPU-only execution (`gpu=0`) without
+            `memory=` requests `--mem` of its CPUs on the node times this, in place of
+            `MEMORY_PER_GPU`. Unset keeps the earlier memory: `MEMORY_PER_GPU` times
+            the worker's default GPU count, even on the CPU partition.
+        cpu_partition (`str | None`): `<prefix>CPU_PARTITION`: the Platform's partition
+            for CPU-only calls, the default partition or one listed in `PARTITIONS`. A
+            CPU-only call that names no partition runs there, holding no GPU, and any
+            Project may use it for CPU-only calls. Unset, CPU-only calls run on the
+            default partition under `cpu_only_on_gpu_partition`. Needs the Execution
+            Registry when it isn't the default partition.
+        cpu_only_on_gpu_partition (`str`): `<prefix>CPU_ONLY_ON_GPU_PARTITION`: what a
+            CPU-only call gets on any other partition, where the worker script's
+            default GPU applies: `hold_gpu` (default, the earlier behavior) submits it
+            holding that GPU, which is reserved and charged; `refuse` refuses it
+            (`cpu_only_on_gpu_partition`).
+        gpu_free (`bool`): Whether this shape is the `cpu_partition`'s: a CPU-only job
+            on it is submitted with `--gpus-per-node=0` and holds no GPU. Derived from
+            `CPU_PARTITION`, never set directly.
         distributed_cpus (`int`): `<prefix>DISTRIBUTED_CPUS`: CPUs per rank of a
             distributed call that leaves `cpu` unset. Defaults to 1.
         max_gpus (`int | None`): `<prefix>MAX_GPUS`: most GPUs one job can hold, such
@@ -708,6 +941,23 @@ class JobShapePolicy:
         env_build_partition (`str | None`): `<prefix>ENV_BUILD_PARTITION`: partition
             for environment build jobs, such as a CPU partition the call's account may
             use. Unset submits the build to the call's own partition.
+        env_link_mode (`str`): `<prefix>ENV_LINK_MODE`: `copy` (default) gives every
+            venv its own copy, about twice the disk of one; `hardlink` stores each
+            package once, shared by the uv cache and the venvs, and uv copies where
+            the filesystem cannot hardlink.
+        env_build_apptainer (`str`): `<prefix>ENV_BUILD_APPTAINER`: the Apptainer
+            executable the environment build runs, an absolute path or a command name
+            looked up on the build node's `PATH`. Defaults to `apptainer`. The build
+            fails before `uv sync`, naming the node, when it is not found there.
+        env_build_exclude (`str | None`): `<prefix>ENV_BUILD_EXCLUDE`: a Slurm
+            hostlist passed to the environment build job only, as `--exclude`.
+        env_build_constraint (`str | None`): `<prefix>ENV_BUILD_CONSTRAINT`: a Slurm
+            feature expression passed to the environment build job only, as
+            `--constraint`.
+        worker_exclude (`str | None`): `<prefix>WORKER_EXCLUDE`: a Slurm hostlist
+            passed to every worker job, as `--exclude`, for nodes where a worker
+            cannot run (for example, no `apptainer`). A user's options never add to
+            or override it. Environment builds use `ENV_BUILD_EXCLUDE` instead.
     """
 
     cpus_per_node: int | None = None
@@ -720,10 +970,45 @@ class JobShapePolicy:
     env_build_gpus: int = DEFAULT_ENV_BUILD_GPUS
     env_build_cpus: int = DEFAULT_ENV_BUILD_CPUS
     env_build_partition: str | None = None
+    env_link_mode: str = DEFAULT_ENV_LINK_MODE
+    env_build_apptainer: str = DEFAULT_ENV_BUILD_APPTAINER
+    env_build_exclude: str | None = None
+    env_build_constraint: str | None = None
+    worker_exclude: str | None = None
+    memory_per_cpu_mb: int | None = None
+    cpu_partition: str | None = None
+    cpu_only_on_gpu_partition: str = DEFAULT_CPU_ONLY_POLICY
+    gpu_free: bool = False
 
     def __post_init__(self):
         if self.env_build_gpus < 0 or self.env_build_cpus < 1:
             raise ValueError("Environment build needs no negative GPUs and at least one CPU")
+        if self.env_link_mode not in ENV_LINK_MODES:
+            raise ValueError(f"env_link_mode must be one of {', '.join(ENV_LINK_MODES)}")
+        if not _apptainer_command(self.env_build_apptainer):
+            raise ValueError(
+                "env_build_apptainer must be an absolute path or a command name, got "
+                f"{self.env_build_apptainer!r}"
+            )
+        if self.env_build_exclude is not None and not _hostlist(self.env_build_exclude):
+            raise ValueError(
+                f"env_build_exclude must be a Slurm node list, got {self.env_build_exclude!r}"
+            )
+        if self.env_build_constraint is not None and not _feature_expression(
+            self.env_build_constraint
+        ):
+            raise ValueError(
+                "env_build_constraint must be a Slurm feature expression, got "
+                f"{self.env_build_constraint!r}"
+            )
+        if self.worker_exclude is not None and not _hostlist(self.worker_exclude):
+            raise ValueError(
+                f"worker_exclude must be a Slurm node list, got {self.worker_exclude!r}"
+            )
+        if self.cpu_only_on_gpu_partition not in CPU_ONLY_POLICIES:
+            raise ValueError(
+                f"cpu_only_on_gpu_partition must be one of {', '.join(CPU_ONLY_POLICIES)}"
+            )
 
     def summary(self) -> dict[str, int | str | None]:
         return {
@@ -737,12 +1022,22 @@ class JobShapePolicy:
             "env_build_gpus": self.env_build_gpus,
             "env_build_cpus": self.env_build_cpus,
             "env_build_partition": self.env_build_partition,
+            "env_link_mode": self.env_link_mode,
+            "env_build_apptainer": self.env_build_apptainer,
+            "env_build_exclude": self.env_build_exclude,
+            "env_build_constraint": self.env_build_constraint,
+            "worker_exclude": self.worker_exclude,
+            "memory_per_cpu_mb": self.memory_per_cpu_mb,
+            "cpu_partition": self.cpu_partition,
+            "cpu_only_on_gpu_partition": self.cpu_only_on_gpu_partition,
+            "gpu_free": self.gpu_free,
         }
 
 
 PARTITION_SHAPE_SETTINGS = (
     "CPUS_PER_NODE",
     "MEMORY_PER_GPU",
+    "MEMORY_PER_CPU",
     "DISTRIBUTED_CPUS",
     "MAX_GPUS",
     "MAX_NODES",
@@ -875,6 +1170,16 @@ class PlatformProfile:
         partitions (`tuple[config.PartitionPolicy, ...]`): `<prefix>PARTITIONS`:
             the partitions besides `partition` that a call may select explicitly.
             Empty (the default) means a call can only name the default partition.
+        gpu_types ([`gpu_types.PlatformCapabilities`] or `None`): The operator's
+            verified GPU type inventory, from `<prefix>GPU_TYPES` (inline JSON) or
+            `<prefix>GPU_TYPES_FILE`. `None` (the default) refuses every explicit
+            `gpu_type`, as before. Listing a type entitles no Project to it: each
+            needs a grant in the database (`nest-db account allow-gpu-type`).
+        slurm_profiles ([`slurm_options.SlurmProfiles`]): The Platform's versioned
+            Slurm profiles, from `<prefix>SLURM_PROFILES` (inline JSON) or
+            `<prefix>SLURM_PROFILES_FILE` (see [`slurm_options.parse_profiles`]).
+            Unset leaves only the `native` profile, which sets nothing and permits no
+            allocation option, as before.
     """
 
     id: str
@@ -889,6 +1194,8 @@ class PlatformProfile:
     display_name: str | None = None
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
     partitions: tuple[PartitionPolicy, ...] = ()
+    gpu_types: PlatformCapabilities | None = None
+    slurm_profiles: SlurmProfiles = DEFAULT_SLURM_PROFILES
 
     def partition_policy(self, name: str) -> PartitionPolicy | None:
         """
@@ -1106,6 +1413,8 @@ class EmailConfig:
         retry_delay (`float`): Seconds before the first retry; doubles per attempt.
         retry_max_delay (`float`): Longest wait between attempts.
         poll_interval (`float`): Seconds between outbox scans.
+        timezone (`ZoneInfo`): `NEST_EMAIL_TIMEZONE`, the IANA zone every time in a
+            message is printed in, next to UTC ([`mail.email_time`]).
     """
 
     sender: str
@@ -1117,6 +1426,7 @@ class EmailConfig:
     retry_delay: float = DEFAULT_EMAIL_RETRY_DELAY
     retry_max_delay: float = DEFAULT_EMAIL_RETRY_MAX_DELAY
     poll_interval: float = DEFAULT_EMAIL_POLL_INTERVAL
+    timezone: ZoneInfo = field(default_factory=lambda: ZoneInfo(DEFAULT_EMAIL_TIMEZONE))
 
     def summary(self) -> dict[str, object]:
         """
@@ -1137,6 +1447,7 @@ class EmailConfig:
             "smtp_password_file": self.smtp.password_file,
             "smtp_ca_file": "inline" if self.smtp.ca_data else self.smtp.ca_file,
             "max_attempts": self.max_attempts,
+            "timezone": self.timezone.key,
         }
 
 
@@ -1201,12 +1512,35 @@ class ConsoleConnectConfig:
         install_ref (`str`): `NEST_CONSOLE_INSTALL_REF`, the Git ref of the install
             command the panel shows: `main` (the default, for a Main deployment) or a
             release tag such as `v0.1.0a5` (for a Release deployment).
+        build_revision (`str | None`): `NEST_BUILD_REVISION`, the full commit the
+            Controller image was built from (set by the image build, not by the
+            operator), or `None` when the build did not record it. With
+            `install_ref` left at `main`, the panel installs this commit instead.
     """
 
     controller_address: str | None = None
     controller_tls: bool | None = None
     hosted_profile: str = "off"
     install_ref: str = "main"
+    build_revision: str | None = None
+
+    @property
+    def install_pin(self) -> str:
+        """
+        The Git ref the panel's install command names: the release tag when
+        `install_ref` is one, else the Controller's own `build_revision`, else
+        `main` (the development build, which can be newer than this Controller).
+        """
+        if self.install_ref != "main":
+            return self.install_ref
+        return self.build_revision or "main"
+
+    @property
+    def install_source(self) -> str:
+        """What [`config.ConsoleConnectConfig.install_pin`] is: `tag`, `revision` or `main`."""
+        if self.install_ref != "main":
+            return "tag"
+        return "revision" if self.build_revision else "main"
 
     def summary(self) -> dict[str, object]:
         """Returns a log-safe description of the Console's connection profiles."""
@@ -1215,6 +1549,7 @@ class ConsoleConnectConfig:
             "controller_tls": self.controller_tls,
             "hosted_profile": self.hosted_profile,
             "install_ref": self.install_ref,
+            "build_revision": self.build_revision,
         }
 
 
@@ -1312,11 +1647,15 @@ class WorkloadIdentityConfig:
             Off by default, so grants recorded before an operator opts in (B09 took
             `run.*` as "recorded only") give no HPC authority; every execution RPC
             then refuses a service session with `noninteractive_auth_unavailable`.
+        session_limit_max (`int`): `NEST_SERVICE_SESSION_LIMIT_MAX`: the most
+            `max_active_sessions` a Project's Owners and Admins may give a service
+            principal from the Console, 1 to 100. `nest-db` is not bound by it.
     """
 
     audience: str
     token_ttl: float = DEFAULT_WORKLOAD_TOKEN_TTL
     service_execution: bool = False
+    session_limit_max: int = DEFAULT_SERVICE_SESSION_LIMIT_MAX
 
     def summary(self) -> dict[str, object]:
         """Returns a log-safe description; nothing here is secret."""
@@ -1324,6 +1663,7 @@ class WorkloadIdentityConfig:
             "audience": self.audience,
             "token_ttl": self.token_ttl,
             "service_execution": self.service_execution,
+            "session_limit_max": self.session_limit_max,
         }
 
 
@@ -1392,6 +1732,13 @@ COMPUTE_QUOTA_SETTINGS = (
 PUBLIC_GATEWAY_IDLE_TIMEOUT = 1200.0
 """Seconds the public gateway (`deploy/public-grpc/envoy.yaml`, `stream_idle_timeout`)
 lets a call send nothing. A pilot `Execute` must answer before it (H06)."""
+
+PUBLIC_GATEWAY_DEADLINE_MAX = 1200.0
+"""The longest deadline, in seconds, the public gateway honors
+(`deploy/public-grpc/envoy.yaml`, `max_stream_duration.grpc_timeout_header_max`).
+A call with a longer `grpc-timeout` is still ended at this limit, with time left,
+so the SDK refuses a longer `NEST_RPC_TIMEOUT` for the Cerulean-hosted gateways
+(see [`config.is_public_gateway`])."""
 """`NEST_LIMIT_BATCH_SCRIPTS`: how admission treats `SubmitJob` scripts, whose own
 `#SBATCH` directives Nest cannot bound."""
 
@@ -1516,10 +1863,75 @@ def check_call_memory(value: str) -> str:
     return value
 
 
+JOB_NAME_PREFIX = "nest-"
+"""Prefix of every worker job's Slurm name, so operators can tell Nest jobs apart in
+`squeue`. A call's own `job_name` cannot remove it."""
+
+WORKER_JOB_NAME = "nest-worker"
+"""Slurm name of a worker job whose call sets no `job_name` (the worker script's own
+`#SBATCH --job-name`)."""
+
+CALL_JOB_NAME_MAX_LENGTH = 64
+"""Most characters of a call's own `job_name`, not counting [`config.JOB_NAME_PREFIX`]."""
+
+_CALL_JOB_NAME = re.compile(rf"[A-Za-z0-9._-]{{1,{CALL_JOB_NAME_MAX_LENGTH}}}")
+
+
+def slurm_job_name(value: str, name: str = "job_name") -> str:
+    """
+    The Slurm job name (`sbatch --job-name`) of a worker job whose call asks for
+    `value` (`@nest.remote(job_name=...)`, `ExecuteRequest.job_name`).
+
+    The name is always [`config.JOB_NAME_PREFIX`] followed by the caller's part.
+    A `value` that already starts with `nest-` is that name as written, so
+    `"train"` and `"nest-train"` both name the job `nest-train`; the prefix is
+    never doubled and never removed. The caller's part (`value` without a leading
+    `nest-`) must be 1 to [`config.CALL_JOB_NAME_MAX_LENGTH`] ASCII letters,
+    digits, `.`, `_` or `-`, so the name is safe on the `sbatch` command line and in
+    `squeue` output.
+
+    Args:
+        value (`str`): The name the call asks for.
+        name (`str`, *optional*, defaults to `"job_name"`): What it is, for the error.
+
+    Returns:
+        `str`: The Slurm job name, starting with `nest-`.
+
+    Raises:
+        `ValueError`: If the caller's part is empty, too long or has another character.
+    """
+    part = value.removeprefix(JOB_NAME_PREFIX) if isinstance(value, str) else value
+    if not isinstance(part, str) or _CALL_JOB_NAME.fullmatch(part) is None:
+        raise ValueError(
+            f"{name} must be 1-{CALL_JOB_NAME_MAX_LENGTH} ASCII letters, digits, '.', '_' "
+            f"or '-' (Nest adds the {JOB_NAME_PREFIX!r} prefix), got {value!r}"
+        )
+    return JOB_NAME_PREFIX + part
+
+
+def check_call_job_name(value: str) -> str:
+    """
+    Validates the Slurm job name asked for one function call (see
+    [`config.slurm_job_name`]) and returns it unchanged.
+
+    Raises:
+        `ValueError`: If it is not a valid job name.
+    """
+    slurm_job_name(value)
+    return value
+
+
 CALL_PARTITION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 """A Slurm partition name a call may select (`ExecuteRequest.partition`): up to 64
 ASCII letters, digits, `_`, `.` and `-`, starting with a letter or digit. A list
 (`a,b`) is not a name: one call selects one partition."""
+
+AUTO_PARTITION = "auto"
+"""The partition value that asks the Controller to place a call itself. The SDK sends
+it only to a Controller whose `GetCapabilities` lists `partition_auto` (one that
+admits through the Execution Registry against a verified capability inventory);
+anywhere else the call is refused before anything is sent, never run on the default
+partition instead."""
 
 
 def check_call_partition(value: str) -> str:
@@ -1704,6 +2116,22 @@ class AdmissionLimits:
         }
 
 
+DEFAULT_ACCOUNTING_INTERVAL = 60.0
+"""Seconds between a Platform's Slurm accounting (`sacct`) batch queries (#263)."""
+DEFAULT_ACCOUNTING_BATCH = 100
+"""Most jobs one Slurm accounting batch query names."""
+MAX_ACCOUNTING_BATCH = 500
+DEFAULT_ACCOUNTING_DEADLINE = 86400.0
+"""Seconds after a job ends that its accounting is retried before it is `unavailable`."""
+DEFAULT_ADMISSION_ABANDON_AFTER = 86400.0
+"""
+Seconds a `pending` execution without an attempt stays unchanged before the
+recovery sweep settles it `failed` (`admission_abandoned`, #349).
+"""
+MIN_ADMISSION_ABANDON_AFTER = 3600.0
+MAX_ADMISSION_ABANDON_AFTER = 30 * 86400.0
+
+
 @dataclass(frozen=True)
 class ControllerConfig:
     """
@@ -1776,6 +2204,11 @@ class ControllerConfig:
             configuration then fails unless every pilot requirement holds (see
             [`config.PUBLIC_PILOT_REQUIREMENTS`]).
 
+        worker_bundle (`str | None`): `NEST_WORKER_BUNDLE`: the worker bundle
+            directory the Controller delivers to its Platforms (see
+            [`worker_bundle.WorkerBundle`]). Unset runs the Platforms' legacy
+            `project/` checkouts.
+
     `providers`, `default_provider`, and `provider` are deprecated read-only aliases
     of `platforms`, `default_platform`, and `platform`.
     """
@@ -1810,6 +2243,12 @@ class ControllerConfig:
     limits: AdmissionLimits = field(default_factory=AdmissionLimits)
     execution_authorities: tuple[str, ...] = ("controller_owned",)
     public_pilot: bool = False
+    worker_bundle: str | None = None
+    accounting_interval: float = DEFAULT_ACCOUNTING_INTERVAL
+    accounting_batch: int = DEFAULT_ACCOUNTING_BATCH
+    accounting_deadline: float = DEFAULT_ACCOUNTING_DEADLINE
+    submission_reconcile: bool = True
+    admission_abandon_after: float = DEFAULT_ADMISSION_ABANDON_AFTER
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -1880,6 +2319,11 @@ class ControllerConfig:
             "allow_plaintext": self.allow_plaintext,
             "allowed_projects": sorted(self.allowed_projects),
             "provider_approvals": self.provider_approvals,
+            "accounting_interval": self.accounting_interval,
+            "accounting_batch": self.accounting_batch,
+            "accounting_deadline": self.accounting_deadline,
+            "submission_reconcile": self.submission_reconcile,
+            "admission_abandon_after": self.admission_abandon_after,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -1908,15 +2352,32 @@ class ClientConfig:
         auth_url_source (`str | None`): Where `auth_url` came from, one of
             [`config.AUTH_URL_SOURCES`].
         profile (`str`): One of [`config.CLIENT_PROFILE_SOURCES`].
-        keepalive (`float`): Seconds between HTTP/2 keepalive PINGs during a call;
-            `0` sends none. `NEST_CONTROLLER_KEEPALIVE`, else
-            [`config.DEFAULT_HOSTED_KEEPALIVE`] for the hosted profile and `0`
-            otherwise.
+        keepalive (`float`): Seconds between HTTP/2 keepalive PINGs; `0` sends none.
+            `NEST_CONTROLLER_KEEPALIVE`, else [`config.DEFAULT_HOSTED_KEEPALIVE`]
+            for the hosted profile or a public gateway the SDK knows
+            ([`config.is_public_gateway`]) and `0` otherwise.
+        keepalive_timeout (`float`): `NEST_CONTROLLER_KEEPALIVE_TIMEOUT`, seconds to
+            wait for a PING's answer before the connection counts as dead, by
+            default [`config.DEFAULT_KEEPALIVE_TIMEOUT`].
+        keepalive_without_calls (`bool`): Whether PINGs continue while the channel
+            has no open call. Only through the hosted profile or a public gateway
+            the SDK knows ([`config.is_public_gateway`]), whose Envoy answers them;
+            a Controller reached directly refuses them (H06), and a staging gateway
+            named only in `NEST_HOSTED_SESSION_ADDRESS` is treated as direct.
         tls_root_certificates (`bytes | None`): PEM roots of the hosted profile
             (see [`config.HostedProfile`]); `None` everywhere else.
         preferences_file (`str | None`): `NEST_PREFERENCES_FILE`, where the SDK
             keeps each account's chosen Project (no secrets), by default
-            `$XDG_CONFIG_HOME/nest/preferences.json`.
+            `$XDG_CONFIG_HOME/nest/preferences.json`. Saved partition choices
+            (`nest partitions use`) live beside it in `partitions.json`, and saved
+            GPU type choices (`nest gpu-types use`) in `gpu-types.json`.
+        partition (`str | None`): `NEST_PARTITION`, the Slurm partition (or
+            [`config.AUTO_PARTITION`]) a call that names none in `@nest.remote`
+            runs on; it overrides the saved choice. See
+            [`partition_selection.resolve_partition`].
+        gpu_type (`str | None`): `NEST_GPU_TYPE`, the GPU type a call that names
+            none in `@nest.remote` requires; it overrides the saved choice. See
+            [`gpu_type_selection.resolve_gpu_type_choice`].
         service_token (`str | None`): `NEST_SERVICE_TOKEN`, a CI service session
             token (`nest_svc_...`) issued by `auth_url`'s Nest (D10). Sent instead of
             any stored User session, never written anywhere, never refreshed.
@@ -1928,6 +2389,8 @@ class ClientConfig:
         github_oidc (`tuple[str, str] | None`): The GitHub Actions runtime's
             `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, read
             only for the exchange.
+        progress (`str`): `NEST_PROGRESS`, one of [`config.PROGRESS_MODES`]: how a
+            blocking remote call reports its progress on stderr.
     """
 
     address: str = DEFAULT_CONTROLLER_ADDRESS
@@ -1939,12 +2402,17 @@ class ClientConfig:
     auth_url_source: str | None = None
     profile: str = "local"
     keepalive: float = 0.0
+    keepalive_timeout: float = DEFAULT_KEEPALIVE_TIMEOUT
+    keepalive_without_calls: bool = False
     tls_root_certificates: bytes | None = field(default=None, repr=False)
     preferences_file: str | None = None
+    partition: str | None = None
+    gpu_type: str | None = None
     service_token: str | None = field(default=None, repr=False)
     service_principal_id: str | None = None
     workload_audience: str | None = None
     github_oidc: tuple[str, str] | None = field(default=None, repr=False)
+    progress: str = "auto"
 
     @property
     def service_identity(self) -> bool:
@@ -2260,6 +2728,11 @@ def _profile(
     user = reader.get(prefix + "SSH_USER")
     shape = _shape_policy(reader, prefix)
     partitions = _partition_policies(reader, prefix, partition, shape)
+    shape, partitions = _cpu_partition(reader, prefix, partition, shape, partitions)
+    gpu_types = _gpu_type_inventory(
+        reader, prefix, provider_id, partition, partitions, shape.env_build_partition
+    )
+    slurm_profiles = _slurm_profiles(reader, prefix, partition, partitions, gpu_types)
 
     if legacy and executor != "slurm" and (nodes_raw is None or account is None):
         # Without both a host and an account there is no backend, as before.
@@ -2323,11 +2796,176 @@ def _profile(
         display_name=display_name,
         shape=shape,
         partitions=partitions,
+        gpu_types=gpu_types,
+        slurm_profiles=slurm_profiles,
     )
+
+
+def _slurm_profiles(
+    reader: _Reader,
+    prefix: str,
+    default: str,
+    partitions: tuple[PartitionPolicy, ...],
+    gpu_types: PlatformCapabilities | None = None,
+) -> SlurmProfiles:
+    """
+    Reads the Platform's Slurm profiles from `<prefix>SLURM_PROFILES` (inline JSON) or
+    the JSON file named by `<prefix>SLURM_PROFILES_FILE`; see
+    [`slurm_options.parse_profiles`]. A profile's exclusive node sizes may describe
+    only partitions a call can run on (the default or one in `<prefix>PARTITIONS`).
+    Read once at startup: restart the Controller after a change. Unset leaves only
+    the `native` profile.
+
+    An exclusive node size bounds what admission reserves and counts for a whole
+    node, so it must be one physical fact: every profile declaring a partition's
+    node size declares the same one, and, where the GPU type inventory describes
+    the partition, its GPUs are at least the largest `max_gpus_per_node` of the
+    partition's types. Otherwise startup fails rather than undercount.
+    """
+    inline, file = prefix + "SLURM_PROFILES", prefix + "SLURM_PROFILES_FILE"
+    raw, path = reader.get(inline), reader.get(file)
+    if raw is not None and path is not None:
+        reader.fail(f"Set only one of {inline} and {file}")
+        return DEFAULT_SLURM_PROFILES
+    name = inline
+    if path is not None:
+        name = file
+        raw = reader._file_text(file, path)
+    if raw is None:
+        return DEFAULT_SLURM_PROFILES
+    try:
+        profiles = parse_slurm_profiles(json.loads(raw))
+    except json.JSONDecodeError as exc:
+        reader.fail(f"{name} is not valid JSON (line {exc.lineno}, column {exc.colno})")
+        return DEFAULT_SLURM_PROFILES
+    except (ValueError, TypeError) as exc:
+        reader.fail(f"{name}: {exc}")
+        return DEFAULT_SLURM_PROFILES
+    known = {default, *(p.name for p in partitions)}
+    unknown = sorted(
+        {
+            partition
+            for profile in profiles.profiles
+            for partition, _ in profile.exclusive_nodes
+            if partition not in known
+        }
+    )
+    if unknown:
+        reader.fail(
+            f"{name} declares exclusive node sizes for partition(s) {', '.join(unknown)}, "
+            f"which are neither {prefix}PARTITION nor listed in {prefix}PARTITIONS"
+        )
+        return DEFAULT_SLURM_PROFILES
+    sizes: dict[str, set[NodeSize]] = {}
+    for profile in profiles.profiles:
+        for partition, size in profile.exclusive_nodes:
+            sizes.setdefault(partition, set()).add(size)
+    problems = [
+        f"profiles declare different exclusive node sizes for partition {partition!r}"
+        for partition, declared in sorted(sizes.items())
+        if len(declared) > 1
+    ]
+    for partition, declared in sorted(sizes.items()):
+        capability = gpu_types.partition(partition) if gpu_types is not None else None
+        if capability is None or not capability.gpu_types:
+            continue
+        verified = max(rule.max_gpus_per_node for _, rule in capability.gpu_types)
+        if any(size.gpus < verified for size in declared):
+            problems.append(
+                f"the exclusive node size for partition {partition!r} declares fewer GPUs "
+                f"than the GPU type inventory's {verified} per node"
+            )
+    if problems:
+        reader.fail(f"{name}: {'; '.join(problems)}")
+        return DEFAULT_SLURM_PROFILES
+    return profiles
+
+
+def _gpu_type_inventory(
+    reader: _Reader,
+    prefix: str,
+    platform_id: str,
+    default: str,
+    partitions: tuple[PartitionPolicy, ...],
+    build_partition: str | None = None,
+) -> PlatformCapabilities | None:
+    """
+    Reads the Platform's GPU type inventory from `<prefix>GPU_TYPES` (inline JSON) or
+    the JSON file named by `<prefix>GPU_TYPES_FILE`; see [`gpu_types.parse_inventory`].
+    It may also describe the Platform's `<prefix>ENV_BUILD_PARTITION`, so a typed
+    call's build there can be verified; describing it doesn't make it selectable.
+    Every other partition it describes must be one a call can run on (the default or one in
+    `<prefix>PARTITIONS`). Read once at startup: restart the Controller after a change.
+    Unset means no inventory, so explicit GPU types stay refused.
+    """
+    inline, file = prefix + "GPU_TYPES", prefix + "GPU_TYPES_FILE"
+    raw, path = reader.get(inline), reader.get(file)
+    if raw is not None and path is not None:
+        reader.fail(f"Set only one of {inline} and {file}")
+        return None
+    name = inline
+    if path is not None:
+        name = file
+        raw = reader._file_text(file, path)
+    if raw is None:
+        return None
+    try:
+        inventory = parse_inventory(json.loads(raw), platform_id)
+    except json.JSONDecodeError as exc:
+        reader.fail(f"{name} is not valid JSON (line {exc.lineno}, column {exc.colno})")
+        return None
+    except ValueError as exc:
+        reader.fail(f"{name}: {exc}")
+        return None
+    known = {default, *(p.name for p in partitions)}
+    if build_partition is not None:
+        known.add(build_partition)
+    unknown = [p.name for p in inventory.partitions if p.name not in known]
+    if unknown:
+        reader.fail(
+            f"{name} describes partition(s) {', '.join(unknown)}, which are neither "
+            f"{prefix}PARTITION, {prefix}ENV_BUILD_PARTITION nor listed in {prefix}PARTITIONS"
+        )
+        return None
+    selectable = [default, *(p.name for p in partitions)]
+    uncovered = [p for p in selectable if inventory.partition(p) is None]
+    if inventory.limits and uncovered:
+        # A cap is enforced only where admission knows which types a partition can
+        # allocate: one that isn't described could hand out a capped type uncounted.
+        reader.fail(
+            f"{name} sets gpu_type_limits but doesn't describe partition(s) "
+            f"{', '.join(uncovered)} that calls can select; describe each (with "
+            '"gpu_types": {} for one without GPUs of a listed type)'
+        )
+        return None
+    architectures = sorted({p.architecture for p in inventory.partitions})
+    if len(architectures) > 1:
+        # One Platform has one worker runtime image and one environment cache, so
+        # its partitions can't span CPU architectures; never let one share them.
+        reader.fail(
+            f"{name} mixes CPU architectures ({', '.join(architectures)}); a Platform has "
+            "one runtime image and environment cache, so describe each architecture's "
+            "partitions on their own Platform"
+        )
+        return None
+    return inventory
 
 
 _SLURM_SIZE = re.compile(r"([1-9][0-9]{0,9})([KMGT]?)", re.IGNORECASE)
 _SIZE_MIB = {"K": 1 / 1024, "": 1, "M": 1, "G": 1024, "T": 1024 * 1024}
+
+
+def _memory_size(reader: _Reader, name: str, example: str) -> int | None:
+    """Reads an optional Slurm memory size setting, in MiB."""
+    raw = reader.get(name)
+    if raw is None:
+        return None
+    match = _SLURM_SIZE.fullmatch(raw.strip())
+    mib = int(int(match.group(1)) * _SIZE_MIB[match.group(2).upper()]) if match else 0
+    if mib < 1:
+        reader.fail(f"{name} must be a Slurm memory size such as {example}, got {raw!r}")
+        return None
+    return mib
 
 
 def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
@@ -2339,18 +2977,8 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
             return None
         return _bounded(reader, prefix + name, 1)
 
-    memory_raw = reader.get(prefix + "MEMORY_PER_GPU")
-    memory_mb = None
-    if memory_raw is not None:
-        match = _SLURM_SIZE.fullmatch(memory_raw.strip())
-        mib = int(int(match.group(1)) * _SIZE_MIB[match.group(2).upper()]) if match else 0
-        if mib < 1:
-            reader.fail(
-                f"{prefix}MEMORY_PER_GPU must be a Slurm memory size such as 204800M or "
-                f"200G, got {memory_raw!r}"
-            )
-        else:
-            memory_mb = mib
+    memory_mb = _memory_size(reader, prefix + "MEMORY_PER_GPU", "204800M or 200G")
+    memory_per_cpu_mb = _memory_size(reader, prefix + "MEMORY_PER_CPU", "4096M or 4G")
     cpus_per_node = optional("CPUS_PER_NODE")
     distributed = optional("DISTRIBUTED_CPUS") or DEFAULT_DISTRIBUTED_CPUS
     if cpus_per_node is not None and distributed > cpus_per_node:
@@ -2392,6 +3020,38 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
     if build_partition is not None and not _SLURM_NAME.fullmatch(build_partition):
         reader.fail(f"{prefix}ENV_BUILD_PARTITION has unsupported characters: {build_partition!r}")
         build_partition = None
+    link_mode = reader.choice(
+        prefix + "ENV_LINK_MODE", ENV_LINK_MODES, DEFAULT_ENV_LINK_MODE, lower=True
+    )
+    apptainer = reader.get(prefix + "ENV_BUILD_APPTAINER") or DEFAULT_ENV_BUILD_APPTAINER
+    if not _apptainer_command(apptainer):
+        reader.fail(
+            f"{prefix}ENV_BUILD_APPTAINER must be an absolute path (such as "
+            f"/usr/bin/apptainer) or a command name on the build node's PATH, got "
+            f"{apptainer[:120]!r}"
+        )
+        apptainer = DEFAULT_ENV_BUILD_APPTAINER
+    build_exclude = reader.get(prefix + "ENV_BUILD_EXCLUDE")
+    if build_exclude is not None and not _hostlist(build_exclude):
+        reader.fail(
+            f"{prefix}ENV_BUILD_EXCLUDE must be a Slurm node list such as gpu[01-04],cpu12, "
+            f"got {build_exclude[:120]!r}"
+        )
+        build_exclude = None
+    build_constraint = reader.get(prefix + "ENV_BUILD_CONSTRAINT")
+    if build_constraint is not None and not _feature_expression(build_constraint):
+        reader.fail(
+            f"{prefix}ENV_BUILD_CONSTRAINT must be a Slurm feature expression such as "
+            f"a100&ib, got {build_constraint[:120]!r}"
+        )
+        build_constraint = None
+    worker_exclude = reader.get(prefix + "WORKER_EXCLUDE")
+    if worker_exclude is not None and not _hostlist(worker_exclude):
+        reader.fail(
+            f"{prefix}WORKER_EXCLUDE must be a Slurm node list such as gpu[01-04],cpu12, "
+            f"got {worker_exclude[:120]!r}"
+        )
+        worker_exclude = None
     return JobShapePolicy(
         cpus_per_node=cpus_per_node,
         memory_per_gpu_mb=memory_mb,
@@ -2403,6 +3063,18 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
         env_build_gpus=build_gpus,
         env_build_cpus=build_cpus,
         env_build_partition=build_partition,
+        env_link_mode=link_mode,
+        env_build_apptainer=apptainer,
+        env_build_exclude=build_exclude,
+        env_build_constraint=build_constraint,
+        worker_exclude=worker_exclude,
+        memory_per_cpu_mb=memory_per_cpu_mb,
+        cpu_only_on_gpu_partition=reader.choice(
+            prefix + "CPU_ONLY_ON_GPU_PARTITION",
+            CPU_ONLY_POLICIES,
+            DEFAULT_CPU_ONLY_POLICY,
+            lower=True,
+        ),
     )
 
 
@@ -2423,6 +3095,17 @@ def _partition_policies(
             reader.fail(
                 f"{prefix}PARTITIONS must list Slurm partition names (letters, digits, '_', "
                 f"'.', '-'; at most 64), got {name[:80]!r}"
+            )
+            continue
+        if name == AUTO_PARTITION:
+            # The SDK reserves `auto` for automatic placement (partition_auto) and
+            # never sends it as a name, so a listed `auto` could never be selected.
+            # A default partition may still be called `auto`: calls on the default
+            # send no partition at all.
+            reader.fail(
+                f"{prefix}PARTITIONS lists {name!r}, which Nest reserves for automatic "
+                "placement, so calls could never select it; rename it in Slurm or leave it "
+                "out"
             )
             continue
         if name == default:
@@ -2466,6 +3149,37 @@ def _partition_policies(
     return tuple(policies)
 
 
+def _cpu_partition(
+    reader: _Reader,
+    prefix: str,
+    default: str,
+    shape: JobShapePolicy,
+    partitions: tuple[PartitionPolicy, ...],
+) -> tuple[JobShapePolicy, tuple[PartitionPolicy, ...]]:
+    """
+    Reads `<prefix>CPU_PARTITION` and marks that partition's shape `gpu_free`: the
+    Platform's (default) shape when it names the default partition, otherwise the
+    listed partition's. Every shape records the name, so admission can route a
+    CPU-only call there whichever partition it starts from.
+    """
+    name = reader.get(prefix + "CPU_PARTITION")
+    if name is None:
+        return shape, partitions
+    if name != default and all(p.name != name for p in partitions):
+        reader.fail(
+            f"{prefix}CPU_PARTITION is {name[:80]!r}, which is neither {prefix}PARTITION nor "
+            f"listed in {prefix}PARTITIONS; list it, with its own CPUS_PER_NODE, "
+            "MEMORY_PER_CPU and MAX_TIME, so CPU-only calls are sized for its nodes"
+        )
+        return shape, partitions
+    shape = replace(shape, cpu_partition=name, gpu_free=name == default)
+    partitions = tuple(
+        replace(p, shape=replace(p.shape, cpu_partition=name, gpu_free=p.name == name))
+        for p in partitions
+    )
+    return shape, partitions
+
+
 def _partition_policy(
     reader: _Reader, prefix: str, name: str, platform: JobShapePolicy
 ) -> PartitionPolicy:
@@ -2486,17 +3200,13 @@ def _partition_policy(
         value = optional(setting)
         if value is not None:
             overrides[attribute] = value
-    memory_raw = reader.get(prefix + "MEMORY_PER_GPU")
-    if memory_raw is not None:
-        match = _SLURM_SIZE.fullmatch(memory_raw.strip())
-        mib = int(int(match.group(1)) * _SIZE_MIB[match.group(2).upper()]) if match else 0
-        if mib < 1:
-            reader.fail(
-                f"{prefix}MEMORY_PER_GPU must be a Slurm memory size such as 204800M or "
-                f"200G, got {memory_raw!r}"
-            )
-        else:
-            overrides["memory_per_gpu_mb"] = mib
+    for setting, attribute, example in (
+        ("MEMORY_PER_GPU", "memory_per_gpu_mb", "204800M or 200G"),
+        ("MEMORY_PER_CPU", "memory_per_cpu_mb", "4096M or 4G"),
+    ):
+        mib = _memory_size(reader, prefix + setting, example)
+        if mib is not None:
+            overrides[attribute] = mib
     shape = replace(platform, **overrides)
     if shape.cpus_per_node is not None and shape.distributed_cpus > shape.cpus_per_node:
         reader.fail(
@@ -2632,7 +3342,14 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
             "NEST_DATABASE_URL must start with postgresql:// (Nest supports only PostgreSQL), "
             f"such as {_DATABASE_URL_EXAMPLE}"
         )
-    if not parts.hostname and "host" not in query:
+    # `host=` with no value would make libpq fall back to its default local socket.
+    blank_hosts = parse_qs(parts.query, keep_blank_values=True).get("host", [])
+    if any(not h.strip() for value in blank_hosts for h in value.split(",")):
+        reader.fail(
+            "NEST_DATABASE_URL has an empty host= in its query string; give the database host "
+            "(or a Unix socket directory such as host=/var/run/postgresql) or remove it"
+        )
+    elif not parts.hostname and "host" not in query:
         reader.fail(
             "NEST_DATABASE_URL must name the database host; Nest never uses an implicit local "
             "server"
@@ -2730,10 +3447,17 @@ def _require_verified_tls(
     disagree. Nothing is defaulted: a missing piece is an error, never a weaker mode.
     """
     prefix = "NEST_DATABASE_TLS_REQUIRED=true requires"
+    # An invalid URL sslmode is reported on its own and never echoed (the query may
+    # carry secrets).
+    shown = (
+        sslmode
+        if sslmode in DATABASE_SSLMODES
+        else ("an invalid value (not shown)" if sslmode else "the libpq default (prefer)")
+    )
     if sslmode != "verify-full":
         reader.fail(
             f"{prefix} sslmode=verify-full (server certificate and host name verified), "
-            f"not {sslmode or 'the libpq default (prefer)'}; set NEST_DATABASE_SSLMODE=verify-full "
+            f"not {shown}; set NEST_DATABASE_SSLMODE=verify-full "
             "or set only NEST_DATABASE_SSLROOTCERT"
         )
     if not ca_given and not query.get("sslrootcert"):
@@ -2878,6 +3602,7 @@ def _email(reader: _Reader, database: DatabaseConfig | None) -> EmailConfig | No
     if retry_max_delay < retry_delay:
         reader.fail("NEST_EMAIL_RETRY_MAX_DELAY must be at least NEST_EMAIL_RETRY_DELAY")
     poll_interval = reader.seconds("NEST_EMAIL_POLL_INTERVAL", DEFAULT_EMAIL_POLL_INTERVAL)
+    timezone = _email_timezone(reader)
 
     if len(reader.problems) > before or sender is None or public_url is None or host is None:
         return None
@@ -2901,7 +3626,22 @@ def _email(reader: _Reader, database: DatabaseConfig | None) -> EmailConfig | No
         retry_delay=retry_delay,
         retry_max_delay=retry_max_delay,
         poll_interval=poll_interval,
+        timezone=timezone,
     )
+
+
+def _email_timezone(reader: _Reader) -> ZoneInfo:
+    """`NEST_EMAIL_TIMEZONE`: an IANA zone name such as `Asia/Taipei`, `UTC` by default."""
+    raw = reader.get("NEST_EMAIL_TIMEZONE")
+    try:
+        # ZoneInfo refuses absolute and escaping paths; a non-TZif file is a ValueError.
+        return ZoneInfo(raw or DEFAULT_EMAIL_TIMEZONE)
+    except ValueError, OSError, ZoneInfoNotFoundError:
+        reader.fail(
+            f"NEST_EMAIL_TIMEZONE must be an IANA time zone name such as Asia/Taipei or "
+            f"UTC, got {raw!r}"
+        )
+        return ZoneInfo(DEFAULT_EMAIL_TIMEZONE)
 
 
 _REDIRECT_EXAMPLE = "https://nest.example.com/auth/google/callback"
@@ -3216,16 +3956,30 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
             "NEST_CONSOLE_INSTALL_REF must be main or a release tag such as v0.1.0a5; "
             f"got {install_ref!r}"
         )
+    build_revision = reader.get("NEST_BUILD_REVISION")
+    if build_revision is not None and not _BUILD_REVISION.fullmatch(build_revision):
+        reader.fail(
+            "NEST_BUILD_REVISION must be the full 40-character commit the image was built "
+            f"from, or empty; got {build_revision[:48]!r}"
+        )
     if len(reader.problems) > before:
         return ConsoleConnectConfig()
     return ConsoleConnectConfig(
-        address, tls if address is not None else None, hosted, install_ref=install_ref
+        address,
+        tls if address is not None else None,
+        hosted,
+        install_ref=install_ref,
+        build_revision=build_revision,
     )
 
 
 _INSTALL_REF = re.compile(r"main|v\d{1,4}\.\d{1,4}\.\d{1,4}(?:(?:a|b|rc)\d{1,4})?")
 """`NEST_CONSOLE_INSTALL_REF`: `main` or a release tag. Nothing else can reach the
 copied install command."""
+
+_BUILD_REVISION = re.compile(r"[0-9a-f]{40}")
+"""`NEST_BUILD_REVISION`: a full lowercase commit ID, the only other ref the copied
+install command can name."""
 
 
 def load_database_config(environ: Mapping[str, str] | None = None) -> DatabaseConfig:
@@ -3318,6 +4072,22 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         ),
         "cancel_blocked_jobs": reader.boolean("NEST_CANCEL_BLOCKED_JOBS"),
     }
+    accounting_interval = reader.seconds("NEST_ACCOUNTING_INTERVAL", DEFAULT_ACCOUNTING_INTERVAL)
+    accounting_batch = reader.integer("NEST_ACCOUNTING_BATCH", DEFAULT_ACCOUNTING_BATCH, 1)
+    if accounting_batch > MAX_ACCOUNTING_BATCH:
+        reader.fail(
+            f"NEST_ACCOUNTING_BATCH must be at most {MAX_ACCOUNTING_BATCH}, got {accounting_batch}"
+        )
+    accounting_deadline = reader.seconds("NEST_ACCOUNTING_DEADLINE", DEFAULT_ACCOUNTING_DEADLINE)
+    submission_reconcile = reader.boolean("NEST_SUBMISSION_RECONCILE", True)
+    admission_abandon_after = reader.seconds(
+        "NEST_ADMISSION_ABANDON_AFTER", DEFAULT_ADMISSION_ABANDON_AFTER
+    )
+    if not MIN_ADMISSION_ABANDON_AFTER <= admission_abandon_after <= MAX_ADMISSION_ABANDON_AFTER:
+        reader.fail(
+            f"NEST_ADMISSION_ABANDON_AFTER must be between {MIN_ADMISSION_ABANDON_AFTER:.0f} and "
+            f"{MAX_ADMISSION_ABANDON_AFTER:.0f} seconds, got {admission_abandon_after:g}"
+        )
 
     platforms, default_platform, platform_warnings = _platforms(reader, executor)
 
@@ -3369,7 +4139,25 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
     legacy_workers = reader.choice("NEST_LEGACY_WORKERS", LEGACY_WORKER_POLICIES, "refuse")
     rpc = _rpc_policy(reader, bind, auth, executor)
     limits = _admission_limits(reader, execution_registry)
+    capped = sorted(
+        platform.id
+        for platform in platforms.values()
+        if platform.gpu_types is not None and platform.gpu_types.limits
+    )
+    if capped and execution_registry != "required":
+        # Per-type caps are counted only from the registry's reservations: the
+        # legacy path would run every untyped call (and batch script) uncounted.
+        reader.fail(
+            f"gpu_type_limits in the GPU type inventory of {', '.join(capped)} need "
+            "NEST_EXECUTION_REGISTRY=required: only registry-backed admission counts them, "
+            "and the legacy path would run calls past them"
+        )
     public_pilot = reader.boolean("NEST_PUBLIC_PILOT")
+    worker_bundle = reader.get("NEST_WORKER_BUNDLE")
+    if worker_bundle is not None and not (
+        os.path.isabs(worker_bundle) and os.path.isdir(worker_bundle)
+    ):
+        reader.fail(f"NEST_WORKER_BUNDLE must name an existing directory, got {worker_bundle!r}")
     if public_pilot and not reader.problems:
         _check_public_pilot(
             reader,
@@ -3414,6 +4202,12 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         limits=limits,
         execution_authorities=execution_authorities,
         public_pilot=public_pilot,
+        worker_bundle=worker_bundle,
+        accounting_interval=accounting_interval,
+        accounting_batch=accounting_batch,
+        accounting_deadline=accounting_deadline,
+        submission_reconcile=submission_reconcile,
+        admission_abandon_after=admission_abandon_after,
         **timeouts,
     )
 
@@ -3672,7 +4466,7 @@ def _workload(
 ) -> WorkloadIdentityConfig | None:
     """
     Reads `NEST_WORKLOAD_OIDC_AUDIENCE`, `NEST_WORKLOAD_TOKEN_TTL` (B09) and
-    `NEST_SERVICE_EXECUTION` (D10).
+    `NEST_SERVICE_EXECUTION` (D10) and `NEST_SERVICE_SESSION_LIMIT_MAX`.
 
     The exchange is served by the auth listener, stores principals and sessions in
     the database, and is meaningless without session authentication, so each is
@@ -3689,6 +4483,8 @@ def _workload(
             reader.fail("NEST_WORKLOAD_TOKEN_TTL needs NEST_WORKLOAD_OIDC_AUDIENCE")
         if service_execution:
             reader.fail("NEST_SERVICE_EXECUTION=enabled needs NEST_WORKLOAD_OIDC_AUDIENCE")
+        if reader.get("NEST_SERVICE_SESSION_LIMIT_MAX"):
+            reader.fail("NEST_SERVICE_SESSION_LIMIT_MAX needs NEST_WORKLOAD_OIDC_AUDIENCE")
         return None
     before = len(reader.problems)
     if not re.fullmatch(r"[\x21-\x7e]{1,255}", audience):
@@ -3696,6 +4492,14 @@ def _workload(
     ttl = reader.seconds("NEST_WORKLOAD_TOKEN_TTL", DEFAULT_WORKLOAD_TOKEN_TTL)
     if not 60 <= ttl <= MAX_WORKLOAD_TOKEN_TTL:
         reader.fail(f"NEST_WORKLOAD_TOKEN_TTL must be between 60 and 3600 seconds, got {ttl:g}")
+    session_limit_max = reader.integer(
+        "NEST_SERVICE_SESSION_LIMIT_MAX", DEFAULT_SERVICE_SESSION_LIMIT_MAX, 1
+    )
+    if session_limit_max > MAX_SERVICE_SESSION_LIMIT:
+        reader.fail(
+            f"NEST_SERVICE_SESSION_LIMIT_MAX must be at most {MAX_SERVICE_SESSION_LIMIT}, "
+            f"got {session_limit_max}"
+        )
     if database is None and reader.get("NEST_DATABASE_URL") is None:
         reader.fail(
             "NEST_WORKLOAD_OIDC_AUDIENCE needs NEST_DATABASE_URL: service principals and "
@@ -3711,7 +4515,10 @@ def _workload(
     if len(reader.problems) > before:
         return None
     return WorkloadIdentityConfig(
-        audience=audience, token_ttl=ttl, service_execution=service_execution
+        audience=audience,
+        token_ttl=ttl,
+        service_execution=service_execution,
+        session_limit_max=session_limit_max,
     )
 
 
@@ -4110,7 +4917,7 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
     Raises:
         [`config.ConfigError`]: Listing every invalid setting.
     """
-    reader = _Reader(environ)
+    reader = _Reader(apply_client_profile(environ))
     profile_choice = reader.get("NEST_PROFILE")
     if profile_choice is not None:
         profile_choice = profile_choice.lower()
@@ -4139,6 +4946,21 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
     preferences = reader.get("NEST_PREFERENCES_FILE") or default_preferences_file(reader.environ)
     if not os.path.isabs(preferences):
         reader.fail(f"NEST_PREFERENCES_FILE must be an absolute path, got {preferences!r}")
+    partition = reader.get("NEST_PARTITION")
+    if partition is not None:
+        try:
+            check_call_partition(partition)
+        except ValueError as exc:
+            reader.fail(f"NEST_PARTITION: {exc}")
+            partition = None
+    gpu_type = reader.get("NEST_GPU_TYPE")
+    if gpu_type is not None:
+        try:
+            parse_gpu_type(gpu_type)
+        except ValueError as exc:
+            reader.fail(f"NEST_GPU_TYPE: {exc}")
+            gpu_type = None
+    progress = reader.choice("NEST_PROGRESS", PROGRESS_MODES, "auto", lower=True)
 
     by_default = HOSTED_PROFILE_DEFAULT and profile_choice is None and not endpoint_settings
     use_hosted = profile_choice == "hosted" or by_default
@@ -4223,17 +5045,6 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
             except ValueError as exc:
                 reader.fail(f"NEST_AUTH_URL {exc}; got {explicit!r}")
         auth_url, source = hosted.auth_url, "hosted profile"
-        if timeout > PUBLIC_GATEWAY_IDLE_TIMEOUT:
-            reader.fail(
-                f"NEST_RPC_TIMEOUT must be at most {PUBLIC_GATEWAY_IDLE_TIMEOUT:g} seconds with "
-                "the hosted Controller, whose gateway ends a call that is silent for longer"
-                + (
-                    "; Cerulean-hosted Nest is the SDK's default: set NEST_PROFILE=local "
-                    "for the local Controller"
-                    if by_default
-                    else ""
-                )
-            )
     else:
         auth_url, source = resolve_auth_url(
             reader, hosted=address_is_valid and is_hosted_controller(address)
@@ -4247,7 +5058,25 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
             "NEST_HOSTED_SESSION_ADDRESS applies only to a custom NEST_CONTROLLER_ADDRESS "
             f"with NEST_AUTH_URL={HOSTED_AUTH_URL}; unset it"
         )
-    keepalive = _keepalive(reader, hosted.keepalive if profile == "hosted" else 0.0)
+    if timeout > PUBLIC_GATEWAY_DEADLINE_MAX and (
+        profile == "hosted" or (address_is_valid and _through_public_gateway(reader, address))
+    ):
+        reader.fail(
+            f"NEST_RPC_TIMEOUT must be at most {PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds with "
+            f"{address}, a Cerulean-hosted public gateway, which ends every call after "
+            f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds even with time left (got {timeout:g})"
+            + (
+                "; Cerulean-hosted Nest is the SDK's default: set NEST_PROFILE=local "
+                "for the local Controller"
+                if by_default
+                else ""
+            )
+        )
+    # Only a gateway known to be Envoy answers PINGs with no call open. A staging
+    # gateway named in NEST_HOSTED_SESSION_ADDRESS binds the session, not that.
+    envoy = profile == "hosted" or (address_is_valid and _known_public_gateway(address))
+    keepalive = _keepalive(reader, hosted.keepalive if envoy else 0.0)
+    keepalive_timeout = _keepalive_timeout(reader)
     # A CI token goes only to a Nest named explicitly, never to the zero-env default.
     service_origin = None if by_default and reader.get("NEST_AUTH_URL") is None else auth_url
     service_token, service_principal, audience, github_oidc = _service_identity(
@@ -4265,12 +5094,17 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         auth_url_source=source,
         profile=profile,
         keepalive=keepalive,
+        keepalive_timeout=keepalive_timeout,
+        keepalive_without_calls=envoy and keepalive > 0,
         tls_root_certificates=roots,
         preferences_file=preferences,
+        partition=partition,
+        gpu_type=gpu_type,
         service_token=service_token,
         service_principal_id=service_principal,
         workload_audience=audience,
         github_oidc=github_oidc,
+        progress=progress,
     )
 
 
@@ -4290,15 +5124,244 @@ def _keepalive(reader: _Reader, default: float) -> float:
     return value
 
 
+def _keepalive_timeout(reader: _Reader) -> float:
+    """Reads `NEST_CONTROLLER_KEEPALIVE_TIMEOUT`: 5 to 60 seconds."""
+    value = reader.seconds("NEST_CONTROLLER_KEEPALIVE_TIMEOUT", DEFAULT_KEEPALIVE_TIMEOUT)
+    if not MIN_KEEPALIVE_TIMEOUT <= value <= MAX_KEEPALIVE_TIMEOUT:
+        reader.fail(
+            f"NEST_CONTROLLER_KEEPALIVE_TIMEOUT must be {MIN_KEEPALIVE_TIMEOUT:g} to "
+            f"{MAX_KEEPALIVE_TIMEOUT:g} seconds, got {value:g}"
+        )
+        return DEFAULT_KEEPALIVE_TIMEOUT
+    return value
+
+
 def default_preferences_file(environ: Mapping[str, str] | None = None) -> str:
     """Returns `$XDG_CONFIG_HOME/nest/preferences.json`, or under `~/.config`."""
     return os.path.join(os.path.dirname(default_credentials_file(environ)), "preferences.json")
+
+
+def default_client_config_file(environ: Mapping[str, str] | None = None) -> str:
+    """Returns `$XDG_CONFIG_HOME/nest/config.toml`, or under `~/.config`."""
+    return os.path.join(os.path.dirname(default_credentials_file(environ)), "config.toml")
+
+
+@dataclass(frozen=True)
+class ClientProfiles:
+    """
+    The client configuration file: named connection profiles and the selected one.
+
+    Attributes:
+        path (`str`): The file read, which need not exist.
+        selected (`str | None`): Its top-level `profile`, set by `nest profile use`.
+        profiles (`Mapping[str, Mapping[str, str]]`): Each profile's settings, by
+            environment variable name.
+    """
+
+    path: str
+    selected: str | None
+    profiles: Mapping[str, Mapping[str, str]]
+
+
+def load_client_profiles(environ: Mapping[str, str] | None = None) -> ClientProfiles:
+    """
+    Reads and validates `~/.config/nest/config.toml` ([`config.default_client_config_file`]).
+
+    A missing file has no profiles. Unknown keys, a profile named `hosted` or `local`
+    (built in) and a selection naming no profile are errors.
+
+    Raises:
+        [`config.ConfigError`]: Listing every problem, each naming the file.
+    """
+    path = default_client_config_file(environ)
+    try:
+        with open(path, "rb") as handle:
+            data = tomllib.load(handle)
+    except FileNotFoundError:
+        return ClientProfiles(path, None, MappingProxyType({}))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError([f"{path}: {exc}"]) from None
+    problems: list[str] = []
+    for key in sorted(set(data) - {"profile", "profiles"}):
+        problems.append(f"{path}: unknown key {key!r}; only profile and [profiles.<name>]")
+    selected = data.get("profile")
+    if selected is not None and not isinstance(selected, str):
+        problems.append(f"{path}: profile must be a string")
+        selected = None
+    tables = data.get("profiles", {})
+    if not isinstance(tables, dict):
+        problems.append(f"{path}: profiles must be tables, as [profiles.<name>]")
+        tables = {}
+    profiles: dict[str, Mapping[str, str]] = {}
+    for name, table in tables.items():
+        where = f"{path}: [profiles.{name}]"
+        if not _PROFILE_NAME.fullmatch(name):
+            problems.append(f"{where}: a name is lowercase letters, digits, - and _")
+            continue
+        if name in CONNECTION_PROFILES:
+            problems.append(f"{where}: {name} is built in and cannot be redefined")
+            continue
+        if not isinstance(table, dict):
+            problems.append(f"{where} must be a table")
+            continue
+        settings: dict[str, str] = {}
+        for key, value in table.items():
+            env = CLIENT_PROFILE_KEYS.get(key)
+            if env is None:
+                problems.append(
+                    f"{where}: unknown key {key!r}; one of {', '.join(CLIENT_PROFILE_KEYS)}"
+                )
+            elif isinstance(value, bool):
+                settings[env] = "true" if value else "false"
+            elif isinstance(value, (str, int, float)):
+                settings[env] = str(value)
+            else:
+                problems.append(f"{where}: {key} must be a string, number or boolean")
+        profiles[name] = MappingProxyType(settings)
+    if selected is not None:
+        selected = selected.strip().lower()
+        if selected not in profiles and selected not in CONNECTION_PROFILES:
+            problems.append(
+                f"{path}: profile {selected!r} is not hosted, local or a defined profile"
+            )
+    if problems:
+        raise ConfigError(problems)
+    return ClientProfiles(path, selected or None, MappingProxyType(profiles))
+
+
+def save_client_profile(path: str, name: str) -> None:
+    """
+    Sets the top-level `profile` of the client configuration file to `name`.
+
+    Only that line changes. The file is created (in a directory only its owner can
+    read) when missing, written through a symlink with its mode kept, and replaced
+    atomically only once the result reads back with `name` selected.
+
+    Raises:
+        [`config.ConfigError`]: The edited file would not select `name`.
+    """
+    target = os.path.realpath(path)
+    try:
+        with open(target, encoding="utf-8") as handle:
+            lines = handle.read().splitlines(keepends=True)
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+    except FileNotFoundError:
+        lines, mode = [], None
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += "\n"
+    entry = f'profile = "{name}"\n'
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("["):
+            lines.insert(index, entry)
+            break
+        if re.match(r"\s*profile\s*=", line):
+            lines[index] = entry
+            break
+    else:
+        lines.append(entry)
+    text = "".join(lines)
+    try:
+        selected = tomllib.loads(text).get("profile")
+    except tomllib.TOMLDecodeError as exc:
+        selected = exc
+    if selected != name:
+        raise ConfigError(
+            [f"{path}: could not set profile = {name!r} without changing the rest; edit it by hand"]
+        )
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    temporary = f"{target}.{os.getpid()}.tmp"
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        if mode is not None:
+            os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def apply_client_profile(environ: Mapping[str, str] | None = None) -> Mapping[str, str]:
+    """
+    Returns the environment with the selected client profile's settings filled in.
+
+    `NEST_PROFILE` selects a profile, else the file's `profile` (saved by `nest
+    profile use`), which then counts as `NEST_PROFILE`. `hosted` and `local` are
+    built in. A defined profile's settings fill each setting the environment leaves
+    blank, so the environment overrides it key by key, but never mixes Controllers:
+    when the profile sets the Controller or sign-in origin, any of those settings in
+    the environment too is an error. No file, or no selection, changes nothing.
+
+    Raises:
+        [`config.ConfigError`]: The file is invalid, or the selection names no profile.
+    """
+    environ = os.environ if environ is None else environ
+    reader = _Reader(environ)
+    file = load_client_profiles(environ)
+    chosen = reader.get("NEST_PROFILE")
+    if chosen is None and file.selected is not None:
+        # `nest profile use` saved it: the same as NEST_PROFILE.
+        chosen = file.selected
+        environ = {**environ, "NEST_PROFILE": chosen}
+    if chosen is None or chosen.lower() in CONNECTION_PROFILES:
+        return environ
+    name = chosen.lower()
+    profile = file.profiles.get(name)
+    if profile is None:
+        defined = ", ".join(["hosted", "local", *file.profiles])
+        raise ConfigError(
+            [f"NEST_PROFILE must be one of {defined}, got {chosen!r} (profiles: {file.path})"]
+        )
+    endpoint = [CLIENT_PROFILE_KEYS[key] for key in _ENDPOINT_PROFILE_KEYS]
+    in_env = [env for env in endpoint if reader.get(env) is not None]
+    if in_env and any(env in profile for env in endpoint):
+        message = (
+            f"Profile {name} sets the Controller and sign-in origin; unset "
+            f"{', '.join(in_env)}, or choose another profile"
+        )
+        raise ConfigError([message])
+    merged = {key: value for key, value in environ.items() if key != "NEST_PROFILE"}
+    for env, value in profile.items():
+        if reader.get(env) is None:
+            merged[env] = value
+    return merged
 
 
 def is_hosted_gateway(address: str) -> bool:
     """Whether `address` (`host:port`) names the hosted public gateway of
     [`config.HostedProfile`]."""
     return _same_address(address, HOSTED_PROFILE.address)
+
+
+def is_public_gateway(address: str) -> bool:
+    """Whether `address` (`host:port`) names a Cerulean-hosted public gateway: the
+    hosted profile's, or one of [`config.HOSTED_DEPLOYMENTS`]' `tls_addresses`.
+    Each ends a call after [`config.PUBLIC_GATEWAY_DEADLINE_MAX`]. A Tailnet name
+    reaches its Controller directly, and the SDK cannot tell whether any other
+    address is behind such a gateway."""
+    return is_hosted_gateway(address) or any(
+        _same_address(address, known) for d in HOSTED_DEPLOYMENTS for known in d.tls_addresses
+    )
+
+
+def _known_public_gateway(address: str) -> bool:
+    """Whether `address` is a Cerulean-hosted public gateway the SDK knows
+    ([`config.is_public_gateway`]) and none of the Tailnet names that reach a
+    Controller directly ([`config.HOSTED_CONTROLLER_ALIASES`]), which win."""
+    if any(_same_address(address, alias) for alias in HOSTED_CONTROLLER_ALIASES):
+        return False
+    return is_public_gateway(address)
+
+
+def _through_public_gateway(reader: _Reader, address: str) -> bool:
+    """Whether calls to the custom `address` go through a Cerulean-hosted public
+    gateway: one [`config.is_public_gateway`] names, or the hosted staging gateway
+    `NEST_HOSTED_SESSION_ADDRESS` names (see
+    [`config._require_hosted_session_binding`])."""
+    if is_public_gateway(address):
+        return True
+    bound = reader.get("NEST_HOSTED_SESSION_ADDRESS")
+    return bound is not None and _same_address(address, bound.lower().removesuffix("."))
 
 
 def _same_address(address: str, expected: str) -> bool:
@@ -4487,7 +5550,7 @@ def load_cli_auth_config(
     Raises:
         [`config.ConfigError`]: Listing every invalid setting.
     """
-    reader = _Reader(environ)
+    reader = _Reader(apply_client_profile(environ))
     origin, source = resolve_auth_url(reader, url=url, hosted=True)
     path = reader.get("NEST_CLI_CREDENTIALS_FILE") or default_credentials_file(reader.environ)
     if not os.path.isabs(path):
@@ -4533,6 +5596,9 @@ CHILD_EXCLUDED_SETTINGS = (
     "NEST_DATABASE_SSLCERT_DATA",
     "NEST_SMTP_CA",
     PLATFORMS_ENV,
+    # The configuration file's inline content (`nest.config_file`): the deployment's
+    # whole shape, of which children need nothing that its own variables do not carry.
+    "NEST_CONFIG_TOML",
 )
 """Settings removed from the environment of every child process the Controller starts."""
 

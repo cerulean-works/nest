@@ -20,7 +20,8 @@ from test_service_execution import OPS, _ServiceBase
 
 from nest.admission import RegistryAdmission
 from nest.backends.slurm import SlurmBackend
-from nest.detached import attempt_statuses, preparation_stage
+from nest.db.accounting import AttemptAccounting
+from nest.detached import attempt_statuses, execution_status, preparation_stage
 from nest.proto import execution_pb2
 
 
@@ -269,16 +270,39 @@ class StageTests(_ListBase):
         self.assertTrue(pinned.reached.wait(30))
         [row] = self.listing()
         self.assertEqual((row.status.state, row.stage), ("PREPARING", "preparing"))
+        # GetExecution reports the same stage, for the SDK's progress (#289).
+        seen = self.get(status.execution_id)
+        self.assertEqual((seen.state, seen.stage), ("PREPARING", "preparing"))
         pinned.release.set()
         self.assertTrue(submitted.reached.wait(30))
         [row] = self.listing()
         self.assertEqual((row.status.state, row.stage), ("PREPARING", "staging"))
+        self.assertEqual(self.get(status.execution_id).stage, "staging")
         submitted.release.set()
         self.idle()
         [row] = self.listing()
         self.assertEqual(row.status.execution_id, status.execution_id)
         self.assertEqual(row.stage, "")
+        self.assertEqual(self.get(status.execution_id).stage, "")
         self.assertEqual(self.ids(self.listing(states=["PREPARING"])), [])
+
+    def test_get_execution_sends_stage_and_accounting_side_by_side(self):
+        # Fields 22 (#271) and 23 (#289) on one answer, each decoded as itself.
+        status = self.submit_detached()
+        self.idle()
+        [attempt] = self.registry.attempts(status.execution_id, project_id=self.project)
+        execution = self.registry.get(status.execution_id, project_id=self.project)
+        assert execution is not None
+        accounting = AttemptAccounting(
+            status="recorded", enqueued_at=datetime.now(UTC), slurm_state="COMPLETED"
+        )
+        preparing = replace(attempt, status="submitting", worker_protocol=4, sbatch_fence="passed")
+        sent = execution_status(execution, preparing, "recorded", accounting=accounting)
+        seen = execution_pb2.ExecutionStatus.FromString(sent.SerializeToString())
+        self.assertEqual(seen.stage, "staging")
+        self.assertEqual(
+            (seen.accounting.status, seen.accounting.slurm_state), ("recorded", "COMPLETED")
+        )
 
     def test_states_map_to_attempt_statuses(self):
         self.assertEqual(attempt_statuses(["PREPARING"]), ["submitting"])

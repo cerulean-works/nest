@@ -23,21 +23,21 @@ API may change before 1.0. See [Hosted Early Access pilot](early-access).
 ## Quickstart
 
 **[Run your first remote function in four steps](quickstart):** install, log in,
-write `main.py`, run. Install `v0.1.0a5` only once it is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases):
+write `main.py`, run, once `v0.1.0b1` is on [PyPI](https://pypi.org/project/cerulean-nest/) and listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases), and the Release Console's *Connect* page shows it (until then,
+`v0.1.0a5` from Git; see [Install Nest](installation#install-with-uv)):
 
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
-uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
+uv add "cerulean-nest==0.1.0b1"
 uv run nest login
 uv run python main.py
 ```
 
 You need uv, a Google account and an eligible Project; no Tailscale, Controller
-address, Project ID or `NEST_*` setting: the hosted profile is the SDK's default.
-Until `v0.1.0a5` is listed, it is only planned, and the install may fail (see
-[Install Nest](installation)).
+address, Project ID or `NEST_*` setting: the hosted profile is the SDK's default
+since `v0.1.0a5` (see [Install Nest](installation)).
 
 No access yet? See [Who can join](early-access#who-can-join). Something wrong? See
 [Troubleshooting](early-access#troubleshooting). Working alone without a cluster?

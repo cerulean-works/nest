@@ -22,7 +22,8 @@ use, but hiding a control changes nothing on the server.
 | Connect | `/console#/connect` | Any signed-in User | Copyable install, connection, sign-in and `nest projects use` commands for the Project chosen on the page |
 | Your projects | `/console#/projects` | Any signed-in User | Searchable list with a role filter, your role and whether each Project can run here; platform administrators also get *New project* |
 | New project | `/console#/projects/new` | `platform_admin` | A name and an Owner found by searching names and email addresses. The old address `#/admin/new` opens this page |
-| Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin add members by email, change roles and remove; non-Owners leave |
+| Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin add members by email, change roles and remove, and see the date each member was last active; non-Owners leave |
+| Project: executions | `/console#/projects/<id>/executions`, `…/executions/<execution ID>` | Every role (every run's metadata); its submitter, Owner and Admins read its output; the submitter cancels | The Project's runs on this Controller's Platform with filters and pages; one run's state, attempt timeline, environment digests, log and result status; cancel your own live run (see [See your Executions in the browser](console-executions)) |
 | Project: invitations | `/console#/projects/<id>/invitations` | Owner, Admin | Email invitations (invite, resend, revoke) and Invite Links (create, revoke) |
 | Project: activity | `/console#/projects/<id>/activity` | Owner, Admin | Recent membership changes (Project audit) |
 | Project: usage limits | `/console#/projects/<id>/limits` | Every role reads; Owner, Admin change | The Project's own limits, on every Platform and per Platform, beside the limit that applies and where it comes from, and what the Project's live work holds now; set, change and clear (see [Usage limits](#usage-limits)) |
@@ -30,7 +31,7 @@ use, but hiding a control changes nothing on the server.
 | Invitations | `/console#/invitations` | Any signed-in User | Accept or decline; join with an invitation link or Invite Link |
 | Platform: All projects | `/console#/admin` | `platform_admin` | Every Project, searched on the server by name, with its Owner, member count and whether it is ready to run |
 | Platform: a Project's setup | `/console#/admin/projects/<id>` | `platform_admin` | The *Ready to run* checklist, members, Platform grants, Slurm account links, Provider approvals and recent changes |
-| Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email, with each person's service role; a user's details, Projects and recent activity, and making another active user a platform administrator or removing the role, with its history |
+| Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email, with each person's service role and last sign-in, sortable by it; a user's details, sign-ins, last activity, active sessions, Projects and recent activity, and making another active user a platform administrator or removing the role, with its history (see [Last sign-in and last active](#last-sign-in-and-last-active)) |
 | Platform: Email | `/console#/admin/email` | `platform_admin` | Whether email delivery is on and its non-secret settings; send a test email to one address and watch its delivery state ([Send a test email from the Console](email#send-a-test-email-from-the-console)) |
 | Platform: Usage limits | `/console#/admin/limits` | `platform_admin` | Each Platform's ceilings, set, changed and cleared with a reason, beside this Nest's own limits; the Projects that set limits of their own |
 | Platform: CI access | `/console#/admin/ci-access` | `platform_admin` | Requests for CI access across Projects; approve, reject or revoke with a reason (see [Approve CI access requests](ci-access-approval)) |
@@ -39,13 +40,15 @@ The sidebar lists Home, Invitations (with the number pending) and Connect, then
 your Projects. The Project you are viewing opens in place with its pages. Platform
 administrators also see a **+** (*New project*) on the Projects heading, shown on
 hover or keyboard focus, and always on touch screens and in the phone menu, and a
-*Platform* section. **Cmd+K** (Ctrl+K elsewhere), or
+*Platform* section. **Cmd+K** on a Mac (Ctrl+K elsewhere), or
 *Search* at the top of the sidebar, opens a command menu that finds any page, any
 of your Projects and the theme by name; for a platform administrator it also offers
 *New project* and searches every Project and every person on the server as you
 type. In lists, **j**
 and **k** (then the arrow keys) move through the rows, **Enter** opens one and
-**Escape** lets go. **[** hides and shows the sidebar.
+**Escape** lets go. **[** hides and shows the sidebar. **G** then a letter jumps to
+a page (**G H** Home, **G I** Invitations, **G C** Connect, **G P** your Projects),
+and **?** lists every shortcut.
 
 Names several of your Projects share are told apart by the start of their ID
 (`Shared lab (3f0c1a2b)`), never by guessing. There is no global "current Project":
@@ -62,9 +65,10 @@ small, with a copy button.
 These are left out on purpose: renaming, transferring or deleting a Project (use
 the CLI or the API), disabling or re-enabling a User (operator CLI; deleting a User is in
 **Admin > Users**), changing your own
-platform role (another administrator, or `nest-db admin`), and Organizations. **Executions, usage accounting (GPU-hours), results, budgets and per-user HPC
+platform role (another administrator, or `nest-db admin`), and Organizations. **Usage accounting (GPU-hours), budgets and per-user HPC
 account binding** are not available in the Console: it has no navigation entry,
-count or placeholder data for them.
+count or placeholder data for them. A Project's runs and their results are on its
+Executions page (see [Console executions](console-executions)).
 
 ## Usage limits
 
@@ -99,6 +103,30 @@ for the audit log, and see which Projects set limits of their own. Overriding a
 Project's limits is in the [privileged API](privileged-api), not the Console. See
 [Project usage limits and Platform ceilings](admission-limits#project-usage-limits-and-platform-ceilings).
 
+## Last sign-in and last active
+
+The Console shows when people signed in and were last active from what Nest
+already records; nothing new is collected.
+
+- **Last sign-in** is the latest sign-in through any of the person's identities
+  (Google or another issuer). *Never* means the user exists, for example added by
+  an operator, but has never signed in.
+- **Last active** is the latest of their sign-ins and their session use: a session
+  starting, or the Console or CLI refreshing it. It is only as precise as the last
+  session refresh, not a per-request time, so someone working now can show a time
+  up to one refresh interval ago.
+
+Who sees what is decided by the server on every request:
+
+| Who | Where | What |
+| --- | --- | --- |
+| Platform administrators | **Platform > Users** and a user's page | Last sign-in in the list, sortable (latest first, *Never* last); on a user's page, last sign-in per identity (issuer and time), last active, their active sessions (Console or CLI, created, last used, expires; revoked and expired ones left out) and a link to their sign-ins in the security audit log |
+| A Project's Owner and Admins | The Project's **Members** page | *Last active* as a date only (UTC), for that Project's members only |
+| Members and Viewers | Nowhere | No activity of other people |
+
+No token, session ID, hash or identity subject is shown or sent. The Members date
+is sent only to an Owner or Admin signed in to the Console, not to CLI sessions.
+
 ## Add a member by email
 
 A Project's Owner or Admin types the person's email address and chooses a role.
@@ -115,7 +143,16 @@ comes first.
 The *Connect* page is the onboarding path from the browser to a first remote call.
 It shows, for the Project chosen on the page:
 
-1. **Install Nest** (once per uv project): `uv add 'nest @ git+…'`.
+1. **Install Nest** (once per uv project), pinned to the SDK this deployment runs.
+   On a Release deployment that is its release, `uv add 'cerulean-nest==<version>'`
+   (`NEST_CONSOLE_INSTALL_REF`); otherwise it is `uv add 'cerulean-nest @ git+…'` at
+   the commit the Controller was built
+   from (`NEST_BUILD_REVISION`, recorded by the Controller image; see
+   [Deploy](deploy#configuration)), which the page names. Only when the Controller
+   does not know its commit does the page fall back to the development build,
+   `main`, and it says so, since `main` can be newer than the Controller.
+   `GET /api/connect` reports which in `install_ref` (`tag`, `revision` or `main`)
+   and the commit in `build_revision`.
 2. **Connect and sign in** (each new terminal): the `export` lines of the chosen
    connection profile, `uv run nest login` and `uv run nest auth status --check`.
 3. **Select the Project**: `uv run nest projects use <id>` with the Project's ID
@@ -160,6 +197,11 @@ run in. Like the SDK's listing, the answer is advice; every call is authorized a
 | Hosted gateway, default | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the hosted sign-in origin (`https://nest.cerulean.works`, Release) only, still only to approved Users, while `HOSTED_PROFILE_DEFAULT` is on (from `v0.1.0a5`). The page says no setting is needed | None |
 | Hosted gateway, *Pilot* | The same, while `HOSTED_PROFILE_DEFAULT` is off (a Controller before `v0.1.0a5`, or a rollback) | `NEST_PROFILE=hosted` |
 
+Each profile has an `id` in `GET /api/connect`: `private` (Private network), `public-gateway`
+(this deployment's own gateway over TLS, such as Main's), `direct-tls` (any other address over TLS)
+and `hosted`. Before #396 the three explicit-address profiles all used `private`. Only the Console reads
+the id, and it does not store it.
+
 The private profile is listed first, but when the server offers the hosted gateway the
 page starts on it; the user can still choose the private network.
 
@@ -169,11 +211,13 @@ offers no Project selection or run commands, which could not reach the Controlle
 
 | `reason` | When | The page says |
 | --- | --- | --- |
-| `unpublished` | No `NEST_CONSOLE_CONTROLLER_ADDRESS`, and no hosted pilot here | This Nest doesn't offer its connection settings yet, with a *For the operator* box naming the settings to set |
+| `unpublished` | No `NEST_CONSOLE_CONTROLLER_ADDRESS`, and no hosted pilot here | This Nest doesn't offer its connection settings yet. A platform administrator also gets a *For the operator* box naming the settings to set; anyone else is asked to have the operator publish them |
 | `pilot_elsewhere` | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on a sign-in origin other than Release's, such as Main, where the hosted profile never applies | The same, plus that the pilot setting has no effect on this Nest |
 | `pilot_not_approved` | The hosted pilot is offered here, but the operator has not approved this User | Ask the operator to add you to the pilot (no operator box) |
 | `pilot_unavailable` | The hosted pilot is offered here, but the database could not say whether this User is approved (nothing is offered: fail closed) | Nest couldn't check your access just now; reload in a moment (no operator box) |
 
+Only a platform administrator is sent the settings: for anyone else,
+`operator_settings` is an empty list, and the page names no variable or value.
 The *For the operator* box fills in values only for the deployment's own public
 gateway: on Main, `NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443`
 and `NEST_CONSOLE_CONTROLLER_TLS=true`. Elsewhere, Release included, it names the
@@ -205,9 +249,10 @@ another route, a direct database write or a client-side shortcut for these actio
 - A server without `/api/admin` (no `AuthHTTPServer.admin`) renders the page with
   `data-privileged-api="unavailable"`. The Console then shows no Platform section
   and no Project creation form to anyone.
-- A server with `/api/admin` renders `available`. The Console then calls
-  `GET /api/admin/users?limit=1` and shows the Platform section only if the server
-  answers 200. The server re-checks the `platform_admin` role on every request, so
+- A server with `/api/admin` renders `available`. The Console then shows the
+  Platform section only if `GET /auth/session` says `platform_admin: true` (whether
+  the caller is an active platform administrator now); it requests no admin-only
+  route to find out, so a member's page loads see no refusal. The server re-checks the `platform_admin` role on every request, so
   revoking the role takes effect on the next request, and the sidebar drops the
   section as soon as a Platform page is refused.
 
@@ -306,7 +351,7 @@ policy in the server's answer, never from the click alone.
 ```text
 browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller auth listener (NEST_AUTH_HTTP_BIND)
                                                 ├─ GET /console, /console/_app/* (the built app)
-                                                ├─ GET /console/console.css, cerulean-mark.png (listener pages)
+                                                ├─ GET /console/cerulean-mark.png (the mark)
                                                 ├─ /auth/google/login, callback, /auth/session*
                                                 └─ /api/projects, /api/invitations, /api/connect, /api/admin
 ```
@@ -316,13 +361,15 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
   The Console needs no extra origin, no extra service and no new setting. It is
   served wherever sign-in already is.
 - **A static app, built ahead.** The Console is a SvelteKit app in `console/`
-  (Svelte 5, Tailwind 4, shadcn-svelte, on Flock's design system), built with
+  (Svelte 5, Tailwind 4, on Cerulean's shared `@cerulean-works/ui` library), built with
   `adapter-static` into `nest/auth/console_assets/app/` and committed, so the
   `nest` package and the Controller image need no Node at run time. Pages live in
   the address's hash (`/console#/projects/<id>`), so the server needs no route per
   page. The listener serves `index.html` at `/console` and only the files found in
   the build at import under `/console/_app/`, hashed ones with `immutable`
-  caching. It loads no third-party code, font or CDN; Host Grotesk and Geist are
+  caching. A page's address without its hash, such as `/console/connect`, is
+  redirected (303) to `/console#/connect`; a path with a dot, under `_app/`, or with
+  any character other than letters, digits, `-`, `_` and `/` stays 404. It loads no third-party code, font or CDN; Host Grotesk and Geist are
   self-hosted.
 - **Sign-in.** **Sign in with Google** opens `GET /auth/google/login?next=console`.
   That route sets a short-lived `nest_console_return` cookie (HttpOnly, scoped to
@@ -359,10 +406,11 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
   same-origin`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
   `Cache-Control: no-store`. Every other route keeps its own policy:
   `default-src 'none'; frame-ancestors 'none'` for the JSON API. The sign-in
-  result, CLI approval and invitation pages load the Console's stylesheet and mark
-  under `default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none';
-  form-action 'self'; frame-ancestors 'none'` (the invitation page adds the hash of
-  its one script); none of them runs a same-origin script.
+  result, CLI approval and invitation pages load the Console's own built
+  stylesheet, its self-hosted fonts and the mark under `default-src 'none';
+  style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action
+  'self'; frame-ancestors 'none'` (the invitation page adds the hash of its one
+  script); none of them runs a same-origin script.
   `Referrer-Policy: same-origin` is needed because a same-origin `fetch` POST from
   a `no-referrer` page sends `Origin: null`, which the CSRF check refuses.
 - **No secrets in the browser.** The Console holds no client secret, database URL,
@@ -373,17 +421,32 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
 
 ## Design system
 
-The Console uses Flock's design system unchanged (`console/src/routes/layout.css`
-is Flock's token file), with Nest's accent: Nest blue `#8db8e4` as the wash on the
-current row. Links and focus keep Flock's blues. The shell is Flock's: a resizable
-sidebar, a 40px breadcrumb header, Light, Dark and System themes.
+The Console is built from `@cerulean-works/ui`, the component library Cerulean's
+apps share. `console/src/routes/layout.css` imports the library's theme and sets
+one variable, Nest's accent (Nest blue `#8db8e4`); every colour, the type scale,
+the fonts and the focus ring come from the library. The shell is the Console's
+own: a resizable sidebar, a 44px breadcrumb header, Light, Dark and System themes.
 
-- **Components.** shadcn-svelte primitives in `console/src/lib/components/ui`
-  (button, dialog, alert dialog, input, select, dropdown menu, sheet and others),
-  and the Console's own in `console/src/lib/components`: `Page`, `Section`,
-  `DataTable` (a table with j/k keys), `ActionDialog` (a change with its fields and
-  reason), `ConfirmDialog`, `PersonPicker` (search people by name or email),
-  `CopyBlock`, `CopyButton`, `Status` and `Notes` (the messages after a change).
+- **Components.** Buttons, dialogs, menus, fields, `Section`, `DataTable` (a
+  table with j/k keys), `ConfirmDialog`, `EmptyState`, `StateMark`, `CopyBlock`,
+  `CopyButton`, hover hints (`hint`), toasts (`toast`, the messages after a
+  change), the command palette and the keyboard shortcuts all come from the
+  library. The Console keeps only what is its own in
+  `console/src/lib/components`: the shell (`Sidebar`, `AccountMenu`,
+  `CommandMenu`, which fills the palette with Nest's places), `Page` (the
+  library's page with the tab title), `Table` (the library's table, leaving out
+  columns that don't fit its own width), `Notice` (a warning or note in the
+  page's flow), `ActionDialog` (a change with its fields and reason) and
+  `PersonPicker` (search people on the server by name or email).
+- **The listener's own pages.** CLI approval, sign-in results and invitations link
+  the same built stylesheet; `console/src/lib/listener.css` styles them from the
+  library's tokens. They run no script, so it repeats the library's dark tokens
+  under the operating system's setting, and `tests/test_listener_pages.py` fails
+  when the two differ: copy the library's `.dark` blocks again after an upgrade
+  that changes them.
+- **Keys.** The Console declares its places once, in `CommandMenu`: the palette's
+  *Go to* rows, the `G` then letter jumps and the `?` sheet of shortcuts all read
+  them.
 - **Patterns.** One title per page in the header; a polite live region for
   outcomes; empty, denied, not-available and failure states on every page;
   destructive changes go through a confirmation that says what changes; a refused
@@ -391,10 +454,15 @@ sidebar, a 40px breadcrumb header, Light, Dark and System themes.
   has a visible label and a placeholder that is an example, never an instruction to
   paste an ID. Content is inserted as text only.
 
-When adding a page, build it from these components, and never insert markup from
-data.
+When adding a page, build it from the library's components, use its type scale
+(`text-micro|small|body|large|title|display`) and never insert markup from data.
+A component the library lacks is proposed there, not copied here.
 
 ## Develop the Console
+
+The Console builds with Node.js 24, the version CI uses. pnpm comes from Node's
+corepack at the version `packageManager` names in `console/package.json`: run
+`corepack enable` once.
 
 ```bash
 cd console

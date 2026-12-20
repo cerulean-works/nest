@@ -155,7 +155,7 @@ def test_main_gateway_wording_follows_the_loaded_tls_setting(tls_setting, verifi
 def test_a_read_only_call_says_it_is_safe_to_try_again():
     for address, hosted in ((HOSTED_GRPC_ADDRESS, True), ("nest.lab.example.org:50051", False)):
         message = unavailable(address, MID_CALL, hosted=hosted, submits=False)
-        assert "only reads from the Controller, so it is safe to try again" in message
+        assert "This call submits nothing, so it is safe to try again" in message
         assert "Slurm job" not in message
     # Never-sent evidence still wins: it is the more specific statement.
     message = unavailable(HOSTED_GRPC_ADDRESS, SOCKET_CLOSED, hosted=True, submits=False)

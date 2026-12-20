@@ -1,8 +1,7 @@
 <script lang="ts">
+	import { Input, Label } from '@cerulean-works/ui';
 	import { get } from '#lib/api.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
 	import { describe, REASONS } from '#lib/messages.ts';
 	import type { DeletionBlocker, DeletionImpact, DirectoryUser } from '#lib/types.ts';
 	import { adminChange, nameOf, revoked } from './admin.ts';
@@ -46,6 +45,7 @@
 		self_deletion: REASONS.self_deletion,
 		already_deleted: 'They are already deleted.',
 		project_owner: REASONS.project_owner,
+		last_project_admin: REASONS.last_project_admin,
 		last_org_admin: REASONS.last_org_admin,
 		last_platform_admin:
 			'Nest needs at least one active platform administrator, and they are the last one.'
@@ -71,13 +71,13 @@
 		)}
 >
 	{#if loadError}
-		<p class="text-[13px] text-destructive" role="alert">{loadError}</p>
+		<p class="text-body text-destructive" role="alert">{loadError}</p>
 	{:else if !impact}
-		<p class="text-[13px] text-muted-foreground" aria-live="polite">Checking what this affects…</p>
+		<p class="text-body text-muted-foreground" aria-live="polite">Checking what this affects…</p>
 	{:else}
 		{#if blocked}
 			<div
-				class="grid gap-1 rounded-md border border-destructive/40 p-3 text-[13px]"
+				class="grid gap-1 rounded-md border border-destructive/40 p-3 text-body"
 				role="alert"
 				data-testid="delete-blockers"
 			>
@@ -92,19 +92,30 @@
 						Owned: {impact.owned_projects.map((p) => p.name).join(', ')}
 					</p>
 				{/if}
+				{#if impact.sole_admin_projects.length}
+					<p class="text-muted-foreground">
+						Only Admin of: {impact.sole_admin_projects.map((p) => p.name).join(', ')}
+					</p>
+				{/if}
+				{#if impact.sole_org_admin_organizations.length}
+					<p class="text-muted-foreground">
+						Only org admin of: {impact.sole_org_admin_organizations.map((o) => o.name).join(', ')}
+					</p>
+				{/if}
+				{#if impact.owned_projects.length || impact.sole_admin_projects.length || impact.sole_org_admin_organizations.length}
+					<p class="text-muted-foreground">Transfer these roles first, then delete.</p>
+				{/if}
 			</div>
 		{/if}
 		<div
-			class="grid gap-2 rounded-md border border-divider p-3 text-[13px]"
+			class="grid gap-2 rounded-md border border-divider p-3 text-body"
 			data-testid="delete-impact"
 		>
 			<p class="font-medium">What this changes now</p>
 			<ul class="list-disc space-y-0.5 pl-5">
 				<li>
-					Every browser and CLI session is ended ({plural(
-						impact.active_sessions,
-						'active session'
-					)}).
+					Every browser and CLI session is ended ({plural(impact.active_sessions, 'session')}
+					to revoke).
 				</li>
 				<li>They can’t sign in, refresh a session, or start new work.</li>
 				<li>
@@ -112,6 +123,12 @@
 						impact.project_memberships,
 						'Project'
 					)}, {plural(impact.organization_memberships, 'Organization')}).
+				</li>
+				<li>
+					Invitations they sent that are still pending, and their live invite links, are revoked ({plural(
+						impact.pending_invitations,
+						'invitation'
+					)}).
 				</li>
 				<li>They no longer appear in the user directory or people pickers.</li>
 			</ul>
@@ -126,8 +143,8 @@
 					{/if}
 				</li>
 				<li>
-					Their Projects, memberships, invitations ({impact.pending_invitations} pending), HPC bindings
-					({impact.hpc_bindings}), accounting and the audit log, for history.
+					Their Projects, memberships, past invitations, HPC bindings ({impact.hpc_bindings}),
+					accounting and the audit log, for history.
 				</li>
 				<li>No Project is deleted or given a new Owner.</li>
 			</ul>

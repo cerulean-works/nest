@@ -12,7 +12,8 @@ the design, see [Public gRPC transport](public-grpc-transport).
 > - **The hosted profile is the default from `v0.1.0a5`.** The maintainer approved
 >   H09 for the trusted Early Access cohort in
 >   [#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7548063534), accepting that the staging evidence below is incomplete, and
->   #221 sets `nest.config.HOSTED_PROFILE_DEFAULT = True` for `v0.1.0a5`. Earlier
+>   [#222](https://github.com/cerulean-works/nest/pull/222) (merged) set
+>   `nest.config.HOSTED_PROFILE_DEFAULT = True` for `v0.1.0a5`, which is published. Earlier
 >   SDKs, including the Early Access commit `5aeb74a` (no `.submit()`) that the
 >   pilot installed before `v0.1.0a5`, use the public endpoint only with
 >   `NEST_PROFILE=hosted`. The SDK switch deploys nothing: the `v0.1.0a5`
@@ -21,11 +22,17 @@ the design, see [Public gRPC transport](public-grpc-transport).
 >   answers on `grpc.nest.cerulean.works:443` for an approved, trusted cohort (see
 >   [Hosted Early Access pilot](early-access)).
 >   The cohort is operator policy, enforced through Project membership, Provider
->   approval and Platform grants, not by a per-user allowlist.
+>   approval and Platform grants. There is no per-user allowlist for access:
+>   `nest-db pilot` (`approve`, `revoke`) only sets whether the Console *shows* a
+>   User the hosted connection profile
+>   ([Hosted pilot visibility](origin-migration#hosted-pilot-visibility)). It
+>   controls visibility, not authorization: a User without the mark can still call
+>   the gateway with a valid session, and removing the mark stops nothing.
 > - **Not for untrusted users or untrusted code.** Execution is trusted Python run
 >   as one HPC account (see [Security](security)). Broad or long-running public use,
 >   and a Cloudflare-proxied edge, also need cancellation after `sbatch` to be
->   validated on a live cluster first.
+>   validated on a live cluster. That is validated on Main and still pending on
+>   Release (R8 below).
 > - **Wider access waits for approval.** Admitting anyone beyond the approved
 >   cohort, and any further change to public DNS, routes or firewall, happen only
 >   after every step below has passed on the live deployment and the operator has
@@ -47,13 +54,35 @@ the design, see [Public gRPC transport](public-grpc-transport).
 | --- | --- |
 | C1. Hosted opt-in without Tailscale from an external client, with verified TLS and no plaintext or insecure fallback | On the production name with `NEST_PROFILE=hosted`: verified TLS against public roots and a signed-in remote result, from a historical operator report, not independently observed. A check from an independent client proven to be off the Tailnet, and the approved-partner [clean-client check](early-access#clean-client-check-for-an-approved-partner): **PENDING** |
 | D2. Approved cohort, HPC workload policy and public ingress | Operator approval: **PENDING** |
-| D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved cohort | Default activation for the trusted cohort: **APPROVED** by the maintainer in [#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7548063534) with the staging evidence accepted as incomplete; the switch is #221, for `v0.1.0a5`; it reaches users with an SDK that contains it (`@main` builds once it merges, the `v0.1.0a5` release once published), not the Early Access commit `5aeb74a` the pilot installed before `v0.1.0a5`. Access beyond the approved cohort, and broad or untrusted use: **BLOCKED** until every step below has passed on the live deployment and the approval above is given |
+| D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved cohort | Default activation for the trusted cohort: **APPROVED** by the maintainer in [#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7548063534) with the staging evidence accepted as incomplete; the switch is [#222](https://github.com/cerulean-works/nest/pull/222) (merged), shipped in the published `v0.1.0a5`; it reaches users with an SDK that contains it, not the Early Access commit `5aeb74a` the pilot installed before `v0.1.0a5`. Access beyond the approved cohort, and broad or untrusted use: **BLOCKED** until every step below has passed on the live deployment and the approval above is given |
 
-Not yet validated on a live deployment: the deployment preflight (R1), the edge
-route and certificate renewal (R2, R3), the check from a cloud network (R4), the
-audit and log checks (R5), the refusals (R6), the limits (R7), deadlines and
-cancellation, including after `sbatch` (R8), the Tailnet regression and rollback
-(R9), and monitoring (R10).
+Validated on **Main**, in part, from the recorded acceptance runs (not repeated
+on Release). These are historical results at the revisions named, not a check of
+the current deployment:
+
+- **R1, deployment preflight and migration: partial.** The deployed Main revision
+  and migration head were read from the Dokploy host
+  ([#118](https://github.com/cerulean-works/nest/issues/118#issuecomment-7444233655)),
+  and the preflight after the Main gateway restore was reported by the operator
+  ([#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7444616299)).
+  R1 expects every preflight line `PASS` and a completed migration; that report is
+  operator-reported, passing except the known `hpc_account` and `database_tls`
+  warnings, which stay open. Rerun R1 for the revision deployed now.
+- **R8, deadlines and cancellation: cancellation subset only.** Validated on Main:
+  cancel before `sbatch` ends `CANCELLED` with no Slurm job, and cancel after
+  `sbatch` signals `scancel`, holds the reservation until Slurm reports
+  `CANCELLED`, and a second cancel is `ALREADY_FINAL`
+  ([#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7452891761),
+  one authorized job on Main at `ce6d195`). Cancellation after `sbatch` is
+  **pending on Release**. The other R8 cases are **pending** everywhere: the
+  `NEST_RPC_TIMEOUT` deadline, the long silent call through the gateway, and an
+  interrupt during upload or admission.
+
+Not yet validated on a live deployment: the edge route and certificate renewal
+(R2, R3), the check from a cloud network (R4), the audit and log checks
+(R5), the refusals (R6), the limits (R7), R1 and R8 on Release, the remaining R8 cases, the Tailnet
+regression and rollback (R9), and monitoring (R10). The remaining live checks are
+tracked in [#329](https://github.com/cerulean-works/nest/issues/329).
 
 ## Runbook
 
@@ -95,8 +124,11 @@ python3 scripts/nest-deploy-doctor.py migrate-status --project "$APP"
 
 Write these down once per deployment (Main or Release), sanitized, together with
 the applied migration head (`nest-db status` in the Controller image) and the HPC
-runtime: the Platform checkout's commit and the SIF or image digest (see
-[Build and roll out the HPC runtime image](runtime-image)). This record, not the
+runtime: the staged worker bundle ID (`python -m nest.worker_bundle status` in the
+Controller image, which comes with the Controller revision; see
+[Worker bundle](deploy#worker-bundle)) and the SIF or image digest (see
+[Build and roll out the HPC runtime image](runtime-image)). There is no separate
+HPC checkout to update or record. This record, not the
 Console bundle, a branch head or a docs page, is what establishes what is
 deployed, for example before you pin a new SDK commit. The rollback point is the
 previous Dokploy deployment of the same application. Its volumes (`postgres-data`,
@@ -367,7 +399,19 @@ R4 and R5 with `NEST_PROFILE=hosted` and none of the variables above, against
 With a non-member, a revoked member, and a member who names a wrong
 `NEST_PROJECT_ID`, run the same small call, then send one call without a session,
 one with a forged `x-forwarded-for`, and one `SubmitJob` batch script
-(`examples/grpc_slurm_jobs.py` with the R5 settings). Expected:
+(`examples/grpc_slurm_jobs.py` with the R5 settings plus `NEST_SLURM_WORKDIR`,
+which it reads; a placeholder path is enough, because the batch-script check
+refuses the call before anything reaches Slurm). Do not set `NEST_SLURM_ACCOUNT`,
+so that the Project's default account is used: a named account that is not linked
+to the Project is refused earlier, as `not_permitted`, and never reaches the
+batch-script check:
+
+```bash
+export NEST_SLURM_WORKDIR=/placeholder/workdir
+uv run examples/grpc_slurm_jobs.py
+```
+
+Expected:
 `RemoteAccessDeniedError` or `UNAUTHENTICATED`, and `FAILED_PRECONDITION`
 (`limit_batch_scripts_unbounded`) for the batch script. Each audit record names
 the real client address, never the forged one. Then check that nothing reached
@@ -448,7 +492,8 @@ the live deployment; the repository's CI tests use synthetic series only.
    Release's route file, `nest-grpc-release.yml`, never `nest-grpc.yml`.
 3. Open the pull request that sets `HOSTED_PROFILE_DEFAULT = True`, with the
    recorded live results and the approval linked. A person reviews and merges it.
-   For `v0.1.0a5` this is #221, under the approval in #90.
+   For `v0.1.0a5` this was [#222](https://github.com/cerulean-works/nest/pull/222),
+   under the approval in #90.
 4. To undo it, revert that pull request in a new SDK release (clients of that
    release go back to the local default, already installed SDKs keep theirs, and
    the Tailnet path is untouched), then follow [Roll back](#roll-back) if public
@@ -472,7 +517,7 @@ Fastest first. The Tailnet path stays in place throughout.
    [Roll back one environment](multi-environment#roll-back-one-environment); removing
    the gateway is in [Roll back](public-grpc-gateway#roll-back).
 2. **Hosted default:** revert the pull request that set
-   `HOSTED_PROFILE_DEFAULT = True` (#221). Only SDKs released after the revert go
+   `HOSTED_PROFILE_DEFAULT = True` (#222). Only SDKs released after the revert go
    back to the local default; stopping public traffic (step 1) is what reaches
    every installed SDK.
 3. **Edge proxy:** if a deployment follows the edge proxy by name, set

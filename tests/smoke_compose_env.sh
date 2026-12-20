@@ -103,6 +103,47 @@ PY
 check_controller
 echo "PASS: SSH files generated privately, TLS healthcheck, Google sign-in from a direct secret"
 
+# The first start is environment-only, as every deployment before #393: it reports no
+# configuration file and the deprecation warning, and starts unchanged.
+controller_logs=$("${compose[@]}" logs --no-color controller)
+grep -qF "Controller configuration file none (environment only)" <<<"$controller_logs" \
+    || fail "the env-only Controller did not report that it has no configuration file"
+grep -qF "Configuring the Controller through environment variables is deprecated" <<<"$controller_logs" \
+    || fail "the env-only Controller did not log the deprecation warning"
+echo "PASS: environment-only start, unchanged, with the deprecation warning"
+
+# The migration in docs/source/deploy.md: check the candidate content in the running
+# container, then add NEST_CONFIG_TOML and recreate.
+candidate=$'[grpc]\nmax_workers = 6\n[database]\npool_max_size = 4'
+"${compose[@]}" exec -T -e NEST_CONFIG_TOML="$candidate" controller nest-controller config check
+printf "NEST_CONFIG_TOML='%s'\n" '[grpc]\nmax_workers = 6\n[database]\npool_max_size = 4' >> "$fixture/.env"
+"${compose[@]}" up -d --no-build --pull never --no-deps --force-recreate --wait --wait-timeout 90 controller
+check_controller
+
+# The configuration file content reaches the Controller; `config show` names its
+# source and redacts every secret.
+"${compose[@]}" exec -T controller nest-controller config check
+shown=$("${compose[@]}" exec -T controller nest-controller config show --json)
+python3 - "$shown" <<'PY'
+import json, sys
+rows = {row["env"]: row for row in json.loads(sys.argv[1])}
+assert rows["NEST_GRPC_MAX_WORKERS"] == {
+    "key": "grpc.max_workers", "env": "NEST_GRPC_MAX_WORKERS", "source": "file", "value": "6"
+}, rows["NEST_GRPC_MAX_WORKERS"]
+assert rows["NEST_DATABASE_POOL_MAX_SIZE"]["source"] == "file"
+for name in ("NEST_DATABASE_PASSWORD", "NEST_GOOGLE_CLIENT_SECRET", "NEST_TLS_KEY", "NEST_SSH_PRIVATE_KEY"):
+    assert rows[name]["value"] == "<redacted>", name
+PY
+for secret in "$password" "$google_secret" "$(sed -n 2p "$fixture/id_ed25519")" "$(sed -n 2p "$fixture/tls.key")"; do
+    grep -qF -- "$secret" <<<"$shown" && fail "config show printed a secret"
+done
+# Collected first: `grep -q` stops reading early, and under pipefail the writer's
+# SIGPIPE would fail the check.
+controller_logs=$("${compose[@]}" logs --no-color controller)
+grep -qF "Controller configuration file NEST_CONFIG_TOML (inline)" <<<"$controller_logs" \
+    || fail "the Controller did not report its configuration file"
+echo "PASS: settings from NEST_CONFIG_TOML; config check and show, secrets redacted"
+
 # Secrets stay out of the logs, and the inline TLS key is not on disk anywhere but
 # the runtime files Nest never writes for gRPC (it reads PEM bytes directly).
 logs=$("${compose[@]}" logs --no-color controller migrate postgres)

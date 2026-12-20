@@ -59,7 +59,13 @@ class DatabaseError(RuntimeError):
 
     Messages are actionable and never contain the database password or any value
     from the URL's query string.
+
+    Attributes:
+        sqlstate (`str | None`): The driver error's SQLSTATE, such as `40P01` for a
+            deadlock, when one caused it.
     """
+
+    sqlstate: str | None = None
 
 
 _QUOTED = re.compile(r"\"([^\"]*)\"|'([^']*)'")

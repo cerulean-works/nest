@@ -11,7 +11,9 @@ as seen from another connection, before `sbatch` runs; and whenever admission or
 the database fails, `sbatch` never runs at all.
 """
 
+import dataclasses
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -72,6 +74,7 @@ from nest.db import (
 from nest.db.cli import main as nest_db
 from nest.outcome import SCRIPT_PROTOCOL
 from nest.proto import execution_pb2, execution_pb2_grpc
+from nest.submission_reconcile import SubmissionReconciler
 
 OPS: dict[str, Any] = {"operator": "ops-test", "reason": "registry admission tests"}
 PIN = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
@@ -555,12 +558,67 @@ class ApplicationOutcomeTests(_Base):
             json.loads(self.outcome_file(attempt["execution_id"]).read_text()),
             {"nest_outcome": 1, "status": "raised", "error_type": "builtins.RuntimeError"},
         )
+        # Terminal, so it carries when it finished, as its attempt does (#323).
         [execution] = self.sql("SELECT status, finished_at FROM executions")
-        self.assertEqual((execution["status"], execution["finished_at"]), ("failed", None))
+        self.assertEqual(
+            (execution["status"], execution["finished_at"]), ("failed", attempt["finished_at"])
+        )
         # A later status query or sweep does not overwrite the application outcome.
         self.assertEqual(self.status(worker["job_id"]), "COMPLETED")
         self.admission.settle(timedelta(0))
         self.assertEqual(self.attempts(), [attempt])
+
+    def test_a_repeated_settlement_is_a_quiet_no_op(self):
+        """
+        The Execute RPC and a status sweep may both settle one outcome (#323): the
+        second write changes nothing and logs no error.
+        """
+        original = RegistryAdmission.completed
+
+        def twice(*args, **kwargs):
+            original(*args, **kwargs)
+            original(*args, **kwargs)
+
+        for func, status in ((self.train, "failed"), (lambda: 42, "succeeded")):
+            with (
+                self.subTest(status=status),
+                mock.patch.object(RegistryAdmission, "completed", autospec=True, side_effect=twice),
+                self.assertLogs("nest.admission", level="DEBUG") as logs,
+            ):
+                self.execute(func)
+                attempt = self.attempts()[-1]
+                self.assertEqual(attempt["status"], status)
+                [execution] = self.sql(
+                    "SELECT status, finished_at FROM executions WHERE execution_id = %s",
+                    attempt["execution_id"],
+                )
+                self.assertEqual(
+                    (execution["status"], execution["finished_at"]),
+                    (status, attempt["finished_at"]),
+                )
+            self.assertEqual([r for r in logs.records if r.levelno >= logging.ERROR], [])
+            self.assertEqual(
+                len([r for r in logs.records if "already settled" in r.getMessage()]), 1
+            )
+
+    def test_a_conflicting_settlement_is_still_an_error(self):
+        original = RegistryAdmission.completed
+        registry = self.registry
+
+        def cancelled_first(service, admission, *args, **kwargs):
+            registry.finish_attempt(admission.attempt.id, "cancelled", slurm_state="CANCELLED")
+            original(service, admission, *args, **kwargs)
+
+        with (
+            mock.patch.object(
+                RegistryAdmission, "completed", autospec=True, side_effect=cancelled_first
+            ),
+            self.assertLogs("nest.admission", level="ERROR") as logs,
+        ):
+            self.execute()
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["status"], "cancelled")
+        self.assertIn("cannot move from cancelled to succeeded", logs.output[0])
 
     def test_returning_function_succeeds(self):
         self.assertEqual(self.execute(), 42)
@@ -578,7 +636,7 @@ class ApplicationOutcomeTests(_Base):
         names = {p.name for p in self.attempt_dir(attempt["execution_id"]).iterdir()}
         self.assertEqual(
             names - {".nest-bootstrap"},
-            {"input.pkl", "outcome.json", "output.pkl", "interconnect.json"},
+            {"input.pkl", "outcome.json", "output.pkl", "interconnect.json", "user.out"},
         )
 
     def test_application_failure_may_be_retried_under_the_same_key(self):
@@ -1269,6 +1327,183 @@ class UnknownOutcomeTests(_Base):
         return code, out.getvalue(), err.getvalue()
 
 
+class AutomaticReconciliationTests(_Base):
+    """`submission_unknown` attempts settled from `sacct` evidence (#314)."""
+
+    ssh_timeout = 1.0
+
+    def setUp(self):
+        super().setUp()
+        # sacct gets the usual timeout; only sbatch is made to hang.
+        self.search = SlurmBackend(dataclasses.replace(self.backend.config, ssh_timeout=10.0))
+
+    def reconciler(self, now=None):
+        return SubmissionReconciler(
+            self.registry,
+            self.search,
+            self.audit,
+            self.platform_id,
+            clock=(lambda: now) if now is not None else (lambda: datetime.now(UTC)),
+        )
+
+    def lost_acknowledgement(self, call=None):
+        """A call whose sbatch ran on the cluster but whose job ID never came back."""
+        self.hpc.hang_ssh("sbatch --parsable", after=True)
+        self.refused(call or (lambda: self.submit(x_nest_idempotency_key="run-1")))
+        self.hpc.wait_for_hung_command()
+        (self.hpc.state / "ssh-fault.json").unlink()
+        [attempt] = self.attempts()
+        self.assertEqual(
+            (attempt["status"], attempt["error_kind"]), ("unknown", "submission_unknown")
+        )
+        return attempt
+
+    def reconciled_events(self):
+        return self.audit.events(event="execution.reconciled")
+
+    def test_the_one_tagged_job_is_recorded_and_audited(self):
+        attempt = self.lost_acknowledgement()
+        [job] = self.sbatch_calls()
+        [execution] = self.sql("SELECT execution_id FROM executions")
+        tag = f"nest-attempt:{execution['execution_id']}:1"
+        self.assertIn(f"--comment={tag}", job["flags"])
+        [settled] = self.reconciler().run()
+        self.assertEqual((settled.status, settled.slurm_job_id), ("submitted", job["job_id"]))
+        [row] = self.attempts()
+        self.assertEqual((row["status"], row["slurm_job_id"]), ("submitted", job["job_id"]))
+        self.assertIn(f"sacct job {job['job_id']}", row["error_message"])
+        [event] = self.reconciled_events()
+        self.assertEqual((event.interface, event.project_id), ("controller", self.project))
+        self.assertEqual(event.resource_id, str(attempt["id"]))
+        self.assertEqual(event.details["via"], "automatic")
+        self.assertEqual(event.details["matched_by"], "comment")
+        # Idempotent: nothing more to do, and the replay returns the job unsubmitted.
+        self.assertEqual(self.reconciler().run(), [])
+        self.assertEqual(len(self.reconciled_events()), 1)
+        self.assertEqual(self.submit(x_nest_idempotency_key="run-1").job_id, job["job_id"])
+        self.assertEqual(len(self.sbatch_calls()), 1)
+        searches = [c for c in self.hpc.calls("sacct") if "--user=nestop" in c["argv"]]
+        self.assertTrue(searches and all("-X" in c["argv"] for c in searches))
+
+    def test_an_id_only_in_the_worker_arguments_is_found(self):
+        attempt = self.lost_acknowledgement(self.execute)
+        [job] = self.sbatch_calls()
+        # As a Controller before #314 submitted it: no --comment, ids in the arguments.
+        self.hpc.hide_accounting(job["job_id"])
+        legacy = " ".join(
+            ["sbatch", "--parsable", "--account=proj", "--partition=dev", job["script"]]
+            + [arg for arg in job["args"] if arg]
+        )
+        submitted = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+        self.hpc.add_accounting_record(job["job_id"] + 50, legacy, submitted=submitted)
+        [settled] = self.reconciler().run()
+        self.assertEqual(settled.slurm_job_id, job["job_id"] + 50)
+        [event] = self.reconciled_events()
+        self.assertEqual(event.details["matched_by"], "arguments")
+        self.assertEqual(event.resource_id, str(attempt["id"]))
+
+    def test_no_job_is_never_recorded_not_submitted(self):
+        self.hpc.hang_ssh("sbatch --parsable", after=False)
+        self.refused(self.execute)
+        (self.hpc.state / "ssh-fault.json").unlink()
+        self.assertEqual(self.sbatch_calls(), [])
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["error_kind"], "submission_unknown")
+        started = attempt["sbatch_started_at"]
+        # Even with a later unrelated job recorded and a day gone by, absence is no
+        # proof: the attempt stays unknown, its retry refused, until an operator acts.
+        later = (started + timedelta(minutes=30)).astimezone(UTC)
+        self.hpc.add_accounting_record(
+            9000, "sbatch --parsable other.sbatch", submitted=later.strftime("%Y-%m-%dT%H:%M:%S")
+        )
+        self.assertEqual(self.reconciler(started + timedelta(days=1)).run(), [])
+        [row] = self.attempts()
+        self.assertEqual((row["status"], row["error_kind"]), ("unknown", "submission_unknown"))
+        self.assertEqual(self.reconciled_events(), [])
+
+    def test_a_job_that_reaches_accounting_late_is_found_later(self):
+        self.lost_acknowledgement()
+        [job] = self.sbatch_calls()
+        # slurmdbd has not recorded it yet: nothing is decided.
+        self.hpc.hide_accounting(job["job_id"])
+        self.assertEqual(self.reconciler().run(), [])
+        self.assertEqual(self.attempts()[0]["status"], "unknown")
+        self.hpc.hide_accounting(job["job_id"], hidden=False)
+        [settled] = self.reconciler().run()
+        self.assertEqual(settled.slurm_job_id, job["job_id"])
+
+    def test_batch_arguments_never_reach_the_audit_or_the_attempt(self):
+        canary = "nest-canary-batch-argument-7f3a"
+        self.hpc.hang_ssh("sbatch --parsable", after=True)
+        self.refused(
+            lambda: self.stub.SubmitJob(
+                execution_pb2.SubmitJobRequest(
+                    workdir=self.batch_dir(), script="hello.sbatch", script_args=[canary]
+                ),
+                timeout=60,
+                metadata=self.metadata(x_nest_idempotency_key="secret"),
+            )
+        )
+        self.hpc.wait_for_hung_command()
+        (self.hpc.state / "ssh-fault.json").unlink()
+        [settled] = self.reconciler().run()
+        self.assertEqual(settled.status, "submitted")
+        [event] = self.reconciled_events()
+        self.assertNotIn(canary, json.dumps(event.details))
+        self.assertFalse({"submit_line", "job_comment"} & event.details.keys())
+        self.assertNotIn(canary, self.attempts()[0]["error_message"])
+
+    def test_several_matching_jobs_leave_the_attempt_unknown(self):
+        attempt = self.lost_acknowledgement()
+        [job] = self.sbatch_calls()
+        tag = next(f[10:] for f in job["flags"] if f.startswith("--comment="))
+        submitted = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+        self.hpc.add_accounting_record(
+            job["job_id"] + 1,
+            f"sbatch --parsable --account=proj --comment={tag} {job['script']}",
+            submitted=submitted,
+        )
+        with self.assertLogs("nest.submission_reconcile", "WARNING") as logs:
+            self.assertEqual(self.reconciler().run(), [])
+        self.assertIn("reason=multiple_matches", logs.output[0])
+        [row] = self.attempts()
+        self.assertEqual((row["id"], row["status"]), (attempt["id"], "unknown"))
+        self.assertEqual(self.reconciled_events(), [])
+
+    def test_sacct_unavailable_leaves_the_attempt_unknown(self):
+        self.lost_acknowledgement()
+        self.hpc.fail_sacct_search()
+        with self.assertLogs("nest.submission_reconcile", "WARNING") as logs:
+            self.assertEqual(self.reconciler().run(), [])
+        self.assertIn("reason=sacct_unavailable", logs.output[0])
+        self.assertEqual(self.attempts()[0]["status"], "unknown")
+        self.assertEqual(self.reconciled_events(), [])
+
+    def test_an_operator_reconciliation_first_wins(self):
+        attempt = self.lost_acknowledgement()
+        reconciler = self.reconciler()
+        original = self.registry.reconcile
+
+        def operator_first(attempt_id, **kwargs):
+            original(attempt_id, evidence="operator", not_submitted=True)
+            return original(attempt_id, **kwargs)
+
+        with mock.patch.object(self.registry, "reconcile", side_effect=operator_first):
+            self.assertEqual(reconciler.run(), [])
+        [row] = self.attempts()
+        self.assertEqual(
+            (row["id"], row["error_kind"]), (attempt["id"], "reconciled_not_submitted")
+        )
+        self.assertEqual(self.reconciled_events(), [])
+
+    def test_the_recovery_sweep_runs_the_reconciler(self):
+        self.lost_acknowledgement()
+        RecoverySweeper(
+            self.admission, timedelta(hours=1), 300, reconciler=self.reconciler()
+        ).sweep()
+        self.assertEqual(self.attempts()[0]["status"], "submitted")
+
+
 class ConcurrencyAndRecoveryTests(_Base):
     def test_duplicate_requests_submit_once(self):
         first = self.submit(x_nest_idempotency_key="dup")
@@ -1349,6 +1584,57 @@ class ConcurrencyAndRecoveryTests(_Base):
         )
         self.assertEqual(retry.code(), grpc.StatusCode.ABORTED)
         self.assertEqual(self.sbatch_calls(), [])
+
+    def test_the_sweep_settles_abandoned_admissions_and_audits_each_once(self):
+        # Registered, then admission stopped before any attempt (#349).
+        stale, _ = self.registry.register(
+            self.project, self.member, "batch", {}, idempotency_key="gone"
+        )
+        fresh, _ = self.registry.register(self.project, self.member, "batch", {})
+        self.sql(
+            "UPDATE executions SET updated_at = now() - interval '25 hours' "
+            "WHERE execution_id = %s",
+            stale.execution_id,
+        )
+        sweeper = RecoverySweeper(
+            self.admission, timedelta(hours=1), interval=3600, abandon_after=timedelta(hours=24)
+        )
+        sweeper.sweep()
+        sweeper.sweep()
+        rows = {
+            row["execution_id"]: row
+            for row in self.sql(
+                "SELECT execution_id, status, error_kind, finished_at FROM executions"
+            )
+        }
+        settled = rows[stale.execution_id]
+        self.assertEqual(
+            (settled["status"], settled["error_kind"]), ("failed", "admission_abandoned")
+        )
+        self.assertIsNotNone(settled["finished_at"])
+        self.assertEqual(
+            (rows[fresh.execution_id]["status"], rows[fresh.execution_id]["error_kind"]),
+            ("pending", None),
+        )
+        [event] = self.audit.events(event="execution.settled")
+        self.assertEqual(
+            (event.outcome, event.reason, event.resource_type, event.resource_id),
+            ("succeeded", "admission_abandoned", "execution", stale.execution_id),
+        )
+        self.assertEqual(event.project_id, self.project)
+        self.assertEqual(event.details["grace_seconds"], 86400)
+        self.assertEqual(self.sbatch_calls(), [])
+        # Without abandon_after, the sweep leaves pending executions alone.
+        self.sql(
+            "UPDATE executions SET updated_at = now() - interval '25 hours' "
+            "WHERE execution_id = %s",
+            fresh.execution_id,
+        )
+        RecoverySweeper(self.admission, timedelta(hours=1), interval=3600).sweep()
+        [row] = self.sql(
+            "SELECT status FROM executions WHERE execution_id = %s", fresh.execution_id
+        )
+        self.assertEqual(row["status"], "pending")
 
 
 class AuthorizationTests(_Base):

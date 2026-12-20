@@ -6,12 +6,13 @@ Project routes, for the Project's Owners and Admins through a browser session
 
 | Method | Route | Does |
 | --- | --- | --- |
-| `GET` | `/api/projects/<id>/ci-access` | The deployment's state, the Project's requests, its Platforms |
+| `GET` | `/api/projects/<id>/ci-access` | The deployment's state, the Project's requests, Platforms and service principals |
 | `POST` | `/api/projects/<id>/ci-access/lookup` | GitHub's numeric IDs for `{"repository"}`, and the `gh api` command |
 | `POST` | `/api/projects/<id>/ci-access/requests` | Request CI access (pending: grants nothing) |
 | `GET` | `/api/projects/<id>/ci-access/requests/<rid>` | One request; once approved, its workflow, exchanges and Executions |
 | `POST` | `/api/projects/<id>/ci-access/requests/<rid>/withdraw` | Withdraw a pending request |
 | `POST` | `/api/projects/<id>/ci-access/requests/<rid>/revoke` | Revoke an approved one and its service principal |
+| `POST` | `/api/projects/<id>/ci-access/principals/<spid>/limits` | Set `{"max_active_sessions", "reason"?}` of a principal acting only in this Project |
 
 Platform administration routes under `/api/admin`, for active `platform_admin`s:
 
@@ -52,7 +53,12 @@ from ..db.ci_access import (
     CIAccessRequest,
     CIAccessStateError,
 )
-from ..db.service_principals import TRUSTED_EVENTS, ServicePrincipalError
+from ..db.service_principals import (
+    TRUSTED_EVENTS,
+    ProjectPrincipal,
+    ServicePrincipalError,
+    ServicePrincipalNotFoundError,
+)
 from .ci_access import ci_workflow
 
 if TYPE_CHECKING:
@@ -68,6 +74,7 @@ _PROJECT_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("ci-access", "requests", "{rid}"): ("GET",),
     ("ci-access", "requests", "{rid}", "withdraw"): ("POST",),
     ("ci-access", "requests", "{rid}", "revoke"): ("POST",),
+    ("ci-access", "principals", "{rid}", "limits"): ("POST",),
 }
 
 ADMIN_CI_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
@@ -159,6 +166,17 @@ def request_json(
     return answer
 
 
+def _principal_json(held: ProjectPrincipal) -> dict[str, object]:
+    return {
+        "id": str(held.principal.id),
+        "name": held.principal.name,
+        "description": held.principal.description,
+        "repository": held.repository,
+        "max_active_sessions": held.principal.max_active_sessions,
+        "shared": held.shared,
+    }
+
+
 def _exchange_json(row: dict[str, Any]) -> dict[str, object]:
     return {
         "id": str(row["id"]),
@@ -197,7 +215,7 @@ def _refused(handler: _Handler, run) -> None:
         )
     except GitHubIdMismatchError as exc:
         handler._json(HTTPStatus.CONFLICT, {"error": "github_id_mismatch", "message": str(exc)})
-    except CIAccessNotFoundError:
+    except CIAccessNotFoundError, ServicePrincipalNotFoundError:
         handler._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
     except CIAccessStateError as exc:
         handler._json(
@@ -264,6 +282,8 @@ def project_ci_access_api(
                         )
                         for r in view.requests
                     ],
+                    "service_principals": [_principal_json(p) for p in view.principals],
+                    "session_limit_max": settings.session_limit_max,
                 },
             )
         elif shape == ("ci-access", "lookup"):
@@ -313,6 +333,12 @@ def project_ci_access_api(
                     "executions": [_execution_json(e) for e in executions],
                 },
             )
+        elif shape == ("ci-access", "principals", "{rid}", "limits"):
+            assert rid is not None
+            held = service.set_session_limit(
+                who, pid, rid, body.get("max_active_sessions"), _reason(body)
+            )
+            handler._json(HTTPStatus.OK, _principal_json(held))
         elif shape[-1] == "withdraw":
             assert rid is not None
             changed = service.withdraw(who, pid, rid)

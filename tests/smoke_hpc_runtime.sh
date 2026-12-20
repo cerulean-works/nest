@@ -4,7 +4,9 @@
 # Builds the image, checks Git, uv, Python, SSH and the CA bundle inside it, then
 # runs tests/hpc_runtime_flow.sh in a fresh container: a frozen project with a PyPI
 # dependency and a commit-pinned public GitHub dependency builds from empty caches
-# through scripts/environment-smoke.sbatch and is imported by scripts/worker.sbatch.
+# through scripts/environment-smoke.sbatch and is imported by scripts/worker.sbatch,
+# which runs from a worker bundle (scripts/build-worker-bundle.sh) staged under
+# releases/, with no Nest checkout.
 # Also confirms that an image without Git, like the original runtime, fails with
 # the build script's diagnostic. Needs Docker and access to PyPI and github.com.
 # Real Slurm and Apptainer are not exercised; see docs/source/runtime-image.md.
@@ -27,6 +29,21 @@ else
     docker build "${extra[@]}" --target hpc-runtime --tag "$image" .
 fi
 
+# Triton builds a small CPython extension with the image's C compiler at run time
+# (torch.compile, FlashAttention kernels); build and import one the same way.
+cc_check='
+set -eu
+dir=$(mktemp -d)
+trap "rm -rf \"\$dir\"" EXIT
+printf "%s\n" "#include <Python.h>" \
+    "static struct PyModuleDef m = {PyModuleDef_HEAD_INIT, \"nest_cc_check\", NULL, -1, NULL};" \
+    "PyMODINIT_FUNC PyInit_nest_cc_check(void) { return PyModule_Create(&m); }" > "$dir/m.c"
+include=$(python -c "import sysconfig; print(sysconfig.get_paths()[\"include\"])")
+suffix=$(python -c "import sysconfig; print(sysconfig.get_config_var(\"EXT_SUFFIX\"))")
+cc -O1 -shared -fPIC -I"$include" "$dir/m.c" -o "$dir/nest_cc_check$suffix"
+cd "$dir" && python -c "import nest_cc_check" && echo "C compiler: builds and loads a CPython extension"
+'
+
 echo "=== Tools in $image ==="
 docker run --rm "$image" sh -c '
     set -eu
@@ -34,8 +51,10 @@ docker run --rm "$image" sh -c '
     uv --version
     python --version
     ssh -V
+    cc --version | head -n 1
     test -s /etc/ssl/certs/ca-certificates.crt
 '
+docker run --rm "$image" sh -c "$cc_check"
 
 echo "=== Frozen Git dependency flow in a fresh container ==="
 docker run --rm --volume "$PWD:/repo:ro" "$image" bash /repo/tests/hpc_runtime_flow.sh /repo

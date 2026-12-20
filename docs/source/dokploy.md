@@ -141,9 +141,12 @@ passed through.
 The Tailscale policy, tags, sharing and verification steps are the same as for the
 file-based shared deployment: follow
 [Share a Controller over Tailscale](tailscale-shared) from *Sharing eligibility and
-quarantine* onwards, using `-f compose.dokploy.yaml` in its commands. The reviewed
-`docker/tailscale-serve/serve.json` from the checkout is used unless you set
-`NEST_TAILSCALE_SERVE_CONFIG` to a replacement JSON document. Use single quotes,
+quarantine* onwards, using `-f compose.dokploy.yaml` in its commands. The sidecar writes the
+reviewed default, the content of `docker/tailscale-serve/serve.json`, unless you set
+`NEST_TAILSCALE_SERVE_CONFIG` to a replacement JSON document. It never reads the
+file from the checkout: no service in `compose.dokploy.yaml` bind-mounts a path
+from it (see
+[A gRPC service sees no scripts after a redeploy](deployment-recovery#a-grpc-service-sees-no-scripts-after-a-redeploy)). Use single quotes,
 so Compose leaves `${TS_CERT_DOMAIN}` for the sidecar to expand.
 
 ## Change a setting such as Provider approval
@@ -184,7 +187,7 @@ redeploy at all. See
 | --- | --- | --- | --- | --- |
 | Database password | `NEST_DATABASE_PASSWORD` | `NEST_DATABASE_PASSWORD_FILE` | Controller, `migrate`; PostgreSQL as a Compose secret file | None. libpq receives it as a keyword, never inside the URL. |
 | Database CA, client certificate, client key | `NEST_DATABASE_SSLROOTCERT_DATA`, `_SSLCERT_DATA`, `_SSLKEY_DATA` | `NEST_DATABASE_SSLROOTCERT`, `_SSLCERT`, `_SSLKEY` | Controller, `migrate` | `/tmp/nest-db-tls-*/` (`0700`, files `0600`), rewritten each start. |
-| `local-db` server certificate and key | `NEST_POSTGRES_TLS_CERT`, `NEST_POSTGRES_TLS_KEY` | None | PostgreSQL, as root-only (`0400`) Compose config files | `/run/nest-postgres-tls/` tmpfs (`0700`, key `0600` for `postgres`), rewritten each start. See [Verify the database connection with TLS](database-tls). |
+| `local-db` server certificate and key | `NEST_POSTGRES_TLS_CERT`, `NEST_POSTGRES_TLS_KEY` | None | PostgreSQL, as root-owned Compose config files | `/run/nest-postgres-tls/` tmpfs (`0700`, key `0600` for `postgres`), rewritten each start. See [Verify the database connection with TLS](database-tls). |
 | Google client secret | `NEST_GOOGLE_CLIENT_SECRET` | `NEST_GOOGLE_CLIENT_SECRET_FILE` | Controller | None. |
 | SMTP password, SMTP CA | `NEST_SMTP_PASSWORD`, `NEST_SMTP_CA` | `NEST_SMTP_PASSWORD_FILE`, `NEST_SMTP_CA_FILE` | Controller | None. |
 | gRPC TLS certificate and key | `NEST_TLS_CERT`, `NEST_TLS_KEY` | `NEST_TLS_CERT_FILE`, `NEST_TLS_KEY_FILE` | Controller | None. gRPC reads the PEM bytes directly. |

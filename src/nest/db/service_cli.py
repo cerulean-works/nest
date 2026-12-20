@@ -5,6 +5,8 @@
     nest-db service-principal show   PRINCIPAL
     nest-db service-principal create NAME [--description TEXT]
                               [--max-active-sessions N] [--max-exchanges-per-hour N]
+    nest-db service-principal set-limits PRINCIPAL
+                              [--max-active-sessions N] [--max-exchanges-per-hour N]
     nest-db service-principal trust  PRINCIPAL --audience AUD --repository OWNER/NAME
                               --repository-id N --repository-owner-id N
                               --ref REF [--ref REF ...] --workflow PATH [--workflow PATH ...]
@@ -62,6 +64,23 @@ def add_parser(commands, change: argparse.ArgumentParser) -> None:
     create.add_argument("--description")
     create.add_argument("--max-active-sessions", type=int, default=4)
     create.add_argument("--max-exchanges-per-hour", type=int, default=60)
+    limits = actions.add_parser(
+        "set-limits",
+        parents=[change],
+        help="change an active principal's session and exchange quotas",
+        description=(
+            "Changes an active principal's quotas in place, from its next token exchange. "
+            "A lower limit ends no live service session. Recorded in the security audit "
+            "log as service_principal.limits_changed."
+        ),
+    )
+    limits.add_argument("principal", metavar="PRINCIPAL")
+    limits.add_argument(
+        "--max-active-sessions", type=int, help="unexpired, unrevoked sessions (1 to 100)"
+    )
+    limits.add_argument(
+        "--max-exchanges-per-hour", type=int, help="token exchanges in any hour (1 to 10000)"
+    )
     trust = actions.add_parser(
         "trust", parents=[change], help="trust a GitHub Actions workflow, by exact values"
     )
@@ -170,6 +189,15 @@ def run(database: Database, args: argparse.Namespace) -> int:
                 store.create_principal(
                     args.name,
                     description=args.description,
+                    max_active_sessions=args.max_active_sessions,
+                    max_exchanges_per_hour=args.max_exchanges_per_hour,
+                    **audit,
+                )
+            )
+        elif args.action == "set-limits":
+            _print_principal(
+                store.set_limits(
+                    args.principal,
                     max_active_sessions=args.max_active_sessions,
                     max_exchanges_per_hour=args.max_exchanges_per_hour,
                     **audit,

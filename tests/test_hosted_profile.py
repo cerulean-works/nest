@@ -35,6 +35,10 @@ from nest.config import (
     HOSTED_CONTROLLER_ALIASES,
     HOSTED_GRPC_ADDRESS,
     HOSTED_PROFILE_DEFAULT,
+    MAIN_AUTH_URL,
+    MAIN_GRPC_ADDRESS,
+    MAIN_TAILNET_ADDRESS,
+    PUBLIC_GATEWAY_DEADLINE_MAX,
     PUBLIC_GATEWAY_IDLE_TIMEOUT,
     ConfigError,
     is_hosted_controller,
@@ -156,8 +160,84 @@ class HostedSettingsTests(HostedCase):
         for value in ("5", "301"):
             with self.subTest(value=value), self.assertRaisesRegex(ConfigError, "KEEPALIVE"):
                 load_client_config({"NEST_CONTROLLER_KEEPALIVE": value})
+        self.assertEqual(load_client_config({}).keepalive_timeout, 10.0)
+        for value, expected in (("5", 5.0), ("60", 60.0), ("12.5", 12.5)):
+            config = load_client_config({"NEST_CONTROLLER_KEEPALIVE_TIMEOUT": value})
+            self.assertEqual(config.keepalive_timeout, expected)
+        for value in ("0", "4.9", "61", "-1", "inf", "nan", "soon"):
+            with (
+                self.subTest(timeout=value),
+                self.assertRaisesRegex(ConfigError, "NEST_CONTROLLER_KEEPALIVE_TIMEOUT"),
+            ):
+                load_client_config({"NEST_CONTROLLER_KEEPALIVE_TIMEOUT": value})
         with self.assertRaisesRegex(ConfigError, "NEST_PREFERENCES_FILE must be an absolute"):
             load_client_config({"NEST_PREFERENCES_FILE": "prefs.json"})
+
+    def test_rpc_timeout_is_capped_for_every_public_gateway(self):
+        # The gateway ends every call at grpc_timeout_header_max, even with time left,
+        # so a longer NEST_RPC_TIMEOUT is refused wherever the SDK knows it is in use.
+        cap = PUBLIC_GATEWAY_DEADLINE_MAX
+        longer = str(cap + 1)
+        staging = "staging.example.org:443"
+        gateways = {
+            "hosted default": {},
+            "hosted profile": {"NEST_PROFILE": "hosted"},
+            "hosted gateway by address": {
+                "NEST_CONTROLLER_ADDRESS": HOSTED_GRPC_ADDRESS,
+                "NEST_CONTROLLER_TLS": "true",
+            },
+            "Main's gateway": {
+                "NEST_CONTROLLER_ADDRESS": MAIN_GRPC_ADDRESS,
+                "NEST_CONTROLLER_TLS": "true",
+                "NEST_AUTH_URL": MAIN_AUTH_URL,
+            },
+            "Main's gateway, no session": {
+                "NEST_CONTROLLER_ADDRESS": MAIN_GRPC_ADDRESS.upper(),
+                "NEST_CONTROLLER_TLS": "true",
+            },
+            "hosted staging gateway": {
+                "NEST_CONTROLLER_ADDRESS": staging,
+                "NEST_CONTROLLER_TLS": "true",
+                "NEST_AUTH_URL": HOSTED_AUTH_URL,
+                "NEST_HOSTED_SESSION_ADDRESS": staging,
+            },
+        }
+        for name, environ in gateways.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    load_client_config({**environ, "NEST_RPC_TIMEOUT": str(cap)}).rpc_timeout,
+                    cap,
+                )
+                with self.assertRaisesRegex(
+                    ConfigError,
+                    rf"NEST_RPC_TIMEOUT must be at most {cap:g} seconds with .*public gateway"
+                    rf".*\(got {cap + 1:g}\)",
+                ):
+                    load_client_config({**environ, "NEST_RPC_TIMEOUT": longer})
+        # Only the hosted default points at the local Controller's opt-out.
+        with self.assertRaisesRegex(ConfigError, "set NEST_PROFILE=local"):
+            load_client_config({"NEST_RPC_TIMEOUT": longer})
+        with self.assertRaises(ConfigError) as refused:
+            load_client_config({"NEST_PROFILE": "hosted", "NEST_RPC_TIMEOUT": longer})
+        self.assertNotIn("NEST_PROFILE=local", str(refused.exception))
+        # Direct connections are not capped: a Tailnet name reaches its Controller
+        # without the gateway, and the SDK cannot know what is behind other addresses.
+        direct = {
+            "Main's Tailnet name": {
+                "NEST_CONTROLLER_ADDRESS": MAIN_TAILNET_ADDRESS,
+                "NEST_CONTROLLER_TLS": "false",
+                "NEST_AUTH_URL": MAIN_AUTH_URL,
+            },
+            "custom": {
+                "NEST_CONTROLLER_ADDRESS": "controller.example.org:50051",
+                "NEST_CONTROLLER_TLS": "true",
+            },
+            "loopback": {"NEST_PROFILE": "local"},
+        }
+        for name, environ in direct.items():
+            with self.subTest(name):
+                config = load_client_config({**environ, "NEST_RPC_TIMEOUT": "3600"})
+                self.assertEqual(config.rpc_timeout, 3600)
 
     def test_activated_default_keeps_explicit_and_local_choices(self):
         self.assertTrue(HOSTED_PROFILE_DEFAULT)
@@ -236,14 +316,100 @@ class HostedSettingsTests(HostedCase):
         with self.assertRaisesRegex(ConfigError, "run `nest login` again"):
             load_client_config({"NEST_AUTH_URL": "https://auth.nest.cerulean.works"})
 
-    def test_channel_never_retries_and_keeps_alive_only_when_asked(self):
+    def test_channel_never_retries_and_keeps_alive_through_the_gateway(self):
         local = load_client_config({"NEST_PROFILE": "local"})
         self.assertEqual(channel_options(local), [("grpc.enable_retries", 0)])
+        expected = {
+            "grpc.enable_retries": 0,
+            "grpc.keepalive_time_ms": 30_000,
+            "grpc.keepalive_timeout_ms": 10_000,
+            "grpc.http2.ping_timeout_ms": 10_000,
+            # The gateway's Envoy answers PINGs with no call open.
+            "grpc.keepalive_permit_without_calls": 1,
+            "grpc.http2.max_pings_without_data": 0,
+        }
+        for env in (
+            {},
+            {"NEST_PROFILE": "hosted"},
+            # Main's public gateway, named as a custom Controller.
+            {
+                "NEST_CONTROLLER_ADDRESS": "grpc.main.nest.cerulean.works:443",
+                "NEST_CONTROLLER_TLS": "true",
+            },
+        ):
+            with self.subTest(env=env):
+                self.assertEqual(dict(channel_options(load_client_config(env))), expected)
+        # Operators can tune or switch off the keepalive.
+        tuned = dict(
+            channel_options(
+                load_client_config(
+                    {"NEST_CONTROLLER_KEEPALIVE": "60", "NEST_CONTROLLER_KEEPALIVE_TIMEOUT": "20"}
+                )
+            )
+        )
+        self.assertEqual(tuned["grpc.keepalive_time_ms"], 60_000)
+        self.assertEqual(tuned["grpc.keepalive_timeout_ms"], 20_000)
+        self.assertEqual(tuned["grpc.http2.ping_timeout_ms"], 20_000)
+        off = load_client_config({"NEST_CONTROLLER_KEEPALIVE": "0"})
+        self.assertEqual(channel_options(off), [("grpc.enable_retries", 0)])
+        self.assertFalse(off.keepalive_without_calls)
+        # A Controller reached directly gets none unless asked, and then only
+        # during a call (the Controller refuses PINGs without one).
+        tailnet = {
+            "NEST_CONTROLLER_ADDRESS": "nest-controller.tail8e5ba1.ts.net:50051",
+            "NEST_CONTROLLER_TLS": "false",
+        }
+        self.assertEqual(channel_options(load_client_config(tailnet)), [("grpc.enable_retries", 0)])
+        direct = dict(
+            channel_options(load_client_config({**tailnet, "NEST_CONTROLLER_KEEPALIVE": "30"}))
+        )
+        self.assertEqual(direct["grpc.keepalive_permit_without_calls"], 0)
         hosted = dict(channel_options(load_client_config({})))
-        self.assertEqual(hosted["grpc.enable_retries"], 0)
-        self.assertEqual(hosted["grpc.keepalive_time_ms"], 30_000)
-        self.assertEqual(hosted["grpc.keepalive_permit_without_calls"], 0)
         self.assertNotIn("grpc.ssl_target_name_override", hosted)
+
+    def test_a_session_binding_does_not_make_an_address_a_gateway(self):
+        # NEST_HOSTED_SESSION_ADDRESS says where the hosted session may go, not
+        # that Envoy answers PINGs there: a Tailnet name bound to its own origin is
+        # a Controller reached directly, and a staging gateway the SDK does not
+        # know is treated the same way.
+        bound = (
+            {
+                "NEST_CONTROLLER_ADDRESS": MAIN_TAILNET_ADDRESS,
+                "NEST_CONTROLLER_TLS": "false",
+                "NEST_AUTH_URL": MAIN_AUTH_URL,
+                "NEST_HOSTED_SESSION_ADDRESS": MAIN_TAILNET_ADDRESS,
+            },
+            {
+                "NEST_CONTROLLER_ADDRESS": "grpc.staging.example:443",
+                "NEST_CONTROLLER_TLS": "true",
+                "NEST_AUTH_URL": HOSTED_AUTH_URL,
+                "NEST_HOSTED_SESSION_ADDRESS": "grpc.staging.example:443",
+            },
+        )
+        for env in bound:
+            with self.subTest(env=env):
+                config = load_client_config(env)
+                self.assertEqual(config.keepalive, 0)
+                self.assertFalse(config.keepalive_without_calls)
+                self.assertEqual(channel_options(config), [("grpc.enable_retries", 0)])
+                # Opting in PINGs only during a call.
+                opted = dict(
+                    channel_options(load_client_config({**env, "NEST_CONTROLLER_KEEPALIVE": "30"}))
+                )
+                self.assertEqual(opted["grpc.keepalive_time_ms"], 30_000)
+                self.assertEqual(opted["grpc.keepalive_permit_without_calls"], 0)
+        # Every hosted Tailnet name stays direct, whatever else is set.
+        for alias in HOSTED_CONTROLLER_ALIASES:
+            with self.subTest(alias=alias):
+                config = load_client_config(
+                    {"NEST_CONTROLLER_ADDRESS": alias, "NEST_CONTROLLER_TLS": "false"}
+                )
+                self.assertFalse(config.keepalive_without_calls)
+        # The gateway's own deadline cap still applies to the bound staging gateway.
+        with self.assertRaisesRegex(ConfigError, "NEST_RPC_TIMEOUT must be at most"):
+            load_client_config(
+                {**bound[1], "NEST_RPC_TIMEOUT": str(PUBLIC_GATEWAY_DEADLINE_MAX + 1)}
+            )
 
 
 class HostedTransportTests(HostedCase):

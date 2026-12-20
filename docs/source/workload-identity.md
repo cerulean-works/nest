@@ -161,6 +161,7 @@ trust policy and grant, through the same code, in one transaction. See
 | `GetExecution`, `GetExecutionResult`, `GetExecutionLog` | Its own Executions, with `run.read`. Each allowed log read is recorded. |
 | `CancelExecution` | Its own Executions, with `run.cancel`. |
 | `ListExecutions` | Its own Executions in the `x-nest-project-id` Project on this Platform, with `run.read`. |
+| `GetProjectLimits` | The limits of the `x-nest-project-id` Project on this Platform and its live use, with `run.read`. The use is the Project's total, every owner's Runs included; no Run or owner is named. See [Read the limits and current use](admission-limits#read-the-limits-and-current-use). |
 | `ListEligibleProjects` | Projects where it holds `run.submit` on this Platform, the Provider accepts the Project and a mapped Mode A account resolves. The role is `service`. |
 | `GetCapabilities` | The Controller's request features, with no grant needed. The SDK asks before it sends `time` or `nodes`. It reveals nothing about Projects or Platforms. |
 | `SubmitJob`, `GetJobStatus`, `CancelJob` | `PERMISSION_DENIED`, `noninteractive_auth_unavailable`, whatever is granted. |
@@ -177,7 +178,7 @@ cached.
 | `project.read` | Project | Read the Project's name and the principal's grants. |
 | `platform.read` | Project and Platform | Recorded; shown with the grant. |
 | `run.submit` | Project and Platform | Submit Executions in the Project on that Platform. |
-| `run.read` | Project and Platform | Read the status and result of the principal's own Executions there, and list them. |
+| `run.read` | Project and Platform | Read the status and result of the principal's own Executions there, and list them; read the Project's limits and total use. |
 | `run.cancel` | Project and Platform | Cancel the principal's own Executions there. |
 
 ## Run CI Executions on Slurm
@@ -191,7 +192,7 @@ these differences:
   "recorded only", so a grant may predate this feature. Review the grants first (see
   [Upgrade and rollback](#upgrade-and-rollback)). While it is off, `Execute`,
   `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `GetExecutionLog`, `CancelExecution`,
-  `ListEligibleProjects`, `ListExecutions` and `GetCapabilities` all refuse a service session with `PERMISSION_DENIED`
+  `ListEligibleProjects`, `ListExecutions`, `GetProjectLimits` and `GetCapabilities` all refuse a service session with `PERMISSION_DENIED`
   and `noninteractive_auth_unavailable`, recorded in the audit log, and
   `hpc_authority` in `/api/workload/projects` is `false`. Every supported Compose
   file forwards it as `disabled` unless the deployment's environment sets it, and
@@ -226,7 +227,8 @@ these differences:
   submissions (`run.submit`, `execution.admit`) and cancellations (`run.cancel`,
   `execution.cancel`) are recorded, as is every refusal, including refused reads
   (`run.read`), and every allowed log read (`GetExecutionLog`, `run.read` with
-  `read: logs`). Allowed reads of an Execution's state or result
+  `read: output`). The whole worker job log (`stream: worker`) is for Platform
+  administrators, which a service principal never is (`platform_admin_required`). Allowed reads of an Execution's state or result
   (`GetExecution`, `GetExecutionResult`) are not, as for a User's.
 - **Admission limits count per principal.** The per-owner limits
   (`NEST_LIMIT_ACTIVE_PER_USER` and the per-minute submission limit) count each principal's
@@ -313,8 +315,35 @@ nest-db service-principal prune                         # forget expired token u
 Revocation is final and nothing is deleted. Revoking a trust policy revokes the
 sessions it issued. Revoking a principal revokes its policies, grants and sessions
 in the same transaction. Principals, policies and grants are immutable apart from
-revocation, so to change one, revoke it and create another. The database itself
-refuses changes that don't name an operator.
+revocation and a principal's two quotas, so to change anything else, revoke it and
+create another. The database itself refuses changes that don't name an operator.
+
+### Change a principal's quotas
+
+A principal's quotas can be changed in place, for example when several workflow
+runs of one repository overlap and the fifth is refused with `HTTP 429
+session_quota`:
+
+```bash
+nest-db service-principal set-limits nest-ci --max-active-sessions 8 \
+    --operator ops --reason "pull request runs overlap with pushes and the watcher"
+nest-db service-principal set-limits nest-ci --max-exchanges-per-hour 120 \
+    --operator ops --reason "hourly watcher plus CI"
+```
+
+`--max-active-sessions` is 1 to 100 and `--max-exchanges-per-hour` 1 to 10000; give
+either or both. The change applies from the principal's next token exchange. A
+lower limit ends no live session: sessions already issued run until they expire
+or are revoked, and new exchanges are refused until the count drops below the
+limit. A revoked principal's quotas can't change. Each change is recorded in the
+security audit log as `service_principal.limits_changed`, with the old and new
+values. A session quota bounds concurrent CI sessions only; what those sessions
+may run on Slurm is still bounded by the Project's usage limits and the Platform's
+ceilings.
+
+A Project's Owners and Admins can also change `max_active_sessions`, up to
+`NEST_SERVICE_SESSION_LIMIT_MAX`, in the Console for a principal that acts only in
+their Project (see [Session limit](ci-access-approval#session-limit)).
 
 The security audit log records each principal, policy and grant change
 (`service_principal.*`, `workload_policy.*`, `service_grant.*`), each session
@@ -322,7 +351,7 @@ issued and revoked (`service_session.*`), each refused exchange of a token from 
 trusted repository (`workload.exchange`, with the failed checks by name), each
 refused request of a service session, each allowed submission, cancellation and
 Project listing or read, and each allowed Execution log read (`run.read` with
-`read: logs`). Allowed state and result reads (`GetExecution`,
+`read: output`). Allowed state and result reads (`GetExecution`,
 `GetExecutionResult`) aren't recorded, as for Users. These records leave `actor_user_id`
 empty, because no User acted. They name the service session in `session_id` and
 the principal in `details`. Tokens and claim values are never recorded. A
@@ -335,6 +364,13 @@ repository of their own, so such tokens must not be able to fill the database.
 `nest-db upgrade` applies `0020_service_principals`. It only adds tables, changes
 no existing row, and creates no principal, so nothing changes until an operator
 creates one and sets `NEST_WORKLOAD_OIDC_AUDIENCE`.
+
+`0029_service_principal_limits` lets an operator change a principal's
+`max_active_sessions` and `max_exchanges_per_hour` with `nest-db service-principal
+set-limits`; every other column stays immutable. It changes no row. Once it is
+applied, the previous version refuses to start, so deploy the new version right
+after the upgrade; rolling back means restoring the backup taken before it, as
+for [0028](database#0028-slurm-account-partitions).
 
 `0026_service_principal_executions` lets an Execution, its
 reservation and a cancellation name a service principal instead of a User, with

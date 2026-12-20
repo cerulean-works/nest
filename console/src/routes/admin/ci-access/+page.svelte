@@ -1,27 +1,35 @@
 <script lang="ts">
+	import { Button, EmptyState, Properties, Property, StateMark } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { ApiError, q } from '#lib/api.ts';
 	import { CAPABILITIES, EVENTS, MISSING, statusOf, type CIRequest } from '#lib/ci.ts';
 	import { adminChange } from '#lib/components/admin/admin.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
-	import DataTable, { type Column } from '#lib/components/DataTable.svelte';
+	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Callout from '#lib/components/project/Callout.svelte';
-	import Status from '#lib/components/Status.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
+	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { day, when } from '#lib/messages.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
 	const list = $derived(data.list);
 
-	const COLUMNS: Column[] = [
-		{ id: 'request', label: 'Request', fill: true },
-		{ id: 'project', label: 'Project', from: 'sm' },
-		{ id: 'status', label: 'Status' },
-		{ id: 'created', label: 'Requested', align: 'end', from: 'md' },
-		{ id: 'actions', label: 'Actions', quiet: true, align: 'end' }
-	];
+	const columns = $derived<Column<CIRequest>[]>([
+		{ id: 'request', label: 'Request', minWidth: 150, cell: requestCell },
+		{ id: 'project', label: 'Project', from: 'sm', cell: projectCell },
+		// Every request in the queue waits for approval: only the whole list says each one's state.
+		...(data.status === 'all'
+			? [{ id: 'status', label: 'Status', width: 160, cell: statusCell }]
+			: []),
+		{
+			id: 'created',
+			label: 'Requested',
+			align: 'end',
+			from: 'md',
+			format: (r) => day(r.created_at)
+		},
+		{ id: 'actions', label: '', align: 'end', minWidth: 120, cell: actionsCell }
+	]);
 
 	let acting = $state<CIRequest | null>(null);
 	let approveOpen = $state(false);
@@ -49,110 +57,109 @@
 	}
 </script>
 
+{#snippet requestCell(r: CIRequest)}
+	<span class="min-w-0 truncate" data-cell-hint>
+		<span class="font-medium">{r.repository}</span>
+		<span class="text-muted-foreground">
+			{r.ref} · {r.workflow} · {r.capabilities.join(', ')}{r.platform_name
+				? ` on ${r.platform_name}`
+				: ''}
+		</span>
+	</span>
+{/snippet}
+
+{#snippet projectCell(r: CIRequest)}
+	<span class="min-w-0 truncate" data-cell-hint>
+		<a
+			class="text-link underline-offset-4 hover:underline"
+			href={resolve('/admin/projects/[id]', { id: r.project_id })}>{r.project_name}</a
+		>
+		<span class="text-muted-foreground">by {r.requested_by?.name ?? 'a former member'}</span>
+	</span>
+{/snippet}
+
+{#snippet statusCell(r: CIRequest)}
+	{@const s = statusOf(r)}
+	<StateMark state={s.tone} label={s.text} />
+{/snippet}
+
+{#snippet actionsCell(r: CIRequest)}
+	{#if r.status === 'pending'}
+		<Button
+			size="xs"
+			variant="ghost"
+			disabled={!list?.enabled}
+			aria-label="Review and approve CI access for {r.repository}"
+			onclick={() => {
+				acting = r;
+				approveOpen = true;
+			}}>Approve</Button
+		>
+		<Button
+			size="xs"
+			variant="ghost"
+			class="text-destructive"
+			aria-label="Reject CI access for {r.repository}"
+			onclick={() => {
+				acting = r;
+				rejectOpen = true;
+			}}>Reject</Button
+		>
+	{:else if r.status === 'approved'}
+		<Button
+			size="xs"
+			variant="ghost"
+			class="text-destructive"
+			aria-label="Revoke CI access for {r.repository}"
+			onclick={() => {
+				acting = r;
+				revokeOpen = true;
+			}}>Revoke</Button
+		>
+	{/if}
+{/snippet}
+
 {#if list}
-	<Page title="CI access">
-		{#snippet actions()}
-			<div class="flex gap-1 text-[13px]">
-				<Button
-					size="sm"
-					variant={data.status === 'pending' ? 'secondary' : 'ghost'}
-					href={resolve('/admin/ci-access')}
-					aria-current={data.status === 'pending' ? 'page' : undefined}>Pending</Button
-				>
-				<Button
-					size="sm"
-					variant={data.status === 'all' ? 'secondary' : 'ghost'}
-					href={`${resolve('/admin/ci-access')}?status=all`}
-					aria-current={data.status === 'all' ? 'page' : undefined}>All</Button
-				>
-			</div>
+	<Page title="CI access" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
+		{#snippet toolbar()}
+			<Button
+				size="bar"
+				variant={data.status === 'pending' ? 'quiet-on' : 'quiet'}
+				href={resolve('/admin/ci-access')}
+				aria-current={data.status === 'pending' ? 'page' : undefined}>Pending</Button
+			>
+			<Button
+				size="bar"
+				variant={data.status === 'all' ? 'quiet-on' : 'quiet'}
+				href={`${resolve('/admin/ci-access')}?status=all`}
+				aria-current={data.status === 'all' ? 'page' : undefined}>All</Button
+			>
 		{/snippet}
 
-		<div class="mb-6 grid max-w-[44rem] gap-2 text-[13px] text-muted-foreground">
-			<p>
-				Project Owners and Admins ask to let a GitHub Actions workflow run work in their Project.
-				Approving creates its service principal, trust policy and grant in one step, exactly as
-				<code>nest-db service-principal</code> would. Revoking ends it at its next request.
-			</p>
-		</div>
+		<p class="mb-4 max-w-2xl text-body text-muted-foreground">
+			Project Owners and Admins ask to let a GitHub Actions workflow run work in their Project.
+			Approving creates its service principal, trust policy and grant in one step, exactly as
+			<code class="font-mono text-small">nest-db service-principal</code> would. Revoking ends it at its
+			next request.
+		</p>
 		{#if !list.enabled}
-			<div class="mb-6 max-w-[44rem]">
-				<Callout tone="warn">
-					CI access isn’t enabled on this Nest: {list.missing.map((m) => MISSING[m]).join(' and ')}
-					{list.missing.length > 1 ? 'are' : 'is'} off, so nothing can be approved. Rejecting and revoking
-					still work.
-				</Callout>
-			</div>
+			<Notice tone="warn" class="mb-4 max-w-2xl">
+				CI access isn’t enabled on this Nest: {list.missing.map((m) => MISSING[m]).join(' and ')}
+				{list.missing.length > 1 ? 'are' : 'is'} off, so nothing can be approved. Rejecting and revoking
+				still work.
+			</Notice>
 		{/if}
 
-		<DataTable
-			label="CI access requests"
-			columns={COLUMNS}
-			rows={list.requests}
-			key={(r: CIRequest) => r.id}
-		>
-			{#snippet cell(r: CIRequest, col: string)}
-				{@const s = statusOf(r)}
-				{#if col === 'request'}
-					<span class="font-medium">{r.repository}</span>
-					<span class="block text-xs text-muted-foreground"
-						>{r.ref} · {r.workflow} · {r.capabilities.join(', ')}{r.platform_name
-							? ` on ${r.platform_name}`
-							: ''}</span
-					>
-				{:else if col === 'project'}
-					<a
-						class="relative z-10 text-link underline-offset-3 hover:underline"
-						href={resolve('/admin/projects/[id]', { id: r.project_id })}>{r.project_name}</a
-					>
-					<span class="block text-xs text-muted-foreground"
-						>by {r.requested_by?.name ?? 'a former member'}</span
-					>
-				{:else if col === 'status'}
-					<Status tone={s.tone}>{s.text}</Status>
-				{:else if col === 'created'}
-					{day(r.created_at)}
-				{:else if r.status === 'pending'}
-					<span class="inline-flex gap-1">
-						<Button
-							size="xs"
-							variant="ghost"
-							class="relative z-10"
-							disabled={!list.enabled}
-							aria-label="Review and approve CI access for {r.repository}"
-							onclick={() => {
-								acting = r;
-								approveOpen = true;
-							}}>Approve</Button
-						>
-						<Button
-							size="xs"
-							variant="ghost"
-							class="relative z-10 text-destructive"
-							aria-label="Reject CI access for {r.repository}"
-							onclick={() => {
-								acting = r;
-								rejectOpen = true;
-							}}>Reject</Button
-						>
-					</span>
-				{:else if r.status === 'approved'}
-					<Button
-						size="xs"
-						variant="ghost"
-						class="relative z-10 text-destructive"
-						aria-label="Revoke CI access for {r.repository}"
-						onclick={() => {
-							acting = r;
-							revokeOpen = true;
-						}}>Revoke</Button
-					>
-				{/if}
-			{/snippet}
+		<Table label="CI access requests" {columns} rows={list.requests} key={(r) => r.id}>
 			{#snippet empty()}
-				{data.status === 'pending' ? 'No requests are waiting.' : 'No CI access requests yet.'}
+				<EmptyState
+					title={data.status === 'pending'
+						? 'No requests are waiting'
+						: 'No CI access requests yet'}
+					class="py-4"
+				/>
 			{/snippet}
-		</DataTable>
+		</Table>
 	</Page>
 
 	{#if acting}
@@ -164,33 +171,27 @@
 			reason="Approved CI access request"
 			run={(reason) => decide('approve', reason, `CI access approved for ${acting!.repository}.`)}
 		>
-			<dl class="grid grid-cols-[8rem_1fr] gap-x-3 gap-y-1.5 text-[13px]">
-				<dt class="text-muted-foreground">Project</dt>
-				<dd>{acting.project_name}</dd>
-				<dt class="text-muted-foreground">Requested by</dt>
-				<dd>{acting.requested_by?.name ?? 'a former member'}, {when(acting.created_at)}</dd>
-				<dt class="text-muted-foreground">Repository</dt>
-				<dd>
+			<Properties label="Request">
+				<Property label="Project" value={acting.project_name} />
+				<Property label="Requested by">
+					{acting.requested_by?.name ?? 'a former member'}, {when(acting.created_at)}
+				</Property>
+				<Property label="Repository">
 					{acting.repository}
-					<span class="block text-xs text-muted-foreground"
-						>ID {acting.repository_id}, owner ID {acting.repository_owner_id}</span
-					>
-				</dd>
-				<dt class="text-muted-foreground">Branch or tag</dt>
-				<dd class="font-mono text-[12.5px] break-all">{acting.ref}</dd>
-				<dt class="text-muted-foreground">Workflow</dt>
-				<dd class="font-mono text-[12.5px] break-all">{acting.workflow}</dd>
-				<dt class="text-muted-foreground">Events</dt>
-				<dd>{acting.events.map((e) => EVENTS[e] ?? e).join(', ')}</dd>
-				<dt class="text-muted-foreground">Capabilities</dt>
-				<dd>{acting.capabilities.map((c) => CAPABILITIES[c] ?? c).join(', ')}</dd>
-				<dt class="text-muted-foreground">Platform</dt>
-				<dd>{acting.platform_name ?? 'None (Project only)'}</dd>
-				{#if acting.note}
-					<dt class="text-muted-foreground">Note</dt>
-					<dd>“{acting.note}”</dd>
-				{/if}
-			</dl>
+					<span class="w-full text-small text-muted-foreground">
+						ID {acting.repository_id}, owner ID {acting.repository_owner_id}
+					</span>
+				</Property>
+				<Property label="Branch or tag" mono><span class="break-all">{acting.ref}</span></Property>
+				<Property label="Workflow" mono><span class="break-all">{acting.workflow}</span></Property>
+				<Property label="Events" value={acting.events.map((e) => EVENTS[e] ?? e).join(', ')} />
+				<Property
+					label="Capabilities"
+					value={acting.capabilities.map((c) => CAPABILITIES[c] ?? c).join(', ')}
+				/>
+				<Property label="Platform" value={acting.platform_name ?? 'None (Project only)'} />
+				{#if acting.note}<Property label="Note" value={`“${acting.note}”`} />{/if}
+			</Properties>
 		</ActionDialog>
 		<ActionDialog
 			bind:open={rejectOpen}

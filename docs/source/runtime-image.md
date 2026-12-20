@@ -22,6 +22,7 @@ the Controller image and built from the same base and uv:
 | CA certificates | Debian `ca-certificates` | Git verifies HTTPS servers |
 | OpenSSH client | Debian `openssh-client` | `ssh://` Git URLs |
 | InfiniBand verbs | Debian `rdma-core`, `libibverbs1`, `ibverbs-providers`, `librdmacm1` | NCCL and MPI in [distributed calls](multinode) use the HCAs Apptainer binds from `/dev/infiniband`; without them NCCL falls back to TCP |
+| C compiler | Debian `gcc`, `libc6-dev` | Triton builds a small CPython extension with `cc` the first time a process runs a `torch.compile` or Triton kernel (FlashAttention 3 and 4 included); uv also needs it to build a source distribution that has no wheel |
 
 An image without the verbs libraries still runs distributed calls, over TCP
 sockets. On NCHC Nano4 (Apptainer 1.4.3, unprivileged, the SIF mounted with
@@ -31,10 +32,17 @@ visible in the container, but an older image had no `libibverbs.so.1` or
 should list the node's `mlx5_*` devices.
 
 An image without Git can install PyPI-only lockfiles but fails on a cold cache as
-soon as `uv.lock` pins a Git source, such as
+soon as `uv.lock` pins a Git source other than Nest, such as
 `six @ git+https://github.com/benjaminp/six@<commit>`. uv then reports
 `Git executable not found`. The build script detects this case before
 running uv; see [Diagnostics](#diagnostics).
+
+An image without a C compiler runs ordinary PyTorch code, but a call that reaches
+Triton's compiler fails inside the worker with `Failed to find C compiler. Please
+specify via CC environment variable`, and an environment whose `uv.lock` needs a
+package built from source fails its build. Images built from the `hpc-runtime`
+target since `gcc` was added carry `cc`; an older SIF keeps failing until the
+operator rolls out a new one (see [Roll out](#roll-out-without-disrupting-jobs)).
 
 ## Published images
 
@@ -82,7 +90,7 @@ kept 30 days) and the same fields to the run summary. It is produced by
 | `platform`, `platform_manifest` | `linux/amd64` and its per-platform manifest digest |
 | `source.commit`, `source.run` | The commit (also the `org.opencontainers.image.revision` label) and the workflow run |
 | `base_images` | The digests `python:3.14-slim-bookworm` and `ghcr.io/astral-sh/uv:0.13.1` were pinned to for this build |
-| `tools`, `debian_packages` | Python, uv, Git and OpenSSH versions and the Debian package versions, read from inside the image |
+| `tools`, `debian_packages` | Python, uv, Git, OpenSSH and C compiler versions and the Debian package versions, read from inside the image |
 | `compatibility` | The Nest version and the SHA-256 of `Dockerfile`, `worker.sbatch`, `environment-smoke.sbatch` and `apptainer-smoke.sbatch` at that commit |
 | `attestations` | Whether the image carries an SBOM (SPDX) and SLSA provenance; the build fails without both |
 
@@ -240,18 +248,25 @@ before it replaces the deployed image. On the login node:
 apptainer exec --cleanenv images/uv-python314.sif.new git --version
 apptainer exec --cleanenv images/uv-python314.sif.new uv --version
 apptainer exec --cleanenv images/uv-python314.sif.new python --version
+apptainer exec --cleanenv images/uv-python314.sif.new cc --version
 ```
 
-Then check it on a compute node, where jobs actually run. Adjust the partition
-and account lines in the script for your cluster:
+Then check it on a compute node, where jobs actually run. Copy
+`scripts/apptainer-smoke.sbatch` from the commit you built to the work directory
+(it is an operator check, not part of the [worker bundle](deploy#worker-bundle)),
+and adjust its partition and account lines for your cluster:
 
 ```bash
-sbatch project/scripts/apptainer-smoke.sbatch "$PWD" "$PWD/images/uv-python314.sif.new"
+sbatch apptainer-smoke.sbatch "$PWD" "$PWD/images/uv-python314.sif.new"
 ```
 
-The job prints the image's SHA-256 and checks Python, uv, Git, the SSH client and
-the CA bundle. To test a Git dependency end to end, stage a project that pins one,
-such as `tests/fixtures/git-dependency`, and call it with `project=` after the
+The worker bundle's Python must match the image's: a bundle built for Python 3.14
+runs only on an image whose interpreter is `python3.14`.
+
+The job prints the image's SHA-256 and checks Python, uv, Git, the SSH client,
+the CA bundle and the C compiler, which must build and import a CPython extension
+module the way Triton does. To test a Git dependency end to end, stage a project that pins one,
+such as `tests/fixtures/git-dependency`, and call a function defined in it after the
 rollout below. Its build log, `env-<job>.out` in the work directory, should show
 `+ six==1.17.0 (from git+https://github.com/benjaminp/six@...)`.
 
@@ -279,7 +294,7 @@ runtime directories are left in place.
    sha256sum uv-python314.sif
    ```
 
-3. Run a call with `project=` from a trusted client. The first call for each
+3. Run a call with [project dependencies](project-dependencies) from a trusted client. The first call for each
    project is a cache miss and takes longer while its environment rebuilds.
 4. To roll back, rename `uv-python314.sif.previous` back to `uv-python314.sif`.
    The old runtime directories are still ready, so calls hit their caches again.
@@ -331,14 +346,28 @@ bypassed:
 ## Diagnostics
 
 The build log `env-<job>.out` is in the HPC work directory. The Controller reports
-`Environment build <job> failed: FAILED` to the caller, and the runtime is never
-marked ready after a failed build. A partial `.venv` is removed.
+`Environment build <job> failed: FAILED` to the caller, followed by the last lines
+of that log (at most 40), and the runtime is never marked ready after a failed
+build. A partial `.venv` is removed. The log belongs to the Controller's HPC
+account, so the excerpt hides the work directory (shown as `<workdir>`), home
+directories (`/home/<user>`), the Slurm accounts and the HPC user (`<hidden>`), and
+masks URL credentials, GitHub tokens, `Authorization` header values, credential
+query parameters (`?token=`, `api_key=`, …) and the secrets the Controller knows
+of. A log path that is a symbolic link, FIFO or directory is never read. The
+excerpt is kept with the build: `nest execution status`, `GetExecution`
+(`EnvironmentBuild.log_tail`) and the Console show it (the Console in colour: the
+stored excerpt keeps ANSI colour sequences, which the SDK, the CLI and gRPC status
+details strip), with the build's failure
+reason, to whoever may read the run's output; others see the build's state. The attempt itself records no Slurm job for a failed build; the
+build job's ID stays with the build.
 
 | Message | Cause | Fix |
 | --- | --- | --- |
 | `uv.lock pins Git dependencies, but … has no git executable` | The deployed SIF predates the `hpc-runtime` target | Build and roll out the image as above |
 | `uv sync failed with exit status N` followed by a Git hint | uv could not fetch a Git dependency: no route, DNS, TLS, or a private repository | Check the error above the hint, then the [supported scope](#git-dependencies-supported-scope) |
 | `uv sync failed with exit status N` with no Git hint | Resolution or download from a package index failed | Read uv's error above it |
+| `Failed to build <package>` and `error: command 'cc' failed` (or `gcc`) above `uv sync failed` | A package in `uv.lock` has no wheel for this platform and the SIF predates the C compiler | Roll out an image built from the current `hpc-runtime` target |
+| `Failed to find C compiler` in a call's traceback (Triton, `torch.compile`) | The SIF predates the C compiler | Roll out an image built from the current `hpc-runtime` target |
 
 uv and Git output is filtered before it reaches the log: credentials embedded in
 URLs (`https://user:secret@host`) and GitHub tokens are replaced with `***`.
@@ -367,15 +396,18 @@ Deploying a new Controller, or new `scripts/*.sbatch` in the work directory, doe
 `hpc-runtime` target keeps an image without Git until the operator replaces the
 file. Symptoms:
 
-- the caller sees `Environment build <job> failed: FAILED`;
-- `env-<job>.out` in the HPC work directory ends with
+- the caller sees `Environment build <job> failed: FAILED`, and the build log's
+  last lines it receives, like `env-<job>.out` in the HPC work directory, end with
   `uv.lock pins Git dependencies, but … has no git executable` and
   `Environment build failed; the runtime was not marked ready.`;
 - `sacct -j <job>` shows the build job exited with status 3, which
   `environment-smoke.sbatch` uses only for this check, before uv runs.
 
 PyPI-only lockfiles keep working with such an image, so the failure appears only
-for Projects that pin a Git source. Confirm it on the login node:
+for Projects that pin a Git source other than Nest: the build never installs Nest
+itself (`nest` or `cerulean-nest`; the worker supplies it), so a Git-pinned Nest
+alone needs no Git.
+The line after the error names the Git dependencies. Confirm it on the login node:
 
 ```bash
 apptainer exec --cleanenv images/uv-python314.sif git --version   # fails: no git

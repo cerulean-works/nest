@@ -9,6 +9,13 @@ export interface Member {
 	role: string;
 	display_name: string | null;
 	created_at: string | null;
+	/** When a platform administrator's support access ends; absent or null otherwise. */
+	support_expires_at?: string | null;
+	/**
+	 * The UTC date (`YYYY-MM-DD`) they were last active; null if never. Sent only to the Project's
+	 * Owner and Admins: absent for everyone else.
+	 */
+	last_active_on?: string | null;
 }
 
 /** A Project as `GET /api/projects/<id>` answers it, with the caller's role. */
@@ -28,6 +35,21 @@ export interface ProjectInvitation {
 	status: string;
 	expires_at: string | null;
 	delivery?: { status: string } | null;
+}
+
+/** What happened to one address of a batch invitation. */
+export interface InviteOutcome {
+	/** Normalized, or as typed when it isn't a valid address. */
+	email: string;
+	status: 'created' | 'already_invited' | 'already_member' | 'invalid' | 'rate_limited';
+	/** For `created`: the link, shown once. */
+	link?: string;
+	emailed?: boolean;
+	invitation?: ProjectInvitation;
+	/** For `already_invited`. */
+	invitation_id?: number;
+	/** For `rate_limited`, in seconds. */
+	retry_after?: number;
 }
 
 export interface InviteLink {
@@ -58,6 +80,9 @@ export interface ProjectEvent {
 	actor_operator: string | null;
 	old_role: string | null;
 	new_role: string | null;
+	reason?: string | null;
+	/** Set when the membership was a platform administrator's support access. */
+	support_expires_at?: string | null;
 }
 
 /** One way to connect, from `GET /api/connect`. */
@@ -75,6 +100,14 @@ export interface Connect {
 	/** The `NEST_AUTH_URL` line; null where the CLI's default already names this Nest. */
 	auth_export: string | null;
 	install: string;
+	/**
+	 * What `install` pins: the release `tag`, the `revision` this Controller was built from, or
+	 * `main` when the build recorded no commit. Optional: an older server always installed `@main`
+	 * (or its tag) and says neither.
+	 */
+	install_ref?: 'tag' | 'revision' | 'main' | string;
+	/** The full commit this Controller was built from, or null when unknown. */
+	build_revision?: string | null;
 	setup: { label: string; command: string }[];
 	profiles: ConnectProfile[];
 	/**
@@ -104,6 +137,22 @@ export interface DirectoryUser {
 	/** Set once the user is deleted: final, and nothing about them is erased. */
 	deleted_at?: string | null;
 	platform_roles: string[];
+	/** Their latest sign-in through any identity; null if they never signed in. */
+	last_sign_in_at?: string | null;
+}
+
+/** `GET /api/admin/users/<id>`: the user, with their sign-ins and live sessions. */
+export interface DirectoryUserDetail extends DirectoryUser {
+	identities?: { issuer: string; created_at: string | null; last_login_at: string | null }[];
+	/** The latest of their sign-ins and session use: only as precise as the last refresh. */
+	last_active_at?: string | null;
+	/** Sessions neither revoked nor expired. No ID, token or hash. */
+	active_sessions?: {
+		kind: 'browser' | 'cli';
+		created_at: string | null;
+		last_used_at: string | null;
+		expires_at: string | null;
+	}[];
 }
 
 /** `GET /api/admin/email`: whether email delivery is on, and nothing secret about it. */
@@ -145,17 +194,26 @@ export interface TestEmail {
 
 /** Why deleting a user is refused now, from `GET /api/admin/users/<id>/deletion-impact`. */
 export type DeletionBlocker =
-	'self_deletion' | 'already_deleted' | 'project_owner' | 'last_org_admin' | 'last_platform_admin';
+	| 'self_deletion'
+	| 'already_deleted'
+	| 'project_owner'
+	| 'last_project_admin'
+	| 'last_org_admin'
+	| 'last_platform_admin';
 
 /** What deleting a user would affect. Counts only: no session, token or credential. */
 export interface DeletionImpact {
 	user: DirectoryUser;
 	owned_projects: { id: string; name: string }[];
+	/** Projects they administer where no other active Owner or Admin would remain. */
+	sole_admin_projects: { id: string; name: string }[];
 	sole_org_admin: string[];
+	sole_org_admin_organizations: { id: string; name: string }[];
 	project_memberships: number;
 	organization_memberships: number;
 	active_executions: number;
 	active_sessions: number;
+	/** Pending email invitations they sent plus live invite links: deletion revokes them. */
 	pending_invitations: number;
 	hpc_bindings: number;
 	blockers: DeletionBlocker[];
@@ -240,6 +298,7 @@ export interface AdminMember {
 	email: string | null;
 	role: string;
 	created_at: string | null;
+	support_expires_at?: string | null;
 }
 
 export interface ProjectAccess {

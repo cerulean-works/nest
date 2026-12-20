@@ -139,6 +139,14 @@ it. Each has its own secret and its own cookie.
 | Lifetime | `NEST_AUTH_ACCESS_TOKEN_TTL`, default 15 minutes | `NEST_AUTH_REFRESH_TTL`, default 24 hours, started again by each refresh |
 | Sent | On every request to Nest | Only to `/auth/session/refresh` and `/auth/session/logout` |
 
+Beside them the server sets `nest_access_exp`, a readable (not `HttpOnly`), `SameSite=Lax`,
+`Path=/` cookie holding only the access token's expiry as Unix seconds, for as long as the
+refresh session. It is no secret and grants nothing, and the server never reads it. The
+Console reads it to refresh shortly before the access token lapses: an expired token's
+cookie is already gone, so asking with it would be a `401` that the browser logs as a
+console error before the refresh. A `401` on a request is still handled by refreshing and
+retrying once; a refresh that itself fails is not hidden.
+
 The whole family ends `NEST_AUTH_SESSION_MAX_LIFETIME` after sign-in (default 7
 days), however often it is refreshed; the User then signs in again. No access token
 outlives its refresh session, and no refresh session outlives its family. See

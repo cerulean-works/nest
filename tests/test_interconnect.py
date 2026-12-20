@@ -332,7 +332,9 @@ def start(monkeypatch, hpc):
 
 
 def _worker(hpc) -> dict:
-    [job] = [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+    [job] = [
+        call for call in hpc.calls("sbatch") if call["script"].endswith("scripts/worker.sbatch")
+    ]
     return job
 
 
@@ -357,7 +359,7 @@ def test_a_supported_fabric_passes_and_the_ranks_run(start, hpc):
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
     assert _train_call().remote() == "4"
     job = _worker(hpc)
-    assert job["args"][7:] == ["distributed", "fail", "60", "default"]
+    assert job["args"][7:] == ["distributed", "fail", "60", "default", hpc.bundle_id]
     report = _report(hpc, job)
     assert report["status"] == interconnect.PASS
     assert [node["node"] for node in report["nodes"]] == [0, 1]
@@ -457,6 +459,7 @@ def test_a_single_process_call_records_skipped(start, hpc):
 def test_a_single_node_call_is_not_checked_and_never_refused(start, hpc):
     # No RDMA device at all, and a script that predates the preflight: a single-node
     # call's ranks never use the fabric, so fail mode neither checks nor refuses it.
+    hpc.use_legacy_checkout()
     script = hpc.base / "project" / "scripts" / "worker.sbatch"
     script.write_text(script.read_text().replace("# nest-worker-interconnect-preflight: 1\n", ""))
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
@@ -513,13 +516,14 @@ def test_off_records_skipped_and_runs_no_probe(start, hpc):
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="off")
     assert _train_call().remote() == "4"
     job = _worker(hpc)
-    assert job["args"][7:] == ["distributed", "off", "60", "default"]
+    assert job["args"][7:] == ["distributed", "off", "60", "default", hpc.bundle_id]
     report = _report(hpc, job)
     assert (report["status"], report["reason"]) == ("SKIPPED", "disabled by the Platform")
     assert len(hpc.calls("srun")) == 1
 
 
 def test_fail_mode_refuses_a_script_without_the_preflight_before_staging(start, hpc):
+    hpc.use_legacy_checkout()
     script = hpc.base / "project" / "scripts" / "worker.sbatch"
     script.write_text(script.read_text().replace("# nest-worker-interconnect-preflight: 1\n", ""))
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")

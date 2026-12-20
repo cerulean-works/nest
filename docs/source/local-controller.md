@@ -34,7 +34,7 @@ Controller receives the hosted session.
 
 The Controller runs calls in a separate subprocess using its own Python
 interpreter. It does not allocate GPUs or prepare a project's uv environment, so
-`project=` is ignored for installation: install the function's dependencies into
+the dependency files a call sends are ignored for installation: install the function's dependencies into
 the Controller environment first.
 
 The job status, submission, and cancellation RPCs still require a configured

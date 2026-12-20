@@ -41,6 +41,8 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
         self.terminal_after = 0
         self.live_state = "RUNNING"
         self.log_requests = []
+        self.streams = []
+        self.legacy = False
         self.refuse = None
 
     def GetExecution(self, request, context):
@@ -54,6 +56,7 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
             context.abort(self.refuse, "Execution not found")
         offset = request.offset if request.HasField("offset") else None
         self.log_requests.append((offset, request.limit))
+        self.streams.append((request.stream, request.rank if request.HasField("rank") else None))
         limit = request.limit or 65536
         start = max(len(self.log) - limit, 0) if offset is None else offset
         data = self.log[start : start + limit]
@@ -68,6 +71,7 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
             slurm_job_id=7,
             state="SUCCEEDED" if terminal else self.live_state,
             terminal=terminal,
+            stream="" if self.legacy else (request.stream or "output"),
         )
 
 
@@ -135,6 +139,44 @@ def test_logs_returns_a_bounded_window_with_a_cursor(controller):
     assert len(controller.log_requests) == 2
 
 
+def test_logs_read_the_output_by_default_and_the_worker_log_on_request(controller, capsys):
+    controller.log = b"printed\n"
+    job = Execution.attach(EXECUTION_ID)
+    assert job.logs().stream == "output"
+    assert job.logs(rank=2).text == "printed\n"
+    assert job.logs(stream="worker").stream == "worker"
+    assert controller.streams == [("output", None), ("output", 2), ("worker", None)]
+    bad: list[dict[str, Any]] = [
+        {"stream": "user.out"},
+        {"stream": "worker", "rank": 0},
+        {"rank": -1},
+        {"rank": 1_000_000},
+    ]
+    for kwargs in bad:
+        with pytest.raises(ValueError):
+            job.logs(**kwargs)
+    assert len(controller.streams) == 3
+    controller.streams.clear()
+    code, out, _ = run(capsys, "logs", EXECUTION_ID, "--worker", "--json")
+    assert (code, json.loads(out)["stream"]) == (0, "worker")
+    assert run(capsys, "logs", EXECUTION_ID, "--rank", "1")[0] == 0
+    code, _, err = run(capsys, "logs", EXECUTION_ID, "--worker", "--rank", "1")
+    assert code == 2 and "--rank" in err
+    assert controller.streams == [("worker", None), ("output", 1)]
+
+
+def test_an_older_controller_is_never_mislabelled(controller):
+    # It ignores stream and rank and answers its only log, the worker job log.
+    controller.log = b"combined\n"
+    controller.legacy = True
+    job = Execution.attach(EXECUTION_ID)
+    assert job.logs().stream == "legacy"
+    with pytest.raises(RuntimeError, match="predates separate logs"):
+        job.logs(stream="worker")
+    with pytest.raises(RuntimeError, match="predates separate logs"):
+        job.logs(rank=1)
+
+
 @pytest.mark.parametrize(
     ("state", "fields", "expected"),
     [
@@ -161,12 +203,54 @@ def test_status_json_and_exit_code_for_ci(controller, capsys, state, fields, exp
     assert payload["outcome"] == fields.get("outcome")
 
 
+def test_status_strips_colour_from_a_failed_builds_log_tail(controller, capsys):
+    """The Controller keeps SGR for the Console (#381); the SDK, CLI and --json give plain text."""
+    coloured = "\x1b[1;31merror\x1b[0m: no solution\n\x1b[2mhint\x1b[22m: relax the pin"
+    controller.states = [
+        status(
+            "FAILED",
+            environment_build=execution_pb2.EnvironmentBuild(
+                source="build", state="failed", slurm_job_id=41, log_tail=coloured
+            ),
+        )
+    ]
+    plain = "error: no solution\nhint: relax the pin"
+    assert Execution.attach(EXECUTION_ID).status().build_log_tail == plain
+    _, out, _ = run(capsys, "status", EXECUTION_ID)
+    assert "\x1b" not in out and "    error: no solution\n    hint: relax the pin" in out
+    _, out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+    assert json.loads(out)["build_log_tail"] == plain
+
+
 def test_status_wait_polls_until_final(controller, capsys):
     controller.states = [status("QUEUED"), status("RUNNING"), status("FAILED", outcome="raised")]
     code, out, _ = run(capsys, "status", EXECUTION_ID, "--wait")
     assert code == cli.EXIT_NOT_SUCCEEDED
     assert f"{EXECUTION_ID}  FAILED" in out
     assert "outcome:    raised" in out
+
+
+def test_status_shows_a_failed_builds_log_tail(controller, capsys):
+    tail = "error: no solution for demo==9\nEnvironment build failed; the runtime was not marked ready."
+    controller.states = [
+        status(
+            "FAILED",
+            error_kind="slurm_job_failed",
+            error_message="Environment build 41 failed: FAILED",
+            environment_build=execution_pb2.EnvironmentBuild(
+                source="build", state="failed", slurm_job_id=41, log_tail=tail
+            ),
+        )
+    ]
+    assert Execution.attach(EXECUTION_ID).status().build_log_tail == tail
+    code, out, _ = run(capsys, "status", EXECUTION_ID)
+    assert code == cli.EXIT_NOT_SUCCEEDED
+    assert "  build log (last lines):\n    error: no solution for demo==9\n" in out
+    code, out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+    assert json.loads(out)["build_log_tail"] == tail
+    controller.states = [status("FAILED", error_kind="x")]
+    code, out, _ = run(capsys, "status", EXECUTION_ID)
+    assert "build log" not in out
 
 
 def test_status_wait_timeout_is_not_a_pass(controller, capsys):

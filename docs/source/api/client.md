@@ -17,6 +17,11 @@ by the exceptions it raises as `execution_id`, and returned by
 
 [[autodoc]] client.last_execution_id
 
+While it waits, a blocking call reports its progress on stderr, as
+`NEST_PROGRESS` chooses (see [Environment variables and defaults](../configuration#client)):
+
+[[autodoc]] progress.Progress
+
 For direct gRPC calls, such as `SubmitJob`, pass the same session and Project
 metadata that `.remote()` sends:
 
@@ -27,6 +32,23 @@ stub.SubmitJob(request, timeout=30, metadata=session_metadata())
 ```
 
 [[autodoc]] client.build_request
+
+[[autodoc]] client.discover_source
+
+[[autodoc]] client.ProjectConflictError
+
+## Usage limits
+
+[Read the limits and current use](../admission-limits#read-the-limits-and-current-use)
+explains the values.
+
+[[autodoc]] usage.project_limits
+
+[[autodoc]] usage.ProjectLimits
+
+[[autodoc]] usage.Limit
+
+[[autodoc]] usage.ResourceUsage
 
 ## Source packaging
 
@@ -40,6 +62,12 @@ Remote calls send the caller's local source project; see
 [[autodoc]] source.SourceRoot
 
 [[autodoc]] source.SourcePackage
+
+[[autodoc]] source.local_packages
+
+[[autodoc]] source.local_import_roots
+
+[[autodoc]] source.unsent_local_packages
 
 [[autodoc]] source.SourcePackagingError
 
@@ -58,6 +86,41 @@ them with `GetCapabilities`. A call with default values makes no extra request.
 [[autodoc]] client.ControllerFeatures
 
 [[autodoc]] client.required_features
+
+## Partition selection
+
+When `@nest.remote` names no partition, each call chooses one as described in
+[Select a Slurm partition](../partitions#where-the-partition-comes-from):
+`NEST_PARTITION`, else the choice `nest partitions use` saved for the Controller's
+Platform, else the Platform's default (nothing sent).
+
+[[autodoc]] partition_selection.resolve_partition
+
+[[autodoc]] partition_selection.PartitionChoice
+
+[[autodoc]] partition_selection.PartitionStore
+
+[[autodoc]] partition_selection.PartitionKey
+
+[[autodoc]] partition_selection.partition_key
+
+[[autodoc]] client.choose_partition
+
+## GPU type selection
+
+When `@nest.remote` names no `gpu_type`, each call chooses one as described in
+[Explicit GPU types](../gpu-types#where-the-gpu-type-comes-from): `NEST_GPU_TYPE`,
+else the choice `nest gpu-types use` saved for the Controller's Platform, else
+none (untyped GPUs, nothing sent). A type is sent only to a Controller that lists
+`gpu_type/v1`.
+
+[[autodoc]] gpu_type_selection.resolve_gpu_type_choice
+
+[[autodoc]] gpu_type_selection.GpuTypeChoice
+
+[[autodoc]] gpu_type_selection.GpuTypeStore
+
+[[autodoc]] client.choose_gpu_type
 
 ## Project selection
 

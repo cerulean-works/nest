@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import UTC, date
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -25,7 +26,9 @@ from .._logging import get_logger
 from ..audit import AuditLog
 from ..db._transaction import as_uuid, audit_context, transaction
 from ..db.connection import Database
+from ..db.identity import IdentityStore
 from ..db.projects import (
+    LIVE_MEMBERSHIP,
     Membership,
     NoAccountForEmailError,
     Project,
@@ -54,7 +57,7 @@ _ROLE_QUERY = (
     "SELECT m.role FROM project_memberships m "
     "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
     "JOIN users u ON u.id = m.user_id AND u.status = 'active' "
-    "WHERE m.project_id = %s AND m.user_id = %s"
+    "WHERE m.project_id = %s AND m.user_id = %s AND " + LIVE_MEMBERSHIP
 )
 
 
@@ -298,8 +301,8 @@ class ProjectService:
             member_role = None
             if member_user_id is not None:
                 row = cursor.execute(
-                    "SELECT role FROM project_memberships WHERE project_id = %s AND user_id = %s "
-                    "FOR UPDATE",
+                    "SELECT role FROM project_memberships m WHERE project_id = %s AND user_id = %s "
+                    f"AND {LIVE_MEMBERSHIP} FOR UPDATE",
                     (pid, member_user_id),
                 ).fetchone()
                 member_role = row["role"] if row else None
@@ -445,6 +448,35 @@ class ProjectService:
     def members(self, principal: Principal, project_id: UUID | str) -> list[Membership]:
         """The Project's members, Owner first."""
         return self.store.members(self._read(principal, project_id, Action.MEMBER_LIST))
+
+    def member_activity(
+        self, principal: Principal, project_id: UUID | str
+    ) -> dict[UUID, date] | None:
+        """
+        The day (UTC) each of the Project's live members was last active (see
+        [`db.IdentityStore.last_active`]), for its Owner and Admins through a
+        browser session. `None` for anyone else, who sees no activity at all: a
+        description for the members listing, not a refusal, so nothing is recorded.
+        Members never seen are absent. Only a date: no session, identity, issuer or
+        audit entry, and nobody outside this Project.
+        """
+        pid = as_uuid(project_id, "project_id")
+        with (
+            self.database.connection() as conn,
+            transaction(self.database, conn, "read members' activity") as cursor,
+        ):
+            role = Authorizer.role_in(cursor, pid, principal.user_id)
+            if not decide(principal, role, Action.MEMBER_ACTIVITY_READ):
+                return None
+            rows = cursor.execute(
+                "SELECT user_id FROM project_memberships m "
+                f"WHERE project_id = %s AND {LIVE_MEMBERSHIP}",
+                (pid,),
+            ).fetchall()
+            seen = IdentityStore(self.database).last_active(
+                [row["user_id"] for row in rows], conn=conn
+            )
+        return {uid: at.astimezone(UTC).date() for uid, at in seen.items()}
 
     def audit_history(
         self,

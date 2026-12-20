@@ -151,10 +151,10 @@ def test_submit_and_submit_with_key_carry_the_memory(monkeypatch):
 def test_field_eleven_carries_the_memory():
     descriptor = execution_pb2.DESCRIPTOR.message_types_by_name["ExecuteRequest"]
     assert descriptor.fields_by_name["memory"].number == 11
-    # 9 is partition (#191); 8 (#166 structured options) and 10 (#192 gpu_type) stay free.
+    # 8 is the structured Slurm options (#166), 9 partition (#191), 10 gpu_type (#192).
+    assert descriptor.fields_by_name["slurm"].number == 8
     assert descriptor.fields_by_name["partition"].number == 9
-    numbers = {f.number for f in descriptor.fields}
-    assert not numbers & {8, 10}
+    assert descriptor.fields_by_name["gpu_type"].number == 10
 
 
 # Shape: precedence and the distributed precondition ----------------------------------
@@ -344,7 +344,9 @@ def start(monkeypatch, hpc):
 
 
 def _workers(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+    return [
+        call for call in hpc.calls("sbatch") if call["script"].endswith("scripts/worker.sbatch")
+    ]
 
 
 def _mem(flags):

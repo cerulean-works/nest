@@ -92,7 +92,10 @@ assert SlurmBackend(config)._run_remote("hostname") == "login-node-fixture"
 print("PASS: SlurmBackend SSH reached the Login Node")
 PY
 
-"${compose[@]}" logs --no-color tailscale | grep -q 'CONNECT login:22'
+# The whole log first: `compose logs | grep -q` fails under pipefail when grep exits
+# at the match and compose logs, still writing, gets SIGPIPE.
+tailscale_log=$("${compose[@]}" logs --no-color tailscale)
+grep -q 'CONNECT login:22' <<<"$tailscale_log"
 
 # Host-key verification stays enforced: an unknown or changed key is refused
 # before authentication. Only disposable copies in the container's tmpfs change.

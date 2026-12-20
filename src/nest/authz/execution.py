@@ -17,7 +17,10 @@ cancelled only by someone the Project policy and the Provider allow:
 | `GetExecutionLog` | `run.read`, each allowed read recorded | the execution's recorded Project |
 | `CancelExecution` | `run.cancel` (own Runs only) | the execution's recorded Project |
 | `ListExecutions` | `run.read` | `x-nest-project-id` metadata |
-| `GetCapabilities` | A session only: it lists the Controller's request features | None |
+| `ListPartitions` | `run.read` | `x-nest-project-id` metadata |
+| `ListGpuTypes` | `run.read` | `x-nest-project-id` metadata |
+| `GetProjectLimits` | `run.read` | `x-nest-project-id` metadata |
+| `GetCapabilities` | A session only: it lists the Controller's request features and served Platform | None |
 
 Every operation that reaches the HPC Platform (a Slurm submission on the
 Controller's legacy path, a status query, a cancellation) also needs the
@@ -41,10 +44,11 @@ authorized by its grants instead of a role (D10):
 | `CancelExecution` | `run.cancel` | executions it submitted, on the served Platform |
 | `ListExecutions` | `run.read` | executions it submitted in `x-nest-project-id`, on the served Platform |
 | `ListEligibleProjects` | `run.submit` | its granted Projects, evaluated without recording |
+| `GetProjectLimits` | `run.read` | `x-nest-project-id` and the served Platform; the Project's totals, every owner's attempts included |
 | `GetCapabilities` | None: the session alone | None |
 
 Every other RPC (`SubmitJob`, `GetJobStatus`, `CancelJob`, `ExecuteDistributed`,
-`SubmitDistributed`, and `Execute` off the Execution Registry) refuses a service session with `PERMISSION_DENIED` and
+`SubmitDistributed`, `ListPartitions`, `ListGpuTypes`, and `Execute` off the Execution Registry) refuses a service session with `PERMISSION_DENIED` and
 `nest-error-kind: noninteractive_auth_unavailable`, recorded in the audit log,
 whatever it was granted.
 
@@ -55,7 +59,7 @@ the cluster are unchanged by anything here.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -63,6 +67,7 @@ from uuid import UUID
 from .._logging import get_logger
 from ..audit import AuditLog
 from ..config import ALL_PROJECTS
+from ..db._transaction import transaction
 from ..db.accounts import SlurmAccountStore
 from ..db.approvals import ProviderApprovalStore
 from ..db.connection import Database
@@ -74,7 +79,7 @@ from .accounts import AccountResolutionError, HPCIdentity, resolve_account
 from .hpc_access import AuthorityRefusedError
 from .platforms import PlatformCatalog
 from .policy import Action, Decision, Principal, Target, decide
-from .service import AccessDeniedError, Authorizer, ProviderAuthority
+from .service import AccessDeniedError, Authorizer, ProviderAuthority, is_platform_admin
 from .workload import ServiceAccess, ServiceCaller, ServiceDeniedError, is_service_token
 
 logger = get_logger("nest.authz.execution")
@@ -137,6 +142,9 @@ SERVICE_RPC_ACTIONS = {
     "SubmitDistributed": "run.submit",
     "GetCapabilities": "run.read",
     "ListExecutions": "run.read",
+    "ListPartitions": "run.read",
+    "ListGpuTypes": "run.read",
+    "GetProjectLimits": "run.read",
 }
 """The audit event recorded when a service principal calls each RPC."""
 
@@ -347,6 +355,7 @@ class ExecutionAccess:
         service_execution: bool = False,
     ):
         self.service_execution = workload and service_execution
+        self.database = database
         self.audit = audit or AuditLog(database)
         self.authorizer = Authorizer(database, providers, self.audit)
         self.platforms = PlatformCatalog(database, self.audit)
@@ -357,6 +366,36 @@ class ExecutionAccess:
         self.services = ServiceAccess(database, self.audit) if workload else None
         self.provider_id = provider_id
         self._log_only = AuditLog(None)
+
+    def require_platform_admin(
+        self, principal: Principal, project_id: UUID, *, execution_id: str, read: str
+    ) -> None:
+        """
+        Refuses a read reserved for Platform administrators, such as an execution's
+        whole worker job log (#287), unless `principal` is an active
+        `platform_admin` now, read from the database. Being one grants nothing
+        else: the caller must also be allowed the execution's output
+        ([`authz.ExecutionAccess.authorize_execution`] with `output`), checked
+        separately. A refusal is `platform_admin_required`, recorded in the security
+        audit log.
+
+        Raises:
+            [`authz.AccessDeniedError`]: `platform_admin_required`.
+            [`errors.DatabaseUnavailableError`]: If the role cannot be read.
+        """
+        with transaction(self.database, None, "read the platform_admin role") as cursor:
+            allowed = is_platform_admin(cursor, principal.user_id)
+        if allowed:
+            return
+        decision = Decision(False, "platform_admin_required")
+        self.authorizer.denied(
+            principal,
+            str(Action.ARTIFACT_READ_SENSITIVE),
+            project_id,
+            decision.reason,
+            {"provider": self.provider_id, "execution_id": execution_id, "read": read},
+        )
+        raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
 
     def require_legacy_authority(
         self, principal: Principal, project_id: UUID, *, execution_id: str
@@ -947,13 +986,53 @@ class ExecutionAccess:
             output=output,
         )
 
-    def authorize_list(self, principal: Principal, project_id: UUID) -> None:
+    def reads_output(self, principal: Principal, record: Mapping[str, Any]) -> bool:
+        """
+        Whether a caller already allowed `run.read` on an execution
+        ([`authz.ExecutionAccess.authorize_execution`]) may also read its output
+        (`artifact.read_sensitive`: an Owner or Admin every execution's, a member
+        only their own, a viewer none), decided from their current role. For
+        withholding a sensitive part of an answer the caller may otherwise see, so
+        a `False` is not recorded as a refusal.
+        """
+        project_id = record.get("project_id")
+        if project_id is None:
+            return False
+        target = Target(
+            run_submitted_by=record.get("submitted_by_user_id"), provider=self.provider_id
+        )
+        with transaction(self.authorizer.database, None, "read a Project role") as cursor:
+            role = self.authorizer.role_in(cursor, project_id, principal.user_id)
+        return bool(decide(principal, role, Action.ARTIFACT_READ_SENSITIVE, target))
+
+    def output_reader(
+        self, principal: Principal, project_id: UUID
+    ) -> Callable[[UUID | None], bool]:
+        """
+        Whether `principal` may read the output of a run of `project_id` submitted
+        by a given User, decided from their current role read once now, as
+        [`authz.ExecutionAccess.reads_output`] decides it run by run: for
+        withholding the sensitive parts of a listing (#338).
+        """
+        with transaction(self.authorizer.database, None, "read a Project role") as cursor:
+            role = self.authorizer.role_in(cursor, project_id, principal.user_id)
+
+        def reads(submitted_by: UUID | None) -> bool:
+            target = Target(run_submitted_by=submitted_by, provider=self.provider_id)
+            return bool(decide(principal, role, Action.ARTIFACT_READ_SENSITIVE, target))
+
+        return reads
+
+    def authorize_list(self, principal: Principal, project_id: UUID, *, read: str = "list") -> None:
         """
         Checks `run.read` on a Project for listing its executions on the served
         Platform (`ListExecutions`): the same role, scope and Platform eligibility
         as reading any one of them with [`authz.ExecutionAccess.authorize_execution`],
         so the list holds exactly the executions the caller could read one by one.
-        Refusals are recorded; an allowed listing is not, as a single read is not.
+        `ListPartitions` uses the same check with `read` `partitions`,
+        `ListGpuTypes` with `gpu_types` and `GetProjectLimits` with `limits`.
+        Refusals are
+        recorded, with `read`; an allowed listing is not, as a single read is not.
 
         Raises:
             [`authz.AccessDeniedError`]: If refused.
@@ -963,20 +1042,23 @@ class ExecutionAccess:
             Action.RUN_READ,
             project_id,
             Target(provider=self.provider_id),
-            details={"provider": self.provider_id, "read": "list"},
+            details={"provider": self.provider_id, "read": read},
         )
         if not decision:
             raise AccessDeniedError(Action.RUN_READ, decision)
         self._require_platform(
-            principal, Action.RUN_READ, project_id, {"read": "list"}, self.platform_id
+            principal, Action.RUN_READ, project_id, {"read": read}, self.platform_id
         )
 
-    def authorize_service_list(self, caller: ServiceCaller, project_id: UUID) -> None:
+    def authorize_service_list(
+        self, caller: ServiceCaller, project_id: UUID, *, read: str = "list"
+    ) -> None:
         """
         Checks a service principal's `run.read` grant on a Project and the served
         Platform for `ListExecutions`, which then lists only the executions it
         submitted, as [`authz.ExecutionAccess.authorize_service_run`] allows it to
-        read them one by one.
+        read them one by one. `GetProjectLimits` uses the same check with `read`
+        `limits`.
 
         Raises:
             [`authz.ServiceDeniedError`]: `not_found` without the grant or a
@@ -990,11 +1072,11 @@ class ExecutionAccess:
                 "denied",
                 project_id=project_id,
                 reason="platform_not_authorized",
-                details={"read": "list"},
+                details={"read": read},
             )
             raise ServiceDeniedError("run.read", "not_found")
         services.require(
-            caller, "run.read", project_id, platform_id=self.platform_id, details={"read": "list"}
+            caller, "run.read", project_id, platform_id=self.platform_id, details={"read": read}
         )
 
     def _authorize_run(

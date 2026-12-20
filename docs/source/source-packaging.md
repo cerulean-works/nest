@@ -61,6 +61,17 @@ every project module your process has loaded. The function runs with the
 extracted project as its working directory, so relative paths to small files in
 the project work.
 
+Local packages that the root's `uv.lock` installs from inside the project
+(workspace members, `editable = "libs/mylib"`, or path/directory dependencies,
+`directory = "mylib"`) are importable too, whether or not your process imported
+them: their import root, `<package>/src` for a src layout or `<package>` otherwise,
+comes before the root on `sys.path`, so a project directory named like its module
+cannot hide the package. They import from the sent source and are not installed:
+they have no entry points or compiled extensions, and their own dependencies are
+only there if the worker environment has them. A local package outside the source
+root, or excluded from the source, is not sent. All these paths are relative to
+the source root.
+
 ## What is sent
 
 In a Git work tree Nest takes the files Git would track (tracked and untracked
@@ -160,7 +171,9 @@ the Controller's own state, so the local executor never does.
   `scripts/worker.sbatch` to declare `# nest-worker-protocol: 4`. On an older
   script the Controller refuses such a call with `WorkerProtocolError`
   (`FAILED_PRECONDITION`) before staging anything; ask the operator to update the
-  Platform's Nest checkout, or pass `source=False`. Calls without source run on
+  Platform's legacy Nest checkout (Controllers with a
+  [worker bundle](deploy#worker-bundle) deliver protocol 4 themselves), or pass
+  `source=False`. Calls without source run on
   older scripts as before.
 - **Older Controllers** would drop the new request field and run the call against
   their own installed code, so the SDK never sends source to one. Before a call
@@ -175,11 +188,12 @@ the Controller's own state, so the local executor never does.
   Controller from an earlier one), pass `@nest.remote(source=False)` until the
   Controller is upgraded; a call without source makes no extra RPC and runs as
   before.
-- **`project=` is unchanged.** It still names the directory whose `pyproject.toml`
-  and `uv.lock` build the remote environment (see
-  [Use project dependencies](project-dependencies)); it does not choose the source
-  sent. It is not deprecated yet: dependency files are not discovered
-  automatically, so `project=` remains the way to install dependencies.
+- **Dependency files come from the same root.** When the source root has a
+  `uv.lock`, its `pyproject.toml` and `uv.lock`, as packaged here, build the remote
+  environment (see [Use project dependencies](project-dependencies)); an excluded
+  or symlinked `uv.lock` is not sent. `source=False` sends neither.
+  `project=` is deprecated: it must name the source root when one is found, and
+  will be removed in a future release.
 
 ## Choose or turn off the source
 

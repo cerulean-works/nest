@@ -45,8 +45,18 @@ def release_tag() -> str:
     return "v" + tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
 
 
+def release_spec() -> str:
+    """The release's requirement: from Git for a tag that predates PyPI
+    (`nest.auth.console.GIT_ONLY_TAGS`), else `cerulean-nest==<version>` from PyPI."""
+    from nest.auth.console import GIT_ONLY_TAGS
+
+    if release_tag() in GIT_ONLY_TAGS:
+        return f"nest @ git+https://github.com/cerulean-works/nest@{release_tag()}"
+    return f"cerulean-nest=={release_tag().removeprefix('v')}"
+
+
 def release_install() -> str:
-    return f'uv add "nest @ git+https://github.com/cerulean-works/nest@{release_tag()}"'
+    return f'uv add "{release_spec()}"'
 
 
 FENCE = re.compile(r"```(\w*)\n(.*?)```", re.DOTALL)
@@ -178,7 +188,7 @@ class QuickstartTests(unittest.TestCase):
         example = (ROOT / "examples" / "hosted_remote.py").read_text()
         self.assertIn("@nest.remote(cpu=1)\ndef compute(x):", example)
         self.assertIn("return x * 2", example)
-        self.assertIn(f"cerulean-works/nest@{release_tag()}", example)
+        self.assertIn(release_spec(), example)
         self.assertNotIn(EARLY_ACCESS_PIN, example)
 
 
@@ -193,17 +203,28 @@ def r5_environment(ca_file: str) -> dict[str, str]:
     return settings
 
 
-def config_after(script: str, inherited: dict[str, str]) -> subprocess.CompletedProcess:
+def config_after(
+    script: str, inherited: dict[str, str], *, config_toml: str | None = None
+) -> subprocess.CompletedProcess:
     """
     Runs the setting lines of a documented shell block in a terminal that already
     has `inherited`, then loads the SDK's client settings as `.remote()` would.
-    Network and `uv run` lines are left out.
+    Network and `uv run` lines are left out, except for their leading `NAME=value`
+    settings and `nest profile use`, which run against `config_toml` as the client
+    configuration file in a fresh `XDG_CONFIG_HOME`.
     """
-    lines = [
-        line
-        for line in script.replace("\\\n", " ").splitlines()
-        if line.strip().startswith(("export ", "unset "))
-    ]
+    lines = []
+    for line in script.replace("\\\n", " ").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line.startswith(("export ", "unset ")):
+            lines.append(line)
+        elif use := re.fullmatch(r"(?:uv run )?nest profile use (\S+)", line):
+            command = (
+                f"from nest.cli import main; raise SystemExit(main(['profile', 'use', '{use[1]}']))"
+            )
+            lines.append(f'"{sys.executable}" -c "{command}" >/dev/null')
+        elif assignments := re.match(r"((?:NEST_\w+=\S+ )+)uv run ", line):
+            lines.append(f"export {assignments[1]}")
     probe = (
         "import json; from nest.config import load_client_config as load; c = load(); "
         "print(json.dumps({'address': c.address, 'tls': c.tls, 'auth_url': c.auth_url, "
@@ -211,14 +232,19 @@ def config_after(script: str, inherited: dict[str, str]) -> subprocess.Completed
     )
     env = {key: value for key, value in os.environ.items() if not key.startswith("NEST_")}
     env.update(inherited)
-    return subprocess.run(
-        ["bash", "-c", "\n".join([*lines, f'exec "{sys.executable}" -c "{probe}"'])],
-        check=False,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    with tempfile.TemporaryDirectory() as home:
+        env["XDG_CONFIG_HOME"] = home
+        if config_toml is not None:
+            Path(home, "nest").mkdir()
+            Path(home, "nest", "config.toml").write_text(config_toml)
+        return subprocess.run(
+            ["bash", "-c", "\n".join([*lines, f'exec "{sys.executable}" -c "{probe}"'])],
+            check=False,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
 
 
 @requires_docs
@@ -348,22 +374,36 @@ class ConnectionSwitchTests(unittest.TestCase):
         self.assertEqual(config["profile"], "custom")
         self.assertEqual(config["auth_url"], HOSTED_AUTH_URL)
 
-    def test_self_hosted_after_r5(self):
-        config = self.load(QUICKSTART, "## Use a self-hosted Nest", self.leftovers)
-        self.assertEqual(config["address"], "controller.example.com:50051")
-        self.assertTrue(config["tls"])
-        self.assertEqual(config["auth_url"], "https://nest.example.com")
-        self.assertIsNone(config["project_id"])
+    def self_hosted(self, inherited: dict[str, str]) -> subprocess.CompletedProcess:
+        text = section(QUICKSTART.read_text(), "## Use a self-hosted Nest")
+        (profile,) = blocks(text, "toml")
+        return config_after("\n".join(blocks(text, "bash")), inherited, config_toml=profile)
 
-    def test_local_flow_after_r5(self):
-        config = self.load(
-            QUICKSTART,
-            "## Local development flow (no session)",
-            {**self.leftovers, "NEST_PROFILE": "hosted"},
-        )
-        self.assertEqual(config["address"], "127.0.0.1:50051")
-        self.assertIsNone(config["auth_url"])
-        self.assertIsNone(config["project_id"])
+    def test_self_hosted_profile_in_any_terminal(self):
+        # #393: a saved profile, not per-shell exports (#374).
+        for inherited in ({}, {"NEST_PROFILE": ""}, {"NEST_PROJECT_ID": ""}):
+            result = self.self_hosted(inherited)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = json.loads(result.stdout)
+            self.assertEqual(config["address"], "controller.example.com:50051")
+            self.assertTrue(config["tls"])
+            self.assertEqual(config["auth_url"], "https://nest.example.com")
+            self.assertIsNone(config["project_id"])
+
+    def test_self_hosted_profile_after_r5_is_refused_by_name(self):
+        # Never mixed with another Nest's leftover Controller or origin.
+        result = self.self_hosted(self.leftovers)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Profile work sets the Controller", result.stderr)
+        for name in ("NEST_CONTROLLER_ADDRESS", "NEST_CONTROLLER_TLS_CA_FILE", "NEST_AUTH_URL"):
+            self.assertIn(name, result.stderr)
+
+    def test_local_flow_in_a_new_terminal(self):
+        for inherited in ({}, {"NEST_PROFILE": "hosted"}):
+            config = self.load(QUICKSTART, "## Local development flow (no session)", inherited)
+            self.assertEqual(config["address"], "127.0.0.1:50051")
+            self.assertIsNone(config["auth_url"])
+            self.assertIsNone(config["project_id"])
 
     def test_local_controller_page_after_r5(self):
         page = (DOCS / "local-controller.md").read_text()
@@ -387,7 +427,7 @@ class ConnectionSwitchTests(unittest.TestCase):
                 with self.subTest(page=page.name, block=script.splitlines()[0]):
                     result = config_after(script, {**self.leftovers, "NEST_PROFILE": "hosted"})
                     self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertGreaterEqual(found, 5)
+        self.assertGreaterEqual(found, 3)  # the Quickstart uses profiles since #393
 
     def test_example_hosted_block_after_the_private_path(self):
         example = (ROOT / "examples" / "hosted_remote.py").read_text()

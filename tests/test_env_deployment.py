@@ -549,6 +549,7 @@ class ChildEnvironmentTests(unittest.TestCase):
         env = child_environ(self.ENV)
         self.assertEqual(env, {"PATH": "/usr/bin", "HOME": "/home/nest"})
         self.assertTrue(set(SECRET_SETTINGS) <= set(CHILD_EXCLUDED_SETTINGS))
+        self.assertIn("NEST_CONFIG_TOML", CHILD_EXCLUDED_SETTINGS)
 
     def test_ssh_processes_get_the_reduced_environment(self):
         backend = SlurmBackend(SlurmConfig(ssh_host="hpc", account="physics", ssh_mode="A"))

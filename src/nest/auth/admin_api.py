@@ -10,8 +10,8 @@ session, identity subject, host, port, host key or HPC credential is returned.
 
 | Method | Route | Does |
 | --- | --- | --- |
-| `GET` | `/api/admin/users?limit&after&email&q&deleted` | User directory (`deleted=true`: deleted Users only) |
-| `GET` | `/api/admin/users/<user-id>` | One User, deleted ones included |
+| `GET` | `/api/admin/users?limit&after&email&q&deleted&sort` | User directory (`deleted=true`: deleted Users only; `sort=last_sign_in`: latest sign-in first) |
+| `GET` | `/api/admin/users/<user-id>` | One User, deleted ones included, with their sign-ins, last activity and live sessions |
 | `GET` | `/api/admin/users/<user-id>/projects` | Their live Projects and roles |
 | `POST` | `/api/admin/users/<user-id>/platform-admin/grant`, `/revoke` | Another User's `platform_admin` role |
 | `GET` | `/api/admin/users/<user-id>/role-events?limit` | Their platform role history (platform audit log) |
@@ -20,6 +20,7 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `GET` | `/api/admin/projects?limit&after&include_deleted&q` | Every Project |
 | `POST` | `/api/admin/projects` | Create a Project with an explicit Owner |
 | `GET` | `/api/admin/projects/<id>/access` | Its members, Platform grants, account links and Provider approvals |
+| `POST` | `/api/admin/projects/<id>/support` | Join it yourself as time-limited support access: `{"reason", "role" ("viewer"), "expires_in_hours" (24, at most 168), "elevated"}` |
 | `POST` | `/api/admin/projects/<id>/platforms/grant`, `/revoke` | Platform grant |
 | `POST` | `/api/admin/projects/<id>/accounts/link`, `/unlink` | Slurm account link |
 | `GET` | `/api/admin/platforms` | The Platform catalog |
@@ -53,14 +54,33 @@ CLI), `404 user_not_found`, `409 user_not_active` (granting to a disabled User) 
 `409 last_platform_admin` (no other active administrator would remain).
 
 Deleting a User takes `{"reason": "..."}` and answers `{"changed": bool,
-"revoked_sessions": int, "user": {...}}`; `changed` is `false` when they were already
-deleted. Refusals: `403 forbidden` with `reason` `self_deletion`, `404
-user_not_found`, `409 last_platform_admin`, and `409 deletion_blocked` with `reason`
-`project_owner` (transfer each live Project in `ids` first) or `last_org_admin` (no
-other active `org_admin` in each Organization in `ids`). The deletion impact
-answers the User, `owned_projects`, `sole_org_admin`, counts of
+"revoked_sessions": int, "revoked_invitations": int, "user": {...}}`; `changed` is
+`false` when they were already deleted. It revokes the pending invitations and live
+invite links they issued. Refusals: `403 forbidden` with `reason` `self_deletion`,
+`404 user_not_found`, `409 last_platform_admin`, and `409 deletion_blocked` with
+`reason` `project_owner` (transfer each live Project in `ids` first),
+`last_project_admin` (no other active Owner or Admin in each live Project in `ids`)
+or `last_org_admin` (no other active `org_admin` in each Organization in `ids`). The
+deletion impact answers the User, `owned_projects`, `sole_admin_projects`,
+`sole_org_admin` and `sole_org_admin_organizations`, counts of
 `project_memberships`, `organization_memberships`, `active_executions`,
-`active_sessions`, `pending_invitations` and `hpc_bindings`, and `blockers`.
+`active_sessions`, `pending_invitations` (revoked by the deletion) and
+`hpc_bindings`, and `blockers`.
+
+Joining as support answers `201` with `{"membership": {...}, "notified": int}`: the
+caller's new membership (`role`, `support_expires_at`) and how many of the Project's
+Owner and Admins were emailed. `member` and `admin` need `"elevated": true`.
+Refusals: `403 forbidden` with `reason` `browser_only`, `platform_admin_required` or
+`owner_by_transfer_only` (all recorded in the security audit log), `404 not_found`
+(no such live Project), `409 already_member` and `400 invalid_request`.
+
+Every User answer carries `last_sign_in_at`, their latest sign-in through any
+identity (`null`: never). The single-User read adds `identities` (`issuer`,
+`created_at`, `last_login_at`; never the subject), `last_active_at` (the latest of
+their sign-ins and session use, only as precise as the last session refresh) and
+`active_sessions` (`kind`, `created_at`, `last_used_at`, `expires_at` of each
+session neither revoked nor expired; no ID, token or hash). Their sign-ins are the
+audit log's `session.created` events with them as `target_user_id`.
 
 `changes=true` on the audit log returns changes only: events whose name ends in
 `.list`, `.read`, `.policy` or `.preview` (reads) are left out before `limit`
@@ -80,6 +100,7 @@ serves no Platform.
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -94,6 +115,7 @@ from ..authz import (
     ProjectMember,
     ProjectSummary,
     ProviderPolicy,
+    UserActivity,
     UserMembership,
 )
 from ..authz.email_test import (
@@ -110,7 +132,7 @@ from ..db.approvals import ProviderApproval
 from ..db.bootstrap import AuditEvent
 from ..db.limits import LIMIT_NAMES, PlatformCeiling, ProjectLimit, UsageTotals, max_value
 from ..db.platforms import Platform
-from ..db.projects import Project
+from ..db.projects import SUPPORT_MAX_DURATION, Project
 from .ci_access_api import ADMIN_CI_ROUTES, admin_ci_access_api
 
 if TYPE_CHECKING:
@@ -129,6 +151,7 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("users", "{id}", "delete"): ("POST",),
     ("projects",): ("GET", "POST"),
     ("projects", "{id}", "access"): ("GET",),
+    ("projects", "{id}", "support"): ("POST",),
     ("projects", "{id}", "platforms", "grant"): ("POST",),
     ("projects", "{id}", "platforms", "revoke"): ("POST",),
     ("projects", "{id}", "accounts", "link"): ("POST",),
@@ -192,6 +215,31 @@ def user_json(user: DirectoryUser) -> dict[str, object]:
         "disabled_at": _iso(user.disabled_at),
         "deleted_at": _iso(user.deleted_at),
         "platform_roles": list(user.platform_roles),
+        "last_sign_in_at": _iso(user.last_sign_in_at),
+    }
+
+
+def activity_json(activity: UserActivity) -> dict[str, object]:
+    """A User's sign-ins, last activity and live sessions: no subject, session ID or secret."""
+    return {
+        "identities": [
+            {
+                "issuer": i.issuer,
+                "created_at": _iso(i.created_at),
+                "last_login_at": _iso(i.last_login_at),
+            }
+            for i in activity.identities
+        ],
+        "last_active_at": _iso(activity.last_active_at),
+        "active_sessions": [
+            {
+                "kind": s.kind,
+                "created_at": _iso(s.created_at),
+                "last_used_at": _iso(s.last_used_at),
+                "expires_at": _iso(s.expires_at),
+            }
+            for s in activity.active_sessions
+        ],
     }
 
 
@@ -207,6 +255,13 @@ def impact_json(impact: DeletionImpact) -> dict[str, object]:
         "pending_invitations": impact.pending_invitations,
         "hpc_bindings": impact.hpc_bindings,
         "blockers": list(impact.blockers),
+        "sole_admin_projects": [
+            {"id": str(p.id), "name": p.name} for p in impact.sole_admin_projects
+        ],
+        "sole_org_admin_organizations": [
+            {"id": str(o), "name": name}
+            for o, name in zip(impact.sole_org_admin, impact.sole_org_admin_names, strict=True)
+        ],
     }
 
 
@@ -251,6 +306,7 @@ def member_json(member: ProjectMember) -> dict[str, object]:
         "email": member.email,
         "role": member.role,
         "created_at": _iso(member.created_at),
+        "support_expires_at": _iso(member.support_expires_at),
     }
 
 
@@ -504,10 +560,13 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             email=query("email"),
             search=query("q"),
             deleted=_flag(query("deleted"), "deleted"),
+            sort=query("sort") or "joined",
         )
         handler._json(HTTPStatus.OK, _page(page, "users", user_json))
     elif route == ("users", "{id}"):
-        handler._json(HTTPStatus.OK, user_json(service.get_user(who, parts[1])))
+        user = service.get_user(who, parts[1])
+        activity = service.user_activity(who, parts[1])
+        handler._json(HTTPStatus.OK, {**user_json(user), **activity_json(activity)})
     elif route == ("users", "{id}", "projects"):
         memberships = service.user_memberships(who, parts[1])
         # Each Project as the listing shows it: Owner, members and readiness, batched.
@@ -547,6 +606,7 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             {
                 "changed": deletion.changed,
                 "revoked_sessions": deletion.revoked_sessions,
+                "revoked_invitations": deletion.revoked_invitations,
                 "user": user_json(deletion.user),
             },
         )
@@ -593,6 +653,41 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             "readiness": readiness_json(_readiness(handler, who, found.project.id)),
         }
         handler._json(HTTPStatus.OK, {**access, "policy": policy_json(service.policy)})
+    elif route == ("projects", "{id}", "support"):
+        hours = body.get("expires_in_hours", 24)
+        if isinstance(hours, bool) or not isinstance(hours, int):
+            raise TypeError("expires_in_hours must be a whole number of hours")
+        # Checked before the conversion, which would overflow on a huge integer.
+        if not 1 <= hours <= SUPPORT_MAX_DURATION // timedelta(hours=1):
+            raise ValueError("expires_in_hours must be 1 to 168")
+        role = body.get("role", "viewer")
+        if not isinstance(role, str):
+            raise TypeError("role must be a string")
+        elevated = body.get("elevated", False)
+        if not isinstance(elevated, bool):
+            raise TypeError("elevated must be true or false")
+        joined = service.join_as_support(
+            who,
+            parts[1],
+            reason=_optional_text(body, "reason"),
+            role=role,
+            duration=timedelta(hours=hours),
+            elevated=elevated,
+        )
+        m = joined.membership
+        handler._json(
+            HTTPStatus.CREATED,
+            {
+                "membership": {
+                    "project_id": str(m.project_id),
+                    "user_id": str(m.user_id),
+                    "role": m.role,
+                    "created_at": _iso(m.created_at),
+                    "support_expires_at": _iso(m.support_expires_at),
+                },
+                "notified": joined.notified,
+            },
+        )
     elif route[:3] == ("projects", "{id}", "platforms"):
         change = service.grant_platform if route[3] == "grant" else service.revoke_platform
         changed = change(

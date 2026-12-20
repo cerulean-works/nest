@@ -52,6 +52,21 @@ A job pending for a reason it cannot outwait for `blocked_timeout` seconds raise
 
 [[autodoc]] backends.slurm.new_execution_id
 
+## Worker bundle
+
+With `worker_bundle` set, the backend stages the bundle under
+`worker_workdir/releases/<bundle ID>/` before its first submission and submits
+every job from there (see [Worker bundle](../deploy#worker-bundle)).
+`bundle_status` reports the Platform's copy; `ensure_worker_bundle` stages it.
+
+[[autodoc]] backends.slurm.BundleStatus
+
+[[autodoc]] worker_bundle.WorkerBundle
+
+[[autodoc]] worker_bundle.seal
+
+[[autodoc]] worker_bundle.BundleError
+
 ## Transports and session capabilities
 
 A transport runs the core's commands and advertises, through

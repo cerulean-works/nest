@@ -16,22 +16,24 @@ themselves are in the [Quickstart](quickstart).
 
 | Item | Value |
 | --- | --- |
-| SDK to install | Release `v0.1.0a5` of `cerulean-works/nest` (package version `0.1.0a5`), once it is listed on the [Releases page](https://github.com/cerulean-works/nest/releases), with Python 3.14 and uv |
+| SDK to install | Release `v0.1.0b1` from [PyPI](https://pypi.org/project/cerulean-nest/), once it is listed on the [Releases page](https://github.com/cerulean-works/nest/releases) and the Release Console's *Connect* page shows it, as `cerulean-nest==0.1.0b1`, with Python 3.14 and uv. Until then, release `v0.1.0a5` from Git (package version `0.1.0a5`) |
 | Sign-in and Console | `https://nest.cerulean.works` |
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
 | Connection setting | None: `v0.1.0a5` makes the hosted profile the SDK's default (H09, #90). The Early Access commit `5aeb74a` predates the hosted default and needs `export NEST_PROFILE=hosted` in each terminal |
 
-**Why this release.** `v0.1.0a5` is tagged only after the SDK installed from the
-exact commit it names is checked against the Release deployment running that same
-commit; the [release notes](https://github.com/cerulean-works/nest/releases) record
-that check. It is a check made before the release, not a live one made when you
-read this page. Do not install `v0.1.0a5` until it is listed on the Releases page:
-until then it is only planned, and the install may fail.
+**Why this release.** `v0.1.0a5` was tagged only after the SDK installed from the
+exact commit it names was checked against the Release deployment running that same
+commit. `v0.1.0b1` is tagged from `main` once its required checks pass, and the
+Release deployment moves to it only after it is on PyPI; its live check on Release
+follows that deploy. The [release notes](https://github.com/cerulean-works/nest/releases)
+record each check. They are checks made around the release, not live ones made when
+you read this page.
 
 **Earlier pilot SDK.** Before `v0.1.0a5`, the pilot installed the Early Access
 commit `5aeb74a`, confirmed on the Release deployment on 2026-11-29. It has no
-`.submit()`; replace it with `@v0.1.0a5` as described in
-[Install with uv](installation#install-with-uv).
+`.submit()`; replace it with the current release as described in
+[Install with uv](installation#install-with-uv): `cerulean-nest==0.1.0b1` once it is
+listed on PyPI and the Releases page and the Release Console's *Connect* page shows it, until then `@v0.1.0a5` from Git.
 
 **Why not `@main`.** The development build `@main` moves with every merge and can
 be incompatible with the Release deployment, so it is no substitute.
@@ -99,9 +101,10 @@ isolation is not yet established there.
   with the time of the call and any job ID in the error before retrying. See
   [Infrastructure failures and timeouts](remote-errors#infrastructure-failures-and-timeouts).
 - **A CPU-only call may still reserve a GPU.** `@nest.remote(cpu=1)` hides GPUs
-  from your function, but the platform's default worker script asks Slurm for one
-  GPU per job, so the job normally still holds one. Nest counts it against your
-  Project's GPU limit and the cluster's accounting may charge it. See
+  from your function, but unless the platform has a CPU partition the default
+  worker script asks Slurm for one GPU per job, so the job still holds one. Nest
+  counts it against your Project's GPU limit and the cluster's accounting may
+  charge it. The run's `cpu_only` option shows what it held. See
   [Run functions on GPUs](gpus#limitations).
 - **Limits.** The pilot limits how many calls each User and Project may have in
   flight and how often you may submit; a refusal names the limit and nothing runs.
@@ -223,11 +226,20 @@ so agree on a time with the operator first.
    Tailnet; nothing in this check needs it.
 2. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and follow
    the [Quickstart](quickstart) exactly, with no extra settings and no Project ID.
-3. Check the installed commit:
+3. Check the installed release. It must be the version the Release Console's
+   *Connect* page shows (`NEST_CONSOLE_INSTALL_REF`, which the operator moves with
+   each Release deploy). If
+   PyPI lists `0.1.0b1` but the Connect page still shows `v0.1.0a5`, stay on
+   `v0.1.0a5` until Release moves:
 
    ```bash
-   grep -A2 '^name = "nest"' uv.lock    # must show rev=v0.1.0a5 and the release's commit
+   # 0.1.0b1 from PyPI, once it is listed there:
+   grep -A2 '^name = "cerulean-nest"' uv.lock    # must show version = "0.1.0b1" and registry = "https://pypi.org/simple"
+   # Until then, v0.1.0a5 from Git:
+   grep -A2 '^name = "nest"' uv.lock             # must show version = "0.1.0a5" and rev=v0.1.0a5
    ```
+
+   Exactly one of the two prints an entry.
 
 4. After `uv run nest login`, `uv run nest projects current` ends in
    `(only eligible)` or `(saved)`, never `(NEST_PROJECT_ID)`.
@@ -241,9 +253,11 @@ untested for you.
 
 ## Move from the Early Access commit
 
-If you installed the Early Access commit `5aeb74a` before `v0.1.0a5`, change it in
-`pyproject.toml` to `v0.1.0a5` once the release is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases), as described in
-[Install with uv](installation#install-with-uv), and remove
-`export NEST_PROFILE=hosted` from your shell profile: `v0.1.0a5` uses the hosted
-profile without it.
+If you installed the Early Access commit `5aeb74a` before `v0.1.0a5`, replace it with
+the current release, as described in [Install with uv](installation#install-with-uv).
+Once 0.1.0b1 is listed on PyPI and the
+[Releases page](https://github.com/cerulean-works/nest/releases), and the Release Console's *Connect* page shows it, run `uv remove nest`,
+then `uv add "cerulean-nest==0.1.0b1"`; until then, change it in `pyproject.toml` to
+`v0.1.0a5`. Remove
+`export NEST_PROFILE=hosted` from your shell profile: `v0.1.0a5` and later use the
+hosted profile without it.

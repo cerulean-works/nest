@@ -1,6 +1,6 @@
 [project]
-name = "nest"
-version = "0.1.0a5"
+name = "cerulean-nest"
+version = "0.1.0b1"
 description = "A Python SDK for remote function execution on HPC clusters"
 readme = "README.md"
 license = "Apache-2.0"
@@ -9,24 +9,40 @@ requires-python = ">=3.14"
 dependencies = [
     "cloudpickle>=3.1.2",
     "grpcio>=1.84.0",
+    "packaging>=24.0",
     "protobuf>=7.36.2",
     "psycopg-pool>=3.2",
     "psycopg[binary]>=3.2",
     "pyjwt[crypto]>=2.10",
-    "pytest>=9.2.0",
-    "pytest-cov>=7.1.0",
 ]
 
 [project.scripts]
 nest = "nest.cli:main"
 nest-db = "nest.db.cli:main"
+nest-controller = "nest.controller_cli:main"
+
+[project.urls]
+Homepage = "https://github.com/cerulean-works/nest"
+Repository = "https://github.com/cerulean-works/nest"
+Releases = "https://github.com/cerulean-works/nest/releases"
 
 [build-system]
 requires = ["uv_build>=0.13.0,<0.14.0"]
 build-backend = "uv_build"
 
+[tool.uv.build-backend]
+# The distribution is `cerulean-nest` (`nest` is taken on PyPI); the package it installs is `nest`.
+module-name = "nest"
+
 [dependency-groups]
+# The test runner, kept out of the installed package. The Controller image's own test
+# run (controller-image.yml) installs exactly this group from uv.lock.
+test = [
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+]
 dev = [
+    { include-group = "test" },
     "grpcio-tools>=1.84.0",
     "playwright>=1.65.2",
     "pytest-xdist>=3.8.0",

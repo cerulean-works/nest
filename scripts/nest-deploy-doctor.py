@@ -3,7 +3,8 @@
 Read-only deployment checks and a bounded migrate recovery for `compose.dokploy.yaml`.
 
 Run it on the Docker host as a user who may use the Docker CLI. It needs only Python
-3.9+ and `docker` (and `ip` for the route check); it does not import Nest.
+3.9+ and `docker` (and `ip` for the route check); it does not need Nest, but in a checkout (or with Nest installed) the database_tls
+check reuses `nest.config.load_database_config`, so it reads the URL as the Controller does.
 
     python3 scripts/nest-deploy-doctor.py preflight      --project APP --env-file .env
     python3 scripts/nest-deploy-doctor.py migrate-status --project APP [--logs 40]
@@ -21,7 +22,9 @@ preflight
     Before a deploy that creates or changes `grpc-origin`. Checks that
     `NEST_GRPC_ORIGIN_SUBNET` is a valid IPv4 network that no other Docker network and
     no host route overlaps, that `NEST_GRPC_GATEWAY_ADDRESS` is a usable host address
-    in it, and, with the `public-grpc` profile, that `NEST_GRPC_TRUSTED_PROXIES` is
+    in it, that `NEST_GRPC_ORIGIN_IP_RANGE`, when set, lies inside the subnet, and,
+    with the `public-grpc` profile, that no other container holds the gateway's
+    address, whether Docker could give it to the Controller, that `NEST_GRPC_TRUSTED_PROXIES` is
     exactly the gateway's /32, `NEST_GRPC_ALLOWED_PEERS` admits the gateway and the
     Tailnet bridge, `NEST_GRPC_EDGE_PROXY` is the running edge proxy's /32 or, when it
     is unset, that `NEST_GRPC_EDGE_PROXY_NAME` (default dokploy-traefik) names that
@@ -125,6 +128,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import importlib
 import ipaddress
 import json
 import re
@@ -187,11 +191,20 @@ HPC_SETTINGS = (
     "NEST_DATABASE_URL",
 )
 
+SECRET_SETTINGS = ("NEST_DATABASE_PASSWORD",)
+CONFIG_SOURCE_SETTINGS = ("NEST_CONFIG_FILE", "NEST_CONFIG_TOML")
+
 DATABASE_TLS_SETTINGS = (
     "NEST_DATABASE_TLS_REQUIRED",
     "NEST_DATABASE_SSLMODE",
     "NEST_DATABASE_SSLROOTCERT",
     "NEST_DATABASE_SSLROOTCERT_DATA",
+    "NEST_DATABASE_SSLCERT",
+    "NEST_DATABASE_SSLCERT_DATA",
+    "NEST_DATABASE_SSLKEY",
+    "NEST_DATABASE_SSLKEY_DATA",
+    "NEST_DATABASE_PASSWORD",
+    "NEST_DATABASE_PASSWORD_FILE",
     "NEST_POSTGRES_TLS_CERT",
     "NEST_POSTGRES_TLS_KEY",
     "NEST_POSTGRES_TLS_HOSTNAME",
@@ -201,6 +214,7 @@ DATABASE_TLS_SETTINGS = (
 SETTINGS = (
     "COMPOSE_PROFILES",
     "NEST_GRPC_ORIGIN_SUBNET",
+    "NEST_GRPC_ORIGIN_IP_RANGE",
     "NEST_GRPC_GATEWAY_ADDRESS",
     "NEST_GRPC_TRUSTED_PROXIES",
     "NEST_GRPC_ALLOWED_PEERS",
@@ -220,8 +234,12 @@ SETTINGS = (
     "NEST_SERVICE_EXECUTION",
     "NEST_WORKLOAD_OIDC_AUDIENCE",
     "NEST_WORKLOAD_TOKEN_TTL",
+    "NEST_SERVICE_SESSION_LIMIT_MAX",
     "NEST_GOOGLE_CLIENT_ID",
     "NEST_CONTROLLER_AUTH",
+    # The Controller's configuration file (nest.config_file): its values join these.
+    "NEST_CONFIG_FILE",
+    "NEST_CONFIG_TOML",
 )
 
 Runner = Callable[[Sequence[str]], "Result"]
@@ -377,10 +395,11 @@ class Docker:
         return self.run(["docker", "exec", *(["--detach"] if detach else []), container_id, *argv])
 
 
-def read_env_file(path: str | None) -> dict[str, tuple[str, bool]]:
+def read_env_file(path: str | None, all_nest: bool = False) -> dict[str, tuple[str, bool]]:
     """Reads the KEY=VALUE lines of the settings this tool checks, without expanding
     anything: one pair of quotes removed. Each value comes with whether Compose would
-    interpolate it (a `$` outside single quotes), which this tool does not evaluate."""
+    interpolate it (a `$` outside single quotes), which this tool does not evaluate.
+    With `all_nest`, every `NEST_*` variable is kept, for the Controller's own validation."""
     values: dict[str, tuple[str, bool]] = {}
     if not path:
         return values
@@ -400,8 +419,11 @@ def read_env_file(path: str | None) -> dict[str, tuple[str, bool]]:
                 value = value[1:-1]
             elif " #" in value:
                 value = value.split(" #", 1)[0].rstrip()
-            if key in SETTINGS:
-                values[key] = (value, "$" in value and not literal)
+            if key in SETTINGS or (all_nest and key.startswith("NEST_")):
+                interpolated = "$" in value and not literal
+                # Only whether a secret is set is kept, never what it is.
+                masked = "set" if key in SECRET_SETTINGS and value.strip() else value
+                values[key] = (masked, interpolated)
     return values
 
 
@@ -411,14 +433,16 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
     `.env` file, even when it is empty. An empty or unset value then takes the
     file's default, as `${NAME:-default}` does. A `.env` value that Compose would
     interpolate is refused, not guessed."""
-    from_file = read_env_file(env_file)
+    from_file = read_env_file(env_file, all_nest=True)
     values: dict[str, str] = {}
     checks: list[Check] = []
     overridden = []
     for key in SETTINGS:
         if key in environ:
             value = environ[key]
-            if key in from_file and from_file[key][0] != value:
+            if key in from_file and from_file[key][0] != (
+                "set" if key in SECRET_SETTINGS and value.strip() else value
+            ):
                 overridden.append(key)
         elif key in from_file:
             value, interpolated = from_file[key]
@@ -435,7 +459,17 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
         else:
             continue
         if value.strip():
-            values[key] = value.strip()
+            values[key] = "set" if key in SECRET_SETTINGS else value.strip()
+    # Every NEST_* variable the Controller would see, for its value validation.
+    others = {
+        k: v
+        for k, (v, interpolated) in from_file.items()
+        if k.startswith("NEST_") and not interpolated
+    }
+    for k, v in environ.items():
+        if k.startswith("NEST_"):
+            others[k] = v
+    checks += apply_config_file(values, environ, others)
     if overridden:
         checks.append(
             Check(
@@ -447,6 +481,225 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
             )
         )
     return values, checks
+
+
+def apply_config_file(
+    values: dict[str, str], shell: dict[str, str], others: dict[str, str] | None = None
+) -> list[Check]:
+    """Adds the Controller's configuration file to `values`, resolved by the
+    Controller's own loader (`nest.config_file`): built-in default < file < non-empty
+    variable. Only when `NEST_CONFIG_FILE` or `NEST_CONFIG_TOML` is set, since the
+    Controller's default file lives in its container. File keys fill only the
+    checked settings that are unset; a file Platform's login nodes, account and work
+    directory join `NEST_PLATFORMS_ENV`. An invalid file fails with the messages of
+    `nest-controller config check`."""
+    problems: list[Check] = []
+    if values.get("NEST_CONFIG_FILE") and "NEST_CONFIG_FILE" not in shell:
+        # No Compose file passes it to the Controller, so a path in `.env` is never read there.
+        del values["NEST_CONFIG_FILE"]
+        problems.append(
+            Check(
+                "settings",
+                "FAIL",
+                "NEST_CONFIG_FILE is set in the .env file, which no Compose file passes to the "
+                "Controller; use NEST_CONFIG_TOML there, or give the candidate path in the shell",
+            )
+        )
+    if not any(values.get(k, "").strip() for k in CONFIG_SOURCE_SETTINGS):
+        return problems
+    module = _nest_module("config_file")
+    if module is None:
+        return problems + [
+            Check(
+                "settings",
+                "FAIL",
+                "NEST_CONFIG_FILE or NEST_CONFIG_TOML is set but Nest cannot be imported here "
+                "to read it; run this from a checkout or with Nest installed",
+            )
+        ]
+    try:
+        resolution = module.resolve(dict(values))
+    except module.ConfigError as error:
+        hint = ""
+        if values.get("NEST_CONFIG_TOML") and "NEST_CONFIG_TOML" not in shell:
+            hint = (
+                "\nA multi-line NEST_CONFIG_TOML in .env is not read here: write it as one "
+                "single-quoted line with \\n between lines"
+            )
+        return problems + [Check("settings", "FAIL", str(error) + hint)]
+    problems += config_check_problems(module, values, others or {})
+    merge_file_values(values, resolution, SETTINGS)
+    return problems
+
+
+def config_check_problems(module, values: dict[str, str], others: dict[str, str]) -> list[Check]:
+    """What `nest-controller config check` adds to the loader's own errors: the
+    Controller's value validation of the effective settings. The environment is every
+    non-empty `NEST_*` variable of the shell and `.env`, as Compose forces
+    `NEST_EXECUTOR=slurm`, with secrets replaced by a placeholder and every `*_FILE`
+    path (inside the Controller container, never read here) by a placeholder file. Only
+    the problems that name a setting the file holds are reported, whether the file's
+    value or a variable overriding it is the invalid one; those about a `*_FILE` path
+    are not checked. Values the Controller echoes are cut off; nothing is printed that
+    the validation read."""
+    config = _nest_config()
+    if config is None:
+        return []
+    merged = {**others, **{k: v for k, v in values.items() if v.strip()}}
+    environ = {k: ("x" if _secret_name(module, k) else v) for k, v in merged.items() if v.strip()}
+    environ.setdefault("NEST_EXECUTOR", "slurm")
+    try:
+        resolution = module.resolve(environ)
+    except module.ConfigError as error:
+        return [Check("settings", "FAIL", str(error))]
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".placeholder") as placeholder:
+        placeholder.write("x\n")
+        placeholder.flush()
+        paths = _path_settings(module)
+        checked: dict[str, str] = {}
+        # The packed Platform lines become variables first, by the Controller's own
+        # merge, so their paths are sanitized like any other and a duplicate is reported.
+        reader = config._Reader(dict(resolution.environ))
+        config._merge_platforms_env(reader)
+        conflicts = list(reader.problems)
+        for k, v in reader.environ.items():
+            if k == "NEST_PLATFORMS_ENV":
+                continue
+            # The Controller opens a JSON-content path as written, relative or not, so
+            # every one is replaced; other paths only when absolute (it checks that).
+            is_path = bool(v.strip()) and (
+                bool(JSON_CONTENT_NAME.search(k))
+                or ((k in paths or PATH_SETTING.search(k)) and v.strip().startswith("/"))
+            )
+            checked[k] = placeholder.name if is_path else v
+        try:
+            config.load_controller_config(checked)
+        except config.ConfigError as error:
+            problems = error.problems
+        else:
+            problems = []
+        problems = [*problems, *conflicts]
+        if not problems:
+            return []
+    held = {**resolution.from_file, **resolution.overridden}
+    found = []
+    for problem in problems:
+        names = [n for n in module._NAME.findall(problem) if n in held]
+        if not names or any(m in problem for m in UNREADABLE) or json_content_error(problem):
+            continue
+        text = re.sub(r", got .*$", " (value not shown)", problem)
+        for name in names:
+            where = "overrides" if name in resolution.overridden else "from"
+            text = re.sub(
+                rf"(?<![A-Z0-9_]){name}(?![A-Z0-9_])",
+                f"{name} ({where} {resolution.label} {held[name]})",
+                text,
+            )
+        found.append(text)
+    return [Check("settings", "FAIL", p) for p in found]
+
+
+JSON_CONTENT_NAME = re.compile(r"(?<![A-Z0-9])(GPU_TYPES|SLURM_PROFILES)_FILE$")
+
+
+def json_content_error(problem: str) -> bool:
+    """Whether `problem` is about the JSON a `GPU_TYPES_FILE` or `SLURM_PROFILES_FILE`
+    holds (`<NAME>: ...`, `<NAME> is not valid JSON ...`). The placeholder stands in for the
+    file, so those are the Controller's to check in its container; source and namespace
+    errors (`Set only one of`, `NEST_PLATFORMS replaces ...`) are kept."""
+    return bool(
+        re.search(r"NEST_[A-Z0-9_]*(GPU_TYPES|SLURM_PROFILES)_FILE(:| is not valid JSON)", problem)
+    )
+
+
+PATH_SETTING = re.compile(r"(?<!NEST_CONFIG)(?<!NEST_PLATFORMS_ENV)_FILE$")
+"""Settings that hold a path in the Controller container: any `*_FILE` gets a placeholder file."""
+
+UNREADABLE = ("is not a readable file", "cannot be read as", "is readable by other users")
+"""Problems the placeholder file stands in for: this host cannot read the container's file."""
+
+
+def _path_settings(module) -> set[str]:
+    """The settings that hold a file path inside the Controller container: every `*_file`
+    key, and the path form of each secret that has an inline `*_data` form (`known_hosts`,
+    the database `sslrootcert`, `sslcert` and `sslkey`)."""
+    names = {s.env for s in module.SETTINGS if s.key.endswith("_file")}
+    names |= {module.BY_KEY[s.file_key].env for s in module.SETTINGS if s.file_key}
+    return names - {"NEST_CONFIG_FILE", "NEST_PLATFORMS_ENV_FILE"}
+
+
+def _secret_name(module, name: str) -> bool:
+    """Whether `name` holds a secret, which the validation sees only as a placeholder."""
+    entry = module.BY_ENV.get(name)
+    return (
+        (entry is not None and entry.secret)
+        or (name in module.SECRET_SETTINGS and name != "NEST_DATABASE_URL")
+        or name.endswith(("_PASSWORD", "_SECRET", "_AUTHKEY"))
+    )
+
+
+def merge_file_values(values: dict[str, str], resolution, names: Sequence[str]) -> None:
+    """Adds the file's values for `names` that `values` leaves unset. A file Platform's
+    login nodes, account and work directory join `NEST_PLATFORMS_ENV`, except one
+    that variable already sets (the Controller refuses both; `config_check_problems`
+    reports it)."""
+    existing = values.get("NEST_PLATFORMS_ENV", "").replace("\\n", "\n").splitlines()
+    lines = []
+    for name in resolution.from_file:
+        value = resolution.environ[name].strip()
+        if name in names and value and not values.get(name, "").strip():
+            values[name] = value
+        elif PLATFORM_KEY.fullmatch(name) and value:
+            taken = re.compile(rf"\s*(export\s+)?{name}\s*=")
+            if not any(taken.match(line) for line in existing):
+                lines.append(f"{name}={value}")
+    if lines:
+        values["NEST_PLATFORMS_ENV"] = "\n".join(
+            filter(None, [values.get("NEST_PLATFORMS_ENV", ""), *lines])
+        )
+
+
+def default_config_mounted(container: dict) -> bool:
+    """Whether a mount covers the Controller's default configuration file path, whose
+    content this tool does not read."""
+    module = _nest_module("config_file")
+    path = module.DEFAULT_CONFIG_FILE if module else "/etc/nest/nest.toml"
+    for mount in container.get("Mounts") or []:
+        target = str(mount.get("Destination") or "").rstrip("/")
+        if path == target or path.startswith(target + "/"):
+            return True
+    return False
+
+
+def peer_hpc_settings(container: dict) -> dict[str, str] | None:
+    """A running deployment's HPC settings with its inline `NEST_CONFIG_TOML` resolved by
+    the same loader. `None` when they cannot be known: it names a configuration file
+    (a path in its own container), Nest cannot be imported here, or its TOML is invalid."""
+    env = container_env(container, (*HPC_SETTINGS, *CONFIG_SOURCE_SETTINGS))
+    if env.get("NEST_CONFIG_FILE", "").strip() or default_config_mounted(container):
+        return None
+    if env.get("NEST_CONFIG_TOML", "").strip():
+        module = _nest_module("config_file")
+        if module is None:
+            return None
+        try:
+            resolution = module.resolve(dict(env))
+        except module.ConfigError:
+            return None
+        merge_file_values(env, resolution, HPC_SETTINGS)
+    return {k: v for k, v in env.items() if k in HPC_SETTINGS}
+
+
+def setting_name(name: str) -> str:
+    """`name` with the configuration file key that holds it, for a message that says
+    what is missing: `NEST_DATABASE_URL (nest.toml key database.url)`."""
+    module = _nest_module("config_file")
+    if name == "NEST_PLATFORMS_ENV":
+        return f"{name} (nest.toml [[platforms]])"
+    entry = module.BY_ENV.get(name) if module else None
+    return f"{name} (nest.toml key {entry.key})" if entry else name
 
 
 IPV4_MAPPED_NETWORK = ipaddress.IPv6Network("::ffff:0:0/96")
@@ -490,6 +743,42 @@ def _subnets(network: dict) -> list[ipaddress.IPv4Network]:
 def _bridge_name(network: dict) -> str:
     options = network.get("Options") or {}
     return options.get("com.docker.network.bridge.name") or "br-" + network.get("Id", "")[:12]
+
+
+def _ip_range(values: dict[str, str]) -> ipaddress.IPv4Network | None:
+    """`NEST_GRPC_ORIGIN_IP_RANGE`, or None when unset; ValueError when it is not
+    a network."""
+    text = values.get("NEST_GRPC_ORIGIN_IP_RANGE", "")
+    return ipaddress.IPv4Network(text, strict=True) if text else None
+
+
+def _same_ipam(network: dict, subnet, ip_range) -> bool:
+    """Whether an existing network was created with this subnet and allocation range."""
+    for config in (network.get("IPAM") or {}).get("Config") or []:
+        if config.get("Subnet") == str(subnet):
+            return (config.get("IPRange") or "") == (str(ip_range) if ip_range else "")
+    return False
+
+
+def _holders(network: dict, address, skip: set[str]) -> list[str]:
+    """Names of the running containers, other than `skip` (IDs), that have `address`
+    on `network`."""
+    return sorted(
+        found.get("Name") or container_id[:12]
+        for container_id, found in (network.get("Containers") or {}).items()
+        if container_id not in skip
+        and (found.get("IPv4Address") or "").partition("/")[0] == str(address)
+    )
+
+
+def gateway_held(address, network_name: str, holders: list[str]) -> Check:
+    return Check(
+        "origin_gateway_free",
+        "FAIL",
+        f"{address}, the gateway's address on {network_name}, is held by {', '.join(holders)}, "
+        "so the gateway cannot start; set NEST_GRPC_ORIGIN_IP_RANGE to a range without it "
+        "(docs/source/deployment-recovery.md)",
+    )
 
 
 def check_origin(
@@ -536,6 +825,25 @@ def check_origin(
         else:
             checks.append(Check("gateway_address", "PASS", f"{gateway} in {subnet}"))
 
+    try:
+        ip_range = _ip_range(values)
+    except ValueError as error:
+        ip_range = None
+        checks.append(Check("origin_ip_range", "FAIL", f"NEST_GRPC_ORIGIN_IP_RANGE: {error}"))
+    else:
+        if ip_range is not None:
+            if ip_range.subnet_of(subnet) and ip_range.prefixlen <= 30:
+                checks.append(Check("origin_ip_range", "PASS", f"{ip_range} in {subnet}"))
+            else:
+                checks.append(
+                    Check(
+                        "origin_ip_range",
+                        "FAIL",
+                        f"NEST_GRPC_ORIGIN_IP_RANGE={ip_range} must be a /30 or larger "
+                        f"range inside {subnet}",
+                    )
+                )
+
     own_name = f"{project}_grpc-origin"
     own_bridges = set()
     collisions = []
@@ -546,9 +854,18 @@ def check_origin(
                 continue
             if name == own_name:
                 own_bridges.add(_bridge_name(network))
-                if existing == subnet:
+                if existing == subnet and _same_ipam(network, subnet, ip_range):
                     checks.append(
                         Check("origin_network", "PASS", f"{name} already exists with {subnet}")
+                    )
+                elif existing == subnet:
+                    checks.append(
+                        Check(
+                            "origin_network",
+                            "WARN",
+                            f"{name} exists with another allocation range than "
+                            f"{ip_range or 'none'}; Compose will recreate it, restarting the Controller",
+                        )
                     )
                 else:
                     checks.append(
@@ -632,6 +949,35 @@ def check_gateway(
         return [
             Check("gateway_settings", "FAIL", "fix the origin subnet and gateway address first")
         ]
+
+    try:
+        ip_range = _ip_range(values)
+    except ValueError:
+        ip_range = None  # check_origin reports it
+    else:
+        address = gateway.network_address
+        if ip_range is not None and address not in ip_range:
+            checks.append(
+                Check("gateway_reserved", "PASS", f"{address} is outside {ip_range}, so reserved")
+            )
+        else:
+            checks.append(
+                Check(
+                    "gateway_reserved",
+                    "WARN",
+                    f"Docker can give {address} to the Controller when it starts before the "
+                    "gateway; set NEST_GRPC_ORIGIN_IP_RANGE to a range inside the subnet "
+                    "without it (docs/source/deployment-recovery.md)",
+                )
+            )
+    # Only while the deploy keeps the network: a recreated one hands out afresh.
+    origin_name = f"{project}_grpc-origin"
+    listed = next((n for n in networks if n.get("Name") == origin_name), None)
+    if listed is not None and _same_ipam(listed, subnet, ip_range):
+        own = {c["Id"] for c in docker.containers(project, "grpc-gateway")}
+        holders = _holders(listed, gateway.network_address, own)
+        if holders:
+            checks.append(gateway_held(gateway.network_address, origin_name, holders))
 
     if values.get("NEST_PUBLIC_PILOT", "").lower() in ("1", "true", "yes", "on"):
         checks.append(Check("public_pilot", "PASS", "NEST_PUBLIC_PILOT is on"))
@@ -1078,7 +1424,7 @@ def database_host_check(
 
     url = values.get("NEST_DATABASE_URL", "")
     if not url:
-        return Check("database_host", "SKIP", "NEST_DATABASE_URL is unset")
+        return Check("database_host", "SKIP", f"{setting_name('NEST_DATABASE_URL')} is unset")
     try:
         host = (urllib.parse.urlsplit(url).hostname or "").lower()
     except ValueError:
@@ -1110,6 +1456,8 @@ def database_host_check(
     )
 
 
+TRUE_WORDS = ("1", "true", "yes", "on")
+FALSE_WORDS = ("0", "false", "no", "off")
 DATABASE_SSLMODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
 
 
@@ -1124,11 +1472,37 @@ def database_tls_client_problems(values: dict[str, str], parts, query: dict) -> 
     env_mode = values.get("NEST_DATABASE_SSLMODE", "")
     url_mode = (query.get("sslmode") or [""])[-1]
     ca_env = [
-        n for n in ("NEST_DATABASE_SSLROOTCERT", "NEST_DATABASE_SSLROOTCERT_DATA") if n in values
+        n
+        for n in ("NEST_DATABASE_SSLROOTCERT", "NEST_DATABASE_SSLROOTCERT_DATA")
+        if values.get(n, "").strip()
     ]
     ca_url = bool(query.get("sslrootcert"))
     if env_mode and url_mode:
         problems.append("sslmode is set in both NEST_DATABASE_URL and NEST_DATABASE_SSLMODE")
+    given = {
+        key: [
+            n
+            for n in (f"NEST_DATABASE_{key}_DATA", f"NEST_DATABASE_{key}")
+            if values.get(n, "").strip()
+        ]
+        for key in ("SSLCERT", "SSLKEY")
+    }
+    for key, names in given.items():
+        if len(names) == 2:
+            problems.append(f"both {names[0]} and {names[1]} are set")
+        if names and query.get(key.lower()):
+            problems.append(f"{key.lower()} is set in both NEST_DATABASE_URL and {names[0]}")
+    if bool(given["SSLCERT"]) != bool(given["SSLKEY"]):
+        problems.append("set both NEST_DATABASE_SSLCERT and NEST_DATABASE_SSLKEY, or neither")
+    passwords = [
+        n
+        for n in ("NEST_DATABASE_PASSWORD", "NEST_DATABASE_PASSWORD_FILE")
+        if values.get(n, "").strip()
+    ]
+    if len(passwords) == 2:
+        problems.append("both NEST_DATABASE_PASSWORD and NEST_DATABASE_PASSWORD_FILE are set")
+    if passwords and (parts.password or query.get("password")):
+        problems.append("the password is set in both NEST_DATABASE_URL and " + passwords[0])
     if len(ca_env) == 2:
         problems.append("both NEST_DATABASE_SSLROOTCERT and NEST_DATABASE_SSLROOTCERT_DATA are set")
     if ca_env and ca_url:
@@ -1155,6 +1529,93 @@ def database_tls_client_problems(values: dict[str, str], parts, query: dict) -> 
     return problems
 
 
+DATABASE_LOADER_SETTINGS = (
+    "NEST_DATABASE_URL",
+    "NEST_DATABASE_TLS_REQUIRED",
+    "NEST_DATABASE_SSLMODE",
+    "NEST_DATABASE_PASSWORD",
+    "NEST_DATABASE_PASSWORD_FILE",
+    "NEST_DATABASE_SSLROOTCERT",
+    "NEST_DATABASE_SSLROOTCERT_DATA",
+    "NEST_DATABASE_SSLCERT",
+    "NEST_DATABASE_SSLCERT_DATA",
+    "NEST_DATABASE_SSLKEY",
+    "NEST_DATABASE_SSLKEY_DATA",
+)
+# (inline setting, file setting, placeholder content of the same kind)
+DATABASE_FILE_SOURCES = (
+    ("NEST_DATABASE_PASSWORD", "NEST_DATABASE_PASSWORD_FILE", "placeholder"),
+    ("NEST_DATABASE_SSLROOTCERT_DATA", "NEST_DATABASE_SSLROOTCERT", "-----BEGIN CERTIFICATE-----"),
+    ("NEST_DATABASE_SSLCERT_DATA", "NEST_DATABASE_SSLCERT", "-----BEGIN CERTIFICATE-----"),
+    ("NEST_DATABASE_SSLKEY_DATA", "NEST_DATABASE_SSLKEY", "-----BEGIN " + "PRIVATE KEY-----"),
+)
+DATABASE_FILES_NOT_CHECKED = (
+    "the CA, client certificate, key and password files are paths inside the Controller "
+    "container: only that they are set was checked, not that they exist or are valid"
+)
+
+
+def _nest_config():
+    """`nest.config` of this checkout, else an installed Nest, else `None`."""
+    return _nest_module("config")
+
+
+def _nest_module(name: str):
+    """`nest.<name>` of this checkout, else an installed Nest, else `None`."""
+    import os
+
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "src")
+    paths = [src] if os.path.isdir(os.path.join(src, "nest")) else []
+    for extra in (paths, []):
+        added = [p for p in extra if p not in sys.path]
+        sys.path[:0] = added
+        try:
+            return importlib.import_module(f"nest.{name}")
+        except (ImportError, SyntaxError):
+            sys.modules.pop("nest", None)
+        finally:
+            for p in added:
+                sys.path.remove(p)
+    return None
+
+
+def nest_database_problems(values: dict[str, str]) -> list[str] | None:
+    """What the Controller's own loader, `nest.config.load_database_config`, refuses in
+    these `NEST_DATABASE_*` settings; `None` when Nest cannot be imported here (this
+    tool otherwise needs no Nest install), so the caller uses its own reading.
+
+    Only the settings in DATABASE_LOADER_SETTINGS go in, blank ones as absent. A CA
+    given as a file (CA, client certificate, key, password) is a path inside the
+    Controller container, which this host cannot read, so a placeholder of the same
+    kind stands in for it: the loader still sees that it is given, rejects a second
+    source, an unpaired certificate or key and a password set twice, and applies its
+    TLS rules, but no file is opened.
+    The loader's own echo of an invalid setting value is cut off. A partial check of
+    the Controller's configuration, not an exact validation of it."""
+    config = _nest_config()
+    if config is None:
+        return None
+    env = {k: values[k].strip() for k in DATABASE_LOADER_SETTINGS if values.get(k, "").strip()}
+    for inline, file, placeholder in DATABASE_FILE_SOURCES:
+        if file in env and inline not in env:
+            env[inline] = placeholder
+            del env[file]
+    try:
+        config.load_database_config(env)
+    except config.ConfigError as error:
+        return [re.sub(r", got .*$", " (value not shown)", p) for p in error.problems]
+    return []
+
+
+def database_url_empty_host(query_string: str) -> bool:
+    """Whether the URL's query has an empty `host=`, which libpq reads as its default
+    local socket (`nest.config` refuses it too). A Unix socket directory is fine."""
+    import urllib.parse
+
+    blank = urllib.parse.parse_qs(query_string, keep_blank_values=True).get("host", [])
+    return any(not h.strip() for value in blank for h in value.split(","))
+
+
 def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     """Whether this deployment's database connection is configured for verified TLS
     (#127, docs/source/database-tls.md). Reads only whether each setting is set and
@@ -1162,7 +1623,16 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     deployment without it is reported, not failed: the policy is the operator's."""
     import urllib.parse
 
-    required = values.get("NEST_DATABASE_TLS_REQUIRED", "").lower() in ("1", "true", "yes", "on")
+    values = {k: v for k, v in values.items() if v.strip()}  # blank is unset, as in Nest
+    raw_required = values.get("NEST_DATABASE_TLS_REQUIRED", "").lower()
+    if raw_required and raw_required not in TRUE_WORDS + FALSE_WORDS:
+        return Check(
+            "database_tls",
+            "FAIL",
+            "NEST_DATABASE_TLS_REQUIRED must be true or false (value not shown); the "
+            "Controller refuses to start with it",
+        )
+    required = raw_required in TRUE_WORDS
     local_db = "local-db" in profiles
     # `none` is the Compose placeholder the server treats as unset.
     server = [
@@ -1172,13 +1642,20 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     ]
     url = values.get("NEST_DATABASE_URL", "")
     if not url:
-        return Check("database_tls", "SKIP", "NEST_DATABASE_URL is unset")
+        return Check("database_tls", "SKIP", f"{setting_name('NEST_DATABASE_URL')} is unset")
     try:
         parts = urllib.parse.urlsplit(url)
         host = (parts.hostname or "").lower()
         query = urllib.parse.parse_qs(parts.query)
     except ValueError:
         return Check("database_tls", "FAIL", "NEST_DATABASE_URL does not parse (not printed)")
+    if database_url_empty_host(parts.query):
+        return Check(
+            "database_tls",
+            "FAIL",
+            "NEST_DATABASE_URL has an empty host= in its query string (value not printed): "
+            "libpq would use its default local socket instead of the database host",
+        )
     alias = values.get("NEST_POSTGRES_TLS_HOSTNAME", "")
     if alias and not EDGE_ALIAS_PATTERN.fullmatch(alias):
         return Check(
@@ -1203,8 +1680,14 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
                 "database connection may be unencrypted and unverified (libpq sslmode=prefer). "
                 "See docs/source/database-tls.md",
             )
-        return Check("database_tls", "SKIP", "NEST_DATABASE_TLS_REQUIRED is not set")
-    problems = database_tls_client_problems(values, parts, query)
+        return Check(
+            "database_tls", "SKIP", f"{setting_name('NEST_DATABASE_TLS_REQUIRED')} is not set"
+        )
+    loader_problems = nest_database_problems(values)
+    if loader_problems is None:
+        problems = database_tls_client_problems(values, parts, query)
+    else:
+        problems = loader_problems
     if local_db:
         if len(server) != 2:
             missing = {"NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY"} - set(server)
@@ -1221,7 +1704,11 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
             )
     if problems:
         return Check(
-            "database_tls", "FAIL", "NEST_DATABASE_TLS_REQUIRED=true but " + "; ".join(problems)
+            "database_tls",
+            "FAIL",
+            "NEST_DATABASE_TLS_REQUIRED=true but "
+            + ("the Controller's loader refuses it: " if loader_problems else "")
+            + "; ".join(problems),
         )
     if local_db and host == "postgres":
         return Check(
@@ -1231,7 +1718,12 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
             "NEST_POSTGRES_TLS_HOSTNAME (such as nest-postgres-main) and its own CA",
         )
     where = f"local-db server {host}" if local_db else f"external database {host}"
-    return Check("database_tls", "PASS", f"verify-full with a configured CA to the {where}")
+    scope = (
+        f"; {DATABASE_FILES_NOT_CHECKED}"
+        if loader_problems is not None
+        else "; Nest is not importable here, so the doctor's own reading was used, not the loader"
+    )
+    return Check("database_tls", "PASS", f"verify-full with a configured CA to the {where}{scope}")
 
 
 def service_execution_check(values: dict[str, str]) -> Check:
@@ -1246,6 +1738,7 @@ def service_execution_check(values: dict[str, str]) -> Check:
     schema, the Execution Registry, Mode A access or any grant."""
     mode = values.get("NEST_SERVICE_EXECUTION", "").strip()
     audience = values.get("NEST_WORKLOAD_OIDC_AUDIENCE", "").strip()
+    session_limit = values.get("NEST_SERVICE_SESSION_LIMIT_MAX", "").strip()
     problems = []
     if mode not in ("", "disabled", "enabled"):
         problems.append(f"NEST_SERVICE_EXECUTION must be enabled or disabled, got {mode!r}")
@@ -1257,7 +1750,11 @@ def service_execution_check(values: dict[str, str]) -> Check:
             )
         if values.get("NEST_WORKLOAD_TOKEN_TTL", "").strip():
             problems.append("NEST_WORKLOAD_TOKEN_TTL needs NEST_WORKLOAD_OIDC_AUDIENCE")
+        if session_limit:
+            problems.append("NEST_SERVICE_SESSION_LIMIT_MAX needs NEST_WORKLOAD_OIDC_AUDIENCE")
     else:
+        if session_limit and not (session_limit.isdecimal() and 1 <= int(session_limit) <= 100):
+            problems.append("NEST_SERVICE_SESSION_LIMIT_MAX must be a whole number from 1 to 100")
         if not re.fullmatch(r"[\x21-\x7e]{1,255}", audience):
             problems.append(
                 "NEST_WORKLOAD_OIDC_AUDIENCE must be 1 to 255 printable ASCII characters"
@@ -1287,13 +1784,44 @@ def service_execution_check(values: dict[str, str]) -> Check:
         )
     if mode != "enabled":
         exchange = "workload exchange settings valid" if audience else "exchange off"
-        return Check("service_execution", "SKIP", f"disabled; {exchange}")
+        return Check(
+            "service_execution",
+            "SKIP",
+            f"{setting_name('NEST_SERVICE_EXECUTION')} is not enabled; {exchange} "
+            f"(exchange: {setting_name('NEST_WORKLOAD_OIDC_AUDIENCE')})",
+        )
     return Check(
         "service_execution",
         "PASS",
         "enabled; the workload settings the Controller checks at start-up are valid. Not "
         "checked here: the schema, the Execution Registry, Mode A access and grants",
     )
+
+
+def normalize_image(reference: str) -> str:
+    """The canonical form of an image reference, so `nest-controller`,
+    `nest-controller:latest` and `docker.io/library/nest-controller:latest` compare
+    equal: an implicit `:latest` (only without a tag and a digest), and an implicit
+    `docker.io/` (plus `library/` for a single-component name). A registry host is
+    the first component when a `/` follows and it has a `.` or `:` or is `localhost`,
+    so `registry:5000/app` keeps its port and `app:5000` is a tag."""
+    name, at, digest = reference.strip().partition("@")
+    first, slash, rest = name.partition("/")
+    if slash and ("." in first or ":" in first or first == "localhost"):
+        registry, path = first, rest
+    else:
+        registry, path = "docker.io", name
+    if registry in ("index.docker.io", "registry-1.docker.io"):
+        registry = "docker.io"
+    last = path.rsplit("/", 1)[-1]
+    tag = ""
+    if ":" in last:
+        path, _, tag = path.rpartition(":")
+    if registry == "docker.io" and "/" not in path:
+        path = "library/" + path
+    if not tag and not at:
+        tag = "latest"
+    return f"{registry}/{path}" + (f":{tag}" if tag else "") + (f"@{digest}" if at else "")
 
 
 def controller_image_checks(values, project, docker, others, verdict, projects) -> list[Check]:
@@ -1322,7 +1850,7 @@ def controller_image_checks(values, project, docker, others, verdict, projects) 
             c
             for service in ("controller", "migrate")
             for c in others(service)
-            if (c.get("Config") or {}).get("Image") == image
+            if normalize_image((c.get("Config") or {}).get("Image") or "") == normalize_image(image)
         ]
         if same:
             checks.append(
@@ -1528,18 +2056,23 @@ def check_isolation(
             Check(
                 "hpc_workdir",
                 "SKIP",
-                "no NEST_SLURM_*, NEST_PLATFORMS_ENV or platforms file target to compare",
+                f"no {setting_name('NEST_SLURM_WORKDIR')}, {setting_name('NEST_SLURM_ACCOUNT')}, "
+                f"{setting_name('NEST_PLATFORMS_ENV')} or platforms file target to compare",
             )
         )
         return checks
     shared_dirs, shared_accounts, unknown = [], [], []
     for controller in others("controller"):
-        settings_of = container_env(controller, HPC_SETTINGS)
+        settings_of = peer_hpc_settings(controller)
+        label = f"{_project(controller)}{'' if _running(controller) else ' (stopped)'}"
+        if settings_of is None:
+            # Its configuration file cannot be read from here: never assumed isolated.
+            unknown.append(label)
+            continue
         settings_of["NEST_PLATFORMS_ENV"] = "\n".join(
             filter(None, [settings_of.get("NEST_PLATFORMS_ENV", ""), platform_lines(controller)])
         )
         theirs = hpc_targets(settings_of)
-        label = f"{_project(controller)}{'' if _running(controller) else ' (stopped)'}"
         if not theirs:
             # A Controller whose targets cannot be read is never assumed isolated.
             unknown.append(label)
@@ -2342,6 +2875,24 @@ def _one_running(docker: Docker, project: str, service: str) -> tuple[dict | Non
     return None, Check(f"{service}_container", "FAIL", detail)
 
 
+def gateway_address_clash(docker: Docker, project: str) -> Check | None:
+    """Why a gateway that is not running cannot start: another container has the
+    address its configuration asks for."""
+    origin_name = f"{project}_grpc-origin"
+    gateways = docker.containers(project, "grpc-gateway")
+    network = docker.network(origin_name)
+    if network is None:
+        return None
+    own = {c["Id"] for c in gateways}
+    for gateway in gateways:
+        configured = (_attachments(gateway).get(origin_name) or {}).get("IPAMConfig") or {}
+        address = configured.get("IPv4Address")
+        holders = _holders(network, address, own) if address else []
+        if holders:
+            return gateway_held(address, origin_name, holders)
+    return None
+
+
 def private_path(
     docker: Docker,
     gateway_id: str,
@@ -2744,6 +3295,9 @@ def gateway_runtime(args, docker: Docker, sleep: Callable[[float], None] | None 
     controller, problem2 = _one_running(docker, args.project, "controller")
     checks += [c for c in (problem, problem2) if c]
     if gateway is None or controller is None:
+        clash = gateway_address_clash(docker, args.project) if gateway is None else None
+        if clash is not None:
+            checks.append(clash)
         emit(checks, args.json)
         return 1
     started = parse_time((gateway.get("State") or {}).get("StartedAt", ""))

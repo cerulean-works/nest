@@ -93,19 +93,20 @@ refusal names the limit's source in its audit details (`limit_source`).
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import threading
 import time
-from collections.abc import Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
-from typing import Any, Protocol
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
 
 import grpc
 
-from ._logging import get_logger
+from ._logging import get_logger, redact
 from .audit import AuditLog
 from .authz.accounts import (
     AccountResolution,
@@ -126,19 +127,24 @@ from .authz.workload import ServiceCaller, actor_fields
 from .backends.slurm import (
     ENVIRONMENT_BUILD_TIME,
     WORKER_DEFAULT_MEMORY_MB,
+    BuildEvent,
     InvalidShapeError,
     SlurmBackend,
+    SlurmJobInfo,
     check_worker_shape,
     environment_build_allocation,
     worker_shape,
 )
 from .config import (
+    AUTO_PARTITION,
+    WORKER_JOB_NAME,
     AdmissionLimits,
     JobShapePolicy,
     PartitionPolicy,
     PlatformProfile,
     call_memory_mb,
     environment_build_problem,
+    slurm_job_name,
     slurm_time_seconds,
 )
 from .db.connection import Database, DatabaseError
@@ -146,23 +152,29 @@ from .db.executions import (
     FINAL_ATTEMPT_STATUSES,
     AccountNotPermittedError,
     AdmissionLimitError,
+    AlreadyFinalError,
     Attempt,
     AttemptInFlightError,
     AuthorityNotPermittedError,
     BindingNotVerifiedError,
+    CallIdentity,
     CancelResult,
     Execution,
     ExecutionClosedError,
     ExecutionRegistry,
     ExecutionRegistryError,
+    GpuTypeCap,
+    GpuTypeNotPermittedError,
     HPCPrincipal,
     IdempotencyConflictError,
     InvalidTransitionError,
+    LimitPreflight,
     PartitionNotPermittedError,
     PlatformUnavailableError,
     ProviderNotApprovedError,
     Reservation,
     ResolvedOption,
+    SlurmGrantNotPermittedError,
     Submitter,
     SubmitterNotAuthorizedError,
     check_request_limits,
@@ -176,6 +188,7 @@ from .db.platforms import (
 )
 from .errors import (
     DatabaseUnavailableError,
+    GpuRuntimeMismatchError,
     InfrastructureError,
     ResultTooLargeError,
     SharedArtifactsRetryError,
@@ -183,14 +196,56 @@ from .errors import (
     SubmissionUnknownError,
     WorkerProtocolError,
 )
+from .gpu_types import (
+    GpuTypeEntitlement,
+    GpuTypeError,
+    ResolvedGpuType,
+    attributed_gpu_type,
+    requested_digest_gpu_type,
+    resolve_gpu_type,
+)
 from .outcome import (
     WORKER_PROTOCOL,
     InvalidOutcomeError,
     OutcomeUnreadableError,
     RemoteOutcome,
 )
+from .partition_discovery import (
+    Candidate,
+    DiscoveryUnavailableError,
+    Exclusion,
+    PlacementDecision,
+    PlacementRefusedError,
+    PlacementRequest,
+    discover,
+    select_placement,
+)
+from .slurm_options import (
+    SBATCH,
+    ResolvedSlurmOptions,
+    SlurmEntitlement,
+    SlurmOptionError,
+    SlurmOptions,
+    requested_digest_options,
+)
+from .slurm_options import resolve as resolve_slurm_options
+
+if TYPE_CHECKING:
+    from .submission_reconcile import SubmissionReconciler
 
 logger = get_logger("nest.admission")
+
+PARTITION_AUTO_GRANT = ("partition_auto", "true")
+"""The Slurm grant (migration 0036) that lets calls charging a Project's linked
+account on a Platform ask for automatic placement (`partition="auto"`)."""
+
+PLACEMENT_REFUSALS = {
+    "disabled": ("partition_auto_not_permitted", grpc.StatusCode.PERMISSION_DENIED),
+    "stale": ("partition_auto_stale", grpc.StatusCode.UNAVAILABLE),
+    "invalid": ("partition_auto_invalid", grpc.StatusCode.INVALID_ARGUMENT),
+    "no_candidates": ("partition_auto_no_candidates", grpc.StatusCode.FAILED_PRECONDITION),
+}
+"""Error kind and status of each [`partition_discovery.PlacementRefusedError`] code."""
 
 __all__ = [
     "Admission",
@@ -324,6 +379,24 @@ _FAILED_STATES = (
 )
 
 
+GPU_TYPE_REFUSALS: dict[str, tuple[str, grpc.StatusCode]] = {
+    "invalid": ("invalid_gpu_type", grpc.StatusCode.INVALID_ARGUMENT),
+    "no_gpus": ("gpu_type_no_gpus", grpc.StatusCode.INVALID_ARGUMENT),
+    "unsupported": ("gpu_type_unsupported", grpc.StatusCode.FAILED_PRECONDITION),
+    "stale": ("gpu_type_stale", grpc.StatusCode.FAILED_PRECONDITION),
+    "not_entitled": ("gpu_type_not_permitted", grpc.StatusCode.PERMISSION_DENIED),
+    "unknown_partition": ("gpu_type_unknown_partition", grpc.StatusCode.FAILED_PRECONDITION),
+    "unknown_type": ("gpu_type_unknown", grpc.StatusCode.INVALID_ARGUMENT),
+    "mismatch": ("gpu_type_mismatch", grpc.StatusCode.INVALID_ARGUMENT),
+    "unenforced": ("gpu_type_unenforced", grpc.StatusCode.FAILED_PRECONDITION),
+    "limit": ("gpu_type_limit", grpc.StatusCode.INVALID_ARGUMENT),
+    "incompatible_runtime": ("gpu_type_incompatible_runtime", grpc.StatusCode.FAILED_PRECONDITION),
+    "incompatible_build": ("gpu_type_incompatible_build", grpc.StatusCode.FAILED_PRECONDITION),
+}
+"""The error kind and status of each [`gpu_types.GpuTypeError`] code when admission
+refuses an explicit GPU type. Nothing is submitted for any of them."""
+
+
 def digest(*parts: bytes) -> str:
     """A `sha256:<hex>` digest of `parts`, each length-prefixed."""
     hasher = hashlib.sha256()
@@ -446,6 +519,29 @@ class SubmissionFencedError(Exception):
         self.status = status
 
 
+def _slurm_attempt_options(slurm: ResolvedSlurmOptions) -> dict[str, ResolvedOption]:
+    """
+    The attempt's provenance of its structured Slurm options: one option per resolved
+    value, named by section (`srun.cpu_bind`), with its origin (`request`, or the
+    layer whose default it is), and `slurm.profile`, the profile resolved against.
+    """
+    options = {
+        f"{option.section}.{option.name}": (
+            ResolvedOption.requested(option.value)
+            if option.origin == "request"
+            else ResolvedOption.defaulted(option.value, option.origin)
+        )
+        for option in slurm.options
+    }
+    profile = {"id": slurm.profile_id, "version": slurm.profile_version}
+    options["slurm.profile"] = (
+        ResolvedOption.requested(profile)
+        if slurm.profile_origin == "request"
+        else ResolvedOption.defaulted(profile, "platform")
+    )
+    return options
+
+
 def _already_finished(exc: InfrastructureError) -> bool:
     """Whether `scancel` refused because the job had already finished or left Slurm."""
     text = str(exc).lower()
@@ -466,6 +562,13 @@ class SubmissionRequest:
         memory (`str | None`): Memory per node asked for (`ExecuteRequest.memory`),
             a Slurm size such as `32G`; it overrides the Platform's
             `MEMORY_PER_GPU`.
+        job_name (`str | None`): Slurm job name asked for
+            (`ExecuteRequest.job_name`), before the `nest-` prefix is applied. The
+            request digest holds the prefixed name, so the two spellings of one name
+            are the same request.
+        slurm ([`slurm_options.SlurmOptions`]): Structured Slurm options asked for
+            (`ExecuteRequest.slurm`), validated already. Part of the request digest
+            only when set, so the digest of a call without them is unchanged.
         workdir, script (`str | None`): The batch script (`SubmitJob`).
         script_args (`tuple[str, ...]`): Its arguments.
         source_digest (`str | None`): Digest of the serialized call (`Execute`).
@@ -480,6 +583,17 @@ class SubmissionRequest:
         detached (`bool`): A detached `SubmitExecution` (C03), not a blocking
             `Execute`. Part of the request digest, so one idempotency key never
             names both.
+        python_version (`str | None`): The client's Python major.minor
+            (`ExecuteRequest.python_version`), validated already.
+        function (`tuple[str, str] | None`): The called function's module and
+            qualname (`ExecuteRequest.function`), validated already.
+        gpu_type (`str | None`): The GPU type the call requires
+            (`ExecuteRequest.gpu_type`), validated syntactically already. Part of the
+            request digest only when set, so a call without one keeps its digest.
+
+    `python_version` and `function` are recorded with each attempt for display
+    and are not part of the request digest, so a retry from an SDK that sends
+    them is the same request as one from an SDK that did not.
     """
 
     kind: str
@@ -491,6 +605,8 @@ class SubmissionRequest:
     partition: str | None = None
     time: str | None = None
     memory: str | None = None
+    job_name: str | None = None
+    slurm: SlurmOptions = field(default_factory=SlurmOptions)
     workdir: str | None = None
     script: str | None = None
     script_args: tuple[str, ...] = ()
@@ -500,6 +616,9 @@ class SubmissionRequest:
     idempotency_key: str | None = None
     authority: str | None = None
     detached: bool = False
+    python_version: str | None = None
+    function: tuple[str, str] | None = None
+    gpu_type: str | None = None
 
     def requested_options(self) -> dict[str, Any]:
         """The options as requested, before any default; part of the request digest."""
@@ -507,13 +626,26 @@ class SubmissionRequest:
         if self.nodes:
             # Only when set, so the digest of a single-process request is unchanged.
             options["nodes"] = self.nodes
-        # `memory` only when set, so the digest of a call without it is unchanged.
-        for name in ("platform", "account", "partition", "time", "memory", "workdir", "script"):
+        # `memory` and `job_name` only when set, so the digest of a call without them
+        # is unchanged.
+        for name in (
+            "platform",
+            "account",
+            "partition",
+            "time",
+            "memory",
+            "job_name",
+            "workdir",
+            "script",
+        ):
             value = getattr(self, name)
             if value is not None:
-                options[name] = value
+                # The job name as submitted, so "train" and "nest-train" (the same
+                # Slurm name) are one request under one idempotency key.
+                options[name] = slurm_job_name(value) if name == "job_name" else value
         if self.kind == "batch":
             options["script_args"] = list(self.script_args)
+        options.update(requested_digest_options(self.slurm))
         if self.source_digest is not None:
             options["source_digest"] = self.source_digest
         if self.environment_digest is not None:
@@ -525,6 +657,7 @@ class SubmissionRequest:
                 "digest": archive_digest,
                 "python_paths": list(python_paths),
             }
+        options.update(requested_digest_gpu_type(self.gpu_type))
         if self.authority is not None:
             options["execution_authority"] = self.authority
         if self.detached:
@@ -630,6 +763,15 @@ class Admission:
     shape: JobShapePolicy | None = None
     """The job shape of the resolved partition when the call selected a partition
     other than the Platform's default; `None` keeps the Platform's own shape."""
+    gpu: ResolvedGpuType | None = None
+    """The GPU type admitted for the call, with how Slurm enforces it and the runtime
+    verified for its partition; `None` for untyped GPUs, as before."""
+    slurm: ResolvedSlurmOptions | None = None
+    """The structured Slurm options resolved and recorded for the attempt, or `None`
+    when the call asked for none; see [`slurm_options.resolve`]."""
+    placement: PlacementDecision | None = None
+    """The automatic placement decision of a `partition="auto"` call, whose
+    submitted partitions `partition` lists; `None` for fixed placement."""
 
     @property
     def execution_id(self) -> str:
@@ -719,6 +861,42 @@ class RegistryAdmission:
         # Job IDs sbatch returned that could not be recorded yet, by attempt ID.
         self._unrecorded: dict[int, int] = {}
         self._unrecorded_lock = threading.Lock()
+
+    def cache_architecture(self, partition: str) -> str | None:
+        """
+        The compute nodes' CPU architecture that names a call's runtime and
+        environment cache, when the inventory verifies it for the whole route: the
+        call's worker partition (every one of an automatic placement's
+        comma-separated list) and its effective build partition
+        (`ENV_BUILD_PARTITION`, else the worker's) are both described, with the same
+        architecture. `None` when either isn't described (a partial inventory
+        without limits, or an undescribed build partition), so the backend keeps the
+        login node's `uname -m` rather than borrow another partition's.
+
+        Raises:
+            `ValueError`: If both are described with different architectures, which
+                configuration refuses; never guess a cache key for that route.
+        """
+        inventory = self.profile.gpu_types
+        if inventory is None:
+            return None
+        # An automatic placement's native list: every partition Slurm may pick.
+        workers = partition.split(",")
+        route = [*workers, self.profile.shape.env_build_partition or workers[0]]
+        described = [inventory.partition(name) for name in route]
+        if any(capability is None for capability in described):
+            return None
+        first = described[0]
+        assert first is not None
+        for other in described[1:]:
+            assert other is not None
+            if other.architecture != first.architecture:
+                raise ValueError(
+                    f"Partitions {first.name!r} ({first.architecture}) and {other.name!r} "
+                    f"({other.architecture}) have different CPU architectures; their "
+                    "environment cache can't be shared"
+                )
+        return first.architecture
 
     # Admission ----------------------------------------------------------------
 
@@ -944,7 +1122,7 @@ class RegistryAdmission:
                     HPCPrincipal(unix_user=self.profile.ssh_user),
                 )
                 resolution = self._service_account(
-                    service, project_id, platform, trusted.identity, request.account
+                    service, project_id, platform, trusted.identity, self._explicit_account(request)
                 )
             else:
                 assert isinstance(principal, Principal)
@@ -955,7 +1133,7 @@ class RegistryAdmission:
                     mode=mode,
                     identity=trusted.identity,
                     platform=platform.id,
-                    account=request.account,
+                    account=self._explicit_account(request),
                 )
         except AccountResolutionError as exc:
             raise AdmissionRefusedError(
@@ -979,18 +1157,85 @@ class RegistryAdmission:
                 "native_default_unsupported", "The native Slurm default cannot be used here"
             )
         time_limit = request.time or self.profile.time
-        selected = self._partition(service, project_id, platform, request, resolution, time_limit)
-        partition = (
-            selected.name if selected is not None else (request.partition or self.profile.partition)
+        placement: PlacementDecision | None = None
+        effective = request
+        early_slurm = None
+        if request.kind == "execution" and request.partition == AUTO_PARTITION:
+            # The QoS the call resolves to is part of what every candidate must allow.
+            early_slurm = self._slurm(project_id, platform, request, resolution)
+            placement = self._place(
+                service,
+                project_id,
+                platform,
+                request,
+                resolution,
+                time_limit,
+                backend,
+                early_slurm[0],
+            )
+            # Every later check sees the chosen partition (the first of a native
+            # list, whose partitions share one contract) and the effective GPU type,
+            # exactly as a fixed call naming them; the request digest stays the
+            # request's own.
+            effective = replace(
+                request, partition=placement.submitted[0].partition, gpu_type=placement.gpu_type
+            )
+        # A CPU-only call that names no partition runs on the Platform's CPU
+        # partition: the server's routing, not the caller's selection.
+        cpu_partition = self.profile.shape.cpu_partition
+        cpu_routed = (
+            request.kind == "execution"
+            and request.gpu == 0
+            and effective.partition is None
+            and cpu_partition is not None
+            and cpu_partition != self.profile.partition
         )
-        # Only a selected non-default partition needs its entitlement held at the attempt.
-        entitlement = (
+        if cpu_routed:
+            effective = replace(effective, partition=cpu_partition)
+        selected = self._partition(
+            service, project_id, platform, effective, resolution, time_limit, routed=cpu_routed
+        )
+        partition = (
             selected.name
-            if selected is not None and selected.name != self.profile.partition
+            if selected is not None
+            else (effective.partition or self.profile.partition)
+        )
+        # Only a selected non-default partition needs its entitlement held at the
+        # attempt; the CPU partition is open to every Project's CPU-only calls.
+        entitlement: str | tuple[str, ...] | None = (
+            selected.name
+            if selected is not None
+            and selected.name != self.profile.partition
+            and not self._open_cpu_partition(effective, selected.name)
             else None
         )
         shape = selected.shape if selected is not None else self.profile.shape
-        reservation = self._reservation(request, time_limit, shape)
+        cpu_only = self._cpu_only(effective, partition, shape)
+        gpu = self._gpu_type(service, project_id, platform, effective, resolution, partition)
+        gpu_entitlement: tuple[str, str] | tuple[tuple[str, str], ...] | None = (
+            (gpu.partition, gpu.gpu_type) if gpu is not None and gpu.gpu_type is not None else None
+        )
+        submitted_partition = partition
+        if placement is not None:
+            submitted = tuple(c.partition for c in placement.submitted)
+            submitted_partition = placement.partition_list
+            # Every submitted partition's entitlement and GPU type grant is held.
+            entitlement = tuple(p for p in submitted if p != self.profile.partition) or None
+            if gpu is not None and gpu.gpu_type is not None:
+                gpu_entitlement = tuple((p, gpu.gpu_type) for p in submitted)
+                if request.gpu_type is None:
+                    gpu = replace(gpu, requested=None, origin="default")
+        slurm, slurm_grants = early_slurm or self._slurm(project_id, platform, request, resolution)
+        if placement is not None:
+            slurm_grants = (*slurm_grants, PARTITION_AUTO_GRANT)
+        reservation = self._reservation(effective, time_limit, shape, partition)
+        if slurm is not None and slurm.exclusive:
+            # Whole nodes before GPU type attribution and caps, so every GPU an
+            # exclusive job holds is attributed and counted under the admission lock.
+            reservation = self._exclusive_reservation(
+                slurm, reservation, partition, typed=gpu is not None
+            )
+        reservation, gpu_type_cap = self._gpu_type_usage(effective, reservation, partition, gpu)
         if (
             self.limits is not None
             and request.kind == "batch"
@@ -1008,8 +1253,43 @@ class RegistryAdmission:
                 check_request_limits(self.limits, reservation)
             except AdmissionLimitError as exc:
                 raise _limit_refusal(exc) from None
-        options = self._options(request, selection, resolution, partition, time_limit, shape)
-        memory_mb = self.worker_memory_mb(request, shape)
+        options = self._options(effective, selection, resolution, partition, time_limit, shape)
+        if placement is not None:
+            # Left to placement: the submitted list, with the whole decision (request,
+            # evidence, candidates, exclusions) recorded beside it.
+            options["partition"] = ResolvedOption.defaulted(submitted_partition, "placement")
+            options["partition_placement"] = ResolvedOption.requested(placement.record())
+        if gpu is not None:
+            # The enforced type is shown with the execution; its provenance
+            # (enforcement, architecture, runtime, inventory version) stays with
+            # the attempt.
+            options["gpu_type"] = (
+                ResolvedOption.defaulted(gpu.gpu_type, "inventory")
+                if gpu.origin == "default"
+                else ResolvedOption.requested(gpu.gpu_type)
+            )
+            options["gpu_type_resolution"] = ResolvedOption.requested(gpu.record())
+        if slurm is not None:
+            options.update(_slurm_attempt_options(slurm))
+        memory_mb = self.worker_memory_mb(effective, shape)
+        if cpu_routed:
+            options["partition"] = ResolvedOption.defaulted(partition, "cpu_partition")
+        if cpu_only is not None:
+            # What a CPU-only call holds, shown with the execution: no GPU on the
+            # CPU partition, or the worker's default GPU under `hold_gpu`.
+            held = worker_shape(effective.gpu, effective.cpu, effective.nodes, shape, memory_mb)
+            options["cpu_only"] = ResolvedOption.defaulted(
+                {"rule": cpu_only, "partition": partition, "gpus_held": held.gpus},
+                "platform",
+            )
+            if cpu_only == "hold_gpu":
+                logger.warning(
+                    "CPU-only call holds %d GPU(s) on partition=%s "
+                    "(CPU_ONLY_ON_GPU_PARTITION=hold_gpu) execution_id=%s",
+                    held.gpus,
+                    partition,
+                    execution_id,
+                )
         try:
             execution, created = self.registry.register(
                 project_id,
@@ -1040,6 +1320,7 @@ class RegistryAdmission:
                 options=options,
                 source_digest=request.source_digest,
                 environment_digest=request.environment_digest,
+                call=CallIdentity(request.python_version, *(request.function or (None, None))),
                 provider=self.provider_approval,
                 provider_revocations=self.provider_revocations,
                 submitter=submitter,
@@ -1047,6 +1328,9 @@ class RegistryAdmission:
                 limits=self.limits,
                 authority=decision.pin(),
                 partition_entitlement=entitlement,
+                gpu_type_entitlement=gpu_entitlement,
+                slurm_grants=slurm_grants,
+                gpu_type_cap=gpu_type_cap if self.limits is not None else None,
             )
         except AuthorityNotPermittedError as exc:
             raise AdmissionRefusedError(
@@ -1088,7 +1372,20 @@ class RegistryAdmission:
                 "partition_not_permitted",
                 str(exc),
                 grpc.StatusCode.PERMISSION_DENIED,
-                {"partition": partition},
+                {"partition": submitted_partition},
+            ) from None
+        except GpuTypeNotPermittedError as exc:
+            raise AdmissionRefusedError(
+                "gpu_type_not_permitted",
+                f"{exc}; nothing was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
+                {"partition": submitted_partition, "gpu_type": effective.gpu_type},
+            ) from None
+        except SlurmGrantNotPermittedError as exc:
+            raise AdmissionRefusedError(
+                "slurm_option_not_permitted",
+                f"{exc}; nothing was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
             ) from None
         details = {
             "execution_id": execution.execution_id,
@@ -1100,8 +1397,45 @@ class RegistryAdmission:
             **decision.details(),
             "account": resolution.account_name,
             "account_origin": resolution.origin,
-            "partition": partition,
-            "partition_origin": "explicit" if request.partition else "platform",
+            "partition": submitted_partition,
+            "partition_origin": (
+                "auto"
+                if placement is not None
+                else "explicit"
+                if request.partition
+                else "cpu_partition"
+                if cpu_routed
+                else "platform"
+            ),
+            **({"cpu_only": cpu_only} if cpu_only is not None else {}),
+            **(
+                {
+                    "placement_mode": placement.mode,
+                    "placement_candidates": ",".join(c.partition for c in placement.candidates),
+                    "placement_observed_at": placement.observation.observed_at.isoformat(),
+                }
+                if placement is not None
+                else {}
+            ),
+            **(
+                {"gpu_type": gpu.gpu_type, "gpu_type_inventory_version": gpu.inventory[1]}
+                if gpu is not None and gpu.inventory is not None
+                else {}
+            ),
+            **(
+                {
+                    "slurm_profile": f"{slurm.profile_id}@v{slurm.profile_version}",
+                    "slurm_profile_origin": slurm.profile_origin,
+                    **({"exclusive": True} if slurm.exclusive else {}),
+                    **(
+                        {"qos": slurm.value(SBATCH, "qos")}
+                        if slurm.value(SBATCH, "qos") is not None
+                        else {}
+                    ),
+                }
+                if slurm is not None
+                else {}
+            ),
             "cpu": reservation.cpu,
             "gpu": reservation.gpu,
             "nodes": reservation.nodes,
@@ -1140,14 +1474,427 @@ class RegistryAdmission:
             attempt,
             backend,
             resolution.account_name,
-            partition,
+            submitted_partition,
             time_limit,
             selection,
             resolution,
             details,
             bounded=self.limits is not None and reservation.bounded,
             memory_mb=memory_mb,
-            shape=selected.shape if selected is not None and entitlement is not None else None,
+            shape=(
+                selected.shape
+                if selected is not None and selected.name != self.profile.partition
+                else None
+            ),
+            gpu=gpu,
+            slurm=slurm,
+            placement=placement,
+        )
+
+    def _place(
+        self,
+        service: ServiceCaller | None,
+        project_id: UUID,
+        platform: Platform,
+        request: SubmissionRequest,
+        resolution: AccountResolution,
+        time_limit: str | None,
+        backend: SlurmBackend,
+        slurm: ResolvedSlurmOptions | None,
+    ) -> PlacementDecision:
+        """
+        Places a `partition="auto"` call (E09): discovers the Platform's partitions
+        through the attempt's own login node with two fixed read-only queries, and
+        keeps those the operator's inventory verifies, the Project's resolved account
+        is entitled to (partition and GPU type grants), Slurm's limits and the
+        account/QoS allow, and this Controller's own admission checks pass, for the
+        call's unchanged shape, GPU type, account, QoS and runtime image. Returns one
+        native `--partition=p1,p2` list when the inventory verified native
+        multi-partition submission and every candidate shares one contract (GPU
+        enforcement, work directory, job shape and time limits; a cold environment
+        builds on `ENV_BUILD_PARTITION`), otherwise the single preferred candidate.
+        Nothing is registered, reserved or submitted here; the caller holds one
+        reservation for the result, and nothing ever switches the GPU type, account,
+        principal, Platform or shape.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `partition_not_permitted` for a service
+                principal; `partition_auto_unavailable` (`FAILED_PRECONDITION`)
+                without a verified inventory; `partition_auto_invalid`
+                (`INVALID_ARGUMENT`) for a call without GPUs;
+                `partition_auto_not_permitted` (`PERMISSION_DENIED`) without the
+                Project's `partition_auto` grant; `partition_auto_discovery_unavailable`
+                (`UNAVAILABLE`) when discovery or the runtime image could not be read;
+                and see `PLACEMENT_REFUSALS`.
+        """
+        if service is not None:
+            raise AdmissionRefusedError(
+                "partition_not_permitted",
+                "A service principal's job runs on the Platform's default partition with "
+                "the Project's mapped Slurm account; it cannot ask for automatic placement. "
+                "Nothing was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
+                {"partition": AUTO_PARTITION},
+            )
+        inventory = self.profile.gpu_types
+        architecture = inventory.architecture if inventory is not None else None
+        if inventory is None or architecture is None:
+            raise AdmissionRefusedError(
+                "partition_auto_unavailable",
+                f"partition='auto' needs a verified capability inventory of {platform.slug!r} "
+                "with one CPU architecture, and there is none; name a partition or leave it "
+                "unset. Nothing was submitted",
+                grpc.StatusCode.FAILED_PRECONDITION,
+            )
+        if request.gpu < 1:
+            # Placement compares GPU partitions; a CPU-only call has its own route,
+            # the Platform's CPU partition, when the call names no partition.
+            raise AdmissionRefusedError(
+                "partition_auto_invalid",
+                "partition='auto' places GPU calls: set gpu=1 or more, or leave partition "
+                "unset so a CPU-only call runs on the Platform's CPU partition"
+                + (
+                    f" ({self.profile.shape.cpu_partition!r})"
+                    if self.profile.shape.cpu_partition is not None
+                    else ", where it has one"
+                )
+                + ". Nothing was submitted",
+                grpc.StatusCode.INVALID_ARGUMENT,
+            )
+        mapping = self.accounts.store.mapping(project_id, platform.id)
+        link = mapping.link(resolution.account_name) if resolution.account_name else None
+        if link is None or PARTITION_AUTO_GRANT[1] not in link.slurm_granted(
+            PARTITION_AUTO_GRANT[0]
+        ):
+            raise AdmissionRefusedError(
+                "partition_auto_not_permitted",
+                f"partition='auto' is not enabled for this Project's Slurm account on "
+                f"{platform.slug!r}; ask a Platform admin, or name a partition. Nothing was "
+                "submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
+            )
+        try:
+            runtime_digest = backend.runtime_digest()
+            observation = discover(inventory.platform_id, backend.partition_query)
+        except (DiscoveryUnavailableError, InfrastructureError, ValueError) as exc:
+            logger.warning(
+                "Partition discovery unavailable platform=%s error=%s",
+                platform.slug,
+                type(exc).__name__,
+            )
+            raise AdmissionRefusedError(
+                "partition_auto_discovery_unavailable",
+                f"partition='auto' could not read the partitions or runtime image of "
+                f"{platform.slug!r} now ({type(exc).__name__}); nothing was submitted. Retry, "
+                "or name a partition",
+                grpc.StatusCode.UNAVAILABLE,
+            ) from None
+        seconds = (slurm_time_seconds(time_limit) or None) if time_limit else None
+        # `UNLIMITED` or `0`: only a partition without a finite MaxTime grants it.
+        unlimited = bool(time_limit) and seconds is None
+        effective_type = request.gpu_type or inventory.default_gpu_type
+        account = resolution.account_name or ""
+        qos = slurm.value(SBATCH, "qos") if slurm is not None else None
+
+        def allocation(policy: JobShapePolicy, fixed: SubmissionRequest) -> PlacementRequest:
+            # What the worker job asks a partition for, with that partition's
+            # defaults, exactly as `_reservation` and the submission lay it out; no
+            # `--mem` leaves the worker script's own default, which Slurm allocates.
+            shape = worker_shape(
+                request.gpu,
+                request.cpu,
+                request.nodes,
+                policy,
+                self.worker_memory_mb(fixed, policy),
+            )
+            return PlacementRequest(
+                nodes=shape.nodes,
+                gpus_per_node=shape.gpus_per_node,
+                gpu_type=request.gpu_type,
+                cpus=shape.tasks_per_node * shape.cpus_per_task,
+                memory_mb=shape.memory_mb or WORKER_DEFAULT_MEMORY_MB,
+                time_seconds=seconds,
+                time_unlimited=unlimited,
+                account=account,
+                qos=qos,
+                runtime_digest=runtime_digest,
+                architecture=architecture,
+            )
+
+        def fixed_call(partition: str) -> SubmissionRequest:
+            return replace(request, partition=partition, gpu_type=effective_type)
+
+        def shape_for(partition: str) -> PlacementRequest | Exclusion:
+            policy = self.profile.partition_policy(partition)
+            try:
+                return allocation(
+                    policy.shape if policy is not None else self.profile.shape,
+                    fixed_call(partition),
+                )
+            except ValueError as exc:
+                return Exclusion(partition, "shape", str(exc))
+
+        # The effective (F02c) limits and the Project's live CPU and GPU, read once
+        # without the admission lock: a filter only, rechecked atomically for the
+        # one partition chosen.
+        preflight: LimitPreflight | None = (
+            self.registry.limit_preflight(project_id, platform.id, self.limits)
+            if self.limits is not None
+            else None
+        )
+
+        def admit(candidate: Candidate) -> Exclusion | None:
+            # Every check a fixed call naming this partition would meet before
+            # registration: F02a/F02c request limits (deployment, Project and
+            # Platform ceiling), the per-Project CPU and GPU limits against the
+            # snapshot, per-type cap attribution, exclusive node size, environment
+            # build. Nothing is reserved here; the chosen partition is admitted
+            # under the admission lock with every limit and live count rechecked.
+            name = candidate.partition
+            fixed = fixed_call(name)
+            try:
+                selected = self._partition(
+                    service, project_id, platform, fixed, resolution, time_limit
+                )
+                gpu = self._gpu_type(service, project_id, platform, fixed, resolution, name)
+                policy = selected.shape if selected is not None else self.profile.shape
+                reservation = self._reservation(fixed, time_limit, policy, name)
+                if slurm is not None and slurm.exclusive:
+                    reservation = self._exclusive_reservation(
+                        slurm, reservation, name, typed=gpu is not None
+                    )
+                reservation, _ = self._gpu_type_usage(fixed, reservation, name, gpu)
+                if self.limits is not None:
+                    try:
+                        check_request_limits(self.limits, reservation)
+                        if preflight is not None:
+                            preflight.check(reservation)
+                    except AdmissionLimitError as exc:
+                        raise _limit_refusal(exc) from None
+            except AdmissionRefusedError as exc:
+                return Exclusion(name, f"admission:{exc.reason}", str(exc))
+            return None
+
+        def native_key(candidate: Candidate) -> object:
+            policy = self.profile.partition_policy(candidate.partition)
+            return (policy.shape, policy.max_time_seconds) if policy is not None else None
+
+        try:
+            # The call as asked on the Platform's own shape; each partition is
+            # checked with its own defaults (`shape_for`).
+            try:
+                placement_request = allocation(self.profile.shape, request)
+            except ValueError as exc:
+                raise PlacementRefusedError("invalid", str(exc)) from None
+            link_partitions = frozenset(link.partitions)
+            entitled = [
+                p.name
+                for p in inventory.partitions
+                if self.profile.partition_policy(p.name) is not None
+                and (p.name == self.profile.partition or p.name in link_partitions)
+            ]
+            return select_placement(
+                placement_request,
+                observation,
+                inventory,
+                enabled=True,
+                entitled_partitions=entitled,
+                gpu_entitlement=GpuTypeEntitlement.of(link.gpu_types),
+                admit=admit,
+                # A cold environment builds on the worker's partition unless the
+                # Platform names a build partition: never on a list.
+                # Exclusive nodes are sized per partition: never on a list either.
+                native=(
+                    request.environment_digest is None
+                    or self.profile.shape.env_build_partition is not None
+                )
+                and not (slurm is not None and slurm.exclusive),
+                native_key=native_key,
+                shape_for=shape_for,
+            )
+        except PlacementRefusedError as exc:
+            kind, status = PLACEMENT_REFUSALS[exc.code]
+            details: dict[str, Any] = {"partition": AUTO_PARTITION}
+            if exc.decision is not None:
+                details["placement_exclusions"] = [
+                    {"partition": e.partition, "reason": e.reason} for e in exc.decision.exclusions
+                ]
+            raise AdmissionRefusedError(kind, str(exc), status, details) from None
+
+    @staticmethod
+    def _explicit_account(request: SubmissionRequest) -> str | None:
+        """
+        The account a request names: `SubmitJob`'s `account`, or an execution's
+        `slurm={"sbatch": {"account": ...}}`. The Slurm Account Registry authorizes
+        it as an explicit account (D08); whether the Platform's profile permits
+        naming one is checked with the rest of the options.
+        """
+        if request.account is not None:
+            return request.account
+        if request.kind == "execution":
+            return request.slurm.get(SBATCH, "account")
+        return None
+
+    def _slurm(
+        self,
+        project_id: UUID,
+        platform: Platform,
+        request: SubmissionRequest,
+        resolution: AccountResolution,
+    ) -> tuple[ResolvedSlurmOptions | None, tuple[tuple[str, str], ...]]:
+        """
+        Resolves the call's structured Slurm options before anything is registered:
+        the request, then the Project's default on the Platform, then the selected
+        (or default) Platform Slurm profile, each option checked against what the
+        profile permits and what the Project's resolved account is granted. Returns
+        the resolution (`None` when the call asks for nothing and neither a Project
+        default nor a tuned default profile applies, so such a call resolves and
+        records exactly what it did before) and the Slurm grants the attempt must
+        still hold when it is recorded.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `invalid_slurm_option`
+                (`INVALID_ARGUMENT`) for an option the resolver refuses,
+                `slurm_profile_unknown` (`INVALID_ARGUMENT`) for a profile the
+                Platform does not define, `slurm_option_not_permitted`
+                (`PERMISSION_DENIED`) for an option or profile the Platform does not
+                permit or the Project is not granted, and `slurm_defaults_invalid`
+                (`FAILED_PRECONDITION`) for a stored Project default that is not
+                valid any more.
+        """
+        if request.kind != "execution":
+            return None, ()
+        profiles = self.profile.slurm_profiles
+        mapping = self.accounts.store.mapping(project_id, platform.id)
+        stored = mapping.slurm_defaults
+        default = profiles.get(profiles.default)
+        assert default is not None
+        if not request.slurm and not stored and not default.defaults:
+            return None, ()
+        link = (
+            mapping.link(resolution.account_name) if resolution.account_name is not None else None
+        )
+        requested_account = request.slurm.get(SBATCH, "account")
+        entitlement = SlurmEntitlement(
+            qos=link.slurm_granted("qos") if link is not None else frozenset(),
+            # The registry accepted the named account as an explicit choice.
+            accounts=(
+                frozenset({resolution.account_name})
+                if requested_account is not None
+                and resolution.origin == "explicit"
+                and resolution.account_name == requested_account
+                else frozenset()
+            ),
+            exclusive=link is not None and "true" in link.slurm_granted("exclusive"),
+            profiles=link.slurm_granted("profile") if link is not None else frozenset(),
+        )
+        try:
+            project = SlurmOptions.parse(stored)
+        except SlurmOptionError as exc:
+            raise AdmissionRefusedError(
+                "slurm_defaults_invalid",
+                f"The Project's default Slurm options on {platform.slug!r} are not valid ({exc}); "
+                "an operator must correct them. Nothing was submitted",
+                grpc.StatusCode.FAILED_PRECONDITION,
+            ) from None
+        try:
+            profile = profiles.select(request.slurm.profile, entitlement)
+            resolved = resolve_slurm_options(
+                request.slurm,
+                distributed=request.nodes > 0,
+                profile=profile,
+                project=project,
+                entitlement=entitlement,
+            )
+        except SlurmOptionError as exc:
+            if exc.code == "unknown_profile":
+                raise AdmissionRefusedError(
+                    "slurm_profile_unknown",
+                    f"{exc}; nothing was submitted",
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                ) from None
+            if exc.code in ("not_permitted", "not_entitled"):
+                raise AdmissionRefusedError(
+                    "slurm_option_not_permitted",
+                    f"{exc}; nothing was submitted",
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    {"option": exc.option} if exc.option else None,
+                ) from None
+            raise AdmissionRefusedError(
+                "invalid_slurm_option",
+                f"{exc}; nothing was submitted",
+                grpc.StatusCode.INVALID_ARGUMENT,
+            ) from None
+        grants: list[tuple[str, str]] = []
+        qos = resolved.value(SBATCH, "qos")
+        if qos is not None:
+            grants.append(("qos", qos))
+        if resolved.exclusive:
+            grants.append(("exclusive", "true"))
+        if profile.restricted:
+            grants.append(("profile", profile.id))
+        return resolved, tuple(grants)
+
+    def _exclusive_reservation(
+        self,
+        slurm: ResolvedSlurmOptions,
+        reservation: Reservation,
+        partition: str,
+        *,
+        typed: bool = False,
+    ) -> Reservation:
+        """
+        The reservation of an exclusive job: Slurm allocates every CPU and GPU (GRES)
+        of each of its nodes, and as much memory as requested, so whole nodes are
+        reserved, from the node size the profile declares for the partition, with
+        at least the GPUs per node the GPU type inventory verifies for its types.
+
+        The node size is an aggregate GPU count, not a per-type node composition, so
+        it cannot prove that every GPU an exclusive node holds is of an explicit
+        `gpu_type` the call is entitled to. An exclusive call with an explicit type
+        (`typed`) is refused rather than reserved by count alone.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `slurm_exclusive_gpu_type_unproven`
+                (`FAILED_PRECONDITION`) for an exclusive call with an explicit GPU
+                type; `slurm_exclusive_unaccounted` (`FAILED_PRECONDITION`) when the
+                profile declares no node size for the partition, so the allocation
+                cannot be represented.
+        """
+        if typed:
+            raise AdmissionRefusedError(
+                "slurm_exclusive_gpu_type_unproven",
+                "sbatch.exclusive would hold every GPU of whole nodes of partition "
+                f"{partition!r}, and Nest cannot prove they are all of the requested "
+                "gpu_type and entitled to it; nothing was submitted. Drop "
+                "sbatch.exclusive or gpu_type",
+                grpc.StatusCode.FAILED_PRECONDITION,
+                {"option": f"{SBATCH}.exclusive", "partition": partition},
+            )
+        profile = self.profile.slurm_profiles.get(slurm.profile_id)
+        size = profile.node_size(partition) if profile is not None else None
+        if size is None:
+            raise AdmissionRefusedError(
+                "slurm_exclusive_unaccounted",
+                f"sbatch.exclusive would hold whole nodes of partition {partition!r}, whose "
+                f"node size Slurm profile {slurm.profile_id!r} does not declare, so the "
+                "allocation cannot be reserved or accounted for; nothing was submitted",
+                grpc.StatusCode.FAILED_PRECONDITION,
+                {"option": f"{SBATCH}.exclusive", "partition": partition},
+            )
+        # Never fewer GPUs per node than the inventory verifies for the partition's
+        # types (startup refuses such a profile; this keeps admission conservative).
+        inventory = self.profile.gpu_types
+        capability = inventory.partition(partition) if inventory is not None else None
+        gpus = max(
+            [size.gpus]
+            + [rule.max_gpus_per_node for _, rule in (capability.gpu_types if capability else ())]
+        )
+        nodes = max(reservation.nodes, 1)
+        return replace(
+            reservation,
+            cpu=max(reservation.cpu, size.cpus * nodes),
+            gpu=max(reservation.gpu, gpus * nodes),
         )
 
     def worker_memory_mb(
@@ -1159,8 +1906,9 @@ class RegistryAdmission:
 
         The call's own `memory=` when it sets one. Otherwise, under bounded admission
         (`NEST_ADMISSION_POLICY=bounded`), a single-node call whose job shape (`shape`,
-        the selected partition's; else the Platform's) has no `MEMORY_PER_GPU` gets the
-        worker script's default ([`backends.slurm.WORKER_DEFAULT_MEMORY_MB`]) passed
+        the selected partition's; else the Platform's) derives no memory (no
+        `MEMORY_PER_GPU`, nor `MEMORY_PER_CPU` for a CPU-only call) gets the worker
+        script's default ([`backends.slurm.WORKER_DEFAULT_MEMORY_MB`]) passed
         explicitly, so the limit bounds what Slurm is asked for rather than an
         unchecked `#SBATCH --mem` in the deployed script. `None` otherwise: the
         shape's `MEMORY_PER_GPU` applies (and is reserved), a distributed call without
@@ -1174,7 +1922,8 @@ class RegistryAdmission:
             and not request.nodes
             and self.limits is not None
             and self.limits.compute_quotas
-            and (shape or self.profile.shape).memory_per_gpu_mb is None
+            and worker_shape(request.gpu, request.cpu, 0, shape or self.profile.shape).memory_mb
+            is None
         ):
             return WORKER_DEFAULT_MEMORY_MB
         return memory
@@ -1187,6 +1936,8 @@ class RegistryAdmission:
         request: SubmissionRequest,
         resolution: AccountResolution,
         time_limit: str | None,
+        *,
+        routed: bool = False,
     ) -> PartitionPolicy | None:
         """
         The partition a call (`kind` `execution`) selected, checked against the
@@ -1202,6 +1953,10 @@ class RegistryAdmission:
         or resource is chosen instead. A service principal can't select one: it runs
         with the Project's mapped account on the Platform's own partition.
 
+        `routed` marks the Platform's CPU partition chosen by the server for a
+        CPU-only call that named none, which a service principal may run on too.
+        The CPU partition needs no entitlement for a CPU-only call.
+
         Raises:
             [`admission.AdmissionRefusedError`]: `partition_not_permitted`
                 (`PERMISSION_DENIED`) for a service principal or an account that
@@ -1212,7 +1967,7 @@ class RegistryAdmission:
         if request.kind != "execution" or request.partition is None:
             return None
         name = request.partition
-        if service is not None:
+        if service is not None and not routed:
             raise AdmissionRefusedError(
                 "partition_not_permitted",
                 "A service principal's job runs on the Platform's default partition with "
@@ -1230,7 +1985,7 @@ class RegistryAdmission:
                 grpc.StatusCode.INVALID_ARGUMENT,
                 {"partition": name},
             )
-        if name != self.profile.partition:
+        if name != self.profile.partition and not self._open_cpu_partition(request, name):
             link = (
                 self.accounts.store.mapping(project_id, platform.id).link(resolution.account_name)
                 if resolution.account_name is not None
@@ -1289,11 +2044,252 @@ class RegistryAdmission:
                 )
         return policy
 
+    def _open_cpu_partition(self, request: SubmissionRequest, name: str) -> bool:
+        """
+        Whether a call may use partition `name` without an entitlement: a CPU-only
+        execution on the Platform's `CPU_PARTITION`, which the operator opened to
+        every Project's CPU-only calls.
+        """
+        return (
+            request.kind == "execution"
+            and request.gpu == 0
+            and name == self.profile.shape.cpu_partition
+        )
+
+    def _cpu_only(
+        self, request: SubmissionRequest, partition: str, shape: JobShapePolicy
+    ) -> str | None:
+        """
+        What a CPU-only execution (`gpu=0`) holds on `partition`, whose job shape is
+        `shape`: `cpu_partition` on the Platform's CPU partition, which holds no GPU;
+        `hold_gpu` elsewhere when the operator allows it
+        (`CPU_ONLY_ON_GPU_PARTITION=hold_gpu`), holding the worker script's default
+        GPU, which is reserved and charged. `None` for a call with GPUs or a batch
+        script.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `cpu_only_on_gpu_partition`
+                (`FAILED_PRECONDITION`) under `refuse`.
+        """
+        if request.kind != "execution" or request.gpu > 0:
+            return None
+        if shape.gpu_free:
+            return "cpu_partition"
+        if self.profile.shape.cpu_only_on_gpu_partition == "hold_gpu":
+            return "hold_gpu"
+        cpu_partition = self.profile.shape.cpu_partition
+        raise AdmissionRefusedError(
+            "cpu_only_on_gpu_partition",
+            f"This call asks for no GPU (gpu=0), but on partition {partition!r} its job "
+            "would still hold one (the worker's default GPU), reserved and charged to the "
+            "Project's account. "
+            + (
+                f"Leave partition unset (or name {cpu_partition!r}) to run on the Platform's "
+                "CPU partition, or set gpu=1 to use the GPU."
+                if cpu_partition is not None
+                else "This Platform has no CPU partition: set gpu=1 to use the GPU, or ask "
+                "the operator to set CPU_PARTITION or CPU_ONLY_ON_GPU_PARTITION=hold_gpu."
+            )
+            + " Nothing was submitted",
+            grpc.StatusCode.FAILED_PRECONDITION,
+            {
+                "partition": partition,
+                **({"cpu_partition": cpu_partition} if cpu_partition is not None else {}),
+            },
+        )
+
+    def _gpu_type_usage(
+        self,
+        request: SubmissionRequest,
+        reservation: Reservation,
+        partition: str,
+        gpu: ResolvedGpuType | None,
+    ) -> tuple[Reservation, GpuTypeCap | None]:
+        """
+        Attributes the reservation's GPUs to a logical type
+        ([`gpu_types.attributed_gpu_type`]) and finds the operator's cap on it.
+
+        Where the inventory sets `gpu_type_limits`, a call is refused when its type
+        cannot be known but could be a capped one, so no cap is bypassed by leaving
+        the type out: an untyped GPU call on a partition with several types, one of
+        them capped, or on a partition the inventory doesn't describe
+        (`gpu_type_required`), and a batch script on a partition offering a capped
+        type, whose own directives Nest cannot bound (`gpu_type_limit_unbounded`).
+        Omitting the type is unchanged wherever no cap applies. Caps are counted
+        only with the registry's reservations, so without admission limits a
+        capped call is refused (`gpu_type_limit_unenforced`).
+        """
+        inventory = self.profile.gpu_types
+        capped_here = None
+        if inventory is not None and inventory.limits:
+            capability = inventory.partition(partition)
+            if capability is not None:
+                capped_here = [name for name, _ in capability.gpu_types if inventory.limit(name)]
+            # Even without `gpu`, the script's own directives can allocate GPUs.
+            if request.kind == "batch" and (capability is None or capped_here):
+                raise AdmissionRefusedError(
+                    "gpu_type_limit_unbounded",
+                    f"Partition {partition!r} has GPU types the operator limits, and a "
+                    "batch script's own #SBATCH directives can allocate them beyond any "
+                    "limit; submit the call with @nest.remote instead. Nothing was submitted",
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                )
+        if reservation.gpu < 1:
+            return reservation, None
+        explicit = gpu.gpu_type if gpu is not None else None
+        attributed = attributed_gpu_type(inventory, partition, explicit)
+        reservation = dataclasses.replace(reservation, gpu_type=attributed)
+        if inventory is None or not inventory.limits:
+            return reservation, None
+        if attributed is None and (capped_here is None or capped_here):
+            raise AdmissionRefusedError(
+                "gpu_type_required",
+                f"Partition {partition!r} has GPU types the operator limits, and Slurm may "
+                "place a call without gpu_type on any of them; require one with gpu_type= "
+                "(see `nest gpu-types list`). Nothing was submitted",
+                grpc.StatusCode.FAILED_PRECONDITION,
+            )
+        self._check_build_gpu_type(request, partition, attributed)
+        if attributed is None:
+            return reservation, None
+        limit = inventory.limit(attributed)
+        if limit is None:
+            return reservation, None
+        if self.limits is None:
+            # Live use is counted only with the reservations admission limits keep.
+            raise AdmissionRefusedError(
+                "gpu_type_limit_unenforced",
+                f"The operator limits {attributed!r} GPUs, which this Controller can count "
+                "only with its Execution Registry required; nothing was submitted",
+                grpc.StatusCode.FAILED_PRECONDITION,
+            )
+        return reservation, self.gpu_type_cap(attributed)
+
+    def gpu_type_cap(self, gpu_type: str) -> GpuTypeCap | None:
+        """
+        The operator's cap on `gpu_type` with the partitions that decide which
+        unattributed reservations count against it, or `None` when it has none.
+        """
+        inventory = self.profile.gpu_types
+        limit = inventory.limit(gpu_type) if inventory is not None else None
+        if inventory is None or limit is None:
+            return None
+        return GpuTypeCap(
+            limit,
+            offered_on=tuple(
+                p.name for p in inventory.partitions if p.capability(gpu_type) is not None
+            ),
+            described=tuple(p.name for p in inventory.partitions),
+        )
+
+    def _check_build_gpu_type(
+        self, request: SubmissionRequest, partition: str, attributed: str | None
+    ) -> None:
+        """
+        Refuses a call whose environment build would hold GPUs (`ENV_BUILD_GPUS`)
+        that no cap can count, where the inventory sets `gpu_type_limits`. The build
+        asks for untyped GPUs on its own partition (`ENV_BUILD_PARTITION`, else the
+        call's), and its GPUs are reserved within the attempt's single reservation,
+        attributed to the worker's type. That is counted correctly only when the
+        build partition offers no capped type, or offers just the one type the
+        reservation is attributed to. A CPU-only build is never refused.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `gpu_type_limit_unbounded`.
+        """
+        inventory = self.profile.gpu_types
+        if inventory is None or not inventory.limits or request.environment_digest is None:
+            return
+        build_gpus, _, build_partition = environment_build_allocation(
+            self.profile.shape, partition=partition
+        )
+        if build_gpus < 1 or build_partition is None:
+            return
+        built_on = inventory.partition(build_partition)
+        if built_on is not None:
+            types = [name for name, _ in built_on.gpu_types]
+            if not any(inventory.limit(name) for name in types) or types == [attributed]:
+                return
+        raise AdmissionRefusedError(
+            "gpu_type_limit_unbounded",
+            f"The environment build holds {build_gpus} GPU(s) on partition "
+            f"{build_partition!r}, where Slurm may place it on a GPU type the operator "
+            "limits that this call's reservation doesn't count; nothing was submitted. "
+            "The operator can build without GPUs (ENV_BUILD_GPUS=0) or on a partition "
+            "offering no limited type",
+            grpc.StatusCode.FAILED_PRECONDITION,
+        )
+
+    def _gpu_type(
+        self,
+        service: ServiceCaller | None,
+        project_id: UUID,
+        platform: Platform,
+        request: SubmissionRequest,
+        resolution: AccountResolution,
+        partition: str,
+    ) -> ResolvedGpuType | None:
+        """
+        The GPU type a call (`kind` `execution`) requires, checked against the
+        operator's inventory for the call's partition (`<prefix>GPU_TYPES`) and the
+        resolved account's grants (0033; re-checked with the attempt), after the
+        partition itself was authorized. Returns `None` without a type: untyped
+        GPUs, as before.
+
+        The type is a strict constraint: nothing is substituted, neither another
+        type, partition, account nor runtime. A Project without the grant learns only
+        that, never which types or partitions exist. A service principal can't
+        require one, as it can't select a partition. When the Platform builds
+        environments on `ENV_BUILD_PARTITION`, that partition must share the call's
+        architecture, runtime and work directory in the inventory.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `gpu_type_not_permitted`
+                (`PERMISSION_DENIED`) without the grant or for a service principal;
+                see `GPU_TYPE_REFUSALS` for the rest.
+        """
+        if request.kind != "execution" or request.gpu_type is None:
+            return None
+        if service is not None:
+            raise AdmissionRefusedError(
+                "gpu_type_not_permitted",
+                "A service principal's job runs with untyped GPUs on the Platform's default "
+                "partition; it cannot require a GPU type. Nothing was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
+                {"gpu_type": request.gpu_type},
+            )
+        link = (
+            self.accounts.store.mapping(project_id, platform.id).link(resolution.account_name)
+            if resolution.account_name is not None
+            else None
+        )
+        try:
+            return resolve_gpu_type(
+                request.gpu_type,
+                gpus_per_node=request.gpu,
+                partition=partition,
+                inventory=self.profile.gpu_types,
+                entitlement=GpuTypeEntitlement.of(link.gpu_types if link is not None else ()),
+                now=datetime.now(UTC),
+                # The backend builds on the Platform's ENV_BUILD_PARTITION, whatever
+                # partition the call selected.
+                build_partition=self.profile.shape.env_build_partition,
+            )
+        except GpuTypeError as exc:
+            kind, status = GPU_TYPE_REFUSALS[exc.code]
+            raise AdmissionRefusedError(
+                kind,
+                f"{str(exc).rstrip('.')}; nothing was submitted",
+                status,
+                {"gpu_type": request.gpu_type, "partition": partition},
+            ) from None
+
     def _reservation(
         self,
         request: SubmissionRequest,
         time_limit: str | None,
         policy: JobShapePolicy | None = None,
+        partition: str | None = None,
     ) -> Reservation:
         """
         What the job is allocated, not just what was asked for.
@@ -1301,16 +2297,19 @@ class RegistryAdmission:
         `Execute`: the worker's whole allocation as [`backends.slurm.worker_shape`]
         lays it out: one task on one node, or for a distributed call one rank per
         GPU on each of its nodes, with the request's GPUs and CPUs or the defaults
-        where it asks for `0` (the default GPU is allocated even for a CPU-only
-        call). With an environment, a build may run first with its own allocation
-        (the Platform's `ENV_BUILD_GPUS` and `ENV_BUILD_CPUS`, as
+        where it asks for `0` (the default GPU is allocated for a CPU-only call
+        except on the Platform's CPU partition, and reserved under `hold_gpu`).
+        With an environment, a build may run first with its own allocation (the
+        Platform's `ENV_BUILD_GPUS` and `ENV_BUILD_CPUS`, as
         [`backends.slurm.environment_build_allocation`] submits it), so the larger of
         the two is reserved. `SubmitJob`: only what was requested,
         marked not bounded.
 
         A time of `0` is Slurm's "no time limit", so it is no walltime (`None`),
         like `UNLIMITED`. `policy` is the selected partition's shape (see
-        [`config.PartitionPolicy`]); unset, the Platform's.
+        [`config.PartitionPolicy`]); unset, the Platform's. With an environment, the
+        build's partition (`ENV_BUILD_PARTITION`, else `partition`) and GPUs are
+        recorded with the reservation for per-type caps.
         """
         walltime = (slurm_time_seconds(time_limit) or None) if time_limit else None
         if request.kind == "batch":
@@ -1326,9 +2325,12 @@ class RegistryAdmission:
             self.worker_memory_mb(request, policy),
         )
         gpu, cpu = shape.gpus, shape.cpus
+        build_gpus = build_partition = None
         if request.environment_digest is not None:
             build = slurm_time_seconds(ENVIRONMENT_BUILD_TIME)
-            build_gpus, build_cpus, _ = environment_build_allocation(self.profile.shape)
+            build_gpus, build_cpus, build_partition = environment_build_allocation(
+                self.profile.shape, partition=partition
+            )
             gpu, cpu = max(gpu, build_gpus), max(cpu, build_cpus)
             walltime = max(walltime, build) if walltime and build else walltime
         return Reservation(
@@ -1337,6 +2339,8 @@ class RegistryAdmission:
             walltime_seconds=walltime,
             nodes=shape.nodes,
             memory_mb=shape.memory_mb,
+            build_partition=build_partition,
+            build_gpus=build_gpus,
         )
 
     def _check_repeat(self, execution: Execution, project_id: UUID, *, detached: bool) -> None:
@@ -1433,11 +2437,7 @@ class RegistryAdmission:
         # The selected partition's shape, when it has its own; else the Platform's.
         shape = shape or self.profile.shape
         if request.memory:
-            derived = (
-                worker_shape(request.gpu, request.cpu, request.nodes, shape).memory_mb
-                if shape.memory_per_gpu_mb is not None
-                else None
-            )
+            derived = worker_shape(request.gpu, request.cpu, request.nodes, shape).memory_mb
             options["memory"] = (
                 ResolvedOption.requested(
                     request.memory,
@@ -1450,6 +2450,11 @@ class RegistryAdmission:
         elif (memory := self.worker_memory_mb(request, shape)) is not None:
             # Bounded admission passes the worker script's default explicitly.
             options["memory"] = ResolvedOption.defaulted(f"{memory}M", "worker")
+        if request.kind == "execution" and request.job_name:
+            # Recorded as submitted (nest-prefixed); the Controller validated it.
+            options["job_name"] = ResolvedOption.requested(
+                slurm_job_name(request.job_name), default=WORKER_JOB_NAME, default_source="worker"
+            )
         if request.kind == "batch":
             options["workdir"] = ResolvedOption.requested(request.workdir)
             options["script"] = ResolvedOption.requested(request.script)
@@ -1495,9 +2500,20 @@ class RegistryAdmission:
     # Lifecycle ----------------------------------------------------------------
 
     def _write(self, what: str, admission: Admission, call) -> None:
-        """Writes a lifecycle change after an irreversible step; never raises."""
+        """
+        Writes a lifecycle change after an irreversible step; never raises. A
+        repeat of the final status another path already recorded is a no-op; any
+        other refusal (a conflicting outcome, an unreachable database) is an error.
+        """
         try:
             call()
+        except AlreadyFinalError:
+            logger.debug(
+                "Execution attempt already settled what=%s execution_id=%s attempt=%s",
+                what,
+                admission.execution_id,
+                admission.attempt.attempt_number,
+            )
         except (DatabaseError, ExecutionRegistryError) as exc:
             logger.error(
                 "Execution attempt update failed what=%s execution_id=%s attempt=%s: %s",
@@ -1648,6 +2664,128 @@ class RegistryAdmission:
         )
         return protocol
 
+    def check_gpu_runtime(self, admission: Admission, backend: SlurmBackend) -> None:
+        """
+        For a call admitted with an explicit GPU type, checks that the deployed worker
+        runtime image is the one the inventory verified for its partition, before the
+        environment build or anything else runs. Unlike
+        `record_runtime_digest`, this decides: an unreadable or different image
+        refuses the call. Untyped calls are not checked.
+
+        Raises:
+            [`errors.GpuRuntimeMismatchError`]: Nothing was built, staged or submitted.
+        """
+        resolved = admission.gpu
+        if resolved is None or resolved.runtime is None:
+            return
+        expected = resolved.runtime.image_digest
+        try:
+            deployed = backend.runtime_digest()
+        except (InfrastructureError, ValueError) as exc:
+            raise GpuRuntimeMismatchError(
+                f"gpu_type={resolved.gpu_type!r} needs the runtime image verified for partition "
+                f"{resolved.partition!r}, and the deployed image could not be read "
+                f"({type(exc).__name__}); nothing was submitted"
+            ) from exc
+        if deployed != expected:
+            logger.warning(
+                "GPU type runtime mismatch execution_id=%s partition=%s expected=%s deployed=%s",
+                admission.execution_id,
+                resolved.partition,
+                expected,
+                deployed,
+            )
+            raise GpuRuntimeMismatchError(
+                f"gpu_type={resolved.gpu_type!r} on partition {resolved.partition!r} needs the "
+                f"runtime image verified for its {resolved.architecture} nodes ({expected}), "
+                f"but the deployed image is {deployed}; nothing was submitted"
+            )
+
+    def record_runtime_digest(self, admission: Admission, backend: SlurmBackend) -> str | None:
+        """
+        Records the `sha256:` digest of the worker runtime image (SIF) on the
+        attempt's login node, while the attempt is still `submitting`, for the
+        Console and `GetExecution` to show.
+
+        Best effort: the digest identifies what ran, but never decides whether it
+        runs. If the image cannot be read or the record cannot be written, the
+        attempt keeps no digest (shown as not recorded) and the submission goes on;
+        the fence before `sbatch` still stops a cancelled attempt.
+
+        Returns:
+            `str` | `None`: The digest recorded, or `None`.
+        """
+        try:
+            runtime = backend.runtime_digest()
+        except (InfrastructureError, ValueError) as exc:
+            logger.warning(
+                "Runtime digest not recorded execution_id=%s attempt=%s error=%s",
+                admission.execution_id,
+                admission.attempt.attempt_number,
+                type(exc).__name__,
+            )
+            return None
+        try:
+            recorded = self.registry.record_runtime_digest(admission.attempt.id, runtime)
+        except (DatabaseError, ExecutionRegistryError) as exc:
+            logger.warning(
+                "Runtime digest not recorded execution_id=%s attempt=%s error=%s",
+                admission.execution_id,
+                admission.attempt.attempt_number,
+                type(exc).__name__,
+            )
+            return None
+        if not recorded:
+            return None
+        logger.info(
+            "Runtime digest recorded execution_id=%s attempt=%s runtime_digest=%s",
+            admission.execution_id,
+            admission.attempt.attempt_number,
+            runtime,
+        )
+        return runtime
+
+    def record_build(self, admission: Admission, event: BuildEvent) -> None:
+        """
+        Records one step of the attempt's environment build (0032) for the Console
+        and `GetExecution`: a [`backends.slurm.BuildProgress`] observer. A failed
+        build Slurm reported also keeps the sanitized end of its log (#234).
+
+        Best effort, like [`admission.RegistryAdmission.record_runtime_digest`]: the
+        record describes the build and never decides whether it or the worker runs,
+        so a write that fails is logged and the submission goes on. A failure reason
+        is redacted before it is stored. Never raises.
+        """
+        attempt_id = admission.attempt.id
+        registry = self.registry
+        try:
+            if event.kind == "cache_hit":
+                registry.record_build_cache_hit(attempt_id, event.environment_id)
+            elif event.kind == "submitting":
+                registry.record_build_submitting(attempt_id, event.environment_id)
+            elif event.kind == "submitted" and event.job_id is not None:
+                registry.record_build_submitted(attempt_id, event.job_id)
+            elif event.kind == "running":
+                registry.record_build_running(attempt_id)
+            elif event.kind in ("succeeded", "failed"):
+                if event.job_id is not None:
+                    # Recorded even if the submitted step's write was lost.
+                    registry.record_build_submitted(attempt_id, event.job_id)
+                registry.record_build_finished(
+                    attempt_id,
+                    succeeded=event.kind == "succeeded",
+                    reason=redact(event.reason) if event.reason else None,
+                    log_tail=redact(event.log_tail) if event.log_tail else None,
+                )
+        except (DatabaseError, ExecutionRegistryError, ValueError) as exc:
+            logger.warning(
+                "Environment build step not recorded execution_id=%s attempt=%s step=%s error=%s",
+                admission.execution_id,
+                admission.attempt.attempt_number,
+                event.kind,
+                type(exc).__name__,
+            )
+
     def _shares_artifacts(self, admission: Admission) -> bool:
         """
         Whether an earlier attempt of this execution reached Slurm in the shared
@@ -1746,18 +2884,22 @@ class RegistryAdmission:
         `unknown`. Afterwards only a Slurm job failure, or a result too large to
         return from a job that completed, settles the attempt; a timeout or a lost
         status query leaves it `submitted`, since the job may still run.
+
+        Before the worker's `sbatch`, a job an error names is the environment
+        build's (#298): it stays on the build's record (0032) and never becomes
+        the attempt's Slurm job or state, so nothing takes the build for the worker.
         """
         kind = exc.kind if isinstance(exc, InfrastructureError) else "internal"
-        job_id = exc.job_id if isinstance(exc, InfrastructureError) else None
+        job_id = exc.job_id if isinstance(exc, InfrastructureError) and submitted else None
         message = str(exc)
-        slurm_state = exc.slurm_state if isinstance(exc, SlurmJobError) else None
+        slurm_state = exc.slurm_state if isinstance(exc, SlurmJobError) and submitted else None
         if submitted and slurm_state is not None and slurm_state.startswith("CANCELLED"):
             # Slurm reported the job cancelled: record what happened, not a failure.
             self._write(
                 "cancelled",
                 admission,
-                lambda: self.registry.finish_attempt(
-                    admission.attempt.id, "cancelled", slurm_job_id=job_id, slurm_state=slurm_state
+                lambda: self._settle_cancelled(
+                    admission.attempt.id, slurm_state, slurm_job_id=job_id
                 ),
             )
             return
@@ -1828,7 +2970,7 @@ class RegistryAdmission:
 
     # Fence and cancellation (C03/C04) -----------------------------------------
 
-    def fence(self, admission: Admission, step: str) -> None:
+    def fence(self, admission: Admission, step: str, *, worker: bool = False) -> None:
         """
         Passes the attempt's durable `sbatch` fence immediately before an `sbatch`
         ([`db.ExecutionRegistry.pass_sbatch_fence`]).
@@ -1841,7 +2983,7 @@ class RegistryAdmission:
                 may be submitted then either.
         """
         try:
-            passed = self.registry.pass_sbatch_fence(admission.attempt.id)
+            passed = self.registry.pass_sbatch_fence(admission.attempt.id, worker=worker)
         except (DatabaseError, ExecutionRegistryError) as exc:
             raise DatabaseUnavailableError(
                 f"The Controller could not record that {step} was about to run ({exc}); "
@@ -2049,6 +3191,24 @@ class RegistryAdmission:
         """The owner of the served Platform's latest attempt with `slurm_job_id`."""
         return self.registry.job_owner(self.platform_id, slurm_job_id)
 
+    def observe_allocation(self, attempt_id: int, info: SlurmJobInfo) -> None:
+        """
+        Records what Slurm reported about an attempt's allocation (its partition,
+        QoS, account and nodes), from the `squeue` the Controller ran anyway. Never
+        raises: a lost observation only leaves the previous one.
+        """
+        try:
+            self.registry.record_slurm_observation(
+                attempt_id,
+                "squeue",
+                partition=info.partition,
+                qos=info.qos,
+                account=info.account,
+                node_list=info.node_list,
+            )
+        except (DatabaseError, ValueError) as exc:
+            logger.warning("Slurm observation not recorded attempt_id=%s: %s", attempt_id, exc)
+
     def observe(
         self, record: Mapping[str, Any], state: str, *, pending_grace: timedelta | None = None
     ) -> None:
@@ -2073,7 +3233,7 @@ class RegistryAdmission:
             elif base == "COMPLETED":
                 self._observe_completed(record, pending_grace=pending_grace)
             elif base.startswith("CANCELLED"):
-                self.registry.finish_attempt(attempt_id, "cancelled", slurm_state=base)
+                self._settle_cancelled(attempt_id, base)
             elif base in _FAILED_STATES:
                 self.registry.finish_attempt(
                     attempt_id, "failed", slurm_state=base, error_kind="slurm_job_failed"
@@ -2082,6 +3242,21 @@ class RegistryAdmission:
             pass  # Already final, or moved on: the earlier record stands.
         except DatabaseError as exc:
             logger.error("Execution attempt state update failed attempt_id=%s: %s", attempt_id, exc)
+
+    def _settle_cancelled(
+        self, attempt_id: int, slurm_state: str, *, slurm_job_id: int | None = None
+    ) -> None:
+        """Records the cancellation Slurm reported, and logs the transition once."""
+        attempt = self.registry.finish_attempt(
+            attempt_id, "cancelled", slurm_job_id=slurm_job_id, slurm_state=slurm_state
+        )
+        logger.info(
+            "Execution cancelled execution_id=%s attempt=%s job_id=%s slurm_state=%s",
+            attempt.execution_id,
+            attempt.attempt_number,
+            attempt.slurm_job_id,
+            slurm_state.split()[0],
+        )
 
     def _observe_completed(
         self, record: Mapping[str, Any], *, pending_grace: timedelta | None
@@ -2192,6 +3367,18 @@ class RegistryAdmission:
             )
         return len(candidates)
 
+    def settle_abandoned(self, older_than: timedelta) -> list[Execution]:
+        """
+        Settles executions whose admission never recorded an attempt, once
+        unchanged for `older_than` (see [`db.ExecutionRegistry.settle_abandoned`]).
+        Each is recorded in the security audit log as `execution.settled` with
+        reason `admission_abandoned`, in the same transaction.
+
+        Returns:
+            `list[Execution]`: The executions settled.
+        """
+        return self.registry.settle_abandoned(older_than)
+
     def recover(self, older_than: timedelta) -> list[Attempt]:
         """
         Marks attempts interrupted before a Slurm job ID arrived as `unknown`, for
@@ -2217,26 +3404,47 @@ class RecoverySweeper:
     """
     Runs [`admission.RegistryAdmission.recover`] at start and then every `interval`
     seconds on a daemon thread, until stopped, followed by
-    [`admission.RegistryAdmission.settle`] when `settle_after` is given. A failed
-    sweep is logged and retried.
+    [`submission_reconcile.SubmissionReconciler.run`] when `reconciler` is given,
+    by [`admission.RegistryAdmission.settle`] when `settle_after` is given, and by
+    [`admission.RegistryAdmission.settle_abandoned`] when `abandon_after` is given.
+    A failed sweep is logged and retried.
+
+    Each sweep first runs `expire_support_access`, when given: the Project store's
+    removal of expired support access ([`db.ProjectStore.expire_support_access`]).
+    Its failure is logged and does not stop the rest of the sweep. Without
+    `admission` (a Controller without the execution registry) that is all a sweep
+    does.
     """
 
     def __init__(
         self,
-        admission: RegistryAdmission,
+        admission: RegistryAdmission | None,
         older_than: timedelta,
         interval: float,
         *,
         settle_after: timedelta | None = None,
+        abandon_after: timedelta | None = None,
+        reconciler: SubmissionReconciler | None = None,
+        expire_support_access: Callable[[], int] | None = None,
     ):
         self.admission = admission
+        self.abandon_after = abandon_after
+        self.expire_support_access = expire_support_access
         self.older_than = older_than
         self.settle_after = settle_after
+        self.reconciler = reconciler
         self.interval = interval
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="nest-recovery", daemon=True)
 
     def sweep(self) -> None:
+        if self.expire_support_access is not None:
+            try:
+                self.expire_support_access()
+            except DatabaseError as exc:
+                logger.error("Support access expiry sweep failed: %s", exc)
+        if self.admission is None:
+            return
         try:
             self.admission.recover(self.older_than)
         except DatabaseError as exc:
@@ -2246,6 +3454,16 @@ class RecoverySweeper:
             self.admission.signal_cancels()
         except DatabaseError as exc:
             logger.error("Execution cancellation sweep failed: %s", exc)
+        if self.reconciler is not None:
+            try:
+                self.reconciler.run()
+            except DatabaseError as exc:
+                logger.error("Unknown submission reconciliation failed: %s", exc)
+        if self.abandon_after is not None:
+            try:
+                self.admission.settle_abandoned(self.abandon_after)
+            except DatabaseError as exc:
+                logger.error("Abandoned admission sweep failed: %s", exc)
         if self.settle_after is None:
             return
         try:

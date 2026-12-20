@@ -91,14 +91,15 @@ export function readinessOf(access: ProjectAccess): Readiness {
 
 /** A Project's state in a list, in words. */
 export function statusOf(project: AdminProject): {
-	tone: 'ok' | 'warn' | 'plain';
+	/** A StateMark's state. */
+	state: 'finished' | 'preempting' | 'idle';
 	text: string;
 } {
 	const r = project.readiness;
-	if (!r || !r.evaluated) return { tone: 'plain', text: 'Unknown' };
-	if (!r.missing.length) return { tone: 'ok', text: 'Ready to run' };
+	if (!r || !r.evaluated) return { state: 'idle', text: 'Unknown' };
+	if (!r.missing.length) return { state: 'finished', text: 'Ready to run' };
 	const needs = ORDER.filter((k) => r.missing.includes(k)).map((k) => REQUIREMENTS[k].need);
-	return { tone: 'warn', text: `Needs ${list(needs)}` };
+	return { state: 'preempting', text: `Needs ${list(needs)}` };
 }
 
 /** "a, b and c". */

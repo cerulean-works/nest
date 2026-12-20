@@ -4,7 +4,7 @@
 # Usage: scripts/build-runtime-image.sh [OUTPUT.sif]
 #
 # Runs on a workstation or CI host with Docker; Apptainer is optional. Builds the
-# Dockerfile's `hpc-runtime` target, checks Python, uv, Git and SSH inside it,
+# Dockerfile's `hpc-runtime` target, checks Python, uv, Git, SSH and cc inside it,
 # saves it as a Docker archive, converts that to a SIF when `apptainer` is
 # installed, and writes `OUTPUT.manifest` recording what was built. Without
 # Apptainer, copy the archive to the login node and run the printed command
@@ -42,6 +42,7 @@ versions=$(
         uv --version
         git --version
         ssh -V 2>&1
+        cc --version | head -n 1
         test -s /etc/ssl/certs/ca-certificates.crt
         uname -m
     '

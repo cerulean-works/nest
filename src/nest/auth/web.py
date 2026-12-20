@@ -31,6 +31,9 @@ It serves these routes and nothing else:
   request, withdraw and revoke CI access, and `/api/admin/ci-access` lets platform
   administrators approve, reject or revoke it (G02e, see [`authz.CIAccessService`]
   and [`auth.ci_access_api`]).
+- `/api/projects/<id>/executions` and below list the Project's executions on the
+  served Platform and show one, its log and its cancellation (G01/G02b, see
+  [`auth.executions_api`]), decided by the Controller's own execution checks.
 - `/api/organizations` and below serve Organization CRUD and membership (see
   [`authz.OrganizationService`]).
 - `GET /api/platforms` lists the HPC Platforms the signed-in User may use, with the
@@ -91,9 +94,13 @@ from uuid import UUID
 from .._logging import get_logger
 from ..audit import audit_interface
 from ..authz import (
+    MAX_BATCH,
     AccessDeniedError,
     AdminService,
+    BatchOutcome,
+    BatchTooLargeError,
     ExecutionAccess,
+    InvitationRateLimitError,
     InvitationService,
     LastPlatformAdminError,
     Organization,
@@ -125,6 +132,7 @@ from ..config import (
     CLI_SCOPES,
     CONNECT_API_PATH,
     CONSOLE_PATH,
+    DEFAULT_SERVICE_SESSION_LIMIT_MAX,
     INVITATION_PAGE_PATH,
     INVITATIONS_API_PATH,
     ORGANIZATIONS_API_PATH,
@@ -188,17 +196,22 @@ from .cli import (
 from .console import (
     CONSOLE_HEADERS,
     CONSOLE_INDEX_PATHS,
+    CONSOLE_STYLESHEET,
     IMMUTABLE,
     PAGE_CSP,
     connect_payload,
     console_asset,
     console_page,
+    console_route,
 )
+from .executions_api import ExecutionConsole, project_executions_api
 from .google import SIGN_IN_TTL, GoogleSignIn, SignInError
 from .workload import WorkloadExchange, WorkloadExchangeError
 
 if TYPE_CHECKING:
+    from ..admission import RegistryAdmission
     from ..mail import EmailService
+    from ..rpc_guard import TokenBuckets
 
 logger = get_logger("nest.auth.web")
 
@@ -225,6 +238,11 @@ so it is sent only to refresh and log out."""
 
 INSECURE_REFRESH_COOKIE = "nest_refresh"
 """Refresh cookie for an `http://localhost` redirect URL."""
+
+ACCESS_EXPIRY_COOKIE = "nest_access_exp"
+"""Readable (not `HttpOnly`) hint holding the access token's expiry, as Unix seconds. It
+holds no secret and confers nothing; it outlives the access cookie so the Console can
+refresh before the token lapses instead of provoking a 401. The server never reads it."""
 
 CLI_START_PATH = AUTH_CLI_PREFIX + "start"
 """CLI route that starts a browser-approved CLI sign-in."""
@@ -277,6 +295,10 @@ MAX_BODY_BYTES = 4096
 WORKLOAD_MAX_BODY_BYTES = 16384
 """Largest workload token exchange body accepted: a workload token plus its JSON."""
 
+BATCH_INVITE_MAX_BODY_BYTES = 32768
+"""Largest batch invitation body accepted: `MAX_BATCH` addresses of up to 320
+characters each, plus their JSON."""
+
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     # The callback URL holds the authorization code: never pass it on as a referrer.
@@ -295,22 +317,24 @@ _FORM_PAGE_HEADERS = {"Referrer-Policy": "same-origin", "Content-Security-Policy
 def _frame(title: str, body: str, *, root: str = "") -> str:
     """
     A `str.format` template of one of the listener's own pages: the Console's
-    stylesheet and mark around a card holding `title` (a `{title}` field or text
-    without braces) and `body`. No script and no inline style, for `PAGE_CSP`.
+    sign-in card, with its mark, around `title` (a `{title}` field or text without
+    braces) and `body`. It links the Console's own stylesheet, whose
+    `listener.css` styles these classes, and `scheme-auto` follows the operating
+    system's light or dark appearance. No script and no inline style, for `PAGE_CSP`.
     """
     return (
-        f'<!doctype html><html lang="en"{root}><head><meta charset="utf-8">'
+        f'<!doctype html><html lang="en" class="scheme-auto"{root}><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="light dark">'
         f"<title>{title} · Nest</title>"
-        f'<link rel="stylesheet" href="{CONSOLE_PATH}/console.css"></head>'
-        '<body class="page"><header class="page-bar">'
-        f'<a class="brand" href="{CONSOLE_PATH}">'
-        f'<img class="brand-mark" src="{CONSOLE_PATH}/cerulean-mark.png" alt="" width="28" height="28">'
-        '<span class="brand-name">Nest</span></a></header>'
-        '<main class="page-main"><div class="card page-card">'
-        f"<h1>{title}</h1>{body}</div>"
+        f'<link rel="icon" href="{CONSOLE_PATH}/cerulean-mark.png" type="image/png">'
+        f'<link rel="stylesheet" href="{CONSOLE_STYLESHEET}"></head>'
+        '<body class="listener-page"><main class="page-main"><div class="page-card">'
+        f'<a class="page-brand" href="{CONSOLE_PATH}" aria-label="Nest Console">'
+        f'<img src="{CONSOLE_PATH}/cerulean-mark.png" alt="" width="32" height="32"></a>'
+        f"<h1>{title}</h1>{body}"
         '<p class="page-foot">Nest never asks for your HPC password or one-time code.</p>'
-        "</main></body></html>"
+        "</div></main></body></html>"
     )
 
 
@@ -393,10 +417,19 @@ def _approval_csrf(access_token: str, request_id: object) -> str:
 
 
 def _cookie(
-    name: str, value: str, *, path: str, max_age: int, secure: bool, same_site: str = "Lax"
+    name: str,
+    value: str,
+    *,
+    path: str,
+    max_age: int,
+    secure: bool,
+    same_site: str = "Lax",
+    http_only: bool = True,
 ) -> str:
     # Lax by default: sent on Google's top-level redirect back and on navigations.
-    attributes = [f"{name}={value}", f"Path={path}", f"Max-Age={max_age}", "HttpOnly"]
+    attributes = [f"{name}={value}", f"Path={path}", f"Max-Age={max_age}"]
+    if http_only:
+        attributes.append("HttpOnly")
     attributes.append(f"SameSite={same_site}")
     if secure:
         attributes.append("Secure")
@@ -853,6 +886,16 @@ class _Handler(BaseHTTPRequestHandler):
         )
         self._set_cookies.append(
             _cookie(
+                ACCESS_EXPIRY_COOKIE,
+                str(round(access_expires_at.timestamp())),
+                path="/",
+                max_age=max(1, round((refresh_expires_at - now).total_seconds())),
+                secure=self.app.secure,
+                http_only=False,
+            )
+        )
+        self._set_cookies.append(
+            _cookie(
                 self.app.refresh_cookie,
                 refresh_token,
                 path=SESSION_PATH,
@@ -864,6 +907,16 @@ class _Handler(BaseHTTPRequestHandler):
         )
 
     def _clear_session_cookies(self):
+        self._set_cookies.append(
+            _cookie(
+                ACCESS_EXPIRY_COOKIE,
+                "",
+                path="/",
+                max_age=0,
+                secure=self.app.secure,
+                http_only=False,
+            )
+        )
         self._set_cookies.append(
             _cookie(self.app.session_cookie, "", path="/", max_age=0, secure=self.app.secure)
         )
@@ -901,6 +954,13 @@ class _Handler(BaseHTTPRequestHandler):
     def _describe(self):
         grant = self._browser_grant()
         if grant is None:
+            refresh = self._read_cookie(self.app.refresh_cookie)
+            if refresh and self.app.sessions.is_refreshable(hash_token(refresh), kind="browser"):
+                # The access token has lapsed but its refresh session is still valid (checked,
+                # not rotated). Answering 200 lets the Console refresh without a 401 in the
+                # browser console; the answer carries no identity.
+                self._json(HTTPStatus.OK, {"refresh_needed": True})
+                return
             self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthenticated"})
             return
         user = self.app.sign_in.identities.get_user(grant.session.user_id)
@@ -911,6 +971,8 @@ class _Handler(BaseHTTPRequestHandler):
                 # The signed-in User's own name and address, for the account menu.
                 "display_name": user.display_name if user else None,
                 "email": user.email if user else None,
+                # Whether the Console offers its administration pages: the API checks again.
+                "platform_admin": self._platform_admin(Principal.from_session(grant.session)),
                 "access_expires_at": grant.access_expires_at.isoformat(),
                 "refresh_expires_at": grant.session.expires_at.isoformat(),
                 "session_expires_at": grant.session.family_expires_at.isoformat(),
@@ -985,8 +1047,14 @@ class _Handler(BaseHTTPRequestHandler):
             # The previous Console's address while stage 2 ported its pages: now the Console.
             self._send(HTTPStatus.SEE_OTHER, headers={"Location": CONSOLE_PATH})
             return
-        asset = console_asset(path[len(CONSOLE_PATH) + 1 :])
+        name = path[len(CONSOLE_PATH) + 1 :]
+        asset = console_asset(name)
         if asset is None:
+            # A page's address typed or linked without its hash (#372): open that page.
+            route = console_route(name)
+            if route is not None:
+                self._send(HTTPStatus.SEE_OTHER, headers={"Location": route})
+                return
             self._fail(HTTPStatus.NOT_FOUND, "Not found", "There is nothing here.")
             return
         headers = {**CONSOLE_HEADERS, "Cache-Control": IMMUTABLE} if asset.immutable else None
@@ -1657,7 +1725,11 @@ class _Handler(BaseHTTPRequestHandler):
             if content_type != "application/json":
                 self._json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "invalid_request"})
                 return
-            body = self._read_body()
+            # A full batch of long addresses is larger than the default body limit allows.
+            batch = path.startswith(PROJECTS_API_PATH + "/") and path.rstrip("/").endswith(
+                "/invitations/batch"
+            )
+            body = self._read_body(limit=BATCH_INVITE_MAX_BODY_BYTES if batch else MAX_BODY_BYTES)
             if body is None:
                 return
             try:
@@ -1691,6 +1763,17 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.NOT_FOUND, {"error": "user_not_found"})
         except NoAccountForEmailError:
             self._json(HTTPStatus.NOT_FOUND, {"error": "no_account_for_email"})
+        except InvitationRateLimitError as exc:
+            self._json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"error": "rate_limited", "limit": exc.scope, "retry_after": exc.retry_after},
+                headers={"Retry-After": str(exc.retry_after)},
+            )
+        except BatchTooLargeError as exc:
+            self._json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "batch_too_large", "max_batch": MAX_BATCH, "count": exc.count},
+            )
         except DuplicateMemberError:
             self._json(HTTPStatus.CONFLICT, {"error": "already_member"})
         except AlreadyInvitedError as exc:
@@ -1786,6 +1869,9 @@ class _Handler(BaseHTTPRequestHandler):
         if len(parts) >= 2 and parts[1] == "ci-access":
             project_ci_access_api(self, method, parts, who, body)
             return
+        if len(parts) >= 2 and parts[1] == "executions":
+            project_executions_api(self, method, parts, who)
+            return
         ids = [_parse_uuid(part) for part in parts[0:1] + parts[2:3]]
         pid, uid = (ids + [None, None])[:2]
         if None in ids:
@@ -1836,6 +1922,12 @@ class _Handler(BaseHTTPRequestHandler):
             # Names of the members the caller may already see, so pages need no IDs.
             names = self.app.sign_in.identities.display_names([m.user_id for m in listed])
             members = [_member_json(m, names.get(m.user_id)) for m in listed]
+            # Owners and Admins only: the day each member was last active, nothing finer.
+            activity = service.member_activity(who, pid)
+            if activity is not None:
+                for member, row in zip(listed, members, strict=True):
+                    seen = activity.get(member.user_id)
+                    row["last_active_on"] = seen.isoformat() if seen else None
             self._json(HTTPStatus.OK, {"members": members})
         elif action == "members":
             # Exactly one of `user_id` and `email` (stage 2: the Console adds by email).
@@ -1898,8 +1990,18 @@ class _Handler(BaseHTTPRequestHandler):
                 self.app.origin,
                 eligibility,
                 pilot_approved=self._pilot_approved(who),
+                operator=self._platform_admin(who),
             ),
         )
+
+    def _platform_admin(self, who: Principal) -> bool:
+        """
+        Whether the caller is an active platform admin of the management API this
+        listener serves (`False` where it serves none). What the Console offers, not
+        an authorization: the API checks again on every call.
+        """
+        admin = getattr(self.app, "admin", None)
+        return admin is not None and admin.is_admin(who)
 
     def _pilot_approved(self, who: Principal) -> bool | None:
         """
@@ -2074,16 +2176,35 @@ class _Handler(BaseHTTPRequestHandler):
     def _project_invitations_api(self, method: str, parts: list[str], who: Principal, body: dict):
         """`/api/projects/<id>/invitations` and `/invite-links`, for Owners and Admins."""
         pid = _parse_uuid(parts[0])
-        item = _parse_int_id(parts[2]) if len(parts) > 2 else None
-        if pid is None or (len(parts) > 2 and item is None):
+        # `invitations/batch` is a named route, not an ID.
+        named = len(parts) == 3 and parts[1] == "invitations" and parts[2] in _NAMED_INVITATIONS
+        item = _parse_int_id(parts[2]) if len(parts) > 2 and not named else None
+        if pid is None or (len(parts) > 2 and not named and item is None):
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             return
-        shape = tuple("{n}" if i == 2 else part for i, part in enumerate(parts[1:], 1))
+        shape = tuple(
+            "{n}" if i == 2 and not named else part for i, part in enumerate(parts[1:], 1)
+        )
         if not self._route(method, _INVITATION_ROUTES.get(shape)):
             return
         service = self.app.invitations
         include_closed = self._query_value("include_closed") == "true"
-        if shape == ("invitations",) and method == "GET":
+        if shape == ("invitations", "batch"):
+            emails = body.get("emails")
+            if isinstance(emails, str):
+                emails = [emails]
+            if not isinstance(emails, list) or not all(isinstance(e, str) for e in emails):
+                raise TypeError("emails must be a list of strings")
+            outcomes = service.invite_many(
+                who,
+                pid,
+                emails,
+                _string(body, "role"),
+                ttl_seconds=_optional_number(body, "ttl_seconds"),
+                send_email=_optional_bool(body, "send_email", True),
+            )
+            self._json(HTTPStatus.OK, _batch_json(outcomes))
+        elif shape == ("invitations",) and method == "GET":
             found = service.invitations(who, pid, include_closed=include_closed)
             self._json(HTTPStatus.OK, {"invitations": [_invitation_json(i) for i in found]})
         elif shape == ("invitations",):
@@ -2203,8 +2324,12 @@ _ORGANIZATION_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
 """Organizations API routes under `ORGANIZATIONS_API_PATH` and their methods."""
 
 
+_NAMED_INVITATIONS = ("batch",)
+"""Routes under `<id>/invitations/` that are names, not invitation IDs."""
+
 _INVITATION_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("invitations",): ("GET", "POST"),
+    ("invitations", "batch"): ("POST",),
     ("invitations", "{n}", "resend"): ("POST",),
     ("invitations", "{n}", "revoke"): ("POST",),
     ("invite-links",): ("GET", "POST"),
@@ -2416,6 +2541,7 @@ def _member_json(member: Membership, display_name: str | None = None) -> dict[st
         "role": member.role,
         "added_by_user_id": _id(member.added_by_user_id),
         "created_at": _iso(member.created_at),
+        "support_expires_at": _iso(member.support_expires_at),
     }
 
 
@@ -2429,6 +2555,8 @@ def _audit_json(event: ProjectAuditEvent) -> dict[str, object]:
         "new_role": event.new_role,
         "actor_user_id": _id(event.actor_user_id),
         "actor_operator": event.actor_operator,
+        "reason": event.reason,
+        "support_expires_at": _iso(event.support_expires_at),
     }
 
 
@@ -2467,6 +2595,26 @@ def _invitation_json(invitation: EmailInvitation) -> dict[str, object]:
 
 def _issued_json(invitation: EmailInvitation, link: str, emailed: bool) -> dict[str, object]:
     return {"invitation": _invitation_json(invitation), "link": link, "emailed": emailed}
+
+
+def _outcome_json(outcome: BatchOutcome) -> dict[str, object]:
+    item: dict[str, object] = {"email": outcome.email, "status": outcome.status}
+    if outcome.issued is not None:
+        issued = outcome.issued
+        item.update(_issued_json(issued.invitation, issued.link, issued.emailed))
+    if outcome.invitation_id is not None:
+        item["invitation_id"] = outcome.invitation_id
+    if outcome.retry_after is not None:
+        item["retry_after"] = outcome.retry_after
+    return item
+
+
+def _batch_json(outcomes: list[BatchOutcome]) -> dict[str, object]:
+    """A batch invitation's answer: each address's outcome, and how many had each."""
+    counts: dict[str, int] = {}
+    for outcome in outcomes:
+        counts[outcome.status] = counts.get(outcome.status, 0) + 1
+    return {"results": [_outcome_json(o) for o in outcomes], "counts": counts}
 
 
 def _link_json(link: InviteLink) -> dict[str, object]:
@@ -2557,6 +2705,13 @@ class AuthHTTPServer(ThreadingHTTPServer):
         ci_access ([`authz.CIAccessService`], *optional*): The Console's CI access
             requests (G02e). Defaults to one enabled only while `workload` is given
             with service Executions on, with GitHub ID lookups.
+        admission ([`admission.RegistryAdmission`], *optional*): The Controller's
+            Execution Registry admission, which the Console's Executions pages read
+            through `eligibility`'s checks. Without either, they answer
+            `executions_unavailable`.
+        execution_limiter ([`rpc_guard.TokenBuckets`], *optional*): The per-User
+            rate limit of the Executions routes that reach the HPC system; the
+            Controller passes its `RpcGuard`'s User buckets.
     """
 
     daemon_threads = True
@@ -2581,9 +2736,16 @@ class AuthHTTPServer(ThreadingHTTPServer):
         limits: LimitService | None = None,
         admission_limits: AdmissionLimits | None = None,
         ci_access: CIAccessService | None = None,
+        admission: RegistryAdmission | None = None,
+        execution_limiter: TokenBuckets | None = None,
     ):
         self.sign_in = sign_in
         self.eligibility = eligibility
+        self.executions = (
+            ExecutionConsole(eligibility, admission, execution_limiter)
+            if eligibility is not None
+            else None
+        )
         self.workload = workload
         self.service_access = (
             ServiceAccess(sign_in.database, workload.audit) if workload is not None else None
@@ -2609,7 +2771,9 @@ class AuthHTTPServer(ThreadingHTTPServer):
         self.invitations = invitations or InvitationService(
             sign_in.database, self.projects, email, link_base_url=self.origin
         )
-        self.admin = admin or AdminService(sign_in.database, self.projects, policy=provider_policy)
+        self.admin = admin or AdminService(
+            sign_in.database, self.projects, policy=provider_policy, email=email
+        )
         self.email_tests = EmailTestService(self.admin, email)
         self.limits = limits or LimitService(
             sign_in.database, self.projects, deployment=admission_limits
@@ -2620,6 +2784,9 @@ class AuthHTTPServer(ThreadingHTTPServer):
             settings=CIAccessSettings(
                 workload.config.audience if workload is not None else None,
                 workload is not None and workload.config.service_execution,
+                workload.config.session_limit_max
+                if workload is not None
+                else DEFAULT_SERVICE_SESSION_LIMIT_MAX,
             ),
             lookup=GitHubRepositoryLookup(),
         )
@@ -2693,6 +2860,8 @@ def start_auth_service(
     eligibility: ExecutionAccess | None = None,
     workload: WorkloadExchange | None = None,
     admission_limits: AdmissionLimits | None = None,
+    admission: RegistryAdmission | None = None,
+    execution_limiter: TokenBuckets | None = None,
 ) -> AuthService:
     """
     Starts the auth listener when Google sign-in is configured.
@@ -2718,6 +2887,10 @@ def start_auth_service(
             exchange (`NEST_WORKLOAD_OIDC_AUDIENCE`).
         admission_limits ([`config.AdmissionLimits`], *optional*): The deployment's
             admission limits, shown beside the Project usage limits (F02c).
+        admission ([`admission.RegistryAdmission`], *optional*): The Controller's
+            Execution Registry admission, for the Console's Executions pages.
+        execution_limiter ([`rpc_guard.TokenBuckets`], *optional*): The per-User
+            rate limit those pages' HPC-reaching routes share with the RPCs.
 
     Raises:
         `OSError`: If `NEST_AUTH_HTTP_BIND` cannot be bound.
@@ -2737,6 +2910,8 @@ def start_auth_service(
         eligibility=eligibility,
         workload=workload,
         admission_limits=admission_limits,
+        admission=admission,
+        execution_limiter=execution_limiter,
     )
     thread = threading.Thread(target=server.serve_forever, name="nest-auth-http", daemon=True)
     thread.start()

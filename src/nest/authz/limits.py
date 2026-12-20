@@ -309,7 +309,8 @@ class LimitService:
             for row in cursor.execute(
                 "SELECT u.id, u.display_name FROM users u JOIN project_memberships m "
                 "ON m.user_id = u.id AND m.project_id = %s WHERE u.id = ANY(%s) "
-                "AND u.display_name IS NOT NULL",
+                "AND u.display_name IS NOT NULL AND (m.support_expires_at IS NULL "
+                "OR m.support_expires_at > now())",
                 (pid, updaters),
             ).fetchall()
         }

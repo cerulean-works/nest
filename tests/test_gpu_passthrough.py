@@ -104,7 +104,7 @@ def test_gpu_request_enables_passthrough_with_the_slurm_mapping(slurm_controller
     assert run["clean"] is True
     assert run["env"]["CUDA_VISIBLE_DEVICES"] == "0"
     assert run["env"]["NEST_GPU_REQUESTED"] == "1"
-    [job] = [c for c in hpc.calls("sbatch") if c["script"] == WORKER_SCRIPT]
+    [job] = [c for c in hpc.calls("sbatch") if c["script"].endswith("scripts/worker.sbatch")]
     assert "--gpus-per-node=1" in job["flags"]
     output = hpc.job_output(job["job_id"])
     assert "GPU mode: enabled requested=1 allocated=1 CUDA_VISIBLE_DEVICES=0" in output
@@ -128,7 +128,7 @@ def test_cpu_only_request_is_not_given_the_script_default_gpu(slurm_controller, 
 
     # The script's #SBATCH default still allocates a GPU, but none is exposed.
     assert view.remote() == {"visible": "", "order": None, "driver": False}
-    [job] = [c for c in hpc.calls("sbatch") if c["script"] == WORKER_SCRIPT]
+    [job] = [c for c in hpc.calls("sbatch") if c["script"].endswith("scripts/worker.sbatch")]
     assert not any(flag.startswith("--gpus") for flag in job["flags"])
     [run] = _worker_runs(hpc)
     assert run["nv"] is False
@@ -150,7 +150,7 @@ def test_remote_cuda_error_returns_traceback_from_a_completed_job(slurm_controll
     assert caught.value.remote_message == "CUDA error: out of memory"
     assert "in train" in caught.value.remote_traceback
     # An application failure is still a scheduler success: Slurm reports COMPLETED.
-    [job] = [c for c in hpc.calls("sbatch") if c["script"] == WORKER_SCRIPT]
+    [job] = [c for c in hpc.calls("sbatch") if c["script"].endswith("scripts/worker.sbatch")]
     assert hpc.job_state(job["job_id"]) == "COMPLETED"
 
 

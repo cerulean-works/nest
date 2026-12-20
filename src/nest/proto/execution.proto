@@ -58,6 +58,32 @@ service ExecutionService {
     // GetExecution: a User needs run.read in the Project, and a service principal
     // sees only the executions it submitted.
     rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
+
+    // Lists the Slurm partitions a call may select on this Controller's Platform
+    // (its default and the operator's <prefix>PARTITIONS), and which of them the
+    // x-nest-project-id Project's Slurm accounts are entitled to. Read-only and
+    // advisory: every call is admitted again. Needs run.read in the Project and
+    // the Execution Registry; a service principal is refused.
+    rpc ListPartitions(ListPartitionsRequest) returns (ListPartitionsResponse);
+
+    // Lists the GPU types the x-nest-project-id Project may require
+    // (ExecuteRequest.gpu_type) on this Controller's Platform, from the
+    // operator's capability inventory and the Project's current per-account
+    // grants: only granted (partition, type) pairs, never the rest of the
+    // inventory. Read-only and advisory: every call is admitted again. Needs
+    // run.read in the Project and the Execution Registry; a service principal is
+    // refused. A Controller without "gpu_type/v1" answers UNIMPLEMENTED or
+    // FAILED_PRECONDITION.
+    rpc ListGpuTypes(ListGpuTypesRequest) returns (ListGpuTypesResponse);
+
+    // Reports the limits admission enforces for the x-nest-project-id Project on
+    // this Controller's Platform and what its live attempts hold now, so a
+    // client that queues work can size what it sends. Read-only and advisory:
+    // every call is admitted again, and the counts change as Runs start and
+    // finish. A User needs run.read in the Project; a service principal needs its
+    // run.read grant. Needs the Execution Registry. A Controller that predates
+    // it answers UNIMPLEMENTED.
+    rpc GetProjectLimits(GetProjectLimitsRequest) returns (GetProjectLimitsResponse);
 }
 
 message CapabilitiesRequest {}
@@ -65,11 +91,24 @@ message CapabilitiesRequest {}
 message Capabilities {
     // Request features honored, such as "distributed" (ExecuteRequest.nodes,
     // through ExecuteDistributed and SubmitDistributed), "walltime"
-    // (ExecuteRequest.time), "source" (ExecuteRequest.source) and "partition"
-    // (ExecuteRequest.partition). A feature
+    // (ExecuteRequest.time), "source" (ExecuteRequest.source), "partition"
+    // (ExecuteRequest.partition), "memory" (ExecuteRequest.memory) and
+    // "job_name" (ExecuteRequest.job_name). A feature
     // added later gets a new name; the SDK
-    // refuses to send a field whose feature is missing.
+    // refuses to send a field whose feature is missing. "partition_auto"
+    // (ExecuteRequest.partition "auto": the Controller places the call, E09) is
+    // listed only by a Controller that admits through the Execution Registry
+    // against a verified capability inventory; each Project still needs the
+    // operator's partition_auto grant. "gpu_type/v1" (ExecuteRequest.gpu_type)
+    // is listed only by a Controller that enforces GPU types against a verified
+    // operator capability inventory (<prefix>GPU_TYPES).
     repeated string features = 1;
+
+    // The slug of the HPC Platform this Controller runs calls on, when it admits
+    // them through the Execution Registry (the only path that selects a
+    // partition); empty otherwise and on a Controller older than this field. The
+    // SDK keys a saved partition choice (`nest partitions use`) by it.
+    string platform = 2;
 }
 
 message ExecuteRequest {
@@ -102,7 +141,21 @@ message ExecuteRequest {
     // GetCapabilities lists "walltime".
     string time = 7;
 
-    // Field 8 is left for the structured Slurm options of #166.
+    // Structured Slurm options (E04, #166): typed `sbatch` allocation options
+    // (qos, account, exclusive) and `srun` step options of a distributed call, such
+    // as {"srun": {"cpu_bind": "cores"}}, and an optional Platform Slurm profile. Each value comes
+    // from a closed vocabulary (see nest.slurm_options) and never reaches a command
+    // line as a raw flag. Unset (or empty) sends nothing, as before this field
+    // existed, and leaves the request digest unchanged. The Controller admits it
+    // only through the Execution Registry and refuses (never drops) an option it
+    // cannot enforce: unknown, unsupported, not permitted on the Platform, or a
+    // step option of a single-process call (INVALID_ARGUMENT or
+    // FAILED_PRECONDITION, invalid_slurm_option or slurm_options_unavailable). An
+    // older Controller would drop it, so the SDK sends it only to a Controller
+    // whose GetCapabilities lists "slurm" (and "slurm_profile" for a profile).
+    // Allocation options and profiles need a Controller with Platform profiles; an
+    // older one refuses sbatch options (slurm_option_unsupported).
+    SlurmOptions slurm = 8;
 
     // The one Slurm partition (`sbatch --partition`) the call selects, such as
     // "16gpus". Empty (unset) runs on the Platform's default partition, as before
@@ -114,9 +167,33 @@ message ExecuteRequest {
     // can't select one. A Controller older than this field would ignore it, so
     // the SDK sends it only to a Controller whose GetCapabilities lists
     // "partition".
+    //
+    // "auto" (explicit opt-in, E09) asks the Controller to place the call: it
+    // discovers the Platform's partitions with read-only Slurm queries and keeps
+    // those its inventory verifies for the call's GPU type (gpu_type, else the
+    // inventory's default type), shape, time, account, QoS and runtime image that
+    // the Project is entitled to and admission allows, then submits once: to one
+    // native "p1,p2" list when the site supports it and every candidate shares one
+    // contract, otherwise to the single preferred candidate. Nothing is switched
+    // (GPU type, account, Platform or shape) and no second job is submitted; no
+    // candidate is refused before submission (partition_auto_no_candidates). The
+    // SDK sends it only to a Controller whose GetCapabilities lists
+    // "partition_auto"; any other refuses it (partition_auto_unavailable).
     string partition = 9;
 
-    // Field 10 is left for gpu_type (#192).
+    // The GPU type every GPU of the call's worker job must be, such as "h200": a
+    // strict constraint, never a preference, validated as a lowercase name of
+    // letters, digits, '_', '.' or '-' (at most 32 characters; invalid_gpu_type).
+    // Empty (unset) asks for untyped GPUs (`--gpus-per-node=<n>`), as before this
+    // field existed, and leaves the request digest unchanged. A Controller honors
+    // it only against its operator's verified GPU capability inventory for the
+    // call's partition and the Project's grants, lowering it to a typed GRES
+    // (`--gpus-per-node=<gres>:<n>`) or an enforced `--constraint`, and refuses
+    // (never substitutes) what it cannot enforce. A Controller without an
+    // inventory refuses it (FAILED_PRECONDITION, gpu_type_unsupported). An older
+    // Controller would drop it, so the SDK sends it only to a Controller whose
+    // GetCapabilities lists "gpu_type/v1".
+    string gpu_type = 10;
 
     // Memory per node (`sbatch --mem`) of the call's worker job: a Slurm size in
     // whole MiB with an optional M, G or T suffix, such as "32G" or "4096M"
@@ -131,6 +208,58 @@ message ExecuteRequest {
     // older than this field would drop it, so the SDK sends it only to a
     // Controller whose GetCapabilities lists "memory".
     string memory = 11;
+
+    // Slurm job name (`sbatch --job-name`) of the call's worker job, such as
+    // "train-resnet". Nest always names worker jobs with the "nest-" prefix, so
+    // operators can tell them apart in squeue: the job is named "nest-" plus this
+    // value, and a value that already starts with "nest-" is used as written (the
+    // prefix is never doubled). The part after the prefix must be 1-64 ASCII
+    // letters, digits, '.', '_' or '-'; anything else is refused
+    // (invalid_job_name). Empty (unset) keeps the worker script's "nest-worker".
+    // Nest tracks jobs by ID, never by name. A Controller older than this field
+    // would drop it, so the SDK sends it only to a Controller whose
+    // GetCapabilities lists "job_name".
+    string job_name = 12;
+
+    // Major.minor version of the Python that pickled `payload`, such as "3.14".
+    // cloudpickle only loads in the same Python minor version, so the Controller
+    // stages it beside input.pkl and the worker refuses to unpickle the call with
+    // an interpreter of another version (nest.errors.PythonVersionMismatchError)
+    // instead of failing while unpickling. Empty (unset) checks nothing, as before
+    // this field existed. A Controller older than this field drops it, which is
+    // harmless, so the SDK always sends it.
+    string python_version = 13;
+
+    // The called function's Python name, for display only (the Console and
+    // GetExecution show it). The Controller records it with the attempt, outside
+    // the request digest, and never unpickles `payload` to find it. Unset records
+    // nothing, as before this field existed; a malformed value is refused
+    // (INVALID_ARGUMENT, invalid_function_name). A Controller older than this
+    // field drops it, which is harmless, so the SDK always sends it.
+    FunctionName function = 14;
+}
+
+// Typed Slurm options of one call, by section, keyed by option name (such as
+// "cpu_bind") with string values. `sbatch` holds allocation options and `srun`
+// step options; see nest.slurm_options for the vocabulary.
+message SlurmOptions {
+    map<string, string> sbatch = 1;
+    map<string, string> srun = 2;
+    // The Platform Slurm profile to resolve defaults from, by ID (such as
+    // "throughput"); empty (unset) uses the Platform's default profile. Choosing a
+    // profile never grants anything: a restricted profile needs a grant. A
+    // Controller older than this field would drop it, so the SDK sends it only to
+    // one whose GetCapabilities lists "slurm_profile".
+    string profile = 3;
+}
+
+// A Python function's name: `module` is its `__module__` (such as "train" or
+// "__main__") and `qualname` its `__qualname__` (such as "Model.fit" or
+// "main.<locals>.step"). Each is at most 256 characters of dotted Python
+// identifiers; a qualname part may also be a marker such as "<locals>".
+message FunctionName {
+    string module = 1;
+    string qualname = 2;
 }
 
 message EnvironmentFiles {
@@ -229,7 +358,11 @@ message ExecutionStatus {
     string created_at = 13;
     string updated_at = 14;
     // Whether exit_code and exit_signal hold Slurm's ExitCode of the job: set only
-    // once the attempt is final and Slurm accounting reported a final state now.
+    // once the attempt is final and Slurm accounting reported a final state. For
+    // an attempt queued for accounting (see accounting), it is the collector's
+    // stored record, known within about one collector interval plus Slurm's
+    // accounting lag; it is never queried per call. An attempt that ended before
+    // the Controller collected accounting is asked now.
     bool exit_code_known = 15;
     // The job's exit status and the signal that ended it (0 when none), from
     // Slurm's ExitCode "<status>:<signal>". A function that raised normally still
@@ -239,6 +372,153 @@ message ExecutionStatus {
     // "returned" or "raised", from the worker's outcome record; "" when unknown
     // (no final outcome yet, a legacy worker, or no record).
     string outcome = 18;
+    // What the latest attempt recorded about what ran, each empty (unset) when
+    // not recorded (an attempt from before a Controller recorded it, or an SDK
+    // that did not send it): the client's Python major.minor
+    // (ExecuteRequest.python_version), the called function's name
+    // (ExecuteRequest.function) and the "sha256:" digest of the worker runtime
+    // image (SIF) the Controller found on the login node before staging.
+    string python_version = 19;
+    FunctionName function = 20;
+    string runtime_digest = 21;
+    // The latest attempt's Slurm accounting, as the Controller's collector stored
+    // it after the job ended (#263); unset when the attempt was never queued (it
+    // is not final, has no Slurm job, or ended before the Controller collected
+    // accounting). Never names the Slurm account or the HPC UNIX user.
+    AttemptAccounting accounting = 22;
+    // Where a PREPARING execution is, from the latest attempt's durable records,
+    // as ExecutionSummary.stage: "preparing", "environment_build", "staging" or
+    // "submitting". Empty in every other state, when nothing is known, and from a
+    // Controller older than this field. The SDK shows it as progress.
+    string stage = 23;
+    // The latest attempt's environment build step (#288), as the Controller
+    // recorded it; unset for an attempt without an environment or one recorded
+    // before the Controller kept build records. Field 23 is taken by `stage` (#289).
+    EnvironmentBuild environment_build = 24;
+    // The logical GPU type Slurm allocated to the latest attempt, mapped from its
+    // accounting record's typed GRES through the operator's inventory (#192).
+    // Empty while unknown: before the record arrives, when Slurm recorded no
+    // typed GPU or the inventory does not map it, and from a Controller older
+    // than this field. Never guessed from the requested type.
+    string observed_gpu_type = 25;
+    // What Slurm itself reported about the latest attempt's allocation (#166):
+    // where it ran and under which QoS, compared with what the Controller
+    // submitted. Unset when nothing was observed yet (no Slurm job, a job never
+    // seen through the Controller's own channel, or an attempt recorded before
+    // this field).
+    ObservedSlurm observed_slurm = 26;
+    // How the Controller placed a partition="auto" call (E09): the candidates
+    // and the partitions it submitted to, never where the job ran (that is
+    // observed_slurm.partition, once Slurm reports one). Unset for fixed
+    // placement and from a Controller older than this field.
+    PartitionPlacement placement = 27;
+}
+
+// One automatic placement decision, as recorded with the attempt. Candidates are
+// eligible partitions, not a promise that the job starts on any of them soon.
+message PartitionPlacement {
+    // "native" (one sbatch --partition=p1,p2; Slurm picks one) or "single".
+    string mode = 1;
+    // Every eligible partition, in the operator's preference order.
+    repeated string candidates = 2;
+    // The partitions of the one submission.
+    repeated string submitted_partitions = 3;
+    // The GPU type every candidate enforces, and "request" or "default" (the
+    // inventory's default_gpu_type for a call without one).
+    string gpu_type = 4;
+    string gpu_type_origin = 5;
+    // The Slurm evidence used: its source (such as "sinfo+scontrol") and when it
+    // was read (RFC 3339).
+    string observation_source = 6;
+    string observed_at = 7;
+    // The operator's capability inventory version.
+    int32 inventory_version = 8;
+    // Why partitions the Project may use were not candidates. Partitions the
+    // operator did not approve or the Project is not granted are never listed.
+    repeated PlacementExclusion exclusions = 9;
+}
+
+message PlacementExclusion {
+    string partition = 1;
+    // A stable code, such as "nodes", "time", "gpu_type" or "admission:<kind>".
+    string reason = 2;
+}
+
+// One attempt's allocation as Slurm reported it, never filled in from what was
+// requested. An empty field is one Slurm did not report.
+message ObservedSlurm {
+    // squeue (while queued or running) or sacct (Slurm accounting, after the job
+    // ended; it replaces a squeue observation).
+    string source = 1;
+    // RFC 3339, UTC: when the Controller read it.
+    string observed_at = 2;
+    string partition = 3;
+    string qos = 4;
+    // Slurm's NodeList of the allocation, such as "gn[01-02]"; empty while pending.
+    string node_list = 5;
+    // Whether the account Slurm reports is the attempt's recorded account; unset
+    // when Slurm reported none. The account name itself is never in the reply.
+    optional bool account_matches = 6;
+    // What Slurm reports differently from what was submitted, by name:
+    // "partition", "qos" or "account". Empty when everything reported matches.
+    repeated string mismatches = 7;
+}
+
+// One attempt's environment build. The build is a Slurm job of its own, submitted
+// before the worker when the environment is not ready on the HPC system yet.
+message EnvironmentBuild {
+    // cache_hit (ready already; no build job) or build.
+    string source = 1;
+    // pending (submitted, not seen running), running, succeeded or failed. A
+    // build whose outcome the Controller lost keeps its last state while the
+    // attempt is UNKNOWN.
+    string state = 2;
+    // The build's Slurm job ID on the attempt's Platform; 0 when there is none.
+    int64 slurm_job_id = 3;
+    // The environment's 64-hex cache key.
+    string environment_id = 4;
+    // RFC 3339; empty when not reached.
+    string queued_at = 5;
+    string started_at = 6;
+    string finished_at = 7;
+    // Why it failed, for failed only (redacted; never the build log itself).
+    string failure_reason = 8;
+    // The last lines of a failed build's log, sanitized (the Platform's work and
+    // home directories, Slurm accounts and HPC user hidden; credentials and known
+    // secrets masked; at most 40 lines). Empty when they could not be read, for
+    // builds recorded before schema 0038, and for a caller who may not read the
+    // execution's output.
+    string log_tail = 9;
+}
+
+
+// One attempt's Slurm accounting (sacct). Every field Slurm did not report is
+// empty or unset; nothing is filled in or assumed zero.
+message AttemptAccounting {
+    // pending (queued, or retried while Slurm's accounting database catches up),
+    // recorded (Slurm's final record is stored), or unavailable (none arrived by
+    // the Controller's deadline).
+    string status = 1;
+    // Slurm's State and ExitCode ("<status>:<signal>") of the allocation.
+    string slurm_state = 2;
+    string exit_code = 3;
+    // RFC 3339, UTC.
+    string submit_time = 4;
+    string start_time = 5;
+    string end_time = 6;
+    // Start minus submit, and ElapsedRaw.
+    optional int64 queue_wait_seconds = 7;
+    optional int64 elapsed_seconds = 8;
+    // AllocTRES as reported, and the counts read from it.
+    string alloc_tres = 9;
+    optional int32 alloc_cpus = 10;
+    optional int64 alloc_memory_mb = 11;
+    optional int32 alloc_gpus = 12;
+    string gpu_type = 13;
+    string node_list = 14;
+    // TotalCPU of the allocation, and the largest MaxRSS of its steps.
+    optional double total_cpu_seconds = 15;
+    optional int64 max_rss_bytes = 16;
 }
 
 message ExecutionLogRequest {
@@ -247,10 +527,16 @@ message ExecutionLogRequest {
     optional int64 offset = 2;
     // Most bytes to return: 0 (unset) means 64 KiB; at most 1 MiB.
     int64 limit = 3;
+    // Which log: "" or "output", what the function wrote to stdout and stderr
+    // (worker protocol 5 and later); "worker", the whole worker job log, which
+    // also holds the platform's own lines and needs an active platform_admin.
+    string stream = 4;
+    // The rank whose output to read, for a distributed call; unset reads rank 0.
+    optional int32 rank = 5;
 }
 
-// A part of an execution's worker job log. The bytes are the job's output as
-// written, neither redacted nor annotated by Nest.
+// A part of one of an execution's logs (see ExecutionLogRequest.stream). The
+// bytes are as written, neither redacted nor annotated by Nest.
 message ExecutionLog {
     string execution_id = 1;
     // False when the job has no log: no Slurm job yet, or its output file does
@@ -270,6 +556,8 @@ message ExecutionLog {
     // next_offset reaches size, no more output follows.
     string state = 8;
     bool terminal = 9;
+    // The log read: "output" or "worker".
+    string stream = 10;
 }
 
 message CancelExecutionResponse {
@@ -334,4 +622,109 @@ message ListExecutionsResponse {
     // Set when more executions matched than limit: pass it back as page_token
     // for the next rows. Empty when this answer holds the last of them.
     string next_page_token = 2;
+}
+
+message ListPartitionsRequest {}
+
+// One partition a call may select.
+message PartitionInfo {
+    // The Slurm partition name, as ExecuteRequest.partition takes it.
+    string name = 1;
+    // The Platform's default partition: a call that names none runs here, and
+    // every Project may name it.
+    bool is_default = 2;
+    // Whether the x-nest-project-id Project may select it: the default, or a
+    // listed partition one of the Project's active Slurm accounts on this
+    // Platform is entitled to. A call is admitted only when the account it
+    // resolves to is the entitled one.
+    bool entitled = 3;
+    // The partition's job-shape ceilings as the operator set them; 0 or empty
+    // when unset (Slurm's own limits apply).
+    int32 cpus_per_node = 4;
+    int32 max_gpus = 5;
+    int32 max_nodes = 6;
+    string max_time = 7;
+}
+
+message ListPartitionsResponse {
+    // The Platform's slug, as Capabilities.platform.
+    string platform = 1;
+    // The default first, then the listed partitions in the operator's order.
+    repeated PartitionInfo partitions = 2;
+}
+
+message ListGpuTypesRequest {}
+
+// One GPU type the Project may require on one partition.
+message GpuTypeInfo {
+    // The logical type, as ExecuteRequest.gpu_type takes it.
+    string gpu_type = 1;
+    // The partition it is granted on, as ExecuteRequest.partition takes it.
+    string partition = 2;
+    // Whether the partition is the Platform's default (a call that names no
+    // partition runs there).
+    bool default_partition = 3;
+    // The partition's CPU architecture, as `uname -m` reports it.
+    string architecture = 4;
+    // GPUs of the type on each node: the most gpu= may ask for.
+    int32 max_gpus_per_node = 5;
+    // The operator's caps on live use of the type, 0 when unset: GPUs one
+    // Project may hold together on the Platform, and GPUs all Projects may.
+    int32 max_gpus_per_project = 6;
+    int32 max_gpus = 7;
+    // GPUs of the type the Project's live attempts hold now on the Platform.
+    int32 project_gpus_in_use = 8;
+    // GPUs counted against max_gpus_per_project now: project_gpus_in_use plus
+    // the Project's live GPUs attributed to no type that may be of this one.
+    // 0 when the type has no cap.
+    int32 project_gpus_counted = 9;
+}
+
+message ListGpuTypesResponse {
+    // The Platform's slug, as Capabilities.platform.
+    string platform = 1;
+    // The inventory's version, and whether it is past its verification age
+    // (every explicit type is then refused until the operator re-verifies it).
+    int32 inventory_version = 2;
+    bool inventory_stale = 3;
+    // Granted pairs, in the inventory's partition order, then by type.
+    repeated GpuTypeInfo gpu_types = 4;
+}
+
+message GetProjectLimitsRequest {}
+
+// One limit admission enforces. A limit with no entry is not capped by Nest;
+// Slurm's own limits still apply.
+message ProjectLimit {
+    // active_per_user, active_per_project, cpu_per_project, gpu_per_project,
+    // cpu_per_request, gpu_per_request, nodes_per_request or walltime_seconds.
+    string name = 1;
+    int64 limit = 2;
+    // What it counts: "request" (one call), "project" (the Project's live
+    // attempts on every Platform), "platform" (its live attempts on this
+    // Platform) or "caller" (the caller's own live attempts, in every Project).
+    string scope = 3;
+    // Where it comes from: "project", "platform_ceiling" or "deployment".
+    string source = 4;
+    // What counts against it now; unset for a per-request limit.
+    optional int64 in_use = 5;
+}
+
+// What live attempts hold.
+message ResourceUsage {
+    int64 active_runs = 1;
+    int64 cpus = 2;
+    int64 gpus = 3;
+}
+
+message GetProjectLimitsResponse {
+    // The Platform's slug, as Capabilities.platform.
+    string platform = 1;
+    // The Controller's NEST_ADMISSION_POLICY: "bounded" or "slurm", or empty
+    // when it enforces no admission limits.
+    string admission_policy = 2;
+    repeated ProjectLimit limits = 3;
+    // The Project's live use on every Platform, and on this one.
+    ResourceUsage usage = 4;
+    ResourceUsage platform_usage = 5;
 }

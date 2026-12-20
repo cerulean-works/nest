@@ -134,7 +134,8 @@ workflow that runs only reviewed code.
 - **Admission counts per principal.** The per-owner limits count the principal's
   Runs on their own, apart from every person's. The Project and Platform limits
   count everyone's Runs together, so a busy Project can still make a pipeline
-  wait or be refused.
+  wait or be refused. `nest limits` (with the `run.read` grant) shows both
+  before the pipeline submits.
 - **Own Executions only.** The principal reads and cancels only the Executions it
   submitted itself.
 - **Sessions are short.** A service session lasts the deployment's
@@ -157,7 +158,7 @@ the run with what you sent the operator.
 | `HTTP 401, invalid_token` | The token failed verification: usually the wrong `NEST_WORKLOAD_AUDIENCE`, or a token that expired while the job waited. |
 | `HTTP 401, replayed` | That OIDC token was already exchanged. Let the SDK request a fresh one; don't reuse a token across steps. |
 | `HTTP 403, not_trusted` | No active trust policy of that principal matches this run: check the repository IDs, ref, workflow file, environment and event, and that the principal ID is right. |
-| `HTTP 429, exchange_quota` or `session_quota` | The principal has too many live sessions or exchanged too often this hour. Run fewer parallel jobs, or ask the operator to raise its quotas. |
+| `HTTP 429, exchange_quota` or `session_quota` | The principal has too many live sessions or exchanged too often this hour. Run fewer parallel jobs, or ask the operator to raise its quotas (`nest-db service-principal set-limits`, see [Change a principal's quotas](workload-identity#change-a-principals-quotas)). |
 | `PERMISSION_DENIED`, `noninteractive_auth_unavailable` | The deployment hasn't enabled CI Executions (`NEST_SERVICE_EXECUTION`), or the call is one a service session can never make (a multi-node call, `SubmitJob`, raw Slurm job operations). |
 | `NOT_FOUND` | No grant in force for this Project and Platform (`run.submit`, `run.read` or `run.cancel`), or an Execution the principal didn't submit. |
 | `PERMISSION_DENIED`, `provider_denied` | The Platform's Provider doesn't accept this Project. Ask the operator. |

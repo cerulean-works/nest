@@ -1,8 +1,9 @@
 # Bootstrap and recover platform administration
 
 This page is for operators of a Nest deployment. It covers creating the first
-platform administrator, managing and deleting Users as an administrator, and
-recovering administration when no usable administrator is left.
+platform administrator, managing and deleting Users as an administrator, joining a
+Project as support, and recovering administration when no usable administrator is
+left.
 
 `platform_admin` is the service-wide role that manages Nest itself. It grants no
 Project role and no Provider or HPC access (see
@@ -115,7 +116,10 @@ The policy is deliberately narrower than the operator CLI:
   [Revoke sessions](authentication#revoke-sessions).
 - **Nothing else changes.** `platform_admin` grants no Project role, HPC Platform,
   Slurm account, Provider approval, HPC identity or service principal authority,
-  and granting or removing it changes none of those.
+  and granting it changes none of those. The one way for an administrator to
+  take a Project role without its Owner is the audited, time-limited
+  [support access](#join-a-project-as-support), and removing `platform_admin`
+  ends every support grant the User holds; it changes nothing else.
 - **Audited as the administrator.** Each change writes
   `platform_role_granted` or `platform_role_revoked` to `platform_audit_events`
   with the administrator as `actor_user_id`, the target, the reason, the time and
@@ -132,6 +136,89 @@ The one-time bootstrap and the recovery below are unchanged: removing every
 administrator through any path never reopens the bootstrap, and `nest-db admin`
 remains the way to recover when no usable administrator is left.
 
+## See when users signed in and were last active
+
+**Platform > Users** in the [Console](console) lists each person's **Last sign-in**,
+the latest sign-in through any of their identities, or *Never* for someone who
+was created (for example by an operator) but never signed in. Choosing **Last
+sign-in** beside **Joined** above the list sorts the most recent first and those
+who never signed in last. Opening a person shows:
+
+- **Last sign-in** per identity: the issuer (such as `https://accounts.google.com`)
+  and when it was last used. The identity's subject is never shown.
+- **Last active**: the latest of their sign-ins and session use (a session
+  starting or being refreshed). It is only as precise as the last session refresh,
+  not a per-request time.
+- **Active sessions**: each session that is neither revoked nor expired, as
+  *Console* or *CLI*, with when it was created, last used and when it expires. No
+  session ID, token or hash.
+- **Sign-in audit entries**: their `session.created` events in the security audit
+  log (`GET /api/admin/audit?event=session.created&target_user_id=<id>`).
+
+The same fields are in the [privileged management API](privileged-api):
+`last_sign_in_at` on every user, `sort=last_sign_in` on the directory, and
+`identities`, `last_active_at` and `active_sessions` on `GET
+/api/admin/users/<id>`. The command-line equivalent is `nest-db admin find-user`
+(`last_login=`).
+
+A Project's Owner and Admins see only a date-only *Last active* for their own
+Project's members, on its Members page; members see no one's activity. See [Last
+sign-in and last active](console#last-sign-in-and-last-active).
+
+## Join a Project as support
+
+Being a platform administrator gives you no role in a Project. When you need to help
+one (look at a failed run, check its limits, reproduce a problem) and its Owner
+can't add you, join it as **support**: open the Project from **Platform > All
+projects** in the [Console](console) and use **Join as support**, or
+`POST /api/admin/projects/<id>/support` (see [privileged API](privileged-api)).
+
+- **Who.** An active `platform_admin` through a browser session, re-checked in the
+  joining transaction. CLI tokens, service principals and other Users are refused
+  (`browser_only`, `platform_admin_required`), and each refusal is recorded in the
+  security audit log. You can't join a Project you are already a member of
+  (`409 already_member`).
+- **A reason is required.** It is kept in the platform audit log, the Project's
+  Activity (its audit history) and the security audit log, and is included in the
+  email to the Project's Owner and Admins.
+- **Role.** `viewer` by default. `member` (which can run work charged to the
+  Project's HPC allocation) and `admin` (which can also manage its members) need a
+  separate explicit choice (`"elevated": true`, a checkbox in the Console), and the
+  role is audited. `owner` is never granted (`owner_by_transfer_only`), support
+  access can't receive an ownership transfer, and it never counts as the Owner or
+  as the remaining Admin in the [deletion rules](#delete-a-user).
+- **Expiry.** 24 hours by default, at most seven days (`expires_in_hours`, 1 to
+  168). The database refuses a later expiry from any writer, and the expiry and
+  reason can't be changed afterwards. From the moment it expires the access confers
+  nothing: every authorization check compares the expiry with the database clock.
+  Invitations and Invite Links you issued while it lasted can't be accepted after
+  it expires, and once the grant ends for any reason, or its role drops below
+  `admin`, the pending ones are revoked in the same transaction (recorded as
+  `invitation.revoked` and `invite_link.revoked`), so a later grant or membership
+  never revives them. Deleting the row is the job of the Controller's recovery sweep
+  (`RecoverySweeper`), which runs at start and every five minutes on every
+  Controller with a database, with or without the execution registry, and records
+  the end. An expired grant the sweep hasn't reached yet never blocks anything:
+  joining again, adding you as an ordinary member or accepting an invitation
+  removes it first, recorded the same way.
+- **Visible.** The Project's active Owner and Admins are emailed when email
+  delivery is enabled (the message is queued in the same transaction as the grant).
+  Their member list shows the grant as *Support access (expires …)*, and its
+  Activity shows *Support access granted* with your reason.
+- **Removal.** The Owner and Admins can remove it at any time like any other
+  member, and you can leave it from the Project's page. Losing `platform_admin`,
+  however it is revoked, ends every support grant you hold. Each end is recorded
+  with how it ended: `expired`, `platform_role_revoked`, `left` or `removed`.
+- **What lasts.** Changes you make with an `admin` support role are ordinary
+  Project changes and outlive your access: a member you added or whose invitation
+  was accepted while your access lasted stays a member, and a CI access request
+  you made stays a request that only a platform administrator's approval turns
+  into access. Choose `admin` only when you need to manage the Project.
+- **Nothing else changes.** Support access is an ordinary Project membership while
+  it lasts: Provider approval, Platform grants and Slurm accounts still decide
+  whether you can run anything, and the administrator-only reads (such as the
+  worker log) stay as they are.
+
 ## Delete a user
 
 An active platform administrator can offboard another User from **Platform > Users**.
@@ -141,10 +228,12 @@ confirmation reads the current impact before anything changes:
 - their active sessions
 - the Projects and Organizations they belong to
 - work they have in flight
-- pending invitations and HPC bindings
+- pending invitations they sent, which deletion revokes
+- HPC bindings
 
 It lists what deletion changes and what it keeps, and stays disabled while
-anything blocks it. To confirm, you type the person's email address (their name
+anything blocks it. A blocked confirmation names the Projects and Organizations
+concerned. Transfer those roles first, then delete. To confirm, you type the person's email address (their name
 if they have none, otherwise their ID; case does not matter) and give a reason,
 which starts empty. Deletion is final.
 
@@ -152,27 +241,95 @@ Deletion is final and keeps history. The person is signed out everywhere and can
 never sign in again with the same Google account. That account still resolves to
 the deleted User, so no new account is created for it. They lose every Project,
 Organization and platform role, and their new work is refused. Work already
-running is not cancelled. Their memberships, executions, invitations, accounting
-and audit records stay as records. Deleted users are hidden from the directory and
+running is not cancelled. Every invitation they sent that is still pending, and
+every live invite link they created, is revoked. Their memberships, executions,
+past invitations, accounting and audit records stay as records. Deleted users are hidden from the directory and
 the people pickers, and listed under **Deleted** on the Users page.
 
 The rules:
 
 - **Never yourself**, and never the last active administrator.
-- **Never a required Owner.** Someone who owns a live Project can't be deleted
-  until its ownership is transferred (`project_owner`). The same applies to the
-  only active `org_admin` of an Organization (`last_org_admin`). Nest never
-  deletes or transfers a Project on its own. Only the Project's current Owner can
-  transfer it, so a disabled Owner has to be re-enabled to do that first. No
-  platform-admin transfer path exists yet.
+- **Never a required Owner or admin.** Someone who owns a live Project can't be
+  deleted until its ownership is transferred (`project_owner`). An Admin of a live
+  Project can't be deleted when no other active Owner or Admin would remain there,
+  which happens when its Owner is disabled (`last_project_admin`). The same
+  applies to the only active `org_admin` of an Organization (`last_org_admin`).
+  Nest never deletes or transfers a Project on its own, and the delete flow has no
+  transfer step. Only the Project's current Owner can transfer it, so a disabled
+  Owner has to be re-enabled to do that first. No platform-admin transfer path
+  exists yet.
 - **Serialized with role changes.** A deletion takes the same lock as role
   changes and re-reads your own role in its transaction.
-- **Audited.** `user.deleted` is recorded with you as actor and your reason, and
-  `platform_role_revoked` for any role it ended.
+- **Audited.** `user.deleted` is recorded with you as actor and your reason,
+  `platform_role_revoked` for any role it ended, and `invitation.revoked` or
+  `invite_link.revoked` for each invitation it revoked.
 
-Restoring a deleted User, physically erasing one, and retention policy are not
-supported through Nest. The [privileged management API](privileged-api#delete-a-user)
-lists every refusal.
+A deleted User can't be restored. Nest never erases personal data on its own,
+after a retention period or otherwise. The [privileged management
+API](privileged-api#delete-a-user) lists every refusal.
+
+### Erase a deleted user's personal data
+
+Erasing personal data is a manual operator step. Use it when a deleted person
+asks for it, after the User is deleted. Use the same database credentials as
+`nest-db`.
+
+1. Find the User's ID, and check that it shows `status=deleted`:
+
+   ```console
+   $ nest-db admin find-user --email person@example.com
+   ```
+
+   Stop if the status is anything else: delete the User first.
+
+2. Open a SQL shell on the Nest database with the ID set once, so it can't be
+   mistyped between statements:
+
+   ```console
+   $ psql "$NEST_DATABASE_URL" -v ON_ERROR_STOP=1 -v uid=<user-id>
+   ```
+
+   For the Docker-managed database ([Store Controller records in
+   PostgreSQL](database)), run `docker compose --profile local-db exec postgres
+   psql -U nest -v ON_ERROR_STOP=1 -v uid=<user-id>` instead.
+
+3. Erase, checking each row count before you commit:
+
+   ```sql
+   BEGIN;
+   SELECT status, display_name, email FROM users WHERE id = :'uid';
+   -- Expect one row with status 'deleted'. Otherwise: ROLLBACK;
+   UPDATE users SET display_name = NULL, email = NULL, updated_at = now()
+       WHERE id = :'uid' AND status = 'deleted';
+   -- Expect UPDATE 1. On UPDATE 0: ROLLBACK; nothing was erased.
+   UPDATE user_identities SET email = NULL, email_verified = false
+       WHERE user_id = :'uid'
+       AND EXISTS (SELECT 1 FROM users WHERE id = :'uid' AND status = 'deleted');
+   -- Expect one row per identity they signed in with.
+   COMMIT;
+   ```
+
+4. Check the result. Every address should be empty:
+
+   ```sql
+   SELECT u.display_name, u.email, i.email AS identity_email
+       FROM users u LEFT JOIN user_identities i ON i.user_id = u.id
+       WHERE u.id = :'uid';
+   ```
+
+This clears the name and the email addresses Nest shows for them. It keeps:
+
+- The User row, its ID and the identity's issuer and subject. Their Google account
+  still resolves to the deleted User, so sign-in stays refused and never creates a
+  new account.
+- Audit records. These reference Users by ID only and hold no email address. The
+  bootstrap entry also names the claiming identity's issuer and subject.
+- The address on invitations sent *to* them, and the recipient of invitation
+  emails in the outbox. The schema keeps both immutable, and this step does not
+  change them.
+
+The database writes no audit record for this step. Record the request, who ran
+it, and when in your own change log.
 
 ## Recover platform administration
 
@@ -250,6 +407,9 @@ and truncate. It records:
 | `bootstrap_completed` | The bootstrap row was written. `details.method` says how; for `google_first_login`, `details.issuer` and `details.subject` name the claiming identity. |
 | `bootstrap_refused` | An identity with the configured address could not claim. `details.outcome` is `email_not_verified`, `not_google`, `user_not_active` or `already_completed`. Ordinary sign-ins, and the first administrator signing in again, are not recorded. |
 | `platform_role_granted`, `platform_role_revoked` | Any change to `platform_role_assignments`, however it was made, including plain SQL and the cascade when a User row is deleted. |
+| `support_access_granted` | An administrator joined a Project as [support](#join-a-project-as-support). `target_user_id` is the administrator, `reason` their reason; `details` holds `project_id`, `role` and `expires_at`. |
+| `support_access_role_changed` | A support grant's role changed. `details` holds `project_id`, `old_role`, `role` and `expires_at`. |
+| `support_access_ended` | A support grant was removed. `details.ended` is `expired` (past its expiry), `platform_role_revoked` (the holder lost `platform_admin`), `left` (the administrator) or `removed` (anyone else). |
 
 Each entry has `target_user_id`, `actor_user_id` (an administrator acting through
 Nest, such as in the Console), `actor_operator` (from `nest-db admin` only),

@@ -39,9 +39,14 @@ EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
 
 
 def release_install() -> str:
-    """The release install this checkout's docs give: `@v<package version>`."""
+    """The release install this checkout's docs give: `@v<package version>` for a tag that
+    predates PyPI (`nest.auth.console.GIT_ONLY_TAGS`), else `cerulean-nest==<version>`."""
+    from nest.auth.console import GIT_ONLY_TAGS
+
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-    return f"cerulean-works/nest@v{version}"
+    if f"v{version}" in GIT_ONLY_TAGS:
+        return f"cerulean-works/nest@v{version}"
+    return f"cerulean-nest=={version}"
 
 
 # The hosted profile is the SDK's default (H09), so Release's login needs no setting.
@@ -62,6 +67,16 @@ class ReleaseTextTest(unittest.TestCase):
         self.assertIn(release_install(), text)
         self.assertNotIn(EARLY_ACCESS_PIN, text)
         self.assertIn("https://nest.cerulean.works/console", text)
+
+    def test_quickstart_comments_are_ones_the_builder_drops(self):
+        # doc-builder drops single-line HTML comments without inline code, and is not MyST:
+        # a `%` line would render as visible text.
+        text = (DOCS / "quickstart.md").read_text()
+        for comment in re.findall(r"<!--.*?-->", text, re.DOTALL):
+            self.assertNotIn("\n", comment)
+            self.assertNotIn("`", comment)
+        self.assertEqual(text.count("<!--"), len(re.findall(r"<!--.*?-->", text, re.DOTALL)))
+        self.assertNotRegex(text, r"(?m)^% ")
 
     def test_main_page_is_not_a_release_page(self):
         self.assertFalse((DOCS / "main-deployment.md").exists())
@@ -96,6 +111,9 @@ class MainRenderTest(unittest.TestCase):
         self.assertNotIn(EARLY_ACCESS_PIN, self.quickstart)
         self.assertNotIn(release_install(), self.quickstart)
         self.assertNotIn("https://nest.cerulean.works/console", self.quickstart)
+
+    def test_rendered_quickstart_has_no_percent_lines(self):
+        self.assertNotRegex(self.quickstart, r"(?m)^% ")
 
     def test_shared_steps_are_unchanged(self):
         release = (DOCS / "quickstart.md").read_text()

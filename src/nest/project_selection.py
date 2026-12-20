@@ -3,7 +3,7 @@ Choosing the Nest Project a call runs in when `NEST_PROJECT_ID` is unset (E07).
 
 A *Nest Project* is the server-side group whose membership, Provider approval and
 Platform grants decide who may run what. It is unrelated to the local directory a
-call's Python environment comes from (`remote(project=...)`).
+call's Python environment comes from (its source root).
 
 [`project_selection.select_project`] decides, in this order:
 
@@ -53,10 +53,13 @@ import grpc
 
 from ._logging import current_request_id, get_logger
 from .config import ClientConfig
-from .errors import AUTHORIZATION_METADATA, ProjectSelectionError
+from .errors import AUTHORIZATION_METADATA, ProjectSelectionError, rpc_context
 from .proto import execution_pb2, execution_pb2_grpc
 
 logger = get_logger("nest.project_selection")
+
+# A refusal to submit says nothing ran; a read has nothing to say about running.
+_NOTHING_RUN = {True: " Nothing was run.", False: ""}
 
 PREFERENCES_KIND = "nest-preferences"
 PREFERENCES_VERSION = 1
@@ -117,20 +120,7 @@ class PreferenceStore:
         self.path = path
 
     def _records(self) -> list[dict[str, Any]]:
-        try:
-            fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        except OSError:
-            return []
-        with os.fdopen(fd) as handle:
-            info = os.fstat(handle.fileno())
-            if os.name == "posix" and info.st_uid != os.getuid():
-                logger.warning("Ignoring a Nest preferences file owned by another user")
-                return []
-            try:
-                data = json.loads(handle.read(_MAX_FILE_BYTES))
-            except ValueError, UnicodeDecodeError:
-                logger.warning("Ignoring an unreadable Nest preferences file")
-                return []
+        data = read_private_json(self.path)
         if (
             not isinstance(data, dict)
             or data.get("kind") != PREFERENCES_KIND
@@ -187,22 +177,48 @@ class PreferenceStore:
         return True
 
     def _write(self, records: list[dict[str, Any]]) -> None:
-        directory = os.path.dirname(self.path)
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=".preferences-", dir=directory)
+        write_private_json(
+            self.path,
+            {"kind": PREFERENCES_KIND, "version": PREFERENCES_VERSION, "projects": records},
+        )
+
+
+def read_private_json(path: str) -> Any:
+    """
+    The JSON in `path`, or `None` when it is missing, unreadable, too large to be a
+    preferences file, or (on POSIX) owned by another user. A symbolic link is never
+    followed.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    with os.fdopen(fd) as handle:
+        info = os.fstat(handle.fileno())
+        if os.name == "posix" and info.st_uid != os.getuid():
+            logger.warning("Ignoring a Nest preferences file owned by another user")
+            return None
         try:
-            with os.fdopen(fd, "w") as handle:
-                json.dump(
-                    {"kind": PREFERENCES_KIND, "version": PREFERENCES_VERSION, "projects": records},
-                    handle,
-                    indent=2,
-                )
-                handle.write("\n")
-            os.replace(temporary, self.path)
-        except BaseException:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(temporary)
-            raise
+            return json.loads(handle.read(_MAX_FILE_BYTES))
+        except ValueError, UnicodeDecodeError:
+            logger.warning("Ignoring an unreadable Nest preferences file")
+            return None
+
+
+def write_private_json(path: str, payload: Any) -> None:
+    """Writes `payload` to `path` atomically, mode `0600` in a `0700` directory."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".preferences-", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+        raise
 
 
 def preference_key(config: ClientConfig, user_id: UUID | str) -> PreferenceKey | None:
@@ -234,14 +250,15 @@ def list_eligible(
     """
     stub = execution_pb2_grpc.ExecutionServiceStub(channel)
     try:
-        response = stub.ListEligibleProjects(
-            execution_pb2.ListEligibleProjectsRequest(),
-            timeout=timeout,
-            metadata=(
-                ("x-nest-request-id", current_request_id()),
-                (AUTHORIZATION_METADATA, f"Bearer {token}"),
-            ),
-        )
+        with rpc_context("the Project listing (ListEligibleProjects)", timeout):
+            response = stub.ListEligibleProjects(
+                execution_pb2.ListEligibleProjectsRequest(),
+                timeout=timeout,
+                metadata=(
+                    ("x-nest-request-id", current_request_id()),
+                    (AUTHORIZATION_METADATA, f"Bearer {token}"),
+                ),
+            )
     except grpc.RpcError as exc:
         if cast(grpc.Call, exc).code() == grpc.StatusCode.UNIMPLEMENTED:
             raise ProjectSelectionError(
@@ -382,6 +399,7 @@ def select_project(
     interactive: bool | None = None,
     out: IO[str] | None = None,
     read: Callable[[str], str] | None = None,
+    submits: bool = True,
 ) -> ProjectChoice | None:
     """
     Decides the Project a call runs in; see the module documentation.
@@ -397,6 +415,8 @@ def select_project(
             [`project_selection.is_interactive`].
         out, read: Where the prompt is written and how the answer is read;
             standard error and `input` by default.
+        submits (`bool`): Whether the call can submit a job. Only a refusal to submit
+            says "Nothing was run."; a read's refusal does not mention running.
 
     Returns:
         [`project_selection.ProjectChoice`] or `None`: `None` when no Project
@@ -411,7 +431,7 @@ def select_project(
     if config.project_id is not None:
         return ProjectChoice(config.project_id, "NEST_PROJECT_ID")
     if config.service_identity and config.auth_url is not None and token is not None:
-        return _select_service_project(config, channel, token)
+        return _select_service_project(config, channel, token, submits=submits)
     if config.auth_url is None or token is None or user_id is None:
         return None
     try:
@@ -442,9 +462,9 @@ def select_project(
         return ProjectChoice(projects[0].id, "only eligible")
     if not projects:
         raise ProjectSelectionError(
-            "You have no Nest Project that may run on this Controller. Ask a Project "
+            "You have no Nest Project that may use this Controller. Ask a Project "
             "Owner or Admin to invite you (or to approve the Project for this HPC "
-            "Platform), then try again. Nothing was run.",
+            "Platform), then try again." + _NOTHING_RUN[submits],
             "none_eligible",
         )
     if not (is_interactive() if interactive is None else interactive):
@@ -456,7 +476,7 @@ def select_project(
             "You can run in several Nest Projects and there is no terminal to ask which. "
             "Set NEST_PROJECT_ID to one of them, or save a choice with "
             "`nest projects use <ID>` (or `nest projects use <NAME>` for a name only one "
-            "of them has). Nothing was run.\n" + listed + more,
+            "of them has)." + _NOTHING_RUN[submits] + "\n" + listed + more,
             "ambiguous",
             tuple(p.id for p in projects),
         )
@@ -473,7 +493,7 @@ def select_project(
 
 
 def _select_service_project(
-    config: ClientConfig, channel: grpc.Channel, token: str
+    config: ClientConfig, channel: grpc.Channel, token: str, *, submits: bool = True
 ) -> ProjectChoice | None:
     """
     The Project of a CI service session (D10) without `NEST_PROJECT_ID`: the only
@@ -493,13 +513,13 @@ def _select_service_project(
         raise ProjectSelectionError(
             "This service principal has no grant to run on this Controller's HPC "
             "Platform. An operator grants `run.submit` to it with "
-            "`nest-db service-principal grant`. Nothing was run.",
+            "`nest-db service-principal grant`." + _NOTHING_RUN[submits],
             "none_eligible",
         )
     listed = "\n".join(f"  {describe(p)}" for p in projects[:_MAX_LISTED])
     raise ProjectSelectionError(
         "This service principal may run in several Nest Projects. Set NEST_PROJECT_ID "
-        "in the workflow to the one this job runs in. Nothing was run.\n" + listed,
+        "in the workflow to the one this job runs in." + _NOTHING_RUN[submits] + "\n" + listed,
         "ambiguous",
         tuple(p.id for p in projects),
     )

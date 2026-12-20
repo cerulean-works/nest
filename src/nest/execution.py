@@ -44,16 +44,21 @@ from typing import Any, cast
 
 import grpc
 
-from ._logging import get_logger, operation, request_context
+from ._logging import get_logger, operation, request_context, strip_sgr
 from .client import (
     ControllerFeatures,
+    _attach_execution_id,
     _channel,
     _controller_error,
     _decode_remote_result,
+    _execution_id_from,
+    _may_have_arrived,
     _session,
     build_request,
     call_metadata,
-    required_features,
+    choose_gpu_type,
+    choose_partition,
+    require_request_features,
 )
 from .config import ClientConfig, load_client_config
 from .errors import (
@@ -63,8 +68,15 @@ from .errors import (
     ExecutionOutcomeUnknownError,
     RemoteAccessDeniedError,
     SubmissionNotAcknowledgedError,
+    check_executions_hint,
+    failed_rpc,
+    rpc_context,
     unsupported_features,
 )
+from .gpu_type_selection import GpuTypeChoice
+from .outcome import MAX_RANK
+from .partition_selection import PartitionChoice
+from .progress import run_url
 from .project_selection import ProjectChoice, forget_refused, select_project
 from .proto import execution_pb2, execution_pb2_grpc
 
@@ -100,6 +112,22 @@ SUBMIT_RETRIES = 3
 _RETRYABLE = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
 
 
+NO_MESSAGE_SHOWN = (
+    "no message shown: none was recorded, or it is visible only to the submitter and Project admins"
+)
+"""
+Said in place of an empty `error_message`. The wire carries no flag for "withheld"
+(#338), and a failure such as a Slurm timeout has no message at all, so the note
+covers both without claiming either.
+"""
+
+
+def error_text(kind: str | None, message: str | None) -> str:
+    """`kind: message`, or the kind with a note when the message is empty."""
+    kind = kind or "unknown_error"
+    return f"{kind}: {message}" if message else f"{kind} ({NO_MESSAGE_SHOWN})"
+
+
 @dataclass(frozen=True)
 class ExecutionStatus:
     """
@@ -128,6 +156,10 @@ class ExecutionStatus:
             known together with `exit_code`.
         outcome (`str | None`): `returned` or `raised`, from the worker's outcome
             record; `None` when unknown.
+        build_log_tail (`str | None`): When the call's environment build failed,
+            the sanitized last lines of its log, without colour sequences (the
+            Console shows them in colour), for a caller who may read the
+            execution's output; `None` otherwise.
     """
 
     execution_id: str
@@ -145,6 +177,7 @@ class ExecutionStatus:
     exit_code: int | None = None
     exit_signal: int | None = None
     outcome: str | None = None
+    build_log_tail: str | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -174,16 +207,19 @@ class ExecutionStatus:
             exit_code=status.exit_code if known else None,
             exit_signal=status.exit_signal if known else None,
             outcome=status.outcome or None,
+            build_log_tail=strip_sgr(status.environment_build.log_tail) or None,
         )
 
 
 @dataclass(frozen=True)
 class ExecutionLog:
     """
-    A part of an execution's worker job log, from [`execution.Execution.logs`].
+    A part of one of an execution's logs, from [`execution.Execution.logs`].
 
-    The bytes are the job's output (stdout and stderr, all ranks of a distributed
-    call together) as it wrote them; Nest neither redacts nor adds anything.
+    The `output` stream is what the function wrote to stdout and stderr (one rank
+    of a distributed call); the `worker` stream is the whole worker job log, with
+    the platform's own lines and all ranks together. The bytes are as written;
+    Nest neither redacts nor adds anything.
 
     Attributes:
         execution_id (`str`): The execution.
@@ -198,6 +234,8 @@ class ExecutionLog:
         state (`str`): The execution's state, refreshed before the log was read.
         terminal (`bool`): Whether the execution is final: once `next_offset`
             reaches `size`, no more output follows.
+        stream (`str`): `output` or `worker`; `legacy` from a Controller that
+            predates separate logs, whose only log is the worker job log.
     """
 
     execution_id: str
@@ -209,6 +247,7 @@ class ExecutionLog:
     slurm_job_id: int | None = None
     state: str = ""
     terminal: bool = False
+    stream: str = "output"
 
     @property
     def text(self) -> str:
@@ -240,6 +279,8 @@ class ExecutionLog:
             slurm_job_id=log.slurm_job_id or None,
             state=log.state,
             terminal=log.terminal,
+            # An older Controller sends no stream: its only log is the worker job log.
+            stream=log.stream or "legacy",
         )
 
 
@@ -267,11 +308,15 @@ def _connected[T](
     call: Callable[[Any, Any], T],
     *,
     project: Callable[[], ProjectChoice | None] = lambda: None,
+    project_id: str | None = None,
+    accepted: Callable[[], str | None] = lambda: None,
+    submits: bool = False,
 ) -> T:
     """
     Runs `call(stub, session)` on a fresh channel, signing in once on a terminal
     when the Controller requires a session and none is stored (nothing ran then),
-    and turns RPC errors into the SDK's typed exceptions.
+    and turns RPC errors into the SDK's typed exceptions. `submits` says whether
+    the call can start work; only then does a refusal say "Nothing was run.".
     """
     session = _session(config, interactive=False)
     try:
@@ -290,6 +335,9 @@ def _connected[T](
                 session = _session(config, interactive=True)
                 return call(stub, session)
     except grpc.RpcError as exc:
+        chosen = project()
+        sent_to = project_id or (chosen.project_id if chosen is not None else None)
+        execution_id = accepted()
         error = _controller_error(
             exc,
             config.address,
@@ -297,10 +345,15 @@ def _connected[T](
             auth_url=config.auth_url,
             hosted=config.profile == "hosted",
             tls=config.tls,
+            submits=submits,
+            project_id=sent_to,
+            execution_id=execution_id,
+            execution_url=run_url(config.auth_url, sent_to, execution_id)
+            if execution_id is not None
+            else None,
         )
         if error is None:
             raise
-        chosen = project()
         if (
             isinstance(error, RemoteAccessDeniedError)
             and chosen is not None
@@ -354,12 +407,15 @@ def submit_call(
 
     Raises:
         `OSError`: If project environment files cannot be read.
+        [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
+            excludes this client's Python minor version. Nothing was sent.
         [`source.SourcePackagingError`]: If the source project cannot be packaged.
         `ConnectionError`: If the Controller stays unreachable.
         [`errors.AuthenticationRequiredError`], [`errors.RemoteAccessDeniedError`],
             [`errors.ProjectSelectionError`]: As for `.remote()`.
-        [`errors.UnsupportedFeatureError`]: If the call sets `nodes`, `time` or `memory`, or
-            carries source, and the Controller does not honor it (see
+        [`errors.UnsupportedFeatureError`]: If the call sets `nodes`, `time`, `memory`
+            or `job_name`, a partition or a GPU type (its own, from the environment
+            or saved), or carries source, and the Controller does not honor it (see
             [`client.ControllerFeatures`]); a [`errors.DistributedUnsupportedError`]
             for `nodes`. Nothing was submitted, and the call is never sent without
             that argument.
@@ -377,7 +433,7 @@ def submit_call(
         )
         logger.info(
             "Submitting detached execution address=%s key=%s gpu=%s cpu=%s nodes=%s time=%s "
-            "memory=%s partition=%s payload_bytes=%s",
+            "memory=%s partition=%s job_name=%s payload_bytes=%s",
             config.address,
             key,
             resources.gpu,
@@ -386,6 +442,7 @@ def submit_call(
             request.time or None,
             request.memory or None,
             request.partition or None,
+            request.job_name or None,
             len(payload),
         )
         return _send_submission(config, request, key)
@@ -407,6 +464,7 @@ def _send_submission(
     *,
     ambiguous: bool = False,
     owner: Any = _UNPINNED,
+    execution_id: str | None = None,
 ) -> Execution:
     """
     Sends one detached submission under `key`, resending the identical request
@@ -429,13 +487,21 @@ def _send_submission(
     # not disprove the earlier acceptance, so the key is never dropped.
     unacknowledged = ambiguous
     pinned = owner
+    # The ID of this key's execution, once any send's failure carried it.
+    accepted_id = execution_id
     timeout = min(config.rpc_timeout, SUBMIT_TIMEOUT)
     choice: ProjectChoice | None = None
-    needed = required_features(request)
+    partition: PartitionChoice | None = None
+    gpu_type: GpuTypeChoice | None = None
+    # The call's own partition and GPU type. A resend after a send that may have
+    # been accepted (`ambiguous`, as `recover()` sends) keeps the request exactly
+    # as it went out, both included, so its digest never changes under the same key.
+    explicit_partition = request.partition
+    explicit_gpu_type = request.gpu_type
     features = ControllerFeatures(config.address)  # this send's one channel
 
     def submit(stub, session) -> execution_pb2.ExecutionStatus:
-        nonlocal choice, unacknowledged, pinned
+        nonlocal choice, unacknowledged, pinned, partition, gpu_type, accepted_id
         token = session.access_token if session is not None else None
         user_id = session.user_id if session is not None else None
         if pinned is not _UNPINNED and user_id != pinned:
@@ -449,9 +515,21 @@ def _send_submission(
                 with _channel(config) as channel:
                     choice = select_project(config, channel, token, user_id)
             project = choice.project_id if choice is not None else None
+        plain = call_metadata(config, token, project)
+        if not unacknowledged:
+            # Nothing may have been accepted yet, so the partition and GPU type can
+            # still be chosen (again, after signing in); afterwards they are fixed.
+            partition = choose_partition(
+                config, request, explicit_partition, user_id, features, stub, plain
+            )
+            gpu_type = choose_gpu_type(
+                config, request, explicit_gpu_type, user_id, features, stub, plain
+            )
         # Never send a field an older Controller would drop: check it honors them,
         # before anything is sent.
-        features.require(stub, needed, metadata=call_metadata(config, token, project))
+        require_request_features(
+            features, stub, request, partition, metadata=plain, gpu_choice=gpu_type
+        )
         metadata = (*call_metadata(config, token, project), (IDEMPOTENCY_METADATA, key))
         # A distributed call goes only through SubmitDistributed: a
         # Controller that predates it answers UNIMPLEMENTED, where SubmitExecution
@@ -460,19 +538,28 @@ def _send_submission(
         send = stub.SubmitDistributed if distributed else stub.SubmitExecution
         for retry in range(SUBMIT_RETRIES + 1):
             try:
-                return send(request, timeout=timeout, metadata=metadata)
+                with rpc_context("the submission", timeout, submits=True):
+                    return send(request, timeout=timeout, metadata=metadata)
             except grpc.RpcError as exc:
-                code = cast(grpc.Call, exc).code()
+                call = cast(grpc.Call, exc)
+                code = call.code()
+                received = _execution_id_from(call.initial_metadata()) or _execution_id_from(
+                    call.trailing_metadata()
+                )
+                accepted_id = received or accepted_id
                 if distributed and code == grpc.StatusCode.UNIMPLEMENTED:
                     raise unsupported_features(
                         config.address,
                         ("distributed",),
                         "it answered SubmitDistributed with UNIMPLEMENTED",
                     ) from exc
-                if code in _RETRYABLE and pinned is _UNPINNED:
+                # An ID with a transport status means it was accepted but not
+                # acknowledged, whatever the code: keep the key's recovery.
+                uncertain = code in _RETRYABLE or (received is not None and _may_have_arrived(call))
+                if uncertain and pinned is _UNPINNED:
                     # This send may have been accepted for this User: pin them.
                     pinned = user_id
-                unacknowledged = unacknowledged or code in _RETRYABLE
+                unacknowledged = unacknowledged or uncertain
                 if code not in _RETRYABLE or retry == SUBMIT_RETRIES:
                     raise
                 delay = min(2.0**retry, 10.0)
@@ -493,35 +580,73 @@ def _send_submission(
                         f"with nest.Execution.find({key!r}) in Project {project}, as the "
                         "same Nest User, never by submitting under a new key."
                     )
+                    _attach_execution_id(interrupt, accepted_id)
                     raise
         raise AssertionError("unreachable")
 
     with request_context():
         try:
-            status = ExecutionStatus.from_proto(_connected(config, submit, project=lambda: choice))
+            status = ExecutionStatus.from_proto(
+                _connected(
+                    config,
+                    submit,
+                    project=lambda: choice,
+                    project_id=project_id,
+                    accepted=lambda: accepted_id,
+                    submits=True,
+                )
+            )
         except Exception as exc:
             if not unacknowledged:
+                failed = failed_rpc(exc)
+                if accepted_id is not None:
+                    _attach_execution_id(exc, accepted_id)
+                elif (
+                    failed is not None
+                    and failed.submits
+                    and _may_have_arrived(cast(grpc.Call, exc))
+                ):
+                    exc.add_note(
+                        "Nest: no execution ID was received, so the Controller may or may not "
+                        "have received this submission. "
+                        + check_executions_hint(choice.project_id if choice else project_id)
+                    )
                 raise
             sent_to = project_id or (choice.project_id if choice is not None else None)
             sent_as = pinned
             if isinstance(exc, _RecoveryIdentityError):
                 reason = f"Recovery refused: {exc}. Sign in as the original Nest User and"
+            elif accepted_id is not None:
+                reason = (
+                    f"The Controller had accepted this submission as execution {accepted_id} "
+                    f"(check `nest execution status {accepted_id}`) but did not acknowledge it "
+                    f"(last error: {exc}). Call this error's recover() (it resends the same "
+                    "request under the same key), or"
+                )
             else:
                 reason = (
                     "The Controller did not acknowledge the submission, and an earlier "
                     f"send may have been accepted (last error: {exc}). Call this error's "
                     "recover() (it resends the same request under the same key), or"
                 )
-            raise SubmissionNotAcknowledgedError(
+            unconfirmed = SubmissionNotAcknowledgedError(
                 f"{reason} call recover() again, or use "
                 f"nest.Execution.find({key!r}, project_id={sent_to!r}) on the same "
                 "Controller as the same Nest User; never submit again under a new key.",
                 idempotency_key=key,
                 project_id=sent_to,
                 recover=lambda: _send_submission(
-                    config, request, key, sent_to, ambiguous=True, owner=sent_as
+                    config,
+                    request,
+                    key,
+                    sent_to,
+                    ambiguous=True,
+                    owner=sent_as,
+                    execution_id=accepted_id,
                 ),
-            ) from exc
+            )
+            _attach_execution_id(unconfirmed, accepted_id)
+            raise unconfirmed from exc
     logger.info(
         "Detached execution accepted execution_id=%s state=%s acknowledgement=%s",
         status.execution_id,
@@ -529,6 +654,37 @@ def _send_submission(
         status.acknowledgement,
     )
     return Execution(status.execution_id, _last=status)
+
+
+def list_executions(limit: int = 0, page_token: str = "") -> execution_pb2.ListExecutionsResponse:
+    """
+    The newest executions of the selected Project on the Controller's Platform, as
+    the registry records them (`ListExecutions`): how to find a call whose
+    execution ID never arrived.
+
+    Args:
+        limit (`int`): Most executions to return; `0` is the Controller's default.
+        page_token (`str`): An earlier response's `next_page_token`.
+    """
+    config = load_client_config()
+    choice: ProjectChoice | None = None
+
+    def listing(stub, session):
+        nonlocal choice
+        token = session.access_token if session is not None else None
+        user_id = session.user_id if session is not None else None
+        with _channel(config) as channel:
+            choice = select_project(config, channel, token, user_id, submits=False)
+        project = choice.project_id if choice is not None else None
+        with rpc_context("the execution listing (ListExecutions)", STATUS_TIMEOUT):
+            return stub.ListExecutions(
+                execution_pb2.ListExecutionsRequest(limit=limit, page_token=page_token),
+                timeout=STATUS_TIMEOUT,
+                metadata=call_metadata(config, token, project),
+            )
+
+    with request_context():
+        return _connected(config, listing, project=lambda: choice)
 
 
 class Execution:
@@ -577,15 +733,16 @@ class Execution:
             if chosen is None:
                 with _channel(config) as channel:
                     choice = select_project(
-                        config, channel, token, session.user_id if session else None
+                        config, channel, token, session.user_id if session else None, submits=False
                     )
                 chosen = choice.project_id if choice is not None else None
             try:
-                return stub.GetExecution(
-                    execution_pb2.ExecutionRef(idempotency_key=idempotency_key),
-                    timeout=STATUS_TIMEOUT,
-                    metadata=call_metadata(config, token, chosen),
-                )
+                with rpc_context("the status read (GetExecution)", STATUS_TIMEOUT):
+                    return stub.GetExecution(
+                        execution_pb2.ExecutionRef(idempotency_key=idempotency_key),
+                        timeout=STATUS_TIMEOUT,
+                        metadata=call_metadata(config, token, chosen),
+                    )
             except grpc.RpcError as exc:
                 if cast(grpc.Call, exc).code() == grpc.StatusCode.NOT_FOUND:
                     return None
@@ -615,59 +772,93 @@ class Execution:
 
         def get(stub, session):
             token = session.access_token if session is not None else None
-            return stub.GetExecution(
-                self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
-            )
+            with rpc_context("the status read (GetExecution)", STATUS_TIMEOUT):
+                return stub.GetExecution(
+                    self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+                )
 
         with request_context():
             self._last = ExecutionStatus.from_proto(_connected(config, get))
         return self._last
 
-    def logs(self, tail: int = DEFAULT_LOG_BYTES, *, offset: int | None = None) -> ExecutionLog:
+    def logs(
+        self,
+        tail: int = DEFAULT_LOG_BYTES,
+        *,
+        offset: int | None = None,
+        stream: str = "output",
+        rank: int | None = None,
+    ) -> ExecutionLog:
         """
-        Reads the execution's worker job log through the Controller: its last
-        `tail` bytes, or, with `offset`, at most `tail` bytes from there. To follow
-        a running execution, pass each answer's `next_offset` back as `offset`
-        until [`execution.ExecutionLog.complete`].
+        Reads one of the execution's logs through the Controller: its last `tail`
+        bytes, or, with `offset`, at most `tail` bytes from there. To follow a
+        running execution, pass each answer's `next_offset` back as `offset` until
+        [`execution.ExecutionLog.complete`].
 
         ```python
-        print(job.logs().text)                        # the last 64 KiB
+        print(job.logs().text)                        # the last 64 KiB of its output
         part = job.logs(offset=0)                     # from the start
         part = job.logs(offset=part.next_offset)      # what was written since
         ```
 
-        Needs `run.read` in the execution's Project, like `status()`; every read is
-        recorded in the Controller's audit log.
+        `stream="output"` (the default) reads what the function wrote to stdout and
+        stderr: rank 0's for a distributed call, or `rank`'s. A run whose worker
+        predates separate output has none; the Controller refuses it
+        (`FAILED_PRECONDITION`, `output_not_separated`). `stream="worker"` reads
+        the whole worker job log, with the platform's own lines; only a Platform
+        administrator may (`PERMISSION_DENIED`, `platform_admin_required`).
+
+        Needs `run.read` in the execution's Project and access to its output, like
+        `result()`; every read is recorded in the Controller's audit log.
 
         Args:
             tail (`int`, *optional*, defaults to 64 KiB): Most bytes returned, 1 to
                 1 MiB.
             offset (`int`, *optional*): Where to start reading; `None` reads the end.
+            stream (`str`, *optional*, defaults to `"output"`): `output` or `worker`.
+            rank (`int`, *optional*): The rank of a distributed call whose output to
+                read; `None` reads rank 0's.
 
         Returns:
             [`execution.ExecutionLog`]: The bytes and where they lie in the log;
                 `exists` is `False` when there is no log (yet).
 
         Raises:
-            `ValueError`: If `tail` or `offset` is out of range.
+            `ValueError`: If an argument is out of range.
         """
         if type(tail) is not int or not 1 <= tail <= MAX_LOG_BYTES:
             raise ValueError(f"tail must be between 1 and {MAX_LOG_BYTES} bytes")
         if offset is not None and (type(offset) is not int or offset < 0):
             raise ValueError("offset must be a non-negative integer")
+        if stream not in ("output", "worker"):
+            raise ValueError("stream must be 'output' or 'worker'")
+        if rank is not None and (
+            type(rank) is not int or not 0 <= rank <= MAX_RANK or stream != "output"
+        ):
+            raise ValueError(f"rank must be an integer from 0 to {MAX_RANK}, for the output stream")
         config = load_client_config()
-        request = execution_pb2.ExecutionLogRequest(execution_id=self.id, limit=tail)
+        request = execution_pb2.ExecutionLogRequest(execution_id=self.id, limit=tail, stream=stream)
         if offset is not None:
             request.offset = offset
+        if rank is not None:
+            request.rank = rank
 
         def read(stub, session):
             token = session.access_token if session is not None else None
-            return stub.GetExecutionLog(
-                request, timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
-            )
+            with rpc_context("the log read (GetExecutionLog)", STATUS_TIMEOUT):
+                return stub.GetExecutionLog(
+                    request, timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+                )
 
         with request_context():
-            return ExecutionLog.from_proto(_connected(config, read))
+            log = ExecutionLog.from_proto(_connected(config, read))
+        if log.stream == "legacy" and (stream != "output" or rank is not None):
+            # An older Controller ignored the request's stream and rank.
+            raise RuntimeError(
+                "This Controller predates separate logs: it has only the worker job log, "
+                "so it cannot read a chosen stream or rank"
+            )
+        return log
 
     def wait(self, timeout: float | None = None, poll_interval: float = 5.0) -> ExecutionStatus:
         """
@@ -725,16 +916,17 @@ class Execution:
             raise ExecutionCancelledError(f"Execution {self.id} was cancelled", **details)
         if status.state == "FAILED" and status.error_kind != "remote_application_error":
             raise ExecutionFailedError(
-                f"Execution {self.id} failed ({status.error_kind}): {status.error_message or ''}",
+                f"Execution {self.id} failed: {error_text(status.error_kind, status.error_message)}",
                 **details,
             )
         config = load_client_config()
 
         def fetch(stub, session):
             token = session.access_token if session is not None else None
-            return stub.GetExecutionResult(
-                self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
-            )
+            with rpc_context("the result read (GetExecutionResult)", STATUS_TIMEOUT):
+                return stub.GetExecutionResult(
+                    self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+                )
 
         with request_context():
             response = _connected(config, fetch)
@@ -753,9 +945,10 @@ class Execution:
 
         def cancel(stub, session):
             token = session.access_token if session is not None else None
-            return stub.CancelExecution(
-                self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
-            )
+            with rpc_context("the cancellation request", STATUS_TIMEOUT):
+                return stub.CancelExecution(
+                    self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+                )
 
         with request_context():
             response = _connected(config, cancel)

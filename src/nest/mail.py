@@ -21,19 +21,23 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, tzinfo
 from email.message import EmailMessage
 from email.utils import formatdate
 from typing import Protocol
 from urllib.parse import quote
 
 from ._logging import get_logger, register_secret
-from .config import INVITATION_PAGE_PATH, EmailConfig, SMTPConfig
+from .config import CONSOLE_PATH, INVITATION_PAGE_PATH, EmailConfig, SMTPConfig
 from .db.connection import DatabaseError
 from .db.outbox import EmailOutbox, QueuedEmail
 
 logger = get_logger("nest.mail")
 
 INVITATION_KIND = "project_invitation"
+SUPPORT_ACCESS_KIND = "support_access"
+"""Kind of the notice to a Project's Owner and Admins that a platform administrator
+joined it as support ([`authz.AdminService.join_as_support`])."""
 TEST_EMAIL_KIND = "test_email"
 """Kind of the administrators' test messages ([`authz.EmailTestService`])."""
 
@@ -268,6 +272,59 @@ class RenderedEmail:
         return "RenderedEmail(***)"
 
 
+def _utc_offset(when: datetime) -> str:
+    offset = when.utcoffset()
+    assert offset is not None
+    minutes = round(offset.total_seconds() / 60)
+    sign = "-" if minutes < 0 else "+"
+    hours, minutes = divmod(abs(minutes), 60)
+    return f"UTC{sign}{hours:02d}:{minutes:02d}"
+
+
+def email_time(
+    when: datetime,
+    zone: tzinfo = UTC,
+    *,
+    seconds: bool = True,
+    layout: str = "{date} {time}",
+) -> str:
+    """
+    Formats a time for an outgoing email in the deployment's zone
+    (`NEST_EMAIL_TIMEZONE`). Every email template that prints a time uses this.
+
+    In UTC the result is `2026-12-10 03:35:31 UTC`. In another zone it names the
+    zone and its offset at that moment and keeps UTC alongside, so the value is
+    unambiguous: `2026-12-10 11:35:31 (Asia/Taipei, UTC+08:00) · 03:35:31 UTC`.
+    The UTC part repeats the date when it differs from the local one.
+
+    Args:
+        when (`datetime`): An aware time.
+        zone (`tzinfo`, *optional*): [`config.EmailConfig`]'s `timezone`; UTC by default.
+        seconds (`bool`, *optional*): Whether to print seconds.
+        layout (`str`, *optional*): How the local `{date}` and `{time}` are joined,
+            such as `"on {date} at {time}"`. The UTC part is always `{date} {time}`.
+
+    Returns:
+        `str`: One line.
+
+    Raises:
+        `ValueError`: If `when` is naive.
+    """
+    if when.tzinfo is None or when.utcoffset() is None:
+        raise ValueError("email times must be timezone-aware")
+    clock = "%H:%M:%S" if seconds else "%H:%M"
+    utc = when.astimezone(UTC)
+    if getattr(zone, "key", "UTC") == "UTC":
+        return layout.format(date=f"{utc:%Y-%m-%d}", time=utc.strftime(clock)) + " UTC"
+    local = when.astimezone(zone)
+    utc_text = utc.strftime(clock if utc.date() == local.date() else f"%Y-%m-%d {clock}")
+    name = getattr(zone, "key", None) or local.tzname()
+    return (
+        layout.format(date=f"{local:%Y-%m-%d}", time=local.strftime(clock))
+        + f" ({name}, {_utc_offset(local)}) · {utc_text} UTC"
+    )
+
+
 def _one_line(value: str, limit: int = 200) -> str:
     return " ".join(value.split())[:limit]
 
@@ -279,7 +336,7 @@ def render_invitation(
     project_name: str,
     role: str,
     inviter_name: str | None = None,
-    expires: str | None = None,
+    expires: datetime | None = None,
 ) -> RenderedEmail:
     """
     Renders a Project invitation from the configured sender and public URL.
@@ -293,7 +350,8 @@ def render_invitation(
         project_name (`str`): Project display name.
         role (`str`): Role granted on acceptance, such as `Member`.
         inviter_name (`str`, *optional*): Who sent the invitation.
-        expires (`str`, *optional*): Human-readable expiry, such as a date.
+        expires (`datetime`, *optional*): When the invitation expires, printed in
+            `config.timezone` with [`mail.email_time`].
 
     Returns:
         [`mail.RenderedEmail`]: Subject and body.
@@ -308,7 +366,8 @@ def render_invitation(
         "",
     ]
     if expires:
-        lines += [f"The invitation expires {_one_line(expires, 80)}.", ""]
+        when = email_time(expires, config.timezone, seconds=False, layout="on {date} at {time}")
+        lines += [f"The invitation expires {when}.", ""]
     lines += [
         "If you did not expect this invitation, ignore this message.",
         "",
@@ -316,6 +375,59 @@ def render_invitation(
     ]
     return RenderedEmail(
         subject=f"Invitation to join {project} on Nest"[:200], body_text="\n".join(lines) + "\n"
+    )
+
+
+def render_support_access(
+    config: EmailConfig,
+    *,
+    project_id: str,
+    project_name: str,
+    administrator_name: str | None,
+    role: str,
+    expires: datetime,
+    reason: str,
+) -> RenderedEmail:
+    """
+    Renders the notice to a Project's Owner and Admins that a platform administrator
+    joined the Project as support.
+
+    Values are flattened to one line, so neither the Project name nor the reason can
+    add headers or forge content.
+
+    Args:
+        config ([`config.EmailConfig`]): Enabled email settings.
+        project_id (`str`): The Project, for the link to its Members page.
+        project_name (`str`): Project display name.
+        administrator_name (`str`, *optional*): Who joined.
+        role (`str`): The role they joined with, such as `Viewer`.
+        expires (`datetime`): When the support access ends.
+        reason (`str`): The reason they gave.
+
+    Returns:
+        [`mail.RenderedEmail`]: Subject and body.
+    """
+    project = _one_line(project_name) or "a Nest Project"
+    who = _one_line(administrator_name) if administrator_name else "A platform administrator"
+    when = email_time(expires, config.timezone, seconds=False, layout="on {date} at {time}")
+    lines = [
+        (
+            f"{who}, a platform administrator, joined the Nest Project {project!r} as support "
+            f"with the {_one_line(role, 40)} role."
+        ),
+        "",
+        f"Reason: {_one_line(reason, 1000)}",
+        "",
+        f"The support access ends {when}, and is then removed automatically.",
+        "As the Project's Owner or an Admin, you can remove it sooner from the Members page:",
+        public_link(config.public_url, f"{CONSOLE_PATH}/", fragment=f"/projects/{project_id}"),
+        "",
+        "Every support access is recorded in the Project's Activity and the platform audit log.",
+        "",
+        f"Sent by Nest ({config.public_url}) from {config.sender_address}.",
+    ]
+    return RenderedEmail(
+        subject=f"Support access to {project} on Nest"[:200], body_text="\n".join(lines) + "\n"
     )
 
 

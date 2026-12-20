@@ -5,6 +5,7 @@ The doctor is checked against recorded `docker` answers (the states seen in the
 daemon is available, against a real never-started container of a throwaway project.
 """
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -444,6 +445,316 @@ class WaitMigrateTests(unittest.TestCase):
         )
 
 
+class ConfigFileSettingsTests(unittest.TestCase):
+    """The doctor resolves settings as the Controller does (#412): built-in default <
+    configuration file < non-empty variable, through `nest.config_file`."""
+
+    TOML = (
+        '[grpc]\ntrusted_proxies = ["172.31.250.2"]\n'
+        '[database]\nurl = "postgresql://nest@db.example/nest"\n'
+        '[slurm]\nworkdir = "/work/nest"\naccount = "acct"\n'
+    )
+
+    def settings(self, environ):
+        values, checks = doctor.settings(None, environ)
+        return values, {c.name: c for c in checks}
+
+    def test_env_only_is_unchanged(self):
+        values, checks = self.settings({"NEST_GRPC_TRUSTED_PROXIES": "10.0.0.1"})
+        self.assertEqual(values, {"NEST_GRPC_TRUSTED_PROXIES": "10.0.0.1"})
+        self.assertEqual(checks, {})
+
+    def test_file_only_supplies_the_moved_settings(self):
+        values, checks = self.settings({"NEST_CONFIG_TOML": self.TOML})
+        self.assertEqual(checks, {})
+        self.assertEqual(values["NEST_GRPC_TRUSTED_PROXIES"], "172.31.250.2")
+        self.assertEqual(values["NEST_DATABASE_URL"], "postgresql://nest@db.example/nest")
+        self.assertEqual(values["NEST_SLURM_WORKDIR"], "/work/nest")
+
+    def test_config_file_path_is_read_too(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "nest.toml"
+            path.write_text(self.TOML)
+            values, _ = self.settings({"NEST_CONFIG_FILE": str(path)})
+        self.assertEqual(values["NEST_SLURM_ACCOUNT"], "acct")
+
+    def test_variable_overrides_the_file(self):
+        values, _ = self.settings(
+            {"NEST_CONFIG_TOML": self.TOML, "NEST_GRPC_TRUSTED_PROXIES": "10.0.0.1"}
+        )
+        self.assertEqual(values["NEST_GRPC_TRUSTED_PROXIES"], "10.0.0.1")
+        self.assertEqual(values["NEST_SLURM_WORKDIR"], "/work/nest")
+
+    def test_empty_variable_leaves_the_file_value(self):
+        values, _ = self.settings({"NEST_CONFIG_TOML": self.TOML, "NEST_SLURM_WORKDIR": ""})
+        self.assertEqual(values["NEST_SLURM_WORKDIR"], "/work/nest")
+
+    def test_file_platform_joins_the_hpc_targets(self):
+        toml = '[[platforms]]\nid = "a"\nlogin_nodes = "h1"\naccount = "x"\nworkdir = "/w/a"\n'
+        values, _ = self.settings({"NEST_CONFIG_TOML": toml})
+        self.assertEqual(doctor.hpc_targets(values), [("A", frozenset({"h1"}), "x", "/w/a")])
+
+    def test_config_file_path_in_env_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = Path(directory) / ".env"
+            env.write_text("NEST_CONFIG_FILE=/srv/nest.toml\n")
+            values, checks = doctor.settings(str(env), {})
+        self.assertNotIn("NEST_CONFIG_FILE", values)
+        self.assertEqual(checks[0].status, "FAIL")
+        self.assertIn("NEST_CONFIG_TOML", checks[0].detail)
+
+    def test_multiline_toml_in_env_file_hint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = Path(directory) / ".env"
+            env.write_text("NEST_CONFIG_TOML=\"[grpc]\ntrusted_proxies = ['1.2.3.4']\"\n")
+            _, checks = doctor.settings(str(env), {})
+        self.assertEqual(checks[0].status, "FAIL")
+        self.assertIn("single-quoted line", checks[0].detail)
+
+    def test_platform_in_file_and_platforms_env_fails(self):
+        toml = '[[platforms]]\nid = "a"\nworkdir = "/w/file"\n'
+        _, checks = self.settings(
+            {"NEST_CONFIG_TOML": toml, "NEST_PLATFORMS_ENV": "NEST_PLATFORM_A_WORKDIR=/w/env"}
+        )
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("NEST_PLATFORM_A_WORKDIR", checks["settings"].detail)
+
+    def test_semantic_errors_fail_like_config_check(self):
+        _, checks = self.settings({"NEST_CONFIG_TOML": '[slurm]\nworker_exclude = "gpu[04-01]"\n'})
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("slurm.worker_exclude", checks["settings"].detail)
+
+    def test_container_only_file_paths_are_not_failures(self):
+        _, checks = self.settings(
+            {
+                "NEST_CONFIG_TOML": '[tls]\ncert_file = "/etc/nest/tls.crt"\nkey_file = "/etc/nest/tls.key"\n'
+            }
+        )
+        self.assertNotIn("settings", checks)
+
+    def test_variables_outside_the_checked_settings_count(self):
+        """Review of #413: a secret and a redirect URL in the environment complete a
+        Google sign-in that the file configures; no false FAIL."""
+        toml = '[auth.google]\nclient_id = "id.apps.example"\n'
+        env = {
+            "NEST_CONFIG_TOML": toml,
+            "NEST_GOOGLE_CLIENT_SECRET": "s3cret-not-printed",
+            "NEST_GOOGLE_REDIRECT_URL": "https://nest.example.org/cb",
+            "NEST_DATABASE_URL": "postgresql://nest@db.example/nest",
+            "NEST_DATABASE_PASSWORD": "pw-not-printed",
+        }
+        _, checks = self.settings(env)
+        self.assertNotIn("settings", checks, checks.get("settings"))
+        del env["NEST_GOOGLE_CLIENT_SECRET"]
+        _, checks = self.settings(env)
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertNotIn("s3cret", checks["settings"].detail)
+
+    def test_variable_fixes_an_invalid_file_value(self):
+        toml = '[slurm]\nworker_exclude = "gpu[04-01]"\n'
+        _, checks = self.settings({"NEST_CONFIG_TOML": toml, "NEST_SLURM_WORKER_EXCLUDE": "gpu01"})
+        self.assertNotIn("settings", checks)
+
+    def test_invalid_override_of_a_valid_file_value_fails(self):
+        toml = '[slurm]\nworker_exclude = "gpu01"\n'
+        _, checks = self.settings(
+            {"NEST_CONFIG_TOML": toml, "NEST_SLURM_WORKER_EXCLUDE": "gpu[04-01]"}
+        )
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("slurm.worker_exclude", checks["settings"].detail)
+        self.assertNotIn("gpu[04-01]", checks["settings"].detail)
+
+    def test_container_paths_without_a_file_suffix_are_not_failures(self):
+        for toml in (
+            '[ssh]\nknown_hosts = "/run/secrets/known_hosts"\n',
+            (
+                '[database]\nurl = "postgresql://nest@db.example/nest"\nsslmode = "verify-full"\n'
+                'sslrootcert = "/run/secrets/ca"\nsslcert = "/run/secrets/c"\n'
+                'sslkey = "/run/secrets/k"\n'
+            ),
+        ):
+            with self.subTest(toml):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml})
+                self.assertNotIn("settings", checks, checks.get("settings"))
+
+    def test_source_conflicts_and_pairing_with_a_file_path_still_fail(self):
+        cases = {
+            "inline and file": (
+                '[tls]\ncert_file = "/etc/nest/a"\nkey_file = "/etc/nest/b"\n',
+                {"NEST_TLS_CERT": "inline"},
+            ),
+            "unpaired": ('[tls]\ncert_file = "/etc/nest/a"\n', {}),
+        }
+        for label, (toml, env) in cases.items():
+            with self.subTest(label):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml, **env})
+                self.assertEqual(checks["settings"].status, "FAIL")
+
+    JSON_FILES = (
+        '[slurm]\ngpu_types_file = "/run/gt.json"\nslurm_profiles_file = "/run/sp.json"\n',
+        (
+            '[[platforms]]\nid = "a"\nlogin_nodes = "h"\nworkdir = "/w"\n'
+            'gpu_types_file = "/run/gt.json"\nslurm_profiles_file = "/run/sp.json"\n'
+        ),
+    )
+
+    def test_json_content_file_paths_are_left_to_the_controller(self):
+        for toml in self.JSON_FILES:
+            with self.subTest(toml):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml})
+                self.assertNotIn("settings", checks, checks.get("settings"))
+
+    def test_json_content_files_never_read_a_host_path(self):
+        config = doctor._nest_config()
+        for toml in self.JSON_FILES:
+            with self.subTest(toml):
+                with mock.patch.object(
+                    config._Reader, "_file_text", autospec=True, return_value="{}"
+                ) as read:
+                    self.settings({"NEST_CONFIG_TOML": toml})
+                paths = [call.args[2] for call in read.call_args_list]
+                self.assertNotIn("/run/gt.json", paths)
+                self.assertNotIn("/run/sp.json", paths)
+
+    def test_json_content_file_and_inline_still_conflict(self):
+        cases = (
+            ('[slurm]\ngpu_types_file = "/run/gt.json"\n', {"NEST_SLURM_GPU_TYPES": "{}"}),
+            (self.JSON_FILES[1], {"NEST_PLATFORM_A_GPU_TYPES": "{}"}),
+        )
+        for toml, env in cases:
+            with self.subTest(toml):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml, **env})
+                self.assertEqual(checks["settings"].status, "FAIL")
+                self.assertIn("Set only one of", checks["settings"].detail)
+
+    def test_legacy_json_file_variable_beside_a_named_platform_fails(self):
+        _, checks = self.settings(
+            {
+                "NEST_CONFIG_TOML": self.JSON_FILES[1],
+                "NEST_SLURM_GPU_TYPES_FILE": "/run/secrets/gpu.json",
+            }
+        )
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("NEST_SLURM_GPU_TYPES_FILE", checks["settings"].detail)
+
+    def test_packed_duplicate_of_a_file_held_json_path_fails(self):
+        _, checks = self.settings(
+            {
+                "NEST_CONFIG_TOML": self.JSON_FILES[1],
+                "NEST_PLATFORMS_ENV": "NEST_PLATFORM_A_GPU_TYPES_FILE=/run/other.json",
+            }
+        )
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("NEST_PLATFORM_A_GPU_TYPES_FILE", checks["settings"].detail)
+        self.assertIn("both in NEST_PLATFORMS_ENV", checks["settings"].detail)
+
+    def test_relative_json_paths_never_reach_the_host(self):
+        legacy = (
+            '[slurm]\\ngpu_types_file = "inventory.json"\\nslurm_profiles_file = "profiles.json"\\n'
+        )
+        named = (
+            self.JSON_FILES[1]
+            .replace("/run/gt.json", "inventory.json")
+            .replace("/run/sp.json", "profiles.json")
+        )
+        packed = (
+            "NEST_PLATFORMS=lab\\nNEST_PLATFORM_LAB_LOGIN_NODES=h\\nNEST_PLATFORM_LAB_WORKDIR=/w\\n"
+            "NEST_PLATFORM_LAB_GPU_TYPES_FILE=inventory.json"
+        )
+        config = doctor._nest_config()
+        for env in (
+            {"NEST_CONFIG_TOML": legacy},
+            {"NEST_CONFIG_TOML": named},
+            {"NEST_CONFIG_TOML": "[grpc]\\nmax_workers = 8\\n", "NEST_PLATFORMS_ENV": packed},
+        ):
+            with self.subTest(env):
+                with mock.patch.object(
+                    config._Reader, "_file_text", autospec=True, return_value=""
+                ) as read:
+                    _, checks = self.settings(env)
+                paths = [call.args[2] for call in read.call_args_list]
+                self.assertFalse({"inventory.json", "profiles.json"} & set(paths))
+                self.assertNotIn("settings", checks, checks.get("settings"))
+
+    def test_packed_platform_paths_are_never_read_from_the_host(self):
+        """A partial migration keeps the Platforms in NEST_PLATFORMS_ENV."""
+        packed = (
+            "NEST_PLATFORMS=lab\\nNEST_PLATFORM_LAB_LOGIN_NODES=h\\nNEST_PLATFORM_LAB_WORKDIR=/w\\n"
+            "NEST_PLATFORM_LAB_GPU_TYPES_FILE=/run/secrets/inventory.json\\n"
+            "NEST_PLATFORM_LAB_SSH_IDENTITY_FILE=/run/secrets/id"
+        )
+        config = doctor._nest_config()
+        with mock.patch.object(
+            config._Reader, "_file_text", autospec=True, return_value="x"
+        ) as read:
+            _, checks = self.settings(
+                {"NEST_CONFIG_TOML": "[grpc]\\nmax_workers = 8\\n", "NEST_PLATFORMS_ENV": packed}
+            )
+        self.assertNotIn("settings", checks, checks.get("settings"))
+        paths = [call.args[2] for call in read.call_args_list]
+        self.assertNotIn("/run/secrets/inventory.json", paths)
+
+    def test_whitespace_padded_credential_path_is_not_read(self):
+        config = doctor._nest_config()
+        with mock.patch.object(
+            config._Reader, "_file_text", autospec=True, return_value="x"
+        ) as read:
+            self.settings(
+                {
+                    "NEST_CONFIG_TOML": '[database]\\nurl = "postgresql://nest@db.example/nest"\\n'
+                    'password_file = " /etc/hostname"\\n'
+                }
+            )
+        self.assertNotIn("/etc/hostname", [call.args[2] for call in read.call_args_list])
+
+    def test_file_paths_are_never_opened_here(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pw"
+            path.write_text("host-copy-not-printed\n")
+            toml = (
+                f'[database]\nurl = "postgresql://nest@db.example/nest"\npassword_file = "{path}"\n'
+            )
+            config = doctor._nest_config()
+            with mock.patch.object(
+                config._Reader, "_file_text", autospec=True, return_value="x"
+            ) as read:
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml})
+            paths = [call.args[2] for call in read.call_args_list]
+            self.assertTrue(paths)
+            self.assertNotIn(str(path), paths)
+        self.assertNotIn("host-copy", str(checks))
+
+    def test_duplicate_platform_forms_fail(self):
+        toml = '[[platforms]]\nid = "a"\nworkdir = "/w/file"\n'
+        for text in (
+            "NEST_PLATFORMS=a",
+            "export NEST_PLATFORM_A_WORKDIR = /w/env",
+            "NEST_PLATFORM_A_WORKDIR=/w/env",
+        ):
+            with self.subTest(text):
+                _, checks = self.settings({"NEST_CONFIG_TOML": toml, "NEST_PLATFORMS_ENV": text})
+                self.assertEqual(checks["settings"].status, "FAIL")
+
+    def test_invalid_file_fails_like_config_check(self):
+        _, checks = self.settings({"NEST_CONFIG_TOML": "[grpc]\nbogus = 1\n"})
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("bogus", checks["settings"].detail)
+
+    def test_every_skip_names_file_key_and_variable(self):
+        skip = doctor.service_execution_check({})
+        self.assertEqual(skip.status, "SKIP")
+        for text in ("NEST_SERVICE_EXECUTION", "service_execution", "NEST_WORKLOAD_OIDC_AUDIENCE"):
+            self.assertIn(text, skip.detail)
+        self.assertIn("slurm.account", doctor.setting_name("NEST_SLURM_ACCOUNT"))
+        self.assertIn("[[platforms]]", doctor.setting_name("NEST_PLATFORMS_ENV"))
+
+    def test_skip_names_file_key_and_variable(self):
+        check = doctor.database_tls_check({}, set())
+        self.assertEqual(check.status, "SKIP")
+        self.assertIn("NEST_DATABASE_URL", check.detail)
+        self.assertIn("database.url", check.detail)
+
+
 class PreflightTests(unittest.TestCase):
     def preflight(self, environ, networks=(), routes=None, traefik=None, project="nest"):
         fake = FakeDocker(networks=networks, routes=routes, traefik=traefik)
@@ -620,6 +931,80 @@ class PreflightTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertTrue(checks[check].startswith("FAIL"), checks[check])
 
+    def origin(self, *, ip_range="", containers=()):
+        found = network("nest_grpc-origin", "10.253.250.0/28", bridge="br-own")
+        if ip_range:
+            found["IPAM"]["Config"][0]["IPRange"] = ip_range
+        found["Containers"] = {
+            container_id: {"Name": name, "IPv4Address": f"{address}/28"}
+            for container_id, name, address in containers
+        }
+        return found
+
+    def check_with_origin(self, origin, **changes):
+        return self.preflight(
+            self.gateway_env(**changes),
+            networks=[origin, *self.gateway_networks()],
+            traefik=self.traefik(),
+        )
+
+    def test_gateway_address_docker_can_hand_out_is_a_warning(self):
+        # #111: no range, or a range that includes the gateway, reserves nothing.
+        for ip_range in ("", "10.253.250.0/28"):
+            with self.subTest(ip_range):
+                code, checks = self.check_with_origin(
+                    self.origin(ip_range=ip_range), NEST_GRPC_ORIGIN_IP_RANGE=ip_range
+                )
+                self.assertEqual(code, 0, checks)
+                self.assertTrue(checks["gateway_reserved"].startswith("WARN"), checks)
+                self.assertTrue(checks["origin_network"].startswith("PASS"), checks)
+
+    def test_range_without_the_gateway_reserves_its_address(self):
+        code, checks = self.check_with_origin(
+            self.origin(ip_range="10.253.250.8/29"),
+            NEST_GRPC_ORIGIN_IP_RANGE="10.253.250.8/29",
+        )
+        self.assertEqual(code, 0, checks)
+        for name in ("origin_ip_range", "gateway_reserved", "origin_network"):
+            self.assertTrue(checks[name].startswith("PASS"), checks[name])
+
+    def test_invalid_allocation_range_fails(self):
+        for ip_range in ("10.253.251.0/29", "10.253.250.9/29", "10.253.250.8/31", "nonsense"):
+            with self.subTest(ip_range):
+                code, checks = self.check_with_origin(
+                    self.origin(), NEST_GRPC_ORIGIN_IP_RANGE=ip_range
+                )
+                self.assertEqual(code, 1)
+                self.assertTrue(checks["origin_ip_range"].startswith("FAIL"), checks)
+
+    def test_changed_allocation_range_recreates_the_network(self):
+        controller = ("c" * 64, "nest-controller-1", "10.253.250.2")
+        code, checks = self.check_with_origin(
+            self.origin(containers=[controller]),
+            NEST_GRPC_ORIGIN_IP_RANGE="10.253.250.8/29",
+        )
+        # The recreated network moves the Controller, so the held address is no failure.
+        self.assertEqual(code, 0, checks)
+        self.assertIn("recreate", checks["origin_network"])
+        self.assertNotIn("origin_gateway_free", checks)
+
+    def test_gateway_address_held_by_another_container_fails(self):
+        controller = ("c" * 64, "nest-controller-1", "10.253.250.2")
+        code, checks = self.check_with_origin(self.origin(containers=[controller]))
+        self.assertEqual(code, 1)
+        self.assertIn("held by nest-controller-1", checks["origin_gateway_free"])
+
+    def test_the_running_gateway_holding_its_own_address_is_not_a_clash(self):
+        gateway = container("nest-grpc-gateway-1", "running", service="grpc-gateway")
+        origin = self.origin(containers=[(gateway["Id"], "nest-grpc-gateway-1", "10.253.250.2")])
+        fake = FakeDocker(
+            containers=[gateway],
+            networks=[origin, *self.gateway_networks()],
+            traefik=self.traefik(),
+        )
+        _, out = run(["preflight", "--project", "nest"], fake, self.gateway_env())
+        self.assertNotIn("origin_gateway_free", out)
+
     def test_unset_edge_proxy_follows_the_traefik_name(self):
         code, checks = self.preflight(
             self.gateway_env(NEST_GRPC_EDGE_PROXY=""),
@@ -690,7 +1075,7 @@ class PreflightTests(unittest.TestCase):
         values = doctor.read_env_file(handle.name)
         self.assertEqual(values["NEST_GRPC_ORIGIN_SUBNET"], ("10.253.250.0/28", False))
         self.assertEqual(values["NEST_GRPC_GATEWAY_ADDRESS"], ("10.253.250.2", False))
-        self.assertNotIn("NEST_DATABASE_PASSWORD", values)
+        self.assertEqual(values["NEST_DATABASE_PASSWORD"][0], "set")  # presence only
         fake = FakeDocker()
         code, out = run(["preflight", "--env-file", handle.name], fake)
         Path(handle.name).unlink()
@@ -745,8 +1130,8 @@ class DatabaseTLSCheckTests(unittest.TestCase):
 
     def test_incomplete_required_settings_fail(self):
         cases = {
-            "sslmode is require": {"NEST_DATABASE_SSLMODE": "require"},
-            "no CA": {"NEST_DATABASE_SSLROOTCERT_DATA": None},
+            "not require": {"NEST_DATABASE_SSLMODE": "require"},
+            "the CA that signed": {"NEST_DATABASE_SSLROOTCERT_DATA": None},
             "NEST_POSTGRES_TLS_KEY unset: the local-db server would not start": {
                 "NEST_POSTGRES_TLS_KEY": None
             },
@@ -879,6 +1264,361 @@ class DatabaseTLSCheckTests(unittest.TestCase):
         self.assertNotIn("MIIBbase64line", out)
 
 
+class DatabaseTLSLoaderTests(unittest.TestCase):
+    """`database_tls` reuses `load_database_config` (#343) and stays credential-safe."""
+
+    PASSWORD = "hunter2-not-printed"
+    PEM = "-----BEGIN CERTIFICATE-----"
+
+    def check(self, url, **extra):
+        env = {
+            "NEST_DATABASE_URL": url,
+            "NEST_DATABASE_TLS_REQUIRED": "true",
+            "NEST_DATABASE_SSLROOTCERT_DATA": self.PEM,
+            **extra,
+        }
+        result = doctor.database_tls_check(env, {"migrate"})
+        self.assertNotIn(self.PASSWORD, result.detail)
+        return result
+
+    def test_the_loader_decides_and_its_messages_are_used(self):
+        self.assertIsNotNone(doctor.nest_database_problems({"NEST_DATABASE_URL": "x"}))
+        result = self.check(f"postgresql://nest:{self.PASSWORD}@db.example/nest?sslmode=require")
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("Controller's loader refuses", result.detail)
+
+    def test_passes_exactly_when_the_loader_accepts(self):
+        result = self.check(f"postgresql://nest:{self.PASSWORD}@db.example/nest")
+        self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_a_ca_file_path_of_the_container_is_not_read_on_the_host(self):
+        env = {
+            "NEST_DATABASE_URL": f"postgresql://nest:{self.PASSWORD}@db.example/nest",
+            "NEST_DATABASE_TLS_REQUIRED": "true",
+            "NEST_DATABASE_SSLROOTCERT": "/run/secrets/not-on-this-host.crt",
+        }
+        result = doctor.database_tls_check(env, {"migrate"})
+        self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_empty_host_is_rejected_without_printing_the_url(self):
+        for query in ("host=", "host=db1,"):
+            with self.subTest(query=query):
+                result = self.check(f"postgresql://nest:{self.PASSWORD}@/nest?{query}")
+                self.assertEqual(result.status, "FAIL")
+                self.assertIn("empty host=", result.detail)
+        # Rejected even when TLS is not required.
+        result = doctor.database_tls_check(
+            {"NEST_DATABASE_URL": f"postgresql://nest:{self.PASSWORD}@db/nest?host="}, {"migrate"}
+        )
+        self.assertEqual(result.status, "FAIL")
+        self.assertNotIn(self.PASSWORD, result.detail)
+
+    def test_a_unix_socket_host_is_not_an_empty_host(self):
+        for url in (
+            "postgresql://nest@/nest?host=/var/run/postgresql",
+            "postgresql://nest@db.example/nest",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(doctor.database_url_empty_host(urllib_query(url)))
+        result = doctor.database_tls_check(
+            {"NEST_DATABASE_URL": "postgresql://nest@/nest?host=/var/run/postgresql"}, {"migrate"}
+        )
+        self.assertNotIn("empty host=", result.detail)
+
+    def test_without_nest_the_doctor_falls_back_to_its_own_reading(self):
+        with mock.patch.object(doctor, "nest_database_problems", return_value=None):
+            result = self.check(
+                f"postgresql://nest:{self.PASSWORD}@db.example/nest?sslmode=require"
+            )
+        self.assertEqual(result.status, "FAIL")
+        self.assertNotIn("loader refuses", result.detail)
+
+    def test_loader_failures_never_print_credentials_or_query_values(self):
+        url = f"postgresql://nest:{self.PASSWORD}@db.example/nest?sslmode=secret-marker&password={self.PASSWORD}"
+        result = self.check(url)
+        self.assertEqual(result.status, "FAIL")
+        self.assertNotIn("secret-marker", result.detail)
+
+
+class DatabaseLoaderScopeTests(unittest.TestCase):
+    """Review of #345: the loader is fed no host file access and no raw echo."""
+
+    URL = "postgresql://nest@db.example/nest"
+
+    def problems(self, **env):
+        return doctor.nest_database_problems(
+            {"NEST_DATABASE_URL": self.URL, "NEST_DATABASE_TLS_REQUIRED": "true", **env}
+        )
+
+    def test_container_paths_are_never_opened_on_the_host(self):
+        canary = "/run/secrets/canary-not-on-this-host"
+        env = {
+            "NEST_DATABASE_SSLROOTCERT": canary + "-ca",
+            "NEST_DATABASE_SSLCERT": canary + "-cert",
+            "NEST_DATABASE_SSLKEY": canary + "-key",
+            "NEST_DATABASE_PASSWORD_FILE": canary + "-pw",
+        }
+        with (
+            mock.patch("builtins.open", side_effect=AssertionError("host file read")),
+            mock.patch("os.path.isfile", side_effect=AssertionError("host file probe")),
+        ):
+            self.assertEqual(self.problems(**env), [])
+
+    def test_blank_data_with_a_file_ca_is_a_file_ca(self):
+        self.assertEqual(
+            self.problems(
+                NEST_DATABASE_SSLROOTCERT="/run/secrets/ca.crt", NEST_DATABASE_SSLROOTCERT_DATA=" "
+            ),
+            [],
+        )
+
+    def test_two_ca_sources_and_url_conflicts_are_still_refused(self):
+        both = self.problems(
+            NEST_DATABASE_SSLROOTCERT="/run/secrets/ca.crt", NEST_DATABASE_SSLROOTCERT_DATA="x"
+        )
+        self.assertTrue(any("Set only one of" in p for p in both), both)
+        conflict = doctor.nest_database_problems(
+            {
+                "NEST_DATABASE_URL": self.URL + "?sslmode=verify-full",
+                "NEST_DATABASE_SSLMODE": "verify-full",
+                "NEST_DATABASE_TLS_REQUIRED": "true",
+                "NEST_DATABASE_SSLROOTCERT": "/run/secrets/ca.crt",
+            }
+        )
+        self.assertTrue(any("both NEST_DATABASE_URL" in p for p in conflict), conflict)
+
+    def test_invalid_values_are_not_echoed(self):
+        canary = "canary-value-not-printed"
+        for env in (
+            {"NEST_DATABASE_SSLMODE": canary},
+            {"NEST_DATABASE_TLS_REQUIRED": canary},
+        ):
+            with self.subTest(env=env):
+                found = self.problems(**env)
+                self.assertTrue(found)
+                self.assertNotIn(canary, " ".join(found))
+        result = doctor.database_tls_check(
+            {
+                "NEST_DATABASE_URL": self.URL,
+                "NEST_DATABASE_TLS_REQUIRED": "true",
+                "NEST_DATABASE_SSLMODE": canary,
+            },
+            {"migrate"},
+        )
+        self.assertNotIn(canary, result.detail)
+
+    def test_known_errors_in_unreadable_file_settings_are_still_found(self):
+        cases = {
+            "unpaired client cert": {"NEST_DATABASE_SSLCERT": "/run/secrets/c.crt"},
+            "unpaired client key": {
+                "NEST_DATABASE_SSLKEY_DATA": "-----BEGIN " + "PRIVATE KEY-----"
+            },
+            "password twice": {
+                "NEST_DATABASE_PASSWORD": "pw",
+                "NEST_DATABASE_PASSWORD_FILE": "/run/secrets/pw",
+            },
+            "URL password and file": {"NEST_DATABASE_PASSWORD_FILE": "/run/secrets/pw"},
+            "duplicate client cert": {
+                "NEST_DATABASE_SSLCERT": "/run/secrets/c.crt",
+                "NEST_DATABASE_SSLCERT_DATA": "-----BEGIN CERTIFICATE-----",
+                "NEST_DATABASE_SSLKEY": "/run/secrets/c.key",
+            },
+            "URL and env client cert": {
+                "NEST_DATABASE_SSLCERT": "/run/secrets/c.crt",
+                "NEST_DATABASE_SSLKEY": "/run/secrets/c.key",
+            },
+        }
+        ca = {"NEST_DATABASE_SSLROOTCERT": "/run/secrets/ca.crt"}
+        for name, extra in cases.items():
+            url = self.URL
+            if name == "URL password and file":
+                url = "postgresql://nest:url-pw-canary@db.example/nest"
+            if name == "URL and env client cert":
+                url = self.URL + "?sslcert=/x/c.crt&sslkey=/x/c.key"
+            env = {
+                "NEST_DATABASE_URL": url,
+                "NEST_DATABASE_TLS_REQUIRED": "true",
+                **ca,
+                **extra,
+            }
+            with self.subTest(case=name):
+                loader = doctor.database_tls_check(env, {"migrate"})
+                with mock.patch.object(doctor, "nest_database_problems", return_value=None):
+                    fallback = doctor.database_tls_check(env, {"migrate"})
+                for result in (loader, fallback):
+                    self.assertEqual(result.status, "FAIL", result.detail)
+                    self.assertNotIn("url-pw-canary", result.detail)
+
+    def test_blank_values_are_unset_on_both_paths(self):
+        env = {
+            "NEST_DATABASE_URL": self.URL,
+            "NEST_DATABASE_TLS_REQUIRED": "true",
+            "NEST_DATABASE_SSLROOTCERT": "/run/secrets/ca.crt",
+            "NEST_DATABASE_SSLROOTCERT_DATA": "  ",
+        }
+        blank_only = {**env, "NEST_DATABASE_SSLROOTCERT": " "}
+        for source in ("loader", "fallback"):
+            with self.subTest(source=source):
+                patch = (
+                    mock.patch.object(doctor, "nest_database_problems", return_value=None)
+                    if source == "fallback"
+                    else contextlib.nullcontext()
+                )
+                with patch:
+                    self.assertEqual(doctor.database_tls_check(env, {"migrate"}).status, "PASS")
+                    self.assertEqual(
+                        doctor.database_tls_check(blank_only, {"migrate"}).status, "FAIL"
+                    )
+
+    def test_blank_password_in_an_env_file_is_unset_and_a_secret_is_never_kept(self):
+        for blank in ("", "'  '", '""', "   "):
+            for source in ("loader", "fallback"):
+                with self.subTest(blank=blank, source=source), tempfile.TemporaryDirectory() as d:
+                    env_file = Path(d) / ".env"
+                    env_file.write_text(
+                        f"NEST_DATABASE_URL={self.URL}\n"
+                        "NEST_DATABASE_TLS_REQUIRED=true\n"
+                        "NEST_DATABASE_SSLROOTCERT=/run/secrets/ca.crt\n"
+                        f"NEST_DATABASE_PASSWORD={blank}\n"
+                        "NEST_DATABASE_PASSWORD_FILE=/run/secrets/pw\n"
+                    )
+                    values, _ = doctor.settings(str(env_file), {})
+                    self.assertNotIn("NEST_DATABASE_PASSWORD", values)
+                    patch = (
+                        mock.patch.object(doctor, "nest_database_problems", return_value=None)
+                        if source == "fallback"
+                        else contextlib.nullcontext()
+                    )
+                    with patch:
+                        result = doctor.database_tls_check(values, {"migrate"})
+                    self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_a_blank_shell_override_of_the_password_is_unset(self):
+        with tempfile.TemporaryDirectory() as d:
+            env_file = Path(d) / ".env"
+            env_file.write_text("NEST_DATABASE_PASSWORD=real-password-canary\n")
+            values, checks = doctor.settings(str(env_file), {"NEST_DATABASE_PASSWORD": ""})
+            self.assertNotIn("NEST_DATABASE_PASSWORD", values)
+            # A set value in both places is the same presence, not a different value.
+            values, checks = doctor.settings(
+                str(env_file), {"NEST_DATABASE_PASSWORD": "another-password-canary"}
+            )
+            self.assertEqual(values["NEST_DATABASE_PASSWORD"], "set")
+            self.assertEqual([c for c in checks if "overrides" in c.detail], [])
+            for check in checks:
+                self.assertNotIn("password-canary", check.detail)
+
+    def test_an_invalid_tls_required_is_a_failure_not_false(self):
+        result = doctor.database_tls_check(
+            {"NEST_DATABASE_URL": self.URL, "NEST_DATABASE_TLS_REQUIRED": "canary-flag"},
+            {"migrate"},
+        )
+        self.assertEqual(result.status, "FAIL")
+        self.assertNotIn("canary-flag", result.detail)
+        off = doctor.database_tls_check(
+            {"NEST_DATABASE_URL": self.URL, "NEST_DATABASE_TLS_REQUIRED": "false"}, {"migrate"}
+        )
+        self.assertNotEqual(off.status, "FAIL")
+
+    def test_a_pass_says_what_was_not_checked(self):
+        result = doctor.database_tls_check(
+            {
+                "NEST_DATABASE_URL": self.URL,
+                "NEST_DATABASE_TLS_REQUIRED": "true",
+                "NEST_DATABASE_SSLROOTCERT": "/run/secrets/ca.crt",
+            },
+            {"migrate"},
+        )
+        self.assertEqual(result.status, "PASS", result.detail)
+        self.assertIn("only that they are set was checked", result.detail)
+        with mock.patch.object(doctor, "nest_database_problems", return_value=None):
+            result = doctor.database_tls_check(
+                {
+                    "NEST_DATABASE_URL": self.URL,
+                    "NEST_DATABASE_TLS_REQUIRED": "true",
+                    "NEST_DATABASE_SSLROOTCERT_DATA": "-----BEGIN CERTIFICATE-----",
+                },
+                {"migrate"},
+            )
+        self.assertEqual(result.status, "PASS", result.detail)
+        self.assertIn("Nest is not importable", result.detail)
+
+    def test_fallback_agrees_with_the_loader(self):
+        cases = (
+            {
+                "NEST_DATABASE_SSLMODE": "require",
+                "NEST_DATABASE_SSLROOTCERT_DATA": "-----BEGIN CERTIFICATE-----",
+            },
+            {"NEST_DATABASE_SSLROOTCERT_DATA": "-----BEGIN CERTIFICATE-----"},
+            {},
+        )
+        for extra in cases:
+            env = {"NEST_DATABASE_URL": self.URL, "NEST_DATABASE_TLS_REQUIRED": "true", **extra}
+            with self.subTest(extra=extra):
+                with_loader = doctor.database_tls_check(env, {"migrate"}).status
+                with mock.patch.object(doctor, "nest_database_problems", return_value=None):
+                    fallback = doctor.database_tls_check(env, {"migrate"}).status
+                self.assertEqual(with_loader, fallback)
+
+
+def urllib_query(url):
+    import urllib.parse
+
+    return urllib.parse.urlsplit(url).query
+
+
+class NormalizeImageTests(unittest.TestCase):
+    def test_implicit_tag_and_registry_are_filled_in(self):
+        canonical = "docker.io/library/nest-controller:latest"
+        for reference in (
+            "nest-controller",
+            "nest-controller:latest",
+            "library/nest-controller",
+            "docker.io/nest-controller",
+            "docker.io/library/nest-controller",
+            "index.docker.io/library/nest-controller:latest",
+            "registry-1.docker.io/library/nest-controller",
+        ):
+            with self.subTest(reference=reference):
+                self.assertEqual(doctor.normalize_image(reference), canonical)
+
+    def test_distinct_images_stay_distinct(self):
+        pairs = (
+            ("nest-controller:local", "nest-controller:release"),
+            ("nest-controller:latest", "nest-controller:Latest"),
+            ("nest-controller", "someone/nest-controller"),
+            ("ghcr.io/acme/app", "docker.io/acme/app"),
+        )
+        for a, b in pairs:
+            with self.subTest(a=a, b=b):
+                self.assertNotEqual(doctor.normalize_image(a), doctor.normalize_image(b))
+
+    def test_a_registry_port_is_not_a_tag_and_a_tag_is_not_a_registry(self):
+        self.assertEqual(
+            doctor.normalize_image("registry.example:5000/team/app"),
+            "registry.example:5000/team/app:latest",
+        )
+        self.assertEqual(
+            doctor.normalize_image("registry.example:5000/team/app:v1"),
+            "registry.example:5000/team/app:v1",
+        )
+        self.assertEqual(doctor.normalize_image("localhost:5000/app"), "localhost:5000/app:latest")
+        self.assertEqual(doctor.normalize_image("app:5000"), "docker.io/library/app:5000")
+
+    def test_a_digest_gets_no_latest(self):
+        digest = "sha256:" + "a" * 64
+        self.assertEqual(
+            doctor.normalize_image(f"nest@{digest}"), f"docker.io/library/nest@{digest}"
+        )
+        self.assertEqual(
+            doctor.normalize_image(f"registry.example:5000/nest:v1@{digest}"),
+            f"registry.example:5000/nest:v1@{digest}",
+        )
+        self.assertNotEqual(
+            doctor.normalize_image(f"nest@{digest}"), doctor.normalize_image("nest")
+        )
+
+
 class ServiceExecutionCheckTests(unittest.TestCase):
     """`service_execution` (D10): enabled without an audience would stop the Controller."""
 
@@ -904,6 +1644,7 @@ class ServiceExecutionCheckTests(unittest.TestCase):
             "enabled without audience": ({"NEST_SERVICE_EXECUTION": "enabled"}, "FAIL"),
             "misspelt": ({"NEST_SERVICE_EXECUTION": "on"}, "FAIL"),
             "ttl without audience": ({"NEST_WORKLOAD_TOKEN_TTL": "300"}, "FAIL"),
+            "session limit without audience": ({"NEST_SERVICE_SESSION_LIMIT_MAX": "8"}, "FAIL"),
         }
         for name, (values, status) in cases.items():
             with self.subTest(name):
@@ -923,6 +1664,7 @@ class ServiceExecutionCheckTests(unittest.TestCase):
             "ttl too long": ({"NEST_WORKLOAD_TOKEN_TTL": "7200"}, "60 and 3600"),
             "ttl too short": ({"NEST_WORKLOAD_TOKEN_TTL": "10"}, "60 and 3600"),
             "ttl not a number": ({"NEST_WORKLOAD_TOKEN_TTL": "ten"}, "60 and 3600"),
+            "session limit too high": ({"NEST_SERVICE_SESSION_LIMIT_MAX": "101"}, "1 to 100"),
             "no database": ({"NEST_DATABASE_URL": ""}, "NEST_DATABASE_URL"),
             "no google": ({"NEST_GOOGLE_CLIENT_ID": ""}, "NEST_GOOGLE_CLIENT_ID"),
             "auth none": ({"NEST_CONTROLLER_AUTH": "none"}, "NEST_CONTROLLER_AUTH=session"),
@@ -1884,6 +2626,23 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.assertIn("FAIL grpc-gateway_container: no running grpc-gateway container", out)
         self.assertIn("found: restarting", out)
 
+    def test_gateway_that_lost_its_address_names_the_holder(self):
+        controller, gateway = self.deployment()
+        gateway["State"]["Status"] = "created"
+        gateway["NetworkSettings"]["Networks"][ORIGIN] = {
+            "IPAddress": "",
+            "IPAMConfig": {"IPv4Address": "10.253.250.2"},
+        }
+        origin = network(ORIGIN, "10.253.250.0/28")
+        origin["Containers"] = {
+            controller["Id"]: {"Name": "nest-controller-1", "IPv4Address": "10.253.250.2/28"}
+        }
+        code, out = self.run_runtime(self.healthy(controller, gateway, networks=[origin]))
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL grpc-gateway_container", out)
+        self.assertIn("FAIL origin_gateway_free: 10.253.250.2", out)
+        self.assertIn("held by nest-controller-1", out)
+
     def test_controller_restarted_after_the_gateway_is_reported(self):
         controller, gateway = self.deployment()
         controller["State"]["StartedAt"] = "2026-11-26T16:00:00Z"
@@ -2151,6 +2910,48 @@ class RealDockerTests(unittest.TestCase):
         self.assertNotIn(stuck, remaining)
         self.assertIn(controller, remaining)
         self.assertEqual(self.doctor("migrate-status")[0], 6)
+
+    def test_allocation_range_keeps_the_gateway_address_free(self):
+        """#111 on a real daemon: the "Controller" starts first, then the gateway
+        asks for its fixed address."""
+        network_name = f"{self.project}_grpc-origin"
+        self.addCleanup(
+            subprocess.run,
+            ["docker", "network", "rm", network_name],
+            capture_output=True,
+            check=False,
+        )
+
+        def docker(*argv, check=True):
+            return subprocess.run(
+                ["docker", *argv], capture_output=True, text=True, check=check, timeout=60
+            )
+
+        def start(service, *address):
+            name = f"{self.project}-{service}-1"
+            docker(
+                "create", "--name", name, "--network", network_name, *address,
+                "--label", f"com.docker.compose.project={self.project}",
+                "--label", f"com.docker.compose.service={service}",
+                self.IMAGE, "sleep", "300",
+            )  # fmt: skip
+            return docker("start", name, check=False)
+
+        for ip_range, clashes in (((), True), (("--ip-range", "10.253.249.8/29"), False)):
+            with self.subTest(ip_range):
+                subnet = ("--subnet", "10.253.249.0/28")
+                docker("network", "create", "--internal", *subnet, *ip_range, network_name)
+                self.assertEqual(start("controller").returncode, 0)
+                gateway = start("grpc-gateway", "--ip", "10.253.249.2")
+                clash = doctor.gateway_address_clash(doctor.Docker(), self.project)
+                if clashes:
+                    self.assertNotEqual(gateway.returncode, 0)
+                    self.assertIn(f"held by {self.project}-controller-1", clash.detail)
+                else:
+                    self.assertEqual(gateway.returncode, 0, gateway.stderr)
+                    self.assertIsNone(clash)
+                self.cleanup()
+                docker("network", "rm", network_name)
 
 
 if __name__ == "__main__":

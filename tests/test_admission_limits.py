@@ -73,6 +73,7 @@ from nest.errors import (
     SubmissionUnknownError,
 )
 from nest.proto import execution_pb2
+from nest.submission_reconcile import SubmissionReconciler
 
 LIMITS = AdmissionLimits(
     active_per_user=2,
@@ -121,7 +122,9 @@ class _LimitsBase(_Base):
         self.sessions.issue_access_token(session.id, token_hash=hash_token(access), ttl_seconds=600)
         return access, session.id
 
-    def batch(self, stub=None, token=None, project=None, gpu=0, cpu=0, time="", **extra):
+    def batch(
+        self, stub=None, token=None, project=None, gpu=0, cpu=0, time="", account="", **extra
+    ):
         return (stub or self.stub).SubmitJob(
             execution_pb2.SubmitJobRequest(
                 workdir=self.batch_dir(),
@@ -129,6 +132,7 @@ class _LimitsBase(_Base):
                 gpu=gpu,
                 cpu=cpu,
                 time=time,
+                account=account,
             ),
             timeout=60,
             metadata=self.metadata(token, project, **extra),
@@ -1017,6 +1021,21 @@ class BatchScriptTests(_LimitsBase):
             metadata=self.metadata(),
         )
 
+    def test_unlinked_account_is_refused_before_the_batch_script_check(self):
+        # The hosted-rollout R6 runbook relies on this order: with the Project's
+        # default account the batch-script check is what refuses the call, while a
+        # named account that is not linked to the Project never reaches it.
+        self.admission = self.limited_admission(limits=AdmissionLimits(batch_scripts="refuse"))
+        self.stub = self.serve(self.admission)
+        error = self.refused(self.batch)
+        self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("limit_batch_scripts_unbounded", error.details())
+        error = self.refused(lambda: self.batch(account="unlinked-account"))
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertIn("[not_permitted]", error.details())
+        self.assertNotIn("limit_batch_scripts_unbounded", error.details())
+        self.assert_nothing_sent()
+
     def test_refuse_mode_fails_closed_for_every_batch_script(self):
         self.admission = self.limited_admission(limits=AdmissionLimits(batch_scripts="refuse"))
         self.stub = self.serve(self.admission)
@@ -1276,6 +1295,29 @@ class SlurmPolicyTests(_LimitsBase):
         )
         self.assertEqual(code, 0, err)
         self.assertEqual(self.held(), [])
+
+    def test_no_sacct_match_keeps_the_reservation(self):
+        # sbatch never ran, but nothing in accounting can prove that (#314).
+        self.hpc.hang_ssh("sbatch --parsable", after=False)
+        self.refused(self.batch)
+        (self.hpc.state / "ssh-fault.json").unlink()
+        [held] = self.held()
+        attempt = self.registry.get_attempt(held["attempt_id"])
+        assert attempt is not None and attempt.sbatch_started_at is not None
+        started = attempt.sbatch_started_at
+        later = (started + timedelta(hours=1)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+        self.hpc.add_accounting_record(9000, "sbatch --parsable other.sbatch", submitted=later)
+        admission = self.limited_admission(db=self.open_database())
+        reconciler = SubmissionReconciler(
+            admission.registry,
+            admission.backend,
+            admission.audit,
+            admission.platform_id,
+            clock=lambda: started + timedelta(days=1),
+        )
+        self.assertEqual(reconciler.run(), [])
+        [still] = self.held()
+        self.assertEqual((still["attempt_id"], still["status"]), (held["attempt_id"], "unknown"))
 
 
 ENV_ID = "c" * 64

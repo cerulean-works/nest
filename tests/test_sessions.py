@@ -525,7 +525,45 @@ class BrowserSessionHTTPTests(PostgresTestCase):
                 "access_expires_at",
                 "refresh_expires_at",
                 "session_expires_at",
+                "platform_admin",
             },
+        )
+        self.assertIs(body["platform_admin"], False)
+
+    def test_describes_platform_admin_role_now(self):
+        browser = self.login()
+        _, body = self.describe(browser)
+        with connect(self.url) as conn:
+            conn.execute(
+                "INSERT INTO platform_role_assignments (user_id, role) "
+                "VALUES (%s, 'platform_admin')",
+                (body["user_id"],),
+            )
+        self.assertIs(self.describe(browser)[1]["platform_admin"], True)
+        with connect(self.url) as conn:
+            conn.execute("DELETE FROM platform_role_assignments")
+        self.assertIs(self.describe(browser)[1]["platform_admin"], False)
+
+    def test_only_platform_admins_are_told_the_operator_settings(self):
+        browser = self.login()
+        user_id = self.describe(browser)[1]["user_id"]
+
+        def missing():
+            status, _, body = browser.get(self.base + "/api/connect")
+            self.assertEqual(status, 200, body)
+            return json.loads(body)["missing_profile"]
+
+        # A member is told why no profile is offered, never what the operator would set.
+        self.assertEqual(missing(), {"reason": "unpublished", "operator_settings": []})
+        with connect(self.url) as conn:
+            conn.execute(
+                "INSERT INTO platform_role_assignments (user_id, role) "
+                "VALUES (%s, 'platform_admin')",
+                (user_id,),
+            )
+        self.assertEqual(
+            [name for name, _ in missing()["operator_settings"]],
+            ["NEST_CONSOLE_CONTROLLER_ADDRESS", "NEST_CONSOLE_CONTROLLER_TLS"],
         )
 
     def test_refresh_rotates_both_cookies(self):
@@ -557,6 +595,19 @@ class BrowserSessionHTTPTests(PostgresTestCase):
         # The legitimate browser is signed out as well.
         self.assertEqual(self.describe(browser)[0], 401)
         self.assertEqual(self.post(browser, REFRESH_PATH)[0], 401)
+
+    def test_lapsed_access_token_with_a_valid_refresh_asks_for_a_refresh(self):
+        browser = self.login()
+        with connect(self.url) as conn:
+            conn.execute(
+                "UPDATE session_access_tokens SET created_at = now() - interval '1 hour', "
+                "expires_at = now() - interval '1 s'"
+            )
+        self.assertEqual(self.describe(browser), (200, {"refresh_needed": True}))
+        # Only a check: the refresh session is not rotated and still refreshes.
+        self.assertEqual(self.describe(browser), (200, {"refresh_needed": True}))
+        self.assertEqual(self.post(browser, REFRESH_PATH)[0], 200)
+        self.assertEqual(self.describe(browser)[0], 200)
 
     def test_logout_invalidates_and_clears(self):
         browser = self.login()

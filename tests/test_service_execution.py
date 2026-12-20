@@ -463,12 +463,25 @@ class ServiceReadTests(_ServiceBase):
         answer = self.log(status.execution_id)
         self.assertTrue(answer.exists)
         self.assertIn(b"ci-log-line", answer.data)
-        # Recorded as the principal, like a User's log read (`read: logs`).
+        # Recorded as the principal, like a User's log read (`read: output`).
         [read] = self.log_reads("succeeded")
         self.assert_service_actor(read)
         self.assertEqual(read["project_id"], self.project)
-        self.assertEqual(read["details"]["read"], "logs")
+        self.assertEqual(read["details"]["read"], "output")
         self.assertNotIn(self.svc, self.audit_text())
+        # The whole worker log is for Platform administrators, which it never is.
+        error = self.refused(
+            lambda: self.stub.GetExecutionLog(
+                execution_pb2.ExecutionLogRequest(
+                    execution_id=status.execution_id, stream="worker"
+                ),
+                timeout=30,
+                metadata=self.metadata(self.svc),
+            )
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertIn("platform_admin_required", error.details())
+        self.assertEqual(len(self.log_reads("succeeded")), 1)
 
     def test_a_log_it_may_not_read_is_not_found_and_audited(self):
         mine = self.submit_ci()

@@ -271,7 +271,7 @@ that restarts finds every execution and its in-flight attempt again.
   `platform_id`. The same account name on two Platforms stays two entitlements.
   Every read also takes the caller's Project, so a lookup by Slurm job ID, node
   or account never returns another Project's attempts. Only the restart recovery
-  methods (`live_attempts`, `mark_interrupted`) span all Projects; they are for
+  methods (`live_attempts`, `mark_interrupted`, `settle_abandoned`) span all Projects; they are for
   the Controller itself and are never exposed to Users.
 
 An execution's own `status` always follows its attempts, and the database checks
@@ -279,6 +279,18 @@ this at commit for every writer: `pending` with no attempt, `active` while its
 latest attempt is in flight, and otherwise that attempt's final status. A
 `succeeded` or `cancelled` execution is final, and only a `failed` one can become
 `active` again, through a new attempt.
+
+The one exception is an execution whose admission never recorded an attempt
+(0042). Once it has been `pending` and unchanged for `NEST_ADMISSION_ABANDON_AFTER`
+(24 hours by default), the Controller's recovery sweep settles it `failed` with
+`executions.error_kind` `admission_abandoned` and sets `finished_at`, and records
+`execution.settled` in the security audit log. The schema allows `pending` to
+become `failed` only with that error kind, a `failed` execution without an
+attempt only with it, and the error kind on no other execution; a retry that
+starts the first attempt clears it and `finished_at`, and is audited as
+`execution.revived`. An execution with an attempt is never
+settled this way, and no row is deleted. See
+[Executions with no attempt](execution-registry#executions-with-no-attempt).
 
 An attempt moves through these `status` values:
 
@@ -452,6 +464,20 @@ and a database upgraded release by release end with the same schema.
 | 0026 | `service_principal_executions` | **Service principal executions:** an Execution, its reservation and a cancellation request may name a service principal (`owner_service_principal_id`, `cancel_requested_by_service_principal_id`) instead of a User, with exactly one owner per Execution, owner-scoped idempotency, and a trigger that refuses a service attempt that is not `controller_owned` or whose `run.submit` grant is not in force. Additive: every existing row names a User and is unchanged, and nothing runs as a principal until `NEST_SERVICE_EXECUTION=enabled` |
 | 0027 | `ci_access_requests` | **CI access requests:** `ci_access_requests`, a Project's request for CI access (repository and its numeric IDs, one ref, one workflow file, events, capabilities, Platform) and its decision; its request fields can't change and it is never deleted; a trigger allows only `pending` → `approved`, `rejected`, `withdrawn` or `expired`, and `approved` → `revoked`; each change in the security audit log (`ci_access.*`). Additive: no row exists after the upgrade, and the request table grants nothing (see below) |
 | 0028 | `slurm_account_partitions` | **Partition entitlements:** `project_platform_account_partitions`, the partitions besides the Platform's default that calls charging a Project's linked Slurm account may select; rows hang off the account link and go with it; operator managed (`nest-db account allow-partition`), added or removed but never changed; each change in the security audit log (`slurm_account.partition.*`). Additive: no row exists after the upgrade, so no call can select another partition until an operator adds one (see below) |
+| 0029 | `service_principal_limits` | **Service principal quotas:** an operator may change an active principal's `max_active_sessions` and `max_exchanges_per_hour` in place (`nest-db service-principal set-limits`); its name, description and ID stay immutable and a revoked principal's quotas can't change; each change in the security audit log (`service_principal.limits_changed`). Changes no row |
+| 0030 | `attempt_call_identity` | **What each attempt ran:** `execution_attempts.python_version`, `function_module` and `function_name`, recorded at admission from `ExecuteRequest.python_version` and `ExecuteRequest.function` and never changed; `runtime_digest` (the worker image's `sha256:` digest) becomes set once while the attempt is `submitting` instead of immutable from insert. Labels for the Console and `GetExecution`, outside the request digest. Additive: earlier attempts keep NULL |
+| 0031 | `attempt_accounting` | **Slurm accounting per attempt:** `execution_attempt_accounting`, queued in the transaction that makes an attempt with a Slurm job ID final, then `recorded` with what `sacct` reported (state, exit code, times, `AllocTRES` and its CPU, memory and GPU counts, nodes, `TotalCPU`, `MaxRSS` and the raw lines) or `unavailable` after the deadline; `accounting_collectors`, each Platform's last `sacct` call, which bounds the calls across replicas. Additive: earlier attempts are not queued |
+| 0032 | `attempt_environment_builds` | **Environment build per attempt:** `attempt_environment_builds`, one row per attempt with an environment: its environment ID, `cache_hit` or `build`, the build's Slurm job ID, state (`pending`, `running`, `succeeded`, `failed`, enforced by a trigger), queued, started and finished times and the failure reason. Written best effort by the Controller for the Console and `GetExecution`; never decides whether the worker runs. Additive: earlier attempts have no row |
+| 0033 | `slurm_account_gpu_types` | **GPU type entitlements:** `project_platform_account_gpu_types`, the `(partition, gpu_type)` pairs that calls charging a Project's linked Slurm account may require (`gpu_type=`); rows hang off the account link and go with it; operator managed (`nest-db account allow-gpu-type`), added or removed but never changed; each change in the security audit log (`slurm_account.gpu_type.*`). Additive: no row exists after the upgrade, so no call can require a GPU type until an operator adds one (see below) |
+| 0034 | `gpu_type_usage` | **GPU usage by type:** `execution_reservations.gpu_type`, the logical GPU type each reservation's GPUs count against at admission (the explicit type, or the only one the inventory lists for the partition), which per-type limits count; `execution_attempt_accounting.observed_gpu_type` and `observed_inventory_version`, the logical type Slurm's typed GRES maps to through the inventory when the record arrives and that inventory's version (only on a `recorded` row). Additive: existing rows keep NULL (unattributed, unknown) |
+| 0035 | `slurm_allocation_policy` | **Slurm allocation policy (#166):** `project_platform_account_slurm_grants`, a linked account's grants of a QoS, exclusive nodes or a restricted Slurm profile (`nest-db account allow-slurm-grant`), hung off the account link, added or removed but never changed (`slurm_account.slurm_grant.*`); `project_platform_slurm_defaults`, a Project's default Slurm options on a Platform (`nest-db account slurm-defaults`, `project.slurm_defaults.*`), hung off the Platform grant; `execution_attempt_slurm_observations`, what `squeue`/`sacct` last reported about an attempt's partition, QoS, account and nodes. All operator managed and audited. Additive: no grant or default exists after the upgrade |
+| 0036 | `partition_auto_grant` | **Automatic partition placement grant (#193):** `project_platform_account_slurm_grants` may also hold `partition_auto` (value `true`), which lets calls charging the linked account ask for `partition="auto"` (`nest-db account allow-slurm-grant PLATFORM NAME partition_auto`). Operator managed, re-checked with every attempt and audited like the other Slurm grants. Additive: no grant exists after the upgrade |
+| 0037 | `invitation_budget` | `project_invitation_resends`, one row per resent email invitation, so resends count against the hourly invitation limit; an index on `project_email_invitations (invited_by_user_id, created_at)` for that limit's count. Additive: earlier resends are not counted |
+| 0038 | `environment_build_log_tail` | **Why a build failed (#234):** `attempt_environment_builds.log_tail`, the sanitized last lines (at most 40 lines and 2,000 characters as written; 4,000 allowed) of a build job's log that Slurm reported failed, read once by the Controller and written with the final state; only for `failed`, never changed afterwards (the 0032 trigger now also freezes it). Shown by `GetExecution` and the Console only to callers who may read the run's output. Additive: earlier builds keep NULL |
+| 0039 | `failed_execution_finished_at` | **Every terminal execution has `finished_at` (#323):** `executions.finished_at` is also set for `failed` (a function that raised, a submission that failed, a job Slurm failed or timed out), and cleared when a retry starts; the check is now `executions_finished_at`. Existing `failed` executions are backfilled with their latest attempt's `finished_at`. Changes no other row |
+| 0040 | `support_access` | **Support access (#335):** `project_memberships.support_expires_at` and `support_reason`, set exactly together on a platform administrator's time-limited support membership (never `owner`, expiry at most seven days after the write, both fixed once written); `project_audit_events.support_expires_at`; `platform_audit_events` events `support_access_granted`, `support_access_role_changed` and `support_access_ended`, and the security audit events `project.support_access.*`, all written by triggers. An expired grant grants nothing from its expiry; every Controller's recovery sweep deletes it. Revoking `platform_admin` deletes the holder's support grants. When an `admin` support grant ends or drops below `admin`, its pending invitations and Invite Links are revoked. Additive: every existing membership keeps NULL |
+| 0041 | `attempt_worker_sbatch_at` | **Worker sbatch time (#352):** nullable `execution_attempts.worker_sbatch_at`, set once when the Controller passes the sbatch fence immediately before the worker's own sbatch (not an environment build's): when submission began, not proof Slurm accepted a job. Additive; existing attempts keep NULL and no time is estimated |
+| 0042 | `abandoned_admission` | **Abandoned admissions are settled (#349):** `executions.error_kind`, `admission_abandoned` only while the execution is `failed` with no attempt (check `executions_error_kind`); `pending` may become `failed` only with it, and a retry back to `active` clears it and records `execution.revived` in the security audit log (triggers `executions_audit_settled` and `executions_audit_revived` record both moves in the same transaction). The 0014 transition and lifecycle functions are replaced to allow exactly this. A partial index on `executions (updated_at) WHERE status = 'pending'`. Changes no existing row: the Controller's recovery sweep settles `pending` executions with no attempt older than `NEST_ADMISSION_ABANDON_AFTER` |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -460,6 +486,268 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0042: Abandoned admission
+
+**Upgrade.** `nest-db upgrade` adds the nullable column `executions.error_kind`
+with the check `executions_error_kind`, a partial index on the `updated_at` of
+`pending` executions, and replaces the 0014 functions `nest_execution_transition`
+(it also allows `pending` to `failed` with `error_kind` `admission_abandoned`, and
+clears the error kind when a retry moves a `failed` execution to `active`) and
+`nest_check_execution_lifecycle` (a `failed` execution without an attempt must
+carry that error kind, and no execution with an attempt may), and adds the trigger
+`executions_audit_settled` and `executions_audit_revived`, which record
+`execution.settled` and `execution.revived` in the security audit log, in the
+same transaction, when an execution is settled and when a settled one becomes
+`active` again. No row is changed,
+inserted or deleted. Adding the column and the check takes an `ACCESS EXCLUSIVE`
+lock on `executions` and scans it to validate the check (every row is NULL);
+building the index reads the `pending` rows. Admissions and status updates wait
+until the migration commits.
+
+Stop every Controller that uses the database, back up (see
+[Back up and restore](#back-up-and-restore)), run `nest-db upgrade` and
+`nest-db verify`, and start the new version. Once 0042 is applied, the previous
+version refuses to start, so every Controller on the database moves together.
+
+The new version's first recovery sweep, right after it starts, settles every
+`pending` execution with no attempt that has been unchanged for
+`NEST_ADMISSION_ABANDON_AFTER` (at most 100 per sweep, then 100 every five
+minutes). To see which executions that is beforehand, run the read-only query in
+[Executions with no attempt](execution-registry#executions-with-no-attempt).
+
+**Rollback.** Restore the backup taken before the upgrade and deploy the older
+version. Everything written after the upgrade is lost with the restore, including
+the settled executions' new status; they are `pending` again in the backup.
+Keeping the 0042 schema with the older version is not supported.
+
+#### 0041: Worker sbatch time
+
+**Upgrade.** `nest-db upgrade` adds one nullable column, `execution_attempts.worker_sbatch_at`.
+No row is changed or backfilled; attempts recorded earlier keep NULL and the Console shows
+no time for their worker step. Stop every Controller, back up, run `nest-db upgrade` and
+`nest-db verify`, and start the new version; the previous version refuses to start on the
+new schema.
+
+**Rollback.** Stop every Controller on the database first. Restore the backup taken
+before the upgrade (take a fresh one first, and test the restore on a disposable
+database) and deploy the older version. Anything written after the upgrade is lost.
+
+#### 0040: Support access
+
+**Upgrade.** `nest-db upgrade` adds two nullable columns and two checks to
+`project_memberships`, a partial index on the expiry, a trigger that refuses an
+expiry outside the next seven days and any later change to it or to the reason,
+and one nullable column to `project_audit_events`. It replaces the 0008 membership
+audit trigger function (it now also records `support_expires_at` and, for a
+support grant, its reason) and the event check of `platform_audit_events`, and adds
+three triggers: one that writes the support events to the platform and security
+audit logs; one on `platform_role_assignments` that deletes a User's support grants
+when their `platform_admin` role is revoked; and one that, when an `admin` support
+grant ends or drops below `admin`, revokes the pending email invitations and live
+Invite Links it issued in that Project (recorded as `invitation.revoked` and
+`invite_link.revoked`). No row is changed. Adding the checks scans
+`project_memberships` under an `ACCESS EXCLUSIVE` lock, so membership changes wait
+until the migration commits; the table is small (one row per Project member).
+
+Stop every Controller that uses the database, back up (see
+[Back up and restore](#back-up-and-restore)), run `nest-db upgrade` and
+`nest-db verify`, and start the new version. Once 0040 is applied, the previous
+version refuses to start, so every Controller on the database moves together.
+
+**Rollback.** Restore the backup taken before the upgrade and deploy the older
+version. Stop every Controller on the database first, so nothing writes between
+the restore and the older version starting. Everything written after the upgrade
+is lost with the restore: support grants and their audit entries, and also
+ordinary changes such as memberships, invitations, executions and accounting
+records. Keeping the 0040 schema with the older version is not supported.
+
+#### 0039: Failed execution finished_at
+
+**Upgrade.** `nest-db upgrade` replaces the 0014 check on `executions`
+(`executions_check`: `finished_at` only for `succeeded` and `cancelled`) with
+`executions_finished_at`, which requires `finished_at` exactly when the execution
+is `succeeded`, `failed` or `cancelled`. Before adding it, it sets `finished_at` on
+every `failed` execution that has none to its latest attempt's `finished_at`.
+That attempt is the failed one (the 0014 lifecycle trigger keeps an execution's
+status equal to its latest final attempt's) and its `finished_at` is always set
+(the 0014 attempt check), so the value is the time it actually finished, not an
+estimate. `updated_at` and every other column are left as they are, and no row is
+inserted or deleted.
+
+The whole migration runs in one transaction. Adding the check takes an `ACCESS
+EXCLUSIVE` lock on `executions` and scans it, so admissions, status updates and
+reads of executions wait until the migration commits; how long depends on the
+number of executions and of `failed` rows to backfill. Do not assume either is
+small: count them beforehand.
+
+```sql
+SELECT count(*) AS executions,
+       count(*) FILTER (WHERE status = 'failed' AND finished_at IS NULL) AS to_backfill
+FROM executions;
+```
+
+Treat the upgrade as a maintenance step:
+
+1. Stop every Controller of the deployment (the previous version records a
+   failed attempt without the execution's `finished_at`, which the new check
+   refuses, so no older Controller may keep running against the upgraded schema).
+2. Take a backup and confirm it restores (see [Back up and restore](#back-up-and-restore)).
+3. Run `nest-db upgrade` and `nest-db verify`; re-run the count above and expect
+   `to_backfill` to be 0.
+4. Start the new version. Once 0039 is applied, the previous version refuses to
+   start.
+
+**Rollback.** Restore the backup taken before the upgrade and deploy the older
+version. Executions and attempts recorded after the upgrade are lost with the
+restore. The backfill only copies a time already recorded on the attempt, so
+the attempt rows keep that information either way.
+
+#### 0038: Environment build log tail
+
+**Upgrade.** `nest-db upgrade` adds the nullable `log_tail` column (with a check
+that only a `failed` build has one) to `attempt_environment_builds` and replaces
+the 0032 transition trigger function so a final build's `log_tail` never changes.
+It changes no existing row. Once 0038 is applied, the previous version refuses to
+start, so deploy the new version right after the upgrade.
+
+From this version on, an attempt whose environment build Slurm reported failed
+has no Slurm job ID or state of its own (#298): the build job stays on its
+`attempt_environment_builds` row. Attempts recorded earlier keep the build job's
+ID and state in `execution_attempts.slurm_job_id` and `slurm_state`; they are not
+rewritten. Such an attempt is `failed` with `error_kind` `slurm_job_failed` and an
+`error_message` that starts with `Environment build <job> failed`, and its job ID
+equals its build row's `slurm_job_id`.
+
+**Rollback.** Restore the backup taken before the upgrade and deploy the older
+version. Log tails written after the upgrade are lost with the restore.
+
+#### 0037: invitation budget
+
+**Upgrade.** `nest-db upgrade` adds the empty `project_invitation_resends` table
+and builds the index on `project_email_invitations`. It changes no existing row.
+Migrations run in a transaction, so the index is not built `CONCURRENTLY`:
+creating, resending, accepting and revoking invitations wait while it builds,
+which is short for this table. Once 0037 is applied, the previous version refuses
+to start, so deploy the new version right after the upgrade.
+
+**Rollback.** As with 0033, restore the backup taken before the upgrade and deploy
+the older version. Recorded resends are lost with the restore.
+
+#### 0036: Automatic partition placement grant
+
+**Upgrade.** `nest-db upgrade` widens the `option` check of
+`project_platform_account_slurm_grants` to accept `partition_auto` (whose value must
+be `true`). It changes no existing row and adds no grant, so no call is placed
+automatically until an operator grants it (see
+[Automatic placement](partitions#automatic-placement-auto)). Once 0036 is applied,
+the previous version refuses to start, so deploy the new version right after the
+upgrade.
+
+**Rollback.** As with 0035, restore the backup taken before the upgrade and deploy
+the older version. `partition_auto` grants written after the upgrade are lost with
+the restore; attempts keep their recorded placement in their resolved options.
+
+#### 0035: Slurm allocation policy
+
+**Upgrade.** `nest-db upgrade` adds the empty `project_platform_account_slurm_grants`,
+`project_platform_slurm_defaults` and `execution_attempt_slurm_observations` tables
+with their triggers and audit triggers, and lets an active platform administrator
+remove grants and defaults, as 0033's GPU types. It changes no existing row. Calls
+are admitted exactly as before until the operator configures a Platform's
+`SLURM_PROFILES`; allocation options additionally need grants (see
+[Structured Slurm options](slurm-options)). Once 0035 is applied, the previous
+version refuses to start, so deploy the new version right after the upgrade.
+
+**Rollback.** As with 0033, restore the backup taken before the upgrade and deploy
+the older version. Grants, Project defaults and observations written after the
+upgrade are lost with the restore; attempts keep their resolved options, which are
+in `execution_attempt_options` (0014).
+
+#### 0034: GPU type usage
+
+**Upgrade.** `nest-db upgrade` adds the nullable `gpu_type` column (and a partial
+index) to `execution_reservations` and `observed_gpu_type` to
+`execution_attempt_accounting`, with `observed_inventory_version`. No existing row
+changes. Live attempts admitted before the upgrade stay unattributed, and
+per-type limits count their GPUs conservatively, against every capped type their
+partition offers, until they finish. Once 0034 is applied, the previous version refuses to start, so deploy
+the new version right after the upgrade.
+
+**Rollback.** As with 0033, restore the backup taken before the upgrade and deploy
+the older version. The attribution and observed types recorded after the upgrade
+are lost with the restore; reservations still release with their attempts.
+
+#### 0033: Slurm account GPU types
+
+**Upgrade.** `nest-db upgrade` adds the empty `project_platform_account_gpu_types`
+table, its triggers and its audit trigger, and lets an active platform
+administrator remove its rows, as 0028's. It changes no existing row. Calls
+without `gpu_type=` are admitted exactly as before. A call can require a GPU type
+only once the operator describes it in the Platform's `GPU_TYPES` inventory and
+entitles the Project's account to it on the call's partition with `nest-db
+account allow-gpu-type` (see [GPU types](gpu-types)). Once 0033 is applied, the
+previous version refuses to start, so deploy the new version right after the
+upgrade.
+
+**Rollback.** As with 0032, restore the backup taken before the upgrade and deploy
+the older version. GPU type grants added after the upgrade are lost with the
+restore; attempts already recorded keep the type in their options.
+
+#### 0032: Attempt environment builds
+
+**Upgrade.** `nest-db upgrade` adds the empty `attempt_environment_builds` table and
+its transition trigger. No existing row changes. Attempts recorded before the
+upgrade show no environment build step in the Console and leave
+`ExecutionStatus.environment_build` unset. Once 0032 is applied, the previous version
+refuses to start, so deploy the new version right after the upgrade.
+
+**Rollback.** As with 0031, restore the backup taken before the upgrade and deploy
+the older version. The build records written after the upgrade are lost with the
+restore. They are display-only: no admission, idempotency or settlement decision
+reads them.
+
+#### 0031: Attempt accounting
+
+**Upgrade.** `nest-db upgrade` adds the `execution_attempt_accounting` and
+`accounting_collectors` tables. No existing row changes, and attempts that ended
+before the upgrade are not queued: the Console shows their accounting as not
+collected. Once 0031 is applied, the previous version refuses to start, so
+deploy the new version right after the upgrade.
+
+**Rollback.** As with 0030, restore the backup taken before the upgrade and
+deploy the older version. The accounting stored after the upgrade is lost with
+the restore. It is display-only: no admission, idempotency or settlement
+decision reads it.
+
+#### 0030: Attempt call identity
+
+**Upgrade.** `nest-db upgrade` adds three nullable columns to `execution_attempts`
+(`python_version`, `function_module`, `function_name`). It replaces the attempt
+immutability trigger with one that covers the new columns and leaves out
+`runtime_digest`. It also adds a trigger that lets `runtime_digest` be set once, only
+while the attempt is `submitting`. No row changes. Attempts recorded before the
+upgrade show these values as not recorded in the Console and leave them empty in
+`GetExecution`. Once 0030 is applied, the previous version refuses to start, so
+deploy the new version right after the upgrade.
+
+**Rollback.** As with 0029, restore the backup taken before the upgrade and deploy
+the older version. The values recorded after the upgrade are lost with the
+restore. They are display-only: no admission, idempotency or settlement decision
+reads them.
+
+#### 0029: Service principal limits
+
+**Upgrade.** `nest-db upgrade` replaces the `service_principals` immutability
+trigger with one that leaves out `max_active_sessions` and
+`max_exchanges_per_hour`, and adds a trigger that refuses a quota change on a
+revoked principal and an audit trigger. It changes no row and no principal's
+behaviour. Once 0029 is applied, the previous version refuses to start, so deploy
+the new version right after the upgrade. See
+[Change a principal's quotas](workload-identity#change-a-principals-quotas).
+
+**Rollback.** As with 0028, restore the backup taken before the upgrade and deploy
+the older version. Quotas changed after the upgrade are lost with the restore.
 
 #### 0028: Slurm account partitions
 

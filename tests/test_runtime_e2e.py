@@ -12,12 +12,13 @@ import select
 import subprocess
 import sys
 from contextlib import ExitStack
+from importlib import metadata
 from pathlib import Path
 from typing import cast
 
 import grpc
 import pytest
-from fake_hpc import FakeHpc
+from fake_hpc import FakeHpc, build_worker_bundle, nest_git_lock
 from test_controller import controller_at_free_port
 
 import nest
@@ -37,6 +38,7 @@ from nest.errors import (
     SubmissionUnknownError,
 )
 from nest.proto import execution_pb2
+from nest.worker import NEST_DISTRIBUTIONS
 
 WORKER_SCRIPT = "project/scripts/worker.sbatch"
 BUILD_SCRIPT = "project/scripts/environment-smoke.sbatch"
@@ -93,11 +95,17 @@ def _metadata(error: grpc.Call) -> dict:
 
 
 def _worker_jobs(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+    return [
+        call for call in hpc.calls("sbatch") if call["script"].endswith("scripts/worker.sbatch")
+    ]
 
 
 def _build_jobs(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == BUILD_SCRIPT]
+    return [
+        call
+        for call in hpc.calls("sbatch")
+        if call["script"].endswith("scripts/environment-smoke.sbatch")
+    ]
 
 
 def _assert_meaningful_traceback(error: RemoteExecutionError, *frames: str):
@@ -173,9 +181,14 @@ def test_slurm_job_executes_and_returns_result(slurm_controller, hpc):
     assert result["total"] == 6
 
     [job] = _worker_jobs(hpc)
-    execution_id, environment_id, workdir, request_id, log_level, gpu, attempt = job["args"]
+    execution_id, environment_id, workdir, request_id, log_level, gpu, attempt = job["args"][:7]
     # This Controller records only the legacy jobs table: one directory per execution.
     assert attempt == ""
+    # A single-process call leaves the distributed arguments empty; the twelfth pins
+    # the job to the staged worker bundle, which ran it.
+    assert job["args"][7:] == ["", "", "", "", hpc.bundle_id]
+    assert job["script"] == f"{hpc.base}/releases/{hpc.bundle_id}/scripts/worker.sbatch"
+    assert f"Worker bundle: [{hpc.bundle_id}]" in hpc.job_output(job["job_id"])
     job_dir = hpc.base / "jobs" / execution_id
     assert (job_dir / "input.pkl").is_file()
     assert (job_dir / "output.pkl").stat().st_size > 0
@@ -273,6 +286,25 @@ def test_slurm_environment_runs_in_user_venv_with_traceback(slurm_controller, hp
     _assert_meaningful_traceback(caught.value, "fail")
 
 
+def test_every_script_starts_containers_through_container_exec():
+    # A raw `apptainer exec` would skip --home and could mount the submitting
+    # account's host HOME, so only the container_exec helper may call it.
+    scripts = sorted((Path(__file__).resolve().parents[1] / "scripts").glob("*.sbatch"))
+    assert scripts
+    for script in scripts:
+        lines = script.read_text().splitlines()
+        calls = [
+            n
+            for n, line in enumerate(lines)
+            if not line.lstrip().startswith("#") and re.search(r"\bapptainer\s+exec\b", line)
+        ]
+        for n in calls:
+            assert lines[n - 1].strip() == "container_exec() {", (
+                f"{script.name}:{n + 1} runs apptainer exec outside container_exec"
+            )
+        assert len(calls) <= 1, f"{script.name} defines container_exec more than once"
+
+
 def test_containers_never_mount_the_host_home(slurm_controller, hpc, project):
     @nest.remote(project=project)
     def home():
@@ -317,12 +349,14 @@ def test_containers_never_mount_the_host_home(slurm_controller, hpc, project):
         )
         assert call["env"]["UV_CACHE_DIR"] == str(hpc.base / "cache" / "uv")
 
-    # Apart from the isolation, run_worker assembles the same command as before.
+    # Apart from the isolation, run_worker runs the staged worker bundle's code.
     [build] = _build_jobs(hpc)
     [job] = _worker_jobs(hpc)
     [run] = [call for call in calls if "NEST_GPU_REQUESTED" in call["env"]]
     environment_id, runtime = build["args"][0], _runtimes(hpc)[0].name
     request_id, gpus = job["args"][3], job["args"][5]
+    python = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    job_dir = f"/workspace/jobs/{job['args'][0]}"
     assert run["argv"][len(isolation) :] == [
         "--env",
         "CUDA_VISIBLE_DEVICES=",
@@ -332,16 +366,26 @@ def test_containers_never_mount_the_host_home(slurm_controller, hpc, project):
         f"NEST_REQUEST_ID={request_id}",
         "--env",
         "NEST_LOG_LEVEL=INFO",
+        "--env",
+        f"PYTHONPATH=/workspace/releases/{hpc.bundle_id}/site",
+        "--env",
+        "PYTHONNOUSERSITE=1",
+        "--env",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "--env",
+        "PYTHONSAFEPATH=1",
         str(hpc.image),
         "sh",
         "-c",
-        run["argv"][len(isolation) + 11],
+        'cd /workspace && exec "$@"',
         "sh",
-        job["args"][0],
-        "output.pkl",
+        python,
+        "-m",
+        "nest.worker",
+        f"{job_dir}/input.pkl",
+        f"{job_dir}/output.pkl",
         f"/workspace/environments/{environment_id}/runtimes/{runtime}/.venv/bin/python",
     ]
-    assert "uv run --frozen --no-dev" in run["argv"][len(isolation) + 11]
 
 
 def test_runtime_built_with_the_host_home_is_checked_then_kept_or_rebuilt(
@@ -449,7 +493,12 @@ def test_failed_environment_build_aborts_without_running_worker(slurm_controller
         ping.remote()
     error = cast(grpc.Call, caught.value)
     assert error.code() == grpc.StatusCode.INTERNAL
-    assert re.fullmatch(r"Environment build \d+ failed: FAILED", error.details())
+    # The caller also gets the end of the build log, which the service user owns (#234).
+    message, _, tail = error.details().partition("\nLast lines of the environment build log:\n")
+    assert re.fullmatch(r"Environment build \d+ failed: FAILED", message)
+    assert "resolution failed" in tail
+    assert "uv sync failed with exit status 1." in tail
+    assert str(hpc.base) not in tail
     assert _worker_jobs(hpc) == []
 
 
@@ -468,6 +517,111 @@ source = { git = "https://github.com/benjaminp/six?rev=ebd9b3af#ebd9b3af90247b88
 
 def _runtimes(hpc):
     return sorted((hpc.base / "environments").glob("*/runtimes/*"))
+
+
+@pytest.mark.parametrize("link_mode", [None, "hardlink"])
+def test_environment_build_link_mode(start_slurm_controller, hpc, project, link_mode):
+    start_slurm_controller(**({} if link_mode is None else {"NEST_SLURM_ENV_LINK_MODE": link_mode}))
+
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    assert ping.remote() == "pong"
+    [sync] = [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
+    assert sync["env"]["UV_LINK_MODE"] == (link_mode or "copy")
+    [runtime] = _runtimes(hpc)
+    cached = hpc.base / "cache" / "uv" / "fake_package.py"
+    installed = runtime / ".venv" / "lib" / "fake_package.py"
+    # A file shared with the cache loses write permission, so it cannot be edited in
+    # place; a copy stays as uv left it.
+    shared = link_mode == "hardlink"
+    assert installed.samefile(cached) is shared
+    assert bool(installed.stat().st_mode & 0o222) is not shared
+    output = hpc.job_output(_build_jobs(hpc)[0]["job_id"])
+    [size] = [line for line in output.splitlines() if line.startswith("Environment size: ")]
+    hardlinked = float(size.split(", ")[1].split()[0])
+    assert (hardlinked > 0) is shared
+
+    # Clearing the cache leaves the environment complete, and the rerun reuses it.
+    cached.unlink()
+    assert installed.read_text().startswith("VALUE = 1\n")
+    assert ping.remote() == "pong"
+    assert len(_build_jobs(hpc)) == 1
+
+
+def test_switching_to_copy_unshares_a_built_environment_in_place(
+    start_slurm_controller, hpc, project
+):
+    def ping():
+        return "pong"
+
+    start_slurm_controller(NEST_SLURM_ENV_LINK_MODE="hardlink")
+    assert nest.remote(project=project)(ping).remote() == "pong"
+    [runtime] = _runtimes(hpc)
+    cached = hpc.base / "cache" / "uv" / "fake_package.py"
+    installed = runtime / ".venv" / "lib" / "fake_package.py"
+    assert installed.samefile(cached)
+    assert (runtime / ".ready").read_text().splitlines()[1] == "nest-venv-files: shared"
+
+    # A running job holds the old file open across the switch.
+    with installed.open() as held:
+        start_slurm_controller(NEST_SLURM_ENV_LINK_MODE="copy")
+        assert nest.remote(project=project)(ping).remote() == "pong"
+        assert held.read().startswith("VALUE = 1\n")
+
+    # Same environment and runtime, not reinstalled, now private and writable.
+    assert _runtimes(hpc) == [runtime]
+    assert len([c for c in hpc.calls("uv") if c["argv"][0] == "sync"]) == 1
+    assert not installed.samefile(cached)
+    assert installed.read_bytes() == cached.read_bytes()
+    assert installed.stat().st_mode & 0o200
+    assert not list(installed.parent.glob("*.nest-copy"))
+    assert (runtime / ".ready").read_text() == "nest-runtime-home: workdir\n"
+
+    # Converted once; the next call is a plain cache hit.
+    assert nest.remote(project=project)(ping).remote() == "pong"
+    assert len(_build_jobs(hpc)) == 2
+
+
+def test_unsharing_never_overwrites_a_file_and_retries_after_a_failed_copy(
+    start_slurm_controller, hpc, project, tmp_path
+):
+    def ping():
+        return "pong"
+
+    start_slurm_controller(NEST_SLURM_ENV_LINK_MODE="hardlink")
+    assert nest.remote(project=project)(ping).remote() == "pong"
+    [runtime] = _runtimes(hpc)
+    cached = hpc.base / "cache" / "uv" / "fake_package.py"
+    installed = runtime / ".venv" / "lib" / "fake_package.py"
+    # Files a package may legitimately hold beside one being converted.
+    outside = tmp_path / "outside"
+    outside.write_text("outside")
+    sibling = installed.with_name("fake_package.py.nest-copy")
+    sibling.symlink_to(outside)
+
+    cp = hpc.bin / "cp"
+    cp.write_text("#!/bin/sh\necho 'cp: No space left on device' >&2\nexit 1\n")
+    cp.chmod(0o755)
+    start_slurm_controller(NEST_SLURM_ENV_LINK_MODE="copy")
+    with pytest.raises(grpc.RpcError):
+        nest.remote(project=project)(ping).remote()
+    # The shared file is intact, still marked, and no temporary file is left.
+    assert installed.samefile(cached)
+    assert "nest-venv-files: shared" in (runtime / ".ready").read_text()
+    assert not list(installed.parent.glob(".nest-unshare.*"))
+
+    cp.unlink()
+    # A cache clean leaves a read-only file with one link: it must become writable.
+    lone = installed.with_name("lone.py")
+    lone.write_text("lone")
+    lone.chmod(0o444)
+    assert nest.remote(project=project)(ping).remote() == "pong"
+    assert not installed.samefile(cached)
+    assert lone.stat().st_mode & 0o200
+    assert sibling.is_symlink() and outside.read_text() == "outside"
+    assert not list(installed.parent.glob(".nest-unshare.*"))
 
 
 def _remove_git_from_image(hpc):
@@ -519,7 +673,10 @@ def test_git_dependency_without_git_in_image_fails_with_diagnostic(slurm_control
         ping.remote()
     error = cast(grpc.Call, caught.value)
     assert error.code() == grpc.StatusCode.INTERNAL
-    assert re.fullmatch(r"Environment build \d+ failed: FAILED", error.details())
+    message, _, tail = error.details().partition("\nLast lines of the environment build log:\n")
+    assert re.fullmatch(r"Environment build \d+ failed: FAILED", message)
+    assert "has no git executable" in tail
+    assert f"{hpc.base}/images" not in tail and "<workdir>/images" in tail
     [build] = _build_jobs(hpc)
     output = hpc.job_output(build["job_id"])
     assert "uv.lock pins Git dependencies, but" in output
@@ -529,6 +686,134 @@ def test_git_dependency_without_git_in_image_fails_with_diagnostic(slurm_control
     # The build stops before uv, and nothing is marked ready or executed.
     assert [c for c in hpc.calls("uv") if c["argv"][0] == "sync"] == []
     assert not list((hpc.base / "environments").glob("*/runtimes/*/.ready"))
+    assert _worker_jobs(hpc) == []
+
+
+@pytest.mark.parametrize("distribution", ["nest", "cerulean-nest"])
+def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, project, distribution):
+    # `cerulean-nest`: the distribution's name after its PyPI rename (#370).
+    (project / "uv.lock").write_text(nest_git_lock(distribution=distribution))
+    _remove_git_from_image(hpc)
+
+    @nest.remote(project=project)
+    def where():
+        import sys
+        from importlib import metadata
+
+        import nest
+
+        found = {}
+        for name in ("nest", "cerulean-nest"):
+            try:
+                found[name] = metadata.version(name)
+            except metadata.PackageNotFoundError:
+                pass
+        return nest.__file__, sys.prefix, nest.__version__, found
+
+    nest_file, prefix, dunder_version, metadata_versions = where.remote()
+    [sync] = [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
+    assert sync["argv"][-4:] == [
+        "--no-install-package",
+        "nest",
+        "--no-install-package",
+        "cerulean-nest",
+    ]
+    assert "Environment ready" in hpc.job_output(_build_jobs(hpc)[0]["job_id"])
+    # The call ran in the project environment, importing the worker's own nest.
+    [runtime] = _runtimes(hpc)
+    assert Path(prefix) == runtime / ".venv"
+    assert Path(nest_file).parent.parent.name == ".nest-bootstrap"
+    bundled = hpc.base / "releases" / hpc.bundle_id / "site" / "nest"
+    assert Path(nest_file).parent.resolve() == bundled.resolve()
+    assert not list((runtime / ".venv").glob("lib/python*/site-packages/nest"))
+    # #395: the supplied nest reports the bundle's version, not `0+unknown`, under
+    # the distribution name the bundle's own metadata has, whichever it is.
+    [bundled_metadata] = [
+        info
+        for name in NEST_DISTRIBUTIONS
+        for info in bundled.parent.glob(f"{name.replace('-', '_')}-*.dist-info")
+    ]
+    bundled_name = metadata.PathDistribution(bundled_metadata).metadata["Name"]
+    expected = metadata.PathDistribution(bundled_metadata).version
+    assert expected != "0+unknown"
+    assert metadata_versions == {bundled_name: expected}
+    assert dunder_version == expected
+
+
+def test_a_bundle_named_cerulean_nest_reports_its_version(start_slurm_controller, hpc, project):
+    # #395 with #370: a bundle whose metadata names the PyPI distribution.
+    hpc.bundle = build_worker_bundle(
+        hpc.state.parent / "bundle-renamed", distribution="cerulean-nest"
+    )
+    start_slurm_controller()
+    (project / "uv.lock").write_text(nest_git_lock(distribution="cerulean-nest"))
+
+    @nest.remote(project=project)
+    def versions():
+        from importlib import metadata
+
+        import nest
+
+        return nest.__version__, metadata.version("cerulean-nest")
+
+    dunder_version, metadata_version = versions.remote()
+    site = hpc.base / "releases" / hpc.bundle_id / "site"
+    [info] = site.glob("cerulean_nest-*.dist-info")
+    expected = metadata.PathDistribution(info).version
+    assert dunder_version == metadata_version == expected != "0+unknown"
+
+
+@pytest.mark.parametrize("distribution", ["nest", "cerulean-nest"])
+def test_an_environment_locked_for_an_older_nest_is_refused_before_the_call(
+    slurm_controller, hpc, project, distribution
+):
+    # Review of #391: a lock made for a nest before `packaging` lacks it; the
+    # worker's nest would fail to import mid-call. Under either distribution name.
+    _remove_git_from_image(hpc)
+    lock = nest_git_lock(without=("packaging",), distribution=distribution)
+    (project / "uv.lock").write_text(lock)
+
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    with pytest.raises(RemoteExecutionError) as caught:
+        ping.remote()
+    assert caught.value.remote_type == "nest.errors.SuppliedNestRequirementsError"
+    message = caught.value.remote_message
+    assert "packaging (not installed)" in message
+    assert f"uv lock --upgrade-package {distribution}`" in message
+    assert "the call did not run" in message
+    assert "Environment ready" in hpc.job_output(_build_jobs(hpc)[0]["job_id"])
+
+
+def test_an_environment_without_nest_in_its_lock_is_not_checked(slurm_controller, hpc, project):
+    # Its code never imported nest before #375 either: nothing to refuse.
+    (project / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "six"\nversion = "0"\n')
+
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    assert ping.remote() == "pong"
+
+
+def test_another_git_dependency_beside_nest_still_needs_git(slurm_controller, hpc, project):
+    (project / "uv.lock").write_text(nest_git_lock() + GIT_LOCK.split("\n", 2)[2])
+    _remove_git_from_image(hpc)
+
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    with pytest.raises(grpc.RpcError) as caught:
+        ping.remote()
+    assert "has no git executable" in cast(grpc.Call, caught.value).details()
+    output = hpc.job_output(_build_jobs(hpc)[0]["job_id"])
+    assert "uv.lock pins Git dependencies, but" in output
+    # Names the package that needs Git, not the nest the worker supplies.
+    assert "hint: Git dependencies: six." in output
+    assert [c for c in hpc.calls("uv") if c["argv"][0] == "sync"] == []
     assert _worker_jobs(hpc) == []
 
 
@@ -559,7 +844,9 @@ def test_failed_git_build_is_sanitized_and_not_ready(slurm_controller, hpc, proj
 
     with pytest.raises(grpc.RpcError) as caught:
         ping.remote()
-    assert "hunter2" not in cast(grpc.Call, caught.value).details()
+    details = cast(grpc.Call, caught.value).details()
+    assert "hunter2" not in details and "abcdefghijklmnop" not in details
+    assert "https://***@git.example/six/" in details
     output = hpc.job_output(_build_jobs(hpc)[0]["job_id"])
     assert "hunter2" not in output
     assert "abcdefghijklmnop" not in output
@@ -651,9 +938,10 @@ def test_controller_ssh_and_sbatch_commands_are_stable(slurm_controller, hpc, pr
         assert job["cwd"] == str(hpc.base)
 
     # Positional contract with scripts/environment-smoke.sbatch and worker.sbatch.
-    assert build["args"] == [build["args"][0], str(hpc.base)]
+    assert build["args"] == [build["args"][0], str(hpc.base), "copy", "apptainer"]
     for job, environment_id, gpus in ((gpu_job, build["args"][0], "1"), (cpu_job, "", "0")):
-        execution_id, env, workdir, request_id, log_level, gpu, attempt = job["args"]
+        execution_id, env, workdir, request_id, log_level, gpu, attempt = job["args"][:7]
+        assert job["args"][7:] == ["", "", "", "", hpc.bundle_id]
         assert attempt == ""
         assert re.fullmatch(r"[0-9a-f]{32}", execution_id)
         assert re.fullmatch(r"[0-9a-f]{32}", request_id)
@@ -757,7 +1045,7 @@ def test_submit_job_passes_script_args_verbatim_and_cpu(slurm_controller, hpc, t
     assert len(hpc.calls("sbatch")) == submitted
 
     # A NUL byte cannot reach a command line, so it is refused before SSH.
-    ssh_calls = len(hpc.calls("ssh"))
+    ssh_calls = len(hpc.request_ssh_calls())
     with pytest.raises(grpc.RpcError) as caught:
         slurm_controller.SubmitJob(
             execution_pb2.SubmitJobRequest(
@@ -766,7 +1054,7 @@ def test_submit_job_passes_script_args_verbatim_and_cpu(slurm_controller, hpc, t
             timeout=30,
         )
     assert cast(grpc.Call, caught.value).code() == grpc.StatusCode.INVALID_ARGUMENT
-    assert len(hpc.calls("ssh")) == ssh_calls
+    assert len(hpc.request_ssh_calls()) == ssh_calls
 
 
 # CPU resource forwarding
@@ -801,7 +1089,7 @@ def test_negative_resources_are_rejected_before_submission(slurm_controller, hpc
             execution_pb2.ExecuteRequest(payload=b"unused", cpu=-2), timeout=30
         )
     assert cast(grpc.Call, caught.value).code() == grpc.StatusCode.INVALID_ARGUMENT
-    assert hpc.calls("ssh") == []
+    assert hpc.request_ssh_calls() == []
 
 
 # Timeout classification
@@ -1009,7 +1297,7 @@ def test_ssh_timeout_during_sbatch_is_reported_and_not_resubmitted(start_slurm_c
     assert error.code() == grpc.StatusCode.UNKNOWN
     assert error.job_id is None
     execution_id = job["args"][0]
-    assert "status of project/scripts/worker.sbatch is unknown" in error.details()
+    assert f"releases/{hpc.bundle_id}/scripts/worker.sbatch is unknown" in error.details()
     assert f"Execution ID: {execution_id}" in error.details()
     # Exactly one submission, and no polling or download afterward.
     assert len(hpc.calls("sbatch")) == 1

@@ -25,7 +25,7 @@ fixture="$repo/tests/fixtures/git-dependency"
 work=$(mktemp -d)
 base="$work/nest"
 export HOME="$work/home"
-mkdir -p "$HOME" "$work/bin" "$base"/{images,environments,jobs,project}
+mkdir -p "$HOME" "$work/bin" "$base"/{images,environments,jobs}
 
 if [[ -e /workspace ]]; then
     echo "/workspace already exists; run this in a disposable container" >&2
@@ -80,7 +80,7 @@ fail() {
 build() {
     # Usage: build ENV_ID LOG; returns the script's exit status.
     local status=0
-    bash "$repo/scripts/environment-smoke.sbatch" "$1" "$base" > "$2" 2>&1 || status=$?
+    bash "$repo/scripts/environment-smoke.sbatch" "$1" "$base" hardlink > "$2" 2>&1 || status=$?
     cat "$2"
     return "$status"
 }
@@ -143,17 +143,38 @@ runtime="$base/environments/$env_id/runtimes/$first_runtime"
     fail "dependencies are not importable"
 [[ -n "$(ls -A "$base/cache/uv")" ]] || fail "uv did not use the deployment's cache"
 [[ ! -e "$HOME/.cache/uv" ]] || fail "uv used the host home's cache"
+# Hardlink mode shares installed files with the cache, without write permission.
+six_file=$(find "$runtime/.venv/lib" -name six.py)
+(( $(stat -c %h "$six_file") > 1 )) || fail "installed files are not hardlinked to the cache"
+[[ $(( 8#$(stat -c %a "$six_file") & 8#222 )) == 0 ]] || fail "a shared file is writable"
+grep -q "Environment size: venv .* MiB of it hardlinked" "$work/cold.log" || fail "no size line"
 
-echo "=== Nest runtime: user environment and no-project calls ==="
-cp -r "$repo/pyproject.toml" "$repo/uv.lock" "$repo/README.md" "$repo/LICENSE" "$repo/src" \
-    "$repo/scripts" "$base/project/"
+echo "=== Nest runtime from a worker bundle: user environment and no-project calls ==="
+# The bundle a Controller image carries, staged as the Controller stages it: no Nest
+# checkout on the cluster, and no PyPI or GitHub access for Nest's own code.
+NEST_WORKER_MACHINE=$(uname -m) \
+    PYTHON="env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$work/bundle/site python" \
+    bash "$repo/scripts/build-worker-bundle.sh" "$work/bundle" > "$work/bundle.id"
+bundle_id=$(head -n 1 "$work/bundle.id")
+[[ "$bundle_id" =~ ^[0-9a-f]{64}$ ]] || fail "the bundle build printed no ID"
+mkdir -p "$base/releases"
+cp -r "$work/bundle" "$base/releases/$bundle_id"
+find "$base/releases/$bundle_id" -type f -exec chmod a-w {} +
+[[ ! -e "$base/project" ]] || fail "a project/ checkout exists"
+bundle_python() {
+    env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$base/releases/$bundle_id/site" python "$@"
+}
+worker() {
+    # Usage: worker EXECUTION_ID ENV_ID; the Controller's positional arguments.
+    bash "$base/releases/$bundle_id/scripts/worker.sbatch" "$1" "$2" "$base" "" INFO \
+        "" "" "" "" "" "" "$bundle_id"
+}
 
 with_env_job=$(printf 'a%.0s' {1..32})
 no_env_job=$(printf 'b%.0s' {1..32})
 mkdir "$base/jobs/$with_env_job" "$base/jobs/$no_env_job"
 (
-    cd "$base/project"
-    uv run --frozen --no-dev python - "$base/jobs" "$with_env_job" "$no_env_job" <<'PY'
+    bundle_python - "$base/jobs" "$with_env_job" "$no_env_job" <<'PY'
 import sys
 
 import cloudpickle
@@ -180,13 +201,13 @@ for job, call in ((with_env, (probe, (), {})), (no_env, (double, (21,), {}))):
 PY
 )
 
-bash "$repo/scripts/worker.sbatch" "$with_env_job" "$env_id" "$base" "" INFO ||
-    fail "worker with the user environment failed"
-bash "$repo/scripts/worker.sbatch" "$no_env_job" "" "$base" "" INFO ||
-    fail "worker without a project failed"
+worker "$with_env_job" "$env_id" > "$work/with-env.log" 2>&1 ||
+    { cat "$work/with-env.log"; fail "worker with the user environment failed"; }
+worker "$no_env_job" "" > "$work/no-env.log" 2>&1 ||
+    { cat "$work/no-env.log"; fail "worker without a project failed"; }
+grep -q "Worker bundle: \[$bundle_id\]" "$work/no-env.log" || fail "the worker ran no bundle"
 (
-    cd "$base/project"
-    uv run --frozen --no-dev python - "$base/jobs" "$with_env_job" "$no_env_job" "$env_id" <<'PY'
+    bundle_python - "$base/jobs" "$with_env_job" "$no_env_job" "$env_id" <<'PY'
 import sys
 
 import cloudpickle
@@ -201,10 +222,54 @@ with open(f"{jobs}/{no_env}/output.pkl", "rb") as f:
 print("User runtime imported six", version, "from", prefix)
 PY
 ) || fail "remote results are wrong"
+bundle_python -m nest.worker_bundle verify "$base/releases/$bundle_id" > /dev/null ||
+    fail "the jobs changed the staged bundle"
 
 echo "=== Cache hit ==="
 build "$env_id" "$work/hit.log" || fail "cached build failed"
 grep -q "Environment cache hit" "$work/hit.log" || fail "expected a cache hit"
+
+echo "=== Read-only shared files do not stop Python writing beside them ==="
+pycache=$(dirname "$six_file")/__pycache__
+rm -rf "$pycache"
+"$runtime/.venv/bin/python" -c 'import six' || fail "import failed"
+[[ -n "$(find "$pycache" -name 'six.*.pyc')" ]] || fail "no bytecode was written"
+: > "$(dirname "$six_file")/written-at-run-time" || fail "cannot create a file beside it"
+
+echo "=== Copy mode unshares a built environment; a later copy build is writable ==="
+shared_id=$(stage switch "$fixture/uv.lock")
+build "$shared_id" "$work/shared.log" || fail "build before the switch failed"
+shared_runtime="$base/environments/$shared_id/runtimes/$(runtime_id)"
+shared_file=$(find "$shared_runtime/.venv/lib" -name six.py)
+(( $(stat -c %h "$shared_file") > 1 )) || fail "expected a hardlink before the switch"
+bash "$repo/scripts/environment-smoke.sbatch" "$shared_id" "$base" copy > "$work/switch.log" 2>&1 ||
+    { cat "$work/switch.log"; fail "switching to copy mode failed"; }
+grep -q "Environment cache hit" "$work/switch.log" || fail "the switch rebuilt the environment"
+(( $(stat -c %h "$shared_file") == 1 )) || fail "the file is still shared"
+[[ -w "$shared_file" ]] || fail "the unshared file is read-only"
+! grep -q "nest-venv-files" "$shared_runtime/.ready" || fail ".ready still says shared"
+"$shared_runtime/.venv/bin/python" -c 'import iniconfig, six' || fail "the switch broke the venv"
+later_id=$(stage later-copy "$fixture/uv.lock")
+bash "$repo/scripts/environment-smoke.sbatch" "$later_id" "$base" copy > "$work/later.log" 2>&1 ||
+    { cat "$work/later.log"; fail "copy build from a read-only cache failed"; }
+later_file=$(find "$base/environments/$later_id/runtimes/$(runtime_id)/.venv/lib" -name six.py)
+[[ -w "$later_file" ]] || fail "a copy build inherited read-only files from the cache"
+
+echo "=== Clearing the uv cache leaves the environment complete ==="
+UV_CACHE_DIR="$base/cache/uv" uv cache prune || fail "uv cache prune failed"
+UV_CACHE_DIR="$base/cache/uv" uv cache clean || fail "uv cache clean failed"
+(( $(stat -c %h "$six_file") == 1 )) || fail "the cache still holds the file"
+"$runtime/.venv/bin/python" -c 'import iniconfig, six' || fail "the cache clean broke the venv"
+build "$env_id" "$work/after-clean.log" || fail "cached build after a cache clean failed"
+grep -q "Environment cache hit" "$work/after-clean.log" || fail "expected a cache hit"
+
+echo "=== The default, copy mode, gives the environment its own files ==="
+copy_id=$(stage copy "$fixture/uv.lock")
+bash "$repo/scripts/environment-smoke.sbatch" "$copy_id" "$base" > "$work/copy.log" 2>&1 ||
+    { cat "$work/copy.log"; fail "copy-mode build failed"; }
+copy_file=$(find "$base/environments/$copy_id/runtimes/$(runtime_id)/.venv/lib" -name six.py)
+(( $(stat -c %h "$copy_file") == 1 )) || fail "copy mode hardlinked a file"
+[[ -w "$copy_file" ]] || fail "copy mode made a file read-only"
 
 echo "=== A changed image invalidates the runtime cache ==="
 printf 'image-b' > "$base/images/uv-python314.sif"
@@ -228,5 +293,20 @@ grep -q "Compute nodes must reach each Git host" "$work/unreachable.log" || fail
     fail "failed build marked the runtime ready"
 [[ ! -e "$base/environments/$bad_id/runtimes/$(runtime_id)/.venv" ]] ||
     fail "failed build left a partial environment"
+
+echo "=== A cache on another filesystem makes uv copy ==="
+other=$(mktemp -d -p /dev/shm)
+trap 'rm -rf /workspace "$work" "$other"' EXIT
+[[ "$(stat -c %d "$other")" != "$(stat -c %d "$base")" ]] || fail "/dev/shm is not another filesystem"
+rm -rf "$base/cache/uv"
+ln -s "$other" "$base/cache/uv"
+cross_id=$(stage cross-filesystem "$fixture/uv.lock")
+build "$cross_id" "$work/cross.log" || fail "the build without hardlinks failed"
+grep -q "Failed to hardlink files" "$work/cross.log" || fail "uv did not report the fallback"
+grep -q "Environment size: venv .* 0.0 MiB of it hardlinked" "$work/cross.log" ||
+    fail "the size line should show nothing hardlinked"
+cross_file=$(find "$base/environments/$cross_id/runtimes/$(runtime_id)/.venv/lib" -name six.py)
+(( $(stat -c %h "$cross_file") == 1 )) || fail "expected a copy"
+[[ -w "$cross_file" ]] || fail "a copied file was made read-only"
 
 echo "PASS: HPC runtime image builds and runs Git-based uv environments"

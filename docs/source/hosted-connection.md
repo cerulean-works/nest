@@ -15,8 +15,8 @@ It needs no VPN or Tailnet.
 >
 > **Mixed versions.** Earlier SDKs keep the local default (`127.0.0.1:50051`) and
 > need `export NEST_PROFILE=hosted`. That includes the Early Access commit `5aeb74a`
-> (no `.submit()`) that the pilot installed before v0.1.0a5, although it reports
-> package version `0.1.0a5`. The setting is harmless with v0.1.0a5 and later.
+> (no `.submit()`) that the pilot installed before v0.1.0a5, although its package
+> metadata already says `0.1.0a5`. The setting is harmless with v0.1.0a5 and later.
 >
 > The default is `nest.config.HOSTED_PROFILE_DEFAULT` (`True`). Setting it back to
 > `False` in a later SDK is the rollback. Operators find the procedure in the
@@ -24,10 +24,20 @@ It needs no VPN or Tailnet.
 
 ## The flow
 
-Install the release `v0.1.0a5` once it is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases) (see
+Install the release `v0.1.0b1` from [PyPI](https://pypi.org/project/cerulean-nest/), once it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases) and the Release Console's *Connect* page shows it (see
 [Install with uv](installation#install-with-uv)); with no `NEST_*` settings it uses
 the hosted profile:
+
+```bash
+uv add "cerulean-nest==0.1.0b1"
+```
+
+Install the version the Release deployment runs: its Console's *Connect* page
+shows it. If `cerulean-nest` 0.1.0b1 is not on PyPI yet, or PyPI lists it but the
+Connect page still shows `v0.1.0a5`, stay on `v0.1.0a5` from Git until Release
+moves: in the same project directory, run this **instead of** the `uv add` line
+above (install one or the other, never both):
 
 ```bash
 uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
@@ -66,9 +76,9 @@ print(compute.remote(21))
 | Controller | `grpc.nest.cerulean.works:443` |
 | Transport | TLS 1.2+ verified against the system's public roots, for that name. A failed handshake, an untrusted or expired certificate, or another name is an error; the SDK **never** falls back to plaintext and never overrides the expected name. |
 | Session | Only the session of `https://nest.cerulean.works`. Another `NEST_AUTH_URL` is a configuration error; a session from the retired origin `https://auth.nest.cerulean.works` is never moved over, so run `nest login` again. |
-| Keepalive | HTTP/2 PINGs every 30 seconds during a call (`NEST_CONTROLLER_KEEPALIVE`), never while idle |
+| Keepalive | HTTP/2 PINGs every 30 seconds while the SDK holds a connection for an operation, such as a `.remote()` call (`NEST_CONTROLLER_KEEPALIVE`). One unanswered for 10 seconds (`NEST_CONTROLLER_KEEPALIVE_TIMEOUT`) closes the dead connection, so the call fails then instead of at its deadline, and the next call reconnects. |
 | Retries | None: the channel never sends a call twice |
-| Deadline | `NEST_RPC_TIMEOUT` (900 s), at most 1200 s, the gateway's idle limit |
+| Deadline | `NEST_RPC_TIMEOUT` (900 s), at most 1200 s, the gateway's longest deadline (`grpc_timeout_header_max`) and idle limit. The SDK refuses a longer value. |
 
 `NEST_PROFILE=hosted` cannot be combined with `NEST_CONTROLLER_ADDRESS`,
 `NEST_CONTROLLER_TLS` or `NEST_CONTROLLER_TLS_CA_FILE`; the SDK refuses the mix
@@ -121,6 +131,16 @@ tailscale ping nest-controller-release.tail8e5ba1.ts.net    # the Controller mus
 export NEST_AUTH_URL="https://nest.cerulean.works"
 export NEST_CONTROLLER_ADDRESS="nest-controller-release.tail8e5ba1.ts.net:50051"
 export NEST_CONTROLLER_TLS=false    # plaintext gRPC, only inside the encrypted Tailnet
+```
+
+In PowerShell:
+
+```powershell
+Remove-Item env:NEST_PROFILE, env:NEST_CONTROLLER_TLS_CA_FILE, env:NEST_HOSTED_SESSION_ADDRESS, env:NEST_PROJECT_ID -ErrorAction SilentlyContinue
+tailscale ping nest-controller-release.tail8e5ba1.ts.net    # the Controller must answer
+$env:NEST_AUTH_URL = "https://nest.cerulean.works"
+$env:NEST_CONTROLLER_ADDRESS = "nest-controller-release.tail8e5ba1.ts.net:50051"
+$env:NEST_CONTROLLER_TLS = "false"    # plaintext gRPC, only inside the encrypted Tailnet
 ```
 
 Use exactly this MagicDNS name, never a Tailscale IP address copied from someone

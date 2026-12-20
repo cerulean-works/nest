@@ -694,6 +694,68 @@ class IsolationPreflightTests(unittest.TestCase):
         self.assertEqual(checks["hpc_workdir"][0], "FAIL")
         self.assertIn("LAB = main LAB", checks["hpc_workdir"][1])
 
+    RELEASE_TOML = (
+        '[[platforms]]\nid = "lab"\nlogin_nodes = "login.hpc.example"\n'
+        'account = "acct-not-printed"\nworkdir = "/home/svc/nest-release"\n'
+        '[grpc]\ntrusted_proxies = ["10.253.251.3/32"]\n'
+        '[database]\nurl = "postgresql://nest@postgres:5432/nest"\n'
+    )
+
+    def test_config_file_gives_the_same_verdicts_as_the_environment(self):
+        """#412: env-only, file-only and file+override reach one verdict per check."""
+        moved = (
+            "NEST_PLATFORMS_ENV",
+            "NEST_GRPC_TRUSTED_PROXIES",
+            "NEST_DATABASE_URL",
+        )
+        file_only = {k: v for k, v in RELEASE_ENV.items() if k not in moved}
+        file_only["NEST_CONFIG_TOML"] = self.RELEASE_TOML
+        wrong = self.RELEASE_TOML.replace("10.253.251.3/32", "10.253.251.9/32")
+        file_only["NEST_CONFIG_TOML"] = self.RELEASE_TOML
+        override = {
+            **file_only,
+            "NEST_CONFIG_TOML": wrong,
+            "NEST_GRPC_TRUSTED_PROXIES": "10.253.251.3/32",
+        }
+        _, env_checks = self.preflight(main_deployment(), RELEASE_ENV)
+        # The override matters: the same wrong file without it reaches another verdict.
+        _, wrong_checks = self.preflight(
+            main_deployment(), {**file_only, "NEST_CONFIG_TOML": wrong}
+        )
+        self.assertNotEqual(
+            {k: v[0] for k, v in wrong_checks.items()}, {k: v[0] for k, v in env_checks.items()}
+        )
+        for label, env in (("file only", file_only), ("override", override)):
+            with self.subTest(label):
+                _, checks = self.preflight(main_deployment(), env)
+                self.assertEqual(
+                    {k: v[0] for k, v in checks.items()}, {k: v[0] for k, v in env_checks.items()}
+                )
+
+    def test_a_peer_with_its_workdir_in_config_toml_is_still_compared(self):
+        peer = {
+            "NEST_SLURM_ACCOUNT": "acct-not-printed",
+            "NEST_CONFIG_TOML": '[slurm]\nworkdir = "/home/svc/nest-release"\n',
+        }
+        _, checks = self.preflight(main_deployment(controller_env=peer))
+        self.assertEqual(checks["hpc_workdir"][0], "FAIL", checks["hpc_workdir"][1])
+
+    def test_a_peer_with_the_default_file_mounted_is_inconclusive_not_pass(self):
+        peer = {"NEST_SLURM_ACCOUNT": "acct-not-printed"}
+        for destination in ("/etc/nest/nest.toml", "/etc/nest"):
+            with self.subTest(destination):
+                deployment = main_deployment(controller_env=peer)
+                for c in deployment:
+                    if "controller" in c["Name"] and "grpc" not in c["Name"]:
+                        c["Mounts"] = [{"Destination": destination, "Source": "/srv/x"}]
+                _, checks = self.preflight(deployment)
+                self.assertEqual(checks["hpc_workdir"][0], "WARN", checks["hpc_workdir"][1])
+
+    def test_a_peer_with_a_config_file_is_inconclusive_not_pass(self):
+        peer = {"NEST_SLURM_ACCOUNT": "acct-not-printed", "NEST_CONFIG_FILE": "/etc/x/nest.toml"}
+        _, checks = self.preflight(main_deployment(controller_env=peer))
+        self.assertEqual(checks["hpc_workdir"][0], "WARN", checks["hpc_workdir"][1])
+
     def test_other_login_nodes_do_not_prove_another_cluster(self):
         """Review of #119 (lkw50197): one Slurm cluster has several login nodes on one
         filesystem and one accounting database. Main on login01 and Release on login04
@@ -873,6 +935,11 @@ class IsolationPreflightTests(unittest.TestCase):
             with_image(main_deployment(), "nest-controller:local"), dict(RELEASE_ENV)
         )
         self.assertEqual(checks["controller_image"][0], "FAIL")
+        # An implicit :latest and docker.io/library/ name the same image (#343).
+        env_bare = {**RELEASE_ENV, "NEST_CONTROLLER_IMAGE": "nest-controller"}
+        for spelled in ("nest-controller:latest", "docker.io/library/nest-controller:latest"):
+            _, checks = self.preflight(with_image(main_deployment(), spelled), env_bare)
+            self.assertEqual(checks["controller_image"][0], "FAIL", spelled)
         # Only a stopped deployment's migrate container has it: a warning.
         stopped = with_image(
             main_deployment(running=False), "nest-controller:release", migrate_running=False

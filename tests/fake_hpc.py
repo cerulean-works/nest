@@ -1,17 +1,20 @@
 """A local stand-in for an HPC login node used by end-to-end runtime tests.
 
 `FakeHpc` writes shim executables for `ssh`, `sbatch`, `srun`, `squeue`, `sacct`,
-`scancel`, `scontrol`, `apptainer`, `uv`, and `flock` into a directory that is placed first
+`scancel`, `scontrol`, `sinfo`, `apptainer`, `uv`, and `flock` into a directory that is placed first
 on `PATH`. The real Controller, `SlurmBackend`, and `scripts/*.sbatch` files
 then run unmodified:
 
 - `ssh -o BatchMode=yes <host> <command>` runs `<command>` with local bash.
 - `sbatch` runs the batch script synchronously and records its final state, and
   copies its output where the script's `#SBATCH --output` names.
-- `sacct` honors `--format` for the fields the accounting query reads. `ExitCode`
-  is the batch script's exit status (or killing signal), unless
-  `FakeHpc.set_exit_code` set it.
-- `sbatch` emulates the node's GPU allocation: `--gpus-per-node`, or the script's
+- `sacct` honors `--format` for the fields the accounting queries read, and
+  `--jobs=<id>,<id>,...`; without `-X` it adds each job's `.batch` step line,
+  which carries `MaxRSS`. `ExitCode` is the batch script's exit status (or killing
+  signal), unless `FakeHpc.set_exit_code` set it. `FakeHpc.hide_accounting`
+  leaves a job out, as while slurmdbd lags; `FakeHpc.requeue` adds an earlier
+  `REQUEUED` run and gives the final run a new `Submit`.
+- `sbatch` emulates the node's GPU allocation: `--gpus-per-node` (typed or not), or the script's
   `#SBATCH --gpus-per-node` default, sets `SLURM_GPUS_ON_NODE`, `SLURM_JOB_GPUS`,
   and `CUDA_VISIBLE_DEVICES` as Slurm does. `FakeHpc.gpu_environment` overrides them.
 - `sbatch --nodes=N --ntasks-per-node=T` exports Slurm's task layout
@@ -21,6 +24,8 @@ then run unmodified:
   first task to exit non-zero has the others killed (`SIGKILL` to their groups) and
   sets srun's status, as Slurm does. `FakeHpc.kill_rank` makes one rank die without
   reporting. `scontrol show hostnames` expands `fake-node[1-N]`, one per line.
+- `sinfo` and `scontrol show partition --oneliner` print what
+  `FakeHpc.partitions` set, and fail until it is set.
 - `apptainer exec --bind SRC:DST` rewrites `DST` to `SRC` in the command and in
   `--env` values. `--home SRC` sets HOME (the directory must exist), `--pwd` the
   working directory; an exec with neither `--home` nor `--no-home` fails, since it
@@ -55,11 +60,14 @@ Failure injection, for timeout and ambiguity regressions:
   Slurm does, instead of recording it cancelled.
 """
 
+import hashlib
 import json
 import os
+import re
 import select
 import shutil
 import signal
+import subprocess
 import sys
 import textwrap
 import time
@@ -67,6 +75,103 @@ import weakref
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parent.parent
+
+
+def build_worker_bundle(
+    directory: Path, *, marker: str | None = None, distribution: str = "nest"
+) -> Path:
+    """
+    Builds a worker bundle from this checkout for the fake cluster.
+
+    Its `site/` holds a copy of the installed `nest` package and its metadata; the fake runtime image's interpreter (the
+    test interpreter) supplies the dependencies. `marker` adds a file, which gives the
+    bundle another ID, as a new Nest version would. `distribution` names the
+    package's metadata: `cerulean-nest` as after the PyPI rename (#370).
+
+    Returns:
+        `Path`: `directory`, sealed (see `nest.worker_bundle.seal`).
+    """
+    import platform
+
+    import nest
+    from nest.worker_bundle import SCRIPTS, seal
+
+    (directory / "scripts").mkdir(parents=True)
+    for name in SCRIPTS:
+        shutil.copy2(REPOSITORY / "scripts" / name, directory / "scripts" / name)
+    # The installed package: `src/nest` in a checkout, site-packages in the image.
+    shutil.copytree(
+        Path(nest.__file__).parent,
+        directory / "site" / "nest",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    # Its metadata, as the wheel install in scripts/build-worker-bundle.sh leaves it
+    # beside the package (#395).
+    from importlib import metadata
+
+    installed = metadata.distribution("cerulean-nest")
+    info = directory / "site" / f"{distribution.replace('-', '_')}-{installed.version}.dist-info"
+    info.mkdir()
+    text = installed.read_text("METADATA") or ""
+    text = re.sub(r"(?m)^Name: .*$", f"Name: {distribution}", text, count=1)
+    (info / "METADATA").write_text(text, encoding="utf-8")
+    if marker is not None:
+        (directory / "site" / "marker.txt").write_text(marker)
+    seal(directory, machine=platform.machine(), python=sys.implementation.cache_tag)
+    return directory
+
+
+def nest_git_lock(
+    *, without: tuple[str, ...] = (), extra: str = "", distribution: str = "nest"
+) -> str:
+    """
+    A uv.lock as the Main quickstart makes it (#375): `nest` from Git, its locked
+    runtime dependencies (the test interpreter's, transitively) and `six` from PyPI,
+    for the project `demo`. `without` leaves packages out, as a lock made for an
+    older `nest` would; `extra` is appended. `distribution` names Nest's package:
+    `cerulean-nest` after its PyPI rename.
+    """
+    from importlib import metadata
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    from nest.worker import NEST_DISTRIBUTIONS
+
+    # The installed Nest's dependencies, under whichever name it is installed (#370).
+    installed = []
+    for name in NEST_DISTRIBUTIONS:
+        try:
+            installed.append(canonicalize_name(metadata.distribution(name).metadata["Name"]))
+        except metadata.PackageNotFoundError:
+            continue
+    done: set[tuple[str, str]] = set()
+    pending = [(installed[0], "")]
+    while pending:
+        item = pending.pop()
+        if item in done:
+            continue
+        done.add(item)
+        for line in metadata.distribution(item[0]).requires or ():
+            requirement = Requirement(line)
+            if requirement.marker and not requirement.marker.evaluate({"extra": item[1]}):
+                continue
+            dependency = canonicalize_name(requirement.name)
+            pending += [(dependency, e) for e in ("", *requirement.extras)]
+    names = {name for name, _ in done} - {*NEST_DISTRIBUTIONS, *without}
+    lock = 'version = 1\nrequires-python = ">=3.14"\n\n'
+    lock += '[[package]]\nname = "demo"\nversion = "0"\nsource = { virtual = "." }\n\n'
+    lock += (
+        f'[[package]]\nname = "{distribution}"\nversion = "0.1.0a5"\nsource = {{ git = '
+        '"https://github.com/cerulean-works/nest?rev=main#c9e1b0e4f2a1d3c5b7e9f0a2c4d6e8f1a3b5c7d9" }\n'
+    )
+    for name in sorted(names | {"six"}):
+        lock += (
+            f'\n[[package]]\nname = "{name}"\nversion = "0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+        )
+    return lock + extra
+
 
 _COMMON = """\
 import json, os, subprocess, sys, time
@@ -106,6 +211,8 @@ while args and args[0] in ("-o", "-F", "-i", "-p", "-l"):
     args = args[2:]
 if len(args) != 2:
     sys.exit("fake ssh expects exactly one host and one command")
+# The login user (`-l`), whose jobs sacct reports under `User`.
+os.environ["FAKE_HPC_LOGIN_USER"] = dict(options).get("-l", os.environ.get("USER", "nest"))
 host, command = args
 if host != os.environ["FAKE_HPC_HOST"]:
     print(f"ssh: Could not resolve hostname {host}", file=sys.stderr)
@@ -150,41 +257,22 @@ if fault and fault["match"] in command:
 os.execvp("bash", ["bash", "-c", command])
 """,
     "sbatch": """
-args = sys.argv[1:]
-flags = []
-while args and args[0].startswith("--"):
-    flags.append(args.pop(0))
-script, script_args = args[0], args[1:]
 import fcntl
-# Concurrent sbatch calls must each get a distinct job ID, as from Slurm.
-with open(STATE / "next-job-id", "a+") as counter:
-    fcntl.flock(counter, fcntl.LOCK_EX)
-    counter.seek(0)
-    job_id = int(counter.read() or 1000)
-    counter.seek(0)
-    counter.truncate()
-    counter.write(str(job_id + 1))
-log("sbatch", cwd=os.getcwd(), flags=flags, script=script, args=script_args, job_id=job_id)
-hold = STATE / "hold-state"
-options = dict(flag[2:].split("=", 1) for flag in flags if "=" in flag)
-hold_reason = STATE / "hold-reason"
-(STATE / f"job-{job_id}.json").write_text(json.dumps({
-    "partition": options.get("partition", ""),
-    "account": options.get("account", ""),
-    "reason": hold_reason.read_text() if hold_reason.exists() else "None",
-    "gpus": options.get("gpus-per-node", "0"),
-}))
-if hold.exists():
-    state_file(job_id).write_text(hold.read_text())
-elif Path(script).name.startswith("pending"):
-    state_file(job_id).write_text("PENDING")
-else:
+
+
+def run(job_id, info):
+    # Runs the spooled copy of the script, as Slurm runs the copy it took at
+    # submission, never the file at the submitted path.
+    options, spool = info["options"], info["spool"]
     # Command-line options override the script's #SBATCH defaults, as in Slurm.
     gpus = options.get("gpus-per-node")
     if gpus is None:
-        for line in Path(script).read_text().splitlines():
+        for line in Path(spool).read_text().splitlines():
             if line.startswith("#SBATCH --gpus-per-node="):
                 gpus = line.split("=", 1)[1].strip()
+    if gpus:
+        # A typed request (`<gres_type>:<n>`) allocates <n> GPUs of that type.
+        gpus = gpus.rsplit(":", 1)[-1]
     env = {**os.environ, "SLURM_JOB_ID": str(job_id)}
     for name in ("SLURM_GPUS_ON_NODE", "SLURM_JOB_GPUS", "CUDA_VISIBLE_DEVICES"):
         env.pop(name, None)
@@ -209,25 +297,90 @@ else:
                 env.pop(name, None)
             else:
                 env[name] = value
+    state_file(job_id).write_text("RUNNING")
     with open(STATE / f"job-{job_id}.out", "w") as out:
         code = subprocess.run(
-            ["bash", script, *script_args],
+            ["bash", spool, *info["args"]],
             env=env,
             stdout=out,
             stderr=subprocess.STDOUT,
+            cwd=info["cwd"],
         ).returncode
     state_file(job_id).write_text("COMPLETED" if code == 0 else f"FAILED")
     # Slurm's ExitCode: the batch script's status, or the signal that killed it.
     (STATE / f"job-{job_id}.exit").write_text(f"{code}:0" if code >= 0 else f"0:{-code}")
     # Slurm writes the job's output where the script's #SBATCH --output names, from
     # the submission directory.
-    for line in Path(script).read_text().splitlines():
+    for line in Path(spool).read_text().splitlines():
         if line.startswith("#SBATCH --output="):
             name = line.split("=", 1)[1].strip().replace("%j", str(job_id))
-            (Path.cwd() / name).write_bytes((STATE / f"job-{job_id}.out").read_bytes())
+            (Path(info["cwd"]) / name).write_bytes((STATE / f"job-{job_id}.out").read_bytes())
+
+
+args = sys.argv[1:]
+if args and args[0].startswith("--fake-run="):
+    # `FakeHpc.release_job`: a held job starts now.
+    job_id = int(args[0].split("=", 1)[1])
+    run(job_id, meta(job_id))
+    sys.exit(0)
+flags = []
+while args and args[0].startswith("--"):
+    flags.append(args.pop(0))
+script, script_args = args[0], args[1:]
+# Concurrent sbatch calls must each get a distinct job ID, as from Slurm.
+with open(STATE / "next-job-id", "a+") as counter:
+    fcntl.flock(counter, fcntl.LOCK_EX)
+    counter.seek(0)
+    job_id = int(counter.read() or 1000)
+    counter.seek(0)
+    counter.truncate()
+    counter.write(str(job_id + 1))
+log("sbatch", cwd=os.getcwd(), flags=flags, script=script, args=script_args, job_id=job_id)
+hold = STATE / "hold-state"
+options = dict(flag[2:].split("=", 1) for flag in flags if "=" in flag)
+hold_reason = STATE / "hold-reason"
+spool = STATE / f"job-{job_id}.sbatch"
+spool.write_bytes(Path(script).read_bytes())
+info = {
+    "partition": options.get("partition", ""),
+    "account": options.get("account", ""),
+    # Slurm's QoS: the requested one, else the association's default ("normal").
+    "qos": options.get("qos", "normal"),
+    "exclusive": "--exclusive" in flags,
+    "reason": hold_reason.read_text() if hold_reason.exists() else "None",
+    "gpus": options.get("gpus-per-node", "0"),
+    # squeue's %o: the batch script's path.
+    "command": os.path.abspath(script),
+    # sacct's SubmitLine: the command line, words joined by single spaces.
+    "submit_line": " ".join(["sbatch", *flags, script, *script_args]),
+    "comment": options.get("comment", ""),
+    "options": options,
+    "args": script_args,
+    "cwd": os.getcwd(),
+    "spool": str(spool),
+}
+(STATE / f"job-{job_id}.json").write_text(json.dumps(info))
+if hold.exists():
+    state_file(job_id).write_text(hold.read_text())
+elif Path(script).name.startswith("pending"):
+    state_file(job_id).write_text("PENDING")
+else:
+    run(job_id, info)
 print(f"{job_id};fake-cluster" if "--parsable" in flags else f"Submitted batch job {job_id}")
 """,
     "squeue": """
+log("squeue", argv=sys.argv[1:])
+if not any(a.startswith("--jobs=") for a in sys.argv[1:]):
+    if (STATE / "squeue-fails").exists():
+        print("squeue: error: Unable to contact slurm controller", file=sys.stderr)
+        sys.exit(1)
+    # `squeue --user=U --format=%o`: the scripts of every queued or running job.
+    assert any(a.startswith("--user=") for a in sys.argv[1:]), sys.argv
+    assert "--format=%o" in sys.argv[1:], sys.argv
+    for path in sorted(STATE.glob("job-*.state")):
+        if path.read_text() in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING"):
+            print(meta(path.name[4:-6]).get("command", ""))
+    sys.exit(0)
 job_id = job_flag(sys.argv[1:])
 path = state_file(job_id)
 state = path.read_text() if path.exists() else None
@@ -239,8 +392,10 @@ if state in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING"):
         "%T": state,
         "%r": reason,
         "%P": info.get("partition", ""),
-        "%q": "normal",
+        "%q": info.get("qos", "normal"),
         "%a": info.get("account", ""),
+        # Allocated nodes once started; empty while pending, as in Slurm.
+        "%N": "fake-node1" if state != "PENDING" else "",
     }
     print("|".join(fields[field] for field in fmt.split("|")))
 else:
@@ -249,27 +404,115 @@ else:
     sys.exit(1)
 """,
     "sacct": """
-job_id = job_flag(sys.argv[1:])
-path = state_file(job_id)
+log("sacct", argv=sys.argv[1:])
 fmt = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--format=")), "State")
-if path.exists():
+allocations_only = "-X" in sys.argv[1:]
+if not any(a.startswith("--jobs=") for a in sys.argv[1:]):
+    # A search by user and window (`--user=U --starttime=S --endtime=E`): every job
+    # of U submitted in the window, including the records FakeHpc.add_accounting_record
+    # wrote, in job ID order.
+    import datetime
+    if (STATE / "sacct-search-fails").exists():
+        print("sacct: error: Problem talking to the database", file=sys.stderr)
+        sys.exit(1)
+    flags = dict(a[2:].split("=", 1) for a in sys.argv[1:] if a.startswith("--") and "=" in a)
+    login = os.environ.get("FAKE_HPC_LOGIN_USER", os.environ.get("USER", "nest"))
+    bounds = [
+        datetime.datetime.fromisoformat(flags[name]).replace(tzinfo=datetime.UTC)
+        for name in ("starttime", "endtime")
+    ]
+    rows = []
+    for path in STATE.glob("job-*.json"):
+        job_id = path.name[4:-5]
+        if not job_id.isdigit() or (STATE / f"job-{job_id}.sacct-hidden").exists():
+            continue
+        info = json.loads(path.read_text())
+        stamp = info.get("submit") or datetime.datetime.fromtimestamp(
+            path.stat().st_mtime, datetime.UTC
+        ).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%S")
+        submitted = datetime.datetime.fromisoformat(stamp).replace(tzinfo=datetime.UTC)
+        user = info.get("user", login)
+        if user != flags["user"] or not bounds[0] <= submitted <= bounds[1]:
+            continue
+        state = state_file(job_id).read_text() if state_file(job_id).exists() else "COMPLETED"
+        fields = {
+            "JobIDRaw": job_id,
+            "Submit": stamp,
+            "Account": info.get("account", ""),
+            "User": user,
+            "State": state,
+            "Comment": info.get("comment", ""),
+            "SubmitLine": info.get("submit_line", ""),
+        }
+        rows.append((int(job_id), "|".join(fields[field] for field in fmt.split(","))))
+    for _, row in sorted(rows):
+        print(row)
+    sys.exit(0)
+for job_id in job_flag(sys.argv[1:]).split(","):
+    path = state_file(job_id)
+    # A job slurmdbd has not recorded yet (FakeHpc.hide_accounting) is absent.
+    if not path.exists() or (STATE / f"job-{job_id}.sacct-hidden").exists():
+        continue
     info = meta(job_id)
     state = path.read_text()
     exit_file = STATE / f"job-{job_id}.exit"
+    final = state not in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING")
+    import datetime
+    meta_path = STATE / f"job-{job_id}.json"
+    stamp = (meta_path if meta_path.exists() else path).stat().st_mtime
+    submitted = datetime.datetime.fromtimestamp(stamp, datetime.UTC).replace(microsecond=0)
+    started, ran = datetime.timedelta(seconds=5), datetime.timedelta(seconds=1)
     fields = {
         "JobID": job_id,
+        "JobIDRaw": job_id,
         "State": state,
         "ExitCode": (
             exit_file.read_text() if exit_file.exists()
             else "0:0" if state == "COMPLETED" else "1:0"
         ),
+        # In UTC, from when sbatch recorded the job, so the record falls in the
+        # attempt's own submission window.
+        "Submit": submitted.strftime("%Y-%m-%dT%H:%M:%S"),
+        "Start": (submitted + started).strftime("%Y-%m-%dT%H:%M:%S")
+        if state != "PENDING" else "Unknown",
+        "End": (submitted + started + ran).strftime("%Y-%m-%dT%H:%M:%S")
+        if final else "Unknown",
         "Elapsed": "00:00:01",
+        "ElapsedRaw": "1",
         "Account": info.get("account", ""),
-        "User": os.environ.get("USER", "nest"),
+        "User": os.environ.get("FAKE_HPC_LOGIN_USER", os.environ.get("USER", "nest")),
         "NodeList": "fake-node1",
-        "AllocTRES": f"cpu=1,gres/gpu={info.get('gpus', '0')},node=1",
+        "AllocTRES": f"cpu=1,gres/gpu={info.get('gpus', '0')},mem=1G,node=1",
+        "TotalCPU": "00:00.500",
+        "MaxRSS": "",
+        "Partition": info.get("partition", ""),
+        "QOS": info.get("qos", "normal"),
     }
+    requeued = STATE / f"job-{job_id}.requeued"
+    if requeued.exists():
+        # An earlier run Slurm requeued (FakeHpc.requeue): its own record, ended
+        # when the final run's Submit was set.
+        earlier_state, seconds = requeued.read_text().split()
+        ran_for = datetime.timedelta(seconds=int(seconds))
+        earlier = {
+            **fields,
+            "State": earlier_state,
+            "ExitCode": "0:0",
+            "Start": (submitted + started).strftime("%Y-%m-%dT%H:%M:%S"),
+            "End": (submitted + ran_for).strftime("%Y-%m-%dT%H:%M:%S"),
+            "NodeList": "fake-node2",
+        }
+        print("|".join(earlier[field] for field in fmt.split(",")))
+        resubmitted = submitted + ran_for
+        fields["Submit"] = resubmitted.strftime("%Y-%m-%dT%H:%M:%S")
+        fields["Start"] = (resubmitted + started).strftime("%Y-%m-%dT%H:%M:%S")
+        if final:
+            fields["End"] = (resubmitted + started + ran).strftime("%Y-%m-%dT%H:%M:%S")
     print("|".join(fields[field] for field in fmt.split(",")))
+    if not allocations_only:
+        step = {**fields, "JobID": f"{job_id}.batch", "JobIDRaw": f"{job_id}.batch",
+                "MaxRSS": "2048K", "AllocTRES": "cpu=1,mem=1G,node=1"}
+        print("|".join(step[field] for field in fmt.split(",")))
 """,
     "scancel": """
 job_id = sys.argv[1]
@@ -380,6 +623,12 @@ if args[:2] == ["show", "hostnames"]:
     else:
         print("\\n".join(args[2].split(",")))
     sys.exit(0)
+if args == ["show", "partition", "--oneliner"]:
+    path = STATE / "scontrol-partitions.txt"
+    if not path.exists():
+        sys.exit("slurm_load_partitions error: Unable to contact slurm controller")
+    print(path.read_text(), end="")
+    sys.exit(0)
 if args[:3] != ["show", "job", "--oneliner"]:
     sys.exit("fake scontrol supports only show job --oneliner")
 job_id = args[3]
@@ -393,6 +642,14 @@ print(
     f"Partition={info.get('partition')} Account={info.get('account')} "
     f"ReqTRES=cpu=1,node=1,gres/gpu={info.get('gpus')}"
 )
+""",
+    "sinfo": """
+args = sys.argv[1:]
+log("sinfo", argv=args)
+path = STATE / "sinfo.txt"
+if not path.exists():
+    sys.exit("slurm_load_partitions: Unable to contact slurm controller")
+print(path.read_text(), end="")
 """,
     "apptainer": """
 args = sys.argv[1:]
@@ -471,7 +728,15 @@ os.execvpe(command[0], command, env)
 """,
     "uv": """
 args = sys.argv[1:]
-ENV_KEYS = ("HOME", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "SSH_AUTH_SOCK")
+ENV_KEYS = (
+    "HOME",
+    "UV_CACHE_DIR",
+    "UV_LINK_MODE",
+    "UV_PYTHON_INSTALL_DIR",
+    "UV_PYTHON_PREFERENCE",
+    "UV_PYTHON_DOWNLOADS",
+    "SSH_AUTH_SOCK",
+)
 env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith("GIT_")}
 log("uv", argv=args, cwd=os.getcwd(), env=env)
 if "--frozen" not in args:
@@ -483,22 +748,76 @@ if args[0] == "sync":
     for name in ("pyproject.toml", "uv.lock"):
         if not Path(name).is_file():
             sys.exit(f"missing {name}")
+    import re
+
+    # Like uv, clone each Git package it installs with git, and fail without one.
+    skipped = {args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--no-install-package"}
+    locked = {}
+    for block in Path("uv.lock").read_text().split("[[package]]")[1:]:
+        name = re.search(r'^name = "([^"]+)"', block, re.M)
+        if name:
+            locked[name.group(1)] = re.search(r"^source = \\{ git = ", block, re.M) is not None
+    if any(git for name, git in locked.items() if name not in skipped):
+        if subprocess.run(["git", "--version"], capture_output=True).returncode != 0:
+            sys.exit("error: Git executable not found. Ensure that Git is installed and available.")
     target = os.environ["UV_PROJECT_ENVIRONMENT"]
     subprocess.run(
         [os.environ["FAKE_HPC_PYTHON"], "-m", "venv", "--without-pip", target], check=True
     )
+    # Each locked package uv would install, if the test interpreter has it: its
+    # files, linked into the venv. A package the lock lacks is not there.
+    from importlib import metadata
+    [site] = Path(target).glob("lib/python*/site-packages")
+    for name in sorted(set(locked) - skipped):
+        try:
+            dist = metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            continue
+        for top in sorted({f.parts[0] for f in dist.files or () if f.parts[0] != ".."}):
+            source = Path(dist.locate_file(top))
+            if source.exists() and not (site / top).exists() and not top.endswith(".pth"):
+                (site / top).symlink_to(source)
+    # One installed file, put in the venv from the cache as the link mode says.
+    cached = Path(os.environ["UV_CACHE_DIR"]) / "fake_package.py"
+    if not cached.exists():
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        # Large enough to show in the size line, which counts in tenths of a MiB.
+        cached.write_text("VALUE = 1\\n" + "#" * (1 << 20))
+    installed = Path(target) / "lib" / cached.name
+    if os.environ["UV_LINK_MODE"] == "hardlink":
+        os.link(cached, installed)
+    else:
+        installed.write_bytes(cached.read_bytes())
     sys.exit(0)
 sys.exit(f"unsupported uv command {args[0]}")
 """,
     "flock": """
 import fcntl
-# `flock -x FD` and `flock -u FD` act on the descriptor inherited from the calling
-# shell, as util-linux flock(1) does: the lock stays held after this process exits,
-# until the shell unlocks or closes the descriptor.
+# `flock -x FD`, `flock -s FD` and `flock -u FD` act on the descriptor inherited from
+# the calling shell, as util-linux flock(1) does: the lock stays held after this
+# process exits, until the shell unlocks or closes the descriptor.
+# `-w SECONDS` gives up with status 1 after that long, as flock(1) does.
 args = sys.argv[1:]
-if len(args) != 2 or args[0] not in ("-x", "-u") or not args[1].isdigit():
-    sys.exit(f"fake flock supports only -x FD and -u FD, got {args}")
-fcntl.flock(int(args[1]), fcntl.LOCK_EX if args[0] == "-x" else fcntl.LOCK_UN)
+modes = {"-x": fcntl.LOCK_EX, "-s": fcntl.LOCK_SH, "-u": fcntl.LOCK_UN}
+wait = None
+if len(args) == 4 and args[1] == "-w":
+    wait = float(args[2])
+    args = [args[0], args[3]]
+if len(args) != 2 or args[0] not in modes or not args[1].isdigit():
+    sys.exit(f"fake flock supports only -x, -s and -u [-w N] with an FD, got {sys.argv[1:]}")
+log("flock", mode=args[0], wait=wait)
+if wait is None:
+    fcntl.flock(int(args[1]), modes[args[0]])
+else:
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(int(args[1]), modes[args[0]] | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                sys.exit(1)
+            time.sleep(0.05)
 """,
 }
 
@@ -614,7 +933,7 @@ class FakeHpc:
 
     host = "fake-hpc"
 
-    def __init__(self, root: Path, *, nvidia_driver: bool = True):
+    def __init__(self, root: Path, *, nvidia_driver: bool = True, project_checkout: bool = True):
         """
         Args:
             root (`Path`): Empty directory to build the fake login node in.
@@ -633,9 +952,13 @@ class FakeHpc:
         # The deployed Apptainer image that the backend and batch scripts expect.
         self.image = self.base / "images" / "uv-python314.sif"
         self.image.write_bytes(b"fake apptainer image")
-        # The deployed project contains the worker scripts.
-        (self.base / "project").mkdir()
-        shutil.copytree(REPOSITORY / "scripts", self.base / "project" / "scripts")
+        # A legacy Nest checkout, which Controllers without a worker bundle use.
+        if project_checkout:
+            (self.base / "project").mkdir()
+            shutil.copytree(REPOSITORY / "scripts", self.base / "project" / "scripts")
+        # The worker bundle `controller_settings` gives the Controller.
+        self.bundle = build_worker_bundle(root / "bundle")
+        self.legacy = False
 
         self.nvidia_libs = root / "nvidia"
         self.rdma_libs = root / "rdma"
@@ -651,14 +974,42 @@ class FakeHpc:
                 f"#!{sys.executable}\n" + _COMMON + textwrap.dedent(body), encoding="utf-8"
             )
             path.chmod(0o755)
+        # The runtime image's interpreter, which a bundle job runs: the test interpreter.
+        # It logs as `python`, with the Python variables a job sets.
+        python = self.bin / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        python.write_text(
+            f"#!{sys.executable}\n"
+            + _COMMON
+            + textwrap.dedent(
+                """
+                args = sys.argv[1:]
+                env = {k: v for k, v in os.environ.items() if k.startswith("PYTHON")}
+                log("python", argv=args, cwd=os.getcwd(), env=env)
+                python = os.environ["FAKE_HPC_PYTHON"]
+                os.execv(python, [python, *args])
+                """
+            ),
+            encoding="utf-8",
+        )
+        python.chmod(0o755)
+
+    @property
+    def bundle_id(self) -> str:
+        """The ID of the worker bundle `controller_settings` gives the Controller."""
+        return hashlib.sha256((self.bundle / "SHA256SUMS").read_bytes()).hexdigest()
+
+    def use_legacy_checkout(self) -> None:
+        """Makes `controller_settings` set no worker bundle: jobs run `project/`."""
+        self.legacy = True
 
     def controller_settings(self) -> dict[str, str]:
         """Returns Controller environment variables for this fake cluster."""
-        return {
+        settings = {
             "NEST_EXECUTOR": "slurm",
             "NEST_SLURM_HOST": self.host,
             "NEST_SLURM_ACCOUNT": "test-account",
             "NEST_SLURM_WORKDIR": str(self.base),
+            "NEST_WORKER_BUNDLE": str(self.bundle),
             "NEST_LOG_LEVEL": "INFO",
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "FAKE_HPC_HOST": self.host,
@@ -667,6 +1018,10 @@ class FakeHpc:
             "FAKE_HPC_NVIDIA_LIBS": str(self.nvidia_libs),
             "FAKE_HPC_RDMA_LIBS": str(self.rdma_libs),
         }
+        if self.legacy:
+            # Empty, not absent: the Controller image sets its own bundle.
+            settings["NEST_WORKER_BUNDLE"] = ""
+        return settings
 
     def fabric(
         self,
@@ -801,6 +1156,32 @@ class FakeHpc:
         if reason is not None:
             (self.state / "hold-reason").write_text(reason)
 
+    def partitions(self, sinfo: str | None, scontrol: str | None) -> None:
+        """
+        Sets what `sinfo` and `scontrol show partition --oneliner` print, for
+        automatic placement's discovery; `None` makes that command fail, as when
+        the Slurm controller is unreachable.
+        """
+        for name, text in (("sinfo.txt", sinfo), ("scontrol-partitions.txt", scontrol)):
+            path = self.state / name
+            if text is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(text)
+
+    def release_job(self, job_id: int) -> None:
+        """Starts a held job now and runs it to its end, from its spooled script."""
+        subprocess.run(
+            [str(self.bin / "sbatch"), f"--fake-run={job_id}"],
+            env={**os.environ, **self.controller_settings()},
+            check=True,
+        )
+
+    def fail_squeue(self) -> None:
+        """Makes `squeue --user` (the queue listing) fail, as when the Slurm
+        controller is unreachable; per-job queries still answer."""
+        (self.state / "squeue-fails").write_text("")
+
     def kill_rank(self, rank: int) -> None:
         """
         Makes `srun` run rank `rank` as a process that dies (status 137) without
@@ -815,6 +1196,55 @@ class FakeHpc:
     def set_job_state(self, job_id: int, state: str) -> None:
         """Records a job's state, as if Slurm had moved it (for example to `COMPLETED`)."""
         (self.state / f"job-{job_id}.state").write_text(state)
+
+    def requeue(self, job_id: int, after_seconds: int = 3600, state: str = "REQUEUED") -> None:
+        """Makes `sacct` report the job as requeued once: an earlier run in `state`
+        (`REQUEUED`, or `PREEMPTED` / `NODE_FAIL` as Slurm logs a requeue after a
+        preemption or node failure) that ended `after_seconds` after submission,
+        and the final run with a new `Submit` at that moment, as slurmdbd records
+        it."""
+        (self.state / f"job-{job_id}.requeued").write_text(f"{state} {after_seconds}")
+
+    def add_accounting_record(
+        self,
+        job_id: int,
+        submit_line: str,
+        *,
+        submitted: str,
+        account: str = "proj",
+        user: str = "nestop",
+        comment: str = "",
+        state: str = "FAILED",
+    ) -> None:
+        """
+        Adds a job that only Slurm accounting knows, as a `sacct` search reports
+        it: submitted at `submitted` (`%Y-%m-%dT%H:%M:%S`, UTC) with that
+        `SubmitLine`. It is never run and `squeue` does not list it.
+        """
+        (self.state / f"job-{job_id}.state").write_text(state)
+        (self.state / f"job-{job_id}.json").write_text(
+            json.dumps(
+                {
+                    "account": account,
+                    "user": user,
+                    "comment": comment,
+                    "submit_line": submit_line,
+                    "submit": submitted,
+                }
+            )
+        )
+
+    def fail_sacct_search(self) -> None:
+        """Makes a `sacct` search by user and window fail, as when slurmdbd is down."""
+        (self.state / "sacct-search-fails").write_text("")
+
+    def hide_accounting(self, job_id: int, hidden: bool = True) -> None:
+        """Makes `sacct` omit a job, as while slurmdbd has not recorded it yet."""
+        marker = self.state / f"job-{job_id}.sacct-hidden"
+        if hidden:
+            marker.write_text("")
+        else:
+            marker.unlink(missing_ok=True)
 
     def set_exit_code(self, job_id: int, exit_code: str) -> None:
         """Records the `ExitCode` `sacct` reports for a job, such as `"0:15"`."""
@@ -838,6 +1268,11 @@ class FakeHpc:
             return []
         records = [json.loads(line) for line in log.read_text().splitlines()]
         return [record for record in records if record["tool"] == tool]
+
+    def request_ssh_calls(self) -> list[dict]:
+        """SSH calls other than worker bundle staging, which a Controller starts on
+        its own at startup (see `nest.controller.stage_worker_bundle`)."""
+        return [c for c in self.calls("ssh") if "nest-bundle:" not in c["argv"][-1]]
 
     def job_output(self, job_id: int) -> str:
         """Returns the captured stdout and stderr of a batch job."""

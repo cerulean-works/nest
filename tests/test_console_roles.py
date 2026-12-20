@@ -51,13 +51,13 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
 
     def history(self) -> list[str]:
         table = self.page.get_by_role("table", name="Service role history")
-        return [r.inner_text() for r in table.locator("tbody tr").all()]
+        return [r.inner_text() for r in table.locator("[data-keyrow]").all()]
 
     def test_admin_grants_and_removes_another_admin_with_confirmation(self):
         me = self.admin_signs_in()
         self.open_person("builder", "Bob Builder")
         self.assertEqual(self.service_role(), "None (a regular user)")
-        self.page.get_by_text("No service role changes recorded.").wait_for()
+        self.page.get_by_text("No service role changes recorded").wait_for()
 
         # Cancelling changes nothing.
         self.page.get_by_role("button", name="Make administrator").click()
@@ -102,8 +102,10 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
         # The directory shows it too.
         self.nav.get_by_role("link", name="Users").click()
         self.page.get_by_label("Find a person").fill("builder")
-        row = self.page.get_by_role("table", name="Users matching builder").locator(
-            "tr", has=self.page.get_by_role("link", name="Bob Builder")
+        row = (
+            self.page.get_by_role("table", name="Users matching builder")
+            .get_by_role("row")
+            .filter(has=self.page.get_by_role("link", name="Bob Builder"))
         )
         row.get_by_text("Platform admin").wait_for()
         row.get_by_role("link", name="Bob Builder").click()

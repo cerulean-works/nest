@@ -156,7 +156,9 @@ def test_remote_user_error_preserves_error_and_logs_traceback(controller, caplog
     with pytest.raises(RemoteExecutionError, match="worker failure marker") as error:
         execute_remote(fail, Resources(), None)
     assert error.value.remote_type == "builtins.ValueError"
-    assert "raise ValueError" in error.value.remote_traceback
+    # The call carries only the file's name, never the caller's path (#327).
+    assert 'File "test_logging.py", line ' in error.value.remote_traceback
+    assert ", in fail\n" in error.value.remote_traceback
     assert "Remote execution failed elapsed_ms=" in caplog.text
     output = capfd.readouterr().err
     assert "User function failed" in output
@@ -260,7 +262,9 @@ def test_slurm_forwards_context_without_payload_in_logs(backend, monkeypatch, ca
     monkeypatch.setattr(
         backend,
         "stage_payload",
-        lambda payload, execution_id=None, attempt=None: "/nest/jobs/" + "e" * 32,
+        lambda payload, execution_id=None, attempt=None, python_version=None: (
+            "/nest/jobs/" + "e" * 32
+        ),
     )
 
     def submit(**kwargs):
@@ -310,7 +314,7 @@ def test_environment_cache_logging_omits_dependency_contents(
         return SimpleNamespace(returncode=0, stdout=b"")
 
     monkeypatch.setattr("nest.backends.transport.subprocess.run", upload)
-    monkeypatch.setattr(backend, "environment_ready", lambda _: True)
+    monkeypatch.setattr(backend, "environment_ready", lambda _env_dir, **_: True)
     monkeypatch.setattr(
         backend,
         "build_environment",

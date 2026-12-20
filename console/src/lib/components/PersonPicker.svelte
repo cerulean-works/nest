@@ -1,11 +1,17 @@
 <script lang="ts">
-	import SearchIcon from '@lucide/svelte/icons/search';
-	import XIcon from '@lucide/svelte/icons/x';
+	import {
+		Avatar,
+		Button,
+		CopyBlock,
+		FormError,
+		hint,
+		Icon,
+		Input,
+		Label
+	} from '@cerulean-works/ui';
 	import { get, q } from '#lib/api.ts';
 	import { describe } from '#lib/messages.ts';
 	import type { DirectoryUser } from '#lib/types.ts';
-	import Avatar from './Avatar.svelte';
-	import CopyButton from './CopyButton.svelte';
 
 	interface Props {
 		/** The person chosen; null until one is. */
@@ -93,35 +99,39 @@
 	const name = (u: DirectoryUser) => u.display_name || u.email || 'Unnamed user';
 </script>
 
+<!-- The shared Picker filters a list it already holds; this one asks the server as you type, so
+     it stays here, drawn with the library's field, avatar and menu surface. -->
 <div class="grid gap-1.5">
-	<label for={id} class="text-[13px] font-medium">{label}</label>
+	<Label for={id}>{label}</Label>
 	{#if value}
 		<!-- The choice, as a person rather than an ID. -->
-		<div class="flex items-center gap-2.5 rounded-md border border-input px-2.5 py-2">
-			<Avatar name={name(value)} />
-			<div class="min-w-0 flex-1 text-[13px] leading-tight">
-				<p class="truncate font-medium">{name(value)}</p>
+		<div class="flex h-8 items-center gap-2 rounded-md border border-input pr-1 pl-2.5 text-body">
+			<Avatar name={name(value)} decorative />
+			<p class="min-w-0 flex-1 truncate">
+				<span class="font-medium">{name(value)}</span>
 				{#if value.email && value.display_name}
-					<p class="truncate text-muted-foreground">{value.email}</p>
+					<span class="text-muted-foreground"> · {value.email}</span>
 				{/if}
-			</div>
-			<button
-				type="button"
+			</p>
+			<Button
 				{id}
-				class="grid size-6 place-items-center rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+				variant="ghost"
+				size="icon-xs"
+				icon="x"
+				class="text-muted-foreground"
 				aria-label="Choose someone else"
+				{@attach hint('Choose someone else')}
 				onclick={() => (value = null)}
-			>
-				<XIcon class="size-3.5" />
-			</button>
+			/>
 		</div>
 	{:else}
 		<div class="relative">
-			<SearchIcon
-				class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
-				aria-hidden="true"
+			<Icon
+				name="search"
+				size="sm"
+				class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
 			/>
-			<input
+			<Input
 				{id}
 				type="search"
 				role="combobox"
@@ -132,7 +142,7 @@
 				autocomplete="off"
 				spellcheck="false"
 				placeholder="Start typing a name or email, e.g. ada@example.org"
-				class="h-8 w-full rounded-md border border-input bg-transparent pr-2.5 pl-8 text-[13px] outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+				class="pl-8"
 				bind:value={text}
 				oninput={search}
 				{onkeydown}
@@ -144,7 +154,7 @@
 					id="{id}-list"
 					role="listbox"
 					aria-label="People matching “{searched}”"
-					class="absolute inset-x-0 top-full z-20 mt-1 max-h-64 overflow-y-auto rounded-md border bg-popover p-1 shadow-md"
+					class="absolute inset-x-0 top-full z-20 mt-1 max-h-64 overflow-y-auto rounded-lg bg-popover p-1 shadow-popover"
 				>
 					{#each found as user, i (user.id)}
 						<li
@@ -152,8 +162,8 @@
 							role="option"
 							aria-selected={i === active}
 							class={[
-								'flex cursor-default items-center gap-2.5 rounded-sm px-2 py-1.5 text-[13px]',
-								i === active && 'bg-accent'
+								'flex h-8 cursor-default items-center gap-2 rounded-sm px-2 text-body',
+								i === active && 'bg-foreground/7'
 							]}
 							onmousedown={(e) => {
 								e.preventDefault();
@@ -161,7 +171,7 @@
 							}}
 							onmousemove={() => (active = i)}
 						>
-							<Avatar name={name(user)} />
+							<Avatar name={name(user)} decorative />
 							<span class="min-w-0 flex-1 truncate">
 								<span class="font-medium">{name(user)}</span>
 								{#if user.email && user.display_name}
@@ -173,30 +183,24 @@
 				</ul>
 			{/if}
 		</div>
-		<p id="{id}-hint" class="text-xs text-muted-foreground">
+		<p id="{id}-hint" class="text-small text-muted-foreground">
 			Search the people who have signed in to Nest. No user ID needed.
 		</p>
 		{#if more}
-			<p class="text-xs text-muted-foreground" role="status">
+			<p class="text-small text-muted-foreground" role="status">
 				More people match “{searched}” than are listed. Type more of their name or email.
 			</p>
 		{/if}
 		{#if error}
-			<p class="text-[13px] text-destructive" role="alert">{error}</p>
+			<FormError {error} />
 		{:else if searched && !found.length}
 			<!-- Nobody yet: what to do about it, not a dead end. -->
-			<div
-				class="rounded-md border border-divider bg-muted/50 px-3 py-2.5 text-[13px]"
-				role="status"
-			>
+			<div class="grid gap-1.5 text-body" role="status">
 				<p>
 					Nobody matching “{searched}” has signed in to Nest yet. People appear here after their
 					first sign-in. Send them this link, then search again:
 				</p>
-				<div class="mt-1.5 flex items-center gap-1">
-					<code class="min-w-0 truncate font-mono text-[12.5px]">{signIn}</code>
-					<CopyButton text={signIn} label="Copy sign-in link" />
-				</div>
+				<CopyBlock text={signIn} label="Copy sign-in link" />
 			</div>
 		{/if}
 	{/if}

@@ -9,5 +9,14 @@
 !src/**
 !docker/
 !docker/controller-entrypoint.sh
+!docker/build-revision.sh
+# Only what docker/build-revision.sh reads to name the image's commit.
+!.git/HEAD
+!.git/packed-refs
+!.git/refs/
+!.git/refs/**
+!scripts/build-worker-bundle.sh
+!scripts/worker.sbatch
+!scripts/environment-smoke.sbatch
 **/__pycache__/
 **/*.pyc

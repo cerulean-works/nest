@@ -28,7 +28,7 @@ import pytest
 import test_detached as detached
 import test_multinode as multinode
 import test_registry_admission as registry
-from fake_hpc import FakeHpc
+from fake_hpc import FakeHpc, nest_git_lock
 from test_controller import controller_at_free_port
 
 import nest
@@ -51,7 +51,6 @@ from nest.source import (
     verify,
 )
 
-WORKER_SCRIPT = "project/scripts/worker.sbatch"
 _SEND = multinode._SEND
 # The scripted Controller of the capability tests.
 scripted_controller = multinode.stub_controller
@@ -656,14 +655,486 @@ def test_the_request_carries_the_source_unless_disabled(tmp_path, load):
     _write(root / "uv.lock", "version = 1\n")
     module = load(_write(root / "job.py", "def f():\n    return 1\n"))
     request = client.build_request(module.f, Resources(), None, (), {})
-    assert request.HasField("source") and not request.HasField("environment")
+    assert request.HasField("source") and request.HasField("environment")
     assert "helpers.py" in _members(request.source.archive)
     verify(request.source.archive, request.source.digest, request.source.python_paths)
     with client.source_setting(False):
         assert not client.build_request(module.f, Resources(), None, (), {}).HasField("source")
-    # `project=` still sends only dependency metadata, and leaves the source to discovery.
+    # The deprecated `project=` naming the source root sends the same request.
     both = client.build_request(module.f, Resources(), root, (), {})
-    assert both.HasField("environment") and both.HasField("source")
+    assert both.environment == request.environment and both.HasField("source")
+
+
+# Dependency files from the source root (#354)
+
+_LOCK = 'version = 1\nrequires-python = ">=3.14"\n'
+
+
+@pytest.fixture
+def hints(monkeypatch):
+    """Forgets which roots were already hinted about, so each test sees its own hint."""
+    monkeypatch.setattr(client, "_hinted_unlocked", set())
+
+
+def test_the_source_root_lock_builds_the_environment(tmp_path, load):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    module = load(_write(root / "pkg" / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.environment.pyproject_toml == (root / "pyproject.toml").read_bytes()
+    assert request.environment.uv_lock == (root / "uv.lock").read_bytes()
+    assert request.HasField("source")
+
+
+_WORKSPACE_LOCK = """\
+version = 1
+requires-python = ">=3.14"
+
+[manifest]
+members = ["a", "ws"]
+
+[[package]]
+name = "a"
+version = "0"
+source = { editable = "packages/a" }
+
+[[package]]
+name = "ws"
+version = "0"
+source = { virtual = "." }
+dependencies = [{ name = "a" }]
+"""
+
+
+@pytest.mark.parametrize(
+    "lock, local",
+    [
+        (_WORKSPACE_LOCK, "packages/a"),
+        (
+            _WORKSPACE_LOCK.replace('editable = "packages/a"', 'directory = "../libs/a"'),
+            "../libs/a",
+        ),
+    ],
+)
+def test_a_lock_with_local_packages_builds_no_environment(
+    tmp_path, load, hints, capsys, lock, local
+):
+    workspace = _project(tmp_path / "ws", {"uv.lock": lock})
+    (workspace / "pyproject.toml").write_text(
+        '[project]\nname = "ws"\nversion = "0"\n\n[tool.uv.workspace]\nmembers = ["packages/*"]\n'
+    )
+    member = _project(workspace / "packages" / "a")
+    module = load(_write(member / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    # The whole workspace is sent as source, but no environment the Controller
+    # could not build from the two files alone.
+    assert request.HasField("source") and not request.HasField("environment")
+    assert "packages/a/job.py" in _members(request.source.archive)
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and f"({local})" in err
+    if local.startswith(".."):
+        # Outside the source root: not sent, and the hint is as before.
+        assert f"installs local packages ({local}), such as uv workspace members" in err
+        assert "Its source is still sent." in err
+    else:
+        assert "workspace members or path/directory dependencies" in err
+        assert "import from the shipped source but are not installed" in err
+
+
+def test_project_with_local_packages_sends_the_snapshot_and_says_why(
+    tmp_path, load, capsys, monkeypatch
+):
+    workspace = _project(tmp_path / "ws", {"uv.lock": _WORKSPACE_LOCK})
+    (workspace / "pyproject.toml").write_text(
+        '[project]\nname = "ws"\nversion = "0"\n\n[tool.uv.workspace]\nmembers = ["packages/*"]\n'
+    )
+    member = _project(workspace / "packages" / "a")
+    module = load(_write(member / "job.py", "def f():\n    return 1\n"))
+    packaged = client._source_package
+
+    def package_then_edit(found):
+        result = packaged(found)
+        # Edited on disk after packaging: the snapshot is what is sent.
+        (workspace / "uv.lock").write_text(_WORKSPACE_LOCK + "# edited\n")
+        (workspace / "pyproject.toml").write_text("# edited\n")
+        return result
+
+    monkeypatch.setattr(client, "_source_package", package_then_edit)
+    request = client.build_request(module.f, Resources(), workspace, (), {})
+    with tarfile.open(fileobj=io.BytesIO(request.source.archive), mode="r:gz") as tar:
+        for name, sent in (
+            ("uv.lock", request.environment.uv_lock),
+            ("pyproject.toml", request.environment.pyproject_toml),
+        ):
+            handle = tar.extractfile(name)
+            assert handle is not None and handle.read() == sent
+    err = capsys.readouterr().err
+    assert "installs local packages (packages/a)" in err and "leaves one out" not in err
+
+
+@pytest.mark.parametrize("lock", ["package = 1\n", "[[package]]\nsource = 1\n", "\\xff"])
+def test_a_malformed_lock_names_no_local_packages(lock):
+    assert source.local_packages(lock.encode()) == []
+
+
+def test_only_the_root_as_a_local_source_still_builds(tmp_path, load):
+    lock = _LOCK + '\n[[package]]\nname = "demo"\nversion = "0"\nsource = { editable = "." }\n'
+    root = _project(tmp_path / "proj", {"uv.lock": lock})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.environment.uv_lock == lock.encode()
+
+
+# Local packages import from the shipped source (#366)
+
+GREET = 'def greet():\n    return "hello from mylib"\n'
+
+
+def _local_package_project(root: Path, shape: str, layout: str) -> tuple[Path, str]:
+    """
+    A source root whose `uv.lock` installs `mylib` from inside it, as a uv workspace
+    member (`editable = "libs/mylib"`) or a path dependency (`directory = "mylib"`),
+    with a src or flat layout. Returns the root and `mylib`'s expected import root.
+    """
+    if shape == "workspace":
+        directory, kind = "libs/mylib", "editable"
+        config = '\n[tool.uv.workspace]\nmembers = ["libs/*"]\n'
+    else:
+        directory, kind = "mylib", "directory"
+        config = '\n[tool.uv.sources]\nmylib = { path = "./mylib" }\n'
+    module = "src/mylib" if layout == "src" else "mylib"
+    lock = (
+        _LOCK
+        + f'\n[[package]]\nname = "mylib"\nversion = "0"\nsource = {{ {kind} = "{directory}" }}\n'
+        + '\n[[package]]\nname = "demo"\nversion = "0"\nsource = { virtual = "." }\n'
+    )
+    _project(
+        root,
+        {
+            "uv.lock": lock,
+            f"{directory}/pyproject.toml": '[project]\nname = "mylib"\nversion = "0"\n',
+            f"{directory}/{module}/__init__.py": GREET,
+        },
+    )
+    with (root / "pyproject.toml").open("a") as handle:
+        handle.write(config)
+    return root, f"{directory}/src" if layout == "src" else directory
+
+
+JOB = "def f():\n    import mylib\n\n    return mylib.greet()\n"
+
+
+@pytest.mark.parametrize("layout", ["src", "flat"])
+@pytest.mark.parametrize("shape", ["workspace", "path"])
+def test_local_packages_import_roots_come_before_the_root(
+    tmp_path, load, hints, capsys, shape, layout
+):
+    root, expected = _local_package_project(tmp_path / "proj", shape, layout)
+    module = load(_write(root / "job.py", JOB))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert list(request.source.python_paths) == [expected, "."]
+    assert not request.HasField("environment")
+    err = capsys.readouterr().err
+    assert "local packages (workspace members or path/directory dependencies)" in err
+    assert "import from the shipped source but are not installed" in err
+    assert "no entry points, no compiled extensions" in err
+
+
+@pytest.mark.parametrize("layout", ["src", "flat"])
+def test_a_locally_imported_package_still_comes_first(tmp_path, layout):
+    # Case 2 of #366: the client imported mylib, so discovery already lists its root.
+    root, expected = _local_package_project(tmp_path / "proj", "workspace", layout)
+    packaged = package(SourceRoot(root, (".", expected)))
+    assert packaged.python_paths == (expected, ".")
+    assert package(SourceRoot(root, (".",))).python_paths == packaged.python_paths
+
+
+def test_an_in_root_virtual_member_is_not_called_unsent(tmp_path, load, hints, capsys):
+    root, _ = _local_package_project(tmp_path / "proj", "workspace", "src")
+    with (root / "uv.lock").open("a") as handle:
+        handle.write(
+            '\n[[package]]\nname = "tools"\nversion = "0"\nsource = { virtual = "libs/tools" }\n'
+            '\n[[package]]\nname = "far"\nversion = "0"\nsource = { directory = "../far" }\n'
+        )
+    _write(root / "libs/tools/pyproject.toml", '[project]\nname = "tools"\nversion = "0"\n')
+    module = load(_write(root / "job.py", JOB))
+    client.build_request(module.f, Resources(), None, (), {})
+    err = capsys.readouterr().err
+    assert "dependencies) (libs/mylib), which" in err
+    assert "Local packages (../far) are not sent" in err
+    assert "libs/tools" not in err
+
+
+def test_the_request_names_no_absolute_path(tmp_path, load, hints):
+    root, _ = _local_package_project(tmp_path / "proj", "path", "src")
+    module = load(_write(root / "job.py", JOB))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert all(not p.startswith("/") and ".." not in p for p in request.source.python_paths)
+    serialized = request.SerializeToString()
+    assert str(root).encode() not in serialized and str(tmp_path).encode() not in serialized
+
+
+@pytest.mark.parametrize("layout", ["src", "flat"])
+def test_a_shipped_local_package_imports_on_the_worker(tmp_path, layout):
+    # The live failure (Main 65f8468): with only the root on `sys.path`, the
+    # project directory `mylib/` imports as an empty namespace package.
+    root, expected = _local_package_project(tmp_path / "proj", "path", layout)
+    _write(root / "job.py", JOB)
+    found = discover(lambda: None, root)
+    assert found is not None
+    packaged = package(found)
+    assert packaged.python_paths == (expected, ".")
+    job = tmp_path / "job"
+    _stage(job, packaged)
+    extract(job)
+    paths = source.python_paths(job)
+    assert paths is not None
+
+    def run(entries: list[Path]) -> subprocess.CompletedProcess:
+        code = (
+            "import sys\n"
+            f"sys.path[0:0] = {[str(p) for p in entries]!r}\n"
+            "import job\n"
+            "print(job.f())\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            cwd=job / "source",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    worked = run(paths)
+    assert worked.returncode == 0, worked.stderr
+    assert worked.stdout.strip() == "hello from mylib"
+    if layout == "src":
+        shadowed = run([job / "source"])
+        assert "module 'mylib' has no attribute 'greet'" in shadowed.stderr
+
+
+@pytest.mark.parametrize("value", ["../libs/mylib", "/opt/libs/mylib", "C:\\libs\\mylib", "."])
+def test_a_local_package_outside_the_root_adds_no_path(tmp_path, load, hints, capsys, value):
+    lock = (
+        _LOCK
+        + f'\n[[package]]\nname = "mylib"\nversion = "0"\nsource = {{ directory = {json.dumps(value)} }}\n'
+    )
+    root = _project(tmp_path / "proj", {"uv.lock": lock, "mylib/src/mylib/__init__.py": GREET})
+    module = load(_write(root / "job.py", JOB))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert list(request.source.python_paths) == ["."]
+    err = capsys.readouterr().err
+    if value == ".":
+        assert request.HasField("environment") and not err
+    else:
+        assert f"installs local packages ({value}), such as uv workspace members" in err
+
+
+def test_an_excluded_local_package_adds_no_path(tmp_path, load, hints, capsys):
+    root, _ = _local_package_project(tmp_path / "proj", "workspace", "src")
+    with (root / "pyproject.toml").open("a") as handle:
+        handle.write('\n[tool.nest.source]\nexclude = ["libs/**"]\n')
+    module = load(_write(root / "job.py", JOB))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert list(request.source.python_paths) == ["."]
+    assert "such as uv workspace members" in capsys.readouterr().err
+
+
+def test_a_src_package_is_not_an_import_root(tmp_path):
+    lock = _LOCK + '\n[[package]]\nname = "a"\nversion = "0"\nsource = { editable = "a" }\n'
+    root = _project(tmp_path / "proj", {"uv.lock": lock, "a/src/__init__.py": "", "a/x.py": ""})
+    packaged = package(SourceRoot(root, (".",)))
+    assert packaged.python_paths == ("a", ".")
+
+
+def test_a_wheel_path_dependency_adds_no_path(tmp_path):
+    lock = (
+        _LOCK
+        + '\n[[package]]\nname = "a"\nversion = "0"\nsource = { path = "dist/a-0-py3-none-any.whl" }\n'
+    )
+    root = _project(tmp_path / "proj", {"uv.lock": lock, "dist/a-0-py3-none-any.whl": "w"})
+    packaged = package(SourceRoot(root, (".",)))
+    assert packaged.python_paths == (".",)
+
+
+def test_without_a_lock_the_call_has_no_environment_and_hints_once(tmp_path, load, hints, capsys):
+    root = _project(tmp_path / "proj")
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.HasField("source") and not request.HasField("environment")
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1
+    assert f"the uv.lock of {root} is missing" in err and "uv lock" in err
+    client.build_request(module.f, Resources(), None, (), {})
+    assert capsys.readouterr().err == ""
+
+
+def test_the_environment_is_the_packaged_snapshot(tmp_path, load):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    with tarfile.open(fileobj=io.BytesIO(request.source.archive), mode="r:gz") as tar:
+        for name, sent in (
+            ("pyproject.toml", request.environment.pyproject_toml),
+            ("uv.lock", request.environment.uv_lock),
+        ):
+            handle = tar.extractfile(name)
+            assert handle is not None and handle.read() == sent
+
+
+def test_a_lock_symlink_leaving_the_root_sends_nothing(tmp_path, load):
+    outside = _write(tmp_path / "secret" / "uv.lock", _LOCK)
+    root = _project(tmp_path / "proj")
+    (root / "uv.lock").symlink_to(outside)
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    with pytest.raises(SourcePackagingError, match="uv.lock is a symlink"):
+        client.build_request(module.f, Resources(), None, (), {})
+
+
+@pytest.mark.parametrize("how", ["symlink", "exclude", "gitignore"])
+def test_a_lock_the_source_does_not_hold_as_a_file_is_not_sent(tmp_path, load, hints, capsys, how):
+    root = _project(tmp_path / "proj", {"real.lock": _LOCK})
+    if how == "symlink":
+        (root / "uv.lock").symlink_to(root / "real.lock")
+    else:
+        _write(root / "uv.lock", _LOCK)
+    if how == "exclude":
+        with (root / "pyproject.toml").open("a") as handle:
+            handle.write('\n[tool.nest.source]\nexclude = ["uv.lock"]\n')
+    if how == "gitignore":
+        _write(root / ".gitignore", "uv.lock\n")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.HasField("source") and not request.HasField("environment")
+    assert "excluded from the source or not a regular file" in capsys.readouterr().err
+
+
+def test_an_excluded_lock_symlink_leaving_the_root_is_neither_read_nor_sent(
+    tmp_path, load, hints, capsys
+):
+    outside = _write(tmp_path / "secret" / "uv.lock", _LOCK)
+    root = _project(tmp_path / "proj")
+    with (root / "pyproject.toml").open("a") as handle:
+        handle.write('\n[tool.nest.source]\nexclude = ["uv.lock"]\n')
+    (root / "uv.lock").symlink_to(outside)
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert not request.HasField("environment")
+    assert _LOCK.encode() not in request.SerializeToString()
+    assert "excluded from the source" in capsys.readouterr().err
+
+
+def test_project_sending_files_the_source_excludes_warns(tmp_path, load, capsys):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    with (root / "pyproject.toml").open("a") as handle:
+        handle.write('\n[tool.nest.source]\nexclude = ["uv.lock"]\n')
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), root, (), {})
+    assert request.environment.uv_lock == _LOCK.encode()
+    assert "project= sends" in capsys.readouterr().err
+
+
+def test_project_files_are_bounded(tmp_path, load, monkeypatch):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK + "#" * 4096})
+    module = load(_write(tmp_path / "loose" / "job.py", "def f():\n    return 1\n"))
+    monkeypatch.setattr(source, "MAX_FILE_BYTES", 1024)
+    with client.source_setting(False), pytest.raises(SourcePackagingError, match="uv.lock is over"):
+        client.build_request(module.f, Resources(), root, (), {})
+
+
+def test_a_project_lock_that_is_a_fifo_is_refused_without_blocking(tmp_path, load):
+    root = _project(tmp_path / "proj")
+    os.mkfifo(root / "uv.lock")
+    module = load(_write(tmp_path / "loose" / "job.py", "def f():\n    return 1\n"))
+    with client.source_setting(False), pytest.raises(SourcePackagingError, match="not a regular"):
+        client.build_request(module.f, Resources(), root, (), {})
+
+
+def test_an_oversized_lock_is_refused_before_anything_is_sent(tmp_path, load, monkeypatch):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK + "#" * 4096})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    monkeypatch.setattr(source, "MAX_FILE_BYTES", 1024)
+    with pytest.raises(SourcePackagingError, match="uv.lock"):
+        client.build_request(module.f, Resources(), None, (), {})
+
+
+def test_a_lock_without_a_pyproject_builds_no_environment(tmp_path, load, hints, capsys):
+    other = tmp_path / "other"
+    _write(other / "uv.lock", _LOCK)
+    _write(other / "lib.py")
+    module = load(_write(tmp_path / "loose" / "job.py", "def f():\n    return 1\n"))
+    with client.source_setting(other):
+        request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.HasField("source") and not request.HasField("environment")
+    assert capsys.readouterr().err == ""
+
+
+def test_source_false_sends_neither_source_nor_dependency_files(tmp_path, load, capsys):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    with client.source_setting(False):
+        request = client.build_request(module.f, Resources(), None, (), {})
+    assert not request.HasField("source") and not request.HasField("environment")
+    assert capsys.readouterr().err == ""
+
+
+def test_an_explicit_source_root_brings_its_lock(tmp_path, load):
+    other = _project(tmp_path / "other", {"uv.lock": _LOCK, "lib.py": ""})
+    module = load(_write(tmp_path / "loose" / "job.py", "def f():\n    return 1\n"))
+    with client.source_setting(other):
+        request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.environment.uv_lock == (other / "uv.lock").read_bytes()
+    assert "lib.py" in _members(request.source.archive)
+
+
+def test_the_environment_id_matches_the_project_form(tmp_path, load):
+    from nest.backends.slurm import environment_id
+
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    discovered = client.build_request(module.f, Resources(), None, (), {}).environment
+    legacy = client.build_request(module.f, Resources(), root, (), {}).environment
+    assert discovered == legacy
+    assert environment_id(discovered.pyproject_toml, discovered.uv_lock) == environment_id(
+        (root / "pyproject.toml").read_bytes(), (root / "uv.lock").read_bytes()
+    )
+
+
+def test_project_is_deprecated_and_names_the_discovered_root(tmp_path, load):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    with pytest.warns(DeprecationWarning, match="project= is deprecated") as caught:
+        fn = nest.remote(project=root)(module.f)
+    [warning] = caught
+    assert repr(str(root)) in str(warning.message) and "remove it" in str(warning.message)
+    assert warning.filename == __file__
+    assert fn.project == root
+
+
+def test_project_without_a_discovered_root_still_sends_its_files(tmp_path, load):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    module = load(_write(tmp_path / "loose" / "job.py", "def f():\n    return 1\n"))
+    with pytest.warns(DeprecationWarning, match="source=<directory>"):
+        fn = nest.remote(project=root, source=False)(module.f)
+    with client.source_setting(fn.source):
+        request = client.build_request(fn.func, Resources(), fn.project, (), {})
+    assert request.environment.uv_lock == (root / "uv.lock").read_bytes()
+    assert not request.HasField("source")
+
+
+def test_a_project_other_than_the_source_root_is_refused(tmp_path, load, monkeypatch):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    other = _project(tmp_path / "other", {"uv.lock": _LOCK})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    with pytest.warns(DeprecationWarning, match="calls are refused"):
+        fn = nest.remote(project=other)(module.f)
+    monkeypatch.setattr(
+        client, "_channel", lambda *a: (_ for _ in ()).throw(AssertionError("connected"))
+    )
+    with pytest.raises(client.ProjectConflictError, match="differs from the discovered") as error:
+        fn.remote()
+    assert str(other) in str(error.value) and str(root) in str(error.value)
+    assert fn.local() == 1
 
 
 def test_a_call_over_the_message_limit_names_both_sizes(tmp_path, load, monkeypatch):
@@ -752,7 +1223,9 @@ def tasks(tmp_path, load, monkeypatch):
 
 
 def _workers(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+    return [
+        call for call in hpc.calls("sbatch") if call["script"].endswith("scripts/worker.sbatch")
+    ]
 
 
 def _job_dir(hpc, job) -> Path:
@@ -774,20 +1247,51 @@ def test_a_remote_call_imports_a_local_helper_module(start, hpc, tasks):
     assert manifest["digest"].startswith("sha256:")
     assert not (job_dir / "source" / ".env").exists()
     assert not (job_dir / "source" / "data").exists()
-    extractions = [c for c in hpc.calls("uv") if "--extract-source" in c["argv"]]
+    extractions = [c for c in hpc.calls("python") if "--extract-source" in c["argv"]]
     assert len(extractions) == 1
+
+
+@pytest.mark.parametrize("shape", ["workspace", "path"])
+def test_a_local_package_imports_remotely_without_a_local_import(
+    start, hpc, tmp_path, load, hints, monkeypatch, shape
+):
+    # The client never imported mylib, and the function imports it in its body (#366).
+    start()
+    root, _ = _local_package_project(tmp_path / "proj", shape, "src")
+    monkeypatch.delitem(sys.modules, "mylib", raising=False)
+    module = load(_write(root / "job.py", JOB))
+    assert "mylib" not in sys.modules
+    assert nest.remote()(module.f).remote() == "hello from mylib"
 
 
 def test_a_user_environment_imports_the_source_too(start, hpc, tasks):
     start()
-    root, _ = tasks()
+    # Discovered from the source root: no project= needed.
+    root, module = tasks()
     _write(root / "uv.lock", "version = 1\n")
-    _, module = tasks(f"project={str(root)!r}")
     value, helper_file, _, _ = module.compute.remote(4)
     assert value == 8
     [job] = _workers(hpc)
     assert job["args"][1]  # ran in the prepared user environment
     assert Path(helper_file) == _job_dir(hpc, job) / "source" / "helpers.py"
+
+
+def test_a_packaged_module_importing_nest_gets_the_workers_nest(start, hpc, tasks):
+    # #375: the build skips the uv.lock's Git-pinned nest; the worker supplies its own.
+    start()
+    root, module = tasks()
+    _write(root / "helpers.py", "import nest\n\n\ndef double(x):\n    return nest.__file__\n")
+    _write(root / "uv.lock", nest_git_lock())
+    (hpc.bin / "git").write_text("#!/bin/sh\nexit 127\n")
+    (hpc.bin / "git").chmod(0o755)
+    nest_file, helper_file, _, _ = module.compute.remote(4)
+    [job] = _workers(hpc)
+    assert job["args"][1]  # ran in the prepared user environment
+    assert Path(helper_file) == _job_dir(hpc, job) / "source" / "helpers.py"
+    bootstrap = Path(nest_file).parent.parent
+    assert bootstrap.name == ".nest-bootstrap" and bootstrap.is_relative_to(_job_dir(hpc, job))
+    bundled = hpc.base / "releases" / hpc.bundle_id / "site" / "nest"
+    assert Path(nest_file).parent.resolve() == bundled.resolve()
 
 
 def test_ranks_of_a_distributed_call_share_one_extraction(start, hpc, tasks):
@@ -797,7 +1301,7 @@ def test_ranks_of_a_distributed_call_share_one_extraction(start, hpc, tasks):
     assert (value, rank) == (10, "0")
     [job] = _workers(hpc)
     assert Path(helper_file) == _job_dir(hpc, job) / "source" / "helpers.py"
-    extractions = [c for c in hpc.calls("uv") if "--extract-source" in c["argv"]]
+    extractions = [c for c in hpc.calls("python") if "--extract-source" in c["argv"]]
     assert len(extractions) == 1
 
 
@@ -857,6 +1361,7 @@ def test_source_false_needs_no_capability(scripted_controller, tasks, features):
 
 
 def test_an_older_worker_script_is_refused_before_staging(start, hpc, tasks):
+    hpc.use_legacy_checkout()
     script = hpc.base / "project" / "scripts" / "worker.sbatch"
     script.write_text(
         script.read_text().replace(
@@ -894,7 +1399,7 @@ def test_the_controller_refuses_an_unsafe_archive_before_anything_runs(start, hp
     assert dict(_call(caught.value).trailing_metadata() or ())[ERROR_KIND_METADATA] == (
         "invalid_source"
     )
-    assert hpc.calls("ssh") == []
+    assert hpc.request_ssh_calls() == []
 
 
 def test_the_local_executor_ignores_the_source(tmp_path):
@@ -974,7 +1479,7 @@ class _SourceProject(unittest.TestCase):
 
 
 class RegistrySourceTests(_SourceProject, registry._Base):
-    """`Execute` through the registry stages, pins protocol 4 and runs the source."""
+    """`Execute` through the registry stages, pins the script's protocol and runs the source."""
 
     def test_the_source_is_staged_and_imported(self):
         response = self.stub.Execute(self.request(), timeout=60, metadata=self.metadata())
@@ -982,8 +1487,9 @@ class RegistrySourceTests(_SourceProject, registry._Base):
         self.assertEqual(value, 6)
         [attempt] = self.attempts()
         self.assertEqual(
-            (attempt["status"], attempt["worker_protocol"]), ("succeeded", outcome.SOURCE_PROTOCOL)
+            (attempt["status"], attempt["worker_protocol"]), ("succeeded", outcome.SCRIPT_PROTOCOL)
         )
+        self.assertGreaterEqual(outcome.SCRIPT_PROTOCOL, outcome.SOURCE_PROTOCOL)
         job_dir = Path(self.backend.attempt_dir(attempt["execution_id"], attempt["attempt_number"]))
         self.assertEqual(Path(helper_file), job_dir / "source" / "helpers.py")
 
@@ -1106,3 +1612,13 @@ class DetachedSourceIdentityTests(_SourceProject, detached._DetachedBase):
                 self.assertIn("idempotency_conflict", error.details() or "")
         self.idle()
         self.assertEqual(len(self.attempts()), 2)
+
+
+def test_pyproject_with_utf8_bom_is_packaged(tmp_path):
+    root = _project(tmp_path / "proj", {"train.py": "x = 1\n"})
+    # Windows PowerShell 5's `Set-Content -Encoding utf8` writes a BOM; uv reads it.
+    (root / "pyproject.toml").write_bytes(
+        b"\xef\xbb\xbf" + b'[project]\nname = "demo"\nversion = "0"\n'
+    )
+    packaged = package(SourceRoot(root, (".",)))
+    assert "pyproject.toml" in _members(packaged.archive)

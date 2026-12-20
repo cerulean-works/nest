@@ -71,6 +71,13 @@ one the Console knows: ask for it and fill it in.
 The same page lists the latest runs that signed in (when, which run, and from
 which commit) and the Executions they started in this Project.
 
+## Run several workflows at once
+
+Each run signs in with its own session, and a principal holds 4 at once by
+default. If runs are refused with `session_quota`, choose **Change** next to the
+principal under **Service principals** on the *CI access* page. See
+[Session limit](ci-access-approval#session-limit) for the bounds.
+
 ## Stop access
 
 Choose **Revoke** on an active request, with a reason. Its grant on this Project

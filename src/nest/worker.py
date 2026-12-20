@@ -2,13 +2,17 @@ import os
 import shutil
 import subprocess
 import sys
-import traceback
 from pathlib import Path
 
 import cloudpickle
 
-from . import outcome, source
+from . import outcome, python_version, source, user_output
 from ._logging import configure_logging, get_logger, operation, request_context
+from .errors import (
+    PythonVersionMismatchError,
+    PythonVersionUnverifiedError,
+    SuppliedNestRequirementsError,
+)
 from .gpu import GpuUnavailableError, check_gpu_access
 
 logger = get_logger("nest.worker")
@@ -20,11 +24,21 @@ def main() -> int:
 
     Reads `input_path` and `output_path` from `sys.argv`, followed by an optional
     `user_python` executable. With a user interpreter, copies cloudpickle beside
-    the input and runs `user_runner.py` in isolated mode. Otherwise, executes the
+    the input, links this worker's `nest` package beside it ([`worker.link_nest`]),
+    and runs `user_runner.py` in isolated mode. Otherwise, executes the
     call in this process. Writes the return value or a remote error record to the
     output file with cloudpickle, then the plain-JSON outcome sidecar
     (`outcome.json`, see [`outcome`]) saying whether the call returned or raised,
-    so the Controller can tell without unpickling the result.
+    so the Controller can tell without unpickling the result. The function's own
+    stdout and stderr go to [`user_output.USER_OUTPUT_FILE`] beside the result, not
+    to the job's log (see [`user_output`]).
+
+    When the Controller staged the client's Python version beside the input
+    ([`python_version.VERSION_FILE`]), first compares it with the interpreter that
+    would unpickle the call (the user interpreter, or this one); on a mismatch,
+    writes a `nest.errors.PythonVersionMismatchError` record instead (its subclass
+    `PythonVersionUnverifiedError` when the version cannot be verified) and does not
+    run the call, rather than failing while unpickling.
 
     When the worker script passes a GPU request (`NEST_GPU_REQUESTED`), first runs
     [`gpu.check_gpu_access`]; if the GPUs Slurm assigned are unusable, writes a
@@ -61,9 +75,18 @@ def main() -> int:
     input_path = Path(sys.argv[1])
     output_path = Path(sys.argv[2])
     user_python = sys.argv[3] if len(sys.argv) == 4 else None
+    source_dir = input_path.parent / source.SOURCE_DIR
     logger.info("Worker input job_dir=%s user_environment=%s", input_path.parent, bool(user_python))
     # A retry runs in the same directory: never report an earlier attempt's outcome.
     outcome.clear(output_path.parent)
+
+    # cloudpickle loads only in the Python minor version that pickled the call.
+    try:
+        check_python_version(input_path.parent, user_python or None)
+    except PythonVersionMismatchError as exc:
+        logger.error("Python version check failed job_dir=%s: %s", input_path.parent, exc)
+        _write_error(output_path, exc, source_dir)
+        return _raised_status()
 
     # The caller's source, extracted once per job by the worker script, is importable
     # before the call is unpickled, and is the call's working directory.
@@ -71,7 +94,7 @@ def main() -> int:
         paths = source.python_paths(input_path.parent)
     except source.InvalidSourceError as exc:
         logger.error("Source unavailable job_dir=%s: %s", input_path.parent, exc)
-        _write_error(output_path, exc)
+        _write_error(output_path, exc, source_dir)
         return _raised_status()
     if paths is not None:
         logger.info("Source ready job_dir=%s python_paths=%s", input_path.parent, len(paths))
@@ -82,7 +105,7 @@ def main() -> int:
         gpus = check_gpu_access()
     except GpuUnavailableError as exc:
         logger.error("GPU check failed job_dir=%s: %s", input_path.parent, exc)
-        _write_error(output_path, exc)
+        _write_error(output_path, exc, source_dir)
         return _raised_status()
 
     if gpus is not None:
@@ -113,6 +136,18 @@ def main() -> int:
             Path(__file__).with_name("outcome.py"),
             bootstrap_dir / "nest_outcome.py",
         )
+        shutil.copyfile(
+            Path(__file__).with_name("user_output.py"),
+            bootstrap_dir / "nest_user_output.py",
+        )
+        link_nest(bootstrap_dir)
+        # The linked nest imports against the environment's packages.
+        try:
+            check_supplied_nest(user_python)
+        except SuppliedNestRequirementsError as exc:
+            logger.error("Environment check failed job_dir=%s: %s", input_path.parent, exc)
+            _write_error(output_path, exc, source_dir)
+            return _raised_status()
         runner_path = Path(__file__).with_name("user_runner.py")
         logger.info(
             "User interpreter starting python=%s job_dir=%s", user_python, input_path.parent
@@ -160,8 +195,9 @@ def main() -> int:
         with input_path.open("rb") as f:
             func, args, kwargs = cloudpickle.load(f)
 
-        # Execute function
-        result = func(*args, **kwargs)
+        # Execute function; its stdout and stderr go to its own file (#287).
+        with user_output.captured(output_path.parent, source_dir=source_dir, internal=_INTERNAL):
+            result = func(*args, **kwargs)
         if os.environ.get("NEST_DISCARD_RESULT") == "1":
             result = None
 
@@ -171,7 +207,7 @@ def main() -> int:
 
     except Exception as exc:
         logger.exception("User function failed job_dir=%s", input_path.parent)
-        _write_error(output_path, exc)
+        _write_error(output_path, exc, source_dir)
         return _raised_status()
 
     outcome.write(output_path.parent, outcome.RETURNED)
@@ -181,6 +217,249 @@ def main() -> int:
 def _raised_status() -> int:
     """Exit status after recording a `raised` outcome; see [`worker.main`]."""
     return outcome.RANK_RAISED_EXIT if outcome.distributed() else 0
+
+
+def check_python_version(job_dir: Path, user_python: str | None) -> None:
+    """
+    Compares the client's Python major.minor, staged in `job_dir` by the Controller
+    ([`python_version.VERSION_FILE`]), with the interpreter that would unpickle the
+    call: `user_python`, asked in a separate process, or this one. Checks nothing
+    only when no version was staged (an older client or Controller). A staged
+    version that is malformed, or a user interpreter that does not report its own
+    version, fails closed: the call is not run, since it cannot be shown safe.
+
+    Raises:
+        [`errors.PythonVersionMismatchError`]: If the versions differ.
+        [`errors.PythonVersionUnverifiedError`]: If a staged version, or the user
+            interpreter's version, cannot be verified.
+    """
+    try:
+        expected = (job_dir / python_version.VERSION_FILE).read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PythonVersionUnverifiedError(
+            f"The staged client Python version could not be read ({type(exc).__name__}), so "
+            "the call's interpreter could not be verified; it did not run. Call again; if "
+            "it persists, report it to the Platform operator"
+        ) from exc
+    if not python_version.is_version(expected):
+        raise PythonVersionUnverifiedError(
+            f"The staged client Python version {expected[:32]!r} is not a major.minor "
+            "such as 3.14, so the call's interpreter could not be verified; it did not "
+            "run. Call again; if it persists, report it to the Platform operator"
+        )
+    if user_python is None:
+        actual = python_version.client_version()
+    else:
+        actual = _probe_version(user_python)
+    logger.info("Python version expected=%s actual=%s", expected, actual)
+    python_version.check_interpreter(expected, actual, user_environment=user_python is not None)
+
+
+def _probe_version(user_python: str) -> str:
+    """
+    The major.minor `user_python` reports: the last line its probe prints, so a
+    startup message before it is tolerated.
+
+    Raises:
+        [`errors.PythonVersionUnverifiedError`]: If the interpreter cannot be
+            started, times out, fails, or prints no major.minor.
+    """
+    try:
+        probe = subprocess.run(
+            [user_python, "-I", "-c", python_version.PROBE],
+            capture_output=True,
+            # Bytes that are not UTF-8 cannot match a version, and must not raise.
+            encoding="utf-8",
+            errors="replace",
+            timeout=PYTHON_PROBE_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        reason = (
+            f"did not report it within {PYTHON_PROBE_TIMEOUT:g} seconds"
+            if isinstance(exc, subprocess.TimeoutExpired)
+            else f"could not be started ({exc.strerror or exc})"
+        )
+    else:
+        lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
+        actual = lines[-1] if lines else ""
+        if probe.returncode == 0 and python_version.is_version(actual):
+            return actual
+        reason = f"exited with status {probe.returncode} without reporting it"
+    logger.error("User interpreter version unknown python=%s: %s", user_python, reason)
+    raise PythonVersionUnverifiedError(
+        f"The call's environment interpreter {user_python} was asked for its Python "
+        f"version before unpickling and {reason}, so the call did not run. Call "
+        "again; if it persists, the environment may be broken: report it to the "
+        "Platform operator, who can remove it so that it is rebuilt"
+    )
+
+
+def link_nest(bootstrap_dir: Path) -> None:
+    """
+    Makes this worker's own `nest` package importable as `nest` in the user process:
+    a symbolic link `bootstrap_dir/nest` to it (in a bundle job, the bundle's
+    `site/nest`, which no job writes to), which `user_runner.py` puts first on
+    `sys.path`. User code that imports `nest` gets the worker's version, as a call
+    without an environment does, whatever `nest` the project's uv.lock pins: the
+    environment build never installs that one (`environment-smoke.sbatch`; #375).
+
+    Beside it, a link to the package's `.dist-info` directory installed next to it
+    (the bundle's), under either distribution name ([`worker.NEST_DISTRIBUTIONS`]),
+    so `nest.__version__` and `importlib.metadata.version` report the
+    worker's version there instead of `0+unknown` (#395). A package with no
+    `.dist-info` beside it (a source checkout) gets none. Links cost no copy per
+    call. A retry in the same directory replaces them, and drops a `.dist-info`
+    link an earlier worker left, so only one version is ever found.
+
+    Raises:
+        `OSError`: If a link cannot be created.
+    """
+    installed = Path(__file__).absolute().parent
+    links = {"nest": installed.resolve()}
+    metadata = _own_dist_info(installed)
+    if metadata is not None:
+        links[metadata.name] = metadata.resolve()
+    for stale in bootstrap_dir.glob("*.dist-info"):
+        if stale.name not in links and stale.is_symlink():
+            stale.unlink()
+    for name, target in links.items():
+        staged = bootstrap_dir / f".nest-{os.getpid()}"
+        staged.unlink(missing_ok=True)
+        staged.symlink_to(target, target_is_directory=True)
+        staged.replace(bootstrap_dir / name)
+
+
+def _own_dist_info(package: Path) -> Path | None:
+    """
+    The `.dist-info` directory installed beside `package` (this `nest`) for one of
+    [`worker.NEST_DISTRIBUTIONS`], in their order; None if there is none.
+    """
+    for name in NEST_DISTRIBUTIONS:
+        found = sorted(package.parent.glob(f"{name.replace('-', '_')}-*.dist-info"))
+        if found:
+            return found[-1]
+    return None
+
+
+def check_supplied_nest(user_python: str) -> None:
+    """
+    Checks that the environment of `user_python` meets the requirements of the
+    `nest` this worker supplies to it ([`worker.link_nest`]): every dependency in
+    this `nest`'s metadata (`Requires-Dist`, with markers for this interpreter, and
+    those of the extras it names) is installed there, at an allowed version.
+
+    Checks only when the environment's `uv.lock` pins a Nest distribution
+    ([`worker.NEST_DISTRIBUTIONS`]): the build skipped that one, and the environment holds its dependencies, which may be older or fewer
+    than this `nest`'s. Code in an environment whose lock does not pin `nest` never
+    imported it, so nothing is checked then. Nothing is checked either when this
+    `nest` has no metadata under either name (a checkout run without installing it).
+
+    The environment's packages are read from its `site-packages` and the
+    directories its `.pth` files add, as the user interpreter's `site` would.
+
+    Raises:
+        [`errors.SuppliedNestRequirementsError`]: If a requirement is unmet; the
+            message names each.
+    """
+    from importlib import metadata
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    venv = Path(user_python).parent.parent
+    # <environment>/runtimes/<runtime>/.venv: see environment-smoke.sbatch.
+    locked = _locked_nest(venv.parent.parent.parent / "uv.lock")
+    if locked is None:
+        return
+    own = None
+    for name in NEST_DISTRIBUTIONS:
+        try:
+            own = metadata.distribution(name)
+            break
+        except metadata.PackageNotFoundError:
+            continue
+    if own is None:
+        logger.warning("Supplied nest has no metadata; environment not checked")
+        return
+    installed = {
+        canonicalize_name(dist.metadata["Name"]): dist
+        for dist in metadata.distributions(path=[str(p) for p in _site_dirs(venv)])
+        if dist.metadata["Name"]
+    }
+
+    unmet: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    pending = [(Requirement(line), "") for line in own.requires or ()]
+    while pending:
+        requirement, extra = pending.pop(0)
+        if requirement.marker is not None and not requirement.marker.evaluate({"extra": extra}):
+            continue
+        name = canonicalize_name(requirement.name)
+        dist = installed.get(name)
+        if dist is None:
+            unmet.append(f"{requirement.name} (not installed)")
+            continue
+        found = dist.version
+        if not requirement.specifier.contains(found, prereleases=True):
+            unmet.append(f"{requirement.name}{requirement.specifier} (found {found})")
+            continue
+        for wanted in sorted(requirement.extras):
+            if (name, wanted) not in seen:
+                seen.add((name, wanted))
+                pending += [(Requirement(line), wanted) for line in dist.requires or ()]
+    if unmet:
+        raise SuppliedNestRequirementsError(
+            f"The project environment does not meet the requirements of Nest {own.version}, "
+            "which the Platform supplies to the call in place of the nest that uv.lock "
+            f"pins: {', '.join(unmet)}. Update the lock to the Nest the Platform runs "
+            f"(for example, `uv lock --upgrade-package {locked}`, or pin the commit it runs) "
+            "and call again; the call did not run"
+        )
+
+
+NEST_DISTRIBUTIONS = ("cerulean-nest", "nest")
+"""
+The distribution names of the `nest` package: `cerulean-nest` on PyPI, and `nest`
+in a Git install before the rename. `environment-smoke.sbatch` skips both.
+"""
+
+
+def _locked_nest(lock: Path) -> str | None:
+    """The Nest distribution the uv.lock at `lock` pins; None if none or unreadable."""
+    import tomllib
+
+    try:
+        packages = tomllib.loads(lock.read_text(encoding="utf-8")).get("package", [])
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        logger.warning("Environment lock unreadable path=%s: %s", lock, type(exc).__name__)
+        return None
+    names = {p.get("name") for p in packages if isinstance(p, dict)}
+    return next((name for name in NEST_DISTRIBUTIONS if name in names), None)
+
+
+def _site_dirs(venv: Path) -> list[Path]:
+    """`venv`'s site-packages and the existing directories its `.pth` files add."""
+    dirs = sorted(venv.glob("lib/python*/site-packages"))
+    for site_dir in list(dirs):
+        for pth in sorted(site_dir.glob("*.pth")):
+            try:
+                lines = pth.read_text(encoding="utf-8").splitlines()
+            except OSError, UnicodeDecodeError:
+                continue
+            for line in lines:
+                line = line.strip()
+                if line and not line.startswith(("#", "import ", "import\t")):
+                    path = site_dir / line
+                    if path.is_dir():
+                        dirs.append(path)
+    return dirs
+
+
+PYTHON_PROBE_TIMEOUT = 60.0
+"""Most seconds the user interpreter may take to report its version."""
 
 
 SOURCE_PATH_VARIABLE = "NEST_SOURCE_PATH"
@@ -262,17 +541,23 @@ def merge_ranks(job_dir: Path, world_size: int) -> None:
     )
 
 
-def _write_error(output_path: Path, exc: BaseException) -> None:
+_INTERNAL = (str(Path(__file__).parent), str(Path(cloudpickle.__file__).parent))
+"""Nest's and cloudpickle's files: the frames that lead to the user's own (#327)."""
+
+
+def _write_error(output_path: Path, exc: BaseException, source_dir: Path | None = None) -> None:
     """
-    Writes the remote error record for `exc`, with its traceback, as the result,
-    then the `raised` outcome sidecar. A rank of a distributed call names itself in
-    the message.
+    Writes the remote error record for `exc`, with its traceback as its user sees
+    it ([`user_output.format_exception`]: without the worker's frames or host
+    paths), as the result, then the `raised` outcome sidecar. A rank of a
+    distributed call names itself in the message. The worker log keeps the
+    complete traceback.
     """
     error = {
         "__nest_remote_error_v1__": True,
         "type": outcome.error_type_of(exc),
         "message": _rank_prefix() + str(exc),
-        "traceback": "".join(traceback.format_exception(exc)),
+        "traceback": user_output.format_exception(exc, source_dir=source_dir, internal=_INTERNAL),
     }
 
     with outcome.publish(output_path) as f:

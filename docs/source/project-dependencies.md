@@ -11,13 +11,18 @@ my-project/
 └── main.py
 ```
 
-Use the `project` parameter:
+Nest finds this project for you, the same way it finds the
+[source it sends](source-packaging#how-nest-finds-the-project): from the file that
+defines the function, it walks up to the nearest `pyproject.toml` (or the uv
+workspace that lists it). When that **source root** also has a `uv.lock`, remote
+calls send its `pyproject.toml` and `uv.lock`, and the remote function runs in an
+environment built from them:
 
 ```python
 import nest
 
 
-@nest.remote(gpu=1, project=".")
+@nest.remote(gpu=1)
 def compute():
     """Formats a number with the project's humanize dependency."""
     import humanize
@@ -28,16 +33,14 @@ def compute():
 print(compute.remote())
 ```
 
-Nest transfers the project's `pyproject.toml` and `uv.lock` to the Controller.
-
-`project=` names a **uv project directory** on your machine. It is unrelated to
+The source root is a **uv project directory** on your machine. It is unrelated to
 the Nest Project named by `NEST_PROJECT_ID`, which decides who may run and which
-Slurm account is charged; an authenticated Controller needs both settings when
-you use dependencies.
+Slurm account is charged; an authenticated Controller needs both when you use
+dependencies.
 
 The HPC backend prepares an isolated Python environment and caches it for reuse.
 
-Your project's own modules are sent separately and automatically; see
+Your project's own modules are sent with the call too; see
 [Send your local source code](source-packaging). Dataset and output directories and
 data, media and model files are left out by default (the guide lists the rules and
 how to change them): keep data on the HPC filesystem.
@@ -51,10 +54,68 @@ above, run this in `my-project/`:
 uv add humanize
 ```
 
-Run your script from that directory when using `project="."`, or pass an explicit
-project path. Nest resolves the path when the function is decorated and reads
-`pyproject.toml` and `uv.lock` when the remote call is made. Both files must exist
-and be nonempty.
+Nest reads `pyproject.toml` and `uv.lock` from the source root when the remote
+call is made. They are taken from the packaged source, so they follow its rules:
+both must be regular files at the root and included in the source. A `uv.lock`
+that is a symlink, listed in `.gitignore` or in `[tool.nest.source] exclude` is
+not sent; a symlink that leaves the root or a file over the size limit refuses
+the call before anything is sent (see
+[Send your local source code](source-packaging)).
+
+Both files are sent as written, like the rest of the source; Nest does not scan
+them for secrets. Keep credentials out of them, for example out of index URLs:
+environment builds on the HPC use no host or operator credentials anyway. To use another directory, name it with `source=` (for example
+`@nest.remote(source="~/my-project")`); its dependency files and its source are
+sent together.
+
+If the source root has a `pyproject.toml` but no `uv.lock` (or one that is not
+sent, as above), the call runs without a project environment, in the standard Nest
+runtime, and Nest prints a one-line hint once: run `uv lock` there to use the
+dependencies. A source root without a `pyproject.toml` builds no environment.
+
+### uv workspaces and local path dependencies
+
+The environment is built from `pyproject.toml` and `uv.lock` alone, without the
+rest of your project, so it cannot install a package from a local directory. When
+the source root's `uv.lock` installs one (a uv workspace member, which uv locks as
+`editable = "packages/a"`, or a `path`/`directory` dependency), no environment is
+built: the call runs in the standard Nest runtime and Nest prints a one-line hint
+naming those directories. The whole workspace is still sent as source, and each
+local package inside the source root imports on the worker from that source, ahead
+of the root (see [Send your local source code](source-packaging)). They are not
+installed: no entry points, no compiled extensions, and no third-party
+dependencies beyond the standard runtime. Path dependencies are not refused. What is restricted is building an
+environment: only the project itself (`.`) may be the local source of a build, and
+building workspaces is not supported yet. The deprecated `project=` still sends such a lock,
+as before, with a warning.
+
+## Run without the project environment
+
+`@nest.remote(source=False)` sends neither the source nor the dependency files:
+the call runs in the standard Nest runtime, with the modules the runtime itself
+provides. Use it for a self-contained function, or when the project's lockfile is
+not meant for the HPC (for example a `requires-python` that excludes your client's
+Python; see below). A directory without a `pyproject.toml` sends neither as well.
+The deprecated `project=` is the one exception: it still sends its own files.
+
+## Migrate from `project=`
+
+Earlier releases took the dependency files only from `project=`, such as
+`@nest.remote(project=".")`. `project=` is **deprecated** and will be removed in a
+future release; remove it. Until then:
+
+- It still sends that directory's `pyproject.toml` and `uv.lock`, also with
+  `source=False`, and decorating a function with it emits a `DeprecationWarning`
+  that names the discovered source root. When it names the source root, the
+  packaged files are sent if the source holds both, else that directory's files
+  as before, with a warning on stderr. Those must be regular files (a symlink to
+  one is followed) of at most 16 MiB each.
+- When a source root is discovered and `project=` names another directory, the
+  remote call is refused with `nest.client.ProjectConflictError`, a `ValueError`,
+  before anything is sent. Remove `project=`, or choose the root with `source=`.
+- The environment is identified by the bytes of the dependency files, so the same
+  `pyproject.toml` and `uv.lock` give the same environment ID with or without
+  `project=`: an environment already built is reused, not rebuilt.
 
 Import optional dependencies inside the remote function, as in the example.
 The user environment is created from the lockfile without installing the project
@@ -68,9 +129,60 @@ Git and compute nodes can reach the repository. Private Git repositories are not
 supported yet: builds use no host or operator credentials. See
 [Build and roll out the HPC runtime image](runtime-image#git-dependencies-supported-scope).
 
+### `nest` itself is supplied by the worker
+
+The Nest distribution that your `uv.lock` pins is never installed in the remote
+environment, whatever its source or name: `nest` from Git, as in
+`uv add "nest @ git+https://github.com/cerulean-works/nest@<commit>"` or a release
+tag, or `cerulean-nest`, from PyPI or Git. The build installs every other locked package, including `nest`'s own
+dependencies, so a Git-pinned `nest` needs no Git on the HPC. In the call, `import
+nest` loads the Nest version the Platform's worker runs; `nest.__version__` there
+reads `0+unknown`. That `nest` imports against the packages your lock installed,
+so the environment must meet its requirements: before running the call, the
+worker checks them and, if one is missing or at a version it excludes (a lock made
+for an older `nest`, after the Platform upgraded), fails it without running, as a
+`RemoteExecutionError` with `remote_type`
+`nest.errors.SuppliedNestRequirementsError` that names each unmet requirement.
+Update the lock to the Nest the Platform runs (`uv lock --upgrade-package <name>`,
+with the distribution name the message gives, or pin its commit) and call again. A lock without either name is not checked. Any
+other Git dependency is still installed from Git and needs the runtime image's
+Git, as below; without it the build fails and names those packages.
+
 Environment preparation applies to Slurm execution. A local Controller executes
 in its own Python environment and does not install the supplied project
 dependencies.
 
 Environment creation and queueing count toward the client's RPC deadline. See
 [Environment variables and defaults](configuration) for the current limits.
+
+## Installed files are read-only
+
+Do not edit installed packages from your function. On a host that shares their files
+between environments to save disk, they are read-only, and writing into one raises
+`PermissionError`. Copy what you need to change, for example into the working
+directory. See [Environment disk use](deploy#environment-disk-use).
+
+## Python version
+
+Nest ships the function and its arguments with cloudpickle, which only loads in
+the Python minor version that pickled them. The remote environment must therefore
+run the same Python minor version as your client (Python 3.14 today):
+
+- The HPC backend builds the environment with the runtime image's own Python. It
+  never uses a Python that uv would download or one installed earlier under the
+  HPC account's home directory.
+- The project's `requires-python`, in `pyproject.toml` and in `uv.lock`, must
+  allow your client's Python version. Otherwise `.remote()` and `.submit()` raise
+  `nest.errors.PythonVersionMismatchError`, a `ValueError`, before anything is
+  sent. Allow the version (for example `requires-python = ">=3.14"`), run
+  `uv lock`, and call again.
+- Before the function is unpickled, the worker compares the remote interpreter's
+  version with the one your client recorded when it submitted the call. If they
+  differ, the call does not run and raises `RemoteExecutionError` with
+  `remote_type` `nest.errors.PythonVersionMismatchError`
+  (`nest.errors.PythonVersionUnverifiedError` when the version cannot be
+  verified). See
+  [Handle remote errors](remote-errors#python-version-mismatch).
+
+This check does not change environment IDs, so an existing environment is not
+rebuilt.

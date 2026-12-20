@@ -18,6 +18,7 @@ from nest.config import load_database_config
 from nest.db import (
     EXECUTION_AUTHORITIES,
     AccountNotPermittedError,
+    AlreadyFinalError,
     AttemptInFlightError,
     AuthorityPin,
     Database,
@@ -57,11 +58,17 @@ ALICE = HPCPrincipal("alice", 1001, binding_id="binding-1", binding_version=3)
 
 
 class _Base(PostgresTestCase):
+    # The schema the test starts at: every packaged migration unless overridden.
+    UP_TO: str | None = None
+
     def setUp(self):
         super().setUp()
         self.url = self.database()
         with connect(self.url) as conn:
-            upgrade(conn)
+            migrations = load_migrations()
+            if self.UP_TO is not None:
+                migrations = migrations[: [m.label for m in migrations].index(self.UP_TO) + 1]
+            upgrade(conn, migrations)
         self.db = self.open_database()
         self.registry = ExecutionRegistry(self.db)
         identities = IdentityStore(self.db)
@@ -482,6 +489,24 @@ class RecoveryTests(_Base):
         # The Controller that was still working on it may not sbatch any more.
         self.assertFalse(self.registry.pass_sbatch_fence(attempt.id))
 
+    def test_worker_sbatch_time_is_recorded_once_and_only_for_the_worker(self):
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        self.assertIsNone(self.worker_sbatch_at(attempt.id))
+        # An environment build's fence is not the worker's.
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt.id))
+        self.assertIsNone(self.worker_sbatch_at(attempt.id))
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt.id, worker=True))
+        first = self.worker_sbatch_at(attempt.id)
+        self.assertIsNotNone(first)
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt.id, worker=True))
+        self.assertEqual(self.worker_sbatch_at(attempt.id), first)
+
+    def worker_sbatch_at(self, attempt_id):
+        current = self.registry.get_attempt(attempt_id)
+        assert current is not None
+        return current.worker_sbatch_at
+
     def test_interrupted_submissions_become_unknown_and_block_blind_retry(self):
         execution, _ = self.register()
         attempt = self.begin(execution.execution_id)
@@ -899,6 +924,308 @@ class SlurmIdentityTests(_Base):
         self.assertIsNotNone(done.submitted_at)
 
 
+class TerminalStateTests(_Base):
+    """Every terminal path stamps `finished_at`, and a repeated final status is a no-op (#323)."""
+
+    def finished(self, execution_id):
+        execution = self.registry.get(execution_id, project_id=self.project)
+        assert execution is not None
+        [*_, attempt] = self.registry.attempts(execution_id, project_id=self.project)
+        return execution, attempt
+
+    def submitted(self):
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        self.registry.record_submission(attempt.id, 4242, slurm_state="PENDING")
+        return execution.execution_id, attempt.id
+
+    def test_every_terminal_path_stamps_finished_at(self):
+        def raised():
+            eid, aid = self.submitted()
+            self.registry.record_running(aid, ["gpu01"])
+            self.registry.finish_attempt(
+                aid, "failed", slurm_state="COMPLETED", error_kind="application_error"
+            )
+            return eid, "failed"
+
+        def submission_failed():
+            execution, _ = self.register()
+            attempt = self.begin(execution.execution_id)
+            self.registry.finish_attempt(attempt.id, "failed", error_kind="ssh_unreachable")
+            return execution.execution_id, "failed"
+
+        def timed_out():
+            eid, aid = self.submitted()
+            self.registry.finish_attempt(
+                aid, "failed", slurm_state="TIMEOUT", error_kind="slurm_job_failed"
+            )
+            return eid, "failed"
+
+        def cancelled_by_slurm():
+            eid, aid = self.submitted()
+            self.registry.finish_attempt(aid, "cancelled", slurm_state="CANCELLED")
+            return eid, "cancelled"
+
+        def cancelled_before_sbatch():
+            execution, _ = self.register()
+            self.begin(execution.execution_id)
+            result = self.registry.request_cancel(
+                execution.execution_id, project_id=self.project, user_id=self.owner
+            )
+            self.assertEqual(result.outcome, "cancelled")
+            return execution.execution_id, "cancelled"
+
+        def cancelled_after_build():
+            execution, _ = self.register()
+            attempt = self.begin(execution.execution_id)
+            self.assertTrue(self.registry.pass_sbatch_fence(attempt.id))
+            self.registry.request_cancel(
+                execution.execution_id, project_id=self.project, user_id=self.owner
+            )
+            self.registry.cancel_before_sbatch(attempt.id, "cancelled after the build")
+            return execution.execution_id, "cancelled"
+
+        def interrupted_before_sbatch():
+            execution, _ = self.register()
+            attempt = self.begin(execution.execution_id)
+            self.conn.execute(
+                "UPDATE execution_attempts SET updated_at = now() - interval '1 hour' "
+                "WHERE id = %s",
+                (attempt.id,),
+            )
+            self.registry.mark_interrupted(timedelta(minutes=5))
+            return execution.execution_id, "failed"
+
+        def reconciled_not_submitted():
+            execution, _ = self.register()
+            attempt = self.begin(execution.execution_id)
+            self.registry.finish_attempt(attempt.id, "unknown", error_kind="ssh_lost")
+            self.registry.reconcile(attempt.id, evidence="squeue shows no job", not_submitted=True)
+            return execution.execution_id, "failed"
+
+        def succeeded():
+            eid, aid = self.submitted()
+            self.registry.finish_attempt(aid, "succeeded", slurm_state="COMPLETED")
+            return eid, "succeeded"
+
+        for path in (
+            raised,
+            submission_failed,
+            timed_out,
+            cancelled_by_slurm,
+            cancelled_before_sbatch,
+            cancelled_after_build,
+            interrupted_before_sbatch,
+            reconciled_not_submitted,
+            succeeded,
+        ):
+            with self.subTest(path=path.__name__):
+                eid, status = path()
+                execution, attempt = self.finished(eid)
+                self.assertEqual((execution.status, attempt.status), (status, status))
+                self.assertIsNotNone(execution.finished_at)
+                # Written in the attempt's own transaction, so the times agree.
+                self.assertEqual(execution.finished_at, attempt.finished_at)
+
+    def test_a_retry_clears_finished_at_until_it_finishes(self):
+        execution, _ = self.register()
+        eid = execution.execution_id
+        first = self.begin(eid)
+        self.registry.finish_attempt(first.id, "failed", error_kind="ssh_unreachable")
+        failed_at = self.finished(eid)[0].finished_at
+        self.assertIsNotNone(failed_at)
+        second = self.begin(eid, endpoint=self.A2)
+        self.assertEqual(self.finished(eid)[0].status, "active")
+        self.assertIsNone(self.finished(eid)[0].finished_at)
+        self.registry.record_submission(second.id, 77)
+        self.registry.finish_attempt(second.id, "succeeded", slurm_state="COMPLETED")
+        execution, attempt = self.finished(eid)
+        self.assertEqual(execution.status, "succeeded")
+        self.assertEqual(execution.finished_at, attempt.finished_at)
+        assert failed_at is not None and execution.finished_at is not None
+        self.assertGreaterEqual(execution.finished_at, failed_at)
+
+    def test_repeating_the_final_status_changes_nothing(self):
+        cases: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("succeeded", {"slurm_state": "COMPLETED", "output_ref": "/w/out.pkl"}),
+            ("failed", {"slurm_state": "COMPLETED", "error_kind": "application_error"}),
+            ("cancelled", {"slurm_state": "CANCELLED"}),
+        )
+        for final, kwargs in cases:
+            with self.subTest(final=final):
+                eid, aid = self.submitted()
+                self.registry.finish_attempt(aid, final, **kwargs)
+                before = self.finished(eid)
+                queued = self.conn.execute(
+                    "SELECT count(*) FROM execution_attempt_accounting WHERE attempt_id = %s",
+                    (aid,),
+                ).fetchone()
+                # The second path (a status sweep, say) reports the same outcome.
+                with self.assertRaises(AlreadyFinalError):
+                    self.registry.finish_attempt(
+                        aid, final, slurm_state="COMPLETED", error_message="seen again"
+                    )
+                self.assertEqual(self.finished(eid), before)
+                self.assertEqual(
+                    self.conn.execute(
+                        "SELECT count(*) FROM execution_attempt_accounting WHERE attempt_id = %s",
+                        (aid,),
+                    ).fetchone(),
+                    queued,
+                )
+
+    def test_a_repeated_cancellation_before_sbatch_changes_nothing(self):
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt.id))
+        self.registry.request_cancel(
+            execution.execution_id, project_id=self.project, user_id=self.owner
+        )
+        self.registry.cancel_before_sbatch(attempt.id, "cancelled after the build")
+        before = self.finished(execution.execution_id)
+        with self.assertRaises(AlreadyFinalError):
+            self.registry.cancel_before_sbatch(attempt.id, "seen again")
+        self.assertEqual(self.finished(execution.execution_id), before)
+
+    def test_a_conflicting_final_status_is_still_refused(self):
+        eid, aid = self.submitted()
+        self.registry.finish_attempt(aid, "succeeded", slurm_state="COMPLETED")
+        before = self.finished(eid)
+        for other in ("failed", "cancelled", "unknown"):
+            with self.subTest(other=other):
+                with self.assertRaises(InvalidTransitionError) as raised:
+                    self.registry.finish_attempt(aid, other)
+                self.assertNotIsInstance(raised.exception, AlreadyFinalError)
+        self.assertEqual(self.finished(eid), before)
+
+    def test_concurrent_settlements_of_one_outcome_write_once(self):
+        eid, aid = self.submitted()
+        barrier = threading.Barrier(4)
+        written, repeated = [], []
+
+        def settle():
+            barrier.wait()
+            try:
+                written.append(
+                    self.registry.finish_attempt(aid, "failed", error_kind="application_error")
+                )
+            except AlreadyFinalError as exc:
+                repeated.append(exc)
+
+        threads = [threading.Thread(target=settle) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual((len(written), len(repeated)), (1, 3))
+        execution, attempt = self.finished(eid)
+        self.assertEqual(execution.finished_at, attempt.finished_at)
+        self.assertEqual(attempt.finished_at, written[0].finished_at)
+
+    def test_a_refused_admission_leaves_a_pending_execution_that_holds_nothing(self):
+        """
+        Registration commits before the attempt, so an attempt refused at admission
+        (a limit, a revoked grant) leaves the execution `pending` with no attempt.
+        It holds no reservation, never reached Slurm and has no `finished_at`; the
+        same idempotency key admits it later, and the schema allows no other move.
+        """
+        execution, _ = self.register(key="refused-then-retried")
+        eid = execution.execution_id
+        with self.assertRaises(AccountNotPermittedError):
+            # An account ID registered on another Platform than the endpoint's.
+            self.begin(
+                eid,
+                account_fields={
+                    **self.account(self.A1, "shared"),
+                    "slurm_account_id": self.account_ids[self.beta.id, "shared"],
+                },
+            )
+        self.assertEqual(self.registry.attempts(eid, project_id=self.project), [])
+        pending = self.registry.get(eid, project_id=self.project)
+        assert pending is not None
+        self.assertEqual((pending.status, pending.finished_at), ("pending", None))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM execution_reservations r "
+                "JOIN execution_attempts a ON a.id = r.attempt_id WHERE a.execution_id = %s",
+                (eid,),
+            ).fetchone(),
+            (0,),
+        )
+        for status in ("failed", "cancelled"):
+            with self.subTest(status=status), self.assertRaises(psycopg.errors.IntegrityError):
+                self.conn.execute(
+                    "UPDATE executions SET status = %s, finished_at = now() "
+                    "WHERE execution_id = %s",
+                    (status, eid),
+                )
+        again, created = self.register(key="refused-then-retried")
+        self.assertEqual((again.execution_id, created), (eid, False))
+        self.assertEqual(self.begin(eid).attempt_number, 1)
+
+
+class FailedFinishedAtUpgradeTests(_Base):
+    """0039 backfills a failed execution's `finished_at` from its latest attempt."""
+
+    UP_TO = "0038_environment_build_log_tail"
+
+    def fail_at_0038(self, attempt_id, eid, hours_ago):
+        # As the 0038 registry wrote it: the attempt finished, the execution not.
+        with self.conn.transaction():
+            self.conn.execute(
+                "UPDATE execution_attempts SET status = 'failed', updated_at = now(), "
+                "finished_at = now() - make_interval(hours => %s) WHERE id = %s",
+                (hours_ago, attempt_id),
+            )
+            self.conn.execute(
+                "UPDATE executions SET status = 'failed' WHERE execution_id = %s", (eid,)
+            )
+
+    def test_upgrade_backfills_failed_executions_from_their_latest_attempt(self):
+        retried, _ = self.register()
+        first = self.begin(retried.execution_id)
+        self.fail_at_0038(first.id, retried.execution_id, 3)
+        second = self.begin(retried.execution_id, endpoint=self.A2)
+        self.fail_at_0038(second.id, retried.execution_id, 1)
+        done, _ = self.register()
+        ok = self.begin(done.execution_id)
+        self.registry.record_submission(ok.id, 5)
+        self.registry.finish_attempt(ok.id, "succeeded", slurm_state="COMPLETED")
+        live, _ = self.register()
+        self.begin(live.execution_id)
+        never, _ = self.register()
+
+        def rows():
+            rows = self.conn.execute(
+                "SELECT execution_id, status, finished_at, updated_at FROM executions"
+            ).fetchall()
+            return {row[0]: tuple(row[1:]) for row in rows}
+
+        before = rows()
+        self.assertIsNone(before[retried.execution_id][1])
+        with connect(self.url) as conn:
+            # Every later migration applies too; 0039 is the one under test.
+            self.assertEqual(
+                next(m.label for m in upgrade(conn)), "0039_failed_execution_finished_at"
+            )
+            verify(conn)
+        after = rows()
+        latest = self.registry.attempts(retried.execution_id, project_id=self.project)[-1]
+        self.assertEqual(
+            after[retried.execution_id],
+            ("failed", latest.finished_at, before[retried.execution_id][2]),
+        )
+        for unchanged in (done, live, never):
+            self.assertEqual(after[unchanged.execution_id], before[unchanged.execution_id])
+        self.assertEqual(len(after), len(before))
+        # The tightened check holds from now on.
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.conn.execute(
+                "UPDATE executions SET finished_at = NULL WHERE execution_id = %s",
+                (retried.execution_id,),
+            )
+
+
 class ExecutionLifecycleTests(_Base):
     """The database keeps an execution's status consistent with its attempts."""
 
@@ -960,7 +1287,10 @@ class ExecutionLifecycleTests(_Base):
         eid = execution.execution_id
         attempt = self.begin(eid)
         # An active execution cannot be marked failed while its attempt is in flight.
-        self.refused("UPDATE executions SET status = 'failed' WHERE execution_id = %s", (eid,))
+        self.refused(
+            "UPDATE executions SET status = 'failed', finished_at = now() WHERE execution_id = %s",
+            (eid,),
+        )
         # Nor can an attempt finish without its execution following.
         self.refused(
             "UPDATE execution_attempts SET status = 'failed', finished_at = now() WHERE id = %s",
@@ -969,6 +1299,384 @@ class ExecutionLifecycleTests(_Base):
         self.assertEqual(self.status(eid)[0], "active")
         # The registry moves both together, and a retry reopens a failed one.
         self.registry.finish_attempt(attempt.id, "failed")
-        self.assertEqual(self.status(eid)[0], "failed")
+        status, finished_at = self.status(eid)
+        self.assertEqual(status, "failed")
+        self.assertIsNotNone(finished_at)
         self.assertEqual(self.begin(eid, self.A2).attempt_number, 2)
-        self.assertEqual(self.status(eid)[0], "active")
+        self.assertEqual(self.status(eid), ("active", None))
+
+
+class AbandonedAdmissionTests(_Base):
+    """
+    A `pending` execution with no attempt is settled `failed` once it is older than
+    the grace period (#349); nothing else is touched and no row is deleted.
+    """
+
+    GRACE = timedelta(hours=24)
+
+    def age(self, execution_id, hours):
+        self.conn.execute(
+            "UPDATE executions SET updated_at = now() - make_interval(hours => %s) "
+            "WHERE execution_id = %s",
+            (hours, execution_id),
+        )
+
+    def row(self, execution_id):
+        return self.conn.execute(
+            "SELECT status, error_kind, finished_at, updated_at FROM executions "
+            "WHERE execution_id = %s",
+            (execution_id,),
+        ).fetchone()
+
+    def count(self):
+        row = self.conn.execute(
+            "SELECT (SELECT count(*) FROM executions), (SELECT count(*) FROM execution_attempts)"
+        ).fetchone()
+        assert row is not None
+        return tuple(row)
+
+    def test_settled_after_the_grace_period(self):
+        execution, _ = self.register(key="abandoned")
+        eid = execution.execution_id
+        self.age(eid, 25)
+        [settled] = self.registry.settle_abandoned(self.GRACE)
+        self.assertEqual(
+            (settled.execution_id, settled.status, settled.error_kind),
+            (eid, "failed", "admission_abandoned"),
+        )
+        self.assertIsNotNone(settled.finished_at)
+        stored = self.registry.get(eid, project_id=self.project)
+        self.assertEqual(stored, settled)
+        self.assertEqual(self.registry.attempts(eid, project_id=self.project), [])
+        # Audited by the 0042 trigger in the settling transaction.
+        [event] = self.conn.execute(
+            "SELECT outcome, interface, project_id, resource_type, reason, details "
+            "FROM security_audit_events WHERE event = 'execution.settled' AND resource_id = %s",
+            (eid,),
+        ).fetchall()
+        self.assertEqual(
+            event[:5], ("succeeded", "database", self.project, "execution", "admission_abandoned")
+        )
+        self.assertEqual((event[5]["kind"], event[5]["grace_seconds"]), ("execution", 86400))
+
+    def test_no_settlement_without_its_audit_record(self):
+        execution, _ = self.register()
+        eid = execution.execution_id
+        self.age(eid, 48)
+        # A failing audit write fails the whole settlement, which a later sweep retries.
+        self.conn.execute(
+            "CREATE FUNCTION test_refuse_audit() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RAISE EXCEPTION 'audit unavailable'; END $$"
+        )
+        self.conn.execute(
+            "CREATE TRIGGER test_refuse_audit BEFORE INSERT ON security_audit_events "
+            "FOR EACH ROW EXECUTE FUNCTION test_refuse_audit()"
+        )
+        with self.assertRaises(DatabaseError):
+            self.registry.settle_abandoned(self.GRACE)
+        self.assertEqual(self.row(eid)[:3], ("pending", None, None))
+        self.conn.execute("DROP TRIGGER test_refuse_audit ON security_audit_events")
+        [settled] = self.registry.settle_abandoned(self.GRACE)
+        self.assertEqual(settled.execution_id, eid)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM security_audit_events "
+                "WHERE event = 'execution.settled' AND resource_id = %s",
+                (eid,),
+            ).fetchone(),
+            (1,),
+        )
+
+    def test_untouched_within_the_grace_period(self):
+        fresh, _ = self.register()
+        recent, _ = self.register()
+        self.age(recent.execution_id, 23)
+        before = {e: self.row(e) for e in (fresh.execution_id, recent.execution_id)}
+        self.assertEqual(self.registry.settle_abandoned(self.GRACE), [])
+        self.assertEqual({e: self.row(e) for e in before}, before)
+
+    def test_untouched_with_an_attempt(self):
+        active, _ = self.register()
+        self.begin(active.execution_id)
+        failed, _ = self.register()
+        attempt = self.begin(failed.execution_id)
+        self.registry.finish_attempt(attempt.id, "failed")
+        for execution in (active, failed):
+            self.age(execution.execution_id, 24 * 30)
+        before = {e.execution_id: self.row(e.execution_id) for e in (active, failed)}
+        self.assertEqual(self.registry.settle_abandoned(self.GRACE), [])
+        self.assertEqual({e: self.row(e) for e in before}, before)
+
+    def test_idempotent_across_sweeps_and_deletes_nothing(self):
+        execution, _ = self.register()
+        eid = execution.execution_id
+        self.age(eid, 48)
+        before = self.count()
+        self.assertEqual(len(self.registry.settle_abandoned(self.GRACE)), 1)
+        # Even once the settled row is past the grace period again.
+        self.age(eid, 48)
+        settled = self.row(eid)
+        for _ in range(3):
+            self.assertEqual(self.registry.settle_abandoned(self.GRACE), [])
+        self.assertEqual(self.row(eid), settled)
+        self.assertEqual(self.count(), before)
+
+    def test_a_batch_settles_the_oldest_first(self):
+        executions = [self.register()[0].execution_id for _ in range(3)]
+        for hours, eid in zip((30, 50, 40), executions, strict=True):
+            self.age(eid, hours)
+        self.registry.ABANDON_BATCH = 2
+        first = self.registry.settle_abandoned(self.GRACE)
+        self.assertEqual(
+            sorted(e.execution_id for e in first), sorted([executions[1], executions[2]])
+        )
+        [last] = self.registry.settle_abandoned(self.GRACE)
+        self.assertEqual(last.execution_id, executions[0])
+
+    def test_a_retry_starts_the_first_attempt_and_clears_the_kind(self):
+        execution, _ = self.register(key="came-back")
+        eid = execution.execution_id
+        self.age(eid, 48)
+        self.registry.settle_abandoned(self.GRACE)
+        again, created = self.register(key="came-back")
+        self.assertEqual((again.execution_id, again.status, created), (eid, "failed", False))
+        self.assertEqual(self.begin(eid).attempt_number, 1)
+        status, error_kind, finished_at, _ = self.row(eid)
+        self.assertEqual((status, error_kind, finished_at), ("active", None, None))
+        stored = self.registry.get(eid, project_id=self.project)
+        assert stored is not None
+        self.assertEqual(
+            (stored.status, stored.error_kind, stored.finished_at), ("active", None, None)
+        )
+        # The revival is audited in the same transaction, once.
+        events = self.conn.execute(
+            "SELECT outcome, interface, project_id, resource_type, reason, details "
+            "FROM security_audit_events WHERE event = 'execution.revived' AND resource_id = %s",
+            (eid,),
+        ).fetchall()
+        self.assertEqual(len(events), 1)
+        outcome, interface, project, resource_type, reason, details = events[0]
+        self.assertEqual(
+            (outcome, interface, project, resource_type, reason),
+            ("succeeded", "database", self.project, "execution", "admission_abandoned"),
+        )
+        self.assertEqual(details["kind"], "execution")
+        self.assertIn("settled_at", details)
+        # An ordinary retry of a failed execution is not a revival.
+        other, _ = self.register()
+        failed = self.begin(other.execution_id)
+        self.registry.finish_attempt(failed.id, "failed")
+        self.begin(other.execution_id, endpoint=self.A2)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM security_audit_events WHERE event = 'execution.revived'"
+            ).fetchone(),
+            (1,),
+        )
+
+    def test_no_revival_without_its_audit_record(self):
+        execution, _ = self.register(key="revive-audit")
+        eid = execution.execution_id
+        self.age(eid, 48)
+        self.registry.settle_abandoned(self.GRACE)
+        settled = self.row(eid)
+        # A failing audit write fails the whole revival: no attempt, nothing changed.
+        self.conn.execute(
+            "CREATE FUNCTION test_refuse_audit() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RAISE EXCEPTION 'audit unavailable'; END $$"
+        )
+        self.conn.execute(
+            "CREATE TRIGGER test_refuse_audit BEFORE INSERT ON security_audit_events "
+            "FOR EACH ROW EXECUTE FUNCTION test_refuse_audit()"
+        )
+        with self.assertRaises(DatabaseError):
+            self.begin(eid)
+        self.assertEqual(self.row(eid), settled)
+        self.assertEqual(self.registry.attempts(eid, project_id=self.project), [])
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM execution_reservations r JOIN execution_attempts a "
+                "ON a.id = r.attempt_id WHERE a.execution_id = %s",
+                (eid,),
+            ).fetchone(),
+            (0,),
+        )
+        self.conn.execute("DROP TRIGGER test_refuse_audit ON security_audit_events")
+        # The retry that follows revives it, audited once.
+        self.assertEqual(self.begin(eid).attempt_number, 1)
+        self.assertEqual(self.row(eid)[:3], ("active", None, None))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM security_audit_events "
+                "WHERE event = 'execution.revived' AND resource_id = %s",
+                (eid,),
+            ).fetchone(),
+            (1,),
+        )
+
+    def test_a_revived_execution_never_keeps_finished_at(self):
+        execution, _ = self.register()
+        eid = execution.execution_id
+        self.age(eid, 48)
+        self.registry.settle_abandoned(self.GRACE)
+        # active with finished_at is refused (0039), so a writer must clear it.
+        with self.assertRaises(psycopg.errors.IntegrityError), self.conn.transaction():
+            self.conn.execute(
+                "UPDATE executions SET status = 'active' WHERE execution_id = %s", (eid,)
+            )
+        self.assertEqual(self.row(eid)[:2], ("failed", "admission_abandoned"))
+
+    def test_the_schema_allows_only_this_settlement(self):
+        execution, _ = self.register()
+        eid = execution.execution_id
+        refused = psycopg.errors.IntegrityError
+        # Not without the kind (as before 0042), nor any other kind or status.
+        for status, kind in (
+            ("failed", None),
+            ("failed", "interrupted_before_sbatch"),
+            ("cancelled", "admission_abandoned"),
+            ("pending", "admission_abandoned"),
+        ):
+            with self.subTest(status=status, kind=kind), self.assertRaises(refused):
+                self.conn.execute(
+                    "UPDATE executions SET status = %s, error_kind = %s, "
+                    "finished_at = CASE WHEN %s = 'pending' THEN NULL ELSE now() END "
+                    "WHERE execution_id = %s",
+                    (status, kind, status, eid),
+                )
+        # Not on an execution that has an attempt.
+        other, _ = self.register()
+        attempt = self.begin(other.execution_id)
+        self.registry.finish_attempt(attempt.id, "failed")
+        with self.assertRaises(refused):
+            self.conn.execute(
+                "UPDATE executions SET error_kind = 'admission_abandoned' WHERE execution_id = %s",
+                (other.execution_id,),
+            )
+        self.assertEqual(self.row(eid)[:3], ("pending", None, None))
+
+    def test_needs_a_positive_grace(self):
+        with self.assertRaises(ValueError):
+            self.registry.settle_abandoned(timedelta(0))
+
+
+class AbandonedAdmissionConcurrencyTests(_Base):
+    """The settle sweep and an admission recording the first attempt never both win."""
+
+    def test_an_admission_in_progress_is_skipped_without_waiting(self):
+        execution, _ = self.register()
+        eid = execution.execution_id
+        self.conn.execute(
+            "UPDATE executions SET updated_at = now() - interval '2 days' WHERE execution_id = %s",
+            (eid,),
+        )
+        with connect(self.url) as admitting, admitting.transaction():
+            # As begin_attempt does before recording the attempt.
+            admitting.execute(
+                "SELECT status FROM executions WHERE execution_id = %s FOR UPDATE", (eid,)
+            )
+            self.assertEqual(self.registry.settle_abandoned(timedelta(hours=24)), [])
+        # Once that admission gave up, the next sweep settles it.
+        [settled] = self.registry.settle_abandoned(timedelta(hours=24))
+        self.assertEqual(settled.execution_id, eid)
+
+    def test_racing_admissions_and_sweeps_leave_consistent_records(self):
+        count = 12
+        eids = []
+        for _ in range(count):
+            execution, _ = self.register()
+            eids.append(execution.execution_id)
+        self.conn.execute(
+            "UPDATE executions SET updated_at = now() - interval '2 days' "
+            "WHERE execution_id = ANY(%s)",
+            (eids,),
+        )
+        settled: list[str] = []
+        admitted: list[str] = []
+        errors: list[BaseException] = []
+        start = threading.Barrier(count + 3)
+
+        def sweep():
+            start.wait()
+            try:
+                for _ in range(3):
+                    settled.extend(
+                        e.execution_id for e in self.registry.settle_abandoned(timedelta(hours=24))
+                    )
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        def admit(eid):
+            start.wait()
+            try:
+                admitted.append(self.begin(eid).execution_id)
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=sweep) for _ in range(3)]
+        threads += [threading.Thread(target=admit, args=(eid,)) for eid in eids]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        # Every admission recorded its attempt (a settled execution is retried), and
+        # no execution was settled twice.
+        self.assertEqual(sorted(admitted), sorted(eids))
+        self.assertEqual(len(settled), len(set(settled)))
+        for eid in eids:
+            with self.subTest(eid=eid):
+                execution = self.registry.get(eid, project_id=self.project)
+                assert execution is not None
+                [attempt] = self.registry.attempts(eid, project_id=self.project)
+                self.assertEqual(
+                    (execution.status, execution.error_kind, execution.finished_at),
+                    ("active", None, None),
+                )
+                self.assertEqual(attempt.attempt_number, 1)
+        revived = [
+            row[0]
+            for row in self.conn.execute(
+                "SELECT resource_id FROM security_audit_events WHERE event = 'execution.revived'"
+            ).fetchall()
+        ]
+        # Every execution the sweep settled before its admission won is revived, once,
+        # and audited as settled once.
+        self.assertEqual(sorted(revived), sorted(settled))
+        audited = [
+            row[0]
+            for row in self.conn.execute(
+                "SELECT resource_id FROM security_audit_events WHERE event = 'execution.settled'"
+            ).fetchall()
+        ]
+        self.assertEqual(sorted(audited), sorted(settled))
+
+
+class AbandonedAdmissionUpgradeTests(_Base):
+    """0042 changes no existing row: pending executions are settled only by the sweep."""
+
+    UP_TO = "0041_attempt_worker_sbatch_at"
+
+    def test_upgrade_changes_no_row(self):
+        stale, _ = self.register()
+        live, _ = self.register()
+        self.begin(live.execution_id)
+        self.conn.execute(
+            "UPDATE executions SET updated_at = now() - interval '14 days' "
+            "WHERE execution_id = ANY(%s)",
+            ([stale.execution_id, live.execution_id],),
+        )
+        query = "SELECT execution_id, status, finished_at, updated_at FROM executions ORDER BY 1"
+        before = self.conn.execute(query).fetchall()
+        with connect(self.url) as conn:
+            self.assertEqual(next(m.label for m in upgrade(conn)), "0042_abandoned_admission")
+            verify(conn)
+        self.assertEqual(self.conn.execute(query).fetchall(), before)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM executions WHERE error_kind IS NOT NULL"
+            ).fetchone(),
+            (0,),
+        )
+        [settled] = self.registry.settle_abandoned(timedelta(hours=24))
+        self.assertEqual(settled.execution_id, stale.execution_id)

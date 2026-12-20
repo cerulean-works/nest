@@ -1,9 +1,6 @@
 # Quickstart
 
-<!-- Blocks between `channel:` markers are deployment-specific. This committed text
-     is the Release deployment's, published for the `release` branch and `v*` tags.
-     The `main` docs build replaces each block with docs/channels/main/quickstart/
-     <name>.md (scripts/render_docs_channel.py). Edit both versions together. -->
+<!-- Blocks between channel markers are deployment-specific. This committed text is the Release deployment's, published for the release branch and v* tags. The main docs build replaces each block with docs/channels/main/quickstart/NAME.md (scripts/render_docs_channel.py). Edit both versions together. -->
 
 <!-- channel:intro -->
 
@@ -39,18 +36,27 @@ No Tailscale, VPN, Controller address, certificate file or Project ID is needed.
 
 <!-- channel:install -->
 
-First check that the release `v0.1.0a5` is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases), and do not
-install it until it is: until then it is only planned, and the install may fail.
-Then create a project and add the Nest SDK at that release:
+Install the release `v0.1.0b1` from [PyPI](https://pypi.org/project/cerulean-nest/) once it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases) and the Release Console's *Connect* page shows it. Create a project
+and add the Nest SDK at that release:
 
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
+uv add "cerulean-nest==0.1.0b1"
+```
+
+Install the version the Release deployment runs: its Console's *Connect* page
+shows it. If `cerulean-nest` 0.1.0b1 is not on PyPI yet, or PyPI lists it but the
+Connect page still shows `v0.1.0a5`, stay on `v0.1.0a5` from Git until Release
+moves: in the same project directory, run this **instead of** the `uv add` line
+above (install one or the other, never both):
+
+```bash
 uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 ```
 
-`uv.lock` now pins the commit of the release. Run every command below from this
+`uv.lock` now pins the release. Run every command below from this
 directory with `uv run`. Install the release, not `main`: the development build
 `@main` can be incompatible with the hosted deployment. See
 [Install with uv](installation#install-with-uv).
@@ -97,7 +103,22 @@ uv run nest projects current
 ```
 
 `only eligible` means the Controller just listed exactly one Project you may run
-in, so Nest uses it: you need no Project ID. `saved` is a choice you made earlier
+in, so Nest uses it: you need no Project ID.
+
+If you may run in **several** Projects, the command instead exits with an error
+that lists them. Save the one to run in, by ID or by a name only it has, and check
+again:
+
+```bash
+uv run nest projects use 3f0c1a2b-4d5e-4f60-8a7b-9c0d1e2f3a4b
+uv run nest projects current
+```
+
+```text
+3f0c1a2b-4d5e-4f60-8a7b-9c0d1e2f3a4b (saved)
+```
+
+In a terminal, `uv run nest projects select` asks you by name instead. `saved` is a choice you made earlier
 that the Controller still lists. If the line ends in `(NEST_PROJECT_ID)` instead,
 it is your own override, printed without asking the Controller: use
 `uv run nest projects list` to see the Projects you may actually run in. Either way
@@ -133,6 +154,26 @@ uv run python main.py
 42
 ```
 
+While `.remote()` waits, Nest reports each phase of the call on **stderr**, so
+your program's own output on stdout stays as it was:
+
+```text
+nest: Submitted to Nest (execution 4795d3a88c544e069e0be05db9626b03)
+nest: Queued on Slurm (job 12345)
+nest: Running (job 12345)
+nest: Finished in 41s
+```
+
+A call with a Python environment also shows how it became ready: `Environment ready
+(cached)`, or on a first run `Building Python environment…` and
+`Environment built in …` (the recorded time of the build job), then its worker
+job queued and running like any other call. A job so short that it queued and
+finished between two checks is named once as `Ran on Slurm (job N)`. In a terminal the
+current phase is one updating line with a spinner and the elapsed time; in CI or
+a pipe each phase is a plain line. If the call fails, the last line names the phase
+it failed in and links to its page in the Console. To run quietly, set
+`NEST_PROGRESS=off`: nothing is printed (see [Configuration](configuration#client)).
+
 The first `42` was computed on your machine, the second on the cluster:
 
 - `.local()` (or calling `compute(21)` directly) runs the function in your own
@@ -153,9 +194,9 @@ The first `42` was computed on your machine, the second on the cluster:
   See
   [Run functions on GPUs](gpus#limitations) and
   [What is reserved](admission-limits#what-is-reserved).
-- This call sends no dependency files, so it builds no environment. A call with
-  `@nest.remote(project=...)` whose `pyproject.toml` and `uv.lock` are new to the
-  cluster first builds their Python environment in a **separate Slurm job**, before
+- Outside a uv project this call sends no dependency files, so it builds no
+  environment. A call from a project whose `pyproject.toml` and `uv.lock` (found
+  from the calling code, like the source) are new to the cluster first builds their Python environment in a **separate Slurm job**, before
   the call's own job. That build job uses the resources of the deployed build script,
   whatever the call requests: one GPU and 12 CPUs, for up to 10 minutes, with the
   default `scripts/environment-smoke.sbatch`. It is charged to the same Project
@@ -249,19 +290,32 @@ Controller, which takes precedence over the hosted default:
 ## Use a self-hosted Nest
 
 For a Nest your organization runs, the operator gives you its sign-in origin and
-Controller address. Use them instead of the hosted profile:
+Controller address. Save them as a profile in `~/.config/nest/config.toml`
+(`$XDG_CONFIG_HOME/nest/config.toml` when that is set), on every system:
 
-```bash
-unset NEST_PROFILE NEST_CONTROLLER_TLS_CA_FILE NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
-export NEST_AUTH_URL="https://nest.example.com"   # or: nest login --url https://nest.example.com
-export NEST_CONTROLLER_ADDRESS="controller.example.com:50051"
-export NEST_CONTROLLER_TLS=true                   # false only on a trusted private network
+```toml
+[profiles.work]
+auth_url = "https://nest.example.com"
+controller_address = "controller.example.com:50051"
+controller_tls = true            # false only on a trusted private network
 ```
 
-For a private CA, also set `NEST_CONTROLLER_TLS_CA_FILE=/path/to/ca.pem`. Then
-follow steps 1 to 4, installing the SDK version your operator names. With `NEST_AUTH_URL` set, `nest login`, `nest auth status`,
-`nest logout` and `.remote()` all use that Nest, and the Cerulean-hosted sign-in
-is never contacted. Without it, a Controller other than the hosted one receives
+Then choose it, in any shell:
+
+```bash
+nest profile use work            # nest profile use hosted switches back
+```
+
+The choice holds in every shell, so there is nothing to export. `NEST_*` settings
+in the environment still win over the profile key by key, but an old
+`NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, `NEST_CONTROLLER_TLS_CA_FILE` or
+`NEST_AUTH_URL` left in a shell is refused by name rather than mixed with the
+profile: remove it from your shell's startup file and open a new terminal. See [Connection profiles](configuration#connection-profiles).
+
+For a private CA, also add `controller_tls_ca_file = "/path/to/ca.pem"`. Then
+follow steps 1 to 4, installing the SDK version your operator names. With the
+profile in use, `nest login`, `nest auth status`, `nest logout` and `.remote()`
+all use that Nest, and the Cerulean-hosted sign-in is never contacted. Without it, a Controller other than the hosted one receives
 no session at all. See [Sign-in origin](configuration#sign-in-origin).
 
 ## Local development flow (no session)
@@ -276,11 +330,27 @@ export NEST_CONTROLLER_BIND=127.0.0.1:50051
 uv run python -m nest.controller
 ```
 
+In PowerShell:
+
+```powershell
+# terminal 1
+$env:NEST_EXECUTOR = "local"
+$env:NEST_CONTROLLER_BIND = "127.0.0.1:50051"
+uv run python -m nest.controller
+```
+
+In a new terminal, without another Nest's `NEST_*` settings:
+
 ```bash
-# terminal 2: unset the shared Controller's settings first
-unset NEST_PROFILE NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE \
-      NEST_AUTH_URL NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
-export NEST_PROFILE=local    # the local Controller, not the hosted default
+# terminal 2
+NEST_PROFILE=local uv run python main.py   # or once: nest profile use local
+```
+
+In PowerShell:
+
+```powershell
+# terminal 2
+$env:NEST_PROFILE = "local"
 uv run python main.py
 ```
 

@@ -17,6 +17,12 @@ an interactive terminal; in a batch job or without a terminal it raises
 Remote calls run in `NEST_PROJECT_ID` when it is set; otherwise the SDK chooses
 among the Projects you may run in, and `nest projects list|current|use|forget`
 manages that choice (see [Choose the Project your calls run in](project-selection)).
+Likewise, `nest partitions list|current|use|forget` chooses the Slurm partition
+calls run on, per HPC Platform (see [Select a Slurm partition](partitions)), and
+`nest gpu-types list|current|use|forget` the GPU type they require (see
+[Explicit GPU types](gpu-types)). `nest limits` shows your Project's usage limits
+and what its live Runs hold (see
+[Read the limits and current use](admission-limits#read-the-limits-and-current-use)).
 
 A Nest session identifies you to Nest only. It is **not** an NCHC SSH password,
 one-time code (MFA) or key, Nest never sends it to an HPC login node, and the
@@ -74,6 +80,37 @@ text-mode browser in your terminal.
 Approve only a sign-in you started yourself, just now. Someone who sends you a
 link to approve is asking for access to your Nest account.
 
+## One account per sign-in origin
+
+The CLI keeps **one** session per sign-in origin in a single credentials file
+(`NEST_CLI_CREDENTIALS_FILE`; by default `~/.config/nest/credentials.json`, or
+`$XDG_CONFIG_HOME/nest/credentials.json` when `XDG_CONFIG_HOME` is set). A second
+`nest login` to the same origin, from any terminal, replaces the account that was
+signed in there, and every other terminal that uses the same file then runs as the
+new account, without any message there. When the new sign-in is a different account,
+`nest login` prints `Replaced the session for user <previous user ID> on <origin>.`
+
+To use a second account at the same time, give that terminal its own credentials
+file (an absolute path) or its own absolute `XDG_CONFIG_HOME` (a relative one is ignored, and the terminal
+keeps using the shared file; this also moves `preferences.json`), before you sign in:
+
+macOS, Linux and WSL (bash):
+
+```bash
+export NEST_CLI_CREDENTIALS_FILE="$HOME/.config/nest/second-account.json"
+nest login
+```
+
+Windows (PowerShell):
+
+```powershell
+$env:NEST_CLI_CREDENTIALS_FILE = "$HOME\.config\nest\second-account.json"
+nest login
+```
+
+Check `nest auth status` before you act on a shared machine, to see which account
+the terminal is using.
+
 ## Sign in from Python
 
 ```python
@@ -97,7 +134,8 @@ nest logout --local        # only delete it here
 
 `nest auth status` never prints a token. `nest logout` deletes the local session
 even when Nest cannot be reached, and says so. Signing in again with `nest login`
-revokes the previous session.
+revokes the previous session (see
+[One account per sign-in origin](#one-account-per-sign-in-origin)).
 
 Exit status: 0 on success, 1 when not signed in or the sign-in was denied or
 expired, 2 for invalid configuration, 3 when Nest is unreachable.

@@ -46,9 +46,9 @@ def transaction(
         with database.connection() as owned, owned.cursor(row_factory=dict_row) as cursor:
             yield cursor
     except psycopg.Error as exc:
-        raise DatabaseError(
-            f"Cannot {what} in {database.describe()}: {safe_diagnostic(exc)}"
-        ) from None
+        error = DatabaseError(f"Cannot {what} in {database.describe()}: {safe_diagnostic(exc)}")
+        error.sqlstate = exc.sqlstate
+        raise error from None
 
 
 _AUDIT_SETTINGS = ("nest.audit_actor_user_id", "nest.audit_operator", "nest.audit_reason")
