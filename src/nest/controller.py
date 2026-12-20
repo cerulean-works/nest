@@ -40,6 +40,7 @@ from .admission import (
     digest,
     missing_outcome,
 )
+from .archive import ArchiveError, ArchiveReader, LocalArchiveStore, RunArchiver
 from .audit import AuditLog, audit_interface
 from .auth.web import start_auth_service
 from .auth.workload import WorkloadExchange
@@ -104,6 +105,7 @@ from .db import (
     verify,
 )
 from .db.accounting import AccountingQueue
+from .db.archive import ArchiveIndex
 from .db.executions import ListingTimeoutError, request_digest
 from .db.limits import UsageTotals
 from .detached import (
@@ -2883,6 +2885,72 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             raise AssertionError("context.abort raises")
         return found.execution_id
 
+    def _fallback_source(
+        self, context, admission: RegistryAdmission, attempt, stream: str, rank: int | None
+    ) -> str | None:
+        """Where an attempt's missing cluster log can be read: `archive`, `excerpt` or `None`."""
+        archive = admission.archive
+        assert archive is not None
+        return self._guarded(context, lambda: archive.source(attempt.id, stream, rank))
+
+    def _archived_window(
+        self,
+        context,
+        admission: RegistryAdmission,
+        attempt,
+        stream: str,
+        rank: int | None,
+        source: str,
+        *,
+        offset: int | None,
+        limit: int,
+    ):
+        """A window of an archived log or its excerpt; `UNAVAILABLE` when the store fails."""
+        archive = admission.archive
+        assert archive is not None
+        read = archive.log_window if source == "archive" else archive.excerpt_window
+        try:
+            return self._guarded(
+                context, lambda: read(attempt.id, stream, rank, offset=offset, limit=limit)
+            )
+        except ArchiveError as exc:
+            logger.error("Run archive not read execution_id=%s: %s", attempt.execution_id, exc)
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "archive_unavailable"),))
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "The run archive could not be read now; retry later [archive_unavailable]",
+            )
+            raise AssertionError("context.abort raises") from None
+
+    def _archived_result(self, context, admission: RegistryAdmission, attempt) -> bytes | None:
+        """
+        A finished attempt's archived result, when the run archive is kept and its
+        cluster copy is missing (not merely unreadable now); `None` otherwise.
+        """
+        archive = admission.archive
+        if archive is None or attempt.worker_protocol is None:
+            return None
+        if attempt.worker_protocol < WORKER_PROTOCOL:
+            return None  # Its result is in the shared execution directory.
+        try:
+            present = admission.backend.read_artifact_window(
+                attempt.execution_id,
+                attempt.attempt_number,
+                "output.pkl",
+                job_id=attempt.slurm_job_id,
+                offset=0,
+                limit=1,
+            )
+        except InfrastructureError:
+            return None
+        if present is not None:
+            return None
+        try:
+            return self._guarded(context, lambda: archive.result(attempt.id))
+        except ArchiveError as exc:
+            logger.error("Run archive not read execution_id=%s: %s", attempt.execution_id, exc)
+            return None
+
     @_logged_rpc
     def GetExecutionResult(self, request, context):
         """
@@ -2944,10 +3012,13 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         try:
             result = admission.backend.download_result(attempt.slurm_job_id, job_dir)
         except InfrastructureError as exc:
-            logger.warning(
-                "Execution result not read execution_id=%s kind=%s", execution_id, exc.kind
-            )
-            _abort_infrastructure(context, exc, execution_id=execution_id)
+            archived = self._archived_result(context, admission, attempt)
+            if archived is None:
+                logger.warning(
+                    "Execution result not read execution_id=%s kind=%s", execution_id, exc.kind
+                )
+                _abort_infrastructure(context, exc, execution_id=execution_id)
+            result = archived
         context.set_trailing_metadata(((EXECUTION_ID_METADATA, execution_id),))
         return execution_pb2.ExecuteResponse(result=result)
 
@@ -2980,7 +3051,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Admin reads any execution's log, a member only their own, and a viewer none:
         `PERMISSION_DENIED`), and every allowed read that is not refused below is
         recorded in the audit log (`run.read` with `read: output` or `read:
-        worker_log`) before anything is read. `state` and
+        worker_log`, and `source: cluster`) before anything is read. With a run
+        archive (`NEST_ARCHIVE_BACKEND`, #392), a final execution whose cluster
+        file is missing is answered from its verified archived copy, else its
+        excerpt, after the same checks and recorded again with that `source`
+        first; `source` in the answer says which, and an archive that cannot be
+        read now is `UNAVAILABLE` (`archive_unavailable`). `state` and
         `terminal` are refreshed from Slurm first, as `GetExecution` does, so a
         client that only follows the log still sees it end. An execution with
         no Slurm job yet, or whose output file does not exist, answers
@@ -3054,6 +3130,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             "read": "worker_log" if stream == "worker" else "output",
             "offset": offset,
             "limit": limit,
+            "source": "cluster",
         }
         if rank is not None:
             audited["rank"] = rank
@@ -3110,8 +3187,37 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             logger.warning("Execution log not read execution_id=%s kind=%s", execution_id, exc.kind)
             _abort_infrastructure(context, exc, execution_id=execution_id)
             raise AssertionError("context.abort raises") from None
+        source = "cluster"
+        if window is None and state.terminal and admission.archive is not None:
+            # The cluster file is missing: its archived copy, else its excerpt,
+            # read after the same checks and recorded before it is read.
+            found = self._fallback_source(context, admission, attempt, stream, rank)
+            if found is not None:
+                source = found
+                fallback = {**audited, "source": source}
+                if stream == "worker":
+                    self._authorize_worker_log(
+                        context,
+                        principal,
+                        execution_id,
+                        audited=fallback,
+                        holds_output=_holds_output(attempt),
+                    )
+                else:
+                    self._authorize_execution(
+                        context,
+                        principal,
+                        Action.RUN_READ,
+                        execution_id,
+                        audited=fallback,
+                        output=True,
+                    )
+                window = self._archived_window(
+                    context, admission, attempt, stream, rank, source, offset=offset, limit=limit
+                )
         if window is None:
             return answer
+        answer.source = source
         answer.exists = True
         answer.data = window.data
         answer.offset = window.offset
@@ -3689,6 +3795,42 @@ def build_collector(
     )
 
 
+def build_archive(
+    config: ControllerConfig, database: Database | None, admission: RegistryAdmission | None
+) -> RunArchiver | None:
+    """
+    The run archive (#392, #431 Phase 1), or `None` when `NEST_ARCHIVE_BACKEND` is
+    `none` (the default) or there is no Execution Registry. Sets the admission's
+    fallback reads and returns the served Platform's archiver, which shares the
+    admission's backend, and so its SSH transport.
+    """
+    if config.archive_backend == "none" or admission is None or database is None:
+        return None
+    assert config.archive_local_dir is not None
+    store = LocalArchiveStore(config.archive_local_dir)
+    logger.warning(
+        "NEST_ARCHIVE_BACKEND=local: the run archive is a local directory, for development "
+        "and tests only; it is not a durable deployment archive"
+    )
+    index = ArchiveIndex(database)
+    admission.archive = ArchiveReader(index, store)
+    logger.info(
+        "Run archiver platform_id=%s backend=%s interval=%g batch=%s",
+        admission.platform_id,
+        config.archive_backend,
+        config.archive_interval,
+        config.archive_batch,
+    )
+    return RunArchiver(
+        index,
+        store,
+        admission.backend,
+        admission.platform_id,
+        interval=config.archive_interval,
+        batch=config.archive_batch,
+    )
+
+
 def build_server(config: ControllerConfig, guard: RpcGuard | None = None) -> grpc.Server:
     """
     The bounded gRPC server (H07): `max_workers` threads, at most
@@ -3850,6 +3992,7 @@ def main():
     )
 
     collector = build_collector(config, database, admission)
+    archiver = build_archive(config, database, admission)
 
     detached = DetachedRunner(DETACHED_PREPARATIONS) if admission is not None else None
     execution_pb2_grpc.add_ExecutionServiceServicer_to_server(
@@ -3888,6 +4031,8 @@ def main():
             sweeper.start()
         if collector is not None:
             collector.start()
+        if archiver is not None:
+            archiver.start()
         server.start()
         record_start(config, database)
         auth = start_auth_service(
@@ -3951,6 +4096,8 @@ def main():
             sweeper.stop()
         if collector is not None:
             collector.stop()
+        if archiver is not None:
+            archiver.stop()
         if auth is not None:
             auth.stop()
         if email.worker is not None:

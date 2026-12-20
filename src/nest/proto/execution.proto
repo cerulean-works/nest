@@ -558,6 +558,12 @@ message ExecutionLog {
     bool terminal = 9;
     // The log read: "output" or "worker".
     string stream = 10;
+    // Where data came from: "cluster" (the file on the HPC system), or, only when
+    // that file is missing and the Controller keeps a run archive, "archive" (its
+    // verified archived copy, as written) or "excerpt" (the head or tail kept in
+    // the database, with secrets masked; next_offset skips what it does not
+    // hold). Empty from a Controller that predates the run archive.
+    string source = 11;
 }
 
 message CancelExecutionResponse {

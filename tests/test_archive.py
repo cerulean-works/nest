@@ -1,0 +1,412 @@
+"""The run archive's pieces that need no database (#392 a, b; #431 Phase 1).
+
+The local store's write, verification and reads; excerpts; the archiver's
+bounded capture of a cluster file; the reader's windows over archived segments
+and excerpts; and the settings. The archiver and the fallback reads against a
+real PostgreSQL and the fake login node are in `test_run_archive.py`.
+"""
+
+import hashlib
+import io
+import os
+import tempfile
+import unittest
+from typing import ClassVar, cast
+from unittest import mock
+from uuid import uuid4
+
+from nest import _logging
+from nest.archive import (
+    EXCERPT_BYTES,
+    MAX_STREAM_BYTES,
+    ArchiveError,
+    ArchiveReader,
+    LocalArchiveStore,
+    RunArchiver,
+    check_key,
+    make_excerpt,
+)
+from nest.backends.slurm import LogWindow, SlurmBackend
+from nest.config import ConfigError, load_controller_config
+from nest.controller import build_archive
+from nest.db.archive import ArchivedObject, ArchivedStream, ArchiveIndex, LogExcerpt
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class LocalStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.root, ignore_errors=True))
+        self.store = LocalArchiveStore(self.root)
+
+    def put(self, key: str, data: bytes, **kw):
+        return self.store.put(
+            key, io.BytesIO(data), size=kw.get("size", len(data)), sha256=kw.get("sha", sha(data))
+        )
+
+    def test_write_verify_and_read(self):
+        data = b"line 1\nline 2\n"
+        info = self.put("runs/p/e/1/logs/output/0", data)
+        self.assertEqual((info.size, info.sha256), (len(data), sha(data)))
+        head = self.store.head("runs/p/e/1/logs/output/0")
+        assert head is not None
+        self.assertEqual((head.size, head.sha256), (len(data), sha(data)))
+        self.assertEqual(self.store.get_range("runs/p/e/1/logs/output/0", 5, 3), b"1\nl")
+        self.assertEqual(self.store.get_range("runs/p/e/1/logs/output/0", 100, 3), b"")
+        self.assertIsNone(self.store.head("runs/p/e/1/logs/output/9"))
+        self.put("runs/p/e/1/result/output.pkl", b"pickle")
+        self.assertEqual(
+            self.store.list_prefix("runs/p/e/1"),
+            ["runs/p/e/1/logs/output/0", "runs/p/e/1/result/output.pkl"],
+        )
+        mode = os.stat(os.path.join(self.root, "runs/p/e/1/logs/output/0")).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+    def test_bytes_that_do_not_match_are_refused_and_leave_nothing(self):
+        with self.assertRaises(ArchiveError):
+            self.put("a/b", b"actual", sha=sha(b"declared"))
+        with self.assertRaises(ArchiveError):
+            self.put("a/b", b"actual", size=99)
+        self.assertIsNone(self.store.head("a/b"))
+        self.assertEqual(os.listdir(os.path.join(self.root, "a")), [])
+
+    def test_an_object_is_never_changed(self):
+        self.put("a/b", b"first")
+        self.put("a/b", b"first")  # The same bytes again: nothing changes.
+        with self.assertRaises(ArchiveError):
+            self.put("a/b", b"second")
+        self.assertEqual(self.store.get_range("a/b", 0, 100), b"first")
+
+    def test_keys_are_plain_relative_paths(self):
+        for key in (
+            "",
+            "/abs",
+            "a/../b",
+            "a//b",
+            ".hidden",
+            "a/.tmp-x",
+            "a b",
+            "a/b/",
+            "é",
+            "x" * 1025,
+        ):
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError):
+                    check_key(key)
+                with self.assertRaises(ValueError):
+                    self.put(key, b"x")
+        self.assertEqual(check_key("runs/1-2/a_b.c/0"), "runs/1-2/a_b.c/0")
+
+    def test_a_symbolic_link_is_never_followed(self):
+        outside = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
+        os.symlink(outside, os.path.join(self.root, "runs"))
+        with self.assertRaises(ArchiveError):
+            self.put("runs/p/x", b"data")
+        self.assertEqual(os.listdir(outside), [])
+        with open(os.path.join(outside, "f"), "wb") as f:
+            f.write(b"secret")
+        with self.assertRaises(ArchiveError):
+            self.store.get_range("runs/f", 0, 6)
+        # A link as the object itself is not opened either.
+        os.makedirs(os.path.join(self.root, "b"))
+        os.symlink(os.path.join(outside, "f"), os.path.join(self.root, "b", "f"))
+        with self.assertRaises(ArchiveError):
+            self.store.get_range("b/f", 0, 6)
+
+    def test_the_root_must_be_an_existing_absolute_directory(self):
+        for root in ("relative", os.path.join(self.root, "missing")):
+            with self.subTest(root=root), self.assertRaises(ValueError):
+                LocalArchiveStore(root)
+
+
+class ExcerptTests(unittest.TestCase):
+    def test_a_file_within_the_cap_is_kept_whole(self):
+        data = b"a\n" * (EXCERPT_BYTES // 2 - 20) + b"no newline at the end"
+        self.assertLessEqual(len(data), EXCERPT_BYTES)
+        excerpt = make_excerpt(len(data), data)
+        self.assertEqual(excerpt.head, data.decode())
+        self.assertEqual(
+            (excerpt.tail, excerpt.tail_offset, excerpt.size), ("", len(data), len(data))
+        )
+
+    def test_a_longer_file_keeps_whole_lines_of_its_head_and_tail_within_64_kib(self):
+        lines = [f"line {n:06d}\n".encode() for n in range(30000)]
+        data = b"".join(lines)
+        half = EXCERPT_BYTES // 2
+        tail_offset = len(data) - half
+        excerpt = make_excerpt(len(data), data[:half], data[tail_offset:], tail_offset)
+        self.assertTrue(excerpt.head.startswith("line 000000\n"))
+        self.assertTrue(excerpt.head.endswith("\n"))
+        self.assertTrue(excerpt.tail.startswith("line "))
+        self.assertTrue(excerpt.tail.endswith("line 029999\n"))
+        self.assertLessEqual(len(excerpt.head.encode()) + len(excerpt.tail.encode()), EXCERPT_BYTES)
+        # The tail's offset is where its first whole line starts in the file.
+        self.assertEqual(data[excerpt.tail_offset :].decode(), excerpt.tail)
+
+    def test_the_cap_holds_after_replacement_and_masking(self):
+        # Each invalid byte decodes to U+FFFD, three bytes of UTF-8.
+        data = b"\xff" * EXCERPT_BYTES
+        whole = make_excerpt(len(data), data)
+        self.assertLessEqual(len(whole.head.encode()), EXCERPT_BYTES)
+        longer = b"\xff" * (4 * EXCERPT_BYTES)
+        half = EXCERPT_BYTES // 2
+        split = make_excerpt(len(longer), longer[:half], longer[-half:], len(longer) - half)
+        self.assertLessEqual(len(split.head.encode()) + len(split.tail.encode()), EXCERPT_BYTES)
+
+    def test_secrets_are_masked_when_written(self):
+        secret = f"s3cr3t-{uuid4().hex}"
+        _logging.register_secret(secret)
+        self.addCleanup(_logging._secrets.discard, secret)
+        data = f"token={secret}\n".encode() + b"\xff\n"
+        excerpt = make_excerpt(len(data), data)
+        self.assertNotIn(secret, excerpt.head)
+        self.assertEqual(excerpt.head, "token=***\n\ufffd\n")
+
+
+class ArchivedFilesTests(unittest.TestCase):
+    def test_input_pkl_is_never_read_for_the_archive(self):
+        self.assertEqual(SlurmBackend.ARCHIVED_FILES, ("output.pkl", "source.tar.gz"))
+        backend = mock.Mock(ARCHIVED_FILES=SlurmBackend.ARCHIVED_FILES)
+        for name in ("input.pkl", "../input.pkl", "user.out"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                SlurmBackend.read_artifact_window(backend, "e" * 32, 1, name)
+        backend._read_window.assert_not_called()
+
+
+class _Cluster:
+    """A file read in bounded windows, as the backend reads one over SSH."""
+
+    def __init__(self, data: bytes | None):
+        self.data = data
+        self.reads: list[tuple[int, int]] = []
+
+    def read(self, offset: int, limit: int) -> LogWindow | None:
+        self.reads.append((offset, limit))
+        if self.data is None:
+            return None
+        return LogWindow(self.data[offset : offset + limit], offset, len(self.data))
+
+
+def archiver(cap: int = 4 * EXCERPT_BYTES) -> RunArchiver:
+    backend = mock.Mock()
+    backend.MAX_LOG_BYTES = 64 * 1024
+    return RunArchiver(
+        mock.Mock(), mock.Mock(), backend, uuid4(), interval=1, batch=1, max_stream_bytes=cap
+    )
+
+
+class CaptureTests(unittest.TestCase):
+    def test_a_file_within_the_cap_is_read_whole_in_bounded_windows(self):
+        data = os.urandom(200 * 1024)
+        cluster = _Cluster(data)
+        captured = archiver(cap=1024 * 1024)._capture(cluster.read, 1024 * 1024)
+        assert captured is not None
+        self.assertEqual(
+            (captured.size, captured.gap, captured.whole_sha256), (len(data), None, sha(data))
+        )
+        self.assertEqual(len(captured.parts), 1)
+        self.assertEqual(captured.parts[0].file.read(), data)
+        self.assertTrue(all(limit <= 64 * 1024 for _, limit in cluster.reads))
+
+    def test_a_longer_file_keeps_its_first_and_last_halves(self):
+        cap = 4 * EXCERPT_BYTES
+        data = os.urandom(3 * cap + 17)
+        captured = archiver(cap)._capture(_Cluster(data).read, cap)
+        assert captured is not None
+        self.assertEqual(captured.gap, (cap // 2, len(data) - cap // 2))
+        self.assertIsNone(captured.whole_sha256)
+        head, tail = captured.parts
+        self.assertEqual((head.offset, head.file.read()), (0, data[: cap // 2]))
+        self.assertEqual((tail.offset, tail.file.read()), (len(data) - cap // 2, data[-cap // 2 :]))
+        self.assertEqual(
+            (head.sha256(), tail.sha256()), (sha(data[: cap // 2]), sha(data[-cap // 2 :]))
+        )
+
+    def test_a_missing_file_and_an_empty_one_differ(self):
+        self.assertIsNone(archiver()._capture(_Cluster(None).read, 4 * EXCERPT_BYTES))
+        empty = archiver()._capture(_Cluster(b"").read, 4 * EXCERPT_BYTES)
+        assert empty is not None
+        self.assertEqual((empty.size, empty.parts[0].size, empty.whole_sha256), (0, 0, sha(b"")))
+
+    def test_a_file_that_changes_while_read_is_refused(self):
+        cluster = _Cluster(os.urandom(200 * 1024))
+        original = cluster.read
+
+        def growing(offset, limit):
+            window = original(offset, limit)
+            assert cluster.data is not None
+            cluster.data += b"more"
+            return window
+
+        with self.assertRaises(ArchiveError):
+            archiver(1024 * 1024)._capture(growing, 1024 * 1024)
+
+
+class _Index:
+    def __init__(self, stream=None, excerpt=None, result=None):
+        self._stream, self._excerpt, self._result = stream, excerpt, result
+
+    def stream(self, *args):
+        return self._stream
+
+    def excerpt(self, *args):
+        return self._excerpt
+
+    def result(self, *args):
+        return self._result
+
+
+class ReaderTests(unittest.TestCase):
+    def reader(self, index: _Index) -> ArchiveReader:
+        return ArchiveReader(cast(ArchiveIndex, index), self.store)
+
+    def setUp(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        self.store = LocalArchiveStore(root)
+
+    def segment(self, key, data, offset):
+        self.store.put(key, io.BytesIO(data), size=len(data), sha256=sha(data))
+        return ArchivedObject(key, len(data), sha(data), offset)
+
+    def test_windows_of_a_truncated_stream_never_span_its_gap(self):
+        data = bytes(range(256)) * 40  # 10240 bytes; 1000 to 9000 not archived.
+        head = self.segment("s/0", data[:1000], 0)
+        tail = self.segment("s/9000", data[9000:], 9000)
+        reader = self.reader(
+            _Index(
+                ArchivedStream("complete_truncated", None, len(data), (1000, 9000), (head, tail))
+            )
+        )
+
+        def window(offset, limit):
+            found = reader.log_window(1, "output", None, offset=offset, limit=limit)
+            assert found is not None
+            return found
+
+        last = window(None, 100)
+        self.assertEqual(
+            (last.data, last.offset, last.size), (data[-100:], len(data) - 100, len(data))
+        )
+        self.assertEqual(window(None, 5000).data, data[9000:])  # Not past the gap.
+        self.assertEqual((window(10, 20).data, window(10, 20).offset), (data[10:30], 10))
+        self.assertEqual(window(990, 100).data, data[990:1000])  # Ends at the gap.
+        inside = window(5000, 10)
+        self.assertEqual((inside.data, inside.offset), (data[9000:9010], 9000))
+        past = window(len(data) + 5, 10)
+        self.assertEqual((past.data, past.offset), (b"", len(data) + 5))
+
+    def test_an_incomplete_or_unknown_stream_is_not_read(self):
+        for stream in (None, ArchivedStream("incomplete", "file_missing", None, None)):
+            with self.subTest(stream=stream):
+                reader = self.reader(_Index(stream))
+                self.assertIsNone(reader.log_window(1, "worker", None, offset=None, limit=10))
+
+    def test_excerpt_windows(self):
+        excerpt = LogExcerpt(size=1000, head="first\n", tail="last line\n", tail_offset=990)
+        reader = self.reader(_Index(excerpt=excerpt))
+        end = reader.excerpt_window(1, "output", None, offset=None, limit=100)
+        assert end is not None
+        self.assertEqual((end.data, end.offset, end.next_offset), (b"last line\n", 990, 1000))
+        start = reader.excerpt_window(1, "output", None, offset=0, limit=100)
+        assert start is not None
+        self.assertEqual((start.data, start.offset), (b"first\n", 0))
+        past = reader.excerpt_window(1, "output", None, offset=1000, limit=9)
+        assert past is not None
+        self.assertEqual(past.data, b"")
+        self.assertIsNone(
+            self.reader(_Index()).excerpt_window(1, "output", None, offset=None, limit=9)
+        )
+
+    def test_a_result_is_checked_against_its_record(self):
+        good = self.segment("r/output.pkl", b"pickled", 0)
+        self.assertEqual(self.reader(_Index(result=good)).result(1), b"pickled")
+        forged = ArchivedObject("r/output.pkl", 7, sha(b"another"))
+        with self.assertRaises(ArchiveError):
+            self.reader(_Index(result=forged)).result(1)
+        self.assertIsNone(self.reader(_Index()).result(1))
+
+
+class SettingsTests(unittest.TestCase):
+    BASE: ClassVar[dict[str, str]] = {
+        "NEST_EXECUTOR": "slurm",
+        "NEST_SLURM_HOST": "login",
+        "NEST_SLURM_ACCOUNT": "acct",
+        "NEST_SLURM_WORKDIR": "/w",
+        "NEST_SLURM_SSH_USER": "op",
+        "NEST_DATABASE_URL": "postgresql://nest@db.example.internal:5432/nest",
+        "NEST_CONTROLLER_BIND": "127.0.0.1:50051",
+    }
+
+    def problems(self, settings) -> str:
+        with self.assertRaises(ConfigError) as caught:
+            load_controller_config(settings)
+        return str(caught.exception)
+
+    def test_the_archive_is_off_by_default(self):
+        config = load_controller_config(self.BASE)
+        self.assertEqual((config.archive_backend, config.archive_local_dir), ("none", None))
+        self.assertEqual(config.summary()["archive_backend"], "none")
+        # Nothing is built: no archiver, and the admission keeps reading the cluster only.
+        admission = mock.Mock(archive=None)
+        self.assertIsNone(build_archive(config, mock.Mock(), admission))
+        self.assertIsNone(admission.archive)
+
+    def test_the_local_backend(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(os.rmdir, directory)
+        config = load_controller_config(
+            {
+                **self.BASE,
+                "NEST_ARCHIVE_BACKEND": "local",
+                "NEST_ARCHIVE_LOCAL_DIR": directory,
+                "NEST_ARCHIVE_INTERVAL": "5",
+                "NEST_ARCHIVE_BATCH": "7",
+            }
+        )
+        self.assertEqual(
+            (
+                config.archive_backend,
+                config.archive_local_dir,
+                config.archive_interval,
+                config.archive_batch,
+            ),
+            ("local", directory, 5.0, 7),
+        )
+        admission = mock.Mock(archive=None)
+        archiver = build_archive(config, mock.Mock(), admission)
+        assert archiver is not None
+        self.assertIsInstance(admission.archive, ArchiveReader)
+        # The stream cap is the maintainer's 256 MiB, not a setting.
+        self.assertEqual((archiver.batch, archiver.max_stream_bytes), (7, MAX_STREAM_BYTES))
+        self.assertEqual(MAX_STREAM_BYTES, 256 * 1024 * 1024)
+
+    def test_invalid_settings_are_refused(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(os.rmdir, directory)
+        local = {**self.BASE, "NEST_ARCHIVE_BACKEND": "local", "NEST_ARCHIVE_LOCAL_DIR": directory}
+        for settings, message in (
+            ({**self.BASE, "NEST_ARCHIVE_BACKEND": "s3"}, "NEST_ARCHIVE_BACKEND must be one of"),
+            ({**self.BASE, "NEST_ARCHIVE_BACKEND": "local"}, "needs NEST_ARCHIVE_LOCAL_DIR"),
+            ({**local, "NEST_ARCHIVE_LOCAL_DIR": "relative"}, "existing absolute directory"),
+            (
+                {**self.BASE, "NEST_ARCHIVE_LOCAL_DIR": directory},
+                "needs NEST_ARCHIVE_BACKEND=local",
+            ),
+            (
+                {**local, "NEST_EXECUTION_REGISTRY": "legacy"},
+                "needs NEST_EXECUTION_REGISTRY=required",
+            ),
+            ({**local, "NEST_ARCHIVE_BATCH": "501"}, "NEST_ARCHIVE_BATCH"),
+            ({**local, "NEST_ARCHIVE_INTERVAL": "0"}, "NEST_ARCHIVE_INTERVAL"),
+        ):
+            with self.subTest(message=message):
+                self.assertIn(message, self.problems(settings))
+
+
+if __name__ == "__main__":
+    unittest.main()

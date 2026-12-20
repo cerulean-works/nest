@@ -40,7 +40,11 @@ reads its output, its result, or its free-form text: the run's and its attempts'
   [`outcome.USER_OUTPUT_PROTOCOL`] has no separate output (`not_separated`).
   Both paths are fixed by the backend; nothing in the request becomes part of
   one. Every allowed read is recorded in the audit log (`run.read`, `read:
-  output` or `read: worker_log`) before anything is read. The bytes are decoded as UTF-8 with
+  output` or `read: worker_log`, `source: cluster`) before anything is read.
+  With a run archive (#392), a finished run's missing log is read from its
+  archived copy, else its excerpt, recorded again with that `source` first;
+  the answer's `source` says which (`503 archive_unavailable` when the archive
+  cannot be read now). The bytes are decoded as UTF-8 with
   replacement and every secret the Controller registered for masking is
   replaced with `***` (see [`_logging.register_secret`]); the Console renders
   them as text, never markup. While the job is live, a last line without its
@@ -85,7 +89,7 @@ asked now; nothing is guessed) and `503 unavailable` (the database).
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from http import HTTPStatus
@@ -94,6 +98,7 @@ from uuid import UUID
 
 from .._logging import get_logger, redact
 from ..admission import REMOTE_APPLICATION_ERROR
+from ..archive import ArchiveError
 from ..authz import (
     AccessDeniedError,
     Action,
@@ -104,6 +109,7 @@ from ..authz import (
 )
 from ..authz.service import is_platform_admin
 from ..backends.slurm import (
+    LogWindow,
     SlurmBackend,
     member_build_log,
     operator_side_build_failure,
@@ -200,6 +206,10 @@ class LogView:
             (the whole worker job log) or `build` (an environment build's log).
         rank (`int`, *optional*): The rank whose output this is, for a
             distributed call.
+        source (`str`, *optional*): Where the text came from: `cluster` (the
+            file on the HPC system) or, when that file is missing and the
+            Controller keeps a run archive (#392), `archive` or `excerpt`.
+            `None` when nothing was read.
     """
 
     status: str
@@ -211,6 +221,7 @@ class LogView:
     slurm_job_id: int | None = None
     stream: str = "output"
     rank: int | None = None
+    source: str | None = None
 
     @property
     def truncated(self) -> bool:
@@ -617,6 +628,7 @@ class ExecutionConsole:
             "offset": None,
             "limit": limit,
             "via": "console",
+            "source": "cluster",
         }
         if rank is not None:
             audited["rank"] = rank
@@ -631,7 +643,9 @@ class ExecutionConsole:
             self._log_record(who, project_id, execution_id, stream, holds_output=True)
         job_id = attempt.slurm_job_id if attempt is not None else None
 
-        def shown(status: str, text: str = "", offset: int = 0, size: int = 0) -> LogView:
+        def shown(
+            status: str, text: str = "", offset: int = 0, size: int = 0, source: str | None = None
+        ) -> LogView:
             return LogView(
                 status,
                 text,
@@ -642,6 +656,7 @@ class ExecutionConsole:
                 slurm_job_id=job_id,
                 stream=stream,
                 rank=rank,
+                source=source,
             )
 
         if job_id is None or attempt is None:
@@ -654,6 +669,22 @@ class ExecutionConsole:
             window = admission.backend.read_output_window(
                 execution_id, attempt.attempt_number, rank=rank, job_id=job_id, limit=limit
             )
+        source = "cluster"
+        if window is None and state.terminal and admission.archive is not None:
+            # The cluster file is missing: its archived copy, else its excerpt,
+            # read after the same checks and recorded before it is read.
+            found = admission.archive.source(attempt.id, stream, rank)
+            if found is not None:
+                source = found
+                self._log_record(
+                    who,
+                    project_id,
+                    execution_id,
+                    stream,
+                    {**audited, "source": source},
+                    holds_output=_holds_output(attempt),
+                )
+                window = _archived_window(admission, attempt.id, stream, rank, source, limit)
         if window is None:
             return shown("missing" if state.terminal else "not_yet_written")
         data = window.data
@@ -672,7 +703,7 @@ class ExecutionConsole:
             cut = data.rfind(b"\n")
             data = data[: cut + 1] if cut >= 0 else b""
         text = redact(data.decode("utf-8", errors="replace"))
-        return shown("available", text, offset, window.size)
+        return shown("available", text, offset, window.size, source)
 
     def build_log(
         self, who: Principal, project_id: UUID, execution_id: str, *, limit: int
@@ -696,13 +727,14 @@ class ExecutionConsole:
         admission = self._admission()
         self._limit(who)
         self._log_record(who, project_id, execution_id, "build")
-        record = self._log_record(
-            who,
-            project_id,
-            execution_id,
-            "build",
-            {"read": "build_log", "offset": None, "limit": limit, "via": "console"},
-        )
+        audited: dict[str, object] = {
+            "read": "build_log",
+            "offset": None,
+            "limit": limit,
+            "via": "console",
+            "source": "cluster",
+        }
+        record = self._log_record(who, project_id, execution_id, "build", audited)
         execution, attempt = latest_attempt(admission, record)
         assert execution is not None
         if execution.kind != "execution":
@@ -725,12 +757,29 @@ class ExecutionConsole:
             raise LogRefusedError(
                 refusal, "This Controller cannot read this execution's log through its own channel."
             )
+        assert attempt is not None
+
+        def fallback() -> str | None:
+            # The cluster file of a finished build is missing: its archived copy,
+            # else its excerpt, read through this attempt after the same checks
+            # and recorded before it is read.
+            if admission.archive is None:
+                return None
+            found = admission.archive.source(attempt.id, "build", None)
+            if found is not None:
+                self._log_record(
+                    who, project_id, execution_id, "build", {**audited, "source": found}
+                )
+            return found
+
         return _build_log_view(
             admission,
             job_id,
             limit=limit,
             state=build.state,
             live=not build.final,
+            attempt_id=attempt.id,
+            fallback=fallback,
         )
 
     @staticmethod
@@ -905,6 +954,21 @@ def _holds_output(attempt: Attempt | None) -> bool:
     )
 
 
+def _archived_window(
+    admission: RegistryAdmission,
+    attempt_id: int,
+    stream: str,
+    rank: int | None,
+    source: str,
+    limit: int,
+) -> LogWindow | None:
+    """The end of an archived log (`source` `archive`) or of its excerpt."""
+    archive = admission.archive
+    assert archive is not None
+    read = archive.log_window if source == "archive" else archive.excerpt_window
+    return read(attempt_id, stream, rank, offset=None, limit=limit)
+
+
 def _build_log_view(
     admission: RegistryAdmission,
     job_id: int,
@@ -912,13 +976,22 @@ def _build_log_view(
     limit: int,
     state: str,
     live: bool,
+    attempt_id: int | None = None,
+    fallback: Callable[[], str | None] | None = None,
 ) -> LogView:
     """
     The redacted end of an environment build's log as the Console shows it (#288):
     from its first whole line, and while `live`, without a last line still being
-    written.
+    written. A finished build's missing file is read from the run archive, when
+    `fallback` (after recording the read) names a source for it.
     """
     window = admission.backend.read_log_window(job_id, limit=limit, job="environment")
+    source = "cluster"
+    if window is None and not live and fallback is not None and attempt_id is not None:
+        found = fallback()
+        if found is not None:
+            source = found
+            window = _archived_window(admission, attempt_id, "build", None, source, limit)
     if window is None:
         return LogView(
             "not_yet_written" if live else "missing",
@@ -952,6 +1025,7 @@ def _build_log_view(
         terminal=not live,
         slurm_job_id=job_id,
         stream="build",
+        source=source,
     )
 
 
@@ -1209,6 +1283,12 @@ def project_executions_api(handler: _Handler, method: str, parts: list[str], who
         )
     except DatabaseUnavailableError:
         handler._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "unavailable"})
+    except ArchiveError as exc:
+        logger.error("Run archive not read execution_id=%s: %s", eid, exc)
+        handler._json(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            {"error": "archive_unavailable", "message": "The run archive could not be read now."},
+        )
     except InfrastructureError as exc:
         logger.warning("Execution log not read execution_id=%s kind=%s", eid, exc.kind)
         handler._json(
@@ -1312,5 +1392,6 @@ def _log(
             "slurm_job_id": view.slurm_job_id,
             "stream": view.stream,
             "rank": view.rank,
+            "source": view.source,
         },
     )

@@ -363,7 +363,7 @@ class ExecutionLogRequest(_message.Message):
     def __init__(self, execution_id: _Optional[str] = ..., offset: _Optional[int] = ..., limit: _Optional[int] = ..., stream: _Optional[str] = ..., rank: _Optional[int] = ...) -> None: ...
 
 class ExecutionLog(_message.Message):
-    __slots__ = ("execution_id", "exists", "data", "offset", "next_offset", "size", "slurm_job_id", "state", "terminal", "stream")
+    __slots__ = ("execution_id", "exists", "data", "offset", "next_offset", "size", "slurm_job_id", "state", "terminal", "stream", "source")
     EXECUTION_ID_FIELD_NUMBER: _ClassVar[int]
     EXISTS_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
@@ -374,6 +374,7 @@ class ExecutionLog(_message.Message):
     STATE_FIELD_NUMBER: _ClassVar[int]
     TERMINAL_FIELD_NUMBER: _ClassVar[int]
     STREAM_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
     execution_id: str
     exists: bool
     data: bytes
@@ -384,7 +385,8 @@ class ExecutionLog(_message.Message):
     state: str
     terminal: bool
     stream: str
-    def __init__(self, execution_id: _Optional[str] = ..., exists: _Optional[bool] = ..., data: _Optional[bytes] = ..., offset: _Optional[int] = ..., next_offset: _Optional[int] = ..., size: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., state: _Optional[str] = ..., terminal: _Optional[bool] = ..., stream: _Optional[str] = ...) -> None: ...
+    source: str
+    def __init__(self, execution_id: _Optional[str] = ..., exists: _Optional[bool] = ..., data: _Optional[bytes] = ..., offset: _Optional[int] = ..., next_offset: _Optional[int] = ..., size: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., state: _Optional[str] = ..., terminal: _Optional[bool] = ..., stream: _Optional[str] = ..., source: _Optional[str] = ...) -> None: ...
 
 class CancelExecutionResponse(_message.Message):
     __slots__ = ("outcome", "signalled", "execution")

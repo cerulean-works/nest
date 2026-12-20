@@ -294,7 +294,11 @@ as both are sensitive artifacts, `artifact.read_sensitive`: an Owner or Admin re
 every execution's, a member only their own, and a viewer none (`PERMISSION_DENIED`,
 recorded as a refused `artifact.read_sensitive`). A CLI session needs `jobs:run`. Each
 allowed read is recorded in the audit log as `run.read` with `read: output` (or
-`read: worker_log`) before anything is read; a read whose record cannot be written is refused. A batch job
+`read: worker_log`) and `source: cluster` before anything is read; a read whose record cannot be written is refused.
+With a [run archive](console-executions#for-operators-run-archive), a finished
+run's missing log is read from its archived copy or excerpt instead, recorded
+again with `source: archive` or `source: excerpt` first, and the answer's
+`source` says which. A batch job
 submitted with `SubmitJob` has no worker log (`execution_no_log`), and such
 refusals are not recorded as reads. Every read is recorded, so `--follow` adds one
 audit row per poll: 720 an hour at the default 5-second interval.
@@ -430,8 +434,8 @@ credentials. Such executions are refused at admission today.
   and `execution.cancel` (the outcome: `cancelled`, `requested`,
   `already_requested`, `final` or `none`, plus whether `scancel` was sent).
   Every log read is `run.read` `succeeded` with `read: output` (and `rank` for a
-  distributed call) or `read: worker_log`, its `offset` and `limit`, never the
-  log's contents. A refused worker log read is a denied
+  distributed call) or `read: worker_log`, its `offset`, `limit` and `source`
+  (`cluster`, `archive` or `excerpt`), never the log's contents. A refused worker log read is a denied
   `artifact.read_sensitive` with `reason` `platform_admin_required`.
 - `status()` of a final execution runs one `sacct` query per call for its exit
   code; `logs()` runs one `wc`/`tail` per call. Both are read-only and use the

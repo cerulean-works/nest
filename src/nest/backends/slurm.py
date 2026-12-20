@@ -2281,6 +2281,63 @@ class SlurmBackend:
             job_id=job_id,
         )
 
+    ARCHIVED_FILES: ClassVar[tuple[str, ...]] = ("output.pkl", nest_source.ARCHIVE_FILE)
+    """The files of an attempt's artifact directory the run archive copies (#392):
+    its serialized result and its source archive. Never `input.pkl`, which may hold
+    user data."""
+
+    @operation(logger, "Slurm read_artifact_window")
+    def read_artifact_window(
+        self,
+        execution_id: str,
+        attempt: int,
+        name: str,
+        *,
+        job_id: int | None = None,
+        offset: int = 0,
+        limit: int = DEFAULT_LOG_BYTES,
+    ) -> LogWindow | None:
+        """
+        Reads a bounded part of one of an attempt's
+        [`backends.slurm.SlurmBackend.ARCHIVED_FILES`] in its own artifact directory
+        ([`backends.slurm.SlurmBackend.attempt_dir`]), for the run archive (#392).
+        Read-only, and never unpickled or extracted.
+
+        The path and the checks are those of
+        [`backends.slurm.SlurmBackend.read_output_window`]: only a validated
+        execution ID, an integer and a name from the fixed list become part of it,
+        and a path that is not a regular file, or is a symbolic link, is reported
+        as no file.
+
+        Returns:
+            [`backends.slurm.LogWindow`] or `None`: The bytes read, or `None` when
+                the file does not exist (yet, or any more).
+
+        Raises:
+            `ValueError`: If an argument is invalid, `name` is not in the list, or
+                `work_root` is missing.
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote read fails.
+        """
+        if name not in self.ARCHIVED_FILES:
+            raise ValueError(f"The run archive does not read {name!r}")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= self.MAX_LOG_BYTES:
+            raise ValueError(f"limit must be between 1 and {self.MAX_LOG_BYTES}")
+        if type(attempt) is not int:
+            raise ValueError("Invalid attempt number")
+        self.attempt_dir(execution_id, attempt)  # Validates both, and work_root.
+        assert self.config.work_root is not None
+        self._require_session(Operation.RESULT, job_id)
+        return self._read_window(
+            self.config.work_root,
+            f"{execution_id}/attempts/{attempt}/{name}",
+            offset=offset,
+            limit=limit,
+            job_id=job_id,
+        )
+
     _RELATIVE_LOG_PATH = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 
     def _read_window(
