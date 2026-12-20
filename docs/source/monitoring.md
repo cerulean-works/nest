@@ -64,12 +64,15 @@ Controller and the gateway (`grpc-gateway`) of the project, and writes, with
   container of the service runs. The Controller image's healthcheck
   (`python -m nest.healthcheck`) checks that its gRPC listener answers; the
   gateway's checks that the edge proxy peer Envoy enforces is still current.
-- `nest_container_restarts_total{component}`: Docker's restart count of the running
-  container. It starts again from 0 when the container is recreated (a deploy).
-- `nest_container_started_timestamp_seconds{component}`: when it last started.
-
-Both are left out while no container of the service runs, so a sample taken between
-two crashes is not read as a counter reset.
+- `nest_container_restarts_total{component}`: Docker restarts of the service since
+  the collector first saw it. Docker's own count belongs to one container and starts
+  again in a replacement, which may restart as often as the old one before the next
+  run, so the collector keeps the running total in its state directory: it adds the
+  growth of the same container's count, and the whole count of a replacement. The
+  container ID stays in that private file; no series holds it. Restarts before the
+  first run are not counted, and the total is kept while no container runs.
+- `nest_container_started_timestamp_seconds{component}`: when the running container
+  last started; left out while none runs.
 
 A stopped or unhealthy service is a result, not a collector failure: the collector
 fails only when Docker does not answer. It never starts, restarts or removes a
@@ -94,8 +97,8 @@ start of a line from that logger:
   `exchange_failed`, `provider_unavailable` and `invalid_token` are the operator's
   to fix; the others are the User's own.
 - `nest_cli_approval_total{outcome, reason}`: the `nest login` approval page,
-  `approved`, `denied` (the User's choice) or `failed` (`unknown_code`, `csrf`,
-  `session_ended`, `not_waiting`).
+  `approved`, `denied` (the User's choice) or `failed` (`not_signed_in`,
+  `unknown_code`, `csrf`, `session_ended`, `not_waiting`).
 - `nest_pilot_approval_checks_total{result}`: each hosted pilot approval check
   behind the Console's Connect page, while the hosted profile is `pilot`:
   `approved`, `not_approved`, or `unavailable` when the database did not answer and
@@ -260,7 +263,8 @@ The rules are defined once in `deploy/monitoring/nest_alerts.py`, which renders
 | Alert | Fires when | For | Severity |
 | --- | --- | --- | --- |
 | `NestServiceDown` | the Controller or the gateway is `not_running` or `unhealthy` | 3m | critical |
-| `NestServiceRestarting` | Docker restarted it at least 2 times in 30 min | 0m | warning |
+| `NestServiceStuckStarting` | the Controller or the gateway has been `starting` (its healthcheck never passed) | 10m | critical |
+| `NestServiceRestarting` | Docker restarted it at least 2 times in 30 min, across container replacements | 0m | warning |
 | `NestSignInOperatorFailures` | at least 3 sign-ins in 30 min failed `busy`, `exchange_failed`, `provider_unavailable`, `invalid_token` or `other` | 5m | warning |
 | `NestSignInFailureRatioHigh` | over 50% of sign-ins in 1 h failed, for any reason, and there were at least 6 | 10m | warning |
 | `NestPilotApprovalUnavailable` | any pilot approval check was `unavailable` in 15 min | 0m | warning |
@@ -296,8 +300,11 @@ Why these bounds:
 - **Service health.** Docker's healthcheck needs several failures before
   `unhealthy`, and a restart passes through `starting`; 3 minutes more rides out a
   single restart. A container that keeps crashing and coming back is
-  `NestServiceRestarting`. A recreated container starts its restart count at 0,
-  which is not counted as restarts. With no series (the health collector stopped),
+  `NestServiceRestarting`, whose count carries across container replacements, so a
+  replacement that already restarted as often as the old one still counts. A
+  container whose healthcheck never passes stays `starting`, not `unhealthy`, while
+  its checks fail within the start period or hang; the healthchecks' start periods
+  are 10 and 30 seconds, so 10 minutes of `starting` is `NestServiceStuckStarting`. With no series (the health collector stopped),
   `NestMonitorCollectorFailing` or `NestMonitorCollectorMissing` fires instead.
 - **Sign-in.** A pilot has few sign-ins, so the operator-side alert counts, not a
   ratio: 3 in 30 minutes, held for 5 minutes. The User's own refusals (a cancelled
@@ -338,6 +345,11 @@ itself does not enforce that. If that is not acceptable, the alternatives are:
   and migration signals are checked by hand with `nest-deploy-doctor.py`;
 - a log shipper that already runs on the host, if one is approved later; Loki is
   disabled today.
+
+**Who may read the results.** The series are aggregate and hold no identity, but
+even counts show when the small pilot cohort signs in and runs calls. Keep
+Prometheus, Grafana, the Nest dashboard and the contact point's channel to the
+operators, as for the rest of the monitoring stack.
 
 Do not give an exporter container the Docker socket, publish Envoy's admin port, or
 attach the monitoring stack to the gateway's networks to collect these signals.

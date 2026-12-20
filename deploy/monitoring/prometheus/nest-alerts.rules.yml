@@ -13,6 +13,16 @@ groups:
           summary: "The Controller or the gateway is not running or is unhealthy"
           description: "For 3 minutes, the service's container is not running (or more than one runs), or Docker reports its healthcheck failing. nest_container_health's component label tells which. Run nest-deploy-doctor.py preflight; nothing restarts it automatically."
           runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#service-health"
+      - alert: NestServiceStuckStarting
+        expr: "max by (component) (nest_container_health{job=\"nest\",status=\"starting\"}) == 1"
+        for: 10m
+        labels:
+          service: "nest"
+          severity: "critical"
+        annotations:
+          summary: "The Controller or the gateway has not finished starting"
+          description: "For 10 minutes, Docker has reported the service's healthcheck as starting: it never passed since the container started. nest_container_health's component label tells which. Read its log; nothing restarts it automatically."
+          runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#service-health"
       - alert: NestServiceRestarting
         expr: "max by (component) (increase(nest_container_restarts_total{job=\"nest\"}[30m])) >= 2"
         for: 0m
@@ -21,7 +31,7 @@ groups:
           severity: "warning"
         annotations:
           summary: "The Controller or the gateway keeps restarting"
-          description: "Docker restarted the service's container at least twice in 30 minutes. Read its log for the exit reason before anything else."
+          description: "Docker restarted the service's containers at least twice in 30 minutes, counted across container replacements. Read its log for the exit reason first."
           runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#service-health"
       - alert: NestSignInOperatorFailures
         expr: "sum(increase(nest_sign_in_total{job=\"nest\",outcome=\"failed\",reason=~\"busy|exchange_failed|provider_unavailable|invalid_token|other\"}[30m])) >= 3"

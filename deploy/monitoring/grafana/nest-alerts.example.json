@@ -70,6 +70,68 @@
           }
         },
         {
+          "uid": "nest-service-stuck-starting",
+          "title": "NestServiceStuckStarting",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(max by (component) (nest_container_health{job=\"nest\",status=\"starting\"}) == 1) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "10m",
+          "labels": {
+            "service": "nest",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "The Controller or the gateway has not finished starting",
+            "description": "For 10 minutes, Docker has reported the service's healthcheck as starting: it never passed since the container started. nest_container_health's component label tells which. Read its log; nothing restarts it automatically.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#service-health"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
           "uid": "nest-service-restarting",
           "title": "NestServiceRestarting",
           "condition": "C",
@@ -123,7 +185,7 @@
           },
           "annotations": {
             "summary": "The Controller or the gateway keeps restarting",
-            "description": "Docker restarted the service's container at least twice in 30 minutes. Read its log for the exit reason before anything else.",
+            "description": "Docker restarted the service's containers at least twice in 30 minutes, counted across container replacements. Read its log for the exit reason first.",
             "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#service-health"
           },
           "isPaused": false,

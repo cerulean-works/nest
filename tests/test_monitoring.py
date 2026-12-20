@@ -527,22 +527,64 @@ class HealthTests(_Dirs):
                 for argv in docker.calls:
                     self.assertIn(argv[:2], (["docker", "ps"], ["docker", "container"]))
 
-    def test_restarts_and_start_time(self):
+    def test_start_time_is_written_only_while_running(self):
         started = iso(NOW - 120)
         self.health(
-            [container("controller", restarts=3, started=started)],
+            [container("controller", started=started)],
             [container("grpc-gateway", status="exited")],
         )
         samples = self.samples("health")
-        self.assertEqual(value(samples, "nest_container_restarts_total", component="controller"), 3)
-        # Not written while nothing runs: a 0 between two crashes would look like a reset.
         names = {(name, dict(labels).get("component")) for name, labels in samples}
-        self.assertNotIn(("nest_container_restarts_total", "gateway"), names)
         self.assertNotIn(("nest_container_started_timestamp_seconds", "gateway"), names)
         self.assertEqual(
             value(samples, "nest_container_started_timestamp_seconds", component="controller"),
             NOW - 120,
         )
+
+    def test_restarts_accumulate_across_replacements_and_gaps(self):
+        gateway = [container("grpc-gateway", health="healthy")]
+
+        def restarts(*controllers, broken=False):
+            code, out, _ = self.health(list(controllers), gateway, broken=broken)
+            self.assertEqual(code, 1 if broken else 0, out)
+            if broken:
+                return None
+            samples = self.samples("health")
+            return value(samples, "nest_container_restarts_total", component="controller")
+
+        first = container("controller", restarts=3)
+        # The first observation is the baseline: earlier restarts are not counted.
+        self.assertEqual(restarts(first), 0)
+        first["RestartCount"] = 5
+        self.assertEqual(restarts(first), 2)
+        # A sample between crashes: no container runs; the total is kept, not reset.
+        self.assertEqual(restarts(container("controller", status="restarting")), 2)
+        first["RestartCount"] = 6
+        self.assertEqual(restarts(first), 3)
+        # A replacement that restarted as often as the old one: all its restarts count.
+        self.assertEqual(restarts(container("controller", restarts=6)), 9)
+        # One with more restarts, then one that never restarted.
+        higher = container("controller", restarts=8)
+        self.assertEqual(restarts(higher), 17)
+        self.assertEqual(restarts(container("controller", restarts=0)), 17)
+        # Docker unreadable: the collector fails and the total survives.
+        restarts(broken=True)
+        self.assertEqual(restarts(container("controller", restarts=1)), 18)
+        # The private state holds the container ID; the text file holds none.
+        text = (self.textfiles / "nest_health.prom").read_text()
+        self.assertNotIn(higher["Id"], text)
+        self.assertNotIn(higher["Id"][:12], text)
+
+    def test_accumulate_restarts(self):
+        accumulate = monitor.accumulate_restarts
+        self.assertEqual(accumulate(None, None, 0), {})
+        self.assertEqual(accumulate({}, "a", 4), {"container": "a", "count": 4, "total": 0})
+        record = {"container": "a", "count": 4, "total": 1}
+        self.assertEqual(accumulate(record, "a", 3)["total"], 1)  # never goes back
+        self.assertEqual(accumulate(record, "a", 6)["total"], 3)
+        self.assertEqual(accumulate(record, "b", 4)["total"], 5)
+        self.assertEqual(accumulate(record, None, 0), record)
+        self.assertEqual(accumulate("junk", "a", 2)["total"], 0)
 
     def test_unreadable_docker_fails_the_collector(self):
         code, _, _ = self.health([], [], broken=True)
@@ -974,7 +1016,7 @@ def _all_metric_names():
             monitor.collect_logs("gateway", args, docker, {}, FakeLogs(), NOW),
             monitor.collect_logs("controller", args, docker, {}, FakeLogs(), NOW),
             monitor.collect_migration(args, docker, {}),
-            monitor.collect_health(args, docker),
+            monitor.collect_health(args, docker, {}),
         ]
         with redirect_stdout(io.StringIO()):
             for name, outcome in zip(monitor.COLLECTORS, outcomes):
@@ -1403,6 +1445,27 @@ def pilot_cases():
         _test(
             [_series("nest_container_restarts_total", "5x10 _x2 6x40", component="controller")],
             [_alert("NestServiceRestarting", "30m", False)],
+        ),
+        _test(
+            _twice(
+                [
+                    _series(health, "1x8 0x40", component="gateway", status="starting"),
+                    _series(health, "0x8 1x40", component="gateway", status="healthy"),
+                ]
+            ),
+            # A slow start that passes within 10 minutes does not fire.
+            [
+                _alert("NestServiceStuckStarting", "8m", False),
+                _alert("NestServiceStuckStarting", "30m", False),
+            ],
+        ),
+        _test(
+            _twice([_series(health, "0x5 1x40", component="controller", status="starting")]),
+            [
+                _alert("NestServiceStuckStarting", "12m", False),
+                _alert("NestServiceStuckStarting", "20m", True, component="controller"),
+            ],
+            [_grafana_query("NestServiceStuckStarting", "20m", 1)],
         ),
         # A recreated container starts its count again: no restart is counted.
         _test(

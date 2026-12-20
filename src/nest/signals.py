@@ -46,7 +46,14 @@ SIGNALS: dict[str, dict[str, tuple[str, ...]]] = {
     # The approval page that finishes `nest login`. `denied` is the User's choice.
     "cli_approval": {
         "outcome": ("approved", "denied", "failed"),
-        "reason": ("none", "unknown_code", "csrf", "session_ended", "not_waiting"),
+        "reason": (
+            "none",
+            "not_signed_in",
+            "unknown_code",
+            "csrf",
+            "session_ended",
+            "not_waiting",
+        ),
     },
     # The hosted pilot approval check behind the Console's Connect page.
     # `unavailable`: the database could not say, so the pilot was not offered.

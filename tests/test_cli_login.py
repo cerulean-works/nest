@@ -618,8 +618,13 @@ class CLISignInFlowTests(_Flow):
         # A CSRF token of another browser session.
         other = self.browser()
         self.assertEqual(self.submit(other, fields)[0], 403)
-        # Not signed in.
-        self.assertEqual(self.submit(Browser(), fields)[0], 401)
+        # Not signed in: counted for the monitor (#114) without the code.
+        with self.assertLogs("nest.signal", "INFO") as logs:
+            self.assertEqual(self.submit(Browser(), fields)[0], 401)
+        self.assertEqual(
+            [r.getMessage() for r in logs.records],
+            ["signal cli_approval outcome=failed reason=not_signed_in"],
+        )
         self.assertEqual(
             self.poll(started["device_code"]), (400, {"error": "authorization_pending"})
         )

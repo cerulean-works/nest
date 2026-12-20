@@ -1121,6 +1121,7 @@ class _Handler(BaseHTTPRequestHandler):
         grant = self._browser_grant()
         token = self._read_cookie(self.app.session_cookie) or ""
         if grant is None:
+            signals.emit("cli_approval", outcome="failed", reason="not_signed_in")
             self._page(
                 HTTPStatus.UNAUTHORIZED,
                 "Not signed in",

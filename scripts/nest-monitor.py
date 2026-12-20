@@ -58,8 +58,8 @@ migration
 health
     Reports, for the Controller and the gateway (`grpc-gateway`), whether exactly one
     container runs, its Docker health (`healthy`, `unhealthy`, `starting`, or `none`
-    without a healthcheck; `not_running` otherwise), its restart count and when it
-    started. It only reads `docker ps` and `docker container inspect`, and never
+    without a healthcheck; `not_running` otherwise), its restarts (accumulated across
+    container replacements in the state directory) and when it started. It only reads `docker ps` and `docker container inspect`, and never
     restarts anything.
 
 collect
@@ -528,7 +528,14 @@ SIGNALS = {
     "sign_in": {"outcome": ("ok", "failed"), "reason": SIGN_IN_REASONS},
     "cli_approval": {
         "outcome": ("approved", "denied", "failed"),
-        "reason": ("none", "unknown_code", "csrf", "session_ended", "not_waiting"),
+        "reason": (
+            "none",
+            "not_signed_in",
+            "unknown_code",
+            "csrf",
+            "session_ended",
+            "not_waiting",
+        ),
     },
     "pilot_approval": {"result": ("approved", "not_approved", "unavailable")},
     "remote_call": {
@@ -832,35 +839,57 @@ def collect_migration(args, docker, state: dict) -> Outcome:
     return outcome
 
 
-def container_health(containers: list[dict]) -> tuple[str, int | None, float | None]:
-    """`(status, restarts, started)` of a service from its containers: the status is
-    `not_running` unless exactly one runs, else its Docker health (`none` without a
-    healthcheck); restarts is Docker's RestartCount of that container. Restarts and
-    start time are `None` when none runs: a 0 between two crashes would read as a
-    counter reset, and the next count as that many new restarts."""
+def container_health(containers: list[dict]) -> tuple[str, str | None, int, float]:
+    """`(status, container, restarts, started)` of a service from its containers: the
+    status is `not_running` unless exactly one runs, else its Docker health (`none`
+    without a healthcheck); then that container's ID, Docker RestartCount and start
+    time. The ID is `None` (and the rest 0) when none runs."""
     running = [c for c in containers if (c.get("State") or {}).get("Running")]
     if len(running) != 1:
-        return "not_running", None, None
+        return "not_running", None, 0, 0.0
     state = running[0].get("State") or {}
     status = str((state.get("Health") or {}).get("Status") or "none")
     if status not in HEALTH_STATUSES:
         status = "none"
     restarts = running[0].get("RestartCount")
+    restarts = restarts if isinstance(restarts, int) and restarts >= 0 else 0
     started = doctor.parse_time(state.get("StartedAt") or "") or 0.0
-    return status, restarts if isinstance(restarts, int) and restarts >= 0 else 0, started
+    return status, str(running[0].get("Id") or ""), restarts, started
 
 
-def collect_health(args, docker) -> Outcome:
+def accumulate_restarts(previous: object, container: str | None, count: int) -> dict:
+    """The component's restart record after one observation: `total` only grows.
+
+    Docker's RestartCount belongs to one container and starts again in a replacement,
+    which may already have restarted as often as the old one or more before the next
+    run, so a raw count can hide restarts. The total adds the growth of the same
+    container's count, and the whole count of a replacement (every restart it made
+    happened after it was created). The first observation is the baseline: restarts
+    before the collector existed are not counted. With no running container nothing
+    changes. The container ID stays in the private state file; no metric holds it."""
+    record = dict(previous) if isinstance(previous, dict) else {}
+    if container is None:
+        return record
+    total = record.get("total", 0) if isinstance(record.get("total"), int) else 0
+    if not record.get("container"):
+        return {"container": container, "count": count, "total": total}
+    last = record.get("count", 0) if isinstance(record.get("count"), int) else 0
+    delta = max(0, count - last) if record["container"] == container else count
+    return {"container": container, "count": count, "total": total + delta}
+
+
+def collect_health(args, docker, state: dict) -> Outcome:
     outcome = Outcome(True, "")
-    found = []
+    observed = []
     for service, label in HEALTH_SERVICES:
         try:
-            status, restarts, started = container_health(docker.containers(args.project, service))
+            observed.append((label, container_health(docker.containers(args.project, service))))
         except DockerError as error:
             outcome.ok = False
             outcome.summary = f"health: {error}"
             return outcome
-        found.append(f"{label} {status}")
+    records = state.setdefault("restarts", {})
+    for label, (status, container, count, started) in observed:
         for value in HEALTH_STATUSES:
             outcome.metrics.add(
                 "nest_container_health",
@@ -871,24 +900,25 @@ def collect_health(args, docker) -> Outcome:
                 component=label,
                 status=value,
             )
-        if restarts is None or started is None:
-            continue
-        outcome.metrics.add(
-            "nest_container_restarts_total",
-            "counter",
-            "Docker's restart count of the service's running container (resets when the "
-            "container is recreated).",
-            restarts,
-            component=label,
-        )
-        outcome.metrics.add(
-            "nest_container_started_timestamp_seconds",
-            "gauge",
-            "When the service's running container last started (absent if none runs).",
-            started,
-            component=label,
-        )
-    outcome.summary = "health: " + ", ".join(found)
+        records[label] = accumulate_restarts(records.get(label), container, count)
+        if records[label]:
+            outcome.metrics.add(
+                "nest_container_restarts_total",
+                "counter",
+                "Docker restarts of the service's containers since the collector first "
+                "saw it, carried across container replacements.",
+                records[label]["total"],
+                component=label,
+            )
+        if container is not None:
+            outcome.metrics.add(
+                "nest_container_started_timestamp_seconds",
+                "gauge",
+                "When the service's running container last started (absent if none runs).",
+                started,
+                component=label,
+            )
+    outcome.summary = "health: " + ", ".join(f"{label} {o[0]}" for label, o in observed)
     return outcome
 
 
@@ -1131,7 +1161,7 @@ def main(
         if name == "migration":
             outcome = collect_migration(args, docker, state)
         elif name == "health":
-            outcome = collect_health(args, docker)
+            outcome = collect_health(args, docker, state)
         else:
             outcome = collect_logs(name, args, docker, state, reader, now)
         code = max(code, finish(name, outcome, args, state, now))

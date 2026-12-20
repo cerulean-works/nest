@@ -62,6 +62,8 @@ UPSTREAM_FAILURES = 3
 RATE_LIMITED_WARNINGS = 10
 MIGRATION_GRACE_SECONDS = 900
 SERVICE_DOWN_FOR = "3m"
+# Far beyond a normal start: the healthchecks' start periods are 10 s and 30 s.
+STARTING_FOR = "10m"
 RESTART_WINDOW = "30m"
 RESTARTS = 2
 # Sign-in refusals only the operator can fix (Google unreachable or refusing the
@@ -111,14 +113,25 @@ RULES = (
         "service-health",
     ),
     Rule(
+        "NestServiceStuckStarting",
+        'max by (component) (nest_container_health{status="starting"}) == 1',
+        STARTING_FOR,
+        "critical",
+        "The Controller or the gateway has not finished starting",
+        "For 10 minutes, Docker has reported the service's healthcheck as starting: it "
+        "never passed since the container started. nest_container_health's component "
+        "label tells which. Read its log; nothing restarts it automatically.",
+        "service-health",
+    ),
+    Rule(
         "NestServiceRestarting",
         f"max by (component) (increase(nest_container_restarts_total[{RESTART_WINDOW}])) "
         f">= {RESTARTS}",
         "0m",
         "warning",
         "The Controller or the gateway keeps restarting",
-        "Docker restarted the service's container at least twice in 30 minutes. Read its "
-        "log for the exit reason before anything else.",
+        "Docker restarted the service's containers at least twice in 30 minutes, counted "
+        "across container replacements. Read its log for the exit reason first.",
         "service-health",
     ),
     Rule(
