@@ -83,6 +83,14 @@ gateway's upstream resolution and the address the Controller actually sees (see
 and that the RBAC peer Envoy enforces is the edge proxy's current address
 (`edge_proxy_runtime`).
 
+After a deploy with `local-db`, `nest-deploy-doctor.py database-tls-runtime --project
+<appName>` checks the running internal database CA (#432): the CA and server key
+volumes' modes (`internal_ca_modes`), the server certificate's remaining lifetime
+(`internal_ca_leaf`, a warning below a quarter of it) and names (`internal_ca_san`),
+and that PostgreSQL presents the current certificate (`internal_ca_served`). It prints
+only modes, names, times and fingerprints. See
+[Verify the database connection with TLS](database-tls#verify).
+
 ### Keep the gateway's address free
 
 The gateway has a fixed address on `grpc-origin`. The Controller takes a dynamic

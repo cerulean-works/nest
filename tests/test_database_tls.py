@@ -214,6 +214,86 @@ class RequiredTLSConfigTests(unittest.TestCase):
         self.assertIn("requires sslmode=verify-full", str(caught.exception))
 
 
+class InternalCAConfigTests(unittest.TestCase):
+    """#432: `NEST_DATABASE_INTERNAL_CA_FILE`, the local-db server's internal CA, is the
+    CA only when nothing else names one, and only when its file exists."""
+
+    def setUp(self):
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(directory))
+        self.internal = directory / "internal-ca.crt"
+        self.internal.write_text(
+            "-----BEGIN CERTIFICATE-----\ninternal\n-----END CERTIFICATE-----\n"
+        )
+        self.operator = directory / "operator-ca.crt"
+        self.operator.write_text(self.internal.read_text())
+        self.url = "postgresql://nest@postgres:5432/nest"
+        self.missing = str(directory / "absent" / "ca.crt")
+
+    def load(self, **settings):
+        with _without_libpq_tls_environment():
+            config = load_database_config({"NEST_DATABASE_URL": self.url, **settings})
+        assert config is not None
+        return config
+
+    def test_internal_ca_selects_verify_full(self):
+        for required in ({}, {"NEST_DATABASE_TLS_REQUIRED": "true"}):
+            with self.subTest(required=required):
+                config = self.load(NEST_DATABASE_INTERNAL_CA_FILE=str(self.internal), **required)
+                self.assertEqual(config.sslrootcert, str(self.internal))
+                self.assertEqual(config.effective_sslmode, "verify-full")
+                self.assertIn(f"sslrootcert={self.internal}", Database(config).conninfo())
+
+    def test_an_explicit_ca_overrides_it(self):
+        inline = self.operator.read_text()
+        for settings, expected in (
+            ({"NEST_DATABASE_SSLROOTCERT": str(self.operator)}, str(self.operator)),
+            ({"NEST_DATABASE_SSLROOTCERT_DATA": inline}, None),
+        ):
+            with self.subTest(settings=sorted(settings)):
+                config = self.load(NEST_DATABASE_INTERNAL_CA_FILE=str(self.internal), **settings)
+                self.assertEqual(config.sslrootcert, expected)
+                self.assertEqual(config.sslrootcert_data, inline if expected is None else None)
+        url_ca = self.load(
+            NEST_DATABASE_URL=f"{self.url}?sslmode=verify-full&sslrootcert={self.operator}",
+            NEST_DATABASE_INTERNAL_CA_FILE=str(self.internal),
+        )
+        self.assertIsNone(url_ca.sslrootcert)
+
+    def test_an_explicit_weaker_sslmode_is_not_upgraded(self):
+        for settings in (
+            {"NEST_DATABASE_SSLMODE": "require"},
+            {"NEST_DATABASE_URL": f"{self.url}?sslmode=prefer"},
+        ):
+            with self.subTest(settings=sorted(settings)):
+                config = self.load(NEST_DATABASE_INTERNAL_CA_FILE=str(self.internal), **settings)
+                self.assertIsNone(config.sslrootcert)
+        verify_ca = self.load(
+            NEST_DATABASE_INTERNAL_CA_FILE=str(self.internal), NEST_DATABASE_SSLMODE="verify-ca"
+        )
+        self.assertEqual(verify_ca.sslrootcert, str(self.internal))
+
+    def test_a_missing_file_is_no_ca(self):
+        # No local-db server (an external database): nothing was written.
+        config = self.load(NEST_DATABASE_INTERNAL_CA_FILE=self.missing)
+        self.assertIsNone(config.sslrootcert)
+        self.assertIsNone(config.effective_sslmode)
+        with _without_libpq_tls_environment(), self.assertRaises(ConfigError) as caught:
+            load_database_config(
+                {
+                    "NEST_DATABASE_URL": self.url,
+                    "NEST_DATABASE_TLS_REQUIRED": "true",
+                    "NEST_DATABASE_INTERNAL_CA_FILE": self.missing,
+                }
+            )
+        self.assertIn("local-db server's internal CA", str(caught.exception))
+
+    def test_set_without_a_database_is_not_a_stray_setting(self):
+        # compose.dokploy.yaml sets it for every deployment, with or without a database.
+        config = load_controller_config({"NEST_DATABASE_INTERNAL_CA_FILE": self.missing})
+        self.assertIsNone(config.database)
+
+
 class TransportTests(unittest.TestCase):
     """The connection check after libpq connects; it never trusts settings alone."""
 

@@ -1,66 +1,238 @@
 # Verify the database connection with TLS
 
 This page is for operators of a hosted deployment (Main and Release on the Dokploy
-host). It turns on **verified TLS** between the Controller and `migrate` and the
-`local-db` PostgreSQL of their own Compose project, and is the runbook for rolling
-it out, verifying it, rolling it back, and keeping its certificates current.
+host). It describes the **verified TLS** between the Controller and `migrate` and the
+`local-db` PostgreSQL of their own Compose project (`compose.dokploy.yaml`), how its
+certificates are issued and rotated, and how to verify, override and diagnose it.
 
-Without these settings that connection uses libpq's default, `sslmode=prefer`,
-which the bundled server answers without TLS: passwords, sessions and job records
-cross the Compose network unencrypted, and nothing verifies which server answered.
-The startup line `Database connected ... tls=off` and `nest-db tls-status` show it.
+With the `local-db` profile, verified TLS is on by default and needs no setting.
+Each deployment has **its own internal CA**, created inside the deployment on its
+first start (#432). The CA issues the server a short-lived certificate and reissues
+it before it expires. PostgreSQL reloads the new certificate without a restart. The
+Controller and `migrate` verify the server with that CA (`sslmode=verify-full`).
+No certificate, key or CA is entered in Dokploy, and no key leaves the host.
 
-The procedure changes no data and no data-volume file, and needs no new service:
-external PostgreSQL stays the default, `local-db` stays optional, and Nest never
-falls back to another database, an implicit server or plaintext.
+An operator-issued certificate (#127) is still supported as an explicit
+[override](#operator-certificate-override).
+
+External PostgreSQL is unchanged. It uses `verify-full` with the provider's CA when
+you configure it (see [TLS](database#tls)). Nest never falls back to another
+database, an implicit server or plaintext.
 
 > [!IMPORTANT]
-> Applying this to Main or Release is an operator decision with a maintenance
-> window (the database restarts). Nothing on this page is applied automatically:
-> the operator runs the rollout and the [verification checklist](#verify-the-rollout).
+> The first deploy of this version recreates the `postgres` container of every
+> `local-db` deployment: expect a short database outage while it restarts. A
+> deployment with no TLS settings switches to the internal CA on that deploy. Main
+> and Release keep their operator certificates until the operator
+> [switches them](#switch-main-and-release-to-the-internal-ca).
 
 ## Policy
 
 | Deployment | Database connection |
 | --- | --- |
-| Hosted (Main, Release, anything with the `public-grpc` profile or real Users) | **Verified TLS required**: `NEST_DATABASE_TLS_REQUIRED=true`, `verify-full`, a CA of this deployment's own. |
-| External PostgreSQL, any deployment | `verify-full` with the provider's CA (see [TLS](database#tls)); add `NEST_DATABASE_TLS_REQUIRED=true` to make it a startup requirement. |
+| Hosted (Main, Release, anything with the `public-grpc` profile or real Users) | **Verified TLS required**: `NEST_DATABASE_TLS_REQUIRED=true`, `verify-full`, this deployment's internal CA (or an operator CA of its own). |
+| Any other `compose.dokploy.yaml` deployment with `local-db` | `verify-full` with the internal CA by default. Add `NEST_DATABASE_TLS_REQUIRED=true` to make it a startup requirement. |
+| External PostgreSQL, any deployment | `verify-full` with the provider's CA (see [TLS](database#tls)). Add `NEST_DATABASE_TLS_REQUIRED=true` to make it a startup requirement. |
 | Local development, `compose.yaml`'s loopback-only `local-db`, tests | Unchanged: no TLS needed; the defaults still work. |
 
-`NEST_DATABASE_TLS_REQUIRED` is off by default, so no existing deployment changes
-until its operator sets it. `scripts/nest-deploy-doctor.py preflight` reports a
-hosted deployment without it (`database_tls` WARN).
+`NEST_DATABASE_TLS_REQUIRED` is off by default. `scripts/nest-deploy-doctor.py
+preflight` reports a hosted deployment without it (`database_tls` WARN).
+
+## Security scope: the internal CA key stays on the host
+
+The rule for the operator CA (#127) was to keep the CA's private key **off the Dokploy
+host**. For the internal database TLS only, the maintainer relaxed it on 2026-12-20:
+each deployment's database CA key lives in a Docker volume on the host. That volume
+belongs to the deployment and only the `postgres-tls` service mounts it. The reasons:
+
+- The database is reachable only on the deployment's own internal Docker network, and
+  no port is published.
+- The certificate proves only "this is my own PostgreSQL" to the Controller and
+  `migrate` of the same deployment. It is never presented to Users or to another host.
+- A CA of one deployment never verifies another deployment's database: each CA is
+  created separately, so Main's CA does not verify Release's server.
+- Anyone who can read that volume already has root on the Docker host, and so has
+  the database password, the data volume and the Controller's credentials too.
+
+The relaxation covers **only** the internal database TLS. The **public gRPC
+certificates** (the [public gRPC gateway](public-grpc-gateway)'s ACME certificate,
+and any `NEST_TLS_CERT`/`NEST_TLS_KEY` of the Controller) are unchanged. An operator CA
+used for the [override](#operator-certificate-override) keeps the old rule: its key
+stays offline.
+
+## How the internal CA works
+
+`compose.dokploy.yaml` adds a `postgres-tls` service to the `local-db` profile. It is
+built from the PostgreSQL image (`deploy/postgres-tls/`), for openssl and the
+`postgres` user. It has no network, a read-only filesystem and only the `CHOWN`
+capability. It writes three volumes, which survive redeploys:
+
+| Volume | Holds | Mounted by | Modes |
+| --- | --- | --- | --- |
+| `postgres-tls-ca` | The CA key and certificate (`active/`), and the previous CA certificate during a rotation (`previous/`). | `postgres-tls` only | directory `0700` root, key `0600` root |
+| `postgres-tls` | One directory per server certificate (`gen-<time>-<id>/`), and `current`, a symlink to the one in use. | `postgres-tls`; `postgres` read-only | `0750` root:postgres; key `0600` postgres; certificate `0644` |
+| `postgres-tls-trust` | `ca.crt`: the CA certificates the clients trust. | `postgres-tls`; Controller and `migrate` read-only | `0644` |
+
+- **First start.** The service creates the CA (EC P-256, 10 years) and a server
+  certificate (EC P-256) for `postgres` and, when set, `NEST_POSTGRES_TLS_HOSTNAME`,
+  with `serverAuth` and a lifetime of `NEST_POSTGRES_TLS_LEAF_LIFETIME` (90 days by
+  default). `postgres` waits until the service is healthy.
+- **Leaf rotation.** The service checks the certificate at least hourly. It
+  reissues the certificate once two thirds of its lifetime have passed, when its names
+  change, when it is not from the active CA, or when its key's mode or owner is wrong.
+  Every reissue has a new key. The new certificate goes into a new generation
+  directory, and `current` then switches to it atomically, so the server never reads
+  a certificate and a key that do not belong together. The replaced generation is
+  kept until the next rotation.
+- **Reload.** The `postgres` healthcheck runs every 5 seconds. When it sees
+  `current` point to a new generation, it sends the postmaster `SIGHUP`, like
+  `pg_reload_conf()`. PostgreSQL logs `received SIGHUP, reloading configuration files`
+  and serves the new certificate to new connections. Existing connections keep their
+  session, and nothing restarts. A new key with the wrong mode is not loaded, and the
+  container turns unhealthy.
+- **Clients.** The Controller and `migrate` get `NEST_DATABASE_INTERNAL_CA_FILE=
+  /var/lib/nest-database-ca/ca.crt` from Compose. When no other CA is configured and
+  that file exists, it is the CA, and `sslmode` defaults to `verify-full`. libpq reads
+  the file on every new connection, so a CA rotation reaches running clients without a
+  restart. Leaf rotations need no client change at all.
+- **Never printed.** No key is ever written to a log or to `status` output, and
+  neither is anything derived from one. The logs show only events, such as
+  `issued server certificate gen-... for postgres,nest-postgres-main, valid 7776000s`.
 
 ## Settings
+
+| Variable | Where | Default | Value |
+| --- | --- | --- | --- |
+| `NEST_POSTGRES_TLS_HOSTNAME` | `postgres`, `postgres-tls` | Unset | A deployment-specific name on the project's network, such as `nest-postgres-main`. It is added to the certificate after `postgres`. One lowercase DNS label. |
+| `NEST_POSTGRES_TLS_LEAF_LIFETIME` | `postgres-tls` | `90d` | The server certificate's lifetime: `90d`, `12h`, `30m`, `600s`. From 60 seconds to 397 days. It is reissued with a third left. |
+| `NEST_DATABASE_URL` | Controller, `migrate` | | `postgresql://nest@postgres:5432/nest`, or the `NEST_POSTGRES_TLS_HOSTNAME` name instead of `postgres`. |
+| `NEST_DATABASE_TLS_REQUIRED` | Controller, `migrate` | Unset | `true` on hosted deployments. |
+| `NEST_DATABASE_INTERNAL_CA_FILE` | Controller, `migrate` | Set by `compose.dokploy.yaml` | The internal CA bundle. Used only when no CA is set any other way (`NEST_DATABASE_SSLROOTCERT[_DATA]`, the URL's `sslrootcert`), no explicit `sslmode` weaker than `verify-ca` is set, and the file exists. Without `local-db` no file is written, so it has no effect. |
+
+Leave `NEST_DATABASE_SSLMODE` and `NEST_DATABASE_SSLROOTCERT[_DATA]` unset. An
+explicit `sslmode` of `disable`, `allow`, `prefer` or `require` leaves the internal CA
+unused. The server still requires TLS, so `disable` is refused.
+
+## Verify
+
+Check each item, for Main and for Release, and keep a record with timestamps and
+the deployed revision. Keep passwords, keys and real user identifiers out of the
+record. `dc` is the application's `docker compose -p <appName> -f compose.dokploy.yaml`.
+
+1. `python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file <.env>`:
+   `database_tls` PASS (`verify-full to the local-db server ..., with its internal CA`),
+   and no other new FAIL.
+2. `python3 scripts/nest-deploy-doctor.py database-tls-runtime --project <appName>`
+   exits 0:
+   - `internal_ca_modes` PASS: CA directory `0700` root, CA key `0600` root, server
+     certificate volume `0750` root:postgres, server key `0600` postgres, clients'
+     bundle `0644`.
+   - `internal_ca_leaf` PASS: the certificate is from the active CA and has more than
+     a quarter of its lifetime left.
+   - `internal_ca_san` PASS: the certificate gives exactly `postgres` and
+     `NEST_POSTGRES_TLS_HOSTNAME`.
+   - `internal_ca_served` PASS: the running server presents that certificate.
+3. The `postgres` log shows `TLS required for TCP connections (certificate from the
+   internal CA, gen-...)` and no `nest-postgres: warning`.
+4. `migrate` log: `Schema is at version ... (already current)`, exit 0.
+5. `dc run --rm --no-deps migrate nest-db tls-status`: exit 0 with `sslmode:
+   verify-full`, `sslrootcert: /var/lib/nest-database-ca/ca.crt`, `tls_required:
+   true`, `server_ssl: on`, `client_ssl_in_use: true`, `encrypted: true`, `protocol:
+   TLSv1.2` or `TLSv1.3`, `verified: true`.
+6. Controller log: `Database connected ... sslmode=verify-full tls=TLSv1.x/... tls_required=true`,
+   and no `may be unencrypted` warning.
+7. Server-side, every Controller connection encrypted:
+   `dc exec -T postgres psql -U nest -d nest -tAc "SELECT count(*) FILTER (WHERE s.ssl), count(*) FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid) WHERE a.application_name = 'nest-controller'"`
+   returns two equal, non-zero numbers.
+8. Plaintext refused: `dc exec -T postgres sh -c 'PGPASSWORD=x psql "host=127.0.0.1 user=nest dbname=nest sslmode=disable" -c "SELECT 1"'`
+   fails with `no encryption` (the password is never checked).
+9. Regression: Console sign-in, `nest-db verify`, the deployment's usual bounded
+   smoke run, and records present as before.
+
+`dc exec postgres-tls nest-postgres-tls status` prints the same facts as the doctor:
+modes, the certificate's names, expiry and fingerprint. It never prints a key.
+
+## Switch Main and Release to the internal CA
+
+Main and Release were set up with operator certificates (#127). After this version is
+deployed, they keep using them: the [override](#operator-certificate-override) wins.
+To switch a deployment, do Main first and observe it before Release:
+
+1. **Prepare.** Note the deployed revision, confirm that this revision is deployed
+   (`dc ps postgres-tls` shows the service healthy), and take a backup of the
+   database, kept off the host ([Back up and restore](database#back-up-and-restore)):
+
+   ```bash
+   dc exec -T postgres pg_dump -U nest -Fc nest > <deployment>-before-internal-ca-$(date -u +%Y%m%dT%H%M%SZ).dump
+   ```
+
+2. **Remove the three override values** from the application's Environment:
+   `NEST_POSTGRES_TLS_CERT`, `NEST_POSTGRES_TLS_KEY` and
+   `NEST_DATABASE_SSLROOTCERT_DATA`. Keep `NEST_POSTGRES_TLS_HOSTNAME`,
+   `NEST_DATABASE_URL` (it names that host) and `NEST_DATABASE_TLS_REQUIRED=true`.
+   Run `preflight`: `database_tls` must PASS with `with its internal CA`. If it fails
+   with `... is set but NEST_POSTGRES_TLS_CERT and NEST_POSTGRES_TLS_KEY are not`, one
+   of the three is still set.
+3. **Deploy.** `postgres-tls` then gives the clients the internal CA, and `postgres`
+   is recreated with the internal certificate, a short outage. `migrate` runs first
+   and must succeed before the Controller starts.
+4. **Verify**: every item of [Verify](#verify).
+
+Removing only the server's pair, and not the CA, stops `migrate` and the Controller
+with `certificate verify failed`, never a weaker connection. **Roll back** by setting
+the three values again and deploying. The internal CA's volumes stay, and so do the
+data volume and its files.
+
+## Rotate the CA
+
+The CA is valid for 10 years. Rotate it if its key may have been exposed, or as
+scheduled by your policy. Rotate one deployment at a time:
+
+1. `dc exec postgres-tls nest-postgres-tls rotate-ca`. This creates a new CA, keeps
+   the old CA's *certificate* trusted (`postgres-tls-trust` holds both), deletes the
+   old CA key, and issues a server certificate from the new CA. `postgres` reloads it
+   within seconds. Clients read the bundle on every new connection, so nothing
+   restarts, and connections made during the overlap succeed whichever certificate
+   they meet.
+2. Verify: `database-tls-runtime` all PASS (`internal_ca_served`: the new
+   certificate), and `dc run --rm --no-deps migrate nest-db verify`.
+3. `dc exec postgres-tls nest-postgres-tls retire-ca` ends the overlap: the bundle
+   holds only the new CA. It refuses if the server certificate is not yet from the new
+   CA. `rotate-ca` refuses to start another rotation until this is done.
+
+**Key compromise** (of the CA or the server key): run `rotate-ca`, confirm
+`internal_ca_served`, then `retire-ca` at once. Then change the database password
+([Persistent storage](dokploy#persistent-storage)).
+
+**Start over** (for example, a lost or damaged volume): stop the application, delete
+the three `postgres-tls*` volumes, and deploy. The service creates a new CA. The data
+volume is not involved.
+
+## Operator certificate override
+
+Set `NEST_POSTGRES_TLS_CERT`, `NEST_POSTGRES_TLS_KEY` and
+`NEST_DATABASE_SSLROOTCERT_DATA` **together** to use a certificate issued by your own
+CA instead of the internal one:
 
 | Variable | Where | Value |
 | --- | --- | --- |
 | `NEST_POSTGRES_TLS_CERT` | `postgres` | The server certificate, then any intermediates, PEM. Real line breaks (double-quoted) or `\n`. |
 | `NEST_POSTGRES_TLS_KEY` | `postgres` | Its private key, PEM, unencrypted. A secret. |
-| `NEST_POSTGRES_TLS_HOSTNAME` | `postgres` | This deployment's server name, matching the certificate: `nest-postgres-main`, `nest-postgres-release`. |
-| `NEST_DATABASE_URL` | Controller, `migrate` | `postgresql://nest@<NEST_POSTGRES_TLS_HOSTNAME>:5432/nest` |
-| `NEST_DATABASE_SSLROOTCERT_DATA` | Controller, `migrate` | This deployment's CA certificate, PEM (`\n` allowed). Not secret. |
-| `NEST_DATABASE_TLS_REQUIRED` | Controller, `migrate` | `true` |
+| `NEST_DATABASE_SSLROOTCERT_DATA` | Controller, `migrate` | The CA certificate, PEM (`\n` allowed). Not secret. |
+| `NEST_POSTGRES_TLS_HOSTNAME` | `postgres` | The certificate's server name, such as `nest-postgres-main`; `NEST_DATABASE_URL` names it. |
 
-Leave `NEST_DATABASE_SSLMODE` unset (a CA selects `verify-full`) or set it to
-`verify-full`. The password settings do not change.
+With the override, `postgres` uses the operator's pair, and `postgres-tls` removes
+`ca.crt` from the clients' volume, so the clients trust only the operator's CA. The
+internal CA keeps its own certificate current, so a later switch needs no wait.
+Setting only one of the server's two values stops `postgres` (`exit 64`). Setting the
+CA without the pair fails closed (`certificate verify failed`). Both cases are
+`database_tls` FAIL in `preflight`.
 
-## Certificates
-
-Each deployment has **its own CA and its own server name**, so a certificate,
-key or CA of one can never authenticate the other's database:
-
-| | Main | Release |
-| --- | --- | --- |
-| CA | Main database CA | Release database CA (a different key) |
-| Server name and SAN | `nest-postgres-main` | `nest-postgres-release` |
-| Database password | Main's | Release's (already different) |
-
-Requirements for each server certificate: `subjectAltName=DNS:<server name>`
-(libpq checks the SAN, not the CN), `extendedKeyUsage=serverAuth`, ECDSA P-256 or
-RSA 2048+, and a lifetime the operator will actually rotate (one year or less).
-Keep each CA's private key **off the Dokploy host and out of Dokploy**: only the
-leaf certificate, the leaf key and the CA *certificate* are entered there.
+Requirements for the certificate: `subjectAltName=DNS:<server name>` (libpq checks
+the SAN, not the CN), `extendedKeyUsage=serverAuth`, ECDSA P-256 or RSA 2048+, and a
+lifetime the operator will actually rotate (one year or less). Use a different CA and
+a different server name for each deployment. Keep each **operator** CA's private key
+**off the Dokploy host and out of Dokploy**.
 
 The operator generates the material on a trusted workstation; for example, for Main:
 
@@ -82,139 +254,46 @@ openssl x509 -in "$name.crt" -noout -checkhost "$name" -enddate
 awk '{printf "%s\\n", $0}' "$name.crt"; awk '{printf "%s\\n", $0}' main-db-ca.crt
 ```
 
-Store `main-db-ca.key` offline; it is needed only to issue the next server
-certificate. Repeat with Release's own names and a new CA.
+Verify an override with the items of [Verify](#verify), except that
+`database-tls-runtime` skips `internal_ca_served`, and `tls-status` shows
+`sslrootcert: inline`. Also check:
 
-## Roll out
+- The source files are root-only regular files:
+  `dc exec -T postgres stat -c '%a %U %F %n' /run/nest-postgres-tls-source/server.crt /run/nest-postgres-tls-source/server.key`
+  prints `root regular file` for both, with mode `400` (Compose v5.7.1, which applies
+  `mode: 0400` to content-sourced configs) or `620` (Compose v5.8.1, which does not
+  and leaves `0620`). Both are accepted: the entrypoint refuses to start (exit 64,
+  `readable by group or other`) if the key is readable by group or other, warns on
+  group or other write or execute bits such as `0620`, and installs the copies the
+  server uses with fixed modes (`/run/nest-postgres-tls` `0700`, `server.key` `0600`,
+  owned by `postgres`).
+- The certificate the server presents is the one entered in Dokploy:
+  `dc exec -T postgres sh -c 'openssl s_client -starttls postgres -connect 127.0.0.1:5432 </dev/null 2>/dev/null | openssl x509 -noout -subject -enddate -fingerprint -sha256'`
+  matches `openssl x509 -in <server cert> -noout -subject -enddate -fingerprint -sha256`
+  on the operator's copy.
 
-Do Main first and observe it before Release. Each deployment takes two redeploys,
-so each step can be checked and undone alone.
+Lifecycle of an override, all by hand:
 
-**0. Prepare.** Note the deployed revision, check that this revision of Nest is
-deployed (`nest-db tls-status` exists), and take a backup of the deployment's
-database, kept off the host ([Back up and restore](database#back-up-and-restore)):
-
-```bash
-dc exec -T postgres pg_dump -U nest -Fc nest > <deployment>-before-db-tls-$(date -u +%Y%m%dT%H%M%SZ).dump
-```
-
-(`dc` is the application's `docker compose -p <appName> -f compose.dokploy.yaml`.)
-The dump runs over the container's Unix socket, so it works the same before and
-after TLS.
-
-**1. Server TLS.** Add `NEST_POSTGRES_TLS_CERT`, `NEST_POSTGRES_TLS_KEY` and
-`NEST_POSTGRES_TLS_HOSTNAME` to the application's Environment and redeploy. The
-`postgres` container is recreated (a short database outage; the Controller's pool
-reconnects). The Controller still uses `postgres` and `prefer`: libpq now
-negotiates TLS, so the connection is encrypted but **not yet verified**. Check:
-
-```bash
-dc logs postgres | grep 'nest-postgres: TLS required for TCP connections'
-dc exec -T postgres psql -U nest -d nest -tAc "SHOW ssl"            # on
-dc exec -T postgres psql -U nest -d nest -tAc \
-  "SELECT a.application_name, s.ssl, s.version FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid) WHERE a.backend_type = 'client backend'"
-```
-
-**2. Verified client.** Set `NEST_DATABASE_URL` to the new name,
-`NEST_DATABASE_SSLROOTCERT_DATA` to the CA and `NEST_DATABASE_TLS_REQUIRED=true`.
-Run `python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file <.env>`
-(`database_tls` must PASS), then redeploy. `migrate` runs first with the same
-settings and must succeed before the Controller starts. Then run the
-[verification checklist](#verify-the-rollout).
-
-## Verify the rollout
-
-Check each item, for Main and for Release, and keep a record with timestamps and
-the deployed revision. Keep passwords, keys and real user identifiers out of the
-record.
-
-1. `preflight`: `database_tls` PASS, no other new FAIL.
-   Also record the host's `docker compose version`, and that the source files are
-   root-only regular files on that version:
-   `dc exec -T postgres stat -c '%a %U %F %n' /run/nest-postgres-tls-source/server.crt /run/nest-postgres-tls-source/server.key`
-   prints `root regular file` for both, with mode `400` (Compose v5.7.1, which
-   applies `mode: 0400` to content-sourced configs) or `620` (Compose v5.8.1, which
-   does not and leaves `0620`). Both are accepted: the files are root-owned, and the
-   entrypoint enforces the result. It refuses to start (exit 64, `readable by group
-   or other`) if the key is readable by group or other, warns on group or other
-   write or execute bits such as `0620`, and installs the copies the server uses
-   with fixed modes: `/run/nest-postgres-tls` is `0700` and `server.key` is `0600`,
-   both owned by `postgres`, whatever the source modes were.
-2. `migrate` log: `Schema is at version ... (already current)` on
-   `postgresql://nest@nest-postgres-<deployment>:5432/nest`, exit 0.
-3. `dc run --rm --no-deps migrate nest-db tls-status`: exit 0 with `sslmode:
-   verify-full`, `sslrootcert: inline`, `tls_required: true`, `server_ssl: on`,
-   `client_ssl_in_use: true`, `encrypted: true`, `protocol: TLSv1.2` or `TLSv1.3`, `verified: true`.
-4. Controller log: `Database connected ... sslmode=verify-full tls=TLSv1.x/... tls_required=true`,
-   and no `may be unencrypted` warning.
-
-   **4a.** The certificate the server actually presents is the one entered in Dokploy:
-   `dc exec -T postgres sh -c 'openssl s_client -starttls postgres -connect 127.0.0.1:5432 </dev/null 2>/dev/null | openssl x509 -noout -subject -enddate -fingerprint -sha256'`
-   matches `openssl x509 -in <server cert> -noout -subject -enddate -fingerprint -sha256`
-   run on the operator's copy.
-5. Server-side, every Controller connection encrypted:
-   `dc exec -T postgres psql -U nest -d nest -tAc "SELECT count(*) FILTER (WHERE s.ssl), count(*) FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid) WHERE a.application_name = 'nest-controller'"`
-   returns two equal, non-zero numbers.
-6. Plaintext refused: `dc exec -T postgres sh -c 'PGPASSWORD=x psql "host=127.0.0.1 user=nest dbname=nest sslmode=disable" -c "SELECT 1"'`
-   fails with `no encryption` (the password is never checked).
-7. App and `migrate` parity: items 2–4 report the same URL host and `sslmode`.
-8. Regression: Console sign-in, `nest-db verify`, the deployment's usual bounded
-   smoke run, and records present as before (for example the Project and Platform
-   counts recorded in step 0).
-9. Release only: Main's CA in Release's `NEST_DATABASE_SSLROOTCERT_DATA` is refused
-   (`certificate verify failed`); optional, and only if the operator approves a
-   one-off `dc run --rm --no-deps migrate env NEST_DATABASE_SSLROOTCERT_DATA=... nest-db verify`.
-
-## Roll back
-
-Each step reverts by removing what it added, then redeploying. No data or volume
-file changes, so no restore is needed:
-
-- **Undo step 2:** set `NEST_DATABASE_URL` back to `postgresql://nest@postgres:5432/nest`
-  and remove `NEST_DATABASE_SSLROOTCERT_DATA` and `NEST_DATABASE_TLS_REQUIRED`.
-- **Undo step 1** (after step 2 is undone): remove `NEST_POSTGRES_TLS_CERT`,
-  `NEST_POSTGRES_TLS_KEY` and `NEST_POSTGRES_TLS_HOSTNAME`.
-
-Undoing step 1 while the Controller still requires TLS stops `migrate` and the
-Controller with `server does not support SSL` instead of connecting in plaintext:
-undo step 2 first. Rolling back to a Nest revision without this feature is the
-same: undo both steps first, since an older Controller ignores
-`NEST_DATABASE_TLS_REQUIRED` and an older Compose file starts the server without
-TLS. Restore the step 0 backup only if data was damaged by something else.
-
-## Certificate lifecycle
-
-- **Watch expiry.** `openssl x509 -in <server cert> -noout -enddate` at issue time;
-  set a reminder at least 30 days before. When the server certificate expires,
-  every new connection fails verification: a running Controller fails as its pool
-  reconnects, and a restart or deploy stops at `migrate`. No fallback.
-- **Renew the server certificate** (same CA): issue a new certificate and key
-  with the same name, replace both `NEST_POSTGRES_TLS_CERT` and
-  `NEST_POSTGRES_TLS_KEY`, and redeploy. Confirm the `postgres` container was
-  recreated (`dc ps postgres` shows a new start time) and that item 4a now shows
-  the **new** fingerprint and expiry; then repeat items 3–5. If the container was
-  not recreated, run `dc up -d --no-deps --force-recreate postgres` and check
-  again. Do not record the renewal until 4a shows the new certificate.
-- **Rotate the CA:** set `NEST_DATABASE_SSLROOTCERT_DATA` to the old and new CA
-  certificates concatenated and redeploy; then switch the server to a certificate
-  from the new CA and redeploy, and confirm with item 4a that it is served; only
-  then remove the old CA and redeploy.
-- **Key compromise:** issue a new CA and server certificate (CA rotation as above,
-  but replace the CA in one step), confirm with item 4a that the compromised
-  certificate is no longer served, and change the database password
-  ([Persistent storage](dokploy#persistent-storage)).
-- The material entered in Dokploy is in the application's `.env` and the
-  `postgres` container's root-only config files. Restrict who can read the Dokploy
-  application and the host, as for every other credential.
+- **Watch expiry.** Set a reminder at least 30 days before the certificate expires.
+  An expired certificate fails every new connection, and a restart or deploy stops at
+  `migrate`.
+- **Renew** (same CA): replace both `NEST_POSTGRES_TLS_CERT` and
+  `NEST_POSTGRES_TLS_KEY` and redeploy. The certificate is also a label of the
+  service, so the change recreates `postgres`. Always replace both together: a key
+  change alone would not recreate it. Confirm the new fingerprint as above.
+- **Rotate the operator CA:** set `NEST_DATABASE_SSLROOTCERT_DATA` to the old and new
+  CA certificates concatenated and redeploy. Then switch the server to a certificate
+  from the new CA and redeploy. Only then remove the old CA and redeploy.
+- The material entered in Dokploy is in the application's `.env` and the `postgres`
+  container's root-only config files. Restrict who can read the Dokploy application
+  and the host, as for every other credential.
 
 ## How it works
 
-Server side (`compose.dokploy.yaml`, `postgres` service, profile `local-db`):
+Server side (`compose.dokploy.yaml`, `postgres`, profile `local-db`):
 
-- With `NEST_POSTGRES_TLS_CERT` and `NEST_POSTGRES_TLS_KEY` set, the entrypoint copies
-  them into a private memory-only directory (`/run/nest-postgres-tls`, `0700`; key
-  `0600`, owned by `postgres`) and starts PostgreSQL with `ssl=on`,
-  `ssl_min_protocol_version=TLSv1.2` and a `pg_hba` generated there:
+- The entrypoint starts PostgreSQL with `ssl=on`, `ssl_min_protocol_version=TLSv1.2`
+  and a `pg_hba` generated in the memory-only `/run/nest-postgres-tls` (`0700`):
 
   ```text
   local     all all      trust          # the container's own Unix socket, as before
@@ -222,34 +301,32 @@ Server side (`compose.dokploy.yaml`, `postgres` service, profile `local-db`):
   hostnossl all all all  reject         # plaintext TCP is refused by the server
   ```
 
-  The data volume's own `pg_hba.conf` and `postgresql.conf` are not edited, so
-  removing the two settings restores the previous server exactly.
-- The certificate and key arrive as Compose configs: root-owned files in
-  the container (`0400` or, on Compose 5.8.x, `0620`; see check 1), never in its environment or `docker inspect`. They are still in
-  the Dokploy `.env`, as every other credential of the application is. Unset, each
-  is the placeholder `none`: an empty Compose config would instead bind-mount the
-  project directory, with its `.env`, into the container.
-- Compose does not notice a change to a config's content, so the certificate
-  (public) is also a label of the service. A new certificate therefore recreates
-  the `postgres` container on the next ordinary deploy. **Always replace the
-  certificate and the key together**: a key change alone would not recreate it.
-- Setting only one of them stops the container (`exit 64`) instead of serving
-  without TLS. A malformed certificate or key stops PostgreSQL itself.
-- `NEST_POSTGRES_TLS_HOSTNAME` adds a deployment-specific name for the server on
-  the project's own network, such as `nest-postgres-main`; it is the name the
-  certificate gives and the Controller dials. No port is published.
+  The data volume's own `pg_hba.conf` and `postgresql.conf` are not edited.
+- Internal CA: `ssl_cert_file` and `ssl_key_file` are
+  `/var/lib/nest-postgres-tls/current/server.{crt,key}`, read through the `current`
+  link at every reload. The entrypoint refuses to start (exit 64) unless the key is
+  `0600` and owned by `postgres`, or if there is no certificate (`is postgres-tls
+  running?`). It writes the healthcheck's reload script.
+- Override: the certificate and key arrive as Compose configs, root-owned files never
+  in the container's environment or `docker inspect`, and are copied into the tmpfs
+  with the key `0600` for `postgres`. Unset, each is the placeholder `none`: an empty
+  Compose config would bind-mount the project directory, with its `.env`, into the
+  container. `postgres-tls` receives only whether the certificate is set, never its
+  content.
+- `NEST_POSTGRES_TLS_HOSTNAME` adds a deployment-specific name for the server on the
+  project's own network. No port is published.
 
 Client side (Controller, `migrate`, `nest-db`; one loader, so one policy):
 
-- `NEST_DATABASE_TLS_REQUIRED=true` refuses to start unless the effective
-  `sslmode` is `verify-full`, a CA is configured (`NEST_DATABASE_SSLROOTCERT[_DATA]`
-  or `sslrootcert` in the URL; a URL CA needs `sslmode=verify-full` in the URL too),
-  the URL names a TCP host (libpq never uses TLS on a Unix socket, including a
-  percent-encoded path such as `%2Fvar%2Frun%2Fpostgresql`), `gssencmode` is unset
-  or `disable`, and libpq's own `PGSSLMODE`, `PGREQUIRESSL`, `PGSSLROOTCERT`,
-  `PGSSLNEGOTIATION` and `PGGSSENCMODE` are unset. Nothing is defaulted to a weaker
-  mode. `scripts/nest-deploy-doctor.py preflight` applies the same rules
-  (`database_tls`).
+- `NEST_DATABASE_TLS_REQUIRED=true` refuses to start unless the effective `sslmode`
+  is `verify-full` and a CA is configured. The CA can be the internal CA,
+  `NEST_DATABASE_SSLROOTCERT[_DATA]`, or `sslrootcert` in the URL; a URL CA needs
+  `sslmode=verify-full` in the URL too. The URL must also name a TCP host: libpq
+  never uses TLS on a Unix socket, and a percent-encoded path such as
+  `%2Fvar%2Frun%2Fpostgresql` is a socket. `gssencmode` must be unset or `disable`.
+  libpq's own `PGSSLMODE`, `PGREQUIRESSL`, `PGSSLROOTCERT`, `PGSSLNEGOTIATION` and
+  `PGGSSENCMODE` must be unset. Nothing is defaulted to a weaker mode.
+  `scripts/nest-deploy-doctor.py preflight` applies the same rules (`database_tls`).
 - After connecting, every direct connection (the startup probe, `nest-db
   upgrade`/`verify`/`status`/`tls-status`) and every new pooled connection must be
   reported as TLS both by libpq (`PQsslInUse`) and by the server's `pg_stat_ssl`,
@@ -259,10 +336,10 @@ Client side (Controller, `migrate`, `nest-db`; one loader, so one policy):
 
 | Condition | Result |
 | --- | --- |
-| Wrong or another deployment's CA | `certificate verify failed`; Controller and `migrate` exit 3. |
-| URL host not in the certificate (for example `postgres`) | `server certificate for "..." does not match host name`; exit 3. |
+| Wrong or another deployment's CA, or the operator's CA with the internal certificate | `certificate verify failed`; Controller and `migrate` exit 3. |
+| URL host not in the certificate | `server certificate for "..." does not match host name`; exit 3. |
 | Expired or not-yet-valid certificate | `certificate verify failed`; exit 3. |
-| Server without TLS (settings removed, wrong server) | `server does not support SSL, but SSL was required`; exit 3. |
+| Server without TLS (an older revision, a wrong server) | `server does not support SSL, but SSL was required`; exit 3. |
 | Plaintext client to the TLS server | Refused by the server's `pg_hba` (`no encryption`). |
 | `sslmode` other than `verify-full`, no CA, a socket, a `PGSSL*` variable | Configuration error; exit 2. |
 
@@ -270,23 +347,32 @@ Client side (Controller, `migrate`, `nest-db`; one loader, so one policy):
 
 | Message | Cause and fix |
 | --- | --- |
-| `NEST_DATABASE_TLS_REQUIRED=true requires sslmode=verify-full` | A weaker `NEST_DATABASE_SSLMODE` or URL `sslmode`; unset it or use `verify-full`. |
-| `... requires the CA that signed the database server certificate` | Set `NEST_DATABASE_SSLROOTCERT_DATA`. |
+| `nest-postgres: no internal TLS certificate in /var/lib/nest-postgres-tls; is postgres-tls running?` | `postgres-tls` has not issued a certificate: check its log and `dc ps postgres-tls`. |
+| `nest-postgres: .../server.key is ..., not 600:postgres; refusing to start` | The server key's mode or owner changed. `postgres-tls` reissues it within its check interval; restart `postgres-tls` to do it now. |
+| `nest-postgres-tls: NEST_POSTGRES_TLS_LEAF_LIFETIME must be ...` or `... one lowercase DNS label` | An invalid setting stops `postgres-tls`, so `postgres` does not start. |
+| `postgres` unhealthy, healthcheck output `... not reloading` | A new server key with the wrong mode; see above. The server keeps serving the previous certificate. |
+| `internal_ca_served` FAIL | The server has not reloaded the current certificate: check the `postgres` health and log. |
+| `internal_ca_leaf` WARN or FAIL | The certificate was not reissued in time: check the `postgres-tls` log. |
+| `NEST_DATABASE_TLS_REQUIRED=true requires sslmode=verify-full` | A weaker `NEST_DATABASE_SSLMODE` or URL `sslmode`; unset it. |
+| `... requires the CA that signed the database server certificate` | No CA: without `local-db` there is no internal CA, so set `NEST_DATABASE_SSLROOTCERT_DATA`. With `local-db`, check that `postgres-tls` is healthy. |
 | `... unset PGSSLMODE` | A libpq variable in the container's environment; remove it. |
-| `certificate verify failed` | Wrong CA (another deployment's?) or an expired certificate: `openssl verify -CAfile <ca> <cert>`. |
-| `does not match host name` | `NEST_DATABASE_URL` must use `NEST_POSTGRES_TLS_HOSTNAME`, and the certificate's SAN must be that name. |
-| `server does not support SSL, but SSL was required` | The server has no TLS: check `NEST_POSTGRES_TLS_CERT`/`_KEY` and the `postgres` log. |
-| `no pg_hba.conf entry ... no encryption` | A client without TLS reached the TLS server; set the client settings above. |
+| `certificate verify failed` | A CA that did not sign the certificate: `NEST_DATABASE_SSLROOTCERT_DATA` left over after [switching](#switch-main-and-release-to-the-internal-ca), another deployment's CA, or an expired certificate. |
+| `does not match host name` | `NEST_DATABASE_URL` must use `postgres` or `NEST_POSTGRES_TLS_HOSTNAME`. |
+| `server does not support SSL, but SSL was required` | The server has no TLS: check the `postgres` log. |
+| `no pg_hba.conf entry ... no encryption` | A client without TLS reached the TLS server. |
 | `nest-postgres: set both NEST_POSTGRES_TLS_CERT and NEST_POSTGRES_TLS_KEY` | Only one is set; the server does not start. |
-| `could not load private key file` / `private key file ... has group or world access` | A malformed key; the entrypoint sets the ownership itself, so check the PEM. |
+| `could not load private key file` / `private key file ... has group or world access` | A malformed operator key; the entrypoint sets the ownership itself, so check the PEM. |
 
 ## Limitations
 
-- Only the Dokploy file's `local-db` gains TLS. `compose.yaml`'s `local-db` stays
+- Only the Dokploy file's `local-db` has TLS. `compose.yaml`'s `local-db` stays
   loopback-only without TLS, for local development.
 - Clients authenticate with the password (SCRAM) inside TLS; client certificates
   remain available through `NEST_DATABASE_SSLCERT[_DATA]` for external servers but
   are not configured for `local-db`.
 - Inside the `postgres` container the Unix socket keeps the image's `trust`, as
   before; only someone who can already run commands in that container can use it.
-- Enabling, renewing or removing server TLS restarts PostgreSQL.
+- The internal CA is not revocable: the server certificate is short-lived instead,
+  and a CA rotation with `retire-ca` replaces a compromised CA.
+- Switching to or from the override, and the first deploy of this version, restart
+  PostgreSQL. Leaf and CA rotations do not.

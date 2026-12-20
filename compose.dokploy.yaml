@@ -6,11 +6,13 @@
 # It is passed as a variable, not mounted: Compose cannot mount inline content into a
 # read-only service.
 # Durable state lives in named volumes that survive redeploys: the Tailscale node identity
-# (tailscale-state) and, with the local-db profile, PostgreSQL (postgres-data).
+# (tailscale-state) and, with the local-db profile, PostgreSQL (postgres-data) and its
+# internal CA (postgres-tls-ca, postgres-tls, postgres-tls-trust).
 # Self-contained because Dokploy rewrites YAML before Compose resolves it.
 #
 # Optional services are selected with COMPOSE_PROFILES:
-#   local-db          a PostgreSQL server for this deployment (password: NEST_DATABASE_PASSWORD)
+#   local-db          a PostgreSQL server for this deployment (password: NEST_DATABASE_PASSWORD),
+#                     with verified TLS from its own internal CA (postgres-tls)
 #   migrate           run `nest-db upgrade` once before every Controller start
 #   public-grpc       the public gRPC gateway (Envoy) for the bounded trusted pilot (H08)
 #   public-grpc-acme  its certificate, from an ACME CA through Cloudflare DNS-01
@@ -123,6 +125,8 @@ services:
       NEST_DATABASE_SSLROOTCERT_DATA: ${NEST_DATABASE_SSLROOTCERT_DATA:-}
       NEST_DATABASE_SSLCERT_DATA: ${NEST_DATABASE_SSLCERT_DATA:-}
       NEST_DATABASE_SSLKEY_DATA: ${NEST_DATABASE_SSLKEY_DATA:-}
+      # The local-db server's internal CA (#432), when no other CA is set.
+      NEST_DATABASE_INTERNAL_CA_FILE: /var/lib/nest-database-ca/ca.crt
       NEST_DATABASE_POOL_MIN_SIZE: ${NEST_DATABASE_POOL_MIN_SIZE:-}
       NEST_DATABASE_POOL_MAX_SIZE: ${NEST_DATABASE_POOL_MAX_SIZE:-}
       NEST_DATABASE_CONNECT_TIMEOUT: ${NEST_DATABASE_CONNECT_TIMEOUT:-}
@@ -184,6 +188,9 @@ services:
         required: false
     # No bind mounts. Inline SSH files (Mode A) are written by the entrypoint into the
     # private tmpfs below; Mode B credentials and inline database TLS files go to /tmp.
+    # The local-db internal CA certificate (public) is read from its volume.
+    volumes:
+      - postgres-tls-trust:/var/lib/nest-database-ca:ro
     read_only: true
     tmpfs:
       - /tmp
@@ -237,11 +244,14 @@ services:
       NEST_DATABASE_SSLCERT_DATA: ${NEST_DATABASE_SSLCERT_DATA:-}
       NEST_DATABASE_SSLKEY: ${NEST_DATABASE_SSLKEY:-}
       NEST_DATABASE_SSLKEY_DATA: ${NEST_DATABASE_SSLKEY_DATA:-}
+      NEST_DATABASE_INTERNAL_CA_FILE: /var/lib/nest-database-ca/ca.crt
       NEST_DATABASE_CONNECT_TIMEOUT: ${NEST_DATABASE_CONNECT_TIMEOUT:-}
     depends_on:
       postgres:
         condition: service_healthy
         required: false
+    volumes:
+      - postgres-tls-trust:/var/lib/nest-database-ca:ro
     read_only: true
     tmpfs:
       - /tmp
@@ -257,18 +267,23 @@ services:
   # Point the Controller at it with NEST_DATABASE_URL=postgresql://nest@postgres:5432/nest.
   # It publishes no host port; the Controller reaches it on the Compose network.
   #
-  # Verified TLS (#127, docs/source/database-tls.md): with NEST_POSTGRES_TLS_CERT and
-  # NEST_POSTGRES_TLS_KEY set, the server requires TLS (1.2 or newer) for every TCP
-  # connection, from a pg_hba generated outside the data volume, and also answers to
-  # NEST_POSTGRES_TLS_HOSTNAME, the name its certificate gives. The Controller and
-  # migrate then use NEST_DATABASE_URL=postgresql://nest@<that name>:5432/nest with
-  # NEST_DATABASE_TLS_REQUIRED=true and NEST_DATABASE_SSLROOTCERT_DATA. Setting only
-  # one of the two stops the container. Without them, nothing changes.
+  # Verified TLS (#127, #432, docs/source/database-tls.md): the server always requires
+  # TLS (1.2 or newer) for every TCP connection, from a pg_hba generated outside the
+  # data volume. Its certificate comes from this deployment's own internal CA
+  # (postgres-tls below), for the names `postgres` and NEST_POSTGRES_TLS_HOSTNAME,
+  # and is reissued and reloaded (SIGHUP, no restart) before it expires; the
+  # Controller and migrate verify it with that CA, read from the postgres-tls-trust
+  # volume. NEST_POSTGRES_TLS_CERT and NEST_POSTGRES_TLS_KEY, set together, override
+  # it with an operator-issued certificate; the clients then need
+  # NEST_DATABASE_SSLROOTCERT_DATA. Setting only one of the two stops the container.
   postgres:
     profiles: [local-db]
     image: ${NEST_POSTGRES_IMAGE:-postgres:17.12-bookworm}
     restart: unless-stopped
     stop_grace_period: 60s
+    depends_on:
+      postgres-tls:
+        condition: service_healthy
     # Runs as root, as the image's own entrypoint does, only to install the key with
     # the ownership PostgreSQL insists on; the image's entrypoint then drops to the
     # postgres user. PEM values may use real line breaks or `\n`.
@@ -278,41 +293,80 @@ services:
       - |
         cert=/run/nest-postgres-tls-source/server.crt
         key=/run/nest-postgres-tls-source/server.key
+        tls=/run/nest-postgres-tls
+        internal=/var/lib/nest-postgres-tls
+        umask 077
         # Unset values arrive as the placeholder `none` (see configs: below).
         given() { [ -f "$$1" ] && [ -s "$$1" ] && [ "$$(cat "$$1")" != none ]; }
-        if ! given "$$cert" && ! given "$$key"; then
-          exec docker-entrypoint.sh postgres
-        fi
-        if ! given "$$cert" || ! given "$$key"; then
-          echo "nest-postgres: set both NEST_POSTGRES_TLS_CERT and NEST_POSTGRES_TLS_KEY, or neither" >&2
-          exit 64
-        fi
-        # The source modes depend on the Compose version (`mode: 0400` is applied to
-        # content-sourced configs by 5.7.1 but not by 5.8.1, which leaves 0620), and
-        # read-only config mounts cannot be chmodded here. Fail closed if the key is
-        # readable by group or other; warn on any other group/other bit. The installed
-        # copies below are 0700/0600 either way.
-        keyperm=$$(stat -c %A "$$key")
-        case $$keyperm in
-          ????r*|???????r*)
-            echo "nest-postgres: $$key is readable by group or other ($$keyperm); refusing to start" >&2
-            exit 64 ;;
-        esac
-        for f in "$$cert" "$$key"; do
-          perm=$$(stat -c %A "$$f")
-          case $$(printf %s "$$perm" | cut -c6-7,9-10) in
-            ----) ;;
-            *) echo "nest-postgres: warning: $$f has mode $$perm (group/other write or execute); the installed copies are enforced" >&2 ;;
+        if given "$$cert" || given "$$key"; then
+          if ! given "$$cert" || ! given "$$key"; then
+            echo "nest-postgres: set both NEST_POSTGRES_TLS_CERT and NEST_POSTGRES_TLS_KEY, or neither" >&2
+            exit 64
+          fi
+          # The source modes depend on the Compose version (`mode: 0400` is applied to
+          # content-sourced configs by 5.7.1 but not by 5.8.1, which leaves 0620), and
+          # read-only config mounts cannot be chmodded here. Fail closed if the key is
+          # readable by group or other; warn on any other group/other bit. The installed
+          # copies below are 0700/0600 either way.
+          keyperm=$$(stat -c %A "$$key")
+          case $$keyperm in
+            ????r*|???????r*)
+              echo "nest-postgres: $$key is readable by group or other ($$keyperm); refusing to start" >&2
+              exit 64 ;;
           esac
-        done
-        tls=/run/nest-postgres-tls
-        umask 077
-        sed 's/\\n/\n/g' "$$cert" > "$$tls/server.crt"
-        sed 's/\\n/\n/g' "$$key" > "$$tls/server.key"
-        grep -q -- '-----BEGIN CERTIFICATE-----' "$$tls/server.crt" || {
-          echo "nest-postgres: NEST_POSTGRES_TLS_CERT is not a PEM certificate" >&2; exit 64; }
-        grep -q -- 'PRIVATE KEY-----' "$$tls/server.key" || {
-          echo "nest-postgres: NEST_POSTGRES_TLS_KEY is not a PEM private key" >&2; exit 64; }
+          for f in "$$cert" "$$key"; do
+            perm=$$(stat -c %A "$$f")
+            case $$(printf %s "$$perm" | cut -c6-7,9-10) in
+              ----) ;;
+              *) echo "nest-postgres: warning: $$f has mode $$perm (group/other write or execute); the installed copies are enforced" >&2 ;;
+            esac
+          done
+          sed 's/\\n/\n/g' "$$cert" > "$$tls/server.crt"
+          sed 's/\\n/\n/g' "$$key" > "$$tls/server.key"
+          grep -q -- '-----BEGIN CERTIFICATE-----' "$$tls/server.crt" || {
+            echo "nest-postgres: NEST_POSTGRES_TLS_CERT is not a PEM certificate" >&2; exit 64; }
+          grep -q -- 'PRIVATE KEY-----' "$$tls/server.key" || {
+            echo "nest-postgres: NEST_POSTGRES_TLS_KEY is not a PEM private key" >&2; exit 64; }
+          crt_file=$$tls/server.crt
+          key_file=$$tls/server.key
+          source="NEST_POSTGRES_TLS_CERT"
+        else
+          # The internal CA's certificate, written by postgres-tls: the generation that
+          # `current` points to, read through that link so a reload finds the next one.
+          gen=$$(readlink "$$internal/current" 2>/dev/null) || gen=
+          if [ -z "$$gen" ] || [ ! -s "$$internal/$$gen/server.crt" ] || [ ! -e "$$internal/$$gen/server.key" ]; then
+            echo "nest-postgres: no internal TLS certificate in $$internal; is postgres-tls running?" >&2
+            exit 64
+          fi
+          keymode=$$(stat -c %a:%U "$$internal/$$gen/server.key")
+          if [ "$$keymode" != 600:postgres ]; then
+            echo "nest-postgres: $$internal/$$gen/server.key is $$keymode, not 600:postgres; refusing to start" >&2
+            exit 64
+          fi
+          printf '%s\n' "$$gen" > "$$tls/generation"
+          # Run by the healthcheck: when postgres-tls has switched `current` to a new
+          # certificate, reload the server (SIGHUP to the postmaster, PID 1). Existing
+          # sessions continue; new ones get the new certificate. A key with the wrong
+          # mode is not loaded and makes the container unhealthy.
+          cat > "$$tls/reload" <<'EOF'
+        set -eu
+        internal=/var/lib/nest-postgres-tls
+        state=/run/nest-postgres-tls/generation
+        gen=$$(readlink "$$internal/current")
+        [ "$$gen" != "$$(cat "$$state")" ] || exit 0
+        keymode=$$(stat -c %a:%U "$$internal/$$gen/server.key")
+        if [ "$$keymode" != 600:postgres ]; then
+          echo "nest-postgres: $$gen/server.key is $$keymode, not 600:postgres; not reloading" >&2
+          exit 1
+        fi
+        kill -HUP 1
+        printf '%s\n' "$$gen" > "$$state"
+        echo "nest-postgres: reloaded for TLS certificate $$gen"
+        EOF
+          crt_file=$$internal/current/server.crt
+          key_file=$$internal/current/server.key
+          source="the internal CA, $$gen"
+        fi
         # The Unix socket stays as the image sets it (local trust, inside this
         # container only); every TCP connection must use TLS and a password.
         printf '%s\n' \
@@ -320,12 +374,12 @@ services:
           'hostssl all all all scram-sha-256' \
           'hostnossl all all all reject' > "$$tls/pg_hba.conf"
         chown -R postgres:postgres "$$tls"
-        chmod 0600 "$$tls/server.key"
-        echo "nest-postgres: TLS required for TCP connections"
+        [ ! -f "$$tls/server.key" ] || chmod 0600 "$$tls/server.key"
+        echo "nest-postgres: TLS required for TCP connections (certificate from $$source)"
         exec docker-entrypoint.sh postgres \
           -c ssl=on \
-          -c ssl_cert_file="$$tls/server.crt" \
-          -c ssl_key_file="$$tls/server.key" \
+          -c ssl_cert_file="$$crt_file" \
+          -c ssl_key_file="$$key_file" \
           -c ssl_min_protocol_version=TLSv1.2 \
           -c hba_file="$$tls/pg_hba.conf"
     environment:
@@ -338,7 +392,7 @@ services:
     # it only when the data volume is first initialized.
     secrets:
       - nest_database_password
-    # The server certificate chain and key, when set (Compose configs, not secrets:
+    # The operator's server certificate chain and key, when set (Compose configs, not secrets:
     # an environment-sourced secret would make the variables mandatory for every
     # existing deployment). Root-only files, never in the environment or `docker
     # inspect`; copied for the postgres user by the entrypoint above.
@@ -359,7 +413,12 @@ services:
       - type: volume
         source: postgres-data
         target: ${NEST_POSTGRES_DATA_DIR:-/var/lib/postgresql/data}
-    # The installed certificate, key and pg_hba: memory only, never in the volume.
+      # The internal CA's server certificates (postgres-tls), read-only.
+      - type: volume
+        source: postgres-tls
+        target: /var/lib/nest-postgres-tls
+        read_only: true
+    # The installed operator certificate, key and pg_hba: memory only, never in a volume.
     tmpfs:
       - /run/nest-postgres-tls:mode=0700
     shm_size: 256mb
@@ -370,12 +429,70 @@ services:
         # NEST_POSTGRES_TLS_HOSTNAME: a name for this deployment only, such as
         # nest-postgres-main or nest-postgres-release, matching the certificate.
         aliases: [postgres, "${NEST_POSTGRES_TLS_HOSTNAME:-postgres}"]
+    # Also reloads the server when postgres-tls has issued a new certificate (the
+    # entrypoint's reload script; absent with an operator certificate).
     healthcheck:
-      test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=nest", "--dbname=nest"]
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready --host=127.0.0.1 --username=nest --dbname=nest &&
+          { test ! -f /run/nest-postgres-tls/reload || sh /run/nest-postgres-tls/reload; }
       interval: 5s
       timeout: 5s
       retries: 30
       start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # The local-db server's internal CA (#432, docs/source/database-tls.md), with the
+  # `local-db` profile. On first start it creates this deployment's CA (EC P-256) in
+  # postgres-tls-ca, a volume no other service mounts, and a server certificate for
+  # `postgres` and NEST_POSTGRES_TLS_HOSTNAME (NEST_POSTGRES_TLS_LEAF_LIFETIME, 90 days
+  # by default) in postgres-tls, key 0600 owned by postgres; it reissues it after two
+  # thirds of its lifetime, and postgres reloads without a restart. The CA certificate
+  # goes to postgres-tls-trust for the Controller and migrate, unless
+  # NEST_POSTGRES_TLS_CERT overrides the server's certificate. No network; root only to
+  # give the key to the postgres user. CA rotation:
+  # `docker compose exec postgres-tls nest-postgres-tls rotate-ca` (see the docs).
+  postgres-tls:
+    profiles: [local-db]
+    build:
+      context: ./deploy/postgres-tls
+      args:
+        BASE_IMAGE: ${NEST_POSTGRES_IMAGE:-postgres:17.12-bookworm}
+    pull_policy: build
+    restart: unless-stopped
+    user: "0:0"
+    environment:
+      NEST_POSTGRES_TLS_HOSTNAME: ${NEST_POSTGRES_TLS_HOSTNAME:-}
+      NEST_POSTGRES_TLS_LEAF_LIFETIME: ${NEST_POSTGRES_TLS_LEAF_LIFETIME:-90d}
+      # Only whether an operator certificate is set; never its content.
+      NEST_POSTGRES_TLS_OVERRIDE: ${NEST_POSTGRES_TLS_CERT:+true}
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - postgres-tls-ca:/var/lib/nest-postgres-tls-ca
+      - postgres-tls:/var/lib/nest-postgres-tls
+      - postgres-tls-trust:/var/lib/nest-database-ca
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "nest-postgres-tls", "check"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+    labels:
+      traefik.enable: "false"
     logging:
       driver: json-file
       options:
@@ -655,6 +772,13 @@ volumes:
   tailscale-state:
   # Survives redeploys and `docker compose down`; only `down --volumes` deletes it.
   postgres-data:
+  # The local-db server's internal CA (#432): the CA keys (postgres-tls only), the
+  # server certificates (postgres-tls and postgres) and the CA certificates the
+  # clients trust (postgres-tls, and read-only the Controller and migrate). Deleting
+  # them makes a new CA on the next start.
+  postgres-tls-ca:
+  postgres-tls:
+  postgres-tls-trust:
   # The gateway's published certificate generations (and the inbox of candidates),
   # and, separately, the ACME account and issued certificates.
   grpc-certificates:

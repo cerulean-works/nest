@@ -64,8 +64,11 @@ jobs:
             title: Test the documented PostgreSQL 17 to 18 upgrade and rollback
             script: bash tests/smoke_compose_postgres_upgrade.sh
           - group: postgres-tls
-            title: Test verified TLS for the local-db PostgreSQL, its upgrade and rollback (#127)
+            title: Test the operator certificate override of the local-db PostgreSQL TLS (#127, #432)
             script: bash tests/smoke_compose_postgres_tls.sh
+          - group: postgres-internal-ca
+            title: Test the local-db internal CA, leaf and CA rotation without downtime (#432)
+            script: bash tests/smoke_compose_postgres_internal_ca.sh
           - group: tailnet-ssh
             title: Test Controller-to-Login-Node SSH through the Tailnet proxy path
             script: bash tests/smoke_tailnet_ssh.sh

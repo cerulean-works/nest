@@ -389,6 +389,7 @@ DATABASE_SETTINGS = (
     "NEST_DATABASE_SSLCERT_DATA",
     "NEST_DATABASE_SSLKEY",
     "NEST_DATABASE_SSLKEY_DATA",
+    "NEST_DATABASE_INTERNAL_CA_FILE",
     "NEST_DATABASE_POOL_MIN_SIZE",
     "NEST_DATABASE_POOL_MAX_SIZE",
     "NEST_DATABASE_CONNECT_TIMEOUT",
@@ -1288,7 +1289,9 @@ class DatabaseConfig:
         sslmode (`str | None`): libpq `sslmode` from `NEST_DATABASE_SSLMODE`. `None`
             keeps the URL's own `sslmode`, or libpq's default (`prefer`). Defaults to
             `verify-full` when only a CA file is given.
-        sslrootcert (`str | None`): CA bundle used to verify the server certificate.
+        sslrootcert (`str | None`): CA bundle used to verify the server certificate:
+            `NEST_DATABASE_SSLROOTCERT`, or else `NEST_DATABASE_INTERNAL_CA_FILE` when
+            that file exists.
         sslcert (`str | None`): Client certificate for certificate authentication.
         sslkey (`str | None`): Client private key. Must not be readable by others.
         sslrootcert_data, sslcert_data (`str | None`): The CA bundle and client
@@ -3322,7 +3325,12 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
                 "NEST_DATABASE_REQUIRED=true but NEST_DATABASE_URL is unset; set it to the "
                 f"externally managed PostgreSQL database, such as {_DATABASE_URL_EXAMPLE}"
             )
-        stray = [name for name in DATABASE_SETTINGS[2:] if reader.get(name) is not None]
+        # The internal CA path is set by compose.dokploy.yaml for every deployment.
+        stray = [
+            name
+            for name in DATABASE_SETTINGS[2:]
+            if name != "NEST_DATABASE_INTERNAL_CA_FILE" and reader.get(name) is not None
+        ]
         if stray:
             reader.fail(
                 ", ".join(stray) + " have no effect without NEST_DATABASE_URL; set or unset"
@@ -3396,6 +3404,9 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
             "Set both NEST_DATABASE_SSLCERT and NEST_DATABASE_SSLKEY (or their _DATA forms), "
             "or neither"
         )
+    if _use_internal_ca(reader, given["sslrootcert"], query, sslmode or url_sslmode):
+        files["sslrootcert"] = reader.readable_file("NEST_DATABASE_INTERNAL_CA_FILE")
+        given["sslrootcert"] = True
     if given["sslrootcert"] and not sslmode and url_sslmode is None:
         sslmode = "verify-full"
     effective = sslmode or url_sslmode
@@ -3438,6 +3449,27 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
     )
 
 
+def _use_internal_ca(
+    reader: _Reader, ca_given: bool, query: dict[str, list[str]], sslmode: str | None
+) -> bool:
+    """
+    Whether to verify the server with `NEST_DATABASE_INTERNAL_CA_FILE`, the CA the
+    local-db server's certificate comes from (#432, docs/source/database-tls.md).
+
+    Only as a default: a CA set any other way (`NEST_DATABASE_SSLROOTCERT[_DATA]`, the
+    URL's `sslrootcert`) or an explicit `sslmode` weaker than `verify-ca` wins, and a
+    missing file (no local-db server, so no CA was written) is no CA.
+    """
+    path = reader.get("NEST_DATABASE_INTERNAL_CA_FILE")
+    return (
+        path is not None
+        and not ca_given
+        and "sslrootcert" not in query
+        and sslmode in (None, "", "verify-ca", "verify-full")
+        and os.path.isfile(path)
+    )
+
+
 def _require_verified_tls(
     reader: _Reader, parts, query: dict[str, list[str]], sslmode: str | None, ca_given: bool
 ) -> None:
@@ -3463,7 +3495,8 @@ def _require_verified_tls(
     if not ca_given and not query.get("sslrootcert"):
         reader.fail(
             f"{prefix} the CA that signed the database server certificate: set "
-            "NEST_DATABASE_SSLROOTCERT or NEST_DATABASE_SSLROOTCERT_DATA"
+            "NEST_DATABASE_SSLROOTCERT or NEST_DATABASE_SSLROOTCERT_DATA, or use the "
+            "local-db server's internal CA"
         )
     # libpq lets the query's `host` override the URL's, so both are checked.
     # libpq percent-decodes the URL's host (`%2Fvar%2Frun%2Fpostgresql` is a socket).

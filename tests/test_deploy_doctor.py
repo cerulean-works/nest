@@ -1135,7 +1135,10 @@ class DatabaseTLSCheckTests(unittest.TestCase):
             "NEST_POSTGRES_TLS_KEY unset: the local-db server would not start": {
                 "NEST_POSTGRES_TLS_KEY": None
             },
-            "would have no TLS": {"NEST_POSTGRES_TLS_KEY": None, "NEST_POSTGRES_TLS_CERT": None},
+            "presents its internal CA's certificate": {
+                "NEST_POSTGRES_TLS_KEY": None,
+                "NEST_POSTGRES_TLS_CERT": None,
+            },
             "NEST_POSTGRES_TLS_HOSTNAME is unset": {"NEST_POSTGRES_TLS_HOSTNAME": None},
             "not NEST_POSTGRES_TLS_HOSTNAME nest-postgres-release": {
                 "NEST_POSTGRES_TLS_HOSTNAME": "nest-postgres-release"
@@ -1148,13 +1151,55 @@ class DatabaseTLSCheckTests(unittest.TestCase):
                 self.assertIn(message, result.detail)
 
     def test_hosted_without_verified_tls_is_reported(self):
-        result = self.check({}, profiles=("local-db", "migrate", "public-grpc"))
+        result = self.check({}, profiles=("migrate", "public-grpc"))
         self.assertEqual(result.status, "WARN")
         self.assertIn("may be unencrypted and unverified", result.detail)
+        result = self.check({}, profiles=("local-db", "migrate", "public-grpc"))
+        self.assertEqual(result.status, "WARN")
+        self.assertIn(
+            "internal CA gives verify-full by default, but nothing requires", result.detail
+        )
         self.assertEqual(self.check({}).status, "SKIP")
         result = self.check({"NEST_POSTGRES_TLS_CERT": self.PEM, "NEST_POSTGRES_TLS_KEY": self.KEY})
         self.assertEqual(result.status, "WARN")
         self.assertIn("do not verify the server", result.detail)
+
+    def test_internal_ca_passes_without_tls_settings(self):
+        """#432: no certificate, key or CA setting; the URL names a certificate name."""
+        for url, hostname in (
+            ("postgresql://nest@postgres:5432/nest", None),
+            ("postgresql://nest@postgres:5432/nest", "nest-postgres-main"),
+            (self.URL, "nest-postgres-main"),
+        ):
+            with self.subTest(url=url, hostname=hostname):
+                values = {"NEST_DATABASE_URL": url, "NEST_DATABASE_TLS_REQUIRED": "true"}
+                if hostname:
+                    values["NEST_POSTGRES_TLS_HOSTNAME"] = hostname
+                result = self.check(values)
+                self.assertEqual(result.status, "PASS", result.detail)
+                self.assertIn("with its internal CA", result.detail)
+
+    def test_internal_ca_host_name_and_half_overrides_fail(self):
+        result = self.check({"NEST_DATABASE_TLS_REQUIRED": "true"})
+        self.assertEqual(result.status, "FAIL", result.detail)
+        self.assertIn("internal CA's certificate does not give (postgres)", result.detail)
+        for missing in ("NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY"):
+            with self.subTest(missing=missing):
+                values = self.verified(**{missing: None})
+                del values["NEST_DATABASE_TLS_REQUIRED"]
+                result = self.check(values)
+                self.assertEqual(result.status, "FAIL", result.detail)
+                self.assertIn(
+                    f"{missing} unset: the local-db server would not start", result.detail
+                )
+        url_ca = self.check(
+            {
+                "NEST_DATABASE_URL": "postgresql://nest@postgres:5432/nest?sslrootcert=/x",
+                "NEST_DATABASE_TLS_REQUIRED": "true",
+            }
+        )
+        self.assertEqual(url_ca.status, "FAIL", url_ca.detail)
+        self.assertIn("the sslrootcert of NEST_DATABASE_URL is set", url_ca.detail)
 
     def test_preflight_agrees_with_the_controllers_loader(self):
         """Review of #129: database_tls PASS must mean the Controller accepts the
@@ -1224,7 +1269,7 @@ class DatabaseTLSCheckTests(unittest.TestCase):
             self.verified(NEST_POSTGRES_TLS_CERT="none", NEST_POSTGRES_TLS_KEY="none")
         )
         self.assertEqual(result.status, "FAIL")
-        self.assertIn("would have no TLS", result.detail)
+        self.assertIn("presents its internal CA's certificate", result.detail)
 
     def test_an_invalid_server_name_fails(self):
         for name in ("Nest_Postgres", "a.b", "-x", "x" * 64):
@@ -2956,3 +3001,82 @@ class RealDockerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InternalCARuntimeTests(unittest.TestCase):
+    """`database-tls-runtime` (#432): the running internal CA, from its status."""
+
+    STATUS: ClassVar[dict[str, str]] = {
+        "mode": "internal",
+        "tls_dir": "750:root:postgres",
+        "ca_dir": "700:root",
+        "ca_key": "600:root",
+        "trust": "644:root",
+        "trust_cas": "1",
+        "previous_ca": "no",
+        "generation": "gen-20261220T000000Z-abcdef",
+        "names": "postgres,nest-postgres-main",
+        "leaf_san": "postgres,nest-postgres-main",
+        "leaf_not_after": "1805000000",
+        "leaf_seconds_left": str(80 * 86400),
+        "leaf_lifetime": str(90 * 86400),
+        "leaf_fingerprint": "AA:BB",
+        "leaf_key": "600:postgres",
+        "leaf_verifies": "yes",
+    }
+
+    def statuses(self, checks):
+        return {c.name: c.status for c in checks}
+
+    def test_a_healthy_internal_ca_passes(self):
+        checks = doctor.internal_ca_checks(dict(self.STATUS), "AA:BB")
+        self.assertEqual(set(self.statuses(checks).values()), {"PASS"}, checks)
+
+    def test_modes_lifetime_names_and_reload_are_checked(self):
+        cases = [
+            ("internal_ca_modes", "FAIL", {"leaf_key": "640:postgres"}),
+            ("internal_ca_modes", "FAIL", {"ca_dir": "755:root"}),
+            ("internal_ca_leaf", "WARN", {"leaf_seconds_left": str(10 * 86400)}),
+            ("internal_ca_leaf", "FAIL", {"leaf_seconds_left": "-5"}),
+            ("internal_ca_leaf", "FAIL", {"leaf_verifies": "no"}),
+            ("internal_ca_san", "FAIL", {"leaf_san": "postgres"}),
+        ]
+        for name, status, overrides in cases:
+            with self.subTest(name=name, overrides=overrides):
+                checks = doctor.internal_ca_checks({**self.STATUS, **overrides}, "AA:BB")
+                self.assertEqual(self.statuses(checks)[name], status, checks)
+        stale = doctor.internal_ca_checks(dict(self.STATUS), "CC:DD")
+        self.assertEqual(self.statuses(stale)["internal_ca_served"], "FAIL")
+
+    def test_an_operator_certificate_skips_the_served_check(self):
+        status = {**self.STATUS, "mode": "override"}
+        del status["trust"]
+        checks = self.statuses(doctor.internal_ca_checks(status, None))
+        self.assertEqual(checks["internal_ca_modes"], "PASS")
+        self.assertEqual(checks["internal_ca_served"], "SKIP")
+
+    def test_command_reads_status_and_the_served_certificate(self):
+        issuer = container("nest-postgres-tls-1", "running", service="postgres-tls", pid=7)
+        server = container("nest-postgres-1", "running", service="postgres", pid=8)
+        status = "".join(f"{k}={v}\n" for k, v in self.STATUS.items())
+
+        class Fake(FakeDocker):
+            def __call__(self, argv):
+                argv = list(argv)
+                if argv[:2] == ["docker", "exec"]:
+                    self.calls.append(argv)
+                    if argv[2] == issuer["Id"]:
+                        return doctor.Result(0, status)
+                    return doctor.Result(0, "sha256 Fingerprint=AA:BB\n")
+                return super().__call__(argv)
+
+        fake = Fake([issuer, server])
+        code, out = run(["database-tls-runtime", "--project", "nest"], fake)
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS internal_ca_served", out)
+        execs = [c for c in fake.calls if c[:2] == ["docker", "exec"]]
+        self.assertEqual(execs[0][3:], ["nest-postgres-tls", "status"])
+        self.assertNotIn("server.key", " ".join(" ".join(c) for c in execs))
+        code, out = run(["database-tls-runtime", "--project", "nest"], FakeDocker([server]))
+        self.assertEqual(code, 1)
+        self.assertIn("no running postgres-tls container", out)
