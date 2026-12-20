@@ -446,11 +446,15 @@ between them. It makes a difference visible and cheap to remove:
   3. On success, the scope is env-owned from the next read, and admission sees the
      same values. The release records the agreed bootstrap digest. Audited as
      `settings.released`.
-  4. **Joining replicas.** A replica that starts later, including one that was
-     offline during the release and comes back with stale env, compares its
-     bootstrap digest for a released scope with the recorded one before serving. On
-     a mismatch it refuses admission for that scope (`config_invalid`, with the
-     differing fields named) until its env matches. A deliberate env change after
+  4. **Checked per admission, not per start.** For a released scope, every
+     admission compares the replica's own bootstrap digest with the recorded one
+     inside its transaction (one column read). It also requires the replica to hold
+     a current lease. On a mismatch, or without a current lease, admission for that
+     scope is refused (`config_invalid`, with the differing fields named in the log
+     and the Console). This covers a replica that starts later with stale env, one
+     that was offline during the release, and one whose lease lapsed during the
+     release (a database blip, a long pause, a partition) and reconnects without
+     restarting. Admission resumes once its env matches. A deliberate env change after
      release is accepted by a platform admin, who records the new digest (audited as
      `settings.bootstrap_accepted`). Scopes that were never imported are unaffected
      and behave as today.
@@ -534,6 +538,9 @@ version):
   does not count; two replicas with different bootstrap digests block the release.
 - **Joining replica:** a replica that comes back after a release with stale env
   refuses admission for that scope until its digest matches or an admin accepts it.
+- **Lapsed lease:** a replica with stale env that loses its lease during a release
+  and reconnects without restarting refuses admission for that scope; a replica
+  with no current lease refuses admission for every released scope.
 - **Safety fields:** a document missing a deployment limit or `MAX_GPUS` is refused
   on write and fails closed on load; an imported unset env limit is stored as
   `unlimited`; an upgrade across a schema version whose built-in default for a
