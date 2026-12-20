@@ -4605,9 +4605,13 @@ class SlurmBackend:
             f"r=$(cd -P -- {shlex.quote(root)} 2>/dev/null && pwd -P) "
             "|| { echo 'nest-input noroot'; exit 0; }; "
             f'a="$r/{relative}"; '
-            'cd -P -- "$a" 2>/dev/null || { '
-            'if test -e "$a" || test -L "$a"; then echo \'nest-input noenter\'; '
-            "else echo 'nest-input missing'; fi; exit 0; }; "
+            # `missing` only when the deepest part of the path that exists can be
+            # entered: a directory that cannot be entered (or searched, so what is
+            # below it cannot be seen) is not known to be gone, and is retried.
+            'cd -P -- "$a" 2>/dev/null || { d="$a"; '
+            'while ! test -e "$d" && ! test -L "$d"; do d=${d%/*}; done; '
+            'if [ "$d" != "$a" ] && (cd -P -- "$d") 2>/dev/null; '
+            "then echo 'nest-input missing'; else echo 'nest-input noenter'; fi; exit 0; }; "
             '[ "$(pwd -P)" = "$a" ] || { echo \'nest-input mismatch path\'; exit 0; }; '
             "if test -L input.pkl; then echo 'nest-input mismatch link'; "
             "elif test -f input.pkl; then rm -f -- input.pkl && echo 'nest-input deleted'; "

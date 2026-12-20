@@ -147,6 +147,18 @@ class DeleteInputTests(_Shell):
         self.attempt.chmod(0o755)
         self.assertTrue((self.attempt / "input.pkl").exists())
 
+    @unittest.skipIf(os.geteuid() == 0, "root enters any directory")
+    def test_an_unsearchable_parent_is_an_error_not_missing(self):
+        parent = self.attempt.parent
+        parent.chmod(0o600)
+        self.addCleanup(parent.chmod, 0o755)
+        with self.assertRaises(InfrastructureError):
+            self.backend.delete_input(EXECUTION, 1)
+        with self.assertRaises(InfrastructureError):
+            self.backend.delete_input(EXECUTION, 7)
+        parent.chmod(0o755)
+        self.assertTrue((self.attempt / "input.pkl").exists())
+
     def test_ids_are_validated_before_anything_runs(self):
         for execution, attempt in (("../x", 1), (EXECUTION, 0), (EXECUTION, "1")):
             with self.assertRaises(ValueError):
