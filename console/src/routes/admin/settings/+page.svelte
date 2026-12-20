@@ -27,39 +27,55 @@
 		s: RuntimeSettingSection;
 	}
 
-	// One set of column stops for every table on the page, so values line up across sections.
+	// One set of column stops for every table on the page, so columns line up across sections.
 	const KEY_WIDTH = 260;
-	const columnsFor = (section: RuntimeSettingSection): Column<FieldRow>[] => [
-		{ id: 'key', label: 'Setting', width: KEY_WIDTH, cell: keyCell },
-		{ id: 'value', label: 'In force', minWidth: 160, cell: valueCell },
-		{ id: 'source', label: 'Source', width: 140, format: (r) => SOURCES[r.f.source] ?? r.f.source },
-		...(section.stored && !section.applied
-			? [
-					{
-						id: 'stored',
-						label: `Stored v${section.stored.version}`,
-						minWidth: 160,
-						cell: storedCell
-					} satisfies Column<FieldRow>
-				]
-			: [])
-	];
+	const VALUE_WIDTH = 240;
+	const SOURCE_WIDTH = 140;
+
+	/** The stored column only when this Nest doesn't apply a version that loads and holds values. */
+	const storedShown = (s: RuntimeSettingSection) =>
+		!!s.stored && !s.applied && s.valid && s.fields.some((f) => f.stored !== null);
+
+	const columnsFor = (section: RuntimeSettingSection): Column<FieldRow>[] => {
+		const columns: Column<FieldRow>[] = [
+			{ id: 'key', label: 'Setting', width: KEY_WIDTH, cell: keyCell },
+			{ id: 'value', label: 'In force', width: VALUE_WIDTH, cell: valueCell }
+		];
+		const source = (r: FieldRow) =>
+			r.f.source === 'default' ? '—' : (SOURCES[r.f.source] ?? r.f.source);
+		if (!storedShown(section))
+			return [
+				...columns,
+				{ id: 'source', label: 'Source', minWidth: SOURCE_WIDTH, format: source }
+			];
+		return [
+			...columns,
+			{ id: 'source', label: 'Source', width: SOURCE_WIDTH, format: source },
+			{
+				id: 'stored',
+				label: `Stored v${section.stored?.version}`,
+				minWidth: 160,
+				cell: storedCell
+			}
+		];
+	};
 
 	const REPLICA_COLUMNS: Column<Replica>[] = [
 		{ id: 'replica', label: 'Replica', width: KEY_WIDTH, cell: replicaCell },
-		{ id: 'heartbeat', label: 'Last heartbeat', minWidth: 160, cell: heartbeatCell },
-		{ id: 'version', label: 'Nest', width: 140, format: (r) => r.nest_version ?? '—' },
+		{ id: 'heartbeat', label: 'Last heartbeat', width: VALUE_WIDTH, cell: heartbeatCell },
+		{ id: 'version', label: 'Nest', width: SOURCE_WIDTH, format: (r) => r.nest_version ?? '—' },
 		{ id: 'drift', label: 'Differs from stored', minWidth: 160, cell: driftCell }
 	];
 
-	/** Why a stored version isn't usable, in one line, with what to do next. */
-	function storedNotice(s: RuntimeSettingSection): string | null {
-		if (!s.stored || s.valid) return null;
-		const why = s.problems.join('; ');
-		return s.applied
-			? `Version ${s.stored.version} doesn’t load, so none of its values is used: ${why}. Store a corrected version.`
-			: `Version ${s.stored.version} is stored but doesn’t load: ${why}.`;
-	}
+	/** A stored version that isn't in force: version label and whether it fails to load. */
+	const storedState = (s: RuntimeSettingSection) =>
+		s.stored && (!s.valid || !s.applied)
+			? { version: `Version ${s.stored.version}`, invalid: !s.valid }
+			: null;
+
+	/** Text split so setting keys and quoted values are set in mono, the prose not. */
+	const TOKEN = /([a-z_]+\.[a-z_.]+|'[^']*'|\d[\d:-]*\d)/g;
+	const parts = (text: string) => text.split(TOKEN).map((t, i) => ({ text: t, code: i % 2 === 1 }));
 </script>
 
 {#snippet keyCell({ f }: FieldRow)}
@@ -67,20 +83,19 @@
 {/snippet}
 
 {#snippet valueCell({ f }: FieldRow)}
-	<span class="min-w-0 truncate {f.value === null ? 'text-muted-foreground' : ''}"
+	<span class="min-w-0 truncate whitespace-nowrap {f.value === null ? 'text-muted-foreground' : ''}"
 		>{shown(f.value)}</span
 	>
 {/snippet}
 
-{#snippet storedCell({ f, s }: FieldRow)}
-	{#if !s.valid}
-		<span class="text-muted-foreground">—</span>
-	{:else if f.drifted}
-		<span class="min-w-0 truncate text-destructive" {@attach hint('Differs from what’s in force')}
-			>{shown(f.stored)}</span
+{#snippet storedCell({ f }: FieldRow)}
+	{#if f.drifted}
+		<span
+			class="min-w-0 truncate whitespace-nowrap text-foreground"
+			{@attach hint('Differs from what’s in force')}>{shown(f.stored)}</span
 		>
 	{:else}
-		<span class="min-w-0 truncate text-muted-foreground">{shown(f.stored)}</span>
+		<span class="min-w-0 truncate whitespace-nowrap text-muted-foreground">{shown(f.stored)}</span>
 	{/if}
 {/snippet}
 
@@ -112,19 +127,23 @@
 				The database could not be read just now; these are the values last loaded.
 			</Notice>
 		{/if}
-		{#if view.sections.some((s) => s.stored && !s.applied)}
-			<Notice tone="bad" class="mt-2 max-w-2xl">
-				The database stores settings this Nest version can’t apply. It keeps its environment and
-				nest.toml values until restarted, then refuses to start: deploy a version that supports
-				database settings.
-			</Notice>
-		{/if}
-
 		{#each view.sections as section (section.section)}
-			{@const notice = storedNotice(section)}
+			{@const state = storedState(section)}
 			<Section title={section.title || section.section} id={`settings-${section.section}`}>
-				{#if notice}
-					<Notice tone="bad" class="mb-3 max-w-2xl">{notice}</Notice>
+				{#if state?.invalid}
+					<Notice tone="bad" class="mb-3 max-w-2xl">
+						{state.version} doesn’t load:
+						{#each section.problems as problem, i (problem)}{i
+								? '; '
+								: ''}{#each parts(problem) as part, j (j)}{#if part.code}<code
+										class="font-mono text-small">{part.text}</code
+									>{:else}{part.text}{/if}{/each}{/each}
+					</Notice>
+				{:else if state}
+					<Notice tone="warn" class="mb-3 max-w-2xl">
+						{state.version} is stored, but this Nest version can’t apply it. Deploy a version that supports
+						database settings.
+					</Notice>
 				{/if}
 				<Table
 					label={section.title || section.section}

@@ -114,8 +114,8 @@ as `nest-controller config show`.
 
 Nothing imports a setting yet, so a section with a stored version (only a manual
 database edit can create one) is not applied by this Nest version: the page says
-so, keeps showing the environment's values as in force and adds a *Stored vN*
-column, with each value that differs from what is in force marked. A stored
+so beside that section, keeps showing the environment's values as in force and adds
+a *Stored vN* column, with each value that differs from what is in force in full ink. A stored
 version that doesn't load is named with its problem in one line. Such a Controller
 refuses to start at its next restart (see [Runtime settings](database#runtime-settings)).
 
