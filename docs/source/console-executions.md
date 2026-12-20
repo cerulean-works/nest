@@ -18,7 +18,7 @@ the API. The server decides on every route, using the Controller's own checks:
 | --- | --- | --- | --- | --- | --- |
 | List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name | every run | every run | every run | every run | never refused |
 | Read a run's **Output** (stdout and stderr), result and error text (`artifact.read_sensitive`) | every run | every run | own runs | no | `403`, `role` |
-| Read the **Worker log** and **Environment build log** (active Platform administrators only) | every run | every run | every run | every run | `403`, `platform_admin_required`; `role` for a run before worker protocol 5 |
+| Read the **Worker log** and **Environment build log** (active Platform administrators only) | every run | every run | every run | every run | `403`, `platform_admin_required`; `role` for a run before worker protocol 7 |
 | Cancel a run (`run.cancel`) | own runs | own runs | own runs | no | `403`, `role` or `not_own_run` |
 
 Without a role in the Project, every row is refused with `404 not_found`,
@@ -49,13 +49,16 @@ administrator may (the Worker log and the Environment build log).
   Member sees both tabs on another member's run, and the Output still says it is
   visible to the submitter and Project admins. Everyone else is refused with
   `403 forbidden` (`platform_admin_required`).
-- The Worker log never gives away the Output. A run before worker protocol 5
-  keeps its output in the worker log, so its Worker log also needs permission
-  to read the Output (`403 forbidden`, `role`); the page says why the tab is
-  missing, and the Environment build log stays offered. A function that raises
-  leaves only its exception's type in the worker log (`User function failed
-  ... error_type=...`); the message and traceback go to the Output and the
-  result.
+- The Worker log never gives away the Output. From worker protocol 7, a
+  function that raises, calls `sys.exit("...")` or raises any other
+  `BaseException` leaves only the exception's type in the worker log (`User
+  function failed ... error_type=...`); the message and traceback go to the
+  Output and the result. A run of an earlier worker may hold its output or
+  error text in the worker log (before protocol 5 all its output; protocols 5
+  and 6, including `v0.1.0b1`, a raised exception's message and traceback), so
+  its Worker log also needs permission to read the Output (`403 forbidden`,
+  `role`). The page says why the tab is missing, and the Environment build log
+  stays offered.
 - Someone who isn't a member of the Project gets "not available" for its runs,
   exactly as for a run that doesn't exist (`404`). That includes a Platform
   administrator: being one carries no Project permission, so Platform

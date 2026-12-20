@@ -212,7 +212,7 @@ export interface ExecutionDetail {
 		/**
 		 * Why the worker log tab, and the build log tab with it unless `build_log`, is left out, as
 		 * the routes refuse: `platform_admin_required`, `scope`, or `role` (the worker log of a run
-		 * from before separate output holds its output too). `null` when offered.
+		 * from before worker protocol 7 may hold its output or error text). `null` when offered.
 		 */
 		platform_logs_refused: string | null;
 	};

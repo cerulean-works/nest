@@ -222,6 +222,35 @@ def test_isolated_user_interpreter_uses_bootstrap_and_request_id(tmp_path, faile
     assert result.stdout == ""
 
 
+@pytest.mark.parametrize("user_environment", [False, True])
+@pytest.mark.parametrize("kind", ["sys.exit", "KeyboardInterrupt"])
+def test_a_base_exception_leaves_only_its_type_in_the_worker_log(tmp_path, user_environment, kind):
+    # #430: `sys.exit("...")` and other non-`Exception` exits are the call's: recorded
+    # as raised, with the message in the output and the record, never in the job log.
+    marker = "PRIVATE-" + "e5d1"
+
+    def call():
+        if kind == "sys.exit":
+            sys.exit(marker)
+        raise KeyboardInterrupt(marker)
+
+    input_path, output_path = tmp_path / "input.pkl", tmp_path / "output.pkl"
+    input_path.write_bytes(cloudpickle.dumps((call, (), {})))
+    argv = [sys.executable, "-m", "nest.worker", str(input_path), str(output_path)]
+    if user_environment:
+        argv.append(sys.executable)
+    result = subprocess.run(argv, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    value = cloudpickle.loads(output_path.read_bytes())
+    error_type = "builtins.SystemExit" if kind == "sys.exit" else "builtins.KeyboardInterrupt"
+    assert (value["__nest_remote_error_v1__"], value["type"]) == (True, error_type)
+    assert marker in value["message"]
+    assert marker in (tmp_path / "user.out").read_text()
+    assert f"error_type={error_type}" in result.stderr
+    assert marker not in result.stderr
+    assert marker not in result.stdout
+
+
 @pytest.mark.parametrize("wait", ["wait_result", "wait_environment"])
 def test_slurm_polls_log_only_state_transitions(backend, monkeypatch, caplog, wait):
     caplog.set_level(logging.INFO, logger="nest")

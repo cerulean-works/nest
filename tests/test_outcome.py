@@ -257,7 +257,11 @@ def test_the_script_protocol_supplies_nest_to_environments(tmp_path):
     # same directory replaces the link.
     from nest import worker
 
-    assert outcome.SCRIPT_PROTOCOL == outcome.SUPPLIED_NEST_PROTOCOL
+    assert outcome.SCRIPT_PROTOCOL == outcome.SAFE_WORKER_LOG_PROTOCOL
+    assert outcome.SAFE_WORKER_LOG_PROTOCOL > outcome.SUPPLIED_NEST_PROTOCOL
+    assert not outcome.safe_worker_log(outcome.SUPPLIED_NEST_PROTOCOL)
+    assert not outcome.safe_worker_log(None)
+    assert outcome.safe_worker_log(outcome.SCRIPT_PROTOCOL)
     assert outcome.SUPPLIED_NEST_PROTOCOL > outcome.USER_OUTPUT_PROTOCOL
     worker.link_nest(tmp_path)
     worker.link_nest(tmp_path)

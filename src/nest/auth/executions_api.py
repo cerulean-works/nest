@@ -119,7 +119,7 @@ from ..detached import (
     preparation_stage,
 )
 from ..errors import DatabaseUnavailableError, InfrastructureError
-from ..outcome import MAX_RANK, separates_output
+from ..outcome import MAX_RANK, safe_worker_log, separates_output
 
 if TYPE_CHECKING:
     from ..admission import RegistryAdmission
@@ -380,7 +380,8 @@ class ExecutionConsole:
         `role` otherwise); `worker` and `build` need an active `platform_admin`
         with any Project role (`403 platform_admin_required` otherwise, #430),
         and the output's own permission too when `holds_output` (the worker log
-        of an attempt from before separate output; `403 role` otherwise).
+        of an attempt from before [`outcome.SAFE_WORKER_LOG_PROTOCOL`]; `403
+        role` otherwise).
         """
         if stream == "output":
             return self._record(
@@ -444,7 +445,8 @@ class ExecutionConsole:
         )
         build_log = read_worker_log and execution.kind == "execution"
         if read_worker_log and not read_output and _holds_output(latest):
-            # Its worker log holds its output too (#430): the build log stays offered.
+            # Its worker log may hold its output or error text (#430): the build
+            # log stays offered.
             read_worker_log, platform_logs_refused = False, "role"
         cancel = bool(decide(who, role, Action.RUN_CANCEL, target)) and not status.terminal
         owners = bool(session_allows(who, Action.MEMBER_LIST))
@@ -567,8 +569,9 @@ class ExecutionConsole:
             rank = rank or 0
         elif rank is not None:
             raise ValueError("rank applies to the output of a distributed call only")
-        # The worker log of an attempt from before separate output holds the
-        # function's output too, so it also needs the output's permission (#430).
+        # The worker log of an attempt from before the safe worker log may hold
+        # the function's output or error text, so it also needs the output's
+        # permission (#430).
         holds_output = stream == "worker" and _holds_output(attempt)
         # Recorded before anything is read, and refused when it cannot be.
         # Authorizing again also covers access revoked meanwhile.
@@ -855,12 +858,13 @@ def _ci_run(cursor: Any, execution: Execution) -> dict[str, Any] | None:
 
 
 def _holds_output(attempt: Attempt | None) -> bool:
-    """Whether an attempt's worker log also holds the function's output: it has a
-    Slurm job and its worker predates [`outcome.USER_OUTPUT_PROTOCOL`]."""
+    """Whether an attempt's worker log may hold the function's output or error
+    text: it has a Slurm job and its worker predates
+    [`outcome.SAFE_WORKER_LOG_PROTOCOL`] (or is unknown)."""
     return (
         attempt is not None
         and attempt.slurm_job_id is not None
-        and not separates_output(attempt.worker_protocol)
+        and not safe_worker_log(attempt.worker_protocol)
     )
 
 

@@ -91,7 +91,7 @@
 		if (reason === 'platform_admin_required')
 			return 'The Worker log and Environment build log need the Platform administrator role, with a role in this Project or support access.';
 		if (reason === 'role')
-			return 'This run’s Worker log also holds its output (it ran before worker protocol 5), which is visible to the submitter and Project admins.';
+			return 'This run’s Worker log may hold its output or error text (its worker is older than protocol 7), so it is visible to the submitter and Project admins only.';
 		if (reason === 'scope')
 			return 'The Worker log and Environment build log need a session that may read sensitive logs; this one may not.';
 		return 'The Worker log and Environment build log aren’t available to this session.';

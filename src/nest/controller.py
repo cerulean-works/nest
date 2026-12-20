@@ -132,7 +132,13 @@ from .executor import execute
 from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
 from .gpu_types import GpuTypeError, PlatformCapabilities, parse_gpu_type
 from .mail import start_email_service
-from .outcome import MAX_RANK, WORKER_PROTOCOL, InvalidOutcomeError, separates_output
+from .outcome import (
+    MAX_RANK,
+    WORKER_PROTOCOL,
+    InvalidOutcomeError,
+    safe_worker_log,
+    separates_output,
+)
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .slurm_options import SlurmOptionError, SlurmOptions
@@ -277,12 +283,13 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
 
 
 def _holds_output(attempt) -> bool:
-    """Whether an attempt's worker log also holds the function's output: it has a
-    Slurm job and its worker predates protocol 5 (#287)."""
+    """Whether an attempt's worker log may hold the function's output or error
+    text: it has a Slurm job and its worker predates
+    [`outcome.SAFE_WORKER_LOG_PROTOCOL`] (or is unknown), #430."""
     return (
         attempt is not None
         and attempt.slurm_job_id is not None
-        and not separates_output(attempt.worker_protocol)
+        and not safe_worker_log(attempt.worker_protocol)
     )
 
 
@@ -2166,7 +2173,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
     ) -> dict:
         """
         Checks a read of an execution's worker job log (#287); returns its record.
-        With `holds_output` (an attempt from before separate output), the caller
+        With `holds_output` (an attempt from before the safe worker log), the caller
         also needs the output's permission (`PERMISSION_DENIED` `role`).
         An active `platform_admin` with any role in the execution's Project reads
         it (#430, [`authz.ExecutionAccess.authorize_platform_log`]); anyone else
@@ -2976,8 +2983,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         }
         if rank is not None:
             audited["rank"] = rank
-        # The worker log of an attempt from before separate output holds the
-        # function's output too, so it also needs the output's permission (#430).
+        # The worker log of an attempt from before the safe worker log may hold
+        # the function's output or error text, so it also needs the output's
+        # permission (#430).
         holds_output = stream == "worker" and _holds_output(attempt)
         if stream == "worker":
             record = self._authorize_worker_log(

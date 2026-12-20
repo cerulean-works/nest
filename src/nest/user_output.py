@@ -66,8 +66,10 @@ def captured(
         _line_buffering(True)
         try:
             yield
-        except Exception as exc:
+        except BaseException as exc:
             # As an uncaught exception would end a plain program: on its stderr.
+            # `sys.exit("...")` too, so its message reaches the output, never the
+            # worker log once the descriptors are restored (#430).
             text = format_exception(exc, source_dir=source_dir, internal=(__file__, *internal))
             print(text, end="", file=sys.stderr)
             raise

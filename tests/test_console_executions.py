@@ -971,6 +971,38 @@ class LogTests(_ConsoleExecutionsBase):
             ("role", "worker_log", True),
         )
 
+    def test_a_protocol_6_worker_log_is_behind_the_outputs_permission(self):
+        # #430 review: a v0.1.0b1 (protocol 6) worker logged raised exceptions whole.
+        self.hpc.use_legacy_checkout()
+        script = self.hpc.base / "project" / "scripts" / "worker.sbatch"
+        script.write_text(
+            script.read_text().replace(
+                f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}", "# nest-worker-protocol: 6"
+            )
+        )
+        execution_id = self.submit_as(self.member, say("fine"))
+        self.hpc.write_log(self.get(execution_id).slurm_job_id, b"ValueError: PRIVATE-6c0d\n")
+        worker = self.path(execution_id, "/logs?stream=worker")
+        self.make_admin(self.viewer)
+        self.make_admin(self.admin)
+        code, answer = self.api("GET", worker, self.viewer)
+        self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
+        permissions = self.ok("GET", self.path(execution_id), self.viewer)["permissions"]
+        self.assertEqual(
+            (permissions["read_worker_log"], permissions["platform_logs_refused"]),
+            (False, "role"),
+        )
+        # A platform admin who may read the output (a Project admin) reads it.
+        self.assertIn("PRIVATE-6c0d", self.ok("GET", worker, self.admin)["text"])
+        # A run of the current worker opens to the platform-admin viewer.
+        script.write_text(
+            script.read_text().replace(
+                "# nest-worker-protocol: 6", f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}"
+            )
+        )
+        current = self.submit_as(self.member, say("fine"))
+        self.ok("GET", self.path(current, "/logs?stream=worker"), self.viewer)
+
     def test_registered_secrets_are_masked(self):
         canary = "nest-canary-" + secrets.token_hex(12)
         _logging.register_secret(canary)

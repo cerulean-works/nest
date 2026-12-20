@@ -400,9 +400,9 @@ class ExecutionAccess:
                 caller's Project role would also have allowed the run's output
                 (`platform_admin_only` is `true` when only the platform role
                 allowed this read).
-            holds_output (`bool`, *optional*): The log also holds the run's output:
-                the worker log of an attempt whose worker predates
-                [`outcome.USER_OUTPUT_PROTOCOL`]. Then the caller also needs
+            holds_output (`bool`, *optional*): The log may hold the run's output
+                or error text: the worker log of an attempt whose worker predates
+                [`outcome.SAFE_WORKER_LOG_PROTOCOL`]. Then the caller also needs
                 `artifact.read_sensitive`, as for the output itself (`role`
                 otherwise, recorded with `read`).
 

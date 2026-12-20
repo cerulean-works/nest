@@ -398,6 +398,33 @@ class LogTests(_LogBase):
         self.assertIn("role", refused.details())
         self.assertNotIn("platform_admin_required", refused.details())
 
+    def test_a_protocol_6_worker_log_needs_the_outputs_permission(self):
+        # #430 review: protocol 6 (v0.1.0b1) separates output but logged a raised
+        # exception's message, so its worker log stays behind the output's rule.
+        self.hpc.use_legacy_checkout()
+        script = self.hpc.base / "project" / "scripts" / "worker.sbatch"
+        script.write_text(
+            script.read_text().replace(
+                f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}", "# nest-worker-protocol: 6"
+            )
+        )
+        execution_id, done = self.finished(say("fine"))
+        self.assertEqual(self.attempts()[0]["worker_protocol"], 6)
+        # As a protocol 6 worker left a raised exception in the job log.
+        self.hpc.write_log(
+            done.slurm_job_id,
+            b"Worker started\nTraceback (most recent call last):\nValueError: PRIVATE-6c0d\n",
+        )
+        viewer = self.identities.create_user(display_name="viewer").id
+        self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
+        self.make_admin(viewer)
+        refused = self.refused(lambda: self.worker_log(execution_id, token=self.token(viewer)))
+        self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertIn("role", refused.details())
+        # A platform admin who may read the output reads it.
+        self.make_admin()
+        self.assertIn(b"PRIVATE-6c0d", self.worker_log(execution_id).data)
+
     def test_a_raising_function_leaves_no_message_in_the_worker_log(self):
         def fails():
             raise ValueError("secret-ish detail 9b2e")
