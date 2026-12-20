@@ -590,16 +590,20 @@ class LogWindow:
         offset (`int`): Where `data` starts in the file.
         size (`int`): The file's size when it was read. Smaller than `offset` only
             when the read started past the end, such as after the file was replaced.
+        end (`int | None`): Where the next read continues when `data` is not the
+            file's bytes one for one, such as a masked excerpt; `None` for a plain
+            read.
     """
 
     data: bytes
     offset: int
     size: int
+    end: int | None = None
 
     @property
     def next_offset(self) -> int:
-        """Where the next read continues: `offset + len(data)`."""
-        return self.offset + len(self.data)
+        """Where the next read continues: `end`, or else `offset + len(data)`."""
+        return self.offset + len(self.data) if self.end is None else self.end
 
 
 def _pending_detail(info: SlurmJobInfo) -> str:

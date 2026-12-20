@@ -251,7 +251,11 @@ print(part.text, end="")
   it stops `job.wait()`, because Nest can no longer tell whether more output will
   come; check `part.state` to tell it from a final state.
 - `exists` is `False` while there is no log yet (no Slurm job, or no output file),
-  or when the file is gone. Each rank of a distributed call has its own output:
+  or when the file is gone. Where the Controller runs the run archive, a gone
+  file is read from the archive instead: `source` says where `data` came from,
+  `cluster`, `archive`, or `excerpt` (the masked head and tail Nest kept, which
+  leaves out the middle of a long log). `nest execution logs` says so on stderr
+  and in `--json`. Each rank of a distributed call has its own output:
   `logs()` reads rank 0's, `logs(rank=N)` another's (0 to 999999).
 - Only the call itself is captured: from just before your function runs until it
   returns or raises. An exception it raises is written there with its

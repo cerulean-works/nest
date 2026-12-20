@@ -15,7 +15,7 @@ from typing import ClassVar, cast
 from unittest import mock
 from uuid import uuid4
 
-from nest import _logging
+from nest import _logging, archive
 from nest.archive import (
     EXCERPT_BYTES,
     MAX_STREAM_BYTES,
@@ -29,7 +29,8 @@ from nest.archive import (
 from nest.backends.slurm import LogWindow, SlurmBackend
 from nest.config import ConfigError, load_controller_config
 from nest.controller import build_archive
-from nest.db.archive import ArchivedObject, ArchivedStream, ArchiveIndex, LogExcerpt
+from nest.db.archive import ArchivedObject, ArchivedStream, ArchiveIndex, ArchiveJob, LogExcerpt
+from nest.db.connection import DatabaseError
 
 
 def sha(data: bytes) -> str:
@@ -64,6 +65,20 @@ class LocalStoreTests(unittest.TestCase):
         )
         mode = os.stat(os.path.join(self.root, "runs/p/e/1/logs/output/0")).st_mode & 0o777
         self.assertEqual(mode, 0o600)
+
+    def test_a_racing_writer_never_replaces_another_object(self):
+        key = "runs/p/e/1/logs/output/0"
+        self.put(key, b"first")
+        # Both writers saw no object: the second links, finds the first, and refuses.
+        race = mock.patch.object(self.store, "head", side_effect=[None, self.store.head(key)])
+        with race, self.assertRaises(ArchiveError):
+            self.put(key, b"other")
+        self.assertEqual(self.store.get_range(key, 0, 100), b"first")
+        with mock.patch.object(self.store, "head", side_effect=[None, self.store.head(key)]):
+            self.assertEqual(self.put(key, b"first").size, 5)  # Same bytes: idempotent.
+        self.assertEqual(
+            [n for n in os.listdir(os.path.dirname(os.path.join(self.root, key)))], ["0"]
+        )
 
     def test_bytes_that_do_not_match_are_refused_and_leave_nothing(self):
         with self.assertRaises(ArchiveError):
@@ -233,6 +248,33 @@ class CaptureTests(unittest.TestCase):
             (head.sha256(), tail.sha256()), (sha(data[: cap // 2]), sha(data[-cap // 2 :]))
         )
 
+    def test_kept_ranges_are_stored_as_bounded_segments(self):
+        cap = 4 * EXCERPT_BYTES
+        data = os.urandom(3 * cap + 17)
+        with mock.patch.object(archive, "SEGMENT_BYTES", 40 * 1024):
+            captured = archiver(cap)._capture(_Cluster(data).read, cap)
+        assert captured is not None
+        self.assertEqual(captured.gap, (cap // 2, len(data) - cap // 2))
+        self.assertTrue(all(p.size <= 40 * 1024 for p in captured.parts))
+        rebuilt = {p.offset: p.file.read() for p in captured.parts}
+        self.assertEqual(
+            sorted(rebuilt),
+            [*range(0, cap // 2, 40960), *range(len(data) - cap // 2, len(data), 40960)],
+        )
+        self.assertEqual(
+            b"".join(v for k, v in sorted(rebuilt.items()) if k < cap), data[: cap // 2]
+        )
+        self.assertEqual(
+            b"".join(v for k, v in sorted(rebuilt.items()) if k >= cap), data[-cap // 2 :]
+        )
+        for part in captured.parts:
+            part.file.seek(0)
+        # The excerpt's tail spans the trailing segments, however short the last.
+        tail, start = archive._tail(captured.parts, EXCERPT_BYTES // 2)
+        self.assertEqual(
+            (tail, start), (data[-EXCERPT_BYTES // 2 :], len(data) - EXCERPT_BYTES // 2)
+        )
+
     def test_a_missing_file_and_an_empty_one_differ(self):
         self.assertIsNone(archiver()._capture(_Cluster(None).read, 4 * EXCERPT_BYTES))
         empty = archiver()._capture(_Cluster(b"").read, 4 * EXCERPT_BYTES)
@@ -329,6 +371,55 @@ class ReaderTests(unittest.TestCase):
             self.reader(_Index()).excerpt_window(1, "output", None, offset=None, limit=9)
         )
 
+    def test_a_tampered_log_segment_is_not_served(self):
+        data = b"0123456789" * 10
+        segment = self.segment("s/0", data, 0)
+        reader = self.reader(_Index(ArchivedStream("complete", None, len(data), None, (segment,))))
+        window = reader.log_window(1, "output", None, offset=0, limit=10)
+        assert window is not None
+        self.assertEqual(window.data, data[:10])
+        path = os.path.join(self.store.root, "s/0")
+        os.chmod(path, 0o600)
+        with open(path, "r+b") as f:  # Same length, other bytes.
+            f.seek(50)
+            f.write(b"X")
+        with self.assertRaises(ArchiveError):
+            reader.log_window(1, "output", None, offset=0, limit=10)
+
+    def follow(self, excerpt: LogExcerpt) -> list[LogWindow]:
+        """Follows `next_offset` from 0, as `nest logs --follow` does, until the end."""
+        reader, windows, offset = self.reader(_Index(excerpt=excerpt)), [], 0
+        while True:
+            window = reader.excerpt_window(1, "output", None, offset=offset, limit=64 * 1024)
+            assert window is not None
+            windows.append(window)
+            self.assertGreater(window.next_offset, offset)  # Always progresses.
+            offset = window.next_offset
+            if offset >= window.size:
+                return windows
+            self.assertLess(len(windows), 3)
+
+    def test_following_a_long_excerpt_reads_head_then_tail_and_stops(self):
+        data = b"".join(f"line {n:06d}\n".encode() for n in range(20000))
+        half = EXCERPT_BYTES // 2
+        excerpt = make_excerpt(len(data), data[:half], data[-half:], len(data) - half)
+        head, tail = self.follow(excerpt)
+        self.assertEqual((head.data, head.offset), (excerpt.head.encode(), 0))
+        self.assertEqual((head.next_offset, tail.offset), (excerpt.tail_offset,) * 2)
+        self.assertEqual((tail.data, tail.next_offset), (excerpt.tail.encode(), len(data)))
+        reader = self.reader(_Index(excerpt=excerpt))
+        middle = reader.excerpt_window(1, "output", None, offset=len(data) // 2, limit=100)
+        assert middle is not None
+        self.assertEqual(middle.offset, excerpt.tail_offset)  # The unkept middle reads the tail.
+
+    def test_following_a_masked_whole_file_excerpt_stops(self):
+        secret = f"s3cr3t-{uuid4().hex}"
+        _logging.register_secret(secret)
+        self.addCleanup(_logging._secrets.discard, secret)
+        data = f"hello {secret}\nbye\n".encode()
+        [window] = self.follow(make_excerpt(len(data), data))
+        self.assertEqual((window.data, window.next_offset), (b"hello ***\nbye\n", len(data)))
+
     def test_a_result_is_checked_against_its_record(self):
         good = self.segment("r/output.pkl", b"pickled", 0)
         self.assertEqual(self.reader(_Index(result=good)).result(1), b"pickled")
@@ -336,6 +427,29 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaises(ArchiveError):
             self.reader(_Index(result=forged)).result(1)
         self.assertIsNone(self.reader(_Index()).result(1))
+
+
+class BatchTests(unittest.TestCase):
+    def test_a_database_error_on_one_attempt_is_retried_and_the_batch_goes_on(self):
+        jobs = [
+            ArchiveJob(
+                n, "e" * 32, 1, uuid4(), uuid4(), n, "succeeded", None, 7, None, None, None, 0
+            )
+            for n in (1, 2)
+        ]
+        index = mock.Mock()
+        index.claim.return_value = jobs
+        index.retry.return_value = "pending"
+        index.backlog.return_value = (0, 0)
+        runner = RunArchiver(index, mock.Mock(), mock.Mock(), uuid4(), interval=1, batch=2)
+        with mock.patch.object(
+            runner, "archive_attempt", side_effect=[DatabaseError("Cannot ... in host/db"), None]
+        ) as attempt:
+            self.assertEqual(runner.archive(), 2)
+        self.assertEqual(attempt.call_count, 2)
+        index.retry.assert_called_once()
+        self.assertEqual(index.retry.call_args.args, (1, "DatabaseError"))  # No database name.
+        index.archived.assert_called_once_with(2)
 
 
 class SettingsTests(unittest.TestCase):

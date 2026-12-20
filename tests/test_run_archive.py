@@ -299,6 +299,20 @@ class FallbackReadTests(_ArchiveBase):
         for token in (self.token_member, self.token(self.owner)):
             self.assertEqual(self.log(execution_id, token=token).source, "archive")
 
+    def test_a_platform_admin_viewer_reads_the_archived_worker_log_but_not_the_output(self):
+        execution_id, done = self.archived(say("archived output, not for viewers"))
+        self.enable()
+        self.output_path(execution_id).unlink()
+        self.log_path(done.slurm_job_id).unlink()
+        viewer = self.identities.create_user(display_name="viewer").id
+        self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
+        self.make_admin(viewer)
+        worker = self.worker_log(execution_id, token=self.token(viewer))
+        self.assertEqual((worker.exists, worker.source), (True, "archive"))
+        refused = self.refused(lambda: self.log(execution_id, token=self.token(viewer)))
+        self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertNotIn("platform_admin_required", refused.details())
+
     def test_the_console_falls_back_the_same_way(self):
         execution_id, _ = self.archived(say("console archived line"))
         self.enable()

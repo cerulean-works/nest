@@ -72,6 +72,7 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
             state="SUCCEEDED" if terminal else self.live_state,
             terminal=terminal,
             stream="" if self.legacy else (request.stream or "output"),
+            source=getattr(self, "source", ""),
         )
 
 
@@ -277,6 +278,18 @@ def test_logs_print_raw_bytes_and_json(controller, capsys, monkeypatch):
         len(controller.log),
     )
     assert payload["exists"] is True
+
+
+def test_logs_say_when_they_are_read_from_the_archive_or_an_excerpt(controller, capsys):
+    controller.log = b"done\n"
+    code, out, err = run(capsys, "logs", EXECUTION_ID)
+    assert (code, out, err) == (0, "done\n", "")  # From the cluster: no note.
+    assert json.loads(run(capsys, "logs", EXECUTION_ID, "--json")[1])["source"] == "cluster"
+    controller.source = "excerpt"
+    code, out, err = run(capsys, "logs", EXECUTION_ID)
+    assert out == "done\n"
+    assert "masked excerpt" in err
+    assert json.loads(run(capsys, "logs", EXECUTION_ID, "--json")[1])["source"] == "excerpt"
 
 
 def test_logs_follow_reads_from_the_cursor_until_final(controller, capsys):

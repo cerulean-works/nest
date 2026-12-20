@@ -60,8 +60,9 @@
   excerpt of at most 64 KiB per stream in the database. Reads fall back to the
   archive, then the excerpt, only when the cluster file is missing, under the
   same access rules. `run.read` audit events gain `source` (`cluster`, `archive`
-  or `excerpt`), and so do `GetExecutionLog` (field 11) and the Console's log
-  routes. Nothing is deleted from the cluster and nothing in the archive
+  or `excerpt`), and so do `GetExecutionLog` (field 11), the SDK's
+  `ExecutionLog.source`, `nest execution logs` (a note on stderr, `source` in
+  `--json`) and the Console's log routes. Nothing is deleted from the cluster and nothing in the archive
   expires. Database migration `0045_run_archive` adds four tables, empty while
   the archive is off. See *For operators: run archive*.
 

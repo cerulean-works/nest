@@ -84,6 +84,11 @@ MAX_STREAM_BYTES = 256 * 1024 * 1024
 first half and its last half (the tail of the file as it ended), with the gap
 between them recorded in the stream's manifest."""
 
+SEGMENT_BYTES = 4 * 1024 * 1024
+"""Most bytes of one archived log object. A stream is stored as segments of at
+most this size, so every read can check a whole segment's sha256 at bounded
+cost."""
+
 MAX_ARCHIVED_RANKS = 1024
 """Most ranks of one distributed call whose output is archived."""
 
@@ -216,11 +221,18 @@ class LocalArchiveStore:
                         "The object's bytes do not match its declared size and sha256"
                     )
                 os.chmod(temporary, 0o600)
-                os.replace(temporary, path)
-            except BaseException:
+                try:
+                    # A link never replaces an object a concurrent writer put first.
+                    os.link(temporary, path, follow_symlinks=False)
+                except FileExistsError:
+                    existing = self.head(key)
+                    if existing is None or (existing.size, existing.sha256) != (size, sha256):
+                        raise ArchiveError(
+                            "The archive already holds other content under this key"
+                        ) from None
+            finally:
                 if os.path.lexists(temporary):
                     os.unlink(temporary)
-                raise
             dir_fd = os.open(directory, os.O_RDONLY)
             try:
                 os.fsync(dir_fd)
@@ -348,6 +360,22 @@ class _Part:
         return self.digest.hexdigest()
 
 
+def _tail(parts: list[_Part], length: int) -> tuple[bytes, int]:
+    """The last `length` bytes of the trailing parts, which are contiguous, and
+    where they start."""
+    chunks: list[bytes] = []
+    want, start = length, parts[-1].offset + parts[-1].size
+    for part in reversed(parts):
+        if want <= 0 or part.offset + part.size != start:
+            break
+        keep = min(want, part.size)
+        part.file.seek(part.size - keep)
+        chunks.append(part.file.read(keep))
+        part.file.seek(0)
+        want, start = want - keep, start - keep
+    return b"".join(reversed(chunks)), start
+
+
 @dataclass
 class _Captured:
     size: int
@@ -415,12 +443,16 @@ class RunArchiver:
         for job in jobs:
             try:
                 self.archive_attempt(job)
-            except (ArchiveError, InfrastructureError, OSError, ValueError) as exc:
-                reason = (
-                    f"{type(exc).__name__}: {exc.kind}"
-                    if isinstance(exc, InfrastructureError)
-                    else f"{type(exc).__name__}: {exc}"
-                )
+            except (ArchiveError, DatabaseError, InfrastructureError, OSError, ValueError) as exc:
+                # A database error is retried like any other, so one bad row cannot
+                # hold the batch; if the database is unreachable, retry() raises and
+                # the batch ends. Its message names the database, so it is not kept.
+                if isinstance(exc, InfrastructureError):
+                    reason = f"{type(exc).__name__}: {exc.kind}"
+                elif isinstance(exc, DatabaseError):
+                    reason = type(exc).__name__
+                else:
+                    reason = f"{type(exc).__name__}: {exc}"
                 status = self.index.retry(
                     job.attempt_id,
                     reason,
@@ -530,7 +562,12 @@ class RunArchiver:
         if first is None:
             return None
         size = first.size
-        ranges = [(0, size)] if size <= cap else [(0, cap // 2), (size - (cap - cap // 2), size)]
+        kept = [(0, size)] if size <= cap else [(0, cap // 2), (size - (cap - cap // 2), size)]
+        ranges = [
+            (start, min(start + SEGMENT_BYTES, end))
+            for first_byte, end in kept
+            for start in range(first_byte, end, SEGMENT_BYTES)
+        ] or [(0, 0)]
         whole = hashlib.sha256() if size <= cap else None
         parts: list[_Part] = []
         window: LogWindow | None = first
@@ -557,7 +594,7 @@ class RunArchiver:
             for part in parts:
                 part.file.close()
             raise
-        gap = (ranges[0][1], ranges[1][0]) if len(ranges) == 2 else None
+        gap = (kept[0][1], kept[1][0]) if len(kept) == 2 else None
         return _Captured(size, parts, whole.hexdigest() if whole is not None else None, gap)
 
     def _archive_stream(
@@ -588,11 +625,7 @@ class RunArchiver:
                 head_bytes = head.file.read()
             else:
                 head_bytes = head.file.read(EXCERPT_BYTES // 2)
-                last = captured.parts[-1]
-                keep = min(EXCERPT_BYTES // 2, last.size)
-                last.file.seek(last.size - keep)
-                tail_bytes, tail_offset = last.file.read(keep), last.offset + last.size - keep
-                last.file.seek(0)
+                tail_bytes, tail_offset = _tail(captured.parts, EXCERPT_BYTES // 2)
             head.file.seek(0)
             self.index.record_excerpt(
                 job.attempt_id,
@@ -758,6 +791,7 @@ class ArchiveReader:
         [`backends.slurm.SlurmBackend.read_log_window`] answers one from the
         cluster: the last `limit` kept bytes, or at most `limit` from `offset`. A
         window never spans a recorded gap; an `offset` inside one starts after it.
+        Each read checks the whole segment it reads from against its sha256.
         `None` when the stream is not archived.
         """
         from .backends.slurm import LogWindow
@@ -774,11 +808,11 @@ class ArchiveReader:
             if found is None:
                 return LogWindow(b"", offset, archived.size)
             segment, start = found, max(offset, found.byte_offset)
-        length = min(limit, segment.end - start)
-        data = self.store.get_range(segment.object_key, start - segment.byte_offset, length)
-        if len(data) != length:
-            raise ArchiveError("An archived log segment is shorter than its record")
-        return LogWindow(data, start, archived.size)
+        whole = self.store.get_range(segment.object_key, 0, segment.size)
+        if len(whole) != segment.size or hashlib.sha256(whole).hexdigest() != segment.sha256:
+            raise ArchiveError("An archived log segment does not match its record")
+        begin = start - segment.byte_offset
+        return LogWindow(whole[begin : begin + limit], start, archived.size)
 
     def excerpt(self, attempt_id: int, stream: str, rank: int | None) -> LogExcerpt | None:
         return self.index.excerpt(attempt_id, stream, rank)
@@ -787,23 +821,35 @@ class ArchiveReader:
         self, attempt_id: int, stream: str, rank: int | None, *, offset: int | None, limit: int
     ) -> LogWindow | None:
         """
-        A window of a stream's excerpt: its tail (or, with an `offset` before the
-        tail, its head), already masked, cut to `limit` bytes. `next_offset` skips
-        what the excerpt does not hold. `None` when no excerpt was kept.
+        A window of a stream's excerpt, already masked and cut to `limit` bytes.
+
+        The excerpt holds two parts: its head, the file from 0 (at most half the
+        excerpt, or the whole file), and its tail, from `tail_offset` to the end.
+        Masked text does not map byte for byte onto the file, so a window is one
+        part whole (cut to `limit`), and `next_offset` is the part's end in the
+        file: the tail's start after the head, the file's size after the tail.
+        Following `next_offset` from 0 reads the head, then the tail, and stops.
+        No `offset` reads the tail (the head for a whole-file excerpt); an
+        `offset` past the head reads the tail. `None` when no excerpt was kept.
         """
         from .backends.slurm import LogWindow
 
         excerpt = self.index.excerpt(attempt_id, stream, rank)
         if excerpt is None:
             return None
-        if offset is not None and offset >= excerpt.size:
-            return LogWindow(b"", offset, excerpt.size)
-        if excerpt.tail and (offset is None or offset >= excerpt.tail_offset):
-            data = excerpt.tail.encode()
-            if offset is None and len(data) > limit:
-                return LogWindow(data[-limit:], excerpt.size - limit, excerpt.size)
-            return LogWindow(data[:limit], excerpt.tail_offset, excerpt.size)
-        return LogWindow(excerpt.head.encode()[:limit], 0, excerpt.size)
+        size = excerpt.size
+        if offset is not None and offset >= size:
+            return LogWindow(b"", offset, size)
+        if not excerpt.tail:
+            data = excerpt.head.encode()
+            data = data[-limit:] if offset is None else data[:limit]
+            return LogWindow(data, 0, size, end=size)
+        head_end = min(EXCERPT_BYTES // 2, excerpt.tail_offset)
+        if offset is not None and offset < head_end:
+            return LogWindow(excerpt.head.encode()[:limit], 0, size, end=excerpt.tail_offset)
+        data = excerpt.tail.encode()
+        data = data[-limit:] if offset is None else data[:limit]
+        return LogWindow(data, excerpt.tail_offset, size, end=size)
 
     def result(self, attempt_id: int) -> bytes | None:
         """

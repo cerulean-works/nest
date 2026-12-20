@@ -349,8 +349,9 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   and bounded reads as the Console, a batch every `NEST_ARCHIVE_INTERVAL`
   seconds, newest runs first (enabling it also archives earlier finished runs,
   a batch at a time). Each object is written, then verified against the store
-  by size and sha256 before it is recorded; a log stream also gets a verified
-  manifest listing its segments. A stream longer than 256 MiB keeps its first
+  by size and sha256 before it is recorded. A log stream is stored as segments
+  of at most 4 MiB, each checked against its sha256 on every read, with a
+  verified manifest listing them. A stream longer than 256 MiB keeps its first
   and last 128 MiB, and the manifest records the gap. A result or source
   archive larger than that stays only on the cluster. A failed run is retried
   with backoff; after 10 tries it is logged as `archive_failed`.
@@ -360,7 +361,9 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
 - **Reads.** The cluster file is always read first. Only when it is missing
   does a read fall back to the archived copy, then to the excerpt, for the
   Console's log views, `GetExecutionLog` (`source` in the answer) and
-  `GetExecutionResult`. The same access rules apply whatever the source: the
+  `GetExecutionResult`. An excerpt read gives its head, then its tail, and
+  `next_offset` skips what it leaves out, so a follower stops at the end. The
+  same access rules apply whatever the source: the
   output stays with its submitter and the Project's Owners and Admins, the
   worker and build logs with Platform administrators who have a Project role.
   An archive that cannot be read now is `503 archive_unavailable`
