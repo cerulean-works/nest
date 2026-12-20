@@ -69,7 +69,7 @@ capability. It writes three volumes, which survive redeploys:
 
 | Volume | Holds | Mounted by | Modes |
 | --- | --- | --- | --- |
-| `postgres-tls-ca` | The CA key and certificate (`active/`), and the previous CA certificate during a rotation (`previous/`). | `postgres-tls` only | directory `0700` root, key `0600` root |
+| `postgres-tls-ca` | One directory per CA (`ca-<time>-<id>/`, key and certificate) and symlinks that name them: `active` (signs), `previous` (still trusted, key deleted, during a rotation) and `next` (staged by an unfinished `rotate-ca`). | `postgres-tls` only | directory `0700` root, key `0600` root |
 | `postgres-tls` | One directory per server certificate (`gen-<time>-<id>/`), and `current`, a symlink to the one in use. | `postgres-tls`; `postgres` read-only | `0750` root:postgres; key `0600` postgres; certificate `0644` |
 | `postgres-tls-trust` | `ca.crt`: the CA certificates the clients trust. | `postgres-tls`; Controller and `migrate` read-only | `0644` |
 
@@ -193,8 +193,9 @@ scheduled by your policy, or when `database-tls-runtime` warns `internal_ca_expi
 issued only until then, and `postgres-tls` logs a warning to run `rotate-ca`. If the CA
 expires, new connections fail closed. Rotate one deployment at a time:
 
-1. `dc exec postgres-tls nest-postgres-tls rotate-ca`. This creates a new CA, keeps
-   the old CA's *certificate* trusted (`postgres-tls-trust` holds both), deletes the
+1. `dc exec postgres-tls nest-postgres-tls rotate-ca`. This creates a new CA and
+   adds it to the clients' bundle, keeps the old CA's *certificate* trusted
+   (`postgres-tls-trust` holds both), switches signing to the new CA, deletes the
    old CA key, and only then issues a server certificate from the new CA. `postgres` reloads it
    within seconds. Clients read the bundle on every new connection, so nothing
    restarts, and connections made during the overlap succeed whichever certificate
@@ -204,6 +205,13 @@ expires, new connections fail closed. Rotate one deployment at a time:
 3. `dc exec postgres-tls nest-postgres-tls retire-ca` ends the overlap: the bundle
    holds only the new CA. It refuses if the server certificate is not yet from the new
    CA. `rotate-ca` refuses to start another rotation until this is done.
+
+**Interrupted rotation.** Every step is one atomic rename, so an interrupted
+`rotate-ca` (a crash, a stopped container) never leaves the deployment without a CA:
+the server keeps a trusted certificate, and the clients already trust the staged CA.
+`postgres-tls` logs `an interrupted rotate-ca`, never replaces the CA on its own, and
+`retire-ca` refuses. Run `rotate-ca` again: it finishes with the CA it staged (or
+starts over if it stopped before staging one). Then continue with step 2.
 
 **Key compromise** (of the CA or the server key): run `rotate-ca`, confirm
 `internal_ca_served`, then `retire-ca` at once. Then change the database password
@@ -370,6 +378,7 @@ Client side (Controller, `migrate`, `nest-db`; one loader, so one policy):
 | `internal_ca_served` FAIL | The server has not reloaded the current certificate: check the `postgres` health and log. |
 | `internal_ca_leaf` WARN or FAIL | The certificate was not reissued in time: check the `postgres-tls` log. |
 | `internal_ca_expiry` WARN, or `nest-postgres-tls: warning: the CA expires before a full certificate lifetime` | The CA is near its 10-year end: [rotate the CA](#rotate-the-ca). |
+| `internal_ca_rotation` WARN, or `nest-postgres-tls: warning: an interrupted rotate-ca` | Run `rotate-ca` again: [Interrupted rotation](#rotate-the-ca). |
 | `internal_ca_stale` WARN | `local-db` is off but its CA volume remains: [Leave local-db](#leave-local-db). |
 | `NEST_DATABASE_TLS_REQUIRED=true requires sslmode=verify-full` | A weaker `NEST_DATABASE_SSLMODE` or URL `sslmode`; unset it. |
 | `... requires the CA that signed the database server certificate` | No CA: without `local-db` there is no internal CA, so set `NEST_DATABASE_SSLROOTCERT_DATA`. With `local-db`, check that `postgres-tls` is healthy. |

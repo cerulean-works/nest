@@ -3049,6 +3049,7 @@ class InternalCARuntimeTests(unittest.TestCase):
             ("internal_ca_san", "FAIL", {"leaf_san": "postgres"}),
             ("internal_ca_expiry", "WARN", {"ca_seconds_left": str(200 * 86400)}),
             ("internal_ca_expiry", "FAIL", {"ca_seconds_left": "-1"}),
+            ("internal_ca_rotation", "WARN", {"rotation": "interrupted"}),
         ]
         for name, status, overrides in cases:
             with self.subTest(name=name, overrides=overrides):

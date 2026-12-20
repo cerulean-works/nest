@@ -8,11 +8,13 @@ test_postgres_tls_entrypoint.py does. The end-to-end rotation, with a real serve
 Controller, is tests/smoke_compose_postgres_internal_ca.sh.
 """
 
+import fcntl
 import getpass
 import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -213,6 +215,97 @@ class IssuerTests(unittest.TestCase):
         new_ca = (self.base / "ca" / "active" / "ca.crt").read_text()
         self.assertIn(new_ca, self.trust.read_text())
         self.assertEqual(self.trust.read_text().count("BEGIN CERTIFICATE"), 2)
+
+    def ca(self, name: str) -> str:
+        return (self.base / "ca" / name / "ca.crt").read_text()
+
+    def fail_rename(self, suffix: str) -> None:
+        """`mv` fails when its destination ends with suffix: an interruption there."""
+        real = shutil.which("mv")
+        wrapper = self.base / "bin" / "mv"
+        wrapper.write_text(
+            f"#!/bin/sh\nfor last; do :; done\ncase $last in *{suffix}) exit 1 ;; esac\n"
+            f'exec {real} "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        self.addCleanup(wrapper.unlink, missing_ok=True)
+
+    def test_an_interrupted_rotation_keeps_a_usable_ca_and_resumes(self):
+        # Each atomic step of rotate-ca, interrupted: the server certificate stays
+        # trusted, ensure never makes another CA, and rerunning rotate-ca finishes with
+        # the CA it staged (or starts over when nothing was staged).
+        for step, staged in (
+            ("/ca-*", False),
+            ("/next", False),
+            ("/previous", True),
+            ("/active", True),
+        ):
+            with self.subTest(step=step):
+                for name in ("ca", "tls", "trust"):
+                    shutil.rmtree(self.base / name)
+                    (self.base / name).mkdir()
+                self.run_script("ensure")
+                old = self.ca("active")
+                self.fail_rename(step)
+                self.assertNotEqual(self.run_script("rotate-ca", check=False).returncode, 0)
+                (self.base / "bin" / "mv").unlink()
+                self.assertEqual(self.ca("active"), old)
+                self.assertEqual(self.run_script("check").returncode, 0)
+                self.assertTrue(self.verifies(self.trust))
+                next_link = self.base / "ca" / "next"
+                self.assertEqual(next_link.exists(), staged)
+                new = self.ca("next") if staged else None
+                if staged:
+                    self.assertIn(new, self.trust.read_text(), "staged CA trusted before use")
+                    self.assertEqual(self.trust.read_text().count("BEGIN CERTIFICATE"), 2)
+                result = self.run_script("ensure")
+                self.assertEqual(self.ca("active"), old, "ensure never replaces the CA")
+                self.assertEqual("interrupted rotate-ca" in result.stderr, staged)
+                status = self.run_script("status").stdout
+                self.assertEqual("rotation=interrupted\n" in status, staged)
+                retire = self.run_script("retire-ca", check=False)
+                self.assertNotEqual(retire.returncode, 0)
+                self.run_script("rotate-ca")
+                if staged:
+                    self.assertEqual(self.ca("active"), new, "finished with the staged CA")
+                self.assertNotEqual(self.ca("active"), old)
+                self.assertEqual(self.ca("previous"), old)
+                self.assertFalse(next_link.exists())
+                self.assertFalse((self.base / "ca" / "previous" / "ca.key").exists())
+                self.assertTrue(self.verifies(self.base / "ca" / "active" / "ca.crt"))
+                self.assertEqual(self.trust.read_text().count("BEGIN CERTIFICATE"), 2)
+                dirs = sorted(p.name for p in (self.base / "ca").glob("ca-*"))
+                self.assertEqual(len(dirs), 2, "no stray CA left behind")
+                self.run_script("retire-ca")
+                self.assertEqual(len(list((self.base / "ca").glob("ca-*"))), 1)
+                self.assertEqual(self.trust.read_text(), self.ca("active"))
+
+    def test_cleanup_waits_for_the_lock(self):
+        # Another command holds the lock with work in progress: a second command must
+        # not remove that work before it gets the lock.
+        self.run_script("ensure")
+        work = [self.base / "ca" / ".new-ca.held", self.base / "tls" / ".current.held"]
+        work[0].mkdir()
+        work[1].symlink_to("gen-held")
+        with (self.base / "ca" / ".lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            waiter = subprocess.Popen(
+                ["/bin/sh", str(SCRIPT), "rotate-ca"],
+                env=self.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + 10
+            while "->" not in Path("/proc/locks").read_text():  # blocked on our lock
+                self.assertIsNone(waiter.poll(), "rotate-ca did not wait for the lock")
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.assertTrue(all(p.exists() or p.is_symlink() for p in work))
+        out, err = waiter.communicate(timeout=30)
+        self.outputs.append(out + err)
+        self.assertEqual(waiter.returncode, 0, err)
+        self.assertFalse(any(p.exists() or p.is_symlink() for p in work))
 
     def test_a_leaf_never_outlives_the_ca(self):
         self.run_script("ensure")

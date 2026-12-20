@@ -132,7 +132,8 @@ database-tls-runtime
     certificate is from the active CA and not expired, and a warning when less than
     a quarter of its lifetime is left, since it is reissued with a third left
     (`internal_ca_leaf`); the CA has more than a year (or two certificate lifetimes)
-    left, else a warning to run rotate-ca (`internal_ca_expiry`); it gives exactly
+    left, else a warning to run rotate-ca (`internal_ca_expiry`); no rotate-ca was
+    interrupted, else a warning to rerun it (`internal_ca_rotation`); it gives exactly
     `postgres` and NEST_POSTGRES_TLS_HOSTNAME
     (`internal_ca_san`); and the running postgres presents it, so the last rotation
     was reloaded (`internal_ca_served`, skipped with an operator certificate). Prints
@@ -3615,6 +3616,15 @@ def internal_ca_checks(status: dict[str, str], served: str | None) -> list[Check
             )
         else:
             checks.append(Check("internal_ca_expiry", "PASS", f"{ca_left / 86400:.0f} days left"))
+    if status.get("rotation") == "interrupted":
+        checks.append(
+            Check(
+                "internal_ca_rotation",
+                "WARN",
+                "an interrupted rotate-ca; run `nest-postgres-tls rotate-ca` again to finish "
+                "it (docs/source/database-tls.md, Rotate the CA)",
+            )
+        )
     san = sorted(filter(None, status.get("leaf_san", "").split(",")))
     names = sorted(filter(None, status.get("names", "").split(",")))
     if "postgres" not in san or san != names:

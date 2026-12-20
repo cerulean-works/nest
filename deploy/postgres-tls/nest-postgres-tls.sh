@@ -72,6 +72,7 @@ override=false
 
 active=$ca_dir/active
 previous=$ca_dir/previous
+next=$ca_dir/next
 
 quiet() { # run openssl, showing its error output only on failure
     err=$(mktemp)
@@ -83,10 +84,12 @@ quiet() { # run openssl, showing its error output only on failure
     rm -f "$err"
 }
 
-new_ca() { # directory
-    tmp="$ca_dir/.new-ca.$$"
-    rm -rf "$tmp"
-    mkdir -m 0700 "$tmp"
+# Each CA is a directory ca-<time>-<id> that is complete before it gets its name and is
+# never rewritten (rotation only deletes its key). The symlinks active, previous and
+# next name them, and each changes with one atomic rename, so an interrupted command
+# never leaves the deployment without its CA.
+new_ca() { # sets made=ca-...
+    tmp=$(mktemp -d "$ca_dir/.new-ca.XXXXXX")
     quiet openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$tmp/ca.key"
     quiet openssl req -x509 -new -key "$tmp/ca.key" -days "$ca_days" -sha256 \
         -subj "/CN=Nest database CA ${hostname:-postgres} $(date -u +%Y%m%dT%H%M%SZ)" \
@@ -95,8 +98,17 @@ new_ca() { # directory
         -out "$tmp/ca.crt"
     chmod 0600 "$tmp/ca.key"
     chmod 0644 "$tmp/ca.crt"
-    mv "$tmp" "$1"
+    chmod 0700 "$tmp"
+    made=ca-$(date -u +%Y%m%dT%H%M%SZ)-${tmp##*.}
+    mv "$tmp" "$ca_dir/$made"
 }
+
+link() { # name target: point the symlink name at target atomically
+    ln -s "$2" "$ca_dir/.link.$$"
+    mv -T "$ca_dir/.link.$$" "$ca_dir/$1"
+}
+
+target() { readlink "$ca_dir/$1" 2>/dev/null || true; }
 
 utc() { date -u -d "@$1" +%y%m%d%H%M%SZ; }
 
@@ -180,7 +192,10 @@ write_trust() {
     fi
     tmp="$trust_dir/.ca.crt.$$"
     cat "$active/ca.crt" >"$tmp"
-    [ ! -f "$previous/ca.crt" ] || cat "$previous/ca.crt" >>"$tmp"
+    [ ! -f "$previous/ca.crt" ] || [ "$(target previous)" = "$(target active)" ] ||
+        cat "$previous/ca.crt" >>"$tmp"
+    # A CA staged by rotate-ca is trusted before it can sign anything.
+    [ ! -f "$next/ca.crt" ] || [ "$(target next)" = "$(target active)" ] || cat "$next/ca.crt" >>"$tmp"
     chmod 0644 "$tmp"
     if cmp -s "$tmp" "$trust_dir/ca.crt"; then
         rm -f "$tmp"
@@ -190,20 +205,34 @@ write_trust() {
 }
 
 prepare() {
+    exec 9>"$ca_dir/.lock"
+    flock 9
+    # Everything below runs under the lock, so it cannot touch another command's
+    # work in progress: only what an interrupted command left behind is removed.
     chmod 0700 "$ca_dir"
     chown "root:$owner" "$tls_dir"
     chmod 0750 "$tls_dir"
     chmod 0755 "$trust_dir"
-    rm -rf "$ca_dir"/.new-ca.* "$tls_dir"/.current.*
-    exec 9>"$ca_dir/.lock"
-    flock 9
+    rm -rf "$ca_dir"/.new-ca.* "$ca_dir"/.link.* "$tls_dir"/.current.* "$trust_dir"/.ca.crt.*
+    # A CA directory no symlink names was never trusted (an interrupted rotate-ca
+    # before it staged it); a retired one is no longer trusted.
+    for dir in "$ca_dir"/ca-*; do
+        [ -d "$dir" ] || continue
+        case ${dir##*/} in "$(target active)" | "$(target previous)" | "$(target next)") ;; *) rm -rf "$dir" ;; esac
+    done
 }
 
 ensure() {
     if [ ! -f "$active/ca.crt" ]; then
-        new_ca "$active"
+        if [ -e "$active" ] || [ -L "$active" ] || [ -e "$previous" ] || [ -e "$next" ]; then
+            die "the CA volume has no usable active CA; see Rotate the CA in database-tls.md"
+        fi
+        new_ca
+        link active "$made"
         log "created this deployment's database CA"
     fi
+    [ ! -e "$next" ] || [ "$(target next)" = "$(target active)" ] ||
+        log "warning: an interrupted rotate-ca; run rotate-ca again to finish it"
     # The clients trust the active CA before the server can present a leaf from it
     # (after rotate-ca, the reload could otherwise come first).
     write_trust
@@ -212,6 +241,29 @@ ensure() {
         log "reissuing the server certificate: $problem"
         issue_leaf
     fi
+}
+
+# rotate-ca, resumable: rerun after an interruption, it finishes with the staged CA.
+rotate_ca() {
+    [ -f "$active/ca.crt" ] || die "no CA yet; start the postgres-tls service first"
+    if [ -e "$next" ]; then
+        [ -f "$next/ca.crt" ] || die "the staged CA is incomplete; see Rotate the CA in database-tls.md"
+        log "finishing an interrupted rotate-ca"
+    else
+        [ ! -f "$previous/ca.crt" ] ||
+            die "a previous CA is still trusted; run retire-ca first, once the last rotation is verified"
+        new_ca
+        link next "$made"
+    fi
+    write_trust # the staged CA is trusted from here on
+    if [ "$(target active)" != "$(target next)" ]; then
+        [ -e "$previous" ] || link previous "$(target active)"
+        link active "$(target next)"
+    fi
+    rm -f "$previous/ca.key"
+    rm -f "$next"
+    log "the new CA signs from now on; the previous CA stays trusted until retire-ca"
+    ensure
 }
 
 field() { openssl x509 -noout "$@" 2>/dev/null; }
@@ -231,6 +283,7 @@ status() {
         echo "ca_fingerprint=$(field -fingerprint -sha256 -in "$active/ca.crt" | cut -d= -f2)"
     fi
     echo "previous_ca=$([ -f "$previous/ca.crt" ] && echo yes || echo no)"
+    [ ! -e "$next" ] || [ "$(target next)" = "$(target active)" ] || echo "rotation=interrupted"
     [ -s "$cur/server.crt" ] || return 0
     end=$(date -u -d "$(field -enddate -in "$cur/server.crt" | cut -d= -f2)" +%s)
     echo "generation=$(readlink "$cur")"
@@ -276,25 +329,19 @@ status)
     ;;
 rotate-ca)
     prepare
-    [ -f "$active/ca.crt" ] || die "no CA yet; start the postgres-tls service first"
-    [ ! -f "$previous/ca.crt" ] ||
-        die "a previous CA is still trusted; run retire-ca first, once the last rotation is verified"
-    new_ca "$ca_dir/.next"
-    mkdir -m 0700 "$previous"
-    mv "$active/ca.crt" "$previous/ca.crt"
-    rm -rf "$active"
-    mv "$ca_dir/.next" "$active"
-    log "created a new CA; the previous CA stays trusted until retire-ca"
-    ensure
+    rotate_ca
     ;;
 retire-ca)
     prepare
+    [ ! -e "$next" ] || die "an interrupted rotate-ca; run rotate-ca again to finish it"
     [ -f "$previous/ca.crt" ] || die "no previous CA to retire"
     openssl verify -CAfile "$active/ca.crt" "$tls_dir/current/server.crt" >/dev/null 2>&1 ||
         die "the current server certificate is not from the active CA; run ensure first"
-    rm -rf "$previous"
-    log "the previous CA is no longer trusted"
+    old=$(target previous)
+    rm -f "$previous"
     write_trust
+    case $old in ca-*) rm -rf "${ca_dir:?}/$old" ;; esac
+    log "the previous CA is no longer trusted"
     ;;
 *)
     die "unknown command $command (watch, ensure, check, status, rotate-ca, retire-ca)"
