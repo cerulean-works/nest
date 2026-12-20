@@ -100,7 +100,8 @@ On narrow screens the table drops columns as the width shrinks, until only
   To ask Slurm for the current state, open the run.
 - **Duration** runs from the time Nest accepted the run to the end, so it
   includes time in the queue. The list doesn't use Slurm's start time; the run page shows the **Queue wait**.
-- Filter by state, by the time Nest accepted the run, and by **Only mine**. The
+- Filter by state, by the time Nest accepted the run, and by **Only mine**, a toggle button that
+  shows a check while it's on. The
   list shows 50 runs at a time, newest first; **Show more** loads the next 50.
 - The function's name and the Python version are what the SDK sent with the
   call (`__module__`, `__qualname__` and the interpreter's major.minor). The
