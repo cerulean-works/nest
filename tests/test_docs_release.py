@@ -196,6 +196,13 @@ class TagInstallTests(unittest.TestCase):
                         any(c in part[:first] for c in conditions),
                         f"{page.name}: {tag} is offered before saying how to check it exists",
                     )
+                    if on_pypi() and "installation#" not in part[:first]:
+                        # Conditional, not a claim that it is already there.
+                        self.assertRegex(
+                            " ".join(part[:first].split()),
+                            r"(once|until|after)[^.]*(PyPI|Releases page)|PyPI[^.]*once",
+                            f"{page.name}: {tag} is not conditioned on its publication",
+                        )
 
     def test_no_page_offers_an_unlabeled_main_install(self):
         # Every `@main` install in the docs must sit right after a "development build"
@@ -370,7 +377,14 @@ class ReleaseInstallTests(unittest.TestCase):
 
 @requires_docs
 class ReleaseGateTests(unittest.TestCase):
-    """The maintainer's a5 decision (#116, #96): the tag waits for these gates."""
+    """The maintainer's a5 decision (#116, #96): the tag waits for these gates.
+
+    These gates are a5's, so they check the a5 notes (`v0.1.0a5.md`), which stay as
+    the record of that release. Later releases' notes are checked by
+    `ReleaseNotesTests`.
+    """
+
+    VERSION = "0.1.0a5"
 
     GATES = (
         "https://nest.cerulean.works",
@@ -389,7 +403,7 @@ class ReleaseGateTests(unittest.TestCase):
     )
 
     def notes(self) -> str:
-        return (ROOT / "docs" / "release-notes" / f"v{package_version()}.md").read_text()
+        return (ROOT / "docs" / "release-notes" / f"v{self.VERSION}.md").read_text()
 
     def test_draft_notes_are_blocked_on_every_gate(self):
         notes = self.notes()
@@ -407,22 +421,6 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertIn("invitation", retired)
         self.assertIn("NEST_AUTH_LEGACY_ORIGINS", retired)  # self-hosted support kept
         self.assertNotIn("If Main moves", retired)
-
-    def test_draft_notes_name_the_candidate_schema_head(self):
-        # #152: the notes must not lag the migration chain of the candidate. v0.1.0a5
-        # is published, so a later head is named by the unreleased notes instead.
-        migrations = sorted((ROOT / "src" / "nest" / "db" / "migrations").glob("[0-9]*.sql"))
-        head = migrations[-1].stem
-        number = head.split("_", 1)[0]
-        notes = self.notes()
-        (facts,) = [
-            line for line in notes.splitlines() if "Minimum Controller database schema" in line
-        ]
-        if f"`{head}`" in facts:
-            self.assertIn(f"schema `{number}`", notes)
-            return
-        unreleased = (ROOT / "docs" / "release-notes" / "unreleased.md").read_text()
-        self.assertIn(f"`{head}`", unreleased)
 
     def test_the_tag_gate_is_not_circular(self):
         # #152 (G4): the candidate is checked before the tag from its commit, and the
@@ -445,21 +443,20 @@ class ReleaseGateTests(unittest.TestCase):
             with self.subTest(page=page.name):
                 self.assertIn(".submit()", text)
 
+    # The Release Console values a5's upgrade path set (review of #232). They are
+    # history: the deploy template moves on with later releases.
+    A5_CONSOLE = (
+        ("NEST_CONSOLE_HOSTED_PROFILE", "off"),
+        ("NEST_CONSOLE_INSTALL_REF", "v0.1.0a5"),
+    )
+
     def test_operator_steps_match_the_release_template(self):
-        # Review of #232: the upgrade path must not set a Release Console value that
-        # contradicts deploy/environments/release.env.example.
-        template = {}
-        env_file = ROOT / "deploy" / "environments" / "release.env.example"
-        for line in env_file.read_text().splitlines():
-            name, sep, value = line.partition("=")
-            if sep and not line.startswith("#"):
-                template[name.strip()] = value.strip().strip("'\"")
         steps = section(self.notes(), "## Operator upgrade path")
-        for name in ("NEST_CONSOLE_HOSTED_PROFILE", "NEST_CONSOLE_INSTALL_REF"):
+        for name, value in self.A5_CONSOLE:
             stated = set(re.findall(rf"`{name}=([^`]+)`", steps))
             with self.subTest(setting=name):
                 self.assertTrue(stated, f"the upgrade path names {name}")
-                self.assertEqual(stated, {template[name]})
+                self.assertEqual(stated, {value})
 
     def test_r0_provenance_stays_in_the_notes(self):
         # Review of #153: R0 of 2026-12-05 stays recorded as provenance in the notes;
@@ -494,7 +491,7 @@ class ReleaseGateTests(unittest.TestCase):
         gates = section(self.notes(), "## Release status: BLOCKED")
         (g6,) = [line for line in gates.splitlines() if line.startswith("| G6 |")]
         self.assertIn("INSTALL_COMMAND", g6)
-        self.assertIn(f"`@v{package_version()}` on the Release deployment", g6)
+        self.assertIn(f"`@v{self.VERSION}` on the Release deployment", g6)
 
     def test_the_checklist_prepares_release_first_installs(self):
         step = section(RELEASING.read_text(), "## Release-prep checklist")
@@ -512,6 +509,159 @@ class ReleaseGateTests(unittest.TestCase):
         for gate in self.GATES:
             with self.subTest(gate=gate):
                 self.assertIn(gate, gates)
+
+
+def release_template() -> dict[str, str]:
+    template = {}
+    env_file = ROOT / "deploy" / "environments" / "release.env.example"
+    for line in env_file.read_text().splitlines():
+        name, sep, value = line.partition("=")
+        if sep and not line.startswith("#"):
+            template[name.strip()] = value.strip().strip("'\"")
+    return template
+
+
+def schema_head_documented(head: str, notes: str, unreleased: str | None) -> bool:
+    """#152: the notes of the version being prepared name the migration head. Once a
+    later migration lands on `dev`, it belongs in `unreleased.md`, and released
+    notes are never rewritten for it."""
+    return f"`{head}`" in notes or (unreleased is not None and f"`{head}`" in unreleased)
+
+
+class SchemaHeadRuleTests(unittest.TestCase):
+    def test_a5_with_a_later_migration_in_unreleased(self):
+        self.assertTrue(schema_head_documented("0042_x", "`0040_y`", "`0042_x`"))
+
+    def test_a_candidate_names_its_head(self):
+        self.assertTrue(schema_head_documented("0042_x", "schema `0042_x`", None))
+
+    def test_a_release_then_a_new_migration_needs_unreleased(self):
+        self.assertFalse(schema_head_documented("0043_z", "`0042_x`", None))
+        self.assertFalse(schema_head_documented("0043_z", "`0042_x`", "nothing yet"))
+        self.assertTrue(schema_head_documented("0043_z", "`0042_x`", "`0043_z`"))
+
+
+@requires_docs
+class ReleaseNotesTests(unittest.TestCase):
+    """The notes of the version `pyproject.toml` names."""
+
+    def notes(self) -> str:
+        return (ROOT / "docs" / "release-notes" / f"v{package_version()}.md").read_text()
+
+    def test_notes_name_the_schema_head(self):
+        migrations = sorted((ROOT / "src" / "nest" / "db" / "migrations").glob("[0-9]*.sql"))
+        unreleased = ROOT / "docs" / "release-notes" / "unreleased.md"
+        self.assertTrue(
+            schema_head_documented(
+                migrations[-1].stem,
+                self.notes(),
+                unreleased.read_text() if unreleased.exists() else None,
+            ),
+            f"{migrations[-1].stem} is in neither v{package_version()}.md nor unreleased.md",
+        )
+
+    def test_notes_name_the_pypi_install(self):
+        if not on_pypi():
+            self.skipTest("installs from Git")
+        self.assertIn(release_requirement(), self.notes())
+
+    def test_notes_carry_a_release_status(self):
+        if not on_pypi():
+            self.skipTest("a5's status is checked by ReleaseGateTests")
+        status = section(self.notes(), "## Release status: ")
+        for item in ("Minimum Controller database schema", "PyPI", "Release deployment", "#329"):
+            with self.subTest(item=item):
+                self.assertIn(item, status)
+
+    def test_a_beta_says_what_it_keeps_compatible(self):
+        from packaging.version import Version
+
+        version = Version(package_version())
+        if version.pre is None or version.pre[0] != "b":
+            self.skipTest("not a beta")
+        notes = self.notes()
+        self.assertIn("## What beta means", notes)
+        self.assertIn(f"`{version.major}.{version.minor}.x`", notes)
+        self.assertRegex(notes, r"(?m)^## Upgrading from v\d")
+
+    def test_the_first_pypi_release_upgrades_from_a5(self):
+        if package_version() != "0.1.0b1":
+            self.skipTest("only the first PyPI release")
+        notes = self.notes()
+        self.assertIn(f"## Upgrading from v{ReleaseGateTests.VERSION}", notes)
+        self.assertIn("uv remove nest", notes)
+
+    def test_the_install_ref_the_notes_set_is_this_release_or_the_template(self):
+        # The upgrade path names the Console value for this release; the deploy
+        # template moves to it when the Release deployment is upgraded.
+        if not on_pypi():
+            self.skipTest("a5's values are checked by ReleaseGateTests")
+        stated = re.findall(r"`NEST_CONSOLE_INSTALL_REF`[^`]*`(v[^`]+)`", self.notes())
+        self.assertTrue(stated)
+        allowed = {f"v{package_version()}", release_template()["NEST_CONSOLE_INSTALL_REF"]}
+        self.assertLessEqual(set(stated), allowed)
+
+
+@requires_docs
+class PendingPyPIPathTests(unittest.TestCase):
+    """While a first PyPI release may not be on PyPI yet, every page that installs it
+    offers the last Git tag instead, and the onboarding check verifies whichever of
+    the two was installed (#422)."""
+
+    def setUp(self):
+        if not on_pypi():
+            self.skipTest("installs from Git")
+        from nest.auth.console import GIT_ONLY_TAGS
+
+        self.fallback = max(GIT_ONLY_TAGS)
+
+    def test_each_release_install_offers_the_fallback_instead(self):
+        for page in (README, QUICKSTART, INSTALLATION, DOCS / "hosted-connection.md"):
+            text = page.read_text()
+            with self.subTest(page=page.name):
+                pin = text.index(f'uv add "{release_pin()}"')
+                fallback = text.index(f"cerulean-works/nest@{self.fallback}", pin)
+                between = " ".join(text[pin:fallback].split())
+                self.assertIn("not on PyPI yet", between)
+                self.assertIn("**instead of**", between)
+                # The switch follows the Release Console, not PyPI alone (#422).
+                self.assertIn("*Connect* page", between)
+
+    def test_the_acceptance_check_verifies_both_installs(self):
+        text = (DOCS / "early-access.md").read_text()
+        step = text[text.index("3. Check the installed release") : text.index("4. After")]
+        self.assertIn('name = "cerulean-nest"', step)
+        self.assertIn(f'version = "{package_version()}"', step)
+        self.assertIn("registry", step)
+        self.assertIn('name = "nest"', step)
+        self.assertIn(f'version = "{self.fallback[1:]}"', step)
+        self.assertIn(f"rev={self.fallback}", step)
+        self.assertIn("Exactly one", step)
+        self.assertIn("*Connect* page", step)
+        self.assertIn("still shows", step)
+
+
+@requires_docs
+class ReleaseSwitchTests(unittest.TestCase):
+    def test_the_switch_is_never_gated_on_pypi_alone(self):
+        # #422: between publication and the Release deploy, PyPI already lists the
+        # release while the Release deployment still runs the previous one. Every
+        # condition that offers the release names the Release Console too.
+        if not on_pypi():
+            self.skipTest("installs from Git")
+        checked = 0
+        pages = [*user_facing_pages(), *sorted((ROOT / "docs" / "channels").rglob("*.md"))]
+        for page in pages:
+            # Link targets, URLs and version numbers would split sentences at their dots.
+            text = re.sub(r"\]\([^)]*\)", "]", " ".join(page.read_text().split()))
+            text = re.sub(r"(\w)\.(?=\w)", r"\1_", text)
+            pattern = r"\b[Oo]nce\b[^.]{0,60}(?:PyPI|is listed on https://github)[^.]*"
+            for match in re.finditer(r"[^.]*" + pattern, text):
+                sentence = match.group(0)
+                checked += 1
+                with self.subTest(page=page.name, sentence=sentence[:80]):
+                    self.assertIn("Connect", sentence)
+        self.assertGreater(checked, 0)
 
 
 @requires_docs
