@@ -227,6 +227,7 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `disk_high_percent` | `NEST_DISK_HIGH_PERCENT` | integer |
 | `disk_critical_percent` | `NEST_DISK_CRITICAL_PERCENT` | integer |
 | `interval` | `NEST_SCRATCH_INTERVAL` | number |
+| `allow_unsafe` | `NEST_MAINTENANCE_ALLOW_UNSAFE` | boolean |
 
 ### `[archive.s3]`
 

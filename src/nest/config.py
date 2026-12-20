@@ -4515,7 +4515,10 @@ def _scratch(
     `NEST_ENV_GC_DAYS` (unset is off), `NEST_DISK_CHECK` with
     `NEST_DISK_HIGH_PERCENT` and `NEST_DISK_CRITICAL_PERCENT`, and
     `NEST_SCRATCH_INTERVAL`. Each is off by default and needs the Execution
-    Registry, which decides what is final or unused.
+    Registry, which decides what is final or unused. Input deletion and
+    environment GC are refused unless `NEST_MAINTENANCE_ALLOW_UNSAFE` is set,
+    while their enablement gate (no-requeue) is open; the archive and sweep
+    overrides do not cover them.
 
     Returns:
         `dict[str, Any]`: The matching fields of [`config.ControllerConfig`].
@@ -4549,6 +4552,14 @@ def _scratch(
         )
         if on
     ]
+    destructive = [name for name in enabled if name != "NEST_DISK_CHECK"]
+    if destructive and not reader.boolean("NEST_MAINTENANCE_ALLOW_UNSAFE"):
+        reader.fail(
+            f"{', '.join(destructive)} deletes cluster files and is not yet safe to enable: "
+            "Slurm can requeue a job after the registry shows it final, and nothing yet "
+            "prevents that (see scratch maintenance in the run documentation). Only on a "
+            "development or test deployment, set NEST_MAINTENANCE_ALLOW_UNSAFE=1"
+        )
     if enabled and (execution_registry != "required" or database is None):
         reader.fail(
             f"{', '.join(enabled)} needs NEST_EXECUTION_REGISTRY=required and a database: "

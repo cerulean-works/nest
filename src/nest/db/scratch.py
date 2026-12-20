@@ -44,8 +44,10 @@ but a retry stages its environment again, so it holds nothing on the cluster."""
 
 _HEX64 = frozenset("0123456789abcdef")
 
-_REQUEUE_STATES = ("REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED", "PENDING", "RUNNING", "SUSPENDED")
-"""Slurm states of a job that runs, or may run, again in the same attempt directory."""
+_SETTLED_STATES = ("COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "DEADLINE")
+"""Slurm base states after which input deletion may proceed. An allowlist: any
+other state, including `PREEMPTED` and `NODE_FAIL` (which Slurm also logs for a
+run it requeues), a transitional or an unknown one, is not due."""
 
 
 def _environment_id(value: str) -> str:
@@ -156,7 +158,7 @@ class ScratchIndex:
                 "AND (a.slurm_job_id IS NULL OR EXISTS (SELECT 1 "
                 "FROM execution_attempt_accounting acc WHERE acc.attempt_id = a.id "
                 "AND acc.status = 'recorded' AND acc.slurm_state IS NOT NULL "
-                "AND acc.slurm_state <> ALL(%(requeue)s))) "
+                "AND acc.slurm_state = ANY(%(settled)s))) "
                 "AND a.id <> ALL(%(exclude)s) "
                 "AND NOT EXISTS (SELECT 1 FROM attempt_input_deletions d "
                 "WHERE d.attempt_id = a.id) "
@@ -165,7 +167,7 @@ class ScratchIndex:
                     "platform": platform_id,
                     "final": list(FINAL_ATTEMPT_STATUSES),
                     "protocol": WORKER_PROTOCOL,
-                    "requeue": list(_REQUEUE_STATES),
+                    "settled": list(_SETTLED_STATES),
                     "exclude": sorted(set(exclude)),
                     "limit": limit,
                 },

@@ -494,6 +494,20 @@ Phase 2). Each needs the Execution Registry and runs on one background loop per
 Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
 [Configuration](configuration#controller).
 
+> **Not yet safe to enable on a deployment.** Input deletion and environment
+> GC delete cluster files, and their enablement gate is open: Slurm can rerun a
+> job after the Execution Registry has recorded it final. `scontrol requeue`
+> reruns even a `COMPLETED` batch job, and a node failure or preemption can
+> requeue a job (`JobRequeue`) after its attempt was settled. Nest submits jobs
+> requeueable today, so no recorded state proves that a job will not run again
+> in the same attempt directory and read `input.pkl` or its environment. Until
+> jobs are submitted with requeue disabled and that is recorded per attempt (a
+> follow-up on #431), the Controller refuses to start with
+> `NEST_INPUT_DELETE_AT_TERMINAL=true` or `NEST_ENV_GC_DAYS` set unless
+> `NEST_MAINTENANCE_ALLOW_UNSAFE=true` is set too. The archive and sweep
+> overrides do not cover it. Set it only on a development or test deployment.
+> The disk check deletes nothing and needs no override.
+
 - **input.pkl at terminal** (`NEST_INPUT_DELETE_AT_TERMINAL=true`). A run's
   `input.pkl` holds the function and its arguments, which may be user data; it
   is never archived. With this on, each attempt that ended `succeeded`,
@@ -507,9 +521,12 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   touched: a retry of a failed run is a new attempt with its own directory and
   its own `input.pkl`. Slurm itself can requeue a job after a node failure or
   preemption and rerun it in the same attempt directory, so an attempt with a
-  Slurm job waits until Slurm accounting has settled that job (`recorded`) in a
-  state it does not run again; one whose accounting is `unavailable` is never
-  deleted. With the run archive on, an attempt also waits until its archive is
+  Slurm job waits until Slurm accounting has settled that job (`recorded`) in
+  one of `COMPLETED`, `FAILED`, `CANCELLED`, `TIMEOUT`, `OUT_OF_MEMORY` or
+  `DEADLINE`. Any other state, including `PREEMPTED` and `NODE_FAIL` (which
+  Slurm also logs for a run it requeues) and any state not on that list, is
+  not due, and neither is an attempt whose accounting is `unavailable`. This
+  narrows the requeue window but does not close it (see the note above). With the run archive on, an attempt also waits until its archive is
   no longer pending. An attempt directory that exists but cannot be entered is
   retried, never recorded `missing`, and a failed try waits 10 minutes,
   doubling up to a day, before it is tried again, so it never holds the
@@ -536,9 +553,12 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
 
   For an environment that meets 1 and 2, its stale runtimes
   (`runtimes/<runtime ID>` that the current image names for no architecture)
-  are removed too, but only once the image itself was last replaced more than
+  are removed too, but only when the environment's use mark is as old as for
+  removing it whole (4 above; a run staged since the database was read renews
+  it), and only once the image itself was last replaced more than
   `NEST_ENV_GC_DAYS` days ago, so no job of the older image can have started
-  since; without a readable image no runtime is removed. What GC removes is
+  since. Without a readable image, or when the image changed between hashing
+  it and taking the lock, no runtime is removed. What GC removes is
   first moved into `environments/.gc-trash/` under the lock and deleted after
   it, in the background. A removed environment costs a rebuild the next time a
   run asks for it. Removals are audited as `environment.collected` (counts

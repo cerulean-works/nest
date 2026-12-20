@@ -182,6 +182,7 @@ SETTINGS: tuple[FileKey, ...] = (
         ("disk_high_percent", "NEST_DISK_HIGH_PERCENT", "integer"),
         ("disk_critical_percent", "NEST_DISK_CRITICAL_PERCENT", "integer"),
         ("interval", "NEST_SCRATCH_INTERVAL", "number"),
+        ("allow_unsafe", "NEST_MAINTENANCE_ALLOW_UNSAFE", "boolean"),
     ),
     *_keys(
         "archive.s3",

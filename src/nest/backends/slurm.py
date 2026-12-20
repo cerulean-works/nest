@@ -4485,9 +4485,11 @@ class SlurmBackend:
         - A runtime (`<environment>/runtimes/<runtime ID>`) of an `idle`
           environment is removed only when its ID is none of the current image's
           (one per architecture in `gpu_types.ARCHITECTURES`, named as the build
-          and worker scripts name them) and the image itself was last replaced
+          and worker scripts name them), the image itself was last replaced
           more than `days` days ago, so no job of the old image can have started
-          since. Without a readable image no runtime is removed.
+          since, and the environment's use mark is older than `days` days, as for
+          removing it whole. Without a readable image, or when the image changed
+          between hashing it and taking the lock, no runtime is removed.
         - A directory is moved into `environments/.gc-trash/` under the lock, and
           deleted after the lock is released, in the background.
 
@@ -4517,13 +4519,18 @@ class SlurmBackend:
         command = (
             f"cd -P -- {envs} 2>/dev/null || {{ echo 'nest-gc noroot'; exit 0; }}; "
             f"{{ test -L {lock} || test -L {trash}; }} && {{ echo 'nest-gc mismatch'; exit 0; }}; "
-            "keep=; "
+            "keep=; s=; "
             f'if test -r {image} && [ -n "$(find {image} -maxdepth 0 ! -cmin -{minutes} -print)" ]; '
-            f"then h=$(sha256sum < {image}) && h=${{h%% *}} && for a in {archs}; do "
+            f"then s=$(stat -L -c '%d %i %s %Y %Z' {image}) && "
+            f"h=$(sha256sum < {image}) && h=${{h%% *}} && for a in {archs}; do "
             """keep="$keep $(printf '%s:%s' "$h" "$a" | sha256sum | cut -d' ' -f1)"; """
             "done || keep=; fi; "
-            "[ -n \"$keep\" ] || echo 'nest-gc noimage'; "
             f"exec 9>>{lock} || exit 1; flock -x -w {wait} 9 || {{ echo 'nest-gc busy'; exit 0; }}; "
+            # The image hashed is the one runtimes are judged by only if it was not
+            # replaced (or changed) before the lock was taken.
+            f"""[ -n "$s" ] && [ "$(stat -L -c '%d %i %s %Y %Z' {image} 2>/dev/null)" = "$s" ] """
+            "|| keep=; "
+            "[ -n \"$keep\" ] || echo 'nest-gc noimage'; "
             f"mkdir -p {trash} && t=$(mktemp -d {trash}/XXXXXXXX) || exit 1; "
             f"for id in {' '.join(expired)}; do "
             '{ test -d "$id" && ! test -L "$id"; } || { echo "nest-gc absent $id"; continue; }; '
@@ -4537,6 +4544,10 @@ class SlurmBackend:
             f"for id in {' '.join(idle)}; do "
             '{ test -d "$id/runtimes" && ! test -L "$id" && ! test -L "$id/runtimes"; } '
             "|| continue; "
+            # Only in an environment no Controller staged a run for within the
+            # period, as for removing it whole.
+            f'm="$id/{mark}"; {{ test -f "$m" && ! test -L "$m"; }} || continue; '
+            f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] || continue; '
             'for r in "$id"/runtimes/*; do rid=${r##*/}; '
             'case "$rid" in *[!0-9a-f]*) continue ;; esac; [ ${#rid} -eq 64 ] || continue; '
             'case " $keep " in *" $rid "*) continue ;; esac; '

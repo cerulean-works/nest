@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -312,10 +313,71 @@ class EnvironmentGcShellTests(_Shell):
         old(self.image)
         current = sorted(self.current_runtimes())
         stale = "f" * 64
-        env = self.environment("a", aged=False, runtimes=(*current, stale))
+        env = self.environment("a", runtimes=(*current, stale))
         result = self.collect(idle=[env])
         self.assertEqual(result.runtimes, [(env.name, stale)])
         self.assertEqual(sorted(p.name for p in (env / "runtimes").iterdir()), current)
+
+    def test_runtimes_of_an_environment_used_since_the_database_snapshot_are_kept(self):
+        # The database said idle, but a Controller (this one or another sharing the
+        # directory) staged a run since: its mark is fresh, or it has none.
+        old(self.image)
+        recent = self.environment("recent", aged=False, runtimes=("f" * 64,))
+        unmarked = self.environment("unmarked", marked=False, runtimes=("f" * 64,))
+        self.assertEqual(self.collect(idle=[recent, unmarked]).runtimes, [])
+        for env in (recent, unmarked):
+            self.assertTrue((env / "runtimes" / ("f" * 64)).exists())
+
+    def test_no_runtime_is_removed_when_the_image_changes_before_the_lock(self):
+        old(self.image)
+        backend = self.backend
+        backend.config.ssh_timeout = 20  # ty: ignore[invalid-assignment]
+        lock = self.envs / ".gc.lock"
+        holder = subprocess.Popen(
+            # One process holds the lock: `sleep` replaces the shell.
+            ["sh", "-c", f"exec 9>>{lock}; flock -s 9; echo held; exec sleep 30"],
+            stdout=subprocess.PIPE,
+        )
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        assert holder.stdout is not None
+        self.assertEqual(holder.stdout.readline(), b"held\n")
+        # The new image's runtime, which a run of the new image needs.
+        self.image.write_bytes(b"the next image")
+        new_image = sorted(self.current_runtimes())
+        self.image.write_bytes(b"the current image")
+        old(self.image)
+        env = self.environment("a", runtimes=new_image)
+        result: list = []
+        gc = threading.Thread(
+            target=lambda: result.append(
+                backend.collect_environments(expired=[], idle=[env.name], days=30)
+            )
+        )
+        gc.start()
+        # Once the pass has hashed the image it opens the lock and waits on it.
+        deadline = time.monotonic() + 10
+        while self.lock_openers(lock) < 2:
+            self.assertLess(time.monotonic(), deadline, "the pass never reached the lock")
+            time.sleep(0.01)
+        self.image.write_bytes(b"the next image")
+        old(self.image)
+        holder.kill()
+        gc.join(20)
+        [collection] = result
+        self.assertTrue(collection.image_unreadable)
+        self.assertEqual(collection.runtimes, [])
+        self.assertEqual(sorted(p.name for p in (env / "runtimes").iterdir()), new_image)
+
+    @staticmethod
+    def lock_openers(lock: Path) -> int:
+        count = 0
+        for fd in Path("/proc").glob("[0-9]*/fd/*"):
+            try:
+                count += os.readlink(fd) == str(lock)
+            except OSError:
+                pass
+        return count
 
     def test_no_runtime_is_removed_when_the_image_was_replaced_recently(self):
         env = self.environment("a", aged=False, runtimes=("f" * 64,))
@@ -332,7 +394,7 @@ class EnvironmentGcShellTests(_Shell):
 
     def test_runtimes_of_an_environment_not_idle_are_kept(self):
         old(self.image)
-        busy = self.environment("busy", aged=False, runtimes=("f" * 64,))
+        busy = self.environment("busy", runtimes=("f" * 64,))
         self.collect(idle=[])
         self.assertTrue((busy / "runtimes" / ("f" * 64)).exists())
 
@@ -569,8 +631,34 @@ class SettingsTests(unittest.TestCase):
             ("NEST_DISK_CHECK", "true"),
         ):
             with self.subTest(name=name), self.assertRaises(ConfigError) as caught:
-                load_controller_config({**self.BASE, name: value})
+                load_controller_config(
+                    {**self.BASE, name: value, "NEST_MAINTENANCE_ALLOW_UNSAFE": "1"}
+                )
             self.assertIn("NEST_EXECUTION_REGISTRY=required", str(caught.exception))
+
+    def test_deletion_and_gc_are_refused_without_the_unsafe_override(self):
+        registry = {
+            **self.BASE,
+            "NEST_DATABASE_URL": "postgresql://nest@db.example.internal:5432/nest",
+        }
+        for name, value in (("NEST_INPUT_DELETE_AT_TERMINAL", "true"), ("NEST_ENV_GC_DAYS", "30")):
+            with self.subTest(name=name):
+                enabled = {**registry, name: value}
+                for override in (
+                    {},
+                    {"NEST_MAINTENANCE_ALLOW_UNSAFE": "false"},
+                    # The archive's and the sweep's overrides do not cover it.
+                    {"NEST_ARCHIVE_ALLOW_UNSAFE": "1", "NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE": "1"},
+                ):
+                    with self.assertRaises(ConfigError) as caught:
+                        load_controller_config({**enabled, **override})
+                    self.assertIn("NEST_MAINTENANCE_ALLOW_UNSAFE=1", str(caught.exception))
+                config = load_controller_config(
+                    {**enabled, "NEST_MAINTENANCE_ALLOW_UNSAFE": "true"}
+                )
+                self.assertTrue(config.input_delete_at_terminal or config.env_gc_days == 30)
+        # The disk check deletes nothing and needs no override.
+        self.assertTrue(load_controller_config({**registry, "NEST_DISK_CHECK": "true"}).disk_check)
 
     def test_invalid_values_are_refused(self):
         for extra in (
@@ -654,7 +742,7 @@ class ScratchDatabaseTests(_LogBase):
         maintainer = self.maintainer(delete_inputs=True)
         self.assertEqual(maintainer.delete_due_inputs(), 0)  # Accounting pending.
         self.collect()
-        for state in ("REQUEUED", "PENDING"):
+        for state in ("REQUEUED", "PENDING", "PREEMPTED", "NODE_FAIL", "UNKNOWN", "SOMETHING_NEW"):
             self.sql("UPDATE execution_attempt_accounting SET slurm_state = %s", state)
             self.assertEqual(maintainer.delete_due_inputs(), 0, state)
             self.assertTrue(path.exists())
