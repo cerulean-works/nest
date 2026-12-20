@@ -585,6 +585,7 @@ class SettingsTests(unittest.TestCase):
                 **self.BASE,
                 "NEST_ARCHIVE_BACKEND": "local",
                 "NEST_ARCHIVE_LOCAL_DIR": directory,
+                "NEST_ARCHIVE_ALLOW_UNSAFE": "1",
                 "NEST_ARCHIVE_INTERVAL": "5",
                 "NEST_ARCHIVE_BATCH": "7",
             }
@@ -606,10 +607,27 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((archiver.batch, archiver.max_stream_bytes), (7, MAX_STREAM_BYTES))
         self.assertEqual(MAX_STREAM_BYTES, 256 * 1024 * 1024)
 
-    def test_invalid_settings_are_refused(self):
+    def test_an_archive_is_refused_until_phase_2_unless_explicitly_allowed(self):
         directory = tempfile.mkdtemp()
         self.addCleanup(os.rmdir, directory)
         local = {**self.BASE, "NEST_ARCHIVE_BACKEND": "local", "NEST_ARCHIVE_LOCAL_DIR": directory}
+        problems = self.problems(local)
+        self.assertIn("not safe to enable yet", problems)
+        self.assertIn("NEST_ARCHIVE_ALLOW_UNSAFE=1", problems)
+        allowed = load_controller_config({**local, "NEST_ARCHIVE_ALLOW_UNSAFE": "1"})
+        self.assertEqual(allowed.archive_backend, "local")
+        # Off needs nothing.
+        self.assertEqual(load_controller_config(self.BASE).archive_backend, "none")
+
+    def test_invalid_settings_are_refused(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(os.rmdir, directory)
+        local = {
+            **self.BASE,
+            "NEST_ARCHIVE_BACKEND": "local",
+            "NEST_ARCHIVE_LOCAL_DIR": directory,
+            "NEST_ARCHIVE_ALLOW_UNSAFE": "1",
+        }
         for settings, message in (
             ({**self.BASE, "NEST_ARCHIVE_BACKEND": "s3"}, "NEST_ARCHIVE_BACKEND must be one of"),
             ({**self.BASE, "NEST_ARCHIVE_BACKEND": "local"}, "needs NEST_ARCHIVE_LOCAL_DIR"),
@@ -624,6 +642,7 @@ class SettingsTests(unittest.TestCase):
             ),
             ({**local, "NEST_ARCHIVE_BATCH": "501"}, "NEST_ARCHIVE_BATCH"),
             ({**local, "NEST_ARCHIVE_INTERVAL": "0"}, "NEST_ARCHIVE_INTERVAL"),
+            ({**local, "NEST_ARCHIVE_ALLOW_UNSAFE": "maybe"}, "NEST_ARCHIVE_ALLOW_UNSAFE"),
         ):
             with self.subTest(message=message):
                 self.assertIn(message, self.problems(settings))

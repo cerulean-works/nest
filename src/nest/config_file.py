@@ -169,6 +169,7 @@ SETTINGS: tuple[FileKey, ...] = (
         ("local_dir", "NEST_ARCHIVE_LOCAL_DIR"),
         ("interval", "NEST_ARCHIVE_INTERVAL", "number"),
         ("batch", "NEST_ARCHIVE_BATCH", "integer"),
+        ("allow_unsafe", "NEST_ARCHIVE_ALLOW_UNSAFE", "boolean"),
     ),
     *_keys(
         "tls",

@@ -202,6 +202,7 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `local_dir` | `NEST_ARCHIVE_LOCAL_DIR` | string |
 | `interval` | `NEST_ARCHIVE_INTERVAL` | number |
 | `batch` | `NEST_ARCHIVE_BATCH` | integer |
+| `allow_unsafe` | `NEST_ARCHIVE_ALLOW_UNSAFE` | boolean |
 
 ### `[tls]`
 

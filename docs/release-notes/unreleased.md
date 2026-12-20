@@ -51,7 +51,10 @@
 
 ## Run archive
 
-- **Run archive, Phase 1 (#392, #431).** Off by default: with
+- **Run archive, Phase 1 (#392, #431).** Do not enable it on a deployment until
+  the #431 Phase 2 items (lease expiry, file identity, attempt provenance) are
+  merged: until then the Controller refuses to start with an archive unless
+  `NEST_ARCHIVE_ALLOW_UNSAFE=1` (development and tests only). Off by default: with
   `NEST_ARCHIVE_BACKEND=none` nothing changes. With `local` (development and
   tests only), a background archiver copies each finished Mode A run's output,
   worker and build logs, result and source archive (never `input.pkl`) into

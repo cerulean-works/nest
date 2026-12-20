@@ -335,6 +335,13 @@ is gone.
 
 ## For operators: run archive
 
+> [!WARNING]
+> Do not enable the run archive on a deployment until #431 Phase 2 items (lease
+> expiry, file identity, attempt provenance) are merged. Until then the
+> Controller refuses to start with `NEST_ARCHIVE_BACKEND` set unless
+> `NEST_ARCHIVE_ALLOW_UNSAFE=1`, which is for development and test deployments
+> only.
+
 Off by default. With `NEST_ARCHIVE_BACKEND` set (see
 [Configuration](configuration#controller)), the Controller keeps a copy of each
 finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
