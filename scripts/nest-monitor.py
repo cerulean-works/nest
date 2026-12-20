@@ -589,7 +589,8 @@ def signal_seeds(name: str) -> list[tuple[tuple[str, str], ...]]:
     seeds = []
     for value in spec[outcome]:
         if value in FAILED_OUTCOMES:
-            seeds += [((outcome, value), (detail, d)) for d in spec[detail] if d != "none"]
+            details = [*(d for d in spec[detail] if d != "none"), "other"]
+            seeds += [((outcome, value), (detail, d)) for d in details]
         else:
             seeds.append(((outcome, value), (detail, "none")))
     return seeds
@@ -831,13 +832,15 @@ def collect_migration(args, docker, state: dict) -> Outcome:
     return outcome
 
 
-def container_health(containers: list[dict]) -> tuple[str, int, float]:
+def container_health(containers: list[dict]) -> tuple[str, int | None, float | None]:
     """`(status, restarts, started)` of a service from its containers: the status is
     `not_running` unless exactly one runs, else its Docker health (`none` without a
-    healthcheck); restarts is Docker's RestartCount of that container."""
+    healthcheck); restarts is Docker's RestartCount of that container. Restarts and
+    start time are `None` when none runs: a 0 between two crashes would read as a
+    counter reset, and the next count as that many new restarts."""
     running = [c for c in containers if (c.get("State") or {}).get("Running")]
     if len(running) != 1:
-        return "not_running", 0, 0.0
+        return "not_running", None, None
     state = running[0].get("State") or {}
     status = str((state.get("Health") or {}).get("Status") or "none")
     if status not in HEALTH_STATUSES:
@@ -868,6 +871,8 @@ def collect_health(args, docker) -> Outcome:
                 component=label,
                 status=value,
             )
+        if restarts is None or started is None:
+            continue
         outcome.metrics.add(
             "nest_container_restarts_total",
             "counter",
@@ -879,7 +884,7 @@ def collect_health(args, docker) -> Outcome:
         outcome.metrics.add(
             "nest_container_started_timestamp_seconds",
             "gauge",
-            "When the service's running container last started (0 if none runs).",
+            "When the service's running container last started (absent if none runs).",
             started,
             component=label,
         )

@@ -474,6 +474,11 @@ class ControllerSignalTests(unittest.TestCase):
         self.assertEqual(
             value(samples, "nest_pilot_approval_checks_total", result="unavailable"), 0
         )
+        # `other` (a newer reason) is matched by the alerts, so it is seeded too.
+        self.assertEqual(value(samples, "nest_sign_in_total", outcome="failed", reason="other"), 0)
+        self.assertEqual(
+            value(samples, "nest_remote_calls_total", outcome="failed", cause="other"), 0
+        )
         self.assertEqual(value(samples, "nest_controller_signal_unparsed_total"), 0)
         # Only meaningful pairs: a success has no reason, a failure always has one.
         self.assertNotIn(
@@ -530,13 +535,13 @@ class HealthTests(_Dirs):
         )
         samples = self.samples("health")
         self.assertEqual(value(samples, "nest_container_restarts_total", component="controller"), 3)
-        self.assertEqual(value(samples, "nest_container_restarts_total", component="gateway"), 0)
+        # Not written while nothing runs: a 0 between two crashes would look like a reset.
+        names = {(name, dict(labels).get("component")) for name, labels in samples}
+        self.assertNotIn(("nest_container_restarts_total", "gateway"), names)
+        self.assertNotIn(("nest_container_started_timestamp_seconds", "gateway"), names)
         self.assertEqual(
             value(samples, "nest_container_started_timestamp_seconds", component="controller"),
             NOW - 120,
-        )
-        self.assertEqual(
-            value(samples, "nest_container_started_timestamp_seconds", component="gateway"), 0
         )
 
     def test_unreadable_docker_fails_the_collector(self):
@@ -1391,6 +1396,12 @@ def pilot_cases():
         ),
         _test(
             [_series("nest_container_restarts_total", "0x10 1x50", component="gateway")],
+            [_alert("NestServiceRestarting", "30m", False)],
+        ),
+        # One restart after earlier ones: the series is absent while the container is
+        # down, so 5 then 6 is one restart, not a reset followed by six.
+        _test(
+            [_series("nest_container_restarts_total", "5x10 _x2 6x40", component="controller")],
             [_alert("NestServiceRestarting", "30m", False)],
         ),
         # A recreated container starts its count again: no restart is counted.

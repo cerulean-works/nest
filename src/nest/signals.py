@@ -6,11 +6,12 @@ Each signal is one INFO line from the `nest.signal` logger:
     signal sign_in outcome=failed reason=exchange_failed
 
 Every value comes from the fixed vocabularies in [`signals.SIGNALS`]; anything else
-is written as `other`. A line never holds a token, code, address, email, or User,
-Project, request or execution ID, so `scripts/nest-monitor.py controller` can count
-the lines and use the values as metric labels. The vocabularies are copied in that
-script, which runs without Nest installed; `tests/test_monitoring.py` checks that
-the two copies match.
+is written as `other`. The signal's fields never hold a token, code, address,
+email, or User, Project, request or execution ID, so `scripts/nest-monitor.py
+controller` can count the lines and use the values as metric labels. The log
+format's own `request_id=` prefix is on every line; the monitor drops it. The
+vocabularies are copied in that script, which runs without Nest installed;
+`tests/test_monitoring.py` checks that the two copies match.
 
 `configure_logging` keeps this logger at INFO whatever `NEST_LOG_LEVEL` is, so a
 deployment logging only warnings still counts successes as well as failures.
@@ -65,6 +66,8 @@ SIGNALS: dict[str, dict[str, tuple[str, ...]]] = {
 """Each signal's fields and their values; `other` is added to every field."""
 
 _logger = get_logger(LOGGER_NAME)
+# Not `nest.signal`: the monitor counts only that logger's lines.
+_failures = get_logger("nest.signals")
 
 
 def line(name: str, **fields: str) -> str:
@@ -85,8 +88,16 @@ def line(name: str, **fields: str) -> str:
 
 
 def emit(name: str, **fields: str) -> None:
-    """Writes signal `name`. Never raises for a value outside the vocabulary."""
-    _logger.info("%s", line(name, **fields))
+    """
+    Writes signal `name`. Never raises: a signal only observes, so a mistake in one
+    must not change the outcome it describes (the callers record outcomes first).
+    """
+    try:
+        message = line(name, **fields)
+    except ValueError, TypeError:
+        _failures.warning("Monitoring signal not written name=%s", name if name in SIGNALS else "?")
+        return
+    _logger.info("%s", message)
 
 
 def remote_call_cause(status: str, error_kind: str | None, build_failed: bool) -> str:

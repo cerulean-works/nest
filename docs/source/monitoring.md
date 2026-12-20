@@ -68,6 +68,9 @@ Controller and the gateway (`grpc-gateway`) of the project, and writes, with
   container. It starts again from 0 when the container is recreated (a deploy).
 - `nest_container_started_timestamp_seconds{component}`: when it last started.
 
+Both are left out while no container of the service runs, so a sample taken between
+two crashes is not read as a counter reset.
+
 A stopped or unhealthy service is a result, not a collector failure: the collector
 fails only when Docker does not answer. It never starts, restarts or removes a
 container. The label is `component`, not `service`, because every alert already
@@ -77,8 +80,10 @@ carries `service="nest"`.
 
 The Controller writes one `INFO` line from the `nest.signal` logger for each event
 below (`src/nest/signals.py`), whatever `NEST_LOG_LEVEL` is. Every value comes from a
-fixed list; anything else is written as `other`. A line holds no email, token,
-code, address, or User, Project, request or execution ID. `nest-monitor.py
+fixed list; anything else is written as `other`. The signal's fields hold no
+email, token, code, address, or User, Project, request or execution ID. Like every
+Controller line, a signal line starts with the log format's `request_id=`, which
+the monitor drops. `nest-monitor.py
 controller` counts the lines it reads from the Controller's log, matched only at the
 start of a line from that logger:
 
@@ -96,8 +101,8 @@ start of a line from that logger:
   `approved`, `not_approved`, or `unavailable` when the database did not answer and
   the Console offered nothing (fail closed).
 
-Every failure series is written as 0 before its first failure, so the first one is
-an increase Prometheus can see. A line from `nest.signal` that is not in the
+Every failure series, including reason or cause `other`, is written as 0 before its
+first failure, so the first one is an increase Prometheus can see. A line from `nest.signal` that is not in the
 monitor's lists (a Controller newer than the monitor) is counted in
 `nest_controller_signal_unparsed_total`.
 

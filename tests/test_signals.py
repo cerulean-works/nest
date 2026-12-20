@@ -65,6 +65,18 @@ class VocabularyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             signals.line("nope", outcome="ok")
 
+    def test_emit_never_raises_and_writes_no_signal_for_a_mistake(self):
+        with self.assertLogs("nest", "INFO") as logs:
+            signals.emit("sign_in", outcome="ok")
+            signals.emit("nope", outcome="ok")
+        self.assertEqual(
+            logs.output,
+            [
+                "WARNING:nest.signals:Monitoring signal not written name=sign_in",
+                "WARNING:nest.signals:Monitoring signal not written name=?",
+            ],
+        )
+
 
 class EmitTests(unittest.TestCase):
     def setUp(self):
