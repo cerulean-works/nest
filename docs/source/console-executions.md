@@ -535,7 +535,8 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   first moved into `environments/.gc-trash/` under the lock and deleted after
   it, in the background. A removed environment costs a rebuild the next time a
   run asks for it. Removals are audited as `environment.collected` (counts
-  only). GC needs `flock` with locks that exclude across login nodes, as the
+  only). GC is age-only: the per-Platform size cap and LRU eviction in the
+  [design](nest-agent-design) are not implemented. GC needs `flock` with locks that exclude across login nodes, as the
   sweep does. **Do not enable it on a work directory that a Controller older
   than this release also serves**: that Controller does not renew the use mark,
   so an environment only it uses looks unused here.
