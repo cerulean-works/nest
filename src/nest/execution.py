@@ -808,8 +808,10 @@ class Execution:
         the whole worker job log, with the platform's own lines; only a Platform
         administrator may (`PERMISSION_DENIED`, `platform_admin_required`).
 
-        Needs `run.read` in the execution's Project and access to its output, like
-        `result()`; every read is recorded in the Controller's audit log.
+        Needs `run.read` in the execution's Project and, for the output, access to
+        it, like `result()`; the worker log needs the Platform administrator role
+        with any Project role instead. Every read is recorded in the Controller's
+        audit log.
 
         Args:
             tail (`int`, *optional*, defaults to 64 KiB): Most bytes returned, 1 to

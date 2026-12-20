@@ -653,6 +653,7 @@ for TLS, pooling, migrations, and backups.
 | `NEST_DATABASE_PASSWORD_FILE` | Unset | Absolute path to a file holding the password, on one line. Do not also put a password in the URL. |
 | `NEST_DATABASE_SSLMODE` | URL's `sslmode`, else libpq's `prefer` | One of `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`. Use `verify-full` for remote databases. `verify-full` when only `NEST_DATABASE_SSLROOTCERT` is set. |
 | `NEST_DATABASE_SSLROOTCERT` | Unset | Absolute path to the CA bundle that verifies the server certificate. |
+| `NEST_DATABASE_INTERNAL_CA_FILE` | Unset (`compose.dokploy.yaml` sets it) | Absolute path to the `local-db` server's internal CA bundle ([database TLS](database-tls)). It is the CA, selecting `verify-full`, only when no CA is set any other way, `sslmode` is unset or `verify-ca`/`verify-full`, and the file exists; otherwise it has no effect. Allowed without `NEST_DATABASE_URL`. |
 | `NEST_DATABASE_SSLCERT`, `NEST_DATABASE_SSLKEY` | Unset | Client certificate and key, set together. The key must not be readable by group or others. |
 | `NEST_DATABASE_SSLROOTCERT_DATA`, `NEST_DATABASE_SSLCERT_DATA`, `NEST_DATABASE_SSLKEY_DATA` | Unset | The same PEM files inline. libpq reads only files, so Nest writes them to a private `0700` directory (`0600` files) each time it connects. The key is a secret. Same rules as the file forms, including `verify-full` when a CA is given. |
 | `NEST_DATABASE_POOL_MIN_SIZE` | `1` | Connections kept open. `0` or more. |

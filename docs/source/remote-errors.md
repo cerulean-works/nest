@@ -48,8 +48,9 @@ ZeroDivisionError: division by zero
 ```
 
 - **Only your frames.** The frames of Nest's worker that called your function
-  are left out. The worker log, which only Platform administrators read, keeps
-  the complete traceback.
+  are left out. The worker log, which Platform administrators read, records
+  only the exception's type, never its message or traceback, since they may
+  not be allowed to read your output.
 - **Paths relative to your project.** A file of the [source project](source-packaging)
   Nest sent shows its path in the project and its lines, even for a function
   defined in the script you ran. A file of the standard library or an

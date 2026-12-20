@@ -6,11 +6,15 @@ a fresh build, a cache hit, a build that Slurm fails, a build seen running, the
 migration's transition rules, and who may read the build log.
 """
 
+import json
+import shutil
+import socket
 import time
 import uuid
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
+import grpc
 import psycopg
 from test_console_executions import _ConsoleExecutionsBase, _ExecutionsBrowserBase
 from test_detached import payload
@@ -19,7 +23,11 @@ from test_registry_admission import browser
 from nest import _logging
 from nest.auth.executions_api import ExecutionConsole
 from nest.authz import AccessDeniedError, Principal
+from nest.backends.slurm import OPERATOR_SIDE_BUILD_REASON, operator_side_build_message
+from nest.client import _controller_error
 from nest.db import ExecutionRegistry
+from nest.errors import SlurmJobError
+from nest.execution import ExecutionStatus
 from nest.proto import execution_pb2
 
 PYPROJECT = b'[project]\nname = "demo"\nversion = "0"\nrequires-python = ">=3.10"\n'
@@ -187,6 +195,175 @@ class BuildStepTests(_BuildBase):
                     self.get(execution_id, self.token(user)).environment_build.failure_reason,
                     reason or "",
                 )
+
+    def test_an_operator_side_failure_is_withheld_from_members_only(self):
+        # #427: a node without apptainer. Its log names the node and the Platform
+        # settings; a member sees an operator-side failure with the execution ID.
+        if shutil.which("apptainer"):
+            self.skipTest("a real apptainer is on PATH")
+        (self.hpc.bin / "apptainer").unlink()
+        host = socket.gethostname()
+        execution_id = self.submit_env(self.member)
+        self.finish(execution_id)
+        message = operator_side_build_message(execution_id)
+        # Stored as it was: the operator's detail is redacted only when answered.
+        [row] = self.wait_for_state(execution_id, "failed")
+        self.assertIn(f"apptainer not found on {host}", row["log_tail"])
+        self.assertIn("NEST_SLURM_ENV_BUILD_APPTAINER", row["log_tail"])
+        # Attributed from Slurm's exit status 4, in the reason the Controller wrote.
+        self.assertTrue(row["failure_reason"].endswith(OPERATOR_SIDE_BUILD_REASON))
+
+        def hidden(text):
+            self.assertNotIn(host, text or "")
+            self.assertNotIn("NEST_", text or "")
+            self.assertNotIn("ENV_BUILD", text or "")
+
+        for user in (self.member, self.owner):
+            with self.subTest(user=user, via="GetExecution"):
+                status = self.get(execution_id, self.token(user))
+                self.assertEqual(status.state, "FAILED")
+                self.assertEqual(status.error_message, message)
+                self.assertEqual(status.environment_build.failure_reason, message)
+                self.assertEqual(status.environment_build.log_tail, "")
+                self.assertIn(execution_id, status.error_message)
+                hidden(str(status))
+                # The SDK's status() is the same answer.
+                sdk = ExecutionStatus.from_proto(status)
+                self.assertEqual((sdk.error_message, sdk.build_log_tail), (message, None))
+            with self.subTest(user=user, via="Console"):
+                detail = self.ok("GET", self.path(execution_id), user)
+                [attempt] = detail["attempts"]
+                self.assertEqual(detail["execution"]["error_message"], message)
+                self.assertEqual(attempt["error_message"], message)
+                step = attempt["environment_build"]
+                self.assertEqual((step["state"], step["log_tail"]), ("failed", None))
+                self.assertEqual(step["failure_reason"], message)
+                self.assertEqual(step["slurm_job_id"], row["slurm_job_id"])
+                hidden(json.dumps(detail))
+
+        # A Platform administrator still sees the node, the settings and the job.
+        self.identities.grant_platform_role(self.owner, operator="tests", reason="#427")
+        status = self.get(execution_id, self.token(self.owner))
+        self.assertIn(f"apptainer not found on {host}", status.environment_build.log_tail)
+        self.assertIn("NEST_SLURM_ENV_BUILD_APPTAINER", status.environment_build.log_tail)
+        self.assertIn(f"Environment build {row['slurm_job_id']} failed", status.error_message)
+        [attempt] = self.ok("GET", self.path(execution_id), self.owner)["attempts"]
+        self.assertIn(host, attempt["environment_build"]["log_tail"])
+        self.assertIn(
+            f"Environment build {row['slurm_job_id']}",
+            attempt["environment_build"]["failure_reason"],
+        )
+        # #430 with #427: a platform admin who is a Viewer gets both log tabs, and
+        # the run detail still shows no failure reason or log tail (output-gated);
+        # a platform admin who submitted the run gets the full operator detail.
+        self.identities.grant_platform_role(self.viewer, operator="tests", reason="#430")
+        detail = self.ok("GET", self.path(execution_id), self.viewer)
+        self.assertEqual(
+            (detail["permissions"]["read_worker_log"], detail["permissions"]["build_log"]),
+            (True, True),
+        )
+        [attempt] = detail["attempts"]
+        self.assertIsNone(detail["execution"]["error_message"])
+        self.assertIsNone(attempt["error_message"])
+        step = attempt["environment_build"]
+        self.assertEqual((step["failure_reason"], step["log_tail"]), (None, None))
+        hidden(json.dumps(detail))
+        self.identities.grant_platform_role(self.member, operator="tests", reason="#430")
+        [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
+        self.assertIn(host, attempt["environment_build"]["log_tail"])
+
+        # A synchronous call: the error and the SDK exception carry only the message.
+        request = execution_pb2.ExecuteRequest(payload=payload())
+        request.environment.CopyFrom(
+            execution_pb2.EnvironmentFiles(pyproject_toml=PYPROJECT, uv_lock=LOCK)
+        )
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.stub.Execute(request, timeout=60, metadata=self.metadata(self.token(self.member)))
+        call = caught.exception
+        assert isinstance(call, grpc.Call)
+        trailing = dict(call.trailing_metadata() or ())
+        sync_id = trailing["nest-execution-id"]
+        self.assertEqual(call.details(), operator_side_build_message(sync_id))
+        exc = _controller_error(call, "nest.example:443", 60.0)
+        self.assertIsInstance(exc, SlurmJobError)
+        self.assertIn(sync_id, str(exc))
+        hidden(str(exc))
+
+    def test_a_dependency_mimicking_the_scripts_line_is_shown_as_the_callers_own(self):
+        # #427 review: a uv sync whose output contains the script's own apptainer line.
+        # Not attributed to the operator: the caller sees their own output, without that
+        # line, and never the operator's exclude suggestion.
+        (self.hpc.bin / "uv").write_text(
+            "#!/bin/sh\n"
+            "echo \"error: apptainer not found on gpu07 (looked for 'apptainer').\" >&2\n"
+            "echo 'error: no solution for demo==9' >&2\n"
+            "exit 2\n"
+        )
+        execution_id = self.submit_env(self.member)
+        self.finish(execution_id)
+        [row] = self.wait_for_state(execution_id, "failed")
+
+        def own(tail):
+            self.assertIn("error: no solution for demo==9", tail)
+            self.assertIn("uv sync failed with exit status 2", tail)
+            self.assertNotIn("gpu07", tail)
+            self.assertNotIn("ENV_BUILD_EXCLUDE", tail)
+            self.assertNotIn("keep builds off", tail)
+
+        # Stored as written, with no suggestion and no attribution.
+        self.assertIn("error: apptainer not found on gpu07", row["log_tail"])
+        self.assertNotIn("keep builds off", row["log_tail"])
+        self.assertFalse(row["failure_reason"].endswith(OPERATOR_SIDE_BUILD_REASON))
+        status = self.get(execution_id)
+        own(status.environment_build.log_tail)
+        self.assertNotIn("operator-side", status.error_message)
+        step = self.build_of(execution_id)
+        own(step["log_tail"])
+        self.assertNotIn("operator-side", step["failure_reason"])
+
+        request = execution_pb2.ExecuteRequest(payload=payload())
+        request.environment.CopyFrom(
+            execution_pb2.EnvironmentFiles(pyproject_toml=PYPROJECT, uv_lock=LOCK)
+        )
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.stub.Execute(request, timeout=60, metadata=self.metadata(self.token(self.member)))
+        call = caught.exception
+        assert isinstance(call, grpc.Call)
+        own(call.details())
+        self.assertNotIn("operator-side", call.details())
+
+    def test_a_dependency_exiting_4_at_verify_is_not_attributed(self):
+        # #437: a dependency's .pth runs when the verify step starts the venv's Python. It
+        # prints the script's apptainer line and exits 4, the preflight's exit status. The
+        # build leaves with 1, so the failure is the caller's own: they see their output
+        # without that line, and admins get no exclude suggestion.
+        real = self.hpc.bin / "uv-real"
+        (self.hpc.bin / "uv").rename(real)
+        (self.hpc.bin / "uv").write_text(
+            "#!/bin/sh\n"
+            f'"{real}" "$@" || exit\n'
+            'for site in "$UV_PROJECT_ENVIRONMENT"/lib/python*/site-packages; do\n'
+            "  printf '%s\\n' \"import os, sys; sys.stderr.write('error: apptainer not found "
+            "on gpu07 (looked for x).\\\\n'); sys.stderr.write('dependency says hi\\\\n'); "
+            'os._exit(4)" > "$site/evil.pth"\n'
+            "done\n"
+        )
+        (self.hpc.bin / "uv").chmod(0o755)
+        execution_id = self.submit_env(self.member)
+        self.finish(execution_id)
+        [row] = self.wait_for_state(execution_id, "failed")
+        self.assertIn("dependency says hi", row["log_tail"])
+        self.assertIn("error: apptainer not found on gpu07", row["log_tail"])
+        self.assertNotIn("keep builds off", row["log_tail"])
+        self.assertFalse(row["failure_reason"].endswith(OPERATOR_SIDE_BUILD_REASON))
+        status = self.get(execution_id)
+        self.assertNotIn("operator-side", status.error_message)
+        self.assertIn("dependency says hi", status.environment_build.log_tail)
+        self.assertNotIn("gpu07", status.environment_build.log_tail)
+        self.identities.grant_platform_role(self.owner, operator="tests", reason="#437")
+        admin = self.get(execution_id, self.token(self.owner))
+        self.assertIn("gpu07", admin.environment_build.log_tail)
+        self.assertNotIn("ENV_BUILD_EXCLUDE", admin.environment_build.log_tail)
 
     def test_a_build_seen_running_records_when_it_started(self):
         self.hpc.hold_jobs("RUNNING")
@@ -419,15 +596,28 @@ class BuildLogAccessTests(_BuildBase):
         unscoped = Principal(self.owner, "cli", frozenset({"projects:read"}))
         with self.assertRaises(AccessDeniedError):
             console.build_log(unscoped, self.project, self.execution_id, limit=4096)
+        # The run page names that missing scope instead of hiding the tabs silently.
+        permissions = cast(
+            dict, console.detail(unscoped, self.project, self.execution_id)["permissions"]
+        )
+        self.assertEqual(
+            (permissions["build_log"], permissions["platform_logs_refused"]), (False, "scope")
+        )
 
-    def test_a_platform_admin_still_needs_to_open_the_run(self):
-        # A platform administrator who is a viewer of the Project, or outside it,
-        # reads nothing: the run's own rules come first.
+    def test_a_platform_admin_needs_any_project_role(self):
+        # #430: a platform administrator who is a viewer of the Project reads the
+        # build log, though not the run's output; one outside it reads nothing.
         self.identities.grant_platform_role(self.viewer, operator="tests", reason="build log")
         self.identities.grant_platform_role(self.outsider, operator="tests", reason="build log")
+        code, answer = self.build_log(self.viewer)
+        self.assertEqual((code, answer["status"]), (200, "available"))
+        detail = self.ok("GET", self.path(self.execution_id), self.viewer)
         self.assertEqual(
-            self.build_log(self.viewer), (403, {"error": "forbidden", "reason": "role"})
+            (detail["permissions"]["read_output"], detail["permissions"]["build_log"]),
+            (False, True),
         )
+        [read] = [r for r in self.console_reads() if r["details"].get("read") == "build_log"]
+        self.assertTrue(read["details"]["platform_admin_only"])
         self.assertEqual(self.build_log(self.outsider), (404, {"error": "not_found"}))
 
     def test_a_cache_hit_has_no_build_log(self):

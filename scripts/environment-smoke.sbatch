@@ -53,6 +53,11 @@ if ! APPTAINER_PATH=$(command -v -- "$APPTAINER"); then
     exit 4
 fi
 
+# Exit status 4 means only the check above: the Controller attributes it to the operator
+# (#427). From here on the build runs code from the caller's lockfile, so any exit with 4
+# (a dependency, uv, or the verify step's Python) leaves with 1 instead.
+trap 'nest_exit=$?; if (( nest_exit == 4 )); then exit 1; fi' EXIT
+
 IMAGE="$BASE/images/uv-python314.sif"
 ENV_DIR="$BASE/environments/$ENV_ID"
 
@@ -285,7 +290,7 @@ container_exec \
     sh -c '
         PYTHON="/workspace/environments/$1/runtimes/$2/.venv/bin/python"
 
-        "$PYTHON" -c "
+        "$PYTHON" -I -c "
 import sys
 assert sys.prefix != sys.base_prefix
 print(\"Environment Python:\", sys.version.split()[0])

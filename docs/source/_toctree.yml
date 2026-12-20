@@ -125,6 +125,8 @@ guide:
     sections:
       - local: nest-agent-design
         title: "Design: Nest Agent, run archive and Platform onboarding"
+      - local: runtime-settings-design
+        title: "Design: runtime settings in the database"
   - title: Contributing
     sections:
       - local: developing

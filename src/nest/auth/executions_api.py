@@ -29,13 +29,14 @@ reads its output, its result, or its free-form text: the run's and its attempts'
   from Slurm as `GetExecution` does ([`detached.observed_status`]). An execution
   of another Project, or one in a Project the caller is not in, is `404`: the
   record's Project must be the route's, so no ID leaks across Projects.
-- Its logs are sensitive artifacts, as for `GetExecutionLog`: an Owner or Admin
-  reads any execution's, a member only their own, and a viewer none (`403`
-  `forbidden`). There are two (#287): `output`, what the function wrote to
-  stdout and stderr (`user.out`, rank 0 of a distributed call unless `?rank=`
-  says otherwise), and `worker`, the whole worker job log with the platform's
-  own lines, which also needs an active `platform_admin` (`403`
-  `platform_admin_required` otherwise). An attempt whose worker predates
+- Its logs are sensitive artifacts, as for `GetExecutionLog`. There are two
+  (#287): `output`, what the function wrote to stdout and stderr (`user.out`,
+  rank 0 of a distributed call unless `?rank=` says otherwise), which an Owner
+  or Admin reads for any execution, a member only for their own, and a viewer
+  never (`403 forbidden`, `role`); and `worker`, the whole worker job log with
+  the platform's own lines, which needs an active `platform_admin` with any
+  role in the Project, whether or not they may read the output (#430; `403
+  forbidden`, `platform_admin_required` otherwise; a non-member is `404`). An attempt whose worker predates
   [`outcome.USER_OUTPUT_PROTOCOL`] has no separate output (`not_separated`).
   Both paths are fixed by the backend; nothing in the request becomes part of
   one. Every allowed read is recorded in the audit log (`run.read`, `read:
@@ -52,10 +53,12 @@ reads its output, its result, or its free-form text: the run's and its attempts'
   The build log itself (`<worker_workdir>/env-<job_id>.out`, the same fixed
   path, redaction and windowing as the worker log) is read only by an active
   `platform_admin` (browser or CLI session, read from the database per request)
-  who may also open the run, through the same
-  [`authz.ExecutionAccess.require_platform_admin`] as the worker log; a refusal is
+  who may open the run, through the same
+  [`authz.ExecutionAccess.authorize_platform_log`] as the worker log; a refusal is
   `403 forbidden` (`platform_admin_required`) and recorded, and every allowed
-  read is audited (`run.read`, `read: build_log`) before anything is read.
+  read is audited (`run.read`, `read: build_log`, with `platform_admin_only`
+  when the caller's Project role would not open the output) before anything is
+  read.
 - A run a service principal submitted names its submitter by the approved CI
   access request that created the principal: its repository, workflow file and
   ref; one an operator created (`nest-db service-principal`), by its name. The
@@ -100,7 +103,12 @@ from ..authz import (
     session_allows,
 )
 from ..authz.service import is_platform_admin
-from ..backends.slurm import SlurmBackend
+from ..backends.slurm import (
+    SlurmBackend,
+    member_build_log,
+    operator_side_build_failure,
+    operator_side_build_message,
+)
 from ..db._transaction import transaction
 from ..db.accounting import AccountingQueue, AttemptAccounting
 from ..db.executions import Attempt, EnvironmentBuild, Execution, ListingTimeoutError
@@ -114,9 +122,10 @@ from ..detached import (
     page_position,
     page_token,
     preparation_stage,
+    withhold_operator_detail,
 )
 from ..errors import DatabaseUnavailableError, InfrastructureError
-from ..outcome import MAX_RANK, separates_output
+from ..outcome import MAX_RANK, safe_worker_log, separates_output
 
 if TYPE_CHECKING:
     from ..admission import RegistryAdmission
@@ -349,11 +358,50 @@ class ExecutionConsole:
         The execution's record once `action` on it is allowed. Another Project's
         execution is refused as not found, exactly as an unknown one.
         """
-        admission = self._admission()
-        record = admission.registry.execution_owner(execution_id)
-        if record is not None and record.get("project_id") != project_id:
-            record = None
+        record = self._lookup(project_id, execution_id)
         self.access.authorize_execution(who, action, record, execution_id, **kw)
+        assert record is not None
+        return record
+
+    def _lookup(self, project_id: UUID, execution_id: str):
+        """The execution's record, or `None` when it is unknown or another Project's."""
+        record = self._admission().registry.execution_owner(execution_id)
+        if record is not None and record.get("project_id") != project_id:
+            return None
+        return record
+
+    def _log_record(
+        self,
+        who: Principal,
+        project_id: UUID,
+        execution_id: str,
+        stream: str,
+        audited: dict[str, object] | None = None,
+        *,
+        holds_output: bool = False,
+    ):
+        """
+        The execution's record once reading `stream` is allowed: `output` needs
+        `artifact.read_sensitive` (its submitter, an Owner or an Admin; `403`
+        `role` otherwise); `worker` and `build` need an active `platform_admin`
+        with any Project role (`403 platform_admin_required` otherwise, #430),
+        and the output's own permission too when `holds_output` (the worker log
+        of an attempt from before [`outcome.SAFE_WORKER_LOG_PROTOCOL`]; `403
+        role` otherwise).
+        """
+        if stream == "output":
+            return self._record(
+                who, project_id, execution_id, Action.RUN_READ, audited=audited, output=True
+            )
+        record = self._lookup(project_id, execution_id)
+        self.access.authorize_platform_log(
+            who,
+            record,
+            execution_id,
+            read="worker_log" if stream == "worker" else "build_log",
+            audited=audited,
+            holds_output=holds_output,
+        )
         assert record is not None
         return record
 
@@ -387,12 +435,32 @@ class ExecutionConsole:
         target = Target(run_submitted_by=execution.owner_user_id, provider=self.access.provider_id)
         # What the page offers. Each route decides again, from the role read then.
         read_output = bool(decide(who, role, Action.ARTIFACT_READ_SENSITIVE, target))
-        # Offered, not granted: the worker log route checks the role again.
-        read_worker_log = read_output and self._platform_admin(who)
+        # Offered, not granted: the log routes check the role again. The worker
+        # and build logs are for platform administrators with any Project role
+        # (#430), whether or not they may read the run's output; members see the
+        # build's state and, with the output, its failure reason.
+        session = session_allows(who, Action.ARTIFACT_READ_SENSITIVE)
+        platform_admin = self._platform_admin(who)
+        # How much build detail the page shows is a separate matter (#427): a
+        # Platform administrator who may also read the output sees the operator's.
+        operator = read_output and platform_admin
+        if read_output and not operator:
+            # An operator-side build failure's node and settings are not the member's (#427).
+            withhold_operator_detail(status)
+        read_worker_log = bool(session) and platform_admin
+        # Why the page leaves the worker and build log tabs out, named as the
+        # routes would refuse them, so it can say so instead of hiding them.
+        platform_logs_refused = (
+            None
+            if read_worker_log
+            else (session.reason if not session else "platform_admin_required")
+        )
+        build_log = read_worker_log and execution.kind == "execution"
+        if read_worker_log and not read_output and _holds_output(latest):
+            # Its worker log may hold its output or error text (#430): the build
+            # log stays offered.
+            read_worker_log, platform_logs_refused = False, "role"
         cancel = bool(decide(who, role, Action.RUN_CANCEL, target)) and not status.terminal
-        # The build log is for platform administrators only (#288); members see
-        # the build's state and failure reason.
-        build_log = read_output and execution.kind == "execution" and self._platform_admin(who)
         owners = bool(session_allows(who, Action.MEMBER_LIST))
         name = self._owner_name(execution) if owners else None
         services = (
@@ -443,6 +511,7 @@ class ExecutionConsole:
                     accounting.get(a.attempt_number),
                     builds.get(a.id),
                     output=read_output,
+                    operator=operator,
                 )
                 for a in attempts
             ],
@@ -451,6 +520,7 @@ class ExecutionConsole:
                 "read_worker_log": read_worker_log,
                 "cancel": cancel,
                 "build_log": build_log,
+                "platform_logs_refused": platform_logs_refused,
             },
             "output": {
                 "log": "available" if execution.kind == "execution" else "batch",
@@ -483,9 +553,8 @@ class ExecutionConsole:
           An attempt whose worker predates [`outcome.USER_OUTPUT_PROTOCOL`] has no
           separate output: `not_separated`.
         - `worker`: the whole worker job log (`worker-<job>.out`), which also holds
-          the platform's own lines. Only for an active `platform_admin` who may
-          also read the run's output; anyone else is `403`
-          `platform_admin_required`.
+          the platform's own lines. For an active `platform_admin` with any role
+          in the Project (#430); anyone else is `403` `platform_admin_required`.
 
         Raises:
             [`authz.AccessDeniedError`]: Not found, or `403` for a caller who may
@@ -500,7 +569,7 @@ class ExecutionConsole:
             raise ValueError("rank applies to the output of a distributed call only")
         admission = self._admission()
         self._limit(who)
-        record = self._record(who, project_id, execution_id, Action.RUN_READ, output=True)
+        record = self._log_record(who, project_id, execution_id, stream)
         execution, attempt = latest_attempt(admission, record)
         assert execution is not None
         if execution.kind != "execution":
@@ -508,15 +577,15 @@ class ExecutionConsole:
                 "execution_no_log", "A batch job's output is wherever its own script writes it."
             )
         self._refuse_inoperable(admission, attempt)
-        if stream == "worker":
-            self.access.require_platform_admin(
-                who, project_id, execution_id=execution_id, read="worker_log"
-            )
         distributed = bool(execution.requested_options.get("nodes"))
         if stream == "output" and distributed:
             rank = rank or 0
         elif rank is not None:
             raise ValueError("rank applies to the output of a distributed call only")
+        # The worker log of an attempt from before the safe worker log may hold
+        # the function's output or error text, so it also needs the output's
+        # permission (#430).
+        holds_output = stream == "worker" and _holds_output(attempt)
         # Recorded before anything is read, and refused when it cannot be.
         # Authorizing again also covers access revoked meanwhile.
         audited: dict[str, object] = {
@@ -527,12 +596,15 @@ class ExecutionConsole:
         }
         if rank is not None:
             audited["rank"] = rank
-        record = self._record(
-            who, project_id, execution_id, Action.RUN_READ, audited=audited, output=True
+        record = self._log_record(
+            who, project_id, execution_id, stream, audited, holds_output=holds_output
         )
         state = observed_status(admission, record, exit_code=False)
         _, attempt = latest_attempt(admission, record)
         self._refuse_inoperable(admission, attempt)
+        if stream == "worker" and not holds_output and _holds_output(attempt):
+            # It got its Slurm job meanwhile.
+            self._log_record(who, project_id, execution_id, stream, holds_output=True)
         job_id = attempt.slurm_job_id if attempt is not None else None
 
         def shown(status: str, text: str = "", offset: int = 0, size: int = 0) -> LogView:
@@ -585,31 +657,27 @@ class ExecutionConsole:
         The end of the latest attempt's environment build log (`env-<job>.out`), at
         most `limit` bytes, redacted: for platform administrators only (#288).
 
-        The caller needs what reading the run's own log needs, and to be an active
-        `platform_admin` (browser or CLI session), read from the database now
-        ([`authz.ExecutionAccess.require_platform_admin`]).
+        The caller needs to open the run (any Project role), a session that may
+        read sensitive artifacts, and to be an active `platform_admin` (browser
+        or CLI session), read from the database now
+        ([`authz.ExecutionAccess.authorize_platform_log`], #430).
         Every allowed read is audited (`run.read`, `read: build_log`) before
         anything is read; a refusal is recorded too.
 
         Raises:
-            [`authz.AccessDeniedError`]: Not found, `403` for a caller who may not
-                read the run's output, or `403 platform_admin_required`.
+            [`authz.AccessDeniedError`]: Not found, or `403 platform_admin_required`.
             LogRefusedError: A batch job, or an attempt this Controller cannot read.
             [`errors.InfrastructureError`]: The login node could not be asked.
         """
         admission = self._admission()
         self._limit(who)
-        self._record(who, project_id, execution_id, Action.RUN_READ, output=True)
-        self.access.require_platform_admin(
-            who, project_id, execution_id=execution_id, read="build_log"
-        )
-        record = self._record(
+        self._log_record(who, project_id, execution_id, "build")
+        record = self._log_record(
             who,
             project_id,
             execution_id,
-            Action.RUN_READ,
-            audited={"read": "build_log", "offset": None, "limit": limit, "via": "console"},
-            output=True,
+            "build",
+            {"read": "build_log", "offset": None, "limit": limit, "via": "console"},
         )
         execution, attempt = latest_attempt(admission, record)
         assert execution is not None
@@ -802,6 +870,17 @@ def _ci_run(cursor: Any, execution: Execution) -> dict[str, Any] | None:
     ).fetchone()
 
 
+def _holds_output(attempt: Attempt | None) -> bool:
+    """Whether an attempt's worker log may hold the function's output or error
+    text: it has a Slurm job and its worker predates
+    [`outcome.SAFE_WORKER_LOG_PROTOCOL`] (or is unknown)."""
+    return (
+        attempt is not None
+        and attempt.slurm_job_id is not None
+        and not safe_worker_log(attempt.worker_protocol)
+    )
+
+
 def _build_log_view(
     admission: RegistryAdmission,
     job_id: int,
@@ -929,8 +1008,14 @@ def _attempt(
     build: EnvironmentBuild | None = None,
     *,
     output: bool = False,
+    operator: bool = False,
 ) -> dict[str, object]:
     status = execution_status(execution, attempt, "recorded")
+    # A member sees a build failure attributed to the operator as such, and any other build
+    # log without the lines meant for operators; a Platform administrator sees it all (#427).
+    member = output and not operator
+    hidden = member and operator_side_build_failure(attempt.error_message)
+    message = operator_side_build_message(execution.execution_id) if hidden else None
     return {
         "attempt": attempt.attempt_number,
         "state": status.state,
@@ -938,7 +1023,7 @@ def _attempt(
         "slurm_job_id": attempt.slurm_job_id,
         "slurm_state": attempt.slurm_state,
         "error_kind": attempt.error_kind,
-        "error_message": attempt.error_message if output else None,
+        "error_message": (message or attempt.error_message) if output else None,
         "created_at": _iso(attempt.created_at),
         "sbatch_started_at": _iso(attempt.sbatch_started_at),
         "worker_sbatch_at": _iso(attempt.worker_sbatch_at),
@@ -955,18 +1040,30 @@ def _attempt(
         "python_version": attempt.call.python_version,
         "resources": _resources(execution, attempt),
         "accounting": _accounting(accounting),
-        "environment_build": _build(build, output=output),
+        "environment_build": _build(
+            build, output=output, member=member, execution_id=execution.execution_id
+        ),
     }
 
 
-def _build(build: EnvironmentBuild | None, *, output: bool) -> dict[str, object] | None:
+def _build(
+    build: EnvironmentBuild | None, *, output: bool, member: bool = False, execution_id: str = ""
+) -> dict[str, object] | None:
     """
     An attempt's environment build step; `None` when none is recorded. Its
     `failure_reason` and `log_tail` are part of the run's output (#234, #338), so
-    they are `None` unless `output` (the caller may read the output).
+    they are `None` unless `output` (the caller may read the output). For a `member`
+    (who is not a Platform administrator, #427), a failure attributed to the operator is
+    [`backends.slurm.operator_side_build_message`] without a log tail, and any other log
+    tail loses its lines meant for operators.
     """
     if build is None:
         return None
+    reason, tail = (build.failure_reason, build.log_tail) if output else (None, None)
+    if member and operator_side_build_failure(reason):
+        reason, tail = operator_side_build_message(execution_id), None
+    elif member:
+        tail = member_build_log(tail)
     return {
         "source": build.source,
         "state": build.state,
@@ -975,8 +1072,8 @@ def _build(build: EnvironmentBuild | None, *, output: bool) -> dict[str, object]
         "queued_at": _iso(build.queued_at),
         "started_at": _iso(build.started_at),
         "finished_at": _iso(build.finished_at),
-        "failure_reason": build.failure_reason if output else None,
-        "log_tail": build.log_tail if output else None,
+        "failure_reason": reason,
+        "log_tail": tail,
     }
 
 

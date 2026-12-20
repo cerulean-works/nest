@@ -52,7 +52,13 @@ from typing import TYPE_CHECKING, Any
 
 from ._logging import get_logger
 from .admission import REMOTE_APPLICATION_ERROR
-from .backends.slurm import FINAL_JOB_STATES, parse_exit_code
+from .backends.slurm import (
+    FINAL_JOB_STATES,
+    member_build_log,
+    operator_side_build_failure,
+    operator_side_build_message,
+    parse_exit_code,
+)
 from .db.accounting import AccountingQueue, AttemptAccounting
 from .db.executions import (
     ADMISSION_ABANDONED,
@@ -171,6 +177,38 @@ def withhold_output(status: execution_pb2.ExecutionStatus) -> execution_pb2.Exec
     return status
 
 
+def withhold_operator_detail(
+    status: execution_pb2.ExecutionStatus,
+) -> execution_pb2.ExecutionStatus:
+    """
+    `status` as a caller who is not a Platform administrator sees it (#427). A build
+    failure the Controller attributed to the operator
+    ([`backends.slurm.operator_side_build_failure`]) loses its `log_tail`, and its
+    `failure_reason` and the status's `error_message` become
+    [`backends.slurm.operator_side_build_message`]. Any other failed build keeps its
+    `log_tail` without the lines meant for operators ([`backends.slurm.member_build_log`]),
+    so a failing `uv sync` still shows the caller its output.
+    """
+    if operator_side_build_failure(status.error_message):
+        status.error_message = operator_side_build_message(status.execution_id)
+    if not status.HasField("environment_build"):
+        return status
+    build = status.environment_build
+    if operator_side_build_failure(build.failure_reason):
+        build.failure_reason = operator_side_build_message(status.execution_id)
+        build.ClearField("log_tail")
+    else:
+        build.log_tail = member_build_log(build.log_tail) or ""
+    return status
+
+
+def operator_detail_in(status: execution_pb2.ExecutionStatus) -> bool:
+    """Whether [`detached.withhold_operator_detail`] would change `status`."""
+    copy = execution_pb2.ExecutionStatus()
+    copy.CopyFrom(status)
+    return withhold_operator_detail(copy) != status
+
+
 def execution_summary(
     listed: ListedExecution, *, owners_visible: bool, output: bool
 ) -> execution_pb2.ExecutionSummary:
@@ -193,6 +231,9 @@ def execution_summary(
     member = execution.owner_user_id if owners_visible and listed.owner_member else None
     status = execution_status(execution, attempt, "recorded")
     kind = "user" if execution.owner_user_id is not None else "service"
+    if operator_side_build_failure(status.error_message):
+        # A listing names no build detail; who may see it opens the execution (#427).
+        status.error_message = operator_side_build_message(status.execution_id)
     return execution_pb2.ExecutionSummary(
         status=status if output else withhold_output(status),
         stage=preparation_stage(execution.kind, attempt),

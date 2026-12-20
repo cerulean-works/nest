@@ -75,16 +75,28 @@
 	let refreshing = $state(false);
 
 	// The logs: each read on its own, so the page shows even when the HPC system can't be
-	// reached. `output` is what the function printed; `worker`, the whole worker job log,
-	// is offered to Platform administrators only, and the listener checks that again.
+	// reached. `output` is what the function printed, for its submitter and Project admins;
+	// `worker`, the whole worker job log, is offered to Platform administrators with any
+	// Project role, whether or not they may read the output, and the listener checks again.
 	let stream = $state<LogStream>('output');
 	let logs = $state<Record<LogStream, ExecutionLog | null>>({ output: null, worker: null });
 	let logErrors = $state<Record<LogStream, string | null>>({ output: null, worker: null });
 	let logLoading = $state<Record<LogStream, boolean>>({ output: false, worker: false });
-	const readsLog = $derived(
-		!!detail && detail.permissions.read_output && detail.output.log === 'available'
-	);
-	const readsWorker = $derived(readsLog && !!detail?.permissions.read_worker_log);
+	const hasLog = $derived(!!detail && detail.output.log === 'available');
+	const readsOutput = $derived(hasLog && !!detail?.permissions.read_output);
+	const readsWorker = $derived(hasLog && !!detail?.permissions.read_worker_log);
+	// The worker and build log tabs are never left out silently: the page says what is missing,
+	// as the routes name it.
+	function platformLogsNote(reason: string): string {
+		if (reason === 'platform_admin_required')
+			return 'The Worker log and Environment build log need the Platform administrator role, with a role in this Project or support access.';
+		if (reason === 'role')
+			return 'This run’s Worker log may hold its output or error text (its worker is older than protocol 7), so it is visible to the submitter and Project admins only.';
+		if (reason === 'scope')
+			return 'The Worker log and Environment build log need a session that may read sensitive logs; this one may not.';
+		return 'The Worker log and Environment build log aren’t available to this session.';
+	}
+	const reads = (which: LogStream) => (which === 'worker' ? readsWorker : readsOutput);
 	const shown = $derived<LogStream>(readsWorker ? stream : 'output');
 	const log = $derived(logs[shown]);
 	const logError = $derived(logErrors[shown]);
@@ -167,7 +179,7 @@
 				}
 				refreshError = describe(error);
 			}
-			if (readsLog && !gone) {
+			if (reads(shown) && !gone) {
 				// The other log is read again when it is next shown.
 				const other: LogStream = shown === 'output' ? 'worker' : 'output';
 				logs[other] = null;
@@ -182,7 +194,7 @@
 
 	$effect(() => {
 		const which = shown;
-		if (readsLog && logs[which] === null && !logLoading[which] && logErrors[which] === null)
+		if (reads(which) && logs[which] === null && !logLoading[which] && logErrors[which] === null)
 			readLog(which);
 	});
 	$effect(() => {
@@ -530,35 +542,37 @@
 		{/if}
 
 		<Section title="Output" id="output-h">
-			{#if !detail.permissions.read_output}
+			{#if !detail.permissions.read_output && !readsWorker && !detail.permissions.build_log}
 				<Notice>Output is visible to the submitter and Project admins.</Notice>
 			{:else}
-				<h3 class="mb-2 text-body font-medium">Result</h3>
-				<div class="mb-6 text-body">
-					{#if detail.output.result === 'available'}
-						<p class="mb-2">
-							{run.outcome === 'raised' || run.state === 'FAILED'
-								? 'The function raised an exception; the SDK re-raises it, with its remote traceback.'
-								: 'The function returned a value.'}
-							<span class="text-muted-foreground">
-								The Console never opens it: a result is a pickled Python object, and opening one can
-								run code. Read it with the SDK:
-							</span>
-						</p>
-						<CopyBlock
-							label="Copy: Read the result"
-							text={`import nest\nvalue = nest.Execution.attach("${run.execution_id}").result()`}
-						/>
-					{:else if detail.output.result === 'pending'}
-						<p class="text-muted-foreground">No result yet: the run hasn’t finished.</p>
-					{:else}
-						<p class="text-muted-foreground">
-							This run ended without a result{run.kind === 'batch'
-								? ' (a batch job has none)'
-								: ''}.
-						</p>
-					{/if}
-				</div>
+				{#if detail.permissions.read_output}
+					<h3 class="mb-2 text-body font-medium">Result</h3>
+					<div class="mb-6 text-body">
+						{#if detail.output.result === 'available'}
+							<p class="mb-2">
+								{run.outcome === 'raised' || run.state === 'FAILED'
+									? 'The function raised an exception; the SDK re-raises it, with its remote traceback.'
+									: 'The function returned a value.'}
+								<span class="text-muted-foreground">
+									The Console never opens it: a result is a pickled Python object, and opening one
+									can run code. Read it with the SDK:
+								</span>
+							</p>
+							<CopyBlock
+								label="Copy: Read the result"
+								text={`import nest\nvalue = nest.Execution.attach("${run.execution_id}").result()`}
+							/>
+						{:else if detail.output.result === 'pending'}
+							<p class="text-muted-foreground">No result yet: the run hasn’t finished.</p>
+						{:else}
+							<p class="text-muted-foreground">
+								This run ended without a result{run.kind === 'batch'
+									? ' (a batch job has none)'
+									: ''}.
+							</p>
+						{/if}
+					</div>
+				{/if}
 
 				<div class="mb-3 flex items-center gap-2 border-b border-divider">
 					{#if readsWorker || detail.permissions.build_log}
@@ -607,6 +621,8 @@
 				</div>
 				{#if logTab === 'build'}
 					{@render envLog()}
+				{:else if shown === 'output' && !detail.permissions.read_output}
+					<Notice>Output is visible to the submitter and Project admins.</Notice>
 				{:else if detail.output.log === 'batch'}
 					<p class="text-body text-muted-foreground">
 						A batch job writes its output wherever its own script says; Nest doesn’t keep it.
@@ -650,11 +666,16 @@
 					{/if}
 					<p class="mt-2 text-small text-muted-foreground">
 						{shown === 'worker'
-							? 'The worker job’s own lines and, for runs before separate output, the function’s. Shown to Platform administrators only.'
+							? 'The worker job’s own lines and, for runs before separate output, the function’s. Shown to Platform administrators only, whatever their Project role.'
 							: 'What the function wrote to stdout and stderr.'}
 						Secrets this Nest knows of are shown as ***. Anything else is shown as printed.
 					</p>
 				{/if}
+			{/if}
+			{#if hasLog && detail.permissions.platform_logs_refused}
+				<p class="mt-3 text-small text-muted-foreground" data-testid="platform-logs-note">
+					{platformLogsNote(detail.permissions.platform_logs_refused)}
+				</p>
 			{/if}
 		</Section>
 	</Page>

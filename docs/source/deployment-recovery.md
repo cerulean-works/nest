@@ -83,6 +83,26 @@ gateway's upstream resolution and the address the Controller actually sees (see
 and that the RBAC peer Envoy enforces is the edge proxy's current address
 (`edge_proxy_runtime`).
 
+After a deploy with `local-db`, `nest-deploy-doctor.py database-tls-runtime --project
+<appName>` checks the running internal database CA (#432): the CA and server key
+volumes' modes (`internal_ca_modes`), the server certificate's remaining lifetime
+(`internal_ca_leaf`, a warning below a quarter of it) and names (`internal_ca_san`),
+the CA's remaining lifetime (`internal_ca_expiry`, a warning a year ahead), an
+unfinished `rotate-ca` (`internal_ca_rotation`),
+and that PostgreSQL presents the current certificate (`internal_ca_served`). It prints
+only modes, names, times and fingerprints. See
+[Verify the database connection with TLS](database-tls#verify).
+
+### An interrupted CA rotation
+
+If `rotate-ca` stopped part-way (the `postgres-tls` log says `an interrupted
+rotate-ca`, or `retire-ca` refuses), the database keeps working: the old CA still
+signs and the clients already trust the staged one. Do not delete the
+`postgres-tls*` volumes. Run `dc exec postgres-tls nest-postgres-tls rotate-ca` again;
+it finishes with the staged CA. Then verify with `database-tls-runtime` and continue
+at [Rotate the CA](database-tls#rotate-the-ca), step 2. Commands wait for each
+other (a lock on the CA volume), so a rerun cannot race the running service.
+
 ### Keep the gateway's address free
 
 The gateway has a fixed address on `grpc-origin`. The Controller takes a dynamic

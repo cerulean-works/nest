@@ -68,7 +68,10 @@ from .backends.slurm import (
     StagedSource,
     check_worker_shape,
     environment_id,
+    member_build_log,
     new_execution_id,
+    operator_side_build_failure,
+    operator_side_build_message,
     submission_tag,
     worker_shape,
 )
@@ -108,8 +111,10 @@ from .detached import (
     execution_status,
     execution_summary,
     observed_status,
+    operator_detail_in,
     page_position,
     page_token,
+    withhold_operator_detail,
     withhold_output,
 )
 from .errors import (
@@ -132,7 +137,13 @@ from .executor import execute
 from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
 from .gpu_types import GpuTypeError, PlatformCapabilities, parse_gpu_type
 from .mail import start_email_service
-from .outcome import MAX_RANK, WORKER_PROTOCOL, InvalidOutcomeError, separates_output
+from .outcome import (
+    MAX_RANK,
+    WORKER_PROTOCOL,
+    InvalidOutcomeError,
+    safe_worker_log,
+    separates_output,
+)
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .slurm_options import SlurmOptionError, SlurmOptions
@@ -247,7 +258,9 @@ _METADATA_VALUE = re.compile(r"[\x21-\x7e]{1,200}")
 """Pending reasons sent as metadata: short and printable ASCII, as gRPC requires."""
 
 
-def _abort_infrastructure(context, exc: InfrastructureError, status=None, execution_id=None):
+def _abort_infrastructure(
+    context, exc: InfrastructureError, status=None, execution_id=None, *, named_id=None
+):
     """
     Aborts an RPC with an infrastructure error's status, kind, job ID, and pending reason,
     and for a failed environment build the sanitized end of its log (#234).
@@ -258,6 +271,9 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
         status (`grpc.StatusCode`, *optional*): Overrides the error's own status.
         execution_id (`str`, *optional*): The registry execution, sent as
             `nest-execution-id`.
+        named_id (`str`, *optional*): The execution ID an operator-side build failure's
+            message names when `execution_id` is unset (a call without the registry,
+            which sends no `nest-execution-id`).
     """
     metadata = [(ERROR_KIND_METADATA, exc.kind)]
     if exc.job_id is not None:
@@ -270,10 +286,44 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
     context.set_trailing_metadata(tuple(metadata))
     details = str(exc)
     tail = exc.log_tail if isinstance(exc, SlurmJobError) else None
-    if tail:
+    if operator_side_build_failure(details):
+        # The node and the Platform settings to change are the operator's (#427): they stay
+        # in this log and the Platform administrators' views of the execution.
+        logger.warning(
+            "Environment build failed for an operator-side reason execution_id=%s job_id=%s "
+            "error=%s log_tail=%r",
+            execution_id or named_id,
+            exc.job_id,
+            details,
+            tail,
+        )
+        details = operator_side_build_message(execution_id or named_id)
+    elif tail:
         # Only to this caller, whose call it was: the attempt records the message alone.
-        details += f"\nLast lines of the environment build log:\n{strip_sgr(tail)}"
+        # Lines meant for operators stay in this log (#427).
+        shown = member_build_log(tail)
+        if shown != tail:
+            logger.warning(
+                "Environment build log lines kept from the caller execution_id=%s job_id=%s "
+                "log_tail=%r",
+                execution_id or named_id,
+                exc.job_id,
+                tail,
+            )
+        if shown:
+            details += f"\nLast lines of the environment build log:\n{strip_sgr(shown)}"
     context.abort(status or exc.status, _status_details(details))
+
+
+def _holds_output(attempt) -> bool:
+    """Whether an attempt's worker log may hold the function's output or error
+    text: it has a Slurm job and its worker predates
+    [`outcome.SAFE_WORKER_LOG_PROTOCOL`] (or is unknown), #430."""
+    return (
+        attempt is not None
+        and attempt.slurm_job_id is not None
+        and not safe_worker_log(attempt.worker_protocol)
+    )
 
 
 def _abort_denied(context, exc: AccessDeniedError | ServiceDeniedError, what: str):
@@ -1831,7 +1881,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             except InfrastructureError as exc:
                 logger.exception("Slurm execution failed kind=%s", exc.kind)
                 self._fail_record(record, exc)
-                _abort_infrastructure(context, exc)
+                _abort_infrastructure(context, exc, named_id=execution_id)
             except (RuntimeError, ValueError) as exc:
                 logger.exception("Slurm execution failed")
                 self._fail_record(record, exc)
@@ -2145,33 +2195,60 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         assert record is not None
         return record
 
-    def _require_platform_admin(
-        self, context, principal: Principal | ServiceCaller | None, record: dict, execution_id: str
-    ) -> None:
+    def _authorize_worker_log(
+        self,
+        context,
+        principal: Principal | ServiceCaller | None,
+        execution_id: str,
+        *,
+        audited: dict[str, object] | None = None,
+        holds_output: bool = False,
+    ) -> dict:
         """
-        Refuses a read reserved for Platform administrators (the worker job log,
-        #287) unless the caller is an active `platform_admin`: `PERMISSION_DENIED`
-        `platform_admin_required`. A service principal is never one.
+        Checks a read of an execution's worker job log (#287); returns its record.
+        With `holds_output` (an attempt from before the safe worker log), the caller
+        also needs the output's permission (`PERMISSION_DENIED` `role`).
+        An active `platform_admin` with any role in the execution's Project reads
+        it (#430, [`authz.ExecutionAccess.authorize_platform_log`]); anyone else
+        who may open the execution is `PERMISSION_DENIED`
+        `platform_admin_required`, and a non-member `NOT_FOUND`. A service
+        principal is never a platform administrator.
         """
-        access = self.access
-        assert access is not None and principal is not None
+        access, admission = self.access, self.admission
+        assert access is not None and admission is not None and principal is not None
         message = "Only a Platform administrator reads an execution's worker job log"
-        if isinstance(principal, ServiceCaller):
+
+        def refuse() -> None:
             context.set_trailing_metadata(((ERROR_KIND_METADATA, "platform_admin_required"),))
             context.abort(grpc.StatusCode.PERMISSION_DENIED, f"{message} [platform_admin_required]")
+
+        if isinstance(principal, ServiceCaller):
+            self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
+            refuse()
             raise AssertionError("context.abort raises")  # noqa: TRY004
         user = principal
+        record: dict | None = None
 
         def check() -> None:
-            access.require_platform_admin(
-                user, record["project_id"], execution_id=execution_id, read="worker_log"
+            nonlocal record
+            record = admission.registry.execution_owner(execution_id)
+            access.authorize_platform_log(
+                user,
+                record,
+                execution_id,
+                read="worker_log",
+                audited=audited,
+                holds_output=holds_output,
             )
 
         try:
             self._guarded(context, check)
-        except AccessDeniedError:
-            context.set_trailing_metadata(((ERROR_KIND_METADATA, "platform_admin_required"),))
-            context.abort(grpc.StatusCode.PERMISSION_DENIED, f"{message} [platform_admin_required]")
+        except AccessDeniedError as exc:
+            if exc.reason == "platform_admin_required":
+                refuse()
+            _abort_denied(context, exc, "Execution")
+        assert record is not None
+        return record
 
     @staticmethod
     def _owner(principal: Principal | ServiceCaller) -> dict:
@@ -2708,11 +2785,24 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         [`controller.ExecutionService._observed_status`] as `principal` may see it:
         its error message and a build's failure reason and `log_tail` are part of
         the run's output (#234, #338), withheld without `artifact.read_sensitive`.
+        Anyone but a Platform administrator sees a build failure attributed to the
+        operator as such, and any other build log without the lines meant for operators
+        ([`detached.withhold_operator_detail`], #427).
         """
         status = self._observed_status(context, record)
         if not self._reads_output(context, principal, record):
             withhold_output(status)
+        elif operator_detail_in(status) and not self._platform_admin(context, principal):
+            withhold_operator_detail(status)
         return status
+
+    def _platform_admin(self, context, principal: Principal | ServiceCaller | None) -> bool:
+        """Whether `principal` is an active `platform_admin` now; a service principal is not."""
+        if not isinstance(principal, Principal):
+            return False
+        access = self.access
+        assert access is not None
+        return self._guarded(context, lambda: access.is_platform_admin(principal))
 
     def _reads_output(
         self, context, principal: Principal | ServiceCaller | None, record: dict
@@ -2845,9 +2935,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
           call). An attempt whose worker predates protocol 5 has none:
           `FAILED_PRECONDITION` with `nest-error-kind` `output_not_separated`.
         - `worker`: the job's whole Slurm output file, with the platform's own
-          lines. Needs an active `platform_admin` besides the checks below
-          (`PERMISSION_DENIED` `platform_admin_required`); a service principal is
-          never one.
+          lines. Needs an active `platform_admin` with any role in the
+          execution's Project, instead of `artifact.read_sensitive` (#430;
+          `PERMISSION_DENIED` `platform_admin_required` otherwise); a service
+          principal is never one.
 
         Without `offset` it answers the log's last `limit` bytes; with one, at most
         `limit` bytes from there, so a client follows a live log by passing back
@@ -2857,7 +2948,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         Authorized like `GetExecution` (`run.read` in the execution's Project, the
         served Platform eligible; an execution the caller may not see is
-        `NOT_FOUND`) and, as for the result, `artifact.read_sensitive` (an Owner or
+        `NOT_FOUND`) and, for the output as for the result, `artifact.read_sensitive` (an Owner or
         Admin reads any execution's log, a member only their own, and a viewer none:
         `PERMISSION_DENIED`), and every allowed read that is not refused below is
         recorded in the audit log (`run.read` with `read: output` or `read:
@@ -2892,9 +2983,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 grpc.StatusCode.INVALID_ARGUMENT,
                 f"rank must be from 0 to {MAX_RANK}, for the output stream",
             )
-        record = self._authorize_execution(
-            context, principal, Action.RUN_READ, execution_id, output=True
-        )
+        if stream == "worker":
+            record = self._authorize_worker_log(context, principal, execution_id)
+        else:
+            record = self._authorize_execution(
+                context, principal, Action.RUN_READ, execution_id, output=True
+            )
         execution, attempt = self._latest(context, record)
         assert execution is not None
         distributed = bool(execution.requested_options.get("nodes"))
@@ -2925,8 +3019,6 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
 
         refuse_inoperable(attempt)
-        if stream == "worker":
-            self._require_platform_admin(context, principal, record, execution_id)
         # Only a read that can go ahead is recorded, before anything is read (no
         # SSH call yet), and it is refused if it cannot be recorded. Authorizing
         # again here also covers access revoked since the check above.
@@ -2937,14 +3029,25 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         }
         if rank is not None:
             audited["rank"] = rank
-        record = self._authorize_execution(
-            context, principal, Action.RUN_READ, execution_id, audited=audited, output=True
-        )
+        # The worker log of an attempt from before the safe worker log may hold
+        # the function's output or error text, so it also needs the output's
+        # permission (#430).
+        holds_output = stream == "worker" and _holds_output(attempt)
+        if stream == "worker":
+            record = self._authorize_worker_log(
+                context, principal, execution_id, audited=audited, holds_output=holds_output
+            )
+        else:
+            record = self._authorize_execution(
+                context, principal, Action.RUN_READ, execution_id, audited=audited, output=True
+            )
         # The state is refreshed from Slurm before the log is read, so once it is
         # final, the bytes read include everything the job wrote.
         state = self._observed_status(context, record, exit_code=False)
         _, attempt = self._latest(context, record)
         refuse_inoperable(attempt)  # It may have got its Slurm job meanwhile.
+        if stream == "worker" and not holds_output and _holds_output(attempt):
+            self._authorize_worker_log(context, principal, execution_id, holds_output=True)
         job_id = attempt.slurm_job_id if attempt is not None else None
         answer = execution_pb2.ExecutionLog(
             execution_id=execution_id,

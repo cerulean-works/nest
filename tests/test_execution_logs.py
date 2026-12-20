@@ -389,6 +389,56 @@ class LogTests(_LogBase):
         self.assertEqual(self.reads(), [])
         self.make_admin()
         self.assertIn(b"old run output", self.worker_log(execution_id).data)
+        # It holds the output, so a platform admin who is a viewer may not read it (#430).
+        viewer = self.identities.create_user(display_name="viewer").id
+        self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
+        self.make_admin(viewer)
+        refused = self.refused(lambda: self.worker_log(execution_id, token=self.token(viewer)))
+        self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertIn("role", refused.details())
+        self.assertNotIn("platform_admin_required", refused.details())
+
+    def test_a_protocol_6_worker_log_needs_the_outputs_permission(self):
+        # #430 review: protocol 6 (v0.1.0b1) separates output but logged a raised
+        # exception's message, so its worker log stays behind the output's rule.
+        self.hpc.use_legacy_checkout()
+        script = self.hpc.base / "project" / "scripts" / "worker.sbatch"
+        script.write_text(
+            script.read_text().replace(
+                f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}", "# nest-worker-protocol: 6"
+            )
+        )
+        execution_id, done = self.finished(say("fine"))
+        self.assertEqual(self.attempts()[0]["worker_protocol"], 6)
+        # As a protocol 6 worker left a raised exception in the job log.
+        self.hpc.write_log(
+            done.slurm_job_id,
+            b"Worker started\nTraceback (most recent call last):\nValueError: PRIVATE-6c0d\n",
+        )
+        viewer = self.identities.create_user(display_name="viewer").id
+        self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
+        self.make_admin(viewer)
+        refused = self.refused(lambda: self.worker_log(execution_id, token=self.token(viewer)))
+        self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertIn("role", refused.details())
+        # A platform admin who may read the output reads it.
+        self.make_admin()
+        self.assertIn(b"PRIVATE-6c0d", self.worker_log(execution_id).data)
+
+    def test_a_raising_function_leaves_no_message_in_the_worker_log(self):
+        def fails():
+            raise ValueError("secret-ish detail 9b2e")
+
+        execution_id, _ = self.finished(fails)
+        viewer = self.identities.create_user(display_name="viewer").id
+        self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
+        self.make_admin(viewer)
+        # A platform admin who is a viewer reads the worker log (#430): the failure's
+        # type is there, its message and traceback only in the output and the result.
+        worker = self.worker_log(execution_id, token=self.token(viewer)).data
+        self.assertIn(b"error_type=builtins.ValueError", worker)
+        self.assertNotIn(b"secret-ish detail 9b2e", worker)
+        self.assertIn(b"secret-ish detail 9b2e", self.log(execution_id).data)
 
     def test_a_distributed_call_has_one_output_per_rank(self):
         def rank():
@@ -578,7 +628,7 @@ class LogAuthorizationTests(_LogBase):
             self.assertEqual(cloudpickle.loads(self.result(execution_id, token=token).result), 42)
             self.assertIn(b"member-only output", self.log(execution_id, token=token).data)
 
-    def test_the_worker_log_is_for_platform_admins_who_may_read_the_output(self):
+    def test_the_worker_log_is_for_platform_admins_with_any_project_role(self):
         execution_id, _ = self.finished(say("worker log authz"))
         # The submitter and the Project owner read the output, not the worker log.
         for token in (self.token_member, self.token(self.owner)):
@@ -605,18 +655,25 @@ class LogAuthorizationTests(_LogBase):
         self.assertTrue(self.worker_log(execution_id).exists)
         [read] = self.audited_reads()
         self.assertEqual(read["details"]["read"], "worker_log")
+        self.assertFalse(read["details"]["platform_admin_only"])
         # Revoking the role refuses the next read.
         self.identities.revoke_platform_role(self.member, "platform_admin")
         refused = self.refused(lambda: self.worker_log(execution_id))
         self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
 
-    def test_the_worker_log_refuses_viewers_and_revoked_sessions(self):
+    def test_a_platform_admin_viewer_reads_the_worker_log_but_not_the_output(self):
         execution_id, _ = self.finished(say("worker log negatives"))
-        # A platform_admin who is a viewer of the Project may not read its output.
+        # #430: a platform_admin who is a viewer reads the worker log, audited as
+        # allowed by the platform role alone, and still not the run's output.
         viewer = self.identities.create_user(display_name="viewer").id
         self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
         self.make_admin(viewer)
-        refused = self.refused(lambda: self.worker_log(execution_id, token=self.token(viewer)))
+        self.assertTrue(self.worker_log(execution_id, token=self.token(viewer)).exists)
+        [read] = self.audited_reads()
+        self.assertEqual(
+            (read["details"]["read"], read["details"]["platform_admin_only"]), ("worker_log", True)
+        )
+        refused = self.refused(lambda: self.log(execution_id, token=self.token(viewer)))
         self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
         self.assertNotIn("platform_admin_required", refused.details())
         # A platform_admin's revoked session is refused before anything is read.
@@ -626,7 +683,7 @@ class LogAuthorizationTests(_LogBase):
         self.identities.revoke_session(session_id)
         refused = self.refused(lambda: self.worker_log(execution_id, token=token))
         self.assertEqual(refused.code(), grpc.StatusCode.UNAUTHENTICATED)
-        self.assertEqual(len(self.reads()), 1)
+        self.assertEqual(len(self.reads()), 2)
 
     def test_revoked_access_is_refused_from_the_next_read(self):
         execution_id, _ = self.finished()
