@@ -20,9 +20,10 @@ approves your Project. See
 [Hosted Early Access pilot](docs/source/early-access.md) for who can join, current
 limits and troubleshooting.
 
-The Quickstart installs the pre-release `v0.1.0b1` (package version `0.1.0b1`),
-the first release with sign-in, `.remote()` and `.submit()`. It is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases). The development build `@main` is for developers and the
+The Quickstart installs the beta `v0.1.0b1` (package version `0.1.0b1`), the first
+release on [PyPI](https://pypi.org/project/cerulean-nest/), once it is there and listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases). `v0.1.0a5` was the
+first release with sign-in, `.remote()` and `.submit()`. The development build `@main` is for developers and the
 Main deployment, and can be incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
 `v0.1.0a4`) predate sign-in, so the authenticated Controller refuses them. See
 [Install Nest](docs/source/installation.md#releases-and-main) and
@@ -36,13 +37,20 @@ approval; see [Who can join](docs/source/early-access.md#who-can-join)) and a
 terminal without `NEST_*` settings from another connection. No Tailscale,
 Controller address, certificate or Project ID is needed.
 
-**1. Install** the release `v0.1.0b1` from the
+**1. Install** the release `v0.1.0b1` from [PyPI](https://pypi.org/project/cerulean-nest/), once it is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases):
 
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
 uv add "cerulean-nest==0.1.0b1"
+```
+
+Until `cerulean-nest` 0.1.0b1 is on PyPI, the Release deployment and its users
+stay on `v0.1.0a5`, installed from Git:
+
+```bash
+uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 ```
 
 **2. Log in**, approving the CLI in a browser, then check your Project:

@@ -16,7 +16,7 @@ themselves are in the [Quickstart](quickstart).
 
 | Item | Value |
 | --- | --- |
-| SDK to install | Release `v0.1.0a5` of `cerulean-works/nest` (package version `0.1.0b1`), listed on the [Releases page](https://github.com/cerulean-works/nest/releases), with Python 3.14 and uv |
+| SDK to install | Release `v0.1.0b1` from [PyPI](https://pypi.org/project/cerulean-nest/), once it is listed on the [Releases page](https://github.com/cerulean-works/nest/releases), as `cerulean-nest==0.1.0b1`, with Python 3.14 and uv. Until then, release `v0.1.0a5` from Git (package version `0.1.0a5`) |
 | Sign-in and Console | `https://nest.cerulean.works` |
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
 | Connection setting | None: `v0.1.0a5` makes the hosted profile the SDK's default (H09, #90). The Early Access commit `5aeb74a` predates the hosted default and needs `export NEST_PROFILE=hosted` in each terminal |
