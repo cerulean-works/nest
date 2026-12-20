@@ -15,6 +15,14 @@ from .. import partition_discovery as discovery
 from .. import python_version as nest_python
 from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation, redact
+from ..compute_network import (
+    DEFAULT_COMPUTE_NETWORK,
+    ENV_BUILD_OFFLINE_EXIT,
+    NO_NETWORK,
+    OFFLINE_BUILD_MESSAGE,
+    OFFLINE_BUILD_REASON,
+    check_compute_network,
+)
 from ..config import (
     DEFAULT_PARTITION,
     JobShapePolicy,
@@ -682,6 +690,10 @@ class SlurmConfig:
             worker job shapes. Unset checks nothing and adds no memory request.
         platform_id (`str`, *optional*): The Platform's ID, recorded in a distributed
             call's interconnect report. Empty records none.
+        compute_network (`str`, *optional*, defaults to `"full"`): Whether the
+            Platform's compute nodes reach the network (see [`compute_network`]). On
+            `none`, environment builds run `uv sync` offline and a build that needs
+            downloads fails fast with [`compute_network.OFFLINE_BUILD_MESSAGE`].
     """
 
     ssh_host: str
@@ -707,8 +719,10 @@ class SlurmConfig:
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
     platform_id: str = ""
     worker_bundle: WorkerBundle | None = None
+    compute_network: str = DEFAULT_COMPUTE_NETWORK
 
     def __post_init__(self):
+        check_compute_network(self.compute_network)
         if not re.fullmatch(r"[a-z0-9_-]{0,64}", self.platform_id):
             raise ValueError(f"Invalid Platform ID {self.platform_id!r}")
         if self.max_result_bytes is not None and self.max_result_bytes < 1:
@@ -3603,7 +3617,8 @@ class SlurmBackend:
         The build asks for the Platform's environment-build allocation
         ([`config.JobShapePolicy`] `env_build_*`): by default no GPU flag and
         `--cpus-per-task=4`, on the call's partition. The script is also told the
-        Platform's `ENV_LINK_MODE` and `ENV_BUILD_APPTAINER`. The time limit stays the one in
+        Platform's `ENV_LINK_MODE`, `ENV_BUILD_APPTAINER` and `COMPUTE_NETWORK` (on `none`,
+        `uv sync` runs offline). The time limit stays the one in
         `scripts/environment-smoke.sbatch`.
 
         Args:
@@ -3664,6 +3679,7 @@ class SlurmBackend:
                 self.config.worker_workdir,
                 self.config.shape.env_link_mode,
                 self.config.shape.env_build_apptainer,
+                self.config.compute_network,
             ),
         )
 
@@ -3728,6 +3744,37 @@ class SlurmBackend:
             return
         exc.args = (f"{exc}{OPERATOR_SIDE_BUILD_REASON}",)
         exc.log_tail = self._suggest_exclude(job_id, tail)
+
+    def _attribute_offline_build(self, exc: SlurmJobError, job_id: int) -> None:
+        """
+        Explains a failed build on a Platform whose compute nodes have no network (#435)
+        when Slurm accounting reports the exit status the build script gives a `uv sync`
+        that failed offline ([`compute_network.ENV_BUILD_OFFLINE_EXIT`]): the message
+        becomes [`compute_network.OFFLINE_BUILD_MESSAGE`] and ends with
+        [`compute_network.OFFLINE_BUILD_REASON`]. The script sets that status itself, so
+        no output of the build makes it, and the build log is never read for it. On a
+        `full` Platform, or without accounting, nothing changes.
+        """
+        if self.config.compute_network != NO_NETWORK:
+            return
+        try:
+            record = self.accounting(job_id)
+        except (InfrastructureError, ValueError) as error:
+            logger.warning(
+                "Environment build exit status not read job_id=%s error=%s",
+                job_id,
+                type(error).__name__,
+            )
+            return
+        if record is None or parse_exit_code(record.exit_code) != ENV_BUILD_OFFLINE_EXIT:
+            return
+        logger.warning(
+            "Environment build's offline uv sync failed on a Platform without compute network "
+            "job_id=%s platform=%s",
+            job_id,
+            self.config.platform_id or "-",
+        )
+        exc.args = (f"{exc}: {OFFLINE_BUILD_MESSAGE}{OFFLINE_BUILD_REASON}",)
 
     def _suggest_exclude(self, job_id: int, log_tail: str | None) -> str | None:
         """
@@ -4072,6 +4119,7 @@ class SlurmBackend:
             # build's outcome unknown, so nothing more is reported.
             exc.log_tail = self.build_log_tail(job_id, account=account)
             self._attribute_build_failure(exc, job_id)
+            self._attribute_offline_build(exc, job_id)
             if progress is not None:
                 progress.failed(str(exc), exc.log_tail)
             raise

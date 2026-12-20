@@ -109,9 +109,11 @@ from ..backends.slurm import (
     operator_side_build_failure,
     operator_side_build_message,
 )
+from ..compute_network import failure_hint
 from ..db._transaction import transaction
 from ..db.accounting import AccountingQueue, AttemptAccounting
 from ..db.executions import Attempt, EnvironmentBuild, Execution, ListingTimeoutError
+from ..db.platforms import PlatformStore
 from ..detached import (
     STATES,
     TERMINAL_STATES,
@@ -482,6 +484,14 @@ class ExecutionConsole:
             ),
             mine=execution.owner_user_id == who.user_id,
         )
+        compute_network = self._compute_network(admission, latest)
+        # From the attempt's recorded failure, never its log (#435); a hint names the
+        # exception type, which is output.
+        hint = (
+            failure_hint(compute_network, latest.error_kind, latest.error_message)
+            if latest is not None and read_output and status.terminal
+            else None
+        )
         # As GetExecutionResult decides it; the result itself is never read here.
         has_result = latest is not None and (
             latest.status == "succeeded"
@@ -500,10 +510,12 @@ class ExecutionConsole:
                 "exit_signal": status.exit_signal if status.exit_code_known else None,
                 "outcome": status.outcome or None,
                 "updated_at": status.updated_at or None,
+                "failure_hint": hint,
             }
         )
         return {
             "execution": row,
+            "compute_network": compute_network,
             "attempts": [
                 _attempt(
                     execution,
@@ -534,6 +546,18 @@ class ExecutionConsole:
                 ),
             },
         }
+
+    @staticmethod
+    def _compute_network(admission, latest: Attempt | None) -> str:
+        """
+        Whether the compute nodes of the run's Platform reach the network (#435): the
+        latest attempt's Platform as recorded, else this Controller's own.
+        """
+        if latest is not None:
+            platform = PlatformStore(admission.registry.database).get_platform(latest.platform_id)
+            if platform is not None:
+                return platform.compute_network
+        return admission.profile.compute_network
 
     def log(
         self,

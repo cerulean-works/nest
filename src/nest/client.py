@@ -3,6 +3,7 @@ import re
 import stat
 import sys
 import time
+import warnings
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -14,6 +15,7 @@ import cloudpickle
 import grpc
 
 from . import code_files, function_name, python_version
+from . import compute_network as nest_network
 from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
@@ -697,6 +699,25 @@ def _check_project(project: Path | None, found: nest_source.SourceRoot | None) -
 
 _hinted_unlocked: set[Path] = set()
 
+_warned_offline: set[str] = set()
+
+
+def warn_no_compute_network(address: str) -> None:
+    """
+    Warns, once per Controller in this process, that its Platform's compute nodes
+    have no internet access (#435), as a [`compute_network.NoComputeNetworkWarning`]
+    pointing at the caller's code.
+    """
+    if address in _warned_offline:
+        return
+    _warned_offline.add(address)
+    logger.warning("Platform has no compute network address=%s", address)
+    warnings.warn(
+        nest_network.SDK_WARNING,
+        nest_network.NoComputeNetworkWarning,
+        skip_file_prefixes=(str(Path(__file__).parent),),
+    )
+
 
 def _hint(root: Path, why: str) -> None:
     """Prints a one-line hint about `root`'s environment, once per root."""
@@ -1262,13 +1283,21 @@ def execute_remote(
     progress = Progress(config.progress)
     choice: ProjectChoice | None = None
     execution_id: str | None = None
+    # Whether the Controller said the call's Platform has no compute network (#435).
+    offline = False
     # When the Execute call itself was sent (monotonic), for a gateway's reset at
     # its deadline; None while an earlier step (Project, features) is running.
     sent_at: float | None = None
 
     def learn(metadata: Any) -> None:
-        """Logs the call's execution ID once, the first time the Controller sends it."""
-        nonlocal execution_id
+        """
+        Logs the call's execution ID once, the first time the Controller sends it, and
+        warns once when it says the Platform has no compute network.
+        """
+        nonlocal execution_id, offline
+        if not offline and nest_network.offline_in(metadata):
+            offline = True
+            warn_no_compute_network(address)
         if execution_id is not None:
             return
         execution_id = _execution_id_from(metadata)
@@ -1372,6 +1401,12 @@ def execute_remote(
                     return _decode_remote_result(response.result)
                 except (RemoteExecutionError, ResultLoadError) as exc:
                     _attach_execution_id(exc, execution_id)
+                    if (
+                        offline
+                        and isinstance(exc, RemoteExecutionError)
+                        and nest_network.is_network_error_type(exc.remote_type)
+                    ):
+                        exc.add_note(nest_network.network_failure_hint(exc.remote_type))
                     # The worker ran: report the phases the polls missed before how
                     # the call ended, while the channel is still open (#320).
                     progress.catch_up()

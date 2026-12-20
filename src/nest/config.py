@@ -68,6 +68,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import interconnect
 from ._logging import LOG_LEVELS, parse_log_level
+from .compute_network import COMPUTE_NETWORK_MODES, DEFAULT_COMPUTE_NETWORK
 from .gpu_types import PlatformCapabilities, parse_gpu_type, parse_inventory
 from .runtime_files import (
     RuntimeFileError,
@@ -356,6 +357,7 @@ PLATFORM_FIELDS = (
     "WORKDIR",
     "OPERATOR",
     "NAME",
+    "COMPUTE_NETWORK",
     "PARTITIONS",
     "GPU_TYPES",
     "GPU_TYPES_FILE",
@@ -1166,6 +1168,10 @@ class PlatformProfile:
             organization that operates the Platform. Metadata only; it never selects
             a login node or account.
         display_name (`str | None`): `NEST_PLATFORM_<ID>_NAME`: human-readable name.
+        compute_network (`str`): `<prefix>COMPUTE_NETWORK`: `full` (the
+            default) when the compute nodes reach the network, `none` when they do not
+            (see [`compute_network`]). On `none`, environment builds run `uv sync`
+            offline and fail fast when that fails, and users are told.
         shape ([`config.JobShapePolicy`]): The site's node size and job-size ceilings
             for the default partition, from the `<prefix>CPUS_PER_NODE`,
             `MEMORY_PER_GPU`, `DISTRIBUTED_CPUS`, `MAX_GPUS` and `MAX_NODES` settings.
@@ -1194,6 +1200,7 @@ class PlatformProfile:
     ssh_user: str | None = None
     operator: str | None = None
     display_name: str | None = None
+    compute_network: str = DEFAULT_COMPUTE_NETWORK
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
     partitions: tuple[PartitionPolicy, ...] = ()
     gpu_types: PlatformCapabilities | None = None
@@ -2774,6 +2781,9 @@ def _profile(
         reader.fail(f"{prefix}SSH_USER is not a valid user name: {user!r}")
     if mode == "B" and user is None:
         reader.fail(f"{prefix}SSH_USER is required when {prefix}SSH_MODE=B")
+    compute_network = reader.choice(
+        prefix + "COMPUTE_NETWORK", COMPUTE_NETWORK_MODES, DEFAULT_COMPUTE_NETWORK, lower=True
+    )
     operator = display_name = None
     if platform:
         operator = reader.get(prefix + "OPERATOR")
@@ -2800,6 +2810,7 @@ def _profile(
         ssh_user=user,
         operator=operator,
         display_name=display_name,
+        compute_network=compute_network,
         shape=shape,
         partitions=partitions,
         gpu_types=gpu_types,

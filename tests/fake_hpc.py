@@ -35,7 +35,9 @@ then run unmodified:
   fake root for the interconnect preflight (`NEST_INTERCONNECT_ROOT`), with no RDMA
   device until `FakeHpc.fabric` adds HCAs and, optionally, a fake `libibverbs.so.1`.
 - `uv run ... python` uses the test interpreter, which has Nest installed;
-  `uv sync` creates a real virtual environment at `UV_PROJECT_ENVIRONMENT`. Each
+  `uv sync` creates a real virtual environment at `UV_PROJECT_ENVIRONMENT`. With
+  `UV_OFFLINE=1` it fails, as uv does, unless the uv cache already holds the
+  package it installs (from an earlier build). Each
   call logs its HOME, uv cache, and Git and SSH environment variables.
 - `flock -x FD` and `flock -u FD` really lock and unlock the inherited descriptor,
   so concurrent builds of one environment are serialized as on a real node.
@@ -735,6 +737,7 @@ ENV_KEYS = (
     "UV_PYTHON_INSTALL_DIR",
     "UV_PYTHON_PREFERENCE",
     "UV_PYTHON_DOWNLOADS",
+    "UV_OFFLINE",
     "SSH_AUTH_SOCK",
 )
 env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith("GIT_")}
@@ -760,6 +763,13 @@ if args[0] == "sync":
     if any(git for name, git in locked.items() if name not in skipped):
         if subprocess.run(["git", "--version"], capture_output=True).returncode != 0:
             sys.exit("error: Git executable not found. Ensure that Git is installed and available.")
+    # Like uv with UV_OFFLINE=1: only what the cache holds, never a download.
+    cached = Path(os.environ["UV_CACHE_DIR"]) / "fake_package.py"
+    if os.environ.get("UV_OFFLINE") == "1" and not cached.exists():
+        sys.exit(
+            "error: Network connectivity is disabled, but the requested data wasn't found "
+            "in the cache"
+        )
     target = os.environ["UV_PROJECT_ENVIRONMENT"]
     subprocess.run(
         [os.environ["FAKE_HPC_PYTHON"], "-m", "venv", "--without-pip", target], check=True

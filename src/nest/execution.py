@@ -59,7 +59,9 @@ from .client import (
     choose_gpu_type,
     choose_partition,
     require_request_features,
+    warn_no_compute_network,
 )
+from .compute_network import offline_in
 from .config import ClientConfig, load_client_config
 from .errors import (
     IDEMPOTENCY_METADATA,
@@ -539,7 +541,11 @@ def _send_submission(
         for retry in range(SUBMIT_RETRIES + 1):
             try:
                 with rpc_context("the submission", timeout, submits=True):
-                    return send(request, timeout=timeout, metadata=metadata)
+                    reply, call = send.with_call(request, timeout=timeout, metadata=metadata)
+                # The Platform has no compute network: say so once (#435).
+                if offline_in(call.trailing_metadata()):
+                    warn_no_compute_network(config.address)
+                return reply
             except grpc.RpcError as exc:
                 call = cast(grpc.Call, exc)
                 code = call.code()

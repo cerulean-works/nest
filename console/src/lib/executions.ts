@@ -197,7 +197,15 @@ export interface ExecutionDetail {
 		exit_signal: number | null;
 		outcome: string | null;
 		updated_at: string | null;
+		/**
+		 * Why a finished run failed when its Platform's compute nodes have no network and its recorded
+		 * failure is a network error or a build whose offline sync failed (#435); null otherwise, and
+		 * for a caller who may not read the run's output. Absent from an older server.
+		 */
+		failure_hint?: string | null;
 	};
+	/** Whether the run's Platform's compute nodes reach the network (#435). Absent from an older server. */
+	compute_network?: 'full' | 'none';
 	attempts: Attempt[];
 	/**
 	 * `read_output`: the submitter or a Project admin may read the output. `read_worker_log` and

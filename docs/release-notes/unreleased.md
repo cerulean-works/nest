@@ -37,3 +37,19 @@
   exception, so its Worker log also needs permission to read the Output.
   Update a legacy `project/` checkout's `scripts/worker.sbatch` and Nest code
   together; a Controller with a worker bundle runs protocol 7 itself.
+
+## Platforms
+
+- **Platforms whose compute nodes have no network (#435, Phase 1).** A new
+  per-Platform setting, `NEST_PLATFORM_<ID>_COMPUTE_NETWORK=full|none`
+  (`NEST_SLURM_COMPUTE_NETWORK` in the single-Platform form), defaults to `full`,
+  so existing Platforms are unchanged. It is validated at startup and recorded with
+  the Platform: database migration `0043_platform_compute_network` adds
+  `hpc_platforms.compute_network` (`full` for every existing row). On `none`, the
+  Console's *Connect* and run pages say the compute nodes have no internet access,
+  the Platforms API and `nest platforms` report it, the SDK warns once per session,
+  environment builds run `uv sync` offline and fail fast when it fails (exit status
+  5, reserved to that branch and read from Slurm accounting), and a recognised network error gets a
+  hint from its recorded exception type. The build script takes a fifth argument,
+  so deploy `scripts/` (the worker bundle) of the same commit. See *Run where
+  compute nodes have no network*.

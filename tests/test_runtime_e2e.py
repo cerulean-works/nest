@@ -938,7 +938,7 @@ def test_controller_ssh_and_sbatch_commands_are_stable(slurm_controller, hpc, pr
         assert job["cwd"] == str(hpc.base)
 
     # Positional contract with scripts/environment-smoke.sbatch and worker.sbatch.
-    assert build["args"] == [build["args"][0], str(hpc.base), "copy", "apptainer"]
+    assert build["args"] == [build["args"][0], str(hpc.base), "copy", "apptainer", "full"]
     for job, environment_id, gpus in ((gpu_job, build["args"][0], "1"), (cpu_job, "", "0")):
         execution_id, env, workdir, request_id, log_level, gpu, attempt = job["args"][:7]
         assert job["args"][7:] == ["", "", "", "", hpc.bundle_id]

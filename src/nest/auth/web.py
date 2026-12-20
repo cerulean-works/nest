@@ -1979,7 +1979,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         access = self.app.eligibility
         eligibility: list[dict[str, object]] | None = None
+        compute_network: str | None = None
         if access is not None:
+            compute_network = self._compute_network(access)
             eligibility = [
                 {
                     "id": str(p.id),
@@ -2001,8 +2003,22 @@ class _Handler(BaseHTTPRequestHandler):
                 eligibility,
                 pilot_approved=self._pilot_approved(who),
                 operator=self._platform_admin(who),
+                compute_network=compute_network,
             ),
         )
+
+    @staticmethod
+    def _compute_network(access) -> str | None:
+        """
+        Whether the compute nodes of the Controller's Platform reach the network, as
+        recorded with the Platform (#435); `None` where there is no such Platform.
+        Says nothing about who may run there: the eligibility does.
+        """
+        platform_id = getattr(access, "platform_id", None)
+        if platform_id is None:
+            return None
+        platform = access.platforms.store.get_platform(platform_id)
+        return platform.compute_network if platform is not None else None
 
     def _platform_admin(self, who: Principal) -> bool:
         """
@@ -2505,6 +2521,7 @@ def _platform_json(summary: PlatformSummary) -> dict[str, object]:
         "is_default": platform.is_default,
         "transport_modes": list(summary.transport_modes),
         "login_node_count": summary.login_node_count,
+        "compute_network": platform.compute_network,
     }
 
 

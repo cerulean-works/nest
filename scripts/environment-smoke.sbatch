@@ -20,9 +20,18 @@ LINK_MODE="${3:-copy}"
 # The Controller's ENV_BUILD_APPTAINER for this Platform: an absolute path, or a
 # command name looked up on this node's PATH.
 APPTAINER="${4:-apptainer}"
+# The Controller's COMPUTE_NETWORK for this Platform: full, or none when compute nodes
+# have no network. On none, uv sync runs offline, from the deployment's uv cache only,
+# so a build that needs downloads fails at once (exit 5) instead of hanging (#435).
+NETWORK="${5:-full}"
 
 if [[ "$LINK_MODE" != hardlink && "$LINK_MODE" != copy ]]; then
     echo "Link mode must be hardlink or copy: $LINK_MODE"
+    exit 1
+fi
+
+if [[ "$NETWORK" != full && "$NETWORK" != none ]]; then
+    echo "Compute network must be full or none: $NETWORK"
     exit 1
 fi
 
@@ -55,8 +64,12 @@ fi
 
 # Exit status 4 means only the check above: the Controller attributes it to the operator
 # (#427). From here on the build runs code from the caller's lockfile, so any exit with 4
-# (a dependency, uv, or the verify step's Python) leaves with 1 instead.
-trap 'nest_exit=$?; if (( nest_exit == 4 )); then exit 1; fi' EXIT
+# (a dependency, uv, or the verify step's Python) leaves with 1 instead. Exit status 5
+# means only that `uv sync` failed with the network disabled (#435): set just before
+# that exit, so a 5 from anywhere else (a dependency's .pth in the verify step's
+# Python, a cache-hit check) also leaves with 1.
+nest_offline_sync_failed=0
+trap 'nest_exit=$?; if (( nest_exit == 4 || (nest_exit == 5 && nest_offline_sync_failed == 0) )); then exit 1; fi' EXIT
 
 IMAGE="$BASE/images/uv-python314.sif"
 ENV_DIR="$BASE/environments/$ENV_ID"
@@ -233,13 +246,29 @@ else
             export GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentityAgent=none -o PubkeyAuthentication=no -o HostbasedAuthentication=no -o GSSAPIAuthentication=no"
             unset SSH_AUTH_SOCK GIT_ASKPASS SSH_ASKPASS
 
+            # No network on the compute nodes: never try to reach an index or a Git host.
+            if [ "$4" = none ]; then export UV_OFFLINE=1; fi
+
             # The rest of the arguments: the packages the worker supplies.
-            shift 3
+            shift 4
             for package; do set -- "$@" --no-install-package "$package"; shift; done
             uv sync --frozen --no-dev --no-install-project "$@"
-        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" "${SUPPLIED_PACKAGES[@]}" 2>&1 | redact || status=$?
+        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" "$NETWORK" "${SUPPLIED_PACKAGES[@]}" 2>&1 | redact || status=$?
 
     rm -rf "$BUILD_HOME"
+
+    if (( status != 0 )) && [[ "$NETWORK" == none ]]; then
+        rm -rf "$RUNTIME_DIR/.venv"
+        echo "error: uv sync failed with exit status $status, with the network disabled." >&2
+        echo "hint: this Platform's compute nodes have no network, so the build installs" >&2
+        echo "hint: only packages already in this deployment's uv cache. A package missing" >&2
+        echo "hint: from it is a common cause, not the only one: uv's error above says why." >&2
+        echo "hint: See the Nest guide 'Run where compute nodes have no network'." >&2
+        echo "Environment build failed; the runtime was not marked ready." >&2
+        # The Controller reads this exit status from Slurm accounting, never this log.
+        nest_offline_sync_failed=1
+        exit 5
+    fi
 
     if (( status != 0 )); then
         rm -rf "$RUNTIME_DIR/.venv"

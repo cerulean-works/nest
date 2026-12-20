@@ -87,7 +87,9 @@ see [HPC Platforms](configuration#hpc-platforms)) as a Platform with
 `source = env`. The Platform's slug is the profile ID and it keeps its Platform ID
 across restarts. Its display name and operator metadata follow
 `NEST_PLATFORM_<ID>_NAME` and `NEST_PLATFORM_<ID>_OPERATOR`; a profile without an
-operator label keeps the recorded one. Its login nodes follow the profile's `LOGIN_NODES` in order,
+operator label keeps the recorded one. Its `compute_network` follows
+`NEST_PLATFORM_<ID>_COMPUTE_NETWORK` (`full` when unset; see
+[Compute nodes without a network](#compute-nodes-without-a-network)). Its login nodes follow the profile's `LOGIN_NODES` in order,
 approved for the profile's SSH mode. A Mode B node's host-key pin reference is
 `env:NEST_SSH_KNOWN_HOSTS`, the operator-vetted `NEST_SSH_KNOWN_HOSTS` or
 `NEST_SSH_KNOWN_HOSTS_DATA`. When a profile is removed from the environment, its
@@ -101,6 +103,29 @@ grant` like any other. If an operator-managed Platform already has a profile's
 slug, the Controller refuses to start and writes nothing (exit status 3), so no job
 is ever recorded without a Platform. Rename the profile, or remove it from the
 environment.
+
+### Compute nodes without a network
+
+When a Platform's compute nodes have no outbound network, set
+`NEST_PLATFORM_<ID>_COMPUTE_NETWORK=none` and restart the Controller. Nothing else
+about the Platform changes, and every other Platform, including every
+operator-managed one, stays `full` (migration `0043_platform_compute_network` adds
+the column with that default). Before you set it:
+
+1. Confirm with the site which nodes reach the network. Nest assumes the login
+   node it connects to is reachable over SSH, as on any Platform; `none` describes
+   only the compute nodes where builds and workers run.
+2. Know that environment builds then run offline from the deployment's uv cache
+   (`<WORKDIR>/cache/uv`) and fail at once when a package is missing from it. Nest
+   does not fill that cache for you yet.
+3. Tell your users where to put data and model weights on shared storage, and
+   point them at [Run where compute nodes have no network](offline-compute).
+
+`nest platforms show <slug>` then prints `network: none` with the notice, `nest
+platforms list` marks the Platform `[no internet on compute nodes]`, and the
+Console's *Connect* and run pages show the notice. See
+[Compute nodes without a network](configuration#compute-nodes-without-a-network)
+for what changes at run time.
 
 ## Discover Platforms
 
@@ -132,7 +157,8 @@ the `projects:read` or `jobs:run` scope:
 | `GET /api/platforms/<slug or ID>[?project_id=UUID]` | One Platform |
 
 Each Platform is returned as `id`, `slug`, `display_name`, `operator_name`,
-`scheduler`, `is_default`, `transport_modes` and `login_node_count`. Hosts, ports
+`scheduler`, `is_default`, `transport_modes`, `login_node_count` and
+`compute_network` (`full` or `none`; an older server omits it, which means `full`). Hosts, ports
 and host keys are never returned. A Platform that does not exist, is disabled, or
 is not granted to the caller is answered `404 {"error": "not_found"}` in every
 case. There are no write routes: the catalog cannot be changed through the API.

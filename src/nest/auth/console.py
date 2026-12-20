@@ -434,6 +434,7 @@ def connect_payload(
     *,
     pilot_approved: bool | None = False,
     operator: bool = False,
+    compute_network: str | None = None,
 ) -> dict[str, object]:
     """
     The `GET /api/connect` answer: install and sign-in steps, connection profiles,
@@ -453,6 +454,9 @@ def connect_payload(
     which: `tag` (the release tag), `revision` (`build_revision`, the commit this
     Controller was built from) or `main` (the build recorded no commit, so the
     development build, which can be newer than this Controller, is installed).
+
+    `compute_network` is whether the compute nodes of this Controller's Platform
+    reach the network (`full` or `none`, #435), `None` where this server cannot say.
     """
     missing = missing_profile(connect, origin, pilot_approved=pilot_approved)
     if missing is not None and not operator:
@@ -472,4 +476,5 @@ def connect_payload(
             "evaluated": eligibility is not None,
             "projects": eligibility or [],
         },
+        "compute_network": compute_network,
     }

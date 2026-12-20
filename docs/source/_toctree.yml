@@ -27,6 +27,8 @@ guide:
         title: Select a Slurm partition
       - local: remote-errors
         title: Handle remote errors
+      - local: offline-compute
+        title: Run where compute nodes have no network
       - local: detached-executions
         title: Submit detached executions and cancel them
       - local: project-selection

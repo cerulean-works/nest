@@ -97,6 +97,7 @@ from uuid import UUID
 
 import grpc
 
+from .compute_network import DOCS_URL, NOTICE
 from .config import (
     HOSTED_AUTH_URL,
     LEGACY_HOSTED_AUTH_URLS,
@@ -370,6 +371,7 @@ def _platform_json(info: PlatformInfo) -> dict[str, object]:
         "is_default": info.is_default,
         "transport_modes": list(info.transport_modes),
         "login_node_count": info.login_node_count,
+        "compute_network": info.compute_network,
     }
 
 
@@ -410,6 +412,9 @@ def _platforms(config, args) -> int:
             print(f"  ssh modes:   {','.join(info.transport_modes) or '-'}")
             print(f"  login nodes: {info.login_node_count}")
             print(f"  default:     {'yes' if info.is_default else 'no'}")
+            print(f"  network:     {info.compute_network}")
+            if info.offline:
+                print(f"  note:        {NOTICE} See {DOCS_URL}")
         return 0
     infos, default = list_platforms(config, project_id=args.project_id)
     if args.json:
@@ -424,7 +429,8 @@ def _platforms(config, args) -> int:
         for info in infos:
             marker = "*" if info.id == default else " "
             operator = f" ({info.operator_name})" if info.operator_name else ""
-            print(f"{marker} {info.slug:<16} {info.display_name}{operator}  id={info.id}")
+            offline = "  [no internet on compute nodes]" if info.offline else ""
+            print(f"{marker} {info.slug:<16} {info.display_name}{operator}  id={info.id}{offline}")
     return 0
 
 
