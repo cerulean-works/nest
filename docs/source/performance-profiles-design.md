@@ -196,7 +196,7 @@ versioned document, kept in review history next to the benchmark report, that
 justifies one operator profile entry at one version.
 
 ```text
-benchmark report (nest.bench.report/v1, digest D)
+benchmark report (nest.bench.report/v2, digest D)
         │ cited by
         ▼
 evidence document (nest.bench.profile/v2) ── embeds ──► operator entry
@@ -429,8 +429,8 @@ Gaps to close before Stage B (small harness follow-ups, not in this PR):
 - A **locality summary** per variant: the share of ranks whose bound CPUs are on
   the same NUMA node as their `LOCAL_RANK` GPU. The probe records both; the report
   does not yet compare them.
-- A **two-node matrix template** for inter-node NCCL. The harness already accepts
-  `nodes` up to 64.
+- A **two-node matrix template** for inter-node NCCL. The harness accepts `nodes`
+  up to 4, the Stage B per-job limit.
 
 ### 4.3 Procedure
 
@@ -448,7 +448,7 @@ Gaps to close before Stage B (small harness follow-ups, not in this PR):
 
 ### 4.4 Dispersion and outcomes
 
-As implemented in `nest.bench.report/v1`: per variant and metric, sample count,
+As implemented in `nest.bench.report/v2`: per variant and metric, sample count,
 median, mean, standard deviation, coefficient of variation, minimum and maximum. A
 change against the baseline is an `improvement` or `regression` only when it
 exceeds both the threshold (3 %) and twice the larger coefficient of variation;
@@ -459,14 +459,20 @@ and a variant is compared only when it and the baseline are both `ok`.
 
 ### 4.5 Report schema
 
-`nest.bench.report/v1` already holds: plan digest, profile, allocation, baseline,
+`nest.bench.report/v2` holds: plan digest, harness SHA-256, candidate (Nest
+commit, runtime image digest, environment lock), profile, allocation, baseline,
 threshold, job IDs and their reconciliation against the plan, each job's
-`AllocTRES` and node list, the variant order, hosts, software versions (Python,
-PyTorch, CUDA build, NCCL, NumPy), visible RDMA devices, per-variant statistics,
-outcomes and NCCL transport classification (`socket_fallback` flags a multi-node
-run that used only sockets), and the report's own digest. Stage B adds, outside
-the report: each job's terminal state from `sacct`, `srun --version`,
-`apptainer --version`, and the approval record it ran under.
+`AllocTRES` and node list as seen at start, the variant order, hosts, software
+versions (Python, PyTorch, CUDA build, NCCL, NumPy), visible RDMA devices,
+per-variant statistics, outcomes and NCCL transport classification
+(`socket_fallback` flags a multi-node run that used only sockets), and the
+report's own digest. Stage B step 1 added: the approval record it ran under
+(`nest.bench.approval/v1`, bound to the plan digest, Platform and budget), the
+digest of the `sacct` reconciliation (`nest.bench.accounting/v1`), per-job
+provenance (submission time, terminal state, exit code, `AllocTRES`, elapsed
+time, GPU-hours, `srun --version` and `apptainer --version`), and a `verdict`.
+Only a report whose `verdict` is `ok` is evidence; see
+[the runbook](performance-profiles#operator-runbook).
 
 ### 4.6 Stage B budget and approval checklist
 

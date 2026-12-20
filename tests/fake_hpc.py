@@ -14,6 +14,9 @@ then run unmodified:
   signal), unless `FakeHpc.set_exit_code` set it. `FakeHpc.hide_accounting`
   leaves a job out, as while slurmdbd lags; `FakeHpc.requeue` adds an earlier
   `REQUEUED` run and gives the final run a new `Submit`.
+  `FakeHpc.accounting_from_request` makes `AllocTRES` follow the job's request
+  (nodes, tasks, CPUs, GPUs and memory) as Slurm records it, and
+  `FakeHpc.set_accounting` overrides any field of one job's allocation record.
 - `sbatch` emulates the node's GPU allocation: `--gpus-per-node` (typed or not), or the script's
   `#SBATCH --gpus-per-node` default, sets `SLURM_GPUS_ON_NODE`, `SLURM_JOB_GPUS`,
   and `CUDA_VISIBLE_DEVICES` as Slurm does. `FakeHpc.gpu_environment` overrides them.
@@ -275,7 +278,7 @@ def run(job_id, info):
     if gpus:
         # A typed request (`<gres_type>:<n>`) allocates <n> GPUs of that type.
         gpus = gpus.rsplit(":", 1)[-1]
-    env = {**os.environ, "SLURM_JOB_ID": str(job_id)}
+    env = {**os.environ, "SLURM_JOB_ID": str(job_id), "SLURM_SUBMIT_DIR": info["cwd"]}
     for name in ("SLURM_GPUS_ON_NODE", "SLURM_JOB_GPUS", "CUDA_VISIBLE_DEVICES"):
         env.pop(name, None)
     # The task layout Slurm exports to the batch step; srun's shim runs the ranks.
@@ -490,6 +493,19 @@ for job_id in job_flag(sys.argv[1:]).split(","):
         "Partition": info.get("partition", ""),
         "QOS": info.get("qos", "normal"),
     }
+    if (STATE / "tres-from-request").exists():
+        # FakeHpc.accounting_from_request: the whole allocation, summed over nodes.
+        options = info.get("options", {})
+        nodes = int(options.get("nodes", "1"))
+        tasks = nodes * int(options.get("ntasks-per-node", "1"))
+        gpus = int(str(info.get("gpus") or "0").rsplit(":", 1)[-1])
+        fields["AllocTRES"] = (
+            f"cpu={tasks * int(options.get('cpus-per-task', '1'))},"
+            f"mem={options.get('mem', '1G')},node={nodes},gres/gpu={nodes * gpus}"
+        )
+    override = STATE / f"job-{job_id}.sacct.json"
+    if override.exists():
+        fields.update(json.loads(override.read_text()))
     requeued = STATE / f"job-{job_id}.requeued"
     if requeued.exists():
         # An earlier run Slurm requeued (FakeHpc.requeue): its own record, ended
@@ -1243,6 +1259,16 @@ class FakeHpc:
                 }
             )
         )
+
+    def accounting_from_request(self) -> None:
+        """Makes `sacct` report each job's `AllocTRES` from its request, as Slurm does:
+        CPUs for every task, the memory per node, the node count and every GPU."""
+        (self.state / "tres-from-request").write_text("")
+
+    def set_accounting(self, job_id: int, **fields: str) -> None:
+        """Overrides fields of one job's `sacct` allocation record, such as
+        `AllocTRES`, `ElapsedRaw`, `Account` or `State`."""
+        (self.state / f"job-{job_id}.sacct.json").write_text(json.dumps(fields))
 
     def fail_sacct_search(self) -> None:
         """Makes a `sacct` search by user and window fail, as when slurmdbd is down."""

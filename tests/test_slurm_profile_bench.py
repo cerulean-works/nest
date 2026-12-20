@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -35,9 +36,19 @@ NANO4 = bench.validate_profile(load("profiles/nano4-h200.json"))
 SYNTHETIC = bench.validate_profile(load("profiles/synthetic-contrast.json"))
 
 
+CANDIDATE = {
+    "nest_commit": "a" * 40,
+    "runtime_image": "sha256:" + "c" * 64,
+    "environment_lock": "sha256:" + "d" * 64,
+}
+APPROVED_AT = datetime(2026, 1, 10, 9, 0, tzinfo=UTC)
+EXPIRES_AT = datetime(2026, 1, 12, 9, 0, tzinfo=UTC)
+
+
 def matrix(**changes):
     value = load("matrix.nano4-h200.json")
     value["allocation"]["account"] = "test-account"
+    value["candidate"] = dict(CANDIDATE)
     for key, item in changes.items():
         value[key] = item
     return value
@@ -455,6 +466,62 @@ def test_nccl_transport_distinguishes_ib_socket_and_p2p():
 # ---------------------------------------------------------------- report
 
 
+def approval_for(plan, **changes):
+    fields = {"approver": "operator", "approved_at": APPROVED_AT, "expires_at": EXPIRES_AT}
+    fields.update(changes)
+    return bench.build_approval(plan, **fields)
+
+
+def sacct_row(plan, job, **changes):
+    """A `sacct -X` record that matches the plan's allocation exactly."""
+    allocation = plan["allocation"]
+    nodes = allocation["nodes"]
+    cpus = nodes * allocation["tasks_per_node"] * allocation["cpus_per_task"]
+    row = {
+        "JobIDRaw": str(job),
+        "State": "COMPLETED",
+        "ExitCode": "0:0",
+        "ElapsedRaw": "60",
+        "Account": allocation["account"],
+        "Partition": allocation["partition"],
+        "QOS": allocation["qos"] or "normal",
+        "AllocTRES": f"cpu={cpus},mem=400G,node={nodes},"
+        f"gres/gpu={nodes * allocation['gpus_per_node']}",
+        "NodeList": "node1",
+    }
+    row.update(changes)
+    return row
+
+
+def ledger_for(plan, approval, jobs, *, stopped=None):
+    return {
+        "schema": bench.SUBMISSIONS_SCHEMA,
+        "plan": plan["digest"],
+        "approval": approval["digest"],
+        "entries": [
+            {
+                "index": index,
+                "job_id": job,
+                "submitted_at": bench.format_time(APPROVED_AT + timedelta(hours=1)),
+                "argv": [],
+                "state": "COMPLETED",
+            }
+            for index, job in enumerate(jobs)
+        ],
+        "stopped": stopped,
+        "finished": stopped is None,
+    }
+
+
+def accounted(plan, jobs=(7,), rows=None, **ledger):
+    """A reconciled accounting record for planned job indexes run as `jobs`."""
+    approval = approval_for(plan)
+    rows = [sacct_row(plan, job) for job in jobs] if rows is None else rows
+    return bench.reconcile_accounting(
+        plan, approval, ledger_for(plan, approval, jobs, **ledger), rows
+    )
+
+
 def two_rank_plan():
     value = matrix(
         variants=[
@@ -543,7 +610,8 @@ def test_report_classifies_variants_against_baseline(tmp_path):
     (nccl / "faster.nccl-allreduce.0.hgpn01.1.log").write_text(
         "NCCL INFO Channel 00/0 : 0[0] -> 2[0] via NET/Socket/0\n"
     )
-    report = bench.build_report(plan, tmp_path)
+    report = bench.build_report(plan, tmp_path, accounted(plan))
+    assert report["verdict"] == "ok", report["problems"]
     variants = report["variants"]
     metric = "gpu-matmul/matmul"
     assert variants["native"]["status"] == "ok"
@@ -566,7 +634,7 @@ def test_report_flags_ineffective_binding_and_missing_steps(tmp_path):
     write_records(plan, tmp_path, "slower", 100.0, rounds=(0,))
     write_records(plan, tmp_path, "noisy", 100.0, status="failed")
     write_records(plan, tmp_path, "broken", 100.0, status="unavailable")
-    variants = bench.build_report(plan, tmp_path)["variants"]
+    variants = bench.build_report(plan, tmp_path, accounted(plan))["variants"]
     assert variants["faster"]["status"] == "binding-not-effective"
     assert variants["slower"]["status"] == "incomplete"
     assert variants["slower"]["steps"]["missing"] == 1
@@ -691,7 +759,7 @@ def test_a_partly_unavailable_variant_is_not_ok(tmp_path):
                 workload="gpu-matmul",
                 status="unavailable" if variant == "faster" else "ok",
             )
-    variants = bench.build_report(plan, tmp_path)["variants"]
+    variants = bench.build_report(plan, tmp_path, accounted(plan, jobs=(7, 8)))["variants"]
     assert variants["native"]["status"] == "ok"
     assert variants["faster"]["status"] == "unavailable"
     assert variants["faster"]["unavailable_workloads"] == ["gpu-matmul"]
@@ -786,7 +854,7 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
                 capture_output=True,
             )
     report_path = tmp_path / "report.json"
-    subprocess.run(
+    done = subprocess.run(
         [
             *harness,
             "report",
@@ -797,16 +865,21 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
             "--out",
             str(report_path),
         ],
-        check=True,
+        check=False,
         capture_output=True,
+        text=True,
     )
+    # Without a sacct reconciliation the report is written but is not evidence.
+    assert done.returncode == 1
+    assert "no sacct reconciliation" in done.stderr
     report = json.loads(report_path.read_text())
+    assert report["verdict"] == "unreconciled"
     assert report["jobs"] == [99]
     assert report["reconciliation"]["complete"] is True
     assert report["reconciliation"]["observed"] == {"0": [99]}
     assert report["hosts"] == ["node0", "node1"]
     for variant in ("native", "cores"):
-        assert report["variants"][variant]["status"] == "ok"
+        assert report["variants"][variant]["status"] == "unreconciled"
         assert report["variants"][variant]["steps"]["complete"] == 1
 
 
