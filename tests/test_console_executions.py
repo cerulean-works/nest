@@ -470,7 +470,13 @@ class DetailTests(_ConsoleExecutionsBase):
         # Final: nobody may cancel; its submitter reads its output, not the worker log.
         self.assertEqual(
             answer["permissions"],
-            {"read_output": True, "read_worker_log": False, "cancel": False, "build_log": False},
+            {
+                "read_output": True,
+                "read_worker_log": False,
+                "cancel": False,
+                "build_log": False,
+                "platform_logs_refused": "platform_admin_required",
+            },
         )
         # No environment files: no environment build step.
         self.assertIsNone(attempt["environment_build"])
@@ -484,6 +490,7 @@ class DetailTests(_ConsoleExecutionsBase):
                         "read_worker_log": False,
                         "cancel": False,
                         "build_log": False,
+                        "platform_logs_refused": "platform_admin_required",
                     },
                 )
         # A platform_admin who may read the run's output is offered the worker log.
@@ -508,6 +515,9 @@ class DetailTests(_ConsoleExecutionsBase):
                         "read_worker_log": platform_admin,
                         "cancel": False,
                         "build_log": platform_admin,
+                        "platform_logs_refused": None
+                        if platform_admin
+                        else "platform_admin_required",
                     },
                 )
                 listed = self.ok("GET", self.path(), user)["executions"]
@@ -822,11 +832,19 @@ class LogTests(_ConsoleExecutionsBase):
                     },
                 )
                 self.assertEqual(detail["permissions"]["build_log"], "build" not in refused)
+                # A tab left out says which permission is missing, as its route would.
+                self.assertEqual(
+                    detail["permissions"]["platform_logs_refused"],
+                    "platform_admin_required" if "worker" in refused else None,
+                )
         # Every platform-admin read is audited, saying when only the platform role allowed it.
         reads = [
             (r["actor_user_id"], r["details"]["read"], r["details"].get("platform_admin_only"))
-            for r in self.console_reads()
-            if r["details"]["read"] != "output"
+            for r in self.sql(
+                "SELECT actor_user_id, details FROM security_audit_events "
+                "WHERE event = 'run.read' AND outcome = 'succeeded' ORDER BY id"
+            )
+            if (r["details"] or {}).get("via") == "console" and r["details"]["read"] != "output"
         ]
         self.assertEqual(
             reads,
@@ -1531,6 +1549,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.assertIn("Worker finished successfully", worker.inner_text())
         output = f"{self.path(execution_id)}/logs?stream=output"
         self.assertNotIn(output, self.requests)
+        self.assertEqual(page.get_by_test_id("platform-logs-note").count(), 0)
         self.shoot("executions-detail-platform-admin-member", page)
         # The submitter and a Project admin: the output, and no log tabs.
         for user in (self.member, self.admin):
@@ -1541,6 +1560,11 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
                 self.assertEqual(page.get_by_role("tablist", name="Logs").count(), 0)
                 self.assertEqual(page.get_by_role("tab", name="Worker log").count(), 0)
                 self.assertEqual(page.get_by_role("tab", name="Environment build log").count(), 0)
+                # Never hidden silently: the page names the missing permission.
+                page.get_by_text(
+                    "The Worker log and Environment build log need the Platform administrator "
+                    "role, with a role in this Project or support access."
+                ).wait_for()
         # A platform admin with no Project role: the run isn't available at all.
         page = self.open_as(self.outsider)
         page.goto(f"{self.base}/console#/projects/{self.project}/executions/{execution_id}")

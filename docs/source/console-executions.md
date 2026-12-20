@@ -14,15 +14,21 @@ Open a Project in the Console and choose **Executions** in the sidebar
 One rule applies to another member's run, the same in the Console, the CLI and
 the API. The server decides on every route, using the Controller's own checks:
 
-| | Owner | Admin | Member | Viewer |
-| --- | --- | --- | --- | --- |
-| List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name | every run | every run | every run | every run |
-| Read a run's **Output** (stdout and stderr), result and error text (`artifact.read_sensitive`) | every run | every run | own runs | no |
-| Read the **Worker log** and **Environment build log**, as a Platform administrator | every run | every run | every run | every run |
-| Cancel a run (`run.cancel`) | own runs | own runs | own runs | no |
+| | Owner | Admin | Member | Viewer | Refused with (a member) |
+| --- | --- | --- | --- | --- | --- |
+| List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name | every run | every run | every run | every run | never refused |
+| Read a run's **Output** (stdout and stderr), result and error text (`artifact.read_sensitive`) | every run | every run | own runs | no | `403`, `role` |
+| Read the **Worker log** and **Environment build log** (active Platform administrators only) | every run | every run | every run | every run | `403`, `platform_admin_required` |
+| Cancel a run (`run.cancel`) | own runs | own runs | own runs | no | `403`, `role` or `not_own_run` |
 
-A refusal names what is missing: `role` when your Project role doesn't allow it
-(Output, cancelling), `platform_admin_required` when only a Platform
+Without a role in the Project, every row is refused with `404 not_found`,
+Platform administrators included.
+
+A refusal never says whether a run exists to someone outside its Project: they
+get `404 not_found`, exactly as for a run that doesn't exist. A member who may
+open the run but lacks a permission gets `403 forbidden` with a `reason` naming
+what is missing: `role` when their Project role doesn't allow it (the Output,
+cancelling), `platform_admin_required` when only an active Platform
 administrator may (the Worker log and the Environment build log).
 
 - Every role with `run.read` sees every run of the Project, as `nest execution
@@ -45,10 +51,16 @@ administrator may (the Worker log and the Environment build log).
   `403 forbidden` (`platform_admin_required`). The worker log of a run before
   worker protocol 5 also holds the function's output (see below).
 - Someone who isn't a member of the Project gets "not available" for its runs,
-  exactly as for a run that doesn't exist. That includes a Platform
-  administrator: being one gives no Project role. To read a run's logs in a
-  Project you aren't in, join it with [support access](platform-admin#join-a-project-as-support), which is
-  time-limited and audited, and then any role you are given opens both tabs.
+  exactly as for a run that doesn't exist (`404`). That includes a Platform
+  administrator: being one carries no Project permission, so Platform
+  administrators read the Worker log and Environment build log only in Projects
+  where they hold a role. To read them in a Project you aren't in, join it with
+  [support access](platform-admin#join-a-project-as-support) (#335): it is
+  audited, time-limited, and the Project's Owner and Admins are notified. Any
+  support role, `viewer` included, then opens both tabs.
+- The run page never hides these tabs silently: when you may open the run but
+  not these logs, it says what is missing (the Platform administrator role, or
+  a session allowed to read sensitive logs).
 
 The page lists only the runs whose latest attempt is on the Controller's own HPC
 Platform. A run in another Project returns "not available", in the same way as a

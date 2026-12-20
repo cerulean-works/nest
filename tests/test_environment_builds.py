@@ -8,7 +8,7 @@ migration's transition rules, and who may read the build log.
 
 import time
 import uuid
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import psycopg
@@ -419,6 +419,13 @@ class BuildLogAccessTests(_BuildBase):
         unscoped = Principal(self.owner, "cli", frozenset({"projects:read"}))
         with self.assertRaises(AccessDeniedError):
             console.build_log(unscoped, self.project, self.execution_id, limit=4096)
+        # The run page names that missing scope instead of hiding the tabs silently.
+        permissions = cast(
+            dict, console.detail(unscoped, self.project, self.execution_id)["permissions"]
+        )
+        self.assertEqual(
+            (permissions["build_log"], permissions["platform_logs_refused"]), (False, "scope")
+        )
 
     def test_a_platform_admin_needs_any_project_role(self):
         # #430: a platform administrator who is a viewer of the Project reads the

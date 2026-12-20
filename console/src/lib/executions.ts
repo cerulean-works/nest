@@ -209,6 +209,8 @@ export interface ExecutionDetail {
 		read_worker_log: boolean;
 		cancel: boolean;
 		build_log: boolean;
+		/** Why the worker and build log tabs are left out, as their routes refuse: `null` when offered. */
+		platform_logs_refused: string | null;
 	};
 	output: {
 		log: 'available' | 'batch';

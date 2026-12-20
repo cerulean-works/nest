@@ -427,9 +427,16 @@ class ExecutionConsole:
         # and build logs are for platform administrators with any Project role
         # (#430), whether or not they may read the run's output; members see the
         # build's state and, with the output, its failure reason.
-        read_worker_log = bool(
-            session_allows(who, Action.ARTIFACT_READ_SENSITIVE)
-        ) and self._platform_admin(who)
+        session = session_allows(who, Action.ARTIFACT_READ_SENSITIVE)
+        platform_admin = self._platform_admin(who)
+        read_worker_log = bool(session) and platform_admin
+        # Why the page leaves the worker and build log tabs out, named as the
+        # routes would refuse them, so it can say so instead of hiding them.
+        platform_logs_refused = (
+            None
+            if read_worker_log
+            else (session.reason if not session else "platform_admin_required")
+        )
         cancel = bool(decide(who, role, Action.RUN_CANCEL, target)) and not status.terminal
         build_log = read_worker_log and execution.kind == "execution"
         owners = bool(session_allows(who, Action.MEMBER_LIST))
@@ -490,6 +497,7 @@ class ExecutionConsole:
                 "read_worker_log": read_worker_log,
                 "cancel": cancel,
                 "build_log": build_log,
+                "platform_logs_refused": platform_logs_refused,
             },
             "output": {
                 "log": "available" if execution.kind == "execution" else "batch",

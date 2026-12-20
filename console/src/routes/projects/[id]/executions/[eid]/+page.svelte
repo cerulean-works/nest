@@ -85,6 +85,15 @@
 	const hasLog = $derived(!!detail && detail.output.log === 'available');
 	const readsOutput = $derived(hasLog && !!detail?.permissions.read_output);
 	const readsWorker = $derived(hasLog && !!detail?.permissions.read_worker_log);
+	// The worker and build log tabs are never left out silently: the page says what is missing,
+	// as the routes name it.
+	function platformLogsNote(reason: string): string {
+		if (reason === 'platform_admin_required')
+			return 'The Worker log and Environment build log need the Platform administrator role, with a role in this Project or support access.';
+		if (reason === 'scope')
+			return 'The Worker log and Environment build log need a session that may read sensitive logs; this one may not.';
+		return 'The Worker log and Environment build log aren’t available to this session.';
+	}
 	const reads = (which: LogStream) => (which === 'worker' ? readsWorker : readsOutput);
 	const shown = $derived<LogStream>(readsWorker ? stream : 'output');
 	const log = $derived(logs[shown]);
@@ -660,6 +669,11 @@
 						Secrets this Nest knows of are shown as ***. Anything else is shown as printed.
 					</p>
 				{/if}
+			{/if}
+			{#if hasLog && detail.permissions.platform_logs_refused}
+				<p class="mt-3 text-small text-muted-foreground" data-testid="platform-logs-note">
+					{platformLogsNote(detail.permissions.platform_logs_refused)}
+				</p>
 			{/if}
 		</Section>
 	</Page>
