@@ -18,8 +18,6 @@ from typing import Any, ClassVar, cast
 from unittest import mock
 from uuid import uuid4
 
-import pytest
-
 from nest.archive import (
     SEGMENT_BYTES,
     ArchiveError,
@@ -33,8 +31,11 @@ from nest.controller import build_archive
 from nest.db.archive import ArchivedObject, ArchiveIndex, SweepCopy, SweepJob
 from nest.errors import InfrastructureError
 
-moto = pytest.importorskip("moto")
-boto3 = pytest.importorskip("boto3")
+try:  # moto is a dev dependency; the Controller image's test run has boto3 only.
+    import boto3
+    import moto
+except ImportError:
+    boto3 = moto = None
 
 BUCKET = "nest-archive-test"
 DUMMY = {"access_key_id": "testing", "secret_access_key": "testing-secret-canary"}
@@ -48,6 +49,8 @@ class _Moto(unittest.TestCase):
     """An in-process moto S3 with dummy credentials and one bucket."""
 
     def setUp(self):
+        if moto is None or boto3 is None:
+            self.skipTest("needs moto (a dev dependency)")
         mock_aws = moto.mock_aws()
         mock_aws.start()
         self.addCleanup(mock_aws.stop)
@@ -322,7 +325,9 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(workdir=workdir):
                 load_controller_config({**self.BASE, "NEST_SLURM_WORKDIR": workdir})
 
+    @unittest.skipIf(moto is None, "needs moto (a dev dependency)")
     def test_build_archive_makes_the_s3_store_and_the_sweeper_only_when_enabled(self):
+        assert moto is not None
         with moto.mock_aws():
             admission = mock.Mock(archive=None, platform_id=uuid4())
             archiver = build_archive(load_controller_config(self.S3), mock.Mock(), admission)

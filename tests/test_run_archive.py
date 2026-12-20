@@ -802,12 +802,18 @@ class SweepTests(_ArchiveBase):
             "WHERE event = 'artifact.swept' ORDER BY id"
         )
 
+    @staticmethod
+    def present(files: dict[str, Path]) -> set[str]:
+        return {name for name, path in files.items() if path.exists()}
+
     def test_an_attempt_not_old_enough_is_not_swept(self):
         execution_id, done = self.archived(chatty())
         files = self.files(execution_id, done)
+        before = self.present(files)
+        self.assertLessEqual({"output", "worker", "result"}, before)
         self.age(days=29)
         self.assertEqual(self.sweeper(days=30).sweep(), 0)
-        self.assertTrue(all(path.exists() for path in files.values()))
+        self.assertEqual(self.present(files), before)
         [job] = self.archive_jobs()
         self.assertIsNone(job["sweep_status"])
 
@@ -816,13 +822,13 @@ class SweepTests(_ArchiveBase):
         files = self.files(execution_id, done)
         sizes = {name: files[name].stat().st_size for name in ("output", "worker", "result")}
         output = files["output"].read_bytes()
+        kept = self.present(files) & {"source", "input"}
         self.age()
         self.assertEqual(self.sweeper().sweep(), 1)
         for name in ("output", "worker", "result"):
             self.assertFalse(files[name].exists(), name)
-        # The source archive and input.pkl are not this sweep's.
-        self.assertTrue(files["source"].exists())
-        self.assertTrue(files["input"].exists())
+        # The source archive and input.pkl, where the run left them, are not this sweep's.
+        self.assertEqual(self.present(files), kept)
         [job] = self.archive_jobs()
         self.assertEqual(
             (job["sweep_status"], job["swept_bytes"], job["sweep_error"]),
@@ -842,9 +848,10 @@ class SweepTests(_ArchiveBase):
     def test_an_unarchived_attempt_is_never_swept_regardless_of_age(self):
         execution_id, done = self.finished(chatty())  # Final, but never archived.
         files = self.files(execution_id, done)
+        before = self.present(files)
         self.age(days=3650)
         self.assertEqual(self.sweeper(days=1).sweep(), 0)
-        self.assertTrue(all(path.exists() for path in files.values()))
+        self.assertEqual(self.present(files), before)
 
     def test_a_failed_archive_is_never_swept_regardless_of_age(self):
         execution_id, done = self.archived(chatty())
