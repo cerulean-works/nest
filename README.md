@@ -20,9 +20,10 @@ approves your Project. See
 [Hosted Early Access pilot](docs/source/early-access.md) for who can join, current
 limits and troubleshooting.
 
-The Quickstart installs the pre-release `v0.1.0a5` (package version `0.1.0a5`),
-the first release with sign-in, `.remote()` and `.submit()`. It is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases). The development build `@main` is for developers and the
+The Quickstart installs the beta `v0.1.0b1` (package version `0.1.0b1`), the first
+release on [PyPI](https://pypi.org/project/cerulean-nest/), once it is there, listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases), and the Release Console's *Connect* page shows it. `v0.1.0a5` was the
+first release with sign-in, `.remote()` and `.submit()`. The development build `@main` is for developers and the
 Main deployment, and can be incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
 `v0.1.0a4`) predate sign-in, so the authenticated Controller refuses them. See
 [Install Nest](docs/source/installation.md#releases-and-main) and
@@ -36,12 +37,22 @@ approval; see [Who can join](docs/source/early-access.md#who-can-join)) and a
 terminal without `NEST_*` settings from another connection. No Tailscale,
 Controller address, certificate or Project ID is needed.
 
-**1. Install** the release `v0.1.0a5` from the
-[Releases page](https://github.com/cerulean-works/nest/releases):
+**1. Install** the release `v0.1.0b1` from [PyPI](https://pypi.org/project/cerulean-nest/), once it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases) and the Release Console's *Connect* page shows it:
 
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
+uv add "cerulean-nest==0.1.0b1"
+```
+
+Install the version the Release deployment runs: its Console's *Connect* page
+shows it. If `cerulean-nest` 0.1.0b1 is not on PyPI yet, or PyPI lists it but the
+Connect page still shows `v0.1.0a5`, stay on `v0.1.0a5` from Git until Release
+moves: in the same project directory, run this **instead of** the `uv add` line
+above (install one or the other, never both):
+
+```bash
 uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 ```
 
@@ -52,7 +63,7 @@ uv run nest login
 uv run nest projects current    # "<project-id> (only eligible)": no Project ID needed
 ```
 
-The hosted profile is the SDK's default: with no `NEST_*` settings, it connects to
+Since `v0.1.0a5` the hosted profile is the SDK's default: with no `NEST_*` settings, it connects to
 `grpc.nest.cerulean.works:443` over verified TLS with the session from
 `https://nest.cerulean.works`. Private and
 self-hosted users set `NEST_PROFILE=local` or name their Controller with
