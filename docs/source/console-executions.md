@@ -14,11 +14,22 @@ Open a Project in the Console and choose **Executions** in the sidebar
 One rule applies to another member's run, the same in the Console, the CLI and
 the API. The server decides on every route, using the Controller's own checks:
 
-| | Owner | Admin | Member | Viewer |
-| --- | --- | --- | --- | --- |
-| List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name | every run | every run | every run | every run |
-| Read a run's **Output** (stdout and stderr), result and error text (`artifact.read_sensitive`) | every run | every run | own runs | no |
-| Cancel a run (`run.cancel`) | own runs | own runs | own runs | no |
+| | Owner | Admin | Member | Viewer | Refused with (a member) |
+| --- | --- | --- | --- | --- | --- |
+| List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name | every run | every run | every run | every run | never refused |
+| Read a run's **Output** (stdout and stderr), result and error text (`artifact.read_sensitive`) | every run | every run | own runs | no | `403`, `role` |
+| Read the **Worker log** and **Environment build log** (active Platform administrators only) | every run | every run | every run | every run | `403`, `platform_admin_required`; `role` for a run before worker protocol 7 |
+| Cancel a run (`run.cancel`) | own runs | own runs | own runs | no | `403`, `role` or `not_own_run` |
+
+Without a role in the Project, every row is refused with `404 not_found`,
+Platform administrators included.
+
+A refusal never says whether a run exists to someone outside its Project: they
+get `404 not_found`, exactly as for a run that doesn't exist. A member who may
+open the run but lacks a permission gets `403 forbidden` with a `reason` naming
+what is missing: `role` when their Project role doesn't allow it (the Output,
+cancelling), `platform_admin_required` when only an active Platform
+administrator may (the Worker log and the Environment build log).
 
 - Every role with `run.read` sees every run of the Project, as `nest execution
   status`, `ListExecutions` and `GetExecution` show it. **Only mine** narrows the
@@ -32,10 +43,33 @@ the API. The server decides on every route, using the Controller's own checks:
   reason and last log lines. Everyone else sees the state, the error kind, the
   exit code and the times, without that text.
 - Admins can read other members' output, but they can't cancel their runs.
-- The **Worker log** and **Environment build log** are for Platform
-  administrators who may also read the run's output, whatever their Project role.
+- The **Worker log** and **Environment build log** are for active Platform
+  administrators with any role in the run's Project, Owner to Viewer, whether
+  or not they may read the run's Output. A Platform administrator who is a
+  Member sees both tabs on another member's run, and the Output still says it is
+  visible to the submitter and Project admins. Everyone else is refused with
+  `403 forbidden` (`platform_admin_required`).
+- The Worker log never gives away the Output. From worker protocol 7, a
+  function that raises, calls `sys.exit("...")` or raises any other
+  `BaseException` leaves only the exception's type in the worker log (`User
+  function failed ... error_type=...`); the message and traceback go to the
+  Output and the result. A run of an earlier worker may hold its output or
+  error text in the worker log (before protocol 5 all its output; protocols 5
+  and 6, including `v0.1.0b1`, a raised exception's message and traceback), so
+  its Worker log also needs permission to read the Output (`403 forbidden`,
+  `role`). The page says why the tab is missing, and the Environment build log
+  stays offered.
 - Someone who isn't a member of the Project gets "not available" for its runs,
-  exactly as for a run that doesn't exist.
+  exactly as for a run that doesn't exist (`404`). That includes a Platform
+  administrator: being one carries no Project permission, so Platform
+  administrators read the Worker log and Environment build log only in Projects
+  where they hold a role. To read them in a Project you aren't in, join it with
+  [support access](platform-admin#join-a-project-as-support) (#335): it is
+  audited, time-limited, and the Project's Owner and Admins are notified. Any
+  support role, `viewer` included, then opens both tabs.
+- The run page never hides these tabs silently: when you may open the run but
+  not these logs, it says what is missing (the Platform administrator role, or
+  a session allowed to read sensitive logs).
 
 The page lists only the runs whose latest attempt is on the Controller's own HPC
 Platform. A run in another Project returns "not available", in the same way as a
@@ -144,8 +178,8 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   gives up to the last 1 MiB as a text file, and `nest execution logs <ID>`
   reads all of it.
 - **Worker log**: a second tab with the worker job's whole Slurm output file,
-  shown only to Platform administrators who may also read the run's output.
-  Anyone else doesn't get the tab, and the route answers `403`
+  shown only to Platform administrators with any role in the Project. Anyone
+  else doesn't get the tab, and the route answers `403`
   (`platform_admin_required`). A run from before worker protocol 5, which keeps the function's output
   apart (a run of protocol 4 or earlier), has its output only here; its **Output** says so.
   Keeping the two apart is for readability, not isolation: in Mode A the job
@@ -177,7 +211,7 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   exactly as the worker log. Everyone who may open the run sees the build's
   state; whoever may read its output also sees the failure reason and the
   sanitized last lines above, never the whole log. The tab is offered to an active platform
-  administrator who may also open the run; the server checks the role again
+  administrator with any role in the Project; the server checks the role again
   on every read.
 - While a run is live, the page reads its state and log again every 10 seconds.
   Use **Refresh** to read them sooner. Logs aren't streamed live.
@@ -188,8 +222,11 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
 
 Every log read from the Console is recorded in the security audit log as
 `run.read` with `read: output`, `read: worker_log` or `read: build_log` and
-`via: console` before anything is read. A refused worker log or build log read
-is recorded as a denied `artifact.read_sensitive` (`platform_admin_required`).
+`via: console` before anything is read. A worker log or build log read also
+records `platform_admin_only: true` when only the Platform administrator role
+allowed it, because the reader's Project role doesn't open the run's Output. A
+refused worker log or build log read is recorded as a denied
+`artifact.read_sensitive` (`platform_admin_required`).
 Every cancellation is recorded as `run.cancel`.
 
 When no log can be shown, the page says why:
@@ -202,7 +239,7 @@ When no log can be shown, the page says why:
 | The Slurm job left no log file | The run ended and its output file doesn't exist: the job never wrote one (for example, cancelled while queued), or it was removed since (see below) |
 | The HPC login node couldn't be reached | The Controller couldn't read it now; nothing is guessed. Try again |
 | A batch job writes its output wherever its own script says | Batch jobs have no worker log |
-| This run started before Nest kept a function's output apart | Its worker is protocol 4 or earlier, before protocol 5: the output is only in the worker log, which only Platform administrators see |
+| This run started before Nest kept a function's output apart | Its worker is protocol 4 or earlier, before protocol 5: the output is only in the worker log, which only Platform administrators who may also read the Output see |
 
 ## For operators: Slurm accounting
 

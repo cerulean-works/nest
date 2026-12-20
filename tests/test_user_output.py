@@ -182,10 +182,12 @@ def test_a_traceback_shows_the_users_frames_with_project_paths_and_lines(tmp_pat
     assert traceback_text == expected
     assert output == "about to fail\n" + expected
     _assert_no_host_path(output, tmp_path)
-    # The admin-only worker log keeps the complete traceback, the worker's frames too.
+    # The worker log names the failure's type only: a platform administrator may
+    # read it without reading the output (#430), so no message or traceback.
     assert "User function failed" in log
-    assert "worker.py" in log or "user_runner.py" in log
-    assert "ZeroDivisionError: division by zero" in log
+    assert "error_type=builtins.ZeroDivisionError" in log
+    assert "division by zero" not in log
+    assert "Traceback" not in log
 
 
 @pytest.mark.parametrize("user_python", [False, True])

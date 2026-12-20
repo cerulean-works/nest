@@ -162,7 +162,9 @@ def test_remote_user_error_preserves_error_and_logs_traceback(controller, caplog
     assert "Remote execution failed elapsed_ms=" in caplog.text
     output = capfd.readouterr().err
     assert "User function failed" in output
-    assert "Traceback (most recent call last)" in output
+    assert "error_type=builtins.ValueError" in output
+    # The job log is the worker log: no message or traceback of the function's (#430).
+    assert "worker failure marker" not in output
     request_id = next(r.request_id for r in caplog.records if r.name == "nest.client")
     assert "request_id=" + request_id in output
 
@@ -207,6 +209,8 @@ def test_isolated_user_interpreter_uses_bootstrap_and_request_id(tmp_path, faile
         assert value["__nest_remote_error_v1__"] is True
         assert value["type"] == "builtins.RuntimeError"
         assert "User function failed" in result.stderr
+        assert "error_type=builtins.RuntimeError" in result.stderr
+        assert "isolated failure marker" not in result.stderr
     else:
         assert value == 42
     assert "nest.user_runner" in result.stderr
@@ -216,6 +220,35 @@ def test_isolated_user_interpreter_uses_bootstrap_and_request_id(tmp_path, faile
         "request_id=" + "c" * 32 in line for line in result.stderr.splitlines() if "pid=" in line
     )
     assert result.stdout == ""
+
+
+@pytest.mark.parametrize("user_environment", [False, True])
+@pytest.mark.parametrize("kind", ["sys.exit", "KeyboardInterrupt"])
+def test_a_base_exception_leaves_only_its_type_in_the_worker_log(tmp_path, user_environment, kind):
+    # #430: `sys.exit("...")` and other non-`Exception` exits are the call's: recorded
+    # as raised, with the message in the output and the record, never in the job log.
+    marker = "PRIVATE-" + "e5d1"
+
+    def call():
+        if kind == "sys.exit":
+            sys.exit(marker)
+        raise KeyboardInterrupt(marker)
+
+    input_path, output_path = tmp_path / "input.pkl", tmp_path / "output.pkl"
+    input_path.write_bytes(cloudpickle.dumps((call, (), {})))
+    argv = [sys.executable, "-m", "nest.worker", str(input_path), str(output_path)]
+    if user_environment:
+        argv.append(sys.executable)
+    result = subprocess.run(argv, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    value = cloudpickle.loads(output_path.read_bytes())
+    error_type = "builtins.SystemExit" if kind == "sys.exit" else "builtins.KeyboardInterrupt"
+    assert (value["__nest_remote_error_v1__"], value["type"]) == (True, error_type)
+    assert marker in value["message"]
+    assert marker in (tmp_path / "user.out").read_text()
+    assert f"error_type={error_type}" in result.stderr
+    assert marker not in result.stderr
+    assert marker not in result.stdout
 
 
 @pytest.mark.parametrize("wait", ["wait_result", "wait_environment"])

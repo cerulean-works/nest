@@ -84,7 +84,18 @@ environment's copy. Protocol 6 keeps every protocol 5 behavior; the Controller
 requires nothing new of a worker for it.
 """
 
-SCRIPT_PROTOCOL = SUPPLIED_NEST_PROTOCOL
+SAFE_WORKER_LOG_PROTOCOL = 7
+"""
+Lowest worker protocol whose job log (the worker log) never holds the message or
+traceback of an exception the call raised, `sys.exit()` and every other
+`BaseException` included: the worker names only its type there, and writes the
+rest to `user.out` and the error record (#430). Earlier workers logged the whole
+exception, so their worker log is treated as holding the run's output. Protocol 7
+keeps every protocol 6 behavior; the Controller requires nothing new of a worker
+for it.
+"""
+
+SCRIPT_PROTOCOL = SAFE_WORKER_LOG_PROTOCOL
 """The protocol `scripts/worker.sbatch` in this repository declares."""
 
 MAX_RANK = 999_999
@@ -94,6 +105,15 @@ MAX_RANK = 999_999
 def separates_output(protocol: int | None) -> bool:
     """Whether an attempt pinned to worker `protocol` has its own `user.out` (#287)."""
     return protocol is not None and protocol >= USER_OUTPUT_PROTOCOL
+
+
+def safe_worker_log(protocol: int | None) -> bool:
+    """
+    Whether an attempt pinned to worker `protocol` keeps the call's output and
+    error text out of its worker log ([`outcome.SAFE_WORKER_LOG_PROTOCOL`], #430).
+    An unknown protocol is not.
+    """
+    return protocol is not None and protocol >= SAFE_WORKER_LOG_PROTOCOL
 
 
 MAX_OUTCOME_BYTES = 1024

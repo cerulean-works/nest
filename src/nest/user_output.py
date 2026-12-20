@@ -16,7 +16,7 @@ extensions and child processes the function starts is captured too.
 An exception the function raises is shown to its user (in this file and in the
 remote error record the SDK raises) by [`user_output.format_exception`]: without
 the worker's own frames and with no path of the HPC host (#327). The worker log
-keeps the complete traceback.
+names only its type, never its message or traceback (#430).
 
 This module needs only the standard library: `user_runner.py` loads it from the
 bootstrap directory inside the user's own interpreter.
@@ -66,8 +66,10 @@ def captured(
         _line_buffering(True)
         try:
             yield
-        except Exception as exc:
+        except BaseException as exc:
             # As an uncaught exception would end a plain program: on its stderr.
+            # `sys.exit("...")` too, so its message reaches the output, never the
+            # worker log once the descriptors are restored (#430).
             text = format_exception(exc, source_dir=source_dir, internal=(__file__, *internal))
             print(text, end="", file=sys.stderr)
             raise

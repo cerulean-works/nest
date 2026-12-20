@@ -78,7 +78,7 @@ from ..errors import AUTHORIZATION_METADATA, PROJECT_METADATA
 from .accounts import AccountResolutionError, HPCIdentity, resolve_account
 from .hpc_access import AuthorityRefusedError
 from .platforms import PlatformCatalog
-from .policy import Action, Decision, Principal, Target, decide
+from .policy import Action, Decision, Principal, Target, decide, session_allows
 from .service import AccessDeniedError, Authorizer, ProviderAuthority, is_platform_admin
 from .workload import ServiceAccess, ServiceCaller, ServiceDeniedError, is_service_token
 
@@ -378,35 +378,102 @@ class ExecutionAccess:
         with transaction(self.database, None, "read the platform_admin role") as cursor:
             return is_platform_admin(cursor, principal.user_id)
 
-    def require_platform_admin(
-        self, principal: Principal, project_id: UUID, *, execution_id: str, read: str
-    ) -> None:
+    def authorize_platform_log(
+        self,
+        principal: Principal,
+        record: Mapping[str, Any] | None,
+        execution_id: str,
+        *,
+        read: str,
+        audited: Mapping[str, object] | None = None,
+        holds_output: bool = False,
+    ) -> JobAccess:
         """
-        Refuses a read reserved for Platform administrators, such as an execution's
-        whole worker job log (#287), unless `principal` is an active
-        `platform_admin` now, read from the database. Being one grants nothing
-        else: the caller must also be allowed the execution's output
-        ([`authz.ExecutionAccess.authorize_execution`] with `output`), checked
-        separately. A refusal is `platform_admin_required`, recorded in the security
-        audit log.
+        Checks a read reserved for Platform administrators: an execution's whole
+        worker job log (#287) or its environment build log (#288).
+
+        The caller must be allowed to open the execution (`run.read`, as
+        [`authz.ExecutionAccess.authorize_execution`]: a non-member, including a
+        platform administrator outside the Project, is refused as not found; a
+        platform administrator joins with support access first), have a session
+        that may read sensitive artifacts, and be an active `platform_admin` now,
+        read from the database. Their Project role does not matter otherwise
+        (#430): a Viewer or a Member who did not submit the run reads these logs
+        too, though not the run's output. A missing role is
+        `platform_admin_required`, recorded as a refused `artifact.read_sensitive`
+        with `read`.
+
+        Args:
+            read (`str`): `worker_log` or `build_log`, recorded with a refusal.
+            audited (`Mapping[str, object]`, *optional*): Also record the allowed
+                read (`run.read`, `succeeded`, with these details), and refuse it
+                if the record cannot be written. The record says whether the
+                caller's Project role would also have allowed the run's output
+                (`platform_admin_only` is `true` when only the platform role
+                allowed this read).
+            holds_output (`bool`, *optional*): The log may hold the run's output
+                or error text: the worker log of an attempt whose worker predates
+                [`outcome.SAFE_WORKER_LOG_PROTOCOL`]. Then the caller also needs
+                `artifact.read_sensitive`, as for the output itself (`role`
+                otherwise, recorded with `read`).
 
         Raises:
-            [`authz.AccessDeniedError`]: `platform_admin_required`.
-            [`errors.DatabaseUnavailableError`]: If the role cannot be read.
+            [`authz.AccessDeniedError`]: Not found, the session's reason,
+                `platform_admin_required`, or `role` for a log that holds the
+                output.
+            [`errors.DatabaseUnavailableError`]: If the role cannot be read, or a
+                required record cannot be written.
         """
+        ident = {"execution_id": execution_id}
+        access = self._authorize_run(
+            principal, Action.RUN_READ, record, ("execution", execution_id), ident
+        )
+        project_id = access.project_id
+        details: dict[str, object] = {"provider": self.provider_id, **ident, "read": read}
+        session = session_allows(principal, Action.ARTIFACT_READ_SENSITIVE)
+        if not session:
+            self.authorizer.denied(
+                principal, str(Action.ARTIFACT_READ_SENSITIVE), project_id, session.reason, details
+            )
+            raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, session)
         with transaction(self.database, None, "read the platform_admin role") as cursor:
             allowed = is_platform_admin(cursor, principal.user_id)
-        if allowed:
-            return
-        decision = Decision(False, "platform_admin_required")
-        self.authorizer.denied(
-            principal,
-            str(Action.ARTIFACT_READ_SENSITIVE),
-            project_id,
-            decision.reason,
-            {"provider": self.provider_id, "execution_id": execution_id, "read": read},
-        )
-        raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
+        if not allowed:
+            decision = Decision(False, "platform_admin_required")
+            self.authorizer.denied(
+                principal,
+                str(Action.ARTIFACT_READ_SENSITIVE),
+                project_id,
+                decision.reason,
+                details,
+            )
+            raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
+        by_role = self.reads_output(principal, access.record)
+        if holds_output and not by_role:
+            decision = Decision(False, "role")
+            self.authorizer.denied(
+                principal,
+                str(Action.ARTIFACT_READ_SENSITIVE),
+                project_id,
+                decision.reason,
+                {**details, "holds_output": True},
+            )
+            raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
+        if audited is not None:
+            self._record(
+                Action.RUN_READ,
+                "succeeded",
+                principal,
+                project_id,
+                resource=("execution", execution_id),
+                details={
+                    **ident,
+                    **audited,
+                    "platform_admin_only": not by_role,
+                },
+                required=True,
+            )
+        return access
 
     def require_legacy_authority(
         self, principal: Principal, project_id: UUID, *, execution_id: str

@@ -199,12 +199,22 @@ export interface ExecutionDetail {
 		updated_at: string | null;
 	};
 	attempts: Attempt[];
-	/** `build_log`: a platform administrator may read the environment build log. */
+	/**
+	 * `read_output`: the submitter or a Project admin may read the output. `read_worker_log` and
+	 * `build_log`: a platform administrator with any Project role may read the worker log and the
+	 * environment build log, whether or not they may read the output.
+	 */
 	permissions: {
 		read_output: boolean;
 		read_worker_log: boolean;
 		cancel: boolean;
 		build_log: boolean;
+		/**
+		 * Why the worker log tab, and the build log tab with it unless `build_log`, is left out, as
+		 * the routes refuse: `platform_admin_required`, `scope`, or `role` (the worker log of a run
+		 * from before worker protocol 7 may hold its output or error text). `null` when offered.
+		 */
+		platform_logs_refused: string | null;
 	};
 	output: {
 		log: 'available' | 'batch';
