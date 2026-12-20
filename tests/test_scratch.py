@@ -6,6 +6,7 @@ database's half runs against PostgreSQL and the `FakeHpc` login node (skipped
 without `NEST_TEST_DATABASE_URL`, required in CI).
 """
 
+import dataclasses
 import hashlib
 import logging
 import os
@@ -577,6 +578,9 @@ class ScratchDatabaseTests(_LogBase):
     def setUp(self):
         super().setUp()
         self.index = ScratchIndex(self.db)
+        # As with NEST_ENV_GC_DAYS set: cache hits renew the use mark.
+        for backend in {id(b): b for b in (self.backend, self.admission.backend)}.values():
+            backend.config = dataclasses.replace(backend.config, environment_marks=True)
 
     def maintainer(self, **kw) -> ScratchMaintainer:
         return ScratchMaintainer(
