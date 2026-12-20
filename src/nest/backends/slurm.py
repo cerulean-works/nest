@@ -757,8 +757,9 @@ _APPTAINER_MISSING = re.compile(
 _USER_SIDE_BUILD_FAILURE = re.compile(r"^error: uv sync failed with exit status ", re.MULTILINE)
 
 APPTAINER_MISSING_EXIT = (4, 0)
-"""The `ExitCode` of a build whose script found no `apptainer` (`environment-smoke.sbatch`
-exits 4 before any of the build's own code runs)."""
+"""The `ExitCode` of a build whose script found no `apptainer`. `environment-smoke.sbatch`
+exits 4 only there, before any of the build's own code runs: once that check passed, an
+`EXIT` trap turns any later exit status 4 (a dependency, uv, the verify step) into 1."""
 
 OPERATOR_SIDE_BUILD_REASON = " (operator-side: no apptainer on the build node)"
 """Ends the message of an environment build failure the Controller attributed to the
@@ -3706,8 +3707,8 @@ class SlurmBackend:
         status the build script gives a node without `apptainer`
         ([`backends.slurm.APPTAINER_MISSING_EXIT`]), the excerpt shows that line, and no
         `uv sync` failed: the message gains [`backends.slurm.OPERATOR_SIDE_BUILD_REASON`] and
-        the excerpt the exclude suggestion. The script exits so before any of the build's own
-        code runs, so its output cannot make the exit status. Without accounting nothing is
+        the excerpt the exclude suggestion. Only that check exits 4, before any of the
+        build's own code runs, so the build cannot make the exit status. Without accounting nothing is
         attributed; [`backends.slurm.member_build_log`] still keeps the operator's lines
         from members.
         """
