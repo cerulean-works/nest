@@ -4399,6 +4399,9 @@ def _archive(
     and test deployments only: it is not a durable deployment archive. `s3`, the
     durable backend, needs no override (Commander decision on #452).
 
+    The sweep is refused unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE` is set, whatever
+    the backend, until its enablement gates are resolved (#453 review).
+
     Returns:
         `dict[str, Any]`: The `archive_*` and `retention_days` fields of
             [`config.ControllerConfig`].
@@ -4454,6 +4457,12 @@ def _archive(
         reader.fail(
             "NEST_ARCHIVE_SWEEP needs NEST_RETENTION_DAYS: how many days after an attempt "
             "ended and was archived its cluster copies are kept. There is no default"
+        )
+    if sweep and not reader.boolean("NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE"):
+        reader.fail(
+            "NEST_ARCHIVE_SWEEP deletes cluster files and is not yet safe to enable: its "
+            "enablement gates are open (see the run archive documentation). Only on a "
+            "development or test deployment, set NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=1"
         )
     return {
         "archive_backend": backend,

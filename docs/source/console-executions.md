@@ -446,6 +446,27 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   counts the bytes the recording sweep deleted. Once a run is swept, the archive
   holds its only copy: protect the bucket with versioning or Object Lock and no
   lifecycle expiration.
+- **The sweep is not yet safe to enable.** A Controller with
+  `NEST_ARCHIVE_SWEEP=true` refuses to start unless
+  `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` is set too, whatever the backend
+  (the backend's `NEST_ARCHIVE_ALLOW_UNSAFE` does not cover it). Set it only on
+  a development or test deployment until these enablement gates are resolved:
+  - *Concurrent append:* a process still writing to the file after its last
+    hash and before its bytes are destroyed loses what it wrote, which the
+    archive does not hold.
+  - *Name windows:* between the final check of the quarantined name and its
+    removal, and between the size check of an empty marked quarantine and its
+    removal in recovery, a file put under that name is removed unverified.
+  - *Late hard links:* a hard link made after the link-count check is emptied
+    with the checked file.
+  - *Fence and lock hardening:* `.nest-sweep.lock` and `.nest-sweep.fence`
+    live in the attempt's own, mutable directory.
+  - *flock site validation:* the work directory's file system must make
+    `flock` exclude across login nodes (Phase 0 site check).
+  - *Same-UID tampering* (the name windows and fence above, by a process
+    running as the HPC identity) is outside the trusted Mode A model and
+    becomes a blocking (P2) gate before any layout where the sweep runs as
+    a different UID from the jobs (Phase 7 per-user agents).
 - **Backend.** `s3` writes to an S3-compatible bucket (see
   [Configuration](configuration#controller)). Each object is checked against
   its size and sha256 before it is sent, sent with its sha256 checksum and

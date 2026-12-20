@@ -214,6 +214,7 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `batch` | `NEST_ARCHIVE_BATCH` | integer |
 | `allow_unsafe` | `NEST_ARCHIVE_ALLOW_UNSAFE` | boolean |
 | `sweep` | `NEST_ARCHIVE_SWEEP` | boolean |
+| `sweep_allow_unsafe` | `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE` | boolean |
 | `retention_days` | `NEST_RETENTION_DAYS` | integer |
 
 ### `[archive.s3]`

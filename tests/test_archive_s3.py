@@ -347,13 +347,32 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(load_controller_config(self.S3).archive_sweep)
         problems = self.problems({**self.S3, "NEST_ARCHIVE_SWEEP": "true"})
         self.assertIn("NEST_ARCHIVE_SWEEP needs NEST_RETENTION_DAYS", problems)
-        config = load_controller_config(
-            {**self.S3, "NEST_ARCHIVE_SWEEP": "true", "NEST_RETENTION_DAYS": "30"}
-        )
+        config = load_controller_config({**self.S3, **self.SWEEP, "NEST_RETENTION_DAYS": "30"})
         self.assertEqual((config.archive_sweep, config.retention_days), (True, 30))
         # Retention alone is accepted and has no effect without the sweep.
         alone = load_controller_config({**self.S3, "NEST_RETENTION_DAYS": "30"})
         self.assertEqual((alone.archive_sweep, alone.retention_days), (False, 30))
+
+    SWEEP: ClassVar[dict[str, str]] = {
+        "NEST_ARCHIVE_SWEEP": "true",
+        "NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE": "true",
+    }
+
+    def test_the_sweep_is_refused_without_its_own_unsafe_override(self):
+        enabled = {"NEST_ARCHIVE_SWEEP": "true", "NEST_RETENTION_DAYS": "30"}
+        for base in (self.S3, {**self.local(), "NEST_ARCHIVE_ALLOW_UNSAFE": "true"}):
+            with self.subTest(backend=base["NEST_ARCHIVE_BACKEND"]):
+                # The backend's override does not cover the sweep.
+                for override in ({}, {"NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE": "false"}):
+                    problems = self.problems({**base, **enabled, **override})
+                    self.assertIn("NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=1", problems)
+                config = load_controller_config(
+                    {**base, **enabled, "NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE": "true"}
+                )
+                self.assertTrue(config.archive_sweep)
+        # The override alone turns nothing on.
+        alone = load_controller_config({**self.S3, "NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE": "true"})
+        self.assertFalse(alone.archive_sweep)
 
     def test_invalid_retention_and_sweep_settings_are_refused(self):
         for settings, message in (
@@ -395,9 +414,7 @@ class SettingsTests(unittest.TestCase):
             assert archiver is not None
             self.assertIsInstance(archiver.store, S3ArchiveStore)
             self.assertIsNone(archiver.sweeper)
-            config = load_controller_config(
-                {**self.S3, "NEST_ARCHIVE_SWEEP": "true", "NEST_RETENTION_DAYS": "7"}
-            )
+            config = load_controller_config({**self.S3, **self.SWEEP, "NEST_RETENTION_DAYS": "7"})
             archiver = build_archive(config, mock.Mock(), admission)
             assert archiver is not None and archiver.sweeper is not None
             self.assertEqual(archiver.sweeper.retention, timedelta(days=7))

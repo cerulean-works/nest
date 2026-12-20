@@ -113,7 +113,10 @@
   files the archive holds whole, `NEST_RETENTION_DAYS` after the run ended and
   was archived, only once the archived bytes and the cluster file both match
   the recorded size and sha256; any mismatch keeps the run's remaining files
-  for good. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
+  for good. It is not yet safe to enable: a Controller with the sweep on
+  refuses to start unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development
+  and test only) until its enablement gates, listed in the run archive
+  documentation, are resolved. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
   sweep and has no effect without it. `NEST_SLURM_WORKDIR`
   (`NEST_PLATFORM_<ID>_WORKDIR`) is now checked at startup for the characters an
   `sbatch --output` path allows. Database migration `0048_run_archive_sweep`
