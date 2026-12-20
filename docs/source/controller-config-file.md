@@ -194,6 +194,16 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `submission_reconcile` | `NEST_SUBMISSION_RECONCILE` | boolean |
 | `admission_abandon_after` | `NEST_ADMISSION_ABANDON_AFTER` | number |
 
+### `[archive]`
+
+| Key | Variable | Type |
+| --- | --- | --- |
+| `backend` | `NEST_ARCHIVE_BACKEND` | string |
+| `local_dir` | `NEST_ARCHIVE_LOCAL_DIR` | string |
+| `interval` | `NEST_ARCHIVE_INTERVAL` | number |
+| `batch` | `NEST_ARCHIVE_BATCH` | integer |
+| `allow_unsafe` | `NEST_ARCHIVE_ALLOW_UNSAFE` | boolean |
+
 ### `[tls]`
 
 | Key | Variable | Type |

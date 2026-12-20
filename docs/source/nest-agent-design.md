@@ -1,7 +1,9 @@
 # Design: Nest Agent, run archive and Platform onboarding
 
 > [!WARNING]
-> **Design proposal; nothing on this page is implemented.** It covers
+> **Design proposal.** Only Phase 1 (archive foundation, with the local backend
+> only) is implemented; see [Run archive](console-executions#for-operators-run-archive).
+> Nothing else on this page is. It covers
 > [#431](https://github.com/cerulean-works/nest/issues/431) (Nest Agent replaces
 > Mode A), [#392](https://github.com/cerulean-works/nest/issues/392) (permanent run
 > archive, cluster as scratch), Phase 3 of
