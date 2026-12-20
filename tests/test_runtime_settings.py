@@ -750,7 +750,7 @@ class GuardTests(PostgresTestCase):
                 "DELETE FROM controller_requirements WHERE requirement = 'config_db_settings'"
             ),
         )
-        self.assertIsInstance(failure, psycopg.errors.IntegrityConstraintViolation)
+        self.assertIsInstance(failure, psycopg.errors.ForeignKeyViolation)
         self.assert_guarded()
 
     def test_an_insert_waits_for_a_concurrent_removal(self):
