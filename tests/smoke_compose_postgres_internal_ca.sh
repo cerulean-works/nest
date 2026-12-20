@@ -2,7 +2,11 @@
 # The local-db PostgreSQL's internal CA (#432, docs/source/database-tls.md), with the
 # real postgres image, the postgres-tls service, migrate and the Controller:
 #
-#   1. a fresh deployment with no TLS setting comes up with verify-full TLS:
+#   0. upgrade: a cluster that the previous revision's postgres service initialized
+#      (same image, volume, target and settings, no TLS) is reused as is by this
+#      revision: same data volume, same system identifier, its record intact, and
+#      no initdb;
+#   1. that deployment, with no TLS setting, comes up with verify-full TLS:
 #      NEST_DATABASE_TLS_REQUIRED=true is satisfied by the internal CA alone, the
 #      server key is 0600 postgres with no warning, the CA key is in a volume only
 #      postgres-tls mounts, and plaintext TCP is refused;
@@ -30,6 +34,7 @@ lifetime=120 # seconds: reissued after 80, looked at every 10
 cleanup() {
     status=$?
     [ ! -f "$fixture/probe.pid" ] || kill "$(cat "$fixture/probe.pid")" 2>/dev/null || true
+    docker rm -f "$COMPOSE_PROJECT_NAME-previous" >/dev/null 2>&1 || true
     if [ "$status" -ne 0 ]; then
         "${compose[@]}" logs --no-color --tail 80 postgres-tls postgres controller migrate 2>/dev/null || true
     fi
@@ -107,9 +112,46 @@ postgres_state() {
         "$("${compose[@]}" ps --quiet postgres)"
 }
 
-# --- 1. A fresh deployment, no TLS setting -----------------------------------------
+# --- 0. An existing cluster from the previous revision -------------------------------
+# The previous revision's postgres service: the same image, settings and volume (with
+# Compose's labels, as Compose created it), its own entrypoint and no TLS.
 "${compose[@]}" config --quiet
+image=$("${compose[@]}" config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["services"]["postgres"]["image"])')
+volume=${COMPOSE_PROJECT_NAME}_postgres-data
+docker volume create --label "com.docker.compose.project=$COMPOSE_PROJECT_NAME" \
+    --label com.docker.compose.volume=postgres-data "$volume" >/dev/null
+printf '%s' "$password" >"$fixture/pgpass"
+chmod 644 "$fixture/pgpass"
+docker run -d --name "$COMPOSE_PROJECT_NAME-previous" -v "$volume:/var/lib/postgresql/data" \
+    -v "$fixture/pgpass:/run/secrets/nest_database_password:ro" \
+    -e POSTGRES_DB=nest -e POSTGRES_USER=nest \
+    -e POSTGRES_PASSWORD_FILE=/run/secrets/nest_database_password \
+    -e POSTGRES_INITDB_ARGS='--encoding=UTF8 --locale=C.UTF-8 --auth-host=scram-sha-256' \
+    "$image" >/dev/null
+previous_sql() { docker exec "$COMPOSE_PROJECT_NAME-previous" psql -U nest -d nest -tAc "$1"; }
+for _ in $(seq 60); do
+    previous_sql 'SELECT 1' >/dev/null 2>&1 && docker logs "$COMPOSE_PROJECT_NAME-previous" 2>&1 \
+        | grep -q 'PostgreSQL init process complete' && break
+    sleep 1
+done
+previous_sql "CREATE TABLE upgrade_marker (id text PRIMARY KEY); INSERT INTO upgrade_marker VALUES ('kept')" >/dev/null
+system_id=$(previous_sql 'SELECT system_identifier FROM pg_control_system()')
+volume_created=$(docker volume inspect --format '{{.CreatedAt}}' "$volume")
+docker stop --time 30 "$COMPOSE_PROJECT_NAME-previous" >/dev/null
+docker rm "$COMPOSE_PROJECT_NAME-previous" >/dev/null
+
+# --- 1. This revision on that cluster, no TLS setting --------------------------------
 "${compose[@]}" up -d --pull missing --no-deps --wait --wait-timeout 180 postgres-tls postgres
+test "$(psql_local 'SELECT system_identifier FROM pg_control_system()')" = "$system_id" \
+    || fail "the upgrade re-initialized the cluster"
+test "$(psql_local "SELECT id FROM upgrade_marker")" = kept || fail "the upgrade lost the existing record"
+log_has postgres 'PostgreSQL init process complete' && fail "initdb ran on an existing cluster"
+log_has postgres 'Skipping initialization' || fail "the image did not reuse the existing data directory"
+test "$(docker volume inspect --format '{{.CreatedAt}}' "$volume")" = "$volume_created" \
+    || fail "the data volume was replaced"
+test "$(docker volume ls --quiet --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | grep -c data)" = 1 \
+    || fail "a second data volume appeared: $(docker volume ls --quiet --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
+echo "PASS: upgrade reuses the existing cluster: same volume and system identifier, no initdb"
 migrate
 "${compose[@]}" up -d --no-build --pull never --no-deps --wait --wait-timeout 90 controller
 

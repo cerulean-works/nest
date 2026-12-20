@@ -400,7 +400,21 @@ def check_local_db_tls_configs():
         )
     postgres = local_db["services"]["postgres"]
     data, internal = postgres["volumes"]
-    assert data["source"] == "postgres-data", "the data volume"
+    # #432: the internal CA changes only the container; the existing cluster's volume,
+    # mount point and initialization settings stay exactly as before.
+    assert (data["type"], data["source"], data["target"]) == (
+        "volume",
+        "postgres-data",
+        "/var/lib/postgresql/data",
+    ), "the data volume"
+    assert postgres["image"] == "postgres:17.12-bookworm"
+    assert postgres["environment"] == {
+        "POSTGRES_DB": "nest",
+        "POSTGRES_USER": "nest",
+        "POSTGRES_PASSWORD_FILE": "/run/secrets/nest_database_password",
+        "POSTGRES_INITDB_ARGS": "--encoding=UTF8 --locale=C.UTF-8 --auth-host=scram-sha-256",
+    }
+    assert local_db["volumes"]["postgres-data"]["name"] == local_db["name"] + "_postgres-data"
     assert (internal["source"], internal["read_only"]) == ("postgres-tls", True)
     labels = postgres["labels"]
     assert labels["works.cerulean.nest.postgres-tls-cert"] == "none", "renewal recreates"
