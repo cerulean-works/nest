@@ -108,7 +108,7 @@ class _LogBase(_DetachedBase):
         return status.execution_id, seen.slurm_job_id
 
     def log_path(self, job_id) -> Path:
-        return self.hpc.base / f"worker-{job_id}.out"
+        return self.hpc.log_file(job_id)
 
     def audited_reads(self, outcome="succeeded"):
         return self.sql(
@@ -334,8 +334,10 @@ class LogTests(_LogBase):
         output, worker = [call["argv"][-1] for call in self.reads()]
         self.assertIn(f"cd -P -- {self.backend.config.work_root} ", output)
         self.assertIn(f'p="$r/{execution_id}/attempts/1/user.out"', output)
-        self.assertIn(f"cd -P -- {self.hpc.base} ", worker)
-        self.assertIn(f'p="$r/worker-{done.slurm_job_id}.out"', worker)
+        # The worker log is in the attempt's own directory too (#431), never one
+        # named by its Slurm job ID alone.
+        self.assertIn(f"cd -P -- {self.backend.config.work_root} ", worker)
+        self.assertIn(f'p="$r/{execution_id}/attempts/1/worker-{done.slurm_job_id}.out"', worker)
         for command in (output, worker):
             self.assertIn("head -c 7", command)
         # The request can only name an execution ID, and only a well-formed one.

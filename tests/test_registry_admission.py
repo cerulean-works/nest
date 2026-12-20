@@ -632,11 +632,19 @@ class ApplicationOutcomeTests(_Base):
             {"nest_outcome": 1, "status": "returned"},
         )
         # Published atomically: no partial file is left beside the result. A
-        # single-process call records its skipped interconnect preflight.
+        # single-process call records its skipped interconnect preflight, and the
+        # worker's Slurm log is written there too (#431).
         names = {p.name for p in self.attempt_dir(attempt["execution_id"]).iterdir()}
         self.assertEqual(
             names - {".nest-bootstrap"},
-            {"input.pkl", "outcome.json", "output.pkl", "interconnect.json", "user.out"},
+            {
+                "input.pkl",
+                "outcome.json",
+                "output.pkl",
+                "interconnect.json",
+                "user.out",
+                f"worker-{attempt['slurm_job_id']}.out",
+            },
         )
 
     def test_application_failure_may_be_retried_under_the_same_key(self):

@@ -15,8 +15,12 @@ Every time is the database's own clock, so replicas agree on what is due.
 A claim is fenced: it gives its rows a new lease token, and every write for a row
 (an excerpt, an object, a stream, renewing the lease, marking it archived,
 retrying or refusing it) goes ahead only while the row is still pending under
-that token, holding the row against a new claim until it commits. An archiver
-whose lease ran out and was claimed again by another writes nothing more
+that token and its lease has not run out, holding the row against a new claim
+until it commits. The row is locked first, and only then are its token, status and
+expiry checked, against the database's wall clock at that moment
+(`clock_timestamp()`, not the transaction's start), so a write that waited for the
+lock past the lease's end is refused. An archiver whose lease ran out writes nothing more, whether
+or not another has claimed the row since
 ([`db.archive.LeaseLost`]). A write that meets a row recorded already with other
 metadata is refused ([`db.archive.ArchiveConflict`]) instead of silently kept.
 """
@@ -28,6 +32,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
+from ..outcome import WORKER_PROTOCOL
 from ._transaction import transaction
 from .accounting import _CONTROLLER_OPERABLE
 from .executions import FINAL_ATTEMPT_STATUSES
@@ -87,15 +92,8 @@ class ArchiveJob:
         lease_token (`UUID | None`): The claim's token, which every write for the
             row must carry.
         created_at (`datetime | None`): When the attempt was made.
-        worker_from (`datetime | None`): When its worker's sbatch began (or its
-            first sbatch, or its creation, when that was not recorded).
-        finished_at (`datetime | None`): When it ended (or was last updated).
-        build_from (`datetime | None`), build_until (`datetime | None`): When its
-            build job was queued and ended.
-        job_shared (`bool`): Another attempt of the Platform has its Slurm job
-            ID, so a file named by that ID cannot be told apart.
-        build_shared (`bool`): A build of another environment on the Platform has
-            its build job's ID.
+        worker_log_in_attempt (`bool`), build_log_in_attempt (`bool`): Whether its
+            worker and build jobs wrote their logs into its own directory (0047).
     """
 
     attempt_id: int
@@ -113,16 +111,25 @@ class ArchiveJob:
     tries: int
     lease_token: UUID | None = None
     created_at: datetime | None = None
-    worker_from: datetime | None = None
-    finished_at: datetime | None = None
-    build_from: datetime | None = None
-    build_until: datetime | None = None
-    job_shared: bool = False
-    build_shared: bool = False
+    worker_log_in_attempt: bool = False
+    build_log_in_attempt: bool = False
 
     @property
     def distributed(self) -> bool:
         return bool(self.nodes)
+
+    @property
+    def worker_log_owner(self) -> tuple[str, int | None] | None:
+        """Where its worker log is, as [`db.Attempt.worker_log_owner`]."""
+        if not self.worker_log_in_attempt:
+            return None
+        own = self.worker_protocol is not None and self.worker_protocol >= WORKER_PROTOCOL
+        return self.execution_id, self.attempt_number if own else None
+
+    @property
+    def build_log_owner(self) -> tuple[str, int] | None:
+        """Where its build log is, as [`db.Attempt.build_log_owner`]."""
+        return (self.execution_id, self.attempt_number) if self.build_log_in_attempt else None
 
 
 @dataclass(frozen=True)
@@ -224,16 +231,7 @@ class ArchiveIndex:
                 "a.platform_id, a.slurm_job_id, a.status, a.error_kind, a.worker_protocol, "
                 "e.requested_options -> 'nodes' AS nodes, "
                 "b.slurm_job_id AS build_job_id, b.environment_id, j.tries, "
-                "a.created_at, "
-                "COALESCE(a.worker_sbatch_at, a.sbatch_started_at, a.created_at) AS worker_from, "
-                "COALESCE(a.finished_at, a.updated_at) AS finished_at, "
-                "b.queued_at AS build_from, COALESCE(b.finished_at, b.updated_at) AS build_until, "
-                "EXISTS (SELECT 1 FROM execution_attempts o WHERE o.platform_id = a.platform_id "
-                "AND o.slurm_job_id = a.slurm_job_id AND o.id <> a.id) AS job_shared, "
-                "(b.slurm_job_id IS NOT NULL AND EXISTS (SELECT 1 FROM attempt_environment_builds "
-                "ob JOIN execution_attempts oa ON oa.id = ob.attempt_id "
-                "WHERE oa.platform_id = a.platform_id AND ob.slurm_job_id = b.slurm_job_id "
-                "AND ob.environment_id <> b.environment_id)) AS build_shared "
+                "a.created_at, a.worker_log_in_attempt, a.build_log_in_attempt "
                 "FROM run_archive_jobs j "
                 "JOIN execution_attempts a ON a.id = j.attempt_id "
                 "JOIN executions e ON e.execution_id = a.execution_id "
@@ -255,42 +253,65 @@ class ArchiveIndex:
         return [ArchiveJob(**row, lease_token=token) for row in rows]
 
     @staticmethod
-    def _fence(cursor, attempt_id: int, token: UUID | None) -> None:
+    def _held(cursor, attempt_id: int, token: UUID | None, *, exclusive: bool = False) -> bool:
         """
-        Holds a row this archiver still claims until the transaction ends (a new
-        claim skips it meanwhile), or raises [`db.archive.LeaseLost`].
+        Locks a row until the transaction ends (a new claim skips it meanwhile),
+        then tells whether this archiver still claims it: pending, under `token`,
+        and its lease not run out by the database's wall clock now.
+
+        The lock comes first and the check after it, in a statement of its own
+        that reads the latest committed row: a predicate evaluated before a lock
+        wait, or against the transaction's start time, could pass a lease that
+        ran out while the row was locked.
         """
+        cursor.execute(
+            "SELECT 1 FROM run_archive_jobs WHERE attempt_id = %s "
+            + ("FOR UPDATE" if exclusive else "FOR SHARE"),
+            (attempt_id,),
+        )
         row = cursor.execute(
             "SELECT 1 FROM run_archive_jobs WHERE attempt_id = %s AND status = 'pending' "
-            "AND lease_token = %s FOR SHARE",
+            "AND lease_token = %s AND next_attempt_at > clock_timestamp()",
             (attempt_id, token),
         ).fetchone()
-        if row is None:
+        return row is not None
+
+    @classmethod
+    def _fence(cls, cursor, attempt_id: int, token: UUID | None) -> None:
+        """
+        Holds a row this archiver still claims until the transaction ends, or
+        raises [`db.archive.LeaseLost`] (see `_held`).
+        """
+        if not cls._held(cursor, attempt_id, token):
             raise LeaseLost(f"The archive lease on attempt {attempt_id} ended")
 
     def renew(self, attempt_id: int, token: UUID | None, lease: timedelta) -> None:
         """Extends a claimed row's lease, or raises [`db.archive.LeaseLost`]."""
         with transaction(self.database, None, "renew a run archive lease") as cursor:
-            row = cursor.execute(
-                "UPDATE run_archive_jobs SET next_attempt_at = now() + %s, updated_at = now() "
-                "WHERE attempt_id = %s AND status = 'pending' AND lease_token = %s "
-                "RETURNING attempt_id",
-                (lease, attempt_id, token),
-            ).fetchone()
-        if row is None:
+            row = (
+                self._held(cursor, attempt_id, token, exclusive=True)
+                and cursor.execute(
+                    "UPDATE run_archive_jobs SET next_attempt_at = clock_timestamp() + %s, "
+                    "updated_at = now() WHERE attempt_id = %s RETURNING attempt_id",
+                    (lease, attempt_id),
+                ).fetchone()
+            )
+        if not row:
             raise LeaseLost(f"The archive lease on attempt {attempt_id} ended")
 
     def archived(self, attempt_id: int, token: UUID | None) -> bool:
         """Marks a row this archiver claims `archived`; returns whether it still did."""
         with transaction(self.database, None, "mark a run archived") as cursor:
-            row = cursor.execute(
-                "UPDATE run_archive_jobs SET status = 'archived', archived_at = now(), "
-                "updated_at = now(), last_error = NULL, lease_token = NULL "
-                "WHERE attempt_id = %s AND status = 'pending' AND lease_token = %s "
-                "RETURNING attempt_id",
-                (attempt_id, token),
-            ).fetchone()
-        return row is not None
+            row = (
+                self._held(cursor, attempt_id, token, exclusive=True)
+                and cursor.execute(
+                    "UPDATE run_archive_jobs SET status = 'archived', archived_at = now(), "
+                    "updated_at = now(), last_error = NULL, lease_token = NULL "
+                    "WHERE attempt_id = %s RETURNING attempt_id",
+                    (attempt_id,),
+                ).fetchone()
+            )
+        return bool(row)
 
     def refuse(self, attempt_id: int, token: UUID | None, error: str) -> bool:
         """
@@ -299,14 +320,16 @@ class ArchiveIndex:
         returns whether it still claimed it.
         """
         with transaction(self.database, None, "refuse a run archive job") as cursor:
-            row = cursor.execute(
-                "UPDATE run_archive_jobs SET status = 'failed', tries = tries + 1, "
-                "last_error = %s, updated_at = now(), lease_token = NULL "
-                "WHERE attempt_id = %s AND status = 'pending' AND lease_token = %s "
-                "RETURNING attempt_id",
-                (error[:_MAX_ERROR], attempt_id, token),
-            ).fetchone()
-        return row is not None
+            row = (
+                self._held(cursor, attempt_id, token, exclusive=True)
+                and cursor.execute(
+                    "UPDATE run_archive_jobs SET status = 'failed', tries = tries + 1, "
+                    "last_error = %s, updated_at = now(), lease_token = NULL "
+                    "WHERE attempt_id = %s RETURNING attempt_id",
+                    (error[:_MAX_ERROR], attempt_id),
+                ).fetchone()
+            )
+        return bool(row)
 
     def retry(
         self,
@@ -328,14 +351,15 @@ class ArchiveIndex:
                 longer claimed it.
         """
         with transaction(self.database, None, "retry a run archive job") as cursor:
+            if not self._held(cursor, attempt_id, token, exclusive=True):
+                return None
             row = cursor.execute(
                 "UPDATE run_archive_jobs SET tries = tries + 1, last_error = %(error)s, "
                 "updated_at = now(), lease_token = NULL, "
                 "status = CASE WHEN tries + 1 >= %(max)s THEN 'failed' ELSE 'pending' END, "
                 "next_attempt_at = now() + LEAST(%(backoff)s * power(2, LEAST(tries, "
                 "%(doublings)s)), %(cap)s) "
-                "WHERE attempt_id = %(attempt)s AND status = 'pending' "
-                "AND lease_token = %(token)s RETURNING status",
+                "WHERE attempt_id = %(attempt)s RETURNING status",
                 {
                     "error": error[:_MAX_ERROR],
                     "max": max_tries,
@@ -343,7 +367,6 @@ class ArchiveIndex:
                     "doublings": _MAX_BACKOFF_DOUBLINGS,
                     "cap": max_backoff,
                     "attempt": attempt_id,
-                    "token": token,
                 },
             ).fetchone()
         return row["status"] if row else None

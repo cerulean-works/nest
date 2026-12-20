@@ -11,8 +11,7 @@ import io
 import os
 import tempfile
 import unittest
-from datetime import UTC, datetime, timedelta
-from typing import IO, ClassVar, cast
+from typing import IO, Any, ClassVar, cast
 from unittest import mock
 from uuid import uuid4
 
@@ -39,6 +38,7 @@ from nest.db.archive import (
     LogExcerpt,
 )
 from nest.db.connection import DatabaseError
+from nest.outcome import WORKER_PROTOCOL
 
 
 def sha(data: bytes) -> str:
@@ -263,15 +263,22 @@ class ArchivedFilesTests(unittest.TestCase):
 class _Cluster:
     """A file read in bounded windows, as the backend reads one over SSH."""
 
-    def __init__(self, data: bytes | None):
+    def __init__(self, data: bytes | None, identity: str | None = "1:2@t0@t0"):
         self.data = data
+        self.identity = identity
         self.reads: list[tuple[int, int]] = []
 
     def read(self, offset: int, limit: int) -> LogWindow | None:
         self.reads.append((offset, limit))
         if self.data is None:
             return None
-        return LogWindow(self.data[offset : offset + limit], offset, len(self.data))
+        return LogWindow(
+            self.data[offset : offset + limit],
+            offset,
+            len(self.data),
+            identity=self.identity,
+            age=None if self.identity is None else 60,
+        )
 
 
 def archiver(cap: int = 4 * EXCERPT_BYTES) -> RunArchiver:
@@ -354,6 +361,57 @@ class CaptureTests(unittest.TestCase):
 
         with self.assertRaises(ArchiveError):
             archiver(1024 * 1024)._capture(growing, 1024 * 1024)
+
+    def rewritten_after(self, reads: int) -> _Cluster:
+        """A file rewritten in place at the same size after `reads` reads."""
+        cluster = _Cluster(os.urandom(200 * 1024))
+        original = cluster.read
+
+        def read(offset, limit):
+            window = original(offset, limit)
+            if len(cluster.reads) == reads:
+                cluster.data, cluster.identity = os.urandom(200 * 1024), "1:2@t1@t1"
+            return window
+
+        cluster.read = read
+        return cluster
+
+    def test_a_same_size_rewrite_while_read_is_refused(self):
+        cluster = self.rewritten_after(1)  # Between the first and second window.
+        with self.assertRaises(ArchiveError):
+            archiver(1024 * 1024)._capture(cluster.read, 1024 * 1024)
+
+    def test_a_rewrite_during_the_last_window_is_refused(self):
+        windows = -(-200 * 1024 // (64 * 1024))  # The closing read comes after these.
+        cluster = self.rewritten_after(windows)
+        with self.assertRaises(ArchiveError):
+            archiver(1024 * 1024)._capture(cluster.read, 1024 * 1024)
+        self.assertEqual(len(cluster.reads), windows + 1)
+
+    def test_a_file_the_login_node_cannot_identify_is_refused(self):
+        with self.assertRaises(ArchiveError):
+            archiver()._capture(_Cluster(b"data", identity=None).read, 4 * EXCERPT_BYTES)
+
+    def test_the_identity_holds_nanoseconds_so_a_same_second_rewrite_shows(self):
+        import subprocess
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        path = os.path.join(root, "worker-1.out")
+        with open(path, "wb") as f:
+            f.write(b"first line\n")
+        backend = object.__new__(SlurmBackend)
+        backend._ssh_bounded = lambda command, limit: subprocess.run(
+            ["sh", "-c", command], capture_output=True, check=False
+        ).stdout[:limit]
+        before = backend._read_window(root, "worker-1.out", offset=0, limit=100, job_id=None)
+        with open(path, "r+b") as f:  # Same inode, same size, within the second.
+            f.write(b"FIRST")
+        after = backend._read_window(root, "worker-1.out", offset=0, limit=100, job_id=None)
+        assert before is not None and after is not None
+        self.assertEqual((before.size, after.size), (11, 11))
+        self.assertIsNotNone(before.identity)
+        self.assertNotEqual(before.identity, after.identity)
 
 
 class _Index:
@@ -531,25 +589,89 @@ class BatchTests(unittest.TestCase):
         index.refuse.assert_called_once_with(2, None, "provenance_mismatch")
 
 
-class ProvenanceTests(unittest.TestCase):
-    def test_a_log_named_by_a_job_id_must_be_written_in_its_jobs_time(self):
-        runner = archiver()
-        now = datetime.now(UTC)
-        since, until = now - timedelta(hours=2), now - timedelta(minutes=30)
+class AttemptLogPathTests(unittest.TestCase):
+    def job(self, protocol=WORKER_PROTOCOL, **flags) -> ArchiveJob:
+        return ArchiveJob(
+            1,
+            "e" * 32,
+            3,
+            uuid4(),
+            uuid4(),
+            9,
+            "succeeded",
+            None,
+            protocol,
+            None,
+            5,
+            "a" * 64,
+            0,
+            **flags,
+        )
 
-        def written(seconds_ago, shared=False, age=True):
-            captured = archive._Captured(1, [], None, None, seconds_ago if age else None)
-            return runner._provenance_matches(captured, (since, until, shared))
+    def test_only_a_log_in_the_attempts_own_directory_is_its_own(self):
+        legacy = self.job()
+        self.assertIsNone(legacy.worker_log_owner)
+        self.assertIsNone(legacy.build_log_owner)
+        own = self.job(worker_log_in_attempt=True, build_log_in_attempt=True)
+        self.assertEqual(own.worker_log_owner, ("e" * 32, 3))
+        self.assertEqual(own.build_log_owner, ("e" * 32, 3))
+        # A legacy worker's attempt shares its execution's directory.
+        self.assertEqual(self.job(1, worker_log_in_attempt=True).worker_log_owner, ("e" * 32, None))
 
-        self.assertTrue(written(3600))  # During the job.
-        self.assertTrue(written(60))  # Within the grace after it ended.
-        self.assertFalse(written(10 * 3600))  # Before it was submitted: an older job's.
-        self.assertFalse(written(3600, shared=True))  # Another attempt has the same ID.
-        self.assertFalse(written(0, age=False))  # Unknown: refused.
-        late = archive._Captured(1, [], None, None, 60)
-        self.assertFalse(
-            runner._provenance_matches(late, (since, now - timedelta(hours=3), False))
-        )  # Written long after the job ended: a later job's.
+    def backend(self) -> SlurmBackend:
+        backend = object.__new__(SlurmBackend)
+        backend.config = mock.Mock(worker_workdir="/nest", work_root="/nest/jobs")
+        return backend
+
+    def test_the_path_comes_from_validated_ids_only(self):
+        backend = self.backend()
+        self.assertEqual(
+            backend.log_path(7, in_attempt=("e" * 32, 3)),
+            ("/nest/jobs", f"{'e' * 32}/attempts/3/worker-7.out"),
+        )
+        self.assertEqual(
+            backend.log_path(7, job="environment", in_attempt=("e" * 32, 3)),
+            ("/nest/jobs", f"{'e' * 32}/attempts/3/env-7.out"),
+        )
+        self.assertEqual(backend.log_path(7, in_attempt=None), ("/nest", "worker-7.out"))
+        for bad in (("../x", 1), ("e" * 32, 0), ("e" * 32, "1")):
+            with self.assertRaises(ValueError):
+                backend.log_path(7, in_attempt=cast(Any, bad))
+        for job_id in (0, "7", True):
+            with self.assertRaises(ValueError):
+                backend.log_path(cast(Any, job_id), in_attempt=None)
+
+    def test_a_legacy_log_is_refused_unread_whether_or_not_it_exists(self):
+        for data in (b"someone else's log\n", None):
+            with self.subTest(exists=data is not None):
+                index = mock.Mock()
+                runner = RunArchiver(
+                    index,
+                    mock.Mock(),
+                    mock.Mock(MAX_LOG_BYTES=1024 * 1024),
+                    uuid4(),
+                    interval=1,
+                    batch=1,
+                )
+                cluster = _Cluster(data)
+                refused: list[str] = []
+                found = runner._archive_stream(
+                    self.job(),
+                    "worker",
+                    None,
+                    "k",
+                    cluster.read,
+                    provenance=False,
+                    refused=refused,
+                )
+                self.assertFalse(found)
+                self.assertEqual(cluster.reads, [])  # Never read at all.
+                self.assertEqual(refused, ["worker"])
+                index.record_excerpt.assert_not_called()
+                index.record_object.assert_not_called()
+                self.assertEqual(
+                    index.record_stream.call_args.kwargs["reason"], "provenance_mismatch"
+                )
 
 
 class SettingsTests(unittest.TestCase):
@@ -607,12 +729,13 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((archiver.batch, archiver.max_stream_bytes), (7, MAX_STREAM_BYTES))
         self.assertEqual(MAX_STREAM_BYTES, 256 * 1024 * 1024)
 
-    def test_an_archive_is_refused_until_phase_2_unless_explicitly_allowed(self):
+    def test_an_archive_is_refused_without_the_unsafe_override(self):
         directory = tempfile.mkdtemp()
         self.addCleanup(os.rmdir, directory)
         local = {**self.BASE, "NEST_ARCHIVE_BACKEND": "local", "NEST_ARCHIVE_LOCAL_DIR": directory}
+        # The #431 Phase 2 gates are in, but `local` still needs the override.
         problems = self.problems(local)
-        self.assertIn("not safe to enable yet", problems)
+        self.assertIn("not safe to enable on a deployment yet", problems)
         self.assertIn("NEST_ARCHIVE_ALLOW_UNSAFE=1", problems)
         allowed = load_controller_config({**local, "NEST_ARCHIVE_ALLOW_UNSAFE": "1"})
         self.assertEqual(allowed.archive_backend, "local")

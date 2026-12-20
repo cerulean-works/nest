@@ -150,6 +150,11 @@ def test_allocation_takes_the_platform_values_and_explicit_overrides():
 
 def _sbatch_args(shape: JobShapePolicy, compute_network: str = "full", **kwargs) -> list[str]:
     """The `sbatch` command line `build_environment` sends, via a fake transport."""
+    return _build_command(shape, compute_network, **kwargs).split(" && ")[-1].split()
+
+
+def _build_command(shape: JobShapePolicy, compute_network: str = "full", **kwargs) -> str:
+    """The whole remote command `build_environment` sends, via a fake transport."""
     backend = SlurmBackend(
         SlurmConfig(
             ssh_host="hpc",
@@ -157,6 +162,7 @@ def _sbatch_args(shape: JobShapePolicy, compute_network: str = "full", **kwargs)
             partition="h200_256gpu",
             time="00:05:00",
             worker_workdir=WORKDIR,
+            work_root=f"{WORKDIR}/jobs",
             shape=shape,
             compute_network=compute_network,
         )
@@ -169,8 +175,18 @@ def _sbatch_args(shape: JobShapePolicy, compute_network: str = "full", **kwargs)
         job_id = backend.build_environment(f"{WORKDIR}/environments/{ENV_ID}", **kwargs)
     assert job_id == 12345
     [call] = run.call_args_list
-    command = call.args[0]
-    return command.split(" && ")[-1].split()
+    return call.args[0]
+
+
+def test_a_build_for_an_attempt_writes_its_log_into_the_attempts_own_directory():
+    execution_id = "b" * 32
+    command = _build_command(JobShapePolicy(), log_in_attempt=(execution_id, 2))
+    directory = f"{WORKDIR}/jobs/{execution_id}/attempts/2"
+    # Made before sbatch, in the same shell: if that fails, nothing is submitted.
+    assert f"mkdir -p -- {directory} && echo nest-sbatch-started && sbatch " in command
+    assert f"--output={directory}/env-%j.out" in command.split()
+    # Without an attempt, the script's own #SBATCH --output applies, as before.
+    assert "--output" not in _build_command(JobShapePolicy())
 
 
 def test_default_build_sbatch_has_no_gpu_flag():

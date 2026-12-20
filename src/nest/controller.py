@@ -920,7 +920,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         def before(step: str, worker: bool = False):
             def hook() -> None:
                 check(step)
-                admission_service.fence(admission, step, worker=worker)
+                # Both sbatch calls below write their log into the attempt's own
+                # directory, which the fence records (#431).
+                admission_service.fence(admission, step, worker=worker, log_in_attempt=True)
 
             return hook
 
@@ -964,6 +966,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     # build and the worker do there, not the login node's, where the
                     # inventory verifies it for this partition and its build's.
                     architecture=architecture,
+                    # Its log goes into the attempt's own directory, never one named
+                    # by a Slurm job ID alone that Slurm may hand out again.
+                    log_in_attempt=(admission.execution_id, admission.attempt.attempt_number),
                 )
             except (InfrastructureError, RuntimeError, ValueError) as exc:
                 if build.may_be_running and not isinstance(exc, SlurmJobError):
@@ -1001,6 +1006,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             before_submit=before("the worker's sbatch", worker=True),
             # Its own directory: a retry under the same key never touches it.
             attempt=(admission.attempt.attempt_number if protocol >= WORKER_PROTOCOL else None),
+            # The worker's log goes there too (see `before`).
+            log_in_attempt=True,
             nodes=request.nodes,
             worker_protocol=protocol,
             source=_staged_source(request),
@@ -3203,7 +3210,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             )
         try:
             if stream == "worker":
-                window = admission.backend.read_log_window(job_id, offset=offset, limit=limit)
+                window = admission.backend.read_log_window(
+                    job_id, offset=offset, limit=limit, in_attempt=attempt.worker_log_owner
+                )
             else:
                 window = admission.backend.read_output_window(
                     execution_id,

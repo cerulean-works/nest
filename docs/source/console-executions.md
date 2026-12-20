@@ -317,8 +317,13 @@ Console and `GetExecution` never include it.
 Nest keeps no copy of a log. The Console reads the function's output where the
 worker wrote it, `<NEST_SLURM_WORKDIR>/jobs/<execution ID>/attempts/<attempt>/user.out`
 (per rank `ranks/<rank>/user.out`), and the worker log where the worker script
-wrote it, `<NEST_SLURM_WORKDIR>/worker-<job ID>.out`, through the Controller's
-own SSH channel. It uses one bounded `wc`/`tail` per
+wrote it, through the Controller's own SSH channel. A run submitted by this
+release writes its worker log into its attempt's own directory,
+`<NEST_SLURM_WORKDIR>/jobs/<execution ID>/attempts/<attempt>/worker-<job ID>.out`,
+and its environment build log beside it as `env-<job ID>.out`. A run submitted
+before migration 0047 keeps them at `<NEST_SLURM_WORKDIR>/worker-<job ID>.out`
+and `env-<job ID>.out`, where the worker script names them by Slurm job ID
+alone. It uses one bounded `wc`/`tail` per
 read, with the transport's timeout. Both paths come from the recorded execution,
 attempt and Slurm job IDs; nothing in the request names them.
 
@@ -329,19 +334,25 @@ until something else removes it: an operator's cleanup, or the HPC site's purge
 policy for the work directory's file system. After that, the run's page shows
 "The Slurm job left no log file" and keeps every other recorded detail of the run.
 The registry records stay until the operator removes them. To keep logs for a
-fixed time, run your own cleanup of `worker-*.out` files older than that time.
-Environment build logs (`env-*.out`) follow the same rules. A Controller with
+fixed time, run your own cleanup of `worker-*.out` files older than that time,
+in the work directory and in each attempt's directory. Environment build logs
+(`env-*.out`) follow the same rules. A Controller with
 a [run archive](#for-operators-run-archive) still shows the log once the file
 is gone.
 
 ## For operators: run archive
 
 > [!WARNING]
-> Do not enable the run archive on a deployment until #431 Phase 2 items (lease
-> expiry, file identity, attempt provenance) are merged. Until then the
-> Controller refuses to start with `NEST_ARCHIVE_BACKEND` set unless
-> `NEST_ARCHIVE_ALLOW_UNSAFE=1`, which is for development and test deployments
-> only.
+> Do not enable the run archive on a deployment yet. The #431 Phase 2 gates are
+> in this release (every fenced write checks that its lease has not run out, a
+> file is identified to the nanosecond and checked again after it is read, and
+> worker and build logs are written into the attempt's own directory), but the
+> archive stays unsafe until the durable backend and the verified sweep (#431
+> Phase 2, PR B) are merged. Until then the Controller refuses to start with
+> `NEST_ARCHIVE_BACKEND` set unless `NEST_ARCHIVE_ALLOW_UNSAFE=1`, which is for
+> development and test deployments only; `local` always needs it. Runs
+> submitted before migration 0047 have their worker and build logs refused
+> (see below).
 
 Off by default. With `NEST_ARCHIVE_BACKEND` set (see
 [Configuration](configuration#controller)), the Controller keeps a copy of each
@@ -363,13 +374,19 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   and last 128 MiB, and the manifest records the gap. A result or source
   archive larger than that stays only on the cluster. A file is archived only
   once it has been unmodified for a few seconds and stays the same file while
-  it is read. The worker and build logs are named by a Slurm job ID, which
-  Slurm can reuse: such a log is archived only if no other run on the Platform
-  has that ID and the file was written during its job, otherwise nothing of it
-  is kept, the run is logged as `archive_refused`, and a read of that log from
-  the archive answers `archive_unavailable`. Two Controllers never archive the
-  same run at once: each claim is fenced, and a Controller whose claim ran out
-  writes nothing more. A failed run is retried with backoff; after 10 tries it
+  it is read: the login node identifies it by device, inode and its
+  modification and change times to the nanosecond, at every window and once
+  more after the last, so a file rewritten in place, even at the same size, is
+  refused rather than archived as a mix, and so is one it cannot identify. Each
+  file comes from the attempt's own directory, which only that attempt's
+  `sbatch --output` names, so a Slurm job ID handed out again can never make
+  the archive keep another run's log. A worker or build log the Controller did
+  not record writing there (a run submitted before migration 0047) is not
+  archived: nothing of it is kept, the run is logged as `archive_refused`, a
+  read of that log from the archive answers `archive_unavailable`, and the run
+  itself is unchanged. Two Controllers never archive the same run at once:
+  each claim is fenced, and a Controller whose claim ran out writes nothing
+  more, whether or not another has claimed the run since. A failed run is retried with backoff; after 10 tries it
   is logged as `archive_failed`.
 - **Excerpts.** The database also keeps up to 64 KiB of each log stream (the
   whole file, or its first and last 32 KiB, cut to whole lines), with every
@@ -394,7 +411,8 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
 
 Migration `0045_run_archive` adds four tables (`run_archive_jobs`,
 `run_log_excerpts`, `run_artifacts`, `run_log_streams`), empty while the archive
-is off. To stop archiving, set `NEST_ARCHIVE_BACKEND=none` and restart: reads go
+is off. Migration `0047_attempt_log_paths` records, per attempt, whether its
+worker and build logs are in its own directory. To stop archiving, set `NEST_ARCHIVE_BACKEND=none` and restart: reads go
 to the cluster only again. See [0045: Run archive](database#0045-run-archive)
 for upgrade and rollback.
 

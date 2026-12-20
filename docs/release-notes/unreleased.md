@@ -68,9 +68,8 @@
 
 ## Run archive
 
-- **Run archive, Phase 1 (#392, #431).** Do not enable it on a deployment until
-  the #431 Phase 2 items (lease expiry, file identity, attempt provenance) are
-  merged: until then the Controller refuses to start with an archive unless
+- **Run archive, Phase 1 (#392, #431).** Do not enable it on a deployment yet:
+  the Controller refuses to start with an archive unless
   `NEST_ARCHIVE_ALLOW_UNSAFE=1` (development and tests only). Off by default: with
   `NEST_ARCHIVE_BACKEND=none` nothing changes. With `local` (development and
   tests only), a background archiver copies each finished Mode A run's output,
@@ -85,6 +84,23 @@
   `--json`) and the Console's log routes. Nothing is deleted from the cluster and nothing in the archive
   expires. Database migration `0045_run_archive` adds four tables, empty while
   the archive is off. See *For operators: run archive*.
+- **Run archive gates, Phase 2 (#431).** Every fenced archive write also checks
+  that its lease has not run out, so an archiver whose lease expired writes
+  nothing even before another claims the run. A file is identified by device,
+  inode and its modification and change times to the nanosecond, at every read
+  and once more after the last, so a same-size rewrite is refused, and so is a
+  file the login node cannot identify. Worker and build jobs submitted through
+  the Execution Registry now write their Slurm output into the attempt's own
+  directory (`jobs/<execution ID>/attempts/<n>/worker-<job>.out`, `env-<job>.out`)
+  through `sbatch --output`, so a reused Slurm job ID can never make the archive
+  keep another Project's log; reads of those logs go there too. A worker or
+  build log written before this release is refused by the archive
+  (`provenance_mismatch`), without being read, and the run is never changed.
+  The gates are necessary but not sufficient: enabling the archive still needs
+  `NEST_ARCHIVE_ALLOW_UNSAFE=1` until the durable backend and the verified sweep
+  land, and `local` always needs it. Database migration
+  `0047_attempt_log_paths` adds `execution_attempts.worker_log_in_attempt` and
+  `build_log_in_attempt` (both `false` for existing attempts).
 
 ## Platforms
 
