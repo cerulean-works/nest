@@ -32,7 +32,7 @@ the `release` branch at
 own version of the docs.
 
 **What users install:** the [Quickstart](quickstart) and
-[Install Nest](installation) install the release `v0.1.0a5` once it is listed on
+[Install Nest](installation) install the release `v0.1.0b1` once it is listed on
 the Releases page; nobody installs it before it is listed there. Developers install the
 development build from `main`, labeled as such. Before `v0.1.0a5`, members of the
 hosted Early Access pilot installed the Early Access commit `5aeb74a` (no

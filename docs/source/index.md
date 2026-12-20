@@ -23,7 +23,7 @@ API may change before 1.0. See [Hosted Early Access pilot](early-access).
 ## Quickstart
 
 **[Run your first remote function in four steps](quickstart):** install, log in,
-write `main.py`, run. `v0.1.0a5` is listed on the
+write `main.py`, run. `v0.1.0b1` is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases):
 
 ```bash

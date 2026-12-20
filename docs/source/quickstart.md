@@ -36,7 +36,7 @@ No Tailscale, VPN, Controller address, certificate file or Project ID is needed.
 
 <!-- channel:install -->
 
-The release `v0.1.0a5` is listed on the
+The release `v0.1.0b1` is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases). Create a project
 and add the Nest SDK at that release:
 

@@ -20,7 +20,7 @@ approves your Project. See
 [Hosted Early Access pilot](docs/source/early-access.md) for who can join, current
 limits and troubleshooting.
 
-The Quickstart installs the pre-release `v0.1.0a5` (package version `0.1.0a5`),
+The Quickstart installs the pre-release `v0.1.0b1` (package version `0.1.0b1`),
 the first release with sign-in, `.remote()` and `.submit()`. It is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases). The development build `@main` is for developers and the
 Main deployment, and can be incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
@@ -36,7 +36,7 @@ approval; see [Who can join](docs/source/early-access.md#who-can-join)) and a
 terminal without `NEST_*` settings from another connection. No Tailscale,
 Controller address, certificate or Project ID is needed.
 
-**1. Install** the release `v0.1.0a5` from the
+**1. Install** the release `v0.1.0b1` from the
 [Releases page](https://github.com/cerulean-works/nest/releases):
 
 ```bash

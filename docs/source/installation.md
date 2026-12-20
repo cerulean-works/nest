@@ -7,13 +7,13 @@ it from the GitHub repository. The recommended way is to add it to a
 
 | You are | Install |
 | --- | --- |
-| A member of the [hosted Early Access pilot](early-access), or another user of the Release deployment | The release `v0.1.0a5`, see [Install with uv](#install-with-uv) |
+| A member of the [hosted Early Access pilot](early-access), or another user of the Release deployment | The release `v0.1.0b1`, see [Install with uv](#install-with-uv) |
 | A developer, or an operator of the Main deployment | The development build, see [Releases and `@main`](#releases-and-main) |
 | A user of a self-hosted Nest | The version your operator names |
 
 ## Install with uv
 
-These docs describe the release `v0.1.0a5`, the first pre-release that includes
+These docs describe the release `v0.1.0b1`, the first pre-release that includes
 sign-in, and the SDK the hosted Early Access pilot installs. It is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases). In a new or
 existing uv project:
@@ -37,7 +37,7 @@ nest = { git = "https://github.com/cerulean-works/nest", rev = "v0.1.0a5" }
 # uv.lock
 [[package]]
 name = "nest"
-version = "0.1.0a5"
+version = "0.1.0b1"
 source = { git = "https://github.com/cerulean-works/nest?rev=v0.1.0a5#<commit>" }
 ```
 
@@ -93,7 +93,7 @@ cerulean-nest = { git = "https://github.com/cerulean-works/nest", rev = "main" }
 # uv.lock
 [[package]]
 name = "cerulean-nest"
-version = "0.1.0a5"
+version = "0.1.0b1"
 source = { git = "https://github.com/cerulean-works/nest?rev=main#<commit>" }
 ```
 
@@ -127,7 +127,7 @@ the other: for example `uv remove nest` before
 
 ### Install with pip
 
-Without uv, install the release `v0.1.0a5` from the
+Without uv, install the release `v0.1.0b1` from the
 [Releases page](https://github.com/cerulean-works/nest/releases) into a Python 3.14
 virtual environment:
 
@@ -155,11 +155,11 @@ uv sync
 ```
 
 ```text
-Updated cerulean-nest v0.1.0a5 (2b2b5f19) -> v0.1.0a5 (cd756014)
+Updated cerulean-nest v0.1.0b1 (2b2b5f19) -> v0.1.0b1 (cd756014)
 ```
 
 The version string changes only when a maintainer bumps it, so many commits of
-`main` report the same version (`0.1.0a5` in the example). Compare commits, not
+`main` report the same version (`0.1.0b1` in the example). Compare commits, not
 versions. Show the commit your environment runs (for a release tag, the
 distribution is `nest`, not `cerulean-nest`; see
 [The distribution name](#releases-and-main)):
