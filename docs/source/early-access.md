@@ -227,7 +227,8 @@ so agree on a time with the operator first.
 2. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and follow
    the [Quickstart](quickstart) exactly, with no extra settings and no Project ID.
 3. Check the installed release. It must be the version the Release Console's
-   *Connect* page shows, which always matches what the Release deployment runs. If
+   *Connect* page shows (`NEST_CONSOLE_INSTALL_REF`, which the operator moves with
+   each Release deploy). If
    PyPI lists `0.1.0b1` but the Connect page still shows `v0.1.0a5`, stay on
    `v0.1.0a5` until Release moves:
 

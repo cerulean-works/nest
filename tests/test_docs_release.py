@@ -650,13 +650,13 @@ class ReleaseSwitchTests(unittest.TestCase):
         if not on_pypi():
             self.skipTest("installs from Git")
         checked = 0
-        for page in user_facing_pages():
-            if page.suffix != ".md":
-                continue
-            # Link targets and version numbers would split sentences at their dots.
+        pages = [*user_facing_pages(), *sorted((ROOT / "docs" / "channels").rglob("*.md"))]
+        for page in pages:
+            # Link targets, URLs and version numbers would split sentences at their dots.
             text = re.sub(r"\]\([^)]*\)", "]", " ".join(page.read_text().split()))
-            text = re.sub(r"(\d)\.(?=\d)", r"\1_", text)
-            for match in re.finditer(r"[^.]*\b[Oo]nce\b[^.]{0,60}PyPI[^.]*", text):
+            text = re.sub(r"(\w)\.(?=\w)", r"\1_", text)
+            pattern = r"\b[Oo]nce\b[^.]{0,60}(?:PyPI|is listed on https://github)[^.]*"
+            for match in re.finditer(r"[^.]*" + pattern, text):
                 sentence = match.group(0)
                 checked += 1
                 with self.subTest(page=page.name, sentence=sentence[:80]):

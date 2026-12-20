@@ -1,4 +1,5 @@
 # Run this only once v0.1.0b1 is listed on https://github.com/cerulean-works/nest/releases
+# and the Release Console's Connect page shows it; until then, use v0.1.0a5.
 # /// script
 # requires-python = ">=3.14"
 # dependencies = ["cerulean-nest==0.1.0b1"]
@@ -9,7 +10,8 @@ The smallest program that runs a function on Cerulean-hosted Nest, with uv.
 Hosted Early Access profile (public gateway with verified TLS, no Tailscale; see
 docs/source/quickstart.md and docs/source/early-access.md). The dependency above
 installs the release v0.1.0b1: run this only once v0.1.0b1 is listed on
-https://github.com/cerulean-works/nest/releases. In a terminal without settings
+https://github.com/cerulean-works/nest/releases and the Release Console's Connect page
+shows it (until then, the Release deployment runs v0.1.0a5). In a terminal without settings
 from another connection:
 
     unset NEST_AUTH_URL NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE
