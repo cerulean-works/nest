@@ -1,44 +1,56 @@
 # Install Nest
 
-Nest requires **Python 3.14 or later**. It is not published to PyPI yet: install
-it from the GitHub repository. The recommended way is to add it to a
-[uv](https://docs.astral.sh/uv/) project, which pins the exact commit in
-`uv.lock`.
+Nest requires **Python 3.14 or later**. From `v0.1.0b1` on, releases are published to
+[PyPI](https://pypi.org/project/cerulean-nest/) as `cerulean-nest`; the earlier tags and the development build install
+from the GitHub repository. The recommended way is to add it to a
+[uv](https://docs.astral.sh/uv/) project, which pins the exact version (or, from Git,
+the exact commit) in `uv.lock`.
 
 | You are | Install |
 | --- | --- |
-| A member of the [hosted Early Access pilot](early-access), or another user of the Release deployment | The release `v0.1.0a5`, see [Install with uv](#install-with-uv) |
+| A member of the [hosted Early Access pilot](early-access), or another user of the Release deployment | The release `v0.1.0b1`, see [Install with uv](#install-with-uv) |
 | A developer, or an operator of the Main deployment | The development build, see [Releases and `@main`](#releases-and-main) |
 | A user of a self-hosted Nest | The version your operator names |
 
 ## Install with uv
 
-These docs describe the release `v0.1.0a5`, the first pre-release that includes
-sign-in, and the SDK the hosted Early Access pilot installs. It is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases). In a new or
-existing uv project:
+These docs describe the release `v0.1.0b1`, the first beta and the first release on
+[PyPI](https://pypi.org/project/cerulean-nest/), and the SDK the hosted Early Access pilot installs once it is there,
+listed on the [Releases page](https://github.com/cerulean-works/nest/releases), and the Release Console's *Connect* page shows it
+(`v0.1.0a5` was the first pre-release that includes sign-in). In a new or existing
+uv project:
 
 ```bash
 uv init --python 3.14 my-project   # only for a new project
 cd my-project
-uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
+uv add "cerulean-nest==0.1.0b1"
 ```
 
-`uv add` records the dependency in `pyproject.toml` and the resolved commit in
+`uv add` records the dependency in `pyproject.toml` and the resolved release in
 `uv.lock`:
 
 ```toml
 # pyproject.toml
-[tool.uv.sources]
-nest = { git = "https://github.com/cerulean-works/nest", rev = "v0.1.0a5" }
+[project]
+dependencies = ["cerulean-nest==0.1.0b1"]
 ```
 
 ```toml
 # uv.lock
 [[package]]
-name = "nest"
-version = "0.1.0a5"
-source = { git = "https://github.com/cerulean-works/nest?rev=v0.1.0a5#<commit>" }
+name = "cerulean-nest"
+version = "0.1.0b1"
+source = { registry = "https://pypi.org/simple" }
+```
+
+Install the version the Release deployment runs: its Console's *Connect* page
+shows it. If `cerulean-nest` 0.1.0b1 is not on PyPI yet, or PyPI lists it but the
+Connect page still shows `v0.1.0a5`, stay on `v0.1.0a5` from Git until Release
+moves: in the same project directory, run this **instead of** the `uv add` line
+above (install one or the other, never both):
+
+```bash
+uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 ```
 
 Run Nest and its `nest` command through the project environment:
@@ -63,17 +75,18 @@ self-hosted or local Controller, set `NEST_PROFILE=local` or name it with
 `NEST_CONTROLLER_ADDRESS`; see
 [Connect to Cerulean-hosted Nest](hosted-connection#other-controllers-keep-working).
 
-A tag never moves, so `uv lock --upgrade-package nest` keeps a tag pin on the same
-commit. To move to a later release, change `@v0.1.0a5` in `pyproject.toml`. The
+The `==` pin keeps `uv lock --upgrade-package cerulean-nest` on this release. To
+move to a later release, change the version in `pyproject.toml`. The
 release still has to be compatible with the Controller you call: keep the SDK at
 or after the commit the Controller was deployed from (see
 [below](#sdk-controller-and-hpc-runtime-versions)).
 
 ### Releases and `@main`
 
-**Release `v0.1.0a5`** (above) is what members of the hosted Early Access pilot
-and other users of the Release deployment install. It is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases).
+**Release `v0.1.0b1`** (above) is what members of the hosted Early Access pilot
+and other users of the Release deployment install, once it is on [PyPI](https://pypi.org/project/cerulean-nest/),
+listed on the [Releases page](https://github.com/cerulean-works/nest/releases), and the Release Console's *Connect* page shows it.
+Until then they stay on `v0.1.0a5`, installed from Git (see above).
 
 **Development build (`@main`).** `main` always exists and gets every fix first,
 but it moves with every merge. It is for developers and operators of the Main
@@ -93,7 +106,7 @@ cerulean-nest = { git = "https://github.com/cerulean-works/nest", rev = "main" }
 # uv.lock
 [[package]]
 name = "cerulean-nest"
-version = "0.1.0a5"
+version = "0.1.0b1"
 source = { git = "https://github.com/cerulean-works/nest?rev=main#<commit>" }
 ```
 
@@ -107,7 +120,8 @@ commit, and says so ([Connect to a Project](console#connect-to-a-project)).
 
 Inside a remote call that runs in your project's environment, the Platform
 supplies its own `nest` in place of the one your `uv.lock` pins, so
-`nest.__version__` and `importlib.metadata.version("nest")` there report the
+`nest.__version__` and `importlib.metadata.version("cerulean-nest")` (`"nest"` for a
+tag up to `v0.1.0a5`) there report the
 version of the Platform's worker, not of your lock.
 
 **Older tags.** `v0.1.0a1` to `v0.1.0a4` predate sign-in: an SDK installed from one
@@ -127,12 +141,13 @@ the other: for example `uv remove nest` before
 
 ### Install with pip
 
-Without uv, install the release `v0.1.0a5` from the
-[Releases page](https://github.com/cerulean-works/nest/releases) into a Python 3.14
-virtual environment:
+Without uv, install the release `v0.1.0b1` from PyPI into a Python 3.14 virtual
+environment once it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases) and the Release Console's *Connect* page shows it (until then,
+`pip install "git+https://github.com/cerulean-works/nest.git@v0.1.0a5"`):
 
 ```bash
-pip install "git+https://github.com/cerulean-works/nest.git@v0.1.0a5"
+pip install "cerulean-nest==0.1.0b1"
 ```
 
 The development build is `pip install "cerulean-nest @ git+https://github.com/cerulean-works/nest.git@main"`,
@@ -142,9 +157,17 @@ updates it.
 ## Update the SDK
 
 Before `v0.1.0a5`, the hosted pilot installed the Early Access commit `5aeb74a`
-(no `.submit()`). Replace it with the tag `v0.1.0a5` from the
-[Releases page](https://github.com/cerulean-works/nest/releases), `@v0.1.0a5`, in `pyproject.toml`. With a release pin, update by changing the tag in `pyproject.toml` (see
-[Install with uv](#install-with-uv)). With the development build,
+(no `.submit()`). To move from it, or from a Git tag up to `v0.1.0a5` (the
+distribution `nest`), to a release on PyPI, remove the old distribution first, once
+the release is listed on the [Releases page](https://github.com/cerulean-works/nest/releases) and the Release Console's *Connect* page shows it:
+
+```bash
+uv remove nest
+uv add "cerulean-nest==0.1.0b1"
+```
+
+With a release from PyPI, update by changing the `==` version in `pyproject.toml`
+(see [Install with uv](#install-with-uv)). With the development build,
 `rev = "main"` names a branch, but `uv.lock` pins the commit that `main` pointed
 to when the lock was last resolved. `uv sync` and `uv run` keep installing that
 commit, however much `main` has moved since. Refresh the pin explicitly:
@@ -155,13 +178,14 @@ uv sync
 ```
 
 ```text
-Updated cerulean-nest v0.1.0a5 (2b2b5f19) -> v0.1.0a5 (cd756014)
+Updated cerulean-nest v0.1.0b1 (2b2b5f19) -> v0.1.0b1 (cd756014)
 ```
 
 The version string changes only when a maintainer bumps it, so many commits of
-`main` report the same version (`0.1.0a5` in the example). Compare commits, not
-versions. Show the commit your environment runs (for a release tag, the
-distribution is `nest`, not `cerulean-nest`; see
+`main` report the same version (`0.1.0b1` in the example). Compare commits, not
+versions. Show the commit a development build runs (a release from PyPI records
+only its version, so compare that instead; a Git tag up to `v0.1.0a5` is the
+distribution `nest`, not `cerulean-nest`; see
 [The distribution name](#releases-and-main)):
 
 ```bash
@@ -182,7 +206,7 @@ Three separately deployed pieces must be compatible:
 
 | Piece | Who updates it | How to see its version |
 | --- | --- | --- |
-| **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package cerulean-nest` for the development build (`nest` for a release tag) | The commit in `uv.lock`, as above; `uv run nest --version` works on commits after the `v0.1.0a5` tag (it reports the last released version until the next bump) |
+| **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package cerulean-nest` for the development build; a release changes its `==` pin | The version (or, for the development build, the commit) in `uv.lock`, as above; `uv run nest --version` works on commits after the `v0.1.0a5` tag (it reports the last released version until the next bump) |
 | **Controller** (the gRPC service, sign-in listener and database schema) | The operator, by redeploying the Controller and running `nest-db upgrade` | Ask the operator; `nest-db status` shows the schema |
 | **HPC runtime image** (`images/uv-python314.sif`) | The operator, on the cluster | [Build and roll out the HPC runtime image](runtime-image) |
 

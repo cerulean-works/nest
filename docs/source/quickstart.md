@@ -36,17 +36,27 @@ No Tailscale, VPN, Controller address, certificate file or Project ID is needed.
 
 <!-- channel:install -->
 
-The release `v0.1.0a5` is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases). Create a project
+Install the release `v0.1.0b1` from [PyPI](https://pypi.org/project/cerulean-nest/) once it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases) and the Release Console's *Connect* page shows it. Create a project
 and add the Nest SDK at that release:
 
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
+uv add "cerulean-nest==0.1.0b1"
+```
+
+Install the version the Release deployment runs: its Console's *Connect* page
+shows it. If `cerulean-nest` 0.1.0b1 is not on PyPI yet, or PyPI lists it but the
+Connect page still shows `v0.1.0a5`, stay on `v0.1.0a5` from Git until Release
+moves: in the same project directory, run this **instead of** the `uv add` line
+above (install one or the other, never both):
+
+```bash
 uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 ```
 
-`uv.lock` now pins the commit of the release. Run every command below from this
+`uv.lock` now pins the release. Run every command below from this
 directory with `uv run`. Install the release, not `main`: the development build
 `@main` can be incompatible with the hosted deployment. See
 [Install with uv](installation#install-with-uv).
