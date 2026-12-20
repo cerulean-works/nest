@@ -15,8 +15,8 @@ It needs no VPN or Tailnet.
 >
 > **Mixed versions.** Earlier SDKs keep the local default (`127.0.0.1:50051`) and
 > need `export NEST_PROFILE=hosted`. That includes the Early Access commit `5aeb74a`
-> (no `.submit()`) that the pilot installed before v0.1.0a5, although it reports
-> package version `0.1.0a5`. The setting is harmless with v0.1.0a5 and later.
+> (no `.submit()`) that the pilot installed before v0.1.0a5, although its package
+> metadata already says `0.1.0a5`. The setting is harmless with v0.1.0a5 and later.
 >
 > The default is `nest.config.HOSTED_PROFILE_DEFAULT` (`True`). Setting it back to
 > `False` in a later SDK is the rollback. Operators find the procedure in the
@@ -33,8 +33,9 @@ the hosted profile:
 uv add "cerulean-nest==0.1.0b1"
 ```
 
-Until `cerulean-nest` 0.1.0b1 is on PyPI, the Release deployment and its users
-stay on `v0.1.0a5`, installed from Git:
+If `cerulean-nest` 0.1.0b1 is not on PyPI yet, the Release deployment and its
+users stay on `v0.1.0a5` from Git: in the same project directory, run this
+**instead of** the `uv add` line above (install one or the other, never both):
 
 ```bash
 uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"

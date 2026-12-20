@@ -603,6 +603,41 @@ class ReleaseNotesTests(unittest.TestCase):
 
 
 @requires_docs
+class PendingPyPIPathTests(unittest.TestCase):
+    """While a first PyPI release may not be on PyPI yet, every page that installs it
+    offers the last Git tag instead, and the onboarding check verifies whichever of
+    the two was installed (#422)."""
+
+    def setUp(self):
+        if not on_pypi():
+            self.skipTest("installs from Git")
+        from nest.auth.console import GIT_ONLY_TAGS
+
+        self.fallback = max(GIT_ONLY_TAGS)
+
+    def test_each_release_install_offers_the_fallback_instead(self):
+        for page in (README, QUICKSTART, INSTALLATION, DOCS / "hosted-connection.md"):
+            text = page.read_text()
+            with self.subTest(page=page.name):
+                pin = text.index(f'uv add "{release_pin()}"')
+                fallback = text.index(f"cerulean-works/nest@{self.fallback}", pin)
+                between = " ".join(text[pin:fallback].split())
+                self.assertIn("not on PyPI yet", between)
+                self.assertIn("**instead of**", between)
+
+    def test_the_acceptance_check_verifies_both_installs(self):
+        text = (DOCS / "early-access.md").read_text()
+        step = text[text.index("3. Check the installed release") : text.index("4. After")]
+        self.assertIn('name = "cerulean-nest"', step)
+        self.assertIn(f'version = "{package_version()}"', step)
+        self.assertIn("registry", step)
+        self.assertIn('name = "nest"', step)
+        self.assertIn(f'version = "{self.fallback[1:]}"', step)
+        self.assertIn(f"rev={self.fallback}", step)
+        self.assertIn("Exactly one", step)
+
+
+@requires_docs
 class QuickstartGpuWordingTests(unittest.TestCase):
     def test_a_cpu_only_call_is_not_described_as_allocating_no_gpu(self):
         run = section(QUICKSTART.read_text(), "## 4. Run")

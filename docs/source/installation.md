@@ -43,8 +43,9 @@ version = "0.1.0b1"
 source = { registry = "https://pypi.org/simple" }
 ```
 
-Until `cerulean-nest` 0.1.0b1 is on PyPI, the Release deployment and its users
-stay on `v0.1.0a5`, installed from Git:
+If `cerulean-nest` 0.1.0b1 is not on PyPI yet, the Release deployment and its
+users stay on `v0.1.0a5` from Git: in the same project directory, run this
+**instead of** the `uv add` line above (install one or the other, never both):
 
 ```bash
 uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
