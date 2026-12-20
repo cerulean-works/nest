@@ -28,7 +28,7 @@ Platforms are called the **first target Platform** (H200-class GPU nodes) and a
 | What does Nest launch today? | One process per job, or one rank per GPU through `srun` for `nodes=`; no CPU, memory or GPU binding flags, no NCCL variables; every Platform's default Slurm profile is `native`, which sets nothing ([section 1](#1-audit-of-todays-launch-and-resource-defaults)). |
 | What do we know about the first target Platform? | GPU model, driver API, task plugins, usable CPUs per node, memory per GPU and the HCAs are operator-reported; GPUs per node is inferred; CPU topology, SMT, NUMA, Slurm and Apptainer versions and the transport NCCL actually uses are unknown ([section 2](#2-topology-and-capability-inventory)). |
 | What is a performance profile? | An operator `SLURM_PROFILES` entry, unchanged, plus a separate versioned **evidence document** that says which capabilities it needs, where each value came from and which report measured it ([section 3](#3-draft-profile-evidence-schema)). |
-| How is a profile chosen at run time? | As today: request, then Project default, then the Platform's profile, then native omission, per field. Profile selection never grants authority or changes the allocation. |
+| How is a profile chosen at run time? | As today: request, then Project default, then the Platform's profile, then native omission, per field. Profile selection never grants authority. Benchmark evidence may justify only `srun` step defaults; a profile's existing allocation defaults (`sbatch.qos`, `sbatch.exclusive`) are operator policy and are carried over unchanged. |
 | What runs in Stage B? | A single-node matrix of CPU/NUMA binding, distribution and CPUs-per-rank variants, then a two-node NCCL matrix, inside fixed allocations with warm-up, repeated trials and a balanced order ([section 4](#4-benchmark-plan)). |
 | What must the operator decide? | The facts in [Open facts](#open-facts-the-operator-must-supply), the CPU partition setting, and the Stage B budget in the [approval checklist](#46-stage-b-budget-and-approval-checklist). |
 
@@ -101,14 +101,21 @@ Inside the job the worker never exposes a GPU to a CPU-only call: it sets
 
 ### 1.5 What the audit means for profiles
 
-- A profile can only change the five `srun` step options and, where permitted and
-  granted, `qos`, `account` and `exclusive`. It cannot set CPUs per rank, SMT,
+- A profile can set the five `srun` step options and, as defaults, the allocation
+  options `sbatch.qos` and `sbatch.exclusive`. Those still have to be granted to
+  the Project's account. `sbatch.account` is request-only and no profile can set
+  it. A profile cannot set CPUs per rank, SMT,
   memory, the partition or environment variables. Findings about those feed the
   Platform's shape settings (`DISTRIBUTED_CPUS`, `MEMORY_PER_GPU`,
   `MEMORY_PER_CPU`, `CPU_PARTITION`) through a normal configuration review, not a
   profile.
-- Step defaults reach only distributed calls. A single-process call, which is most
-  calls, is unaffected by any profile, so a tuned profile cannot regress it.
+- Step defaults reach only distributed calls. Allocation defaults (`sbatch.qos`,
+  `sbatch.exclusive`) reach **every** call, including single-process ones, and
+  change what Slurm allocates. So this design limits benchmark-driven defaults to
+  measured `srun` step options. A change to a profile's allocation defaults, or to
+  a shape setting, is a separate configuration change with its own review, and it
+  is never justified by this benchmark alone. A profile change that touches only
+  `srun` defaults cannot affect a single-process call.
 - Because `--cleanenv` drops host `NCCL_*` variables and the option model has no
   environment option, NCCL tuning by variable is outside every profile. The
   benchmark records NCCL's defaults; any NCCL setting is a separate reviewed
@@ -139,7 +146,7 @@ the origin the earlier Stage A baseline profile gave it.
 | Memory per GPU | 200G (configured value, not physical memory) | operator-reported |
 | RDMA devices | eight InfiniBand HCAs (one per GPU) and two RoCE ports on a bonded Ethernet interface | operator-reported (read-only probe described in [multinode](multinode)) |
 | Verbs stack in the runtime | packaged in the current image; an older image lacked it and its preflight reported `WARN` | design-doc ([runtime image](runtime-image)); the `WARN` is operator-reported |
-| GPUs per node | 8 | **assumed** (from one HCA per GPU) |
+| GPUs per node | 8 | **assumed** (from one HCA per GPU) until the Stage B `probe` measures it; the draft matrix's eight ranks per node rely on it |
 | Shared account GPU cap | an account-wide `MaxTRESPA` GPU limit shared with every user of the account | operator-reported |
 | CPU model, sockets, cores per socket, threads per core (SMT) | — | **unknown** |
 | NUMA nodes per node, GPU-to-NUMA and HCA-to-NUMA affinity | — | **unknown** |
@@ -200,9 +207,12 @@ NEST_PLATFORM_<ID>_SLURM_PROFILES  ── resolved per call ──► attempt re
 
 `nest.bench.profile/v1` (shipped with the harness) stays valid for planning. `v2`
 differs in one way that matters: instead of a parallel `srun` map that an operator
-copies by hand, it embeds the operator entry verbatim, so the evidence and the
-configuration cannot drift. A later checker (Stage C) can compare the embedded
-entry with the deployed `SLURM_PROFILES` and refuse a mismatch.
+copies by hand, it embeds the operator entry verbatim. Embedding alone does not
+stop drift, and the document's own `status`, `origin` and `synthetic` fields are
+self-declared: they do not authenticate anything. Trust comes from the promotion
+gate in [3.7](#37-promotion-gate-stage-c): an operator approval record bound to
+exact digests, independent job reconciliation, and a mandatory match between the
+embedded entry and the entry to be deployed.
 
 ### 3.2 Fields
 
@@ -217,8 +227,9 @@ entry with the deployed `SLURM_PROFILES` and refuse a mismatch.
 | `capabilities` | Platform facts that decide whether a value is usable: `task_affinity`, `smt`, `threads_per_core`, `numa_nodes_per_node`, `gpus_per_node`, `cpus_per_node`, `rdma_devices`, `gpu_numa_affinity` |
 | `fields` | One entry per option the `entry` sets (qualified name, such as `srun.cpu_bind`), each with `origin`, `evidence`, `requires` and `note` |
 | `shape_findings` | Advisory findings outside the option model, for example "12 CPUs per rank beats 6"; they name the Platform setting they inform (`DISTRIBUTED_CPUS`) and are applied only by a separate configuration review |
-| `supersedes` | The `id@version` this entry replaces, if any |
-| `reports` | Report digests and their job IDs (from `sacct`), and the harness SHA-256 and plan digest of each |
+| `supersedes` | The complete entry this one replaces (its `id`, `version`, `defaults`, `overridable`, `restricted`, `exclusive_nodes`), or `null` for a new entry; rollback restores it |
+| `reports` | For each report: its digest, plan digest, harness SHA-256 and runtime image digest, the selected variant, and the job IDs with their `sacct` terminal states |
+| `approval` | Filled in at promotion, not by the author: the reviewing operator, the date, and the digests and `entry` version approved; see [3.7](#37-promotion-gate-stage-c) |
 
 Every value in `applicability`, `capabilities` and `fields` keeps the `v1` form
 `{"value", "origin", "evidence"?, "note"?}`, with `origin` one of `measured`,
@@ -248,6 +259,21 @@ Rules, from strictest to weakest:
   benchmarked (the probe can tell) but not reviewed.
 - A prerequisite that is false makes the value `unsupported`: not planned, not
   reviewed.
+- Only `srun.*` values may carry `origin: measured`. An `sbatch.*` default in the
+  `entry` must equal the one in the entry it replaces, with `origin` set to
+  `operator-reported` (operator policy), unless a separate reviewed change alters
+  it.
+
+**Selecting values.** A tuned entry's `srun` defaults must be **one benchmarked
+variant**, taken as a whole: a variant whose status is `ok`, which is complete,
+reconciled and compared against an `ok` baseline. Winners from different variants
+are never combined field by field, because an untested combination (`cpu_bind` from
+one variant, `distribution` from another) has no evidence. The evidence applies
+only within its `applicability`: the measured partition, node type, runtime digest
+and driver, ranks per node, and CPUs per rank. Calls outside it, such as a
+different `cpu` per rank or fewer GPUs per node, get the entry's defaults only if a
+report covers that shape too. Otherwise the operator keeps the tuned entry
+selectable by name instead of making it the default.
 
 ### 3.4 Names
 
@@ -270,8 +296,9 @@ Precedence is #166's and does not change: for each option, a permitted request,
 then the Project × Platform default, then the selected profile, then native
 omission. A request's `hint` replaces a profile's `cpu_bind` and the reverse.
 Selecting a profile never grants a QoS, an account, exclusive nodes or a
-restricted profile, and never changes the allocation; policy, entitlement, shape
-and admission checks run after resolution exactly as today.
+restricted profile. Policy, entitlement, shape and admission checks run after
+resolution exactly as today. A benchmark-driven change touches only `srun`
+defaults, so it never changes the allocation (see [1.5](#15-what-the-audit-means-for-profiles)).
 
 Fallback is explicit, never silent:
 
@@ -279,15 +306,18 @@ Fallback is explicit, never silent:
 | --- | --- |
 | A call selects a profile the Platform lacks | Refused (`slurm_profile_unknown`), as today |
 | A Project default or request the current profile does not list as `overridable` | Refused (`slurm_option_not_permitted`, `PERMISSION_DENIED`), as today; `slurm_defaults_invalid` is only for stored defaults that no longer parse |
-| A single-process call on a tuned default profile | Unaffected: step defaults never apply |
+| A single-process call on a tuned default profile | Unaffected by the tuned `srun` defaults, which never apply to it. The entry's carried-over allocation defaults apply as they did before the change |
 | A worker script without step-option support | Refused before staging (`WorkerProtocolError`), as today |
 | The evidence document's prerequisites no longer hold (new image, driver, nodes) | Stage C proposal: the operator retires the document and rolls the entry back as in the next row; no automatic runtime fallback, because the Controller cannot observe the hardware before submission |
-| Rollback | Publish a new version of the same entry with empty `defaults` and unchanged `overridable`, `restricted` and `exclusive_nodes`, so every request and Project default that was accepted before stays accepted; attempts keep the `id@version` they ran with. Switching `default` to the built-in `native@0` is **not** a safe rollback: it permits no allocation option, so callers using `sbatch.qos`, `sbatch.account` or `sbatch.exclusive` through the tuned entry would be refused |
+| Rollback | Publish a new version of the same entry whose `defaults` are the **previous version's defaults** (its `srun` and `sbatch` values exactly, so an operator's existing QoS or exclusive policy is kept), with unchanged `overridable`, `restricted` and `exclusive_nodes`, so every request and Project default that was accepted before stays accepted; attempts keep the `id@version` they ran with. Switching `default` to the built-in `native@0` is **not** a safe rollback: it permits no allocation option, so callers using `sbatch.qos`, `sbatch.account` or `sbatch.exclusive` through the tuned entry would be refused |
 
 **Rollback contract.** A tuned entry may differ from the entry it replaces only in
-`defaults` and `version`: the same `overridable`, `restricted` and
-`exclusive_nodes`. Then both a rollout and a rollback change only defaults, never
-what a request or Project default may set. The Stage C checker enforces this, and
+its `srun` defaults and `version`. It keeps the same `sbatch` defaults,
+`overridable`, `restricted` and `exclusive_nodes`. Then a rollout and a rollback
+both change only step defaults: never the allocation, and never what a request or
+Project default may set. The evidence document records the replaced entry under
+`supersedes` in full, not just its `id@version`, so a rollback restores exactly
+those defaults. The Stage C checker enforces this, and
 before any change that narrows permissions it lists the stored Project defaults
 the new entry would refuse.
 
@@ -297,13 +327,40 @@ profile instead of refusing it.
 
 ### 3.6 What Stage C would change in code (not in this PR)
 
-- Optional: `nest.bench.profile/v2` validation in the harness, and a check that
-  compares an evidence document's `entry` with the deployed setting.
+- `nest.bench.profile/v2` validation and the promotion checker of
+  [3.7](#37-promotion-gate-stage-c). The checker is **required** before any tuned
+  entry is deployed, not optional.
 - Optional: an `evidence` key on a `SLURM_PROFILES` entry holding the report
   digest, so the Controller can log it at startup. Today `parse_profiles` refuses
   unknown keys, so this needs a reviewed change, and it fits the Platform document
   of the [runtime settings design](runtime-settings-design) when that lands.
 - No change to resolution, admission or the worker.
+
+### 3.7 Promotion gate (Stage C)
+
+A tuned entry reaches `SLURM_PROFILES` only when all of the following hold. The
+checker enforces the mechanical items, and the operator's review covers the rest.
+
+1. **Trusted approval record.** The operator approves, in the Stage C review
+   (the change request that edits the Platform configuration), one exact tuple:
+   the `entry` `id` and `version`, the evidence document's digest, and each cited
+   report's digest, plan digest, harness SHA-256 and runtime image digest. An
+   evidence document's own `status: reviewed` means nothing without this record.
+2. **Independent reconciliation.** Every job ID in the reports is reconciled
+   against `sacct` by the operator, not taken from the report. Each one must be a
+   job the Stage B approval covered, with the approved account, partition and
+   `AllocTRES`, and in a terminal state. Planned jobs that are missing or
+   duplicated, and jobs outside the approval, block promotion.
+3. **Integrity.** The checker recomputes every digest. It refuses a report whose
+   plan or harness digest differs from the approved one, any `synthetic` or
+   `unknown`-prerequisite input, a selected variant that is not `ok`, and
+   `measured` values on anything other than `srun.*`.
+4. **Exact entry match.** The `entry` to be deployed must equal the embedded one
+   byte for byte, after canonical JSON. Its `sbatch` defaults and permission
+   metadata must equal those of `supersedes`.
+5. **Applicability.** The Platform's current runtime image digest, partition and
+   node type match the document's `applicability`. A mismatch means the evidence
+   is stale: re-run Stage B, don't promote.
 
 ## 4. Benchmark plan
 
@@ -321,7 +378,7 @@ change (the profile's `srun` options plus the benchmark-only `cpus_per_task` and
 | --- | --- | --- |
 | CPU affinity | `native` (none passed), `cores`, `ldoms`; `threads` and `sockets` only if the probe shows SMT or more than one socket per NUMA node | `native` is the baseline and today's launch |
 | NUMA/memory binding | `native`, `local` (with `cpu_bind=cores` or `ldoms`) | `local` without a CPU binding is not meaningful |
-| Task distribution | `block` (Slurm's default), `block:block`, `block:cyclic` | The node level stays `block`, so global ranks stay contiguous per node |
+| Task distribution | `native` (no `--distribution`), explicit `block`, `block:block`, `block:cyclic` | Native omission is its own variant: the site's default can differ from an explicit `block`. The node level stays `block`, so global ranks stay contiguous per node |
 | SMT / CPUs per rank | `cpus_per_task` = Platform default and half of it; `threads_per_core=1` with `cpu_bind=cores` | Benchmark-only; a finding informs `DISTRIBUTED_CPUS` |
 | Hint | `nomultithread`, `compute_bound` | Exclusive with `cpu_bind`; run only if site policy permits |
 | GPU visibility/binding | `gpu_bind=none` only | Correctness check, not a tuning variable: every rank must see all node GPUs and select `LOCAL_RANK`. Per-rank GPU binding needs a separately reviewed launcher contract and is excluded |
@@ -406,8 +463,12 @@ HPC session.
 - [ ] Cleanup: plan directory and benchmark environment removed or kept, as
       approved; no shared cache cleared.
 - [ ] Baseline and rollback: none needed, nothing in Nest changes.
-- [ ] Reporting: report digest, every job ID with its `sacct` state, failures,
-      variability, and `unsupported`/`unverified` variants, posted on #167.
+- [ ] Reporting: the full report, with host names, node lists, job IDs,
+      `AllocTRES` and paths, stays operator-only. A sanitized summary is posted
+      on #167: report digest, number of jobs and their terminal states, variant
+      statistics and outcomes, failures, variability, and
+      `unsupported`/`unverified` variants, with no host, node, account,
+      partition or path names.
 
 ## 5. Out of scope
 
