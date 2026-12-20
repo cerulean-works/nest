@@ -222,6 +222,7 @@ SETTINGS: tuple[FileKey, ...] = (
         ("sslrootcert", "NEST_DATABASE_SSLROOTCERT"),
         ("sslcert", "NEST_DATABASE_SSLCERT"),
         ("sslkey", "NEST_DATABASE_SSLKEY"),
+        ("internal_ca_file", "NEST_DATABASE_INTERNAL_CA_FILE"),
         ("pool_min_size", "NEST_DATABASE_POOL_MIN_SIZE", "integer"),
         ("pool_max_size", "NEST_DATABASE_POOL_MAX_SIZE", "integer"),
         ("connect_timeout", "NEST_DATABASE_CONNECT_TIMEOUT", "number"),
