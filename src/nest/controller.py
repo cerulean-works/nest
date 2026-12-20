@@ -2922,10 +2922,16 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             )
             raise AssertionError("context.abort raises") from None
 
-    def _archived_result(self, context, admission: RegistryAdmission, attempt) -> bytes | None:
+    def _archived_result(
+        self, context, principal, admission: RegistryAdmission, attempt
+    ) -> bytes | None:
         """
-        A finished attempt's archived result, when the run archive is kept and its
-        cluster copy is missing (not merely unreadable now); `None` otherwise.
+        A finished attempt's archived result, when the run archive is kept, its
+        cluster copy is missing (not merely unreadable now) and an archived copy is
+        indexed; `None` otherwise. The read is authorized again and recorded
+        (`run.read`, `read: result`, `source: archive`) before the archive is
+        read; an archived copy that cannot be read or does not match its record is
+        `UNAVAILABLE` (`archive_unavailable`), never the cluster's error.
         """
         archive = admission.archive
         if archive is None or attempt.worker_protocol is None:
@@ -2945,11 +2951,33 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return None
         if present is not None:
             return None
-        try:
-            return self._guarded(context, lambda: archive.result(attempt.id))
-        except ArchiveError as exc:
-            logger.error("Run archive not read execution_id=%s: %s", attempt.execution_id, exc)
+        if not self._guarded(context, lambda: archive.has_result(attempt.id)):
             return None
+        self._authorize_execution(
+            context,
+            principal,
+            Action.RUN_READ,
+            attempt.execution_id,
+            audited={"read": "result", "source": "archive"},
+            output=True,
+        )
+        try:
+            data = self._guarded(context, lambda: archive.result(attempt.id))
+        except ArchiveError as exc:
+            data = None
+            logger.error("Run archive not read execution_id=%s: %s", attempt.execution_id, exc)
+        if data is None:
+            context.set_trailing_metadata(
+                (
+                    (ERROR_KIND_METADATA, "archive_unavailable"),
+                    (EXECUTION_ID_METADATA, attempt.execution_id),
+                )
+            )
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "The run archive could not be read now; retry later [archive_unavailable]",
+            )
+        return data
 
     @_logged_rpc
     def GetExecutionResult(self, request, context):
@@ -3012,7 +3040,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         try:
             result = admission.backend.download_result(attempt.slurm_job_id, job_dir)
         except InfrastructureError as exc:
-            archived = self._archived_result(context, admission, attempt)
+            archived = self._archived_result(context, principal, admission, attempt)
             if archived is None:
                 logger.warning(
                     "Execution result not read execution_id=%s kind=%s", execution_id, exc.kind

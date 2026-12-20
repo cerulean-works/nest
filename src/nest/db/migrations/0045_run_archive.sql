@@ -11,7 +11,9 @@
 -- run_archive_jobs is the archiver's durable queue, one row per final attempt
 -- (succeeded, failed or cancelled, with a Slurm job ID) of an `execution`. The
 -- archiver of the attempt's Platform adds rows for final attempts that have
--- none, claims due rows for a lease, and moves each to:
+-- none, claims due rows for a lease under a new lease_token, which every write
+-- for the row must still match (so a stale archiver writes nothing), and moves
+-- each to:
 --
 --   archived  every stream and the result were read and either archived and
 --             verified, or recorded as missing in run_log_streams.
@@ -31,8 +33,11 @@
 --
 -- run_log_streams holds each stream's state: `complete` (every byte archived),
 -- `complete_truncated` (the stream was longer than the cap: the bytes from
--- gap_start to gap_end were not archived) or `incomplete` with a reason
--- (`file_missing`). A complete stream names its verified manifest.
+-- gap_start to gap_end were not archived) or `incomplete` with a reason:
+-- `file_missing`, or `provenance_mismatch` for a log named by a Slurm job ID
+-- that could not be shown to be the attempt's own (another attempt has the ID,
+-- or the file was written outside the job's time), of which nothing is kept.
+-- A complete stream names its verified manifest.
 --
 -- Nothing here expires: the archive is kept forever (maintainer decision 3 on
 -- #431), and no cluster file is deleted by this phase.
@@ -53,7 +58,9 @@ CREATE TABLE run_archive_jobs (
     created_at      timestamptz NOT NULL DEFAULT now(),
     updated_at      timestamptz NOT NULL DEFAULT now(),
     archived_at     timestamptz,
-    CHECK ((status = 'archived') = (archived_at IS NOT NULL))
+    lease_token     uuid,
+    CHECK ((status = 'archived') = (archived_at IS NOT NULL)),
+    CHECK (status = 'pending' OR lease_token IS NULL)
 );
 
 CREATE INDEX run_archive_jobs_due ON run_archive_jobs (platform_id, next_attempt_at)
@@ -102,7 +109,7 @@ CREATE TABLE run_log_streams (
     rank         integer CHECK (rank >= 0 AND (rank IS NULL OR stream = 'output')),
     state        text NOT NULL
                  CHECK (state IN ('complete', 'complete_truncated', 'incomplete')),
-    reason       text CHECK (reason IN ('file_missing')),
+    reason       text CHECK (reason IN ('file_missing', 'provenance_mismatch')),
     size         bigint CHECK (size >= 0),
     gap_start    bigint CHECK (gap_start >= 0),
     gap_end      bigint CHECK (gap_end >= gap_start),

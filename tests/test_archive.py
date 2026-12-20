@@ -11,7 +11,8 @@ import io
 import os
 import tempfile
 import unittest
-from typing import ClassVar, cast
+from datetime import UTC, datetime, timedelta
+from typing import IO, ClassVar, cast
 from unittest import mock
 from uuid import uuid4
 
@@ -29,7 +30,14 @@ from nest.archive import (
 from nest.backends.slurm import LogWindow, SlurmBackend
 from nest.config import ConfigError, load_controller_config
 from nest.controller import build_archive
-from nest.db.archive import ArchivedObject, ArchivedStream, ArchiveIndex, ArchiveJob, LogExcerpt
+from nest.db.archive import (
+    ArchivedObject,
+    ArchivedStream,
+    ArchiveIndex,
+    ArchiveJob,
+    LeaseLost,
+    LogExcerpt,
+)
 from nest.db.connection import DatabaseError
 
 
@@ -66,19 +74,72 @@ class LocalStoreTests(unittest.TestCase):
         mode = os.stat(os.path.join(self.root, "runs/p/e/1/logs/output/0")).st_mode & 0o777
         self.assertEqual(mode, 0o600)
 
+    def racing(self):
+        """`_head_at` that first answers no object, as when two writers both saw none."""
+        original, calls = self.store._head_at, []
+
+        def head_at(directory, name):
+            calls.append(name)
+            return None if len(calls) == 1 else original(directory, name)
+
+        return mock.patch.object(self.store, "_head_at", side_effect=head_at)
+
     def test_a_racing_writer_never_replaces_another_object(self):
         key = "runs/p/e/1/logs/output/0"
         self.put(key, b"first")
         # Both writers saw no object: the second links, finds the first, and refuses.
-        race = mock.patch.object(self.store, "head", side_effect=[None, self.store.head(key)])
-        with race, self.assertRaises(ArchiveError):
+        with self.racing(), self.assertRaises(ArchiveError):
             self.put(key, b"other")
         self.assertEqual(self.store.get_range(key, 0, 100), b"first")
-        with mock.patch.object(self.store, "head", side_effect=[None, self.store.head(key)]):
+        with self.racing():
             self.assertEqual(self.put(key, b"first").size, 5)  # Same bytes: idempotent.
-        self.assertEqual(
-            [n for n in os.listdir(os.path.dirname(os.path.join(self.root, key)))], ["0"]
-        )
+        self.assertEqual(os.listdir(os.path.dirname(os.path.join(self.root, key))), ["0"])
+
+    def test_no_more_than_the_declared_size_is_written(self):
+        class Endless(io.RawIOBase):
+            read_bytes = 0
+
+            def readable(self):
+                return True
+
+            def read(self, n=-1):
+                n = 1024 * 1024 if n is None or n < 0 else n
+                self.read_bytes += n
+                return b"x" * n
+
+        source = Endless()
+        with self.assertRaises(ArchiveError):
+            self.store.put("a/b", cast(IO[bytes], source), size=10, sha256=sha(b"x" * 10))
+        self.assertLessEqual(source.read_bytes, 11)
+        self.assertEqual(os.listdir(os.path.join(self.root, "a")), [])
+
+    def test_only_regular_files_are_objects(self):
+        os.makedirs(os.path.join(self.root, "a"))
+        os.mkfifo(os.path.join(self.root, "a", "fifo"))
+        for read in (
+            lambda: self.store.get_range("a/fifo", 0, 1),
+            lambda: self.store.head("a/fifo"),
+            lambda: self.put("a/fifo", b"x"),
+        ):
+            with self.assertRaises(ArchiveError):
+                read()
+        self.assertEqual(self.store.list_prefix("a"), [])
+
+    def test_a_directory_swapped_for_a_link_is_refused(self):
+        outside = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
+        self.put("runs/p/x", b"data")
+        os.rename(os.path.join(self.root, "runs", "p"), os.path.join(self.root, "runs", "old"))
+        os.symlink(outside, os.path.join(self.root, "runs", "p"))
+        for call in (
+            lambda: self.put("runs/p/y", b"data"),
+            lambda: self.store.get_range("runs/p/x", 0, 4),
+            lambda: self.store.list_prefix("runs/p"),
+        ):
+            with self.assertRaises(ArchiveError):
+                call()
+        self.assertEqual(os.listdir(outside), [])
+        self.assertEqual(self.store.list_prefix("runs"), ["runs/old/x"])  # Links not walked.
 
     def test_bytes_that_do_not_match_are_refused_and_leave_nothing(self):
         with self.assertRaises(ArchiveError):
@@ -448,8 +509,47 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(runner.archive(), 2)
         self.assertEqual(attempt.call_count, 2)
         index.retry.assert_called_once()
-        self.assertEqual(index.retry.call_args.args, (1, "DatabaseError"))  # No database name.
-        index.archived.assert_called_once_with(2)
+        self.assertEqual(index.retry.call_args.args, (1, None, "DatabaseError"))  # No DB name.
+        index.archived.assert_called_once_with(2, None)
+
+    def test_a_lost_lease_writes_nothing_more_and_a_refusal_is_not_retried(self):
+        jobs = [
+            ArchiveJob(
+                n, "e" * 32, 1, uuid4(), uuid4(), n, "succeeded", None, 7, None, None, None, 0
+            )
+            for n in (1, 2)
+        ]
+        index = mock.Mock()
+        index.claim.return_value = jobs
+        index.backlog.return_value = (0, 0)
+        runner = RunArchiver(index, mock.Mock(), mock.Mock(), uuid4(), interval=1, batch=2)
+        failures = [LeaseLost("claimed again"), archive.ProvenanceRefused("provenance_mismatch")]
+        with mock.patch.object(runner, "archive_attempt", side_effect=failures):
+            self.assertEqual(runner.archive(), 2)
+        index.retry.assert_not_called()
+        index.archived.assert_not_called()
+        index.refuse.assert_called_once_with(2, None, "provenance_mismatch")
+
+
+class ProvenanceTests(unittest.TestCase):
+    def test_a_log_named_by_a_job_id_must_be_written_in_its_jobs_time(self):
+        runner = archiver()
+        now = datetime.now(UTC)
+        since, until = now - timedelta(hours=2), now - timedelta(minutes=30)
+
+        def written(seconds_ago, shared=False, age=True):
+            captured = archive._Captured(1, [], None, None, seconds_ago if age else None)
+            return runner._provenance_matches(captured, (since, until, shared))
+
+        self.assertTrue(written(3600))  # During the job.
+        self.assertTrue(written(60))  # Within the grace after it ended.
+        self.assertFalse(written(10 * 3600))  # Before it was submitted: an older job's.
+        self.assertFalse(written(3600, shared=True))  # Another attempt has the same ID.
+        self.assertFalse(written(0, age=False))  # Unknown: refused.
+        late = archive._Captured(1, [], None, None, 60)
+        self.assertFalse(
+            runner._provenance_matches(late, (since, now - timedelta(hours=3), False))
+        )  # Written long after the job ended: a later job's.
 
 
 class SettingsTests(unittest.TestCase):

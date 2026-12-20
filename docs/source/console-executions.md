@@ -353,8 +353,16 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   of at most 4 MiB, each checked against its sha256 on every read, with a
   verified manifest listing them. A stream longer than 256 MiB keeps its first
   and last 128 MiB, and the manifest records the gap. A result or source
-  archive larger than that stays only on the cluster. A failed run is retried
-  with backoff; after 10 tries it is logged as `archive_failed`.
+  archive larger than that stays only on the cluster. A file is archived only
+  once it has been unmodified for a few seconds and stays the same file while
+  it is read. The worker and build logs are named by a Slurm job ID, which
+  Slurm can reuse: such a log is archived only if no other run on the Platform
+  has that ID and the file was written during its job, otherwise nothing of it
+  is kept, the run is logged as `archive_refused`, and a read of that log from
+  the archive answers `archive_unavailable`. Two Controllers never archive the
+  same run at once: each claim is fenced, and a Controller whose claim ran out
+  writes nothing more. A failed run is retried with backoff; after 10 tries it
+  is logged as `archive_failed`.
 - **Excerpts.** The database also keeps up to 64 KiB of each log stream (the
   whole file, or its first and last 32 KiB, cut to whole lines), with every
   secret the Controller registered masked when written and again when shown.
@@ -362,8 +370,9 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   does a read fall back to the archived copy, then to the excerpt, for the
   Console's log views, `GetExecutionLog` (`source` in the answer) and
   `GetExecutionResult`. An excerpt read gives its head, then its tail, and
-  `next_offset` skips what it leaves out, so a follower stops at the end. The
-  same access rules apply whatever the source: the
+  `next_offset` skips what it leaves out, so a follower stops at the end. A
+  result read from the archive is authorized again and recorded (`run.read`,
+  `read: result`, `source: archive`) first. The same access rules apply whatever the source: the
   output stays with its submitter and the Project's Owners and Admins, the
   worker and build logs with Platform administrators who have a Project role.
   An archive that cannot be read now is `503 archive_unavailable`

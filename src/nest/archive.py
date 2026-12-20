@@ -33,22 +33,25 @@ durable deployment archive.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import IO, TYPE_CHECKING, Any, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from ._logging import get_logger, redact
 from .admission import REMOTE_APPLICATION_ERROR
-from .db.archive import ArchivedObject, ArchiveIndex, ArchiveJob, LogExcerpt
+from .db.archive import ArchivedObject, ArchiveIndex, ArchiveJob, LeaseLost, LogExcerpt
 from .db.connection import DatabaseError
 from .errors import InfrastructureError
 from .outcome import WORKER_PROTOCOL, separates_output
@@ -89,6 +92,19 @@ SEGMENT_BYTES = 4 * 1024 * 1024
 most this size, so every read can check a whole segment's sha256 at bounded
 cost."""
 
+PROVENANCE_SKEW = timedelta(minutes=5)
+"""Clock difference allowed between the database and the login node when telling
+whether a file named by a Slurm job ID was written by the attempt's own job."""
+
+PROVENANCE_GRACE = timedelta(hours=1)
+"""How long after an attempt ended its job may still write its log (Slurm's
+`COMPLETING`, a cancellation's last lines)."""
+
+SETTLE_SECONDS = 2
+"""Seconds since a cluster file was last modified before it is archived. A file's
+identity carries its modification time in whole seconds, so a file unmodified
+this long that is rewritten while it is read shows a new identity."""
+
 MAX_ARCHIVED_RANKS = 1024
 """Most ranks of one distributed call whose output is archived."""
 
@@ -105,6 +121,10 @@ _KEY = re.compile(rf"{_KEY_SEGMENT}(/{_KEY_SEGMENT})*")
 
 class ArchiveError(Exception):
     """The archive store could not write, verify or read an object."""
+
+
+class ProvenanceRefused(Exception):
+    """An attempt's file named by its Slurm job ID could not be shown to be its own."""
 
 
 @dataclass(frozen=True)
@@ -157,11 +177,16 @@ class LocalArchiveStore:
     """
     An [`archive.ArchiveStore`] in a local directory, for development and tests.
 
-    An object is written to a temporary file beside it, checked against its
-    declared size and sha256, flushed to disk and renamed into place, so a reader
-    never sees part of one. Verification ([`archive.LocalArchiveStore.head`])
-    re-reads the file. Paths are never followed through a symbolic link below
-    `root`.
+    Every path is walked one component at a time on directory descriptors opened
+    with `O_NOFOLLOW` from a descriptor of `root` pinned when the store is made,
+    so a symbolic link, or a directory swapped for one, is refused wherever it is
+    below `root`. An object is written to a new temporary file beside it, no more
+    than its declared size, checked against its declared size and sha256, flushed
+    to disk and linked into place: a link never replaces an existing object, so
+    an object, once written, is never changed, and a reader never sees part of
+    one. A key whose object exists already is accepted only with the same bytes.
+    Only regular files are read. Verification ([`archive.LocalArchiveStore.head`])
+    re-reads the file.
 
     Args:
         root (`str`): An existing absolute directory.
@@ -170,87 +195,152 @@ class LocalArchiveStore:
         `ValueError`: If `root` is not an existing absolute directory.
     """
 
+    _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
     def __init__(self, root: str):
         if not os.path.isabs(root) or not os.path.isdir(root):
             raise ValueError("The local archive directory must be an existing absolute directory")
         self.root = os.path.realpath(root)
+        self._root_fd = os.open(self.root, self._DIR_FLAGS)
 
-    def _path(self, key: str) -> str:
-        return os.path.join(self.root, check_key(key))
+    def __del__(self):
+        fd = getattr(self, "_root_fd", None)
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
-    def _check_inside(self, path: str) -> None:
-        if os.path.realpath(path) != os.path.normpath(path):
-            raise ArchiveError("An archive path goes through a symbolic link")
+    def _directory(self, parts: list[str], *, create: bool) -> int | None:
+        """
+        A new descriptor of the directory `parts` below the root, walked without
+        following a symbolic link, made when `create`; `None` when it is missing
+        and not `create`.
+        """
+        fd = os.dup(self._root_fd)
+        try:
+            for part in parts:
+                if create:
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(part, 0o700, dir_fd=fd)
+                try:
+                    child = os.open(part, self._DIR_FLAGS, dir_fd=fd)
+                except FileNotFoundError:
+                    if create:
+                        raise
+                    os.close(fd)
+                    return None
+                except OSError as exc:
+                    if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+                        raise
+                    raise ArchiveError(
+                        "An archive path goes through a symbolic link or a file"
+                    ) from None
+                os.close(fd)
+                fd = child
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
 
-    def _make_dirs(self, directory: str) -> None:
-        """Creates `directory` below the root one component at a time, never
-        through a symbolic link (refused before anything is created past it)."""
-        current = self.root
-        for part in os.path.relpath(directory, self.root).split(os.sep):
-            current = os.path.join(current, part)
-            try:
-                os.mkdir(current, 0o700)
-            except FileExistsError:
-                pass
-            if os.path.islink(current) or not os.path.isdir(current):
-                raise ArchiveError("An archive path goes through a symbolic link")
+    @staticmethod
+    def _split(key: str) -> tuple[list[str], str]:
+        *parts, name = check_key(key).split("/")
+        return parts, name
 
     def put(self, key: str, data: IO[bytes], *, size: int, sha256: str) -> ObjectInfo:
-        path = self._path(key)
-        directory = os.path.dirname(path)
+        parts, name = self._split(key)
+        if type(size) is not int or size < 0:
+            raise ValueError("size must be a non-negative integer")
         try:
-            self._make_dirs(directory)
-            self._check_inside(directory)
-            existing = self.head(key)
-            if existing is not None:
-                if (existing.size, existing.sha256) == (size, sha256):
-                    return existing
-                raise ArchiveError("The archive already holds other content under this key")
-            fd, temporary = tempfile.mkstemp(dir=directory, prefix=".tmp-")
+            directory = self._directory(parts, create=True)
+            assert directory is not None
             try:
-                digest, written = hashlib.sha256(), 0
-                with os.fdopen(fd, "wb") as out:
-                    for chunk in iter(lambda: data.read(1024 * 1024), b""):
-                        digest.update(chunk)
-                        written += len(chunk)
-                        out.write(chunk)
-                    out.flush()
-                    os.fsync(out.fileno())
-                if (written, digest.hexdigest()) != (size, sha256):
-                    raise ArchiveError(
-                        "The object's bytes do not match its declared size and sha256"
-                    )
-                os.chmod(temporary, 0o600)
+                existing = self._head_at(directory, name)
+                if existing is not None:
+                    if (existing.size, existing.sha256) == (size, sha256):
+                        return ObjectInfo(key, size, sha256)
+                    raise ArchiveError("The archive already holds other content under this key")
+                temporary = f".tmp-{uuid4().hex}"
+                fd = os.open(
+                    temporary,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=directory,
+                )
                 try:
-                    # A link never replaces an object a concurrent writer put first.
-                    os.link(temporary, path, follow_symlinks=False)
-                except FileExistsError:
-                    existing = self.head(key)
-                    if existing is None or (existing.size, existing.sha256) != (size, sha256):
+                    with os.fdopen(fd, "wb") as out:
+                        digest, written = hashlib.sha256(), 0
+                        while True:
+                            # Never more than the declared size, plus one byte to tell.
+                            chunk = data.read(min(1024 * 1024, size - written + 1))
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > size:
+                                raise ArchiveError(
+                                    "The object's bytes do not match its declared size and sha256"
+                                )
+                            digest.update(chunk)
+                            out.write(chunk)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    if (written, digest.hexdigest()) != (size, sha256):
                         raise ArchiveError(
-                            "The archive already holds other content under this key"
-                        ) from None
+                            "The object's bytes do not match its declared size and sha256"
+                        )
+                    try:
+                        # A link never replaces an object a concurrent writer put first.
+                        os.link(
+                            temporary,
+                            name,
+                            src_dir_fd=directory,
+                            dst_dir_fd=directory,
+                            follow_symlinks=False,
+                        )
+                    except FileExistsError:
+                        existing = self._head_at(directory, name)
+                        if existing is None or (existing.size, existing.sha256) != (size, sha256):
+                            raise ArchiveError(
+                                "The archive already holds other content under this key"
+                            ) from None
+                finally:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(temporary, dir_fd=directory)
+                os.fsync(directory)
             finally:
-                if os.path.lexists(temporary):
-                    os.unlink(temporary)
-            dir_fd = os.open(directory, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+                os.close(directory)
         except OSError as exc:
             raise ArchiveError(
                 f"The local archive could not write an object ({exc.strerror})"
             ) from None
         return ObjectInfo(key, size, sha256)
 
-    def _open(self, key: str) -> int | None:
-        path = self._path(key)
+    def _open_at(self, directory: int, name: str) -> int | None:
+        """A descriptor of the regular file `name` in `directory`, or `None`."""
         try:
-            self._check_inside(os.path.dirname(path))
-            return os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory
+            )
         except FileNotFoundError:
             return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ArchiveError("An archived object is a symbolic link") from None
+            raise
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise ArchiveError("An archived object is not a regular file")
+        return fd
+
+    def _open(self, key: str) -> int | None:
+        parts, name = self._split(key)
+        try:
+            directory = self._directory(parts, create=False)
+            if directory is None:
+                return None
+            try:
+                return self._open_at(directory, name)
+            finally:
+                os.close(directory)
         except OSError as exc:
             raise ArchiveError(
                 f"The local archive could not open an object ({exc.strerror})"
@@ -271,31 +361,56 @@ class LocalArchiveStore:
         finally:
             os.close(fd)
 
+    @staticmethod
+    def _hash(fd: int) -> tuple[int, str]:
+        digest, size = hashlib.sha256(), 0
+        with os.fdopen(fd, "rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+                size += len(chunk)
+        return size, digest.hexdigest()
+
+    def _head_at(self, directory: int, name: str) -> ObjectInfo | None:
+        fd = self._open_at(directory, name)
+        if fd is None:
+            return None
+        size, sha256 = self._hash(fd)
+        return ObjectInfo(name, size, sha256)
+
     def head(self, key: str) -> ObjectInfo | None:
         fd = self._open(key)
         if fd is None:
             return None
         try:
-            digest, size = hashlib.sha256(), 0
-            with os.fdopen(fd, "rb") as source:
-                for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                    digest.update(chunk)
-                    size += len(chunk)
+            size, sha256 = self._hash(fd)
         except OSError as exc:
             raise ArchiveError(
                 f"The local archive could not read an object ({exc.strerror})"
             ) from None
-        return ObjectInfo(key, size, digest.hexdigest())
+        return ObjectInfo(key, size, sha256)
 
     def list_prefix(self, prefix: str) -> list[str]:
-        base = self._path(prefix)
+        parts = check_key(prefix).split("/")
+        try:
+            directory = self._directory(parts, create=False)
+        except OSError as exc:
+            raise ArchiveError(
+                f"The local archive could not list objects ({exc.strerror})"
+            ) from None
+        if directory is None:
+            return []
         keys = []
-        for directory, dirs, files in os.walk(base):
-            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(directory, d))]
-            for name in files:
-                if name.startswith("."):
-                    continue
-                keys.append(os.path.relpath(os.path.join(directory, name), self.root))
+        try:
+            # fwalk never follows a symbolic link, to a directory or otherwise.
+            for path, _, files, dir_fd in os.fwalk(".", dir_fd=directory):
+                for name in files:
+                    if name.startswith("."):
+                        continue
+                    mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+                    if stat.S_ISREG(mode):
+                        keys.append(os.path.normpath(os.path.join(prefix, path, name)))
+        finally:
+            os.close(directory)
         return sorted(keys)
 
 
@@ -382,6 +497,7 @@ class _Captured:
     parts: list[_Part]
     whole_sha256: str | None
     gap: tuple[int, int] | None
+    age: int | None = None
 
 
 class RunArchiver:
@@ -401,6 +517,8 @@ class RunArchiver:
             [`archive.MAX_STREAM_BYTES`] unless a test sets a smaller cap.
         lease (`float`, *optional*): Seconds a claimed attempt stays reserved for
             this archiver; defaults to an hour.
+        settle (`int`, *optional*): Seconds a file must be unmodified before it
+            is archived; [`archive.SETTLE_SECONDS`] unless a test sets 0.
     """
 
     def __init__(
@@ -414,6 +532,7 @@ class RunArchiver:
         batch: int,
         max_stream_bytes: int = MAX_STREAM_BYTES,
         lease: float = 3600.0,
+        settle: int = SETTLE_SECONDS,
     ):
         if interval <= 0 or batch < 1 or max_stream_bytes < 4 * EXCERPT_BYTES:
             raise ValueError("interval and batch must be positive, and the stream cap large enough")
@@ -425,6 +544,7 @@ class RunArchiver:
         self.batch = batch
         self.max_stream_bytes = max_stream_bytes
         self.lease = timedelta(seconds=lease)
+        self.settle = settle
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="nest-archive", daemon=True)
 
@@ -443,6 +563,23 @@ class RunArchiver:
         for job in jobs:
             try:
                 self.archive_attempt(job)
+            except LeaseLost:
+                # Another archiver claimed it after this lease ran out: it is theirs.
+                logger.warning(
+                    "Run archive lease lost execution_id=%s attempt=%s",
+                    job.execution_id,
+                    job.attempt_number,
+                )
+                continue
+            except ProvenanceRefused as exc:
+                if self.index.refuse(job.attempt_id, job.lease_token, str(exc)):
+                    logger.error(
+                        "archive_refused: run not archived execution_id=%s attempt=%s reason=%s",
+                        job.execution_id,
+                        job.attempt_number,
+                        exc,
+                    )
+                continue
             except (ArchiveError, DatabaseError, InfrastructureError, OSError, ValueError) as exc:
                 # A database error is retried like any other, so one bad row cannot
                 # hold the batch; if the database is unreachable, retry() raises and
@@ -455,6 +592,7 @@ class RunArchiver:
                     reason = f"{type(exc).__name__}: {exc}"
                 status = self.index.retry(
                     job.attempt_id,
+                    job.lease_token,
                     reason,
                     backoff=timedelta(seconds=self.interval),
                     max_backoff=max(MAX_BACKOFF, timedelta(seconds=self.interval)),
@@ -477,7 +615,7 @@ class RunArchiver:
                         reason,
                     )
                 continue
-            if self.index.archived(job.attempt_id):
+            if self.index.archived(job.attempt_id, job.lease_token):
                 archived += 1
         if jobs:
             pending, failed = self.index.backlog(self.platform_id)
@@ -492,7 +630,24 @@ class RunArchiver:
         return len(jobs)
 
     def archive_attempt(self, job: ArchiveJob) -> None:
-        """Archives every stream and the result of one attempt; raises on a failure."""
+        """
+        Archives every stream and the result of one attempt; raises on a failure.
+
+        The output, result and source are read from the attempt's own directory,
+        named by its execution ID and attempt number, so they are its own. The
+        worker and build logs are named by a Slurm job ID, which Slurm can hand
+        out again: such a log is archived only when no other attempt (or build of
+        another environment) of the Platform has that ID and the file was last
+        modified between the job's submission and a little after the attempt
+        ended. Otherwise nothing of it is kept, not even its excerpt, its stream
+        is recorded `incomplete` (`provenance_mismatch`), and the attempt is
+        refused ([`archive.ProvenanceRefused`]) once its other files are archived.
+
+        Raises:
+            [`db.archive.LeaseLost`]: If another archiver claimed the attempt.
+            [`archive.ProvenanceRefused`]: If a log's provenance did not match.
+        """
+        refused: list[str] = []
         prefix = f"runs/{job.project_id}/{job.execution_id}/{job.attempt_number}"
         if separates_output(job.worker_protocol):
             ranks: Iterator[int | None] = (
@@ -527,6 +682,8 @@ class RunArchiver:
             lambda offset, limit: self.backend.read_log_window(
                 job.slurm_job_id, offset=offset, limit=limit
             ),
+            provenance=(job.worker_from, job.finished_at, job.job_shared),
+            refused=refused,
         )
         if job.build_job_id is not None and job.environment_id is not None:
             build_job = job.build_job_id
@@ -538,6 +695,8 @@ class RunArchiver:
                 lambda offset, limit: self.backend.read_log_window(
                     build_job, offset=offset, limit=limit, job="environment"
                 ),
+                provenance=(job.build_from, job.build_until, job.build_shared),
+                refused=refused,
             )
         # Only an attempt in its own directory: an older worker shares one per execution.
         if job.worker_protocol is not None and job.worker_protocol >= WORKER_PROTOCOL:
@@ -546,6 +705,20 @@ class RunArchiver:
             ):
                 self._archive_file(job, "result", "output.pkl", f"{prefix}/result/output.pkl")
             self._archive_file(job, "source", SOURCE_FILE, f"{prefix}/source/{SOURCE_FILE}")
+        if refused:
+            raise ProvenanceRefused(f"provenance_mismatch: {', '.join(refused)}")
+
+    def _provenance_matches(
+        self,
+        captured: _Captured,
+        provenance: tuple[datetime | None, datetime | None, bool],
+    ) -> bool:
+        """Whether a file named by a Slurm job ID was last written by that attempt's job."""
+        since, until, shared = provenance
+        if shared or since is None or until is None or captured.age is None:
+            return False
+        modified = datetime.now(UTC) - timedelta(seconds=captured.age)
+        return since - PROVENANCE_SKEW <= modified <= until + PROVENANCE_GRACE
 
     # Streams -----------------------------------------------------------------
 
@@ -554,14 +727,23 @@ class RunArchiver:
         Reads a file in bounded windows: all of it, or its first and last halves of
         `cap` when it is longer. `None` when it does not exist.
 
+        Every window must come from the same file, as the login node identifies
+        it (device, inode, modification and change times), at the same size, and
+        the file must have been unmodified for `settle` seconds when first read:
+        a file replaced or rewritten while it is read, even at the same size, is
+        refused rather than archived as a mix of two.
+
         Raises:
-            [`archive.ArchiveError`]: If the file changed while it was read.
+            [`archive.ArchiveError`]: If the file changed while it was read, or
+                was modified too recently.
         """
         chunk = self.backend.MAX_LOG_BYTES
         first = read(0, chunk)
         if first is None:
             return None
-        size = first.size
+        if first.age is not None and first.age < self.settle:
+            raise ArchiveError("The file was modified too recently to archive")
+        size, identity = first.size, first.identity
         kept = [(0, size)] if size <= cap else [(0, cap // 2), (size - (cap - cap // 2), size)]
         ranges = [
             (start, min(start + SEGMENT_BYTES, end))
@@ -579,7 +761,13 @@ class RunArchiver:
                 while offset < end:
                     if window is None or window.offset != offset:
                         window = read(offset, min(chunk, end - offset))
-                    if window is None or window.size != size or not window.data:
+                    if (
+                        window is None
+                        or window.size != size
+                        or window.identity != identity
+                        or window.offset != offset
+                        or not window.data
+                    ):
                         raise ArchiveError("The file changed while it was archived")
                     data = window.data[: end - offset]
                     part.file.write(data)
@@ -595,7 +783,9 @@ class RunArchiver:
                 part.file.close()
             raise
         gap = (kept[0][1], kept[1][0]) if len(kept) == 2 else None
-        return _Captured(size, parts, whole.hexdigest() if whole is not None else None, gap)
+        return _Captured(
+            size, parts, whole.hexdigest() if whole is not None else None, gap, first.age
+        )
 
     def _archive_stream(
         self,
@@ -606,18 +796,44 @@ class RunArchiver:
         read: Callable[[int, int], LogWindow | None],
         *,
         record_missing: bool = True,
+        provenance: tuple[datetime | None, datetime | None, bool] | None = None,
+        refused: list[str] | None = None,
     ) -> bool:
         """
         Keeps a stream's excerpt, archives and verifies its segments and manifest,
         and records its state. Returns whether the file existed.
+
+        With `provenance` (when the job may have started, when it ended, and
+        whether its ID is shared), a file that does not match keeps nothing: its
+        stream is recorded `provenance_mismatch` and named in `refused`.
         """
+        self.index.renew(job.attempt_id, job.lease_token, self.lease)
         captured = self._capture(read, self.max_stream_bytes)
         if captured is None:
             if record_missing:
                 self.index.record_stream(
-                    job.attempt_id, stream, rank, state="incomplete", reason="file_missing"
+                    job.attempt_id,
+                    job.lease_token,
+                    stream,
+                    rank,
+                    state="incomplete",
+                    reason="file_missing",
                 )
             return False
+        if provenance is not None and not self._provenance_matches(captured, provenance):
+            for part in captured.parts:
+                part.file.close()
+            self.index.record_stream(
+                job.attempt_id,
+                job.lease_token,
+                stream,
+                rank,
+                state="incomplete",
+                reason="provenance_mismatch",
+            )
+            if refused is not None:
+                refused.append(stream)
+            return True
         try:
             head = captured.parts[0]
             tail_bytes, tail_offset = b"", captured.size
@@ -629,6 +845,7 @@ class RunArchiver:
             head.file.seek(0)
             self.index.record_excerpt(
                 job.attempt_id,
+                job.lease_token,
                 stream,
                 rank,
                 make_excerpt(captured.size, head_bytes, tail_bytes, tail_offset),
@@ -637,7 +854,9 @@ class RunArchiver:
             for part in captured.parts:
                 obj = self._put(f"{prefix}/{part.offset}", part.file, part.size, part.sha256())
                 segment = ArchivedObject(obj.key, obj.size, obj.sha256, part.offset)
-                self.index.record_object(job.attempt_id, "log", stream, rank, segment, segment=True)
+                self.index.record_object(
+                    job.attempt_id, job.lease_token, "log", stream, rank, segment, segment=True
+                )
                 segments.append(segment)
         finally:
             for part in captured.parts:
@@ -667,6 +886,7 @@ class RunArchiver:
         manifest_obj = self._put_bytes(f"{prefix}/manifest.json", manifest)
         self.index.record_object(
             job.attempt_id,
+            job.lease_token,
             "manifest",
             stream,
             rank,
@@ -675,6 +895,7 @@ class RunArchiver:
         )
         self.index.record_stream(
             job.attempt_id,
+            job.lease_token,
             stream,
             rank,
             state="complete_truncated" if captured.gap else "complete",
@@ -691,6 +912,7 @@ class RunArchiver:
         `source`); a missing one is left out. A part of a pickle or of an archive
         is of no use, so a file past the cap stays only on the cluster.
         """
+        self.index.renew(job.attempt_id, job.lease_token, self.lease)
         limit = self.backend.config.max_result_bytes if kind == "result" else None
         cap = min(limit, self.max_stream_bytes) if limit is not None else self.max_stream_bytes
         captured = self._capture(
@@ -723,6 +945,7 @@ class RunArchiver:
                 part.file.close()
         self.index.record_object(
             job.attempt_id,
+            job.lease_token,
             kind,
             None,
             None,
@@ -797,6 +1020,8 @@ class ArchiveReader:
         from .backends.slurm import LogWindow
 
         archived = self.index.stream(attempt_id, stream, rank)
+        if archived is not None and archived.reason == "provenance_mismatch":
+            raise ArchiveError("The archived copy was refused: its Slurm job ID was not its own")
         if archived is None or not archived.readable or archived.size is None:
             return None
         segments = archived.segments
@@ -850,6 +1075,10 @@ class ArchiveReader:
         data = excerpt.tail.encode()
         data = data[-limit:] if offset is None else data[:limit]
         return LogWindow(data, excerpt.tail_offset, size, end=size)
+
+    def has_result(self, attempt_id: int) -> bool:
+        """Whether a verified result of the attempt is indexed. Reads nothing from the store."""
+        return self.index.result(attempt_id) is not None
 
     def result(self, attempt_id: int) -> bytes | None:
         """

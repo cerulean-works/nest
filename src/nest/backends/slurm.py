@@ -593,12 +593,19 @@ class LogWindow:
         end (`int | None`): Where the next read continues when `data` is not the
             file's bytes one for one, such as a masked excerpt; `None` for a plain
             read.
+        identity (`str | None`): The file read, as `device:inode:mtime:ctime`
+            (seconds) on the login node, so a reader of several windows can tell
+            the file was replaced or rewritten between them; `None` when unknown.
+        age (`int | None`): Seconds since the file was last modified, by the login
+            node's clock; `None` when unknown.
     """
 
     data: bytes
     offset: int
     size: int
     end: int | None = None
+    identity: str | None = None
+    age: int | None = None
 
     @property
     def next_offset(self) -> int:
@@ -2158,7 +2165,10 @@ class SlurmBackend:
     MAX_LOG_BYTES = 1024 * 1024
     """Most bytes [`backends.slurm.SlurmBackend.read_log_window`] returns at once."""
 
-    _LOG_HEADER = re.compile(rb"nest-log ([0-9]{1,19}) ([0-9]{1,19})\n")
+    _LOG_HEADER = re.compile(
+        rb"nest-log ([0-9]{1,19}) ([0-9]{1,19})"
+        rb"(?: ([0-9]{1,20}:[0-9]{1,20}:[0-9]{1,19}:[0-9]{1,19}) (-?[0-9]{1,19}))?\n"
+    )
 
     @operation(logger, "Slurm read_log_window")
     def read_log_window(
@@ -2370,12 +2380,13 @@ class SlurmBackend:
             'test -f "$p" || exit 0; '
             'exec 3<"$p" 2>/dev/null || exit 0; '
             f'test -f {fd} && [ "$(readlink {fd})" = "$p" ] || exit 0; '
-            f"s=$(stat -L -c %s {fd}) || exit 1; s=$((s)); st={start}; "
-            'printf \'nest-log %s %s\\n\' "$s" "$st"; '
+            f"m=$(stat -L -c '%s %d:%i:%Y:%Z %Y' {fd}) || exit 1; set -- $m; "
+            f"s=$(($1)); st={start}; a=$(( $(date +%s) - $3 )); "
+            'printf \'nest-log %s %s %s %s\\n\' "$s" "$st" "$2" "$a"; '
             f'if [ "$st" -lt "$s" ]; then tail -c +$((st + 1)) <&3 | head -c {limit}; fi'
         )
         try:
-            output = self._ssh_bounded(command, limit + 64)
+            output = self._ssh_bounded(command, limit + 256)
         except InfrastructureError as exc:
             exc.job_id = job_id
             raise
@@ -2387,11 +2398,13 @@ class SlurmBackend:
                 "The login node answered something other than a log window", job_id=job_id
             )
         size, begin = int(header.group(1)), int(header.group(2))
+        identity = header.group(3).decode() if header.group(3) else None
+        age = int(header.group(4)) if header.group(4) else None
         data = output[header.end() :][:limit]
         # A file that grew between measuring and reading is at least that long.
         if data:
             size = max(size, begin + len(data))
-        return LogWindow(data=data, offset=begin, size=size)
+        return LogWindow(data=data, offset=begin, size=size, identity=identity, age=age)
 
     _ACCOUNTING_FIELDS: ClassVar[tuple[str, ...]] = (
         "JobID",

@@ -9,8 +9,11 @@ that need no database are in `test_archive.py`.
 
 import hashlib
 import json
+import os
 import shutil
 import tempfile
+import time
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 from uuid import uuid4
@@ -24,7 +27,7 @@ from nest import _logging
 from nest.archive import ArchiveError, ArchiveReader, LocalArchiveStore, RunArchiver
 from nest.auth.executions_api import ExecutionConsole
 from nest.authz import AccessDeniedError, Principal
-from nest.db.archive import ArchiveIndex
+from nest.db.archive import ArchiveConflict, ArchivedObject, ArchiveIndex, LeaseLost
 
 
 class _ArchiveBase(_LogBase):
@@ -41,6 +44,7 @@ class _ArchiveBase(_LogBase):
 
     def archiver(self, **kw) -> RunArchiver:
         kw.setdefault("max_stream_bytes", 1024 * 1024)
+        kw.setdefault("settle", 0)  # The fake jobs have only just written their files.
         return RunArchiver(
             self.index,
             self.store,
@@ -225,6 +229,133 @@ class ArchiverTests(_ArchiveBase):
             self.archiver().archive()
         self.assertEqual(self.objects(), [])
         self.assertEqual(self.archive_jobs()[0]["status"], "pending")
+
+
+class ProvenanceTests(_ArchiveBase):
+    def test_a_reused_job_id_from_another_project_is_refused(self):
+        execution_id, done = self.finished(say("alpha's run"))
+        # Slurm hands the same job ID to a later job of another Project, whose
+        # worker log replaces this one under the same name.
+        (self.hpc.state / "next-job-id").write_text(str(done.slurm_job_id))
+        other = self.submit_detached(
+            func=say("beta's private run"), token=self.token_outsider, project=self.other
+        )
+        self.idle()
+        reused = self.get(other.execution_id, token=self.token_outsider)
+        self.assertEqual(reused.slurm_job_id, done.slurm_job_id)
+        self.assertEqual(self.archiver().archive(), 2)
+        streams = self.sql(
+            "SELECT a.execution_id, s.stream, s.state, s.reason FROM run_log_streams s "
+            "JOIN execution_attempts a ON a.id = s.attempt_id WHERE s.stream = 'worker'"
+        )
+        self.assertEqual(
+            sorted((r["execution_id"], r["state"], r["reason"]) for r in streams),
+            sorted(
+                (e, "incomplete", "provenance_mismatch") for e in (execution_id, other.execution_id)
+            ),
+        )
+        # Nothing of either worker log is kept, not even an excerpt.
+        self.assertEqual([o for o in self.objects() if o["stream"] == "worker"], [])
+        self.assertFalse(self.sql("SELECT 1 FROM run_log_excerpts WHERE stream = 'worker'"))
+        jobs = self.archive_jobs()
+        self.assertEqual([j["status"] for j in jobs], ["failed", "failed"])
+        self.assertTrue(all("provenance_mismatch" in j["last_error"] for j in jobs))
+        # Each run's own output is archived from its own directory.
+        self.assertEqual(len([o for o in self.objects("log") if o["stream"] == "output"]), 2)
+        # A read of the refused worker log answers archive_unavailable, never the bytes.
+        self.enable()
+        self.log_path(done.slurm_job_id).unlink()
+        self.make_admin()
+        refused = self.refused(lambda: self.worker_log(execution_id))
+        self.assertEqual(refused.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertIn("archive_unavailable", refused.details())
+
+    def test_a_worker_log_written_outside_its_jobs_time_is_refused(self):
+        _, done = self.finished(say("old log"))
+        stale = time.time() - 10 * 86400  # Before the job was submitted.
+        os.utime(self.log_path(done.slurm_job_id), (stale, stale))
+        self.archiver().archive()
+        self.assertEqual(
+            (self.streams()[("worker", None)]["state"], self.streams()[("worker", None)]["reason"]),
+            ("incomplete", "provenance_mismatch"),
+        )
+        self.assertEqual(self.archive_jobs()[0]["status"], "failed")
+
+
+class LeaseTests(_ArchiveBase):
+    def test_a_stale_archiver_writes_nothing_once_another_claims_the_attempt(self):
+        self.finished(say("leased"))
+        stale, fresh = self.archiver(lease=3600), self.archiver(lease=3600)
+        [job] = self.index.claim(self.admission.platform_id, limit=10, lease=timedelta(0))
+        # The lease ran out at once; another replica claims the attempt.
+        [again] = self.index.claim(self.admission.platform_id, limit=10, lease=timedelta(hours=1))
+        self.assertNotEqual(job.lease_token, again.lease_token)
+        with self.assertRaises(LeaseLost):
+            stale.archive_attempt(job)
+        self.assertFalse(self.index.archived(job.attempt_id, job.lease_token))
+        self.assertIsNone(
+            self.index.retry(
+                job.attempt_id,
+                job.lease_token,
+                "stale",
+                backoff=timedelta(seconds=1),
+                max_backoff=timedelta(seconds=1),
+                max_tries=10,
+            )
+        )
+        self.assertEqual(self.objects(), [])
+        self.assertFalse(self.sql("SELECT 1 FROM run_log_excerpts"))
+        # The current claim archives it, and only once.
+        fresh.archive_attempt(again)
+        self.assertTrue(self.index.archived(again.attempt_id, again.lease_token))
+        self.assertEqual(self.archive_jobs()[0]["status"], "archived")
+        self.assertEqual(fresh.archive(), 0)
+
+    def test_two_replicas_never_claim_the_same_attempt(self):
+        self.finished()
+        first = self.index.claim(self.admission.platform_id, limit=10, lease=timedelta(hours=1))
+        second = self.index.claim(self.admission.platform_id, limit=10, lease=timedelta(hours=1))
+        self.assertEqual((len(first), second), (1, []))
+
+    def test_a_conflicting_record_is_refused(self):
+        self.finished()
+        [job] = self.index.claim(self.admission.platform_id, limit=10, lease=timedelta(hours=1))
+        segment = ArchivedObject("runs/x/0", 4, "a" * 64, 0)
+        self.index.record_object(
+            job.attempt_id, job.lease_token, "log", "output", None, segment, segment=True
+        )
+        self.index.record_object(  # The same object again: kept as it is.
+            job.attempt_id, job.lease_token, "log", "output", None, segment, segment=True
+        )
+        other = ArchivedObject("runs/x/0", 4, "b" * 64, 0)
+        with self.assertRaises(ArchiveConflict):
+            self.index.record_object(
+                job.attempt_id, job.lease_token, "log", "output", None, other, segment=True
+            )
+
+
+class ResultFallbackTests(_ArchiveBase):
+    def test_an_archived_result_is_authorized_audited_and_fails_closed(self):
+        execution_id, _ = self.archived()
+        self.enable()
+        self.result_path(execution_id).unlink()
+        self.assertEqual(cloudpickle.loads(self.result(execution_id).result), 42)
+        [read] = [r for r in self.audited_reads() if r["details"].get("read") == "result"]
+        self.assertEqual(read["details"]["source"], "archive")
+        # A corrupt archived copy is archive_unavailable, not the cluster's error.
+        [obj] = self.objects("result")
+        path = Path(self.root) / obj["object_key"]
+        path.chmod(0o600)
+        path.write_bytes(b"x" * obj["size"])
+        refused = self.refused(lambda: self.result(execution_id))
+        self.assertEqual(refused.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertIn("archive_unavailable", refused.details())
+        # Access revoked since: refused before anything is read or recorded.
+        reads = len(self.audited_reads())
+        self.projects.remove_member(browser(self.owner), self.project, self.member)
+        refused = self.refused(lambda: self.result(execution_id))
+        self.assertEqual(refused.code(), grpc.StatusCode.NOT_FOUND)
+        self.assertEqual(len(self.audited_reads()), reads)
 
 
 class FallbackReadTests(_ArchiveBase):
