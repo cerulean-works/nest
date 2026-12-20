@@ -135,10 +135,10 @@ reservation is released only on proof.
    [Independent identity evidence](#independent-identity-evidence)): the reported
    UNIX user and UID must match a `verified` binding for the agent's principal on
    that Platform, and both §7 proofs must pass over an independent channel.
-   Activation sets the trust level `verified` (or `restricted`, only under an
-   approved §7 exception). Until then, or after any mismatch, the agent is
+   Activation then marks the agent `verified`. Until then, or after any
+   mismatch, the agent is
    `pending_activation`: it may hold a control-only session that carries only
-   `Probe` (see
+   `Probe` and `Stop` (see
    [Command authorization](#command-authorization)). Approval binds
    `agent_id → platform_id` (UUID) and pins the binding ID and version. A token
    alone never activates an agent, so a stolen token yields at most a pending row
@@ -202,17 +202,15 @@ applies to both kinds of agent, so user agents never get weaker proof:
   | --- | --- | --- |
   | **Migration Platform** (the Controller still has its Mode A SSH) | The Controller's own SSH reads the accounting and associations (step 2) and places the file nonce (step 3). Together they give both §7 proofs. | `verified` |
   | **Platform whose site provides accounting outside the agent** (an operator export or API) | Step 2 reads from that source. Step 3 is not available. | `verified` only if the maintainer accepts accounting plus the signed job name as both proofs ([open question 13](#7-open-questions)); otherwise stays `pending_activation` |
-  | **Agent-only Platform** (created in the Console, no Controller SSH, no site source) | None | Stays `pending_activation` (control-only, no work) unless the maintainer approves an option in [open question 13](#7-open-questions) |
+  | **Agent-only Platform** (created in the Console, no Controller SSH, no site source) | None | Stays `pending_activation` (`Probe` and `Stop` only, no work) until the maintainer decides [open question 13](#7-open-questions) |
 
-  **Trust levels.** `verified` allows everything this design describes,
-  including user agents (Phase 7) and any later delegation. Where no
-  independent channel exists, the **default is fail-closed**: the agent stays
-  `pending_activation`, with a control-only session and no work. Trusted-cohort
-  membership is not identity proof. `restricted` is defined only as what a
-  maintainer-approved §7 exception would allow: `controller_owned` work for the
-  trusted cohort, as Mode A does today, never `user_owned` or D11–D14
-  delegation. It is not available until that exception is approved. The Console
-  shows each agent's trust level, and each attempt pins it.
+  **No proof, no work.** Only a `verified` agent runs work. Where the UID cannot
+  be proven over an independent channel, the agent stays `pending_activation`.
+  It runs **no** work on the unproven UID, `controller_owned` included, and
+  receives only `Probe` and `Stop`. Trusted-cohort membership is not identity
+  proof. Any exception is the maintainer's decision under open question 13,
+  including its scope; this design defines no such state. Each attempt pins the
+  verification evidence of the agent that ran it.
 
   The agent's own `sacct` output is recorded as `agent_reported` and is **never**
   evidence. After activation, every attempt's job owner is compared with the
@@ -220,8 +218,7 @@ applies to both kinds of agent, so user agents never get weaker proof:
   suspends the agent and is audited.
 - **Fail closed.** No verified binding, a failed challenge or a mismatch, or a
   binding that is revoked or replaced, leaves the agent inactive or suspends it.
-  No independent channel means no activation (and never `verified`) unless the
-  maintainer approves an exception. Nothing falls back to another identity.
+  No independent channel means no activation. Nothing falls back to another identity.
 
 ### Command authorization
 
@@ -235,7 +232,7 @@ receive:
 
 | Agent state | Session mode | Commands it may receive |
 | --- | --- | --- |
-| `pending_activation` | control-only | `Probe` only (fixed probe job, no user code, no attempt) |
+| `pending_activation` | control-only | `Probe` (fixed probe job, no user code, no attempt) and `Stop` |
 | `active`, running | full | Work and `Pause`, `Stop`, `Quiesce` |
 | `active`, paused | full | `Cancel`, `Reconcile`, `Resume`, `Stop`, `Quiesce` |
 | `stop_pending` | control-only | `Stop` only |
@@ -784,25 +781,32 @@ audited flip-back below.
        only reads: no `sbatch`, `scancel`, sweep, staging or other write to its
        paths.
      - **Verified fence.** If an agent never acknowledges, an operator may record
-       a fence with `nest-db agent fence --evidence <ref>`. It needs independent
-       evidence that **nothing the agent started can still act**, not only that
-       its main process is gone:
-       - The agent runs every operation (`sbatch`, `scancel`, deletes, uploads)
-         as a child inside its service unit's control group, never detached. The
-         evidence is that this control group is empty and the unit is disabled.
-         On a migration Platform the Controller collects it itself over its own
-         SSH; elsewhere a site operator records it with a reference.
-       - The fence then releases each outstanding command only after
-         **command-specific reconciliation**:
-         - `Submit`, `PrepareEnvironment`: the job found by its comment.
-           Otherwise the attempt stays `unknown`, because a Slurm RPC accepted
-           before the kill may still surface.
-         - `Sweep`: the remaining files are compared with the verified archive.
-         - `StageAttempt`, `EnsureBundle`: the staged files or bundle are
-           re-verified against their digests, or removed and staged again.
-         - Uploads: incomplete objects are discarded, and a fresh upload runs.
-       - A command whose reconciliation cannot finish stays outstanding, and SSH
-         stays read-only on its paths.
+       a fence with `nest-db agent fence --evidence <ref>`. A parent process
+       exiting is not enough. The fence takes effect only when **both** hold:
+       1. **The process tree is gone.** The agent runs every operation (`sbatch`,
+          `scancel`, deletes, uploads) as a child inside its service unit's
+          control group, never detached. The evidence is an empty control group
+          (or an equivalent check covering every process of the agent) and a
+          disabled unit. It therefore covers child processes and uploads. On a
+          migration Platform the Controller collects it over its own SSH;
+          elsewhere a site operator records it with a reference.
+       2. **No accepted `sbatch` is outstanding.** `Reconcile` over SSH accounts for
+          every `Submit` and `PrepareEnvironment` the agent was sent: each one's job
+          is found by its comment, or an operator settles it with today's
+          override (`nest-db execution reconcile --not-submitted`, with
+          evidence). "Not found" in `sacct` is not proof. While any is
+          unaccounted for, the fence does not take effect and those attempts stay
+          `unknown`.
+
+       After that, each remaining outstanding command is released only after
+       **command-specific reconciliation**:
+       - `Sweep`: the remaining files are compared with the verified archive.
+       - `StageAttempt`, `EnsureBundle`: the staged files or bundle are
+         re-verified against their digests, or removed and staged again.
+       - Uploads: incomplete objects are discarded, and a fresh upload runs.
+
+       A command whose reconciliation cannot finish stays outstanding, and SSH
+       stays read-only on its paths.
 
        The fence record is audited and revokes the agent.
 
@@ -905,14 +909,10 @@ For the maintainer:
     shared file system) available on each target Platform? If not, is the
     residual job-to-agent impersonation risk acceptable for the trusted cohort, or
     must such Platforms wait for user agents?
-13. **Activation without an independent channel.** For Platforms where the
-    Controller has no SSH of its own and the site offers no accounting outside
-    the agent, the agent stays `pending_activation` (no work) by default. The
-    choices are:
-    - (a) a §7 exception enabling `restricted` trust (`controller_owned`, trusted
-      cohort only, no `user_owned`, no delegation);
-    - (b) a platform-admin attestation as activation evidence;
-    - (c) waiting for an independent accounting source.
-
-    Separately: does site accounting outside the agent, together with the signed
-    job name, count as both §7 proofs (`verified`)?
+13. **Activation without an independent channel.** Where the Controller has no
+    SSH of its own and the site offers no accounting outside the agent, the agent
+    stays `pending_activation` and runs no work. Should the maintainer grant a §7
+    exception at all, with its scope decided then? Or use one of the
+    alternatives: a platform-admin attestation as evidence, or waiting for an
+    independent accounting source. Separately: does site accounting outside the
+    agent, together with the signed job name, count as both §7 proofs?
