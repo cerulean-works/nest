@@ -11,6 +11,8 @@ import hashlib
 import json
 import shutil
 import tempfile
+import threading
+import time
 from datetime import timedelta
 from pathlib import Path
 from unittest import mock
@@ -18,12 +20,13 @@ from uuid import uuid4
 
 import cloudpickle
 import grpc
+import psycopg
 from test_detached import payload
 from test_execution_logs import _LogBase, chatty, say
 from test_registry_admission import browser
 
 from nest import _logging
-from nest.archive import ArchiveError, ArchiveReader, LocalArchiveStore, RunArchiver
+from nest.archive import ArchiveError, ArchiveReader, LocalArchiveStore, RunArchiver, make_excerpt
 from nest.auth.executions_api import ExecutionConsole
 from nest.authz import AccessDeniedError, Principal
 from nest.db.archive import ArchiveConflict, ArchivedObject, ArchiveIndex, LeaseLost
@@ -333,6 +336,31 @@ class ProvenanceTests(_ArchiveBase):
         self.assertEqual(refused.code(), grpc.StatusCode.UNAVAILABLE)
         self.assertIn("archive_unavailable", refused.details())
 
+    def test_a_legacy_worker_log_is_refused_unread_even_when_its_file_is_gone(self):
+        execution_id, done = self.finished(say("purged"))
+        self.sql("UPDATE execution_attempts SET worker_log_in_attempt = false")
+        legacy = self.hpc.base / f"worker-{done.slurm_job_id}.out"
+        self.assertFalse(legacy.exists())  # Purged, as a site's scratch policy does.
+        before = (self.run_row(execution_id), self.get(execution_id).state)
+        archiver = self.archiver()
+        reads = mock.patch.object(
+            self.admission.backend, "read_log_window", wraps=self.admission.backend.read_log_window
+        )
+        with reads as read:
+            archiver.archive()
+        # The shared path is never read, and nothing of it is written anywhere.
+        self.assertEqual(read.call_count, 0)
+        worker = self.worker_stream(execution_id)
+        self.assertEqual((worker["state"], worker["reason"]), ("incomplete", "provenance_mismatch"))
+        self.assertFalse(self.sql("SELECT 1 FROM run_log_excerpts WHERE stream = 'worker'"))
+        self.assertEqual([o for o in self.objects() if o["stream"] == "worker"], [])
+        [job] = self.archive_jobs()
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("provenance_mismatch", job["last_error"])
+        # Its own output is still archived, and the run is unchanged.
+        self.assertEqual(len([o for o in self.objects("log") if o["stream"] == "output"]), 1)
+        self.assertEqual((self.run_row(execution_id), self.get(execution_id).state), before)
+
     def submit_env(self, name, token=None, project=None) -> str:
         """A finished execution that built its own environment (`name` sets it apart)."""
         request = execution_pb2.ExecuteRequest(payload=payload(say(f"{name} run")))
@@ -389,6 +417,26 @@ class ProvenanceTests(_ArchiveBase):
         admin = Principal(self.member, "cli", frozenset({"jobs:run"}))
         view = console.build_log(admin, self.project, first, limit=4096)
         self.assertIn("alpha's build log", view.text)
+
+    def test_a_legacy_build_log_is_refused_unread_even_when_its_file_is_gone(self):
+        first = self.submit_env("zeta")
+        build = self.build_of(first)
+        self.sql("UPDATE execution_attempts SET build_log_in_attempt = false")
+        self.assertFalse((self.hpc.base / f"env-{build['slurm_job_id']}.out").exists())
+        real = self.admission.backend.read_log_window
+        kinds: list[str] = []
+
+        def read(job_id, **kw):
+            kinds.append(kw.get("job", "worker"))
+            return real(job_id, **kw)
+
+        with mock.patch.object(self.admission.backend, "read_log_window", side_effect=read):
+            self.archiver().archive()
+        self.assertNotIn("environment", kinds)  # The build's shared path is never read.
+        [row] = self.sql("SELECT state, reason FROM run_log_streams WHERE stream = 'build'")
+        self.assertEqual((row["state"], row["reason"]), ("incomplete", "provenance_mismatch"))
+        self.assertFalse(self.sql("SELECT 1 FROM run_log_excerpts WHERE stream = 'build'"))
+        self.assertEqual([j["status"] for j in self.archive_jobs()], ["failed"])
 
     def test_a_build_log_not_in_the_attempts_own_directory_is_refused(self):
         first = self.submit_env("gamma")
@@ -458,6 +506,71 @@ class LeaseTests(_ArchiveBase):
         self.assertFalse(self.sql("SELECT 1 FROM run_log_streams"))
         [row] = self.archive_jobs()
         self.assertEqual((row["status"], row["tries"]), ("pending", 0))
+
+    def test_a_lease_that_runs_out_during_a_lock_wait_writes_nothing(self):
+        self.finished(say("contended"))
+        lease = timedelta(seconds=1)
+        [job] = self.index.claim(self.admission.platform_id, limit=10, lease=lease)
+        a, t = job.attempt_id, job.lease_token
+        excerpt = make_excerpt(3, b"abc", b"", 3)
+        obj = ArchivedObject("runs/x/0", 3, hashlib.sha256(b"abc").hexdigest())
+        writes = {
+            "renew": lambda: self.index.renew(a, t, timedelta(hours=1)),
+            "archived": lambda: self.index.archived(a, t),
+            "refuse": lambda: self.index.refuse(a, t, "late"),
+            "retry": lambda: self.index.retry(
+                a,
+                t,
+                "late",
+                backoff=timedelta(seconds=1),
+                max_backoff=timedelta(seconds=1),
+                max_tries=10,
+            ),
+            "excerpt": lambda: self.index.record_excerpt(a, t, "worker", None, excerpt),
+            "object": lambda: self.index.record_object(
+                a, t, "log", "worker", None, obj, segment=True
+            ),
+            "stream": lambda: self.index.record_stream(
+                a, t, "worker", None, state="incomplete", reason="file_missing"
+            ),
+        }
+        outcomes: dict[str, object] = {}
+
+        def run(name, write):
+            try:
+                outcomes[name] = write()
+            except LeaseLost:
+                outcomes[name] = "lease_lost"
+
+        # Another session holds the row, without changing it, while the lease is
+        # live; every write starts then and waits for the lock past the lease's end.
+        with psycopg.connect(self.url) as holder:
+            holder.execute("SELECT 1 FROM run_archive_jobs WHERE attempt_id = %s FOR UPDATE", (a,))
+            threads = [threading.Thread(target=run, args=item) for item in writes.items()]
+            for thread in threads:
+                thread.start()
+            time.sleep(1.5)
+            self.assertEqual(outcomes, {})  # All still waiting for the lock.
+            holder.rollback()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(
+            outcomes,
+            {
+                "renew": "lease_lost",
+                "archived": False,
+                "refuse": False,
+                "retry": None,
+                "excerpt": "lease_lost",
+                "object": "lease_lost",
+                "stream": "lease_lost",
+            },
+        )
+        self.assertEqual(self.objects(), [])
+        self.assertFalse(self.sql("SELECT 1 FROM run_log_excerpts"))
+        self.assertFalse(self.sql("SELECT 1 FROM run_log_streams"))
+        [row] = self.archive_jobs()
+        self.assertEqual((row["status"], row["tries"], row["lease_token"]), ("pending", 0, t))
 
     def test_two_replicas_never_claim_the_same_attempt(self):
         self.finished()

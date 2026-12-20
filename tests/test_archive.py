@@ -641,26 +641,37 @@ class AttemptLogPathTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 backend.log_path(cast(Any, job_id), in_attempt=None)
 
-    def test_a_legacy_log_is_refused_without_keeping_anything(self):
-        index = mock.Mock()
-        runner = RunArchiver(
-            index, mock.Mock(), mock.Mock(MAX_LOG_BYTES=1024 * 1024), uuid4(), interval=1, batch=1
-        )
-        refused: list[str] = []
-        found = runner._archive_stream(
-            self.job(),
-            "worker",
-            None,
-            "k",
-            _Cluster(b"someone else's log\n").read,
-            provenance=False,
-            refused=refused,
-        )
-        self.assertTrue(found)
-        self.assertEqual(refused, ["worker"])
-        index.record_excerpt.assert_not_called()
-        index.record_object.assert_not_called()
-        self.assertEqual(index.record_stream.call_args.kwargs["reason"], "provenance_mismatch")
+    def test_a_legacy_log_is_refused_unread_whether_or_not_it_exists(self):
+        for data in (b"someone else's log\n", None):
+            with self.subTest(exists=data is not None):
+                index = mock.Mock()
+                runner = RunArchiver(
+                    index,
+                    mock.Mock(),
+                    mock.Mock(MAX_LOG_BYTES=1024 * 1024),
+                    uuid4(),
+                    interval=1,
+                    batch=1,
+                )
+                cluster = _Cluster(data)
+                refused: list[str] = []
+                found = runner._archive_stream(
+                    self.job(),
+                    "worker",
+                    None,
+                    "k",
+                    cluster.read,
+                    provenance=False,
+                    refused=refused,
+                )
+                self.assertFalse(found)
+                self.assertEqual(cluster.reads, [])  # Never read at all.
+                self.assertEqual(refused, ["worker"])
+                index.record_excerpt.assert_not_called()
+                index.record_object.assert_not_called()
+                self.assertEqual(
+                    index.record_stream.call_args.kwargs["reason"], "provenance_mismatch"
+                )
 
 
 class SettingsTests(unittest.TestCase):

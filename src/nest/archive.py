@@ -791,13 +791,25 @@ class RunArchiver:
     ) -> bool:
         """
         Keeps a stream's excerpt, archives and verifies its segments and manifest,
-        and records its state. Returns whether the file existed.
+        and records its state. Returns whether the file existed and was read.
 
-        Without `provenance` (a log not in the attempt's own directory), the file
-        keeps nothing: its stream is recorded `provenance_mismatch` and named in
-        `refused`.
+        Without `provenance` (a log not in the attempt's own directory), nothing is
+        read at all, whether or not a file is there: the stream is recorded
+        `provenance_mismatch` and named in `refused`, and `False` is returned.
         """
         self.index.renew(job.attempt_id, job.lease_token, self.lease)
+        if not provenance:
+            self.index.record_stream(
+                job.attempt_id,
+                job.lease_token,
+                stream,
+                rank,
+                state="incomplete",
+                reason="provenance_mismatch",
+            )
+            if refused is not None:
+                refused.append(stream)
+            return False
         captured = self._capture(read, self.max_stream_bytes)
         if captured is None:
             if record_missing:
@@ -810,20 +822,6 @@ class RunArchiver:
                     reason="file_missing",
                 )
             return False
-        if not provenance:
-            for part in captured.parts:
-                part.file.close()
-            self.index.record_stream(
-                job.attempt_id,
-                job.lease_token,
-                stream,
-                rank,
-                state="incomplete",
-                reason="provenance_mismatch",
-            )
-            if refused is not None:
-                refused.append(stream)
-            return True
         try:
             head = captured.parts[0]
             tail_bytes, tail_offset = b"", captured.size
