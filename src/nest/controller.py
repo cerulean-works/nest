@@ -3536,8 +3536,9 @@ def open_database(config: ControllerConfig) -> Database | None:
     """
     Connects to the configured database and checks it before the Controller serves.
 
-    Verifies connectivity, the schema version, and every applied migration's
-    checksum, then records the environment's HPC Platform Profiles and mirrors them
+    Verifies connectivity, the schema version, every applied migration's checksum,
+    and the forward guard (no `controller_requirements` row this build does not
+    support, see [`db.SUPPORTED_REQUIREMENTS`]), then records the environment's HPC Platform Profiles and mirrors them
     in the HPC Platform Catalog (see [`db.PlatformStore.sync_environment`]). Never applies
     migrations; run `nest-db upgrade` first.
 
