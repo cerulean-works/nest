@@ -223,10 +223,10 @@ so agree on a time with the operator first.
    Tailnet; nothing in this check needs it.
 2. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and follow
    the [Quickstart](quickstart) exactly, with no extra settings and no Project ID.
-3. Check the installed commit:
+3. Check the installed release:
 
    ```bash
-   grep -A2 '^name = "nest"' uv.lock    # must show rev=v0.1.0a5 and the release's commit
+   grep -A2 '^name = "cerulean-nest"' uv.lock    # must show version = "0.1.0b1" from PyPI
    ```
 
 4. After `uv run nest login`, `uv run nest projects current` ends in

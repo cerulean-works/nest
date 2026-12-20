@@ -29,14 +29,14 @@ write `main.py`, run. `v0.1.0b1` is listed on the
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
-uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
+uv add "cerulean-nest==0.1.0b1"
 uv run nest login
 uv run python main.py
 ```
 
 You need uv, a Google account and an eligible Project; no Tailscale, Controller
 address, Project ID or `NEST_*` setting: the hosted profile is the SDK's default
-(see [Install Nest](installation)).
+since `v0.1.0a5` (see [Install Nest](installation)).
 
 No access yet? See [Who can join](early-access#who-can-join). Something wrong? See
 [Troubleshooting](early-access#troubleshooting). Working alone without a cluster?

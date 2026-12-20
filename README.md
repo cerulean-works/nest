@@ -42,7 +42,7 @@ Controller address, certificate or Project ID is needed.
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
-uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
+uv add "cerulean-nest==0.1.0b1"
 ```
 
 **2. Log in**, approving the CLI in a browser, then check your Project:
@@ -52,7 +52,7 @@ uv run nest login
 uv run nest projects current    # "<project-id> (only eligible)": no Project ID needed
 ```
 
-The hosted profile is the SDK's default: with no `NEST_*` settings, it connects to
+Since `v0.1.0a5` the hosted profile is the SDK's default: with no `NEST_*` settings, it connects to
 `grpc.nest.cerulean.works:443` over verified TLS with the session from
 `https://nest.cerulean.works`. Private and
 self-hosted users set `NEST_PROFILE=local` or name their Controller with

@@ -1,7 +1,7 @@
 # Run this only once v0.1.0b1 is listed on https://github.com/cerulean-works/nest/releases
 # /// script
 # requires-python = ">=3.14"
-# dependencies = ["nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"]
+# dependencies = ["cerulean-nest==0.1.0b1"]
 # ///
 """
 The smallest program that runs a function on Cerulean-hosted Nest, with uv.

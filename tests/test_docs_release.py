@@ -370,7 +370,14 @@ class ReleaseInstallTests(unittest.TestCase):
 
 @requires_docs
 class ReleaseGateTests(unittest.TestCase):
-    """The maintainer's a5 decision (#116, #96): the tag waits for these gates."""
+    """The maintainer's a5 decision (#116, #96): the tag waits for these gates.
+
+    These gates are a5's, so they check the a5 notes (`v0.1.0a5.md`), which stay as
+    the record of that release. Later releases' notes are checked by
+    `ReleaseNotesTests`.
+    """
+
+    VERSION = "0.1.0a5"
 
     GATES = (
         "https://nest.cerulean.works",
@@ -389,7 +396,7 @@ class ReleaseGateTests(unittest.TestCase):
     )
 
     def notes(self) -> str:
-        return (ROOT / "docs" / "release-notes" / f"v{package_version()}.md").read_text()
+        return (ROOT / "docs" / "release-notes" / f"v{self.VERSION}.md").read_text()
 
     def test_draft_notes_are_blocked_on_every_gate(self):
         notes = self.notes()
@@ -407,22 +414,6 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertIn("invitation", retired)
         self.assertIn("NEST_AUTH_LEGACY_ORIGINS", retired)  # self-hosted support kept
         self.assertNotIn("If Main moves", retired)
-
-    def test_draft_notes_name_the_candidate_schema_head(self):
-        # #152: the notes must not lag the migration chain of the candidate. v0.1.0a5
-        # is published, so a later head is named by the unreleased notes instead.
-        migrations = sorted((ROOT / "src" / "nest" / "db" / "migrations").glob("[0-9]*.sql"))
-        head = migrations[-1].stem
-        number = head.split("_", 1)[0]
-        notes = self.notes()
-        (facts,) = [
-            line for line in notes.splitlines() if "Minimum Controller database schema" in line
-        ]
-        if f"`{head}`" in facts:
-            self.assertIn(f"schema `{number}`", notes)
-            return
-        unreleased = (ROOT / "docs" / "release-notes" / "unreleased.md").read_text()
-        self.assertIn(f"`{head}`", unreleased)
 
     def test_the_tag_gate_is_not_circular(self):
         # #152 (G4): the candidate is checked before the tag from its commit, and the
@@ -494,7 +485,7 @@ class ReleaseGateTests(unittest.TestCase):
         gates = section(self.notes(), "## Release status: BLOCKED")
         (g6,) = [line for line in gates.splitlines() if line.startswith("| G6 |")]
         self.assertIn("INSTALL_COMMAND", g6)
-        self.assertIn(f"`@v{package_version()}` on the Release deployment", g6)
+        self.assertIn(f"`@v{self.VERSION}` on the Release deployment", g6)
 
     def test_the_checklist_prepares_release_first_installs(self):
         step = section(RELEASING.read_text(), "## Release-prep checklist")
@@ -512,6 +503,37 @@ class ReleaseGateTests(unittest.TestCase):
         for gate in self.GATES:
             with self.subTest(gate=gate):
                 self.assertIn(gate, gates)
+
+
+@requires_docs
+class ReleaseNotesTests(unittest.TestCase):
+    """The notes of the version being released, after a5 (whose gates are above)."""
+
+    def notes(self) -> str:
+        return (ROOT / "docs" / "release-notes" / f"v{package_version()}.md").read_text()
+
+    def setUp(self):
+        if package_version() == ReleaseGateTests.VERSION:
+            self.skipTest("a5's notes are checked by ReleaseGateTests")
+
+    def test_notes_name_the_pypi_install(self):
+        self.assertIn(release_requirement(), self.notes())
+
+    def test_notes_name_the_schema_head(self):
+        # #152: the notes must not lag the migration chain of the candidate.
+        migrations = sorted((ROOT / "src" / "nest" / "db" / "migrations").glob("[0-9]*.sql"))
+        self.assertIn(f"`{migrations[-1].stem}`", self.notes())
+
+    def test_a_beta_says_what_it_keeps_compatible(self):
+        from packaging.version import Version
+
+        version = Version(package_version())
+        if version.pre is None or version.pre[0] != "b":
+            self.skipTest("not a beta")
+        notes = self.notes()
+        self.assertIn("## What beta means", notes)
+        self.assertIn(f"`{version.major}.{version.minor}.x`", notes)
+        self.assertIn(f"## Upgrading from v{ReleaseGateTests.VERSION}", notes)
 
 
 @requires_docs

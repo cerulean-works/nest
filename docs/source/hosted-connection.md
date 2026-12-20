@@ -30,7 +30,7 @@ Install the release `v0.1.0b1`, listed on the
 the hosted profile:
 
 ```bash
-uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
+uv add "cerulean-nest==0.1.0b1"
 ```
 
 Do not install the development build (`@main`) for this profile: it can be newer

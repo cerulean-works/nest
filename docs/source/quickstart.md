@@ -43,10 +43,10 @@ and add the Nest SDK at that release:
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
-uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
+uv add "cerulean-nest==0.1.0b1"
 ```
 
-`uv.lock` now pins the commit of the release. Run every command below from this
+`uv.lock` now pins the release from PyPI. Run every command below from this
 directory with `uv run`. Install the release, not `main`: the development build
 `@main` can be incompatible with the hosted deployment. See
 [Install with uv](installation#install-with-uv).
