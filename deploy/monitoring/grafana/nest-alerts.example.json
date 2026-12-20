@@ -504,6 +504,316 @@
           }
         },
         {
+          "uid": "nest-run-archive-failed",
+          "title": "NestRunArchiveFailed",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_run_archive_total{job=\"nest\",outcome=~\"failed|refused\"}[1h])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A run was not archived",
+            "description": "The run archive stopped retrying a run (archive_failed) or refused it for its logs' provenance (archive_refused). Its cluster files are kept; the Controller log names the run.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#storage-signals"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-scratch-refused",
+          "title": "NestScratchRefused",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_run_sweep_total{job=\"nest\",outcome=\"refused\"}[1h])) + sum(increase(nest_input_deletions_total{job=\"nest\",outcome=\"refused\"}[1h])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The sweep or input.pkl deletion refused a run's files",
+            "description": "A cluster copy did not match its archive (sweep_refused), or something other than a plain file had the name input.pkl. Nothing more of that run is deleted; an operator should look at its directory.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#storage-signals"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-env-gc-failed",
+          "title": "NestEnvGcFailed",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_env_gc_total{job=\"nest\",outcome=\"failed\"}[26h])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "An environment GC pass failed",
+            "description": "The daily environment GC pass did not finish (the login node, the lock or the database). Nothing more was removed; unused environments keep their space.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#storage-signals"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-disk-high",
+          "title": "NestDiskHigh",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_disk_checks_total{job=\"nest\",level=~\"high|critical\"}[30m])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A work file system is filling up",
+            "description": "A disk check found a work file system at least NEST_DISK_HIGH_PERCENT full.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#storage-signals"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-disk-critical",
+          "title": "NestDiskCritical",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_disk_checks_total{job=\"nest\",level=\"critical\"}[30m])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "A work file system is nearly full",
+            "description": "A disk check found a work file system at least NEST_DISK_CRITICAL_PERCENT full: new runs may fail to stage. Free space or enable environment GC.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#storage-signals"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
           "uid": "nest-controller-signal-unparsed",
           "title": "NestControllerSignalUnparsed",
           "condition": "C",

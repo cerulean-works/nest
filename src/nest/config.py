@@ -2155,6 +2155,11 @@ MAX_ARCHIVE_BATCH = 500
 MAX_RETENTION_DAYS = 36500
 """Largest `NEST_RETENTION_DAYS`: a hundred years."""
 MAX_ADMISSION_ABANDON_AFTER = 30 * 86400.0
+DEFAULT_DISK_HIGH_PERCENT = 85
+DEFAULT_DISK_CRITICAL_PERCENT = 95
+DEFAULT_SCRATCH_INTERVAL = 600.0
+"""Seconds between scratch maintenance passes (#431 Phase 2)."""
+MAX_ENV_GC_DAYS = 3650
 
 _S3_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 _S3_REGION = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
@@ -2287,6 +2292,18 @@ class ControllerConfig:
         retention_days (`int | None`): `NEST_RETENTION_DAYS`: days after an attempt
             ended and was archived before the sweep deletes its cluster copies.
             Has an effect only with `archive_sweep`, which requires it.
+        input_delete_at_terminal (`bool`): `NEST_INPUT_DELETE_AT_TERMINAL`: delete
+            each final attempt's `input.pkl` (see [`scratch.ScratchMaintainer`]).
+            Off by default.
+        env_gc_days (`int | None`): `NEST_ENV_GC_DAYS`: remove environments unused
+            for that many days and stale runtimes; unset (the default) is off.
+        disk_check (`bool`): `NEST_DISK_CHECK`: report how full the work file
+            systems are. Off by default.
+        disk_high_percent (`int`), disk_critical_percent (`int`):
+            `NEST_DISK_HIGH_PERCENT` and `NEST_DISK_CRITICAL_PERCENT`, the disk
+            check's levels; 85 and 95.
+        scratch_interval (`float`): `NEST_SCRATCH_INTERVAL`, seconds between
+            scratch maintenance passes; 600.
 
     `providers`, `default_provider`, and `provider` are deprecated read-only aliases
     of `platforms`, `default_platform`, and `platform`.
@@ -2335,6 +2352,12 @@ class ControllerConfig:
     archive_batch: int = DEFAULT_ARCHIVE_BATCH
     archive_sweep: bool = False
     retention_days: int | None = None
+    input_delete_at_terminal: bool = False
+    env_gc_days: int | None = None
+    disk_check: bool = False
+    disk_high_percent: int = DEFAULT_DISK_HIGH_PERCENT
+    disk_critical_percent: int = DEFAULT_DISK_CRITICAL_PERCENT
+    scratch_interval: float = DEFAULT_SCRATCH_INTERVAL
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -2417,6 +2440,12 @@ class ControllerConfig:
             "archive_batch": self.archive_batch,
             "archive_sweep": self.archive_sweep,
             "retention_days": self.retention_days,
+            "input_delete_at_terminal": self.input_delete_at_terminal,
+            "env_gc_days": self.env_gc_days,
+            "disk_check": self.disk_check,
+            "disk_high_percent": self.disk_high_percent,
+            "disk_critical_percent": self.disk_critical_percent,
+            "scratch_interval": self.scratch_interval,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -4344,6 +4373,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
             result_timeout=float(timeouts["result_timeout"] or 0),
         )
     archive = _archive(reader, execution_registry, database)
+    scratch = _scratch(reader, execution_registry, database)
     _reserved(reader)
 
     if reader.problems:
@@ -4380,6 +4410,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         submission_reconcile=submission_reconcile,
         admission_abandon_after=admission_abandon_after,
         **archive,
+        **scratch,
         **timeouts,
     )
 
@@ -4472,6 +4503,75 @@ def _archive(
         "archive_batch": batch,
         "archive_sweep": sweep,
         "retention_days": retention,
+    }
+
+
+def _scratch(
+    reader: _Reader, execution_registry: str, database: DatabaseConfig | None
+) -> dict[str, Any]:
+    """
+    Reads scratch maintenance's settings (#431 Phase 2, PR C; see
+    [`scratch.ScratchMaintainer`]): `NEST_INPUT_DELETE_AT_TERMINAL`,
+    `NEST_ENV_GC_DAYS` (unset is off), `NEST_DISK_CHECK` with
+    `NEST_DISK_HIGH_PERCENT` and `NEST_DISK_CRITICAL_PERCENT`, and
+    `NEST_SCRATCH_INTERVAL`. Each is off by default and needs the Execution
+    Registry, which decides what is final or unused. Input deletion and
+    environment GC are refused unless `NEST_MAINTENANCE_ALLOW_UNSAFE` is set,
+    while their enablement gate (no-requeue) is open; the archive and sweep
+    overrides do not cover them.
+
+    Returns:
+        `dict[str, Any]`: The matching fields of [`config.ControllerConfig`].
+    """
+    delete_inputs = reader.boolean("NEST_INPUT_DELETE_AT_TERMINAL")
+    disk_check = reader.boolean("NEST_DISK_CHECK")
+    high = reader.integer("NEST_DISK_HIGH_PERCENT", DEFAULT_DISK_HIGH_PERCENT, 1)
+    critical = reader.integer("NEST_DISK_CRITICAL_PERCENT", DEFAULT_DISK_CRITICAL_PERCENT, 1)
+    if not high <= critical <= 100:
+        reader.fail(
+            "NEST_DISK_HIGH_PERCENT must be at most NEST_DISK_CRITICAL_PERCENT, which must be "
+            f"at most 100, got {high} and {critical}"
+        )
+    interval = reader.seconds("NEST_SCRATCH_INTERVAL", DEFAULT_SCRATCH_INTERVAL)
+    gc_days: int | None = None
+    raw = reader.get("NEST_ENV_GC_DAYS")
+    if raw is not None:
+        if not raw.isdecimal() or not 1 <= int(raw) <= MAX_ENV_GC_DAYS:
+            reader.fail(
+                f"NEST_ENV_GC_DAYS must be a whole number of days from 1 to {MAX_ENV_GC_DAYS}, "
+                f"got {raw!r}"
+            )
+        else:
+            gc_days = int(raw)
+    enabled = [
+        name
+        for name, on in (
+            ("NEST_INPUT_DELETE_AT_TERMINAL", delete_inputs),
+            ("NEST_ENV_GC_DAYS", gc_days is not None),
+            ("NEST_DISK_CHECK", disk_check),
+        )
+        if on
+    ]
+    destructive = [name for name in enabled if name != "NEST_DISK_CHECK"]
+    if destructive and not reader.boolean("NEST_MAINTENANCE_ALLOW_UNSAFE"):
+        reader.fail(
+            f"{', '.join(destructive)} deletes cluster files and is not yet safe to enable: "
+            "Slurm can requeue a job after the registry shows it final, and nothing yet "
+            "prevents that (see scratch maintenance in the run documentation). Only on a "
+            "development or test deployment, set NEST_MAINTENANCE_ALLOW_UNSAFE=1"
+        )
+    if enabled and (execution_registry != "required" or database is None):
+        reader.fail(
+            f"{', '.join(enabled)} needs NEST_EXECUTION_REGISTRY=required and a database: "
+            "the registry decides which runs are final and which environments are unused"
+        )
+    return {
+        "input_delete_at_terminal": delete_inputs,
+        "env_gc_days": gc_days,
+        "disk_check": disk_check,
+        "disk_high_percent": high,
+        "disk_critical_percent": critical,
+        "scratch_interval": interval,
     }
 
 

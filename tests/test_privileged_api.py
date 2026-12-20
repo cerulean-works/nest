@@ -1250,6 +1250,21 @@ class AdminHTTPTests(_Base):
         self.assertEqual([p["slug"] for p in platforms["platforms"]], ["nano"])
         status, accounts = self.call("GET", "/api/admin/platforms/nano/accounts", cookie=r)
         self.assertEqual([a["account_name"] for a in accounts["accounts"]], ["chem"])
+        # Run storage health: counts only, all zero with nothing enabled.
+        status, storage = self.call("GET", "/api/admin/platforms/nano/storage", cookie=r)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            storage,
+            {
+                "archive": {"pending": 0, "archived": 0, "failed": 0, "refused": 0},
+                "sweep": {"swept": 0, "refused": 0},
+                "input_deletion": {"deleted": 0, "missing": 0, "refused": 0},
+                "disk": None,
+            },
+        )
+        self.assertEqual(self.call("GET", "/api/admin/platforms/nope/storage", cookie=r)[0], 404)
+        o = self.token(owner)
+        self.assertEqual(self.call("GET", "/api/admin/platforms/nano/storage", cookie=o)[0], 403)
         # The Owner manages members as before; the administrator is not one.
         o = self.token(owner)
         self.assertEqual(self.call("GET", f"/api/projects/{pid}", cookie=o)[1]["role"], "owner")

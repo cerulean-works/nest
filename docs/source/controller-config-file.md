@@ -217,6 +217,18 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `sweep_allow_unsafe` | `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE` | boolean |
 | `retention_days` | `NEST_RETENTION_DAYS` | integer |
 
+### `[scratch]`
+
+| Key | Variable | Type |
+| --- | --- | --- |
+| `input_delete_at_terminal` | `NEST_INPUT_DELETE_AT_TERMINAL` | boolean |
+| `env_gc_days` | `NEST_ENV_GC_DAYS` | integer |
+| `disk_check` | `NEST_DISK_CHECK` | boolean |
+| `disk_high_percent` | `NEST_DISK_HIGH_PERCENT` | integer |
+| `disk_critical_percent` | `NEST_DISK_CRITICAL_PERCENT` | integer |
+| `interval` | `NEST_SCRATCH_INTERVAL` | number |
+| `allow_unsafe` | `NEST_MAINTENANCE_ALLOW_UNSAFE` | boolean |
+
 ### `[archive.s3]`
 
 | Key | Variable | Type |

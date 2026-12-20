@@ -57,7 +57,7 @@ from ..db.approvals import ProviderApproval, ProviderApprovalStore, normalize_pr
 from ..db.bootstrap import AuditEvent, audit_events
 from ..db.connection import Database, DatabaseError
 from ..db.identity import IdentityStore, UserNotActiveError
-from ..db.platforms import Platform, PlatformStore
+from ..db.platforms import Platform, PlatformNotFoundError, PlatformStore
 from ..db.projects import (
     ASSIGNABLE_ROLES,
     LIVE_MEMBERSHIP,
@@ -70,6 +70,7 @@ from ..db.projects import (
     UserNotFoundError,
     like_pattern,
 )
+from ..db.scratch import ScratchIndex, StorageSummary
 from ..mail import SUPPORT_ACCESS_KIND, EmailService, render_support_access
 from .policy import Decision, Principal
 from .service import (
@@ -1525,6 +1526,21 @@ class AdminService:
         """Every Platform in the catalog, including disabled ones."""
         self._read(principal, "admin.platform.list", "list Platforms")
         return self.platforms.list_platforms()
+
+    def platform_storage(self, principal: Principal, platform: UUID | str) -> StorageSummary:
+        """
+        A Platform's run storage health (#431 Phase 2): archive, sweep and
+        input.pkl deletion counts and its latest disk check. Counts only: no
+        path, host, file or run.
+
+        Raises:
+            [`db.PlatformNotFoundError`]: If there is no such Platform.
+        """
+        self._read(principal, "admin.platform.storage", "read run storage health")
+        found = self.platforms.get_platform(platform)
+        if found is None:
+            raise PlatformNotFoundError("No such Platform")
+        return ScratchIndex(self.database).summary(found.id)
 
     def list_accounts(self, principal: Principal, platform: UUID | str) -> list[SlurmAccount]:
         """

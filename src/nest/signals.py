@@ -69,6 +69,24 @@ SIGNALS: dict[str, dict[str, tuple[str, ...]]] = {
     # An environment build's recorded final state. `side` of a failure: `operator`
     # when its recorded reason is operator-side (#427), otherwise `user`.
     "env_build": {"outcome": ("succeeded", "failed"), "side": ("none", "operator", "user")},
+    # The run archive (#431 Phase 2): an attempt `archived`, a try that will be
+    # retried (`retry`), one that stopped retrying (`failed`), or one refused for
+    # its logs' provenance (`refused`).
+    "archive": {"outcome": ("archived", "retry", "failed", "refused")},
+    # The verified sweep: an attempt's cluster copies deleted (`swept`), refused
+    # for good on a mismatch (`refused`), or a try left due (`retry`).
+    "sweep": {"outcome": ("swept", "refused", "retry")},
+    # input.pkl of a final attempt: deleted, already gone (`missing`), refused for
+    # good because it was not a plain file in the attempt's directory (`refused`),
+    # or a try that failed and stays due (`retry`).
+    "input_delete": {"outcome": ("deleted", "missing", "refused", "retry")},
+    # Environment GC: an environment removed, a stale runtime of one removed, or
+    # a pass that failed before it finished (`failed`).
+    "env_gc": {"outcome": ("removed", "runtime_removed", "failed")},
+    # A disk check of the served Platform's work file systems: the fullest one's
+    # level against NEST_DISK_HIGH_PERCENT and NEST_DISK_CRITICAL_PERCENT, or
+    # `unknown` when the login node did not answer.
+    "disk": {"level": ("ok", "high", "critical", "unknown")},
 }
 """Each signal's fields and their values; `other` is added to every field."""
 

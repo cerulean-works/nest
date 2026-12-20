@@ -487,6 +487,113 @@ sweeping, unset `NEST_ARCHIVE_SWEEP` and restart. To stop archiving, set `NEST_A
 to the cluster only again. See [0045: Run archive](database#0045-run-archive)
 for upgrade and rollback.
 
+## For operators: scratch maintenance
+
+Off by default. Three tasks keep a Platform's cluster storage in check (#431
+Phase 2). Each needs the Execution Registry and runs on one background loop per
+Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
+[Configuration](configuration#controller).
+
+> **Not yet safe to enable on a deployment.** Input deletion and environment
+> GC delete cluster files, and their enablement gate is open: Slurm can rerun a
+> job after the Execution Registry has recorded it final. `scontrol requeue`
+> reruns even a `COMPLETED` batch job, and a node failure or preemption can
+> requeue a job (`JobRequeue`) after its attempt was settled. Nest submits jobs
+> requeueable today, so no recorded state proves that a job will not run again
+> in the same attempt directory and read `input.pkl` or its environment. Until
+> jobs are submitted with requeue disabled and that is recorded per attempt (a
+> follow-up on #431), the Controller refuses to start with
+> `NEST_INPUT_DELETE_AT_TERMINAL=true` or `NEST_ENV_GC_DAYS` set unless
+> `NEST_MAINTENANCE_ALLOW_UNSAFE=true` is set too. The archive and sweep
+> overrides do not cover it. Set it only on a development or test deployment.
+> The disk check deletes nothing and needs no override.
+
+- **input.pkl at terminal** (`NEST_INPUT_DELETE_AT_TERMINAL=true`). A run's
+  `input.pkl` holds the function and its arguments, which may be user data; it
+  is never archived. With this on, each attempt that ended `succeeded`,
+  `failed` or `cancelled` on this Controller's Platform, run as the
+  Controller's own identity in its own attempt directory, has its `input.pkl`
+  deleted, newest first. Only that one name is removed, and only when it is a
+  regular file in the attempt's own directory, reached without a symbolic link;
+  a link, a directory or a directory reached through a link is kept and
+  recorded `refused`, for good. No other file is touched, so the result, logs
+  and source archive stay where the run left them. A live attempt is never
+  touched: a retry of a failed run is a new attempt with its own directory and
+  its own `input.pkl`. Slurm itself can requeue a job after a node failure or
+  preemption and rerun it in the same attempt directory, so an attempt with a
+  Slurm job waits until Slurm accounting has settled that job (`recorded`) in
+  one of `COMPLETED`, `FAILED`, `CANCELLED`, `TIMEOUT`, `OUT_OF_MEMORY` or
+  `DEADLINE`. Any other state, including `PREEMPTED` and `NODE_FAIL` (which
+  Slurm also logs for a run it requeues) and any state not on that list, is
+  not due, and neither is an attempt whose accounting is `unavailable`. This
+  narrows the requeue window but does not close it (see the note above). With the run archive on, an attempt also waits until its archive is
+  no longer pending. An attempt directory that exists but cannot be entered is
+  retried, never recorded `missing`, and a failed try waits 10 minutes,
+  doubling up to a day, before it is tried again, so it never holds the
+  others back. Each attempt's outcome (`deleted`, `missing`
+  or `refused`) is recorded once in `attempt_input_deletions`; a try the login
+  node does not answer is retried on the next pass. Per maintainer decision 6
+  on #431 this is recommended on once validated on a deployment; turning it on
+  is an operator decision, since it deletes data on upgrade for every earlier
+  run, a batch at a time.
+- **Environment GC** (`NEST_ENV_GC_DAYS=<days>`, at least 1). At most once a
+  day, the Controller lists `environments/` under the work directory and asks
+  its database which of them it may consider. An environment is removed whole
+  only when every one of these holds:
+  1. an attempt on this Platform ran an execution that asked for it (an
+     environment this database does not know is never removed);
+  2. no `pending` or `active` execution on any Platform asks for it;
+  3. no execution has asked for it in the last `NEST_ENV_GC_DAYS` days;
+  4. on the login node, its use mark `.last-used` is a regular file last
+     renewed more than `NEST_ENV_GC_DAYS` days ago. Every cache hit renews the
+     mark under a shared `flock` on `environments/.gc.lock`, which GC holds
+     exclusively while it checks and moves, so a submission that has just found
+     the environment ready always wins. An environment with no mark (never used
+     by a Controller of this release) is kept.
+
+  For an environment that meets 1 and 2, its stale runtimes
+  (`runtimes/<runtime ID>` that the current image names for no architecture)
+  are removed too, but only when the environment's use mark is as old as for
+  removing it whole (4 above; a run staged since the database was read renews
+  it), and only once the image itself was last replaced more than
+  `NEST_ENV_GC_DAYS` days ago, so no job of the older image can have started
+  since. Without a readable image, or when the image changed between hashing
+  it and taking the lock, no runtime is removed. What GC removes is
+  first moved into `environments/.gc-trash/` under the lock and deleted after
+  it, in the background. A removed environment costs a rebuild the next time a
+  run asks for it. Removals are audited as `environment.collected` (counts
+  only). GC is age-only: the per-Platform size cap and LRU eviction in the
+  [design](nest-agent-design) are not implemented. One pass considers at most
+  2,000 idle environments, 400 per login-node command, and the next pass goes
+  on after the last one, so environments that are kept every time never hold
+  others back. With GC on, every cache hit renews the use mark, so the
+  Controller's identity needs write access to `environments/` and each
+  environment's directory (`.gc.lock`, `.last-used`); with GC off, a cache hit
+  only reads, as before. GC needs `flock` with locks that exclude across login nodes, as the
+  sweep does. **Do not enable it on a work directory that another deployment
+  also serves** (a Controller older than this release, or one with GC off,
+  does not renew the use mark, and one with its own database has runs this
+  database does not see), so an environment only it uses can look unused here.
+- **Disk check** (`NEST_DISK_CHECK=true`). Each pass runs `df -P` on the work
+  directory and the jobs directory and records the fullest one as `ok`, `high`
+  (at least `NEST_DISK_HIGH_PERCENT`, 85) or `critical` (at least
+  `NEST_DISK_CRITICAL_PERCENT`, 95), or `unknown` when the login node did not
+  answer. `high` and `critical` are also logged as `disk_high` and
+  `disk_critical` warnings. Only the level and percentage are kept: no path,
+  host or file system name.
+
+**Reporting.** Each outcome of these tasks, of the run archive and of the
+sweep is a bounded `nest.signal` line, counted by `scripts/nest-monitor.py
+controller` (see [Monitoring](monitoring#storage-signals)): archive
+`archived`, `retry`, `failed` or `refused`; sweep `swept`, `refused` or
+`retry`; input.pkl `deleted`, `missing`, `refused` or `retry`; environment GC
+`removed`, `runtime_removed` or `failed`; disk `ok`, `high`, `critical` or
+`unknown`. Platform administrators read the same picture as counts from
+`GET /api/admin/platforms/<platform>/storage` (see
+[Privileged API](privileged-api)). Migration `0049_scratch_maintenance` adds
+`attempt_input_deletions` and `platform_disk_reports`, empty while the tasks
+are off. To stop a task, unset its setting and restart.
+
 The routes behind the page are `GET /api/projects/<id>/executions` (with
 `state`, `created_after`, `created_before`, `mine`, `limit` and `page_token`),
 `GET .../executions/<execution ID>`, `GET .../executions/<execution ID>/logs`
