@@ -129,7 +129,7 @@ class RequiredWorkflowsTests(unittest.TestCase):
         for field, value in (
             ("head_sha", "f" * 40),
             ("event", "pull_request"),
-            ("head_branch", "release/v0.1.0a7"),
+            ("head_branch", "release-prep/v0.1.0a7"),
             ("event", "workflow_dispatch"),
         ):
             with self.subTest(field=field, value=value):
@@ -288,9 +288,15 @@ class WorkflowTests(unittest.TestCase):
         )
         (push,) = re.findall(r"git push .*", prepare)
         self.assertIn('"HEAD:refs/heads/$branch"', push)
-        self.assertIn('branch="release/v$NEXT"', prepare)
+        self.assertIn('branch="release-prep/v$NEXT"', prepare)
         (create,) = re.findall(r"gh pr create .*", prepare)
         self.assertIn('--base main --head "$branch"', create)
+
+    def test_the_prepare_branch_prefix_does_not_collide_with_a_long_lived_branch(self):
+        (prefix,) = re.findall(r'branch="([^"$]*)\$NEXT"', jobs()["prepare"])
+        first = prefix.split("/")[0]
+        self.assertIn("/", prefix)
+        self.assertNotIn(first, {"main", "dev", "release"})
 
     def test_only_prepare_can_open_a_pull_request_and_none_can_approve_or_merge(self):
         text = RELEASE.read_text()
