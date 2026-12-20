@@ -21,11 +21,13 @@ themselves are in the [Quickstart](quickstart).
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
 | Connection setting | None: `v0.1.0a5` makes the hosted profile the SDK's default (H09, #90). The Early Access commit `5aeb74a` predates the hosted default and needs `export NEST_PROFILE=hosted` in each terminal |
 
-**Why this release.** A release (`v0.1.0a5`, and `v0.1.0b1` from PyPI) is tagged only after the SDK installed from the
-exact commit it names is checked against the Release deployment running that same
-commit; the [release notes](https://github.com/cerulean-works/nest/releases) record
-that check. It is a check made before the release, not a live one made when you
-read this page.
+**Why this release.** `v0.1.0a5` was tagged only after the SDK installed from the
+exact commit it names was checked against the Release deployment running that same
+commit. `v0.1.0b1` is tagged from `main` once its required checks pass, and the
+Release deployment moves to it only after it is on PyPI; its live check on Release
+follows that deploy. The [release notes](https://github.com/cerulean-works/nest/releases)
+record each check. They are checks made around the release, not live ones made when
+you read this page.
 
 **Earlier pilot SDK.** Before `v0.1.0a5`, the pilot installed the Early Access
 commit `5aeb74a`, confirmed on the Release deployment on 2026-11-29. It has no
