@@ -28,7 +28,7 @@ from nest.archive import (
 from nest.backends.slurm import SlurmBackend
 from nest.config import ConfigError, load_controller_config
 from nest.controller import build_archive
-from nest.db.archive import ArchivedObject, ArchiveIndex, SweepCopy, SweepJob
+from nest.db.archive import ArchivedObject, ArchiveIndex, LeaseLost, SweepCopy, SweepJob
 from nest.errors import InfrastructureError
 
 try:  # moto is a dev dependency; the Controller image's test run has boto3 only.
@@ -159,6 +159,44 @@ class S3StoreTests(_Moto):
         assert info is not None
         self.assertEqual(info.sha256, sha(b"data"))
 
+    def test_a_composite_or_malformed_store_checksum_is_refused(self):
+        store = self.store()
+        self.client.put_object(Bucket=BUCKET, Key="k/x", Body=b"data")
+        good = base64.b64encode(hashlib.sha256(b"data").digest()).decode()
+        for reported in (
+            f"{good}-2",
+            "bogus-1",
+            "not base64!",
+            base64.b64encode(b"short").decode(),
+        ):
+            with self.subTest(reported=reported):
+                real = store._client.head_object
+
+                def head(**kw):
+                    return {**real(**kw), "ChecksumSHA256": reported}  # noqa: B023
+
+                with (
+                    mock.patch.object(store._client, "head_object", side_effect=head),
+                    self.assertRaisesRegex(ArchiveError, "checksum"),
+                ):
+                    store.head("k/x")
+
+    def test_an_unknown_error_code_from_the_endpoint_is_not_echoed(self):
+        from botocore.exceptions import ClientError
+
+        store = self.store()
+        error = ClientError(
+            {"Error": {"Code": "testing-secret-canary", "Message": "testing-secret-canary"}},
+            "GetObject",
+        )
+        with (
+            mock.patch.object(store._client, "get_object", side_effect=error),
+            self.assertRaises(ArchiveError) as caught,
+        ):
+            store.get_range("k/x", 0, 1)
+        self.assertNotIn("testing-secret-canary", str(caught.exception))
+        self.assertIn("unknown", str(caught.exception))
+
     def test_errors_name_the_s3_code_never_the_credentials(self):
         store = self.store()
         store._client.delete_bucket(Bucket=BUCKET)
@@ -177,6 +215,19 @@ class S3StoreTests(_Moto):
         for key in ("../x", "/abs", "a//b", ".hidden/x", "a/.b"):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 store.put(key, io.BytesIO(b"x"), size=1, sha256=sha(b"x"))
+
+    def test_an_ambient_endpoint_is_ignored(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AWS_ENDPOINT_URL": "http://203.0.113.5:9000",
+                "AWS_ENDPOINT_URL_S3": "http://203.0.113.5:9000",
+            },
+        ):
+            store = S3ArchiveStore(
+                bucket=BUCKET, region="us-east-1", access_key_id="a", secret_access_key="b"
+            )
+        self.assertNotIn("203.0.113.5", store._client.meta.endpoint_url)
 
     def test_the_extra_is_needed(self):
         with (
@@ -275,6 +326,16 @@ class SettingsTests(unittest.TestCase):
                 self.assertIn(message, problems)
                 self.assertNotIn("testing-secret-canary", problems)
 
+    def test_the_secret_key_is_refused_in_the_config_file(self):
+        from nest import config_file
+
+        values, problems = config_file.parse_file(
+            {"archive": {"s3": {"secret_access_key": "testing-secret-canary"}}}
+        )
+        self.assertNotIn("NEST_ARCHIVE_S3_SECRET_ACCESS_KEY", values)
+        self.assertTrue(problems)
+        self.assertNotIn("testing-secret-canary", " ".join(problems))
+
     def test_http_is_allowed_only_to_loopback(self):
         config = load_controller_config(
             {**self.S3, "NEST_ARCHIVE_S3_ENDPOINT": "http://127.0.0.1:9000"}
@@ -350,16 +411,23 @@ class _SweepIndex:
         self.jobs, self.copies = jobs, copies
         self.recorded: dict[int, tuple[int, str | None]] = {}
         self.retention: timedelta | None = None
+        self.lost: set[int] = set()
+        self.renewals = 0
 
-    def sweep_due(self, platform_id, *, retention, limit):
+    def claim_sweep(self, platform_id, *, retention, limit, lease):
         self.retention = retention
         return [j for j in self.jobs if j.attempt_id not in self.recorded][:limit]
+
+    def renew_sweep(self, attempt_id, token, lease):
+        self.renewals += 1
+        if attempt_id in self.lost:
+            raise LeaseLost("lost")
 
     def sweep_copies(self, attempt_id):
         return self.copies.get(attempt_id, [])
 
-    def record_sweep(self, attempt_id, *, swept_bytes, refused=None):
-        if attempt_id in self.recorded:
+    def record_sweep(self, attempt_id, token, *, swept_bytes, refused=None):
+        if attempt_id in self.recorded or attempt_id in self.lost:
             return False
         self.recorded[attempt_id] = (swept_bytes, refused)
         return True
@@ -498,6 +566,15 @@ class SweeperTests(unittest.TestCase):
         self.assertEqual(len(backend.deleted), 1)
         self.assertEqual(index.recorded[1], (0, "output: cluster copy mismatch digest"))
 
+    def test_a_file_that_vanished_or_was_unreadable_is_retried_not_refused(self):
+        e = "a" * 32
+        for answer in ("mismatch gone", "mismatch unreadable"):
+            with self.subTest(answer=answer):
+                backend = _SweepBackend({f"{e}/attempts/1/user.out": answer})
+                index = _SweepIndex([_job()], {1: [self.log("output", b"output\n")]})
+                self.sweeper(index, backend).sweep()
+                self.assertEqual(index.recorded, {})
+
     def test_a_missing_cluster_file_counts_as_gone(self):
         e = "a" * 32
         backend = _SweepBackend({f"{e}/attempts/1/user.out": "missing"})
@@ -535,6 +612,20 @@ class SweeperTests(unittest.TestCase):
             [d[0] for d in backend.deleted],
             [f"{e}/attempts/1/worker-101.out", f"{e}/attempts/1/env-7.out"],
         )
+
+    def test_a_lost_claim_deletes_nothing_more_and_records_nothing(self):
+        copies = [self.log("output", b"output\n"), self.log("worker", b"worker\n")]
+        index, backend = _SweepIndex([_job()], {1: copies}), _SweepBackend()
+        index.lost.add(1)  # Another Controller took the attempt over.
+        self.sweeper(index, backend).sweep()
+        self.assertEqual((backend.deleted, index.recorded), ([], {}))
+        self.assertEqual(index.renewals, 1)
+
+    def test_the_claim_is_renewed_before_every_deletion(self):
+        copies = [self.log("output", b"output\n"), self.log("worker", b"worker\n")]
+        index, backend = _SweepIndex([_job()], {1: copies}), _SweepBackend()
+        self.sweeper(index, backend).sweep()
+        self.assertEqual((index.renewals, len(backend.deleted)), (2, 2))
 
     def test_ranks_map_to_their_own_files(self):
         copy = self.log("output", b"rank output\n", rank=3)
@@ -643,6 +734,64 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.backend.delete_verified_file(self.root, "e/x", size=1, sha256="nothex")
         self.backend._ssh_bounded.assert_not_called()
+
+    def race(self, marker: str, step: str) -> None:
+        """Runs `step` in the remote shell at `marker`, as a racing process would."""
+        real = self.backend._ssh_bounded
+
+        def run(command, limit):
+            assert f": {marker};" in command
+            return real(command.replace(f": {marker};", f"{step};"), limit)
+
+        self.backend._ssh_bounded = run
+
+    def test_a_file_put_at_the_old_name_after_the_rename_is_kept(self):
+        self.race("nest-sweep-quarantined", f"printf other > {self.path}")
+        self.assertEqual(self.delete(), "deleted")
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"other")
+
+    def test_a_quarantined_file_replaced_before_its_check_is_kept(self):
+        replacement = os.path.join(self.root, "e", "attempts", "1", ".nest-sweep-user.out")
+        self.race("nest-sweep-quarantined", f"rm -f {replacement}; printf other > {replacement}")
+        self.assertEqual(self.delete(), "mismatch digest")
+        # Restored under its own name, not deleted.
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"other")
+
+    def test_a_directory_swapped_above_the_file_after_the_check_is_not_followed(self):
+        # After the check, the attempt's directory is renamed away and a link to
+        # another directory with a file of the same name is put in its place.
+        other = os.path.join(self.root, "other")
+        os.makedirs(other)
+        with open(os.path.join(other, "user.out"), "wb") as f:
+            f.write(b"the output\n")
+        attempts = os.path.join(self.root, "e", "attempts")
+        self.race(
+            "nest-sweep-verified",
+            f"mv {attempts}/1 {attempts}/moved && ln -s {other} {attempts}/1",
+        )
+        self.assertEqual(self.delete(), "deleted")
+        # The checked file, in the pinned directory, is gone; the other is untouched.
+        self.assertFalse(os.path.exists(os.path.join(attempts, "moved", ".nest-sweep-user.out")))
+        self.assertFalse(os.path.exists(os.path.join(attempts, "moved", "user.out")))
+        self.assertTrue(os.path.exists(os.path.join(other, "user.out")))
+
+    def test_an_interrupted_sweep_is_finished_or_restored_by_the_next(self):
+        quarantined = os.path.join(self.root, "e", "attempts", "1", ".nest-sweep-user.out")
+        os.rename(self.path, quarantined)  # As if the connection dropped after the rename.
+        self.assertEqual(self.delete(b"the OUTPUT\n"), "mismatch digest")
+        self.assertTrue(os.path.exists(self.path))  # Restored.
+        os.rename(self.path, quarantined)
+        self.assertEqual(self.delete(), "deleted")
+        self.assertFalse(os.path.exists(quarantined) or os.path.exists(self.path))
+
+    def test_a_busy_quarantine_name_keeps_both(self):
+        quarantined = os.path.join(self.root, "e", "attempts", "1", ".nest-sweep-user.out")
+        with open(quarantined, "wb") as f:
+            f.write(b"something")
+        self.assertEqual(self.delete(), "mismatch quarantine-busy")
+        self.assertTrue(os.path.exists(self.path) and os.path.exists(quarantined))
 
     def test_an_unexpected_answer_is_an_error(self):
         self.backend._ssh_bounded = lambda command, limit: b"something else\n"

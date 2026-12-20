@@ -912,3 +912,61 @@ class SweepTests(_ArchiveBase):
         self.assertTrue(files["output"].exists())
         [job] = self.archive_jobs()
         self.assertEqual(job["sweep_status"], "refused")
+
+    def test_two_controllers_never_sweep_one_attempt_at_once(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        self.age()
+        first, second = self.sweeper(), self.sweeper()
+        [job] = self.index.claim_sweep(
+            self.admission.platform_id, retention=timedelta(days=30), limit=10, lease=first.lease
+        )
+        # Held by the first: the second finds nothing to do.
+        self.assertEqual(second.sweep(), 0)
+        self.assertTrue(files["output"].exists())
+        self.assertGreater(first.sweep_attempt(job), 0)
+        self.assertTrue(self.index.record_sweep(job.attempt_id, job.sweep_token, swept_bytes=1))
+        self.assertEqual(second.sweep(), 0)
+
+    def test_a_sweeper_whose_claim_ran_out_deletes_nothing_more(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        self.age()
+        sweeper = self.sweeper()
+        [stale] = self.index.claim_sweep(
+            self.admission.platform_id, retention=timedelta(days=30), limit=10, lease=sweeper.lease
+        )
+        self.sql("UPDATE run_archive_jobs SET sweep_lease_until = now() - interval '1 second'")
+        # Another Controller takes it over.
+        [taken] = self.index.claim_sweep(
+            self.admission.platform_id, retention=timedelta(days=30), limit=10, lease=sweeper.lease
+        )
+        self.assertNotEqual(stale.sweep_token, taken.sweep_token)
+        with self.assertRaises(LeaseLost):
+            sweeper.sweep_attempt(stale)
+        for name in ("output", "worker", "result"):
+            self.assertTrue(files[name].exists(), name)
+        # The stale sweeper can record nothing, not even a refusal.
+        self.assertFalse(
+            self.index.record_sweep(stale.attempt_id, stale.sweep_token, swept_bytes=0, refused="x")
+        )
+        self.assertGreater(sweeper.sweep_attempt(taken), 0)
+        self.assertTrue(self.index.record_sweep(taken.attempt_id, taken.sweep_token, swept_bytes=1))
+        [job] = self.archive_jobs()
+        self.assertEqual((job["sweep_status"], job["sweep_token"]), ("swept", None))
+
+    def test_a_refusal_ends_the_attempts_sweep_for_every_controller(self):
+        execution_id, done = self.archived(chatty())
+        files = self.files(execution_id, done)
+        self.age()
+        sweeper = self.sweeper()
+        [job] = self.index.claim_sweep(
+            self.admission.platform_id, retention=timedelta(days=30), limit=10, lease=sweeper.lease
+        )
+        self.assertTrue(
+            self.index.record_sweep(job.attempt_id, job.sweep_token, swept_bytes=0, refused="x")
+        )
+        with self.assertRaises(LeaseLost):
+            self.index.renew_sweep(job.attempt_id, job.sweep_token, sweeper.lease)
+        self.assertEqual(self.sweeper().sweep(), 0)
+        self.assertTrue(files["output"].exists())

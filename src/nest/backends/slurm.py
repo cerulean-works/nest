@@ -2447,53 +2447,88 @@ class SlurmBackend:
 
     _SWEEP_ANSWER = re.compile(rb"nest-sweep (deleted|missing|noroot|mismatch [a-z-]{1,20})\n")
 
+    SWEEP_QUARANTINE = ".nest-sweep-"
+    """Prefix of the name a file is renamed to, beside itself, while the sweep checks it."""
+
     @operation(logger, "Slurm delete_verified_file")
     def delete_verified_file(
         self, root: str, relative: str, *, size: int, sha256: str, job_id: int | None = None
     ) -> str:
         """
-        Deletes `<root>/<relative>` only when it is still the file the run archive
-        holds: a regular file, reached without a symbolic link below `root`, of
-        exactly `size` bytes whose sha256 is `sha256`, and unchanged (size, device,
-        inode, modification and change times to the nanosecond) between being
-        hashed on the login node and being removed. The one write the run
-        archive's sweep makes (#431 Phase 2).
+        Deletes `<root>/<relative>` only when it is the file the run archive holds,
+        exactly `size` bytes with sha256 `sha256`. The one write the run archive's
+        sweep makes (#431 Phase 2).
+
+        The command never deletes by a path it has not just checked:
+
+        1. It changes into the file's directory and requires the directory's
+           physical path to be exactly `<root, resolved>/<directory>`, so no
+           component below `root` is a symbolic link. From then on the shell's
+           working directory pins that directory: renaming or replacing it, or
+           any directory above it, does not change where the next steps act.
+        2. It renames the file, in that directory, to
+           `.nest-sweep-<name>` (an atomic rename; a symbolic link is renamed, not
+           followed). A file or link put at the old name afterwards is not
+           touched.
+        3. It checks what it renamed: a regular file, not a link, whose bytes
+           (read from one open descriptor) have that size and sha256, with the
+           same size, device, inode and nanosecond times on the descriptor and
+           on the quarantined name after hashing.
+        4. Only then does it unlink the quarantined name. On a mismatch it renames
+           the file back, unless something now holds the old name, in which case
+           it stays under the quarantined name for an operator; nothing that does
+           not match is ever deleted.
+
+        A sweep interrupted after step 2 is finished by the next one: a
+        quarantined file with no file at the old name is checked and deleted, or
+        restored, the same way.
 
         Returns:
             `str`: `deleted`; `missing` when there is no such file (any more); or
                 `mismatch <why>` when there is one but it is not that file, which is
-                left as it is.
+                kept.
 
         Raises:
             `ValueError`: If an argument is invalid.
             [`errors.SessionUnavailableError`]: If the transport cannot write now.
             [`errors.InfrastructureError`]: If `root` cannot be resolved (the work
-                directory may be unmounted, so nothing is known), or the login node
-                answers something else. Nothing is known to be deleted then.
+                directory may be unmounted, so nothing is known), the remote
+                command fails, or the login node answers something else. Nothing is
+                known to be deleted then.
         """
         if not self._RELATIVE_LOG_PATH.fullmatch(relative) or ".." in relative.split("/"):
+            raise ValueError("Invalid file path")
+        directory, _, name = relative.rpartition("/")
+        if not directory or name.startswith("."):
             raise ValueError("Invalid file path")
         if type(size) is not int or size < 0 or not re.fullmatch(r"[0-9a-f]{64}", sha256):
             raise ValueError("size and sha256 must describe the archived file")
         self._require_session(Operation.PREPARE, job_id)
         fd = "/proc/$$/fd/3"
+        quarantine = f"{self.SWEEP_QUARANTINE}{name}"
         command = (
             f"r=$(cd -P -- {shlex.quote(root)} 2>/dev/null && pwd -P) "
             "|| { echo 'nest-sweep noroot'; exit 0; }; "
-            f'p="$r/{relative}"; '
-            'if ! test -e "$p" && ! test -L "$p"; then echo \'nest-sweep missing\'; exit 0; fi; '
-            '{ test -f "$p" && ! test -L "$p"; } '
-            "|| { echo 'nest-sweep mismatch not-a-file'; exit 0; }; "
-            "exec 3<\"$p\" 2>/dev/null || { echo 'nest-sweep mismatch unreadable'; exit 0; }; "
-            f'[ "$(readlink {fd})" = "$p" ] || {{ echo \'nest-sweep mismatch path\'; exit 0; }}; '
+            f'd="$r/{directory}"; '
+            "cd -P -- \"$d\" 2>/dev/null || { echo 'nest-sweep missing'; exit 0; }; "
+            '[ "$(pwd -P)" = "$d" ] || { echo \'nest-sweep mismatch path\'; exit 0; }; '
+            f"n={shlex.quote(name)}; q={shlex.quote(quarantine)}; "
+            'e() { test -e "$1" || test -L "$1"; }; '
+            'if e "$n"; then '
+            "e \"$q\" && { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
+            'mv -- "$n" "$q" || exit 1; '
+            "elif ! e \"$q\"; then echo 'nest-sweep missing'; exit 0; fi; "
+            ": nest-sweep-quarantined; "
+            'k() { e "$n" || mv -- "$q" "$n"; echo "nest-sweep mismatch $1"; exit 0; }; '
+            '{ test -f "$q" && ! test -L "$q"; } || k not-a-file; '
+            'exec 3<"$q" 2>/dev/null || k unreadable; '
             f"b=$(stat -L -c '%s %d:%i %y %z' {fd}) || exit 1; "
             "h=$(sha256sum <&3) || exit 1; h=${h%% *}; "
-            "a=$(stat -c '%s %d:%i %y %z' -- \"$p\" 2>/dev/null) "
-            "|| { echo 'nest-sweep mismatch gone'; exit 0; }; "
-            '[ "$b" = "$a" ] || { echo \'nest-sweep mismatch changed\'; exit 0; }; '
-            f'set -- $b; [ "$1" = {size} ] && [ "$h" = {sha256} ] '
-            "|| { echo 'nest-sweep mismatch digest'; exit 0; }; "
-            "rm -f -- \"$p\" && echo 'nest-sweep deleted'"
+            "a=$(stat -c '%s %d:%i %y %z' -- \"$q\" 2>/dev/null) || k gone; "
+            '[ "$b" = "$a" ] || k changed; '
+            f'set -- $b; [ "$1" = {size} ] && [ "$h" = {sha256} ] || k digest; '
+            ": nest-sweep-verified; "
+            "rm -f -- \"$q\" && echo 'nest-sweep deleted'"
         )
         try:
             output = self._ssh_bounded(command, 256)

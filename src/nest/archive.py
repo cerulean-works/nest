@@ -501,6 +501,9 @@ class S3ArchiveStore:
                     retries={"max_attempts": 5, "mode": "standard"},
                     connect_timeout=10,
                     read_timeout=60,
+                    # Only NEST_ARCHIVE_S3_ENDPOINT, which startup validates, names
+                    # the endpoint: never AWS_ENDPOINT_URL* or ~/.aws/config.
+                    ignore_configured_endpoint_urls=True,
                     # Checksums are sent and checked here, explicitly, not by the SDK.
                     request_checksum_calculation="when_required",
                     response_checksum_validation="when_required",
@@ -512,10 +515,49 @@ class S3ArchiveStore:
         check_key(key)
         return f"{self.prefix}/{key}" if self.prefix else key
 
+    _SAFE_CODES = frozenset(
+        {
+            "AccessDenied",
+            "BadDigest",
+            "ConditionalRequestConflict",
+            "EntityTooLarge",
+            "ExpiredToken",
+            "InternalError",
+            "InvalidAccessKeyId",
+            "InvalidArgument",
+            "InvalidBucketName",
+            "InvalidDigest",
+            "InvalidRange",
+            "InvalidRequest",
+            "InvalidToken",
+            "NoSuchBucket",
+            "NoSuchKey",
+            "NotImplemented",
+            "PreconditionFailed",
+            "RequestTimeTooSkewed",
+            "RequestTimeout",
+            "ServiceUnavailable",
+            "SignatureDoesNotMatch",
+            "SlowDown",
+            "XAmzContentSHA256Mismatch",
+            "400",
+            "403",
+            "404",
+            "409",
+            "412",
+            "500",
+            "501",
+            "503",
+        }
+    )
+    """S3 error codes an error message may name. Any other code the endpoint sends
+    is reported as `unknown`: a misconfigured or hostile endpoint chooses that text."""
+
     def _code(self, exc: Exception) -> str:
         if isinstance(exc, self._client_error):
             error = exc.response.get("Error", {})
-            return str(error.get("Code") or "unknown")
+            code = str(error.get("Code") or "")
+            return code if code in self._SAFE_CODES else "unknown"
         return type(exc).__name__
 
     def _status(self, exc: Exception) -> int | None:
@@ -620,12 +662,15 @@ class S3ArchiveStore:
             raise ArchiveError("An archived object's bytes do not match its reported size")
         sha256 = digest.hexdigest()
         reported = meta.get("ChecksumSHA256")
-        if reported and "-" not in reported:
+        if reported is not None:
+            # Each object is one PutObject, so a checksum the store reports must be
+            # that object's full sha256; a composite (`...-N`), malformed or
+            # different one is refused, never skipped.
             try:
-                matches = base64.b64decode(reported, validate=True).hex() == sha256
-            except ValueError:
-                matches = False
-            if not matches:
+                digest = base64.b64decode(reported, validate=True)
+            except ValueError, TypeError:
+                digest = b""
+            if len(digest) != 32 or digest.hex() != sha256:
                 raise ArchiveError("An archived object's bytes do not match the store's checksum")
         return ObjectInfo(key, size, sha256)
 
@@ -1250,7 +1295,7 @@ class RunSweeper:
     `NEST_ARCHIVE_SWEEP=true`, and run by the archiver's thread after each batch.
 
     An attempt is due once it is `archived` and `NEST_RETENTION_DAYS` have passed
-    since it ended and was archived ([`db.archive.ArchiveIndex.sweep_due`]). Only
+    since it ended and was archived ([`db.archive.ArchiveIndex.claim_sweep`]). Only
     files the archive holds whole are swept: each `complete` log stream (never a
     truncated or missing one) and the result, in the attempt's own directory. The
     source archive and `input.pkl` are not swept here. For each file, the sweep
@@ -1264,6 +1309,13 @@ class RunSweeper:
     reaching the store, the database or the login node deletes nothing more and
     leaves the attempt due for a later batch.
 
+    Each attempt is claimed for `lease` under its own token, and the claim is
+    renewed, under a row lock checked against the database's clock, before each
+    deletion; the outcome is recorded only while it is still held. So two
+    Controllers never sweep one attempt at once, and a sweeper whose claim ran
+    out (or was refused by another) deletes nothing more. The lease is far
+    longer than one remote command, which the transport's timeout bounds.
+
     Args:
         index ([`db.archive.ArchiveIndex`]): The index.
         store ([`archive.ArchiveStore`]): Where the archived copies are.
@@ -1272,6 +1324,8 @@ class RunSweeper:
         retention (`timedelta`): How long after an attempt ended and was archived
             its cluster copies are kept.
         batch (`int`): Most attempts one batch sweeps.
+        lease (`timedelta`, *optional*): How long a claim on an attempt lasts
+            without renewal; ten minutes.
         audit ([`audit.AuditLog`], *optional*): Records each attempt's outcome as
             `artifact.swept` (`succeeded`, or `failed` with `copy_mismatch`).
     """
@@ -1285,10 +1339,12 @@ class RunSweeper:
         *,
         retention: timedelta,
         batch: int,
+        lease: timedelta = timedelta(minutes=10),
         audit: AuditLog | None = None,
     ):
-        if retention <= timedelta(0) or batch < 1:
-            raise ValueError("retention and batch must be positive")
+        if retention <= timedelta(0) or batch < 1 or lease <= timedelta(0):
+            raise ValueError("retention, batch and lease must be positive")
+        self.lease = lease
         self.audit = audit
         self.index = index
         self.store = store
@@ -1304,13 +1360,22 @@ class RunSweeper:
         Returns:
             `int`: How many attempts were due.
         """
-        jobs = self.index.sweep_due(self.platform_id, retention=self.retention, limit=self.batch)
+        jobs = self.index.claim_sweep(
+            self.platform_id, retention=self.retention, limit=self.batch, lease=self.lease
+        )
         for job in jobs:
             try:
                 swept = self.sweep_attempt(job)
+            except LeaseLost:
+                logger.warning(
+                    "Run sweep claim lost execution_id=%s attempt=%s",
+                    job.execution_id,
+                    job.attempt_number,
+                )
+                continue
             except SweepRefused as exc:
                 if self.index.record_sweep(
-                    job.attempt_id, swept_bytes=exc.swept_bytes, refused=str(exc)
+                    job.attempt_id, job.sweep_token, swept_bytes=exc.swept_bytes, refused=str(exc)
                 ):
                     self._audit(job, exc.swept_bytes, refused=True)
                     logger.error(
@@ -1335,7 +1400,7 @@ class RunSweeper:
                     reason,
                 )
                 continue
-            if self.index.record_sweep(job.attempt_id, swept_bytes=swept):
+            if self.index.record_sweep(job.attempt_id, job.sweep_token, swept_bytes=swept):
                 self._audit(job, swept, refused=False)
                 logger.info(
                     "artifact.swept execution_id=%s attempt=%s bytes=%s",
@@ -1363,6 +1428,7 @@ class RunSweeper:
 
         Raises:
             [`archive.SweepRefused`]: If a copy did not match.
+            [`db.archive.LeaseLost`]: If the claim on the attempt ended.
         """
         swept = 0
         for copy in self.index.sweep_copies(job.attempt_id):
@@ -1376,11 +1442,17 @@ class RunSweeper:
                 self._verify(copy)
             except SweepRefused as exc:
                 raise SweepRefused(f"{label}: {exc}", swept) from None
+            # Still this sweeper's, right before the one write.
+            self.index.renew_sweep(job.attempt_id, job.sweep_token, self.lease)
             outcome = self.backend.delete_verified_file(
                 *where, size=copy.size, sha256=copy.sha256, job_id=job.slurm_job_id
             )
             if outcome == "deleted":
                 swept += copy.size
+            elif outcome in ("mismatch unreadable", "mismatch gone"):
+                # It passed the rename but could not be read or vanished: nothing
+                # says it is another file, so try again later rather than refuse.
+                raise ArchiveError(f"{label}: cluster copy {outcome.split()[1]}, try again")
             elif outcome != "missing":
                 raise SweepRefused(f"{label}: cluster copy {outcome}", swept)
         return swept

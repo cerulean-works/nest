@@ -410,13 +410,24 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   and checks each object's and the whole file's size and sha256 against the
   index; then the login node hashes the cluster file and deletes it only if it
   is still a regular file, reached without a symbolic link, of exactly that
-  size and sha256, unchanged while hashed. A mismatch anywhere keeps every
+  size and sha256, unchanged while hashed. The login node never deletes by a
+  path it has not just checked: it works inside the file's directory (reached
+  without a symbolic link, and pinned as its working directory), renames the
+  file to `.nest-sweep-<name>` beside itself, checks what it renamed, and only
+  then unlinks it; a file that does not match is renamed back (or, if
+  something took its name, left as `.nest-sweep-<name>`). An interrupted sweep
+  is finished by the next one. Each run is claimed by one Controller at a time
+  (renewed before every deletion and checked when the outcome is recorded), so
+  replicas never sweep the same run. A mismatch anywhere keeps every
   remaining file of that run for good (`sweep_refused` in the log); an error
   reaching the store, the database or the login node deletes nothing more and
   tries again later. The source archive and `input.pkl` are never swept, and
   neither is a run submitted by a worker older than the per-attempt directory
   layout. Each run's outcome is recorded on its archive row and audited as
-  `artifact.swept` (`succeeded`, or `failed` with `copy_mismatch`).
+  `artifact.swept` (`succeeded`, or `failed` with `copy_mismatch`); `swept_bytes`
+  counts the bytes the recording sweep deleted. Once a run is swept, the archive
+  holds its only copy: protect the bucket with versioning or Object Lock and no
+  lifecycle expiration.
 - **Backend.** `s3` writes to an S3-compatible bucket (see
   [Configuration](configuration#controller)). Each object is checked against
   its size and sha256 before it is sent, sent with its sha256 checksum and

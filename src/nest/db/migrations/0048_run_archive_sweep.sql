@@ -20,6 +20,13 @@
 -- A truncated or missing stream, the source archive and input.pkl are never
 -- swept here.
 --
+-- A sweep of one attempt is fenced like an archive claim: a sweeper claims the
+-- row under a new sweep_token until sweep_lease_until, renews it (locking the
+-- row and checking token and expiry against clock_timestamp()) before each
+-- deletion, and records the outcome only while it still holds the claim. Two
+-- Controllers never sweep one attempt at once, and one whose claim ran out
+-- deletes nothing more.
+--
 -- Additive: existing rows keep NULL (not swept). To stop sweeping, unset
 -- NEST_ARCHIVE_SWEEP; the columns stay. Running an older Controller means
 -- restoring the pre-upgrade backup, as for every migration.
@@ -29,12 +36,17 @@ ALTER TABLE run_archive_jobs
     ADD COLUMN swept_at timestamptz,
     ADD COLUMN swept_bytes bigint CHECK (swept_bytes >= 0),
     ADD COLUMN sweep_error text CHECK (length(sweep_error) <= 500),
+    ADD COLUMN sweep_token uuid,
+    ADD COLUMN sweep_lease_until timestamptz,
     ADD CONSTRAINT run_archive_jobs_sweep_archived
         CHECK (sweep_status IS NULL OR status = 'archived'),
     ADD CONSTRAINT run_archive_jobs_sweep_recorded
         CHECK ((sweep_status IS NULL) = (swept_at IS NULL)),
     ADD CONSTRAINT run_archive_jobs_sweep_error
-        CHECK ((sweep_status = 'refused') = (sweep_error IS NOT NULL));
+        CHECK ((sweep_status = 'refused') = (sweep_error IS NOT NULL)),
+    ADD CONSTRAINT run_archive_jobs_sweep_claim
+        CHECK ((sweep_token IS NULL) = (sweep_lease_until IS NULL)
+               AND (sweep_status IS NULL OR sweep_token IS NULL));
 
 CREATE INDEX run_archive_jobs_sweep_due ON run_archive_jobs (platform_id, archived_at)
     WHERE status = 'archived' AND sweep_status IS NULL;
