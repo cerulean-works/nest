@@ -183,10 +183,14 @@ each with its type, validator and built-in default.
   non-zero and names the field. A platform admin repairs it by writing a new version
   or reverting to one that validates.
 - **Database unreachable.** An imported scope never falls back to env or file:
-  that would revive values flagged as drifted. If the database is unreachable at
-  startup, the Controller behaves as with `NEST_DATABASE_REQUIRED` today: it does
-  not serve. If the database is lost later, admission already fails without it, and
-  Console renders keep the last loaded version with a banner.
+  that would revive values flagged as drifted. With `NEST_DATABASE_URL` set, the
+  Controller already does not serve when the database cannot be opened at startup
+  (`open_database` raises `DatabaseError`); that stays the behavior. If the
+  database is lost later, admission already fails without it, and Console renders
+  keep the last loaded version with a banner. Unsetting `NEST_DATABASE_URL` on a
+  deployment with imported scopes is unsupported, because a Controller without a
+  database cannot read the forward guard. The Platform marker below makes that a
+  startup error for imported Platforms.
 
 ## 3. Which settings move
 
@@ -364,6 +368,24 @@ between them. It makes a difference visible and cheap to remove:
    drift warning at startup, never a value. Operators then remove those keys from
    the deployment at their pace. `config check` reports which env and file keys are
    now ignored, so the cleanup can be checked before a restart.
+
+   **Imported SSH-mode Platforms keep a partial env form.** Their SSH fields stay
+   env-owned, so the Platform stays listed in env, but today's loader requires
+   `ACCOUNT` and `WORKDIR` there. The marker `NEST_PLATFORM_<ID>_SOURCE=database`
+   (`source = "database"` in `[[platforms]]`) declares that the database holds the
+   Platform's runtime fields:
+   - The env loader then requires only the startup fields (`SSH_MODE`, `SSH_USER`,
+     `LOGIN_NODES`, `OPERATOR`) and **refuses** runtime fields for that Platform,
+     so no permanent drift is left in env.
+   - The marker requires `NEST_DATABASE_URL`. The Platform's profile is completed
+     from its current database version before the Controller serves. A missing or
+     invalid document fails closed for that Platform (`config_invalid`), and the
+     other Platforms are not affected.
+   - A marked Platform that was never imported is a startup error.
+   - Without the marker, the env keys remain allowed but ignored, with the drift
+     warning, as the transition state. Release (see [Rollback](#7-rollback)) needs
+     the marker removed and the runtime keys restored in env; until then each
+     replica reports the Platform as not staged.
 4. **Startup-only settings** stay in env or `nest.toml` permanently.
 5. **Operator tooling reads effective values.** For an imported scope,
    `nest-deploy-doctor` (today `_platform_targets` reads `NEST_PLATFORM_*_ACCOUNT`,
@@ -470,6 +492,11 @@ version):
   the Controller does not serve and does not fall back to env.
 - **Install ref:** a ref newer than the running version is refused on write and on
   load; unset follows the image.
+- **Partial env form:** an imported SSH-mode Platform with only its SSH keys and
+  the `SOURCE=database` marker in env starts and admits with the database's
+  `ACCOUNT` and `WORKDIR`; with a runtime key next to the marker, or with the marker
+  and no database URL, startup is refused; with a missing document, only that
+  Platform's admission fails closed.
 - **Tooling:** after import, deploy-doctor probes the database's `ACCOUNT` and
   `WORKDIR`, not stale env values, and lists the ignored env keys.
 - **Concurrency:** two edits on the same version, and a release racing an edit or an
