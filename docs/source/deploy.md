@@ -291,7 +291,7 @@ The build log shows that line and the settings below to Platform administrators
 (the Console's run page and `GetExecution`) and in the Controller log. A Project
 member is told only that the environment build failed for an operator-side reason,
 with the execution ID to send to the operator: never the node or the settings. A
-missing `git` in the runtime image is reported the same way; a failing `uv sync`
+failing `uv sync`, or a lockfile with Git dependencies on an image without `git`,
 still shows the caller its own output.
 
 Fix it with one of these Platform settings (see

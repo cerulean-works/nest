@@ -756,13 +756,14 @@ _APPTAINER_MISSING = re.compile(
 
 _OPERATOR_SIDE_BUILD_FAILURE = re.compile(
     r"^(?:error: apptainer not found on "
-    r"|error: uv\.lock pins Git dependencies, but .* has no git executable\."
     r"|Nest work directory (?:must be an absolute path|does not exist): "
     r"|Invalid environment ID$)",
     re.MULTILINE,
 )
 """The lines `environment-smoke.sbatch` prints when a build fails before `uv sync` for a
-reason only the operator can fix: the node, the image or the deployment's settings."""
+reason only the operator can fix: the node or the deployment's settings. A runtime image
+without `git` is not one of them: its diagnostic names the caller's own Git dependencies,
+which they can drop, and no node or setting."""
 
 _USER_SIDE_BUILD_FAILURE = re.compile(r"^error: uv sync failed with exit status ", re.MULTILINE)
 

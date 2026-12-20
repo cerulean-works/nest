@@ -53,7 +53,6 @@ def test_the_build_scripts_operator_side_lines_are_recognised(apptainer_missing)
         f"{apptainer_missing}\nhint: to keep builds off this node, set n1 in ..."
     )
     for line in (
-        "error: uv.lock pins Git dependencies, but <workdir>/images/x.sif has no git executable.",
         "Nest work directory does not exist: <workdir>",
         "Nest work directory must be an absolute path: x",
         "Invalid environment ID",
@@ -65,6 +64,11 @@ def test_the_callers_own_failures_are_not_operator_side():
     assert not operator_side_build_failure(None)
     assert not operator_side_build_failure("")
     assert not operator_side_build_failure(UV_FAILURE)
+    # No git in the image: the caller can drop the Git dependencies it names.
+    assert not operator_side_build_failure(
+        "error: uv.lock pins Git dependencies, but <workdir>/images/x.sif has no git executable.\n"
+        "hint: Git dependencies: six.\n"
+    )
     # Build output that only mentions such a line is not the script's own.
     assert not operator_side_build_failure("uv: error: apptainer not found on gpu07 (looked for")
     # Nor is one the caller's dependencies print during a uv sync that then fails.
