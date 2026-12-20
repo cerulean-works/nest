@@ -137,7 +137,7 @@ def test_build_log_tail_reads_the_end_of_the_build_log():
     with mock.patch.object(slurm, "read_log_window", return_value=window) as read:
         shown = slurm.build_log_tail(41, account="call-acct")
     # The symlink-safe windowed read, never the plain `tail` of `read_log` (#312).
-    read.assert_called_once_with(41, job="environment", limit=BUILD_LOG_TAIL_BYTES)
+    read.assert_called_once_with(41, job="environment", limit=BUILD_LOG_TAIL_BYTES, in_attempt=None)
     assert shown == f"cd <workdir>/environments/{ENV_ID}\n<hidden> <hidden> <hidden>\nerror: boom"
     # A window that starts inside the file drops its partial first line.
     with mock.patch.object(

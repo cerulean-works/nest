@@ -15,8 +15,9 @@ Every time is the database's own clock, so replicas agree on what is due.
 A claim is fenced: it gives its rows a new lease token, and every write for a row
 (an excerpt, an object, a stream, renewing the lease, marking it archived,
 retrying or refusing it) goes ahead only while the row is still pending under
-that token, holding the row against a new claim until it commits. An archiver
-whose lease ran out and was claimed again by another writes nothing more
+that token and its lease has not run out, holding the row against a new claim
+until it commits. An archiver whose lease ran out writes nothing more, whether
+or not another has claimed the row since
 ([`db.archive.LeaseLost`]). A write that meets a row recorded already with other
 metadata is refused ([`db.archive.ArchiveConflict`]) instead of silently kept.
 """
@@ -28,6 +29,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
+from ..outcome import WORKER_PROTOCOL
 from ._transaction import transaction
 from .accounting import _CONTROLLER_OPERABLE
 from .executions import FINAL_ATTEMPT_STATUSES
@@ -87,15 +89,8 @@ class ArchiveJob:
         lease_token (`UUID | None`): The claim's token, which every write for the
             row must carry.
         created_at (`datetime | None`): When the attempt was made.
-        worker_from (`datetime | None`): When its worker's sbatch began (or its
-            first sbatch, or its creation, when that was not recorded).
-        finished_at (`datetime | None`): When it ended (or was last updated).
-        build_from (`datetime | None`), build_until (`datetime | None`): When its
-            build job was queued and ended.
-        job_shared (`bool`): Another attempt of the Platform has its Slurm job
-            ID, so a file named by that ID cannot be told apart.
-        build_shared (`bool`): A build of another environment on the Platform has
-            its build job's ID.
+        worker_log_in_attempt (`bool`), build_log_in_attempt (`bool`): Whether its
+            worker and build jobs wrote their logs into its own directory (0047).
     """
 
     attempt_id: int
@@ -113,16 +108,25 @@ class ArchiveJob:
     tries: int
     lease_token: UUID | None = None
     created_at: datetime | None = None
-    worker_from: datetime | None = None
-    finished_at: datetime | None = None
-    build_from: datetime | None = None
-    build_until: datetime | None = None
-    job_shared: bool = False
-    build_shared: bool = False
+    worker_log_in_attempt: bool = False
+    build_log_in_attempt: bool = False
 
     @property
     def distributed(self) -> bool:
         return bool(self.nodes)
+
+    @property
+    def worker_log_owner(self) -> tuple[str, int | None] | None:
+        """Where its worker log is, as [`db.Attempt.worker_log_owner`]."""
+        if not self.worker_log_in_attempt:
+            return None
+        own = self.worker_protocol is not None and self.worker_protocol >= WORKER_PROTOCOL
+        return self.execution_id, self.attempt_number if own else None
+
+    @property
+    def build_log_owner(self) -> tuple[str, int] | None:
+        """Where its build log is, as [`db.Attempt.build_log_owner`]."""
+        return (self.execution_id, self.attempt_number) if self.build_log_in_attempt else None
 
 
 @dataclass(frozen=True)
@@ -224,16 +228,7 @@ class ArchiveIndex:
                 "a.platform_id, a.slurm_job_id, a.status, a.error_kind, a.worker_protocol, "
                 "e.requested_options -> 'nodes' AS nodes, "
                 "b.slurm_job_id AS build_job_id, b.environment_id, j.tries, "
-                "a.created_at, "
-                "COALESCE(a.worker_sbatch_at, a.sbatch_started_at, a.created_at) AS worker_from, "
-                "COALESCE(a.finished_at, a.updated_at) AS finished_at, "
-                "b.queued_at AS build_from, COALESCE(b.finished_at, b.updated_at) AS build_until, "
-                "EXISTS (SELECT 1 FROM execution_attempts o WHERE o.platform_id = a.platform_id "
-                "AND o.slurm_job_id = a.slurm_job_id AND o.id <> a.id) AS job_shared, "
-                "(b.slurm_job_id IS NOT NULL AND EXISTS (SELECT 1 FROM attempt_environment_builds "
-                "ob JOIN execution_attempts oa ON oa.id = ob.attempt_id "
-                "WHERE oa.platform_id = a.platform_id AND ob.slurm_job_id = b.slurm_job_id "
-                "AND ob.environment_id <> b.environment_id)) AS build_shared "
+                "a.created_at, a.worker_log_in_attempt, a.build_log_in_attempt "
                 "FROM run_archive_jobs j "
                 "JOIN execution_attempts a ON a.id = j.attempt_id "
                 "JOIN executions e ON e.execution_id = a.execution_id "
@@ -262,7 +257,7 @@ class ArchiveIndex:
         """
         row = cursor.execute(
             "SELECT 1 FROM run_archive_jobs WHERE attempt_id = %s AND status = 'pending' "
-            "AND lease_token = %s FOR SHARE",
+            "AND lease_token = %s AND next_attempt_at > now() FOR SHARE",
             (attempt_id, token),
         ).fetchone()
         if row is None:
@@ -274,7 +269,7 @@ class ArchiveIndex:
             row = cursor.execute(
                 "UPDATE run_archive_jobs SET next_attempt_at = now() + %s, updated_at = now() "
                 "WHERE attempt_id = %s AND status = 'pending' AND lease_token = %s "
-                "RETURNING attempt_id",
+                "AND next_attempt_at > now() RETURNING attempt_id",
                 (lease, attempt_id, token),
             ).fetchone()
         if row is None:
@@ -287,7 +282,7 @@ class ArchiveIndex:
                 "UPDATE run_archive_jobs SET status = 'archived', archived_at = now(), "
                 "updated_at = now(), last_error = NULL, lease_token = NULL "
                 "WHERE attempt_id = %s AND status = 'pending' AND lease_token = %s "
-                "RETURNING attempt_id",
+                "AND next_attempt_at > now() RETURNING attempt_id",
                 (attempt_id, token),
             ).fetchone()
         return row is not None
@@ -303,7 +298,7 @@ class ArchiveIndex:
                 "UPDATE run_archive_jobs SET status = 'failed', tries = tries + 1, "
                 "last_error = %s, updated_at = now(), lease_token = NULL "
                 "WHERE attempt_id = %s AND status = 'pending' AND lease_token = %s "
-                "RETURNING attempt_id",
+                "AND next_attempt_at > now() RETURNING attempt_id",
                 (error[:_MAX_ERROR], attempt_id, token),
             ).fetchone()
         return row is not None
@@ -335,7 +330,7 @@ class ArchiveIndex:
                 "next_attempt_at = now() + LEAST(%(backoff)s * power(2, LEAST(tries, "
                 "%(doublings)s)), %(cap)s) "
                 "WHERE attempt_id = %(attempt)s AND status = 'pending' "
-                "AND lease_token = %(token)s RETURNING status",
+                "AND lease_token = %(token)s AND next_attempt_at > now() RETURNING status",
                 {
                     "error": error[:_MAX_ERROR],
                     "max": max_tries,

@@ -316,12 +316,18 @@ def run(job_id, info):
     state_file(job_id).write_text("COMPLETED" if code == 0 else f"FAILED")
     # Slurm's ExitCode: the batch script's status, or the signal that killed it.
     (STATE / f"job-{job_id}.exit").write_text(f"{code}:0" if code >= 0 else f"0:{-code}")
-    # Slurm writes the job's output where the script's #SBATCH --output names, from
-    # the submission directory.
-    for line in Path(spool).read_text().splitlines():
-        if line.startswith("#SBATCH --output="):
-            name = line.split("=", 1)[1].strip().replace("%j", str(job_id))
-            (Path(info["cwd"]) / name).write_bytes((STATE / f"job-{job_id}.out").read_bytes())
+    # Slurm writes the job's output where `sbatch --output` names, else where the
+    # script's #SBATCH --output does, from the submission directory.
+    names = [info.get("options", {}).get("output")]
+    if names[0] is None:
+        names = [
+            line.split("=", 1)[1].strip()
+            for line in Path(spool).read_text().splitlines()
+            if line.startswith("#SBATCH --output=")
+        ]
+    for name in names:
+        name = name.replace("%j", str(job_id))
+        (Path(info["cwd"]) / name).write_bytes((STATE / f"job-{job_id}.out").read_bytes())
 
 
 args = sys.argv[1:]
@@ -1322,9 +1328,27 @@ class FakeHpc:
         """Records the `ExitCode` `sacct` reports for a job, such as `"0:15"`."""
         (self.state / f"job-{job_id}.exit").write_text(exit_code)
 
+    def log_file(self, job_id: int, prefix: str = "worker") -> Path:
+        """
+        A job's Slurm output file: where its `sbatch --output` named (an attempt's
+        own directory), else `<prefix>-<job_id>.out` in the work directory. For a
+        reused job ID, the latest job's.
+        """
+        info = self.state / f"job-{job_id}.json"
+        if info.exists():
+            output = json.loads(info.read_text()).get("options", {}).get("output")
+            if output is not None:
+                return Path(output.replace("%j", str(job_id)))
+        return self.base / f"{prefix}-{job_id}.out"
+
+    def write_log_at(self, path: Path, data: bytes) -> Path:
+        """Writes a file where a job's Slurm output could be; returns its path."""
+        path.write_bytes(data)
+        return path
+
     def write_log(self, job_id: int, data: bytes) -> Path:
         """Writes a worker job's Slurm output file, as Slurm would; returns its path."""
-        path = self.base / f"worker-{job_id}.out"
+        path = self.log_file(job_id)
         path.write_bytes(data)
         return path
 

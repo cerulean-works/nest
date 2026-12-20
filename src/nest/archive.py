@@ -45,7 +45,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import IO, TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
@@ -92,18 +92,11 @@ SEGMENT_BYTES = 4 * 1024 * 1024
 most this size, so every read can check a whole segment's sha256 at bounded
 cost."""
 
-PROVENANCE_SKEW = timedelta(minutes=5)
-"""Clock difference allowed between the database and the login node when telling
-whether a file named by a Slurm job ID was written by the attempt's own job."""
-
-PROVENANCE_GRACE = timedelta(hours=1)
-"""How long after an attempt ended its job may still write its log (Slurm's
-`COMPLETING`, a cancellation's last lines)."""
-
 SETTLE_SECONDS = 2
-"""Seconds since a cluster file was last modified before it is archived. A file's
-identity carries its modification time in whole seconds, so a file unmodified
-this long that is rewritten while it is read shows a new identity."""
+"""Seconds since a cluster file was last modified before it is archived, so a job
+still writing its log is left for a later batch. A file rewritten while it is read
+shows a new identity anyway: it carries the modification and change times to the
+nanosecond, checked at every window and once more after the last."""
 
 MAX_ARCHIVED_RANKS = 1024
 """Most ranks of one distributed call whose output is archived."""
@@ -633,15 +626,15 @@ class RunArchiver:
         """
         Archives every stream and the result of one attempt; raises on a failure.
 
-        The output, result and source are read from the attempt's own directory,
-        named by its execution ID and attempt number, so they are its own. The
-        worker and build logs are named by a Slurm job ID, which Slurm can hand
-        out again: such a log is archived only when no other attempt (or build of
-        another environment) of the Platform has that ID and the file was last
-        modified between the job's submission and a little after the attempt
-        ended. Otherwise nothing of it is kept, not even its excerpt, its stream
-        is recorded `incomplete` (`provenance_mismatch`), and the attempt is
-        refused ([`archive.ProvenanceRefused`]) once its other files are archived.
+        Every file is read from the attempt's own directory, named by its
+        execution ID and attempt number, so it is its own. The worker and build
+        logs are there only when the Controller that submitted them recorded so
+        (`worker_log_in_attempt`, `build_log_in_attempt`, 0047). A log written to
+        the work directory under its Slurm job ID alone, which Slurm can hand out
+        again, cannot be shown to be the attempt's: nothing of it is kept, not even
+        its excerpt, its stream is recorded `incomplete` (`provenance_mismatch`),
+        and the attempt's archive is refused ([`archive.ProvenanceRefused`]) once
+        its other files are archived. The run itself is never changed.
 
         Raises:
             [`db.archive.LeaseLost`]: If another archiver claimed the attempt.
@@ -674,28 +667,29 @@ class RunArchiver:
                 )
                 if not found:
                     break
+        worker = job.worker_log_owner
         self._archive_stream(
             job,
             "worker",
             None,
             f"{prefix}/logs/worker",
             lambda offset, limit: self.backend.read_log_window(
-                job.slurm_job_id, offset=offset, limit=limit
+                job.slurm_job_id, offset=offset, limit=limit, in_attempt=worker
             ),
-            provenance=(job.worker_from, job.finished_at, job.job_shared),
+            provenance=worker is not None,
             refused=refused,
         )
         if job.build_job_id is not None and job.environment_id is not None:
-            build_job = job.build_job_id
+            build_job, build = job.build_job_id, job.build_log_owner
             self._archive_stream(
                 job,
                 "build",
                 None,
-                f"builds/{job.platform_id}/{job.environment_id}/{build_job}/logs/build",
+                f"{prefix}/logs/build",
                 lambda offset, limit: self.backend.read_log_window(
-                    build_job, offset=offset, limit=limit, job="environment"
+                    build_job, offset=offset, limit=limit, job="environment", in_attempt=build
                 ),
-                provenance=(job.build_from, job.build_until, job.build_shared),
+                provenance=build is not None,
                 refused=refused,
             )
         # Only an attempt in its own directory: an older worker shares one per execution.
@@ -708,18 +702,6 @@ class RunArchiver:
         if refused:
             raise ProvenanceRefused(f"provenance_mismatch: {', '.join(refused)}")
 
-    def _provenance_matches(
-        self,
-        captured: _Captured,
-        provenance: tuple[datetime | None, datetime | None, bool],
-    ) -> bool:
-        """Whether a file named by a Slurm job ID was last written by that attempt's job."""
-        since, until, shared = provenance
-        if shared or since is None or until is None or captured.age is None:
-            return False
-        modified = datetime.now(UTC) - timedelta(seconds=captured.age)
-        return since - PROVENANCE_SKEW <= modified <= until + PROVENANCE_GRACE
-
     # Streams -----------------------------------------------------------------
 
     def _capture(self, read: Callable[[int, int], LogWindow | None], cap: int) -> _Captured | None:
@@ -728,20 +710,24 @@ class RunArchiver:
         `cap` when it is longer. `None` when it does not exist.
 
         Every window must come from the same file, as the login node identifies
-        it (device, inode, modification and change times), at the same size, and
-        the file must have been unmodified for `settle` seconds when first read:
-        a file replaced or rewritten while it is read, even at the same size, is
-        refused rather than archived as a mix of two.
+        it (device, inode, modification and change times to the nanosecond), at
+        the same size and offset; one more read after the last window checks the
+        file is still that one; and the file must have been unmodified for
+        `settle` seconds when first read. A file replaced or rewritten while it is
+        read, even at the same size, is refused rather than archived as a mix of
+        two, and so is one the login node cannot identify.
 
         Raises:
-            [`archive.ArchiveError`]: If the file changed while it was read, or
-                was modified too recently.
+            [`archive.ArchiveError`]: If the file changed while it was read, was
+                modified too recently, or could not be identified.
         """
         chunk = self.backend.MAX_LOG_BYTES
         first = read(0, chunk)
         if first is None:
             return None
-        if first.age is not None and first.age < self.settle:
+        if first.identity is None or first.age is None:
+            raise ArchiveError("The file could not be identified on the login node")
+        if first.age < self.settle:
             raise ArchiveError("The file was modified too recently to archive")
         size, identity = first.size, first.identity
         kept = [(0, size)] if size <= cap else [(0, cap // 2), (size - (cap - cap // 2), size)]
@@ -778,6 +764,10 @@ class RunArchiver:
                     offset += len(data)
                     window = None
                 part.file.seek(0)
+            # Still the same file, unchanged, after the last window was read.
+            closing = read(0, 1)
+            if closing is None or (closing.size, closing.identity) != (size, identity):
+                raise ArchiveError("The file changed while it was archived")
         except BaseException:
             for part in parts:
                 part.file.close()
@@ -796,16 +786,16 @@ class RunArchiver:
         read: Callable[[int, int], LogWindow | None],
         *,
         record_missing: bool = True,
-        provenance: tuple[datetime | None, datetime | None, bool] | None = None,
+        provenance: bool = True,
         refused: list[str] | None = None,
     ) -> bool:
         """
         Keeps a stream's excerpt, archives and verifies its segments and manifest,
         and records its state. Returns whether the file existed.
 
-        With `provenance` (when the job may have started, when it ended, and
-        whether its ID is shared), a file that does not match keeps nothing: its
-        stream is recorded `provenance_mismatch` and named in `refused`.
+        Without `provenance` (a log not in the attempt's own directory), the file
+        keeps nothing: its stream is recorded `provenance_mismatch` and named in
+        `refused`.
         """
         self.index.renew(job.attempt_id, job.lease_token, self.lease)
         captured = self._capture(read, self.max_stream_bytes)
@@ -820,7 +810,7 @@ class RunArchiver:
                     reason="file_missing",
                 )
             return False
-        if provenance is not None and not self._provenance_matches(captured, provenance):
+        if not provenance:
             for part in captured.parts:
                 part.file.close()
             self.index.record_stream(

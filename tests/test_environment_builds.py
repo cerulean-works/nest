@@ -554,7 +554,7 @@ class BuildLogAccessTests(_BuildBase):
         self.job_id = self.build_of(self.execution_id)["slurm_job_id"]
         secret = "s3cr3t-" + uuid.uuid4().hex
         _logging.register_secret(secret)
-        (self.hpc.base / f"env-{self.job_id}.out").write_bytes(
+        self.hpc.log_file(self.job_id, "env").write_bytes(
             f"resolving\ntoken={secret}\nbuilt\n".encode()
         )
 
@@ -662,7 +662,7 @@ class BuildBrowserTests(_BuildBase, _ExecutionsBrowserBase):
         execution_id = self.submit_env(self.member)
         self.finish(execution_id)
         job_id = self.build_of(execution_id)["slurm_job_id"]
-        (self.hpc.base / f"env-{job_id}.out").write_bytes(b"error: no solution found\n")
+        self.hpc.log_file(job_id, "env").write_bytes(b"error: no solution found\n")
 
         member = self.open_as(self.member)
         self.detail(execution_id, member)

@@ -270,7 +270,7 @@ on a trusted private network such as an authorized Tailnet.
 | `NEST_ARCHIVE_LOCAL_DIR` | Unset | The `local` backend's directory: an existing absolute path the Controller may write. Only with `NEST_ARCHIVE_BACKEND=local`. It holds the function's output and results, so keep it as private as the database. |
 | `NEST_ARCHIVE_INTERVAL` | `60` | Seconds between the run archiver's batches. |
 | `NEST_ARCHIVE_BATCH` | `20` | Most finished runs one archiver batch archives, 1 to 500. |
-| `NEST_ARCHIVE_ALLOW_UNSAFE` | `false` | Required to start with any `NEST_ARCHIVE_BACKEND` other than `none`. **Do not enable the run archive on a deployment until #431 Phase 2 items (lease expiry, file identity, attempt provenance) are merged.** Set it only on a development or test deployment. |
+| `NEST_ARCHIVE_ALLOW_UNSAFE` | `false` | No longer needed and has no effect: the #431 Phase 2 gates (lease expiry, nanosecond file identity, attempt-specific log paths) are in. Still validated as a boolean, so a configuration that sets it keeps loading. |
 | `NEST_PENDING_BLOCKED_TIMEOUT` | `120` | Seconds a job may stay pending for a reason it cannot outwait, such as `PartitionConfig`, `InvalidQOS`, a per-job limit, or a hold, before the call raises `JobBlockedError`. `0` stops at the first such observation. Set it above `NEST_RESULT_TIMEOUT` to wait for the full deadline instead. |
 | `NEST_PENDING_LIMIT_TIMEOUT` | Unset | Seconds a job may stay pending on a QoS or association usage limit, such as `MaxGRESPerAccount`, before the call raises `JobBlockedError`. `0` stops at the first such observation. Unset waits until `NEST_RESULT_TIMEOUT`, since such limits clear as the account's other jobs finish. |
 | `NEST_CANCEL_BLOCKED_JOBS` | `false` | Whether to `scancel` a job when the call raises `JobBlockedError`. The job is never resubmitted. |
@@ -1028,8 +1028,11 @@ logging setup replaces the application's root logger handlers.
 3. For Slurm execution, find `Execution scheduled` to map the request to its
    `job_id`, `execution_id`, `environment_id` and `job_dir`. Environment preparation
    separately records its build job ID and cache hits or misses.
-4. Inspect `worker-<job_id>.out` or `env-<build_job_id>.out` in
-   `NEST_SLURM_WORKDIR`. These filenames come from the deployed batch scripts.
+4. Inspect `worker-<job_id>.out` or `env-<build_job_id>.out`: in the attempt's
+   directory, `NEST_SLURM_WORKDIR/jobs/<execution ID>/attempts/<attempt>/`, for
+   a call submitted through the Execution Registry (the Controller passes
+   `sbatch --output`), otherwise in `NEST_SLURM_WORKDIR`, where the deployed
+   batch scripts' `#SBATCH --output` names them.
    The worker and isolated user interpreter receive the request ID and log level
    explicitly, including when Apptainer clears the host environment.
 

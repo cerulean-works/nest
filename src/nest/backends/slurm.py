@@ -117,6 +117,10 @@ WORKER_SCRIPT = "project/scripts/worker.sbatch"
 ENVIRONMENT_SCRIPT = "project/scripts/environment-smoke.sbatch"
 """The environment build script of a legacy Nest checkout."""
 
+_OUTPUT_PATH = re.compile(r"/(?:[A-Za-z0-9_.-]+/)+(?:worker|env)-%j\.out")
+"""An `sbatch --output` Nest passes: an attempt's own directory (see
+`SlurmBackend.log_path`), then the job's log name with Slurm's `%j` for its ID."""
+
 _SUBMIT_MARKER = "nest-sbatch-started"
 """Printed before `sbatch` so an SSH failure can show whether submission began."""
 
@@ -593,9 +597,10 @@ class LogWindow:
         end (`int | None`): Where the next read continues when `data` is not the
             file's bytes one for one, such as a masked excerpt; `None` for a plain
             read.
-        identity (`str | None`): The file read, as `device:inode:mtime:ctime`
-            (seconds) on the login node, so a reader of several windows can tell
-            the file was replaced or rewritten between them; `None` when unknown.
+        identity (`str | None`): The file read, as its device and inode and its
+            modification and change times to the nanosecond on the login node, so
+            a reader of several windows can tell the file was replaced or
+            rewritten between them; `None` when unknown.
         age (`int | None`): Seconds since the file was last modified, by the login
             node's clock; `None` when unknown.
     """
@@ -1797,6 +1802,7 @@ class SlurmBackend:
         no_gpu: bool = False,
         exclude: str | None = None,
         constraint: str | None = None,
+        output: str | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1858,6 +1864,12 @@ class SlurmBackend:
                 `--gpus-per-node=0`, which overrides the script's own GPU directive,
                 so the job holds no GPU: a CPU-only call on the Platform's CPU
                 partition. Needs `gpu` of `0`.
+            output (`str`, *optional*): The job's Slurm output file, an absolute
+                path ending in `worker-%j.out` or `env-%j.out` (see
+                [`backends.slurm.SlurmBackend.log_path`]), passed as `--output`,
+                which overrides the script's `#SBATCH --output`. Its directory is
+                made before `sbatch`; if that fails, nothing is submitted. Unset
+                keeps the script's.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
@@ -1952,12 +1964,19 @@ class SlurmBackend:
 
         args.extend(allocation_options)
 
+        if output is not None:
+            if not _OUTPUT_PATH.fullmatch(output) or "/../" in output or "/./" in output:
+                raise ValueError("Invalid Slurm output path")
+            args.append(f"--output={output}")
+
         args.append(script)
         args.extend(script_args)
 
         # The marker shows whether the remote shell reached sbatch if SSH later fails.
         # A guard runs before the marker: if it fails, sbatch provably never ran.
         prelude = f"{{ {guard}; }} && " if guard is not None else ""
+        if output is not None:
+            prelude += f"mkdir -p -- {shlex.quote(output.rsplit('/', 1)[0])} && "
         command = (
             f"cd {shlex.quote(workdir)} && {prelude}echo {_SUBMIT_MARKER} && {shlex.join(args)}"
         )
@@ -2167,7 +2186,7 @@ class SlurmBackend:
 
     _LOG_HEADER = re.compile(
         rb"nest-log ([0-9]{1,19}) ([0-9]{1,19})"
-        rb"(?: ([0-9]{1,20}:[0-9]{1,20}:[0-9]{1,19}:[0-9]{1,19}) (-?[0-9]{1,19}))?\n"
+        rb"(?: ([0-9]{1,20}:[0-9]{1,20}@[0-9:._@-]{1,80}) (-?[0-9]{1,19}))?\n"
     )
 
     @operation(logger, "Slurm read_log_window")
@@ -2178,16 +2197,19 @@ class SlurmBackend:
         offset: int | None = None,
         limit: int = DEFAULT_LOG_BYTES,
         job: str = "worker",
+        in_attempt: tuple[str, int | None] | None = None,
     ) -> LogWindow | None:
         """
         Reads a bounded part of a worker job's Slurm output file. Read-only.
 
-        The path is fixed by this backend: `<worker_workdir>/worker-<job_id>.out`,
-        the worker script's `#SBATCH --output`, from an integer job ID (for an
-        environment build, `env-<job_id>.out`). Nothing a client sends becomes part
-        of it. A path that is not a regular file, or is a symbolic link, is
-        reported as no log and never followed. All of a distributed call's ranks
-        write to this one file.
+        The path is fixed by this backend ([`backends.slurm.SlurmBackend.log_path`]):
+        with `in_attempt`, `worker-<job_id>.out` in that attempt's own directory,
+        where a Controller that recorded it passed `sbatch --output`; otherwise
+        `<worker_workdir>/worker-<job_id>.out`, the worker script's own
+        `#SBATCH --output` (for an environment build, `env-<job_id>.out`). Only
+        validated IDs and integers become part of it. A path that is not a regular
+        file, or is a symbolic link, is reported as no log and never followed. All
+        of a distributed call's ranks write to this one file.
 
         Args:
             job_id (`int`): Slurm job ID of a worker job (or a build job).
@@ -2197,6 +2219,9 @@ class SlurmBackend:
                 last `limit` bytes.
             limit (`int`, *optional*): Most bytes returned, 1 to
                 [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
+            in_attempt (`tuple[str, int | None]`, *optional*): The execution ID and
+                attempt number (`None` for a legacy worker's shared directory) whose
+                directory holds the log; unset reads the work directory's.
 
         Returns:
             [`backends.slurm.LogWindow`] or `None`: The bytes read and where they
@@ -2215,19 +2240,47 @@ class SlurmBackend:
             raise ValueError("offset must be a non-negative integer")
         if type(limit) is not int or not 1 <= limit <= self.MAX_LOG_BYTES:
             raise ValueError(f"limit must be between 1 and {self.MAX_LOG_BYTES}")
+        root, relative = self.log_path(job_id, job=job, in_attempt=in_attempt)
+        self._require_session(Operation.LOGS, job_id)
+        return self._read_window(root, relative, offset=offset, limit=limit, job_id=job_id)
+
+    def log_path(
+        self, job_id: int | str, *, job: str = "worker", in_attempt: tuple[str, int | None] | None
+    ) -> tuple[str, str]:
+        """
+        Where a worker or environment build job's Slurm output is: a root the
+        operator configured and a path below it. Runs no command.
+
+        With `in_attempt`, the attempt's own directory
+        ([`backends.slurm.SlurmBackend.attempt_dir`]) under `work_root`, which only
+        that attempt's `sbatch --output` names, so the file is its job's whatever
+        ID Slurm hands out later (#431). Without, `worker_workdir`, where the job
+        scripts' `#SBATCH --output` writes it by job ID alone. `job_id` may be
+        `"%j"`, Slurm's placeholder, for the `--output` of a submission.
+
+        Returns:
+            `tuple[str, str]`: The root and the relative path,
+                `<execution_id>[/attempts/<n>]/<prefix>-<job_id>.out` or
+                `<prefix>-<job_id>.out`.
+
+        Raises:
+            `ValueError`: If an argument is invalid or the root is not configured.
+        """
         prefix = self._LOG_PREFIXES.get(job)
         if prefix is None:
             raise ValueError(f"Unknown job kind {job!r}")
-        if not self.config.worker_workdir:
-            raise ValueError("worker_workdir is not configured")
-        self._require_session(Operation.LOGS, job_id)
-        return self._read_window(
-            self.config.worker_workdir,
-            f"{prefix}-{job_id}.out",
-            offset=offset,
-            limit=limit,
-            job_id=job_id,
-        )
+        if job_id != "%j" and (type(job_id) is not int or job_id < 1):
+            raise ValueError("job_id must be a positive integer")
+        name = f"{prefix}-{job_id}.out"
+        if in_attempt is None:
+            if not self.config.worker_workdir:
+                raise ValueError("worker_workdir is not configured")
+            return self.config.worker_workdir, name
+        execution_id, attempt = in_attempt
+        self.attempt_dir(execution_id, attempt)  # Validates both, and work_root.
+        assert self.config.work_root is not None
+        directory = execution_id if attempt is None else f"{execution_id}/attempts/{attempt}"
+        return self.config.work_root, f"{directory}/{name}"
 
     @operation(logger, "Slurm read_output_window")
     def read_output_window(
@@ -2380,9 +2433,11 @@ class SlurmBackend:
             'test -f "$p" || exit 0; '
             'exec 3<"$p" 2>/dev/null || exit 0; '
             f'test -f {fd} && [ "$(readlink {fd})" = "$p" ] || exit 0; '
-            f"m=$(stat -L -c '%s %d:%i:%Y:%Z %Y' {fd}) || exit 1; set -- $m; "
-            f"s=$(($1)); st={start}; a=$(( $(date +%s) - $3 )); "
-            'printf \'nest-log %s %s %s %s\\n\' "$s" "$st" "$2" "$a"; '
+            # %y and %z are the times to the nanosecond: "date time zone".
+            f"m=$(stat -L -c '%s %d:%i %y %z %Y' {fd}) || exit 1; set -- $m; "
+            f"s=$(($1)); st={start}; a=$(( $(date +%s) - $9 )); "
+            "printf 'nest-log %s %s %s@%s_%s@%s_%s %s\\n' "
+            '"$s" "$st" "$2" "$3" "$4" "$6" "$7" "$a"; '
             f'if [ "$st" -lt "$s" ]; then tail -c +$((st + 1)) <&3 | head -c {limit}; fi'
         )
         try:
@@ -2947,6 +3002,7 @@ class SlurmBackend:
         step_options: tuple[str, ...] = (),
         allocation_options: tuple[str, ...] = (),
         submission_tag: str | None = None,
+        log_in_attempt: bool = False,
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -3033,6 +3089,10 @@ class SlurmBackend:
                 [`backends.slurm.submission_tag`], passed to the worker's `sbatch`
                 as `--comment` (never to an environment build's), checked before
                 anything is staged. Unset passes nothing.
+            log_in_attempt (`bool`, *optional*, defaults to `False`): Write the
+                worker job's Slurm output into the attempt's own directory
+                (`sbatch --output`, see [`backends.slurm.SlurmBackend.log_path`])
+                instead of the work directory. Needs `execution_id`.
 
         Every worker job also requests `--mem` per node when the call sets
         `memory_mb` or the Platform (or the selected partition) sets
@@ -3055,6 +3115,11 @@ class SlurmBackend:
         """
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
+
+        if log_in_attempt:
+            if execution_id is None:
+                raise ValueError("An attempt's own log needs its execution ID")
+            self.log_path("%j", in_attempt=(execution_id, attempt))  # Validates.
 
         if environment_id is not None and not re.fullmatch(r"[0-9a-f]{64}", environment_id):
             raise ValueError("Invalid environment ID")
@@ -3153,6 +3218,12 @@ class SlurmBackend:
         # Only passed when set; the operator's exclude, which no user option can change.
         worker_exclude = self.config.shape.worker_exclude
         placement = {"exclude": worker_exclude} if worker_exclude is not None else {}
+        # Only passed when set: an attempt's own log, named by its directory.
+        output = (
+            {"output": "/".join(self.log_path("%j", in_attempt=(execution_id, attempt)))}
+            if log_in_attempt
+            else {}
+        )
         # Submit Slurm job exactly once; an ambiguous outcome is reported, not retried.
         try:
             if shape.distributed:
@@ -3172,6 +3243,7 @@ class SlurmBackend:
                     gpu_enforcement=gpu_enforcement,
                     allocation_options=allocation_options,
                     comment=submission_tag,
+                    **output,
                     **no_gpu,
                     **placement,
                 )
@@ -3191,6 +3263,7 @@ class SlurmBackend:
                     gpu_enforcement=gpu_enforcement,
                     allocation_options=allocation_options,
                     comment=submission_tag,
+                    **output,
                     **no_gpu,
                     **placement,
                 )
@@ -3684,6 +3757,7 @@ class SlurmBackend:
         cpu: int = 0,
         account: str | None = None,
         partition: str | None = None,
+        log_in_attempt: tuple[str, int] | None = None,
     ) -> int:
         """
         Submits the environment build script for a staged environment directory.
@@ -3710,6 +3784,10 @@ class SlurmBackend:
                 Platform Profile's default account instead. Unset uses the defaults.
                 The Platform's `ENV_BUILD_PARTITION`, when the operator sets it,
                 takes the place of `partition`; the account is never changed.
+            log_in_attempt (`tuple[str, int]`, *optional*): The execution ID and
+                attempt number whose own directory gets the build's Slurm output
+                (`env-<job>.out`, see [`backends.slurm.SlurmBackend.log_path`]);
+                unset writes it to the work directory.
 
         Returns:
             `int`: Environment build job ID. Does not wait for completion.
@@ -3737,6 +3815,11 @@ class SlurmBackend:
             raise ValueError("Resource counts cannot be negative")
 
         gpu, cpu, partition = environment_build_allocation(self.config.shape, gpu, cpu, partition)
+        output = (
+            {"output": "/".join(self.log_path("%j", job="environment", in_attempt=log_in_attempt))}
+            if log_in_attempt is not None
+            else {}
+        )
         return self._submit_pinned(
             "environment-smoke.sbatch",
             workdir=self.config.worker_workdir,
@@ -3755,9 +3838,16 @@ class SlurmBackend:
                 self.config.shape.env_build_apptainer,
                 self.config.compute_network,
             ),
+            **output,
         )
 
-    def build_log_tail(self, job_id: int, *, account: str | None = None) -> str | None:
+    def build_log_tail(
+        self,
+        job_id: int,
+        *,
+        account: str | None = None,
+        in_attempt: tuple[str, int] | None = None,
+    ) -> str | None:
         """
         The sanitized last lines of an environment build's log (`env-<job_id>.out`)
         for its failure to be explained to the call's Project (#234), as
@@ -3770,12 +3860,16 @@ class SlurmBackend:
             job_id (`int`): The build job.
             account (`str`, *optional*): The Slurm account it was charged to,
                 hidden from the excerpt like the Platform's default account.
+            in_attempt (`tuple[str, int]`, *optional*): The attempt whose own
+                directory holds the log, as the build was submitted.
         """
         # The build runs code the caller's lockfile pulls in, as the service user, in
         # the shared work directory: it could put a link where its log goes. The
         # windowed read never follows one and reads only a regular file.
         try:
-            window = self.read_log_window(job_id, job="environment", limit=BUILD_LOG_TAIL_BYTES)
+            window = self.read_log_window(
+                job_id, job="environment", limit=BUILD_LOG_TAIL_BYTES, in_attempt=in_attempt
+            )
         except (InfrastructureError, ValueError) as exc:
             logger.warning(
                 "Environment build log not read job_id=%s error=%s", job_id, type(exc).__name__
@@ -4121,6 +4215,7 @@ class SlurmBackend:
         account: str | None = None,
         partition: str | None = None,
         architecture: str | None = None,
+        log_in_attempt: tuple[str, int] | None = None,
     ) -> str:
         """
         Stages dependency files and reuses or builds their runtime environment.
@@ -4147,6 +4242,9 @@ class SlurmBackend:
                 nodes the build and the worker run on, whose runtime is checked
                 (see [`backends.slurm.SlurmBackend.runtime_id`]). Unset uses the
                 login node's.
+            log_in_attempt (`tuple[str, int]`, *optional*): Passed to
+                [`backends.slurm.SlurmBackend.build_environment`]: the attempt whose
+                own directory gets the build's log.
 
         Returns:
             `str`: Remote environment directory after its runtime is ready.
@@ -4173,7 +4271,12 @@ class SlurmBackend:
         if progress is not None:
             progress.submitting(Path(env_dir).name)
         job_id = self.build_environment(
-            env_dir, gpu=gpu, cpu=cpu, account=account, partition=partition
+            env_dir,
+            gpu=gpu,
+            cpu=cpu,
+            account=account,
+            partition=partition,
+            log_in_attempt=log_in_attempt,
         )
         if progress is not None:
             progress.submitted(job_id)
@@ -4191,7 +4294,7 @@ class SlurmBackend:
         except SlurmJobError as exc:
             # Slurm reported a final failure state; any other error leaves the
             # build's outcome unknown, so nothing more is reported.
-            exc.log_tail = self.build_log_tail(job_id, account=account)
+            exc.log_tail = self.build_log_tail(job_id, account=account, in_attempt=log_in_attempt)
             self._attribute_build_failure(exc, job_id)
             self._attribute_offline_build(exc, job_id)
             if progress is not None:

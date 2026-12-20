@@ -59,6 +59,7 @@ from .._logging import get_logger
 from ..backends.slurm import new_execution_id
 from ..config import AdmissionLimits
 from ..gpu_types import GpuTypeLimit
+from ..outcome import WORKER_PROTOCOL
 from ._transaction import as_uuid, transaction
 from .accounting import enqueue, queue_exists
 from .connection import Database
@@ -148,6 +149,11 @@ _ATTEMPT_COLUMNS = (
     "(to_jsonb(a) ->> 'sbatch_started_at')::timestamptz AS sbatch_started_at, "
     # Added by 0041, read the same way.
     "(to_jsonb(a) ->> 'worker_sbatch_at')::timestamptz AS worker_sbatch_at, "
+    # Added by 0047, read the same way: NULL (an older schema) is false.
+    "COALESCE((to_jsonb(a) ->> 'worker_log_in_attempt')::boolean, false) "
+    "AS worker_log_in_attempt, "
+    "COALESCE((to_jsonb(a) ->> 'build_log_in_attempt')::boolean, false) "
+    "AS build_log_in_attempt, "
     "(to_jsonb(a) ->> 'cancel_requested_at')::timestamptz AS cancel_requested_at, "
     "(to_jsonb(a) ->> 'cancel_requested_by')::uuid AS cancel_requested_by, "
     "(to_jsonb(a) ->> 'cancel_signalled_at')::timestamptz AS cancel_signalled_at, "
@@ -1306,6 +1312,31 @@ class Attempt:
     worker_sbatch_at: datetime | None = None
     """When the Controller passed the fence for the worker's own `sbatch` (0041);
     `None` before it, and for an attempt recorded earlier, which is not estimated."""
+    worker_log_in_attempt: bool = False
+    """Whether the worker job's Slurm output is in the attempt's own directory
+    (0047, see [`backends.slurm.SlurmBackend.worker_log_dir`]); `False` for one
+    written to the work directory under its Slurm job ID alone."""
+    build_log_in_attempt: bool = False
+    """The same for the attempt's environment build job's output."""
+
+    @property
+    def worker_log_owner(self) -> tuple[str, int | None] | None:
+        """
+        The `in_attempt` of [`backends.slurm.SlurmBackend.read_log_window`] for the
+        worker's log: the execution and its attempt number, or `None` for a legacy
+        worker's shared execution directory, as it was submitted; `None` for a log
+        in the work directory.
+        """
+        if not self.worker_log_in_attempt:
+            return None
+        own = self.worker_protocol is not None and self.worker_protocol >= WORKER_PROTOCOL
+        return self.execution_id, self.attempt_number if own else None
+
+    @property
+    def build_log_owner(self) -> tuple[str, int] | None:
+        """The same for its environment build's log, always in its own directory."""
+        return (self.execution_id, self.attempt_number) if self.build_log_in_attempt else None
+
     cancel_requested_at: datetime | None = None
     cancel_requested_by: UUID | None = None
     cancel_signalled_at: datetime | None = None
@@ -1469,6 +1500,8 @@ def _attempt(
         sbatch_fence=row.get("sbatch_fence"),
         sbatch_started_at=row.get("sbatch_started_at"),
         worker_sbatch_at=row.get("worker_sbatch_at"),
+        worker_log_in_attempt=bool(row.get("worker_log_in_attempt")),
+        build_log_in_attempt=bool(row.get("build_log_in_attempt")),
         cancel_requested_at=row.get("cancel_requested_at"),
         cancel_requested_by=row.get("cancel_requested_by"),
         cancel_signalled_at=row.get("cancel_signalled_at"),
@@ -2451,7 +2484,9 @@ class ExecutionRegistry:
             ).fetchall()
         return {row["attempt_id"]: EnvironmentBuild(**row) for row in rows}
 
-    def pass_sbatch_fence(self, attempt_id: int, *, worker: bool = False) -> bool:
+    def pass_sbatch_fence(
+        self, attempt_id: int, *, worker: bool = False, log_in_attempt: bool = False
+    ) -> bool:
         """
         Durably records, immediately before an `sbatch` (an environment build's or
         the worker's), that one may now run for the attempt.
@@ -2465,6 +2500,12 @@ class ExecutionRegistry:
         Passing it again (the worker after its environment build) is allowed.
         With `worker`, the time is also kept as `worker_sbatch_at` (once).
 
+        `log_in_attempt` says the `sbatch` about to run writes its Slurm output into
+        the attempt's own directory (0047): kept, once, as `worker_log_in_attempt`
+        for the worker's fence and as `build_log_in_attempt` for the environment
+        build's (the attempt's first fence when it builds), so a reader knows where
+        the log is and the run archive that it is the attempt's own.
+
         Returns:
             `bool`: Whether the caller may run `sbatch`. `False` means it must not:
                 the attempt was cancelled, settled or interrupted meanwhile.
@@ -2472,12 +2513,16 @@ class ExecutionRegistry:
         with transaction(self.database, None, "pass an attempt's sbatch fence") as cursor:
             row = cursor.execute(
                 "UPDATE execution_attempts SET sbatch_fence = 'passed', "
+                "worker_log_in_attempt = CASE WHEN %(worker)s AND worker_sbatch_at IS NULL "
+                "THEN %(log)s ELSE worker_log_in_attempt END, "
+                "build_log_in_attempt = CASE WHEN NOT %(worker)s AND sbatch_started_at IS NULL "
+                "THEN %(log)s ELSE build_log_in_attempt END, "
                 "sbatch_started_at = COALESCE(sbatch_started_at, now()), "
-                "worker_sbatch_at = CASE WHEN %s THEN COALESCE(worker_sbatch_at, now()) "
+                "worker_sbatch_at = CASE WHEN %(worker)s THEN COALESCE(worker_sbatch_at, now()) "
                 "ELSE worker_sbatch_at END, updated_at = now() "
-                "WHERE id = %s AND status = 'submitting' AND cancel_requested_at IS NULL "
+                "WHERE id = %(attempt)s AND status = 'submitting' AND cancel_requested_at IS NULL "
                 "AND sbatch_fence IS NOT NULL RETURNING id",
-                (worker, attempt_id),
+                {"worker": worker, "log": log_in_attempt, "attempt": attempt_id},
             ).fetchone()
         return row is not None
 

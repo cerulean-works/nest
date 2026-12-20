@@ -662,7 +662,9 @@ class ExecutionConsole:
         if job_id is None or attempt is None:
             return shown("not_started")
         if stream == "worker":
-            window = admission.backend.read_log_window(job_id, limit=limit)
+            window = admission.backend.read_log_window(
+                job_id, limit=limit, in_attempt=attempt.worker_log_owner
+            )
         elif not separates_output(attempt.worker_protocol):
             return shown("not_separated")
         else:
@@ -780,6 +782,7 @@ class ExecutionConsole:
             live=not build.final,
             attempt_id=attempt.id,
             fallback=fallback,
+            in_attempt=attempt.build_log_owner,
         )
 
     @staticmethod
@@ -978,14 +981,18 @@ def _build_log_view(
     live: bool,
     attempt_id: int | None = None,
     fallback: Callable[[], str | None] | None = None,
+    in_attempt: tuple[str, int] | None = None,
 ) -> LogView:
     """
     The redacted end of an environment build's log as the Console shows it (#288):
     from its first whole line, and while `live`, without a last line still being
     written. A finished build's missing file is read from the run archive, when
-    `fallback` (after recording the read) names a source for it.
+    `fallback` (after recording the read) names a source for it. `in_attempt` is
+    the attempt whose own directory holds the log, as the build was submitted.
     """
-    window = admission.backend.read_log_window(job_id, limit=limit, job="environment")
+    window = admission.backend.read_log_window(
+        job_id, limit=limit, job="environment", in_attempt=in_attempt
+    )
     source = "cluster"
     if window is None and not live and fallback is not None and attempt_id is not None:
         found = fallback()

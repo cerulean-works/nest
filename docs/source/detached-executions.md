@@ -273,9 +273,10 @@ print(part.text, end="")
 - The Controller reads each file over its own SSH channel from a path it derives
   itself: the output from the attempt's directory
   (`<NEST_SLURM_WORKDIR>/jobs/<execution ID>/attempts/<attempt>/user.out`, or
-  `ranks/<rank>/user.out` there), the worker log from
-  `<NEST_SLURM_WORKDIR>/worker-<job ID>.out` (the worker script's `#SBATCH
-  --output`), from the IDs it recorded. Nothing you send names a path. The file
+  `ranks/<rank>/user.out` there), the worker log from `worker-<job ID>.out` in
+  the same directory (the `sbatch --output` the Controller passed; for a run
+  submitted before migration 0047, `<NEST_SLURM_WORKDIR>/worker-<job ID>.out`,
+  the worker script's `#SBATCH --output`), from the IDs it recorded. Nothing you send names a path. The file
   is opened once and read from that descriptor, and only when it is a regular
   file reached without a symbolic link below the configured directory: a link
   in place of the file, its attempt or its rank directory is reported as no log

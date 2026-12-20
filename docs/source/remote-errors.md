@@ -418,7 +418,8 @@ could run the function twice. The message names the execution ID and the
 `output.pkl` path that a submitted worker writes. Before calling again:
 
 1. Run `squeue --me --name=nest-worker` on the login node, or check
-   `worker-<job_id>.out` files in `NEST_SLURM_WORKDIR`.
+   `worker-<job_id>.out` files in `NEST_SLURM_WORKDIR` (or, with the Execution
+   Registry, in `NEST_SLURM_WORKDIR/jobs/<execution ID>/attempts/<attempt>/`).
 2. If a job exists, wait for it or `scancel` it.
 3. Call `.remote()` again only once no job is running for that execution.
 
