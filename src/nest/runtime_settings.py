@@ -45,7 +45,12 @@ from datetime import datetime
 from uuid import UUID
 
 from . import config_file
-from .config import SECRET_SETTINGS, ConfigError, load_controller_config
+from .config import (
+    CONSOLE_HOSTED_PROFILES,
+    SECRET_SETTINGS,
+    ConfigError,
+    load_controller_config,
+)
 
 __all__ = [
     "SECTIONS",
@@ -105,6 +110,8 @@ class RuntimeField:
             default, so a document must hold it.
         unlimited (`bool`): Accepts [`runtime_settings.UNLIMITED`], meaning the
             variable is unset (its built-in default sets no Nest cap).
+        choices (`tuple[str, ...]`): For a string field, its only accepted values.
+            These are not secret, so a problem may show them.
     """
 
     name: str
@@ -112,6 +119,7 @@ class RuntimeField:
     kind: str = "string"
     safety: bool = False
     unlimited: bool = False
+    choices: tuple[str, ...] = ()
 
 
 Upgrade = Callable[[Mapping[str, object]], dict[str, object]]
@@ -206,6 +214,7 @@ def _fields(section: str, *entries: tuple) -> tuple[RuntimeField, ...]:
     fields = []
     for name, *flags in entries:
         entry = config_file.BY_KEY[f"{section}.{name}"]
+        choices = next((f for f in flags if isinstance(f, tuple)), ())
         fields.append(
             RuntimeField(
                 name,
@@ -213,6 +222,7 @@ def _fields(section: str, *entries: tuple) -> tuple[RuntimeField, ...]:
                 entry.kind,
                 safety="safety" in flags,
                 unlimited="unlimited" in flags,
+                choices=choices,
             )
         )
     return tuple(fields)
@@ -228,7 +238,7 @@ CONSOLE = SectionSchema(
                 "console",
                 ("controller_address",),
                 ("controller_tls",),
-                ("hosted_profile",),
+                ("hosted_profile", CONSOLE_HOSTED_PROFILES),
                 ("install_ref",),
             ),
         ),
@@ -277,13 +287,26 @@ _MAX_DEPTH = 4
 _MAX_FIELDS = 200
 
 
-def _flatten(document: Mapping[str, object], prefix: str = "", depth: int = 0):
+def _flatten(path: str, value: object, depth: int = 0):
+    """The leaf paths under `path`; an empty or too-deep table is a leaf itself."""
+    if isinstance(value, Mapping) and value and depth < _MAX_DEPTH:
+        for name, child in value.items():
+            yield from _flatten(f"{path}.{name}", child, depth + 1)
+    else:
+        yield path, value
+
+
+def _paths(schema: SectionSchema, document: Mapping[str, object]):
+    """
+    Each field of `document` with its value, whatever type it has; under any other
+    key, each leaf path, so a key is refused even when its value is an empty table.
+    """
+    current = schema.current
     for name, value in document.items():
-        path = f"{prefix}{name}"
-        if isinstance(value, Mapping) and depth < _MAX_DEPTH:
-            yield from _flatten(value, f"{path}.", depth + 1)
+        if current.field(str(name)) is not None:
+            yield str(name), value
         else:
-            yield path, value
+            yield from _flatten(str(name), value)
 
 
 def _refusal(section: str, path: str) -> str:
@@ -335,7 +358,7 @@ def check_document(schema: SectionSchema, document: object) -> list[str]:
     current = schema.current
     problems: list[str] = []
     seen: set[str] = set()
-    for count, (path, value) in enumerate(_flatten(document)):
+    for count, (path, value) in enumerate(_paths(schema, document)):
         if count >= _MAX_FIELDS:
             problems.append(f"{schema.section} has more than {_MAX_FIELDS} fields")
             break
@@ -358,6 +381,8 @@ def check_document(schema: SectionSchema, document: object) -> list[str]:
             problems.append(f"{key} must be {article} {allowed}, got {_type_name(value)}")
         elif isinstance(value, str) and not value.strip():
             problems.append(f"{key} must not be empty")
+        elif spec.choices and value not in spec.choices:
+            problems.append(f"{key} must be one of {', '.join(spec.choices)}")
         elif isinstance(value, str) and value == UNLIMITED:
             problems.append(f"{key} has no unlimited value; set an explicit bound")
     for spec in current.fields:
@@ -416,6 +441,55 @@ def _name_fields(schema: SectionSchema, problems: list[str]) -> list[str]:
     return [_NAME.sub(name, p) for p in problems]
 
 
+_WINDOW = 6
+_GOT = re.compile(r"[;,]?\s+got\s.*$")
+"""The loader's trailing `got <value>` clause."""
+
+
+def _echoes(problem: str, values: list[str]) -> bool:
+    """Whether `problem` shows any part of a value: a whole short value, or any run
+    of `_WINDOW` characters of a longer one (loaders may quote a truncated value)."""
+    for value in values:
+        if len(value) < _WINDOW:
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(value)}(?![A-Za-z0-9])", problem):
+                return True
+        elif any(value[i : i + _WINDOW] in problem for i in range(len(value) - _WINDOW + 1)):
+            return True
+    return False
+
+
+def _value_free(
+    schema: SectionSchema, document: Mapping[str, object], problems: list[str]
+) -> list[str]:
+    """
+    The startup loader's problems with the fields named by their keys and no stored
+    value in them: a problem that would show one is replaced by one naming the
+    fields only, since a stored value reaches logs, the Console and `config show`.
+    Only free-form strings are checked: integers, booleans and choices passed
+    `check_document`, so they cannot carry arbitrary text.
+    """
+    values = [
+        text
+        for spec in schema.fields
+        if spec.name in document and spec.kind == "string" and not spec.choices
+        for text in {_env_value(spec, document[spec.name]), str(document[spec.name])}
+        if text
+    ]
+    keys = [schema.key(spec.name) for spec in schema.fields]
+    clean = []
+    for problem in _name_fields(schema, problems):
+        problem = _GOT.sub("", problem)
+        if _echoes(problem, values):
+            named = [k for k in keys if k in problem] or [schema.section]
+            problem = (
+                f"{', '.join(named)}: the startup checks reject this value (not shown, "
+                "since stored values are never echoed)"
+            )
+        if problem not in clean:
+            clean.append(problem)
+    return clean
+
+
 def validate(
     schema: SectionSchema,
     document: Mapping[str, object],
@@ -433,7 +507,7 @@ def validate(
         return problems
     merged = {**bootstrap, **to_environ(schema, document)}
     known = set(bootstrap_problems(bootstrap) if baseline is None else baseline)
-    return _name_fields(schema, [p for p in bootstrap_problems(merged) if p not in known])
+    return _value_free(schema, document, [p for p in bootstrap_problems(merged) if p not in known])
 
 
 # Stored versions and their state --------------------------------------------------
@@ -452,6 +526,19 @@ class StoredVersion:
     reason: str | None = None
     created_at: datetime | None = None
     platform_id: UUID | None = None
+
+    @property
+    def digest(self) -> str:
+        """SHA-256 of the schema version and document as canonical JSON, so a row
+        changed in place (outside the immutability trigger) is validated again."""
+        canonical = json.dumps(
+            [self.schema_version, self.document],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            default=str,
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 @dataclass(frozen=True)

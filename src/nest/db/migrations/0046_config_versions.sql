@@ -14,8 +14,10 @@
 -- every Controller serving it must understand database settings. The forward guard
 -- enforces that here, whoever writes the row: an insert records
 -- `config_db_settings` and `config_schema_<section>_v<N>` in controller_requirements
--- in the same transaction, and those entries cannot be removed while a version they
--- protect exists. A Controller that does not support them refuses to start.
+-- in the same transaction, and each row references both entries by foreign key, so
+-- neither can be deleted, renamed or truncated while a version it protects exists
+-- (an explicit table lock in the insert trigger serializes a first insert against
+-- a concurrent removal). A Controller that does not support them refuses to start.
 --
 -- controller_replicas and config_drift_reports are the replica heartbeat: each
 -- Controller renews a lease and reports, per section, the version it compared its
@@ -34,6 +36,13 @@ CREATE TABLE config_versions (
     actor          text NOT NULL CHECK (length(actor) BETWEEN 1 AND 200),
     reason         text CHECK (reason IS NULL OR length(reason) BETWEEN 1 AND 2000),
     created_at     timestamptz NOT NULL DEFAULT now(),
+    db_requirement text GENERATED ALWAYS AS ('config_db_settings') STORED
+        CONSTRAINT config_versions_db_requirement
+        REFERENCES controller_requirements (requirement) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    schema_requirement text GENERATED ALWAYS AS (
+        'config_schema_' || section || '_v' || schema_version::text) STORED
+        CONSTRAINT config_versions_schema_requirement
+        REFERENCES controller_requirements (requirement) ON UPDATE RESTRICT ON DELETE RESTRICT,
     CONSTRAINT config_versions_scope_section CHECK (
         (scope = 'deployment' AND section IN ('console', 'limits') AND platform_id IS NULL)
         OR (scope = 'platform' AND section = 'platform' AND platform_id IS NOT NULL)
@@ -59,6 +68,8 @@ CREATE TRIGGER config_versions_no_update BEFORE UPDATE OR DELETE ON config_versi
 CREATE TRIGGER config_versions_no_truncate BEFORE TRUNCATE ON config_versions
     FOR EACH STATEMENT EXECUTE FUNCTION config_versions_immutable();
 
+-- The insert trigger records the requirements before the row's foreign keys are
+-- checked, so writers never name them.
 -- Versions are numbered 1, 2, ... per document, so a stale writer that read version n
 -- and writes n+1 after another writer conflicts on the unique index.
 CREATE FUNCTION config_versions_next() RETURNS trigger
@@ -75,6 +86,11 @@ BEGIN
             USING ERRCODE = 'integrity_constraint_violation',
                   CONSTRAINT = 'config_versions_sequence';
     END IF;
+    -- SHARE ROW EXCLUSIVE conflicts with the ROW EXCLUSIVE lock every DELETE and
+    -- UPDATE of controller_requirements takes, so a removal in flight finishes (and
+    -- its row is registered again below) before this insert, and a removal that
+    -- starts later waits for this transaction and then meets the foreign keys.
+    LOCK TABLE controller_requirements IN SHARE ROW EXCLUSIVE MODE;
     INSERT INTO controller_requirements (requirement)
     VALUES ('config_db_settings'),
            ('config_schema_' || NEW.section || '_v' || NEW.schema_version)
@@ -88,48 +104,6 @@ $$;
 
 CREATE TRIGGER config_versions_insert BEFORE INSERT ON config_versions
     FOR EACH ROW EXECUTE FUNCTION config_versions_next();
-
--- The guard entries stay while any version they protect exists.
-CREATE FUNCTION controller_requirements_config_kept() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    IF OLD.requirement = 'config_db_settings'
-       AND EXISTS (SELECT 1 FROM config_versions) THEN
-        RAISE EXCEPTION 'config_db_settings stays while a settings version is stored'
-            USING ERRCODE = 'integrity_constraint_violation',
-                  CONSTRAINT = 'controller_requirements_config_kept';
-    END IF;
-    IF OLD.requirement LIKE 'config\_schema\_%' AND EXISTS (
-        SELECT 1 FROM config_versions
-         WHERE 'config_schema_' || section || '_v' || schema_version = OLD.requirement
-    ) THEN
-        RAISE EXCEPTION '% stays while a settings version of that schema is stored',
-            OLD.requirement
-            USING ERRCODE = 'integrity_constraint_violation',
-                  CONSTRAINT = 'controller_requirements_config_kept';
-    END IF;
-    RETURN OLD;
-END;
-$$;
-
-CREATE TRIGGER controller_requirements_config_kept BEFORE DELETE ON controller_requirements
-    FOR EACH ROW EXECUTE FUNCTION controller_requirements_config_kept();
-
-CREATE FUNCTION controller_requirements_config_truncate() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    IF EXISTS (SELECT 1 FROM config_versions) THEN
-        RAISE EXCEPTION 'config_db_settings stays while a settings version is stored'
-            USING ERRCODE = 'integrity_constraint_violation',
-                  CONSTRAINT = 'controller_requirements_config_kept';
-    END IF;
-    RETURN NULL;
-END;
-$$;
-
-CREATE TRIGGER controller_requirements_config_no_truncate
-    BEFORE TRUNCATE ON controller_requirements
-    FOR EACH STATEMENT EXECUTE FUNCTION controller_requirements_config_truncate();
 
 CREATE TABLE controller_replicas (
     replica_id       uuid PRIMARY KEY,

@@ -1012,8 +1012,11 @@ Storing a version makes the database the source of truth for that section. The
 insert trigger therefore records `config_db_settings` and
 `config_schema_<section>_v<N>` in `controller_requirements` in the same transaction,
 whoever writes the row, and sends `NOTIFY nest_config_changed` with the scope,
-section, Platform and version. Those requirement rows cannot be deleted while a
-version they protect exists. This release supports neither requirement, since it
+section, Platform and version. Each version references both requirement rows by
+foreign key, so they cannot be deleted, renamed or truncated while a version they
+protect exists; the trigger locks `controller_requirements` first, so a removal
+running at the same time either finishes before the insert registers the rows
+again, or waits for it and is refused. This release supports neither requirement, since it
 cannot apply a stored section: a Controller of this release refuses to start on a
 database that stores one, instead of silently using its environment. Releases that
 import and apply sections add support for them.

@@ -87,7 +87,7 @@ class SettingsMonitor:
         self._loaded_at: datetime | None = None
         self._error: str | None = None
         self._unsupported: list[str] = []
-        self._cache: dict[tuple[str, int], SectionState] = {}
+        self._cache: dict[tuple[str, int, str], SectionState] = {}
         self._baseline: list[str] | None = None
         self._logged: dict[str, tuple] = {}
         self._stop = threading.Event()
@@ -99,13 +99,15 @@ class SettingsMonitor:
         schema = SECTIONS[name]
         if stored is None:
             return SectionState(schema)
-        cached = self._cache.get((name, stored.version))
+        key = (name, stored.version, stored.digest)
+        cached = self._cache.get(key)
         if cached is not None:
             return cached
         if self._baseline is None:
             self._baseline = bootstrap_problems(self.resolution.environ)
         state = evaluate(schema, stored, self.resolution.environ, baseline=self._baseline)
-        self._cache[(name, stored.version)] = state
+        self._cache = {k: v for k, v in self._cache.items() if k[0] != name}
+        self._cache[key] = state
         return state
 
     def refresh(self) -> Mapping[str, SectionState]:

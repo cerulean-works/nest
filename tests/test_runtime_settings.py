@@ -16,6 +16,8 @@ import json
 import socket
 import subprocess
 import sys
+import threading
+import time
 import unittest
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
@@ -163,6 +165,45 @@ class AllowlistTests(unittest.TestCase):
             ],
         )
 
+    def test_empty_and_nested_tables_are_refused_by_name(self):
+        problems = self.refused(
+            CONSOLE, {"unknown": {}, "controller_tls": {}, "NEST_DATABASE_URL": {}}
+        )
+        self.assertEqual(
+            problems,
+            [
+                "console.unknown is not a field of the console document",
+                "console.controller_tls must be a boolean, got table",
+                (
+                    "console.NEST_DATABASE_URL is a secret; secrets stay in the environment or a "
+                    "*_FILE"
+                ),
+            ],
+        )
+        for document, expected in (
+            (
+                {"install_ref": {"nested": CANARY}},
+                "console.install_ref must be a string, got table",
+            ),
+            ({"install_ref": [CANARY]}, "console.install_ref must be a string, got array"),
+            ({"controller_address": None}, "console.controller_address must be a string, got null"),
+            ({"grpc": {"allowed_peers": {}}}, "console.grpc.allowed_peers is a startup-only"),
+            ({"colour": {"a": {}}}, "console.colour.a is not a field of the console document"),
+        ):
+            with self.subTest(document=document):
+                [problem] = self.refused(CONSOLE, document)
+                self.assertTrue(problem.startswith(expected), problem)
+
+    def test_exact_scalar_types_and_choices(self):
+        for document, expected in (
+            ({"controller_tls": 1}, "console.controller_tls must be a boolean, got integer"),
+            ({"hosted_profile": CANARY}, "console.hosted_profile must be one of off, pilot"),
+        ):
+            with self.subTest(document=document):
+                self.assertEqual(self.refused(CONSOLE, document), [expected])
+        problems = self.refused(LIMITS, {**LIMITS_DOCUMENT, "active_per_user": 1.5})
+        self.assertEqual(problems, ["limits.active_per_user must be an integer, got float"])
+
     def test_a_document_must_be_a_table(self):
         state = evaluate(CONSOLE, stored("console", [CANARY]), LOCAL)
         self.assertEqual(state.problems, ("console must be a table, got array",))
@@ -279,7 +320,47 @@ class InvalidStoredConfigTests(unittest.TestCase):
         state = evaluate(LIMITS, stored("limits", {**LIMITS_DOCUMENT, "walltime": "x"}), LOCAL)
         self.assertIsNone(state.document)
         [problem] = state.problems
-        self.assertTrue(problem.startswith("limits.walltime must be a bounded Slurm time"))
+        self.assertEqual(
+            problem, "limits.walltime must be a bounded Slurm time such as 04:00:00 or 1-00:00:00"
+        )
+
+    def test_an_invalid_stored_value_is_never_echoed(self):
+        for value in (CANARY, f"v{CANARY}-" + "x" * 200):
+            with self.subTest(length=len(value)):
+                document = {"install_ref": value}
+                state = evaluate(CONSOLE, stored("console", document), signed_in())
+                self.assertIsNone(state.document)
+                [problem] = state.problems
+                self.assertIn("console.install_ref", problem)
+                self.assertNotIn(CANARY, problem)
+                self.assertNotIn(CANARY[:6], problem)
+
+                store = FakeStore([stored("console", document)])
+                monitor = monitor_with(store, signed_in())
+                with self.assertLogs("nest.settings", "ERROR") as logs:
+                    monitor.refresh()
+                self.assertNotIn(CANARY, "\n".join(logs.output))
+                self.assertIn("console.install_ref", "\n".join(logs.output))
+                self.assertNotIn(CANARY, json.dumps(monitor.view()))
+
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.dict("os.environ", signed_in(), clear=True),
+                    mock.patch.object(controller_cli, "_stored", return_value={"console": state}),
+                    redirect_stdout(out),
+                    redirect_stderr(err),
+                ):
+                    code = controller_cli.main(
+                        ["config", "show", "--database", "--file", "/dev/null"]
+                    )
+                self.assertEqual(code, 2)
+                self.assertIn("invalid stored setting: console.install_ref", err.getvalue())
+                self.assertNotIn(CANARY, out.getvalue() + err.getvalue())
+
+    def test_a_valid_choice_may_be_named(self):
+        state = evaluate(CONSOLE, stored("console", {"hosted_profile": "pilot"}), signed_in())
+        [problem] = state.problems
+        self.assertIn("console.hosted_profile=pilot", problem)
 
     def test_an_env_change_invalidates_a_stored_console_value(self):
         document = {"hosted_profile": "pilot"}
@@ -480,6 +561,21 @@ class MonitorTests(unittest.TestCase):
             monitor.refresh()
         self.assertEqual(spy.call_count, 1)
 
+    def test_a_row_edited_in_place_is_validated_again(self):
+        store = FakeStore([stored("limits", LIMITS_DOCUMENT, version=1)])
+        monitor = monitor_with(store)
+        monitor.refresh()
+        self.assertTrue(monitor.states["limits"].valid)
+        # Same version, different content: as if the immutability trigger was bypassed.
+        store.rows = [stored("limits", {**LIMITS_DOCUMENT, "walltime": "x"}, version=1)]
+        with self.assertLogs("nest.settings", "ERROR"):
+            monitor.refresh()
+        self.assertFalse(monitor.states["limits"].valid)
+        self.assertNotEqual(
+            stored("limits", LIMITS_DOCUMENT).digest,
+            stored("limits", {**LIMITS_DOCUMENT, "walltime": "x"}).digest,
+        )
+
     def test_without_a_database_env_and_file_own_everything(self):
         monitor = SettingsMonitor(config_file.resolve(dict(LOCAL)))
         monitor.start()
@@ -560,16 +656,114 @@ class GuardTests(PostgresTestCase):
                     "DELETE FROM controller_requirements "
                     "WHERE requirement = 'config_schema_console_v1'"
                 ),
+                (
+                    "UPDATE controller_requirements SET requirement = 'other' "
+                    "WHERE requirement = 'config_db_settings'"
+                ),
+                (
+                    "UPDATE controller_requirements SET requirement = 'other' "
+                    "WHERE requirement = 'config_schema_console_v1'"
+                ),
+                "UPDATE controller_requirements SET requirement = requirement || '_x'",
                 "TRUNCATE controller_requirements",
+                "TRUNCATE controller_requirements CASCADE",
             ):
-                with (
-                    self.subTest(statement),
-                    self.assertRaises(psycopg.errors.IntegrityConstraintViolation),
-                ):
+                with self.subTest(statement), self.assertRaises(psycopg.Error):
                     conn.execute(statement)
-            # Other requirements are unaffected.
+            self.assertEqual(
+                self.requirements(conn), {"config_db_settings", "config_schema_console_v1"}
+            )
+            # Other requirements stay editable.
             conn.execute("INSERT INTO controller_requirements (requirement) VALUES ('other')")
-            conn.execute("DELETE FROM controller_requirements WHERE requirement = 'other'")
+            conn.execute(
+                "UPDATE controller_requirements SET requirement = 'renamed' "
+                "WHERE requirement = 'other'"
+            )
+            conn.execute("DELETE FROM controller_requirements WHERE requirement = 'renamed'")
+            self.assertEqual(
+                self.requirements(conn), {"config_db_settings", "config_schema_console_v1"}
+            )
+
+    def test_writers_cannot_name_the_requirements(self):
+        with connect(self.url) as conn, self.assertRaises(psycopg.Error):
+            conn.execute(
+                "INSERT INTO config_versions (scope, section, version, schema_version, "
+                "document, actor, db_requirement) "
+                "VALUES ('deployment', 'console', 1, 1, '{}', 'tests', 'other')"
+            )
+
+    def _race(self, first, second) -> BaseException | None:
+        """Run `first` in an open transaction, then `second` concurrently; commit `first`."""
+        failure: list[BaseException] = []
+        with connect(self.url) as holder, connect(self.url) as other:
+            holder.execute("SET lock_timeout = '20s'")
+            other.execute("SET lock_timeout = '20s'")
+            with holder.transaction():
+                first(holder)
+
+                def run() -> None:
+                    try:
+                        with other.transaction():
+                            second(other)
+                    except psycopg.Error as error:
+                        failure.append(error)
+
+                thread = threading.Thread(target=run)
+                thread.start()
+                # The second transaction must be waiting on the first one's locks.
+                deadline = time.monotonic() + 20
+                with connect(self.url) as watcher:
+                    while time.monotonic() < deadline:
+                        (waiting,) = watcher.execute(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                        ).fetchone() or (0,)
+                        if waiting:
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(waiting, "the concurrent transaction did not wait")
+            thread.join(30)
+            self.assertFalse(thread.is_alive())
+        return failure[0] if failure else None
+
+    def assert_guarded(self) -> None:
+        with connect(self.url) as conn:
+            (stored,) = conn.execute("SELECT count(*) FROM config_versions").fetchone() or (0,)
+            if stored:
+                self.assertLessEqual(
+                    {"config_db_settings", "config_schema_console_v1"}, self.requirements(conn)
+                )
+
+    def register(self) -> None:
+        """Record the entries without a version, as a crashed or earlier writer might."""
+        with connect(self.url) as conn:
+            conn.execute(
+                "INSERT INTO controller_requirements (requirement) "
+                "VALUES ('config_db_settings'), ('config_schema_console_v1')"
+            )
+
+    def test_a_removal_waits_for_a_concurrent_first_insert(self):
+        self.register()
+        failure = self._race(
+            self.insert,
+            lambda conn: conn.execute(
+                "DELETE FROM controller_requirements WHERE requirement = 'config_db_settings'"
+            ),
+        )
+        self.assertIsInstance(failure, psycopg.errors.IntegrityConstraintViolation)
+        self.assert_guarded()
+
+    def test_an_insert_waits_for_a_concurrent_removal(self):
+        self.register()
+        self._race(
+            lambda conn: conn.execute(
+                "DELETE FROM controller_requirements WHERE requirement = 'config_db_settings'"
+            ),
+            self.insert,
+        )
+        # Whether the insert re-registered the entry or was refused, no version is
+        # ever stored without its guard.
+        self.assert_guarded()
 
     def test_versions_are_immutable_and_sequential(self):
         with connect(self.url) as conn:
