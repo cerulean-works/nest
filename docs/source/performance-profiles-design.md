@@ -270,10 +270,27 @@ reconciled and compared against an `ok` baseline. Winners from different variant
 are never combined field by field, because an untested combination (`cpu_bind` from
 one variant, `distribution` from another) has no evidence. The evidence applies
 only within its `applicability`: the measured partition, node type, runtime digest
-and driver, ranks per node, and CPUs per rank. Calls outside it, such as a
-different `cpu` per rank or fewer GPUs per node, get the entry's defaults only if a
-report covers that shape too. Otherwise the operator keeps the tuned entry
-selectable by name instead of making it the default.
+and driver, node counts, ranks (GPUs) per node, and CPUs per rank.
+
+Nest has no per-shape defaults, and this design changes no resolution or
+admission. So an entry's step defaults reach **every** distributed call that
+resolves against it: through the Platform's `default`, by explicit selection, or
+on any partition the Platform admits. The entry's **selectable scope** is that
+whole set of calls. It covers every partition, node count, GPUs per node and CPUs
+per rank that the Platform's shape settings (`MAX_NODES`, `MAX_GPUS`,
+`CPUS_PER_NODE`, `PARTITIONS`) and `restricted` grants allow. Rules:
+
+- An entry is promoted, whether as the default **or** only as selectable by name,
+  only when the cited reports cover its entire selectable scope. Making it
+  selectable by name does not narrow the scope, because explicit selection does
+  not constrain shape.
+- If the reports cover only part of that scope, the entry is not promoted. The
+  operator either runs more Stage B measurements or narrows the Platform's own
+  scope through a separate reviewed shape change. There is no silent fallback
+  and no per-call guess.
+- An admission-time applicability check (refuse a call whose effective shape the
+  evidence does not cover) would allow narrower promotion. It would be a
+  separate reviewed change to resolution and admission, and is not assumed here.
 
 ### 3.4 Names
 
@@ -357,10 +374,18 @@ checker enforces the mechanical items, and the operator's review covers the rest
    `measured` values on anything other than `srun.*`.
 4. **Exact entry match.** The `entry` to be deployed must equal the embedded one
    byte for byte, after canonical JSON. Its `sbatch` defaults and permission
-   metadata must equal those of `supersedes`.
-5. **Applicability.** The Platform's current runtime image digest, partition and
-   node type match the document's `applicability`. A mismatch means the evidence
-   is stale: re-run Stage B, don't promote.
+   metadata must equal those of `supersedes`. `supersedes` in turn must equal the
+   entry **actually deployed** for that `id` at promotion time, read from the
+   current Platform configuration, not only the snapshot the author submitted. A
+   difference (someone changed the entry since) blocks promotion until the
+   document is rebased.
+5. **Applicability.** The Platform's current runtime image digest, driver,
+   partition and node type match the document's `applicability`, and the reports
+   cover the entry's whole selectable scope (see [3.3](#33-capability-prerequisites)):
+   every node count, GPUs per node and CPUs per rank that the Platform's shape
+   settings admit for calls that can resolve against this entry. A mismatch means
+   the evidence is stale or incomplete: run Stage B again or narrow the scope
+   through a separate review. Don't promote.
 
 ## 4. Benchmark plan
 
