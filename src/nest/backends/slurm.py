@@ -754,67 +754,45 @@ _APPTAINER_MISSING = re.compile(
     r"^error: apptainer not found on ([A-Za-z0-9][A-Za-z0-9._-]{0,252}) \(looked for ", re.MULTILINE
 )
 
-_OPERATOR_SIDE_BUILD_FAILURE = re.compile(
-    r"^(?:error: apptainer not found on "
-    r"|Nest work directory (?:must be an absolute path|does not exist): "
-    r"|Invalid environment ID$)",
-    re.MULTILINE,
-)
-"""The lines `environment-smoke.sbatch` prints when a build fails before `uv sync` for a
-reason only the operator can fix: the node or the deployment's settings. A runtime image
-without `git` is not one of them: its diagnostic names the caller's own Git dependencies,
-which they can drop, and no node or setting."""
-
 _USER_SIDE_BUILD_FAILURE = re.compile(r"^error: uv sync failed with exit status ", re.MULTILINE)
 
-_BUILD_STARTED = re.compile(r"^Environment cache (?:hit|miss)$", re.MULTILINE)
-"""The line the build script prints once its operator-side checks passed: anything after it
-is the build's own output, including the caller's dependencies'."""
+APPTAINER_MISSING_EXIT = (4, 0)
+"""The `ExitCode` of a build whose script found no `apptainer` (`environment-smoke.sbatch`
+exits 4 before any of the build's own code runs)."""
 
-PARTIAL_BUILD_LOG = "(the start of this build log is not shown)"
-"""The first line of a build log excerpt that lacks the log's start and would otherwise
-read as an operator-side failure: without its start, the excerpt cannot show the
-`Environment cache` line that separates the script's checks from the build's own output."""
+OPERATOR_SIDE_BUILD_REASON = " (operator-side: no apptainer on the build node)"
+"""Ends the message of an environment build failure the Controller attributed to the
+operator (#427), and so its recorded failure reason and error message. Written only by
+[`backends.slurm.SlurmBackend`] from Slurm's exit code, never read from the build log."""
+
+_OPERATOR_ONLY_LINE = re.compile(
+    r"^(?:error: apptainer not found on .*"
+    r"|.*(?:\bNEST_SLURM_|\bNEST_PLATFORM_|\bENV_BUILD_\w|\bWORKER_EXCLUDE\b).*)(?:\n|$)",
+    re.MULTILINE,
+)
+"""A build log line meant for operators: the script's `apptainer not found on <node>` and the
+hints naming Platform settings, or the Controller's exclude suggestion."""
 
 
-def operator_side_build_failure(log_tail: str | None) -> bool:
+def operator_side_build_failure(reason: str | None) -> bool:
     """
-    Whether a failed environment build's log excerpt shows a failure only the operator
-    can fix (#427), such as `apptainer` missing on the node the build ran on. Such an
-    excerpt names the node and the Platform settings to change, so a Project member is
-    shown [`backends.slurm.operator_side_build_message`] instead. A failing `uv sync`
-    is the caller's own lockfile or dependencies, even if its output mimics such a line,
-    and so is a line printed after the script's checks passed (`Environment cache hit` or
-    `miss`), for a build that then timed out or was cancelled. An excerpt without the
-    log's start ([`backends.slurm.PARTIAL_BUILD_LOG`]) is never operator-side: a real one
-    stops after a few lines, so its whole log is kept.
+    Whether an environment build's failure reason (or the attempt's error message) is one
+    the Controller attributed to the operator ([`backends.slurm.OPERATOR_SIDE_BUILD_REASON`],
+    #427). A Project member is then shown [`backends.slurm.operator_side_build_message`].
     """
-    if (
-        not log_tail
-        or log_tail.startswith(PARTIAL_BUILD_LOG)
-        or _USER_SIDE_BUILD_FAILURE.search(log_tail)
-    ):
-        return False
-    return any(_before_build(log_tail, m) for m in _OPERATOR_SIDE_BUILD_FAILURE.finditer(log_tail))
+    return bool(reason) and reason.endswith(OPERATOR_SIDE_BUILD_REASON)
 
 
-def _whole_log(window: LogWindow, excerpt: str | None) -> bool:
-    """Whether `excerpt` keeps every non-blank line of a log read from its start."""
-    if window.offset > 0 or excerpt is None:
-        return False
-    text = window.data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-    return sum(1 for line in text.split("\n") if line.strip()) == sum(
-        1 for line in excerpt.split("\n") if line.strip()
-    )
-
-
-def _before_build(log_tail: str, match: re.Match[str]) -> bool:
-    """Whether `match` comes before the line the build script prints once its checks passed.
-
-    Meaningful only for an excerpt that holds the whole log, as
-    [`backends.slurm.SlurmBackend.build_log_tail`] marks every other one that would match.
+def member_build_log(log_tail: str | None) -> str | None:
     """
-    return _BUILD_STARTED.search(log_tail, 0, match.start()) is None
+    A failed build's log excerpt as a Project member may see it (#427): without the lines
+    meant for operators, whatever the failure was attributed to, so a node name or a
+    Platform setting never reaches them even from an excerpt that could not be attributed.
+    The build's own output stays; it loses only lines that mimic the operator's.
+    """
+    if not log_tail:
+        return log_tail
+    return _OPERATOR_ONLY_LINE.sub("", log_tail).strip("\n") or None
 
 
 def operator_side_build_message(execution_id: str | None) -> str:
@@ -3715,33 +3693,50 @@ class SlurmBackend:
         if window is None or not window.data:
             return None
         config = self.config
-        excerpt = build_log_excerpt(
+        return build_log_excerpt(
             window.data,
             truncated=window.offset > 0,
             paths=tuple(p for p in (config.worker_workdir, config.work_root) if p),
             names=tuple(n for n in (account, config.account, config.ssh_user) if n),
         )
-        if operator_side_build_failure(excerpt) and not _whole_log(window, excerpt):
-            # Its start, with the line that ends the script's checks, is gone: what reads
-            # as the script's own line may be the build's output (#427).
-            excerpt = f"{PARTIAL_BUILD_LOG}\n{excerpt}"
-        return excerpt
+
+    def _attribute_build_failure(self, exc: SlurmJobError, job_id: int) -> None:
+        """
+        Marks a failed build as operator-side (#427) when Slurm accounting reports the exit
+        status the build script gives a node without `apptainer`
+        ([`backends.slurm.APPTAINER_MISSING_EXIT`]), the excerpt shows that line, and no
+        `uv sync` failed: the message gains [`backends.slurm.OPERATOR_SIDE_BUILD_REASON`] and
+        the excerpt the exclude suggestion. The script exits so before any of the build's own
+        code runs, so its output cannot make the exit status. Without accounting nothing is
+        attributed; [`backends.slurm.member_build_log`] still keeps the operator's lines
+        from members.
+        """
+        tail = exc.log_tail or ""
+        if _APPTAINER_MISSING.search(tail) is None or _USER_SIDE_BUILD_FAILURE.search(tail):
+            return
+        try:
+            record = self.accounting(job_id)
+        except (InfrastructureError, ValueError) as error:
+            logger.warning(
+                "Environment build exit status not read job_id=%s error=%s",
+                job_id,
+                type(error).__name__,
+            )
+            return
+        if record is None or parse_exit_code(record.exit_code) != APPTAINER_MISSING_EXIT:
+            return
+        exc.args = (f"{exc}{OPERATOR_SIDE_BUILD_REASON}",)
+        exc.log_tail = self._suggest_exclude(job_id, tail)
 
     def _suggest_exclude(self, job_id: int, log_tail: str | None) -> str | None:
         """
         Records the node of the build script's own `apptainer not found on <node>` line in
         the Controller log and, when the Platform's `ENV_BUILD_EXCLUDE` lacks it, adds a line to
-        the excerpt suggesting `ENV_BUILD_EXCLUDE`. Only for an operator-side failure
-        ([`backends.slurm.operator_side_build_failure`]): such a line in the build's own
-        output, as after `Environment cache miss` or with a failing `uv sync`, gets
-        nothing, so the caller never sees the hint or learns how the exclude list is set.
+        the excerpt suggesting `ENV_BUILD_EXCLUDE`. Only for a failure
+        [`backends.slurm.SlurmBackend._attribute_build_failure`] attributed to the operator,
+        so the build's own output never plants a node in it.
         """
-        if not operator_side_build_failure(log_tail):
-            return log_tail
-        assert log_tail is not None
-        match = next(
-            (m for m in _APPTAINER_MISSING.finditer(log_tail) if _before_build(log_tail, m)), None
-        )
+        match = _APPTAINER_MISSING.search(log_tail or "")
         if match is None:
             return log_tail
         node = match.group(1)
@@ -4075,7 +4070,7 @@ class SlurmBackend:
             # Slurm reported a final failure state; any other error leaves the
             # build's outcome unknown, so nothing more is reported.
             exc.log_tail = self.build_log_tail(job_id, account=account)
-            exc.log_tail = self._suggest_exclude(job_id, exc.log_tail)
+            self._attribute_build_failure(exc, job_id)
             if progress is not None:
                 progress.failed(str(exc), exc.log_tail)
             raise

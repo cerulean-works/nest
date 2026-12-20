@@ -102,6 +102,7 @@ from ..authz import (
 from ..authz.service import is_platform_admin
 from ..backends.slurm import (
     SlurmBackend,
+    member_build_log,
     operator_side_build_failure,
     operator_side_build_message,
 )
@@ -942,15 +943,10 @@ def _attempt(
     operator: bool = False,
 ) -> dict[str, object]:
     status = execution_status(execution, attempt, "recorded")
-    # A build that failed for an operator-side reason is shown to a member as such, without
-    # the node and Platform settings its log names; a Platform administrator sees it all (#427).
-    hidden = (
-        output
-        and not operator
-        and build is not None
-        and build.state == "failed"
-        and operator_side_build_failure(build.log_tail)
-    )
+    # A member sees a build failure attributed to the operator as such, and any other build
+    # log without the lines meant for operators; a Platform administrator sees it all (#427).
+    member = output and not operator
+    hidden = member and operator_side_build_failure(attempt.error_message)
     message = operator_side_build_message(execution.execution_id) if hidden else None
     return {
         "attempt": attempt.attempt_number,
@@ -959,11 +955,7 @@ def _attempt(
         "slurm_job_id": attempt.slurm_job_id,
         "slurm_state": attempt.slurm_state,
         "error_kind": attempt.error_kind,
-        "error_message": (
-            (message if hidden and attempt.error_message else attempt.error_message)
-            if output
-            else None
-        ),
+        "error_message": (message or attempt.error_message) if output else None,
         "created_at": _iso(attempt.created_at),
         "sbatch_started_at": _iso(attempt.sbatch_started_at),
         "worker_sbatch_at": _iso(attempt.worker_sbatch_at),
@@ -980,22 +972,30 @@ def _attempt(
         "python_version": attempt.call.python_version,
         "resources": _resources(execution, attempt),
         "accounting": _accounting(accounting),
-        "environment_build": _build(build, output=output, operator_side=message),
+        "environment_build": _build(
+            build, output=output, member=member, execution_id=execution.execution_id
+        ),
     }
 
 
 def _build(
-    build: EnvironmentBuild | None, *, output: bool, operator_side: str | None = None
+    build: EnvironmentBuild | None, *, output: bool, member: bool = False, execution_id: str = ""
 ) -> dict[str, object] | None:
     """
     An attempt's environment build step; `None` when none is recorded. Its
     `failure_reason` and `log_tail` are part of the run's output (#234, #338), so
-    they are `None` unless `output` (the caller may read the output). With
-    `operator_side` (#427), the failure reason is that message and there is no log tail.
+    they are `None` unless `output` (the caller may read the output). For a `member`
+    (who is not a Platform administrator, #427), a failure attributed to the operator is
+    [`backends.slurm.operator_side_build_message`] without a log tail, and any other log
+    tail loses its lines meant for operators.
     """
     if build is None:
         return None
-    shown = output and operator_side is None
+    reason, tail = (build.failure_reason, build.log_tail) if output else (None, None)
+    if member and operator_side_build_failure(reason):
+        reason, tail = operator_side_build_message(execution_id), None
+    elif member:
+        tail = member_build_log(tail)
     return {
         "source": build.source,
         "state": build.state,
@@ -1004,8 +1004,8 @@ def _build(
         "queued_at": _iso(build.queued_at),
         "started_at": _iso(build.started_at),
         "finished_at": _iso(build.finished_at),
-        "failure_reason": build.failure_reason if shown else (operator_side if output else None),
-        "log_tail": build.log_tail if shown else None,
+        "failure_reason": reason,
+        "log_tail": tail,
     }
 
 

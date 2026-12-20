@@ -288,11 +288,14 @@ where `apptainer` is on `PATH` only after one of those, or where some nodes of
 the build's partition lack it, a build fails with
 `apptainer not found on <node> (looked for 'apptainer')` before `uv sync` runs.
 The build log shows that line and the settings below to Platform administrators
-(the Console's run page and `GetExecution`) and in the Controller log. A Project
-member is told only that the environment build failed for an operator-side reason,
-with the execution ID to send to the operator: never the node or the settings. A
-failing `uv sync`, or a lockfile with Git dependencies on an image without `git`,
-still shows the caller its own output.
+(the Console's run page and `GetExecution`) and in the Controller log. When Slurm
+accounting reports the build's exit status 4, the Controller attributes the failure
+to the operator, and a Project member is told only that the environment build failed
+for an operator-side reason, with the execution ID to send to the operator. Without
+that exit status (accounting unavailable, for example) the failure is not attributed,
+but members still never see the build log's lines that name a node or a Platform
+setting. A failing `uv sync`, or a lockfile with Git dependencies on an image without
+`git`, still shows the caller its own output.
 
 Fix it with one of these Platform settings (see
 [Environment build](configuration#environment-build)):

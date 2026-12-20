@@ -23,7 +23,7 @@ from test_registry_admission import browser
 from nest import _logging
 from nest.auth.executions_api import ExecutionConsole
 from nest.authz import AccessDeniedError, Principal
-from nest.backends.slurm import operator_side_build_message
+from nest.backends.slurm import OPERATOR_SIDE_BUILD_REASON, operator_side_build_message
 from nest.client import _controller_error
 from nest.db import ExecutionRegistry
 from nest.errors import SlurmJobError
@@ -210,6 +210,8 @@ class BuildStepTests(_BuildBase):
         [row] = self.wait_for_state(execution_id, "failed")
         self.assertIn(f"apptainer not found on {host}", row["log_tail"])
         self.assertIn("NEST_SLURM_ENV_BUILD_APPTAINER", row["log_tail"])
+        # Attributed from Slurm's exit status 4, in the reason the Controller wrote.
+        self.assertTrue(row["failure_reason"].endswith(OPERATOR_SIDE_BUILD_REASON))
 
         def hidden(text):
             self.assertNotIn(host, text or "")
@@ -271,7 +273,8 @@ class BuildStepTests(_BuildBase):
 
     def test_a_dependency_mimicking_the_scripts_line_is_shown_as_the_callers_own(self):
         # #427 review: a uv sync whose output contains the script's own apptainer line.
-        # The caller sees their output, and never the operator's exclude suggestion.
+        # Not attributed to the operator: the caller sees their own output, without that
+        # line, and never the operator's exclude suggestion.
         (self.hpc.bin / "uv").write_text(
             "#!/bin/sh\n"
             "echo \"error: apptainer not found on gpu07 (looked for 'apptainer').\" >&2\n"
@@ -283,13 +286,16 @@ class BuildStepTests(_BuildBase):
         [row] = self.wait_for_state(execution_id, "failed")
 
         def own(tail):
-            self.assertIn("error: apptainer not found on gpu07", tail)
             self.assertIn("error: no solution for demo==9", tail)
             self.assertIn("uv sync failed with exit status 2", tail)
+            self.assertNotIn("gpu07", tail)
             self.assertNotIn("ENV_BUILD_EXCLUDE", tail)
             self.assertNotIn("keep builds off", tail)
 
-        own(row["log_tail"])
+        # Stored as written, with no suggestion and no attribution.
+        self.assertIn("error: apptainer not found on gpu07", row["log_tail"])
+        self.assertNotIn("keep builds off", row["log_tail"])
+        self.assertFalse(row["failure_reason"].endswith(OPERATOR_SIDE_BUILD_REASON))
         status = self.get(execution_id)
         own(status.environment_build.log_tail)
         self.assertNotIn("operator-side", status.error_message)

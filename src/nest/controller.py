@@ -68,6 +68,7 @@ from .backends.slurm import (
     StagedSource,
     check_worker_shape,
     environment_id,
+    member_build_log,
     new_execution_id,
     operator_side_build_failure,
     operator_side_build_message,
@@ -110,6 +111,7 @@ from .detached import (
     execution_status,
     execution_summary,
     observed_status,
+    operator_detail_in,
     page_position,
     page_token,
     withhold_operator_detail,
@@ -278,7 +280,7 @@ def _abort_infrastructure(
     context.set_trailing_metadata(tuple(metadata))
     details = str(exc)
     tail = exc.log_tail if isinstance(exc, SlurmJobError) else None
-    if operator_side_build_failure(tail):
+    if operator_side_build_failure(details):
         # The node and the Platform settings to change are the operator's (#427): they stay
         # in this log and the Platform administrators' views of the execution.
         logger.warning(
@@ -292,7 +294,18 @@ def _abort_infrastructure(
         details = operator_side_build_message(execution_id or named_id)
     elif tail:
         # Only to this caller, whose call it was: the attempt records the message alone.
-        details += f"\nLast lines of the environment build log:\n{strip_sgr(tail)}"
+        # Lines meant for operators stay in this log (#427).
+        shown = member_build_log(tail)
+        if shown != tail:
+            logger.warning(
+                "Environment build log lines kept from the caller execution_id=%s job_id=%s "
+                "log_tail=%r",
+                execution_id or named_id,
+                exc.job_id,
+                tail,
+            )
+        if shown:
+            details += f"\nLast lines of the environment build log:\n{strip_sgr(shown)}"
     context.abort(status or exc.status, _status_details(details))
 
 
@@ -2728,16 +2741,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         [`controller.ExecutionService._observed_status`] as `principal` may see it:
         its error message and a build's failure reason and `log_tail` are part of
         the run's output (#234, #338), withheld without `artifact.read_sensitive`.
-        A build that failed for an operator-side reason is shown as such to anyone
-        but a Platform administrator, without the node or settings its log names
+        Anyone but a Platform administrator sees a build failure attributed to the
+        operator as such, and any other build log without the lines meant for operators
         ([`detached.withhold_operator_detail`], #427).
         """
         status = self._observed_status(context, record)
         if not self._reads_output(context, principal, record):
             withhold_output(status)
-        elif operator_side_build_failure(status.environment_build.log_tail) and not (
-            self._platform_admin(context, principal)
-        ):
+        elif operator_detail_in(status) and not self._platform_admin(context, principal):
             withhold_operator_detail(status)
         return status
 
