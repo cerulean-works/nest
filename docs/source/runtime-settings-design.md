@@ -96,8 +96,9 @@ small changes:
 2. **Notify channel.** `NOTIFY nest_config_changed` with the scope and Platform UUID
    in the payload, instead of `nest_platform_changed`.
 3. **Precedence wording.** #436's lead-in says "default < file < env < database".
-   Its table is more precise: the database replaces env and file for a scope once
-   that scope is imported, and not key by key. The lead-in would say that, so the
+   Its table is more precise: the database replaces env and file for a scope's
+   runtime fields once that scope is imported, not key by key, and never for fields
+   outside the scope's allowlist. The lead-in would say that, so the
    two pages read the same.
 
 If #436 merges first with its current names, the first implementation issue here
@@ -112,15 +113,53 @@ rule; this page does not redefine it. Read "Platform" there as "scope". In short
 - A scope that was never imported is owned by env and file (default < file < env,
   as [today](controller-config-file#precedence)). The Console shows it read-only,
   "set by the operator's environment", with each value's source.
-- **Import** copies the effective values into version 1 and makes the database the
-  source of truth for every key in that scope. Env and file values for those keys
-  are then ignored; the Controller logs a warning naming each drifted key, never a
-  value. The Console shows the drift.
+- **Import** copies the scope's **runtime fields** (see
+  [Document schema](#document-schema)) into version 1 and makes the database the
+  source of truth for exactly those fields. Env and file values for them are then
+  ignored; the Controller logs a warning naming each drifted field, never a value.
+  The Console shows the drift.
+- Fields outside the runtime allowlist are never in a document. They stay owned by
+  their startup source (env, file or `nest-db`) after import, and the database can
+  never override them. For an imported SSH-mode Platform, `SSH_MODE`, `SSH_USER`,
+  `LOGIN_NODES` and host-key pins are such fields: the Console shows them read-only
+  with their startup source.
 - With no database (local Controller), env and file are the only sources.
 
-The unit is the whole scope, not a key. Per-key ownership would let a document be
-half env and half database, which is hard to review, export and roll back, and is
-not what #436 does.
+Ownership of the runtime fields moves per scope, not per field. Per-field ownership
+would let a document be half env and half database, which is hard to review, export
+and roll back, and is not what #436 does.
+
+### Document schema
+
+Each scope has a versioned schema in code: `deployment/vN` and `platform/vN`. The
+schema is a **positive allowlist** of runtime fields, including nested ones
+(`partition_settings.<partition>.<field>`, the GPU type inventory, Slurm profiles),
+each with its type, validator and built-in default.
+
+- **Enforced everywhere.** Every write, import, revert, cross-deployment import and
+  load checks the document against the schema. A known startup-only field (for
+  example `login_nodes`, `ssh_user`, `allowed_peers`) is **refused by name**, as is
+  an unknown field, a key in `SECRET_SETTINGS` or any `*_FILE` path. The Console
+  hiding a field is never the control.
+- **File-backed content.** `GPU_TYPES` and `SLURM_PROFILES` are imported as their
+  validated, non-secret *content*, read from `GPU_TYPES_FILE` or
+  `SLURM_PROFILES_FILE` at import time. The path itself is never stored, and no
+  credential can appear in either format.
+- **Set versus default.** A document holds only fields that are set. Import copies
+  the fields that env or file set explicitly, not built-in defaults. A field absent
+  from a document takes the current release's built-in default, shown with the
+  source `default` and as "not set" in the Console. That is how a field added by a
+  new release appears (see [Drift](#5-preventing-drift-between-deployments)).
+- **Old documents.** Each stored version records its `schema_version`. A Controller
+  reads older documents through pure, tested upgrade functions in code; stored rows
+  are never rewritten, and the next edit writes the current schema. A document whose
+  schema is newer than the running Controller knows is refused (the forward guard
+  below prevents this in normal operation).
+- **Fail closed.** If the current version of a scope fails to load (a manual
+  database edit, a bug), admission for that scope is refused with `config_invalid`
+  and an alert. It never falls back to an earlier version or a cached copy, so an
+  invalid write cannot bypass the transactional admission check. Console renders may
+  show the last valid values with a banner, since they decide nothing.
 
 ## 3. Which settings move
 
@@ -188,7 +227,8 @@ Per-Platform settings are fields of #436's Platform document. Of the current
 | `NAME` | Console, batch 3 | Next render |
 | `ACCOUNT`, `WORKDIR` | Console with a required reason (they change where jobs are charged and written) | Next admission |
 | `OPERATOR` | Fixed at creation or import (#436) | — |
-| `SSH_MODE`, `SSH_USER`, `LOGIN_NODES` | Startup-only for SSH-mode Platforms: trust boundary. Imported read-only; login nodes and host-key pins keep their `nest-db platform` path | — |
+| `SSH_MODE`, `SSH_USER`, `LOGIN_NODES` | Startup-only for SSH-mode Platforms: trust boundary. Not in the document; refused if present. Shown read-only from env or file; login nodes and host-key pins keep their `nest-db platform` path | — |
+| `transport`, agent enrolment and the other fields #436 adds | Owned by #436's Platform schema and its rules | — |
 
 Each attempt already pins the Platform document version (#436), so a later edit
 never changes how a past run is described or retried.
@@ -199,8 +239,12 @@ never changes how a past run is described or retried.
 
 - **Platform admins only**, from a browser session, checked in the same transaction
   as the write (`platform_admin_required`, `browser_only`), as for other privileged
-  routes. No setting is Project-scoped; Project Owners and Admins keep their
-  existing Project limits and nothing else.
+  routes. Console writes keep the existing CSRF protection and are refused for a
+  revoked or expired session. No setting is Project-scoped; Project Owners and
+  Admins keep their existing Project limits and nothing else.
+- **Export is admin-only.** An export holds operator metadata (operator labels,
+  Slurm accounts, work directories), so only platform admins may export or diff,
+  and each export is audited as `settings.exported`.
 - **Recovery path:** `nest-db settings show|import|set|revert|release` for when no
   admin can sign in. It writes the same versions and audit events with today's
   `--operator` and `--reason`, which are self-asserted (see #213).
@@ -221,9 +265,12 @@ never changes how a past run is described or retried.
   (`hosted_session_refusal`): the Console never shows an install command that points
   at a plaintext public address or mixes the hosted profile with a different
   Controller.
-- A document with a key in `SECRET_SETTINGS`, a `*_FILE` path or an unknown key is
-  refused. Invalid values are refused **before** anything is stored, with the same
-  messages as at startup.
+- **Display only.** The `console.*` settings change what the Connect panel shows,
+  nothing else. They cannot turn on the hosted default (H09), approve a pilot User or
+  change hosted pilot eligibility; those keep their own gates and storage.
+- The document must match its [schema](#document-schema) (positive allowlist).
+  Invalid values are refused **before** anything is stored, with the same messages
+  as at startup.
 
 ### Audit
 
@@ -231,8 +278,8 @@ never changes how a past run is described or retried.
   extended by #436) carry the scope, the new version and each changed field with
   its old and new value. No setting in the database is a secret, so values can be
   recorded. `audit.redact_details` still applies.
-- `settings.imported`, `settings.released` and `settings.reverted` record scope
-  transitions. A refused Console action is `admin.settings.*` with `denied`, as
+- `settings.imported`, `settings.released`, `settings.reverted` and
+  `settings.exported` record scope transitions and exports. A refused Console action is `admin.settings.*` with `denied`, as
   today.
 
 ### Reload
@@ -264,9 +311,10 @@ between them. It makes a difference visible and cheap to remove:
    Main's export; an unexplained difference blocks the promotion. In the v0.1.0b1
    case this would have listed `worker_exclude` and `env_build_exclude` as missing
    on Release before the first remote call.
-5. **New settings are visible.** A new Platform field added by a release shows as
-   "not set" on every Platform in the Console, and in the diff, instead of silently
-   taking its default.
+5. **New settings are visible.** A field added by a release is absent from every
+   stored document, so it takes its built-in default with the source `default`. The
+   Console marks it "not set (default)" on every scope, and the diff lists it, so an
+   operator sees it instead of it changing behavior unnoticed.
 
 ## 6. Migration from env and file
 
@@ -274,8 +322,10 @@ between them. It makes a difference visible and cheap to remove:
    from the same code as `config show`. Nothing moves yet. This alone shows Main and
    Release drift.
 2. **Import per scope.** A platform admin imports the deployment scope, or one
-   Platform (#436), from the Console. Version 1 is the current effective value of
-   every key in the scope. Nothing else changes at that moment.
+   Platform (#436), from the Console. Version 1 holds the runtime fields that env or
+   file set explicitly (not built-in defaults, see [Document schema](#document-schema)).
+   The forward guard entry is written in the same transaction (see
+   [Rollback](#7-rollback)). Nothing else changes at that moment.
 3. **Transition.** For an imported scope, env and file values are ignored with a
    drift warning at startup, never a value. Operators then remove those keys from
    the deployment at their pace. `config check` reports which env and file keys are
@@ -286,16 +336,46 @@ between them. It makes a difference visible and cheap to remove:
 
 - **One change:** revert writes version `n+1` with the content of an earlier version.
   Audited; the old version stays.
-- **A scope back to env:** **Release** returns a scope to env and file ownership.
-  The Controller uses env and file again from the next reload; the export of the
-  last version is offered first, so its values can be put into `nest.toml`.
-  Audited as `settings.released`.
-- **Controller rollback:** an older Controller does not know DB-backed settings and
-  would silently fall back to env. #436's forward guard (Phase 2b,
-  `controller_requirements`) prevents that: the first import adds the entry
-  `config_db_settings`, and a Controller that does not know it refuses to start.
-  Rolling back further means exporting, releasing every scope and removing the entry
-  with `nest-db`.
+- **A scope back to env: Release.** Release returns a scope's runtime fields to env
+  and file ownership. It must not change any effective value, so it is checked, not
+  trusted:
+  1. **Stage.** The operator puts the scope's values into `nest.toml` or env, from
+     the export, and restarts the replicas. The database still owns the scope, so
+     nothing changes yet; each replica now computes the drift between its env and
+     file values and the current version, field by field, as it already does for the
+     drift warning, and records it in its heartbeat (field names and a hash, never
+     values).
+  2. **Release** takes the expected version and runs in one transaction under the
+     scope's lock. It is refused unless the current version still equals the expected
+     one and **every live replica reports no drift** for the scope, including fields
+     set in the document but unset in env (a missing deployment limit means no limit
+     and would widen admission, so it counts as drift). A concurrent edit or import
+     makes it fail with `version_conflict`.
+  3. On success the scope is env-owned from the next read; admission sees the same
+     values. Audited as `settings.released`.
+
+  `config check --file` runs the same comparison against a candidate file before the
+  restart, so drift is found before step 2.
+
+  **Not releasable:** a scope with no env representation. A Console-created Platform
+  (`source = console`, such as an agent-mode Platform) and any Platform whose
+  `transport` is `agent` or that has a live `agent` attempt are refused; #436's
+  transport rules and flip-back apply to them unchanged. Their rollback is revert or
+  disable.
+- **Controller rollback: forward guard.** An older Controller does not know DB-backed
+  settings and would silently fall back to env. #436's forward guard (Phase 2b,
+  `controller_requirements`) prevents that:
+  - The guard must be in a **deployed** release before the first import. Import is
+    refused while the guard table is absent.
+  - The first import writes the entry `config_db_settings` in the same transaction,
+    and each schema bump writes `config_schema_<scope>_vN` when its first document is
+    stored. A Controller that does not know an entry refuses to start.
+  - `nest-db` removes `config_db_settings` only when no scope is DB-owned, so every
+    scope must be released first.
+  - **Below the guard release** (a Controller that predates `controller_requirements`)
+    a downgrade is unsupported while any entry exists. Release every scope, remove
+    the entries, then downgrade; that Controller reads env and file, which the
+    release check has shown to be equal.
 - New tables and columns are additive; no migration rewrites existing rows.
 
 ## 8. Threat model summary
@@ -305,18 +385,20 @@ between them. It makes a difference visible and cheap to remove:
 | A compromised or careless platform admin changes a setting to harm users (wrong install ref or Controller address in the Console, an exclude list that drops all nodes) | Platform admins are already trusted with Platforms, limits and grants. Every change is validated, versioned, attributed and revertible in one step. Console connection values pass the hosted-session checks, so a plaintext public address or a mixed profile is refused. |
 | A secret leaks through the database, API or audit | No secret field exists in any document; secret keys and `*_FILE` paths are refused at write time. The API returns only what is stored. |
 | Privilege widening through settings | Startup-only covers the network, TLS, sign-in, SSH identity, login nodes and execution authority. Slurm's account, QoS and partition limits stay the final authority, as today. |
-| Database write access bypasses the Console | Same as today's catalog: triggers audit every write whoever makes it, and documents are validated again on load; an invalid stored version is refused and the previous valid one is kept, with an alert. |
+| Database write access bypasses the Console | Same as today's catalog: triggers audit every write whoever makes it, and documents are validated again on load. An invalid current version fails closed: admission for that scope is refused with `config_invalid` and an alert, never served from an earlier or cached version. |
 | Self-asserted operator name on the `nest-db` path | Recorded as declared, as today; #213 proposes authenticated operator identity. |
 | An older Controller ignores DB settings after a rollback | Forward guard (#436 Phase 2b). |
 
 ## 9. Phases and follow-up issues
 
 Depends on #436 Phase 2b (forward guard) and the Phase 3 storage. In priority order,
-one issue each, filed after this design is accepted and the feature freeze lifts:
+one issue each, filed after this design is accepted (#428 is Wave 2 for the next
+version):
 
-1. **Shared versions table and deployment scope.** The `config_versions` change to
-   #436, the read-only Console view of effective values and sources, and `config
-   show` source `database`.
+1. **Shared versions table, schema and deployment scope.** The `config_versions`
+   change to #436, the versioned allowlist schemas with upgrade functions, the
+   read-only Console view of effective values and sources, `config show` source
+   `database`, and the replica drift heartbeat.
 2. **Console connection display editable** (batch 1): import of the deployment
    scope, the four `console.*` settings, `settings.changed` audit.
 3. **Platform excludes editable** (batch 2): `WORKER_EXCLUDE`, `ENV_BUILD_EXCLUDE`,
@@ -326,6 +408,26 @@ one issue each, filed after this design is accepted and the feature freeze lifts
 6. **Deployment limits** in the admission read (batch 3).
 7. **Hosted pilot approvals Console view** (batch 4; storage unchanged).
 8. **`nest-db settings` recovery commands.**
+
+### Acceptance tests (for the implementation issues)
+
+- **Allowlist:** a startup-only field (top-level and nested), an unknown field, a
+  secret key and a `*_FILE` path are each refused on write, import, revert,
+  cross-deployment import and load, with the field named and no value echoed.
+- **Old documents:** a `v1` document loads through the upgrade function under a `v2`
+  Controller with the same effective values; a new field reports source `default`;
+  a document newer than the Controller is refused.
+- **Invalid stored config:** a current version edited in SQL to an invalid value
+  makes admission refuse with `config_invalid`, not use a previous version.
+- **Concurrency:** two edits on the same version, and a release racing an edit or an
+  import, leave exactly one winner and one `version_conflict`.
+- **Stale env:** release is refused while any replica reports drift, including a
+  limit set in the document but unset in env; it succeeds once staged values match,
+  with no change to admission results.
+- **Not releasable:** release of a Console-created or agent-transport Platform is
+  refused.
+- **Guard:** import is refused without the guard; a Controller missing an entry
+  refuses to start; the entry cannot be removed while a scope is DB-owned.
 
 ## 10. Open questions
 
