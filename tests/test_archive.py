@@ -133,6 +133,13 @@ class ExcerptTests(unittest.TestCase):
             (excerpt.tail, excerpt.tail_offset, excerpt.size), ("", len(data), len(data))
         )
 
+    def test_nul_bytes_are_replaced_because_postgresql_text_cannot_hold_them(self):
+        short = make_excerpt(5, b"a\x00b\n\x00")
+        self.assertEqual(short.head, "a\ufffdb\n\ufffd")
+        data = b"\x00\n" * EXCERPT_BYTES
+        long = make_excerpt(len(data), data[: EXCERPT_BYTES // 2], data[-EXCERPT_BYTES // 2 :])
+        self.assertNotIn("\x00", long.head + long.tail)
+
     def test_a_longer_file_keeps_whole_lines_of_its_head_and_tail_within_64_kib(self):
         lines = [f"line {n:06d}\n".encode() for n in range(30000)]
         data = b"".join(lines)

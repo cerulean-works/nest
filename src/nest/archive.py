@@ -296,10 +296,16 @@ def _fit(text: str, limit: int, *, keep_end: bool = False) -> str:
     return data.decode("utf-8", errors="ignore")
 
 
+def _text(data: bytes) -> str:
+    """`data` decoded as UTF-8 with replacement, NUL replaced too (PostgreSQL text
+    cannot hold it), and masked."""
+    return redact(data.decode("utf-8", errors="replace").replace("\x00", "\ufffd"))
+
+
 def make_excerpt(size: int, head: bytes, tail: bytes = b"", tail_offset: int = 0) -> LogExcerpt:
     """
     A stream's excerpt of at most [`archive.EXCERPT_BYTES`], decoded as UTF-8 with
-    replacement and masked.
+    replacement (NUL included) and masked.
 
     A file of at most [`archive.EXCERPT_BYTES`] is kept whole, as `head` with no
     tail, so no line is split. A longer one keeps its first half and its last
@@ -310,7 +316,7 @@ def make_excerpt(size: int, head: bytes, tail: bytes = b"", tail_offset: int = 0
     """
     half = EXCERPT_BYTES // 2
     if size <= EXCERPT_BYTES:
-        text = redact(head[:size].decode("utf-8", errors="replace"))
+        text = _text(head[:size])
         return LogExcerpt(size=size, head=_fit(text, EXCERPT_BYTES), tail="", tail_offset=size)
     head = head[:half]
     cut = head.rfind(b"\n")
@@ -323,8 +329,8 @@ def make_excerpt(size: int, head: bytes, tail: bytes = b"", tail_offset: int = 0
     tail, tail_offset = tail[skipped:], tail_offset + skipped
     return LogExcerpt(
         size=size,
-        head=_fit(redact(head.decode("utf-8", errors="replace")), half),
-        tail=_fit(redact(tail.decode("utf-8", errors="replace")), half, keep_end=True),
+        head=_fit(_text(head), half),
+        tail=_fit(_text(tail), half, keep_end=True),
         tail_offset=min(tail_offset, size) if tail else size,
     )
 
