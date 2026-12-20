@@ -97,8 +97,11 @@ def network(name, subnet, bridge=None):
 class FakeDocker:
     """Answers the docker commands the doctor runs, and records them."""
 
-    def __init__(self, containers=(), networks=(), routes=None, traefik=None, logs=None):
+    def __init__(
+        self, containers=(), networks=(), routes=None, traefik=None, logs=None, volumes=()
+    ):
         self.containers = {c["Id"]: c for c in containers}
+        self.volumes = set(volumes)
         # Container ID -> its full log text, or None when Docker cannot read it.
         self.logs = logs or {}
         self.networks = list(networks)
@@ -147,6 +150,9 @@ class FakeDocker:
                 return R(1, "", "cannot remove")
             del self.containers[argv[-1]]
             return R(0, argv[-1])
+        if argv[:3] == ["docker", "volume", "inspect"]:
+            found = argv[3] in self.volumes
+            return R(0 if found else 1, "[{}]" if found else "", "" if found else "no such volume")
         if argv[:1] == ["ip"]:
             if self.routes is None:
                 return R(1, "", "no ip")
@@ -3023,6 +3029,7 @@ class InternalCARuntimeTests(unittest.TestCase):
         "leaf_fingerprint": "AA:BB",
         "leaf_key": "600:postgres",
         "leaf_verifies": "yes",
+        "ca_seconds_left": str(3000 * 86400),
     }
 
     def statuses(self, checks):
@@ -3040,6 +3047,8 @@ class InternalCARuntimeTests(unittest.TestCase):
             ("internal_ca_leaf", "FAIL", {"leaf_seconds_left": "-5"}),
             ("internal_ca_leaf", "FAIL", {"leaf_verifies": "no"}),
             ("internal_ca_san", "FAIL", {"leaf_san": "postgres"}),
+            ("internal_ca_expiry", "WARN", {"ca_seconds_left": str(200 * 86400)}),
+            ("internal_ca_expiry", "FAIL", {"ca_seconds_left": "-1"}),
         ]
         for name, status, overrides in cases:
             with self.subTest(name=name, overrides=overrides):
@@ -3080,3 +3089,22 @@ class InternalCARuntimeTests(unittest.TestCase):
         code, out = run(["database-tls-runtime", "--project", "nest"], FakeDocker([server]))
         self.assertEqual(code, 1)
         self.assertIn("no running postgres-tls container", out)
+
+
+class StaleInternalCATests(unittest.TestCase):
+    """#432: a postgres-tls-trust volume left after leaving local-db is reported."""
+
+    def check(self, profiles, volumes, url="postgresql://nest@db.example.internal:5432/nest"):
+        docker = doctor.Docker(run=FakeDocker(volumes=volumes))
+        return doctor.stale_internal_ca_check({"NEST_DATABASE_URL": url}, profiles, "app", docker)
+
+    def test_a_leftover_trust_volume_without_local_db_warns(self):
+        result = self.check({"migrate"}, {"app_postgres-tls-trust"})
+        assert result is not None
+        self.assertEqual(result.status, "WARN")
+        self.assertIn("app_postgres-tls-trust", result.detail)
+
+    def test_nothing_to_report_otherwise(self):
+        self.assertIsNone(self.check({"local-db"}, {"app_postgres-tls-trust"}))
+        self.assertIsNone(self.check({"migrate"}, set()))
+        self.assertIsNone(self.check({"migrate"}, {"app_postgres-tls-trust"}, url=""))

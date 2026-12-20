@@ -129,6 +129,8 @@ record. `dc` is the application's `docker compose -p <appName> -f compose.dokplo
      bundle `0644`.
    - `internal_ca_leaf` PASS: the certificate is from the active CA and has more than
      a quarter of its lifetime left.
+   - `internal_ca_expiry` PASS: the CA has more than a year, or two certificate
+     lifetimes, left. Otherwise it warns: [rotate the CA](#rotate-the-ca).
    - `internal_ca_san` PASS: the certificate gives exactly `postgres` and
      `NEST_POSTGRES_TLS_HOSTNAME`.
    - `internal_ca_served` PASS: the running server presents that certificate.
@@ -185,12 +187,15 @@ data volume and its files.
 
 ## Rotate the CA
 
-The CA is valid for 10 years. Rotate it if its key may have been exposed, or as
-scheduled by your policy. Rotate one deployment at a time:
+The CA is valid for 10 years. Rotate it if its key may have been exposed, as
+scheduled by your policy, or when `database-tls-runtime` warns `internal_ca_expiry`
+(a year ahead). A server certificate never outlives its CA: near the CA's end it is
+issued only until then, and `postgres-tls` logs a warning to run `rotate-ca`. If the CA
+expires, new connections fail closed. Rotate one deployment at a time:
 
 1. `dc exec postgres-tls nest-postgres-tls rotate-ca`. This creates a new CA, keeps
    the old CA's *certificate* trusted (`postgres-tls-trust` holds both), deletes the
-   old CA key, and issues a server certificate from the new CA. `postgres` reloads it
+   old CA key, and only then issues a server certificate from the new CA. `postgres` reloads it
    within seconds. Clients read the bundle on every new connection, so nothing
    restarts, and connections made during the overlap succeed whichever certificate
    they meet.
@@ -207,6 +212,17 @@ scheduled by your policy. Rotate one deployment at a time:
 **Start over** (for example, a lost or damaged volume): stop the application, delete
 the three `postgres-tls*` volumes, and deploy. The service creates a new CA. The data
 volume is not involved.
+
+## Leave local-db
+
+When a deployment moves to an external database and drops `local-db` from
+`COMPOSE_PROFILES`, delete the `postgres-tls`, `postgres-tls-ca` and
+`postgres-tls-trust` volumes too (after the data has moved). Otherwise the
+Controller and `migrate` still find the old internal CA. With no other CA set, they
+verify the external server with it and refuse it (`certificate verify failed`), which
+fails closed but points at the wrong CA. Setting the external database's CA
+(`NEST_DATABASE_SSLROOTCERT_DATA`) also avoids it, since an explicit CA always wins.
+`preflight` warns `internal_ca_stale` while such a volume remains.
 
 ## Operator certificate override
 
@@ -353,6 +369,8 @@ Client side (Controller, `migrate`, `nest-db`; one loader, so one policy):
 | `postgres` unhealthy, healthcheck output `... not reloading` | A new server key with the wrong mode; see above. The server keeps serving the previous certificate. |
 | `internal_ca_served` FAIL | The server has not reloaded the current certificate: check the `postgres` health and log. |
 | `internal_ca_leaf` WARN or FAIL | The certificate was not reissued in time: check the `postgres-tls` log. |
+| `internal_ca_expiry` WARN, or `nest-postgres-tls: warning: the CA expires before a full certificate lifetime` | The CA is near its 10-year end: [rotate the CA](#rotate-the-ca). |
+| `internal_ca_stale` WARN | `local-db` is off but its CA volume remains: [Leave local-db](#leave-local-db). |
 | `NEST_DATABASE_TLS_REQUIRED=true requires sslmode=verify-full` | A weaker `NEST_DATABASE_SSLMODE` or URL `sslmode`; unset it. |
 | `... requires the CA that signed the database server certificate` | No CA: without `local-db` there is no internal CA, so set `NEST_DATABASE_SSLROOTCERT_DATA`. With `local-db`, check that `postgres-tls` is healthy. |
 | `... unset PGSSLMODE` | A libpq variable in the container's environment; remove it. |

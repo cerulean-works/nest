@@ -87,6 +87,7 @@ After a deploy with `local-db`, `nest-deploy-doctor.py database-tls-runtime --pr
 <appName>` checks the running internal database CA (#432): the CA and server key
 volumes' modes (`internal_ca_modes`), the server certificate's remaining lifetime
 (`internal_ca_leaf`, a warning below a quarter of it) and names (`internal_ca_san`),
+the CA's remaining lifetime (`internal_ca_expiry`, a warning a year ahead),
 and that PostgreSQL presents the current certificate (`internal_ca_served`). It prints
 only modes, names, times and fingerprints. See
 [Verify the database connection with TLS](database-tls#verify).

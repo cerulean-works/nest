@@ -33,6 +33,9 @@ preflight
     passthrough file matches the installed Traefik. It never creates, changes or
     deletes anything.
 
+    Without `local-db`, `internal_ca_stale` warns when a `postgres-tls-trust` volume
+    of an earlier local-db remains (#432): its CA would verify no external database.
+
     CI Executions (D10): `service_execution` fails on any workload setting the
     Controller would refuse to start with: `NEST_SERVICE_EXECUTION` neither `enabled`
     nor `disabled`, `enabled` without `NEST_WORKLOAD_OIDC_AUDIENCE`, or an audience
@@ -128,7 +131,9 @@ database-tls-runtime
     postgres, and the clients' CA bundle 0644 (`internal_ca_modes`); the server
     certificate is from the active CA and not expired, and a warning when less than
     a quarter of its lifetime is left, since it is reissued with a third left
-    (`internal_ca_leaf`); it gives exactly `postgres` and NEST_POSTGRES_TLS_HOSTNAME
+    (`internal_ca_leaf`); the CA has more than a year (or two certificate lifetimes)
+    left, else a warning to run rotate-ca (`internal_ca_expiry`); it gives exactly
+    `postgres` and NEST_POSTGRES_TLS_HOSTNAME
     (`internal_ca_san`); and the running postgres presents it, so the last rotation
     was reloaded (`internal_ca_served`, skipped with an operator certificate). Prints
     only modes, names, times and fingerprints, never a key. It changes nothing.
@@ -1782,6 +1787,27 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     return Check("database_tls", "PASS", f"verify-full to {where}{scope}")
 
 
+def stale_internal_ca_check(
+    values: dict[str, str], profiles: set[str], project: str, docker: Docker
+) -> Check | None:
+    """#432: without `local-db`, a `postgres-tls-trust` volume left from an earlier
+    local-db would still give the Controller and migrate its CA, which verifies no
+    external database. Warned, not failed: the connection then fails closed."""
+    if "local-db" in profiles or not values.get("NEST_DATABASE_URL", "").strip():
+        return None
+    volume = f"{project}_postgres-tls-trust"
+    if docker.run(["docker", "volume", "inspect", volume]).returncode != 0:
+        return None
+    return Check(
+        "internal_ca_stale",
+        "WARN",
+        f"profile local-db is off but volume {volume} remains: with no CA set, the Controller "
+        "and migrate would verify the database with the old internal CA and refuse it. Set "
+        "the database's CA, or delete the postgres-tls* volumes "
+        "(docs/source/database-tls.md, Leave local-db)",
+    )
+
+
 def service_execution_check(values: dict[str, str]) -> Check:
     """CI Executions by granted service principals (D10, docs/source/github-actions.md).
     Mirrors the start-up checks of the workload settings (`_workload` in
@@ -2476,6 +2502,9 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
         )
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
     checks.append(database_tls_check(values, profiles))
+    stale = stale_internal_ca_check(values, profiles, args.project, docker)
+    if stale is not None:
+        checks.append(stale)
     checks.append(service_execution_check(values))
     checks += check_routes(values, args.traefik_dynamic_dir, public_grpc)
     if public_grpc:
@@ -3564,6 +3593,28 @@ def internal_ca_checks(status: dict[str, str], served: str | None) -> list[Check
         )
     else:
         checks.append(Check("internal_ca_leaf", "PASS", f"{days} left, reissued with a third left"))
+    try:
+        ca_left = int(status["ca_seconds_left"])
+    except (KeyError, ValueError):
+        checks.append(Check("internal_ca_expiry", "FAIL", "no CA expiry reported"))
+    else:
+        # Leaves are capped at the CA's end, so warn a year (or two leaf lifetimes) ahead.
+        margin = max(365 * 86400, 2 * lifetime)
+        if ca_left <= 0:
+            checks.append(
+                Check("internal_ca_expiry", "FAIL", "the internal CA has expired; run rotate-ca")
+            )
+        elif ca_left < margin:
+            checks.append(
+                Check(
+                    "internal_ca_expiry",
+                    "WARN",
+                    f"the internal CA expires in {ca_left / 86400:.0f} days; run "
+                    "`nest-postgres-tls rotate-ca` (docs/source/database-tls.md, Rotate the CA)",
+                )
+            )
+        else:
+            checks.append(Check("internal_ca_expiry", "PASS", f"{ca_left / 86400:.0f} days left"))
     san = sorted(filter(None, status.get("leaf_san", "").split(",")))
     names = sorted(filter(None, status.get("names", "").split(",")))
     if "postgres" not in san or san != names:

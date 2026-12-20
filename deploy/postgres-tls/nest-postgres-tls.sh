@@ -118,9 +118,16 @@ issue_leaf() {
     quiet openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$new/server.key"
     quiet openssl req -new -key "$new/server.key" -subj "/CN=$1" -out "$work/server.csr"
     now=$(date -u +%s)
-    # Five minutes of clock skew allowance before; exactly the lifetime after.
+    end=$((now + lifetime))
+    # Never past the CA's own expiry (the doctor warns well before it; rotate-ca).
+    ca_end=$(date -u -d "$(openssl x509 -noout -enddate -in "$active/ca.crt" | cut -d= -f2)" +%s)
+    if [ "$end" -gt "$ca_end" ]; then
+        end=$ca_end
+        log "warning: the CA expires before a full certificate lifetime; run rotate-ca"
+    fi
+    # Five minutes of clock skew allowance before; the lifetime (or the CA's end) after.
     quiet openssl ca -batch -notext -config "$work/ca.cnf" -extfile "$work/ext" \
-        -startdate "$(utc $((now - 300)))" -enddate "$(utc $((now + lifetime)))" \
+        -startdate "$(utc $((now - 300)))" -enddate "$(utc "$end")" \
         -in "$work/server.csr" -out "$new/server.crt"
     rm -rf "$work"
     printf '%s\n' "$names" >"$new/names"
@@ -197,12 +204,14 @@ ensure() {
         new_ca "$active"
         log "created this deployment's database CA"
     fi
+    # The clients trust the active CA before the server can present a leaf from it
+    # (after rotate-ca, the reload could otherwise come first).
+    write_trust
     problem=$(leaf_problem)
     if [ -n "$problem" ]; then
         log "reissuing the server certificate: $problem"
         issue_leaf
     fi
-    write_trust
 }
 
 field() { openssl x509 -noout "$@" 2>/dev/null; }
@@ -216,7 +225,9 @@ status() {
     [ ! -f "$trust_dir/ca.crt" ] || echo "trust=$(stat -c %a:%U "$trust_dir/ca.crt")"
     [ ! -f "$trust_dir/ca.crt" ] || echo "trust_cas=$(grep -c 'BEGIN CERTIFICATE' "$trust_dir/ca.crt")"
     if [ -f "$active/ca.crt" ]; then
-        echo "ca_not_after=$(date -u -d "$(field -enddate -in "$active/ca.crt" | cut -d= -f2)" +%s)"
+        ca_end=$(date -u -d "$(field -enddate -in "$active/ca.crt" | cut -d= -f2)" +%s)
+        echo "ca_not_after=$ca_end"
+        echo "ca_seconds_left=$((ca_end - $(date -u +%s)))"
         echo "ca_fingerprint=$(field -fingerprint -sha256 -in "$active/ca.crt" | cut -d= -f2)"
     fi
     echo "previous_ca=$([ -f "$previous/ca.crt" ] && echo yes || echo no)"

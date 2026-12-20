@@ -200,6 +200,35 @@ class IssuerTests(unittest.TestCase):
         status = self.run_script("status").stdout
         self.assertIn("previous_ca=no\n", status)
 
+    def test_rotation_trusts_the_new_ca_before_any_leaf_from_it(self):
+        self.run_script("ensure")
+        # Issuance fails after the new CA exists: the clients must already trust it.
+        real = shutil.which("openssl")
+        wrapper = self.base / "bin" / "openssl"
+        wrapper.write_text(f'#!/bin/sh\n[ "$1" = ca ] && exit 1\nexec {real} "$@"\n')
+        wrapper.chmod(0o755)
+        result = self.run_script("rotate-ca", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        wrapper.unlink()
+        new_ca = (self.base / "ca" / "active" / "ca.crt").read_text()
+        self.assertIn(new_ca, self.trust.read_text())
+        self.assertEqual(self.trust.read_text().count("BEGIN CERTIFICATE"), 2)
+
+    def test_a_leaf_never_outlives_the_ca(self):
+        self.run_script("ensure")
+        active = self.base / "ca" / "active"
+        openssl(
+            "req", "-x509", "-new", "-key", str(active / "ca.key"), "-days", "2",
+            "-subj", "/CN=expiring", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", str(active / "ca.crt"),
+        )  # fmt: skip
+        result = self.run_script("ensure", NEST_POSTGRES_TLS_LEAF_LIFETIME="30d")
+        self.assertIn("the CA expires before a full certificate lifetime", result.stderr)
+        crt = str(self.current / "server.crt")
+        self.assertFalse(self.valid_for(crt, 3 * 86400))
+        status = dict(line.split("=", 1) for line in self.run_script("status").stdout.splitlines())
+        self.assertLess(int(status["ca_seconds_left"]), 2 * 86400 + 60)
+
     def test_an_operator_certificate_removes_the_clients_ca(self):
         self.run_script("ensure")
         self.run_script("ensure", NEST_POSTGRES_TLS_OVERRIDE="true")
