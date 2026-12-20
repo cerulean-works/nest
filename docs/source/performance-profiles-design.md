@@ -123,20 +123,22 @@ profile. No new site inspection was done for this page.
 
 Origin legend: **operator-reported** (from operator or owner evidence, not
 independently measured by Nest), **recorded** (written by a Nest job or probe and
-kept), **assumed** (inferred, not observed), **unknown**.
+kept, with the record cited), **design-doc** (stated in Nest's own docs),
+**assumed** (inferred, not observed), **unknown**. No fact below is upgraded beyond
+the origin the earlier Stage A baseline profile gave it.
 
 ### First target Platform (H200-class GPU nodes)
 
 | Fact | Value | Origin |
 | --- | --- | --- |
-| GPU model | NVIDIA H200 | recorded (worker job output) |
-| CUDA driver API | 13.0 | recorded (worker log) |
-| Runtime architecture | x86_64 (canonical runtime image; its digest is in the Platform's runtime manifest) | operator-reported |
+| GPU model | NVIDIA H200 | operator-reported (worker jobs cited in the Design Doc acceptance record for #71) |
+| CUDA driver API | 13.0 | operator-reported (worker log cited in the same record) |
+| Runtime architecture | x86_64 (canonical runtime image; its digest is in the Platform's runtime manifest) | design-doc ([Run distributed functions on several nodes](multinode)) |
 | Slurm task plugins | `task/cgroup,task/affinity`, cgroup v2, `ConstrainDevices=yes` | operator-reported (site policy evidence) |
 | Usable CPUs per node | 104 (`CPUEfctv`) | operator-reported (configuration table) |
 | Memory per GPU | 200G (configured value, not physical memory) | operator-reported |
-| RDMA devices | eight InfiniBand HCAs (one per GPU) and two RoCE ports on a bonded Ethernet interface | recorded (read-only probe and interconnect preflight) |
-| Verbs stack in the runtime | present in the current image; an older image lacked it and its preflight reported `WARN` | recorded (preflight) |
+| RDMA devices | eight InfiniBand HCAs (one per GPU) and two RoCE ports on a bonded Ethernet interface | operator-reported (read-only probe described in [multinode](multinode)) |
+| Verbs stack in the runtime | packaged in the current image; an older image lacked it and its preflight reported `WARN` | design-doc ([runtime image](runtime-image)); the `WARN` is operator-reported |
 | GPUs per node | 8 | **assumed** (from one HCA per GPU) |
 | Shared account GPU cap | an account-wide `MaxTRESPA` GPU limit shared with every user of the account | operator-reported |
 | CPU model, sockets, cores per socket, threads per core (SMT) | — | **unknown** |
@@ -253,7 +255,7 @@ Proposed, not final:
 
 | ID | Meaning |
 | --- | --- |
-| `native` | Sets nothing. Always exists; the rollback target; the default until evidence justifies a change |
+| `native` | Sets nothing. Always exists; the default until evidence justifies a change. Rolling a tuned *default* back means a defaults-only version of that entry (see [3.5](#35-override-precedence-and-fallback)), not a switch to `native@0` |
 | `throughput` | Best measured compute and large-message collective throughput |
 | `latency` | Best measured small-message collective latency |
 | `auto` | **Not proposed as a profile ID.** Calls without `slurm=` already get the Platform's `default` profile; a second name for it would let `auto` and the default disagree. "Auto" is a documentation term for "the Platform's default" |
@@ -276,11 +278,18 @@ Fallback is explicit, never silent:
 | Situation | Behaviour |
 | --- | --- |
 | A call selects a profile the Platform lacks | Refused (`slurm_profile_unknown`), as today |
-| A Project default the current profile no longer permits | Refused (`slurm_defaults_invalid`), as today |
+| A Project default or request the current profile does not list as `overridable` | Refused (`slurm_option_not_permitted`, `PERMISSION_DENIED`), as today; `slurm_defaults_invalid` is only for stored defaults that no longer parse |
 | A single-process call on a tuned default profile | Unaffected: step defaults never apply |
 | A worker script without step-option support | Refused before staging (`WorkerProtocolError`), as today |
-| The evidence document's prerequisites no longer hold (new image, driver, nodes) | Stage C proposal: the operator retires the document and sets `default` back to `native`; no automatic runtime fallback, because the Controller cannot observe the hardware before submission |
-| Rollback | Set `default` to `native` (one setting, no migration); attempts keep the `id@version` they ran with |
+| The evidence document's prerequisites no longer hold (new image, driver, nodes) | Stage C proposal: the operator retires the document and rolls the entry back as in the next row; no automatic runtime fallback, because the Controller cannot observe the hardware before submission |
+| Rollback | Publish a new version of the same entry with empty `defaults` and unchanged `overridable`, `restricted` and `exclusive_nodes`, so every request and Project default that was accepted before stays accepted; attempts keep the `id@version` they ran with. Switching `default` to the built-in `native@0` is **not** a safe rollback: it permits no allocation option, so callers using `sbatch.qos`, `sbatch.account` or `sbatch.exclusive` through the tuned entry would be refused |
+
+**Rollback contract.** A tuned entry may differ from the entry it replaces only in
+`defaults` and `version`: the same `overridable`, `restricted` and
+`exclusive_nodes`. Then both a rollout and a rollback change only defaults, never
+what a request or Project default may set. The Stage C checker enforces this, and
+before any change that narrows permissions it lists the stored Project defaults
+the new entry would refuse.
 
 An automatic, per-call fallback to `native` is deliberately not proposed: it
 would make the effective launch depend on hidden state and would hide a broken
@@ -304,8 +313,9 @@ Stage B measures and in what order.
 
 ### 4.1 Input matrix
 
-Every variant runs in the same allocation as the baseline, so only `srun` step
-options change.
+Every variant runs in the same allocation as the baseline: only step-level flags
+change (the profile's `srun` options plus the benchmark-only `cpus_per_task` and
+`threads_per_core`); the allocation stays fixed.
 
 | Dimension | Values | Notes |
 | --- | --- | --- |
