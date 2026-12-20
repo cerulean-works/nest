@@ -2405,6 +2405,113 @@ class SlurmBackend:
             job_id=job_id,
         )
 
+    def archived_file_path(
+        self,
+        kind: str,
+        execution_id: str,
+        attempt: int,
+        *,
+        rank: int | None = None,
+        job_id: int | None = None,
+    ) -> tuple[str, str]:
+        """
+        Where the run archive read one of an attempt's files, in the attempt's own
+        directory only: its function output (`output`, per `rank`), its worker or
+        environment build log (`worker`, `build`, named by `job_id`) or its result
+        (`result`). Runs no command.
+
+        Returns:
+            `tuple[str, str]`: `work_root` and the path below it.
+
+        Raises:
+            `ValueError`: If an argument is invalid or `work_root` is missing.
+        """
+        if type(attempt) is not int:
+            raise ValueError("Invalid attempt number")
+        self.attempt_dir(execution_id, attempt)  # Validates both, and work_root.
+        assert self.config.work_root is not None
+        relative = f"{execution_id}/attempts/{attempt}"
+        if kind == "output":
+            if rank is not None and (type(rank) is not int or not 0 <= rank <= outcome.MAX_RANK):
+                raise ValueError(f"rank must be an integer from 0 to {outcome.MAX_RANK}")
+            ranked = f"{relative}/ranks/{rank}" if rank is not None else relative
+            return self.config.work_root, f"{ranked}/{user_output.USER_OUTPUT_FILE}"
+        if kind in ("worker", "build"):
+            if job_id is None:
+                raise ValueError("A log's path needs its job ID")
+            job = "worker" if kind == "worker" else "environment"
+            return self.log_path(job_id, job=job, in_attempt=(execution_id, attempt))
+        if kind == "result":
+            return self.config.work_root, f"{relative}/output.pkl"
+        raise ValueError(f"Unknown archived file kind {kind!r}")
+
+    _SWEEP_ANSWER = re.compile(rb"nest-sweep (deleted|missing|noroot|mismatch [a-z-]{1,20})\n")
+
+    @operation(logger, "Slurm delete_verified_file")
+    def delete_verified_file(
+        self, root: str, relative: str, *, size: int, sha256: str, job_id: int | None = None
+    ) -> str:
+        """
+        Deletes `<root>/<relative>` only when it is still the file the run archive
+        holds: a regular file, reached without a symbolic link below `root`, of
+        exactly `size` bytes whose sha256 is `sha256`, and unchanged (size, device,
+        inode, modification and change times to the nanosecond) between being
+        hashed on the login node and being removed. The one write the run
+        archive's sweep makes (#431 Phase 2).
+
+        Returns:
+            `str`: `deleted`; `missing` when there is no such file (any more); or
+                `mismatch <why>` when there is one but it is not that file, which is
+                left as it is.
+
+        Raises:
+            `ValueError`: If an argument is invalid.
+            [`errors.SessionUnavailableError`]: If the transport cannot write now.
+            [`errors.InfrastructureError`]: If `root` cannot be resolved (the work
+                directory may be unmounted, so nothing is known), or the login node
+                answers something else. Nothing is known to be deleted then.
+        """
+        if not self._RELATIVE_LOG_PATH.fullmatch(relative) or ".." in relative.split("/"):
+            raise ValueError("Invalid file path")
+        if type(size) is not int or size < 0 or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise ValueError("size and sha256 must describe the archived file")
+        self._require_session(Operation.PREPARE, job_id)
+        fd = "/proc/$$/fd/3"
+        command = (
+            f"r=$(cd -P -- {shlex.quote(root)} 2>/dev/null && pwd -P) "
+            "|| { echo 'nest-sweep noroot'; exit 0; }; "
+            f'p="$r/{relative}"; '
+            'if ! test -e "$p" && ! test -L "$p"; then echo \'nest-sweep missing\'; exit 0; fi; '
+            '{ test -f "$p" && ! test -L "$p"; } '
+            "|| { echo 'nest-sweep mismatch not-a-file'; exit 0; }; "
+            "exec 3<\"$p\" 2>/dev/null || { echo 'nest-sweep mismatch unreadable'; exit 0; }; "
+            f'[ "$(readlink {fd})" = "$p" ] || {{ echo \'nest-sweep mismatch path\'; exit 0; }}; '
+            f"b=$(stat -L -c '%s %d:%i %y %z' {fd}) || exit 1; "
+            "h=$(sha256sum <&3) || exit 1; h=${h%% *}; "
+            "a=$(stat -c '%s %d:%i %y %z' -- \"$p\" 2>/dev/null) "
+            "|| { echo 'nest-sweep mismatch gone'; exit 0; }; "
+            '[ "$b" = "$a" ] || { echo \'nest-sweep mismatch changed\'; exit 0; }; '
+            f'set -- $b; [ "$1" = {size} ] && [ "$h" = {sha256} ] '
+            "|| { echo 'nest-sweep mismatch digest'; exit 0; }; "
+            "rm -f -- \"$p\" && echo 'nest-sweep deleted'"
+        )
+        try:
+            output = self._ssh_bounded(command, 256)
+        except InfrastructureError as exc:
+            exc.job_id = job_id
+            raise
+        answer = self._SWEEP_ANSWER.fullmatch(output)
+        if answer is None:
+            raise InfrastructureError(
+                "The login node answered something other than a sweep result", job_id=job_id
+            )
+        result = answer.group(1).decode()
+        if result == "noroot":
+            raise InfrastructureError(
+                "The work directory could not be resolved on the login node", job_id=job_id
+            )
+        return result
+
     _RELATIVE_LOG_PATH = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 
     def _read_window(

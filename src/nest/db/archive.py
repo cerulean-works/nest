@@ -50,6 +50,8 @@ __all__ = [
     "ArchivedStream",
     "LeaseLost",
     "LogExcerpt",
+    "SweepCopy",
+    "SweepJob",
 ]
 
 
@@ -191,6 +193,46 @@ class ArchivedStream:
     @property
     def readable(self) -> bool:
         return self.state != "incomplete" and bool(self.segments)
+
+
+@dataclass(frozen=True)
+class SweepCopy:
+    """
+    One cluster file the archive holds whole: a `complete` log stream (`kind`
+    `log`, with its `stream`, `rank` and segments in order) or the result
+    (`kind` `result`, one object). `size` and `sha256` are the whole file's, as
+    archived.
+    """
+
+    kind: str
+    stream: str | None
+    rank: int | None
+    size: int
+    sha256: str
+    objects: tuple[ArchivedObject, ...]
+
+
+@dataclass(frozen=True)
+class SweepJob:
+    """
+    One archived attempt due for the sweep, with what the sweep needs to name its
+    cluster files.
+
+    Attributes:
+        attempt_id (`int`), execution_id (`str`), attempt_number (`int`): The attempt.
+        slurm_job_id (`int`): Its worker job.
+        build_job_id (`int | None`): Its environment build's Slurm job, if one ran.
+        worker_log_in_attempt (`bool`), build_log_in_attempt (`bool`): As in
+            [`db.archive.ArchiveJob`].
+    """
+
+    attempt_id: int
+    execution_id: str
+    attempt_number: int
+    slurm_job_id: int
+    build_job_id: int | None
+    worker_log_in_attempt: bool
+    build_log_in_attempt: bool
 
 
 class ArchiveIndex:
@@ -382,6 +424,103 @@ class ArchiveIndex:
             ).fetchone()
         assert row is not None
         return row["pending"], row["failed"]
+
+    # Sweep -------------------------------------------------------------------
+
+    def sweep_due(
+        self, platform_id: UUID | str, *, retention: timedelta, limit: int
+    ) -> list[SweepJob]:
+        """
+        The Platform's `archived` attempts not swept yet that ended, and were
+        archived, at least `retention` ago by the database's clock (oldest first,
+        at most `limit`). Only an attempt in its own directory (worker protocol
+        [`outcome.WORKER_PROTOCOL`] or later) is ever due: an older worker's files
+        share one directory per execution.
+        """
+        if limit < 1 or retention <= timedelta(0):
+            raise ValueError("limit and retention must be positive")
+        with transaction(self.database, None, "find attempts due for the sweep") as cursor:
+            rows = cursor.execute(
+                "SELECT j.attempt_id, a.execution_id, a.attempt_number, a.slurm_job_id, "
+                "b.slurm_job_id AS build_job_id, a.worker_log_in_attempt, "
+                "a.build_log_in_attempt "
+                "FROM run_archive_jobs j "
+                "JOIN execution_attempts a ON a.id = j.attempt_id "
+                "LEFT JOIN attempt_environment_builds b ON b.attempt_id = a.id "
+                "AND b.source <> 'cache_hit' AND b.slurm_job_id IS NOT NULL "
+                "WHERE j.platform_id = %(platform)s AND j.status = 'archived' "
+                "AND j.sweep_status IS NULL AND a.status = ANY(%(final)s) "
+                "AND a.slurm_job_id IS NOT NULL AND a.worker_protocol >= %(protocol)s "
+                "AND GREATEST(COALESCE(a.finished_at, a.updated_at), j.archived_at) "
+                "<= clock_timestamp() - %(retention)s "
+                "ORDER BY j.archived_at, j.attempt_id LIMIT %(limit)s",
+                {
+                    "platform": platform_id,
+                    "final": list(FINAL_ATTEMPT_STATUSES),
+                    "protocol": WORKER_PROTOCOL,
+                    "retention": retention,
+                    "limit": limit,
+                },
+            ).fetchall()
+        return [SweepJob(**row) for row in rows]
+
+    def sweep_copies(self, attempt_id: int) -> list[SweepCopy]:
+        """
+        The attempt's files the archive holds whole and verified: each `complete`
+        log stream with its whole sha256 and segments, and the result. A
+        truncated or incomplete stream, a manifest and the source archive are not
+        among them.
+        """
+        with transaction(self.database, None, "read the sweep's archived copies") as cursor:
+            streams = cursor.execute(
+                "SELECT stream, rank, size, sha256 FROM run_log_streams "
+                "WHERE attempt_id = %s AND state = 'complete' AND sha256 IS NOT NULL "
+                "AND size IS NOT NULL ORDER BY stream, rank NULLS FIRST",
+                (attempt_id,),
+            ).fetchall()
+            objects = cursor.execute(
+                "SELECT class, stream, rank, object_key, size, sha256, byte_offset "
+                "FROM run_artifacts WHERE attempt_id = %s AND class IN ('log', 'result') "
+                "AND verified_at IS NOT NULL ORDER BY byte_offset NULLS FIRST",
+                (attempt_id,),
+            ).fetchall()
+        copies = []
+        for row in streams:
+            segments = tuple(
+                ArchivedObject(o["object_key"], o["size"], o["sha256"], o["byte_offset"])
+                for o in objects
+                if o["class"] == "log" and (o["stream"], o["rank"]) == (row["stream"], row["rank"])
+            )
+            copies.append(
+                SweepCopy("log", row["stream"], row["rank"], row["size"], row["sha256"], segments)
+            )
+        for o in objects:
+            if o["class"] == "result":
+                obj = ArchivedObject(o["object_key"], o["size"], o["sha256"])
+                copies.append(SweepCopy("result", None, None, o["size"], o["sha256"], (obj,)))
+        return copies
+
+    def record_sweep(
+        self, attempt_id: int, *, swept_bytes: int, refused: str | None = None
+    ) -> bool:
+        """
+        Records an attempt's sweep once: `swept` with the bytes deleted, or
+        `refused` with why. Returns whether this call recorded it.
+        """
+        with transaction(self.database, None, "record a sweep") as cursor:
+            row = cursor.execute(
+                "UPDATE run_archive_jobs SET sweep_status = %s, swept_at = clock_timestamp(), "
+                "swept_bytes = %s, sweep_error = %s, updated_at = now() "
+                "WHERE attempt_id = %s AND status = 'archived' AND sweep_status IS NULL "
+                "RETURNING 1",
+                (
+                    "refused" if refused is not None else "swept",
+                    swept_bytes,
+                    refused[:_MAX_ERROR] if refused is not None else None,
+                    attempt_id,
+                ),
+            ).fetchone()
+        return row is not None
 
     # Writes ------------------------------------------------------------------
 

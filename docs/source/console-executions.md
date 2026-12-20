@@ -327,9 +327,9 @@ alone. It uses one bounded `wc`/`tail` per
 read, with the transport's timeout. Both paths come from the recorded execution,
 attempt and Slurm job IDs; nothing in the request names them.
 
-Nest never deletes these files. `NEST_RETENTION_DAYS` is still reserved and has
-no effect (see [Configuration](configuration)); when it gets one, it will govern
-these cluster copies only, never the [run archive](#for-operators-run-archive). A log therefore stays readable
+Nest deletes these files only with the run archive's verified sweep turned on
+(`NEST_ARCHIVE_SWEEP`, off by default; see [run archive](#for-operators-run-archive)),
+`NEST_RETENTION_DAYS` after the run ended and was archived. Otherwise a log stays readable
 until something else removes it: an operator's cleanup, or the HPC site's purge
 policy for the work directory's file system. After that, the run's page shows
 "The Slurm job left no log file" and keeps every other recorded detail of the run.
@@ -342,17 +342,13 @@ is gone.
 
 ## For operators: run archive
 
-> [!WARNING]
-> Do not enable the run archive on a deployment yet. The #431 Phase 2 gates are
-> in this release (every fenced write checks that its lease has not run out, a
-> file is identified to the nanosecond and checked again after it is read, and
-> worker and build logs are written into the attempt's own directory), but the
-> archive stays unsafe until the durable backend and the verified sweep (#431
-> Phase 2, PR B) are merged. Until then the Controller refuses to start with
-> `NEST_ARCHIVE_BACKEND` set unless `NEST_ARCHIVE_ALLOW_UNSAFE=1`, which is for
-> development and test deployments only; `local` always needs it. Runs
-> submitted before migration 0047 have their worker and build logs refused
-> (see below).
+> [!NOTE]
+> On a deployment, use `NEST_ARCHIVE_BACKEND=s3`. The `local` backend is for
+> development and tests only: the Controller refuses to start with it unless
+> `NEST_ARCHIVE_ALLOW_UNSAFE=1`. Enabling the archive on a deployment is an
+> operator decision; the bucket, its credentials and the sweep's retention are
+> deployment settings. Runs submitted before migration 0047 have their worker
+> and build logs refused (see below).
 
 Off by default. With `NEST_ARCHIVE_BACKEND` set (see
 [Configuration](configuration#controller)), the Controller keeps a copy of each
@@ -402,17 +398,42 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   worker and build logs with Platform administrators who have a Project role.
   An archive that cannot be read now is `503 archive_unavailable`
   (`UNAVAILABLE` over gRPC); nothing else is guessed.
-- **Retention.** Nothing in the archive expires, and the archive deletes no
-  cluster file. Removing cluster copies once their archive is verified is a
-  later phase.
-- **Backend.** `local` writes into `NEST_ARCHIVE_LOCAL_DIR` and is for
-  development and tests only: it is not a durable deployment archive. An
-  S3-compatible backend comes in a later phase.
+- **Retention.** Nothing in the archive expires. Cluster copies are deleted
+  only by the verified sweep, below.
+- **Sweep.** Off unless `NEST_ARCHIVE_SWEEP=true`, which also needs
+  `NEST_RETENTION_DAYS` (no default). After each archive batch, the archiver
+  takes runs archived successfully at least that many days after they ended
+  and were archived, oldest first, and for each deletes its cluster copy of
+  every file the archive holds whole: each log stream archived `complete`
+  (never a truncated or missing one) and the result, only in the attempt's own
+  directory. Before each file it reads every archived byte back from the store
+  and checks each object's and the whole file's size and sha256 against the
+  index; then the login node hashes the cluster file and deletes it only if it
+  is still a regular file, reached without a symbolic link, of exactly that
+  size and sha256, unchanged while hashed. A mismatch anywhere keeps every
+  remaining file of that run for good (`sweep_refused` in the log); an error
+  reaching the store, the database or the login node deletes nothing more and
+  tries again later. The source archive and `input.pkl` are never swept, and
+  neither is a run submitted by a worker older than the per-attempt directory
+  layout. Each run's outcome is recorded on its archive row and audited as
+  `artifact.swept` (`succeeded`, or `failed` with `copy_mismatch`).
+- **Backend.** `s3` writes to an S3-compatible bucket (see
+  [Configuration](configuration#controller)). Each object is checked against
+  its size and sha256 before it is sent, sent with its sha256 checksum and
+  `If-None-Match: *` (so it never replaces an object already there), and then
+  verified by reading it back and hashing it, and against the store's own
+  checksum when the store reports one. The service must support conditional
+  writes (`If-None-Match`); one that refuses them fails the archive, which
+  then retries and reports `archive_failed`. Errors name the S3 error code
+  only. `local` writes into `NEST_ARCHIVE_LOCAL_DIR` and is for development
+  and tests only: it is not a durable deployment archive.
 
 Migration `0045_run_archive` adds four tables (`run_archive_jobs`,
 `run_log_excerpts`, `run_artifacts`, `run_log_streams`), empty while the archive
 is off. Migration `0047_attempt_log_paths` records, per attempt, whether its
-worker and build logs are in its own directory. To stop archiving, set `NEST_ARCHIVE_BACKEND=none` and restart: reads go
+worker and build logs are in its own directory. Migration
+`0048_run_archive_sweep` adds the sweep's outcome to `run_archive_jobs`. To stop
+sweeping, unset `NEST_ARCHIVE_SWEEP` and restart. To stop archiving, set `NEST_ARCHIVE_BACKEND=none` and restart: reads go
 to the cluster only again. See [0045: Run archive](database#0045-run-archive)
 for upgrade and rollback.
 
