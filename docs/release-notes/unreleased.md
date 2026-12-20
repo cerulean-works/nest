@@ -38,6 +38,17 @@
   Update a legacy `project/` checkout's `scripts/worker.sbatch` and Nest code
   together; a Controller with a worker bundle runs protocol 7 itself.
 
+## Database
+
+- **Controller forward guard (#431, Phase 2b).** Database migration
+  `0044_controller_requirements` adds the empty table `controller_requirements`.
+  A Controller refuses to start (exit status 3) while it lists a requirement the
+  Controller does not support, and `nest-db verify` and `nest-db status` report
+  it. Nothing in this release writes a row, so behaviour is unchanged. Later
+  features that a rolled-back Controller would silently ignore (database-backed
+  Platforms and settings, agent transport) write their requirement, so this must
+  be in a deployed release first. See *Controller requirements*.
+
 ## Platforms
 
 - **Platforms whose compute nodes have no network (#435, Phase 1).** A new

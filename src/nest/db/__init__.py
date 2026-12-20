@@ -124,6 +124,7 @@ from .invitations import (
 )
 from .login_flows import LoginFlow, LoginFlowStore, TooManyPendingSignInsError
 from .migrate import (
+    SUPPORTED_REQUIREMENTS,
     Migration,
     MigrationError,
     SchemaStatus,
@@ -198,6 +199,7 @@ __all__ = [
     "PILOT_STATUSES",
     "PROJECT_ROLES",
     "SERVICE_CAPABILITIES",
+    "SUPPORTED_REQUIREMENTS",
     "SUPPORT_DEFAULT_DURATION",
     "SUPPORT_MAX_DURATION",
     "TRANSPORT_MODES",
