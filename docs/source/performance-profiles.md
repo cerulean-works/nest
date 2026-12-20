@@ -6,6 +6,10 @@ its default. This page covers what Nest launches today, what is known about NCHC
 Nano4, the benchmark harness in `benchmarks/slurm-profiles/`, the profile data
 format, and the runbook for an approved benchmark run.
 
+The current launch-default audit, capability inventory, draft evidence schema and
+Stage B benchmark plan are in
+[Design: benchmark-driven Slurm performance profiles](performance-profiles-design).
+
 Nest aims to give ordinary users HPC-tuned launch settings without asking them to
 learn Slurm, while experienced users keep explicit overrides. A tuned default is
 only worth using if measurements on the target Platform show it helps.
