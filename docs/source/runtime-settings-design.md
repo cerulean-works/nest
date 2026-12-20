@@ -158,6 +158,23 @@ each with its type, validator and built-in default.
   from a document takes the current release's built-in default, shown with the
   source `default` and as "not set" in the Console. That is how a field added by a
   new release appears (see [Drift](#5-preventing-drift-between-deployments)).
+- **Safety fields are always explicit.** The rule above is for fields where a
+  default is safe. A field that bounds what admission accepts is a **safety field**
+  in the schema and never takes an implicit default. Safety fields are the
+  deployment limits (`limits.*`), and per Platform `MAX_GPUS`, `MAX_NODES`,
+  `PARTITIONS` and every `PARTITION_<KEY>_MAX_*`.
+  - A document must hold every safety field, either as a value or as the explicit
+    value `unlimited` (for `PARTITIONS`, an explicit list, possibly empty).
+    Intentionally unset is therefore stored as `unlimited`, distinct from a missing
+    field.
+  - Import writes the effective safety state explicitly: an env limit that is unset
+    today, which means no limit, is stored as `unlimited`, not left out.
+  - A document missing a safety field is invalid (missing or corrupted policy), and
+    admission for the scope is refused with `config_invalid`.
+  - A schema version that adds a safety field must give it, in its upgrade function,
+    the value that keeps the previous effective behavior, never the new release's
+    built-in default. A changed built-in default therefore never changes an existing
+    deployment's limits.
 - **Old documents.** Each stored version records its `schema_version`. A Controller
   reads older documents through pure, tested upgrade functions in code; stored rows
   are never rewritten, and the next edit writes the current schema. A document whose
@@ -373,7 +390,9 @@ between them. It makes a difference visible and cheap to remove:
    env-owned, so the Platform stays listed in env, but today's loader requires
    `ACCOUNT` and `WORKDIR` there. The marker `NEST_PLATFORM_<ID>_SOURCE=database`
    (`source = "database"` in `[[platforms]]`) declares that the database holds the
-   Platform's runtime fields:
+   Platform's runtime fields. It is the env-side counterpart of #436's
+   `hpc_platforms.source = env_imported`. The marker is valid only for a Platform
+   whose catalog row has that source; any other source is a startup error:
    - The env loader then requires only the startup fields (`SSH_MODE`, `SSH_USER`,
      `LOGIN_NODES`, `OPERATOR`) and **refuses** runtime fields for that Platform,
      so no permanent drift is left in env.
@@ -381,7 +400,6 @@ between them. It makes a difference visible and cheap to remove:
      from its current database version before the Controller serves. A missing or
      invalid document fails closed for that Platform (`config_invalid`), and the
      other Platforms are not affected.
-   - A marked Platform that was never imported is a startup error.
    - Without the marker, the env keys remain allowed but ignored, with the drift
      warning, as the transition state. Release (see [Rollback](#7-rollback)) needs
      the marker removed and the runtime keys restored in env; until then each
@@ -405,18 +423,37 @@ between them. It makes a difference visible and cheap to remove:
   trusted:
   1. **Stage.** The operator puts the scope's values into `nest.toml` or env, from
      the export, and restarts the replicas. The database still owns the scope, so
-     nothing changes yet; each replica now computes the drift between its env and
-     file values and the current version, field by field, as it already does for the
-     drift warning, and records it in its heartbeat (field names and a hash, never
-     values).
+     nothing changes yet. Each replica computes the drift between its env and file
+     values and the current version, field by field, as it already does for the
+     drift warning. It records a **staging report** per scope: the document version
+     and schema version it compared against, the digest of its own bootstrap values
+     for the scope's runtime fields, the drifted field names (never values) and the
+     time.
   2. **Release** takes the expected version and runs in one transaction under the
-     scope's lock. It is refused unless the current version still equals the expected
-     one and **every live replica reports no drift** for the scope, including fields
-     set in the document but unset in env (a missing deployment limit means no limit
-     and would widen admission, so it counts as drift). A concurrent edit or import
-     makes it fail with `version_conflict`.
-  3. On success the scope is env-owned from the next read; admission sees the same
-     values. Audited as `settings.released`.
+     scope's lock. It is refused unless all of these hold:
+     - the current version still equals the expected one;
+     - **every live replica** (every replica holding a current lease) has a report
+       that names exactly that version and schema, is newer than both the version
+       and the replica's own start, is within the freshness window, and reports no
+       drift;
+     - all those reports carry the same bootstrap digest.
+
+     A report from version `n` never authorizes the release of `n+1`. Fields set in
+     the document but unset in env count as drift: a missing deployment limit would
+     mean no limit and widen admission. A concurrent edit or import fails with
+     `version_conflict`. Admission and replica start read the scope's ownership under
+     the same lock, so neither runs halfway through a release.
+  3. On success, the scope is env-owned from the next read, and admission sees the
+     same values. The release records the agreed bootstrap digest. Audited as
+     `settings.released`.
+  4. **Joining replicas.** A replica that starts later, including one that was
+     offline during the release and comes back with stale env, compares its
+     bootstrap digest for a released scope with the recorded one before serving. On
+     a mismatch it refuses admission for that scope (`config_invalid`, with the
+     differing fields named) until its env matches. A deliberate env change after
+     release is accepted by a platform admin, who records the new digest (audited as
+     `settings.bootstrap_accepted`). Scopes that were never imported are unaffected
+     and behave as today.
 
   `config check --file` runs the same comparison against a candidate file before the
   restart, so drift is found before step 2.
@@ -492,6 +529,15 @@ version):
   the Controller does not serve and does not fall back to env.
 - **Install ref:** a ref newer than the running version is refused on write and on
   load; unset follows the image.
+- **Stale staging report:** a no-drift report for version `n` does not authorize
+  releasing `n+1`; a report older than the replica's start or the freshness window
+  does not count; two replicas with different bootstrap digests block the release.
+- **Joining replica:** a replica that comes back after a release with stale env
+  refuses admission for that scope until its digest matches or an admin accepts it.
+- **Safety fields:** a document missing a deployment limit or `MAX_GPUS` is refused
+  on write and fails closed on load; an imported unset env limit is stored as
+  `unlimited`; an upgrade across a schema version whose built-in default for a
+  safety field changed keeps the old effective value.
 - **Partial env form:** an imported SSH-mode Platform with only its SSH keys and
   the `SOURCE=database` marker in env starts and admits with the database's
   `ACCOUNT` and `WORKDIR`; with a runtime key next to the marker, or with the marker
