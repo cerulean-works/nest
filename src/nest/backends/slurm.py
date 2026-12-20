@@ -784,10 +784,17 @@ def operator_side_build_failure(log_tail: str | None) -> bool:
     """
     if not log_tail or _USER_SIDE_BUILD_FAILURE.search(log_tail):
         return False
-    return any(
-        _BUILD_STARTED.search(log_tail, 0, match.start()) is None
-        for match in _OPERATOR_SIDE_BUILD_FAILURE.finditer(log_tail)
-    )
+    return any(_before_build(log_tail, m) for m in _OPERATOR_SIDE_BUILD_FAILURE.finditer(log_tail))
+
+
+def _before_build(log_tail: str, match: re.Match[str]) -> bool:
+    """Whether `match` comes before the line the build script prints once its checks passed.
+
+    The excerpt is the log's last lines, so this is a best-effort reading of text the
+    build's own output can also contain, not proof of where a line came from. An
+    operator-side failure stops after a few lines, so its excerpt is never cut short.
+    """
+    return _BUILD_STARTED.search(log_tail, 0, match.start()) is None
 
 
 def operator_side_build_message(execution_id: str | None) -> str:
@@ -3699,9 +3706,17 @@ class SlurmBackend:
         """
         Records the node of the build script's own `apptainer not found on <node>` line in
         the Controller log and, when the Platform's `ENV_BUILD_EXCLUDE` lacks it, adds a line to
-        the excerpt suggesting `ENV_BUILD_EXCLUDE`.
+        the excerpt suggesting `ENV_BUILD_EXCLUDE`. Only for an operator-side failure
+        ([`backends.slurm.operator_side_build_failure`]): such a line in the build's own
+        output, as after `Environment cache miss` or with a failing `uv sync`, gets
+        nothing, so the caller never sees the hint or learns how the exclude list is set.
         """
-        match = _APPTAINER_MISSING.search(log_tail or "")
+        if not operator_side_build_failure(log_tail):
+            return log_tail
+        assert log_tail is not None
+        match = next(
+            (m for m in _APPTAINER_MISSING.finditer(log_tail) if _before_build(log_tail, m)), None
+        )
         if match is None:
             return log_tail
         node = match.group(1)

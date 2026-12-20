@@ -13,8 +13,14 @@ import grpc
 import pytest
 from test_env_build_resources import _run_build_script
 
-from nest.backends.slurm import operator_side_build_failure, operator_side_build_message
+from nest.backends.slurm import (
+    SlurmBackend,
+    SlurmConfig,
+    operator_side_build_failure,
+    operator_side_build_message,
+)
 from nest.client import _controller_error
+from nest.config import JobShapePolicy
 from nest.controller import _abort_infrastructure
 from nest.detached import withhold_operator_detail
 from nest.errors import SlurmJobError
@@ -211,3 +217,41 @@ def test_a_synchronous_call_still_shows_the_callers_own_build_output():
     assert "error: no solution for demo==9" in context.details
     assert "uv sync failed with exit status 2" in context.details
     assert "operator-side" not in context.details
+
+
+def _backend(exclude: str | None = None) -> SlurmBackend:
+    shape = JobShapePolicy(env_build_exclude=exclude)
+    return SlurmBackend(SlurmConfig(ssh_host="hpc", account="a", partition="p", shape=shape))
+
+
+SPOOFED = (
+    "Environment cache miss\n"
+    "error: apptainer not found on gpu07 (looked for 'apptainer').\n" + UV_FAILURE.split("\n", 1)[1]
+)
+
+
+@pytest.mark.parametrize("exclude", [None, "gpu01", "gpu07"])
+def test_the_builds_own_output_never_gets_the_exclude_hint(exclude, caplog):
+    # A dependency that prints the script's line during a failing uv sync: the caller's
+    # own failure, shown to them as it is, with no hint and no clue to the exclude list.
+    with caplog.at_level(logging.WARNING, logger="nest"):
+        out = _backend(exclude)._suggest_exclude(5, SPOOFED)
+    assert out == SPOOFED
+    assert "gpu07" not in caplog.text
+    assert not operator_side_build_failure(out)
+    # Nor without the uv sync line, as for a build cancelled during it.
+    cancelled = SPOOFED.split("error: uv sync", 1)[0]
+    assert _backend(exclude)._suggest_exclude(5, cancelled) == cancelled
+
+
+def test_a_real_missing_apptainer_gets_the_hint_only_operators_see(apptainer_missing, caplog):
+    with caplog.at_level(logging.WARNING, logger="nest"):
+        out = _backend()._suggest_exclude(5, apptainer_missing)
+    host = socket.gethostname()
+    assert out is not None and f"set {host} in the Platform's ENV_BUILD_EXCLUDE" in out
+    assert f"node={host}" in caplog.text
+    # The tail as stored still reads as operator-side, so a member gets the message alone.
+    assert operator_side_build_failure(out)
+    status = withhold_operator_detail(_status(out))
+    assert status.environment_build.failure_reason == operator_side_build_message(EXECUTION_ID)
+    _no_operator_detail(str(status))

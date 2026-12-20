@@ -269,6 +269,45 @@ class BuildStepTests(_BuildBase):
         self.assertIn(sync_id, str(exc))
         hidden(str(exc))
 
+    def test_a_dependency_mimicking_the_scripts_line_is_shown_as_the_callers_own(self):
+        # #427 review: a uv sync whose output contains the script's own apptainer line.
+        # The caller sees their output, and never the operator's exclude suggestion.
+        (self.hpc.bin / "uv").write_text(
+            "#!/bin/sh\n"
+            "echo \"error: apptainer not found on gpu07 (looked for 'apptainer').\" >&2\n"
+            "echo 'error: no solution for demo==9' >&2\n"
+            "exit 2\n"
+        )
+        execution_id = self.submit_env(self.member)
+        self.finish(execution_id)
+        [row] = self.wait_for_state(execution_id, "failed")
+
+        def own(tail):
+            self.assertIn("error: apptainer not found on gpu07", tail)
+            self.assertIn("error: no solution for demo==9", tail)
+            self.assertIn("uv sync failed with exit status 2", tail)
+            self.assertNotIn("ENV_BUILD_EXCLUDE", tail)
+            self.assertNotIn("keep builds off", tail)
+
+        own(row["log_tail"])
+        status = self.get(execution_id)
+        own(status.environment_build.log_tail)
+        self.assertNotIn("operator-side", status.error_message)
+        step = self.build_of(execution_id)
+        own(step["log_tail"])
+        self.assertNotIn("operator-side", step["failure_reason"])
+
+        request = execution_pb2.ExecuteRequest(payload=payload())
+        request.environment.CopyFrom(
+            execution_pb2.EnvironmentFiles(pyproject_toml=PYPROJECT, uv_lock=LOCK)
+        )
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.stub.Execute(request, timeout=60, metadata=self.metadata(self.token(self.member)))
+        call = caught.exception
+        assert isinstance(call, grpc.Call)
+        own(call.details())
+        self.assertNotIn("operator-side", call.details())
+
     def test_a_build_seen_running_records_when_it_started(self):
         self.hpc.hold_jobs("RUNNING")
         execution_id = self.submit_env(self.member)
