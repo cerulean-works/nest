@@ -134,8 +134,10 @@ reservation is released only on proof.
    activate it. Activation is **fail-closed** and needs independent evidence
    (see [Independent identity evidence](#independent-identity-evidence)):
    the reported UNIX user and UID must match a `verified` binding for the agent's
-   principal on that Platform, and the first accounting check must pass. Until
-   then the agent may hold a session but receives no command. Approval binds
+   principal on that Platform, and independent proof that the enrolled key runs as
+   that UID must exist. Until then the agent is `pending_activation`: it may hold
+   a restricted session that carries only `Probe` (see
+   [Command authorization](#command-authorization)). Approval binds
    `agent_id → platform_id` (UUID) and pins the binding ID and version. A token
    alone never activates an agent, so a stolen token yields at most a pending row
    an admin rejects.
@@ -177,36 +179,64 @@ applies to both kinds of agent, so user agents never get weaker proof:
   independent site or operator attestation with an evidence reference, as for
   Users today. For a user agent it is the User's own verified binding. A `claimed`
   binding, a typed name or the agent's `whoami` never counts.
-- **Accounting check.** After approval the Controller asks the agent to run a
-  trivial, zero-resource probe job tagged with a Controller nonce. Activation needs
-  the job's owner in Slurm accounting to equal the bound UNIX user and UID. Where
-  the site offers accounting that does not pass through the agent (an operator
-  export or API), the check uses it; otherwise the agent's `sacct` output is
-  recorded as `agent_reported` evidence, with lower confidence shown in the Console
-  ([open question 13](#7-open-questions)). Later attempts compare the job owner in
-  their accounting with the pinned binding in the same way; a mismatch suspends
-  the agent and is audited.
-- **Fail closed.** No verified binding, a mismatch, or a binding that is revoked
-  or replaced, leaves the agent inactive or suspends it. Nothing falls back to
-  another identity.
+- **Proof that the enrolled key runs as that UID.** A verified binding says which
+  account the agent should be, not that the enrolled key runs as it. Activation
+  needs one of these, none of which passes through the agent's own reports:
+
+  | Evidence | How | Available |
+  | --- | --- | --- |
+  | `site_accounting` | The Controller asks the agent to submit a zero-resource probe job tagged with a Controller nonce (no user code). The job's owner and UID are then read from Slurm accounting the site provides **outside the agent** (an operator export or API). | Where the site offers it ([open question 13](#7-open-questions)) |
+  | `controller_ssh_challenge` | During migration only: the Controller writes a nonce to a `0600` file owned by the bound UID over its existing Mode A SSH channel; the agent must return it signed with its enrolled key. Only a process running as that UID (or root) can read it. | Platforms still on Mode A ([Migration](#5-migration-from-mode-a)) |
+
+  The agent's own `sacct` output is recorded as `agent_reported` and is **never**
+  activation evidence. Without independent evidence the agent stays
+  `pending_activation`; it is not used. Any other evidence kind (for example an
+  operator's attestation of the key fingerprint) needs a maintainer-approved change
+  to Design Doc §7 ([open question 14](#7-open-questions)). After activation, every
+  attempt's job owner in accounting is compared with the pinned binding (from the
+  independent source where there is one); a mismatch suspends the agent and is
+  audited.
+- **Fail closed.** No verified binding, no independent evidence, a mismatch, or a
+  binding that is revoked or replaced, leaves the agent inactive or suspends it.
+  Nothing falls back to another identity.
 
 ### Command authorization
 
-Each command is authorized when the Controller dispatches it, and again on the
-agent:
+Commands come in two classes, and the session says which ones the agent may
+receive:
 
-- **Controller, at dispatch, in the attempt's transaction:** agent active and not
-  stopped or suspended; Platform active; the attempt is pinned to this agent and
-  Platform; the attempt's authority, policy versions and binding version are still
-  current (as admission rechecks them today). Each dispatch is audited as
-  `agent.command`.
+| Class | Commands | Needs |
+| --- | --- | --- |
+| **Work** | `EnsureBundle`, `PrepareEnvironment`, `StageAttempt`, `Submit`, `Cancel`, `Reconcile`, `Sweep` | Registration `active` (activation passed), desired `running`, admission `enabled` (except `Cancel` and `Reconcile`, allowed while paused), Platform active. Attempt-scoped ones also need the attempt pinned to this agent and Platform, with its authority, policy and binding versions still current, rechecked in the attempt's transaction as admission does today. |
+| **Control** | `Probe`, `Quiesce`, `Stop`, `Pause`, `Resume` | Only the command the agent's state calls for (table below), never work. |
+
+| Agent state | Session mode | Commands it may receive |
+| --- | --- | --- |
+| `pending_activation` | restricted | `Probe` only (fixed probe job, no user code, no attempt) |
+| `active`, running | full | Work and `Pause`, `Stop`, `Quiesce` |
+| `active`, paused | full | `Cancel`, `Reconcile`, `Resume`, `Stop`, `Quiesce` |
+| `stop_pending` | restricted | `Stop` only |
+| `quiesce_pending` (flip-back) | restricted | `Quiesce` only |
+| `suspended` | restricted | `Quiesce`, `Stop` |
+| `revoked` | none | No session at all |
+
+- **Session grant.** At each session start or renewal the Controller sends a
+  **grant** signed with its grant key, whose public half the agent pinned at
+  enrolment: `agent_id`, generation, session mode, the allowed command kinds and an
+  absolute expiry. The agent keeps only the latest grant and refuses any command
+  outside it, so a Controller bug or a stale message cannot turn a restricted
+  session into a full one.
 - **Command envelope:** command ID, kind, audience (`agent_id`, Platform UUID,
-  Controller deployment ID), attempt, session generation and a time-to-live of at
-  most 2 minutes counted from when the agent receives it.
-- **Agent:** refuses a command whose audience or generation is not its own, whose
-  time-to-live has passed, that names an attempt it has no record of (other than
-  `StageAttempt`, which creates the record), or whose command ID is already in its journal (replay). Every
-  refusal is reported and audited.
+  Controller deployment ID), attempt (if any), generation, grant ID, and an
+  **absolute** `not_after` in Controller time, at most 2 minutes after dispatch.
+  The agent measures its clock offset at session start and refuses every command
+  while the offset exceeds 5 seconds.
+- **Agent checks**, before any side effect and again immediately before the
+  `sbatch`, `scancel` or delete call: audience and generation are its own, the
+  kind is in the current grant, `not_after` has not passed, the attempt is known
+  (other than for `StageAttempt`, which creates it), and the command ID is not
+  already journalled (replay). Every refusal is reported and audited. Each dispatch
+  is audited as `agent.command`.
 
 ### Relation to Mode B and delegated execution (D13)
 
@@ -337,7 +367,7 @@ platform admins for a platform agent (browser session), the User for a user agen
 
   | Dimension | Values | Source |
   | --- | --- | --- |
-  | Registration | `pending_approval`, `active`, `suspended`, `revoked` | Controller (authorization) |
+  | Registration | `pending_approval`, `pending_activation`, `active`, `suspended`, `revoked` | Controller (authorization) |
   | Desired lifecycle | `running` or `stopped`; admission `enabled` or `paused` | Owner |
   | Connectivity | `online` or `offline`, last heartbeat | Session |
   | Observed service | `running`, `stop_pending`, `stop_acknowledged`, `stopped_verified` (only if independently observable), `unknown` | Agent reports |
@@ -661,7 +691,8 @@ Per Platform, Main first, then Release:
 1. **Import** the env Platform into the database (Phase 3). Nothing else changes.
 2. **Enrol a platform agent** on a login node under the **same UNIX account** Mode
    A uses, so the work directory, environments, bundles and running attempts stay
-   readable. Approve it.
+   readable. Approve it; the Controller activates it with the
+   `controller_ssh_challenge` over the existing Mode A channel.
 3. **Switch** the Platform's transport to `agent` (a new config version, audited).
    New attempts go through the agent. Attempts pin their transport, so Mode A
    attempts already in flight stay on SSH until they finish.
@@ -684,32 +715,50 @@ audited flip-back below.
   `Sweep` an agent already received. So flip-back waits for proof of quiescence
   before SSH may act:
   1. **Fence** (one audited transaction, `platform.transport.flip_back_started`):
-     stop dispatch to the Platform's agents, write a config version with transport
-     `ssh` for **new** attempts, close the sessions, and send each online agent a
-     `Quiesce` command.
-  2. **Wait for quiescence**, per agent, by whichever comes first:
-     - the agent acknowledges `Quiesce` with its journal: every command it
-       received, and whether each finished; or
-     - the **quiescence deadline** passes: the command time-to-live (2 minutes from
-       receipt) plus the agent's maximum command run time (bounded, e.g. the
-       `sbatch` timeout). Commands arrive only on a live session, which the fence
-       closed, so after this deadline no received command can still start or be
-       running. This covers an offline agent.
-  3. **Re-pin** (one audited transaction, `platform.transport.flipped_back`): live
-     `agent` attempts of that agent move to `ssh`, recording the old transport and
-     agent. An attempt whose last command has no acknowledged outcome (for example
-     a `Submit` sent but not answered) becomes `unknown`, reservation kept, and is
-     settled only by SSH `Reconcile` by comment; no cancel or other SSH operation
-     runs on it until then. Until step 3 no SSH operation runs on any of the
-     agent's attempts.
+     stop dispatch of work to the Platform's agents, write a config version with
+     transport `ssh` for **new** attempts, and set each agent to
+     `quiesce_pending`. An online agent receives `Quiesce` on its **current**
+     session before anything is closed. An offline agent receives it on its next
+     reconnect, whose session is restricted to `Quiesce`.
+  2. **Quiesce.** The agent writes a local fence record for its generation, so it
+     starts no further command even if an old message arrives later. It waits for
+     every in-flight operation and child process (`sbatch`, `scancel`, deletes,
+     uploads) to exit, and acknowledges with its journal: every command received,
+     its outcome, and confirmation that nothing is running.
+  3. **Re-pin**, per attempt (audited `platform.transport.flipped_back`), only on
+     proof:
+     - An attempt with **no outstanding command** (every command dispatched for it
+       has an acknowledged outcome) moves to `ssh` at once. The agent acts on
+       Slurm only through commands, so nothing can still change it.
+     - An attempt with an **outstanding command** (dispatched, outcome not
+       acknowledged) moves to `ssh` only after the `Quiesce` acknowledgement, or
+       once SSH `Reconcile` finds its job in a final Slurm state. "Not found" in
+       `sacct` is not proof. Until then it stays `unknown` with its reservation
+       kept, and SSH only reads (status and logs): no `sbatch`, `scancel` or
+       sweep on it.
+     - An outstanding `PrepareEnvironment` or `EnsureBundle` blocks SSH from
+       building that lock or installing that bundle until the same proof.
+
+  Time is not proof. The absolute `not_after` and the agent's check before each
+  side effect narrow the window, but a frozen process, a buffered message or a
+  Slurm call already sent can outlive any deadline. So only an acknowledgement or
+  Slurm evidence releases an attempt. If an agent never returns, its outstanding
+  attempts stay `unknown` until reconciled (by SSH evidence or `nest-db execution
+  reconcile`).
 
   Because the agent ran as Mode A's account in the same work directory and tagged
   jobs with the same `--comment`, the Controller then operates those attempts over
   SSH, and logs fall back to cluster reads (archived segments stay readable).
-  There is one writer per attempt at every point. A `Sweep` that ran during the
-  window only removed scratch with a verified archive copy, so reads fall back to
-  the archive. An agent that reconnects later is refused for the Platform until an
+  There is one writer per attempt at every point. A late `Sweep` only removes
+  scratch with a verified archive copy, so reads fall back to the archive. An
+  agent that reconnects later gets only the restricted `Quiesce` session until an
   admin resumes it.
+- **Acceptance (Phase 4 and 5)** includes tests for: flip-back with the agent
+  online, offline, and reconnecting later; a command delivered just before the
+  fence; a buffered or delayed command arriving after `not_after`; an agent process
+  frozen between its check and `sbatch` and resumed late; a `Submit` whose side
+  effect is ambiguous; and SSH refusing write operations on an attempt with an
+  outstanding command.
 - **Controller rollback.** An older Controller predates `transport` and the new
   `status` and cannot refuse them by itself. A **forward guard** therefore ships
   in a release *before* Phase 3: a `controller_requirements` table listing
@@ -741,7 +790,7 @@ audited flip-back below.
 | --- | --- | --- |
 | **Agent host or account compromised** | Attacker holds the agent key and acts as that UNIX account: can forge state, accounting and logs for every attempt on that Platform, and run anything as the account. Comparable to today's Mode A key theft, scoped to one Platform. | Key is per agent, per Platform, never reusable elsewhere. Rotation needs admin approval. New-source sessions are alerted on. Revoke in the Console; generation fencing ends live sessions. Every result and log segment records the agent that wrote it. |
 | **Job impersonates the agent** (platform agent: jobs and agent share one UNIX account) | A user's job reads the agent key, connects from anywhere, fences out the real agent and forges transitions, accounting and logs for *other users'* attempts (settling them, releasing reservations early). Mode A never put a Controller credential where jobs could read it. | Key and journal on login-node-local storage that compute nodes do not mount, host-pinned. Sessions from new sources alerted and audited. Transitions must be monotonic and name the attempt's recorded job ID. **Residual risk:** a job running as the same account can usually log in to the login node and read the key anyway. Platform agents are therefore limited to the trusted cohort, like Mode A, where a job can already cancel or read other users' work as the shared account. User agents (Phase 7) remove the shared account. |
-| **Enrolment token theft or replay** | Attacker enrols their own agent. | Single use, 15-minute TTL, bound to one Platform, stored as a hash, never logged or shown again. Enrolment lands in `pending_approval`; activation also needs a verified binding and the accounting check, so a stolen token cannot activate an agent under another identity. Replay of a burned token is refused and audited. |
+| **Enrolment token theft or replay** | Attacker enrols their own agent. | Single use, 15-minute TTL, bound to one Platform, stored as a hash, never logged or shown again. Enrolment lands in `pending_approval`; activation also needs a verified binding and independent proof that the key runs as that UID, so a stolen token cannot activate an agent under another identity. Replay of a burned token is refused and audited. |
 | **Malicious cluster user** (another account on the same login node) | Reads or tampers with the agent's files or job files. | Agent state and work directory `0700`/`0600`, `UMask=0077`. Symlinks refused; paths derived from IDs. Integrity of staged inputs and results checked by sha256. Multi-user isolation of job payloads is the site's UNIX and Slurm boundary, as today. |
 | **Malicious Nest user** | Uses their job to reach other runs or the agent. | Their code runs as the Platform account in Mode A today; that trust boundary is unchanged for platform agents (trusted cohort only), plus the impersonation risk above. User agents (Phase 7) move each user to their own UNIX identity. The agent listens on no port. |
 | **Controller compromise** | **Full code execution as every connected agent's account**, the same blast radius as Mode A. The typed command set is not a boundary here: the Controller supplies `input.pkl` (a pickle), the source archive and the job spec, each of which runs code on compute nodes, and that code can read the agent's key. | Honest scope: no shell command, path or network proxy through the agent, but not a sandbox. Two bounds are kept: the agent verifies worker bundles against digests pinned in its installed package or fetched from the release host, never from the Controller; and an optional operator-owned local policy file on the login node (allowed Slurm accounts, partitions and profiles) is checked on every `Submit`, so a Controller cannot widen them. Controller has no HPC SSH key once Mode A is retired. |
@@ -789,3 +838,7 @@ For the maintainer:
 13. **Independent accounting.** Can the site provide Slurm accounting that does not
     pass through the agent (an operator export or API), so the job-owner check is
     independent evidence rather than `agent_reported`?
+14. **Other activation evidence.** Where neither independent accounting nor a Mode
+    A challenge exists (a new Console Platform), should Design Doc §7 accept an
+    operator's attestation of the agent's key fingerprint and UID, or must such
+    Platforms wait for independent accounting?
