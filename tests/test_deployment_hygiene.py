@@ -174,6 +174,7 @@ class SharedControllerImageTests(unittest.TestCase):
                 found[name] = (image.group(1), "\n".join(x for x in lines if x))
         return found
 
+    @unittest.skipUnless((ROOT / "compose.dokploy.yaml").exists(), "needs the Compose files")
     def test_every_service_on_the_controller_image_builds_it_the_same_way(self):
         for name in ("compose.yaml", "compose-nop.yaml", "compose.dokploy.yaml"):
             with self.subTest(file=name):
