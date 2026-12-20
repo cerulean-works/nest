@@ -63,6 +63,13 @@ Controller run from a source checkout can set `NEST_BUILD_REVISION` itself; in t
 image, the recorded commit wins over the environment, so a stale setting cannot
 pin another commit.
 
+When that commit is exactly a release tag (`v*`), the image also records the tag
+(`/opt/nest/RELEASE_TAG`, read from the checkout's tag refs by
+`docker/build-tag.sh`, or from `--build-arg NEST_BUILD_TAG=<tag>`), and the
+entrypoint sets `NEST_BUILD_TAG`. The Console then defaults its install ref to it
+unless `NEST_CONSOLE_INSTALL_REF` or `install_ref` is set. Untagged builds record
+nothing and keep `main`.
+
 The Controller listens on the configured network address.
 
 The same settings can instead live in a configuration file, `/etc/nest/nest.toml`

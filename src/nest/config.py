@@ -1511,7 +1511,8 @@ class ConsoleConnectConfig:
             the SDK.
         install_ref (`str`): `NEST_CONSOLE_INSTALL_REF`, the Git ref of the install
             command the panel shows: `main` (the default, for a Main deployment) or a
-            release tag such as `v0.1.0a5` (for a Release deployment).
+            release tag such as `v0.1.0a5` (for a Release deployment). Unset, it is the
+            release tag the image was built from (`NEST_BUILD_TAG`, #424), if any.
         build_revision (`str | None`): `NEST_BUILD_REVISION`, the full commit the
             Controller image was built from (set by the image build, not by the
             operator), or `None` when the build did not record it. With
@@ -3950,7 +3951,13 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
             "NEST_CONSOLE_HOSTED_PROFILE=pilot offers the Cerulean-hosted profile, which "
             f"sends only the session of {HOSTED_AUTH_URL}; this Nest signs in at {origin}"
         )
-    install_ref = reader.get("NEST_CONSOLE_INSTALL_REF") or "main"
+    install_ref = reader.get("NEST_CONSOLE_INSTALL_REF")
+    if not install_ref:
+        # #424: the image's own release tag is the default; an invalid record is
+        # ignored (the setting and the file still win and are still validated).
+        build_tag = reader.get("NEST_BUILD_TAG") or ""
+        valid = build_tag != "main" and _INSTALL_REF.fullmatch(build_tag)
+        install_ref = build_tag if valid else "main"
     if not _INSTALL_REF.fullmatch(install_ref):
         reader.fail(
             "NEST_CONSOLE_INSTALL_REF must be main or a release tag such as v0.1.0a5; "

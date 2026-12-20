@@ -163,6 +163,12 @@
   `@main`, and the page names that commit. Only when the image recorded none
   does it fall back to `@main`, and it now says so. `GET /api/connect` adds
   `install_ref` (`tag`, `revision` or `main`) and `build_revision`.
+- **The Release Console defaults its install ref to the image's release tag
+  (#424).** An image built from a commit that is exactly a `v*` tag records that
+  tag (`/opt/nest/RELEASE_TAG`, exported as `NEST_BUILD_TAG`), and the *Connect*
+  page installs it when `NEST_CONSOLE_INSTALL_REF` and `install_ref` are unset, so
+  pinning the tag by hand before a Release deploy is optional. Untagged builds keep
+  `main`; the file and the environment still win.
 - **A Project's Owners and Admins set how many sessions a CI service principal
   holds at once** (`max_active_sessions`) on the *CI access* page, or with
   `POST /api/projects/<id>/ci-access/principals/<id>/limits`, up to the new

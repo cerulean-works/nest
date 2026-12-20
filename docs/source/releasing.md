@@ -307,9 +307,12 @@ For `v0.1.0a5`, the tag waits for all of these:
   `examples/hosted_remote.py` no longer offers `@main` to Release users;
 - the Console's install command (`nest.auth.console.INSTALL_COMMAND`, served by
   `GET /api/connect`) pins the `v0.1.0a5` tag on the Release deployment and
-  `@main` on the Main deployment. The deployment setting `NEST_CONSOLE_INSTALL_REF`
-  (default `main`) provides this; the operator records the running value of
-  each deployment read-only. It accepts only `main` or a tag, so before the tag
+  `@main` on the Main deployment. An image built from the tagged commit
+  defaults to its own tag (`NEST_BUILD_TAG`, #424), so setting
+  `NEST_CONSOLE_INSTALL_REF` by hand before the Release deploy is optional; an
+  explicit `NEST_CONSOLE_INSTALL_REF` or `install_ref` still overrides it (for
+  example to pre-tag a candidate), and an untagged build keeps `main`. The operator
+  records the running value of each deployment read-only. It accepts only `main` or a tag, so before the tag
   the Release Console cannot show the Early Access commit, and users follow the
   Quickstart;
 - Main and Release run as independent deployments on the shared host (#118),

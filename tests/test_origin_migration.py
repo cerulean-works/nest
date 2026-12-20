@@ -687,6 +687,33 @@ class ConsoleInstallRefTests(unittest.TestCase):
         self.assertEqual((payload["install_ref"], payload["build_revision"]), ("main", None))
         self.assertIn("nest@main'", str(payload["install"]))
 
+    def test_the_images_release_tag_is_the_default_install_ref(self):
+        # #424: a tagged image shows its tag with no setting; an untagged one `main`;
+        # an invalid record falls back to `main`; the file and env values win.
+        revision = "0123456789abcdef0123456789abcdef01234567"
+        for extra, ref, source in (
+            ({"NEST_BUILD_TAG": "v0.1.0b1"}, "v0.1.0b1", "tag"),
+            ({"NEST_BUILD_TAG": ""}, "main", "main"),
+            ({}, "main", "main"),
+            ({"NEST_BUILD_TAG": "$(id)"}, "main", "main"),
+            ({"NEST_BUILD_TAG": "dev"}, "main", "main"),
+            (
+                {"NEST_BUILD_TAG": "v0.1.0b1", "NEST_CONSOLE_INSTALL_REF": "v0.1.0b2"},
+                "v0.1.0b2",
+                "tag",
+            ),
+            ({"NEST_BUILD_TAG": "v0.1.0b1", "NEST_CONSOLE_INSTALL_REF": "main"}, "main", "main"),
+        ):
+            with self.subTest(extra=extra):
+                google = self.load(**extra)
+                assert google is not None
+                self.assertEqual(google.console.install_ref, ref)
+                payload = connect_payload(google.console, "https://nest.example.com", None)
+                self.assertEqual(payload["install_ref"], source)
+        google = self.load(NEST_BUILD_TAG="v0.1.0b1", NEST_BUILD_REVISION=revision)
+        assert google is not None
+        self.assertEqual(google.console.install_pin, "v0.1.0b1")
+
     def test_anything_but_a_full_commit_is_refused_as_the_build_revision(self):
         for revision in ("0123456", "0123456789ABCDEF0123456789ABCDEF01234567", "main", "$(id)"):
             with (

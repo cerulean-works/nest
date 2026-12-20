@@ -157,6 +157,48 @@ class DeploymentHygieneTests(unittest.TestCase):
         )
 
 
+class BuildTagTests(unittest.TestCase):
+    """`docker/build-tag.sh`: the release tag the Controller image records (#424)."""
+
+    COMMIT = "0123456789abcdef0123456789abcdef01234567"
+    OTHER = "f" * 40
+
+    def tag(self, context: Path, revision: str = COMMIT, given: str = "") -> str:
+        return subprocess.run(
+            ["sh", str(ROOT / "docker" / "build-tag.sh"), revision, given, str(context)],
+            capture_output=True,
+            check=True,
+            text=True,
+        ).stdout
+
+    def test_a_lightweight_or_packed_tag_on_the_commit_is_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            git = Path(tmp) / ".git"
+            (git / "refs" / "tags").mkdir(parents=True)
+            self.assertEqual(self.tag(Path(tmp)), "")  # Untagged.
+            (git / "refs" / "tags" / "v0.1.0a1").write_text(f"{self.OTHER}\n")
+            self.assertEqual(self.tag(Path(tmp)), "")  # A tag on another commit.
+            (git / "refs" / "tags" / "v0.1.0b1").write_text(f"{self.COMMIT}\n")
+            self.assertEqual(self.tag(Path(tmp)), "v0.1.0b1\n")
+            (git / "refs" / "tags" / "v0.1.0b1").unlink()
+            (git / "packed-refs").write_text(
+                "# pack-refs with: peeled fully-peeled sorted\n"
+                f"{self.OTHER} refs/heads/main\n"
+                f"{self.OTHER} refs/tags/v0.1.0a2\n^{self.COMMIT}\n"
+                f"{self.OTHER} refs/tags/v0.1.0b2\n^{self.OTHER}\n"
+            )
+            self.assertEqual(self.tag(Path(tmp)), "v0.1.0a2\n")
+
+    def test_the_build_argument_wins_and_only_a_release_tag_is_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.tag(Path(tmp)), "")  # No checkout.
+            self.assertEqual(self.tag(Path(tmp), given="v0.1.0b1"), "v0.1.0b1\n")
+            for bad in ("main", "v1", "v0.1.0b1;id", "$(id)", "0.1.0"):
+                with self.subTest(given=bad):
+                    self.assertEqual(self.tag(Path(tmp), given=bad), "")
+            self.assertEqual(self.tag(Path(tmp), revision="", given="v0.1.0"), "v0.1.0\n")
+
+
 class BuildRevisionTests(unittest.TestCase):
     """`docker/build-revision.sh`: the commit the Controller image records (#395)."""
 
