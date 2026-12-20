@@ -35,6 +35,8 @@ class Action(StrEnum):
     """List members and their roles."""
     MEMBER_ACTIVITY_READ = "member.activity.read"
     """See the date each member was last active (no sessions, identities or audit)."""
+    MEMBER_EMAIL_READ = "member.email.read"
+    """See each member's email address (browser only; Owner and Admin)."""
     MEMBER_INVITE = "member.invite"
     """Invite or add a member with a role (`Target.new_role`)."""
     INVITATION_MANAGE = "invitation.manage"
@@ -208,6 +210,7 @@ def decide(
     | See eligible Platforms and the default Platform | yes | yes | yes | yes |
     | Change settings, read audit history | yes | yes | no | no |
     | See the date each member was last active (browser only) | yes | yes | no | no |
+    | See each member's email address (browser only) | yes | yes | no | no |
     | Choose the default among eligible Platforms | yes | yes | no | no |
     | See the Project's usage limits and current use | yes | yes | yes | yes |
     | Set or clear the Project's usage limits | yes | yes | no | no |
@@ -250,6 +253,7 @@ def decide(
         Action.PROJECT_UPDATE,
         Action.PROJECT_AUDIT_READ,
         Action.MEMBER_ACTIVITY_READ,
+        Action.MEMBER_EMAIL_READ,
         Action.INVITATION_MANAGE,
         Action.PLATFORM_DEFAULT_SET,
         Action.LIMITS_UPDATE,

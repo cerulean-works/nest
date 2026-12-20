@@ -34,3 +34,18 @@ export function supportLabel(expires: string | null | undefined): string | null 
 export const SUPPORT_MAX_HOURS = 168;
 /** Support access's default length, in hours. */
 export const SUPPORT_DEFAULT_HOURS = 24;
+
+/** How a member is named in lists: the display name, else a placeholder. */
+export function memberName(m: { display_name: string | null }): string {
+	return m.display_name || 'Unnamed user';
+}
+
+/** Whether a member matches what was typed in the members search: name or email, any case. */
+export function matchesMember(
+	m: { display_name: string | null; email?: string | null },
+	query: string
+): boolean {
+	const needle = query.trim().toLowerCase();
+	if (!needle) return true;
+	return [m.display_name ?? '', m.email ?? ''].some((v) => v.toLowerCase().includes(needle));
+}
