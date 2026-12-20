@@ -109,7 +109,7 @@ Project's limits is in the [privileged API](privileged-api), not the Console. Se
 setting a platform admin will later be able to change at run time (#428): the
 Console connection settings (`console.*`) and the deployment limits (`limits.*`).
 Each setting shows the value **in force** on this Controller and its source
-(`nest.toml`, `Environment`, or `Default`, shown as *Not set*), from the same code
+(`File (nest.toml)`, `Environment` or `Default`; a default shows as *Not set*), from the same code
 as `nest-controller config show`.
 
 Nothing imports a setting yet, so a section with a stored version (only a manual

@@ -13,7 +13,7 @@
 
 	const SOURCES: Record<string, string> = {
 		default: 'Default',
-		file: 'nest.toml',
+		file: 'File (nest.toml)',
 		env: 'Environment',
 		'env (overrides file)': 'Environment',
 		database: 'Database'
