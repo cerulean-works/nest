@@ -27,6 +27,12 @@ if [ -s /opt/nest/RELEASE_TAG ]; then
     NEST_BUILD_TAG=$(cat /opt/nest/RELEASE_TAG)
     export NEST_BUILD_TAG
 fi
+# The channel the image was built for (`main` or `release`), with the release tag
+# above the source of the Console's default install ref.
+if [ -s /opt/nest/CHANNEL ]; then
+    NEST_BUILD_CHANNEL=$(cat /opt/nest/CHANNEL)
+    export NEST_BUILD_CHANNEL
+fi
 
 if [ "$(id -u)" = 0 ]; then
     mkdir -p /home/nest/.ssh

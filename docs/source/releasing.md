@@ -307,14 +307,16 @@ For `v0.1.0a5`, the tag waits for all of these:
   `examples/hosted_remote.py` no longer offers `@main` to Release users;
 - the Console's install command (`nest.auth.console.INSTALL_COMMAND`, served by
   `GET /api/connect`) pins the `v0.1.0a5` tag on the Release deployment and
-  `@main` on the Main deployment. An image whose build checkout or
-  `--build-arg NEST_BUILD_TAG` is exactly the tagged commit records that tag as the
-  default (`NEST_BUILD_TAG`, #424). The Release deployment builds the head of
-  `release`, a merge commit that is never the tag's commit, so it records no tag:
-  **keep setting `NEST_CONSOLE_INSTALL_REF` on the Release deployment** (without it
-  the Console pins the build's commit, not the tag, and fails this gate). An
-  explicit `NEST_CONSOLE_INSTALL_REF` or `install_ref` always overrides the image's
-  tag, and an untagged build keeps `main`. The operator
+  `@main` on the Main deployment. The image derives its default (#424): the
+  release tag it was built from when the build checkout or `--build-arg
+  NEST_BUILD_TAG` is exactly that tag, else, when the Release deployment sets
+  `NEST_BUILD_CHANNEL=release` (once, in its environment; it never changes per
+  release), `v` plus the package version, since `release` only receives tagged trees.
+  A version that is not a final or pre-release (`.dev`, local, post) logs a warning
+  and keeps the build's commit instead. So after that one-time setting, setting
+  `NEST_CONSOLE_INSTALL_REF` per release is optional; an explicit
+  `NEST_CONSOLE_INSTALL_REF` or `install_ref` still overrides, and the Main
+  deployment and untagged builds keep `main`. The operator
   records the running value of each deployment read-only. It accepts only `main` or a tag, so before the tag
   the Release Console cannot show the Early Access commit, and users follow the
   Quickstart;

@@ -50,6 +50,7 @@ Profiles and job records in an externally managed PostgreSQL database (see
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -1512,7 +1513,8 @@ class ConsoleConnectConfig:
         install_ref (`str`): `NEST_CONSOLE_INSTALL_REF`, the Git ref of the install
             command the panel shows: `main` (the default, for a Main deployment) or a
             release tag such as `v0.1.0a5` (for a Release deployment). Unset, it is the
-            release tag the image was built from (`NEST_BUILD_TAG`, #424), if any.
+            release tag the image was built from (`NEST_BUILD_TAG`), else on the
+            `release` build channel `v` plus the package version (#424), else `main`.
         build_revision (`str | None`): `NEST_BUILD_REVISION`, the full commit the
             Controller image was built from (set by the image build, not by the
             operator), or `None` when the build did not record it. With
@@ -3953,11 +3955,9 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
         )
     install_ref = reader.get("NEST_CONSOLE_INSTALL_REF")
     if not install_ref:
-        # #424: the image's own release tag is the default; an invalid record is
-        # ignored (the setting and the file still win and are still validated).
-        build_tag = reader.get("NEST_BUILD_TAG") or ""
-        valid = build_tag != "main" and _INSTALL_REF.fullmatch(build_tag)
-        install_ref = build_tag if valid else "main"
+        install_ref = _image_install_ref(
+            reader.get("NEST_BUILD_TAG") or "", reader.get("NEST_BUILD_CHANNEL") or ""
+        )
     if not _INSTALL_REF.fullmatch(install_ref):
         reader.fail(
             "NEST_CONSOLE_INSTALL_REF must be main or a release tag such as v0.1.0a5; "
@@ -3978,6 +3978,30 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
         install_ref=install_ref,
         build_revision=build_revision,
     )
+
+
+def _image_install_ref(build_tag: str, channel: str) -> str:
+    """
+    The install ref an image defaults to when none is set (#424): the release tag it
+    was built from (`NEST_BUILD_TAG`), else, on the `release` channel
+    (`NEST_BUILD_CHANNEL`), `v` plus the package version. Anything else, including an
+    invalid record or a `.dev`/local/post version on the release channel (which
+    warns), is `main`, so the Console keeps the revision pin.
+    """
+    if build_tag != "main" and _INSTALL_REF.fullmatch(build_tag):
+        return build_tag
+    if channel == "release":
+        from . import __version__
+
+        ref = f"v{__version__}"
+        if ref != "vmain" and _INSTALL_REF.fullmatch(ref):
+            return ref
+        logging.getLogger(__name__).warning(
+            "NEST_BUILD_CHANNEL=release, but version %r is not a release; "
+            "the Console install command keeps the build's commit",
+            __version__,
+        )
+    return "main"
 
 
 _INSTALL_REF = re.compile(r"main|v\d{1,4}\.\d{1,4}\.\d{1,4}(?:(?:a|b|rc)\d{1,4})?")

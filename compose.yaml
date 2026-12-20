@@ -3,7 +3,13 @@ name: nest
 services:
   controller:
     image: ${NEST_CONTROLLER_IMAGE:-nest-controller:local}
-    build: .
+    build:
+      context: .
+      args:
+        # The channel this deployment builds for: `release` (set once in the Release
+        # deployment's environment) lets the Console default its install ref to this
+        # version's tag; anything else is `main` (#424).
+        NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}
     pull_policy: build
     init: true
     restart: unless-stopped

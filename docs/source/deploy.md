@@ -69,7 +69,11 @@ When that commit is exactly a release tag (`v*`), the image also records the tag
 entrypoint sets `NEST_BUILD_TAG`. The Console then defaults its install ref to it
 unless `NEST_CONSOLE_INSTALL_REF` or `install_ref` is set. Untagged builds record
 nothing and keep `main`. The same commit built before and after it is tagged
-therefore gives different images.
+therefore gives different images. With `NEST_BUILD_CHANNEL=release` (a Compose build
+argument, `main` by default; the Release deployment sets it once), the Console
+instead defaults to `v` plus the package version, which is the tag because the
+`release` branch only receives tagged trees; a `.dev`, local or post version logs a
+warning and keeps the commit pin.
 
 The Controller listens on the configured network address.
 

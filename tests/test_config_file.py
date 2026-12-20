@@ -90,7 +90,7 @@ class SchemaTests(FileTestCase):
         # `[[platforms]]` replaces these; the Tailscale key belongs to the sidecar.
         platforms = {"NEST_PLATFORMS", *config_file.REPLACED_BY_PLATFORMS}
         # The image build sets NEST_BUILD_REVISION and NEST_BUILD_TAG; an operator never configures it.
-        image = {"NEST_BUILD_REVISION", "NEST_BUILD_TAG"}
+        image = {"NEST_BUILD_REVISION", "NEST_BUILD_TAG", "NEST_BUILD_CHANNEL"}
         # The configuration file's own inline content is not a setting in it.
         image |= {config_file.CONFIG_TOML_ENV, config_file.CONFIG_FILE_ENV}
         outside = client | platforms | image | set(RESERVED_SETTINGS) | {"NEST_TAILSCALE_AUTHKEY"}

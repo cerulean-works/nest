@@ -163,14 +163,14 @@
   `@main`, and the page names that commit. Only when the image recorded none
   does it fall back to `@main`, and it now says so. `GET /api/connect` adds
   `install_ref` (`tag`, `revision` or `main`) and `build_revision`.
-- **The Release Console defaults its install ref to the image's release tag
-  (#424).** An image built from a commit that is exactly a `v*` tag records that
-  tag (`/opt/nest/RELEASE_TAG`, exported as `NEST_BUILD_TAG`), and the *Connect*
-  page installs it when `NEST_CONSOLE_INSTALL_REF` and `install_ref` are unset, for
-  builds from a tag checkout or `--build-arg NEST_BUILD_TAG`. The Release
-  deployment builds the `release` head, which is not the tagged commit, so it still
-  sets `NEST_CONSOLE_INSTALL_REF`. Untagged builds keep `main`; the file and the
-  environment still win.
+- **The Release Console derives its install ref (#424).** With
+  `NEST_BUILD_CHANNEL=release` (set once in the Release deployment's environment),
+  the *Connect* page installs `v` plus the package version when
+  `NEST_CONSOLE_INSTALL_REF` and `install_ref` are unset, so no per-release pin is
+  needed; a `.dev`, local or post version logs a warning and keeps the commit pin.
+  An image built from exactly a `v*` tag (checkout or `NEST_BUILD_TAG` build
+  argument) records that tag too. Main and untagged builds keep `main`; the file
+  and the environment still win.
 - **A Project's Owners and Admins set how many sessions a CI service principal
   holds at once** (`max_active_sessions`) on the *CI access* page, or with
   `POST /api/projects/<id>/ci-access/principals/<id>/limits`, up to the new

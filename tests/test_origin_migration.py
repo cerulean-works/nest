@@ -714,6 +714,31 @@ class ConsoleInstallRefTests(unittest.TestCase):
         assert google is not None
         self.assertEqual(google.console.install_pin, "v0.1.0b1")
 
+    def test_the_release_channel_derives_the_install_ref_from_the_version(self):
+        # #424: `release` + a release version -> `v<version>`; `main` -> `main`; a
+        # `.dev`/local/post version warns and keeps the revision pin; the tag record
+        # and an explicit ref still come first.
+        def ref(version, **extra):
+            with mock.patch("nest.__version__", version, create=True):
+                google = self.load(**extra)
+            assert google is not None
+            return google.console.install_ref
+
+        release = {"NEST_BUILD_CHANNEL": "release"}
+        self.assertEqual(ref("0.1.0b1", **release), "v0.1.0b1")
+        self.assertEqual(ref("0.1.0", **release), "v0.1.0")
+        self.assertEqual(ref("0.1.0rc2", **release), "v0.1.0rc2")
+        self.assertEqual(ref("0.1.0b1", NEST_BUILD_CHANNEL="main"), "main")
+        self.assertEqual(ref("0.1.0b1"), "main")
+        self.assertEqual(ref("0.1.0b1", NEST_BUILD_CHANNEL="staging"), "main")
+        self.assertEqual(ref("0.1.0b1", NEST_BUILD_TAG="v0.1.0a9", **release), "v0.1.0a9")
+        self.assertEqual(ref("0.1.0b1", NEST_CONSOLE_INSTALL_REF="v0.1.0a9", **release), "v0.1.0a9")
+        self.assertEqual(ref("0.1.0b1", NEST_CONSOLE_INSTALL_REF="main", **release), "main")
+        for bad in ("0.1.0b2.dev3", "0.1.0b1+local", "0.1.0.post1", "0+unknown", "1.0"):
+            with self.subTest(version=bad), self.assertLogs("nest.config", "WARNING") as logs:
+                self.assertEqual(ref(bad, **release), "main")
+            self.assertIn("not a release", logs.output[0])
+
     def test_anything_but_a_full_commit_is_refused_as_the_build_revision(self):
         for revision in ("0123456", "0123456789ABCDEF0123456789ABCDEF01234567", "main", "$(id)"):
             with (
