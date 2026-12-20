@@ -69,6 +69,8 @@ from .backends.slurm import (
     check_worker_shape,
     environment_id,
     new_execution_id,
+    operator_side_build_failure,
+    operator_side_build_message,
     submission_tag,
     worker_shape,
 )
@@ -110,6 +112,7 @@ from .detached import (
     observed_status,
     page_position,
     page_token,
+    withhold_operator_detail,
     withhold_output,
 )
 from .errors import (
@@ -270,7 +273,19 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
     context.set_trailing_metadata(tuple(metadata))
     details = str(exc)
     tail = exc.log_tail if isinstance(exc, SlurmJobError) else None
-    if tail:
+    if operator_side_build_failure(tail):
+        # The node and the Platform settings to change are the operator's (#427): they stay
+        # in this log and the Platform administrators' views of the execution.
+        logger.warning(
+            "Environment build failed for an operator-side reason execution_id=%s job_id=%s "
+            "error=%s log_tail=%r",
+            execution_id,
+            exc.job_id,
+            details,
+            tail,
+        )
+        details = operator_side_build_message(execution_id)
+    elif tail:
         # Only to this caller, whose call it was: the attempt records the message alone.
         details += f"\nLast lines of the environment build log:\n{strip_sgr(tail)}"
     context.abort(status or exc.status, _status_details(details))
@@ -2708,11 +2723,26 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         [`controller.ExecutionService._observed_status`] as `principal` may see it:
         its error message and a build's failure reason and `log_tail` are part of
         the run's output (#234, #338), withheld without `artifact.read_sensitive`.
+        A build that failed for an operator-side reason is shown as such to anyone
+        but a Platform administrator, without the node or settings its log names
+        ([`detached.withhold_operator_detail`], #427).
         """
         status = self._observed_status(context, record)
         if not self._reads_output(context, principal, record):
             withhold_output(status)
+        elif operator_side_build_failure(status.environment_build.log_tail) and not (
+            self._platform_admin(context, principal)
+        ):
+            withhold_operator_detail(status)
         return status
+
+    def _platform_admin(self, context, principal: Principal | ServiceCaller | None) -> bool:
+        """Whether `principal` is an active `platform_admin` now; a service principal is not."""
+        if not isinstance(principal, Principal):
+            return False
+        access = self.access
+        assert access is not None
+        return self._guarded(context, lambda: access.is_platform_admin(principal))
 
     def _reads_output(
         self, context, principal: Principal | ServiceCaller | None, record: dict

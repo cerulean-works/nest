@@ -52,7 +52,12 @@ from typing import TYPE_CHECKING, Any
 
 from ._logging import get_logger
 from .admission import REMOTE_APPLICATION_ERROR
-from .backends.slurm import FINAL_JOB_STATES, parse_exit_code
+from .backends.slurm import (
+    FINAL_JOB_STATES,
+    operator_side_build_failure,
+    operator_side_build_message,
+    parse_exit_code,
+)
 from .db.accounting import AccountingQueue, AttemptAccounting
 from .db.executions import (
     ADMISSION_ABANDONED,
@@ -168,6 +173,30 @@ def withhold_output(status: execution_pb2.ExecutionStatus) -> execution_pb2.Exec
     if status.HasField("environment_build"):
         status.environment_build.ClearField("failure_reason")
         status.environment_build.ClearField("log_tail")
+    return status
+
+
+def withhold_operator_detail(
+    status: execution_pb2.ExecutionStatus,
+) -> execution_pb2.ExecutionStatus:
+    """
+    For a caller who is not a Platform administrator (#427): when the attempt's
+    environment build failed for an operator-side reason
+    ([`backends.slurm.operator_side_build_failure`]), its `log_tail`, which names the
+    node and the Platform settings to change, is cleared, and its `failure_reason` and
+    the status's `error_message` become [`backends.slurm.operator_side_build_message`].
+    Anything else, including a failing `uv sync`, is left as it is.
+    """
+    if not status.HasField("environment_build"):
+        return status
+    build = status.environment_build
+    if build.state != "failed" or not operator_side_build_failure(build.log_tail):
+        return status
+    message = operator_side_build_message(status.execution_id)
+    build.ClearField("log_tail")
+    build.failure_reason = message
+    if status.error_message:
+        status.error_message = message
     return status
 
 

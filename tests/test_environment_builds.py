@@ -6,11 +6,15 @@ a fresh build, a cache hit, a build that Slurm fails, a build seen running, the
 migration's transition rules, and who may read the build log.
 """
 
+import json
+import shutil
+import socket
 import time
 import uuid
 from typing import Any
 from unittest import mock
 
+import grpc
 import psycopg
 from test_console_executions import _ConsoleExecutionsBase, _ExecutionsBrowserBase
 from test_detached import payload
@@ -19,7 +23,11 @@ from test_registry_admission import browser
 from nest import _logging
 from nest.auth.executions_api import ExecutionConsole
 from nest.authz import AccessDeniedError, Principal
+from nest.backends.slurm import operator_side_build_message
+from nest.client import _controller_error
 from nest.db import ExecutionRegistry
+from nest.errors import SlurmJobError
+from nest.execution import ExecutionStatus
 from nest.proto import execution_pb2
 
 PYPROJECT = b'[project]\nname = "demo"\nversion = "0"\nrequires-python = ">=3.10"\n'
@@ -187,6 +195,79 @@ class BuildStepTests(_BuildBase):
                     self.get(execution_id, self.token(user)).environment_build.failure_reason,
                     reason or "",
                 )
+
+    def test_an_operator_side_failure_is_withheld_from_members_only(self):
+        # #427: a node without apptainer. Its log names the node and the Platform
+        # settings; a member sees an operator-side failure with the execution ID.
+        if shutil.which("apptainer"):
+            self.skipTest("a real apptainer is on PATH")
+        (self.hpc.bin / "apptainer").unlink()
+        host = socket.gethostname()
+        execution_id = self.submit_env(self.member)
+        self.finish(execution_id)
+        message = operator_side_build_message(execution_id)
+        # Stored as it was: the operator's detail is redacted only when answered.
+        [row] = self.wait_for_state(execution_id, "failed")
+        self.assertIn(f"apptainer not found on {host}", row["log_tail"])
+        self.assertIn("NEST_SLURM_ENV_BUILD_APPTAINER", row["log_tail"])
+
+        def hidden(text):
+            self.assertNotIn(host, text or "")
+            self.assertNotIn("NEST_", text or "")
+            self.assertNotIn("ENV_BUILD", text or "")
+
+        for user in (self.member, self.owner):
+            with self.subTest(user=user, via="GetExecution"):
+                status = self.get(execution_id, self.token(user))
+                self.assertEqual(status.state, "FAILED")
+                self.assertEqual(status.error_message, message)
+                self.assertEqual(status.environment_build.failure_reason, message)
+                self.assertEqual(status.environment_build.log_tail, "")
+                self.assertIn(execution_id, status.error_message)
+                hidden(str(status))
+                # The SDK's status() is the same answer.
+                sdk = ExecutionStatus.from_proto(status)
+                self.assertEqual((sdk.error_message, sdk.build_log_tail), (message, None))
+            with self.subTest(user=user, via="Console"):
+                detail = self.ok("GET", self.path(execution_id), user)
+                [attempt] = detail["attempts"]
+                self.assertEqual(detail["execution"]["error_message"], message)
+                self.assertEqual(attempt["error_message"], message)
+                step = attempt["environment_build"]
+                self.assertEqual((step["state"], step["log_tail"]), ("failed", None))
+                self.assertEqual(step["failure_reason"], message)
+                self.assertEqual(step["slurm_job_id"], row["slurm_job_id"])
+                hidden(json.dumps(detail))
+
+        # A Platform administrator still sees the node, the settings and the job.
+        self.identities.grant_platform_role(self.owner, operator="tests", reason="#427")
+        status = self.get(execution_id, self.token(self.owner))
+        self.assertIn(f"apptainer not found on {host}", status.environment_build.log_tail)
+        self.assertIn("NEST_SLURM_ENV_BUILD_APPTAINER", status.environment_build.log_tail)
+        self.assertIn(f"Environment build {row['slurm_job_id']} failed", status.error_message)
+        [attempt] = self.ok("GET", self.path(execution_id), self.owner)["attempts"]
+        self.assertIn(host, attempt["environment_build"]["log_tail"])
+        self.assertIn(
+            f"Environment build {row['slurm_job_id']}",
+            attempt["environment_build"]["failure_reason"],
+        )
+
+        # A synchronous call: the error and the SDK exception carry only the message.
+        request = execution_pb2.ExecuteRequest(payload=payload())
+        request.environment.CopyFrom(
+            execution_pb2.EnvironmentFiles(pyproject_toml=PYPROJECT, uv_lock=LOCK)
+        )
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.stub.Execute(request, timeout=60, metadata=self.metadata(self.token(self.member)))
+        call = caught.exception
+        assert isinstance(call, grpc.Call)
+        trailing = dict(call.trailing_metadata() or ())
+        sync_id = trailing["nest-execution-id"]
+        self.assertEqual(call.details(), operator_side_build_message(sync_id))
+        exc = _controller_error(call, "nest.example:443", 60.0)
+        self.assertIsInstance(exc, SlurmJobError)
+        self.assertIn(sync_id, str(exc))
+        hidden(str(exc))
 
     def test_a_build_seen_running_records_when_it_started(self):
         self.hpc.hold_jobs("RUNNING")

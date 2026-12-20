@@ -754,6 +754,47 @@ _APPTAINER_MISSING = re.compile(
     r"^error: apptainer not found on ([A-Za-z0-9][A-Za-z0-9._-]{0,252}) \(looked for ", re.MULTILINE
 )
 
+_OPERATOR_SIDE_BUILD_FAILURE = re.compile(
+    r"^(?:error: apptainer not found on "
+    r"|error: uv\.lock pins Git dependencies, but .* has no git executable\."
+    r"|Nest work directory (?:must be an absolute path|does not exist): "
+    r"|Invalid environment ID$)",
+    re.MULTILINE,
+)
+"""The lines `environment-smoke.sbatch` prints when a build fails before `uv sync` for a
+reason only the operator can fix: the node, the image or the deployment's settings."""
+
+_USER_SIDE_BUILD_FAILURE = re.compile(r"^error: uv sync failed with exit status ", re.MULTILINE)
+
+
+def operator_side_build_failure(log_tail: str | None) -> bool:
+    """
+    Whether a failed environment build's log excerpt shows a failure only the operator
+    can fix (#427), such as `apptainer` missing on the node the build ran on. Such an
+    excerpt names the node and the Platform settings to change, so a Project member is
+    shown [`backends.slurm.operator_side_build_message`] instead. A failing `uv sync`
+    is the caller's own lockfile or dependencies, even if its output mimics such a line.
+    """
+    if not log_tail:
+        return False
+    return bool(_OPERATOR_SIDE_BUILD_FAILURE.search(log_tail)) and not (
+        _USER_SIDE_BUILD_FAILURE.search(log_tail)
+    )
+
+
+def operator_side_build_message(execution_id: str | None) -> str:
+    """What a Project member is told about an operator-side environment build failure."""
+    if not execution_id:
+        return (
+            "The environment build failed for an operator-side reason. "
+            "Contact the Nest operator of this deployment."
+        )
+    return (
+        "The environment build failed for an operator-side reason "
+        f"(execution {execution_id}). Contact the Nest operator of this deployment "
+        "and give them the execution ID."
+    )
+
 
 def environment_build_allocation(
     policy: JobShapePolicy, gpu: int = 0, cpu: int = 0, partition: str | None = None

@@ -287,7 +287,12 @@ neither the login node's shell profile nor a `module load` done there. On a site
 where `apptainer` is on `PATH` only after one of those, or where some nodes of
 the build's partition lack it, a build fails with
 `apptainer not found on <node> (looked for 'apptainer')` before `uv sync` runs.
-The call's error is the build's failure, and its build log shows that line.
+The build log shows that line and the settings below to Platform administrators
+(the Console's run page and `GetExecution`) and in the Controller log. A Project
+member is told only that the environment build failed for an operator-side reason,
+with the execution ID to send to the operator: never the node or the settings. A
+missing `git` in the runtime image is reported the same way; a failing `uv sync`
+still shows the caller its own output.
 
 Fix it with one of these Platform settings (see
 [Environment build](configuration#environment-build)):

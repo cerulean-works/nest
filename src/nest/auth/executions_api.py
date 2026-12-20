@@ -100,7 +100,11 @@ from ..authz import (
     session_allows,
 )
 from ..authz.service import is_platform_admin
-from ..backends.slurm import SlurmBackend
+from ..backends.slurm import (
+    SlurmBackend,
+    operator_side_build_failure,
+    operator_side_build_message,
+)
 from ..db._transaction import transaction
 from ..db.accounting import AccountingQueue, AttemptAccounting
 from ..db.executions import Attempt, EnvironmentBuild, Execution, ListingTimeoutError
@@ -114,6 +118,7 @@ from ..detached import (
     page_position,
     page_token,
     preparation_stage,
+    withhold_operator_detail,
 )
 from ..errors import DatabaseUnavailableError, InfrastructureError
 from ..outcome import MAX_RANK, separates_output
@@ -388,11 +393,15 @@ class ExecutionConsole:
         # What the page offers. Each route decides again, from the role read then.
         read_output = bool(decide(who, role, Action.ARTIFACT_READ_SENSITIVE, target))
         # Offered, not granted: the worker log route checks the role again.
-        read_worker_log = read_output and self._platform_admin(who)
+        operator = read_output and self._platform_admin(who)
+        read_worker_log = operator
+        if read_output and not operator:
+            # An operator-side build failure's node and settings are not the member's (#427).
+            withhold_operator_detail(status)
         cancel = bool(decide(who, role, Action.RUN_CANCEL, target)) and not status.terminal
         # The build log is for platform administrators only (#288); members see
         # the build's state and failure reason.
-        build_log = read_output and execution.kind == "execution" and self._platform_admin(who)
+        build_log = operator and execution.kind == "execution"
         owners = bool(session_allows(who, Action.MEMBER_LIST))
         name = self._owner_name(execution) if owners else None
         services = (
@@ -443,6 +452,7 @@ class ExecutionConsole:
                     accounting.get(a.attempt_number),
                     builds.get(a.id),
                     output=read_output,
+                    operator=operator,
                 )
                 for a in attempts
             ],
@@ -929,8 +939,19 @@ def _attempt(
     build: EnvironmentBuild | None = None,
     *,
     output: bool = False,
+    operator: bool = False,
 ) -> dict[str, object]:
     status = execution_status(execution, attempt, "recorded")
+    # A build that failed for an operator-side reason is shown to a member as such, without
+    # the node and Platform settings its log names; a Platform administrator sees it all (#427).
+    hidden = (
+        output
+        and not operator
+        and build is not None
+        and build.state == "failed"
+        and operator_side_build_failure(build.log_tail)
+    )
+    message = operator_side_build_message(execution.execution_id) if hidden else None
     return {
         "attempt": attempt.attempt_number,
         "state": status.state,
@@ -938,7 +959,11 @@ def _attempt(
         "slurm_job_id": attempt.slurm_job_id,
         "slurm_state": attempt.slurm_state,
         "error_kind": attempt.error_kind,
-        "error_message": attempt.error_message if output else None,
+        "error_message": (
+            (message if hidden and attempt.error_message else attempt.error_message)
+            if output
+            else None
+        ),
         "created_at": _iso(attempt.created_at),
         "sbatch_started_at": _iso(attempt.sbatch_started_at),
         "worker_sbatch_at": _iso(attempt.worker_sbatch_at),
@@ -955,18 +980,22 @@ def _attempt(
         "python_version": attempt.call.python_version,
         "resources": _resources(execution, attempt),
         "accounting": _accounting(accounting),
-        "environment_build": _build(build, output=output),
+        "environment_build": _build(build, output=output, operator_side=message),
     }
 
 
-def _build(build: EnvironmentBuild | None, *, output: bool) -> dict[str, object] | None:
+def _build(
+    build: EnvironmentBuild | None, *, output: bool, operator_side: str | None = None
+) -> dict[str, object] | None:
     """
     An attempt's environment build step; `None` when none is recorded. Its
     `failure_reason` and `log_tail` are part of the run's output (#234, #338), so
-    they are `None` unless `output` (the caller may read the output).
+    they are `None` unless `output` (the caller may read the output). With
+    `operator_side` (#427), the failure reason is that message and there is no log tail.
     """
     if build is None:
         return None
+    shown = output and operator_side is None
     return {
         "source": build.source,
         "state": build.state,
@@ -975,8 +1004,8 @@ def _build(build: EnvironmentBuild | None, *, output: bool) -> dict[str, object]
         "queued_at": _iso(build.queued_at),
         "started_at": _iso(build.started_at),
         "finished_at": _iso(build.finished_at),
-        "failure_reason": build.failure_reason if output else None,
-        "log_tail": build.log_tail if output else None,
+        "failure_reason": build.failure_reason if shown else (operator_side if output else None),
+        "log_tail": build.log_tail if shown else None,
     }
 
 
