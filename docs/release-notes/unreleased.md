@@ -125,7 +125,8 @@
   Controller tasks, each off by default and needing the Execution Registry:
   `NEST_INPUT_DELETE_AT_TERMINAL=true` deletes each final attempt's
   `input.pkl` (only that file, only in the attempt's own directory, never a
-  live attempt's; after its archive when the archive is on);
+  live attempt's; only once Slurm accounting rules out a requeue, and after
+  its archive when the archive is on);
   `NEST_ENV_GC_DAYS` removes environments unused for that many days and stale
   runtimes, only when the database knows the environment, no live execution
   asks for it, and its use mark on the login node (renewed by every cache hit
@@ -136,8 +137,10 @@
   (`nest_run_archive_total`, `nest_run_sweep_total`,
   `nest_input_deletions_total`, `nest_env_gc_total`, `nest_disk_checks_total`),
   and `GET /api/admin/platforms/<platform>/storage` gives platform
-  administrators the counts and the latest disk level. Cache hits now renew
-  `environments/<id>/.last-used`. Database migration
+  administrators the counts and the latest disk level. With
+  `NEST_ENV_GC_DAYS` set, cache hits renew `environments/<id>/.last-used`
+  under a shared lock and so need write access to `environments/`; without it
+  a cache hit only reads, as before. Database migration
   `0049_scratch_maintenance` adds `attempt_input_deletions` and
   `platform_disk_reports`.
 

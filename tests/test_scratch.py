@@ -24,14 +24,19 @@ from test_detached import payload
 from test_execution_logs import _LogBase
 
 from nest.audit import AuditLog
-from nest.backends.slurm import ENVIRONMENT_USE_MARK, SlurmBackend, environment_id
+from nest.backends.slurm import (
+    ENVIRONMENT_USE_MARK,
+    MAX_GC_CHUNK,
+    SlurmBackend,
+    environment_id,
+)
 from nest.config import ConfigError, load_controller_config
 from nest.db.connection import DatabaseError
 from nest.db.scratch import InputJob, ScratchIndex
 from nest.errors import InfrastructureError
 from nest.gpu_types import ARCHITECTURES
 from nest.proto import execution_pb2
-from nest.scratch import DiskThresholds, ScratchMaintainer, disk_level
+from nest.scratch import ENV_GC_PER_PASS, DiskThresholds, ScratchMaintainer, disk_level
 
 EXECUTION = "0" * 31 + "1"
 PYPROJECT = b'[project]\nname = "demo"\nversion = "0"\nrequires-python = ">=3.10"\n'
@@ -60,6 +65,7 @@ class _Shell(unittest.TestCase):
             worker_workdir=str(self.workdir),
             work_root=str(self.workdir / "jobs"),
             ssh_timeout=ssh_timeout,
+            environment_marks=True,
         )
         run_env = {**os.environ, **(env or {})}
 
@@ -131,6 +137,15 @@ class DeleteInputTests(_Shell):
         self.assertEqual(self.backend.delete_input(EXECUTION, 1), "mismatch path")
         self.assertTrue((real / "input.pkl").exists())
 
+    @unittest.skipIf(os.geteuid() == 0, "root enters any directory")
+    def test_an_attempt_directory_that_cannot_be_entered_is_an_error_not_missing(self):
+        self.attempt.chmod(0)
+        self.addCleanup(self.attempt.chmod, 0o755)
+        with self.assertRaises(InfrastructureError):
+            self.backend.delete_input(EXECUTION, 1)
+        self.attempt.chmod(0o755)
+        self.assertTrue((self.attempt / "input.pkl").exists())
+
     def test_ids_are_validated_before_anything_runs(self):
         for execution, attempt in (("../x", 1), (EXECUTION, 0), (EXECUTION, "1")):
             with self.assertRaises(ValueError):
@@ -182,7 +197,9 @@ class EnvironmentGcShellTests(_Shell):
 
     def collect(self, expired=(), idle=(), days=30):
         return self.backend.collect_environments(
-            expired=[d.name for d in expired], idle=[d.name for d in idle], days=days
+            expired=[d.name for d in expired],
+            idle=sorted({d.name for d in (*expired, *idle)}),
+            days=days,
         )
 
     def wait_deleted(self) -> None:
@@ -252,6 +269,28 @@ class EnvironmentGcShellTests(_Shell):
         self.assertEqual((result.removed, result.kept), ([], {env_id: "recent"}))
         self.assertTrue(directory.exists())
 
+    def test_without_gc_a_cache_hit_only_reads(self):
+        self.backend.config.environment_marks = False  # ty: ignore[invalid-assignment]
+        directory = self.envs / environment_id(PYPROJECT, LOCK)
+        directory.mkdir()
+        (directory / "pyproject.toml").write_bytes(PYPROJECT)
+        (directory / "uv.lock").write_bytes(LOCK)
+        self.envs.chmod(0o555)
+        directory.chmod(0o555)
+        self.addCleanup(self.envs.chmod, 0o755)
+        self.addCleanup(directory.chmod, 0o755)
+        self.assertEqual(
+            self.backend.stage_environment_bytes(pyproject_toml=PYPROJECT, uv_lock=LOCK),
+            str(directory),
+        )
+        self.assertFalse((directory / ENVIRONMENT_USE_MARK).exists())
+        self.assertFalse((self.envs / ".gc.lock").exists())
+
+    def test_a_full_chunk_fits_one_command(self):
+        envs = [self.environment(f"e{i}") for i in range(MAX_GC_CHUNK)]
+        result = self.collect(expired=envs, idle=envs)
+        self.assertEqual(len(result.removed), MAX_GC_CHUNK)
+
     def test_a_cache_miss_marks_the_environment_it_staged(self):
         staged = self.backend.stage_environment_bytes(pyproject_toml=PYPROJECT, uv_lock=LOCK)
         self.assertTrue((Path(staged) / ENVIRONMENT_USE_MARK).is_file())
@@ -293,7 +332,12 @@ class EnvironmentGcShellTests(_Shell):
 
     def test_invalid_arguments_are_refused_before_anything_runs(self):
         with self.assertRaises(ValueError):
-            self.backend.collect_environments(expired=["../x"], idle=[], days=30)
+            self.backend.collect_environments(expired=["../x"], idle=["../x"], days=30)
+        with self.assertRaises(ValueError):
+            self.backend.collect_environments(expired=["a" * 64], idle=[], days=30)
+        with self.assertRaises(ValueError):
+            ids = [f"{i:064x}" for i in range(MAX_GC_CHUNK + 1)]
+            self.backend.collect_environments(expired=[], idle=ids, days=30)
         with self.assertRaises(ValueError):
             self.backend.collect_environments(expired=[], idle=[], days=0)
 
@@ -321,8 +365,8 @@ class _FakeIndex:
         self.disk: list[tuple] = []
         self.idle, self.expired = set(idle), set(expired)
 
-    def due_inputs(self, platform_id, *, limit, after_archive):
-        return self.jobs[:limit]
+    def due_inputs(self, platform_id, *, limit, after_archive, exclude=()):
+        return [j for j in self.jobs if j.attempt_id not in set(exclude)][:limit]
 
     def record_input(self, attempt_id, platform_id, outcome, detail=None):
         self.recorded.append((attempt_id, outcome, detail))
@@ -370,6 +414,49 @@ class MaintainerTests(unittest.TestCase):
                 "signal input_delete outcome=retry",
             ],
         )
+
+    def test_a_failing_deletion_backs_off_and_does_not_block_the_others(self):
+        jobs = [InputJob(i, EXECUTION, i, None) for i in (1, 2)]
+        tried: list[int] = []
+
+        def delete_input(execution_id, attempt, job_id=None):
+            tried.append(attempt)
+            if attempt == 1:
+                raise InfrastructureError("read-only")
+            return "deleted"
+
+        index = _FakeIndex(jobs)
+        maintainer = self.maintainer(index, mock.Mock(delete_input=delete_input))
+        maintainer.batch = 1
+        maintainer.delete_due_inputs()  # Attempt 1 fails...
+        maintainer.delete_due_inputs()  # ...and waits, so attempt 2 gets its turn.
+        self.assertEqual(tried, [1, 2])
+        self.assertEqual(index.recorded, [(2, "deleted", None)])
+        # Once its wait is over it is tried again.
+        attempts, _ = maintainer._input_failures[1]
+        maintainer._input_failures[1] = (attempts, 0.0)
+        maintainer.delete_due_inputs()
+        self.assertEqual(tried, [1, 2, 1])
+        self.assertEqual(maintainer._input_failures[1][0], 2)
+
+    def test_more_idle_environments_than_one_pass_are_all_reached(self):
+        ids = sorted(f"{i:064x}" for i in range(ENV_GC_PER_PASS + 500))
+        backend = mock.Mock()
+        backend.environment_ids.return_value = ids
+        seen: list[str] = []
+
+        def collect(*, expired, idle, days):
+            self.assertLessEqual(len(idle), MAX_GC_CHUNK)
+            self.assertLessEqual(set(expired), set(idle))
+            seen.extend(idle)
+            return SimpleNamespace(removed=[], runtimes=[], kept={}, image_unreadable=False)
+
+        backend.collect_environments.side_effect = collect
+        maintainer = self.maintainer(_FakeIndex(idle=ids, expired=ids), backend, env_gc_days=30)
+        maintainer.collect_environments()
+        self.assertEqual(len(seen), ENV_GC_PER_PASS)
+        maintainer.collect_environments()
+        self.assertEqual(set(seen), set(ids))
 
     def test_nothing_runs_unless_enabled(self):
         backend = mock.Mock()
@@ -525,6 +612,7 @@ class ScratchDatabaseTests(_LogBase):
 
     def test_a_final_attempts_input_is_deleted_once_and_nothing_else(self):
         execution_id, _ = self.finished()
+        self.collect()  # Slurm accounting settles the job: it cannot be requeued.
         directory = self.attempt_dir(execution_id)
         self.assertTrue((directory / "input.pkl").exists())
         others = {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()}
@@ -544,6 +632,24 @@ class ScratchDatabaseTests(_LogBase):
         # Recorded once: never due again.
         self.assertEqual(self.maintainer(delete_inputs=True).delete_due_inputs(), 0)
 
+    def test_nothing_is_deleted_until_accounting_rules_out_a_requeue(self):
+        execution_id, _ = self.finished()
+        path = self.attempt_dir(execution_id) / "input.pkl"
+        maintainer = self.maintainer(delete_inputs=True)
+        self.assertEqual(maintainer.delete_due_inputs(), 0)  # Accounting pending.
+        self.collect()
+        for state in ("REQUEUED", "PENDING"):
+            self.sql("UPDATE execution_attempt_accounting SET slurm_state = %s", state)
+            self.assertEqual(maintainer.delete_due_inputs(), 0, state)
+            self.assertTrue(path.exists())
+        self.sql(
+            "UPDATE execution_attempt_accounting SET status = 'unavailable', "
+            "slurm_state = NULL, raw_record = NULL"
+        )
+        self.assertEqual(maintainer.delete_due_inputs(), 0)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.deletions(), [])
+
     def test_a_live_attempts_input_is_never_touched(self):
         execution_id, _ = self.held_job("RUNNING")
         directory = self.attempt_dir(execution_id)
@@ -554,6 +660,7 @@ class ScratchDatabaseTests(_LogBase):
 
     def test_with_the_archive_on_it_waits_for_the_attempts_archive(self):
         execution_id, _ = self.finished()
+        self.collect()  # Slurm accounting settles the job: it cannot be requeued.
         directory = self.attempt_dir(execution_id)
         maintainer = self.maintainer(delete_inputs=True, after_archive=True)
         self.assertEqual(maintainer.delete_due_inputs(), 0)
@@ -571,6 +678,7 @@ class ScratchDatabaseTests(_LogBase):
 
     def test_a_refusal_is_recorded_and_never_tried_again(self):
         execution_id, _ = self.finished()
+        self.collect()  # Slurm accounting settles the job: it cannot be requeued.
         path = self.attempt_dir(execution_id) / "input.pkl"
         path.unlink()
         path.mkdir()

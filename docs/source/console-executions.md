@@ -505,8 +505,15 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   recorded `refused`, for good. No other file is touched, so the result, logs
   and source archive stay where the run left them. A live attempt is never
   touched: a retry of a failed run is a new attempt with its own directory and
-  its own `input.pkl`. With the run archive on, an attempt waits until its
-  archive is no longer pending. Each attempt's outcome (`deleted`, `missing`
+  its own `input.pkl`. Slurm itself can requeue a job after a node failure or
+  preemption and rerun it in the same attempt directory, so an attempt with a
+  Slurm job waits until Slurm accounting has settled that job (`recorded`) in a
+  state it does not run again; one whose accounting is `unavailable` is never
+  deleted. With the run archive on, an attempt also waits until its archive is
+  no longer pending. An attempt directory that exists but cannot be entered is
+  retried, never recorded `missing`, and a failed try waits 10 minutes,
+  doubling up to a day, before it is tried again, so it never holds the
+  others back. Each attempt's outcome (`deleted`, `missing`
   or `refused`) is recorded once in `attempt_input_deletions`; a try the login
   node does not answer is retried on the next pass. Per maintainer decision 6
   on #431 this is recommended on once validated on a deployment; turning it on
@@ -536,10 +543,17 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   it, in the background. A removed environment costs a rebuild the next time a
   run asks for it. Removals are audited as `environment.collected` (counts
   only). GC is age-only: the per-Platform size cap and LRU eviction in the
-  [design](nest-agent-design) are not implemented. GC needs `flock` with locks that exclude across login nodes, as the
-  sweep does. **Do not enable it on a work directory that a Controller older
-  than this release also serves**: that Controller does not renew the use mark,
-  so an environment only it uses looks unused here.
+  [design](nest-agent-design) are not implemented. One pass considers at most
+  2,000 idle environments, 400 per login-node command, and the next pass goes
+  on after the last one, so environments that are kept every time never hold
+  others back. With GC on, every cache hit renews the use mark, so the
+  Controller's identity needs write access to `environments/` and each
+  environment's directory (`.gc.lock`, `.last-used`); with GC off, a cache hit
+  only reads, as before. GC needs `flock` with locks that exclude across login nodes, as the
+  sweep does. **Do not enable it on a work directory that another deployment
+  also serves** (a Controller older than this release, or one with GC off,
+  does not renew the use mark, and one with its own database has runs this
+  database does not see), so an environment only it uses can look unused here.
 - **Disk check** (`NEST_DISK_CHECK=true`). Each pass runs `df -P` on the work
   directory and the jobs directory and records the fullest one as `ok`, `high`
   (at least `NEST_DISK_HIGH_PERCENT`, 85) or `critical` (at least

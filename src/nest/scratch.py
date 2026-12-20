@@ -7,8 +7,10 @@ Three tasks, each off by default, run by one daemon thread per served Platform
 - **input.pkl deletion** (`NEST_INPUT_DELETE_AT_TERMINAL`; maintainer decision 6
   on #431): a final attempt's `input.pkl`, which may hold user data and is never
   archived, is deleted from its own attempt directory. Never a live attempt's,
-  never the result or any other file, and with the run archive on, only after
-  the attempt's archive is no longer pending.
+  never one whose Slurm job accounting has not settled (Slurm may requeue it
+  into the same directory), never the result or any other file, and with the
+  run archive on, only after the attempt's archive is no longer pending. A
+  failed try backs off.
 - **Environment GC** (`NEST_ENV_GC_DAYS`): environments no execution has asked
   for in that many days, and stale runtimes of environments no live execution
   uses, are removed. The database decides what may be considered
@@ -34,6 +36,7 @@ from uuid import UUID
 
 from . import signals
 from ._logging import get_logger
+from .backends.slurm import MAX_GC_CHUNK, EnvironmentCollection
 from .db.connection import DatabaseError
 from .errors import InfrastructureError
 
@@ -48,6 +51,14 @@ logger = get_logger(__name__)
 
 ENV_GC_EVERY = timedelta(days=1)
 """How often environment GC runs at most."""
+ENV_GC_PER_PASS = 2000
+"""Most idle environments one GC pass considers, in chunks of
+[`backends.slurm.MAX_GC_CHUNK`]; the next pass goes on after the last one."""
+INPUT_BACKOFF = timedelta(minutes=10)
+INPUT_MAX_BACKOFF = timedelta(days=1)
+"""A failed input.pkl deletion waits `INPUT_BACKOFF`, doubled after each failed try
+up to `INPUT_MAX_BACKOFF`, before it is tried again, so one that keeps failing
+never holds the others back."""
 
 
 class DiskThresholds:
@@ -124,6 +135,8 @@ class ScratchMaintainer:
         self.disk = disk
         self.audit = audit
         self._last_gc: float | None = None
+        self._gc_cursor = ""
+        self._input_failures: dict[int, tuple[int, float]] = {}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="nest-scratch", daemon=True)
 
@@ -136,8 +149,10 @@ class ScratchMaintainer:
         Returns:
             `int`: How many attempts were due.
         """
+        now = time.monotonic()
+        waiting = [a for a, (_, due) in self._input_failures.items() if due > now]
         jobs = self.index.due_inputs(
-            self.platform_id, limit=self.batch, after_archive=self.after_archive
+            self.platform_id, limit=self.batch, after_archive=self.after_archive, exclude=waiting
         )
         for job in jobs:
             try:
@@ -145,6 +160,12 @@ class ScratchMaintainer:
                     job.execution_id, job.attempt_number, job_id=job.slurm_job_id
                 )
             except (InfrastructureError, ValueError) as exc:
+                tries = self._input_failures.get(job.attempt_id, (0, 0.0))[0] + 1
+                wait = min(
+                    INPUT_BACKOFF.total_seconds() * 2 ** min(tries - 1, 20),
+                    INPUT_MAX_BACKOFF.total_seconds(),
+                )
+                self._input_failures[job.attempt_id] = (tries, now + wait)
                 signals.emit("input_delete", outcome="retry")
                 logger.warning(
                     "input.pkl deletion try failed execution_id=%s attempt=%s reason=%s",
@@ -153,6 +174,7 @@ class ScratchMaintainer:
                     _reason(exc),
                 )
                 continue
+            self._input_failures.pop(job.attempt_id, None)
             outcome, detail = (
                 ("refused", answer.removeprefix("mismatch "))
                 if answer.startswith("mismatch")
@@ -187,9 +209,24 @@ class ScratchMaintainer:
         if not idle:
             logger.info("Environment GC found=%s idle=0 removed=0", len(found))
             return 0
-        result = self.backend.collect_environments(
-            expired=sorted(expired), idle=sorted(idle), days=self.env_gc_days
-        )
+        # Each pass goes on after the last one's environments, wrapping around, so
+        # environments kept every time (recent or unmarked) never hold others back.
+        ordered = sorted(idle)
+        start = next((i for i, env in enumerate(ordered) if env > self._gc_cursor), 0)
+        considered = (ordered[start:] + ordered[:start])[:ENV_GC_PER_PASS]
+        result = EnvironmentCollection(done=True)
+        for i in range(0, len(considered), MAX_GC_CHUNK):
+            chunk = considered[i : i + MAX_GC_CHUNK]
+            part = self.backend.collect_environments(
+                expired=[env for env in chunk if env in expired],
+                idle=chunk,
+                days=self.env_gc_days,
+            )
+            self._gc_cursor = chunk[-1]
+            result.removed += part.removed
+            result.runtimes += part.runtimes
+            result.kept.update(part.kept)
+            result.image_unreadable = result.image_unreadable or part.image_unreadable
         for _ in result.removed:
             signals.emit("env_gc", outcome="removed")
         for _ in result.runtimes:
@@ -203,10 +240,11 @@ class ScratchMaintainer:
                 details={"environments": len(result.removed), "runtimes": len(result.runtimes)},
             )
         logger.info(
-            "Environment GC found=%s idle=%s expired=%s removed=%s runtimes_removed=%s "
-            "kept_unmarked=%s kept_recent=%s image=%s",
+            "Environment GC found=%s idle=%s considered=%s expired=%s removed=%s "
+            "runtimes_removed=%s kept_unmarked=%s kept_recent=%s image=%s",
             len(found),
             len(idle),
+            len(considered),
             len(expired),
             len(result.removed),
             len(result.runtimes),

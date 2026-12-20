@@ -44,6 +44,9 @@ but a retry stages its environment again, so it holds nothing on the cluster."""
 
 _HEX64 = frozenset("0123456789abcdef")
 
+_REQUEUE_STATES = ("REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED", "PENDING", "RUNNING", "SUSPENDED")
+"""Slurm states of a job that runs, or may run, again in the same attempt directory."""
+
 
 def _environment_id(value: str) -> str:
     if len(value) != 64 or not set(value) <= _HEX64:
@@ -110,7 +113,12 @@ class ScratchIndex:
     # input.pkl ---------------------------------------------------------------
 
     def due_inputs(
-        self, platform_id: UUID | str, *, limit: int, after_archive: bool
+        self,
+        platform_id: UUID | str,
+        *,
+        limit: int,
+        after_archive: bool,
+        exclude: Iterable[int] = (),
     ) -> list[InputJob]:
         """
         The Platform's final attempts with no recorded input.pkl outcome, newest
@@ -120,9 +128,15 @@ class ScratchIndex:
         attempt directory (a worker of the current protocol; an older one shares
         the execution's directory with its other attempts) and that the Controller
         reaches with its own credentials (Mode A, no HPC binding, not
-        `user_owned`). With `after_archive` (the run archive is on), also only once
-        the attempt's archive is no longer pending, so nothing is removed from a
-        directory the archiver may still be reading.
+        `user_owned`). Its Slurm job must be settled by Slurm accounting
+        (`recorded`, 0031) in a state Slurm does not run again: a job Slurm
+        requeued (after a node failure or preemption) reruns in the same attempt
+        directory and reads `input.pkl` again, so until accounting has followed
+        it to its last run, nothing is due. An attempt that never had a Slurm job
+        has nothing to requeue. With `after_archive` (the run archive is on), also
+        only once the attempt's archive is no longer pending, so nothing is
+        removed from a directory the archiver may still be reading. Attempts in
+        `exclude` (backing off after failed tries) are skipped.
         """
         if limit < 1:
             raise ValueError("limit must be at least 1")
@@ -139,6 +153,11 @@ class ScratchIndex:
                 "WHERE a.platform_id = %(platform)s AND a.status = ANY(%(final)s) "
                 "AND e.kind = 'execution' AND a.worker_protocol >= %(protocol)s "
                 f"AND {_CONTROLLER_OPERABLE} {archive}"
+                "AND (a.slurm_job_id IS NULL OR EXISTS (SELECT 1 "
+                "FROM execution_attempt_accounting acc WHERE acc.attempt_id = a.id "
+                "AND acc.status = 'recorded' AND acc.slurm_state IS NOT NULL "
+                "AND acc.slurm_state <> ALL(%(requeue)s))) "
+                "AND a.id <> ALL(%(exclude)s) "
                 "AND NOT EXISTS (SELECT 1 FROM attempt_input_deletions d "
                 "WHERE d.attempt_id = a.id) "
                 "ORDER BY a.id DESC LIMIT %(limit)s",
@@ -146,6 +165,8 @@ class ScratchIndex:
                     "platform": platform_id,
                     "final": list(FINAL_ATTEMPT_STATUSES),
                     "protocol": WORKER_PROTOCOL,
+                    "requeue": list(_REQUEUE_STATES),
+                    "exclude": sorted(set(exclude)),
                     "limit": limit,
                 },
             ).fetchall()

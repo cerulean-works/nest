@@ -3505,6 +3505,7 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             # Room for the ExecuteResponse envelope (a tag and a length varint).
             max_result_bytes=config.rpc.max_message_bytes - 16,
             worker_bundle=bundle,
+            environment_marks=config.env_gc_days is not None,
         )
     )
 

@@ -710,6 +710,10 @@ class SlurmConfig:
             Platform's compute nodes reach the network (see [`compute_network`]). On
             `none`, environment builds run `uv sync` offline and a build that needs
             downloads fails fast with [`compute_network.OFFLINE_BUILD_MESSAGE`].
+        environment_marks (`bool`, *optional*, defaults to `False`): Renew an
+            environment's use mark on every cache hit, under the shared lock
+            environment GC takes exclusively. Set only with `NEST_ENV_GC_DAYS`; off,
+            a cache hit only reads, as before.
     """
 
     ssh_host: str
@@ -736,6 +740,7 @@ class SlurmConfig:
     platform_id: str = ""
     worker_bundle: WorkerBundle | None = None
     compute_network: str = DEFAULT_COMPUTE_NETWORK
+    environment_marks: bool = False
 
     def __post_init__(self):
         check_compute_network(self.compute_network)
@@ -1299,8 +1304,11 @@ ENVIRONMENT_GC_LOCK = ".gc.lock"
 """The lock in `environments/` that cache hits hold shared and environment GC exclusively."""
 ENVIRONMENT_GC_TRASH = ".gc-trash"
 """Where environment GC moves what it removes, under the lock, before deleting it."""
-MAX_LISTED_ENVIRONMENTS = 2000
-"""Most environments one GC pass lists and considers."""
+MAX_LISTED_ENVIRONMENTS = 20000
+"""Most environments one GC pass lists."""
+MAX_GC_CHUNK = 400
+"""Most idle environments one GC command considers, so its command line stays far
+below the kernel's limit on one argument (128 KiB)."""
 
 
 @dataclass
@@ -4003,14 +4011,17 @@ class SlurmBackend:
             """
             quoted = [shlex.quote(paths[name]) for name in names]
 
-            # Under a shared lock environment GC takes exclusively, a found
-            # environment's use mark is renewed before it is used, so GC never
-            # removes an environment a submission has just found ready.
+            # With environment GC on, a found environment's use mark is renewed,
+            # under a shared lock GC takes exclusively, before it is used, so GC
+            # never removes an environment a submission has just found ready.
+            # Off, a cache hit only reads.
+            mark = ""
+            if self.config.environment_marks:
+                mark = f"touch -- {shlex.quote(f'{env_dir}/{ENVIRONMENT_USE_MARK}')} && "
             command = (
-                f"{self._environment_use_lock()} && "
-                f"if [ -f {quoted[0]} ] && [ -f {quoted[1]} ]; then "
-                f"touch -- {shlex.quote(f'{env_dir}/{ENVIRONMENT_USE_MARK}')} && "
-                f"sha256sum {' '.join(quoted)}; "
+                (f"{self._environment_use_lock()} && " if mark else "")
+                + f"if [ -f {quoted[0]} ] && [ -f {quoted[1]} ]; then "
+                f"{mark}sha256sum {' '.join(quoted)}; "
                 f"fi"
             )
 
@@ -4493,8 +4504,8 @@ class SlurmBackend:
                 raise ValueError("Invalid environment ID")
         if type(days) is not int or days < 1:
             raise ValueError("days must be a positive integer")
-        if len(expired) + len(idle) > MAX_LISTED_ENVIRONMENTS:
-            raise ValueError("Too many environments for one pass")
+        if not set(expired) <= set(idle) or len(idle) > MAX_GC_CHUNK:
+            raise ValueError(f"At most {MAX_GC_CHUNK} idle environments, expired among them")
         self._require_session(Operation.PREPARE)
         environments = self._environments_dir()
         envs = shlex.quote(environments)
@@ -4566,7 +4577,9 @@ class SlurmBackend:
             raise InfrastructureError("Environment GC did not finish")
         return result
 
-    _INPUT_ANSWER = re.compile(rb"nest-input (deleted|missing|noroot|mismatch [a-z-]{1,20})\n")
+    _INPUT_ANSWER = re.compile(
+        rb"nest-input (deleted|missing|noroot|noenter|mismatch [a-z-]{1,20})\n"
+    )
 
     @operation(logger, "Slurm delete_input")
     def delete_input(self, execution_id: str, attempt: int, *, job_id: int | None = None) -> str:
@@ -4592,7 +4605,9 @@ class SlurmBackend:
             f"r=$(cd -P -- {shlex.quote(root)} 2>/dev/null && pwd -P) "
             "|| { echo 'nest-input noroot'; exit 0; }; "
             f'a="$r/{relative}"; '
-            "cd -P -- \"$a\" 2>/dev/null || { echo 'nest-input missing'; exit 0; }; "
+            'cd -P -- "$a" 2>/dev/null || { '
+            'if test -e "$a" || test -L "$a"; then echo \'nest-input noenter\'; '
+            "else echo 'nest-input missing'; fi; exit 0; }; "
             '[ "$(pwd -P)" = "$a" ] || { echo \'nest-input mismatch path\'; exit 0; }; '
             "if test -L input.pkl; then echo 'nest-input mismatch link'; "
             "elif test -f input.pkl; then rm -f -- input.pkl && echo 'nest-input deleted'; "
@@ -4613,6 +4628,11 @@ class SlurmBackend:
         if result == "noroot":
             raise InfrastructureError(
                 "The work directory could not be resolved on the login node", job_id=job_id
+            )
+        if result == "noenter":
+            # It exists but cannot be entered now: not known to be gone, so retried.
+            raise InfrastructureError(
+                "The attempt directory could not be entered on the login node", job_id=job_id
             )
         return result
 
