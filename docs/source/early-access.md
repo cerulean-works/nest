@@ -227,11 +227,7 @@ so agree on a time with the operator first.
 2. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and follow
    the [Quickstart](quickstart) exactly, with no extra settings and no Project ID.
 3. Check the installed release. It must match the install you chose in the
-   Quickstart, and be the release the Release deployment runs **or a later one**:
-   the SDK may be newer than the Controller, never older (see
-   [SDK, Controller and HPC runtime versions](installation#sdk-controller-and-hpc-runtime-versions)).
-   So `0.1.0b1` passes while Release still runs `v0.1.0a5`, and `v0.1.0a5` passes
-   only until Release runs `0.1.0b1` (ask the operator which it runs):
+   Quickstart, and the release the Release deployment runs (ask the operator):
 
    ```bash
    # 0.1.0b1 from PyPI, once it is listed there:

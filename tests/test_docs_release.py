@@ -635,9 +635,6 @@ class PendingPyPIPathTests(unittest.TestCase):
         self.assertIn(f'version = "{self.fallback[1:]}"', step)
         self.assertIn(f"rev={self.fallback}", step)
         self.assertIn("Exactly one", step)
-        # Between publication and the Release deploy, the newer SDK must pass (#422).
-        self.assertIn("or a later one", step)
-        self.assertIn("installation#sdk-controller-and-hpc-runtime-versions", step)
 
 
 @requires_docs
