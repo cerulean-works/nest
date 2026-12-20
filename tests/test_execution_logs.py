@@ -578,7 +578,7 @@ class LogAuthorizationTests(_LogBase):
             self.assertEqual(cloudpickle.loads(self.result(execution_id, token=token).result), 42)
             self.assertIn(b"member-only output", self.log(execution_id, token=token).data)
 
-    def test_the_worker_log_is_for_platform_admins_who_may_read_the_output(self):
+    def test_the_worker_log_is_for_platform_admins_with_any_project_role(self):
         execution_id, _ = self.finished(say("worker log authz"))
         # The submitter and the Project owner read the output, not the worker log.
         for token in (self.token_member, self.token(self.owner)):
@@ -605,18 +605,25 @@ class LogAuthorizationTests(_LogBase):
         self.assertTrue(self.worker_log(execution_id).exists)
         [read] = self.audited_reads()
         self.assertEqual(read["details"]["read"], "worker_log")
+        self.assertFalse(read["details"]["platform_admin_only"])
         # Revoking the role refuses the next read.
         self.identities.revoke_platform_role(self.member, "platform_admin")
         refused = self.refused(lambda: self.worker_log(execution_id))
         self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
 
-    def test_the_worker_log_refuses_viewers_and_revoked_sessions(self):
+    def test_a_platform_admin_viewer_reads_the_worker_log_but_not_the_output(self):
         execution_id, _ = self.finished(say("worker log negatives"))
-        # A platform_admin who is a viewer of the Project may not read its output.
+        # #430: a platform_admin who is a viewer reads the worker log, audited as
+        # allowed by the platform role alone, and still not the run's output.
         viewer = self.identities.create_user(display_name="viewer").id
         self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
         self.make_admin(viewer)
-        refused = self.refused(lambda: self.worker_log(execution_id, token=self.token(viewer)))
+        self.assertTrue(self.worker_log(execution_id, token=self.token(viewer)).exists)
+        [read] = self.audited_reads()
+        self.assertEqual(
+            (read["details"]["read"], read["details"]["platform_admin_only"]), ("worker_log", True)
+        )
+        refused = self.refused(lambda: self.log(execution_id, token=self.token(viewer)))
         self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
         self.assertNotIn("platform_admin_required", refused.details())
         # A platform_admin's revoked session is refused before anything is read.
@@ -626,7 +633,7 @@ class LogAuthorizationTests(_LogBase):
         self.identities.revoke_session(session_id)
         refused = self.refused(lambda: self.worker_log(execution_id, token=token))
         self.assertEqual(refused.code(), grpc.StatusCode.UNAUTHENTICATED)
-        self.assertEqual(len(self.reads()), 1)
+        self.assertEqual(len(self.reads()), 2)
 
     def test_revoked_access_is_refused_from_the_next_read(self):
         execution_id, _ = self.finished()

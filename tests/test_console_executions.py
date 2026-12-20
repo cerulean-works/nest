@@ -491,11 +491,12 @@ class DetailTests(_ConsoleExecutionsBase):
         seen = self.ok("GET", self.path(execution_id), self.owner)
         self.assertTrue(seen["permissions"]["read_worker_log"])
         # A viewer, and a member who didn't submit it, see the same run (#338),
-        # but may not open its output, the worker log or the build log, or cancel it.
+        # but may not open its output or cancel it. A platform_admin among them is
+        # offered the worker log and the build log whatever their role (#430).
         other = self.identities.create_user(display_name="other").id
         self.projects.add_member(browser(self.owner), self.project, other, "member")
         self.make_admin(other)
-        for user in (self.viewer, other):
+        for user, platform_admin in ((self.viewer, False), (other, True)):
             with self.subTest(user=user):
                 seen = self.ok("GET", self.path(execution_id), user)
                 self.assertEqual(seen["execution"], {**execution, "mine": False})
@@ -504,9 +505,9 @@ class DetailTests(_ConsoleExecutionsBase):
                     seen["permissions"],
                     {
                         "read_output": False,
-                        "read_worker_log": False,
+                        "read_worker_log": platform_admin,
                         "cancel": False,
-                        "build_log": False,
+                        "build_log": platform_admin,
                     },
                 )
                 listed = self.ok("GET", self.path(), user)["executions"]
@@ -765,22 +766,100 @@ class LogTests(_ConsoleExecutionsBase):
                 code, answer = self.api("GET", self.path(execution_id, "/logs" + query), self.owner)
                 self.assertEqual((code, answer["error"]), (400, "invalid_request"))
 
-    def test_the_platform_admin_role_alone_does_not_open_the_worker_log(self):
+    def pa_member(self):
+        """A platform administrator who is a Member of the Project, not the submitter."""
+        user = self.identities.create_user(display_name="platform admin").id
+        self.projects.add_member(browser(self.owner), self.project, user, "member")
+        self.make_admin(user)
+        return user
+
+    def test_platform_admins_read_the_worker_and_build_logs_whatever_their_role(self):
+        # #430: the worker log and the build log need the platform role and any
+        # Project role; the output needs the submitter or a Project admin.
+        execution_id = self.submit_as(self.member, say("user line 7c1e"))
+        pa_member = self.pa_member()
+        self.make_admin(self.viewer)
+        self.make_admin(self.outsider)
+        routes = {
+            "output": self.path(execution_id, "/logs?stream=output"),
+            "worker": self.path(execution_id, "/logs?stream=worker"),
+            "build": self.path(execution_id, "/build-log"),
+        }
+        role = (403, {"error": "forbidden", "reason": "role"})
+        admin_required = (403, {"error": "forbidden", "reason": "platform_admin_required"})
+        hidden = (404, {"error": "not_found"})
+        cases = {
+            "platform admin, member": (pa_member, {"output": role}),
+            "platform admin, viewer": (self.viewer, {"output": role}),
+            "platform admin, no role": (
+                self.outsider,
+                {"output": hidden, "worker": hidden, "build": hidden},
+            ),
+            "project admin": (self.admin, {"worker": admin_required, "build": admin_required}),
+            "submitter": (self.member, {"worker": admin_required, "build": admin_required}),
+        }
+        for name, (user, refused) in cases.items():
+            for stream, path in routes.items():
+                with self.subTest(principal=name, stream=stream):
+                    code, answer = self.api("GET", path, user)
+                    if stream in refused:
+                        self.assertEqual((code, answer), refused[stream])
+                    else:
+                        self.assertEqual(code, 200, answer)
+                        self.assertEqual(answer["stream"], "build" if stream == "build" else stream)
+            with self.subTest(principal=name, page="detail"):
+                code, detail = self.api("GET", self.path(execution_id), user)
+                if name == "platform admin, no role":
+                    self.assertEqual((code, detail), hidden)
+                    continue
+                self.assertEqual(code, 200)
+                # The run page offers exactly what the routes allow.
+                self.assertEqual(
+                    {k: detail["permissions"][k] for k in ("read_output", "read_worker_log")},
+                    {
+                        "read_output": "output" not in refused,
+                        "read_worker_log": "worker" not in refused,
+                    },
+                )
+                self.assertEqual(detail["permissions"]["build_log"], "build" not in refused)
+        # Every platform-admin read is audited, saying when only the platform role allowed it.
+        reads = [
+            (r["actor_user_id"], r["details"]["read"], r["details"].get("platform_admin_only"))
+            for r in self.console_reads()
+            if r["details"]["read"] != "output"
+        ]
+        self.assertEqual(
+            reads,
+            [
+                (pa_member, "worker_log", True),
+                (pa_member, "build_log", True),
+                (self.viewer, "worker_log", True),
+                (self.viewer, "build_log", True),
+            ],
+        )
+        # A refused read is recorded with the missing permission.
+        denied = self.sql(
+            "SELECT reason, details FROM security_audit_events WHERE outcome = 'denied' "
+            "AND event = 'artifact.read_sensitive' AND actor_user_id = %s ORDER BY id",
+            self.admin,
+        )
+        self.assertEqual(
+            [(d["reason"], d["details"]["read"]) for d in denied],
+            [("platform_admin_required", "worker_log"), ("platform_admin_required", "build_log")],
+        )
+        # A Project admin who is also a platform admin reads both, by their role too.
+        self.make_admin(self.admin)
+        self.ok("GET", routes["worker"], self.admin)
+        self.assertFalse(self.console_reads()[-1]["details"]["platform_admin_only"])
+        # A platform administrator outside the Project gets nothing through their own either.
+        code, _ = self.api(
+            "GET", self.path(execution_id, "/logs?stream=worker", project=self.other), self.outsider
+        )
+        self.assertEqual(code, 404)
+
+    def test_revoking_the_session_or_the_platform_role_closes_the_worker_log(self):
         execution_id = self.submit_as(self.member, say("user line 7c1e"))
         worker = self.path(execution_id, "/logs?stream=worker")
-        # A platform_admin who is a viewer of the Project may not read its output.
-        self.make_admin(self.viewer)
-        code, answer = self.api("GET", worker, self.viewer)
-        self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
-        # A platform_admin outside the Project: not found, here or through their own.
-        self.make_admin(self.outsider)
-        for path in (worker, self.path(execution_id, "/logs?stream=worker", project=self.other)):
-            with self.subTest(path=path):
-                code, _ = self.api("GET", path, self.outsider)
-                self.assertEqual(code, 404)
-        self.assertEqual(self.console_reads(), [])
-        self.assertEqual(self.reads(), [])
-        # A platform_admin whose session was revoked is signed out.
         self.make_admin(self.owner)
         self.ok("GET", worker, self.owner)
         self.identities.revoke_user_sessions(self.owner)
@@ -1428,6 +1507,45 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
             f"/api/projects/{self.project}/executions/{execution_id}/logs?stream=worker&download=1",
         )
         self.shoot("executions-detail-worker-log", page)
+        self.assertEqual(self.problems, [])
+
+    def test_the_log_tabs_follow_the_platform_role_whatever_the_project_role(self):
+        # #430: the four principals of the issue, on the run page.
+        execution_id = self.submit_as(self.member, say("printed by the function"))
+        pa_member = self.identities.create_user(display_name="platform admin").id
+        self.projects.add_member(browser(self.owner), self.project, pa_member, "member")
+        self.make_admin(pa_member)
+        self.make_admin(self.outsider)
+        notice = "Output is visible to the submitter and Project admins."
+        # A platform admin who is a Member: both log tabs, and the output withheld.
+        page = self.open_as(pa_member)
+        self.detail(execution_id, page)
+        tabs = page.get_by_role("tablist", name="Logs")
+        tabs.get_by_role("tab", name="Worker log").wait_for()
+        self.assertEqual(tabs.get_by_role("tab", name="Environment build log").count(), 1)
+        page.get_by_text(notice).wait_for()
+        self.assertEqual(page.get_by_label("Function output").count(), 0)
+        tabs.get_by_role("tab", name="Worker log").click()
+        worker = page.get_by_label("Worker log")
+        worker.wait_for()
+        self.assertIn("Worker finished successfully", worker.inner_text())
+        output = f"{self.path(execution_id)}/logs?stream=output"
+        self.assertNotIn(output, self.requests)
+        self.shoot("executions-detail-platform-admin-member", page)
+        # The submitter and a Project admin: the output, and no log tabs.
+        for user in (self.member, self.admin):
+            with self.subTest(user=user):
+                page = self.open_as(user)
+                self.detail(execution_id, page)
+                page.get_by_label("Function output").wait_for()
+                self.assertEqual(page.get_by_role("tablist", name="Logs").count(), 0)
+                self.assertEqual(page.get_by_role("tab", name="Worker log").count(), 0)
+                self.assertEqual(page.get_by_role("tab", name="Environment build log").count(), 0)
+        # A platform admin with no Project role: the run isn't available at all.
+        page = self.open_as(self.outsider)
+        page.goto(f"{self.base}/console#/projects/{self.project}/executions/{execution_id}")
+        page.get_by_role("heading", name="Project not available", level=1).wait_for()
+        self.assertEqual(page.get_by_role("tab", name="Worker log").count(), 0)
         self.assertEqual(self.problems, [])
 
     def test_an_empty_project_says_how_runs_appear(self):

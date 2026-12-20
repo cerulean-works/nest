@@ -420,14 +420,20 @@ class BuildLogAccessTests(_BuildBase):
         with self.assertRaises(AccessDeniedError):
             console.build_log(unscoped, self.project, self.execution_id, limit=4096)
 
-    def test_a_platform_admin_still_needs_to_open_the_run(self):
-        # A platform administrator who is a viewer of the Project, or outside it,
-        # reads nothing: the run's own rules come first.
+    def test_a_platform_admin_needs_any_project_role(self):
+        # #430: a platform administrator who is a viewer of the Project reads the
+        # build log, though not the run's output; one outside it reads nothing.
         self.identities.grant_platform_role(self.viewer, operator="tests", reason="build log")
         self.identities.grant_platform_role(self.outsider, operator="tests", reason="build log")
+        code, answer = self.build_log(self.viewer)
+        self.assertEqual((code, answer["status"]), (200, "available"))
+        detail = self.ok("GET", self.path(self.execution_id), self.viewer)
         self.assertEqual(
-            self.build_log(self.viewer), (403, {"error": "forbidden", "reason": "role"})
+            (detail["permissions"]["read_output"], detail["permissions"]["build_log"]),
+            (False, True),
         )
+        [read] = [r for r in self.console_reads() if r["details"].get("read") == "build_log"]
+        self.assertTrue(read["details"]["platform_admin_only"])
         self.assertEqual(self.build_log(self.outsider), (404, {"error": "not_found"}))
 
     def test_a_cache_hit_has_no_build_log(self):

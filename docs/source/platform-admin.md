@@ -216,8 +216,11 @@ projects** in the [Console](console) and use **Join as support**, or
   into access. Choose `admin` only when you need to manage the Project.
 - **Nothing else changes.** Support access is an ordinary Project membership while
   it lasts: Provider approval, Platform grants and Slurm accounts still decide
-  whether you can run anything, and the administrator-only reads (such as the
-  worker log) stay as they are.
+  whether you can run anything. With any support role, `viewer` included, you
+  read the Project's runs' worker logs and environment build logs, as a Platform
+  administrator with any Project role does, but not another member's output
+  unless the role is `admin` (see
+  [Who sees what](console-executions#who-sees-what)).
 
 ## Delete a user
 
