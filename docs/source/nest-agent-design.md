@@ -201,16 +201,16 @@ applies to both kinds of agent, so user agents never get weaker proof:
   | Platform | Independent channel | Trust level after activation |
   | --- | --- | --- |
   | **Migration Platform** (the Controller still has its Mode A SSH) | The Controller's own SSH reads the accounting and associations (step 2) and places the file nonce (step 3). Together they give both §7 proofs. | `verified` |
-  | **Platform whose site provides accounting outside the agent** (an operator export or API) | Step 2 reads from that source. Step 3 is not available. | `verified` only if the maintainer accepts accounting plus the signed job name as both proofs ([open question 13](#7-open-questions)); otherwise stays `pending_activation` |
-  | **Agent-only Platform** (created in the Console, no Controller SSH, no site source) | None | Stays `pending_activation` (`Probe` and `Stop` only, no work) until the maintainer decides [open question 13](#7-open-questions) |
+  | **Platform whose site provides accounting outside the agent** (an operator export or API) | Step 2 reads from that source. Step 3 is not available. | Stays `pending_activation` until both §7 proofs are established: the site accounting gives the accounting proof, and a second independent proof of the UID is still needed ([open question 13](#7-open-questions)) |
+  | **Agent-only Platform** (created in the Console, no Controller SSH, no site source) | None | Stays `pending_activation` (`Probe` and `Stop` only, no work) until independent evidence exists ([open question 13](#7-open-questions)) |
 
   **No proof, no work.** Only a `verified` agent runs work. Where the UID cannot
   be proven over an independent channel, the agent stays `pending_activation`.
   It runs **no** work on the unproven UID, `controller_owned` included, and
   receives only `Probe` and `Stop`. Trusted-cohort membership is not identity
-  proof. Any exception is the maintainer's decision under open question 13,
-  including its scope; this design defines no such state. Each attempt pins the
-  verification evidence of the agent that ran it.
+  proof. Each attempt pins the verification evidence of the agent that ran it.
+  This design meets §7 as written; relaxing §7 would be a Design Doc change
+  decided by the maintainer, outside this design.
 
   The agent's own `sacct` output is recorded as `agent_reported` and is **never**
   evidence. After activation, every attempt's job owner is compared with the
@@ -599,7 +599,7 @@ stages data around the job:
 ```text
 platform admin (browser session)         Controller / DB                       login node
 1. Create Platform (Console form) ──────► validate, insert hpc_platforms
-                                          + platform_config_versions v1
+                                          + config_versions v1 (scope platform)
                                           status=awaiting_agent, audit platform.changed
 2. Issue enrolment token ───────────────► token hash stored, TTL 15 min,
    shown once as a command                audit platform.agent.token.issued
@@ -651,15 +651,16 @@ platform admin (browser session)         Controller / DB                       l
 - `hpc_platforms` gains `source` values `env` (today), `console` and
   `env_imported`, a `transport` (`ssh` or `agent`), a `status` with
   `awaiting_agent`, and `config_version`.
-- A new `platform_config_versions` table holds the validated, non-secret
-  configuration document per version: Platform UUID, version, document, actor,
+- A new `config_versions` table holds the validated, non-secret configuration
+  document per version: `scope` (`platform` here; #428 adds `deployment`),
+  Platform UUID (set exactly when the scope is `platform`), version, document, actor,
   reason, created at. Rows are immutable. A change writes version `n+1` with an
   expected-version check (a stale edit is refused with `version_conflict`).
 - Every attempt pins `platform_config_version`, as it pins policy versions today,
   so a later edit never changes how a past run is described.
 - **Reload.** Admission reads the current version inside its transaction under
   the Platform's lock (as policy versions are rechecked). Each replica also
-  refreshes its in-memory catalog on a PostgreSQL `NOTIFY nest_platform_changed`
+  refreshes its in-memory catalog on a PostgreSQL `NOTIFY nest_config_changed` (scope and Platform UUID in the payload)
   and on a periodic check, so displays converge within seconds and admission is
   always exact.
 - **Audit.** `platform.changed` (existing trigger) gains `version` and the names of
@@ -707,11 +708,11 @@ Each phase ships alone and leaves Mode A working.
 
 | Phase | Content | Depends on |
 | --- | --- | --- |
-| **0. Site feasibility** | Written result, without infra identifiers: persistent user process on a login node, linger, outbound 443 to the Controller, outbound to the object store, policy on daemons, a persistent login-node-local directory that compute nodes do not mount, and whether the site offers Slurm accounting outside the agent (see the activation trust levels). Go/no-go for Phase 4. | — |
+| **0. Site feasibility** | Written result, without infra identifiers: persistent user process on a login node, linger, outbound 443 to the Controller, outbound to the object store, policy on daemons, a persistent login-node-local directory that compute nodes do not mount, and whether the site offers Slurm accounting outside the agent (see [Independent identity evidence](#independent-identity-evidence)). Go/no-go for Phase 4. | — |
 | **1. Archive foundation** (#392 a, b) | DB excerpts at terminal; `ArchiveStore` with the local backend; archive-on-terminal for Mode A with verification; fallback reads; `run.read` `source`. | — |
 | **2. S3 and sweep** (#392 c, d, e) | S3 backend; sweep of verified scratch; environment and runtime GC; `NEST_RETENTION_DAYS` given its meaning; disk and archive-failure reporting. | 1 |
 | **2b. Forward guard** | `controller_requirements` table and the startup check (see [Rollback](#rollback)). Must be in a deployed release before Phase 3 writes its first row. | — |
-| **3. Platforms in the database** (#428-aligned) | `platform_config_versions`, Import, Console read-only then editable, hot reload, attempt pins config version. SSH-mode only. | 2b |
+| **3. Platforms in the database** (#428-aligned) | `config_versions` (scope `platform`), Import, Console read-only then editable, hot reload, attempt pins config version. SSH-mode only. | 2b |
 | **4. Platform agent** | Agent CLI and service, `Enroll`/`Connect`/`PutArtifact`, tokens, approval and the fail-closed activation gate with service-account bindings, bounded sessions, command authorization, typed commands, journal, the lifecycle (stop, control-only handshake, revoke) with its acceptance tests, log streaming with stream manifests, Console Platforms and agents pages, `transport = agent`. Behind `NEST_AGENT=disabled|enabled`, default disabled. Main only. | 0, 2, 3 |
 | **5. Migrate Main, then Release** | [Migration](#5-migration-from-mode-a). Mode A deprecated; Tailscale sidecar optional. | 4 |
 | **6. Staging service** (#435 Phase 3) | Declared inputs prefetch, outputs and tracker push, per-Platform destination allowlist. | 4, 2 |
@@ -774,9 +775,11 @@ audited flip-back below.
        has an acknowledged outcome) moves to `ssh` at once. The agent acts on
        Slurm only through commands, so nothing can still change it.
      - An attempt with an **outstanding command** (dispatched, outcome not
-       acknowledged) is released only by proof specific to that command. The
-       `Quiesce` acknowledgement, or an operator's verified fence (below),
-       releases any command. Otherwise:
+       acknowledged) is released only by proof specific to that command: the
+       agent's `Quiesce` acknowledgement (its journal gives each command's outcome
+       and confirms nothing is running), the evidence in this table, or the
+       verified fence below, which releases a command only after all four of its
+       steps. Nothing else releases it.
 
        | Outstanding command | What else releases it |
        | --- | --- |
@@ -793,38 +796,40 @@ audited flip-back below.
        paths.
      - **Verified fence.** If an agent never acknowledges, an operator may record
        a fence with `nest-db agent fence --evidence <ref>`. A parent process
-       exiting is not enough. The fence takes effect only when **both** hold:
-       1. **The process tree is gone.** The agent runs every operation (`sbatch`,
+       exiting is not enough. The fence releases commands only after these steps,
+       in order; each needs the previous one:
+       1. **Process tree empty.** The agent runs every operation (`sbatch`,
           `scancel`, deletes, uploads) as a child inside its service unit's
-          control group, never detached. The evidence is an empty control group
-          (or an equivalent check covering every process of the agent) and a
-          disabled unit. It therefore covers child processes and uploads. On a
-          migration Platform the Controller collects it over its own SSH;
-          elsewhere a site operator records it with a reference.
-       2. **No accepted `sbatch` is outstanding.** `Reconcile` over SSH accounts for
-          every `Submit` and `PrepareEnvironment` the agent was sent: each one's job
-          is found by its comment, or an operator settles it with today's
-          override (`nest-db execution reconcile --not-submitted`, with
-          evidence). "Not found" in `sacct` is not proof. While any is
-          unaccounted for, the fence does not take effect and those attempts stay
-          `unknown`.
+          control group, never detached. The evidence is an empty control group,
+          or an equivalent check covering every process of the agent, so it
+          covers child processes and uploads.
+       2. **Unit stopped and disabled**, so nothing restarts it.
+       3. **Every `sbatch` reconciled.** `Reconcile` over SSH accounts for every
+          `Submit` and `PrepareEnvironment` the agent was sent, including an RPC
+          Slurm accepted before the kill. Each one's job is found by its comment,
+          or an operator settles it with today's override (`nest-db execution
+          reconcile --not-submitted`, with evidence). "Not found" in `sacct` is
+          not proof. While any is unaccounted for, the fence stops here and those
+          attempts stay `unknown`.
+       4. **Per-command verification** of every remaining outstanding command:
+          - `Sweep`: the remaining files are compared with the verified archive.
+          - `StageAttempt`, `EnsureBundle`: the staged files or bundle are
+            re-verified against their digests, or removed and staged again.
+          - Uploads: incomplete objects are discarded, and a fresh upload runs.
 
-       After that, each remaining outstanding command is released only after
-       **command-specific reconciliation**:
-       - `Sweep`: the remaining files are compared with the verified archive.
-       - `StageAttempt`, `EnsureBundle`: the staged files or bundle are
-         re-verified against their digests, or removed and staged again.
-       - Uploads: incomplete objects are discarded, and a fresh upload runs.
-
-       A command whose reconciliation cannot finish stays outstanding, and SSH
-       stays read-only on its paths.
+       On a migration Platform the Controller collects the evidence for steps 1
+       and 2 over its own SSH; elsewhere a site operator records it with a
+       reference. A command whose step does not complete stays outstanding: its
+       attempt stays `unknown` (or keeps its final state) and SSH stays read-only
+       on its paths.
 
        The fence record is audited and revokes the agent.
 
   Time is not proof. The absolute `not_after` and the agent's check before each
   side effect narrow the window, but a frozen process, a buffered message or a
   Slurm call already sent can outlive any deadline. So only an acknowledgement,
-  command-specific evidence or a verified fence releases an attempt. If an agent
+  command-specific evidence, or a completed verified fence (all four steps)
+  releases an attempt. If an agent
   never returns and nobody records a fence, its outstanding attempts stay as they
   are, with SSH read-only.
 
@@ -881,7 +886,6 @@ audited flip-back below.
 | **Controller compromise** | **Full code execution as every connected agent's account**, the same blast radius as Mode A. The typed command set is not a boundary here: the Controller supplies `input.pkl` (a pickle), the source archive and the job spec, each of which runs code on compute nodes, and that code can read the agent's key. | Honest scope: no shell command, path or network proxy through the agent, but not a sandbox. Two bounds are kept: the agent verifies worker bundles against digests pinned in its installed package or fetched from the release host, never from the Controller; and an optional operator-owned local policy file on the login node (allowed Slurm accounts, partitions and profiles) is checked on every `Submit`, so a Controller cannot widen them. Controller has no HPC SSH key once Mode A is retired. |
 | **Log and artefact confidentiality** | Logs and results leave the cluster. | TLS in transit; encryption at rest in the store (server-side if supported, else client-side with a Controller-held key). Store credentials only on the Controller; agents get per-object presigned URLs at most. Reads go through existing access rules and are audited as `run.read`. Excerpts mask secrets. |
 | **Log forgery** | An agent writes chunks for runs it did not execute. | Chunks accepted only from the pinned agent's current generation, for dispatched attempts, with contiguous offsets and hashes. The content itself is produced by the job under the same account, so Nest attests "written by agent X", not the truth of the text. |
-| **Unproven identity under a §7 exception** (only if the maintainer grants one under open question 13) | An agent whose UID was never proven independently runs work. If its key or account is not the one approved, jobs run as an unknown account and accounting cannot be trusted. | Not possible by default: such agents stay `pending_activation`. If an exception is granted, its scope (authority, cohort, Platforms), expiry and evidence are recorded and audited per agent, attempts pin it, the Console marks it, and it is withdrawn as soon as an independent channel exists. |
 | **Network proxy through the agent** (#435) | Compute nodes reach networks the site deliberately closed. | Not offered. Only conceivable as a per-Platform opt-in with written site-operator approval, a destination allowlist and per-connection audit. |
 | **Revocation** | A revoked or stopped agent keeps working. | Revocation is server-side and immediate: key refused, session closed, dispatch fenced, tokens for the Platform revoked. A revoked agent never regains a session; re-enrolment needs a new token and approval. Live jobs keep running on Slurm and are shown as such; cancelling them is a separate, explicit action. |
 
@@ -921,10 +925,7 @@ For the maintainer:
     shared file system) available on each target Platform? If not, is the
     residual job-to-agent impersonation risk acceptable for the trusted cohort, or
     must such Platforms wait for user agents?
-13. **Activation without an independent channel.** Where the Controller has no
-    SSH of its own and the site offers no accounting outside the agent, the agent
-    stays `pending_activation` and runs no work. Should the maintainer grant a §7
-    exception at all, with its scope decided then? Or use one of the
-    alternatives: a platform-admin attestation as evidence, or waiting for an
-    independent accounting source. Separately: does site accounting outside the
-    agent, together with the signed job name, count as both §7 proofs?
+13. **Independent evidence for agent-only Platforms.** How can an agent-only
+    Platform obtain independent Slurm accounting evidence, for example a site
+    accounting API, a scheduler-signed record or an operator-run attestation?
+    Until one exists, such Platforms stay pending.
