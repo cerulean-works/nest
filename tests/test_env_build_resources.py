@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import socket
 import subprocess
@@ -611,3 +612,34 @@ def test_a_worker_exiting_127_suggests_worker_exclude():
     assert backend().suggest_worker_exclude(_record("127:0", None)) is None
     assert backend().suggest_worker_exclude(_record("127:0", "gpu[07-08]")) is None
     assert backend().suggest_worker_exclude(_record(None, "gpu07")) is None
+
+
+def test_only_the_apptainer_check_exits_4(tmp_path):
+    # #427: the Controller attributes exit status 4 to the operator. Past the check, the
+    # build runs the caller's code (a dependency, uv, the verify step's Python), which
+    # can exit 4 and print the check's line: the script then leaves with 1.
+    workdir = tmp_path / "nest"
+    (workdir / "images").mkdir(parents=True)
+    (workdir / "images" / "uv-python314.sif").write_bytes(b"image")
+    (workdir / "environments" / ENV_ID).mkdir(parents=True)
+    (workdir / "environments" / ENV_ID / "uv.lock").write_text("version = 1\n")
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    apptainer = tools / "apptainer"
+    apptainer.write_text(
+        "#!/bin/sh\necho \"error: apptainer not found on gpu07 (looked for 'x').\" >&2\nexit 4\n"
+    )
+    apptainer.chmod(0o755)
+    bash = shutil.which("bash")
+    assert bash is not None
+    result = subprocess.run(
+        [bash, str(BUILD_SCRIPT), ENV_ID, str(workdir), "copy", str(apptainer)],
+        env={"PATH": f"{tools}{os.pathsep}/usr/bin{os.pathsep}/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert "Environment cache miss" in output
+    assert "error: apptainer not found on gpu07" in output
+    assert result.returncode == 1, output

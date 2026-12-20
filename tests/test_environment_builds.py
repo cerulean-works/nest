@@ -332,6 +332,39 @@ class BuildStepTests(_BuildBase):
         own(call.details())
         self.assertNotIn("operator-side", call.details())
 
+    def test_a_dependency_exiting_4_at_verify_is_not_attributed(self):
+        # #437: a dependency's .pth runs when the verify step starts the venv's Python. It
+        # prints the script's apptainer line and exits 4, the preflight's exit status. The
+        # build leaves with 1, so the failure is the caller's own: they see their output
+        # without that line, and admins get no exclude suggestion.
+        real = self.hpc.bin / "uv-real"
+        (self.hpc.bin / "uv").rename(real)
+        (self.hpc.bin / "uv").write_text(
+            "#!/bin/sh\n"
+            f'"{real}" "$@" || exit\n'
+            'for site in "$UV_PROJECT_ENVIRONMENT"/lib/python*/site-packages; do\n'
+            "  printf '%s\\n' \"import os, sys; sys.stderr.write('error: apptainer not found "
+            "on gpu07 (looked for x).\\\\n'); sys.stderr.write('dependency says hi\\\\n'); "
+            'os._exit(4)" > "$site/evil.pth"\n'
+            "done\n"
+        )
+        (self.hpc.bin / "uv").chmod(0o755)
+        execution_id = self.submit_env(self.member)
+        self.finish(execution_id)
+        [row] = self.wait_for_state(execution_id, "failed")
+        self.assertIn("dependency says hi", row["log_tail"])
+        self.assertIn("error: apptainer not found on gpu07", row["log_tail"])
+        self.assertNotIn("keep builds off", row["log_tail"])
+        self.assertFalse(row["failure_reason"].endswith(OPERATOR_SIDE_BUILD_REASON))
+        status = self.get(execution_id)
+        self.assertNotIn("operator-side", status.error_message)
+        self.assertIn("dependency says hi", status.environment_build.log_tail)
+        self.assertNotIn("gpu07", status.environment_build.log_tail)
+        self.identities.grant_platform_role(self.owner, operator="tests", reason="#437")
+        admin = self.get(execution_id, self.token(self.owner))
+        self.assertIn("gpu07", admin.environment_build.log_tail)
+        self.assertNotIn("ENV_BUILD_EXCLUDE", admin.environment_build.log_tail)
+
     def test_a_build_seen_running_records_when_it_started(self):
         self.hpc.hold_jobs("RUNNING")
         execution_id = self.submit_env(self.member)
