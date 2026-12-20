@@ -46,18 +46,22 @@ def apptainer_missing(tmp_path) -> str:
     return result.stderr
 
 
+# The script's other operator-side lines, each printed before its checks pass.
+SETUP_FAILURES = [
+    "Nest work directory does not exist: <workdir>\n",
+    "Nest work directory must be an absolute path: x\n",
+    "Invalid environment ID\n",
+]
+
+
 def test_the_build_scripts_operator_side_lines_are_recognised(apptainer_missing):
     assert operator_side_build_failure(apptainer_missing)
     # As the Controller stores it, with its exclude suggestion appended.
     assert operator_side_build_failure(
         f"{apptainer_missing}\nhint: to keep builds off this node, set n1 in ..."
     )
-    for line in (
-        "Nest work directory does not exist: <workdir>",
-        "Nest work directory must be an absolute path: x",
-        "Invalid environment ID",
-    ):
-        assert operator_side_build_failure(f"Environment cache miss\n{line}\n"), line
+    for tail in SETUP_FAILURES:
+        assert operator_side_build_failure(tail), tail
 
 
 def test_the_callers_own_failures_are_not_operator_side():
@@ -75,6 +79,12 @@ def test_the_callers_own_failures_are_not_operator_side():
     assert not operator_side_build_failure(
         "error: apptainer not found on gpu07 (looked for 'x').\n" + UV_FAILURE
     )
+    # Nor one printed after the script's checks passed, in a build that then timed out
+    # or was cancelled during uv sync, so no `uv sync failed` line follows.
+    for line in ("error: apptainer not found on gpu07 (looked for 'x').", "Invalid environment ID"):
+        assert not operator_side_build_failure(
+            f"Environment cache miss\nResolved 3 packages\n{line}\nDownloading torch\n"
+        ), line
 
 
 def test_the_member_message_names_the_execution_and_the_operator():
@@ -97,8 +107,9 @@ def _status(log_tail: str, reason: str = "Environment build 7 failed: FAILED"):
     return status
 
 
-def test_a_members_status_withholds_the_operator_detail(apptainer_missing):
-    status = withhold_operator_detail(_status(apptainer_missing))
+@pytest.mark.parametrize("setup", [None, *SETUP_FAILURES])
+def test_a_members_status_withholds_the_operator_detail(apptainer_missing, setup):
+    status = withhold_operator_detail(_status(setup or apptainer_missing))
     message = operator_side_build_message(EXECUTION_ID)
     assert status.environment_build.log_tail == ""
     assert status.environment_build.failure_reason == message
@@ -163,13 +174,20 @@ class _RpcError(grpc.RpcError, grpc.Call):
         return False
 
 
-def _abort(log_tail: str) -> _Context:
+def _abort(log_tail: str, **ids) -> _Context:
     error = SlurmJobError("Environment build 7 failed: FAILED", job_id=7)
     error.log_tail = log_tail
     context = _Context()
     with pytest.raises(_Aborted):
-        _abort_infrastructure(context, error, execution_id=EXECUTION_ID)
+        _abort_infrastructure(context, error, **(ids or {"execution_id": EXECUTION_ID}))
     return context
+
+
+def test_a_call_without_the_registry_still_names_its_execution(apptainer_missing):
+    # The legacy Execute path sends no `nest-execution-id`, but its message names the ID.
+    context = _abort(apptainer_missing, named_id=EXECUTION_ID)
+    assert context.details == operator_side_build_message(EXECUTION_ID)
+    assert "nest-execution-id" not in dict(context.metadata)
 
 
 def test_a_synchronous_call_tells_the_member_and_logs_the_detail(apptainer_missing, caplog):

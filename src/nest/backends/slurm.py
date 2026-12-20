@@ -767,6 +767,10 @@ which they can drop, and no node or setting."""
 
 _USER_SIDE_BUILD_FAILURE = re.compile(r"^error: uv sync failed with exit status ", re.MULTILINE)
 
+_BUILD_STARTED = re.compile(r"^Environment cache (?:hit|miss)$", re.MULTILINE)
+"""The line the build script prints once its operator-side checks passed: anything after it
+is the build's own output, including the caller's dependencies'."""
+
 
 def operator_side_build_failure(log_tail: str | None) -> bool:
     """
@@ -774,12 +778,15 @@ def operator_side_build_failure(log_tail: str | None) -> bool:
     can fix (#427), such as `apptainer` missing on the node the build ran on. Such an
     excerpt names the node and the Platform settings to change, so a Project member is
     shown [`backends.slurm.operator_side_build_message`] instead. A failing `uv sync`
-    is the caller's own lockfile or dependencies, even if its output mimics such a line.
+    is the caller's own lockfile or dependencies, even if its output mimics such a line,
+    and so is a line printed after the script's checks passed (`Environment cache hit` or
+    `miss`), for a build that then timed out or was cancelled.
     """
-    if not log_tail:
+    if not log_tail or _USER_SIDE_BUILD_FAILURE.search(log_tail):
         return False
-    return bool(_OPERATOR_SIDE_BUILD_FAILURE.search(log_tail)) and not (
-        _USER_SIDE_BUILD_FAILURE.search(log_tail)
+    return any(
+        _BUILD_STARTED.search(log_tail, 0, match.start()) is None
+        for match in _OPERATOR_SIDE_BUILD_FAILURE.finditer(log_tail)
     )
 
 
