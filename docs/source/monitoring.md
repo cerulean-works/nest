@@ -1,8 +1,10 @@
 # Monitor the hosted pilot
 
 This page is for operators of the public gRPC gateway. It sets up alerts for the
-gateway, the Controller and each deployment's migration, using the existing
-Prometheus and Grafana, as the [monitoring step of the hosted rollout](hosted-rollout#r10-monitoring)
+hosted pilot: whether the Controller and the gateway are up, sign-in and pilot
+approval failures, the remote-call failure rate, environment builds that failed for
+an operator-side reason, the gateway, the Controller's refusals and each
+deployment's migration, using the existing Prometheus and Grafana, as the [monitoring step of the hosted rollout](hosted-rollout#r10-monitoring)
 requires. It is opt-in and changes nothing until an operator installs it. Nothing
 here deploys a service, edits the vLLM job or its file discovery, changes the
 default contact point, or makes the hosted profile the SDK's default.
@@ -40,11 +42,90 @@ socket.
 
 | Signal | Collector | Series |
 | --- | --- | --- |
+| Controller and gateway running, Docker health, restarts | `health` | `nest_container_*` |
+| Sign-ins, `nest login` approvals, hosted pilot approval checks | `controller` | `nest_sign_in_total`, `nest_cli_approval_total`, `nest_pilot_approval_checks_total` |
+| Remote-call outcomes | `controller` | `nest_remote_calls_total` |
+| Environment builds, operator-side or user-side | `controller` | `nest_env_builds_total` |
 | Certificate days left, public probe | `probe` (daily) | `nest_public_probe_*`, `nest_public_tls_certificate_days_left` |
 | Envoy requests, `RESOURCE_EXHAUSTED`, `UH`/`UF` | `gateway` | `nest_gateway_*` |
 | Controller `RPC refused` / `RPC rate-limited` | `controller` | `nest_controller_*` |
 | Migration status after a deploy | `migration` | `nest_migration_*` |
 | Each collector's own health | all | `nest_monitor_*{collector=...}` |
+
+## Service health
+
+`nest-monitor.py health` reads `docker ps` and `docker container inspect` for the
+Controller and the gateway (`grpc-gateway`) of the project, and writes, with
+`component` `controller` or `gateway`:
+
+- `nest_container_health{component, status}`: 1 for the current state, 0 for the
+  others. `status` is Docker's health (`healthy`, `unhealthy`, `starting`), `none`
+  for a container without a healthcheck, or `not_running` unless exactly one
+  container of the service runs. The Controller image's healthcheck
+  (`python -m nest.healthcheck`) checks that its gRPC listener answers; the
+  gateway's checks that the edge proxy peer Envoy enforces is still current.
+- `nest_container_restarts_total{component}`: Docker's restart count of the running
+  container. It starts again from 0 when the container is recreated (a deploy).
+- `nest_container_started_timestamp_seconds{component}`: when it last started.
+
+A stopped or unhealthy service is a result, not a collector failure: the collector
+fails only when Docker does not answer. It never starts, restarts or removes a
+container. The label is `component`, not `service`, because every alert already
+carries `service="nest"`.
+
+## Sign-in and pilot approval
+
+The Controller writes one `INFO` line from the `nest.signal` logger for each event
+below (`src/nest/signals.py`), whatever `NEST_LOG_LEVEL` is. Every value comes from a
+fixed list; anything else is written as `other`. A line holds no email, token,
+code, address, or User, Project, request or execution ID. `nest-monitor.py
+controller` counts the lines it reads from the Controller's log, matched only at the
+start of a line from that logger:
+
+- `nest_sign_in_total{outcome, reason}`: each Google sign-in callback, `ok` or
+  `failed` with the refusal reason (`provider_denied`, `invalid_state`, `expired`,
+  `busy`, `exchange_failed`, `provider_unavailable`, `invalid_token`,
+  `unverified_email`, `user_disabled`, `user_deleted`). Only `busy`,
+  `exchange_failed`, `provider_unavailable` and `invalid_token` are the operator's
+  to fix; the others are the User's own.
+- `nest_cli_approval_total{outcome, reason}`: the `nest login` approval page,
+  `approved`, `denied` (the User's choice) or `failed` (`unknown_code`, `csrf`,
+  `session_ended`, `not_waiting`).
+- `nest_pilot_approval_checks_total{result}`: each hosted pilot approval check
+  behind the Console's Connect page, while the hosted profile is `pilot`:
+  `approved`, `not_approved`, or `unavailable` when the database did not answer and
+  the Console offered nothing (fail closed).
+
+Every failure series is written as 0 before its first failure, so the first one is
+an increase Prometheus can see. A line from `nest.signal` that is not in the
+monitor's lists (a Controller newer than the monitor) is counted in
+`nest_controller_signal_unparsed_total`.
+
+## Remote calls
+
+`nest_remote_calls_total{outcome, cause}` counts execution attempts reaching a final
+status, from the same signal lines. `outcome` is `succeeded`, `failed` or
+`cancelled`; `cause` of a failure is:
+
+| `cause` | Meaning |
+| --- | --- |
+| `application` | the remote function raised (`remote_application_error`): the caller's code |
+| `environment_build` | the attempt's recorded environment build failed; [Environment builds](#environment-builds) says whose side |
+| `platform` | anything else: Slurm, the worker, its outcome record, the Controller, a timeout |
+
+It counts attempts, so a retried call counts once per attempt. An execution settled
+as abandoned before any attempt was recorded is not counted.
+
+## Environment builds
+
+`nest_env_builds_total{outcome, side}` counts environment builds reaching a final
+state. `side` of a failure is `operator` when the Controller recorded the failure
+reason as operator-side (#427): it attributes that from Slurm's exit status (the
+build script exits 4 when the node has no `apptainer`, before any of the build's own
+code runs), never from the build log, which the User's dependencies can write.
+Every other failure is `user`, for example `uv sync` failing on the User's
+dependencies. Members see an operator-side failure only as "contact the operator";
+the admin build log names the node.
 
 ## Public probe
 
@@ -102,7 +183,9 @@ logger, so text inside another message cannot pose as one:
   `scope=address`.
 
 The `client=` address, the request ID and everything else on the line are dropped.
-This needs no log store; Loki is not assumed.
+The same collector counts the Controller's signal lines
+([Sign-in and pilot approval](#sign-in-and-pilot-approval)). This needs no log
+store; Loki is not assumed.
 
 ## Migration status
 
@@ -171,6 +254,14 @@ The rules are defined once in `deploy/monitoring/nest_alerts.py`, which renders
 
 | Alert | Fires when | For | Severity |
 | --- | --- | --- | --- |
+| `NestServiceDown` | the Controller or the gateway is `not_running` or `unhealthy` | 3m | critical |
+| `NestServiceRestarting` | Docker restarted it at least 2 times in 30 min | 0m | warning |
+| `NestSignInOperatorFailures` | at least 3 sign-ins in 30 min failed `busy`, `exchange_failed`, `provider_unavailable`, `invalid_token` or `other` | 5m | warning |
+| `NestSignInFailureRatioHigh` | over 50% of sign-ins in 1 h failed, for any reason, and there were at least 6 | 10m | warning |
+| `NestPilotApprovalUnavailable` | any pilot approval check was `unavailable` in 15 min | 0m | warning |
+| `NestRemoteCallPlatformFailuresHigh` | over 25% of attempts finished in 1 h failed with cause `platform` (or `other`), and there were at least 4 succeeded or failed | 15m | warning |
+| `NestEnvBuildOperatorFailure` | any environment build failed with side `operator` in 1 h | 0m | warning |
+| `NestControllerSignalUnparsed` | any unknown `nest.signal` line in 1 h | 0m | warning |
 | `NestPublicProbeFailed` | the last probe failed any check | 1m | critical |
 | `NestPublicProbeStale` | no passing probe for 26 h | 10m | warning |
 | `NestCertificateExpiringSoon` | `days_left` under 14 | 1m | warning |
@@ -180,8 +271,8 @@ The rules are defined once in `deploy/monitoring/nest_alerts.py`, which renders
 | `NestControllerRpcRefused` | any `RPC refused` in 15 min | 0m | warning |
 | `NestControllerRateLimitedSustained` | at least 10 `RPC rate-limited` in 15 min | 10m | warning |
 | `NestMigrationNotCompleted` | the status is not `completed` 15 min after the Controller container was created | 5m | critical |
-| `NestMonitorCollectorFailing` | a gateway, controller or migration collector has not succeeded for 15 min | 5m | warning |
-| `NestMonitorCollectorMissing` | fewer than the 4 collectors' series are scraped | 30m | warning |
+| `NestMonitorCollectorFailing` | a gateway, controller, migration or health collector has not succeeded for 15 min | 5m | warning |
+| `NestMonitorCollectorMissing` | fewer than the 5 collectors' series are scraped | 30m | warning |
 
 Why these bounds:
 
@@ -197,6 +288,30 @@ Why these bounds:
   read is a failed probe.
 - **`RPC refused`** should never happen once the gateway is the only path, so one is
   enough. Rate-limit warnings alert only when sustained.
+- **Service health.** Docker's healthcheck needs several failures before
+  `unhealthy`, and a restart passes through `starting`; 3 minutes more rides out a
+  single restart. A container that keeps crashing and coming back is
+  `NestServiceRestarting`. A recreated container starts its restart count at 0,
+  which is not counted as restarts. With no series (the health collector stopped),
+  `NestMonitorCollectorFailing` or `NestMonitorCollectorMissing` fires instead.
+- **Sign-in.** A pilot has few sign-ins, so the operator-side alert counts, not a
+  ratio: 3 in 30 minutes, held for 5 minutes. The User's own refusals (a cancelled
+  Google prompt, an unverified email, a disabled account) never fire it. The ratio
+  alert catches a configuration fault that fails everyone with a User-looking
+  reason (a wrong redirect URL or cookie origin gives `invalid_state`), with a floor
+  of 6 sign-ins an hour. No sign-ins is no data and does not alert.
+- **Pilot approval.** `unavailable` means a pilot User was turned away because the
+  database did not answer; that is never expected, so one fires. `not_approved` is
+  normal and is only on the dashboard. `nest login` approval failures are mostly the
+  User's (an expired code), so they are only on the dashboard too.
+- **Remote calls.** The function raising (`application`) is the caller's code, and a
+  failed environment build has its own signal, so neither counts. The ratio needs at
+  least 4 succeeded or failed attempts in the hour and must hold 15 minutes:
+  one failure among a handful of calls does not alert. Cancelled attempts are not in
+  the ratio. No calls is no data and does not alert.
+- **Environment builds.** An operator-side failure always needs the operator (a
+  build node without `apptainer`), so one fires. User-side failures are the User's
+  dependencies and are only on the dashboard.
 
 Notifications carry the fixed summary and description of each rule and a link to
 this page: no templated value, label from a log, or address.
@@ -290,9 +405,9 @@ checkout.
    `--job <name>`. Optionally drop the copy from the node_exporter job with
    `metric_relabel_configs: [{source_labels: [__name__], regex: "nest_.*", action: drop}]`.
 3. In Prometheus, check that the series arrive
-   (`nest_monitor_collector_success{job="nest"}`: four collectors, all 1, per
-   deployment; with one set per deployment, four series for each `environment`
-   label, eight for Main and Release) and that `node_textfile_scrape_error` is 0.
+   (`nest_monitor_collector_success{job="nest"}`: five collectors, all 1, per
+   deployment; with one set per deployment, five series for each `environment`
+   label, ten for Main and Release) and that `node_textfile_scrape_error` is 0.
 
 ## Provision the alerts
 
@@ -331,13 +446,30 @@ Every rule's query in Grafana is `count(<expression>) or vector(0)` with the
 condition "above 0", so a healthy deployment answers 0, not "no data". No data
 (the data source itself failing) alerts.
 
-### Dashboard queries
+### Dashboard
+
+`deploy/monitoring/grafana/nest-dashboard.example.json` is a dashboard of the
+queries below, pilot signals first, with the placeholder data source UID
+`PROMETHEUS_DATASOURCE_UID`. Render it for the real data source (and the same
+`--job` and `--environment` as the rules) and import it, or add it through the
+monitoring stack's reviewed dashboard provisioning:
+
+```bash
+python3 deploy/monitoring/nest_alerts.py dashboard --datasource-uid <uid> > nest-dashboard.json
+```
 
 Every query selects `job="nest"`: the existing node_exporter job serves the same
 series from the textfile directory, and counting both doubles them.
 
 | Panel | Query |
 | --- | --- |
+| Service state | `max by (component, status) (nest_container_health{job="nest"}) == 1` |
+| Container restarts | `max by (component) (increase(nest_container_restarts_total{job="nest"}[30m]))` |
+| Sign-ins | `sum by (outcome, reason) (increase(nest_sign_in_total{job="nest"}[1h]))` |
+| `nest login` approvals | `sum by (outcome, reason) (increase(nest_cli_approval_total{job="nest"}[1h]))` |
+| Pilot approval checks | `sum by (result) (increase(nest_pilot_approval_checks_total{job="nest"}[1h]))` |
+| Remote calls | `sum by (outcome, cause) (increase(nest_remote_calls_total{job="nest"}[1h]))` |
+| Environment builds | `sum by (outcome, side) (increase(nest_env_builds_total{job="nest"}[6h]))` |
 | Certificate days left | `nest_public_tls_certificate_days_left{job="nest"}` |
 | Hours since a passing probe | `(time() - nest_public_probe_last_success_timestamp_seconds{job="nest"}) / 3600` |
 | Requests per minute by code | `sum by (code) (rate(nest_gateway_requests_total{job="nest"}[5m])) * 60` |
@@ -368,10 +500,17 @@ None of these generates load, signs in, submits a job or changes a route:
 
 - **Collector failure.** `sudo systemctl stop nest-monitor.timer` for 25 minutes:
   `NestMonitorCollectorFailing` fires. Start the timer again; it resolves.
-- **Certificate and migration thresholds** are exercised by `promtool` against
+- **Pilot signals move with ordinary use.** After the operator's own sign-in to the
+  Console, `nest_sign_in_total{outcome="ok"}` rises by one; opening the Connect page
+  with the hosted profile `pilot` adds a `nest_pilot_approval_checks_total` count.
+  Do not stop the Controller or the gateway, break sign-in or submit failing jobs to
+  test `NestServiceDown`, the sign-in, remote-call or build alerts: their thresholds
+  are exercised by `promtool` in CI.
+- **Certificate, migration and pilot thresholds** are exercised by `promtool` against
   synthetic series in CI (`tests/test_monitoring.py`), including the boundaries
-  (14 days does not fire, 13 does; the 15-minute grace), so no real expiry or failed
-  migration is needed.
+  (14 days does not fire, 13 does; the 15-minute grace; a 2-minute unhealthy blip,
+  one restart, User-side sign-in and build failures and the traffic floors do not
+  fire), so no real expiry, outage or failed migration is needed.
 
 For each drill, check that the notification arrives and that the alert resolves.
 
@@ -386,6 +525,9 @@ Each step is independent and leaves the deployment untouched:
    delete the `Nest` folder's rules (provisioned rules are not removed just by
    deleting the file; add a `deleteRules` entry for each UID, or delete the folder).
 3. Remove the `nest` scrape job and the textfile mount.
+
+The Controller's `nest.signal` lines are ordinary log lines and need no rollback;
+without the collector nothing reads them.
 
 ### One set per deployment
 
@@ -463,8 +605,16 @@ cover the other.
       first manual run output reviewed (no address, token or ID in any `.prom`
       file; every series carries the expected `environment` label).
 - [ ] Monitoring-stack change reviewed by its owner: textfile mount, `nest` job,
-      `node_textfile_scrape_error` 0, four collectors reporting 1 per
-      `environment` label (eight series for Main and Release on one host).
+      `node_textfile_scrape_error` 0, five collectors reporting 1 per
+      `environment` label (ten series for Main and Release on one host).
+- [ ] Health series show the Controller and the gateway `healthy` (or `none` if a
+      deployment's image has no healthcheck) on a Controller revision that writes
+      `nest.signal` lines.
+- [ ] Sign-in and pilot approval counters move with the operator's own Console
+      sign-in and Connect page (no extra users or load), and
+      `nest_controller_signal_unparsed_total` stays 0.
+- [ ] Remote-call and environment-build counters move with the R5 to R9 rollout
+      calls already approved (no extra jobs).
 - [ ] Probe series match the verifier output of rollout step R4 (`days_left`,
       every check passing).
 - [ ] Gateway and Controller counters move with the normal R4 to R9 rollout

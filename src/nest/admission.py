@@ -106,6 +106,7 @@ from uuid import UUID
 
 import grpc
 
+from . import signals
 from ._logging import get_logger, redact
 from .audit import AuditLog
 from .authz.accounts import (
@@ -133,6 +134,7 @@ from .backends.slurm import (
     SlurmJobInfo,
     check_worker_shape,
     environment_build_allocation,
+    operator_side_build_failure,
     worker_shape,
 )
 from .config import (
@@ -287,6 +289,18 @@ _PENDING = (
     "The job completed, but its outcome record is not readable yet; the Controller "
     "reads it again before settling the attempt"
 )
+
+
+def build_failure_side(kind: str, reason: str | None) -> str:
+    """
+    The `side` of an environment build's `env_build` signal ([`signals.SIGNALS`]):
+    `none` unless it failed; `operator` when its recorded reason is one the Controller
+    attributed to the operator from Slurm's exit status (#427), never from log text;
+    otherwise `user`.
+    """
+    if kind != "failed":
+        return "none"
+    return "operator" if operator_side_build_failure(reason) else "user"
 
 
 def completion(
@@ -2771,12 +2785,18 @@ class RegistryAdmission:
                 if event.job_id is not None:
                     # Recorded even if the submitted step's write was lost.
                     registry.record_build_submitted(attempt_id, event.job_id)
-                registry.record_build_finished(
+                recorded = registry.record_build_finished(
                     attempt_id,
                     succeeded=event.kind == "succeeded",
                     reason=redact(event.reason) if event.reason else None,
                     log_tail=redact(event.log_tail) if event.log_tail else None,
                 )
+                if recorded:
+                    signals.emit(
+                        "env_build",
+                        outcome=event.kind,
+                        side=build_failure_side(event.kind, event.reason),
+                    )
         except (DatabaseError, ExecutionRegistryError, ValueError) as exc:
             logger.warning(
                 "Environment build step not recorded execution_id=%s attempt=%s step=%s error=%s",

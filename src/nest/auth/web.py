@@ -91,6 +91,7 @@ from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qs, quote, urlsplit
 from uuid import UUID
 
+from .. import signals
 from .._logging import get_logger
 from ..audit import audit_interface
 from ..authz import (
@@ -839,8 +840,10 @@ class _Handler(BaseHTTPRequestHandler):
             )
         except SignInError as exc:
             logger.info("Sign-in refused reason=%s", exc.reason)
+            signals.emit("sign_in", outcome="failed", reason=exc.reason)
             self._page(exc.status, "Sign-in failed", str(exc), retry=True)
             return
+        signals.emit("sign_in", outcome="ok", reason="none")
         self._set_session_cookies(
             result.access_token,
             result.access_expires_at,
@@ -1128,6 +1131,7 @@ class _Handler(BaseHTTPRequestHandler):
         decision = form.get("decision")
         request = self.app.cli.find(code) if code else None
         if request is None or decision not in ("approve", "deny"):
+            signals.emit("cli_approval", outcome="failed", reason="unknown_code")
             self._page(
                 HTTPStatus.NOT_FOUND,
                 "Unknown code",
@@ -1137,6 +1141,7 @@ class _Handler(BaseHTTPRequestHandler):
         csrf = form.get("csrf") or ""
         if not hmac.compare_digest(csrf.encode(), _approval_csrf(token, request.id).encode()):
             logger.warning("CLI approval refused reason=csrf request_id=%s", request.id)
+            signals.emit("cli_approval", outcome="failed", reason="csrf")
             self._page(
                 HTTPStatus.FORBIDDEN,
                 "Not approved",
@@ -1156,6 +1161,7 @@ class _Handler(BaseHTTPRequestHandler):
             # CLISignIn already reports a disabled User as DecidingSessionNotActiveError;
             # UserNotActiveError is caught too for a replacement `cli` service.
             logger.warning("CLI approval refused reason=session_ended request_id=%s", request.id)
+            signals.emit("cli_approval", outcome="failed", reason="session_ended")
             self._page(
                 HTTPStatus.UNAUTHORIZED,
                 "Not signed in",
@@ -1163,12 +1169,14 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if decided is None:
+            signals.emit("cli_approval", outcome="failed", reason="not_waiting")
             self._page(
                 HTTPStatus.CONFLICT,
                 "Not approved",
                 "This sign-in is no longer waiting for approval. Run nest login again.",
             )
         elif approve:
+            signals.emit("cli_approval", outcome="approved", reason="none")
             self._page(
                 HTTPStatus.OK,
                 "CLI sign-in approved",
@@ -1176,6 +1184,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "to your terminal.",
             )
         else:
+            signals.emit("cli_approval", outcome="denied", reason="none")
             self._page(
                 HTTPStatus.OK,
                 "CLI sign-in denied",
@@ -2016,9 +2025,11 @@ class _Handler(BaseHTTPRequestHandler):
             approved = self.app.pilot.is_approved(who.user_id)
         except DatabaseError:
             logger.warning("Hosted pilot check failed: not offering it")
+            signals.emit("pilot_approval", result="unavailable")
             return None
         if approved:
             logger.info("Hosted pilot profile offered user_id=%s", who.user_id)
+        signals.emit("pilot_approval", result="approved" if approved else "not_approved")
         return approved
 
     def _platforms_api(self, method: str, path: str, who: Principal):

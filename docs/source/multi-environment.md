@@ -433,7 +433,8 @@ on one host:
   `prometheus`. Each set is limited to `job="nest",environment="<name>"`, and has
   its own group, rule UIDs and titles and an `environment` label, so a Main alert
   never fires for Release and Main's series never satisfy a Release rule. The same
-  `nest` scrape job serves both.
+  `nest` scrape job serves both. Render the dashboard the same way
+  (`nest_alerts.py dashboard --environment release ...`); each has its own UID.
 - An environment name is a lower-case letter followed by up to 7 lower-case letters or digits. Without
   `--environment`, the output is exactly the single-deployment output. Re-render
   and re-provision when moving an existing single deployment to a named one, and

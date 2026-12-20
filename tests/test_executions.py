@@ -5,6 +5,7 @@ Every test runs against a real PostgreSQL named by `NEST_TEST_DATABASE_URL` (see
 opening a new one on the same database, so only what was committed survives.
 """
 
+import logging
 import threading
 import uuid
 from dataclasses import replace
@@ -1026,6 +1027,85 @@ class TerminalStateTests(_Base):
                 self.assertIsNotNone(execution.finished_at)
                 # Written in the attempt's own transaction, so the times agree.
                 self.assertEqual(execution.finished_at, attempt.finished_at)
+
+    def test_each_final_attempt_writes_one_bounded_remote_call_signal(self):
+        # #114: the monitor's `remote_call` line, with a cause from fixed values only.
+        def signals_of(action):
+            with self.assertLogs("nest.signal", "INFO") as logs:
+                logging.getLogger("nest.signal").info("marker")
+                action()
+            return [r.getMessage() for r in logs.records[1:]]
+
+        _, aid = self.submitted()
+        self.assertEqual(
+            signals_of(
+                lambda: self.registry.finish_attempt(
+                    aid, "failed", slurm_state="COMPLETED", error_kind="remote_application_error"
+                )
+            ),
+            ["signal remote_call outcome=failed cause=application"],
+        )
+        # Repeating the final status writes nothing more.
+        with self.assertRaises(AlreadyFinalError):
+            signals_of(lambda: self.registry.finish_attempt(aid, "failed"))
+
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        self.registry.record_build_submitting(attempt.id, "a" * 64)
+        self.registry.record_build_finished(attempt.id, succeeded=False, reason="uv sync failed")
+        self.assertEqual(
+            signals_of(
+                lambda: self.registry.finish_attempt(
+                    attempt.id, "failed", error_kind="slurm_job_failed"
+                )
+            ),
+            ["signal remote_call outcome=failed cause=environment_build"],
+        )
+
+        _, aid = self.submitted()
+        self.assertEqual(
+            signals_of(
+                lambda: self.registry.finish_attempt(
+                    aid, "failed", slurm_state="TIMEOUT", error_kind="slurm_job_failed"
+                )
+            ),
+            ["signal remote_call outcome=failed cause=platform"],
+        )
+        _, aid = self.submitted()
+        self.assertEqual(
+            signals_of(
+                lambda: self.registry.finish_attempt(aid, "succeeded", slurm_state="COMPLETED")
+            ),
+            ["signal remote_call outcome=succeeded cause=none"],
+        )
+
+        execution, _ = self.register()
+        self.begin(execution.execution_id)
+        self.assertEqual(
+            signals_of(
+                lambda: self.registry.request_cancel(
+                    execution.execution_id, project_id=self.project, user_id=self.owner
+                )
+            ),
+            ["signal remote_call outcome=cancelled cause=none"],
+        )
+
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        self.conn.execute(
+            "UPDATE execution_attempts SET updated_at = now() - interval '1 hour' WHERE id = %s",
+            (attempt.id,),
+        )
+        self.assertEqual(
+            signals_of(lambda: self.registry.mark_interrupted(timedelta(minutes=5))),
+            ["signal remote_call outcome=failed cause=platform"],
+        )
+        # Not final yet: nothing is written.
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        self.assertEqual(
+            signals_of(lambda: self.registry.finish_attempt(attempt.id, "unknown")), []
+        )
 
     def test_a_retry_clears_finished_at_until_it_finishes(self):
         execution, _ = self.register()

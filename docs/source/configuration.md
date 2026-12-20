@@ -936,6 +936,11 @@ Command log lines include a UTC timestamp, severity, module, process ID and
 `request_id`. Execution stages also record elapsed milliseconds. Startup and
 shutdown messages use `request_id=-` because they are outside any request.
 
+The `nest.signal` logger writes at `INFO` whatever `NEST_LOG_LEVEL` is. Its lines,
+such as `signal sign_in outcome=failed reason=busy`, are what the hosted pilot
+monitor counts ([Monitor the hosted pilot](monitoring#sign-in-and-pilot-approval)).
+They hold only values from fixed lists: no address, token, email or ID.
+
 ### Enable client logs
 
 Importing Nest does not configure application logging. In your client program,

@@ -39,8 +39,12 @@ gateway
 
 controller
     Reads new lines of the Controller's log and counts its `RPC refused` and
-    `RPC rate-limited scope=user|address` warnings. Only the kind and scope are
-    kept: the client address, request ID and the rest of the line are dropped.
+    `RPC rate-limited scope=user|address` warnings, and its `nest.signal` lines
+    (src/nest/signals.py): sign-ins, `nest login` approvals, hosted pilot approval
+    checks, remote-call outcomes and environment build outcomes, each by values from
+    fixed lists. Only the kind, scope and those values are kept: the client address,
+    request ID and the rest of the line are dropped. A signal line outside the lists
+    is counted as unparsed.
 
 migration
     Classifies the last migration of this deployment, read-only, as one of
@@ -51,8 +55,15 @@ migration
     never starts, removes, recovers or upgrades anything, and it does not replace
     the read-only schema check (`nest-db verify`).
 
+health
+    Reports, for the Controller and the gateway (`grpc-gateway`), whether exactly one
+    container runs, its Docker health (`healthy`, `unhealthy`, `starting`, or `none`
+    without a healthcheck; `not_running` otherwise), its restart count and when it
+    started. It only reads `docker ps` and `docker container inspect`, and never
+    restarts anything.
+
 collect
-    Runs gateway, controller and migration, each independently.
+    Runs gateway, controller, migration and health, each independently.
 
 Nothing it writes holds a log line, a header, a token, an address, a request, User,
 Project or execution ID: label values come only from fixed lists. Output on the
@@ -97,7 +108,11 @@ def _load_doctor():
 doctor = _load_doctor()
 DockerError = doctor.DockerError
 
-COLLECTORS = ("probe", "gateway", "controller", "migration")
+COLLECTORS = ("probe", "gateway", "controller", "migration", "health")
+# `health`'s containers: (Compose service, `component` label). Not `service`: every
+# rule already labels its alerts service="nest".
+HEALTH_SERVICES = (("controller", "controller"), ("grpc-gateway", "gateway"))
+HEALTH_STATUSES = ("healthy", "unhealthy", "starting", "none", "not_running")
 GATEWAY_SERVICE = "grpc-gateway"
 CONTROLLER_SERVICE = "controller"
 DEFAULT_MAX_LINES = 200_000
@@ -486,6 +501,100 @@ CONTROLLER_WARNING = re.compile(
 )
 
 
+# The Controller's bounded signal lines (src/nest/signals.py), from the `nest.signal`
+# logger only. A copy of its vocabularies: this script runs without Nest installed,
+# and tests/test_monitoring.py checks that the two match.
+SIGNAL_PREFIX = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z INFO nest\.signal pid=\d+ "
+    r"request_id=(?:-|[0-9a-f]{32}) signal "
+)
+_SIGNAL_BODY = re.compile(
+    r"^(?P<name>[a-z_]{1,32})(?P<fields>(?: [a-z_]{1,32}=[a-z_]{1,32}){1,4})$"
+)
+SIGN_IN_REASONS = (
+    "none",
+    "provider_denied",
+    "invalid_state",
+    "expired",
+    "busy",
+    "exchange_failed",
+    "provider_unavailable",
+    "invalid_token",
+    "unverified_email",
+    "user_disabled",
+    "user_deleted",
+)
+SIGNALS = {
+    "sign_in": {"outcome": ("ok", "failed"), "reason": SIGN_IN_REASONS},
+    "cli_approval": {
+        "outcome": ("approved", "denied", "failed"),
+        "reason": ("none", "unknown_code", "csrf", "session_ended", "not_waiting"),
+    },
+    "pilot_approval": {"result": ("approved", "not_approved", "unavailable")},
+    "remote_call": {
+        "outcome": ("succeeded", "failed", "cancelled"),
+        "cause": ("none", "application", "environment_build", "platform"),
+    },
+    "env_build": {"outcome": ("succeeded", "failed"), "side": ("none", "operator", "user")},
+}
+SIGNAL_METRICS = {
+    "sign_in": (
+        "nest_sign_in_total",
+        "Google sign-in callbacks, by outcome and refusal reason.",
+    ),
+    "cli_approval": (
+        "nest_cli_approval_total",
+        "nest login approval page decisions, by outcome and refusal reason.",
+    ),
+    "pilot_approval": (
+        "nest_pilot_approval_checks_total",
+        "Hosted pilot approval checks, by result (unavailable: the database did not answer).",
+    ),
+    "remote_call": (
+        "nest_remote_calls_total",
+        "Execution attempts that reached a final status, by outcome and cause.",
+    ),
+    "env_build": (
+        "nest_env_builds_total",
+        "Environment builds that reached a final state, by outcome and side (operator, user).",
+    ),
+}
+FAILED_OUTCOMES = ("failed",)
+
+
+def parse_signal(message: str) -> str | None:
+    """The counter key (`name/field=value,...`) of a Controller signal line whose
+    fields and values are all in the vocabularies (or `other`), else `None`."""
+    prefix = SIGNAL_PREFIX.match(message)
+    body = _SIGNAL_BODY.match(message[prefix.end() :]) if prefix else None
+    if not body or body.group("name") not in SIGNALS:
+        return None
+    spec = SIGNALS[body.group("name")]
+    pairs = [field.split("=", 1) for field in body.group("fields").split()]
+    if [k for k, _ in pairs] != list(spec):
+        return None
+    if any(v not in spec[k] and v != "other" for k, v in pairs):
+        return None
+    return body.group("name") + "/" + ",".join(f"{k}={v}" for k, v in pairs)
+
+
+def signal_seeds(name: str) -> list[tuple[tuple[str, str], ...]]:
+    """The label sets of `name` written as 0 before any line is seen, so that the first
+    failure is an increase Prometheus can see (a series that appears at 1 is not)."""
+    spec = SIGNALS[name]
+    keys = list(spec)
+    if len(keys) == 1:
+        return [((keys[0], v),) for v in spec[keys[0]]]
+    outcome, detail = keys
+    seeds = []
+    for value in spec[outcome]:
+        if value in FAILED_OUTCOMES:
+            seeds += [((outcome, value), (detail, d)) for d in spec[detail] if d != "none"]
+        else:
+            seeds.append(((outcome, value), (detail, "none")))
+    return seeds
+
+
 def parse_controller_line(message: str) -> tuple[str, str] | None:
     """`("refused", "origin")` or `("rate_limited", "user"|"address")`, or `None`."""
     match = CONTROLLER_WARNING.match(message)
@@ -502,6 +611,13 @@ def count_controller(messages: Iterable[str], counters: dict) -> None:
         if found:
             key = "/".join(found)
             counters[key] = counters.get(key, 0) + 1
+            continue
+        key = parse_signal(message)
+        if key is not None:
+            signals = counters.setdefault("signals", {})
+            signals[key] = signals.get(key, 0) + 1
+        elif SIGNAL_PREFIX.match(message):
+            counters["signal_unparsed"] = counters.get("signal_unparsed", 0) + 1
 
 
 def controller_metrics(counters: dict, metrics: Metrics) -> None:
@@ -520,6 +636,24 @@ def controller_metrics(counters: dict, metrics: Metrics) -> None:
             counters.get(f"rate_limited/{scope}", 0),
             scope=scope,
         )
+    counted = dict(counters.get("signals", {}))
+    for name in SIGNALS:
+        for pairs in signal_seeds(name):
+            counted.setdefault(name + "/" + ",".join(f"{k}={v}" for k, v in pairs), 0)
+    for key, value in sorted(counted.items()):
+        name, _, fields = key.partition("/")
+        if name not in SIGNAL_METRICS:
+            continue
+        metric, help_text = SIGNAL_METRICS[name]
+        labels = dict(f.split("=", 1) for f in fields.split(","))
+        metrics.add(metric, "counter", help_text, value, **labels)
+    metrics.add(
+        "nest_controller_signal_unparsed_total",
+        "counter",
+        "nest.signal lines outside the monitor's vocabularies (a Controller revision "
+        "newer than this script).",
+        counters.get("signal_unparsed", 0),
+    )
 
 
 # --- collectors -----------------------------------------------------------------------
@@ -697,6 +831,62 @@ def collect_migration(args, docker, state: dict) -> Outcome:
     return outcome
 
 
+def container_health(containers: list[dict]) -> tuple[str, int, float]:
+    """`(status, restarts, started)` of a service from its containers: the status is
+    `not_running` unless exactly one runs, else its Docker health (`none` without a
+    healthcheck); restarts is Docker's RestartCount of that container."""
+    running = [c for c in containers if (c.get("State") or {}).get("Running")]
+    if len(running) != 1:
+        return "not_running", 0, 0.0
+    state = running[0].get("State") or {}
+    status = str((state.get("Health") or {}).get("Status") or "none")
+    if status not in HEALTH_STATUSES:
+        status = "none"
+    restarts = running[0].get("RestartCount")
+    started = doctor.parse_time(state.get("StartedAt") or "") or 0.0
+    return status, restarts if isinstance(restarts, int) and restarts >= 0 else 0, started
+
+
+def collect_health(args, docker) -> Outcome:
+    outcome = Outcome(True, "")
+    found = []
+    for service, label in HEALTH_SERVICES:
+        try:
+            status, restarts, started = container_health(docker.containers(args.project, service))
+        except DockerError as error:
+            outcome.ok = False
+            outcome.summary = f"health: {error}"
+            return outcome
+        found.append(f"{label} {status}")
+        for value in HEALTH_STATUSES:
+            outcome.metrics.add(
+                "nest_container_health",
+                "gauge",
+                "1 for the service's current state: its Docker health, or not_running "
+                "unless exactly one container runs.",
+                1 if value == status else 0,
+                component=label,
+                status=value,
+            )
+        outcome.metrics.add(
+            "nest_container_restarts_total",
+            "counter",
+            "Docker's restart count of the service's running container (resets when the "
+            "container is recreated).",
+            restarts,
+            component=label,
+        )
+        outcome.metrics.add(
+            "nest_container_started_timestamp_seconds",
+            "gauge",
+            "When the service's running container last started (0 if none runs).",
+            started,
+            component=label,
+        )
+    outcome.summary = "health: " + ", ".join(found)
+    return outcome
+
+
 PROBE_CHECKS = (
     "tls",
     "tls_wrong_name_refused",
@@ -870,7 +1060,7 @@ def parser() -> argparse.ArgumentParser:
     docker_args.add_argument("--min-age", type=float, default=doctor.DEFAULT_MIN_AGE)
     docker_args.add_argument("--stale-tolerance", type=float, default=DEFAULT_STALE_TOLERANCE)
     commands = top.add_subparsers(dest="command", required=True)
-    for name in ("gateway", "controller", "migration", "collect"):
+    for name in ("gateway", "controller", "migration", "health", "collect"):
         commands.add_parser(name, parents=[common, docker_args])
     probe = commands.add_parser("probe", parents=[common])
     probe.add_argument("address", help="the gateway, such as grpc.staging.example.org:443")
@@ -929,12 +1119,14 @@ def main(
     if args.max_lines < 1:
         print("refused: --max-lines must be positive", file=sys.stderr)
         return 2
-    names = ("gateway", "controller", "migration") if args.command == "collect" else (args.command,)
+    names = COLLECTORS[1:] if args.command == "collect" else (args.command,)
     code = 0
     for name in names:
         state = load_state(state_dir, name, args.environment)
         if name == "migration":
             outcome = collect_migration(args, docker, state)
+        elif name == "health":
+            outcome = collect_health(args, docker)
         else:
             outcome = collect_logs(name, args, docker, state, reader, now)
         code = max(code, finish(name, outcome, args, state, now))

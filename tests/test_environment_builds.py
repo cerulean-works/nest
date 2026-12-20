@@ -55,6 +55,17 @@ class _BuildBase(_ConsoleExecutionsBase):
         [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
         return attempt["environment_build"]
 
+    def wait_for_signals(self, logs, *expected, timeout=30.0) -> None:
+        """Waits until the monitor's `nest.signal` lines (#114) include `expected`."""
+        deadline = time.monotonic() + timeout
+        written: list[str] = []
+        while time.monotonic() < deadline:
+            written = [r.getMessage() for r in logs.records]
+            if all(line in written for line in expected):
+                return
+            time.sleep(0.05)
+        self.fail(f"signals {expected} not written; got {written}")
+
     def wait_for_state(self, execution_id, state, timeout=30.0) -> list[dict]:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -136,8 +147,15 @@ class BuildStepTests(_BuildBase):
             "echo 'fatal: https://nest:hunter2@git.example/x' >&2\n"
             "exit 2\n"
         )
-        execution_id = self.submit_env(self.member)
-        self.finish(execution_id)
+        with self.assertLogs("nest.signal", "INFO") as logs:
+            execution_id = self.submit_env(self.member)
+            self.finish(execution_id)
+            # The User's own dependencies: user-side, never the operator's alert.
+            self.wait_for_signals(
+                logs,
+                "signal env_build outcome=failed side=user",
+                "signal remote_call outcome=failed cause=environment_build",
+            )
         build = self.build_of(execution_id)
         self.assertEqual((build["source"], build["state"]), ("build", "failed"))
         self.assertIsInstance(build["slurm_job_id"], int)
@@ -203,8 +221,12 @@ class BuildStepTests(_BuildBase):
             self.skipTest("a real apptainer is on PATH")
         (self.hpc.bin / "apptainer").unlink()
         host = socket.gethostname()
-        execution_id = self.submit_env(self.member)
-        self.finish(execution_id)
+        with self.assertLogs("nest.signal", "INFO") as logs:
+            execution_id = self.submit_env(self.member)
+            self.finish(execution_id)
+            # #114: counted as operator-side, from the recorded reason, with no node name.
+            self.wait_for_signals(logs, "signal env_build outcome=failed side=operator")
+        self.assertNotIn(host, "\n".join(r.getMessage() for r in logs.records))
         message = operator_side_build_message(execution_id)
         # Stored as it was: the operator's detail is redacted only when answered.
         [row] = self.wait_for_state(execution_id, "failed")
