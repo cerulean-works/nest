@@ -343,7 +343,16 @@ with open(STATE / "next-job-id", "a+") as counter:
     counter.seek(0)
     counter.truncate()
     counter.write(str(job_id + 1))
-log("sbatch", cwd=os.getcwd(), flags=flags, script=script, args=script_args, job_id=job_id)
+log(
+    "sbatch",
+    cwd=os.getcwd(),
+    flags=flags,
+    script=script,
+    args=script_args,
+    job_id=job_id,
+    # Variables that would change what sbatch requests (SBATCH_EXCLUSIVE, ...).
+    scheduler_env=sorted(k for k in os.environ if k.startswith(("SBATCH_", "SLURM_"))),
+)
 hold = STATE / "hold-state"
 options = dict(flag[2:].split("=", 1) for flag in flags if "=" in flag)
 hold_reason = STATE / "hold-reason"
@@ -412,7 +421,13 @@ else:
     sys.exit(1)
 """,
     "sacct": """
-log("sacct", argv=sys.argv[1:])
+log(
+    "sacct",
+    argv=sys.argv[1:],
+    scheduler_env=sorted(
+        k for k in os.environ if k.startswith(("SBATCH_", "SLURM_")) and k != "SLURM_TIME_FORMAT"
+    ),
+)
 fmt = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--format=")), "State")
 allocations_only = "-X" in sys.argv[1:]
 if not any(a.startswith("--jobs=") for a in sys.argv[1:]):
@@ -495,6 +510,8 @@ for job_id in job_flag(sys.argv[1:]).split(","):
         "MaxRSS": "",
         "Partition": info.get("partition", ""),
         "QOS": info.get("qos", "normal"),
+        "Cluster": "fake-cluster",
+        "JobName": info.get("options", {}).get("job-name", ""),
     }
     if (STATE / "tres-from-request").exists():
         # FakeHpc.accounting_from_request: the whole allocation, summed over nodes.

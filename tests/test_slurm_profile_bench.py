@@ -472,7 +472,7 @@ def approval_for(plan, **changes):
     return bench.build_approval(plan, **fields)
 
 
-def sacct_row(plan, job, **changes):
+def sacct_row(plan, job, index=0, **changes):
     """A `sacct -X` record that matches the plan's allocation exactly."""
     allocation = plan["allocation"]
     nodes = allocation["nodes"]
@@ -489,6 +489,9 @@ def sacct_row(plan, job, **changes):
         "AllocTRES": f"cpu={cpus},mem=400G,node={nodes},"
         f"gres/gpu={nodes * allocation['gpus_per_node']}",
         "NodeList": "node1",
+        "Cluster": "cluster",
+        "JobName": f"nest-bench-{plan['name']}-{index}",
+        "User": "operator",
     }
     row.update(changes)
     return row
@@ -499,13 +502,16 @@ def ledger_for(plan, approval, jobs, *, stopped=None):
         "schema": bench.SUBMISSIONS_SCHEMA,
         "plan": plan["digest"],
         "approval": approval["digest"],
+        "scrubbed_environment": [],
         "entries": [
             {
                 "index": index,
                 "job_id": job,
+                "cluster": "cluster",
                 "submitted_at": bench.format_time(APPROVED_AT + timedelta(hours=1)),
-                "argv": [],
+                "argv": ["sbatch", "--parsable", *bench.sbatch_options(plan, index)],
                 "state": "COMPLETED",
+                "problems": [],
             }
             for index, job in enumerate(jobs)
         ],
@@ -517,7 +523,7 @@ def ledger_for(plan, approval, jobs, *, stopped=None):
 def accounted(plan, jobs=(7,), rows=None, **ledger):
     """A reconciled accounting record for planned job indexes run as `jobs`."""
     approval = approval_for(plan)
-    rows = [sacct_row(plan, job) for job in jobs] if rows is None else rows
+    rows = [sacct_row(plan, job, i) for i, job in enumerate(jobs)] if rows is None else rows
     return bench.reconcile_accounting(
         plan, approval, ledger_for(plan, approval, jobs, **ledger), rows
     )

@@ -111,56 +111,107 @@ any `sbatch`:
 - No `--exclusive`. A matrix that sets `allocation.exclusive` is refused, and
   `submit` refuses a job script that differs from the planned one.
 - No requeue. Every job is submitted with `--no-requeue`, so Slurm never reruns
-  a preempted or failed benchmark job on its own.
-- An explicit total GPU-hour cap, `budget.max_gpu_hours`. The plan's worst case,
-  where every job holds its whole time limit, must fit under it.
+  a preempted or failed benchmark job on its own. A site that forces requeue
+  regardless still shows up in reconciliation as a second accounting record.
+- An explicit, finite total GPU-hour cap, `budget.max_gpu_hours`. The plan's
+  worst case must fit under it: every job holding its whole time limit, rounded up
+  to whole minutes as Slurm schedules it, computed in integer GPU-seconds.
+  `gpu_hours_reserved` is that bound rounded up to 0.001.
+- GPUs only. A plan with `gpus_per_node: 0` cannot be approved: on a GPU
+  partition Slurm may still allocate a default GPU, so its GPU use is not
+  bounded. CPU-only tuning is out of scope for Stage B.
 
 **Approval check.** `submit` refuses unless the approval's digest equals the
 `--approval-digest` given in the GO, the record is unedited, it names this plan's
-digest, Platform and exact budget, the time now is inside its validity window
-(checked again before each job), the plan is not for a synthetic profile and it
-names a candidate Nest commit, runtime image and environment lock. `approve`,
-`submit` and `reconcile` also re-validate every field of `plan.json` by
-rebuilding it from its own fields and `profile.json`, so a hand-made plan with a
-self-consistent digest is refused. `submit` refuses a plan directory whose harness
-copy or job scripts differ from the plan, or that already has a
-`submissions.json` (created exclusively, so two concurrent runs cannot both
-submit). A plan is submitted at most once.
+digest, Platform and exact budget, the time now is inside its validity window,
+the plan is not for a synthetic profile and it names a candidate Nest commit,
+runtime image and environment lock. Those candidate digests are the operator's
+attestation: the approver checks that the runner in the plan uses that image and
+lock before approving, since the harness cannot verify them itself. `approve`,
+`submit` and `reconcile` re-validate every field of `plan.json` by rebuilding it
+from its own fields and `profile.json`. A hand-made plan with a self-consistent
+digest is therefore refused, and so is non-finite JSON (`NaN`, `Infinity`).
+`submit` refuses a plan directory whose harness copy or job scripts differ from
+the plan.
 
-**Submission.** One job at a time: `submit` passes the plan's allocation to
-`sbatch` as options (the same as the script's `#SBATCH` lines, so `sacct`'s
-`SubmitLine` shows it) and the batch script on standard input, rendered from the
-verified plan rather than read from disk, so what Slurm runs is the approved
-script even if a file changes while an earlier job runs. Before its first step,
-each job checks the SHA-256 of the plan directory's `nest_bench.py` and
-`plan.json` and exits if either changed. `submit` records the job before and
-after `sbatch`, and polls
-`sacct` at `--poll-seconds` (default 60) until the job ends, for at most
-`--max-wait-hours` (default 48). It stops at the first `sbatch` failure, missing
-job ID, job that does not end `COMPLETED`, or job whose state is still unknown
-when the wait runs out. It never retries, resubmits or cancels. A job still
-running when the wait runs out is left alone; check it with `squeue` and `sacct`.
+**Single use.** A plan is submitted at most once. `submit` claims the plan digest
+by creating `<digest>.claim` exclusively in the operator's claims directory
+(`--claims-dir`, default `~/.nest-bench/claims`) before the first `sbatch`. Two
+concurrent runs, or a replay from a pristine copy of the plan directory, find
+the claim and stop. `submissions.json` is also created exclusively. Keep the
+claims directory on persistent storage that only the operator's identity can
+write, and never delete a claim: a plan that must run again needs a new plan,
+approval and GO.
+
+**Submission.** One job at a time:
+
+- `submit` runs `sbatch` and `sacct` without any `SBATCH_*`, `SLURM_*`,
+  `SALLOC_*`, `SRUN_*` or `SACCT_*` variables. Variables such as
+  `SBATCH_EXCLUSIVE`, `SBATCH_ARRAY_INX` or `SLURM_CLUSTERS` would otherwise
+  change the request without changing any digest. The ledger lists the names it
+  scrubbed.
+- It passes the plan's allocation as options and the batch script on standard
+  input. The script is rendered from the verified plan, not read from disk.
+- Before each job it re-checks the approval's validity, `plan.json`, the harness
+  copy and the job scripts.
+- Before its first step, each job checks the SHA-256 of the plan directory's
+  `nest_bench.py` and `plan.json` and exits if either changed. A failed step
+  fails the job.
+- `submit` records the job before and after `sbatch`. It keeps the cluster that
+  `sbatch --parsable` reports, and polls `sacct` at `--poll-seconds` (default 60)
+  until the job ends, for at most `--max-wait-hours` (default 48).
+- Before the next job, the finished job must reconcile with `sacct` (as below),
+  every planned step must be in `steps.txt` with status 0, every rank's records
+  must be present, `ok` and within the rank contract, and the GPU-hours used plus
+  the worst case of the remaining jobs must fit the cap.
+
+It stops at the first problem: an `sbatch` failure or missing job ID, a job that
+does not end `COMPLETED` with exit code `0:0`, a reconciliation or results
+problem, a budget that no longer fits, or a state still unknown when the wait
+runs out. It never retries, resubmits or cancels. A job still running when the
+wait runs out is left alone; check it with `squeue` and `sacct`.
 
 **Reconciliation.** `reconcile` queries `sacct -X --duplicates` for every
-submitted job (without `--duplicates`, `sacct` shows only the latest run under a
-job ID and hides requeued runs), with times in epoch seconds. Records submitted
+submitted job, with times in epoch seconds. Without `--duplicates`, `sacct` shows
+only the latest run under a job ID and hides requeued runs. Records submitted
 more than five minutes before the job's ledger time belong to an earlier job with
-a reused ID and are ignored. A job is reconciled only when it has exactly one
-accounting record (a requeue adds one), ended `COMPLETED`, ran under the planned account, partition and QoS,
-`AllocTRES` shows the planned node count and GPUs and at least the planned CPUs,
-and `ElapsedRaw` is within the time limit. The run is unreconciled if a planned
-job was never submitted, a submission's outcome is unknown, a job was submitted
-outside the approval's validity, the run stopped, or the GPU-hours used (elapsed
-time × allocated GPUs, summed over every accounted run, requeued ones included)
-exceed the approved cap. Rerun `reconcile` if `sacct` lags behind; it rewrites
-`accounting.json`.
+a reused ID and are ignored. A job is reconciled only when:
 
-**Verdict.** A report is evidence only when `verdict` is `ok`: the accounting
-record reconciled, the jobs that left results are exactly the submitted ones,
-and every completed job left results. Without `--accounting` the verdict is
-`unreconciled`, and with a failed reconciliation it is `failed`. In both cases
-every variant that would otherwise be `ok` is `unreconciled`, so no comparison
-is made, and `report` exits with status 1 after writing the report.
+- it has exactly one accounting record (a requeue adds one);
+- the record's `Submit` time matches the submission;
+- it ended `COMPLETED` with exit code `0:0`;
+- its job name is the planned one, and it ran on the cluster `sbatch` reported;
+- it ran under the planned account, partition and QoS;
+- `AllocTRES` is well formed (no malformed parts, repeated keys or non-numeric
+  counts) and shows the planned node count and GPUs, and at least the planned
+  CPUs;
+- `ElapsedRaw` is within the time limit.
+
+The run as a whole is unreconciled if any of these hold:
+
+- the ledger is malformed (it is type-checked on load);
+- a planned job was submitted twice or never, or two submissions share a job ID;
+- a recorded `sbatch` command is not the planned one;
+- a submission's outcome is unknown, or a job was submitted outside the
+  approval's validity;
+- the run stopped or did not finish;
+- jobs ran as different Slurm users;
+- the GPU-hours used exceed the approved cap. This counts elapsed time ×
+  allocated GPUs over every accounted run, requeued ones included.
+
+Rerun `reconcile` if `sacct` lags behind; it rewrites `accounting.json`.
+
+**Verdict.** A report is evidence only when `verdict` is `ok`:
+
+- the accounting record reconciled;
+- the jobs that left results are exactly the submitted ones;
+- each job's results carry the planned job index the ledger gives it;
+- every completed job left results.
+
+Without `--accounting` the verdict is `unreconciled`, and with a failed
+reconciliation it is `failed`. In both cases every variant that would otherwise
+be `ok` is `unreconciled`, so no comparison is made, and `report` exits with
+status 1 after writing the report.
 
 **Controlled comparison.** Every variant runs in the same allocation, step after
 step, so nodes, allocation and workload stay fixed and only the `srun` step options
@@ -416,11 +467,13 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
 
    ```bash
    python3 /path/to/plan/nest_bench.py submit --plan /path/to/plan/plan.json \
-       --approval /path/to/approval.json --approval-digest sha256:<digest from the GO>
+       --approval /path/to/approval.json --approval-digest sha256:<digest from the GO> \
+       --claims-dir /path/to/operator/claims
    ```
 
    `submit` refuses before any `sbatch` if the approval does not match, has
-   expired or is not yet valid, or if the budget rules fail. It submits one job at
+   expired or is not yet valid, the budget rules fail, or the plan was already
+   claimed. It submits one job at
    a time and stops at the first failed or unknown submission or job. Do not
    resubmit or retry. A stopped run needs a new plan, approval and GO. If `submit`
    stopped because a job's state is unknown, check that job with `squeue` and
