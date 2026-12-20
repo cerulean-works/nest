@@ -569,16 +569,25 @@ On a `none` Platform:
   there.
 - **Environment builds run `uv sync` offline** (`UV_OFFLINE=1`), from the
   deployment's own uv cache (`<WORKDIR>/cache/uv`). A build whose packages are all
-  in the cache still succeeds. One that needs a download fails at once, with exit
-  status 5, instead of hanging on the network; the Controller reads that status
-  from Slurm accounting (never from the build log) and the call fails with
-  `this Platform's compute nodes have no network; see <guide>`. Without Slurm
-  accounting the build still fails fast, with uv's own error.
+  in the cache still succeeds. When the offline `uv sync` fails (most often a
+  package missing from the cache), the build fails at once with exit status 5
+  instead of hanging on the network; the Controller reads that status from Slurm
+  accounting (never from the build log) and the call fails with `The environment
+  build failed with the network disabled (…): this Platform's compute nodes have
+  no network; see <guide>`, pointing at uv's error in
+  the build log. The script reserves 5 for that branch: any other exit 5 (a
+  dependency's code, the verify step) leaves with 1. Without Slurm accounting the
+  build still fails fast, with uv's own error.
 - **A failure a missing network explains gets a hint.** When a function raises a
   known network error (such as `requests.exceptions.ConnectionError`,
   `socket.gaierror` or `huggingface_hub`'s `LocalEntryNotFoundError`), the run page
   and the SDK's exception say why and link the guide. Nest decides this from the
-  exception type the worker records, not from the function's output.
+  exception type the worker records, not from the function's output. The notice
+  and the hint follow the Platform's current setting: after you change it, the run
+  pages of earlier runs follow the new value too.
+- **Run it with the worker bundle** (`NEST_WORKER_BUNDLE`). Without one, the legacy
+  `NEST_SLURM_WORKDIR/project` checkout's worker runs `uv run` there, which is not
+  made offline: if that checkout's `.venv` is out of date, uv tries the network.
 
 Nothing is tunnelled or proxied: Nest does not give the compute nodes a network.
 Users pre-stage what their functions need; see

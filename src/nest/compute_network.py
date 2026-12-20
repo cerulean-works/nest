@@ -42,8 +42,10 @@ NOTICE = "Compute nodes on this Platform have no internet access."
 
 ENV_BUILD_OFFLINE_EXIT = (5, 0)
 """The `ExitCode` of an environment build whose `uv sync` failed with the network
-disabled: `scripts/environment-smoke.sbatch` exits 5 itself after `uv sync --offline`
-fails on a `none` Platform, so no output of the build makes this status."""
+disabled: `scripts/environment-smoke.sbatch` exits 5 itself after `uv sync` fails
+with `UV_OFFLINE=1` on a `none` Platform, and turns any other exit 5 (a dependency's
+code, uv's own status) into 1, so no output of the build makes this status. It says
+the offline sync failed, not why: a missing package is one cause among others."""
 
 OFFLINE_BUILD_REASON = " (compute network: none)"
 """Ends the message of an environment build failure the Controller attributed to the
@@ -52,10 +54,11 @@ message. Written only by [`backends.slurm.SlurmBackend`] from Slurm's exit code 
 `none` Platform, never read from the build log."""
 
 OFFLINE_BUILD_MESSAGE = (
-    "The environment build needs to download packages, but this Platform's compute nodes "
-    f"have no network; see {DOCS_URL}"
+    "The environment build failed with the network disabled (a package missing from the "
+    "deployment's uv cache is the usual cause, not the only one; the build log has uv's "
+    f"error): this Platform's compute nodes have no network; see {DOCS_URL}"
 )
-"""The error of a build that needs downloads on a `none` Platform."""
+"""The error of a build whose offline `uv sync` failed on a `none` Platform."""
 
 REMOTE_APPLICATION_ERROR = "remote_application_error"
 """The `error_kind` of an attempt whose function raised (as [`admission`] records it)."""
@@ -150,7 +153,9 @@ def failure_hint(
     The hint for a failed attempt on a Platform declaring `compute_network`: why it
     failed when the Platform has no network and the attempt's recorded failure is a
     network error ([`compute_network.network_failure_hint`]) or an environment build
-    that needed downloads ([`compute_network.OFFLINE_BUILD_MESSAGE`]); `None` otherwise.
+    whose offline `uv sync` failed ([`compute_network.OFFLINE_BUILD_MESSAGE`]); `None`
+    otherwise. It follows the Platform's current setting, not the one a past attempt
+    ran under: after an operator changes it, older runs are labelled by the new one.
     """
     if compute_network != NO_NETWORK:
         return None

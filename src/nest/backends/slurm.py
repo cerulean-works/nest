@@ -3769,7 +3769,7 @@ class SlurmBackend:
         if record is None or parse_exit_code(record.exit_code) != ENV_BUILD_OFFLINE_EXIT:
             return
         logger.warning(
-            "Environment build needs downloads on a Platform without compute network "
+            "Environment build's offline uv sync failed on a Platform without compute network "
             "job_id=%s platform=%s",
             job_id,
             self.config.platform_id or "-",

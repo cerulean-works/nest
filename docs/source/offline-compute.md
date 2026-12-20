@@ -36,12 +36,16 @@ When your operator marks a Platform as having no compute network:
 
 **Environment builds.** On such a Platform, Nest builds your project environment
 (`uv sync`) with the network turned off, from packages already in the deployment's
-cache. If any package is missing, the build stops at once instead of hanging, and
-your call fails with:
+cache. If that fails, the build stops at once instead of hanging, and your call
+fails with:
 
 ```text
-The environment build needs to download packages, but this Platform's compute nodes have no network; see https://docs.cerulean.works/nest/main/guide/offline-compute
+The environment build failed with the network disabled (a package missing from the deployment's uv cache is the usual cause, not the only one; the build log has uv's error): this Platform's compute nodes have no network; see https://docs.cerulean.works/nest/main/guide/offline-compute
 ```
+
+A missing package is the usual reason, but an invalid lockfile, a
+`requires-python` that excludes the runtime image's Python or a failing build
+backend fail the same way: read uv's error in the build log.
 
 Ask your operator which environments are available there; building any
 environment on such a Platform is planned. A call that sends no environment (no

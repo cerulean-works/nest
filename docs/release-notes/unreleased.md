@@ -48,8 +48,8 @@
   `hpc_platforms.compute_network` (`full` for every existing row). On `none`, the
   Console's *Connect* and run pages say the compute nodes have no internet access,
   the Platforms API and `nest platforms` report it, the SDK warns once per session,
-  environment builds run `uv sync` offline and fail fast (exit status 5, read from
-  Slurm accounting) when they need downloads, and a recognised network error gets a
+  environment builds run `uv sync` offline and fail fast when it fails (exit status
+  5, reserved to that branch and read from Slurm accounting), and a recognised network error gets a
   hint from its recorded exception type. The build script takes a fifth argument,
   so deploy `scripts/` (the worker bundle) of the same commit. See *Run where
   compute nodes have no network*.

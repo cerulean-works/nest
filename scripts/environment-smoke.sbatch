@@ -64,8 +64,12 @@ fi
 
 # Exit status 4 means only the check above: the Controller attributes it to the operator
 # (#427). From here on the build runs code from the caller's lockfile, so any exit with 4
-# (a dependency, uv, or the verify step's Python) leaves with 1 instead.
-trap 'nest_exit=$?; if (( nest_exit == 4 )); then exit 1; fi' EXIT
+# (a dependency, uv, or the verify step's Python) leaves with 1 instead. Exit status 5
+# means only that `uv sync` failed with the network disabled (#435): set just before
+# that exit, so a 5 from anywhere else (a dependency's .pth in the verify step's
+# Python, a cache-hit check) also leaves with 1.
+nest_offline_sync_failed=0
+trap 'nest_exit=$?; if (( nest_exit == 4 || (nest_exit == 5 && nest_offline_sync_failed == 0) )); then exit 1; fi' EXIT
 
 IMAGE="$BASE/images/uv-python314.sif"
 ENV_DIR="$BASE/environments/$ENV_ID"
@@ -257,10 +261,12 @@ else
         rm -rf "$RUNTIME_DIR/.venv"
         echo "error: uv sync failed with exit status $status, with the network disabled." >&2
         echo "hint: this Platform's compute nodes have no network, so the build installs" >&2
-        echo "hint: only packages already in this deployment's uv cache; it cannot download" >&2
-        echo "hint: any others. See the Nest guide 'Run where compute nodes have no network'." >&2
+        echo "hint: only packages already in this deployment's uv cache. A package missing" >&2
+        echo "hint: from it is a common cause, not the only one: uv's error above says why." >&2
+        echo "hint: See the Nest guide 'Run where compute nodes have no network'." >&2
         echo "Environment build failed; the runtime was not marked ready." >&2
         # The Controller reads this exit status from Slurm accounting, never this log.
+        nest_offline_sync_failed=1
         exit 5
     fi
 

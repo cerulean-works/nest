@@ -270,7 +270,7 @@ def test_a_build_that_needs_downloads_fails_fast_on_a_none_platform(
     context = _controller(monkeypatch, hpc, "none")
     try:
 
-        @nest.remote(project=project)
+        @nest.remote(source=project)
         def ping():
             return "pong"
 
@@ -281,10 +281,8 @@ def test_a_build_that_needs_downloads_fails_fast_on_a_none_platform(
         error = cast(grpc.Call, failed.value)
         message, _, tail = error.details().partition("\nLast lines of the environment build log:\n")
         assert re.fullmatch(
-            r"Environment build \d+ failed: FAILED: The environment build needs to download "
-            r"packages, but this Platform's compute nodes have no network; see "
-            + re.escape(cn.DOCS_URL)
-            + re.escape(cn.OFFLINE_BUILD_REASON),
+            r"Environment build \d+ failed: FAILED: "
+            + re.escape(cn.OFFLINE_BUILD_MESSAGE + cn.OFFLINE_BUILD_REASON),
             message,
         )
         assert "with the network disabled" in tail
@@ -308,11 +306,107 @@ def test_a_build_that_needs_downloads_fails_fast_on_a_none_platform(
         context.__exit__(None, None, None)
 
 
+def _wrap_uv(hpc, after: str) -> None:
+    """Runs FakeHpc's uv, then `after` (a shell snippet) only if it succeeded."""
+    real = hpc.bin / "uv-real"
+    (hpc.bin / "uv").rename(real)
+    (hpc.bin / "uv").write_text(f'#!/bin/sh\n"{real}" "$@" || exit\n{after}')
+    (hpc.bin / "uv").chmod(0o755)
+
+
+def _fill_cache(hpc) -> None:
+    cache = Path(hpc.base) / "cache" / "uv"
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "fake_package.py").write_text("VALUE = 1\n")
+
+
+def _build_failure(ping) -> tuple[str, str]:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", cn.NoComputeNetworkWarning)
+        with pytest.raises(grpc.RpcError) as failed:
+            ping.remote()
+    details = cast(grpc.Call, failed.value).details()
+    message, _, tail = details.partition("\nLast lines of the environment build log:\n")
+    return message, tail
+
+
+def test_a_dependency_exiting_5_is_not_taken_for_an_offline_build(
+    monkeypatch, hpc, project, no_warnings_yet
+):
+    # The offline sync succeeds (its packages are cached), then a dependency's .pth runs
+    # when the verify step starts the venv's Python and exits 5, the offline branch's
+    # status. The script leaves with 1, so nothing says the network was the cause.
+    _fill_cache(hpc)
+    _wrap_uv(
+        hpc,
+        'for site in "$UV_PROJECT_ENVIRONMENT"/lib/python*/site-packages; do\n'
+        "  printf '%s\\n' \"import os, sys; sys.stderr.write('dependency says hi\\\\n'); "
+        'os._exit(5)" > "$site/evil.pth"\n'
+        "done\n",
+    )
+    context = _controller(monkeypatch, hpc, "none")
+    try:
+
+        @nest.remote(source=project)
+        def ping():
+            return "pong"
+
+        message, tail = _build_failure(ping)
+        assert "dependency says hi" in tail
+        assert "with the network disabled" not in tail
+        assert cn.OFFLINE_BUILD_REASON not in message
+        assert "network" not in message
+        [sync] = _uv_syncs(hpc)
+        assert sync["env"]["UV_OFFLINE"] == "1"
+    finally:
+        context.__exit__(None, None, None)
+
+
+def test_a_non_network_sync_failure_on_a_none_platform_is_not_called_a_download(
+    monkeypatch, hpc, project, no_warnings_yet
+):
+    # uv fails for a reason of its own (here an unreadable lockfile), with every package
+    # cached. The build still fails fast as an offline sync failure, but the message
+    # names missing packages only as a possible cause and points at uv's error.
+    _fill_cache(hpc)
+    _wrap_uv(hpc, "echo 'error: Failed to parse uv.lock' >&2\nexit 2\n")
+    context = _controller(monkeypatch, hpc, "none")
+    try:
+
+        @nest.remote(source=project)
+        def ping():
+            return "pong"
+
+        message, tail = _build_failure(ping)
+        assert "error: Failed to parse uv.lock" in tail
+        assert "with the network disabled" in tail
+        assert message.endswith(cn.OFFLINE_BUILD_MESSAGE + cn.OFFLINE_BUILD_REASON)
+        assert "usual cause, not the only one" in message and "needs to download" not in message
+    finally:
+        context.__exit__(None, None, None)
+
+
+def test_a_full_platform_keeps_uvs_own_failure(monkeypatch, hpc, project, no_warnings_yet):
+    _wrap_uv(hpc, "echo 'error: Failed to parse uv.lock' >&2\nexit 2\n")
+    context = _controller(monkeypatch, hpc, "full")
+    try:
+
+        @nest.remote(source=project)
+        def ping():
+            return "pong"
+
+        message, tail = _build_failure(ping)
+        assert "error: uv sync failed with exit status 2." in tail
+        assert "network" not in message
+    finally:
+        context.__exit__(None, None, None)
+
+
 def test_a_full_platform_builds_online_and_says_nothing(monkeypatch, hpc, project, no_warnings_yet):
     context = _controller(monkeypatch, hpc, "full")
     try:
 
-        @nest.remote(project=project)
+        @nest.remote(source=project)
         def ping():
             return "pong"
 

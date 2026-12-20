@@ -490,6 +490,20 @@ class ComputeNetworkTests(_ConsoleExecutionsBase):
         self.assertEqual(viewer["compute_network"], "none")
         self.assertIsNone(viewer["execution"]["failure_hint"])
 
+    def test_the_run_page_follows_the_platforms_current_setting(self):
+        # The setting is not recorded with the attempt (documented): this run ran under
+        # `full`, gets the hint once the Platform says `none`, and loses it when it says
+        # `full` again.
+        execution_id = self.submit_as(self.member, offline_download())
+        set_compute_network(self, "none")
+        self.assertIsNotNone(
+            self.ok("GET", self.path(execution_id), self.member)["execution"]["failure_hint"]
+        )
+        set_compute_network(self, "full")
+        body = self.ok("GET", self.path(execution_id), self.member)
+        self.assertEqual(body["compute_network"], "full")
+        self.assertIsNone(body["execution"]["failure_hint"])
+
     def test_the_hint_comes_from_the_recorded_type_not_the_functions_text(self):
         execution_id = self.submit_as(self.member, forged_network_message())
         set_compute_network(self, "none")

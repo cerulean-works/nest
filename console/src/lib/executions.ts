@@ -199,7 +199,7 @@ export interface ExecutionDetail {
 		updated_at: string | null;
 		/**
 		 * Why a finished run failed when its Platform's compute nodes have no network and its recorded
-		 * failure is a network error or a build that needed downloads (#435); null otherwise, and
+		 * failure is a network error or a build whose offline sync failed (#435); null otherwise, and
 		 * for a caller who may not read the run's output. Absent from an older server.
 		 */
 		failure_hint?: string | null;

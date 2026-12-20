@@ -1171,7 +1171,7 @@ class PlatformProfile:
         compute_network (`str`): `<prefix>COMPUTE_NETWORK`: `full` (the
             default) when the compute nodes reach the network, `none` when they do not
             (see [`compute_network`]). On `none`, environment builds run `uv sync`
-            offline and fail fast when they need downloads, and users are told.
+            offline and fail fast when that fails, and users are told.
         shape ([`config.JobShapePolicy`]): The site's node size and job-size ceilings
             for the default partition, from the `<prefix>CPUS_PER_NODE`,
             `MEMORY_PER_GPU`, `DISTRIBUTED_CPUS`, `MAX_GPUS` and `MAX_NODES` settings.
