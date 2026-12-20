@@ -431,6 +431,17 @@ platform admins for a platform agent (browser session), the User for a user agen
   disabled, a stale command not overriding a newer stop, revoke while offline,
   and a stop racing an admission.
 
+### Ingress limits
+
+The Controller bounds what agents can push, per agent and per Platform: one
+active session per agent; at most a configured number of sessions per Platform;
+`Enroll` attempts per token and per source address; heartbeat and message rate on
+`Connect`; log chunk bytes per second and unacknowledged bytes in flight
+(backpressure through flow control, never by dropping acknowledged data);
+concurrent `PutArtifact` streams and their total size per attempt. A breach slows
+or refuses the agent and is audited (`agent.limit_exceeded`); it never settles an
+attempt.
+
 ### Upgrades and versioning
 
 - The agent sends `agent_version` and `agent_protocol` in its hello. The
@@ -870,6 +881,7 @@ audited flip-back below.
 | **Controller compromise** | **Full code execution as every connected agent's account**, the same blast radius as Mode A. The typed command set is not a boundary here: the Controller supplies `input.pkl` (a pickle), the source archive and the job spec, each of which runs code on compute nodes, and that code can read the agent's key. | Honest scope: no shell command, path or network proxy through the agent, but not a sandbox. Two bounds are kept: the agent verifies worker bundles against digests pinned in its installed package or fetched from the release host, never from the Controller; and an optional operator-owned local policy file on the login node (allowed Slurm accounts, partitions and profiles) is checked on every `Submit`, so a Controller cannot widen them. Controller has no HPC SSH key once Mode A is retired. |
 | **Log and artefact confidentiality** | Logs and results leave the cluster. | TLS in transit; encryption at rest in the store (server-side if supported, else client-side with a Controller-held key). Store credentials only on the Controller; agents get per-object presigned URLs at most. Reads go through existing access rules and are audited as `run.read`. Excerpts mask secrets. |
 | **Log forgery** | An agent writes chunks for runs it did not execute. | Chunks accepted only from the pinned agent's current generation, for dispatched attempts, with contiguous offsets and hashes. The content itself is produced by the job under the same account, so Nest attests "written by agent X", not the truth of the text. |
+| **Unproven identity under a §7 exception** (only if the maintainer grants one under open question 13) | An agent whose UID was never proven independently runs work. If its key or account is not the one approved, jobs run as an unknown account and accounting cannot be trusted. | Not possible by default: such agents stay `pending_activation`. If an exception is granted, its scope (authority, cohort, Platforms), expiry and evidence are recorded and audited per agent, attempts pin it, the Console marks it, and it is withdrawn as soon as an independent channel exists. |
 | **Network proxy through the agent** (#435) | Compute nodes reach networks the site deliberately closed. | Not offered. Only conceivable as a per-Platform opt-in with written site-operator approval, a destination allowlist and per-connection audit. |
 | **Revocation** | A revoked or stopped agent keeps working. | Revocation is server-side and immediate: key refused, session closed, dispatch fenced, tokens for the Platform revoked. A revoked agent never regains a session; re-enrolment needs a new token and approval. Live jobs keep running on Slurm and are shown as such; cancelling them is a separate, explicit action. |
 
