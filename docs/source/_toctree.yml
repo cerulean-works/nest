@@ -121,6 +121,10 @@ guide:
         title: Benchmark Slurm launch settings for performance profiles
       - local: gpu-types
         title: Explicit GPU types and runtime-compatible placement
+  - title: Design proposals
+    sections:
+      - local: nest-agent-design
+        title: "Design: Nest Agent, run archive and Platform onboarding"
   - title: Contributing
     sections:
       - local: developing
