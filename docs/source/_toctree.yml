@@ -121,6 +121,10 @@ guide:
         title: Benchmark Slurm launch settings for performance profiles
       - local: gpu-types
         title: Explicit GPU types and runtime-compatible placement
+  - title: Design proposals
+    sections:
+      - local: runtime-settings-design
+        title: "Design: runtime settings in the database"
   - title: Contributing
     sections:
       - local: developing
