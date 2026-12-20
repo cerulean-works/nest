@@ -14,6 +14,16 @@
 
 ## Console
 
+- **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*
+  shows each deployment setting that will become Console-tunable (`console.*`,
+  `limits.*`) with its effective value and source, and every Controller replica's
+  lease and drift report. Migration 0046 adds `config_versions`, the immutable
+  settings store shared with Platforms (#436 Phase 3), and the replica heartbeat;
+  `nest-controller config show --database` reports the source `database vN`.
+  Nothing writes a settings version yet. Storing one registers forward-guard
+  requirements that this release does not support, so this release refuses to
+  start on a database that holds one.
+
 - **The Release Console derives its install ref (#424).** With
   `NEST_BUILD_CHANNEL=release` (set once in the Release deployment's environment),
   the *Connect* page installs `v` plus the package version when
@@ -48,6 +58,13 @@
   features that a rolled-back Controller would silently ignore (database-backed
   Platforms and settings, agent transport) write their requirement, so this must
   be in a deployed release first. See *Controller requirements*.
+- **Runtime settings storage (#428 item 1).** Database migration
+  `0046_config_versions` adds `config_versions` (immutable, numbered settings
+  versions; storing one records `config_db_settings` and
+  `config_schema_<section>_v<N>` in `controller_requirements`), and
+  `controller_replicas` and `config_drift_reports` for each Controller's lease and
+  drift report, written every 30 seconds. Needs `0045` first. See *Runtime
+  settings* in the database docs.
 
 ## Platforms
 

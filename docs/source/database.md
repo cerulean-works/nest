@@ -479,6 +479,7 @@ and a database upgraded release by release end with the same schema.
 | 0041 | `attempt_worker_sbatch_at` | **Worker sbatch time (#352):** nullable `execution_attempts.worker_sbatch_at`, set once when the Controller passes the sbatch fence immediately before the worker's own sbatch (not an environment build's): when submission began, not proof Slurm accepted a job. Additive; existing attempts keep NULL and no time is estimated |
 | 0042 | `abandoned_admission` | **Abandoned admissions are settled (#349):** `executions.error_kind`, `admission_abandoned` only while the execution is `failed` with no attempt (check `executions_error_kind`); `pending` may become `failed` only with it, and a retry back to `active` clears it and records `execution.revived` in the security audit log (triggers `executions_audit_settled` and `executions_audit_revived` record both moves in the same transaction). The 0014 transition and lifecycle functions are replaced to allow exactly this. A partial index on `executions (updated_at) WHERE status = 'pending'`. Changes no existing row: the Controller's recovery sweep settles `pending` executions with no attempt older than `NEST_ADMISSION_ABANDON_AFTER` |
 | 0044 | `controller_requirements` | **Forward guard (#431):** `controller_requirements`, the features this database needs from every Controller that serves it (see [Controller requirements](#controller-requirements)). Created empty; nothing in this release writes it. Additive |
+| 0046 | `config_versions` | **Runtime settings storage (#428):** `config_versions`, immutable numbered versions of the non-secret settings documents (the deployment's `console` and `limits` sections; one per Platform later, #436 Phase 3), each with its schema version, actor, reason and time; `controller_replicas` and `config_drift_reports`, each Controller's lease and its per-section drift report (see [Runtime settings](#runtime-settings)). Storing a version registers its forward-guard requirements. Nothing in this release writes a version. Additive |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -487,6 +488,18 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0046: Runtime settings
+
+**Upgrade.** `nest-db upgrade` creates the empty tables `config_versions`,
+`controller_replicas` and `config_drift_reports`, and the triggers described in
+[Runtime settings](#runtime-settings). No existing row changes and no settings
+version is written, so every setting keeps coming from the environment and
+`nest.toml`. After the upgrade, each Controller records its lease and drift report
+every 30 seconds. Needs 0045 (#444) first.
+
+**Rollback.** Restore the backup taken before the upgrade. While `config_versions`
+is empty, only heartbeats are lost.
 
 #### 0044: Controller requirements
 
@@ -930,7 +943,9 @@ database needs from every Controller that serves it, for example
 `platform_config_db` or `transport_agent` (see the
 [Nest agent design](nest-agent-design#rollback)). The feature writes its row in the
 same transaction as the first data that depends on it, with the Nest version that
-wrote it. This release supports no requirement and writes none.
+wrote it. This release supports no requirement and writes none. Storing a runtime
+settings version records `config_db_settings` and `config_schema_<section>_v<N>`
+(see [Runtime settings](#runtime-settings)).
 
 A Controller reads the table at startup, together with the schema check. If a row
 names a requirement its build does not support, it logs the requirement and exits
@@ -966,6 +981,35 @@ first row must first make sure that every serving Controller supports it (#431
 Phase 3). A Controller that predates the table (before 0044)
 cannot read it; it refuses the newer schema anyway, so a rollback below 0044 is a
 backup restore, as for every migration.
+
+### Runtime settings
+
+`config_versions` (0046) is the one store for settings that a platform admin will
+change at run time instead of in the environment (see the
+[runtime settings design](runtime-settings-design)). Each row is one version of one
+document: the deployment's `console` or `limits` section (scope `deployment`), or
+later one Platform's document (scope `platform`, #436 Phase 3). Rows are immutable:
+an update, delete or truncate is refused, and a new row must be version `n+1` of
+its document, so two writers that read the same version cannot both write.
+
+Storing a version makes the database the source of truth for that section. The
+insert trigger therefore records `config_db_settings` and
+`config_schema_<section>_v<N>` in `controller_requirements` in the same transaction,
+whoever writes the row, and sends `NOTIFY nest_config_changed` with the scope,
+section, Platform and version. Those requirement rows cannot be deleted while a
+version they protect exists. This release supports neither requirement, since it
+cannot apply a stored section: a Controller of this release refuses to start on a
+database that stores one, instead of silently using its environment. Releases that
+import and apply sections add support for them.
+
+Each Controller replica also renews a lease in `controller_replicas` every 30
+seconds (expiring after 90) and replaces its rows in `config_drift_reports`: per
+section, the stored version it compared against (none while the section is not
+stored), a SHA-256 digest of its own environment and file values for the section's
+runtime fields, and the names, never the values, of the fields that differ.
+Replicas whose lease expired more than seven days ago are removed. The Console's
+*Runtime settings* page and `nest-controller config show --database` read these
+tables; see [Controller configuration file](controller-config-file#check-and-show-the-configuration).
 
 ### Deploy or upgrade Nest
 

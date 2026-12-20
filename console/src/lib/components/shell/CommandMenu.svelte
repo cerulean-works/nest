@@ -103,6 +103,15 @@
 			keywords: ['ceiling', 'quota', 'gpu', 'cpu', 'limit', 'platform', 'admin']
 		},
 		{
+			id: 'admin-settings',
+			label: 'Runtime settings',
+			href: resolve('/admin/settings'),
+			key: 'G S',
+			icon: 'settings',
+			group: 'Platform',
+			keywords: ['config', 'configuration', 'drift', 'replica', 'install', 'platform', 'admin']
+		},
+		{
 			id: 'admin-ci-access',
 			label: 'CI access',
 			href: resolve('/admin/ci-access'),

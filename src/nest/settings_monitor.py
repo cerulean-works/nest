@@ -24,6 +24,7 @@ from uuid import UUID, uuid4
 
 from . import config_file
 from ._logging import get_logger
+from .db import SUPPORTED_REQUIREMENTS
 from .db.config_versions import ConfigVersionStore, DriftReport, ReplicaState
 from .db.connection import Database, DatabaseError
 from .runtime_settings import (
@@ -31,6 +32,7 @@ from .runtime_settings import (
     SECTIONS,
     SectionState,
     StoredVersion,
+    applies,
     bootstrap_digest,
     bootstrap_problems,
     drifted_fields,
@@ -246,6 +248,7 @@ class SettingsMonitor:
         sections = []
         for name, state in states.items():
             stored = state.stored
+            applied = applies(state, SUPPORTED_REQUIREMENTS)
             sections.append(
                 {
                     "scope": state.schema.scope,
@@ -253,6 +256,7 @@ class SettingsMonitor:
                     "title": state.schema.title,
                     "schema_version": state.schema.current.version,
                     "owner": state.owner,
+                    "applied": applied,
                     "stored": None
                     if stored is None
                     else {
@@ -264,7 +268,7 @@ class SettingsMonitor:
                     },
                     "valid": state.valid,
                     "problems": list(state.problems),
-                    "fields": field_views(state, self.resolution),
+                    "fields": field_views(state, self.resolution, applied=applied),
                 }
             )
         return {

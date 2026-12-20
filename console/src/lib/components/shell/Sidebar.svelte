@@ -246,6 +246,13 @@
 				</a>
 				<a
 					class={ITEM}
+					href={resolve('/admin/settings')}
+					aria-current={current(route === '/admin/settings')}
+				>
+					<Icon name="settings" /> Runtime settings
+				</a>
+				<a
+					class={ITEM}
 					href={resolve('/admin/ci-access')}
 					aria-current={current(route === '/admin/ci-access')}
 				>

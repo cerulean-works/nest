@@ -106,6 +106,7 @@ nest-controller config check            # validate the file and environment; exi
 nest-controller config show             # every setting that is set, with its source
 nest-controller config show --all       # include unset settings
 nest-controller config show --json
+nest-controller config show --database  # also read stored runtime settings
 nest-controller config check --file ./nest.toml   # a candidate file
 nest-controller config check --file ./nest.toml --unset NEST_PLATFORMS_ENV
 ```
@@ -123,6 +124,15 @@ files the settings name exist, so check a candidate file in the Controller's
 environment. `config show` prints, for each setting, the file key, the variable,
 the source (`file`, `env`, or `env (overrides file)`) and the value. Secrets are
 always shown as `<redacted>`, and the database URL's password and query as `***`.
+
+`config show --database` also reads the stored runtime settings from
+`NEST_DATABASE_URL`, read-only (see [Runtime settings](database#runtime-settings)).
+A field of a section that has a stored version shows the source `database vN` and
+the stored value, `default` when the version leaves it out, or `database vN
+(invalid)` without a value when that version does not load; the command then names
+the field and its problem and exits 2. It warns when the database lists a
+requirement this Controller does not support, which would make it refuse to start.
+It exits 3 when the database cannot be read.
 
 ## Platforms
 

@@ -44,6 +44,7 @@ from nest.runtime_settings import (
     SchemaVersion,
     SectionSchema,
     StoredVersion,
+    applies,
     bootstrap_digest,
     check_document,
     drifted_fields,
@@ -249,7 +250,7 @@ class OldDocumentTests(unittest.TestCase):
     def test_a_new_field_reports_source_default(self):
         state = evaluate(TWO_VERSIONS, stored("console", {"hosted_profile": "off"}), signed_in())
         resolution = config_file.resolve(signed_in(NEST_CONSOLE_INSTALL_REF="v0.1.0"))
-        views = {v["key"]: v for v in field_views(state, resolution)}
+        views = {v["key"]: v for v in field_views(state, resolution, applied=True)}
         self.assertEqual(views["console.install_ref"]["source"], "default")
         self.assertIsNone(views["console.install_ref"]["value"])
         self.assertTrue(views["console.install_ref"]["drifted"])
@@ -308,7 +309,9 @@ class InvalidStoredConfigTests(unittest.TestCase):
         self.assertIn("Stored settings limits v2 are invalid", logs.output[0])
         [section] = [s for s in monitor.view()["sections"] if s["section"] == "limits"]
         self.assertFalse(section["valid"])
-        self.assertTrue(all(f["value"] is None for f in section["fields"]))
+        self.assertTrue(all(f["stored"] is None for f in section["fields"]))
+        # This release can't apply a stored version: what it has in force stays its env.
+        self.assertFalse(section["applied"])
 
     def test_config_show_names_an_invalid_stored_field_and_exits_2(self):
         invalid = evaluate(LIMITS, stored("limits", {**LIMITS_DOCUMENT, "walltime": "x"}), LOCAL)
@@ -344,7 +347,10 @@ class EffectiveValueTests(unittest.TestCase):
 
     def test_console_view_shows_bootstrap_sources_for_a_section_never_stored(self):
         resolution = config_file.resolve({**LOCAL, "NEST_LIMIT_WALLTIME": "02:00:00"})
-        views = {v["key"]: v for v in field_views(evaluate(LIMITS, None, LOCAL), resolution)}
+        views = {
+            v["key"]: v
+            for v in field_views(evaluate(LIMITS, None, LOCAL), resolution, applied=False)
+        }
         self.assertEqual(
             views["limits.walltime"],
             {
@@ -352,11 +358,29 @@ class EffectiveValueTests(unittest.TestCase):
                 "env": "NEST_LIMIT_WALLTIME",
                 "source": "env",
                 "value": "02:00:00",
+                "stored": None,
                 "safety": True,
                 "drifted": False,
             },
         )
         self.assertEqual(views["limits.active_per_user"]["source"], "default")
+
+
+class InForceTests(unittest.TestCase):
+    def test_a_stored_version_this_release_cannot_apply_leaves_env_in_force(self):
+        state = evaluate(LIMITS, stored("limits", LIMITS_DOCUMENT, version=2), LOCAL)
+        self.assertFalse(applies(state, SUPPORTED_REQUIREMENTS))
+        self.assertTrue(
+            applies(state, frozenset({"config_db_settings", "config_schema_limits_v1"}))
+        )
+        resolution = config_file.resolve({**LOCAL, "NEST_LIMIT_ACTIVE_PER_USER": "8"})
+        views = {v["key"]: v for v in field_views(state, resolution, applied=False)}
+        self.assertEqual(
+            (views["limits.active_per_user"]["source"], views["limits.active_per_user"]["value"]),
+            ("env", "8"),
+        )
+        self.assertEqual(views["limits.active_per_user"]["stored"], 4)
+        self.assertTrue(views["limits.active_per_user"]["drifted"])
 
 
 class DriftTests(unittest.TestCase):

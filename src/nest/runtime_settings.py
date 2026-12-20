@@ -56,6 +56,7 @@ __all__ = [
     "SectionSchema",
     "SectionState",
     "StoredVersion",
+    "applies",
     "bootstrap_digest",
     "bootstrap_problems",
     "check_document",
@@ -232,7 +233,7 @@ CONSOLE = SectionSchema(
             ),
         ),
     ),
-    title="Console connection display",
+    title="Console connection",
 )
 
 # `limits.admission_policy` stays startup-only (maintainer decision, #428): it is
@@ -611,32 +612,55 @@ def effective_rows(
     return rows
 
 
-def field_views(state: SectionState, resolution: config_file.Resolution) -> list[dict[str, object]]:
+def applies(state: SectionState, supported: frozenset[str]) -> bool:
     """
-    Each field of a section with its effective value and source, for the Console:
-    `value` is `None` for a built-in default and for an invalid stored version.
+    Whether a Controller supporting `supported` requirements applies the section's
+    stored version. A stored version it cannot apply registers a requirement it
+    lacks, so it keeps its env and file values until restarted, and then refuses
+    to start.
+    """
+    return (
+        state.stored is not None
+        and {
+            DB_SETTINGS_REQUIREMENT,
+            schema_requirement(state.schema.section, state.stored.schema_version),
+        }
+        <= supported
+    )
+
+
+def field_views(
+    state: SectionState, resolution: config_file.Resolution, *, applied: bool
+) -> list[dict[str, object]]:
+    """
+    Each field of a section for the Console. `value` and `source` are what this
+    replica has in force: the stored version's when it applies it (`applied`), else
+    its env and file values. `stored` is the stored version's value, `None` when
+    unset, invalid or nothing is stored. `value` is `None` for a built-in default
+    and, when the applied version is invalid, for every field.
     """
     rows = {r["env"]: r for r in config_file.effective(resolution, include_unset=True)}
     drifted = set(drifted_fields(state, resolution.environ))
+    document = state.document or {}
     views = []
     for spec in state.schema.fields:
         key = state.schema.key(spec.name)
-        if state.stored is None:
+        stored = document.get(spec.name)
+        if applied and state.document is None:
+            source, value = "database", None
+        elif applied:
+            source, value = ("database", stored) if stored is not None else ("default", None)
+        else:
             row = rows.get(spec.env)
             source = row["source"] if row else "default"
-            value: object = row["value"] if row and row["value"] else None
-        elif state.document is None:
-            source, value = "database", None
-        elif spec.name in state.document:
-            source, value = "database", state.document[spec.name]
-        else:
-            source, value = "default", None
+            value = row["value"] if row and row["value"] else None
         views.append(
             {
                 "key": key,
                 "env": spec.env,
                 "source": source,
                 "value": value,
+                "stored": stored,
                 "safety": spec.safety,
                 "drifted": key in drifted,
             }
