@@ -73,12 +73,15 @@ def container(
     finished=NEVER,
     pid=1,
     name=None,
+    health=None,
+    restarts=0,
 ):
     running = status == "running" if running is None else running
-    return {
+    found = {
         "Id": uuid.uuid4().hex + uuid.uuid4().hex,
         "Name": "/" + (name or f"app-{service}-1"),
         "Created": iso(created),
+        "RestartCount": restarts,
         "State": {
             "Status": status,
             "Running": running,
@@ -88,6 +91,9 @@ def container(
             "FinishedAt": finished,
         },
     }
+    if health is not None:
+        found["State"]["Health"] = {"Status": health, "FailingStreak": 0, "Log": []}
+    return found
 
 
 class FakeDocker:
@@ -387,6 +393,213 @@ class ControllerLogTests(unittest.TestCase):
             counters,
         )
         self.assertEqual(counters, {})
+
+
+def signal(body, request_id="-", level="INFO", logger="nest.signal"):
+    return f"2026-11-27T20:26:28.123Z {level} {logger} pid=7 request_id={request_id} signal {body}"
+
+
+class ControllerSignalTests(unittest.TestCase):
+    def test_signals_are_counted_by_their_fixed_values(self):
+        counters = {}
+        monitor.count_controller(
+            [
+                signal("sign_in outcome=ok reason=none", request_id=REQUEST_ID),
+                signal("sign_in outcome=failed reason=exchange_failed"),
+                signal("sign_in outcome=failed reason=exchange_failed"),
+                signal("cli_approval outcome=failed reason=csrf"),
+                signal("pilot_approval result=unavailable"),
+                signal("remote_call outcome=failed cause=environment_build"),
+                signal("env_build outcome=failed side=operator"),
+                signal("sign_in outcome=failed reason=other"),  # a newer refusal reason
+            ],
+            counters,
+        )
+        self.assertEqual(
+            counters,
+            {
+                "signals": {
+                    "sign_in/outcome=ok,reason=none": 1,
+                    "sign_in/outcome=failed,reason=exchange_failed": 2,
+                    "sign_in/outcome=failed,reason=other": 1,
+                    "cli_approval/outcome=failed,reason=csrf": 1,
+                    "pilot_approval/result=unavailable": 1,
+                    "remote_call/outcome=failed,cause=environment_build": 1,
+                    "env_build/outcome=failed,side=operator": 1,
+                }
+            },
+        )
+
+    def test_forged_or_unknown_signals_are_not_counted_as_signals(self):
+        counters = {}
+        monitor.count_controller(
+            [
+                # Text inside another logger's message, or at another level.
+                warning(f"Project {signal('env_build outcome=failed side=operator')}", "nest.x"),
+                signal("env_build outcome=failed side=operator", logger="nest.auth.web"),
+                signal("env_build outcome=failed side=operator", level="WARNING"),
+                "  " + signal("env_build outcome=failed side=operator"),
+            ],
+            counters,
+        )
+        self.assertEqual(counters, {})
+        monitor.count_controller(
+            [
+                # From the signal logger, but outside the vocabularies: counted as unparsed.
+                signal("env_build outcome=failed side=operator user=alice"),
+                signal(f"env_build outcome=failed side={CLIENT}"),
+                signal("env_build side=operator outcome=failed"),
+                signal("env_build outcome=exploded side=operator"),
+                signal("new_signal outcome=ok"),
+                signal(f"sign_in outcome=failed reason=busy token={SECRET}"),
+            ],
+            counters,
+        )
+        self.assertEqual(counters, {"signal_unparsed": 6})
+
+    def test_every_failure_series_is_written_before_its_first_failure(self):
+        metrics = monitor.Metrics()
+        monitor.controller_metrics({}, metrics)
+        samples = parse_textfile(metrics.render())
+        self.assertEqual(
+            value(samples, "nest_env_builds_total", outcome="failed", side="operator"), 0
+        )
+        self.assertEqual(value(samples, "nest_env_builds_total", outcome="failed", side="user"), 0)
+        self.assertEqual(
+            value(samples, "nest_sign_in_total", outcome="failed", reason="exchange_failed"), 0
+        )
+        self.assertEqual(
+            value(samples, "nest_remote_calls_total", outcome="failed", cause="platform"), 0
+        )
+        self.assertEqual(
+            value(samples, "nest_pilot_approval_checks_total", result="unavailable"), 0
+        )
+        # `other` (a newer reason) is matched by the alerts, so it is seeded too.
+        self.assertEqual(value(samples, "nest_sign_in_total", outcome="failed", reason="other"), 0)
+        self.assertEqual(
+            value(samples, "nest_remote_calls_total", outcome="failed", cause="other"), 0
+        )
+        self.assertEqual(value(samples, "nest_controller_signal_unparsed_total"), 0)
+        # Only meaningful pairs: a success has no reason, a failure always has one.
+        self.assertNotIn(
+            ("nest_sign_in_total", frozenset({("outcome", "ok"), ("reason", "busy")})), samples
+        )
+        self.assertNotIn(
+            ("nest_env_builds_total", frozenset({("outcome", "failed"), ("side", "none")})),
+            samples,
+        )
+        self.assertLess(len(samples), 60)
+
+
+class HealthTests(_Dirs):
+    def health(self, controllers, gateways, broken=False):
+        docker = FakeDocker({"controller": controllers, "grpc-gateway": gateways}, broken=broken)
+        code, out = self.run_monitor(["health", "--project", "app"], docker)
+        return code, out, docker
+
+    def status_of(self, component):
+        samples = self.samples("health")
+        return [
+            status
+            for status in monitor.HEALTH_STATUSES
+            if value(samples, "nest_container_health", component=component, status=status) == 1
+        ]
+
+    def test_each_state_is_reported_and_nothing_else_runs(self):
+        cases = [
+            ([container("controller", health="healthy")], "healthy"),
+            ([container("controller", health="unhealthy")], "unhealthy"),
+            ([container("controller", health="starting")], "starting"),
+            ([container("controller")], "none"),  # no healthcheck
+            ([container("controller", health="weird")], "none"),
+            ([container("controller", status="exited", exit_code=1)], "not_running"),
+            ([], "not_running"),
+            ([container("controller"), container("controller")], "not_running"),
+        ]
+        for controllers, expected in cases:
+            with self.subTest(expected=expected):
+                code, out, docker = self.health(
+                    controllers, [container("grpc-gateway", health="healthy")]
+                )
+                self.assertEqual(code, 0, out)  # a stopped service is a result
+                self.assertEqual(self.status_of("controller"), [expected])
+                self.assertEqual(self.status_of("gateway"), ["healthy"])
+                for argv in docker.calls:
+                    self.assertIn(argv[:2], (["docker", "ps"], ["docker", "container"]))
+
+    def test_start_time_is_written_only_while_running(self):
+        started = iso(NOW - 120)
+        self.health(
+            [container("controller", started=started)],
+            [container("grpc-gateway", status="exited")],
+        )
+        samples = self.samples("health")
+        names = {(name, dict(labels).get("component")) for name, labels in samples}
+        self.assertNotIn(("nest_container_started_timestamp_seconds", "gateway"), names)
+        self.assertEqual(
+            value(samples, "nest_container_started_timestamp_seconds", component="controller"),
+            NOW - 120,
+        )
+
+    def test_restarts_accumulate_across_replacements_and_gaps(self):
+        gateway = [container("grpc-gateway", health="healthy")]
+
+        def restarts(*controllers, broken=False):
+            code, out, _ = self.health(list(controllers), gateway, broken=broken)
+            self.assertEqual(code, 1 if broken else 0, out)
+            if broken:
+                return None
+            samples = self.samples("health")
+            return value(samples, "nest_container_restarts_total", component="controller")
+
+        first = container("controller", restarts=3)
+        # The first observation is the baseline: earlier restarts are not counted.
+        self.assertEqual(restarts(first), 0)
+        first["RestartCount"] = 5
+        self.assertEqual(restarts(first), 2)
+        # A sample between crashes: no container runs; the total is kept, not reset.
+        self.assertEqual(restarts(container("controller", status="restarting")), 2)
+        first["RestartCount"] = 6
+        self.assertEqual(restarts(first), 3)
+        # A replacement that restarted as often as the old one: all its restarts count.
+        self.assertEqual(restarts(container("controller", restarts=6)), 9)
+        # One with more restarts, then one that never restarted.
+        higher = container("controller", restarts=8)
+        self.assertEqual(restarts(higher), 17)
+        self.assertEqual(restarts(container("controller", restarts=0)), 17)
+        # Docker unreadable: the collector fails and the total survives.
+        restarts(broken=True)
+        self.assertEqual(restarts(container("controller", restarts=1)), 18)
+        # The private state holds the container ID; the text file holds none.
+        text = (self.textfiles / "nest_health.prom").read_text()
+        self.assertNotIn(higher["Id"], text)
+        self.assertNotIn(higher["Id"][:12], text)
+
+    def test_accumulate_restarts(self):
+        accumulate = monitor.accumulate_restarts
+        self.assertEqual(accumulate(None, None, 0), {})
+        self.assertEqual(accumulate({}, "a", 4), {"container": "a", "count": 4, "total": 0})
+        record = {"container": "a", "count": 4, "total": 1}
+        self.assertEqual(accumulate(record, "a", 3)["total"], 1)  # never goes back
+        self.assertEqual(accumulate(record, "a", 6)["total"], 3)
+        self.assertEqual(accumulate(record, "b", 4)["total"], 5)
+        self.assertEqual(accumulate(record, None, 0), record)
+        self.assertEqual(accumulate("junk", "a", 2)["total"], 0)
+
+    def test_unreadable_docker_fails_the_collector(self):
+        code, _, _ = self.health([], [], broken=True)
+        self.assertEqual(code, 1)
+        samples = self.samples("health")
+        self.assertEqual(value(samples, "nest_monitor_collector_success", collector="health"), 0)
+        self.assertNotIn("nest_container_health", {name for name, _ in samples})
+
+    def test_collect_runs_health(self):
+        docker = FakeDocker(
+            {"controller": [container("controller", health="healthy")], "grpc-gateway": []}
+        )
+        self.run_monitor(["collect", "--project", "app"], docker)
+        self.assertEqual(self.status_of("controller"), ["healthy"])
+        self.assertEqual(self.status_of("gateway"), ["not_running"])
 
 
 class LogCollectorTests(_Dirs):
@@ -803,9 +1016,10 @@ def _all_metric_names():
             monitor.collect_logs("gateway", args, docker, {}, FakeLogs(), NOW),
             monitor.collect_logs("controller", args, docker, {}, FakeLogs(), NOW),
             monitor.collect_migration(args, docker, {}),
+            monitor.collect_health(args, docker, {}),
         ]
         with redirect_stdout(io.StringIO()):
-            for name, outcome in zip(("probe", "gateway", "controller", "migration"), outcomes):
+            for name, outcome in zip(monitor.COLLECTORS, outcomes):
                 monitor.finish(name, outcome, args, {}, NOW)
                 names |= outcome.metrics.names()
     return names
@@ -819,6 +1033,42 @@ class AlertRuleTests(unittest.TestCase):
             (ROOT / "deploy/monitoring/grafana/nest-alerts.example.json").read_text()
         )
         self.assertEqual(example, alerts.grafana("PROMETHEUS_DATASOURCE_UID", "nest-pilot"))
+
+    def test_the_dashboard_is_rendered_scoped_and_holds_no_secret(self):
+        committed = json.loads(
+            (ROOT / "deploy/monitoring/grafana/nest-dashboard.example.json").read_text()
+        )
+        self.assertEqual(committed, alerts.dashboard("PROMETHEUS_DATASOURCE_UID"))
+        written = _all_metric_names()
+        for panel in alerts.dashboard("u")["panels"]:
+            [target] = panel["targets"]
+            self.assertEqual(target["datasource"], {"type": "prometheus", "uid": "u"})
+            selectors = re.findall(r"nest_[a-z_]+(\{[^}]*\}|)", target["expr"])
+            self.assertTrue(selectors, panel["title"])
+            for found in selectors:
+                self.assertTrue(found.startswith('{job="nest"'), target["expr"])
+            used = set(re.findall(r"\b(nest_[a-z_]+)\b", target["expr"]))
+            self.assertLessEqual(used, written, panel["title"])
+        scoped = alerts.dashboard("u", "monitoring-nest", "release")
+        self.assertEqual(scoped["uid"], "nest-pilot-release")
+        self.assertIn(
+            'job="monitoring-nest",environment="release"', scoped["panels"][0]["targets"][0]["expr"]
+        )
+        self.assertNotIn("$", json.dumps(committed))
+        for bad in ("", "a b", "x" * 41):
+            with self.assertRaises(ValueError):
+                alerts.dashboard(bad)
+
+    def test_pilot_alerts_document_window_threshold_floor_and_runbook(self):
+        documented = (ROOT / "docs/source/monitoring.md").read_text()
+        anchors = {
+            re.sub(r"[^a-z0-9 -]", "", heading.lower()).replace(" ", "-")
+            for heading in re.findall(r"^#{2,3} (.+)$", documented, re.MULTILINE)
+        }
+        for rule in alerts.RULES:
+            # Each rule is in the alert table with its window, threshold and floor.
+            self.assertIn(f"| `{rule.name}` |", documented, rule.name)
+            self.assertIn(rule.anchor, anchors, rule.name)
 
     def test_rules_read_only_series_the_collectors_write(self):
         written = _all_metric_names()
@@ -935,10 +1185,10 @@ def promtool_cases():
     ]
     collectors = [
         _series("nest_monitor_last_run_timestamp_seconds", "0+60x60", collector=c)
-        for c in ("probe", "gateway", "controller", "migration")
+        for c in monitor.COLLECTORS
     ] + [
         _series("nest_monitor_last_success_timestamp_seconds", "0+60x60", collector=c)
-        for c in ("gateway", "controller", "migration")
+        for c in monitor.COLLECTORS[1:]
     ]
     req = "nest_gateway_requests_total"
     exhausted = "nest_gateway_resource_exhausted_total"
@@ -1138,6 +1388,208 @@ def promtool_cases():
                 ]
             ),
             [_alert("NestGatewayResourceExhaustedHigh", "40m", False)],
+        ),
+        *pilot_cases(),
+    ]
+
+
+def pilot_cases():
+    """The pilot signals' rules (#114): each fires past its threshold, and stays quiet
+    below it, below its traffic floor, on user-side failures and on a short blip."""
+    health = "nest_container_health"
+    sign_in = "nest_sign_in_total"
+    calls = "nest_remote_calls_total"
+    builds = "nest_env_builds_total"
+    return [
+        _test(
+            _twice(
+                [
+                    _series(health, "0x10 1x30", component="controller", status="not_running"),
+                    _series(health, "1x10 0x30", component="controller", status="healthy"),
+                    _series(health, "1x40", component="gateway", status="healthy"),
+                ]
+            ),
+            [
+                _alert("NestServiceDown", "12m", False),
+                _alert("NestServiceDown", "20m", True, component="controller"),
+            ],
+            [_grafana_query("NestServiceDown", "20m", 1)],
+        ),
+        _test(
+            [
+                _series(health, "0x10 1x2 0x30", component="gateway", status="unhealthy"),
+                _series(health, "1x40", component="controller", status="healthy"),
+            ],
+            [
+                _alert("NestServiceDown", "13m", False),
+                _alert("NestServiceDown", "20m", False),
+            ],
+            [_grafana_query("NestServiceDown", "20m", 0)],
+        ),
+        _test(
+            [_series(health, "0x10 1x30", component="gateway", status="unhealthy")],
+            [_alert("NestServiceDown", "20m", True, component="gateway")],
+        ),
+        _test(
+            _twice(
+                [_series("nest_container_restarts_total", "0x10 1x10 2x40", component="gateway")]
+            ),
+            [_alert("NestServiceRestarting", "30m", True, component="gateway")],
+        ),
+        _test(
+            [_series("nest_container_restarts_total", "0x10 1x50", component="gateway")],
+            [_alert("NestServiceRestarting", "30m", False)],
+        ),
+        # One restart after earlier ones: the series is absent while the container is
+        # down, so 5 then 6 is one restart, not a reset followed by six.
+        _test(
+            [_series("nest_container_restarts_total", "5x10 _x2 6x40", component="controller")],
+            [_alert("NestServiceRestarting", "30m", False)],
+        ),
+        _test(
+            _twice(
+                [
+                    _series(health, "1x8 0x40", component="gateway", status="starting"),
+                    _series(health, "0x8 1x40", component="gateway", status="healthy"),
+                ]
+            ),
+            # A slow start that passes within 10 minutes does not fire.
+            [
+                _alert("NestServiceStuckStarting", "8m", False),
+                _alert("NestServiceStuckStarting", "30m", False),
+            ],
+        ),
+        _test(
+            _twice([_series(health, "0x5 1x40", component="controller", status="starting")]),
+            [
+                _alert("NestServiceStuckStarting", "12m", False),
+                _alert("NestServiceStuckStarting", "20m", True, component="controller"),
+            ],
+            [_grafana_query("NestServiceStuckStarting", "20m", 1)],
+        ),
+        # A recreated container starts its count again: no restart is counted.
+        _test(
+            [_series("nest_container_restarts_total", "5x10 0x50", component="controller")],
+            [_alert("NestServiceRestarting", "30m", False)],
+        ),
+        _test(
+            _twice(
+                [
+                    _series(sign_in, "0x10 3x40", outcome="failed", reason="exchange_failed"),
+                    _series(sign_in, "0+1x50", outcome="ok", reason="none"),
+                ]
+            ),
+            [_alert("NestSignInOperatorFailures", "20m", True)],
+            [_grafana_query("NestSignInOperatorFailures", "20m", 1)],
+        ),
+        _test(
+            [
+                _series(sign_in, "0x10 2x40", outcome="failed", reason="provider_unavailable"),
+                _series(sign_in, "0x10 20x40", outcome="failed", reason="provider_denied"),
+                _series(sign_in, "0x10 20x40", outcome="failed", reason="unverified_email"),
+            ],
+            [_alert("NestSignInOperatorFailures", "20m", False)],
+        ),
+        _test(
+            _twice(
+                [
+                    _series(sign_in, "0+0.2x120", outcome="ok", reason="none"),
+                    _series(sign_in, "0+0.3x120", outcome="failed", reason="invalid_state"),
+                ]
+            ),
+            [
+                _alert("NestSignInFailureRatioHigh", "5m", False),
+                _alert("NestSignInFailureRatioHigh", "80m", True),
+            ],
+            [_grafana_query("NestSignInFailureRatioHigh", "80m", 1)],
+        ),
+        # Every sign-in failing, but 3 an hour: below the floor of 6.
+        _test(
+            [_series(sign_in, "0+0.05x120", outcome="failed", reason="invalid_state")],
+            [_alert("NestSignInFailureRatioHigh", "80m", False)],
+        ),
+        _test(
+            [
+                _series(sign_in, "0+0.3x120", outcome="ok", reason="none"),
+                _series(sign_in, "0+0.1x120", outcome="failed", reason="invalid_state"),
+            ],
+            [_alert("NestSignInFailureRatioHigh", "80m", False)],
+        ),
+        _test(
+            _twice(
+                [
+                    _series("nest_pilot_approval_checks_total", "0x10 1x30", result="unavailable"),
+                    _series("nest_pilot_approval_checks_total", "0+1x40", result="approved"),
+                ]
+            ),
+            [
+                _alert("NestPilotApprovalUnavailable", "5m", False),
+                _alert("NestPilotApprovalUnavailable", "12m", True),
+                _alert("NestPilotApprovalUnavailable", "35m", False),
+            ],
+            [_grafana_query("NestPilotApprovalUnavailable", "12m", 1)],
+        ),
+        _test(
+            [
+                _series("nest_pilot_approval_checks_total", "0+1x40", result="not_approved"),
+                _series("nest_pilot_approval_checks_total", "0x40", result="unavailable"),
+            ],
+            [_alert("NestPilotApprovalUnavailable", "20m", False)],
+            [_grafana_query("NestPilotApprovalUnavailable", "20m", 0)],
+        ),
+        # 3 platform failures of 9 attempts an hour (33%).
+        _test(
+            _twice(
+                [
+                    _series(calls, "0+0.1x120", outcome="succeeded", cause="none"),
+                    _series(calls, "0+0.05x120", outcome="failed", cause="platform"),
+                ]
+            ),
+            [_alert("NestRemoteCallPlatformFailuresHigh", "90m", True)],
+            [_grafana_query("NestRemoteCallPlatformFailuresHigh", "90m", 1)],
+        ),
+        # The function raising, or its environment build failing, is not the platform's.
+        _test(
+            [
+                _series(calls, "0+0.1x120", outcome="succeeded", cause="none"),
+                _series(calls, "0+0.2x120", outcome="failed", cause="application"),
+                _series(calls, "0+0.2x120", outcome="failed", cause="environment_build"),
+                _series(calls, "0+0.2x120", outcome="cancelled", cause="none"),
+                _series(calls, "0x120", outcome="failed", cause="platform"),
+            ],
+            [_alert("NestRemoteCallPlatformFailuresHigh", "90m", False)],
+        ),
+        # One platform failure, and nothing else: below the floor of 4 attempts.
+        _test(
+            [_series(calls, "0x60 1x60", outcome="failed", cause="platform")],
+            [_alert("NestRemoteCallPlatformFailuresHigh", "90m", False)],
+        ),
+        _test(
+            _twice(
+                [
+                    _series(builds, "0x10 1x80", outcome="failed", side="operator"),
+                    _series(builds, "0x90", outcome="failed", side="user"),
+                ]
+            ),
+            [
+                _alert("NestEnvBuildOperatorFailure", "12m", True),
+                _alert("NestEnvBuildOperatorFailure", "80m", False),
+            ],
+            [_grafana_query("NestEnvBuildOperatorFailure", "12m", 1)],
+        ),
+        _test(
+            [
+                _series(builds, "0x10 5x30", outcome="failed", side="user"),
+                _series(builds, "0x40", outcome="failed", side="operator"),
+            ],
+            [_alert("NestEnvBuildOperatorFailure", "12m", False)],
+        ),
+        _test(
+            [_series("nest_controller_signal_unparsed_total", "0x10 1x30")],
+            [
+                _alert("NestControllerSignalUnparsed", "5m", False),
+                _alert("NestControllerSignalUnparsed", "12m", True),
+            ],
         ),
     ]
 

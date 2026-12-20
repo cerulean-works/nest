@@ -463,6 +463,13 @@ Tailnet client and the other deployment still work. Restore the file afterwards.
 
 Before production, alerts must exist and be delivered for:
 
+- the Controller or the gateway not running, unhealthy or restarting repeatedly;
+- sign-ins failing for operator-side reasons, or most sign-ins failing, and the
+  hosted pilot approval check failing;
+- a high share of remote calls failing for platform reasons (not the function
+  raising or its environment build failing);
+- an environment build failing for an operator-side reason, from the recorded
+  failure reason;
 - `days_left` under 14, from a daily `verify-public-grpc.py` run without credentials;
 - a rising share of `RESOURCE_EXHAUSTED`, or `UH`/`UF` flags, in Envoy's access log;
 - the Controller's `RPC refused` and `RPC rate-limited` warnings;

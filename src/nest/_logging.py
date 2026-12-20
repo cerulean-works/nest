@@ -104,6 +104,8 @@ def configure_logging():
     requested = os.environ.get("NEST_LOG_LEVEL", "")
     level, valid = parse_log_level(requested)
     logger.setLevel(getattr(logging, level))
+    # The monitor's bounded signal lines (nest/signals.py), counted whatever the level.
+    logging.getLogger("nest.signal").setLevel(logging.INFO)
     if not any(getattr(handler, "_nest_console", False) for handler in logger.handlers):
         handler = logging.StreamHandler()
         handler._nest_console = True  # ty: ignore[missing-attribute]  # marks our handler

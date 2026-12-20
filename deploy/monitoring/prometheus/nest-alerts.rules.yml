@@ -3,6 +3,96 @@ groups:
   - name: nest-hosted-pilot
     interval: 1m
     rules:
+      - alert: NestServiceDown
+        expr: "max by (component) (nest_container_health{job=\"nest\",status=~\"not_running|unhealthy\"}) == 1"
+        for: 3m
+        labels:
+          service: "nest"
+          severity: "critical"
+        annotations:
+          summary: "The Controller or the gateway is not running or is unhealthy"
+          description: "For 3 minutes, the service's container is not running (or more than one runs), or Docker reports its healthcheck failing. nest_container_health's component label tells which. Run nest-deploy-doctor.py preflight; nothing restarts it automatically."
+          runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#service-health"
+      - alert: NestServiceStuckStarting
+        expr: "max by (component) (nest_container_health{job=\"nest\",status=\"starting\"}) == 1"
+        for: 10m
+        labels:
+          service: "nest"
+          severity: "critical"
+        annotations:
+          summary: "The Controller or the gateway has not finished starting"
+          description: "For 10 minutes, Docker has reported the service's healthcheck as starting: it never passed since the container started. nest_container_health's component label tells which. Read its log; nothing restarts it automatically."
+          runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#service-health"
+      - alert: NestServiceRestarting
+        expr: "max by (component) (increase(nest_container_restarts_total{job=\"nest\"}[30m])) >= 2"
+        for: 0m
+        labels:
+          service: "nest"
+          severity: "warning"
+        annotations:
+          summary: "The Controller or the gateway keeps restarting"
+          description: "Docker restarted the service's containers at least twice in 30 minutes, counted across container replacements. Read its log for the exit reason first."
+          runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#service-health"
+      - alert: NestSignInOperatorFailures
+        expr: "sum(increase(nest_sign_in_total{job=\"nest\",outcome=\"failed\",reason=~\"busy|exchange_failed|provider_unavailable|invalid_token|other\"}[30m])) >= 3"
+        for: 5m
+        labels:
+          service: "nest"
+          severity: "warning"
+        annotations:
+          summary: "Sign-ins are failing for reasons only the operator can fix"
+          description: "At least 3 Google sign-ins in 30 minutes failed because Google could not be reached or refused the exchange, its token did not verify, or sign-ins were over capacity. nest_sign_in_total's reason label tells which."
+          runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#sign-in-and-pilot-approval"
+      - alert: NestSignInFailureRatioHigh
+        expr: "(sum(increase(nest_sign_in_total{job=\"nest\",outcome=\"failed\"}[1h])) / sum(increase(nest_sign_in_total{job=\"nest\"}[1h])) > 0.5) and on() (sum(increase(nest_sign_in_total{job=\"nest\"}[1h])) >= 6)"
+        for: 10m
+        labels:
+          service: "nest"
+          severity: "warning"
+        annotations:
+          summary: "Most sign-ins are failing"
+          description: "Over half of at least 6 Google sign-ins in an hour failed, for 10 minutes, whatever the reason: a wrong redirect URL or cookie origin fails everyone with invalid_state."
+          runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#sign-in-and-pilot-approval"
+      - alert: NestPilotApprovalUnavailable
+        expr: "sum(increase(nest_pilot_approval_checks_total{job=\"nest\",result=\"unavailable\"}[15m])) > 0"
+        for: 0m
+        labels:
+          service: "nest"
+          severity: "warning"
+        annotations:
+          summary: "The hosted pilot approval check is failing"
+          description: "The Console could not read a User's hosted pilot approval because the database did not answer, so it offered them no pilot profile."
+          runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#sign-in-and-pilot-approval"
+      - alert: NestRemoteCallPlatformFailuresHigh
+        expr: "(sum(increase(nest_remote_calls_total{job=\"nest\",outcome=\"failed\",cause=~\"platform|other\"}[1h])) / sum(increase(nest_remote_calls_total{job=\"nest\",outcome=~\"succeeded|failed\"}[1h])) > 0.25) and on() (sum(increase(nest_remote_calls_total{job=\"nest\",outcome=~\"succeeded|failed\"}[1h])) >= 4)"
+        for: 15m
+        labels:
+          service: "nest"
+          severity: "warning"
+        annotations:
+          summary: "Over a quarter of remote calls fail for platform reasons"
+          description: "Over 25% of at least 4 execution attempts finished in an hour failed for a reason other than the function raising or its environment build failing (Slurm, the worker, the Controller, a timeout), for 15 minutes."
+          runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#remote-calls"
+      - alert: NestEnvBuildOperatorFailure
+        expr: "sum(increase(nest_env_builds_total{job=\"nest\",outcome=\"failed\",side=\"operator\"}[1h])) > 0"
+        for: 0m
+        labels:
+          service: "nest"
+          severity: "warning"
+        annotations:
+          summary: "An environment build failed for an operator-side reason"
+          description: "The Controller attributed a build failure to the operator from Slurm's exit status (no apptainer on the build node). Members were told to contact the operator; the admin build log names the node."
+          runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#environment-builds"
+      - alert: NestControllerSignalUnparsed
+        expr: "sum(increase(nest_controller_signal_unparsed_total{job=\"nest\"}[1h])) > 0"
+        for: 0m
+        labels:
+          service: "nest"
+          severity: "warning"
+        annotations:
+          summary: "The Controller writes signals the monitor does not know"
+          description: "Sign-in, approval, remote-call or build counters may be incomplete: the Controller is newer than scripts/nest-monitor.py. Update the monitor's checkout."
+          runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#collectors"
       - alert: NestPublicProbeFailed
         expr: "max(nest_public_probe_success{job=\"nest\"}) == 0"
         for: 1m
@@ -94,17 +184,17 @@ groups:
           description: "15 minutes after the Controller container was created, the migration is failed, stuck, still running, absent, stale or unknown. Run nest-deploy-doctor.py migrate-status; do not remove containers or volumes to clear this."
           runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#migration-status"
       - alert: NestMonitorCollectorFailing
-        expr: "time() - max by (collector) (nest_monitor_last_success_timestamp_seconds{job=\"nest\",collector=~\"gateway|controller|migration\"}) > 900"
+        expr: "time() - max by (collector) (nest_monitor_last_success_timestamp_seconds{job=\"nest\",collector=~\"gateway|controller|migration|health\"}) > 900"
         for: 5m
         labels:
           service: "nest"
           severity: "warning"
         annotations:
           summary: "A Nest monitoring collector has not succeeded for 15 minutes"
-          description: "Its signals are stale: the container it reads is missing or not running, or Docker cannot be queried. See the collector's journal."
+          description: "Its signals are stale: the container it reads is missing or not running, or Docker cannot be queried. See the collector's journal. The health collector reports a stopped container as a result, not a failure (NestServiceDown)."
           runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#collectors"
       - alert: NestMonitorCollectorMissing
-        expr: "(count(nest_monitor_last_run_timestamp_seconds{job=\"nest\",collector=~\"probe|gateway|controller|migration\"}) < 4) or absent(nest_monitor_last_run_timestamp_seconds{job=\"nest\",collector=~\"probe|gateway|controller|migration\"})"
+        expr: "(count(nest_monitor_last_run_timestamp_seconds{job=\"nest\",collector=~\"probe|gateway|controller|migration|health\"}) < 5) or absent(nest_monitor_last_run_timestamp_seconds{job=\"nest\",collector=~\"probe|gateway|controller|migration|health\"})"
         for: 30m
         labels:
           service: "nest"

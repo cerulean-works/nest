@@ -54,6 +54,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
+from .. import signals
 from .._logging import get_logger
 from ..backends.slurm import new_execution_id
 from ..config import AdmissionLimits
@@ -1377,6 +1378,24 @@ def request_digest(kind: str, requested_options: Mapping[str, Any]) -> bytes:
     return hashlib.sha256(canonical.encode()).digest()
 
 
+def _build_failed(cursor: Any, attempt_id: int) -> bool:
+    """Whether the attempt's recorded environment build (0032) failed."""
+    row = cursor.execute(
+        "SELECT 1 FROM attempt_environment_builds WHERE attempt_id = %s AND state = 'failed'",
+        (attempt_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _remote_call_signal(attempt: Attempt, build_failed: bool) -> None:
+    """The `remote_call` signal ([`signals.SIGNALS`]) of an attempt that just became final."""
+    signals.emit(
+        "remote_call",
+        outcome=attempt.status,
+        cause=signals.remote_call_cause(attempt.status, attempt.error_kind, build_failed),
+    )
+
+
 def _execution(row: dict[str, Any]) -> Execution:
     return Execution(
         execution_id=row["execution_id"],
@@ -2552,6 +2571,8 @@ class ExecutionRegistry:
                 (execution_id,),
             ).fetchone()
             assert current is not None
+        if outcome == "cancelled":
+            signals.emit("remote_call", outcome="cancelled", cause="none")
         logger.info(
             "Execution cancellation outcome=%s execution_id=%s attempt=%s status=%s",
             outcome,
@@ -2775,6 +2796,7 @@ class ExecutionRegistry:
                     "ON CONFLICT DO NOTHING",
                     [(attempt_id, node) for node in node_list],
                 )
+            build_failed = False
             if status in FINAL_ATTEMPT_STATUSES:
                 final = _EXECUTION_AFTER_ATTEMPT[status]
                 cursor.execute(
@@ -2782,7 +2804,11 @@ class ExecutionRegistry:
                     "finished_at = now() WHERE execution_id = %s",
                     (final, current["execution_id"]),
                 )
+                if status == "failed":
+                    build_failed = _build_failed(cursor, row["id"])
             attempt = self._load(cursor, row["id"])
+        if status in FINAL_ATTEMPT_STATUSES:
+            _remote_call_signal(attempt, build_failed)
         return attempt
 
     # Recovery -----------------------------------------------------------------
@@ -2864,6 +2890,8 @@ class ExecutionRegistry:
                     )
             attempts = [self._load(cursor, row["id"]) for row in rows]
         for attempt in attempts:
+            if attempt.status in FINAL_ATTEMPT_STATUSES:
+                _remote_call_signal(attempt, False)
             if attempt.status == "unknown":
                 logger.warning(
                     "Execution attempt interrupted before a Slurm job ID arrived "
