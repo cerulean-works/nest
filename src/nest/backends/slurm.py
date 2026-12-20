@@ -2487,7 +2487,7 @@ class SlurmBackend:
             '[ "$(pwd -P)" = "$a" ] || { echo \'nest-sweep mismatch path\'; exit 0; }; '
             f"{{ test -L {lock} || test -L {mark}; }} "
             "&& { echo 'nest-sweep mismatch fence'; exit 0; }; "
-            f"exec 9>>{lock} || exit 1; flock -w 30 9 || exit 1; "
+            f"exec 9>>{lock} || exit 1; flock -x -w 30 9 || exit 1; "
             f"g=0; ! test -e {mark} || g=$(cat {mark}) || exit 1; "
             "case $g in ''|*[!0-9]*) echo 'nest-sweep mismatch fence'; exit 0;; esac; "
             f"[ \"$g\" -le {generation} ] || {{ echo 'nest-sweep fenced'; exit 0; }}; "
