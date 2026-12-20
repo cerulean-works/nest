@@ -367,6 +367,17 @@ class ExecutionAccess:
         self.provider_id = provider_id
         self._log_only = AuditLog(None)
 
+    def is_platform_admin(self, principal: Principal) -> bool:
+        """
+        Whether `principal` is an active `platform_admin` now, read from the database.
+        For choosing how much of an answer to show, so a `False` is not recorded.
+
+        Raises:
+            [`errors.DatabaseUnavailableError`]: If the role cannot be read.
+        """
+        with transaction(self.database, None, "read the platform_admin role") as cursor:
+            return is_platform_admin(cursor, principal.user_id)
+
     def authorize_platform_log(
         self,
         principal: Principal,
