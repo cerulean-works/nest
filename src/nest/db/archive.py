@@ -288,23 +288,29 @@ class ArchiveIndex:
     def renew(self, attempt_id: int, token: UUID | None, lease: timedelta) -> None:
         """Extends a claimed row's lease, or raises [`db.archive.LeaseLost`]."""
         with transaction(self.database, None, "renew a run archive lease") as cursor:
-            row = self._held(cursor, attempt_id, token, exclusive=True) and cursor.execute(
-                "UPDATE run_archive_jobs SET next_attempt_at = clock_timestamp() + %s, "
-                "updated_at = now() WHERE attempt_id = %s RETURNING attempt_id",
-                (lease, attempt_id),
-            ).fetchone()
+            row = (
+                self._held(cursor, attempt_id, token, exclusive=True)
+                and cursor.execute(
+                    "UPDATE run_archive_jobs SET next_attempt_at = clock_timestamp() + %s, "
+                    "updated_at = now() WHERE attempt_id = %s RETURNING attempt_id",
+                    (lease, attempt_id),
+                ).fetchone()
+            )
         if not row:
             raise LeaseLost(f"The archive lease on attempt {attempt_id} ended")
 
     def archived(self, attempt_id: int, token: UUID | None) -> bool:
         """Marks a row this archiver claims `archived`; returns whether it still did."""
         with transaction(self.database, None, "mark a run archived") as cursor:
-            row = self._held(cursor, attempt_id, token, exclusive=True) and cursor.execute(
-                "UPDATE run_archive_jobs SET status = 'archived', archived_at = now(), "
-                "updated_at = now(), last_error = NULL, lease_token = NULL "
-                "WHERE attempt_id = %s RETURNING attempt_id",
-                (attempt_id,),
-            ).fetchone()
+            row = (
+                self._held(cursor, attempt_id, token, exclusive=True)
+                and cursor.execute(
+                    "UPDATE run_archive_jobs SET status = 'archived', archived_at = now(), "
+                    "updated_at = now(), last_error = NULL, lease_token = NULL "
+                    "WHERE attempt_id = %s RETURNING attempt_id",
+                    (attempt_id,),
+                ).fetchone()
+            )
         return bool(row)
 
     def refuse(self, attempt_id: int, token: UUID | None, error: str) -> bool:
@@ -314,12 +320,15 @@ class ArchiveIndex:
         returns whether it still claimed it.
         """
         with transaction(self.database, None, "refuse a run archive job") as cursor:
-            row = self._held(cursor, attempt_id, token, exclusive=True) and cursor.execute(
-                "UPDATE run_archive_jobs SET status = 'failed', tries = tries + 1, "
-                "last_error = %s, updated_at = now(), lease_token = NULL "
-                "WHERE attempt_id = %s RETURNING attempt_id",
-                (error[:_MAX_ERROR], attempt_id),
-            ).fetchone()
+            row = (
+                self._held(cursor, attempt_id, token, exclusive=True)
+                and cursor.execute(
+                    "UPDATE run_archive_jobs SET status = 'failed', tries = tries + 1, "
+                    "last_error = %s, updated_at = now(), lease_token = NULL "
+                    "WHERE attempt_id = %s RETURNING attempt_id",
+                    (error[:_MAX_ERROR], attempt_id),
+                ).fetchone()
+            )
         return bool(row)
 
     def retry(

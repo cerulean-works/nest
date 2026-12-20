@@ -342,14 +342,16 @@ is gone.
 
 ## For operators: run archive
 
-> [!NOTE]
-> The #431 Phase 2 gates for enabling the archive are in this release: every
-> fenced write checks that its lease has not run out, a file is identified to
-> the nanosecond and checked again after it is read, and worker and build logs
-> are written into the attempt's own directory. `NEST_ARCHIVE_ALLOW_UNSAFE` is
-> no longer needed and has no effect. What still holds: the only backend,
-> `local`, is for development and tests, not a durable deployment archive, and
-> runs submitted before migration 0047 have their worker and build logs refused
+> [!WARNING]
+> Do not enable the run archive on a deployment yet. The #431 Phase 2 gates are
+> in this release (every fenced write checks that its lease has not run out, a
+> file is identified to the nanosecond and checked again after it is read, and
+> worker and build logs are written into the attempt's own directory), but the
+> archive stays unsafe until the durable backend and the verified sweep (#431
+> Phase 2, PR B) are merged. Until then the Controller refuses to start with
+> `NEST_ARCHIVE_BACKEND` set unless `NEST_ARCHIVE_ALLOW_UNSAFE=1`, which is for
+> development and test deployments only; `local` always needs it. Runs
+> submitted before migration 0047 have their worker and build logs refused
 > (see below).
 
 Off by default. With `NEST_ARCHIVE_BACKEND` set (see

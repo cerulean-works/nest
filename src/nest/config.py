@@ -4327,10 +4327,12 @@ def _archive(
     default, or `local`), the local backend's `NEST_ARCHIVE_LOCAL_DIR` (an
     existing absolute directory), and the archiver's interval and batch. An archive needs the Execution Registry, whose final attempts it archives.
 
-    `NEST_ARCHIVE_ALLOW_UNSAFE`, which the archive needed until the #431 Phase 2
-    gates (lease expiry, file identity, attempt-specific log paths) were merged,
-    is still validated, so a configuration that sets it keeps loading, but no
-    longer changes anything.
+    An archive is refused unless `NEST_ARCHIVE_ALLOW_UNSAFE` is set, for
+    development and test deployments only. The #431 Phase 2 gates (lease expiry,
+    nanosecond file identity, attempt-specific log paths) are in, but they are
+    not sufficient: the only backend, `local`, is not a durable deployment
+    archive, and the production backend and the verified sweep come in a later
+    change, which may lift the refusal for that backend only.
     """
     from .archive import ARCHIVE_BACKENDS
 
@@ -4354,7 +4356,14 @@ def _archive(
             f"NEST_ARCHIVE_BACKEND={backend} needs NEST_EXECUTION_REGISTRY=required and "
             "a database: the run archive archives the registry's final attempts"
         )
-    reader.boolean("NEST_ARCHIVE_ALLOW_UNSAFE")  # Accepted; no longer has an effect.
+    allow_unsafe = reader.boolean("NEST_ARCHIVE_ALLOW_UNSAFE")
+    if backend != "none" and not allow_unsafe:
+        reader.fail(
+            f"NEST_ARCHIVE_BACKEND={backend} is not safe to enable on a deployment yet: the "
+            "#431 Phase 2 gates are in, but the local backend is for development and tests "
+            "only, and the durable backend and the verified sweep are still to come. Only on a "
+            "development or test deployment, set NEST_ARCHIVE_ALLOW_UNSAFE=1"
+        )
     return backend, local_dir, interval, batch
 
 

@@ -707,6 +707,7 @@ class SettingsTests(unittest.TestCase):
                 **self.BASE,
                 "NEST_ARCHIVE_BACKEND": "local",
                 "NEST_ARCHIVE_LOCAL_DIR": directory,
+                "NEST_ARCHIVE_ALLOW_UNSAFE": "1",
                 "NEST_ARCHIVE_INTERVAL": "5",
                 "NEST_ARCHIVE_BATCH": "7",
             }
@@ -728,15 +729,18 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((archiver.batch, archiver.max_stream_bytes), (7, MAX_STREAM_BYTES))
         self.assertEqual(MAX_STREAM_BYTES, 256 * 1024 * 1024)
 
-    def test_the_archive_no_longer_needs_the_unsafe_override(self):
+    def test_an_archive_is_refused_without_the_unsafe_override(self):
         directory = tempfile.mkdtemp()
         self.addCleanup(os.rmdir, directory)
         local = {**self.BASE, "NEST_ARCHIVE_BACKEND": "local", "NEST_ARCHIVE_LOCAL_DIR": directory}
-        # The #431 Phase 2 gates are in: an archive starts without the override,
-        # and a configuration that still sets it keeps loading.
-        self.assertEqual(load_controller_config(local).archive_backend, "local")
+        # The #431 Phase 2 gates are in, but `local` still needs the override.
+        problems = self.problems(local)
+        self.assertIn("not safe to enable on a deployment yet", problems)
+        self.assertIn("NEST_ARCHIVE_ALLOW_UNSAFE=1", problems)
         allowed = load_controller_config({**local, "NEST_ARCHIVE_ALLOW_UNSAFE": "1"})
         self.assertEqual(allowed.archive_backend, "local")
+        # Off needs nothing.
+        self.assertEqual(load_controller_config(self.BASE).archive_backend, "none")
 
     def test_invalid_settings_are_refused(self):
         directory = tempfile.mkdtemp()
