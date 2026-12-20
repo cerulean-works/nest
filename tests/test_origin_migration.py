@@ -731,7 +731,11 @@ class ConsoleInstallRefTests(unittest.TestCase):
         self.assertEqual(ref("0.1.0b1", NEST_BUILD_CHANNEL="main"), "main")
         self.assertEqual(ref("0.1.0b1"), "main")
         self.assertEqual(ref("0.1.0b1", NEST_BUILD_CHANNEL="staging"), "main")
-        self.assertEqual(ref("0.1.0b1", NEST_BUILD_TAG="v0.1.0a9", **release), "v0.1.0a9")
+        # A recorded tag counts on `release` only when it is this build's version.
+        self.assertEqual(ref("0.1.0b1", NEST_BUILD_TAG="v0.1.0b1", **release), "v0.1.0b1")
+        self.assertEqual(ref("0.1.0b1", NEST_BUILD_TAG="v0.1.0a5", **release), "v0.1.0b1")
+        self.assertEqual(ref("0.1.0b2.dev3", NEST_BUILD_TAG="v0.1.0a5", **release), "main")
+        self.assertEqual(ref("0.1.0b1", NEST_BUILD_TAG="v0.1.0a5"), "v0.1.0a5")
         self.assertEqual(ref("0.1.0b1", NEST_CONSOLE_INSTALL_REF="v0.1.0a9", **release), "v0.1.0a9")
         self.assertEqual(ref("0.1.0b1", NEST_CONSOLE_INSTALL_REF="main", **release), "main")
         for bad in ("0.1.0b2.dev3", "0.1.0b1+local", "0.1.0.post1", "0+unknown", "1.0"):

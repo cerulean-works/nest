@@ -157,6 +157,38 @@ class DeploymentHygieneTests(unittest.TestCase):
         )
 
 
+class SharedControllerImageTests(unittest.TestCase):
+    """Services naming the Controller's image tag build it identically (#424)."""
+
+    @staticmethod
+    def builds(text: str) -> dict[str, tuple[str, str]]:
+        """Maps each service with its own `build:` to its (image, build block) text."""
+        services = re.split(r"(?m)^  ([a-z][\w-]*):\n", text.split("\nservices:\n", 1)[1])
+        found = {}
+        for name, body in zip(services[1::2], services[2::2], strict=True):
+            body = re.split(r"(?m)^\S", body)[0]
+            image = re.search(r"(?m)^    image: (.+)$", body)
+            build = re.search(r"(?m)^    build:(?: \.\n|\n(?:      .*\n|\s*\n)+)", body)
+            if image and build:
+                lines = [line.strip() for line in build.group().splitlines() if "#" not in line[:9]]
+                found[name] = (image.group(1), "\n".join(x for x in lines if x))
+        return found
+
+    def test_every_service_on_the_controller_image_builds_it_the_same_way(self):
+        for name in ("compose.yaml", "compose-nop.yaml", "compose.dokploy.yaml"):
+            with self.subTest(file=name):
+                builds = self.builds((ROOT / name).read_text())
+                self.assertIn("controller", builds)
+                same = {
+                    k: v for k, v in builds.items() if v[0].startswith("${NEST_CONTROLLER_IMAGE")
+                }
+                self.assertEqual({v[1] for v in same.values()}, {builds["controller"][1]})
+                self.assertIn(
+                    "NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}", builds["controller"][1]
+                )
+        self.assertIn("migrate", self.builds((ROOT / "compose.dokploy.yaml").read_text()))
+
+
 class BuildTagTests(unittest.TestCase):
     """`docker/build-tag.sh`: the release tag the Controller image records (#424)."""
 

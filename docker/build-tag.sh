@@ -6,8 +6,8 @@
 # REVISION is the commit docker/build-revision.sh recorded. TAG (the NEST_BUILD_TAG
 # build argument) wins when given. Otherwise the build context's `.git/refs/tags/`
 # and `.git/packed-refs` are searched, without running git, for a `v*` tag that
-# names exactly REVISION (a lightweight tag, or an annotated one through its peeled
-# `^` line). Only `vX.Y.Z[aN|bN|rcN]` is printed; an untagged build, no revision or
+# names exactly REVISION (a lightweight tag, or a packed one, annotated tags through
+# their peeled `^` line; loose annotated tags are not read). Only `vX.Y.Z[aN|bN|rcN]` is printed; an untagged build, no revision or
 # a malformed value prints nothing, so the Console keeps `main`.
 set -eu
 

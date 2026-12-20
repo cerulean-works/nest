@@ -225,7 +225,11 @@ services:
   migrate:
     profiles: [migrate]
     image: ${NEST_CONTROLLER_IMAGE:-nest-controller:local}
-    build: .
+    build:
+      context: .
+      args:
+        # Identical to the Controller's build: both name one image tag (#424).
+        NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}
     pull_policy: build
     command: ["nest-db", "upgrade"]
     restart: "no"

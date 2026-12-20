@@ -3982,26 +3982,31 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
 
 def _image_install_ref(build_tag: str, channel: str) -> str:
     """
-    The install ref an image defaults to when none is set (#424): the release tag it
-    was built from (`NEST_BUILD_TAG`), else, on the `release` channel
-    (`NEST_BUILD_CHANNEL`), `v` plus the package version. Anything else, including an
-    invalid record or a `.dev`/local/post version on the release channel (which
-    warns), is `main`, so the Console keeps the revision pin.
+    The install ref an image defaults to when none is set (#424). On the `release`
+    channel (`NEST_BUILD_CHANNEL`) it is `v` plus the package version, which must be
+    a final or pre-release; a recorded `NEST_BUILD_TAG` counts only when it equals
+    that ref. Any other version (`.dev`, local, post) warns and gives `main`, so the
+    Console keeps the revision pin. On other channels it is the recorded release
+    tag, else `main`. An invalid record is ignored.
     """
-    if build_tag != "main" and _INSTALL_REF.fullmatch(build_tag):
-        return build_tag
-    if channel == "release":
-        from . import __version__
+    tagged = build_tag if build_tag != "main" and _INSTALL_REF.fullmatch(build_tag) else None
+    if channel != "release":
+        return tagged or "main"
+    from . import __version__
 
-        ref = f"v{__version__}"
-        if ref != "vmain" and _INSTALL_REF.fullmatch(ref):
-            return ref
+    ref = f"v{__version__}"
+    if ref == "vmain" or not _INSTALL_REF.fullmatch(ref):
         logging.getLogger(__name__).warning(
             "NEST_BUILD_CHANNEL=release, but version %r is not a release; "
             "the Console install command keeps the build's commit",
             __version__,
         )
-    return "main"
+        return "main"
+    if tagged and tagged != ref:
+        logging.getLogger(__name__).warning(
+            "NEST_BUILD_TAG %s is not this build's version %s; using %s", tagged, __version__, ref
+        )
+    return ref
 
 
 _INSTALL_REF = re.compile(r"main|v\d{1,4}\.\d{1,4}\.\d{1,4}(?:(?:a|b|rc)\d{1,4})?")

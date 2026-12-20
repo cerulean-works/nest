@@ -3,7 +3,11 @@ name: nest
 services:
   controller:
     image: ${NEST_CONTROLLER_IMAGE:-nest-controller:local}
-    build: .
+    build:
+      context: .
+      args:
+        # The channel the Console derives its install ref from (#424).
+        NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}
     pull_policy: build
     init: true
     restart: unless-stopped
