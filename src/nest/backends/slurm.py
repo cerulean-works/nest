@@ -754,6 +754,60 @@ _APPTAINER_MISSING = re.compile(
     r"^error: apptainer not found on ([A-Za-z0-9][A-Za-z0-9._-]{0,252}) \(looked for ", re.MULTILINE
 )
 
+_USER_SIDE_BUILD_FAILURE = re.compile(r"^error: uv sync failed with exit status ", re.MULTILINE)
+
+APPTAINER_MISSING_EXIT = (4, 0)
+"""The `ExitCode` of a build whose script found no `apptainer` (`environment-smoke.sbatch`
+exits 4 before any of the build's own code runs)."""
+
+OPERATOR_SIDE_BUILD_REASON = " (operator-side: no apptainer on the build node)"
+"""Ends the message of an environment build failure the Controller attributed to the
+operator (#427), and so its recorded failure reason and error message. Written only by
+[`backends.slurm.SlurmBackend`] from Slurm's exit code, never read from the build log."""
+
+_OPERATOR_ONLY_LINE = re.compile(
+    r"^(?:error: apptainer not found on .*"
+    r"|.*(?:\bNEST_SLURM_|\bNEST_PLATFORM_|\bENV_BUILD_\w|\bWORKER_EXCLUDE\b).*)(?:\n|$)",
+    re.MULTILINE,
+)
+"""A build log line meant for operators: the script's `apptainer not found on <node>` and the
+hints naming Platform settings, or the Controller's exclude suggestion."""
+
+
+def operator_side_build_failure(reason: str | None) -> bool:
+    """
+    Whether an environment build's failure reason (or the attempt's error message) is one
+    the Controller attributed to the operator ([`backends.slurm.OPERATOR_SIDE_BUILD_REASON`],
+    #427). A Project member is then shown [`backends.slurm.operator_side_build_message`].
+    """
+    return bool(reason) and reason.endswith(OPERATOR_SIDE_BUILD_REASON)
+
+
+def member_build_log(log_tail: str | None) -> str | None:
+    """
+    A failed build's log excerpt as a Project member may see it (#427): without the lines
+    meant for operators, whatever the failure was attributed to, so a node name or a
+    Platform setting never reaches them even from an excerpt that could not be attributed.
+    The build's own output stays; it loses only lines that mimic the operator's.
+    """
+    if not log_tail:
+        return log_tail
+    return _OPERATOR_ONLY_LINE.sub("", log_tail).strip("\n") or None
+
+
+def operator_side_build_message(execution_id: str | None) -> str:
+    """What a Project member is told about an operator-side environment build failure."""
+    if not execution_id:
+        return (
+            "The environment build failed for an operator-side reason. "
+            "Contact the Nest operator of this deployment."
+        )
+    return (
+        "The environment build failed for an operator-side reason "
+        f"(execution {execution_id}). Contact the Nest operator of this deployment "
+        "and give them the execution ID."
+    )
+
 
 def environment_build_allocation(
     policy: JobShapePolicy, gpu: int = 0, cpu: int = 0, partition: str | None = None
@@ -3646,11 +3700,41 @@ class SlurmBackend:
             names=tuple(n for n in (account, config.account, config.ssh_user) if n),
         )
 
+    def _attribute_build_failure(self, exc: SlurmJobError, job_id: int) -> None:
+        """
+        Marks a failed build as operator-side (#427) when Slurm accounting reports the exit
+        status the build script gives a node without `apptainer`
+        ([`backends.slurm.APPTAINER_MISSING_EXIT`]), the excerpt shows that line, and no
+        `uv sync` failed: the message gains [`backends.slurm.OPERATOR_SIDE_BUILD_REASON`] and
+        the excerpt the exclude suggestion. The script exits so before any of the build's own
+        code runs, so its output cannot make the exit status. Without accounting nothing is
+        attributed; [`backends.slurm.member_build_log`] still keeps the operator's lines
+        from members.
+        """
+        tail = exc.log_tail or ""
+        if _APPTAINER_MISSING.search(tail) is None or _USER_SIDE_BUILD_FAILURE.search(tail):
+            return
+        try:
+            record = self.accounting(job_id)
+        except (InfrastructureError, ValueError) as error:
+            logger.warning(
+                "Environment build exit status not read job_id=%s error=%s",
+                job_id,
+                type(error).__name__,
+            )
+            return
+        if record is None or parse_exit_code(record.exit_code) != APPTAINER_MISSING_EXIT:
+            return
+        exc.args = (f"{exc}{OPERATOR_SIDE_BUILD_REASON}",)
+        exc.log_tail = self._suggest_exclude(job_id, tail)
+
     def _suggest_exclude(self, job_id: int, log_tail: str | None) -> str | None:
         """
         Records the node of the build script's own `apptainer not found on <node>` line in
         the Controller log and, when the Platform's `ENV_BUILD_EXCLUDE` lacks it, adds a line to
-        the excerpt suggesting `ENV_BUILD_EXCLUDE`.
+        the excerpt suggesting `ENV_BUILD_EXCLUDE`. Only for a failure
+        [`backends.slurm.SlurmBackend._attribute_build_failure`] attributed to the operator,
+        so the build's own output never plants a node in it.
         """
         match = _APPTAINER_MISSING.search(log_tail or "")
         if match is None:
@@ -3986,7 +4070,7 @@ class SlurmBackend:
             # Slurm reported a final failure state; any other error leaves the
             # build's outcome unknown, so nothing more is reported.
             exc.log_tail = self.build_log_tail(job_id, account=account)
-            exc.log_tail = self._suggest_exclude(job_id, exc.log_tail)
+            self._attribute_build_failure(exc, job_id)
             if progress is not None:
                 progress.failed(str(exc), exc.log_tail)
             raise

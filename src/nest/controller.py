@@ -68,7 +68,10 @@ from .backends.slurm import (
     StagedSource,
     check_worker_shape,
     environment_id,
+    member_build_log,
     new_execution_id,
+    operator_side_build_failure,
+    operator_side_build_message,
     submission_tag,
     worker_shape,
 )
@@ -108,8 +111,10 @@ from .detached import (
     execution_status,
     execution_summary,
     observed_status,
+    operator_detail_in,
     page_position,
     page_token,
+    withhold_operator_detail,
     withhold_output,
 )
 from .errors import (
@@ -247,7 +252,9 @@ _METADATA_VALUE = re.compile(r"[\x21-\x7e]{1,200}")
 """Pending reasons sent as metadata: short and printable ASCII, as gRPC requires."""
 
 
-def _abort_infrastructure(context, exc: InfrastructureError, status=None, execution_id=None):
+def _abort_infrastructure(
+    context, exc: InfrastructureError, status=None, execution_id=None, *, named_id=None
+):
     """
     Aborts an RPC with an infrastructure error's status, kind, job ID, and pending reason,
     and for a failed environment build the sanitized end of its log (#234).
@@ -258,6 +265,9 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
         status (`grpc.StatusCode`, *optional*): Overrides the error's own status.
         execution_id (`str`, *optional*): The registry execution, sent as
             `nest-execution-id`.
+        named_id (`str`, *optional*): The execution ID an operator-side build failure's
+            message names when `execution_id` is unset (a call without the registry,
+            which sends no `nest-execution-id`).
     """
     metadata = [(ERROR_KIND_METADATA, exc.kind)]
     if exc.job_id is not None:
@@ -270,9 +280,32 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
     context.set_trailing_metadata(tuple(metadata))
     details = str(exc)
     tail = exc.log_tail if isinstance(exc, SlurmJobError) else None
-    if tail:
+    if operator_side_build_failure(details):
+        # The node and the Platform settings to change are the operator's (#427): they stay
+        # in this log and the Platform administrators' views of the execution.
+        logger.warning(
+            "Environment build failed for an operator-side reason execution_id=%s job_id=%s "
+            "error=%s log_tail=%r",
+            execution_id or named_id,
+            exc.job_id,
+            details,
+            tail,
+        )
+        details = operator_side_build_message(execution_id or named_id)
+    elif tail:
         # Only to this caller, whose call it was: the attempt records the message alone.
-        details += f"\nLast lines of the environment build log:\n{strip_sgr(tail)}"
+        # Lines meant for operators stay in this log (#427).
+        shown = member_build_log(tail)
+        if shown != tail:
+            logger.warning(
+                "Environment build log lines kept from the caller execution_id=%s job_id=%s "
+                "log_tail=%r",
+                execution_id or named_id,
+                exc.job_id,
+                tail,
+            )
+        if shown:
+            details += f"\nLast lines of the environment build log:\n{strip_sgr(shown)}"
     context.abort(status or exc.status, _status_details(details))
 
 
@@ -1831,7 +1864,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             except InfrastructureError as exc:
                 logger.exception("Slurm execution failed kind=%s", exc.kind)
                 self._fail_record(record, exc)
-                _abort_infrastructure(context, exc)
+                _abort_infrastructure(context, exc, named_id=execution_id)
             except (RuntimeError, ValueError) as exc:
                 logger.exception("Slurm execution failed")
                 self._fail_record(record, exc)
@@ -2708,11 +2741,24 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         [`controller.ExecutionService._observed_status`] as `principal` may see it:
         its error message and a build's failure reason and `log_tail` are part of
         the run's output (#234, #338), withheld without `artifact.read_sensitive`.
+        Anyone but a Platform administrator sees a build failure attributed to the
+        operator as such, and any other build log without the lines meant for operators
+        ([`detached.withhold_operator_detail`], #427).
         """
         status = self._observed_status(context, record)
         if not self._reads_output(context, principal, record):
             withhold_output(status)
+        elif operator_detail_in(status) and not self._platform_admin(context, principal):
+            withhold_operator_detail(status)
         return status
+
+    def _platform_admin(self, context, principal: Principal | ServiceCaller | None) -> bool:
+        """Whether `principal` is an active `platform_admin` now; a service principal is not."""
+        if not isinstance(principal, Principal):
+            return False
+        access = self.access
+        assert access is not None
+        return self._guarded(context, lambda: access.is_platform_admin(principal))
 
     def _reads_output(
         self, context, principal: Principal | ServiceCaller | None, record: dict
