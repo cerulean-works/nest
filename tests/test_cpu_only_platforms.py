@@ -814,6 +814,12 @@ def test_a_slurm_input_variable_that_cannot_be_unset_stops_the_submission(tmp_pa
         {"env": "exit 0"},  # or prints nothing
         {"env": "kill -9 $$"},
         {"sed": "exit 2"},  # the names cannot be read from it
+        {"sed": "exit 1"},
+        # The final check fails, with any status, or reports nothing: never "none left".
+        {"awk": "exit 1"},
+        {"awk": "exit 2"},
+        {"awk": "exit 0"},
+        {"awk": "echo clear; exit 1"},
         # The first listing works, the final one fails: the check never passes on it.
         {"env": 'f="$0.seen"; [ -e "$f" ] && exit 1; : > "$f"; exec /usr/bin/env "$@"'},
     ],
@@ -1276,19 +1282,25 @@ def test_slurm_input_variables_never_reach_a_gpu_less_sbatch(start, hpc, monkeyp
     assert all(job["scheduler_env"] == ["SLURM_CONF"] for job in jobs)
 
 
-FAILING_ENV = '#!/bin/sh\n[ "$#" -eq 0 ] && exit 1\nexec /usr/bin/env "$@"\n'
-"""An `env` on the fake login node whose listing (no arguments) fails."""
+FAILING_TOOLS = {
+    # An `env` whose listing (no arguments) fails.
+    "env": '#!/bin/sh\n[ "$#" -eq 0 ] && exit 1\nexec /usr/bin/env "$@"\n',
+    # An `awk` that fails with status 1 on the scrub's final check.
+    "awk": '#!/bin/sh\ncase "$*" in *SBATCH*) exit 1;; esac\nexec /usr/bin/awk "$@"\n',
+}
+"""Tools on the fake login node that fail where the scrub uses them."""
 
 
-def _break_env_listing(hpc):
-    (hpc.bin / "env").write_text(FAILING_ENV)
-    (hpc.bin / "env").chmod(0o755)
+def _break(hpc, tool):
+    (hpc.bin / tool).write_text(FAILING_TOOLS[tool])
+    (hpc.bin / tool).chmod(0o755)
 
 
-def test_an_unlistable_environment_stops_a_gpu_less_sbatch(start, hpc, monkeypatch):
+@pytest.mark.parametrize("tool", sorted(FAILING_TOOLS))
+def test_an_unlistable_environment_stops_a_gpu_less_sbatch(start, hpc, monkeypatch, tool):
     monkeypatch.setenv("SBATCH_GRES", "gpu:1")
     stub = start()
-    _break_env_listing(hpc)
+    _break(hpc, tool)
     with pytest.raises(grpc.RpcError) as caught:
         _submit_job(stub, hpc, ALLOWED_SCRIPT)
     error = cast(grpc.Call, caught.value)
@@ -1562,9 +1574,12 @@ class CpuOnlyPlatformTests(_CpuBase):
         self.assertEqual(spool.read_text(), ALLOWED_SCRIPT)
 
     def test_an_unlistable_environment_stops_sbatch(self):
-        _break_env_listing(self.hpc)
-        with mock.patch.dict("os.environ", {"SBATCH_GRES": "gpu:1"}):
-            self.refused(lambda: self.submit_script(ALLOWED_SCRIPT))
+        for tool in sorted(FAILING_TOOLS):
+            with self.subTest(tool=tool):
+                _break(self.hpc, tool)
+                with mock.patch.dict("os.environ", {"SBATCH_GRES": "gpu:1"}):
+                    self.refused(lambda: self.submit_script(ALLOWED_SCRIPT))
+                (self.hpc.bin / tool).unlink()
         self.assertEqual(self.sbatch_calls(), [])
 
     def test_slurm_input_variables_never_reach_sbatch(self):

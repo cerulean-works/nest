@@ -608,9 +608,10 @@ mirrors it for display. On `none`:
   alias and the shell functions named as the commands it runs, and then runs each
   of them, `sbatch` included, through `command`, which no alias or function of the
   same name stands in for (in zsh, which expands aliases before running anything,
-  that is what holds). If that removal fails, the environment cannot be listed, or a variable is still
-  set afterwards (a read-only one), nothing is submitted. GPU Platforms keep their
-  environment. This is a guard against stray variables, not a boundary against
+  that is what holds). If that removal fails, the environment cannot be listed, a
+  variable is still set afterwards (a read-only one), or the final check does not
+  positively report that none is left (a failing tool is never read as an empty
+  result), nothing is submitted. GPU Platforms keep their environment. This is a guard against stray variables, not a boundary against
   the account's own shell: its rc files (`.bashrc`, `.zshenv`, ...) run before
   any Nest command and are outside Nest's trust boundary, since anyone who can
   write them can request GPUs directly as that account.

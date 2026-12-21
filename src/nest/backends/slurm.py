@@ -1248,33 +1248,39 @@ def _scheduler_scrub() -> str:
     names. Fails closed, before the submission marker, so `sbatch` provably never
     ran: if that removal failed, if the environment cannot be listed (`env` fails or
     prints nothing, before the unset or for the final check), if any variable
-    cannot be unset (a read-only one) or is still set afterwards, or if the check
-    itself fails.
+    cannot be unset (a read-only one) or is still set afterwards, or if the final
+    check does not positively report that none is left (`awk` printing `clear`):
+    a failing tool is never read as an empty result.
     """
     names = shlex.quote(f"s/^({_SCHEDULER_NAME})=.*/\\1/p")
-    # Exits 0 when one is left, 1 when none is, and 2 when awk itself fails.
-    left = shlex.quote(
+    # Prints `clear` (and exits 0) only when no variable is left: no other outcome,
+    # a failure with any status included, is read as their absence.
+    clear = shlex.quote(
         f"/^{_SCHEDULER_NAME}=/ && !/^{_KEPT_SCHEDULER_VARIABLE}=/ {{ left = 1 }} "
-        "END { exit !left }"
+        'END { if (!left) print "clear" }'
     )
     refused = shlex.quote(
         "nest: the Slurm input variables (SBATCH_*, SLURM_*, SALLOC_*, SRUN_*) could "
         "not be cleared from the submission environment; nothing was submitted"
     )
     listed = 'nest_env=$(command env) && command [ -n "$nest_env" ]'
+    # The listing is fed to sed and awk as a here-document, not through a pipe, so
+    # each capture's status is that tool's own.
+    listing = "<<NEST_ENV\n$nest_env\nNEST_ENV\n)"
     # Each step's status is checked: the unmasking, the listing, the names sed found
-    # in it (the pipeline's status is sed's), every unset, and the final check.
+    # in it, every unset, and the final listing and verdict. The names are letters,
+    # digits and `_` only, so splitting them needs no command.
     return (
         '{ { command [ "$nest_unmasked" = 1 ] && '
         f"{listed} && "
-        f"nest_names=$(command printf '%s\\n' \"$nest_env\" | command sed -n -E {names}) && "
+        f"nest_names=$(command sed -n -E {names} {listing} && "
         "nest_failed= && "
-        f"for nest_var in $(command printf '%s\\n' \"$nest_names\"); do "
+        "for nest_var in $nest_names; do "
         f'command [ "$nest_var" = {_KEPT_SCHEDULER_VARIABLE} ] || '
         'command unset "$nest_var" || nest_failed=1; '
         f'done && command [ -z "$nest_failed" ] && {listed} && '
-        f"{{ command printf '%s\\n' \"$nest_env\" | command awk {left}; "
-        "command [ $? -eq 1 ]; }; } "
+        f"nest_verdict=$(command awk {clear} {listing} && "
+        'command [ "$nest_verdict" = clear ]; } '
         f"|| {{ command printf '%s\\n' {refused} >&2; command false; }}; }} && "
     )
 
