@@ -298,27 +298,28 @@ class GatewayConfigurationTests(unittest.TestCase):
         self.assertIn("getent is missing", result.stderr)
         self.assertNotIn("ENVOY-STARTED", result.stdout)
 
-    def test_env_examples_keep_the_edge_proxy_pinned(self):
-        """Review of #182: following the edge proxy by name changes the trust boundary
-        and is an opt-in after the maintainers' sign-off, so every example a deployment
-        is built from still pins NEST_GRPC_EDGE_PROXY (uncommented) and leaves the name
-        commented out."""
-        examples = (
-            GATEWAY.parent / "environments" / "main.env.example",
-            GATEWAY.parent / "environments" / "release.env.example",
-            GATEWAY / "staging.env.example",
-        )
-        for example in examples:
-            with self.subTest(example.name):
-                lines = example.read_text().splitlines()
-                pins = [line for line in lines if line.startswith("NEST_GRPC_EDGE_PROXY=")]
-                self.assertEqual(len(pins), 1, pins)
-                self.assertRegex(pins[0], r"^NEST_GRPC_EDGE_PROXY='<traefik address[^>]*>/32'$")
-                self.assertFalse(
-                    [line for line in lines if line.startswith("NEST_GRPC_EDGE_PROXY_NAME=")]
-                )
+    def test_env_examples_follow_the_edge_proxy_by_name(self):
+        """#467: Cerulean's Main and Release follow dokploy-traefik by name rather than a
+        pinned IP, which a recreated Traefik silently invalidates. Their examples leave
+        NEST_GRPC_EDGE_PROXY unset, keep the pin only as a commented rollback and send
+        the reader to the trust assumption (review of #182). The generic staging
+        example still pins, as an opt-in for hosts the maintainers have not reviewed."""
+        for name in ("main.env.example", "release.env.example"):
+            with self.subTest(name):
+                text = (GATEWAY.parent / "environments" / name).read_text()
+                lines = text.splitlines()
+                self.assertFalse([x for x in lines if x.startswith("NEST_GRPC_EDGE_PROXY")])
                 self.assertIn("# NEST_GRPC_EDGE_PROXY_NAME='dokploy-traefik'", lines)
-                self.assertIn("Opt-in, only after the maintainers sign off", example.read_text())
+                self.assertIn(
+                    "# NEST_GRPC_EDGE_PROXY='<traefik address on dokploy-network>/32'", lines
+                )
+                self.assertIn("never a pinned IP", text)
+                self.assertIn("public-grpc-gateway.md#follow-the-edge-proxy", text)
+        lines = (GATEWAY / "staging.env.example").read_text().splitlines()
+        pins = [line for line in lines if line.startswith("NEST_GRPC_EDGE_PROXY=")]
+        self.assertEqual(len(pins), 1, pins)
+        self.assertRegex(pins[0], r"^NEST_GRPC_EDGE_PROXY='<traefik address[^>]*>/32'$")
+        self.assertIn("# NEST_GRPC_EDGE_PROXY_NAME='dokploy-traefik'", lines)
 
     def test_localhost_is_accepted_for_local_tests(self):
         text = self.rendered(NEST_GRPC_PUBLIC_HOST="localhost")
@@ -552,7 +553,9 @@ class GatewayConfigurationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_ci_tests_the_envoy_that_compose_deploys(self):
-        compose = (ROOT / "compose.dokploy.yaml").read_text()
+        # The gateway image's base: compose.build.yaml and the deploy-images workflow
+        # build on it (#467).
+        compose = (ROOT / "compose.build.yaml").read_text()
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text()
         deployed = re.search(r"NEST_ENVOY_IMAGE:-(envoyproxy/envoy:v[0-9.]+)", compose)
         assert deployed is not None

@@ -36,7 +36,7 @@ services=(grpc-gateway grpc-certificate-publisher grpc-certificates)
 
 dc() {
     docker compose -p "$project" --project-directory "$checkout" \
-        -f "$checkout/compose.dokploy.yaml" -f "$work/idle.yaml" \
+        -f "$checkout/compose.dokploy.yaml" -f "$checkout/compose.build.yaml" -f "$work/idle.yaml" \
         --env-file "$work/.env" --profile public-grpc --profile public-grpc-acme "$@"
 }
 
@@ -62,7 +62,7 @@ fail() {
 # What a clone contains: the committed files the Compose file and its builds use.
 clone() {
     mkdir "$checkout"
-    git -C "$source_dir" ls-files -z compose.dokploy.yaml deploy docker \
+    git -C "$source_dir" ls-files -z compose.dokploy.yaml compose.build.yaml deploy docker \
         | tar -C "$source_dir" --null -T - -cf - | tar -C "$checkout" -xf -
 }
 

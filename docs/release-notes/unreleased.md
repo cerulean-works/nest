@@ -12,6 +12,25 @@
   `release/v<version>`, for the release pull request into `main` (#420, #421).
   The `v0.1.0b1` notes name the old branch.
 
+## Deployment
+
+- **Deploys pull prebuilt, digest-pinned images; the host never builds (#467).**
+  `compose.dokploy.yaml` has no `build:` key: the `Deploy images` workflow builds
+  the Controller (per channel), PostgreSQL TLS, gRPC gateway and ACME client images
+  on GitHub-hosted runners, publishes them to GHCR as `<channel>-<commit>` with
+  provenance, and records the digests; a release tag promotes the release digests
+  as `v<version>`. **Operator action before the first deploy of this revision:**
+  set `NEST_CONTROLLER_IMAGE`, `NEST_POSTGRES_TLS_IMAGE` (with `local-db`),
+  `NEST_GRPC_GATEWAY_IMAGE` (with `public-grpc`) and
+  `NEST_GRPC_CERTIFICATES_IMAGE` (with `public-grpc-acme`) to those digests, and
+  give the host pull access unless the packages are public; a deploy without them
+  fails at its pull. Development builds use `compose.build.yaml`. The deployment
+  doctor accepts a digest `NEST_CONTROLLER_IMAGE` and warns (`image_pinning`) on
+  an unpinned image. `Deploy images` joins the Release workflow's required and tag
+  workflows. Docs: an Environment save redeploys; the Main and Release examples
+  follow the edge proxy by name instead of a pinned IP; restarting existing
+  containers in order after a host-wide Docker restart.
+
 ## gRPC rate limits
 
 - **Configurable burst, and polite SDK polling (#462).**

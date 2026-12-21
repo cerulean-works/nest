@@ -180,6 +180,15 @@ DEFAULT_SETTLE = 10.0
 
 DEFAULT_EDGE_ALIAS = "nest-grpc-gateway"
 DEFAULT_CONTROLLER_IMAGE = "nest-controller:local"
+# The images compose.dokploy.yaml runs that CI builds and publishes (#467), with the
+# profile that runs each (None: always). A deployment pins each by digest.
+DEPLOY_IMAGES = (
+    ("NEST_CONTROLLER_IMAGE", None),
+    ("NEST_POSTGRES_TLS_IMAGE", "local-db"),
+    ("NEST_GRPC_GATEWAY_IMAGE", "public-grpc"),
+    ("NEST_GRPC_CERTIFICATES_IMAGE", "public-grpc-acme"),
+)
+DIGEST_REFERENCE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 DEFAULT_PUBLIC_HOST = "grpc.nest.cerulean.works"
 DEFAULT_TAILSCALE_HOSTNAME = "nest-controller"
 DEFAULT_TRAEFIK_DYNAMIC_DIR = "/etc/dokploy/traefik/dynamic"
@@ -244,6 +253,10 @@ SETTINGS = (
     "NEST_GRPC_PUBLIC_HOST",
     "NEST_TAILSCALE_HOSTNAME",
     "NEST_CONTROLLER_IMAGE",
+    # The other prebuilt images (#467), checked for a digest reference.
+    "NEST_POSTGRES_TLS_IMAGE",
+    "NEST_GRPC_GATEWAY_IMAGE",
+    "NEST_GRPC_CERTIFICATES_IMAGE",
     "NEST_PUBLIC_PILOT",
     # HPC targets, compared with other deployments on this host and never printed.
     *HPC_SETTINGS,
@@ -1907,25 +1920,50 @@ def normalize_image(reference: str) -> str:
     return f"{registry}/{path}" + (f":{tag}" if tag else "") + (f"@{digest}" if at else "")
 
 
+def image_pinning_check(values: dict[str, str], profiles: set[str]) -> Check:
+    """Every prebuilt image the deployment runs is pinned by digest (#467). A tag,
+    even a commit tag, can be moved in the registry, which would change what the
+    next pull runs without any change to the deployment; a digest cannot. The local
+    defaults (`nest-controller:local` and the like) exist only for compose.build.yaml
+    and are never published, so a deploy without the variable fails at its pull.
+    A warning, not a failure: a development host legitimately builds tags."""
+    loose = []
+    for name, profile in DEPLOY_IMAGES:
+        if profile is not None and profile not in profiles:
+            continue
+        value = values.get(name, "").strip()
+        if not DIGEST_REFERENCE.fullmatch(value):
+            loose.append(f"{name}={value}" if value else f"{name} (unset)")
+    if loose:
+        return Check(
+            "image_pinning",
+            "WARN",
+            "not pinned by digest: "
+            + ", ".join(loose)
+            + ". Deploy the image@sha256 references CI recorded for this channel "
+            "(docs/source/deploy-images.md); never build on the deployment host",
+        )
+    return Check("image_pinning", "PASS", "every prebuilt image is pinned by digest")
+
+
 def controller_image_checks(values, project, docker, others, verdict, projects) -> list[Check]:
-    """The Controller and migrate image of this deployment is its revision. Both
-    services build `NEST_CONTROLLER_IMAGE` from the deployment's own checkout, but an
-    image tag is daemon-wide, not per Compose project: another deployment building
-    the same tag replaces it, and this deployment's next recreate or migration would
-    run the other revision (review of #119). compose.dokploy.yaml builds this image
-    (`build: .`, `pull_policy: build`), so the value must be a tag: Docker cannot tag
-    a build with a digest reference. Also reports when this deployment's Controller and its last migration ran
-    different builds."""
+    """The Controller and migrate image of this deployment is its revision. A digest
+    reference (#467, the deployed form) names immutable content, so another
+    deployment running the same digest runs the same revision and nothing can
+    replace it. A tag is daemon-wide, not per Compose project: another deployment
+    that builds (compose.build.yaml) or pulls the same tag replaces it, and this
+    deployment's next recreate or migration would run the other revision (review of
+    #119). Also reports when this deployment's Controller and its last migration ran
+    different images."""
     checks = []
     image = values.get("NEST_CONTROLLER_IMAGE", DEFAULT_CONTROLLER_IMAGE)
-    if "@" in image:
+    if DIGEST_REFERENCE.fullmatch(image.strip()):
         checks.append(
             Check(
                 "controller_image",
-                "FAIL",
-                f"NEST_CONTROLLER_IMAGE {image} is a digest reference, but compose.dokploy.yaml "
-                "builds this image and Docker cannot tag a build with a digest; use a tag of "
-                "this application's own, such as nest-controller:release",
+                "PASS",
+                f"NEST_CONTROLLER_IMAGE is pinned by digest ({image.strip()}); another "
+                "deployment on the same digest runs the same revision",
             )
         )
     else:
@@ -2503,6 +2541,7 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
         )
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
     checks.append(database_tls_check(values, profiles))
+    checks.append(image_pinning_check(values, profiles))
     stale = stale_internal_ca_check(values, profiles, args.project, docker)
     if stale is not None:
         checks.append(stale)

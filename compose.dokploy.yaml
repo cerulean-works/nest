@@ -21,15 +21,12 @@ name: nest
 
 services:
   controller:
+    # A prebuilt image, never built on the deployment host (#467): CI publishes it
+    # per channel and records its digest (docs/source/deploy-images.md). Set
+    # NEST_CONTROLLER_IMAGE to that digest reference, ghcr.io/...@sha256:<hex>.
+    # The local default exists only for compose.build.yaml, the development
+    # override that builds every image from the checkout.
     image: ${NEST_CONTROLLER_IMAGE:-nest-controller:local}
-    build:
-      context: .
-      args:
-        # The channel this deployment builds for: `release` (set once in the Release
-        # deployment's environment) lets the Console default its install ref to this
-        # version's tag; anything else is `main` (#424).
-        NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}
-    pull_policy: build
     init: true
     restart: unless-stopped
     stop_grace_period: 20s
@@ -233,13 +230,9 @@ services:
   # docs/source/deployment-recovery.md; never skip this step.
   migrate:
     profiles: [migrate]
+    # The Controller's image: one digest for both, so a migration runs the schema
+    # of the revision that starts next.
     image: ${NEST_CONTROLLER_IMAGE:-nest-controller:local}
-    build:
-      context: .
-      args:
-        # Identical to the Controller's build: both name one image tag (#424).
-        NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}
-    pull_policy: build
     command: ["nest-db", "upgrade"]
     restart: "no"
     environment:
@@ -471,11 +464,10 @@ services:
   # `docker compose exec postgres-tls nest-postgres-tls rotate-ca` (see the docs).
   postgres-tls:
     profiles: [local-db]
-    build:
-      context: ./deploy/postgres-tls
-      args:
-        BASE_IMAGE: ${NEST_POSTGRES_IMAGE:-postgres:17.12-bookworm}
-    pull_policy: build
+    # deploy/postgres-tls on the PostgreSQL image, prebuilt by CI (#467):
+    # NEST_POSTGRES_TLS_IMAGE is its digest reference. Built on the same PostgreSQL
+    # release as NEST_POSTGRES_IMAGE's default; keep the two on one major version.
+    image: ${NEST_POSTGRES_TLS_IMAGE:-nest-postgres-tls:local}
     restart: unless-stopped
     user: "0:0"
     environment:
@@ -586,13 +578,10 @@ services:
   grpc-gateway:
     profiles: [public-grpc]
     # The Envoy image with this revision's scripts and template in /opt/nest-grpc
-    # (deploy/public-grpc/Dockerfile). No `image:` tag: Compose names the build after
-    # the project, so two deployments on one host never share it.
-    build:
-      context: ./deploy/public-grpc
-      args:
-        BASE_IMAGE: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
-    pull_policy: build
+    # (deploy/public-grpc/Dockerfile), prebuilt by CI (#467). NEST_GRPC_GATEWAY_IMAGE
+    # is its digest reference; a digest is immutable, so two deployments on one host
+    # may share it.
+    image: ${NEST_GRPC_GATEWAY_IMAGE:-nest-grpc-gateway:local}
     restart: unless-stopped
     user: "101:101"
     entrypoint: ["/bin/sh", "/opt/nest-grpc/gateway-entrypoint.sh"]
@@ -674,12 +663,8 @@ services:
   # image, for openssl; no network, and root only to give the key to group 101.
   grpc-certificate-publisher:
     profiles: [public-grpc]
-    # The gateway's build: same base image, same scripts.
-    build:
-      context: ./deploy/public-grpc
-      args:
-        BASE_IMAGE: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
-    pull_policy: build
+    # The gateway's image: same Envoy base, same scripts.
+    image: ${NEST_GRPC_GATEWAY_IMAGE:-nest-grpc-gateway:local}
     restart: unless-stopped
     user: "0:0"
     entrypoint: ["/bin/sh", "/opt/nest-grpc/publish-certificate.sh"]
@@ -719,12 +704,9 @@ services:
   # pair: a newly issued pair goes to the inbox for grpc-certificate-publisher.
   grpc-certificates:
     profiles: [public-grpc-acme]
-    # The ACME client's image with the same scripts (deploy/public-grpc/Dockerfile).
-    build:
-      context: ./deploy/public-grpc
-      args:
-        BASE_IMAGE: ${NEST_LEGO_IMAGE:-goacme/lego:v4.25.2}
-    pull_policy: build
+    # The ACME client's image with the same scripts (deploy/public-grpc/Dockerfile),
+    # prebuilt by CI (#467): NEST_GRPC_CERTIFICATES_IMAGE is its digest reference.
+    image: ${NEST_GRPC_CERTIFICATES_IMAGE:-nest-grpc-certificates:local}
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/opt/nest-grpc/renew-certificate.sh"]
     environment:

@@ -41,9 +41,12 @@ A failed migration stops the deployment before the Controller starts.
    (`secrets.<name>.environment`, Compose v2.23 and later).
 2. Enable **Isolated Deployments**. Add no host ports. Add a Domain only for the
    Google sign-in listener (step 6).
-3. Paste the variables below into **Environment**. Dokploy writes them to the
-   `.env` file next to the Compose file, and Compose passes only the variables
-   each service lists. Unlisted variables reach no container.
+3. Paste the variables below into **Environment**, including the digest-pinned
+   `NEST_*_IMAGE` lines of [Deploy prebuilt, digest-pinned images](deploy-images).
+   Dokploy writes them to the `.env` file next to the Compose file, and Compose
+   passes only the variables each service lists. Unlisted variables reach no
+   container. Saving the Environment tab redeploys the application, even with
+   auto-deploy off, so on an existing application a save is a rollout.
 4. Before the first deploy of this file, and whenever you change
    `NEST_GRPC_ORIGIN_SUBNET`, run the read-only preflight on the Dokploy host. The
    Controller always joins the internal `grpc-origin` network. Its default subnet
@@ -57,7 +60,9 @@ A failed migration stops the deployment before the Controller starts.
    On a failure, set `NEST_GRPC_ORIGIN_SUBNET` and `NEST_GRPC_GATEWAY_ADDRESS` as
    [Preflight and recover a Dokploy deployment](deployment-recovery#before-a-deploy-preflight)
    describes.
-5. Deploy. Check the logs of `migrate` and `controller`, then run the checks in
+5. Deploy. The deploy only pulls the pinned images; `compose.dokploy.yaml` has
+   nothing to build, so its log shows pulls and no build. Check the logs of
+   `migrate` and `controller`, then run the checks in
    [Verify](#verify). If the deploy waits on `migrate` and does not finish, run
    `python3 scripts/nest-deploy-doctor.py migrate-status --project <appName>` and
    follow [Recover a stuck migrate](deployment-recovery#recover-a-stuck-migrate).
@@ -80,6 +85,13 @@ and strips carriage returns.
 ```ini
 # --- Profiles: a local PostgreSQL and automatic migrations ---------------------
 COMPOSE_PROFILES='local-db,migrate'
+
+# --- Images: prebuilt by CI, pinned by digest; the host never builds ------------
+# The lines CI recorded for this deployment's channel (see "Deploy prebuilt,
+# digest-pinned images"). NEST_POSTGRES_TLS_IMAGE is for local-db; the public-grpc
+# profiles add NEST_GRPC_GATEWAY_IMAGE and NEST_GRPC_CERTIFICATES_IMAGE.
+NEST_CONTROLLER_IMAGE='ghcr.io/cerulean-works/nest-controller@sha256:<digest>'
+NEST_POSTGRES_TLS_IMAGE='ghcr.io/cerulean-works/nest-postgres-tls@sha256:<digest>'
 
 # --- Database -----------------------------------------------------------------
 # With local-db the server is `postgres`. For an external server, use its URL with
@@ -160,12 +172,17 @@ to `.env` next to `compose.dokploy.yaml`, and Compose substitutes each
 start. To change one, for example to approve a new Project in
 `NEST_PROVIDER_ALLOWED_PROJECTS`:
 
-1. Edit the value in **Environment** and save.
-2. Press **Deploy**. This recreates the containers whose configuration changed;
-   the named volumes, including `tailscale-state` and `postgres-data`, are kept.
-   Restarting a container from Dokploy's container view, or `docker restart`,
-   keeps the environment the container was created with, so the old value stays
-   in effect.
+1. Edit the value in **Environment** and save. **Saving redeploys the
+   application**, even with auto-deploy off: Dokploy runs the deploy as if you had
+   pressed **Deploy**. Treat every save as a rollout, with the approvals a deploy
+   needs, and put several changes into one save. The deploy pulls the pinned
+   images (nothing is built) and recreates the containers whose configuration
+   changed; the named volumes, including `tailscale-state` and `postgres-data`,
+   are kept.
+2. If the save did not start a deploy (check the application's deployment list),
+   press **Deploy**. Restarting a container from Dokploy's container view, or
+   `docker restart`, keeps the environment the container was created with, so the
+   old value stays in effect.
 3. Check what the running Controller received, in the `controller` terminal:
 
    ```bash
@@ -356,7 +373,8 @@ Nest limits the exposure it controls:
   inspect`, and the Controller never receives the Auth Key.
 - No credential is baked into the image, a build argument or the repository. The
   build context excludes `.env`, `ssh/`, `secrets/` and `files/`, and the hygiene
-  test fails on committed keys.
+  test fails on committed keys. The images are built by CI, not on the host, and
+  can be public (see [Registry access](deploy-images#registry-access)).
 
 Use the file alternatives where a secret-file mount is available and the
 environment exposure above is not acceptable. Restrict access to Dokploy, the

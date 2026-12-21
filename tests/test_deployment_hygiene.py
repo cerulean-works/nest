@@ -169,6 +169,9 @@ class SharedControllerImageTests(unittest.TestCase):
             body = re.split(r"(?m)^\S", body)[0]
             image = re.search(r"(?m)^    image: (.+)$", body)
             build = re.search(r"(?m)^    build:(?: \.\n|\n(?:      .*\n|\s*\n)+)", body)
+            if build and not image and name in ("controller", "migrate"):
+                # compose.build.yaml keeps the deploy file's image (#467).
+                image = re.match(r"(.*)", "${NEST_CONTROLLER_IMAGE:-nest-controller:local}")
             if image and build:
                 lines = [line.strip() for line in build.group().splitlines() if "#" not in line[:9]]
                 found[name] = (image.group(1), "\n".join(x for x in lines if x))
@@ -176,7 +179,8 @@ class SharedControllerImageTests(unittest.TestCase):
 
     @unittest.skipUnless((ROOT / "compose.dokploy.yaml").exists(), "needs the Compose files")
     def test_every_service_on_the_controller_image_builds_it_the_same_way(self):
-        for name in ("compose.yaml", "compose-nop.yaml", "compose.dokploy.yaml"):
+        # compose.dokploy.yaml builds nothing; its development override does (#467).
+        for name in ("compose.yaml", "compose-nop.yaml", "compose.build.yaml"):
             with self.subTest(file=name):
                 builds = self.builds((ROOT / name).read_text())
                 self.assertIn("controller", builds)
@@ -187,7 +191,8 @@ class SharedControllerImageTests(unittest.TestCase):
                 self.assertIn(
                     "NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}", builds["controller"][1]
                 )
-        self.assertIn("migrate", self.builds((ROOT / "compose.dokploy.yaml").read_text()))
+        self.assertIn("migrate", self.builds((ROOT / "compose.build.yaml").read_text()))
+        self.assertEqual(self.builds((ROOT / "compose.dokploy.yaml").read_text()), {})
 
 
 class BuildTagTests(unittest.TestCase):

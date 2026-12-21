@@ -630,16 +630,30 @@ def check_public_gateway():
     assert publisher["network_mode"] == "none" and not publisher.get("networks")
     assert not publisher.get("secrets")
     assert publisher["cap_drop"] == ["ALL"] and publisher["cap_add"] == ["CHOWN"]
-    # #246: the scripts come from an image built for this project, never a bind of
-    # the checkout; the publisher is the gateway's build (same base, same files).
-    assert publisher["read_only"] and publisher["build"] == services["grpc-gateway"]["build"]
+    # #246: the scripts come from an image, never a bind of the checkout. #467: that
+    # image is prebuilt by CI and pinned by digest; the deploy file builds nothing, and
+    # the publisher runs the gateway's image (same base, same files).
+    assert publisher["read_only"] and publisher["image"] == services["grpc-gateway"]["image"]
     for name in ("grpc-gateway", "grpc-certificate-publisher", "grpc-certificates"):
         service = services[name]
-        assert "image" not in service, f"{name}: a fixed tag would be shared by every project"
-        assert service["pull_policy"] == "build", name
-        assert service["build"]["context"] == str(ROOT / "deploy/public-grpc"), name
-    assert services["grpc-gateway"]["build"]["args"] == {"BASE_IMAGE": "envoyproxy/envoy:v1.36.2"}
-    assert services["grpc-certificates"]["build"]["args"] == {"BASE_IMAGE": "goacme/lego:v4.25.2"}
+        assert "build" not in service and service.get("pull_policy") != "build", name
+    assert services["grpc-gateway"]["image"] == "nest-grpc-gateway:local"
+    assert services["grpc-certificates"]["image"] == "nest-grpc-certificates:local"
+    # The development override builds them from deploy/public-grpc as before.
+    built = render(
+        "compose.dokploy.yaml",
+        overrides=("compose.build.yaml",),
+        profiles=("public-grpc", "public-grpc-acme"),
+        NEST_TAILSCALE_AUTHKEY="",
+        NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN="",
+        NEST_GRPC_EDGE_PROXY="10.0.1.7/32",
+    )["services"]
+    assert built["grpc-certificate-publisher"]["build"] == built["grpc-gateway"]["build"]
+    for name in ("grpc-gateway", "grpc-certificate-publisher", "grpc-certificates"):
+        assert built[name]["pull_policy"] == "build", name
+        assert built[name]["build"]["context"] == str(ROOT / "deploy/public-grpc"), name
+    assert built["grpc-gateway"]["build"]["args"] == {"BASE_IMAGE": "envoyproxy/envoy:v1.36.2"}
+    assert built["grpc-certificates"]["build"]["args"] == {"BASE_IMAGE": "goacme/lego:v4.25.2"}
     assert publisher["entrypoint"] == ["/bin/sh", "/opt/nest-grpc/publish-certificate.sh"]
     assert publisher["command"] == ["--watch"]
     assert publisher["environment"]["NEST_GRPC_GATEWAY_GID"] == "101"

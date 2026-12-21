@@ -1,0 +1,57 @@
+# Development and test override for compose.dokploy.yaml: builds every image from
+# this checkout instead of pulling the prebuilt, digest-pinned images CI publishes.
+# Never use it on a deployment host (#467); a production deploy only pulls.
+#
+#   docker compose -f compose.dokploy.yaml -f compose.build.yaml up -d --build
+#
+# Each service keeps the image name compose.dokploy.yaml gives it (the NEST_*_IMAGE
+# variable, else a `:local` tag), so set those variables to tags, not digests:
+# Docker cannot tag a build with a digest. The build arguments are the ones CI builds
+# with (.github/workflows/deploy-images.yml); NEST_ENVOY_IMAGE, NEST_LEGO_IMAGE and
+# NEST_POSTGRES_IMAGE choose the bases here exactly as they do there.
+services:
+  controller:
+    build:
+      context: .
+      args:
+        # The channel this build is for: `release` lets the Console default its
+        # install ref to this version's tag; anything else is `main` (#424).
+        NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}
+    pull_policy: build
+
+  migrate:
+    build:
+      context: .
+      args:
+        # Identical to the Controller's build: both name one image tag (#424).
+        NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}
+    pull_policy: build
+
+  postgres-tls:
+    build:
+      context: ./deploy/postgres-tls
+      args:
+        BASE_IMAGE: ${NEST_POSTGRES_IMAGE:-postgres:17.12-bookworm}
+    pull_policy: build
+
+  grpc-gateway:
+    build:
+      context: ./deploy/public-grpc
+      args:
+        BASE_IMAGE: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
+    pull_policy: build
+
+  # The gateway's build: same base image, same scripts.
+  grpc-certificate-publisher:
+    build:
+      context: ./deploy/public-grpc
+      args:
+        BASE_IMAGE: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
+    pull_policy: build
+
+  grpc-certificates:
+    build:
+      context: ./deploy/public-grpc
+      args:
+        BASE_IMAGE: ${NEST_LEGO_IMAGE:-goacme/lego:v4.25.2}
+    pull_policy: build

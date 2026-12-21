@@ -57,6 +57,8 @@ guide:
     sections:
       - local: dokploy
         title: Deploy on Dokploy from environment variables
+      - local: deploy-images
+        title: Deploy prebuilt, digest-pinned images
       - local: deployment-recovery
         title: Preflight and recover a Dokploy deployment
       - local: multi-environment

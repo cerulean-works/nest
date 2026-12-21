@@ -58,7 +58,7 @@ mkdir -p "$dyn"
 compose() { # env args...
     local name=$1
     shift
-    docker compose -p "${project[$name]}" -f compose.dokploy.yaml -f tests/compose.multi-env-fixture.yaml \
+    docker compose -p "${project[$name]}" -f compose.dokploy.yaml -f compose.build.yaml -f tests/compose.multi-env-fixture.yaml \
         --env-file "$fixture/$name.env" --profile local-db --profile migrate --profile public-grpc "$@"
 }
 

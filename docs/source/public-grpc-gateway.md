@@ -69,7 +69,7 @@ Controller :50051 (NEST_PUBLIC_PILOT=true; publishes no port)
 | `deploy/environments/main.env.example`, `release.env.example` | The settings that keep two deployments on one host apart ([Run Main and Release side by side](multi-environment)) |
 | `deploy/public-grpc/staging.env.example` | Every staging setting, with placeholders, for the Dokploy Environment panel |
 | `scripts/nest-deploy-doctor.py` | `preflight`: before a deploy, checks the origin subnet against Docker networks and host routes and checks the gateway settings against the running Traefik and Tailnet bridge (see [Preflight and recover a Dokploy deployment](deployment-recovery)). `gateway-runtime`: after a deploy, checks what the running gateway resolves and which address the Controller actually sees (see [The upstream name and the private path](#the-upstream-name-and-the-private-path)) |
-| `compose.dokploy.yaml` profiles `public-grpc` and `public-grpc-acme` | The `grpc-gateway` (Envoy `v1.36.2`), `grpc-certificate-publisher` (the same Envoy image) and `grpc-certificates` (lego) services, each built from `deploy/public-grpc/Dockerfile` on that base image (`NEST_ENVOY_IMAGE`, `NEST_LEGO_IMAGE`) under a name of the Compose project's own, the internal `grpc-origin` network, and the external edge network |
+| `compose.dokploy.yaml` profiles `public-grpc` and `public-grpc-acme` | The `grpc-gateway` (Envoy `v1.36.2`), `grpc-certificate-publisher` (the same Envoy image) and `grpc-certificates` (lego) services, each running an image CI builds from `deploy/public-grpc/Dockerfile` on that base image and the deployment pins by digest (`NEST_GRPC_GATEWAY_IMAGE`, `NEST_GRPC_CERTIFICATES_IMAGE`; [Deploy prebuilt, digest-pinned images](deploy-images)), the internal `grpc-origin` network, and the external edge network |
 | `scripts/verify-public-grpc.py` | The live validation checks below |
 | `tests/check_traefik_passthrough.sh` | Runs a Traefik image with the rendered route and checks that it delivers a PROXY v2 header on SNI passthrough |
 | `tests/smoke_two_environments.sh` | Two deployments on one edge network with one real Traefik: reproduces the shared-alias collision, then checks per-deployment routing, certificates, attribution, and redeploy and rollback of one without disturbing the other |
@@ -131,15 +131,18 @@ performs them.
      --format '{{(index .NetworkSettings.Networks "dokploy-network").IPAddress}}'
    ```
 
-   Pin it, as the env examples do: `NEST_GRPC_EDGE_PROXY=<that address>/32`. A
-   pinned gateway refuses every connection (it fails closed) when Traefik's
-   address changes, until the setting is updated and the gateway recreated.
-   Alternatively, with `NEST_GRPC_EDGE_PROXY` unset, the gateway resolves
-   `NEST_GRPC_EDGE_PROXY_NAME` (default `dokploy-traefik`, the container Dokploy
-   runs) on the edge network, admits only its one address as a /32, and follows it
-   when Dokploy recreates Traefik on another address. That trusts a DNS name
-   instead of an address; read [Follow the edge proxy](#follow-the-edge-proxy),
-   including its trust assumption, before you opt in.
+   Leave `NEST_GRPC_EDGE_PROXY` unset, as the Main and Release env examples do
+   (#467): the gateway resolves `NEST_GRPC_EDGE_PROXY_NAME` (default
+   `dokploy-traefik`, the container Dokploy runs) on the edge network, admits only
+   its one address as a /32, and follows it when Dokploy recreates Traefik on
+   another address. Do not pin Traefik's IP: Docker can give a recreated Traefik
+   another address, and a gateway pinned with
+   `NEST_GRPC_EDGE_PROXY=<that address>/32` then refuses every connection (it fails
+   closed) until the setting is updated and the gateway recreated. Following
+   trusts a DNS name instead of an address; read
+   [Follow the edge proxy](#follow-the-edge-proxy), including its trust
+   assumption. The pin remains the rollback, and the generic staging example
+   keeps it.
 
 4. **Certificate.** Either let the `public-grpc-acme` profile obtain it, or publish
    your own pair with `publish-certificate.sh --publish` (see
@@ -316,11 +319,11 @@ RPC until the operator sets the new address by hand. Following the edge proxy by
 name avoids that outage. The rule stays a single host; what changes is where the
 address comes from.
 
-Following is an **opt-in** that changes the public-ingress trust boundary
-(**Trust assumption** below), and it waits for the maintainers' sign-off on that
-boundary. It has not been approved for Cerulean's hosted Main
-and Release deployments. Every env example pins `NEST_GRPC_EDGE_PROXY`, and a
-deployment follows the name only once that pin is deleted from its environment.
+Following changes the public-ingress trust boundary (**Trust assumption**
+below). The Main and Release env examples follow by name and never pin an IP
+(#467); a deployment that still pins `NEST_GRPC_EDGE_PROXY` follows the name only
+once that pin is deleted from its environment, which needs the maintainers'
+sign-off on that boundary (see [Roll out to Main and Release](#roll-out-to-main-and-release)).
 
 **How it works.** With `NEST_GRPC_EDGE_PROXY` unset (the opt-in):
 
@@ -437,9 +440,9 @@ approval for each deployment.
   - The same applies to anyone with Docker access on the host. Such a person can
     change the gateway itself anyway.
 - **The default.** Pinning `NEST_GRPC_EDGE_PROXY` removes the dependency on DNS,
-  at the cost of the outage when Traefik moves. It is what the env examples set,
-  needs no sign-off, and stays fully supported; it is also the rollback for
-  following by name. Keep it on any host where other deployers are not
+  at the cost of the outage when Traefik moves. It needs no sign-off and stays
+  fully supported: it is the rollback for following by name and what the generic
+  staging example sets. Keep it on any host where other deployers are not
   trusted with the edge.
 
 **Pinned, the default.** An explicit `NEST_GRPC_EDGE_PROXY` keeps its exact checks

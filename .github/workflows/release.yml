@@ -71,7 +71,7 @@ env:
   # otherwise GitHub generates notes from the merged pull requests (optional).
   NOTES_DIR: docs/release-notes
   # Workflows to start on the tag this workflow creates, as a pushed tag would have.
-  TAG_WORKFLOWS: docs.yml hpc-runtime-image.yml
+  TAG_WORKFLOWS: docs.yml hpc-runtime-image.yml deploy-images.yml
   # Exact versions of the tools the release runs.
   UV_VERSION: "0.13.14"
   PACKAGING: packaging==26.4

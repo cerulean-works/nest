@@ -42,7 +42,7 @@ edge_subnet=10.231.0.0/24
 edge_proxy=10.231.0.7
 origin_subnet=10.253.250.0/28
 gateway_origin=10.253.250.3
-base=(docker compose -f compose.dokploy.yaml -f tests/compose.dokploy-edge-fixture.yaml
+base=(docker compose -f compose.dokploy.yaml -f compose.build.yaml -f tests/compose.dokploy-edge-fixture.yaml
     --env-file "$fixture/.env" --profile local-db --profile migrate --profile public-grpc)
 compose=("${base[@]}")
 doctor=(python3 scripts/nest-deploy-doctor.py)
