@@ -521,7 +521,8 @@ docker() {
     container) echo 0123456789ab ;;
     inspect)
         [ "${STUB_INSPECT:-fail}" != fail ] || return 1
-        echo "$STUB_INSPECT"
+        # "self": a PID whose namespace exists, so root goes on to pgrep.
+        if [ "$STUB_INSPECT" = self ]; then echo $$; else echo "$STUB_INSPECT"; fi
         ;;
     esac
 }
@@ -605,6 +606,7 @@ class HostGateTest(unittest.TestCase):
         delay: str = "",
         compare: str = "",
         inspect: str = "",
+        pgrep: str = "",
     ) -> tuple[int, str, str, bool]:
         """Returns run_runner's status, the stubs' log, its output, and whether the
         registration file is gone."""
@@ -615,6 +617,13 @@ class HostGateTest(unittest.TestCase):
             real_find = (
                 f'eval "$(. {RUNNER_KIT / "lib.sh"}; declare -f find_worker)"\n' if inspect else ""
             )
+            if pgrep:
+                # A faulty pgrep: STATUS, then what it writes to stdout and stderr.
+                code, stdout, stderr = pgrep.split("|")
+                real_find += (
+                    f"pgrep() {{ printf '%s' '{stdout}'; printf '%s' '{stderr}' >&2; "
+                    f"return {code}; }}\n"
+                )
             script = (
                 f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n{real_find}"
                 f"CONF_DIR={tmp}/conf image_path={tmp}/conf/image RUN_DIR={tmp}/run\n"
@@ -759,13 +768,23 @@ class HostGateTest(unittest.TestCase):
 
     def test_a_failed_lookup_before_the_first_hold_kills_at_once(self) -> None:
         # The real find_worker, with Docker listing the container but inspect failing
-        # or answering nonsense, before root holds anything. The runner here finishes
+        # or answering nonsense, or pgrep failing or answering nonsense, before root
+        # holds anything. The runner here finishes
         # setting up after 3 s and runs a step (as with a hook that died before its
         # gate), then ends with status 0. Root must not wait for it.
         runner = 'sleep 3\necho step >> "$WORK/marker"\n'
-        for inspect in ("fail", "nonsense", "-1"):
-            with self.subTest(inspect):
-                status, log, out, _ = self.run_job(runner, inspect=inspect)
+        # pgrep's faults: only a clean no-match (1, no output at all) is none yet.
+        for inspect, pgrep in (
+            ("fail", ""),
+            ("nonsense", ""),
+            ("-1", ""),
+            ("self", "1||pgrep: process lookup failed"),
+            ("self", "1|not-a-pid|"),
+            ("self", "2||pgrep: bad option"),
+            ("self", "0|not-a-pid|"),
+        ):
+            with self.subTest(inspect=inspect, pgrep=pgrep):
+                status, log, out, _ = self.run_job(runner, inspect=inspect, pgrep=pgrep)
                 self.assertNotEqual(status, 0, out)
                 self.assertIn("cannot tell whether the job started", out)
                 self.assertIn("docker kill", log)

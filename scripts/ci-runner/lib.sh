@@ -236,9 +236,13 @@ find_worker() {
     fi
     # pgrep finds nothing, rather than failing, in a namespace that is gone.
     readlink "/proc/$container_pid/ns/pid" >/dev/null 2>&1 || return 2
-    worker=$(pgrep --ns "$container_pid" --nslist pid -x Runner.Worker) || status=$?
+    # With its diagnostics: only a clean no-match (1, with no output at all) is none.
+    worker=$(pgrep --ns "$container_pid" --nslist pid -x Runner.Worker 2>&1) || status=$?
     [ "$status" -le 1 ] || return 2
-    [ "$status" = 0 ] || return 1
+    if [ "$status" = 1 ]; then
+        [ -z "$worker" ] || return 2
+        return 1
+    fi
     worker=${worker//$'\n'/ }
     [[ $worker =~ ^[1-9][0-9]*(\ [1-9][0-9]*)*$ ]] || return 2
 }
