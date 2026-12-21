@@ -137,6 +137,7 @@ from .backends.slurm import (
     batch_script_translated_directives,
     batch_script_unsupported_character,
     batch_script_unsupported_directive,
+    batch_script_unsupported_option,
     check_worker_shape,
     environment_build_allocation,
     operator_side_build_failure,
@@ -519,6 +520,28 @@ def unsupported_directive_line_refusal(platform: str, line: int, why: str) -> Ad
     )
 
 
+def unsupported_option_refusal(
+    platform: str, line: int, option: str, why: str
+) -> AdmissionRefusedError:
+    """
+    The refusal of a batch script with a directive option a CPU-only Platform does
+    not allow (see [`backends.slurm.batch_script_unsupported_option`]):
+    `unsupported_batch_option`, `FAILED_PRECONDITION`.
+    """
+    return AdmissionRefusedError(
+        "unsupported_batch_option",
+        f"Platform {platform!r} is CPU only, and its batch scripts' #SBATCH directives "
+        "may use only -J/--job-name, -N/--nodes, -n/--ntasks, --ntasks-per-node, "
+        "-c/--cpus-per-task, --mem, --mem-per-cpu, -t/--time, -o/--output, -e/--error, "
+        "-a/--array, -d/--dependency, --open-mode, --mail-type, --mail-user, --comment, "
+        "--signal, --requeue, --no-requeue, -D/--chdir and --export, spelled out in "
+        f"full; on line {line}, {option} {why}. Nest sets the partition and account "
+        "itself. Nothing was submitted",
+        grpc.StatusCode.FAILED_PRECONDITION,
+        {"platform": platform, "line": line, "option": option},
+    )
+
+
 def unsupported_characters_refusal(
     platform: str, character: str, line: int
 ) -> AdmissionRefusedError:
@@ -572,8 +595,9 @@ def checked_batch_script(backend: SlurmBackend, platform: str, workdir: str, scr
     scheduler's directives `sbatch` would translate (see
     [`backends.slurm.batch_script_translated_directives`]), writes every `#SBATCH`
     line in the strict grammar (see
-    [`backends.slurm.batch_script_unsupported_directive`]), and no directive asks
-    for GPUs (see [`backends.slurm.batch_script_gpu_requests`]); the caller submits exactly those
+    [`backends.slurm.batch_script_unsupported_directive`]), no directive asks for
+    GPUs, and every directive option is on the allowlist (see
+    [`backends.slurm.batch_script_unsupported_option`]) (see [`backends.slurm.batch_script_gpu_requests`]); the caller submits exactly those
     bytes. Raises [`admission.AdmissionRefusedError`] otherwise, before anything is
     registered or submitted.
     """
@@ -595,6 +619,11 @@ def checked_batch_script(backend: SlurmBackend, platform: str, workdir: str, scr
     directives = batch_script_gpu_requests(decoded)
     if directives:
         raise no_gpu_script_refusal(platform, directives)
+    # The allowlist is what keeps every other option out; the GPU check above only
+    # gives a GPU request its clearer refusal.
+    disallowed = batch_script_unsupported_option(decoded)
+    if disallowed is not None:
+        raise unsupported_option_refusal(platform, *disallowed)
     return text
 
 

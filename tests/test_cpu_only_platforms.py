@@ -52,6 +52,7 @@ from nest.backends.slurm import (
     batch_script_translated_directives,
     batch_script_unsupported_character,
     batch_script_unsupported_directive,
+    batch_script_unsupported_option,
     check_worker_shape,
     submission_refusal,
     worker_shape,
@@ -391,6 +392,8 @@ GPU_DIRECTIVES = (
     "--gres=mps:50",
     "--tres-per-task=gres/shard:1",
     "--tres-per-task=gres/mps:25",
+    "--tres-per-task=gres/gpu=1",
+    "--tres-per-task gres/shard=1",
 )
 
 
@@ -475,6 +478,12 @@ def test_a_copy_that_still_names_a_gpu_is_refused_before_sbatch():
         "--gres mps:25",
         "--gres=tmp:1,mps:10",
         "--tres-per-task=gres/shard:1",
+        "--tres-per-task=gres/gpu=1",
+        "--tres-per-task=cpu=2,gres/shard=1",
+        "--tres-per-task gres/gpu=1",
+        "--tres-per-task=gres/mps=1",
+        "--tres-per-task=gres/gpu:a100=1",
+        "--ntasks-per-tres=1",
         "--gpus=1",
         "--gpus-per-node=1",
         "--gpus-per-task=1",
@@ -499,7 +508,7 @@ def test_every_gpu_request_of_a_batch_script_is_found(directive):
         "#!/bin/bash\n#SBATCH --gres=tmp\n#SBATCH --gres=tmp:10G -N 1\t-c 4\necho hi\n",
         "#!/bin/bash\n#SBATCH --job-name=gpu-test --comment=gpu\n",
         "#!/bin/bash\n#SBATCH --job-name=sharded-x --comment=mps\n#SBATCH --gres=tmp\n",
-        "#!/bin/bash\n#SBATCH -p G\n",  # -p's value, not -G
+        "#!/bin/bash\n#SBATCH -J G\n",  # -J's value, not -G
         "#!/bin/bash\n# SBATCH --gpus=1\n#sbatch --gres=gpu:1\n",  # not directives
         "#!/bin/bash\n",
     ],
@@ -568,6 +577,63 @@ UNGRAMMATICAL_DIRECTIVES = (
 )
 
 
+# Each a directive line the option allowlist refuses, with the option and why. The
+# GPU ones are refused before the allowlist, as GPU requests (platform_has_no_gpu).
+DISALLOWED_OPTIONS = (
+    ("#SBATCH -p cpu", "-p", "is not allowed"),
+    ("#SBATCH -A acct", "-A", "is not allowed"),
+    ("#SBATCH --partition=cpu", "--partition", "is not allowed"),
+    ("#SBATCH --account acct", "--account", "is not allowed"),
+    ("#SBATCH --exclusive", "--exclusive", "is not allowed"),
+    ("#SBATCH -w n1", "-w", "is not allowed"),
+    ("#SBATCH --reservation=r", "--reservation", "is not allowed"),
+    ("#SBATCH --gres=tmp:1", "--gres", "is not allowed"),
+    ("#SBATCH --no-such-option=1", "--no-such-option", "is not allowed"),
+    ("#SBATCH --job=x", "--job", "is not allowed"),  # an abbreviation of --job-name
+    ("#SBATCH --gre=tmp", "--gre", "is not allowed"),  # and of --gres
+    ("#SLURM --requeue now", "--requeue now", "takes no value"),
+    ("#SBATCH -J", "-J", "needs a value"),
+)
+GPU_OPTIONS = (
+    "#SBATCH --tres-per-task=gres/gpu=1",
+    "#SBATCH --tres-per-task=cpu=2,gres/shard=1",
+    "#SBATCH --ntasks-per-tres=1",
+    "#SBATCH --tres-bind=gres/gpu:closest",
+)
+ALLOWED_SCRIPT = (
+    "#!/bin/bash\n#SBATCH -J etl -N 1 -n 4 --ntasks-per-node 4 -c 2 --mem=8G\n"
+    "#SBATCH --mem-per-cpu=2G -t 01:00:00 -o out-%j.log -e err-%j.log -a 0-3%2\n"
+    "#SBATCH -d afterok:123 --open-mode=append --mail-type=END,FAIL\n"
+    "#SBATCH --mail-user=someone@example.org --comment=nightly --signal=B:USR1@60\n"
+    "#SBATCH --requeue --no-requeue -D /work/run --export=ALL,STAGE=1\nsrun ./run\n"
+)
+
+
+@pytest.mark.parametrize(("directive", "option", "why"), DISALLOWED_OPTIONS)
+def test_options_outside_the_allowlist_are_refused(directive, option, why):
+    text = f"#!/bin/bash\n#SBATCH -c 1\n{directive}\necho hi\n"
+    assert batch_script_unsupported_directive(text) is None
+    assert batch_script_unsupported_option(text) == (3, option, why)
+
+
+@pytest.mark.parametrize("directive", GPU_OPTIONS)
+def test_gpu_options_are_refused_by_both_checks(directive):
+    text = f"#!/bin/bash\n{directive}\n"
+    assert batch_script_gpu_requests(text)
+    assert batch_script_unsupported_option(text) is not None
+
+
+def test_a_script_of_allowed_options_passes():
+    for check in (
+        batch_script_unsupported_character,
+        batch_script_unsupported_directive,
+        batch_script_unsupported_option,
+    ):
+        assert check(ALLOWED_SCRIPT) is None
+    assert batch_script_translated_directives(ALLOWED_SCRIPT) == ()
+    assert batch_script_gpu_requests(ALLOWED_SCRIPT) == ()
+
+
 @pytest.mark.parametrize(("directive", "why"), UNGRAMMATICAL_DIRECTIVES)
 def test_directives_outside_the_strict_grammar_are_refused(directive, why):
     text = f"#!/bin/bash\n#SBATCH -c 1\n{directive}\necho hi\n"
@@ -576,7 +642,7 @@ def test_directives_outside_the_strict_grammar_are_refused(directive, why):
 
 
 def test_the_strict_grammar_binds_bare_values_to_the_option_before():
-    text = "#!/bin/bash\n#SBATCH -N 2 --ntasks-per-node 4\t--exclusive -p cpu --mem=8G\n"
+    text = "#!/bin/bash\n#SBATCH -N 2 --ntasks-per-node 4\t--requeue -J cpu --mem=8G\n"
     assert batch_script_unsupported_directive(text) is None
     assert batch_script_gpu_requests(text) == ()
     assert batch_script_gpu_requests("#SBATCH --exclusive --gres gpu:1 -G 2\n") == (
@@ -864,6 +930,9 @@ def _submit_job(stub, hpc, text, gpu=0):
         "#SBATCH --gres=mps:50",
         "#SLURM --gres=gpu:1",
         "#SLURM -G 1",
+        "#SBATCH --tres-per-task=gres/gpu=1",
+        "#SBATCH --tres-per-task gres/shard=1",
+        "#SBATCH --tres-per-task=cpu=2,gres/mps=1",
     ],
 )
 def test_a_batch_script_whose_directives_ask_for_gpus_is_refused(start, hpc, directive):
@@ -876,6 +945,37 @@ def test_a_batch_script_whose_directives_ask_for_gpus_is_refused(start, hpc, dir
     assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "platform_has_no_gpu"
     assert "#SBATCH directives" in (error.details() or "")
     assert hpc.calls("sbatch") == []
+
+
+@pytest.mark.parametrize(("directive", "option", "why"), DISALLOWED_OPTIONS)
+def test_a_batch_script_with_a_disallowed_option_is_refused(start, hpc, directive, option, why):
+    stub = start()
+    with pytest.raises(grpc.RpcError) as caught:
+        _submit_job(stub, hpc, f"#!/bin/bash\n{directive}\necho hi\n")
+    error = cast(grpc.Call, caught.value)
+    assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
+    assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "unsupported_batch_option"
+    assert f"on line 2, {option} {why}" in (error.details() or "")
+    assert hpc.calls("sbatch") == []
+
+
+@pytest.mark.parametrize("directive", GPU_OPTIONS)
+def test_a_batch_script_with_a_gpu_option_is_refused(start, hpc, directive):
+    stub = start()
+    with pytest.raises(grpc.RpcError) as caught:
+        _submit_job(stub, hpc, f"#!/bin/bash\n{directive}\necho hi\n")
+    error = cast(grpc.Call, caught.value)
+    assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
+    assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "platform_has_no_gpu"
+    assert hpc.calls("sbatch") == []
+
+
+def test_a_batch_script_of_allowed_options_is_submitted(start, hpc):
+    stub = start()
+    job_id = _submit_job(stub, hpc, ALLOWED_SCRIPT).job_id
+    [job] = hpc.calls("sbatch")
+    assert "--ignore-pbs" in job["flags"]
+    assert (hpc.state / f"job-{job_id}.sbatch").read_text() == ALLOWED_SCRIPT
 
 
 @pytest.mark.parametrize(("directive", "why"), UNGRAMMATICAL_DIRECTIVES)
@@ -929,7 +1029,7 @@ def test_a_gpu_platform_still_submits_a_crlf_batch_script_as_before(start, hpc):
 
 def test_a_gpu_free_batch_script_is_submitted_as_checked(start, hpc):
     stub = start()
-    text = "#!/bin/bash\n#SBATCH --gres=tmp:1\necho hi\n#SBATCH --comment=late\n"
+    text = "#!/bin/bash\n#SBATCH --mem=1G -J run\necho hi\n#SBATCH --comment=late\n"
     job_id = _submit_job(stub, hpc, text).job_id
     [job] = hpc.calls("sbatch")
     # Slurm got the checked bytes, under the script's own name, with its arguments.
@@ -1144,6 +1244,9 @@ class CpuOnlyPlatformTests(_CpuBase):
             "--gres shard:1",
             "--gres=mps:50",
             "#SLURM --gres=gpu:1",
+            "--tres-per-task=gres/gpu=1",
+            "--tres-per-task gres/shard=1",
+            "--tres-per-task=cpu=2,gres/mps=1",
         ):
             line = directive if directive.startswith("#") else f"#SBATCH {directive}"
             error = self.refused(
@@ -1178,6 +1281,34 @@ class CpuOnlyPlatformTests(_CpuBase):
         self.assertEqual(self.sbatch_calls(), [])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
+
+    def test_a_batch_script_with_a_disallowed_option_is_refused_before_registering(self):
+        for directive, option, why in DISALLOWED_OPTIONS:
+            error = self.refused(
+                lambda directive=directive: self.submit_script(
+                    f"#!/bin/bash\n{directive}\necho hello\n"
+                )
+            )
+            self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertIn("[unsupported_batch_option]", error.details())
+            self.assertIn(f"on line 2, {option} {why}", error.details())
+        for directive in GPU_OPTIONS:
+            error = self.refused(
+                lambda directive=directive: self.submit_script(
+                    f"#!/bin/bash\n{directive}\necho hello\n"
+                )
+            )
+            self.assertIn("[platform_has_no_gpu]", error.details())
+        self.assertEqual(self.sbatch_calls(), [])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
+
+    def test_a_batch_script_of_allowed_options_is_submitted(self):
+        self.submit_script(ALLOWED_SCRIPT)
+        [job] = self.sbatch_calls()
+        self.assertIn("--ignore-pbs", job["flags"])
+        spool = self.hpc.state / f"job-{job['job_id']}.sbatch"
+        self.assertEqual(spool.read_text(), ALLOWED_SCRIPT)
 
     def test_a_batch_script_outside_the_strict_grammar_is_refused_before_registering(self):
         for directive, why in UNGRAMMATICAL_DIRECTIVES:

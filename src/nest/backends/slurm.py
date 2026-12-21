@@ -968,7 +968,7 @@ _DIRECTIVE_MAGIC = ("#SBATCH", "#SLURM")
 _TRANSLATED_MAGIC = ("#PBS", "#BSUB")
 # Long options whose value lists GRES/TRES (`gpu:1`, `gres/gpu:1`), matched as getopt
 # does, by any unambiguous prefix of at least `--gr`/`--tr`.
-_GRES_OPTIONS = ("--gres", "--tres-per-task")
+_GRES_OPTIONS = ("--gres", "--tres-per-task", "--tres-bind")
 # The strict directive grammar of a Platform without GPUs: after the prefix, tokens
 # separated by spaces or tabs only, each `-x`, `--name` or `--name=value`, or a bare
 # value (not starting with `-`) for the option just before it.
@@ -979,10 +979,11 @@ _DIRECTIVE_VALUE = re.compile(r"[A-Za-z0-9._:,=/@%+][A-Za-z0-9._:,=/@%+-]*")
 
 
 def _gpu_gres(item: str) -> bool:
-    """Whether one GRES/TRES list item (`gpu:2`, `shard:1`, `gres/mps:50`) is of the
-    GPU family ([`backends.slurm.GPU_GRES_NAMES`]), whatever its count or type."""
+    """Whether one GRES/TRES list item (`gpu:2`, `shard:1`, `gres/mps:50`, or the TRES
+    `type/name=count` form, `gres/gpu=1`, `gres/gpu:a100=1`) is of the GPU family
+    ([`backends.slurm.GPU_GRES_NAMES`]), whatever its count or type."""
     item = item.strip().removeprefix("gres/").removeprefix("gres:")
-    return item.split(":", 1)[0] in GPU_GRES_NAMES
+    return re.split(r"[:=]", item, maxsplit=1)[0] in GPU_GRES_NAMES
 
 
 # The blanks of C's `isspace`, which sbatch uses to split arguments.
@@ -1080,6 +1081,59 @@ def batch_script_unsupported_directive(text: str) -> tuple[int, str] | None:
     return None
 
 
+# The only directive options a batch script may use on a Platform without GPUs, by
+# exact spelling (no getopt abbreviations), and whether each takes a value. Closed by
+# default: partition, account, exclusivity, node selection, reservations and every
+# GRES/GPU/TRES option are refused, and the list is widened only through an issue.
+_ALLOWED_DIRECTIVE_OPTIONS: dict[str, bool] = {
+    **dict.fromkeys(("-J", "--job-name"), True),
+    **dict.fromkeys(("-N", "--nodes"), True),
+    **dict.fromkeys(("-n", "--ntasks"), True),
+    "--ntasks-per-node": True,
+    **dict.fromkeys(("-c", "--cpus-per-task"), True),
+    "--mem": True,
+    "--mem-per-cpu": True,
+    **dict.fromkeys(("-t", "--time"), True),
+    **dict.fromkeys(("-o", "--output"), True),
+    **dict.fromkeys(("-e", "--error"), True),
+    **dict.fromkeys(("-a", "--array"), True),
+    **dict.fromkeys(("-d", "--dependency"), True),
+    "--open-mode": True,
+    "--mail-type": True,
+    "--mail-user": True,
+    "--comment": True,
+    "--signal": True,
+    "--requeue": False,
+    "--no-requeue": False,
+    **dict.fromkeys(("-D", "--chdir"), True),
+    "--export": True,
+}
+
+
+def batch_script_unsupported_option(text: str) -> tuple[int, str, str] | None:
+    """
+    The first directive option, on any `#SBATCH`/`#SLURM` line in the strict grammar,
+    that a Platform without GPUs does not allow: its 1-based line number, the option
+    as written, and why (not on the allowlist, which matches names exactly; a value
+    on a flag; or no value where one is needed). `None` when every option is
+    allowed. Lines outside the grammar are left to
+    [`backends.slurm.batch_script_unsupported_directive`].
+    """
+    for number, rest in _directive_lines(text):
+        parsed = _directive_options(rest)
+        if isinstance(parsed, str):
+            continue
+        for name, value, written in parsed:
+            takes_value = _ALLOWED_DIRECTIVE_OPTIONS.get(name)
+            if takes_value is None:
+                return number, name, "is not allowed"
+            if takes_value and value is None:
+                return number, name, "needs a value"
+            if not takes_value and value is not None:
+                return number, written, "takes no value"
+    return None
+
+
 def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
     """
     The directives of a batch script that ask for GPUs: every `#SBATCH` line, and
@@ -1106,6 +1160,8 @@ def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
             if (
                 name == "-G"
                 or "gpu" in lowered
+                # sbatch's alias of `--ntasks-per-gpu`.
+                or lowered == "--ntasks-per-tres"
                 or (
                     len(lowered) >= 4
                     and any(o.startswith(lowered) for o in _GRES_OPTIONS)

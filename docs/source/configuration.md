@@ -561,15 +561,29 @@ mirrors it for display. On `none`:
     attached short value (`-c4`, `-G1`), or a bare token that is no option's value
     is refused (`unsupported_batch_directive`, naming the line). Write such options
     in the plain forms; ask on an issue if a directive needs more;
-  - and no directive asks for GPUs: any `--gpus*` or other option naming `gpu`
+  - no directive asks for GPUs: any `--gpus*` or other option naming `gpu`
     (`--gpus-per-node`, `--mem-per-gpu`), `-G` (`-G 1`), or a `--gres` or
     `--tres-per-task` list with an item of the GPU family of GRES, `gpu`, `shard` or
     `mps` (`--gres=gpu:2`, `--gres gpu:1`, `--gres=tmp:1,gpu:1`,
-    `--gres=gpu:0,shard:1`, `--gres shard:1`, `--gres=mps:50`), is refused with
+    `--gres=gpu:0,shard:1`, `--gres shard:1`, `--gres=mps:50`, and the TRES
+    `type/name=count` form, `--tres-per-task=gres/gpu=1`), or `--ntasks-per-tres`
+    (sbatch's alias of `--ntasks-per-gpu`), is refused with
     `platform_has_no_gpu`, naming the directives, even when the call's own `gpu` is
-    0. Nest never removes them for you.
+    0. Nest never removes them for you;
+  - and every directive option is on a closed allowlist, spelled exactly (no
+    abbreviations such as `--job` or `--gre`): `-J`/`--job-name`, `-N`/`--nodes`,
+    `-n`/`--ntasks`, `--ntasks-per-node`, `-c`/`--cpus-per-task`, `--mem`,
+    `--mem-per-cpu`, `-t`/`--time`, `-o`/`--output`, `-e`/`--error`,
+    `-a`/`--array`, `-d`/`--dependency`, `--open-mode`, `--mail-type`,
+    `--mail-user`, `--comment`, `--signal`, `--requeue`, `--no-requeue`,
+    `-D`/`--chdir` and `--export`. `--requeue` and `--no-requeue` take no value;
+    the others need one. Any other option is refused, not removed
+    (`unsupported_batch_option`, naming the line and the option): the partition and
+    account (`-p`, `-A`), which Nest sets from the Platform, `--exclusive`, `-C`,
+    `-w`, `-x`, `--reservation`, and every GRES, GPU and TRES option (`--gres=tmp`
+    too). The allowlist is closed by default and widened only through an issue.
 
-  A script that passes (`--gres=tmp` is fine) is submitted as exactly the bytes
+  A script that passes is submitted as exactly the bytes
   that were checked: they are sent to `sbatch` from a private temporary copy under
   the script's own name, run from the call's `workdir`, so a later change to the
   file cannot add a GPU request. A script that cannot be read, or is larger than
