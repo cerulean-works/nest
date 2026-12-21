@@ -647,44 +647,6 @@ class HostGateTest(unittest.TestCase):
                 self.assertIn(reason, out)
                 self.assertEqual(log.count("kill -CONT"), resumes, log)
 
-    def test_root_finds_holds_and_releases_a_real_worker(self) -> None:
-        # find_worker and the signals, on a real process named Runner.Worker in this
-        # test's own PID namespace, standing in for the container's.
-        with tempfile.TemporaryDirectory() as tmp_name:
-            tmp = Path(tmp_name)
-            shutil.copy(shutil.which("sleep") or "/bin/sleep", tmp / "Runner.Worker")
-            script = (
-                f". {RUNNER_KIT / 'lib.sh'}\n"
-                'docker() { [ "${STUB_INSPECT:-ok}" = ok ] && echo $$; }\n'
-                "state() { awk '{print $3}' \"/proc/$1/stat\"; }\n"
-                's=0; STUB_INSPECT=no find_worker x || s=$?; echo "no-container=$s"\n'
-                's=0; find_worker x || s=$?; echo "none=$s"\n'
-                f'"{tmp}/Runner.Worker" 30 & w=$!\n'
-                's=0; find_worker x || s=$?; echo "found=$s same=$([ "$worker" = "$w" ] && echo yes)"\n'
-                'kill -STOP $worker; echo "held=$(state "$w")"\n'
-                'kill -CONT $worker; echo "released=$(state "$w")"\n'
-                "kill $w\n"
-                's=0; container_pid=999999999; find_worker x || s=$?; echo "gone=$s"\n'
-            )
-            result = subprocess.run(
-                ["bash", "-c", script],
-                env={"PATH": os.environ["PATH"]},
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=60,
-            )
-            out = result.stdout
-            for expected in (
-                "no-container=1",
-                "none=1",
-                "found=0 same=yes",
-                "held=T",
-                "gone=2",
-            ):
-                self.assertIn(expected, out, result.stderr)
-            self.assertRegex(out, r"released=[SR]")
-
     def test_github_names_only_the_trusted_events(self) -> None:
         script = (
             f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
@@ -807,6 +769,7 @@ run)
 kill-gate)
     # What an OOM kill or a crash does to the hook and the gate: no trap runs.
     wait_stopped
+    pkill -KILL -f job-started.sh || true
     pkill -KILL -f job-gate.sh || true
     pkill -KILL -f check-job.sh || true
     stopped && echo "worker=stopped" >> /out/result
@@ -822,8 +785,11 @@ user-kill)
     fi
     as_runner pkill -KILL -x sudo || true
     as_runner pkill -KILL -f check-job.sh || true
-    wait "$worker"
-    echo "worker=$?" >> /out/result
+    # A refusal kills the worker, by the hook's or the gate's kill.
+    status=0
+    wait "$worker" || status=$?
+    echo "worker=$status" >> /out/result
+    exit "$status"
     ;;
 esac
 """
@@ -961,6 +927,38 @@ class ContainerGateTest(unittest.TestCase):
                 read(out / "result") + result.stdout + result.stderr,
             )
 
+    def test_root_finds_holds_and_releases_a_real_worker(self) -> None:
+        # find_worker and root's signals on a real process named Runner.Worker (the
+        # image's copy of bash), in a container's own PID namespace as on the host.
+        script = (
+            ". /kit/lib.sh\n"
+            'docker() { [ "${STUB_INSPECT:-ok}" = ok ] && echo $$; }\n'
+            "state() { awk '{print $3}' \"/proc/$1/stat\"; }\n"
+            's=0; STUB_INSPECT=no find_worker x || s=$?; echo "no-container=$s"\n'
+            's=0; find_worker x || s=$?; echo "none=$s"\n'
+            "/usr/local/bin/Runner.Worker -c 'sleep 30; :' & w=$!\n"
+            's=0; find_worker x || s=$?; echo "found=$s same=$([ "$worker" = "$w" ] && echo yes)"\n'
+            'kill -STOP $worker; echo "held=$(state "$w")"\n'
+            'kill -CONT $worker; echo "released=$(state "$w")"\n'
+            "kill $w\n"
+            's=0; container_pid=999999999; find_worker x || s=$?; echo "gone=$s"\n'
+        )
+        result = subprocess.run(
+            [
+                "docker", "run", "--rm", "--init", "--network", "none",
+                "--volume", f"{RUNNER_KIT}:/kit:ro",
+                self.image, "bash", "-c", script,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )  # fmt: skip
+        out = result.stdout
+        for expected in ("no-container=1", "none=1", "found=0 same=yes", "held=T", "gone=2"):
+            self.assertIn(expected, out, result.stderr)
+        self.assertRegex(out, r"released=[SR]")
+
     def test_an_accepted_job_sends_its_token_and_runs_its_steps(self) -> None:
         status, verdict, steps, notes = self.run_gate("run", payload_for("push", "refs/heads/dev"))
         self.assertEqual(verdict, f"accept {TOKEN}\n", notes)
@@ -993,6 +991,7 @@ class ContainerGateTest(unittest.TestCase):
             "user-kill", payload_for("push", "refs/heads/dev"), hangs=True
         )
         self.assertIn("gate-unkillable", notes)
+        self.assertNotIn("worker=0", notes)
         self.assertEqual(verdict, "refuse\n", notes)
         self.assertEqual(steps, "", notes)
         self.assertNotEqual(status, 0, notes)
