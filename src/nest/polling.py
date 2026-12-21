@@ -44,8 +44,9 @@ BACKOFF_CAP = 60.0
 """Longest pause after a refusal, before the Controller's `retry-after` is applied."""
 
 MAX_RETRY_AFTER = 300.0
-"""Longest `retry-after` honored, in seconds. The Controller sends about 60 at most;
-a larger value from a proxy is clamped, a non-finite one ignored."""
+"""Longest `retry-after` a poller waits out, in seconds. The Controller sends about
+60 at most; a larger or non-finite hint from a proxy is not waited out, and not
+retried sooner either: the refusal is raised."""
 
 MAX_REFUSALS = 8
 """Consecutive `rate_limited` refusals after which a poller gives up."""
@@ -75,20 +76,21 @@ def is_rate_limited(exc: BaseException) -> bool:
 
 def retry_after(exc: BaseException) -> float:
     """
-    Seconds the refusal's `retry-after` asks for, at most [`polling.MAX_RETRY_AFTER`]:
-    a huge, overflowing or non-finite value is that maximum; `0` when it names
-    none, a negative one, or one that is not a number (the backoff alone applies).
+    Seconds the refusal's `retry-after` asks for. `0` when it names none, a negative
+    one, or one that is not a number (the backoff alone applies); `inf` when it
+    asks for more than [`polling.MAX_RETRY_AFTER`] or is not finite, which a poller
+    does not wait out ([`polling.Pacer.after_refusal`]).
     """
     raw = _trailing(exc).get("retry-after", "").strip()
     try:
         seconds = float(raw)
     except OverflowError:
-        return MAX_RETRY_AFTER
+        return math.inf
     except ValueError:
         return 0.0
-    if math.isnan(seconds):
-        return MAX_RETRY_AFTER
-    return min(max(seconds, 0.0), MAX_RETRY_AFTER)
+    if math.isnan(seconds) or seconds > MAX_RETRY_AFTER:
+        return math.inf
+    return max(seconds, 0.0)
 
 
 class Pacer:
@@ -122,12 +124,14 @@ class Pacer:
         in the refusals so far, jittered over its upper half. A `retry-after` is a
         floor with extra non-negative jitter of up to half of it on top, so pollers
         refused together neither retry early nor come back in lockstep. `None`
-        once `max_refusals` came in a row.
+        once `max_refusals` came in a row, or at once for a `retry-after` above
+        [`polling.MAX_RETRY_AFTER`] (or not finite): retrying sooner than asked
+        would be early, and an unbounded sleep is never taken.
         """
         self.refusals += 1
-        if self.refusals > self.max_refusals:
+        floor = retry_after(exc)
+        if self.refusals > self.max_refusals or floor > MAX_RETRY_AFTER:
             return None
         ceiling = min(BACKOFF_BASE * 2 ** (self.refusals - 1), BACKOFF_CAP)
         pause = ceiling / 2 + self._random() * ceiling / 2
-        floor = retry_after(exc)
         return max(pause, floor + self._random() * floor / 2)

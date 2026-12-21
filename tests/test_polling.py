@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import heapq
+import math
 import random
 from typing import cast
 from unittest import mock
@@ -89,13 +90,36 @@ def test_retry_after_is_clamped_and_non_finite_values_are_ignored():
         def trailing_metadata(self):
             return (("nest-error-kind", "rate_limited"), ("retry-after", self.raw))
 
-    for huge in ("86400", "9" * 400, "1e308", "1e999", "inf", "nan", "Infinity"):
-        assert retry_after(_Raw(huge)) == MAX_RETRY_AFTER, huge
+    for huge in ("86400", "301", "9" * 400, "1e308", "1e999", "inf", "nan", "Infinity"):
+        assert retry_after(_Raw(huge)) == math.inf, huge
+        # Never an early retry and never a sleep: the refusal is raised.
+        assert Pacer().after_refusal(_Raw(huge)) is None, huge
     for none in ("-5", "-inf", "soon", ""):
         assert retry_after(_Raw(none)) == 0.0, none
-    for raw in ("86400", "9" * 400, "inf", "nan", "1e308", "-5"):
-        pause = Pacer().after_refusal(_Raw(raw))
-        assert pause is not None and 0 < pause <= MAX_RETRY_AFTER * 1.5, raw
+        assert Pacer().after_refusal(_Raw(none)) is not None, none
+    assert retry_after(_Raw("300")) == MAX_RETRY_AFTER
+    pause = Pacer().after_refusal(_Raw("300"))
+    assert pause is not None and MAX_RETRY_AFTER <= pause <= MAX_RETRY_AFTER * 1.5
+
+
+def test_wait_raises_instead_of_retrying_sooner_than_an_over_cap_hint(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(execution_module.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(execution_module.time, "sleep", clock.sleep)
+    calls = []
+
+    class _Far(_Limited):
+        def trailing_metadata(self):
+            return (("nest-error-kind", "rate_limited"), ("retry-after", "86400"))
+
+    def status(self):
+        calls.append(clock.now)
+        raise _Far()
+
+    monkeypatch.setattr(execution_module.Execution, "status", status)
+    with pytest.raises(_Far):
+        execution_module.Execution("a" * 32).wait()
+    assert calls == [0.0] and clock.slept == []  # one request, no premature retry
 
 
 def test_retry_after_floor_gets_non_negative_jitter_and_never_retries_early():

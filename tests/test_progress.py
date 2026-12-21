@@ -1254,3 +1254,49 @@ def test_polling_gives_up_after_bounded_rate_limit_refusals(fast_polls, monkeypa
     assert progress._lost
     assert polls.count == polling_module.MAX_REFUSALS + 1
     progress.close()
+
+
+def test_catch_up_skips_while_a_poll_is_in_flight(fast_polls):
+    """The poller is inside GetExecution (it may yet be refused): no second request."""
+    entered, release = threading.Event(), threading.Event()
+    count = [0]
+
+    def poll():
+        count[0] += 1
+        entered.set()
+        release.wait(5)
+        raise _Limited()
+
+    progress, _ = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=poll)
+    progress.observe(recorded("PREPARING", BUILDING, "environment_build"))
+    assert entered.wait(5)
+    progress.catch_up()  # while the first RPC is outstanding
+    assert count[0] == 1
+    release.set()
+    progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
+    progress.close()
+    assert count[0] == 1
+
+
+def test_catch_up_rechecks_the_backoff_after_waiting_for_its_poll_slot(fast_polls, monkeypatch):
+    """A refusal that lands while catch_up waits in `_turn` still holds the request back."""
+    polls = Polls(status("SUCCEEDED", job=9, terminal=True))
+    progress, _ = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    progress.observe(recorded("PREPARING", BUILDING, "environment_build"))
+    progress._halt()  # no poller thread: only the catch-up path under test
+    progress._stop.clear()
+    real_turn = progress._turn
+
+    def refused_meanwhile(stop):
+        with progress._lock:
+            progress._not_before = time.monotonic() + 60
+        return real_turn(stop)
+
+    monkeypatch.setattr(progress, "_turn", refused_meanwhile)
+    progress.catch_up()
+    assert polls.count == 0
+    assert progress._inflight == 0

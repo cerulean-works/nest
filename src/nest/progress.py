@@ -311,6 +311,8 @@ class Progress:
         self._poller: Callable[[], Any] | None = None
         # Monotonic time before which no poll is sent: a `rate_limited` backoff.
         self._not_before = 0.0
+        # Polls (the poller thread's or a catch-up) between dispatch and answer.
+        self._inflight = 0
         # Polling stopped before the call ran: the phase is only the last one seen.
         self._lost = False
 
@@ -425,6 +427,24 @@ class Progress:
                 self._enter(phase, text)
             return True
 
+    def _claim(self, *, again: bool = False) -> bool:
+        """
+        Whether a catch-up poll may be sent now: the call is still waiting to be
+        seen, no poll is in flight, and the polls are not backing off from a
+        `rate_limited` refusal. With `again`, also takes the in-flight mark (the
+        caller then releases it). Never held across the request.
+        """
+        with self._lock:
+            if self._started is None or self._stop.is_set() or self._lost:
+                return False
+            if _RANK[self._phase] >= _RANK["queued"]:
+                return False
+            if self._inflight or time.monotonic() < self._not_before:
+                return False
+            if again:
+                self._inflight += 1
+            return True
+
     def catch_up(self) -> None:
         """
         The worker ran and returned (the function's exception, or a result that
@@ -437,20 +457,21 @@ class Progress:
         """
         if not self.enabled or self._poller is None:
             return
-        with self._lock:
-            if self._started is None or self._stop.is_set() or self._lost:
-                return
-            if _RANK[self._phase] >= _RANK["queued"]:
-                return
-            if time.monotonic() < self._not_before:
-                # Backing off from a rate limit: the advisory poll is skipped, never
-                # sent early and never delaying the call's own result or error.
-                return
+        if not self._claim():
+            return
         # Called while the call's own error propagates: nothing here may replace it.
         try:
             if not self._turn(self._stop):
                 return
-            status = self._poller()
+            # The wait for the poll slot may have outlasted a poll that was refused
+            # meanwhile: decide again, and mark this poll in flight, at dispatch.
+            if not self._claim(again=True):
+                return
+            try:
+                status = self._poller()
+            finally:
+                with self._lock:
+                    self._inflight -= 1
             # The poller may still answer meanwhile: phases never move backwards and
             # each line is printed once, so the two cannot repeat or reorder one.
             if status.terminal:
@@ -583,44 +604,52 @@ class Progress:
         pacer = Pacer()
         pause = pacer.jittered(interval)
         while not stop.wait(pause) and self._turn(stop):
+            with self._lock:
+                self._inflight += 1
             try:
-                status = poll()
-            except grpc.RpcError as exc:
-                code = exc.code() if isinstance(exc, grpc.Call) else None
-                if is_rate_limited(exc):
-                    refused = pacer.after_refusal(exc)
-                    if refused is None:
-                        logger.debug("Progress polling stopped: still rate limited")
+                try:
+                    status = poll()
+                except grpc.RpcError as exc:
+                    code = exc.code() if isinstance(exc, grpc.Call) else None
+                    if is_rate_limited(exc):
+                        refused = pacer.after_refusal(exc)
+                        if refused is None:
+                            logger.debug("Progress polling stopped: still rate limited")
+                            self._lose()
+                            return
+                        pause = refused
+                        with self._lock:
+                            self._not_before = time.monotonic() + refused
+                        continue
+                    if code not in _RETRIED:
+                        logger.debug(
+                            "Progress polling stopped status=%s", getattr(code, "name", code)
+                        )
                         self._lose()
                         return
-                    pause = refused
-                    with self._lock:
-                        self._not_before = time.monotonic() + refused
+                    interval = min(interval * POLL_BACKOFF, MAX_POLL)
+                    pause = pacer.jittered(interval)
                     continue
-                if code not in _RETRIED:
-                    logger.debug("Progress polling stopped status=%s", getattr(code, "name", code))
+                except Exception:
+                    # Progress is advisory: a closed channel or anything else ends it.
+                    logger.debug("Progress polling stopped", exc_info=True)
                     self._lose()
                     return
-                interval = min(interval * POLL_BACKOFF, MAX_POLL)
-                pause = pacer.jittered(interval)
-                continue
-            except Exception:
-                # Progress is advisory: a closed channel or anything else ends it.
-                logger.debug("Progress polling stopped", exc_info=True)
-                self._lose()
-                return
-            with self._lock:
-                self._not_before = 0.0
-            if status.terminal:
-                self._ended(status)
-                return
-            changed = self.observe(status)
-            if status.state == "RUNNING":
-                # Nothing is reported after this until the call itself ends.
-                return
-            longest = BUILD_POLL if self._phase == "build" else MAX_POLL
-            interval = FIRST_POLL if changed else min(interval * POLL_BACKOFF, longest)
-            pause = pacer.after_poll(interval)
+                with self._lock:
+                    self._not_before = 0.0
+                if status.terminal:
+                    self._ended(status)
+                    return
+                changed = self.observe(status)
+                if status.state == "RUNNING":
+                    # Nothing is reported after this until the call itself ends.
+                    return
+                longest = BUILD_POLL if self._phase == "build" else MAX_POLL
+                interval = FIRST_POLL if changed else min(interval * POLL_BACKOFF, longest)
+                pause = pacer.after_poll(interval)
+            finally:
+                with self._lock:
+                    self._inflight -= 1
 
     def _ended(self, status: Any) -> None:
         """
