@@ -203,6 +203,8 @@ class AdminUsage:
         users (`list[tuple[UUID, Figures]]`): Each User's total, most first.
         pairs (`list[db.gpu_usage.GpuUsage]`): GPU-hours by User (or service
             principal), Project, Platform and GPU type.
+        left_out (`list[db.gpu_usage.Uncounted]`): Attempts left out, by User (or
+            service principal) and Project.
         project_names (`dict[UUID, tuple[str, bool]]`): Name and whether deleted.
         user_names (`dict[UUID, tuple[str | None, str | None]]`): Name and email.
     """
@@ -213,6 +215,7 @@ class AdminUsage:
     projects: list[tuple[UUID, Figures]]
     users: list[tuple[UUID, Figures]]
     pairs: list[GpuUsage]
+    left_out: list[Uncounted]
     project_names: dict[UUID, tuple[str, bool]]
     user_names: dict[UUID, tuple[str | None, str | None]]
     platforms: dict[UUID, tuple[str, str]]
@@ -225,15 +228,35 @@ def _figures(rows: Iterable[GpuUsage], uncounted: Uncounted | None = None) -> Fi
     for row in rows:
         key = (row.platform_id, row.gpu_type)
         seconds[key] += row.gpu_seconds
-        # An attempt has one Platform and one GPU type, so these never overlap.
-        attempts[key] += row.attempts
+        # An attempt with GPUs of several types has a row for each; count it once.
+        attempts[key] += row.primary_attempts
     breakdown = sorted(
-        (GpuUsage(seconds[k], attempts[k], platform_id=k[0], gpu_type=k[1]) for k in seconds),
+        (
+            GpuUsage(
+                seconds[k],
+                attempts[k],
+                platform_id=k[0],
+                gpu_type=k[1],
+                primary_attempts=attempts[k],
+            )
+            for k in seconds
+        ),
         key=lambda u: (-u.gpu_seconds, str(u.platform_id), u.gpu_type or ""),
     )
     return Figures(
         sum(seconds.values()), sum(attempts.values()), breakdown, uncounted or Uncounted()
     )
+
+
+def _summed(parts: Iterable[Uncounted]) -> Uncounted:
+    """Several groups' left-out attempts together."""
+    running = pending = unavailable = incomplete = 0
+    for u in parts:
+        running += u.running
+        pending += u.pending
+        unavailable += u.unavailable
+        incomplete += u.incomplete
+    return Uncounted(running, pending, unavailable, incomplete)
 
 
 def _by[K, T](rows: Iterable[T], key: Callable[[T], K]) -> dict[K, list[T]]:
@@ -291,6 +314,7 @@ class UsageService:
             self.database.connection() as conn,
             transaction(self.database, conn, "read one's GPU usage") as cursor,
         ):
+            gpu_usage.snapshot(cursor)
             memberships = cursor.execute(
                 "SELECT m.project_id, m.role, p.name FROM project_memberships m "
                 "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
@@ -304,11 +328,11 @@ class UsageService:
             readable = [m for m in memberships if decide(principal, m["role"], Action.USAGE_READ)]
             mine = UsageFilter(start, end, user_ids=[principal.user_id])
             own_rows = gpu_usage.gpu_usage(cursor, mine, ("project", *_BREAKDOWN))
-            [own_left_out] = gpu_usage.uncounted(cursor, mine)
             own_by_project = _by(own_rows, lambda r: r.project_id)
             own_uncounted = {
                 u.project_id: u for u in gpu_usage.uncounted(cursor, mine, ("project",))
             }
+            own_left_out = _summed(own_uncounted.values())
             ids = [m["project_id"] for m in readable]
             theirs = UsageFilter(start, end, project_ids=ids)
             project_rows = _by(
@@ -336,7 +360,10 @@ class UsageService:
             for m in readable
         ]
         listed = set(ids)
-        elsewhere = _figures(r for r in own_rows if r.project_id not in listed)
+        elsewhere = _figures(
+            (r for r in own_rows if r.project_id not in listed),
+            _summed(u for pid, u in own_uncounted.items() if pid not in listed),
+        )
         return OwnUsage(
             start, end, _figures(own_rows, own_left_out), projects, elsewhere, platforms
         )
@@ -383,6 +410,7 @@ class UsageService:
             self.database.connection() as conn,
             transaction(self.database, conn, "read a Project's GPU usage") as cursor,
         ):
+            gpu_usage.snapshot(cursor)
             role = Authorizer.role_in(cursor, pid, principal.user_id)
             decision = decide(principal, role, Action.USAGE_READ)
             if decision:
@@ -425,12 +453,7 @@ class UsageService:
         scope = UsageFilter(start, end, project_ids=[pid])
         rows = gpu_usage.gpu_usage(cursor, scope, ("user", *_BREAKDOWN))
         left_out = gpu_usage.uncounted(cursor, scope, ("user",))
-        total_left_out = Uncounted(
-            sum(u.running for u in left_out),
-            sum(u.pending for u in left_out),
-            sum(u.unavailable for u in left_out),
-            sum(u.incomplete for u in left_out),
-        )
+        total_left_out = _summed(left_out)
         mine = [r for r in rows if r.user_id == principal.user_id]
         own_left_out = next((u for u in left_out if u.user_id == principal.user_id), None)
         members: list[MemberUsage] | None = None
@@ -475,15 +498,7 @@ class UsageService:
         members = []
         for key in keys:
             parts = uncounted.get(key, [])
-            figures = _figures(
-                grouped.get(key, []),
-                Uncounted(
-                    sum(u.running for u in parts),
-                    sum(u.pending for u in parts),
-                    sum(u.unavailable for u in parts),
-                    sum(u.incomplete for u in parts),
-                ),
-            )
+            figures = _figures(grouped.get(key, []), _summed(parts))
             member = current.get(key[1]) if key[1] is not None else None
             members.append(
                 MemberUsage(
@@ -512,6 +527,7 @@ class UsageService:
             self.database.connection() as conn,
             transaction(self.database, conn, "read every Project's GPU usage") as cursor,
         ):
+            gpu_usage.snapshot(cursor)
             if is_platform_admin(cursor, principal.user_id):
                 allowed = True
                 yield cursor
@@ -566,19 +582,11 @@ class UsageService:
             details=details,
         )
 
-        def summed(parts: list[Uncounted]) -> Uncounted:
-            return Uncounted(
-                sum(u.running for u in parts),
-                sum(u.pending for u in parts),
-                sum(u.unavailable for u in parts),
-                sum(u.incomplete for u in parts),
-            )
-
         def ranked(key: Any) -> list[tuple[UUID, Figures]]:
             rows = _by(pairs, key)
             parts = _by(left_out, key)
             figures = [
-                (k, _figures(rows.get(k, []), summed(parts.get(k, []))))
+                (k, _figures(rows.get(k, []), _summed(parts.get(k, []))))
                 for k in set(rows) | set(parts)
                 if k is not None
             ]
@@ -587,10 +595,11 @@ class UsageService:
         return AdminUsage(
             start,
             end,
-            _figures(pairs, summed(left_out)),
+            _figures(pairs, _summed(left_out)),
             ranked(lambda r: r.project_id),
             ranked(lambda r: r.user_id),
             pairs,
+            left_out,
             project_names,
             user_names,
             platforms,

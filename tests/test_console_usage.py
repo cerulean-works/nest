@@ -247,9 +247,15 @@ class VisibilityTests(_UsageBase):
         self.assertEqual(
             sorted((r["name"], r["email"], r["gpu_type"], r["gpu_hours"]) for r in rows),
             [
+                # The member's run whose accounting is still pending.
+                ("member", "member@example.org", "", ""),
                 ("member", "member@example.org", "a100", "6.0"),
                 ("owner", "owner@example.org", "h100", "8.0"),
             ],
+        )
+        left_out = [r for r in rows if not r["gpu_type"]]
+        self.assertEqual(
+            [(r["uncounted_pending"], r["uncounted_running"]) for r in left_out], [("1", "0")]
         )
         status, answer, _ = self.usage(self.owner, format="xml")
         self.assertEqual((status, answer), (400, {"error": "invalid_request"}))
@@ -285,7 +291,13 @@ class VisibilityTests(_UsageBase):
         )
         status, headers, body = self.raw("GET", "/api/admin/usage?format=csv", self.root)
         self.assertEqual((status, headers.get_content_type()), (200, "text/csv"))
-        self.assertEqual(len(list(csv.DictReader(io.StringIO(body.decode())))), 2)
+        rows = list(csv.DictReader(io.StringIO(body.decode())))
+        self.assertEqual(
+            sorted(
+                (r["name"], r["gpu_type"], r["gpu_hours"], r["uncounted_pending"]) for r in rows
+            ),
+            [("member", "", "", "1"), ("member", "a100", "6.0", ""), ("owner", "h100", "8.0", "")],
+        )
         reads = [r for r in self.admin_reads("admin.usage.read") if r["outcome"] == "succeeded"]
         self.assertEqual([r["details"]["format"] for r in reads], ["json", "csv"])
         self.assertEqual({r["actor_user_id"] for r in reads}, {self.root})
@@ -311,6 +323,73 @@ class VisibilityTests(_UsageBase):
             with self.subTest(query=query):
                 status, answer, _ = self.usage(self.owner, **query)
                 self.assertEqual((status, answer), (400, {"error": "invalid_request"}))
+
+
+class LeftOutTests(_UsageBase):
+    def csv_rows(self, user, path):
+        status, _, body = self.raw("GET", path, user)
+        self.assertEqual(status, 200, body)
+        return list(csv.DictReader(io.StringIO(body.decode())))
+
+    def test_a_range_with_only_pending_work_shows_it_everywhere(self):
+        self.ran(self.member, "cpu=1,gres/gpu=1,mem=1G,node=1", 1, collect=False)
+        self.collect()
+        pending = {"running": 0, "pending": 1, "unavailable": 0, "incomplete": 0, "total": 1}
+        own = self.ok_usage(self.member, "/api/usage")
+        [project] = own["projects"]
+        member_view = self.ok_usage(self.member)
+        owner_view = self.ok_usage(self.owner)
+        [member_row] = [m for m in owner_view["members"] if m["user_id"] == str(self.member)]
+        admin = self.ok_usage(self.root, "/api/admin/usage")
+        [pair] = admin["pairs"]
+        for name, figures in (
+            ("own", own["own"]),
+            ("own, the Project's total", project["total"]),
+            ("member's view", member_view["total"]),
+            ("member's view, own", member_view["own"]),
+            ("owner's view", owner_view["total"]),
+            ("owner's view, the member", member_row),
+            ("management", admin["total"]),
+            ("management, the pair", pair),
+        ):
+            with self.subTest(view=name):
+                self.assertEqual((figures["gpu_seconds"], figures["uncounted"]), (0, pending))
+        for user, path in (
+            (self.owner, f"/api/projects/{self.project}/usage?format=csv"),
+            (self.root, "/api/admin/usage?format=csv"),
+        ):
+            with self.subTest(path=path):
+                [row] = self.csv_rows(user, path)
+                self.assertEqual(
+                    (row["user_id"], row["gpu_hours"], row["uncounted_pending"]),
+                    (str(self.member), "", "1"),
+                )
+
+    def test_names_never_reach_a_spreadsheet_as_formulas(self):
+        names = {
+            self.member: '\u3000\uff1dHYPERLINK("http://attacker.example")',
+            self.owner: "\t@SUM(1)\r\n=2",
+        }
+        for user, name in names.items():
+            self.sql("UPDATE users SET display_name = %s WHERE id = %s", name, user)
+        self.sql("UPDATE users SET email = %s WHERE id = %s", "+1@example.org", self.member)
+        self.sql("UPDATE projects SET name = %s WHERE id = %s", "-2+3", self.project)
+        self.ran(self.member, "cpu=1,gres/gpu:a100=1,mem=1G,node=1", 1)
+        self.ran(self.owner, "cpu=1,gres/gpu:a100=1,mem=1G,node=1", 1)
+        self.collect()
+        for user, path in (
+            (self.owner, f"/api/projects/{self.project}/usage?format=csv"),
+            (self.root, "/api/admin/usage?format=csv"),
+        ):
+            with self.subTest(path=path):
+                rows = {r["user_id"]: r for r in self.csv_rows(user, path)}
+                self.assertEqual(
+                    rows[str(self.member)]["name"],
+                    '\'\u3000\uff1dHYPERLINK("http://attacker.example")',
+                )
+                self.assertEqual(rows[str(self.member)]["email"], "'+1@example.org")
+                self.assertEqual(rows[str(self.owner)]["name"], "'@SUM(1)=2")
+                self.assertEqual({r["project"] for r in rows.values()}, {"'-2+3"})
 
 
 class RangeTests(_UsageBase):

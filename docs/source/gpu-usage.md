@@ -24,8 +24,11 @@ identity of an approved workflow) and to its Project.
   allocated no GPU counts nothing.
 - **Grouping.** Where more than one Platform or GPU type was used, the figures are
   also split by both. The GPU type is the logical type the Platform's inventory maps
-  Slurm's typed GRES to, else the type Slurm named; *type not reported* when Slurm
-  named none. A job with GPUs of two types counts all of them under the first.
+  Slurm's typed GRES to, else the type Slurm named. A job with GPUs of several
+  types is split by each type's count: one H100 and one A100 for an hour is one
+  H100-hour and one A100-hour (and one attempt in the total). GPUs Slurm named no
+  type for, or whose split its record doesn't tell, count under `unknown`, never
+  under another type, so the GPU types of a range add up to its total.
 - A job Slurm requeued counts only its final run, the record Nest attaches to the
   attempt; the time its earlier runs held GPUs is not counted.
 
@@ -45,7 +48,9 @@ Each is counted in **every range its allocation may overlap**: from when it was
 submitted to when Nest saw it end (or now, while it is live). An attempt that ran
 from November into December and is still `pending` is flagged in both months.
 They may include attempts that used no GPU: until Slurm reports the allocation,
-nothing says.
+nothing says. Every view reads its figures and what they leave out from one
+database snapshot, so an attempt the collector records mid-read is counted once,
+in one or the other, and each view and export reports the same counts.
 
 ### Time ranges
 
@@ -75,10 +80,15 @@ name, address or figure, and no figure is written to logs or metrics.
 *Export CSV* downloads the range shown, one row per owner, Project, Platform and GPU
 type, with the columns `from`, `to`, `project_id`, `project`, `owner_kind` (`user`,
 `former` or `service`), `user_id`, `name`, `email`, `platform`, `gpu_type`,
-`gpu_hours`, `gpu_seconds` and `attempts`. Names and addresses appear only for
-current members (Project export) or for every User (platform export), as those
-viewers already see them in the Console. A cell that a spreadsheet would read as a
-formula is prefixed with `'`.
+`gpu_hours`, `gpu_seconds`, `attempts`, `uncounted_running`, `uncounted_pending`,
+`uncounted_unavailable` and `uncounted_incomplete`. An owner with attempts not
+counted yet also has one row without a Platform and GPU type that holds those
+counts, so a range with only unsettled work doesn't export an empty file. Names and
+addresses appear only for current members (Project export) or for every User
+(platform export), as those viewers already see them in the Console. Control
+characters are removed from every cell, and a cell whose first visible character
+could start a formula (`=`, `+`, `-`, `@` or their full-width forms) is prefixed
+with `'`.
 
 ## API
 
@@ -91,5 +101,5 @@ formula is prefixed with `'`.
 `from` and `to` are dates (midnight UTC) or ISO 8601 times with an offset; `to` is
 exclusive and defaults to now, `from` to 30 days earlier; a range is at most 731
 days. Each figure has `gpu_hours`, `gpu_seconds`, `attempts`, `uncounted` and
-`breakdown`. Refusals: `404 not_found` (not a member), `403 forbidden` with
+`breakdown`; each pair of the platform answer has `uncounted` too. Refusals: `404 not_found` (not a member), `403 forbidden` with
 `role`, `browser_only` or `platform_admin_required`, and `400 invalid_request`.

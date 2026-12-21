@@ -8,15 +8,19 @@ from `sacct` on `FakeHpc` to the Console's answers, is in `test_console_usage.py
 
 import unittest
 from datetime import UTC, date, datetime, timedelta
+from unittest import mock
 
 from test_accounting import CONTROLLER_OWNED, NESTOP
 from test_executions import _Base
 
-from nest.authz.usage import parse_range
+from nest.auth.usage_api import _cell
+from nest.authz.policy import Principal
+from nest.authz.usage import UsageService, parse_range
 from nest.backends.slurm import SlurmJobAccounting, parse_tres
+from nest.db import gpu_usage as gpu_usage_module
 from nest.db._transaction import transaction
 from nest.db.accounting import AccountingQueue
-from nest.db.gpu_usage import Uncounted, UsageFilter, gpu_usage, uncounted
+from nest.db.gpu_usage import Uncounted, UsageFilter, gpu_usage, snapshot, uncounted
 
 T0 = datetime(2026, 3, 1, tzinfo=UTC)
 
@@ -55,6 +59,30 @@ class RangeParsingTests(unittest.TestCase):
             UsageFilter(datetime(2026, 1, 1), datetime(2026, 1, 2))
 
 
+class CsvCellTests(unittest.TestCase):
+    def test_a_cell_that_could_start_a_formula_is_quoted_and_controls_removed(self):
+        for value, expected in (
+            ("=1+1", "'=1+1"),
+            ("  +1", "'  +1"),
+            ("-2", "'-2"),
+            ("@SUM(A1)", "'@SUM(A1)"),
+            ("\t=1", "'=1"),
+            ("\r@x", "'@x"),
+            ("\n-x", "'-x"),
+            ("\u3000\uff1dcmd", "'\u3000\uff1dcmd"),
+            ("\uff0b1", "'\uff0b1"),
+            ("\uff0d1", "'\uff0d1"),
+            ("\uff20x", "'\uff20x"),
+            ("\u200b\ufeff=x", "'\u200b\ufeff=x"),
+            ("a\x00b\r\nc\x7f", "abc"),
+            ("Ada Lovelace", "Ada Lovelace"),
+            ("a=b", "a=b"),
+            (1.5, 1.5),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(_cell(value), expected)
+
+
 class GpuUsageTests(_Base):
     def setUp(self):
         super().setUp()
@@ -88,12 +116,17 @@ class GpuUsageTests(_Base):
     def ran(self, tres: str | None, start: datetime | None, end: datetime | None, **kw):
         """An attempt Slurm recorded with `tres` allocated from `start` to `end`."""
         attempt = self.attempt(**kw)
+        self.settle(attempt, self.job, tres, start, end)
+        return attempt
+
+    def settle(self, attempt, job: int, tres, start, end):
+        """Records `attempt`'s accounting, as the collector does when Slurm reports it."""
         parsed = parse_tres(tres)
         self.assertTrue(
             self.queue.record(
                 attempt.id,
                 SlurmJobAccounting(
-                    job_id=self.job,
+                    job_id=job,
                     state="COMPLETED",
                     submit_time=start,
                     start_time=start,
@@ -107,7 +140,6 @@ class GpuUsageTests(_Base):
                 ),
             )
         )
-        return attempt
 
     def usage(self, group_by=(), start=T0, end=T0 + timedelta(days=30), **filters):
         with transaction(self.db, None, "read GPU usage") as cursor:
@@ -142,19 +174,45 @@ class GpuUsageTests(_Base):
         self.ran("cpu=1,gres/gpu=4,mem=1G", T0, T0 + hours(1), beta=True)
         self.ran("cpu=1,gres/gpu:a100=1,gres/gpu=1", T0, T0 + hours(2))
         rows = {
-            (u.platform_id, u.gpu_type): u.gpu_hours for u in self.usage(("platform", "gpu_type"))
+            (u.platform_id, u.gpu_type): (u.gpu_hours, u.attempts)
+            for u in self.usage(("platform", "gpu_type"))
         }
-        # Two types in one job: both GPUs count, under the first type Slurm named.
+        # Two types in one job: each type its own GPUs. Untyped GPUs are `unknown`.
         self.assertEqual(
             rows,
-            {(self.alpha.id, "h100"): 2.0, (self.beta.id, None): 4.0, (self.alpha.id, "a100"): 2.0},
+            {
+                (self.alpha.id, "a100"): (3.0, 2),
+                (self.alpha.id, "h100"): (1.0, 1),
+                (self.beta.id, "unknown"): (4.0, 1),
+            },
         )
+        [total] = self.usage()
+        self.assertEqual((total.gpu_hours, total.attempts), (8.0, 3))
+        # The types' rows add up to the total; the mixed job is one attempt in it.
+        by_type = self.usage(("gpu_type",))
+        self.assertEqual(sum(u.gpu_seconds for u in by_type), total.gpu_seconds)
+        self.assertEqual(sum(u.primary_attempts for u in by_type), 3)
         [beta] = self.usage(platform_ids=[self.beta.id])
         self.assertEqual(beta.gpu_hours, 4.0)
-        [a100] = self.usage(gpu_types=["a100"])
-        self.assertEqual(a100.gpu_hours, 2.0)
+        filtered = {
+            kind: self.usage(gpu_types=[kind])[0].gpu_hours for kind in ("a100", "h100", "unknown")
+        }
+        self.assertEqual(filtered, {"a100": 3.0, "h100": 1.0, "unknown": 4.0})
+        self.assertEqual(sum(filtered.values()), total.gpu_hours)
         [nothing] = self.usage(project_ids=[])
         self.assertEqual((nothing.gpu_seconds, nothing.attempts), (0, 0))
+
+    def test_gpus_whose_type_the_record_does_not_tell_are_unknown(self):
+        for tres in (
+            "gres/gpu=4,gres/gpu:h100=1,gres/gpu:a100=1",  # two GPUs untyped
+            "gres/gpu=1,gres/gpu:h100=1,gres/gpu:a100=1",  # typed counts exceed the total
+            "gres/gpu=4,gres/gpu:h100=2",  # one type, two GPUs untyped
+        ):
+            self.ran(tres, T0, T0 + hours(1))
+        rows = {u.gpu_type: u.gpu_hours for u in self.usage(("gpu_type",))}
+        self.assertEqual(rows, {"h100": 3.0, "a100": 1.0, "unknown": 5.0})
+        [total] = self.usage()
+        self.assertEqual((total.gpu_hours, total.attempts), (9.0, 3))
 
     def test_the_inventorys_logical_type_wins_over_slurms_name(self):
         attempt = self.ran("cpu=1,gres/gpu:nvidia_a100=1", T0, T0 + hours(1))
@@ -278,3 +336,60 @@ class GpuUsageTests(_Base):
         self.ran("gres/gpu=1", T0, T0 + hours(2), status="cancelled")
         [total] = self.usage()
         self.assertEqual(total.gpu_hours, 3.0)
+
+    def test_one_snapshot_counts_an_attempt_settled_between_reads_once(self):
+        pending = self.attempt()
+        job = self.job
+        end = datetime.now(UTC) + hours(1)
+        with transaction(self.db, None, "read GPU usage") as cursor:
+            snapshot(cursor)
+            [counted] = gpu_usage(cursor, UsageFilter(T0, end))
+            # The collector settles it between the two reads.
+            self.settle(pending, job, "gres/gpu=1", T0, T0 + hours(1))
+            [left] = uncounted(cursor, UsageFilter(T0, end))
+        self.assertEqual((counted.gpu_seconds, left.pending), (0, 1))
+        [counted] = self.usage(end=end)
+        [left] = self.left_out(end=end)
+        self.assertEqual((counted.gpu_hours, left.pending), (1.0, 0))
+
+    def settled_between_reads(self, pending, job):
+        """Patches the left-out read to settle `pending` first, as the collector may."""
+        real = gpu_usage_module.uncounted
+
+        def settling(*args, **kwargs):
+            if self.conn.execute(
+                "SELECT status FROM execution_attempt_accounting WHERE attempt_id = %s",
+                (pending.id,),
+            ).fetchone() == ("pending",):
+                self.settle(pending, job, "gres/gpu=1", T0, T0 + hours(1))
+            return real(*args, **kwargs)
+
+        return mock.patch.object(gpu_usage_module, "uncounted", settling)
+
+    def test_every_view_counts_an_attempt_settled_mid_request_once(self):
+        service = UsageService(self.db)
+        owner = Principal(self.owner, "browser")
+        end = datetime.now(UTC) + hours(1)
+        # Each read settles a new pending attempt between its two reads; the one
+        # before it was settled by the previous read.
+        for view, expected in (("own", (0.0, 1)), ("project", (1.0, 1))):
+            with self.subTest(view=view):
+                pending = self.attempt()
+                with self.settled_between_reads(pending, self.job):
+                    if view == "own":
+                        figures = service.own_usage(owner, T0, end).own
+                    else:
+                        figures = service.project_usage(owner, self.project, T0, end).total
+                # Left out (not lost) in the snapshot the read began with.
+                self.assertEqual((figures.gpu_seconds / 3600, figures.uncounted.pending), expected)
+
+    def test_own_usage_flags_unsettled_work_in_a_project_one_left(self):
+        self.projects.add_member(self.project, self.other_user, "member")
+        self.attempt(user=self.other_user)  # pending
+        self.projects.remove_member(self.project, self.other_user)
+        usage = UsageService(self.db).own_usage(
+            Principal(self.other_user, "browser"), T0, datetime.now(UTC) + hours(1)
+        )
+        self.assertEqual(usage.projects, [])
+        self.assertEqual((usage.own.gpu_seconds, usage.own.uncounted.pending), (0, 1))
+        self.assertEqual((usage.elsewhere.gpu_seconds, usage.elsewhere.uncounted.pending), (0, 1))

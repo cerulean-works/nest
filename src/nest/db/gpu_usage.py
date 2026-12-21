@@ -4,7 +4,14 @@ GPU-hours from recorded Slurm accounting (#456): the one computation every view 
 An attempt's GPU-hours are its allocated GPUs (`alloc_gpus`, read from the recorded
 `AllocTRES`: `gres/gpu`, or the sum of its typed entries) times the time its Slurm
 allocation ran (`end_time - start_time`), attributed to the execution's owner (a
-User, or a service principal for CI) and its Project. Only attempts with a
+User, or a service principal for CI) and its Project.
+
+**GPU type.** GPUs of one type count under the logical type the inventory mapped
+(`observed_gpu_type`), else the typed GRES Slurm named. An allocation of several
+types is split by each type's count: `gres/gpu:h100=1,gres/gpu:a100=1` for an hour
+is one H100-hour and one A100-hour. GPUs Slurm named no type for, or whose split
+the record does not tell, count under `unknown`, never under another type, so the
+GPU types of a range add up to its total. Only attempts with a
 `recorded` accounting row (migration 0031) that has a start, an end and an
 `AllocTRES` count; attempts that allocated no GPU count nothing.
 
@@ -51,10 +58,12 @@ from psycopg import sql
 __all__ = [
     "GROUPS",
     "MAX_RANGE",
+    "UNKNOWN_GPU_TYPE",
     "GpuUsage",
     "Uncounted",
     "UsageFilter",
     "gpu_usage",
+    "snapshot",
     "uncounted",
 ]
 
@@ -80,19 +89,51 @@ _COLUMNS: dict[str, tuple[LiteralString, ...]] = {
     "month": ("period",),
 }
 
-# Recorded attempts that allocated GPUs and whose allocation overlaps the range.
+UNKNOWN_GPU_TYPE = "unknown"
+"""The GPU type of GPUs Slurm allocated without a type, or whose split between
+several types its record does not tell."""
+
+_TYPED_GPU: LiteralString = "'gres/gpu:([A-Za-z0-9_.-]+)=([0-9]+)'"
+
+# How many GPUs of each type an attempt allocated. One type (or none) that accounts
+# for every GPU: all of them, under the logical type the inventory mapped, else
+# Slurm's. Several types: each its own count, under Slurm's names; GPUs no typed
+# entry accounts for, or all of them when the typed entries add up to more than
+# the total, are `unknown`.
+_PARTS: LiteralString = (
+    "CROSS JOIN LATERAL (SELECT count(DISTINCT m[1]) AS types, "
+    "COALESCE(sum(m[2]::bigint), 0) AS gpus FROM regexp_matches(acc.alloc_tres, "
+    + _TYPED_GPU
+    + ", 'g') AS m) typed "
+    "CROSS JOIN LATERAL (SELECT (typed.types <= 1 AND typed.gpus IN (0, acc.alloc_gpus)) "
+    "AS whole) one "
+    "CROSS JOIN LATERAL ("
+    "SELECT COALESCE(acc.observed_gpu_type, acc.gpu_type, 'unknown') AS gpu_type, "
+    "acc.alloc_gpus::bigint AS gpus WHERE one.whole "
+    "UNION ALL SELECT CASE WHEN typed.types = 1 THEN COALESCE(acc.observed_gpu_type, m[1]) "
+    "ELSE m[1] END, sum(m[2]::bigint) FROM regexp_matches(acc.alloc_tres, "
+    + _TYPED_GPU
+    + ", 'g') AS m WHERE NOT one.whole AND typed.gpus <= acc.alloc_gpus GROUP BY m[1] "
+    "UNION ALL SELECT 'unknown', CASE WHEN typed.gpus > acc.alloc_gpus THEN acc.alloc_gpus "
+    "ELSE acc.alloc_gpus - typed.gpus END WHERE NOT one.whole "
+    "AND typed.gpus <> acc.alloc_gpus) part "
+)
+
+# Recorded attempts that allocated GPUs and whose allocation overlaps the range: one
+# row per GPU type, the first (by type) marked to count the attempt once.
 _COUNTED: LiteralString = (
     "SELECT e.project_id, e.owner_user_id AS user_id, "
     "e.owner_service_principal_id AS service_principal_id, acc.platform_id, "
-    "COALESCE(acc.observed_gpu_type, acc.gpu_type) AS gpu_type, acc.attempt_id, "
-    "acc.alloc_gpus AS gpus, GREATEST(acc.start_time, %(start)s) AS s, "
-    "LEAST(acc.end_time, %(end)s) AS f "
+    "part.gpu_type, acc.attempt_id, part.gpus, "
+    "row_number() OVER (PARTITION BY acc.attempt_id ORDER BY part.gpu_type) = 1 AS is_first, "
+    "GREATEST(acc.start_time, %(start)s) AS s, LEAST(acc.end_time, %(end)s) AS f "
     "FROM execution_attempt_accounting acc "
     "JOIN execution_attempts t ON t.id = acc.attempt_id "
     "JOIN executions e ON e.execution_id = t.execution_id "
-    "WHERE acc.status = 'recorded' AND acc.alloc_tres IS NOT NULL "
+    + _PARTS
+    + "WHERE acc.status = 'recorded' AND acc.alloc_tres IS NOT NULL "
     "AND acc.alloc_gpus > 0 AND acc.start_time IS NOT NULL AND acc.end_time IS NOT NULL "
-    "AND acc.start_time < %(end)s AND acc.end_time > %(start)s"
+    "AND acc.start_time < %(end)s AND acc.end_time > %(start)s AND part.gpus > 0"
 )
 
 # Recorded, but nothing to count from: no start, end or AllocTRES, an end before the
@@ -138,7 +179,9 @@ class UsageFilter:
             (leaves out service principals' executions).
         platform_ids (`Collection[UUID]`, *optional*): Only these Platforms.
         gpu_types (`Collection[str]`, *optional*): Only these GPU types (the logical
-            type the inventory mapped, else the typed GRES Slurm named). Ignored by
+            type the inventory mapped, else the typed GRES Slurm named, else
+            [`db.gpu_usage.UNKNOWN_GPU_TYPE`]); the GPUs of other types an attempt
+            allocated are left out of the figures. Ignored by
             [`db.gpu_usage.uncounted`].
     """
 
@@ -191,9 +234,13 @@ class GpuUsage:
             when no User owns the execution (`user`).
         project_id (`UUID`, *optional*): `project`.
         platform_id (`UUID`, *optional*): `platform`.
-        gpu_type (`str`, *optional*): `gpu_type`; `None` when Slurm named no type.
+        gpu_type (`str`, *optional*): `gpu_type`; [`db.gpu_usage.UNKNOWN_GPU_TYPE`]
+            when Slurm named no type or its record does not tell the split.
         period (`date`, *optional*): First day of the UTC day or month (`day`,
             `month`).
+        primary_attempts (`int`): The attempts counted only under their first GPU
+            type, so that adding them up across `gpu_type` groups counts an attempt
+            with GPUs of several types once.
     """
 
     gpu_seconds: int
@@ -204,6 +251,7 @@ class GpuUsage:
     platform_id: UUID | None = None
     gpu_type: str | None = None
     period: date | None = None
+    primary_attempts: int = 0
 
     @property
     def gpu_hours(self) -> float:
@@ -268,9 +316,7 @@ def gpu_usage(
     columns = _group_columns(group_by, GROUPS)
     where, params = usage_filter._where("acc")
     if usage_filter.gpu_types is not None:
-        where = where + sql.SQL(
-            " AND COALESCE(acc.observed_gpu_type, acc.gpu_type) = ANY(%(gpu_types)s)"
-        )
+        where = where + sql.SQL(" AND part.gpu_type = ANY(%(gpu_types)s)")
         params["gpu_types"] = list(usage_filter.gpu_types)
     unit: LiteralString | None = (
         "day" if "day" in group_by else "month" if "month" in group_by else None
@@ -289,7 +335,9 @@ def gpu_usage(
     query = sql.SQL(
         "WITH counted AS ({counted}{where}), spans AS ({spans}) "
         "SELECT {select}COALESCE(round(sum(gpus * extract(epoch FROM pf - ps))), 0)::bigint "
-        "AS gpu_seconds, count(DISTINCT attempt_id) AS attempts FROM spans WHERE pf > ps "
+        "AS gpu_seconds, count(DISTINCT attempt_id) AS attempts, "
+        "count(DISTINCT attempt_id) FILTER (WHERE is_first) AS primary_attempts "
+        "FROM spans WHERE pf > ps "
         "{group}ORDER BY gpu_seconds DESC{order}"
     ).format(
         counted=sql.SQL(_COUNTED),
@@ -305,6 +353,7 @@ def gpu_usage(
             int(row["gpu_seconds"]),
             int(row["attempts"]),
             **{c: row[c] for c in columns},
+            primary_attempts=int(row["primary_attempts"]),
         )
         for row in rows
     ]
@@ -347,6 +396,16 @@ def uncounted(
         )
         for row in rows
     ]
+
+
+def snapshot(cursor: Any) -> None:
+    """
+    Makes the rest of the caller's transaction read one snapshot (`REPEATABLE READ`,
+    read only), so an attempt the collector settles between two reads is counted
+    exactly once: by [`db.gpu_usage.gpu_usage`] or by [`db.gpu_usage.uncounted`].
+    Call it first in the transaction, before any other statement.
+    """
+    cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
 
 def utc_day(value: date) -> datetime:
