@@ -34,6 +34,8 @@ from fake_hpc import FakeHpc
 from test_call_partition import PARTITION_LIMITS
 from test_controller import controller_at_free_port
 from test_cpu_only_calls import _CpuBase
+from test_registry_admission import OPS
+from test_slurm_allocation import _profiles as _slurm_profile_document
 
 import nest
 from nest import config_file
@@ -68,7 +70,7 @@ from nest.errors import (
     SlurmSubmissionRefusedError,
 )
 from nest.proto import execution_pb2
-from nest.slurm_options import NodeSize
+from nest.slurm_options import NodeSize, SlurmOptions, parse_profiles
 
 # Module-level helpers run remotely, where this test module cannot be imported.
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -993,6 +995,40 @@ class CpuOnlyPlatformTests(_CpuBase):
         workdir.mkdir(exist_ok=True)
         (workdir / "hello.sbatch").write_text(text)
         return str(workdir)
+
+    def test_a_zero_gpu_exclusive_node_reserves_cpus_and_keeps_cpu_and_memory_limits(self):
+        document = _slurm_profile_document()
+        document["profiles"][0]["exclusive_nodes"] = {"dev": {"cpus": 64, "gpus": 0}}
+        self.profile = dataclasses.replace(self.profile, slurm_profiles=parse_profiles(document))
+        self.accounts.allow_slurm_grant(
+            self.project, self.platform_id, "proj", "exclusive", "true", **OPS
+        )
+        _, session_id = self.session(self.member)
+        user = Principal(self.member, "cli", frozenset({"jobs:run"}), session_id)
+        exclusive = SlurmOptions.parse({"sbatch": {"exclusive": True}})
+
+        def admit(limits, **request):
+            admission = self.limited_admission(limits=limits)
+            return admission.admit(
+                user,
+                self.project,
+                SubmissionRequest("execution", slurm=exclusive, **request),
+                execution_id=uuid.uuid4().hex,
+            )
+
+        admit(PARTITION_LIMITS, cpu=2)
+        [reservation] = self.sql("SELECT gpu, cpu FROM execution_reservations")
+        self.assertEqual((reservation["gpu"], reservation["cpu"]), (0, 64))
+        for limits, request in (
+            # Two whole nodes hold 128 CPUs, above the 100 a request may reserve.
+            (dataclasses.replace(PARTITION_LIMITS, cpu_per_request=100), {"cpu": 2, "nodes": 2}),
+            # 2 CPUs × 1 GiB per CPU, above the 1 GiB a node may hold.
+            (dataclasses.replace(PARTITION_LIMITS, memory_per_node_mb=1024), {"cpu": 2}),
+        ):
+            with self.assertRaises(AdmissionRefusedError) as caught:
+                admit(limits, **request)
+            self.assertTrue(caught.exception.reason.startswith("limit_"), caught.exception.reason)
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 1}])
 
     def test_a_distributed_cpu_only_call_holds_no_gpu(self):
         _, session_id = self.session(self.member)
