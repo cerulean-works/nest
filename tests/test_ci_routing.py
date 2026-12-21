@@ -694,10 +694,13 @@ RUN chmod 0440 /etc/sudoers.d/nest-ci && visudo --check --quiet --file /etc/sudo
 # simulated worker as the job's user, then plays SCENARIO.
 GATE_SIM = r"""
 set -u
+# sudo looks up the hostname, which has no address without a network.
+echo "127.0.0.1 $(hostname)" >> /etc/hosts
 install -d -m 0700 /run/nest-ci-gate
 (umask 077; printf '%s\n' "$TOKEN" > /run/nest-ci-gate/token)
 as_runner() { setpriv --reuid=runner --regid=runner --init-groups "$@"; }
-as_runner env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+# Not through the function: $! must be the worker itself.
+setpriv --reuid=runner --regid=runner --init-groups env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     HOME=/home/runner GITHUB_EVENT_NAME="$EVENT" GITHUB_EVENT_PATH=/out/event.json \
     GITHUB_REF="$REF" GITHUB_REPOSITORY="$REPO" GITHUB_REPOSITORY_ID="$REPO_ID" \
     SKIP_HOOK="$SKIP_HOOK" SECOND_GATE="$SECOND_GATE" FORGE="$FORGE" \
