@@ -78,7 +78,7 @@ two in step.
 | --- | --- |
 | `from`, `to` | The range, as on `/api/usage`: dates (midnight UTC) or ISO 8601 times with an offset. `to` is exclusive and defaults to now, `from` to 30 days before `to`; at most 731 days |
 | `group_by` | Any of `user`, `project`, `platform`, `gpu_type`, and one of `day` or `month`, comma-separated. None gives one row, the total |
-| `project_id`, `user_id`, `platform`, `gpu_type` | Filters, repeated or comma-separated (at most 200 each). `platform` takes the Platform's ID or slug |
+| `project_id`, `user_id`, `platform`, `gpu_type` | Filters, repeated or comma-separated (at most 200 each). `platform` takes the Platform's ID or slug. `user_id` matches only people whose own rows the token may read; someone who has left a Project answers as an unknown ID does |
 | `limit` | Rows per page, 1 to 1000 (default 500) |
 | `cursor` | The previous page's `next_cursor`. It holds the query and the range, so send the same query with it |
 
@@ -145,7 +145,9 @@ sort by their keys, and `next_cursor` is `null` on the last page.
 Making, rotating and revoking a token, and granting `admin.usage.read`, are
 recorded in the security audit log (`api_token.create`, `api_token.rotate`,
 `api_token.revoke`), as is an administrator listing tokens (`api_token.list`).
-Each API call is recorded as `api.usage.read` with the token's ID, its owner,
-`via: token` and the query's shape (grouping, range, how many filters, page), and
-whether it read as an administrator or with names. No token value, hash, name,
+Each call a valid token makes is recorded as `api.usage.read` with the token's
+ID, its owner, `via: token` and the query's shape (grouping, range, how many
+filters, page), and whether it read as an administrator or with names. A refused
+call is recorded too, with its reason (`not_found`, `invalid_request`,
+`method_not_allowed`, `rate_limited`, `api_token`) and never the query's text. No token value, hash, name,
 address or figure is written to the audit log or to logs.

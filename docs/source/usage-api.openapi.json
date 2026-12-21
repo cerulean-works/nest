@@ -77,7 +77,7 @@
             "name": "user_id",
             "in": "query",
             "required": false,
-            "description": "Only these Users. Repeated or comma-separated; at most 200.",
+            "description": "Only these Users, among those whose own rows the token may read; someone who has left a Project answers as an unknown ID does. Repeated or comma-separated; at most 200.",
             "style": "form",
             "explode": true,
             "schema": {

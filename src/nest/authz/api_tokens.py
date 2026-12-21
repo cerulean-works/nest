@@ -756,7 +756,11 @@ class ApiTokenService:
                 return None
             if user_id is None:
                 return "service"
-            return "user" if user_id in members else "former"
+            if user_id in members:
+                return "user"
+            # Members who left are seen only together: a filter naming one of them
+            # would single their figures out, so it answers as an unknown id does.
+            return None if query.user_ids is not None else "former"
 
         rows: dict[tuple[str, ...], _Bucket] = {}
 

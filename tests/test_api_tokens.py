@@ -282,9 +282,15 @@ class RefusalTests(unittest.TestCase):
 class OpenApiTests(unittest.TestCase):
     """The published spec and the server cannot drift apart."""
 
-    spec = json.loads(
-        (Path(__file__).parents[1] / "docs/source/usage-api.openapi.json").read_text()
-    )
+    spec: dict[str, Any]
+
+    @classmethod
+    def setUpClass(cls):
+        path = Path(__file__).parents[1] / "docs/source/usage-api.openapi.json"
+        if not path.is_file():
+            # The Controller image runs the suite without docs/; the test shards have it.
+            raise unittest.SkipTest("docs/source is not in this checkout")
+        cls.spec = json.loads(path.read_text())
 
     def test_the_spec_names_exactly_the_parameters_the_server_reads(self):
         operation = self.spec["paths"]["/api/v1/usage"]["get"]

@@ -89,6 +89,8 @@ RATE_LIMIT = 60
 """Usage API calls one token may make per [`auth.api_tokens_api.RATE_WINDOW`]."""
 
 RATE_WINDOW = 60.0
+"""Seconds."""
+
 USAGE_PARAMETERS = frozenset(
     ("from", "to", "group_by", "project_id", "user_id", "platform", "gpu_type", "limit", "cursor")
 )
@@ -98,7 +100,6 @@ describes them."""
 FAILURE_LIMIT = 300
 """Failed token checks answered `401` per peer address per window; past it they are
 answered `429`. A valid token is never charged to it or refused by it."""
-"""Seconds."""
 
 _UNAUTHENTICATED = {"WWW-Authenticate": 'Bearer realm="nest"'}
 
@@ -401,19 +402,24 @@ def token_api(handler: _Handler, method: str, path: str, value: str) -> None:
             return
         handler._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthenticated"}, _UNAUTHENTICATED)
         return
+    # Every call a proven token makes is audited, refusals too; never the raw query.
+    route = "usage" if path.rstrip("/") == USAGE_V1_API_PATH else "other"
     if wait := handler.app.api_token_limiter.acquire(str(token.id)):
+        service.denied(token, "rate_limited", {"route": route, "method": method})
         _rate_limited(handler, wait)
         return
-    if path.rstrip("/") != USAGE_V1_API_PATH:
+    if route != "usage":
         service.denied(token, "api_token", {"route": "other", "method": method})
         handler._json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "reason": "api_token"})
         return
     if method != "GET":
+        service.denied(token, "method_not_allowed", {"route": route, "method": method})
         handler._not_allowed("GET")
         return
     try:
         query = parse_usage_query(urlsplit(handler.path).query)
     except ValueError:
+        service.denied(token, "invalid_request", {"route": route, "method": method})
         handler._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request"})
         return
     try:

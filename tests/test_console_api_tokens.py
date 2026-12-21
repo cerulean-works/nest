@@ -454,6 +454,30 @@ class UsageTests(_TokenBase):
             {("user", str(self.owner)): (8.0, 0), ("former", None): (6.0, 1)},
         )
 
+    def test_a_user_filter_never_singles_out_someone_who_left(self):
+        owner = self.value(self.owner)
+        unknown = str(uuid4())
+        self.assertEqual(
+            self.by_user(self.rows(owner, group_by="user", user_id=str(self.member))),
+            {("user", str(self.member)): (6.0, 1)},
+        )
+        self.projects.remove_member(browser(self.owner), self.project, self.member)
+        self.projects.remove_member(browser(self.owner), self.project, self.admin)
+        for grouping in ({}, {"group_by": "user"}):
+            with self.subTest(**grouping):
+                expected = self.rows(owner, user_id=unknown, **grouping)
+                for left in (self.member, self.admin):
+                    self.assertEqual(self.rows(owner, user_id=str(left), **grouping), expected)
+                self.assertEqual(
+                    self.rows(owner, user_id=[str(self.member), str(self.admin)], **grouping),
+                    expected,
+                )
+        # Unfiltered, they still count together, as in the Project's view.
+        self.assertEqual(
+            self.by_user(self.rows(owner, group_by="user")),
+            {("user", str(self.owner)): (8.0, 0), ("former", None): (6.0, 1)},
+        )
+
     def test_a_lowered_role_narrows_the_per_member_rows_on_the_next_call(self):
         value = self.value(self.admin)
         self.assertEqual(
@@ -564,6 +588,28 @@ class UsageTests(_TokenBase):
         self.assertEqual((status, answer), (403, {"error": "forbidden", "reason": "token_only"}))
         status, _, _ = self.call("POST", USAGE, bearer=value)
         self.assertEqual(status, 405)
+
+    def test_refused_calls_of_a_valid_token_are_audited_without_the_query(self):
+        assert self.http.server is not None
+        self.http.server.api_token_limiter = RateLimiter(limit=3, window=60)
+        created = self.create(self.owner)
+        value = created["value"]
+        self.assertEqual(self.call("POST", USAGE, bearer=value)[0], 405)
+        self.assertEqual(self.read(value, bogus="secret-canary")[0], 400)
+        self.assertEqual(self.call("GET", "/api/v1/other", bearer=value)[0], 403)
+        self.assertEqual(self.read(value)[0], 429)
+        denied = self.sql(
+            "SELECT reason, actor_user_id, resource_id, details FROM security_audit_events "
+            "WHERE event = 'api.usage.read' AND outcome = 'denied' ORDER BY id"
+        )
+        self.assertEqual(
+            [d["reason"] for d in denied],
+            ["method_not_allowed", "invalid_request", "api_token", "rate_limited"],
+        )
+        for d in denied:
+            self.assertEqual((d["actor_user_id"], d["resource_id"]), (self.owner, created["id"]))
+            self.assertEqual(d["details"]["via"], "token")
+        self.assertNotIn("secret-canary", json.dumps(denied, default=str))
 
     def test_each_token_is_rate_limited(self):
         assert self.http.server is not None
