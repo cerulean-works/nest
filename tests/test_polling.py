@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 import random
+from typing import cast
 from unittest import mock
 
 import grpc
@@ -15,7 +16,7 @@ from nest.polling import BACKOFF_CAP, JITTER, MAX_REFUSALS, Pacer, is_rate_limit
 from nest.rpc_guard import TokenBuckets
 
 
-class _Limited(grpc.RpcError, grpc.Call):
+class _Limited(grpc.RpcError):
     def __init__(self, wait: float = 1.0, kind: str | None = "rate_limited"):
         self._wait, self._kind = wait, kind
 
@@ -72,7 +73,7 @@ def test_only_the_rate_limited_kind_is_retried():
 
 
 def test_the_sdk_refusal_wrapper_is_recognised():
-    wrapped = _refusal(_Limited(3.0), grpc.StatusCode.RESOURCE_EXHAUSTED)
+    wrapped = _refusal(cast(grpc.Call, _Limited(3.0)), grpc.StatusCode.RESOURCE_EXHAUSTED)
     assert is_rate_limited(wrapped)
     assert retry_after(wrapped) == 3.0
 
