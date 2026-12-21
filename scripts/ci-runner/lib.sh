@@ -149,7 +149,7 @@ prepare_runner() {
     remove_container "$n"
     root_dir "$RUN_DIR" 0700
     root_dir "$dir" 0700
-    rm -f -- "$dir/env" "$dir/runner-id" "$dir/runner-name" "$dir/verdict"
+    rm -f -- "$dir/env" "$dir/runner-id" "$dir/runner-name" "$dir/verdict" "$dir/accepted"
     # The job check's signal to root (run_runner): the one host file a container
     # gets to write. Root-owned, writable but not readable by others; nobody else on
     # the host can reach it through the root-only directory, and a write only gets
@@ -216,16 +216,23 @@ container_args() {
 # find_worker NAME (root): the host PIDs of the Runner.Worker process, which the
 # runner starts for a job, in container NAME, into `worker`. Found by root from the
 # host's view of the container's processes, not from anything the job says. Returns
-# 0 when found, 1 while there is none (or the container has not started), and 2 when
-# root cannot tell, which run_runner treats as a reason to kill. The container's
+# 0 when found, 1 while there is none (Docker lists no container NAME yet, or reports
+# it not running yet), and 2 when root cannot tell (any failed or unparsable lookup),
+# which run_runner treats as a reason to kill. The container's
 # first process is looked up once (container_pid), then only its PID namespace is
 # searched.
 find_worker() {
     local status=0
     worker=
     if ! [[ ${container_pid:-} =~ ^[1-9][0-9]*$ ]]; then
-        container_pid=$(docker inspect --format '{{.State.Pid}}' "$1" 2>/dev/null) || return 1
-        [[ $container_pid =~ ^[1-9][0-9]*$ ]] || return 1
+        container_pid=$(docker container ls --all --quiet --filter "name=^$1\$") || return 2
+        [ -n "$container_pid" ] || return 1
+        container_pid=$(docker inspect --format '{{.State.Pid}}' "$1") || return 2
+        [[ $container_pid =~ ^[0-9]+$ ]] || return 2
+        if [ "$container_pid" = 0 ]; then
+            container_pid=
+            return 1
+        fi
     fi
     # pgrep finds nothing, rather than failing, in a namespace that is gone.
     readlink "/proc/$container_pid/ns/pid" >/dev/null 2>&1 || return 2
@@ -363,6 +370,7 @@ run_runner() {
                         break
                     fi
                     accepted=yes
+                    : >"$RUN_DIR/$n/accepted"
                     info "runner $n: the job gate accepted the job; its steps start"
                     continue
                 fi
@@ -460,6 +468,8 @@ run_runner() {
     if [ "$finished" = "$pid" ]; then
         kill "$watcher" 2>/dev/null || true
         wait "$watcher" 2>/dev/null || true
+        # A container that ended before root accepted its job is no success.
+        [ -n "$stopping" ] || [ -e "$RUN_DIR/$n/accepted" ] || [ "$status" != 0 ] || status=1
         return "$status"
     fi
     # The job ended and the runner did not leave in time.
@@ -484,7 +494,7 @@ stop_runner() {
     local n=$1 dir id=
     dir=$RUN_DIR/$n
     remove_container "$n"
-    rm -f -- "$dir/env" "$dir/verdict"
+    rm -f -- "$dir/env" "$dir/verdict" "$dir/accepted"
     [ ! -f "$dir/runner-id" ] || id=$(cat "$dir/runner-id")
     rm -f -- "$dir/runner-id" "$dir/runner-name"
     [[ $id =~ ^[0-9]+$ ]] || return 0

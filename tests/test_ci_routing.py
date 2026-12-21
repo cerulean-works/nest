@@ -516,6 +516,13 @@ docker() {
     case $1 in
     run) setsid --wait bash "$WORK/container.sh" ;;
     kill) pkill -KILL -s "$(cat "$WORK/session")" ;;
+    # For the real find_worker (REAL_FIND=yes): Docker lists the container, and
+    # inspecting it fails or answers STUB_INSPECT.
+    container) echo 0123456789ab ;;
+    inspect)
+        [ "${STUB_INSPECT:-fail}" != fail ] || return 1
+        echo "$STUB_INSPECT"
+        ;;
     esac
 }
 find_worker() {
@@ -585,6 +592,9 @@ class HostGateTest(unittest.TestCase):
     container on anything else or at the bound. Nothing here waits on time to
     synchronise: each case runs until run_runner returns."""
 
+    # The step marker of the last run_job: what the simulated runner ran.
+    last_marker = ""
+
     def run_job(
         self,
         container: str,
@@ -594,6 +604,7 @@ class HostGateTest(unittest.TestCase):
         api: str = "",
         delay: str = "",
         compare: str = "",
+        inspect: str = "",
     ) -> tuple[int, str, str, bool]:
         """Returns run_runner's status, the stubs' log, its output, and whether the
         registration file is gone."""
@@ -601,8 +612,11 @@ class HostGateTest(unittest.TestCase):
             tmp = Path(tmp_name)
             run = gate_dir(tmp)
             (tmp / "container.sh").write_text(SESSION + container)
+            real_find = (
+                f'eval "$(. {RUNNER_KIT / "lib.sh"}; declare -f find_worker)"\n' if inspect else ""
+            )
             script = (
-                f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+                f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n{real_find}"
                 f"CONF_DIR={tmp}/conf image_path={tmp}/conf/image RUN_DIR={tmp}/run\n"
                 f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID} CPUS_PER_RUNNER=1 "
                 "MEMORY_GB_PER_RUNNER=1 PIDS_PER_RUNNER=100 REGISTRY_MIRROR= ACCEPT_SECONDS=2 "
@@ -624,6 +638,7 @@ class HostGateTest(unittest.TestCase):
                     "STUB_API": api,
                     "STUB_DELAY": delay,
                     "STUB_COMPARE": compare,
+                    "STUB_INSPECT": inspect,
                 },
                 capture_output=True,
                 text=True,
@@ -633,6 +648,8 @@ class HostGateTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             found = re.search(r"status=(\d+)", result.stdout)
             assert found is not None, result.stdout
+            marker = tmp / "marker"
+            self.last_marker = marker.read_text() if marker.exists() else ""
             return (
                 int(found.group(1)),
                 (tmp / "log").read_text(),
@@ -739,6 +756,22 @@ class HostGateTest(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertIn("the job ended", out)
         self.assertIn("docker kill", log)
+
+    def test_a_failed_lookup_before_the_first_hold_kills_at_once(self) -> None:
+        # The real find_worker, with Docker listing the container but inspect failing
+        # or answering nonsense, before root holds anything. The runner here finishes
+        # setting up after 3 s and runs a step (as with a hook that died before its
+        # gate), then ends with status 0. Root must not wait for it.
+        runner = 'sleep 3\necho step >> "$WORK/marker"\n'
+        for inspect in ("fail", "nonsense", "-1"):
+            with self.subTest(inspect):
+                status, log, out, _ = self.run_job(runner, inspect=inspect)
+                self.assertNotEqual(status, 0, out)
+                self.assertIn("cannot tell whether the job started", out)
+                self.assertIn("docker kill", log)
+                self.assertNotIn("kill -STOP", log)
+                self.assertNotIn("kill -CONT", log)
+                self.assertNotIn("step", self.last_marker, out)
 
     def test_a_tag_named_like_a_branch_is_killed(self) -> None:
         # A push of a tag named dev: GitHub's run reads head_branch "dev", but its
@@ -1111,9 +1144,18 @@ class ContainerGateTest(unittest.TestCase):
         # image's copy of bash), in a container's own PID namespace as on the host.
         script = (
             ". /kit/lib.sh\n"
-            'docker() { [ "${STUB_INSPECT:-ok}" = ok ] && echo $$; }\n'
+            "docker() {\n"
+            "    case $1 in\n"
+            '    container) [ "${STUB_LS:-ok}" = fail ] && return 1; [ "${STUB_LS:-ok}" = none ] || echo id ;;\n'
+            '    inspect) [ "${STUB_INSPECT:-ok}" = fail ] && return 1; echo "${STUB_PID:-$$}" ;;\n'
+            "    esac\n"
+            "}\n"
             "state() { awk '{print $3}' \"/proc/$1/stat\"; }\n"
-            's=0; STUB_INSPECT=no find_worker x || s=$?; echo "no-container=$s"\n'
+            's=0; STUB_LS=none find_worker x || s=$?; echo "no-container=$s"\n'
+            's=0; STUB_PID=0 find_worker x || s=$?; echo "not-running=$s"\n'
+            's=0; STUB_LS=fail find_worker x || s=$?; echo "list-fails=$s"\n'
+            's=0; STUB_INSPECT=fail find_worker x || s=$?; echo "inspect-fails=$s"\n'
+            's=0; STUB_PID=x find_worker x || s=$?; echo "inspect-nonsense=$s"\n'
             's=0; find_worker x || s=$?; echo "none=$s"\n'
             "/usr/local/bin/Runner.Worker -c 'sleep 30; :' & w=$!\n"
             's=0; find_worker x || s=$?; echo "found=$s same=$([ "$worker" = "$w" ] && echo yes)"\n'
@@ -1134,7 +1176,17 @@ class ContainerGateTest(unittest.TestCase):
             timeout=120,
         )  # fmt: skip
         out = result.stdout
-        for expected in ("no-container=1", "none=1", "found=0 same=yes", "held=T", "gone=2"):
+        for expected in (
+            "no-container=1",
+            "not-running=1",
+            "list-fails=2",
+            "inspect-fails=2",
+            "inspect-nonsense=2",
+            "none=1",
+            "found=0 same=yes",
+            "held=T",
+            "gone=2",
+        ):
             self.assertIn(expected, out, result.stderr)
         self.assertRegex(out, r"released=[SR]")
 
