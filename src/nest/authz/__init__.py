@@ -123,6 +123,7 @@ from .service import (
     ProjectService,
     ProviderAuthority,
 )
+from .usage import UsageService
 from .workload import (
     HPC_AUTHORITY_REASON,
     SERVICE_EXECUTION_RPCS,
@@ -221,6 +222,7 @@ __all__ = [
     "TestEmail",
     "TestEmailLimits",
     "UnauthenticatedError",
+    "UsageService",
     "UserActivity",
     "UserDeletion",
     "UserDeletionBlockedError",

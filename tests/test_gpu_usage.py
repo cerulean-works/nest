@@ -1,0 +1,226 @@
+"""GPU-hours from recorded Slurm accounting (#456): `db.gpu_usage`.
+
+Attempts are registered and finished through the real Execution Registry and their
+accounting rows stored through `AccountingQueue.record`, as the collector stores
+them, against a real PostgreSQL (see `postgres_fixture`). The end-to-end path,
+from `sacct` on `FakeHpc` to the Console's answers, is in `test_console_usage.py`.
+"""
+
+import unittest
+from datetime import UTC, date, datetime, timedelta
+
+from test_accounting import CONTROLLER_OWNED, NESTOP
+from test_executions import _Base
+
+from nest.authz.usage import parse_range
+from nest.backends.slurm import SlurmJobAccounting, parse_tres
+from nest.db._transaction import transaction
+from nest.db.accounting import AccountingQueue
+from nest.db.gpu_usage import Uncounted, UsageFilter, gpu_usage, uncounted
+
+T0 = datetime(2026, 3, 1, tzinfo=UTC)
+
+
+def hours(n: float) -> timedelta:
+    return timedelta(hours=n)
+
+
+class RangeParsingTests(unittest.TestCase):
+    NOW = datetime(2026, 3, 31, 12, tzinfo=UTC)
+
+    def test_defaults_to_the_last_30_days(self):
+        self.assertEqual(
+            parse_range(None, None, now=self.NOW), (self.NOW - timedelta(days=30), self.NOW)
+        )
+
+    def test_dates_are_midnight_utc_and_times_keep_their_offset(self):
+        self.assertEqual(
+            parse_range("2026-03-01", "2026-03-02T08:00:00+08:00"),
+            (T0, datetime(2026, 3, 2, tzinfo=UTC)),
+        )
+
+    def test_malformed_empty_and_long_ranges_are_refused(self):
+        for start, end in (
+            ("2026-03-01T00:00:00", None),  # no offset
+            ("March", None),
+            ("2026-03-02", "2026-03-01"),
+            ("2026-03-01", "2026-03-01"),
+            ("2020-01-01", "2026-01-01"),
+        ):
+            with self.subTest(start=start, end=end), self.assertRaises(ValueError):
+                parse_range(start, end, now=self.NOW)
+
+    def test_the_filter_needs_aware_times(self):
+        with self.assertRaises(ValueError):
+            UsageFilter(datetime(2026, 1, 1), datetime(2026, 1, 2))
+
+
+class GpuUsageTests(_Base):
+    def setUp(self):
+        super().setUp()
+        self.queue = AccountingQueue(self.db)
+        self.job = 5000
+
+    def attempt(self, *, user=None, project=None, beta=False, status="succeeded"):
+        execution, _ = self.registry.register(
+            project or self.project, user or self.owner, "execution", {"gpu": 1}
+        )
+        endpoint = self.B1 if beta else self.A1
+        # Beta takes the owner's own HPC identity (Mode B); alpha the Controller's.
+        own = {} if beta else {"authority": CONTROLLER_OWNED, "principal": NESTOP}
+        attempt = self.begin(
+            execution.execution_id, endpoint=endpoint, account="shared" if beta else "proj", **own
+        )
+        self.job += 1
+        self.registry.record_submission(attempt.id, self.job)
+        if status == "running":
+            return attempt
+        self.registry.finish_attempt(attempt.id, status)
+        # Queued as the finishing transaction does for an attempt the Controller may
+        # query (here whatever its authority, so either Platform can be counted).
+        self.conn.execute(
+            "INSERT INTO execution_attempt_accounting (attempt_id, platform_id, slurm_job_id) "
+            "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            (attempt.id, endpoint.platform_id, self.job),
+        )
+        return attempt
+
+    def ran(self, tres: str | None, start: datetime | None, end: datetime | None, **kw):
+        """An attempt Slurm recorded with `tres` allocated from `start` to `end`."""
+        attempt = self.attempt(**kw)
+        parsed = parse_tres(tres)
+        self.assertTrue(
+            self.queue.record(
+                attempt.id,
+                SlurmJobAccounting(
+                    job_id=self.job,
+                    state="COMPLETED",
+                    submit_time=start,
+                    start_time=start,
+                    end_time=end,
+                    alloc_tres=tres,
+                    alloc_cpus=parsed.cpus,
+                    alloc_memory_mb=parsed.memory_mb,
+                    alloc_gpus=parsed.gpus,
+                    gpu_type=parsed.gpu_type,
+                    raw="",
+                ),
+            )
+        )
+        return attempt
+
+    def usage(self, group_by=(), start=T0, end=T0 + timedelta(days=30), **filters):
+        with transaction(self.db, None, "read GPU usage") as cursor:
+            return gpu_usage(cursor, UsageFilter(start, end, **filters), group_by)
+
+    def left_out(self, group_by=(), start=T0, end=T0 + timedelta(days=30), **filters):
+        with transaction(self.db, None, "read GPU usage") as cursor:
+            return uncounted(cursor, UsageFilter(start, end, **filters), group_by)
+
+    def test_gpus_times_allocation_time_attributed_to_owner_and_project(self):
+        # Two typed GPUs for 3 h; 8 GPUs over two nodes (AllocTRES counts the whole
+        # allocation) for 30 min; a CPU-only job counts nothing.
+        self.ran("cpu=8,gres/gpu:a100=2,gres/gpu=2,mem=16G,node=1", T0, T0 + hours(3))
+        self.ran(
+            "cpu=64,gres/gpu=8,mem=128G,node=2",
+            T0 + hours(1),
+            T0 + hours(1.5),
+            user=self.other_user,
+        )
+        self.ran("cpu=4,mem=8G,node=1", T0, T0 + hours(10))
+        [total] = self.usage()
+        self.assertEqual(
+            (total.gpu_seconds, total.attempts, total.gpu_hours), (6 * 3600 + 4 * 3600, 2, 10.0)
+        )
+        by_user = {u.user_id: (u.gpu_hours, u.attempts) for u in self.usage(("user",))}
+        self.assertEqual(by_user, {self.owner: (6.0, 1), self.other_user: (4.0, 1)})
+        [project] = self.usage(("project",))
+        self.assertEqual((project.project_id, project.gpu_hours), (self.project, 10.0))
+
+    def test_typed_gres_and_platform_group_and_filter(self):
+        self.ran("cpu=1,gres/gpu:h100=1,gres/gpu:a100=1,mem=1G", T0, T0 + hours(1))
+        self.ran("cpu=1,gres/gpu=4,mem=1G", T0, T0 + hours(1), beta=True)
+        self.ran("cpu=1,gres/gpu:a100=1,gres/gpu=1", T0, T0 + hours(2))
+        rows = {
+            (u.platform_id, u.gpu_type): u.gpu_hours for u in self.usage(("platform", "gpu_type"))
+        }
+        # Two types in one job: both GPUs count, under the first type Slurm named.
+        self.assertEqual(
+            rows,
+            {(self.alpha.id, "h100"): 2.0, (self.beta.id, None): 4.0, (self.alpha.id, "a100"): 2.0},
+        )
+        [beta] = self.usage(platform_ids=[self.beta.id])
+        self.assertEqual(beta.gpu_hours, 4.0)
+        [a100] = self.usage(gpu_types=["a100"])
+        self.assertEqual(a100.gpu_hours, 2.0)
+        [nothing] = self.usage(project_ids=[])
+        self.assertEqual((nothing.gpu_seconds, nothing.attempts), (0, 0))
+
+    def test_the_inventorys_logical_type_wins_over_slurms_name(self):
+        attempt = self.ran("cpu=1,gres/gpu:nvidia_a100=1", T0, T0 + hours(1))
+        self.conn.execute(
+            "UPDATE execution_attempt_accounting SET observed_gpu_type = 'a100', "
+            "observed_inventory_version = 1 WHERE attempt_id = %s",
+            (attempt.id,),
+        )
+        [row] = self.usage(("gpu_type",))
+        self.assertEqual(row.gpu_type, "a100")
+
+    def test_each_allocation_is_clipped_to_the_range(self):
+        # 2 GPUs from 23:00 to 01:00 across the end of March 1st.
+        self.ran("gres/gpu=2", T0 + hours(23), T0 + hours(25))
+        day = timedelta(days=1)
+        [first] = self.usage(start=T0, end=T0 + day)
+        [second] = self.usage(start=T0 + day, end=T0 + 2 * day)
+        self.assertEqual((first.gpu_hours, second.gpu_hours), (2.0, 2.0))
+        # Both ranges count the attempt: it ran in each.
+        self.assertEqual((first.attempts, second.attempts), (1, 1))
+        [before] = self.usage(start=T0 - day, end=T0)
+        self.assertEqual(before.gpu_seconds, 0)
+        [whole] = self.usage(start=T0, end=T0 + 2 * day)
+        self.assertEqual(whole.gpu_hours, 4.0)
+
+    def test_days_and_months_are_utc_periods_that_add_up(self):
+        self.ran("gres/gpu=1", T0 - hours(2), T0 + hours(30))
+        days = {u.period: u.gpu_hours for u in self.usage(("day",), start=T0 - hours(1))}
+        self.assertEqual(
+            days, {date(2026, 2, 28): 1.0, date(2026, 3, 1): 24.0, date(2026, 3, 2): 6.0}
+        )
+        months = {u.period: u.gpu_hours for u in self.usage(("month",), start=T0 - hours(1))}
+        self.assertEqual(months, {date(2026, 2, 1): 1.0, date(2026, 3, 1): 30.0})
+        with self.assertRaises(ValueError):
+            self.usage(("day", "month"))
+        with self.assertRaises(ValueError):
+            self.usage(("account",))
+
+    def test_running_pending_unavailable_and_incomplete_are_left_out_and_counted(self):
+        self.ran("gres/gpu=1", T0, T0 + hours(1))
+        self.attempt(status="running")
+        self.attempt()  # pending
+        gone = self.attempt()
+        self.conn.execute(
+            "UPDATE execution_attempt_accounting SET status = 'unavailable', settled_at = now() "
+            "WHERE attempt_id = %s",
+            (gone.id,),
+        )
+        self.ran("gres/gpu=4", T0, None)  # recorded, but no end
+        self.ran(None, T0, T0 + hours(1))  # recorded, but no AllocTRES
+        [total] = self.usage(start=T0, end=datetime.now(UTC) + hours(1))
+        self.assertEqual(total.gpu_hours, 1.0)
+        [left] = self.left_out(start=T0, end=datetime.now(UTC) + hours(1))
+        self.assertEqual(left, Uncounted(running=1, pending=1, unavailable=1, incomplete=2))
+        self.assertEqual(left.total, 5)
+        # The settled ones count by when they became final: none before the range.
+        [before] = self.left_out(start=T0 - timedelta(days=30), end=T0)
+        self.assertEqual((before.pending, before.unavailable, before.incomplete), (0, 0, 0))
+        [mine] = self.left_out(("user",), start=T0, end=datetime.now(UTC) + hours(1))
+        self.assertEqual(mine.user_id, self.owner)
+        self.assertEqual(self.left_out(("user",), user_ids=[self.other_user]), [])
+        with self.assertRaises(ValueError):
+            self.left_out(("gpu_type",))
+
+    def test_a_failed_or_cancelled_attempt_still_used_its_gpus(self):
+        self.ran("gres/gpu=1", T0, T0 + hours(1), status="failed")
+        self.ran("gres/gpu=1", T0, T0 + hours(2), status="cancelled")
+        [total] = self.usage()
+        self.assertEqual(total.gpu_hours, 3.0)

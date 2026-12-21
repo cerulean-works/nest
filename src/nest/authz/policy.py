@@ -63,6 +63,10 @@ class Action(StrEnum):
     """See the Project's usage limits, the Platform ceilings and its current use (F02c)."""
     LIMITS_UPDATE = "project.limits.update"
     """Set or clear the Project's own usage limits, up to the Platform ceilings (F02c)."""
+    USAGE_READ = "project.usage.read"
+    """See the Project's GPU-hours in total, and one's own (#456)."""
+    USAGE_MEMBERS_READ = "project.usage.members.read"
+    """See each member's GPU-hours in the Project and export them (browser only; #456)."""
     CI_ACCESS_MANAGE = "project.ci_access.manage"
     """See, request, withdraw and revoke the Project's CI access (G02e). A request
     grants nothing: only a platform administrator's approval does."""
@@ -76,6 +80,7 @@ READ_ACTIONS = frozenset(
         Action.ARTIFACT_READ,
         Action.PLATFORM_READ,
         Action.LIMITS_READ,
+        Action.USAGE_READ,
     }
 )
 """Actions every role, including `viewer`, may take."""
@@ -93,6 +98,7 @@ CLI_ACTION_SCOPES: dict[Action, frozenset[str]] = {
     Action.ARTIFACT_READ_SENSITIVE: frozenset({"jobs:run"}),
     Action.PLATFORM_READ: frozenset({"projects:read", "jobs:run"}),
     Action.LIMITS_READ: frozenset({"projects:read", "jobs:run"}),
+    Action.USAGE_READ: frozenset({"projects:read", "jobs:run"}),
 }
 """Which CLI scopes allow each action; a CLI session needs any one of them. An
 action missing here, such as every change to a Project or its members, needs a
@@ -214,6 +220,8 @@ def decide(
     | Choose the default among eligible Platforms | yes | yes | no | no |
     | See the Project's usage limits and current use | yes | yes | yes | yes |
     | Set or clear the Project's usage limits | yes | yes | no | no |
+    | See the Project's GPU-hours and one's own | yes | yes | yes | yes |
+    | See and export each member's GPU-hours (browser only) | yes | yes | no | no |
     | See, request, withdraw and revoke CI access (browser only) | yes | yes | no | no |
     | Invite or add `admin`, `member`, `viewer` | yes | yes | no | no |
     | List, resend, revoke invitations and Invite Links | yes | yes | no | no |
@@ -257,6 +265,7 @@ def decide(
         Action.INVITATION_MANAGE,
         Action.PLATFORM_DEFAULT_SET,
         Action.LIMITS_UPDATE,
+        Action.USAGE_MEMBERS_READ,
         Action.CI_ACCESS_MANAGE,
     ):
         return ALLOW if role in managers else _deny("role")

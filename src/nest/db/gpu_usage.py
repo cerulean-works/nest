@@ -1,0 +1,340 @@
+"""
+GPU-hours from recorded Slurm accounting (#456): the one computation every view uses.
+
+An attempt's GPU-hours are its allocated GPUs (`alloc_gpus`, read from the recorded
+`AllocTRES`: `gres/gpu`, or the sum of its typed entries) times the time its Slurm
+allocation ran (`end_time - start_time`), attributed to the execution's owner (a
+User, or a service principal for CI) and its Project. Only attempts with a
+`recorded` accounting row (migration 0031) that has a start, an end and an
+`AllocTRES` count; attempts that allocated no GPU count nothing.
+
+**Time range.** Each attempt's allocation is clipped to the range `[start, end)`:
+an attempt that ran from 23:00 to 01:00 adds one hour to a range ending at
+midnight and one to the range that starts there. Grouping by `day` or `month`
+clips the same way to each UTC calendar period, so the periods of a range add up
+to the range's total. An attempt counts once in `attempts` for every group it
+adds time to.
+
+**What is not counted** ([`db.gpu_usage.uncounted`]), so a total is never
+silently understated:
+
+- `running`: attempts still submitted or running, without an accounting row yet
+  (created before the range's end);
+- `pending`: final attempts whose accounting the collector has not settled yet;
+- `unavailable`: final attempts Slurm never gave a final record for;
+- `incomplete`: recorded rows without a start, an end or an `AllocTRES`.
+
+The last three are counted by when the attempt was queued for accounting (when it
+became final), inside the range. They may include attempts that used no GPU:
+until Slurm reports the allocation, nothing says. Attempts that ended before
+migration 0031, and attempts the Controller may not query with its own
+credentials (a user-owned HPC identity), have no accounting row and appear
+nowhere: Nest counts only the jobs it submitted and may account for.
+
+The functions take the caller's cursor: who may see which figures is decided by
+[`authz.UsageService`], not here. They read only; nothing is stored.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from typing import Any, LiteralString
+from uuid import UUID
+
+from psycopg import sql
+
+__all__ = [
+    "GROUPS",
+    "MAX_RANGE",
+    "GpuUsage",
+    "Uncounted",
+    "UsageFilter",
+    "gpu_usage",
+    "uncounted",
+]
+
+GROUPS = ("user", "project", "platform", "gpu_type", "day", "month")
+"""What [`db.gpu_usage.gpu_usage`] can group by, in any combination (at most one
+of `day` and `month`)."""
+
+UNCOUNTED_GROUPS = ("user", "project", "platform")
+"""What [`db.gpu_usage.uncounted`] can group by: an attempt not yet recorded has
+no allocated GPU type and no allocation to clip."""
+
+MAX_RANGE = timedelta(days=731)
+"""The longest range a query may name."""
+
+_STEPS: dict[str, LiteralString] = {"day": "interval '1 day'", "month": "interval '1 month'"}
+
+_COLUMNS: dict[str, tuple[LiteralString, ...]] = {
+    "user": ("user_id", "service_principal_id"),
+    "project": ("project_id",),
+    "platform": ("platform_id",),
+    "gpu_type": ("gpu_type",),
+    "day": ("period",),
+    "month": ("period",),
+}
+
+# Recorded attempts that allocated GPUs and whose allocation overlaps the range.
+_COUNTED: LiteralString = (
+    "SELECT e.project_id, e.owner_user_id AS user_id, "
+    "e.owner_service_principal_id AS service_principal_id, acc.platform_id, "
+    "COALESCE(acc.observed_gpu_type, acc.gpu_type) AS gpu_type, acc.attempt_id, "
+    "acc.alloc_gpus AS gpus, GREATEST(acc.start_time, %(start)s) AS s, "
+    "LEAST(acc.end_time, %(end)s) AS f "
+    "FROM execution_attempt_accounting acc "
+    "JOIN execution_attempts t ON t.id = acc.attempt_id "
+    "JOIN executions e ON e.execution_id = t.execution_id "
+    "WHERE acc.status = 'recorded' AND acc.alloc_tres IS NOT NULL "
+    "AND acc.alloc_gpus > 0 AND acc.start_time IS NOT NULL AND acc.end_time IS NOT NULL "
+    "AND acc.start_time < %(end)s AND acc.end_time > %(start)s"
+)
+
+_UNCOUNTED: LiteralString = (
+    "SELECT e.project_id, e.owner_user_id AS user_id, "
+    "e.owner_service_principal_id AS service_principal_id, t.platform_id, "
+    "CASE WHEN acc.attempt_id IS NULL THEN 'running' "
+    "WHEN acc.status IN ('pending', 'unavailable') THEN acc.status "
+    "ELSE 'incomplete' END AS kind "
+    "FROM execution_attempts t "
+    "JOIN executions e ON e.execution_id = t.execution_id "
+    "LEFT JOIN execution_attempt_accounting acc ON acc.attempt_id = t.id "
+    "WHERE ((acc.attempt_id IS NULL AND t.status IN ('submitted', 'running') "
+    "AND t.created_at < %(end)s) "
+    "OR (acc.enqueued_at >= %(start)s AND acc.enqueued_at < %(end)s "
+    "AND (acc.status IN ('pending', 'unavailable') OR (acc.status = 'recorded' "
+    "AND (acc.alloc_tres IS NULL OR acc.start_time IS NULL OR acc.end_time IS NULL)))))"
+)
+
+
+@dataclass(frozen=True)
+class UsageFilter:
+    """
+    Which attempts a query covers. `None` leaves a dimension unfiltered; an empty
+    collection matches nothing.
+
+    Attributes:
+        start (`datetime`): Start of the range, inclusive; timezone-aware.
+        end (`datetime`): End of the range, exclusive; after `start`, at most
+            [`db.gpu_usage.MAX_RANGE`] later.
+        project_ids (`Collection[UUID]`, *optional*): Only these Projects.
+        user_ids (`Collection[UUID]`, *optional*): Only executions these Users own
+            (leaves out service principals' executions).
+        platform_ids (`Collection[UUID]`, *optional*): Only these Platforms.
+        gpu_types (`Collection[str]`, *optional*): Only these GPU types (the logical
+            type the inventory mapped, else the typed GRES Slurm named). Ignored by
+            [`db.gpu_usage.uncounted`].
+    """
+
+    start: datetime
+    end: datetime
+    project_ids: Collection[UUID] | None = None
+    user_ids: Collection[UUID] | None = None
+    platform_ids: Collection[UUID] | None = None
+    gpu_types: Collection[str] | None = None
+
+    def __post_init__(self):
+        if self.start.tzinfo is None or self.end.tzinfo is None:
+            raise ValueError("the range needs timezone-aware times")
+        if self.end <= self.start:
+            raise ValueError("the range must end after it starts")
+        if self.end - self.start > MAX_RANGE:
+            raise ValueError(f"the range must be at most {MAX_RANGE.days} days")
+
+    def _where(self, prefix: LiteralString) -> tuple[sql.Composable, dict[str, object]]:
+        """The filter's conditions on the query's columns, and their parameters."""
+        conditions: list[sql.Composable] = []
+        params: dict[str, object] = {"start": self.start, "end": self.end}
+        for name, column, values in (
+            ("project_ids", "e.project_id", self.project_ids),
+            ("user_ids", "e.owner_user_id", self.user_ids),
+            ("platform_ids", prefix + ".platform_id", self.platform_ids),
+        ):
+            if values is not None:
+                conditions.append(
+                    sql.SQL(" AND {} = ANY({})").format(_column(column), sql.Placeholder(name))
+                )
+                params[name] = list(values)
+        return sql.Composed(conditions), params
+
+
+def _column(dotted: str) -> sql.Composable:
+    return sql.Identifier(*dotted.split("."))
+
+
+@dataclass(frozen=True)
+class GpuUsage:
+    """
+    One group's GPU usage. Only the attributes of the query's `group_by` are set.
+
+    Attributes:
+        gpu_seconds (`int`): GPU-seconds, rounded to the second.
+        attempts (`int`): Attempts that added time to the group.
+        user_id (`UUID`, *optional*): The owning User (`user`).
+        service_principal_id (`UUID`, *optional*): The owning service principal,
+            when no User owns the execution (`user`).
+        project_id (`UUID`, *optional*): `project`.
+        platform_id (`UUID`, *optional*): `platform`.
+        gpu_type (`str`, *optional*): `gpu_type`; `None` when Slurm named no type.
+        period (`date`, *optional*): First day of the UTC day or month (`day`,
+            `month`).
+    """
+
+    gpu_seconds: int
+    attempts: int
+    user_id: UUID | None = None
+    service_principal_id: UUID | None = None
+    project_id: UUID | None = None
+    platform_id: UUID | None = None
+    gpu_type: str | None = None
+    period: date | None = None
+
+    @property
+    def gpu_hours(self) -> float:
+        """GPU-hours."""
+        return self.gpu_seconds / 3600
+
+
+@dataclass(frozen=True)
+class Uncounted:
+    """
+    How many attempts one group's GPU-hours leave out, and why (see the module
+    documentation). Only the attributes of the query's `group_by` are set.
+    """
+
+    running: int = 0
+    pending: int = 0
+    unavailable: int = 0
+    incomplete: int = 0
+    user_id: UUID | None = None
+    service_principal_id: UUID | None = None
+    project_id: UUID | None = None
+    platform_id: UUID | None = None
+
+    @property
+    def total(self) -> int:
+        """Every attempt left out."""
+        return self.running + self.pending + self.unavailable + self.incomplete
+
+
+def _group_columns(group_by: Sequence[str], allowed: Sequence[str]) -> list[LiteralString]:
+    unknown = [g for g in group_by if g not in allowed]
+    if unknown:
+        raise ValueError(f"cannot group by {', '.join(unknown)}; use {', '.join(allowed)}")
+    if "day" in group_by and "month" in group_by:
+        raise ValueError("group by day or by month, not both")
+    columns: list[LiteralString] = []
+    for group in group_by:
+        for column in _COLUMNS[group]:
+            if column not in columns:
+                columns.append(column)
+    return columns
+
+
+def _utc(cursor: Any) -> None:
+    """Calendar periods are UTC days and months, whatever the session's time zone."""
+    cursor.execute("SELECT set_config('TimeZone', 'UTC', true)")
+
+
+def gpu_usage(
+    cursor: Any, usage_filter: UsageFilter, group_by: Sequence[str] = ()
+) -> list[GpuUsage]:
+    """
+    GPU-hours of the filtered attempts, grouped by any of [`db.gpu_usage.GROUPS`].
+
+    Without `group_by` the answer is one row, the total (zero when nothing ran).
+    Grouped, a group that used no GPU time has no row. Rows come most GPU-seconds
+    first.
+
+    Raises:
+        `ValueError`: If `group_by` names an unknown group, or both `day` and `month`.
+    """
+    columns = _group_columns(group_by, GROUPS)
+    where, params = usage_filter._where("acc")
+    if usage_filter.gpu_types is not None:
+        where = where + sql.SQL(
+            " AND COALESCE(acc.observed_gpu_type, acc.gpu_type) = ANY(%(gpu_types)s)"
+        )
+        params["gpu_types"] = list(usage_filter.gpu_types)
+    unit: LiteralString | None = (
+        "day" if "day" in group_by else "month" if "month" in group_by else None
+    )
+    if unit is None:
+        spans = sql.SQL("SELECT c.*, NULL::date AS period, c.s AS ps, c.f AS pf FROM counted c")
+    else:
+        _utc(cursor)
+        spans = sql.SQL(
+            "SELECT c.*, p.period::date AS period, GREATEST(c.s, p.period) AS ps, "
+            "LEAST(c.f, p.period + {step}) AS pf FROM counted c "
+            "CROSS JOIN LATERAL generate_series(date_trunc({unit}, c.s), c.f, {step}) "
+            "AS p(period)"
+        ).format(unit=sql.Literal(unit), step=sql.SQL(_STEPS[unit]))
+    keys = sql.SQL(", ").join(sql.Identifier(c) for c in columns)
+    query = sql.SQL(
+        "WITH counted AS ({counted}{where}), spans AS ({spans}) "
+        "SELECT {select}COALESCE(round(sum(gpus * extract(epoch FROM pf - ps))), 0)::bigint "
+        "AS gpu_seconds, count(DISTINCT attempt_id) AS attempts FROM spans WHERE pf > ps "
+        "{group}ORDER BY gpu_seconds DESC{order}"
+    ).format(
+        counted=sql.SQL(_COUNTED),
+        where=where,
+        spans=spans,
+        select=keys + sql.SQL(", ") if columns else sql.SQL(""),
+        group=sql.SQL("GROUP BY {} ").format(keys) if columns else sql.SQL(""),
+        order=sql.SQL(", ") + keys if columns else sql.SQL(""),
+    )
+    rows = cursor.execute(query, params).fetchall()
+    return [
+        GpuUsage(
+            int(row["gpu_seconds"]),
+            int(row["attempts"]),
+            **{c: row[c] for c in columns},
+        )
+        for row in rows
+    ]
+
+
+def uncounted(
+    cursor: Any, usage_filter: UsageFilter, group_by: Sequence[str] = ()
+) -> list[Uncounted]:
+    """
+    How many of the filtered attempts [`db.gpu_usage.gpu_usage`] cannot count yet,
+    grouped by any of `user`, `project` and `platform`. Without `group_by` the
+    answer is one row; grouped, only groups with something left out have one.
+
+    Raises:
+        `ValueError`: If `group_by` names another group.
+    """
+    columns = _group_columns(group_by, UNCOUNTED_GROUPS)
+    where, params = usage_filter._where("t")
+    keys = sql.SQL(", ").join(sql.Identifier(c) for c in columns)
+    query = sql.SQL(
+        "SELECT {select}count(*) FILTER (WHERE kind = 'running') AS running, "
+        "count(*) FILTER (WHERE kind = 'pending') AS pending, "
+        "count(*) FILTER (WHERE kind = 'unavailable') AS unavailable, "
+        "count(*) FILTER (WHERE kind = 'incomplete') AS incomplete "
+        "FROM ({uncounted}{where}) x {group}"
+    ).format(
+        select=keys + sql.SQL(", ") if columns else sql.SQL(""),
+        uncounted=sql.SQL(_UNCOUNTED),
+        where=where,
+        group=sql.SQL("GROUP BY {} ORDER BY {}").format(keys, keys) if columns else sql.SQL(""),
+    )
+    rows = cursor.execute(query, params).fetchall()
+    return [
+        Uncounted(
+            int(row["running"]),
+            int(row["pending"]),
+            int(row["unavailable"]),
+            int(row["incomplete"]),
+            **{c: row[c] for c in columns},
+        )
+        for row in rows
+    ]
+
+
+def utc_day(value: date) -> datetime:
+    """Midnight UTC at the start of `value`."""
+    return datetime(value.year, value.month, value.day, tzinfo=UTC)
