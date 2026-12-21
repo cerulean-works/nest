@@ -1256,7 +1256,9 @@ def test_polling_gives_up_after_bounded_rate_limit_refusals(fast_polls, monkeypa
     progress.close()
 
 
-def test_catch_up_skips_while_a_poll_is_in_flight(fast_polls):
+def test_catch_up_waits_for_a_poll_in_flight_and_sends_no_second_request_if_it_is_refused(
+    fast_polls,
+):
     """The poller is inside GetExecution (it may yet be refused): no second request."""
     entered, release = threading.Event(), threading.Event()
     count = [0]
@@ -1272,12 +1274,49 @@ def test_catch_up_skips_while_a_poll_is_in_flight(fast_polls):
     progress.accepted(EXECUTION_ID, poll=poll)
     progress.observe(recorded("PREPARING", BUILDING, "environment_build"))
     assert entered.wait(5)
-    progress.catch_up()  # while the first RPC is outstanding
-    assert count[0] == 1
+    catching = threading.Thread(target=progress.catch_up)  # while the first RPC is outstanding
+    catching.start()
     release.set()
+    catching.join(5)
+    assert not catching.is_alive()
+    assert count[0] == 1
     progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
     progress.close()
     assert count[0] == 1
+
+
+def test_catch_up_polls_again_once_the_poll_in_flight_was_answered_too_early(fast_polls):
+    """#470: that poll saw the call before the worker returned, so only a catch-up sees the end."""
+    entered, release = threading.Event(), threading.Event()
+    answers = [recorded("PREPARING", BUILDING, "environment_build"), None]
+    final = recorded("SUCCEEDED", BUILT, job=41)
+    final.terminal = True
+    seen = []
+
+    def poll():
+        seen.append(threading.current_thread().name)
+        if len(seen) == 1:
+            entered.set()
+            release.wait(5)
+            return answers[0]
+        return final
+
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=poll)
+    assert entered.wait(5)
+    catching = threading.Thread(target=progress.catch_up)
+    catching.start()
+    release.set()
+    catching.join(5)
+    assert not catching.is_alive()
+    progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
+    progress.close()
+    assert lines(stream)[1:4] == [
+        f"nest: {BUILD_LINE}",
+        "nest: Environment built in 30s",
+        "nest: Ran on Slurm (job 41)",
+    ]
 
 
 def test_catch_up_rechecks_the_backoff_after_waiting_for_its_poll_slot(fast_polls, monkeypatch):

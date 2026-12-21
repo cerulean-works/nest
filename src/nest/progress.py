@@ -469,6 +469,21 @@ class Progress:
             self._not_before = max(self._not_before, time.monotonic() + pause)
         return pause
 
+    def _settled(self, *, take: bool) -> float | None:
+        """
+        `_dispatch` for a catch-up, which waits out a poll in flight instead of
+        giving up: that poll may have been answered before the worker returned,
+        and skipping then would drop the phases it missed. Bounded by one poll's
+        own timeout; a `rate_limited` backoff or an end of polling still returns.
+        """
+        deadline = time.monotonic() + POLL_TIMEOUT
+        while True:
+            held = self._dispatch(catch_up=True, take=take)
+            if held is None or held == 0.0 or self._not_before > time.monotonic():
+                return held
+            if time.monotonic() >= deadline or self._stop.wait(min(held, FRAME)):
+                return held
+
     def catch_up(self) -> None:
         """
         The worker ran and returned (the function's exception, or a result that
@@ -481,7 +496,7 @@ class Progress:
         """
         if not self.enabled or self._poller is None:
             return
-        if self._dispatch(catch_up=True, take=False) is not None:
+        if self._settled(take=False) is not None:
             return
         # Called while the call's own error propagates: nothing here may replace it.
         try:
@@ -490,7 +505,7 @@ class Progress:
             # The wait for the poll slot may have outlasted a poll that was refused
             # (or started) meanwhile: decide again, taking the in-flight mark, at
             # dispatch.
-            if self._dispatch(catch_up=True) is not None:
+            if self._settled(take=True) is not None:
                 return
             try:
                 status = self._poller()
