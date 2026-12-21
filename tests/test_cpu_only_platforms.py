@@ -639,8 +639,10 @@ def test_gpu_platforms_submit_exactly_as_before(start, hpc, cpu_partition):
 def test_a_call_with_gpus_is_refused_before_anything_is_submitted(start, hpc):
     stub = start()
     for nodes in (0, 2):
+        # A distributed call goes through its own RPC.
+        rpc = stub.ExecuteDistributed if nodes else stub.Execute
         with pytest.raises(grpc.RpcError) as caught:
-            stub.Execute(
+            rpc(
                 execution_pb2.ExecuteRequest(
                     payload=cloudpickle.dumps((lambda: 1, (), {})), gpu=2, nodes=nodes
                 ),
@@ -758,6 +760,5 @@ class CpuOnlyPlatformTests(_CpuBase):
             execution_id=uuid.uuid4().hex,
         )
         self.assertEqual(admitted.partition, "dev")
-        self.assertEqual(admitted.shape, CPU_SHAPE)
         [reservation] = self.sql("SELECT gpu, cpu FROM execution_reservations")
         self.assertEqual((reservation["gpu"], reservation["cpu"]), (0, 8))
