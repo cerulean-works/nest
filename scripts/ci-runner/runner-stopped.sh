@@ -7,6 +7,7 @@ set -euo pipefail
 . /opt/nest-ci-runner/bin/lib.sh
 
 n=${1:-}
-check_instance "$n"
 load_config
+# Also for a runner no longer configured: its container still goes.
+valid_instance "$n"
 stop_runner "$n"

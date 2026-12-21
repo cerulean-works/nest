@@ -6,8 +6,11 @@ import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -264,33 +267,75 @@ class WorkflowRoutingTest(unittest.TestCase):
                 self.assertEqual(name(bad).returncode, 2)
 
 
-def run_hook(
-    payload: dict | str | None, repository: str | None = REPOSITORY, **env: str
-) -> subprocess.CompletedProcess:
-    """Runs job-started.sh as a runner container would: from the host's read-only
-    directory, next to the `repository` file setup-runners.sh writes."""
-    with tempfile.TemporaryDirectory() as tmp:
-        hook = Path(tmp) / "job-started.sh"
-        shutil.copy(RUNNER_KIT / "container" / "job-started.sh", hook)
-        if repository is not None:
-            (Path(tmp) / "repository").write_text(repository + "\n")
-        variables = {"PATH": os.environ["PATH"]}
-        if payload is not None:
-            path = Path(tmp) / "event.json"
-            path.write_text(payload if isinstance(payload, str) else json.dumps(payload))
-            variables["GITHUB_EVENT_PATH"] = str(path)
-        variables.update(env)
-        return subprocess.run(
-            ["bash", str(hook)], env=variables, capture_output=True, text=True, check=False
-        )
+REPOSITORY_ID = 1417295245
+KIT_CONTAINER = RUNNER_KIT / "container"
 
 
-def pull_request(head: str | None, fork: bool | None) -> dict:
-    repo = None if head is None else {"full_name": head, "fork": fork}
-    return {
-        "pull_request": {"head": {"repo": repo}, "base": {"repo": {"full_name": REPOSITORY}}},
-        "repository": {"full_name": REPOSITORY},
+def payload_for(event: str, ref: str, **extra) -> dict:
+    """A payload as GitHub sends it for this repository."""
+    base: dict = {"repository": {"id": REPOSITORY_ID, "full_name": REPOSITORY}}
+    if event in ("push", "workflow_dispatch"):
+        base["ref"] = ref
+    return base | extra
+
+
+def pull_request(
+    head: str | None, fork: bool | None, head_id: int = REPOSITORY_ID, base_id: int = REPOSITORY_ID
+) -> dict:
+    repo = None if head is None else {"id": head_id, "full_name": head, "fork": fork}
+    return payload_for(
+        "pull_request",
+        "refs/pull/7/merge",
+        pull_request={
+            "head": {"repo": repo},
+            "base": {"repo": {"id": base_id, "full_name": REPOSITORY}},
+        },
+    )
+
+
+def hook_kit(tmp: Path, repository: str | None = f"{REPOSITORY}\n{REPOSITORY_ID}\n") -> Path:
+    """The job check as a runner container has it: in a read-only directory with the
+    `repository` file, and the FIFO to root next to that directory."""
+    kit = tmp / "nest-ci"
+    kit.mkdir()
+    shutil.copy(KIT_CONTAINER / "job-started.sh", kit / "job-started.sh")
+    if repository is not None:
+        (kit / "repository").write_text(repository)
+    (tmp / "nest-ci-verdict").touch()
+    return kit / "job-started.sh"
+
+
+def hook_env(tmp: Path, payload: dict | str | None, env: dict[str, str]) -> dict[str, str]:
+    variables = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_REPOSITORY": REPOSITORY,
+        "GITHUB_REPOSITORY_ID": str(REPOSITORY_ID),
     }
+    if payload is not None:
+        path = tmp / "event.json"
+        path.write_text(payload if isinstance(payload, str) else json.dumps(payload))
+        variables["GITHUB_EVENT_PATH"] = str(path)
+    return variables | env
+
+
+def run_hook(
+    payload: dict | str | None,
+    repository: str | None = f"{REPOSITORY}\n{REPOSITORY_ID}\n",
+    **env: str,
+) -> tuple[subprocess.CompletedProcess, str]:
+    """Runs job-started.sh as the runner would; returns its result and what it sent
+    root through the FIFO."""
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        hook = hook_kit(tmp, repository)
+        result = subprocess.run(
+            ["bash", str(hook)],
+            env=hook_env(tmp, payload, env),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result, (tmp / "nest-ci-verdict").read_text()
 
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
@@ -300,10 +345,14 @@ class JobStartedHookTest(unittest.TestCase):
     request runs its merge commit's workflows, so a fork can rewrite them to ask for
     the pool's labels; this check, not the route job, is what refuses it."""
 
-    def accepted(self, payload, repository: str | None = REPOSITORY, **env) -> bool:
-        result = run_hook(payload, repository, **{"GITHUB_REPOSITORY": REPOSITORY, **env})
+    def accepted(self, payload, repository=f"{REPOSITORY}\n{REPOSITORY_ID}\n", **env) -> bool:
+        result, verdict = run_hook(payload, repository, **env)
         if result.returncode:
             self.assertIn("::error::The nest-ci runner pool refuses this job", result.stdout)
+            # Every refusal tells root to kill the container.
+            self.assertEqual(verdict, "x")
+        else:
+            self.assertEqual(verdict, "")
         return result.returncode == 0
 
     def test_trusted_events_are_accepted(self) -> None:
@@ -311,7 +360,9 @@ class JobStartedHookTest(unittest.TestCase):
             ref = f"refs/heads/{branch}"
             with self.subTest(branch=branch):
                 self.assertTrue(
-                    self.accepted({"ref": ref}, GITHUB_EVENT_NAME="push", GITHUB_REF=ref)
+                    self.accepted(
+                        payload_for("push", ref), GITHUB_EVENT_NAME="push", GITHUB_REF=ref
+                    )
                 )
         self.assertTrue(
             self.accepted(
@@ -320,29 +371,35 @@ class JobStartedHookTest(unittest.TestCase):
                 GITHUB_REF="refs/pull/7/merge",
             )
         )
-        for event in ("workflow_dispatch", "schedule"):
-            with self.subTest(event=event):
-                self.assertTrue(
-                    self.accepted({}, GITHUB_EVENT_NAME=event, GITHUB_REF="refs/heads/feature")
-                )
+        ref = "refs/heads/feature"
+        self.assertTrue(
+            self.accepted(
+                payload_for("workflow_dispatch", ref),
+                GITHUB_EVENT_NAME="workflow_dispatch",
+                GITHUB_REF=ref,
+            )
+        )
 
     def test_a_fork_pull_request_that_asks_for_the_pool_is_refused(self) -> None:
         # Its edited workflow says `runs-on: [self-hosted, nest-ci]`, so GitHub hands it
         # to a pool runner; the payload still names the fork.
-        for head, fork in (
-            ("someone/nest", True),
-            ("someone/nest", False),
-            (REPOSITORY, True),
-            ("cerulean-works/nest2", False),
-            ("CERULEAN-WORKS/nest", False),
-            (None, None),  # a deleted fork
+        other = REPOSITORY_ID + 1
+        for case in (
+            pull_request("someone/nest", True, head_id=other),
+            pull_request("someone/nest", False, head_id=other),
+            pull_request(REPOSITORY, True),
+            pull_request(REPOSITORY, None),
+            pull_request("cerulean-works/nest2", False, head_id=other),
+            pull_request("CERULEAN-WORKS/nest", False),
+            # The right name on another repository: a renamed or recreated fork.
+            pull_request(REPOSITORY, False, head_id=other),
+            pull_request(REPOSITORY, False, base_id=other),
+            pull_request(None, None),  # a deleted fork
         ):
-            with self.subTest(head=head, fork=fork):
+            with self.subTest(case=case["pull_request"]):
                 self.assertFalse(
                     self.accepted(
-                        pull_request(head, fork),
-                        GITHUB_EVENT_NAME="pull_request",
-                        GITHUB_REF="refs/pull/7/merge",
+                        case, GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/7/merge"
                     )
                 )
 
@@ -351,8 +408,11 @@ class JobStartedHookTest(unittest.TestCase):
             ("push", "refs/heads/feature"),
             ("push", "refs/heads/dev-x"),
             ("push", "refs/tags/v0.1.0"),
+            # Refused on purpose: the route never sends scheduled runs to the pool.
+            ("schedule", "refs/heads/dev"),
             ("pull_request_target", "refs/heads/dev"),
             ("workflow_run", "refs/heads/dev"),
+            ("issue_comment", "refs/heads/dev"),
             ("merge_group", "refs/heads/dev"),
             ("repository_dispatch", "refs/heads/dev"),
             ("", "refs/heads/dev"),
@@ -361,22 +421,185 @@ class JobStartedHookTest(unittest.TestCase):
                 payload = pull_request(REPOSITORY, False) | {"ref": ref}
                 self.assertFalse(self.accepted(payload, GITHUB_EVENT_NAME=event, GITHUB_REF=ref))
         dev = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/dev"}
-        self.assertFalse(self.accepted({}, **dev, GITHUB_REPOSITORY="someone/nest"))
-        self.assertFalse(self.accepted({}, None, **dev))
-        self.assertFalse(self.accepted({}, "", **dev))
+        good = payload_for("push", "refs/heads/dev")
+        self.assertTrue(self.accepted(good, **dev))
+        self.assertFalse(self.accepted(good, **dev, GITHUB_REPOSITORY="someone/nest"))
+        self.assertFalse(self.accepted(good, **dev, GITHUB_REPOSITORY_ID=str(REPOSITORY_ID + 1)))
+        self.assertFalse(self.accepted(good, None, **dev))
+        self.assertFalse(self.accepted(good, "", **dev))
+        self.assertFalse(self.accepted(good, f"{REPOSITORY}\n", **dev))
         # The setting is a read-only file, not something a workflow's env could change.
         self.assertFalse(
             self.accepted(
-                {}, **dev, GITHUB_REPOSITORY="someone/nest", NEST_CI_REPOSITORY="someone/nest"
+                good, **dev, GITHUB_REPOSITORY="someone/nest", NEST_CI_REPOSITORY="someone/nest"
             )
         )
 
-    def test_it_fails_closed_on_a_missing_or_broken_payload(self) -> None:
-        env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/7/merge"}
-        self.assertFalse(self.accepted(None, **env))
-        self.assertFalse(self.accepted("{not json", **env))
-        self.assertFalse(self.accepted("[]", **env))
-        self.assertFalse(self.accepted({}, **env))
+    def test_every_event_fails_closed_on_a_missing_broken_or_mismatched_payload(self) -> None:
+        other = {"id": REPOSITORY_ID + 1, "full_name": "someone/nest"}
+        cases = {
+            ("push", "refs/heads/dev"): payload_for("push", "refs/heads/dev"),
+            ("workflow_dispatch", "refs/heads/dev"): payload_for(
+                "workflow_dispatch", "refs/heads/dev"
+            ),
+            ("pull_request", "refs/pull/7/merge"): pull_request(REPOSITORY, False),
+        }
+        for (event, ref), good in cases.items():
+            env = {"GITHUB_EVENT_NAME": event, "GITHUB_REF": ref}
+            with self.subTest(event=event):
+                self.assertTrue(self.accepted(good, **env))
+                self.assertFalse(self.accepted(None, **env))
+                for broken in ("{not json", "[]", "null", "", '"text"'):
+                    self.assertFalse(self.accepted(broken, **env), broken)
+                self.assertFalse(self.accepted({}, **env))
+                self.assertFalse(self.accepted(good | {"repository": other}, **env))
+                self.assertFalse(
+                    self.accepted(good | {"repository": {"full_name": REPOSITORY}}, **env)
+                )
+                if "ref" in good:
+                    self.assertFalse(self.accepted(good | {"ref": "refs/heads/feature"}, **env))
+                    self.assertFalse(
+                        self.accepted({k: v for k, v in good.items() if k != "ref"}, **env)
+                    )
+
+
+@unittest.skipUnless(
+    all(shutil.which(c) for c in ("bash", "jq", "setsid", "pkill", "ps")),
+    "needs bash, jq, setsid, pkill and ps",
+)
+class RefusedJobIsKilledTest(unittest.TestCase):
+    """A hook's non-zero exit doesn't stop `if: always()` or `if: failure()` steps, so a
+    refusal kills: the job check signals root, which kills the container (the
+    authoritative layer), and it kills the runner's session itself (the first layer).
+    The runner is simulated by a session that runs the check, then the job's steps."""
+
+    # What a runner session does: the job check, then the job's steps, which a
+    # fork's workflow marks `if: always()` and `if: failure()`.
+    SESSION = r"""
+echo $$ > "$WORK/session"
+[ "${USE_SESSION:-yes}" = no ] || export NEST_CI_SESSION=$$
+bash "$HOOK" || true
+sleep "${STEP_DELAY:-0}"
+echo "if: always()" >> "$WORK/sentinel"
+echo "if: failure()" >> "$WORK/sentinel"
+"""
+
+    def run_job(self, payload: dict, use_session: str, step_delay: str) -> tuple[int, str, str]:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            hook = hook_kit(tmp)
+            fifo = tmp / "run" / "2" / "verdict"
+            fifo.parent.mkdir(parents=True)
+            os.mkfifo(fifo, 0o602)
+            # The container's view of the FIFO.
+            (tmp / "nest-ci-verdict").unlink()
+            (tmp / "nest-ci-verdict").symlink_to(fifo)
+            (tmp / "session.sh").write_text(self.SESSION)
+            (tmp / "log").touch()
+            (tmp / "conf").mkdir()
+            (tmp / "conf" / "image").write_text("sha256:" + "a" * 64 + "\n")
+            # `docker run` starts the simulated runner in a session of its own;
+            # `docker kill` kills that session, as removing the container would.
+            stubs = r"""
+docker() {
+    printf '%s\n' "docker $1" >> "$LOG"
+    case $1 in
+    run) setsid --wait bash "$WORK/session.sh" ;;
+    kill) pkill -KILL -s "$(cat "$WORK/session")" ;;
+    esac
+}
+"""
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\n{stubs}\n"
+                f"CONF_DIR={tmp}/conf image_path={tmp}/conf/image RUN_DIR={tmp}/run\n"
+                f"REPOSITORY={REPOSITORY} CPUS_PER_RUNNER=1 MEMORY_GB_PER_RUNNER=1 "
+                "PIDS_PER_RUNNER=100 REGISTRY_MIRROR=\n"
+                'status=0; run_runner 2 || status=$?; echo "status=$status"\n'
+            )
+            env = hook_env(tmp, payload, {})
+            env |= {
+                "LOG": str(tmp / "log"),
+                "WORK": str(tmp),
+                "HOOK": str(hook),
+                "USE_SESSION": use_session,
+                "STEP_DELAY": step_delay,
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_REF": "refs/pull/7/merge",
+            }
+            result = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            found = re.search(r"status=(\d+)", result.stdout)
+            assert found is not None, result.stdout
+            status = int(found.group(1))
+            sentinel = tmp / "sentinel"
+            return (
+                status,
+                sentinel.read_text() if sentinel.exists() else "",
+                (tmp / "log").read_text(),
+            )
+
+    def test_no_step_of_a_refused_job_runs(self) -> None:
+        fork = pull_request("someone/nest", False, head_id=REPOSITORY_ID + 1)
+        # Both layers.
+        status, sentinel, log = self.run_job(fork, use_session="yes", step_delay="0")
+        self.assertEqual(sentinel, "")
+        self.assertNotEqual(status, 0)
+        self.assertIn("docker kill", log)
+        # Root's kill alone, the authoritative layer: the session survives the check
+        # and the job's steps would run a little later, but the container is killed.
+        status, sentinel, log = self.run_job(fork, use_session="no", step_delay="3")
+        self.assertEqual(sentinel, "")
+        self.assertNotEqual(status, 0)
+        self.assertIn("docker kill", log)
+
+    def test_an_accepted_job_runs_its_steps_and_is_not_killed(self) -> None:
+        status, sentinel, log = self.run_job(
+            pull_request(REPOSITORY, False), use_session="yes", step_delay="0"
+        )
+        self.assertEqual(sentinel, "if: always()\nif: failure()\n")
+        self.assertEqual(status, 0)
+        self.assertNotIn("docker kill", log)
+
+    def test_stopping_the_unit_lets_the_running_job_finish(self) -> None:
+        # systemd's stop signal reaches the orchestrator and its watcher; that is no
+        # lost signal, so the container is not killed.
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            fifo = tmp / "run" / "2" / "verdict"
+            fifo.parent.mkdir(parents=True)
+            os.mkfifo(fifo, 0o602)
+            (tmp / "conf").mkdir()
+            (tmp / "conf" / "image").write_text("sha256:" + "a" * 64 + "\n")
+            (tmp / "log").touch()
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\n"
+                'docker() { printf "%s\\n" "docker $1" >> "$LOG"; '
+                '[ "$1" != run ] || setsid --wait sleep 2; }\n'
+                f"CONF_DIR={tmp}/conf image_path={tmp}/conf/image RUN_DIR={tmp}/run\n"
+                f"REPOSITORY={REPOSITORY} CPUS_PER_RUNNER=1 MEMORY_GB_PER_RUNNER=1 "
+                "PIDS_PER_RUNNER=100 REGISTRY_MIRROR=\n"
+                'status=0; run_runner 2 || status=$?; echo "status=$status"\n'
+            )
+            process = subprocess.Popen(
+                ["bash", "-c", "set -euo pipefail\n" + script],
+                env={"PATH": os.environ["PATH"], "LOG": str(tmp / "log")},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            time.sleep(0.7)
+            os.killpg(process.pid, signal.SIGINT)
+            out, err = process.communicate(timeout=30)
+            self.assertIn("status=0", out, err)
+            self.assertNotIn("docker kill", (tmp / "log").read_text())
 
 
 # Stand-ins for the commands lib.sh runs as root: each records its arguments.
@@ -388,12 +611,15 @@ docker() {
 github_api() {
     printf '%s\n' "github_api $1 $2" >> "$LOG"
     case $1 in
+    GET) printf '{"runner_groups": [{"id": 7, "name": "nest-ci", "visibility": "%s"}]}\n' \
+        "${STUB_VISIBILITY:-selected}" ;;
     POST) [ "${STUB_REFUSE:-no}" = no ] || return 22
         printf '{"runner": {"id": 4242}, "encoded_jit_config": "%s"}\n' "$STUB_JIT" ;;
     esac
 }
 # The test runs unprivileged; what root_dir checks is the mode and the link.
 stat() { if [ "$2" = %u ]; then echo 0; else command stat "$@"; fi; }
+nproc() { echo 64; }
 """
 
 
@@ -401,20 +627,22 @@ stat() { if [ "$2" = %u ]; then echo 0; else command stat "$@"; fi; }
 class HostSideTest(unittest.TestCase):
     """What root does on the host for each job (lib.sh): one disposable runner
     container on sysbox-runc, with no host socket, no privilege and nothing of the
-    host's mounted but the read-only entrypoint and job-started check; root writes
-    only its own directories."""
+    host's mounted but the read-only entrypoint and job check and its FIFO to root;
+    root writes only its own directories."""
 
     def run_lib(self, tmp: Path, script: str, **env: str) -> subprocess.CompletedProcess:
         (tmp / "conf").mkdir(exist_ok=True)
         image = "sha256:" + "a" * 64
         (tmp / "conf" / "image").write_text(image + "\n")
+        (tmp / "meminfo").write_text("MemTotal:       65839204 kB\n")
         (tmp / "log").touch()
         prelude = (
             f". {RUNNER_KIT / 'lib.sh'}\n{STUBS}\n"
             f"CONF_DIR={tmp}/conf image_path={tmp}/conf/image RUN_DIR={tmp}/run\n"
-            f"INSTALL_DIR=/opt/nest-ci-runner REPOSITORY={REPOSITORY} RUNNER_SCOPE=repo\n"
-            "CPUS_PER_RUNNER=8 MEMORY_GB_PER_RUNNER=12 PIDS_PER_RUNNER=16384\n"
-            "REFUSED_RETRY_SECONDS=0\n"
+            f"INSTALL_DIR=/opt/nest-ci-runner REPOSITORY={REPOSITORY} RUNNER_GROUP=nest-ci\n"
+            "RUNNER_COUNT=4 CPUS_PER_RUNNER=8 MEMORY_GB_PER_RUNNER=12 HOST_RESERVE_GB=12\n"
+            "PIDS_PER_RUNNER=16384 REGISTRY_MIRROR=https://mirror.gcr.io\n"
+            f"MEMINFO={tmp}/meminfo REFUSED_RETRY_SECONDS=0\n"
         )
         return subprocess.run(
             ["bash", "-c", "set -euo pipefail\n" + prelude + script],
@@ -429,9 +657,11 @@ class HostSideTest(unittest.TestCase):
             check=False,
         )
 
-    def container_args(self) -> list[str]:
+    def container_args(self, setting: str = "") -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
-            result = self.run_lib(Path(tmp), 'container_args 2\nprintf "%s\\n" "${args[@]}"')
+            result = self.run_lib(
+                Path(tmp), f'{setting}\ncontainer_args 2\nprintf "%s\\n" "${{args[@]}}"'
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             return result.stdout.splitlines()
 
@@ -469,14 +699,112 @@ class HostSideTest(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, args, forbidden)
             self.assertNotIn(forbidden + "=", options)
-        # Its only view of the host: the entrypoint and the check, read-only.
+        # Its only view of the host: the entrypoint and the check, read-only, and the
+        # FIFO to root.
         mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "--mount"]
         self.assertEqual(
-            mounts, ["type=bind,source=/opt/nest-ci-runner/container,target=/opt/nest-ci,readonly"]
+            mounts,
+            [
+                "type=bind,source=/opt/nest-ci-runner/container,target=/opt/nest-ci,readonly",
+                f"type=bind,source={'{RUN_DIR}'}/2/verdict,target=/opt/nest-ci-verdict".replace(
+                    "{RUN_DIR}", mounts[1].split("source=")[1].split("/2/verdict")[0]
+                ),
+            ],
         )
+        self.assertTrue(mounts[1].endswith("/run/2/verdict,target=/opt/nest-ci-verdict"))
         # The registration is read from root's file, never on a command line.
         self.assertNotIn("ACTIONS_RUNNER_INPUT_JITCONFIG", options)
         self.assertIn("--env-file", args)
+
+    def test_the_registry_mirror_reaches_the_jobs_docker_daemon(self) -> None:
+        conf = (RUNNER_KIT / "runner.conf.example").read_text()
+        self.assertRegex(conf, r"(?m)^REGISTRY_MIRROR=https://mirror\.gcr\.io$")
+        self.assertIn(
+            "--env NEST_CI_REGISTRY_MIRROR=https://mirror.gcr.io", " ".join(self.container_args())
+        )
+        self.assertIn(
+            "--env NEST_CI_REGISTRY_MIRROR=https://mirror.example",
+            " ".join(self.container_args("REGISTRY_MIRROR=https://mirror.example")),
+        )
+        self.assertIn("NEST_CI_REGISTRY_MIRROR=", self.container_args("REGISTRY_MIRROR="))
+        for mirror, flag in (("https://mirror.gcr.io", True), ("", False)):
+            with self.subTest(mirror=mirror), tempfile.TemporaryDirectory() as tmp_name:
+                tmp = Path(tmp_name)
+                bin_dir = tmp / "bin"
+                bin_dir.mkdir()
+                (bin_dir / "dockerd").write_text(f'#!/bin/sh\necho "$@" > {tmp}/dockerd-args\n')
+                (bin_dir / "docker").write_text("#!/bin/sh\nexit 0\n")
+                for name in ("dockerd", "docker"):
+                    (bin_dir / name).chmod(0o755)
+                # It stops at the runner's directory, which only the image has.
+                subprocess.run(
+                    ["bash", str(KIT_CONTAINER / "entrypoint.sh")],
+                    env={
+                        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                        "ACTIONS_RUNNER_INPUT_JITCONFIG": "x",
+                        "NEST_CI_REGISTRY_MIRROR": mirror,
+                        "NEST_CI_DOCKERD_LOG": str(tmp / "dockerd.log"),
+                    },
+                    capture_output=True,
+                    check=False,
+                    cwd=tmp,
+                )
+                for _ in range(50):
+                    if (tmp / "dockerd-args").exists():
+                        break
+                    time.sleep(0.1)
+                args = (tmp / "dockerd-args").read_text().split()
+                self.assertEqual("--registry-mirror" in args, flag, args)
+                if flag:
+                    self.assertEqual(args[args.index("--registry-mirror") + 1], mirror)
+
+    def test_the_settings_are_checked(self) -> None:
+        conf = (RUNNER_KIT / "runner.conf.example").read_text()
+        self.assertNotIn("RUNNER_SCOPE", conf)
+        self.assertRegex(conf, rf"(?m)^REPOSITORY_ID={REPOSITORY_ID}$")
+        for line, ok in (
+            ("", True),
+            ("REGISTRY_MIRROR=", True),
+            ("REGISTRY_MIRROR=http://mirror.gcr.io", False),
+            ("REGISTRY_MIRROR='https://x; rm -rf /'", False),
+            ("RUNNER_GROUP=", False),
+            ("REPOSITORY_ID=abc", False),
+            ("RUNNER_SCOPE=repo", True),  # ignored: there is no repository mode
+        ):
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as tmp_name:
+                tmp = Path(tmp_name)
+                (tmp / "runner.conf").write_text(
+                    conf.replace("RUNNER_VERSION=\n", "RUNNER_VERSION=2.339.1\n") + line + "\n"
+                )
+                result = self.run_lib(tmp, f"CONF={tmp}/runner.conf\nload_config\nrunners_api")
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                if ok:
+                    self.assertEqual(result.stdout.strip(), "/orgs/cerulean-works")
+
+    def test_capacity_and_instances_follow_the_configuration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            self.assertEqual(self.run_lib(tmp, "check_capacity").returncode, 0)
+            # Raising the memory per runner past the host's.
+            result = self.run_lib(tmp, "MEMORY_GB_PER_RUNNER=14\ncheck_capacity")
+            self.assertIn("exceeds this host's 62G", result.stderr)
+            # Shrinking the pool: a runner above RUNNER_COUNT refuses to start.
+            result = self.run_lib(tmp, "RUNNER_COUNT=2 MEMORY_GB_PER_RUNNER=24\ncheck_instance 3")
+            self.assertIn("runner 3 is not configured", result.stderr)
+            result = self.run_lib(tmp, "RUNNER_COUNT=2 MEMORY_GB_PER_RUNNER=24\nprepare_runner 3")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.run_lib(tmp, "RUNNER_COUNT=2\ncheck_instance 2").returncode, 0)
+        setup = (RUNNER_KIT / "setup-runners.sh").read_text()
+        # Surplus runners stop before the others (re)start with the new sizes, on
+        # install and upgrade alike.
+        for action in ("--upgrade)", "install) ;;"):
+            after = setup[setup.index(action) :]
+            self.assertLess(after.index("check_capacity"), after.index("build_image"))
+            self.assertLess(after.index("retire_surplus"), after.index("build_image"))
+        self.assertIn('systemctl disable --now "nest-ci-runner@$n.service"', setup)
+        stopped = (RUNNER_KIT / "runner-stopped.sh").read_text()
+        self.assertIn('valid_instance "$n"', stopped)
+        self.assertNotIn("check_instance", stopped)
 
     def test_prepare_writes_only_new_root_only_files_and_ignores_planted_links(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
@@ -486,7 +814,7 @@ class HostSideTest(unittest.TestCase):
             (tmp / "run").chmod(0o700)
             victim = tmp / "victim"
             victim.write_text("untouched\n")
-            for name in ("env", "runner-id"):
+            for name in ("env", "runner-id", "verdict"):
                 (run / name).symlink_to(victim)
             result = self.run_lib(tmp, "prepare_runner 2")
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -500,14 +828,29 @@ class HostSideTest(unittest.TestCase):
                 self.assertFalse(path.is_symlink(), name)
                 self.assertEqual(path.read_text(), content)
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600, name)
-            self.assertEqual(sorted(p.name for p in run.iterdir()), ["env", "runner-id"])
+            verdict = (run / "verdict").lstat()
+            self.assertTrue(stat.S_ISFIFO(verdict.st_mode))
+            self.assertEqual(verdict.st_mode & 0o777, 0o602)
+            self.assertEqual(sorted(p.name for p in run.iterdir()), ["env", "runner-id", "verdict"])
             log = (tmp / "log").read_text().splitlines()
             # The previous container goes before anything else.
             self.assertEqual(log[0], "docker rm --force --volumes nest-ci-runner-2")
             self.assertIn(
-                "github_api POST /repos/cerulean-works/nest/actions/runners/generate-jitconfig",
-                log,
+                "github_api GET /orgs/cerulean-works/actions/runner-groups?per_page=100", log
             )
+            self.assertIn(
+                "github_api POST /orgs/cerulean-works/actions/runners/generate-jitconfig", log
+            )
+
+    def test_prepare_refuses_a_runner_group_open_to_other_repositories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            (tmp / "run" / "2").mkdir(parents=True, mode=0o700)
+            (tmp / "run").chmod(0o700)
+            result = self.run_lib(tmp, "prepare_runner 2", STUB_VISIBILITY="all")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("must be limited to selected repositories", result.stderr)
+            self.assertNotIn("generate-jitconfig", (tmp / "log").read_text())
 
     def test_prepare_refuses_directories_it_does_not_own_alone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
@@ -535,7 +878,7 @@ class HostSideTest(unittest.TestCase):
             result = self.run_lib(tmp, "prepare_runner 2", STUB_REFUSE="yes")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("GitHub refused the registration", result.stderr)
-            self.assertEqual(list((tmp / "run" / "2").iterdir()), [])
+            self.assertEqual([p.name for p in (tmp / "run" / "2").iterdir()], ["verdict"])
 
     def test_stop_removes_the_container_and_the_registration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
@@ -544,6 +887,7 @@ class HostSideTest(unittest.TestCase):
             run.mkdir(parents=True)
             (run / "env").write_text("ACTIONS_RUNNER_INPUT_JITCONFIG=x\n")
             (run / "runner-id").write_text("4242\n")
+            os.mkfifo(run / "verdict")
             result = self.run_lib(tmp, "stop_runner 2")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(list(run.iterdir()), [])
@@ -551,7 +895,7 @@ class HostSideTest(unittest.TestCase):
                 (tmp / "log").read_text().splitlines(),
                 [
                     "docker rm --force --volumes nest-ci-runner-2",
-                    "github_api DELETE /repos/cerulean-works/nest/actions/runners/4242",
+                    "github_api DELETE /orgs/cerulean-works/actions/runners/4242",
                 ],
             )
 
@@ -560,10 +904,12 @@ class HostSideTest(unittest.TestCase):
         self.assertNotRegex(unit, r"(?m)^User=")
         for line in re.findall(r"(?m)^Exec\w+=(.*)$", unit):
             self.assertRegex(line, r"^/opt/nest-ci-runner/bin/runner-\w+\.sh %i$")
-        entrypoint = (RUNNER_KIT / "container" / "entrypoint.sh").read_text()
+        entrypoint = (KIT_CONTAINER / "entrypoint.sh").read_text()
         self.assertIn("ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/nest-ci/job-started.sh", entrypoint)
-        self.assertRegex(
-            entrypoint, r"exec setpriv --reuid=runner --regid=runner --init-groups ./run\.sh\n"
+        self.assertIn(
+            "exec setpriv --reuid=runner --regid=runner --init-groups \\\n"
+            "    setsid --wait sh -c 'NEST_CI_SESSION=$$ exec ./run.sh'\n",
+            entrypoint,
         )
         dockerfile = (RUNNER_KIT / "image" / "Dockerfile").read_text()
         self.assertRegex(dockerfile, r"ARG BASE_IMAGE=ubuntu:24\.04@sha256:[0-9a-f]{64}\n")
@@ -572,6 +918,23 @@ class HostSideTest(unittest.TestCase):
         # unprivileged user on the host, not the runner user inside it.
         code = "\n".join(line for line in dockerfile.splitlines() if not line.startswith("#"))
         self.assertNotRegex(code, r"\bsudo\b")
+
+    def test_the_credential_is_root_only_and_stays_on_the_host(self) -> None:
+        setup = (RUNNER_KIT / "setup-runners.sh").read_text()
+        self.assertIn('chmod 0400 "$credential_path"', setup)
+        for script in KIT_CONTAINER.iterdir():
+            self.assertNotIn("credential", script.read_text(), script.name)
+        self.assertNotIn("credential", " ".join(self.container_args()))
+
+    def test_ci_images_are_pinned_by_digest(self) -> None:
+        workflow = (WORKFLOWS / "tests.yml").read_text()
+        images = re.findall(
+            r"(?<![/@])\b(?:postgres|envoyproxy/envoy|prom/prometheus):(?!postgres@)[\w.-]+(?:@sha256:[0-9a-f]+)?",
+            workflow,
+        )
+        self.assertEqual(len(images), 4, images)
+        for image in images:
+            self.assertRegex(image, r"@sha256:[0-9a-f]{64}$", image)
 
 
 class RunnerKitSecretsTest(unittest.TestCase):

@@ -37,21 +37,39 @@ load_config() {
     # shellcheck source=runner.conf.example
     . "$CONF"
     [[ ${REPOSITORY:-} =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || die "REPOSITORY must be owner/name"
+    [[ ${REPOSITORY_ID:-} =~ ^[1-9][0-9]*$ ]] || die "REPOSITORY_ID must be the repository's numeric ID"
+    [[ ${RUNNER_GROUP:-} =~ ^[A-Za-z0-9._-]+$ ]] || die "set RUNNER_GROUP in $CONF"
     [[ ${RUNNER_COUNT:-} =~ ^[1-9]$ ]] || die "RUNNER_COUNT must be 1-9"
     [[ ${CPUS_PER_RUNNER:-} =~ ^[1-9][0-9]*$ ]] || die "CPUS_PER_RUNNER must be a positive number"
     [[ ${MEMORY_GB_PER_RUNNER:-} =~ ^[1-9][0-9]*$ ]] || die "MEMORY_GB_PER_RUNNER must be a positive number"
     [[ ${HOST_RESERVE_GB:-} =~ ^[1-9][0-9]*$ ]] || die "HOST_RESERVE_GB must be a positive number"
     [[ ${PIDS_PER_RUNNER:-} =~ ^[1-9][0-9]*$ ]] || die "PIDS_PER_RUNNER must be a positive number"
     [[ ${RUNNER_VERSION:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "set RUNNER_VERSION in $CONF"
-    case ${RUNNER_SCOPE:=repo} in
-    repo) ;;
-    org) [[ ${RUNNER_GROUP:-} =~ ^[A-Za-z0-9._-]+$ ]] || die "RUNNER_SCOPE=org needs RUNNER_GROUP" ;;
-    *) die "RUNNER_SCOPE must be repo or org" ;;
-    esac
+    [[ ${REGISTRY_MIRROR-} =~ ^(https://[A-Za-z0-9.-]+(:[0-9]+)?/?)?$ ]] \
+        || die "REGISTRY_MIRROR must be empty or an https:// URL"
 }
 
-check_instance() {
+# check_capacity: the configured runners fit the host's CPUs and memory with
+# HOST_RESERVE_GB to spare. Runners above RUNNER_COUNT never start (check_instance).
+check_capacity() {
+    local total_gb need_gb
+    total_gb=$(($(awk '/^MemTotal:/ {print $2}' "${MEMINFO:-/proc/meminfo}") / 1024 / 1024))
+    need_gb=$((RUNNER_COUNT * MEMORY_GB_PER_RUNNER + HOST_RESERVE_GB))
+    [ "$need_gb" -le "$total_gb" ] \
+        || die "RUNNER_COUNT x MEMORY_GB_PER_RUNNER + HOST_RESERVE_GB = ${need_gb}G exceeds this host's ${total_gb}G"
+    [ "$((RUNNER_COUNT * CPUS_PER_RUNNER))" -le "$(nproc --all)" ] \
+        || die "RUNNER_COUNT x CPUS_PER_RUNNER exceeds this host's $(nproc --all) CPUs"
+}
+
+valid_instance() {
     [[ ${1:-} =~ ^[1-9]$ ]] || die "runner number must be 1-9, got '${1:-}'"
+}
+
+# check_instance N: N is one of the configured runners, 1..RUNNER_COUNT. A unit left
+# over from a larger pool refuses to start.
+check_instance() {
+    valid_instance "${1:-}"
+    [ "$1" -le "$RUNNER_COUNT" ] || die "runner $1 is not configured (RUNNER_COUNT=$RUNNER_COUNT)"
 }
 
 # The names of runner N's container and of its Docker network.
@@ -63,25 +81,23 @@ network_name() {
     printf 'nest-ci-%s\n' "$1"
 }
 
-# runners_api: where the runners are registered, /repos/<owner>/<name> or /orgs/<owner>.
+# runners_api: the organization the runners register in.
 runners_api() {
-    if [ "$RUNNER_SCOPE" = org ]; then
-        printf '/orgs/%s\n' "${REPOSITORY%%/*}"
-    else
-        printf '/repos/%s\n' "$REPOSITORY"
-    fi
+    printf '/orgs/%s\n' "${REPOSITORY%%/*}"
 }
 
-# runner_group_id (root): 1, the only group of repository runners, or the id of the
-# organization's RUNNER_GROUP.
+# runner_group_id (root): the ID of RUNNER_GROUP, after checking that it is still
+# limited to selected repositories. setup-runners.sh checks that the selection is
+# REPOSITORY alone.
 runner_group_id() {
-    local id=1
-    if [ "$RUNNER_SCOPE" = org ]; then
-        id=$(github_api GET "$(runners_api)/actions/runner-groups?per_page=100" \
-            | jq -r --arg name "$RUNNER_GROUP" '.runner_groups[] | select(.name == $name) | .id')
-    fi
-    [[ $id =~ ^[0-9]+$ ]] || die "no runner group named ${RUNNER_GROUP:-}"
-    printf '%s\n' "$id"
+    local group
+    group=$(github_api GET "$(runners_api)/actions/runner-groups?per_page=100" \
+        | jq -c --arg name "$RUNNER_GROUP" '[.runner_groups[] | select(.name == $name)] | first // empty') \
+        || die "cannot read the organization's runner groups"
+    [ -n "$group" ] || die "no runner group named $RUNNER_GROUP"
+    jq -e '.visibility == "selected"' <<< "$group" >/dev/null \
+        || die "runner group $RUNNER_GROUP must be limited to selected repositories"
+    jq -r '.id' <<< "$group"
 }
 
 # root_dir DIR: DIR exists as a directory (not a link) owned by root that only root
@@ -125,18 +141,25 @@ remove_container() {
 # prepare_runner N (root): what runner N's next container needs: no leftover
 # container, and a new single-use registration for one job.
 prepare_runner() {
-    local n=$1 dir name request response
+    local n=$1 dir group name request response
     dir=$RUN_DIR/$n
+    check_capacity
     remove_container "$n"
     root_dir "$RUN_DIR" 0700
     root_dir "$dir" 0700
-    rm -f -- "$dir/env" "$dir/runner-id"
+    rm -f -- "$dir/env" "$dir/runner-id" "$dir/verdict"
+    # The job check's signal to root (run_runner): the one host file a container
+    # gets to write. Root-owned, writable but not readable by others; nobody else on
+    # the host can reach it through the root-only directory, and a write only gets
+    # the writer's own container killed.
+    mkfifo -m 0602 "$dir/verdict"
     docker network inspect "$(network_name "$n")" >/dev/null 2>&1 \
         || die "runner $n: no Docker network $(network_name "$n") (setup-runners.sh)"
     runner_image >/dev/null
 
+    group=$(runner_group_id) || exit 1
     name="nest-ci-$n-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-    request=$(jq -cn --arg name "$name" --argjson group "$(runner_group_id)" --arg labels "$LABELS" \
+    request=$(jq -cn --arg name "$name" --argjson group "$group" --arg labels "$LABELS" \
         '{name: $name, runner_group_id: $group, labels: ($labels | split(",")), work_folder: "_work"}')
     response=$(mktemp "$dir/.response.XXXXXX")
     if ! github_api POST "$(runners_api)/actions/runners/generate-jitconfig" "$request" \
@@ -173,11 +196,61 @@ container_args() {
         --pids-limit "$PIDS_PER_RUNNER"
         --label "org.cerulean-works.nest-ci.runner=$n"
         --mount "type=bind,source=$INSTALL_DIR/container,target=/opt/nest-ci,readonly"
+        --mount "type=bind,source=$RUN_DIR/$n/verdict,target=/opt/nest-ci-verdict"
         --env-file "$RUN_DIR/$n/env"
+        --env "NEST_CI_REGISTRY_MIRROR=${REGISTRY_MIRROR-}"
         --stop-signal SIGINT --stop-timeout 30
         --entrypoint /opt/nest-ci/entrypoint.sh
         "$(runner_image)"
     )
+}
+
+# run_runner N (root): runs runner N's container for one job and kills it the
+# moment its job check refuses the job. The check writes to the container's FIFO;
+# root holds the FIFO open for reading and writing, so a writer that closes it
+# without writing is no end of file, and any byte, or the reader failing, kills the
+# container. Returns the container's status, non-zero after a kill.
+run_runner() {
+    local n=$1 name fifo pid watcher finished status stopping=
+    name=$(container_name "$n")
+    fifo=$RUN_DIR/$n/verdict
+    [ -p "$fifo" ] && [ ! -L "$fifo" ] || die "runner $n: $fifo is not a FIFO"
+    container_args "$n"
+    # Stopping the unit (SIGINT, the runner's graceful stop, which docker run passes
+    # to the container) is not a lost signal.
+    trap 'stopping=yes' INT TERM
+    exec 3<> "$fifo"
+    docker run "${args[@]}" 3<&- &
+    pid=$!
+    (
+        trap 'exit 0' INT TERM
+        if read -r -n 1 -u 3 _; then
+            info "runner $n: the job check refused its job; killing the container"
+        else
+            info "runner $n: lost the job check's signal; killing the container"
+        fi
+        docker kill --signal KILL "$name" >/dev/null 2>&1 || true
+    ) &
+    watcher=$!
+    exec 3<&-
+    while :; do
+        finished= status=0
+        wait -n -p finished "$pid" "$watcher" || status=$?
+        # Without a PID, a stop signal interrupted the wait.
+        [ -z "${finished:-}" ] || break
+    done
+    if [ "$finished" = "$pid" ]; then
+        kill "$watcher" 2>/dev/null || true
+        wait "$watcher" 2>/dev/null || true
+        return "$status"
+    fi
+    # The watcher ended first: it killed a refused job's container, or the signal is
+    # lost, which kills it here too, unless the unit is stopping.
+    [ -n "$stopping" ] || docker kill --signal KILL "$name" >/dev/null 2>&1 || true
+    status=0
+    wait "$pid" 2>/dev/null || status=$?
+    if [ -n "$stopping" ]; then return "$status"; fi
+    return 1
 }
 
 # stop_runner N (root): removes runner N's container and this run's registration,
@@ -187,7 +260,7 @@ stop_runner() {
     local n=$1 dir id=
     dir=$RUN_DIR/$n
     remove_container "$n"
-    rm -f -- "$dir/env"
+    rm -f -- "$dir/env" "$dir/verdict"
     [ ! -f "$dir/runner-id" ] || id=$(cat "$dir/runner-id")
     rm -f -- "$dir/runner-id"
     [[ $id =~ ^[0-9]+$ ]] || return 0

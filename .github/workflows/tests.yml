@@ -44,7 +44,8 @@ jobs:
     # port Docker picks, so runners sharing a host never collide.
     services:
       postgres:
-        image: postgres:17
+        # Images are pinned by digest: a registry mirror or cache can't substitute them.
+        image: postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -99,7 +100,7 @@ jobs:
           certs="$RUNNER_TEMP/postgres-tls"
           bash tests/make_postgres_tls_certs.sh "$certs"
           docker run -d --name "$NEST_CI_JOB_ID-postgres-tls" -p 127.0.0.1::5432 \
-            -e POSTGRES_PASSWORD=postgres -v "$certs:/certs:ro" postgres:17 \
+            -e POSTGRES_PASSWORD=postgres -v "$certs:/certs:ro" postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a \
             bash -c 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres /tmp/server.* && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key'
           for _ in $(seq 60); do
             docker exec "$NEST_CI_JOB_ID-postgres-tls" pg_isready -U postgres -h 127.0.0.1 && break
@@ -117,7 +118,7 @@ jobs:
       # copied out of the same pinned image, which is never started.
       - name: Extract Envoy for the public gateway tests
         run: |
-          docker create --name "$NEST_CI_JOB_ID-envoy-binary" envoyproxy/envoy:v1.36.2
+          docker create --name "$NEST_CI_JOB_ID-envoy-binary" envoyproxy/envoy:v1.36.2@sha256:4972515dd9a069b44beb43cebba7851596e72a8c61cd7a7c33d8f48efc5280ba
           docker cp "$NEST_CI_JOB_ID-envoy-binary:/usr/local/bin/envoy" "$RUNNER_TEMP/envoy"
           docker rm "$NEST_CI_JOB_ID-envoy-binary"
           "$RUNNER_TEMP/envoy" --version
@@ -130,7 +131,7 @@ jobs:
       # stack runs; the image is never started.
       - name: Extract promtool for the monitoring rule tests
         run: |
-          docker create --name "$NEST_CI_JOB_ID-prometheus-binary" prom/prometheus:v3.13.2
+          docker create --name "$NEST_CI_JOB_ID-prometheus-binary" prom/prometheus:v3.13.2@sha256:508729e0e2d18e11fd742a5a5ca70e557b940a93948c3c95fd0123a6fd538b69
           docker cp "$NEST_CI_JOB_ID-prometheus-binary:/bin/promtool" "$RUNNER_TEMP/promtool"
           docker rm "$NEST_CI_JOB_ID-prometheus-binary"
           "$RUNNER_TEMP/promtool" --version

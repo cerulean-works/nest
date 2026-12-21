@@ -36,7 +36,7 @@ it and the event is trusted:
 | Pull request from a branch of this repository | GitHub-hosted | GitHub-hosted | **pool** |
 | Pull request from a fork | GitHub-hosted | GitHub-hosted | GitHub-hosted |
 | Manual run (`workflow_dispatch`, needs write access) | GitHub-hosted | **pool** | **pool** |
-| Tag push, other branches, any other event | GitHub-hosted | GitHub-hosted | GitHub-hosted |
+| Tag push, other branches, scheduled runs, any other event | GitHub-hosted | GitHub-hosted | GitHub-hosted |
 
 Any value other than exactly `true` or `dispatch` counts as off. A pull request
 counts as a fork's when its head repository is not `cerulean-works/nest`, including
@@ -85,32 +85,15 @@ runners.
 Three required layers keep untrusted code off the machine. No single one of them
 may be all that stands in the way.
 
-1. **The pool's job check.** Every job runs `job-started.sh` as the runner's
-   job-started hook, before any step or service container. It is root-owned on the
-   host, in `/opt/nest-ci-runner/container`, and mounted read-only into each runner
-   container, so no job can change it. It reads the job's event from what the runner
-   sets from GitHub's job message (`GITHUB_EVENT_NAME`, `GITHUB_REF`,
-   `GITHUB_REPOSITORY` and the payload at `GITHUB_EVENT_PATH`; a workflow can't
-   override `GITHUB_*` variables), and the allowed repository from a root-owned file
-   next to it. It fails the job unless it is:
-   - a push to `dev`, `main` or `release` of `cerulean-works/nest`;
-   - a pull request whose head repository is `cerulean-works/nest` and not a fork;
-   - a manual (`workflow_dispatch`) or scheduled run of `cerulean-works/nest`.
-
-   It refuses everything else, including `pull_request_target`, `workflow_run`, a
-   missing or unreadable payload and a missing repository setting.
-   `tests/test_ci_routing.py` runs it against fixture payloads, among them a fork pull
-   request whose edited workflow asks for `runs-on: [self-hosted, nest-ci]`.
-
-   The check has to run inside the job's container: only the runner learns which
-   job it got. It is still the host's: the root-owned unit that starts and removes
-   the container also supplies the check, read-only.
+1. **The pool's job check, which kills what it refuses.** See
+   [The job check](#the-job-check).
 2. **Fork pull request approval.** The repository requires approval for every
    external contributor's workflow runs. A maintainer must never approve a fork pull
    request that changes anything under `.github/`.
-3. **Runner scoping.** The runners are registered to this repository only, so no
-   other repository's workflows can use them. With the organization alternative
-   (`RUNNER_SCOPE=org`), a runner group limited to this repository does the same.
+3. **Runner scoping.** The runners register only in an organization runner group
+   limited to this repository, so no other repository's workflows can use them.
+   `setup-runners.sh` refuses a group that isn't, and every runner start checks it
+   again.
 
 Set the approval policy once:
 
@@ -120,9 +103,63 @@ gh api -X PUT repos/cerulean-works/nest/actions/permissions/fork-pr-contributor-
 ```
 
 That is **Settings → Actions → General → Approval for running fork pull request
-workflows from contributors → Require approval for all external contributors**.
-Repository runners need no further setting; for `RUNNER_SCOPE=org`, see
-[Organization runners](#organization-runners).
+workflows from contributors → Require approval for all external contributors**. The
+runner group is described in [Install](#install).
+
+### The job check
+
+Every job runs `job-started.sh` as the runner's job-started hook, before any step or
+service container. It is root-owned on the host in `/opt/nest-ci-runner/container`
+and mounted read-only into each runner container. It reads the job's event from what
+the runner sets from GitHub's job message (`GITHUB_EVENT_NAME`, `GITHUB_REF`,
+`GITHUB_REPOSITORY`, `GITHUB_REPOSITORY_ID` and the payload at `GITHUB_EVENT_PATH`),
+and the allowed repository, by name and numeric ID, from a root-owned file next to
+it. The runner starts hooks with an empty environment plus the `github` and `runner`
+contexts, and an explicit shell, so a workflow's `env:` and `defaults.run.shell`
+don't reach it, and none of the job's code runs before its verdict.
+
+It accepts only:
+
+- a push to `dev`, `main` or `release`, whose payload names that ref;
+- a pull request whose head and base repository are `cerulean-works/nest`, by ID and
+  by name, and whose head is not a fork;
+- a manual run (`workflow_dispatch`), whose payload names its ref.
+
+For each of these, the payload must exist, parse, and name this repository by ID and
+name. It refuses everything else, including `pull_request_target`, `workflow_run`
+and scheduled runs: the route never sends a scheduled run to the pool, so the check
+refuses one on purpose.
+
+**A refusal kills the job.** A hook's failing exit marks the job failed, but the
+runner still runs the job's `if: always()` and `if: failure()` steps. So on refusal
+the check:
+
+1. writes to a FIFO that root's `nest-ci-runner@N` unit passes into the container.
+   Root holds that FIFO open, and on any byte kills the container with `SIGKILL`,
+   then removes it. This is the authoritative layer.
+2. kills the runner's whole process session, itself included, so no later step
+   starts in the meantime. The entrypoint starts the runner in a session of its own
+   for this.
+
+The FIFO is `/run/nest-ci-runner/N/verdict` on the host: root-owned, mode 0602, in a
+directory only root can enter. No host user can reach it through that directory.
+Inside the container it is the only writable host object, and a container that
+writes to it only gets itself killed, so a forged signal is harmless. If root's
+reader fails, it kills the container too. Before it starts any runner,
+`setup-runners.sh` checks that a container's unprivileged user can signal root this
+way.
+
+The check can't run before the runner starts: with JIT registration, GitHub gives a
+runner its job only after the runner connects, so nothing on the host knows the job
+in advance. It runs as the first thing the runner does with the job instead.
+
+`tests/test_ci_routing.py` runs the check against fixture payloads (among them a fork
+pull request whose edited workflow asks for `runs-on: [self-hosted, nest-ci]`, the
+right name on another repository ID, and a missing, broken or mismatched payload for
+every accepted event). It also simulates a runner whose job has `if: always()` and
+`if: failure()` steps after a refusal, and checks that neither runs, with both layers
+and with root's kill alone. A run with a real runner is part of the operator's
+[acceptance](#acceptance).
 
 ## How jobs are isolated
 
@@ -136,8 +173,8 @@ Each job runs in a **disposable runner container**, one per job:
   own: its root is an unprivileged user on the host. Inside, it runs a Docker
   daemon of its own for the job's service containers, Compose projects and image
   builds. It is not `--privileged`, has no added capabilities, no host devices, and
-  no Docker socket or other directory of the host, except the read-only
-  entrypoint and job check.
+  no Docker socket or other directory of the host. It gets only the read-only
+  entrypoint and job check, and its FIFO to root.
 - The job runs as the image's unprivileged `runner` user, without sudo. That user is
   in the container's `docker` group and can therefore become the container's root;
   the boundary is the container, not that user.
@@ -164,10 +201,20 @@ These outlive a job, and no job can write them:
 | --- | --- |
 | The runner image | Root builds it on the host from pinned inputs (`scripts/ci-runner/image/Dockerfile`); every container starts from it, and a job's changes stay in that container's own layer. |
 | `/opt/nest-ci-runner/container` (entrypoint, job check, repository) | Root-owned on the host, mounted read-only. |
+| The registry mirror | A public pull-through cache of Docker Hub; jobs can only pull from it. The images the workflows use are pinned by digest, so Docker verifies them whatever serves them. |
 | The host's kernel, Docker and sysbox | Shared by every container. This is what the container isolation relies on; keep them updated. |
 
-Every job pulls its images again, since no image cache outlives a job. This costs
-time, not trust: later jobs never rely on anything an earlier job left.
+**Docker Hub's pull limit.** Every job pulls its images again: about 3 per test shard
+and up to 5 per smoke group, some 40 for one push. Docker Hub allows about 100
+anonymous pulls per 6 hours from one address, so each job's Docker daemon pulls
+through `REGISTRY_MIRROR`, `https://mirror.gcr.io` by default. That leaves the
+host's anonymous Docker Hub budget for images the mirror doesn't have, and for
+`REGISTRY_MIRROR=` (empty), which pulls from Docker Hub directly. The images
+`tests.yml` pulls are pinned by digest. The ones the smoke tests take from the
+Compose files and the Controller's Dockerfile (`python`, `postgres`, `traefik`,
+`envoy`, `tailscale`) are deployment defaults and still go by tag; pinning them is
+tracked in [#467](https://github.com/cerulean-works/nest/issues/467). If jobs fail with `toomanyrequests`, fall back, then check
+`REGISTRY_MIRROR`.
 
 **Names per run.** Each smoke job sets `NEST_SMOKE_ID` to `<run id>-<attempt>-<group>`.
 `tests/smoke_isolation.sh` appends it to every Compose project, network, container,
@@ -181,8 +228,7 @@ runners; the names keep jobs apart on any shared daemon.
 
 - A dedicated x64 machine used only for Nest CI, running Ubuntu 24.04 or later, with
   a kernel sysbox supports. The defaults (4 runners × 8 vCPU × 12 GB, 12 GB for the
-  host) fit a 32 vCPU / 64 GB machine. `setup-runners.sh` refuses settings that don't
-  fit the machine's memory or CPUs.
+  host) fit a 32 vCPU / 64 GB machine.
 - Docker Engine, with its data root on a disk with room for the runner image and,
   through sysbox's storage (`SYSBOX_DATA_ROOT`), every running job's images.
   `provision-host.sh` installs Docker if it is missing, and leaves an existing
@@ -192,9 +238,10 @@ runners; the names keep jobs apart on any shared daemon.
 - **Egress rules on the host** that stop the host and its containers from opening
   connections to private, CGNAT and link-local addresses (IPv4 and IPv6), loaded
   before Docker. The jobs need outbound HTTPS to GitHub and the package and image
-  registries they use (Docker Hub, PyPI, the npm registry, Ubuntu and PostgreSQL apt
-  mirrors, the Playwright browser downloads), and nothing private. The kit never
-  changes the firewall.
+  registries they use (the registry mirror, Docker Hub, PyPI, the npm registry,
+  Ubuntu and PostgreSQL apt mirrors, the Playwright browser downloads), and nothing
+  private. The kit never changes the firewall, but `setup-runners.sh` refuses to
+  start runners unless the rules hold (see [Install](#install)).
 - **No secrets or deployment credentials.** Nothing on it may reach a Nest
   deployment, Dokploy or an HPC cluster: no SSH keys, cloud credentials, Tailnet
   membership, database passwords or tokens other than the one registration token
@@ -208,82 +255,77 @@ runners; the names keep jobs apart on any shared daemon.
 ## The registration token
 
 GitHub registration tokens expire after one hour, and every job gets a runner of its
-own. So the host keeps one **fine-grained personal access token**. Before each job,
-root uses it to create a just-in-time (JIT) runner configuration, valid for one
-runner and one job.
+own. So the host keeps one credential that can only register runners. Before each
+job, root uses it to create a just-in-time (JIT) runner configuration for the runner
+group, valid for one runner and one job. A container gets only its own JIT
+configuration, never the credential.
 
 ### What the token is
 
-- **Resource owner:** `cerulean-works`. **Repository access:** only
-  `cerulean-works/nest`. **Permissions:** only the repository permission
-  **Administration: Read and write**, which GitHub requires to register repository
-  runners. No other permission.
+- A **fine-grained personal access token** with resource owner `cerulean-works`,
+  **Repository access: Public repositories (read-only)** or none, and only the
+  organization permission **Self-hosted runners: Read and write**. No repository
+  permissions.
 - **Expiry:** 90 days at most, or the organization's policy if shorter. An
   organization owner approves it if the organization requires that.
 - **Where it lives:** `/etc/nest-ci-runner/credential` on the host, owned by root,
-  mode 0600, as a curl config header. `setup-runners.sh --credential` reads it from a
-  root-only file or from the terminal with echo off. Only root's own scripts read
-  it. It is never printed, logged, put on a command line or in the environment, and
-  never inside a runner container: a container gets only its own single-use JIT
-  configuration.
+  mode 0400, as a curl config header. `setup-runners.sh --credential` reads it from a
+  root-only file or from the terminal with echo off. Only the root-owned unit's
+  scripts read it, outside any container. It is never printed, logged, put on a
+  command line or in the environment.
 
 ### What it can reach
 
-GitHub's Administration permission covers repository creation, deletion, settings,
-teams and collaborators. Besides registering, listing and removing this repository's
-runners, a holder of the token could therefore:
+It can list, register and remove self-hosted runners and read runner groups across
+the organization. It can't read or change code, settings, branch protection,
+rulesets, secrets or collaborators of any repository.
 
-- change the repository's settings, including branch protection and rulesets,
-  Actions settings and the fork approval policy;
-- add or remove collaborators and team access;
-- archive, rename, transfer or delete the repository.
+What a stolen token could still do is register a runner, with any labels, in any
+runner group of the organization, and so attract jobs that ask for those labels in
+repositories that group serves. So no other repository of the organization may run
+jobs that hold secrets on self-hosted labels, and any new runner group needs the same
+care. It could also remove the pool's runners, which stops CI on the pool until you
+fall back.
 
-It can't read the repository's secrets, push code or reach any other repository. The
-machine is meant to hold no secrets, and this token is the one exception. Two
-things keep it away from jobs:
+Two things keep it away from jobs:
 
-- **Root-only on the host, used only by root.** It is read only by the root-owned
-  unit's scripts, outside any container. A job's container doesn't contain it, can't
-  mount it and has no way to the host's root: its own root is an unprivileged user
-  on the host.
-- **Nothing for a job to plant.** Root never reads or runs anything a job wrote: it
-  starts each container from the root-built image and removes it afterwards. A job
-  can't leave anything behind for root, or for the next job, to trip over.
+- **Root-only on the host, used only by root.** A job's container doesn't contain
+  it, can't mount it, and has no way to the host's root: its own root is an
+  unprivileged user on the host.
+- **Nothing for a job to plant.** Root never reads or runs anything a job wrote
+  (the FIFO's content is never read, only that it was written). It starts each
+  container from the root-built image and removes it afterwards.
 
 Rotate it before it expires, and at once if the machine may be compromised:
 
-1. Create a new token with the same repository and single permission.
+1. Create a new token with the same single permission.
 2. `sudo scripts/ci-runner/setup-runners.sh --credential` (or `--credential FILE`
    with a root-only file you delete afterwards). It checks that the new token can
-   list the repository's runners before it replaces the old one. Running jobs aren't
-   interrupted.
+   list the organization's runners before it replaces the old one. Running jobs
+   aren't interrupted.
 3. Revoke the old token under **Settings → Developer settings → Personal access
    tokens**.
-4. If the machine may be compromised: also review the repository's settings,
-   collaborators, rulesets and Actions runners, and remove runners you don't expect.
+4. If the machine may be compromised: also review the organization's runners and
+   runner groups, and remove runners you don't expect.
 
 An expired or revoked token shows as `GitHub refused the registration` in
 `journalctl -u 'nest-ci-runner@*'`, once a minute per runner. The runners stop
 taking jobs, and jobs routed to the pool wait. Fall back first if that happens
 during working hours.
 
-### Organization runners
-
-`RUNNER_SCOPE=org` registers the runners in an organization runner group instead.
-The token is then an organization token whose only permission is the organization
-permission **Self-hosted runners: Read and write**. That token can't touch the
-repository's settings, but it can register runners with any labels into any runner
-group of the organization. So no other workflow in the organization that holds
-secrets may run on self-hosted labels. An organization owner creates the group under
-**Organization settings → Actions → Runner groups**, with **Repository access** set
-to *Selected repositories* with only `nest` and **Allow public repositories** turned
-on. Set `RUNNER_GROUP` to its name, store the organization token with
-`setup-runners.sh --credential`, and restart the runners. Everything else is the
-same.
+A **GitHub App** installed on the organization with only the organization permission
+**Self-hosted runners: Read and write** is an acceptable alternative with the same
+reach and no expiry to manage, at the cost of minting an installation token from the
+App's private key before each registration. The kit doesn't implement it.
 
 ## Install
 
-On the machine, as root, from a checkout of this repository:
+An organization owner creates the runner group once, under **Organization settings
+→ Actions → Runner groups → New runner group**: name it as `RUNNER_GROUP` (`nest-ci`
+by default), set **Repository access** to *Selected repositories* with only `nest`,
+and turn on **Allow public repositories**.
+
+Then, on the machine, as root, from a checkout of this repository:
 
 ```bash
 sudo install -d -m 0755 /etc/nest-ci-runner
@@ -304,6 +346,9 @@ directory. It refuses to change sysbox while runner containers are running.
 `setup-runners.sh` does the following, touching only root-owned paths and its own
 Docker objects:
 
+- checks that `RUNNER_COUNT` runners fit the host's CPUs and memory with
+  `HOST_RESERVE_GB` to spare, and stops and disables runners above `RUNNER_COUNT`
+  left from a larger pool (a runner above it also refuses to start);
 - installs the kit's scripts in `/opt/nest-ci-runner/bin`, and the container
   entrypoint, the job check and the repository it accepts in
   `/opt/nest-ci-runner/container`;
@@ -312,32 +357,64 @@ Docker objects:
   Git, Python, shellcheck, the PostgreSQL 17 client tools and Chromium's system
   libraries at `uv.lock`'s Playwright version;
 - creates a Docker network per runner;
-- asks for the token if none is stored, then starts `nest-ci-runner@1` …
-  `nest-ci-runner@N`.
+- asks for the token if none is stored;
+- runs the **preflight checks**, and starts no runner unless all pass:
+  - the runner group exists, is limited to selected repositories, allows public
+    repositories, and serves `cerulean-works/nest` alone;
+  - a probe container's unprivileged user can signal root through its FIFO;
+  - from a probe container on a runner's network, as a job would run, no connection
+    opens to the network's gateway, to the host's private addresses on the ports it
+    listens on, or to the cloud metadata address, and one to GitHub does. The targets
+    are found on the host at run time; the output names each category with PASS or
+    FAIL, never an address;
+- starts `nest-ci-runner@1` … `nest-ci-runner@N`.
 
-Both scripts are safe to run again.
+Both scripts are safe to run again. `setup-runners.sh --preflight` re-runs the
+checks alone.
+
+### Acceptance
+
+Before setting `NEST_CI_SELF_HOSTED=true`, with `dispatch`:
+
+1. Run each routed workflow by hand twice at the same time, and compare with the last
+   GitHub-hosted runs (wall times, results).
+2. Check that the jobs' inner Docker works under sysbox: the smoke groups and the
+   TLS, Envoy and Prometheus tests pass.
+3. From a branch of a fork, open a pull request whose workflow asks for
+   `runs-on: [self-hosted, linux, x64, nest-ci]` and has `if: always()` and
+   `if: failure()` steps that would print a marker. Approve its run once, without
+   merging. The job must fail at the job check, its marker steps must not run, and
+   the unit's journal must show the container killed.
+4. Confirm the registry mirror serves the jobs' pulls (`docker info` in a job shows
+   it) and that Docker Hub's anonymous budget isn't drawn down.
 
 ## Operate
 
 ```bash
 systemctl status 'nest-ci-runner@*'          # one unit per runner
-journalctl -u nest-ci-runner@2 -e            # registration and container start
+journalctl -u nest-ci-runner@2 -e            # registration, kills, container start
 docker ps --filter label=org.cerulean-works.nest-ci.runner   # the running jobs
 ```
+
+**Resize the pool.** Change `RUNNER_COUNT`, `CPUS_PER_RUNNER` or
+`MEMORY_GB_PER_RUNNER` and run `setup-runners.sh` again. It refuses sizes that don't
+fit, and stops runners above the new count first. Running jobs finish with the size
+they started with; every new job gets the new one.
 
 **Upgrade the runner image.** Each job starts from the image, so keep
 `RUNNER_VERSION` current: if GitHub requires a newer version, the runner updates
 itself at the start of every job until you do. Put the new `RUNNER_VERSION` and
 `RUNNER_SHA256` in `runner.conf`, or pull a new revision of this repository for a
 new base image or Playwright version, and run
-`sudo scripts/ci-runner/setup-runners.sh --upgrade`. Running jobs finish on the old
-image; jobs that start afterwards use the new one. Check a manual run with
+`sudo scripts/ci-runner/setup-runners.sh --upgrade`. It checks capacity, rebuilds the
+image and re-runs the preflight checks. Running jobs finish on the old image; jobs
+that start afterwards use the new one. Check a manual run with
 `NEST_CI_SELF_HOSTED=dispatch` if the change is large.
 
 **Upgrade sysbox.** Set `NEST_CI_SELF_HOSTED` to `false`, wait for running jobs, stop
 the runners (`sudo systemctl stop 'nest-ci-runner@*'`), put the new
-`SYSBOX_VERSION` and `SYSBOX_SHA256` in `runner.conf`, run `provision-host.sh`, start
-the runners again and set the variable back.
+`SYSBOX_VERSION` and `SYSBOX_SHA256` in `runner.conf`, run `provision-host.sh`, then
+`setup-runners.sh`, and set the variable back.
 
 **Disk full.** A job's files live in its container and sysbox's storage until the
 job ends. If the data disk fills, fall back, check `docker system df` and the
@@ -352,9 +429,14 @@ their own. If a runner keeps failing to start, read its journal:
   under sysbox. Check `systemctl status sysbox` and the kernel's support for
   sysbox, then restart the runner.
 - *GitHub refused the registration*: the token expired or was revoked. Rotate it.
+- *runner group ... must be limited to selected repositories*: someone opened the
+  group to more repositories. Restore its selection; the runners don't register
+  until then.
+- *runner N is not configured*: a leftover unit from a larger pool. Run
+  `setup-runners.sh`, which disables it.
 - *no runner image yet* or *no Docker network*: run `setup-runners.sh` again.
 
-A stale runner under the repository's **Settings → Actions → Runners** can be
+A stale runner under **Organization settings → Actions → Runner groups** can be
 removed there. The kit removes a runner that stopped before it took a job.
 
 ## Shards and sizing

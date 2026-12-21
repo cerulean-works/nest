@@ -556,8 +556,11 @@ class GatewayConfigurationTests(unittest.TestCase):
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text()
         deployed = re.search(r"NEST_ENVOY_IMAGE:-(envoyproxy/envoy:v[0-9.]+)", compose)
         assert deployed is not None
-        self.assertIn(
-            f'docker create --name "$NEST_CI_JOB_ID-envoy-binary" {deployed.group(1)}', workflow
+        # Pinned by digest in CI, at the tag compose deploys.
+        self.assertRegex(
+            workflow,
+            re.escape(f'docker create --name "$NEST_CI_JOB_ID-envoy-binary" {deployed.group(1)}@')
+            + "sha256:[0-9a-f]{64}\n",
         )
         self.assertIn('echo "NEST_TEST_ENVOY_REQUIRED=1"', workflow)
 

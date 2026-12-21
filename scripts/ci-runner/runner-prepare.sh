@@ -6,6 +6,6 @@ set -euo pipefail
 . /opt/nest-ci-runner/bin/lib.sh
 
 n=${1:-}
-check_instance "$n"
 load_config
+check_instance "$n"
 prepare_runner "$n"
