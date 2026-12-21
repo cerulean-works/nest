@@ -167,7 +167,8 @@ other's revision.
   deployment is stopped). `image_pinning` fails for every image of an enabled
   profile that is not pinned by digest (`--allow-unpinned-images` makes that a
   warning on development stacks); `image_revision` fails unless every Nest image
-  is the checkout's revision, with proof (missing evidence fails), and
+  is the checkout's revision, built for the application's `--channel`, with
+  proof (missing evidence fails), and
   `image_bundle` fails unless the images equal the recorded set given with
   `--images`. Preflight with `--images` is the mandatory dry run before every
   save.

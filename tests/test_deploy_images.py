@@ -534,8 +534,14 @@ class ImageRevisionCheckTests(unittest.TestCase):
         self.env_file = str(self.repo / ".env")
         self.image = "ghcr.io/cerulean-works/nest-controller@" + DIGEST
 
-    def fake(self, revisions, readable=True):
-        """A docker whose `image inspect` answers each image's revision label."""
+    def fake(self, revisions, readable=True, channels=None):
+        """A docker whose `image inspect` answers each image's revision and channel
+        labels (by default the Controller built for release, the others for both)."""
+        if channels is None:
+            channels = {
+                REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]: "release",
+                REVISION_IMAGES["NEST_GRPC_GATEWAY_IMAGE"]: "main release",
+            }
 
         def run(argv):
             R = self.doctor.Result
@@ -543,12 +549,25 @@ class ImageRevisionCheckTests(unittest.TestCase):
                 labels = {}
                 if revisions.get(argv[-1]) is not None:
                     labels["org.opencontainers.image.revision"] = revisions[argv[-1]]
+                if channels.get(argv[-1]) is not None:
+                    labels["works.cerulean.nest.channel"] = channels[argv[-1]]
                 return R(0, json.dumps(labels))
             return R(1, "", "Error: No such image")
 
         return self.doctor.Docker(run=run)
 
-    def check(self, revision, *, readable=True, gateway=None, profiles=(), allow=False, env=True):
+    def check(
+        self,
+        revision,
+        *,
+        readable=True,
+        gateway=None,
+        profiles=(),
+        allow=False,
+        env=True,
+        channel="release",
+        channels=None,
+    ):
         values = dict(REVISION_IMAGES)
         revisions = {
             values["NEST_CONTROLLER_IMAGE"]: revision,
@@ -557,10 +576,47 @@ class ImageRevisionCheckTests(unittest.TestCase):
         return self.doctor.image_revision_check(
             values,
             set(profiles),
-            self.fake(revisions, readable),
+            self.fake(revisions, readable, channels),
             self.env_file if env else None,
             allow,
+            channel,
         )
+
+    def test_each_image_must_be_built_for_the_deploying_channel(self):
+        """Commander ruling on #469 (issuecomment-7902397904): the channel label of
+        every Nest image must name the deploying environment's channel."""
+        controller = REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]
+        gateway = REVISION_IMAGES["NEST_GRPC_GATEWAY_IMAGE"]
+        both = {controller: "release", gateway: "main release"}
+        self.assertEqual(self.check(self.first, channels=both).status, "PASS")
+        main_on_main = {controller: "main", gateway: "main release"}
+        self.assertEqual(
+            self.check(self.first, channel="main", channels=main_on_main).status, "PASS"
+        )
+        cases = {
+            "a main-channel Controller on Release": ("release", main_on_main, "Controller"),
+            "a release-channel Controller on Main": ("main", both, "Controller"),
+            "a main-only gateway on Release": (
+                "release",
+                {controller: "release", gateway: "main"},
+                "gateway",
+            ),
+            "a Controller with no channel": ("release", {gateway: "main release"}, "no channel"),
+            "a gateway with no channel": ("release", {controller: "release"}, "no channel"),
+        }
+        for name, (channel, channels, _) in cases.items():
+            with self.subTest(name):
+                check = self.check(
+                    self.first, channel=channel, channels=channels, profiles=("public-grpc",)
+                )
+                self.assertEqual(check.status, "FAIL", check.detail)
+        detail = self.check(self.first, channel="release", channels=main_on_main).detail
+        self.assertIn("NEST_CONTROLLER_IMAGE was built for main, not for this release", detail)
+        # The deploying channel itself is required evidence.
+        for channel in (None, "", "staging"):
+            with self.subTest(channel=channel):
+                self.assertEqual(self.check(self.first, channel=channel).status, "FAIL")
+        self.assertEqual(self.check(self.first, channel=None, allow=True).status, "WARN")
 
     def test_same_commit_passes_and_another_tree_fails(self):
         self.assertEqual(self.check(self.first).status, "PASS")
@@ -601,11 +657,16 @@ class ImageRevisionCheckTests(unittest.TestCase):
         self.addCleanup(outside.cleanup)
         values = dict(REVISION_IMAGES)
         check = self.doctor.image_revision_check(
-            values, set(), self.fake({}), str(Path(outside.name) / ".env")
+            values, set(), self.fake({}), str(Path(outside.name) / ".env"), False, "release"
         )
         self.assertEqual(check.status, "FAIL", "not a Git checkout")
         unpinned = self.doctor.image_revision_check(
-            {"NEST_CONTROLLER_IMAGE": "nest-controller:main"}, set(), self.fake({}), self.env_file
+            {"NEST_CONTROLLER_IMAGE": "nest-controller:main"},
+            set(),
+            self.fake({}),
+            self.env_file,
+            False,
+            "release",
         )
         self.assertEqual(unpinned.status, "FAIL")
         # The development escape is explicit.

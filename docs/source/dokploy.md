@@ -59,7 +59,7 @@ A failed migration stops the deployment before the Controller starts.
 
    ```bash
    python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file .env \
-     --images nest-images-<channel>.env
+     --channel <main|release> --images nest-images-<channel>.env
    ```
 
    On a failure, set `NEST_GRPC_ORIGIN_SUBNET` and `NEST_GRPC_GATEWAY_ADDRESS` as
@@ -304,7 +304,7 @@ tailscale serve status --json
 # host: the migration finished, nothing is stuck, the network settings are consistent
 python3 scripts/nest-deploy-doctor.py migrate-status --project <appName>
 python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file .env \
-  --images nest-images-<channel>.env
+  --channel <main|release> --images nest-images-<channel>.env
 # host, with public-grpc (required after every deploy): edge_proxy_runtime must pass
 python3 scripts/nest-deploy-doctor.py gateway-runtime --project <appName>
 # host, with local-db: the internal CA's modes, certificate lifetime and names

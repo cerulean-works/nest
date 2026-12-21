@@ -161,7 +161,7 @@ from:
 
 ```bash
 python3 scripts/nest-deploy-doctor.py preflight --project <appName> \
-  --env-file .env --images nest-images-<channel>.env
+  --env-file .env --channel <main|release> --images nest-images-<channel>.env
 ```
 
 It must exit 0. The image checks fail closed:
@@ -172,9 +172,12 @@ It must exit 0. The image checks fail closed:
 - `image_revision`: every Nest image of an enabled profile (the Controller, which
   `migrate` runs too, `postgres-tls`, the gateway and its publisher, the ACME
   client) has an `org.opencontainers.image.revision` label that is the checkout's
-  commit, or a commit with the same tree (Release's merge of the candidate).
-  Missing evidence fails: no `--env-file`, a directory that is not a Git
-  checkout, labels that cannot be read, no label, or a commit the checkout lacks.
+  commit, or a commit with the same tree (Release's merge of the candidate), and
+  a `works.cerulean.nest.channel` label that names the deploying environment's
+  `--channel`: a main-channel Controller on Release, or a release one on Main, is
+  refused. Missing evidence fails: no `--env-file` or `--channel`, a directory
+  that is not a Git checkout, labels that cannot be read, no revision or channel
+  label, or a commit the checkout lacks.
 - `image_bundle`: every enabled `NEST_*_IMAGE` equals its line in `--images`, the
   record that `resolve --verify --expect` checked. No record fails.
 

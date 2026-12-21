@@ -186,6 +186,10 @@ DEFAULT_EDGE_ALIAS = "nest-grpc-gateway"
 UNSET_IMAGE_REGISTRY = "nest-image-not-set.invalid"
 DEFAULT_CONTROLLER_IMAGE = f"{UNSET_IMAGE_REGISTRY}/nest-controller@sha256:{'0' * 64}"
 REVISION_LABEL = "org.opencontainers.image.revision"
+# The channels CI built an image for (#467 review): `main` or `release` for the
+# Controller, which bakes its channel in; `main release` for the other images.
+CHANNEL_LABEL = "works.cerulean.nest.channel"
+CHANNELS = ("main", "release")
 # The images compose.dokploy.yaml runs that CI builds and publishes (#467), with the
 # profile that runs each (None: always). A deployment pins each by digest.
 DEPLOY_IMAGES = (
@@ -2027,6 +2031,7 @@ def image_revision_check(
     docker: Docker,
     env_file: str | None,
     allow_unverified: bool = False,
+    channel: str | None = None,
 ) -> Check:
     """Every prebuilt image is the checkout's revision (#467 review). Dokploy runs
     the checkout's compose.dokploy.yaml with the image digests saved in its
@@ -2034,10 +2039,19 @@ def image_revision_check(
     reverse) pairs a service definition with another commit's image. Compares each
     enabled image's revision label with the checkout next to `--env-file`: the same
     commit, or the same tree (Release deploys a `release` merge of the candidate).
-    Fails closed: evidence that cannot be read (no checkout, no labels, a commit
-    the checkout lacks) is a FAIL, unless `--allow-unpinned-images` (development
-    only) makes it a WARN."""
+    Each image's channel label must also name the deploying environment's channel
+    (`--channel`): a main-channel Controller on Release, or the reverse, is refused.
+    Fails closed: evidence that cannot be read (no checkout, no labels, no channel
+    label, no `--channel`, a commit the checkout lacks) is a FAIL, unless
+    `--allow-unpinned-images` (development only) makes it a WARN."""
     bad = "WARN" if allow_unverified else "FAIL"
+    if channel not in CHANNELS:
+        return Check(
+            "image_revision",
+            bad,
+            "no --channel main|release: the deploying environment's channel is unknown, so the "
+            "images' channels are not verified",
+        )
     if not env_file:
         return Check(
             "image_revision", bad, "no --env-file, so no checkout to compare the images with"
@@ -2063,6 +2077,13 @@ def image_revision_check(
                 "not readable)"
             )
             continue
+        built_for = str(found.get(CHANNEL_LABEL) or "").split()
+        if not built_for:
+            problems.append(f"{name} has no channel label ({CHANNEL_LABEL})")
+        elif channel not in built_for:
+            problems.append(
+                f"{name} was built for {' '.join(built_for)}, not for this {channel} deployment"
+            )
         built = found.get(REVISION_LABEL, "")
         if built == head:
             continue
@@ -2091,7 +2112,8 @@ def image_revision_check(
     return Check(
         "image_revision",
         "PASS",
-        f"every prebuilt image is the checkout's revision ({head[:12]}, same commit or tree)",
+        f"every prebuilt image is the checkout's revision ({head[:12]}, same commit or tree), "
+        f"built for {channel}",
     )
 
 
@@ -2749,7 +2771,9 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
     checks.append(database_tls_check(values, profiles))
     checks.append(image_pinning_check(values, profiles, args.allow_unpinned_images))
     checks.append(
-        image_revision_check(values, profiles, docker, args.env_file, args.allow_unpinned_images)
+        image_revision_check(
+            values, profiles, docker, args.env_file, args.allow_unpinned_images, args.channel
+        )
     )
     checks.append(image_bundle_check(values, profiles, args.images, args.allow_unpinned_images))
     stale = stale_internal_ca_check(values, profiles, args.project, docker)
@@ -3971,6 +3995,12 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="report unpinned or unverified images (image_pinning, image_revision, "
         "image_bundle) as WARN, not FAIL (development builds only)",
+    )
+    check.add_argument(
+        "--channel",
+        choices=CHANNELS,
+        help="the deploying environment's channel; every prebuilt image's channel label must "
+        "name it",
     )
     check.add_argument(
         "--images",
