@@ -17,7 +17,9 @@ not Slurm policy: Slurm's own associations, QoS, partition limits and fairshare
 still apply to every job Nest submits, and a job Nest admits can still wait or be
 refused in Slurm. Nest controls only the jobs it submits; it claims no control over
 anything a User runs with their own downstream SSH access (Mode B or otherwise).
-Nest does not provide GPU-hour accounting or showback yet.
+These limits bound what runs at once, not how much is used over time: Nest shows
+GPU-hours used as read-only showback (see [See GPU usage](gpu-usage)), with no
+budget, quota or cost attached to them.
 
 ## What is limited
 

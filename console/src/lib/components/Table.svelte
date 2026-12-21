@@ -19,6 +19,7 @@
 	let {
 		columns,
 		class: className,
+		sort = $bindable(null),
 		...rest
 	}: Omit<DataTableProps<Row>, 'columns'> & { columns: readonly Column<Row>[] } = $props();
 
@@ -31,5 +32,5 @@
 <!-- The shared table with j/k keys, plus what it doesn't do yet (ui 0.1.3): leave out columns that
      don't fit. One still too wide scrolls inside its own box, never the page. -->
 <div class={['@container', className]} bind:clientWidth={width}>
-	<DataTable columns={shown} {...rest} {@attach listKeys()} />
+	<DataTable columns={shown} bind:sort {...rest} {@attach listKeys()} />
 </div>

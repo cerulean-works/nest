@@ -50,6 +50,13 @@
 			keywords: ['install', 'setup', 'cli', 'login', 'terminal']
 		},
 		{
+			id: 'usage',
+			label: 'GPU usage',
+			href: resolve('/usage'),
+			icon: 'chart-line',
+			keywords: ['gpu', 'hours', 'showback', 'accounting']
+		},
+		{
 			id: 'projects',
 			label: 'Your projects',
 			href: resolve('/projects'),
@@ -101,6 +108,14 @@
 			icon: 'sliders-horizontal',
 			group: 'Platform',
 			keywords: ['ceiling', 'quota', 'gpu', 'cpu', 'limit', 'platform', 'admin']
+		},
+		{
+			id: 'admin-usage',
+			label: 'Usage',
+			href: resolve('/admin/usage'),
+			icon: 'chart-line',
+			group: 'Platform',
+			keywords: ['gpu', 'hours', 'showback', 'accounting', 'export', 'csv', 'platform', 'admin']
 		},
 		{
 			id: 'admin-settings',
@@ -179,6 +194,14 @@
 						keywords: ['quota', 'gpu', 'cpu', 'walltime', 'limit'],
 						icon: 'sliders-horizontal',
 						href: resolve('/projects/[id]/limits', { id })
+					},
+					{
+						id: 'usage',
+						label: 'GPU usage',
+						group: name,
+						keywords: ['gpu', 'hours', 'showback', 'accounting'],
+						icon: 'chart-line',
+						href: resolve('/projects/[id]/usage', { id })
 					}
 				];
 				if (role && MANAGERS.includes(role))

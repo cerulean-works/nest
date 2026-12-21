@@ -163,6 +163,7 @@ class PolicyMatrixTests(unittest.TestCase):
             Action.ARTIFACT_READ,
             Action.PLATFORM_READ,
             Action.LIMITS_READ,
+            Action.USAGE_READ,
         }
         leave = Target(member_user_id=ALICE, member_role="viewer")
         for action in Action:

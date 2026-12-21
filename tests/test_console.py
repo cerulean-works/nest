@@ -358,6 +358,8 @@ class ConsoleHTTPTests(_ConsoleBase):
             {
                 "/auth/session",
                 "/auth/session/refresh",
+                "/api/usage",
+                "/api/admin/usage",
                 "/auth/session/logout",
                 "/auth/google/login",
                 "/api/connect",
@@ -799,7 +801,15 @@ class ShellBrowserTests(_BrowserBase):
         pages = self.nav.get_by_role("group", name="Project pages")
         self.assertEqual(
             pages.get_by_role("link").all_inner_texts(),
-            ["Members", "Executions", "Usage limits", "Invitations", "Activity", "CI access"],
+            [
+                "Members",
+                "Executions",
+                "Usage limits",
+                "GPU usage",
+                "Invitations",
+                "Activity",
+                "CI access",
+            ],
         )
         self.assertEqual(
             pages.get_by_role("link", name="Members").get_attribute("aria-current"), "page"
@@ -820,9 +830,11 @@ class ShellBrowserTests(_BrowserBase):
         self.service.add_member(browser(users["owner"]), pid, me, "viewer")
         self.go(f"/projects/{pid}", "Members")
         pages = self.nav.get_by_role("group", name="Project pages")
-        # Viewers see every run's metadata (#338), so Executions is offered too.
+        # Viewers see every run's metadata (#338), so Executions is offered too, and the
+        # Project's GPU usage (its total and their own, #456).
         self.assertEqual(
-            pages.get_by_role("link").all_inner_texts(), ["Members", "Executions", "Usage limits"]
+            pages.get_by_role("link").all_inner_texts(),
+            ["Members", "Executions", "Usage limits", "GPU usage"],
         )
         # Not a platform administrator: no Platform section.
         self.assertEqual(self.nav.get_by_text("Platform", exact=True).count(), 0)
