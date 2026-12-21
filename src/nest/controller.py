@@ -37,6 +37,7 @@ from .admission import (
     RegistryAdmission,
     SubmissionFencedError,
     SubmissionRequest,
+    checked_batch_script,
     completion,
     digest,
     missing_outcome,
@@ -1255,6 +1256,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 time=admission.time,
                 script_args=tuple(request.script_args),
                 comment=submission_tag(admission.execution_id, admission.attempt.attempt_number),
+                script_bytes=admission.script,
             )
         except SubmissionFencedError as exc:
             context.set_trailing_metadata(
@@ -2023,7 +2025,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             context (`grpc.ServicerContext`): RPC context for reporting failures.
                 Uses `INVALID_ARGUMENT` for a negative GPU or CPU count or a script
                 argument containing a NUL byte, `FAILED_PRECONDITION` for an absent
-                backend or a rejected submission, and the status and kind of other
+                backend, a rejected submission, or a script whose `#SBATCH` directives
+                ask for GPUs on a CPU-only Platform (`platform_has_no_gpu`), and the status and kind of other
                 [`errors.InfrastructureError`] failures, such as `UNKNOWN` with kind
                 `submission_unknown` when SSH timed out during `sbatch`. Never resubmits.
 
@@ -2067,6 +2070,20 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 request, context, backend, principal, execution_id, attribution
             )
         self._require_legacy_authority(context, principal, attribution, execution_id)
+        script = None
+        policy = getattr(getattr(backend, "config", None), "shape", None)
+        if isinstance(policy, JobShapePolicy) and policy.no_gpus:
+            # Authorized, and before anything is recorded or submitted.
+            try:
+                script = checked_batch_script(
+                    backend,
+                    backend.config.platform_id or "this Platform",
+                    request.workdir,
+                    request.script,
+                )
+            except AdmissionRefusedError as exc:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
+                context.abort(exc.code, _status_details(f"{exc} [{exc.reason}]"))
         record = self._begin_record(
             context,
             "batch",
@@ -2090,6 +2107,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 partition=request.partition or None,
                 time=request.time or None,
                 script_args=tuple(request.script_args),
+                script_bytes=script,
             )
         except RemoteCommandError as exc:
             logger.exception("Batch job submission failed script=%s", request.script)

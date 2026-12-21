@@ -138,7 +138,8 @@ Controller. Every other Platform, including every operator-managed one, keeps
 `nest platforms list` then marks the Platform `[CPU only]`, `nest platforms show
 <slug>` prints `gpus: none (CPU only)`, and the Console shows "CPU only" next to
 its name where administrators grant it, and on its Platform ceilings. A call with
-`gpu` above 0 on it is refused with `platform_has_no_gpu`.
+`gpu` above 0 on it, or a `SubmitJob` script whose `#SBATCH` directives ask for
+GPUs, is refused with `platform_has_no_gpu`.
 
 ## Discover Platforms
 

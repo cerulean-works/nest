@@ -126,12 +126,14 @@ from .authz.platforms import (
 from .authz.policy import Principal
 from .authz.workload import ServiceCaller, actor_fields
 from .backends.slurm import (
+    BATCH_SCRIPT_LIMIT,
     ENVIRONMENT_BUILD_TIME,
     WORKER_DEFAULT_MEMORY_MB,
     BuildEvent,
     InvalidShapeError,
     SlurmBackend,
     SlurmJobInfo,
+    batch_script_gpu_requests,
     check_worker_shape,
     environment_build_allocation,
     operator_side_build_failure,
@@ -192,6 +194,7 @@ from .errors import (
     DatabaseUnavailableError,
     GpuRuntimeMismatchError,
     InfrastructureError,
+    RemoteCommandError,
     ResultTooLargeError,
     SharedArtifactsRetryError,
     SlurmJobError,
@@ -457,6 +460,67 @@ def no_gpu_refusal(platform: str, gpu: int) -> AdmissionRefusedError:
         grpc.StatusCode.FAILED_PRECONDITION,
         {"platform": platform, "gpu": gpu},
     )
+
+
+def no_gpu_script_refusal(platform: str, directives: tuple[str, ...]) -> AdmissionRefusedError:
+    """
+    The refusal of a batch script whose `#SBATCH` directives ask for GPUs on
+    `platform`, a CPU-only Platform: `platform_has_no_gpu`, `FAILED_PRECONDITION`.
+    Nest never removes a caller's own GPU request.
+    """
+    shown = ", ".join(directive[:80] for directive in directives[:5])
+    return AdmissionRefusedError(
+        "platform_has_no_gpu",
+        f"Platform {platform!r} is CPU only: it has no GPUs, but the batch script asks "
+        f"for GPUs in its #SBATCH directives ({shown}). Remove them to run on its CPUs, "
+        "or choose a Platform with GPUs. Nothing was submitted",
+        grpc.StatusCode.FAILED_PRECONDITION,
+        {"platform": platform, "gpu_directives": list(directives[:5])},
+    )
+
+
+def unreadable_script_refusal(error: InfrastructureError) -> AdmissionRefusedError:
+    """
+    The refusal of a batch script a CPU-only Platform could not read to check:
+    `batch_script_unreadable`. Only the kind of failure is shown; the Controller
+    log keeps the rest.
+    """
+    too_large = isinstance(error, ResultTooLargeError)
+    return AdmissionRefusedError(
+        "batch_script_unreadable",
+        (
+            f"The batch script is larger than {BATCH_SCRIPT_LIMIT} bytes"
+            if too_large
+            else "The batch script could not be read from the working directory to check "
+            "its #SBATCH directives"
+        )
+        + ", and a Platform without GPUs submits only a script it has checked. "
+        "Nothing was submitted",
+        (
+            grpc.StatusCode.FAILED_PRECONDITION
+            if too_large or isinstance(error, RemoteCommandError)
+            else grpc.StatusCode.UNAVAILABLE
+        ),
+    )
+
+
+def checked_batch_script(backend: SlurmBackend, platform: str, workdir: str, script: str) -> bytes:
+    """
+    Reads `script` from `workdir` on a CPU-only Platform and returns its bytes when no
+    `#SBATCH` directive asks for GPUs (see
+    [`backends.slurm.batch_script_gpu_requests`]); the caller submits exactly those
+    bytes. Raises [`admission.AdmissionRefusedError`] otherwise, before anything is
+    registered or submitted.
+    """
+    try:
+        text = backend.read_batch_script(workdir, script)
+    except InfrastructureError as exc:
+        logger.warning("Batch script could not be checked script=%s: %s", script, exc)
+        raise unreadable_script_refusal(exc) from None
+    directives = batch_script_gpu_requests(text.decode(errors="replace"))
+    if directives:
+        raise no_gpu_script_refusal(platform, directives)
+    return text
 
 
 _PER_REQUEST_LIMITS = frozenset(
@@ -802,6 +866,9 @@ class Admission:
     placement: PlacementDecision | None = None
     """The automatic placement decision of a `partition="auto"` call, whose
     submitted partitions `partition` lists; `None` for fixed placement."""
+    script: bytes | None = None
+    """The batch script as read and checked on a CPU-only Platform, submitted as
+    exactly these bytes; `None` submits the script file as it is."""
 
     @property
     def execution_id(self) -> str:
@@ -1326,6 +1393,14 @@ class RegistryAdmission:
                     partition,
                     execution_id,
                 )
+        script = None
+        if request.kind == "batch" and self.profile.cpu_only:
+            # Authorized and within limits, and still before anything is registered:
+            # the script's own GPU directives are checked, and these bytes are what is
+            # submitted.
+            script = checked_batch_script(
+                backend, platform.slug, request.workdir or "", request.script or ""
+            )
         try:
             execution, created = self.registry.register(
                 project_id,
@@ -1525,6 +1600,7 @@ class RegistryAdmission:
             gpu=gpu,
             slurm=slurm,
             placement=placement,
+            script=script,
         )
 
     def _place(

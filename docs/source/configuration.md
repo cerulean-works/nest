@@ -523,9 +523,10 @@ mirrors it for display. On `none`:
   script has no GPU line, and `ENV_BUILD_GPUS` must stay `0`.
 - **Every job names its partition, account and time.** `PARTITION` is required
   (such a site may have no default partition, and Nest's built-in default is a GPU
-  partition), as is `ACCOUNT` (the user's default account may not be usable), and
-  every job passes `--partition`, `--account` and `--time` (the call's `time=`, or
-  `TIME`).
+  partition), as is `ACCOUNT` (the user's default account may not be usable).
+  Worker jobs and `SubmitJob` batch scripts pass `--partition`, `--account` and
+  `--time` (the call's `time=`, or `TIME`). Environment builds pass `--account` and
+  their partition but keep the build script's own `#SBATCH --time`.
 - **Memory comes with CPUs.** `MEMORY_PER_CPU` is required, and each listed
   partition may set its own (`PARTITION_<KEY>_MEMORY_PER_CPU`, which such sites
   often fix per partition). A call without `memory=` asks for its CPUs per node
@@ -538,6 +539,21 @@ mirrors it for display. On `none`:
   per-type caps are never evaluated there; CPU, memory, node, time and job limits
   still are. `hold_gpu` and `cpu_only_on_gpu_partition` never apply: a CPU-only call
   holds no GPU wherever it runs, recorded as the `cpu_only` rule `no_gpu_platform`.
+- **A batch script that asks for GPUs is refused.** A `SubmitJob` script is read
+  from the login node after the call is authorized and before anything is
+  registered or submitted, and its `#SBATCH` directives are checked as `sbatch`
+  reads them (up to the first command): any `--gpus*` or other option naming
+  `gpu` (`--gpus-per-node`, `--mem-per-gpu`), `-G` (`-G 1`, `-G1`), or a `--gres` or
+  `--tres-per-task` list with a `gpu` item (`--gres=gpu:2`, `--gres gpu:1`,
+  `--gres=tmp:1,gpu:1`) is refused with `FAILED_PRECONDITION`
+  (`platform_has_no_gpu`), naming the directives, even when the call's own `gpu` is
+  0. Nest never removes them for you. A script without them (`--gres=tmp` is fine)
+  is submitted as exactly the bytes that were checked: they are sent to `sbatch`
+  from a private temporary copy under the script's own name, run from the call's
+  `workdir`, so a later change to the file cannot add a GPU request. A script that
+  cannot be read, or is larger than 4 MiB, is refused (`batch_script_unreadable`).
+  This holds under `NEST_LIMIT_BATCH_SCRIPTS=trusted` too; GPU Platforms submit
+  batch scripts as before.
 - **Slurm's refusal reaches the user, sanitized.** When `sbatch` itself refuses
   the job (a partition QoS with `DenyOnLimit`, for example), the call fails with
   `FAILED_PRECONDITION` (`slurm_submission_refused`) and Slurm's `error:` lines
@@ -549,7 +565,10 @@ Startup fails closed rather than ignore a setting that only applies to GPUs:
 `GPU_TYPES_FILE` (the GPU type inventory, which per-type caps and
 `partition="auto"` placement need, so neither is offered), `CPU_PARTITION`,
 `CPU_ONLY_ON_GPU_PARTITION`, and `ENV_BUILD_GPUS` above 0 are refused with a
-message naming each. The Platform is recorded as `gpu: none` (see
+message naming each, and so is a Slurm profile (`SLURM_PROFILES`,
+`SLURM_PROFILES_FILE` or `nest.toml`) whose `exclusive_nodes` declares a node with
+GPUs, named by profile and field (`exclusive_nodes.<partition>.gpus`). Exclusive nodes with `gpus` 0 stay valid,
+and reserve and count CPUs and memory as on any Platform. The Platform is recorded as `gpu: none` (see
 [Platforms without GPUs](platforms#platforms-without-gpus)), and the Console
 and `nest platforms` mark it "CPU only".
 

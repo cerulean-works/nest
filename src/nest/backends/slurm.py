@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import ClassVar
 
 from .. import outcome, user_output
@@ -945,6 +945,64 @@ class ShapeMemoryUnsetError(InvalidShapeError):
             "or the operator must set NEST_SLURM_MEMORY_PER_GPU or _MEMORY_PER_CPU (or "
             "NEST_PLATFORM_<ID>_MEMORY_PER_GPU or _MEMORY_PER_CPU)",
         )
+
+
+BATCH_SCRIPT_LIMIT = 4 * 1024 * 1024
+"""The largest batch script, in bytes, a CPU-only Platform reads and checks: Slurm's
+own default `max_script_size`."""
+
+# Long options whose value lists GRES/TRES (`gpu:1`, `gres/gpu:1`), matched as getopt
+# does, by any unambiguous prefix of at least `--gr`/`--tr`.
+_GRES_OPTIONS = ("--gres", "--tres-per-task")
+# Short sbatch options that take no argument, so another letter may follow in the same
+# token; any other letter takes the rest of the token (or the next one) as its value.
+_SHORT_FLAGS = frozenset("hHkOQsvVW")
+
+
+def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
+    """
+    The `#SBATCH` directives of a batch script that ask for GPUs, read as `sbatch`
+    reads them: `#SBATCH` lines up to the first line that is neither blank nor a
+    comment. A directive asks for GPUs when it names a `--gpu*` option (or any long
+    option with `gpu` in its name, such as `--mem-per-gpu`), the short `-G` (`-G 1`,
+    `-G1`), or a GRES/TRES list with a `gpu` item (`--gres=gpu:2`, `--gres gpu:1`,
+    `--gres=tmp:1,gpu:1`, `--tres-per-task=gres/gpu:1`). Errs towards refusing: a
+    directive it cannot tokenize is read word by word.
+
+    Returns:
+        `tuple[str, ...]`: Each GPU-requesting option, as written, in order.
+    """
+    found: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            break
+        if not stripped.startswith("#SBATCH"):
+            continue
+        rest = stripped[len("#SBATCH") :]
+        try:
+            tokens = shlex.split(rest)
+        except ValueError:
+            tokens = rest.split()
+        for index, token in enumerate(tokens):
+            following = tokens[index + 1] if index + 1 < len(tokens) else ""
+            if token.startswith("--"):
+                name, has_value, value = token.partition("=")
+                lowered = name.lower()
+                if "gpu" in lowered:
+                    found.append(token)
+                elif len(lowered) >= 4 and any(o.startswith(lowered) for o in _GRES_OPTIONS):
+                    items = (value if has_value else following).lower().split(",")
+                    if any(i.startswith(("gpu", "gres/gpu", "gres:gpu")) for i in items):
+                        found.append(token if has_value else f"{token} {following}")
+            elif token.startswith("-") and len(token) > 1:
+                for letter in token[1:]:
+                    if letter == "G":
+                        found.append(token if len(token) > 2 else f"{token} {following}")
+                        break
+                    if letter not in _SHORT_FLAGS:
+                        break
+    return tuple(found)
 
 
 _REFUSAL_LINE = re.compile(r"^\s*(?:sbatch:\s*)?error:\s*(?P<reason>.+?)\s*$", re.IGNORECASE)
@@ -1901,6 +1959,25 @@ class SlurmBackend:
         return self._ssh_bounded(command, discovery.MAX_OUTPUT_BYTES).decode(errors="replace")
 
     @operation(logger, "Slurm submit")
+    def read_batch_script(self, workdir: str, script: str) -> bytes:
+        """
+        Reads a batch script from the login node as `sbatch` would find it (`script`
+        resolved from `workdir`), at most [`backends.slurm.BATCH_SCRIPT_LIMIT`]
+        bytes, so it can be checked and then submitted as exactly those bytes
+        (`script_bytes` of [`backends.slurm.SlurmBackend.submit`]).
+
+        Raises:
+            [`errors.ResultTooLargeError`]: If the script is larger than the limit.
+            [`errors.RemoteCommandError`]: If it is not a readable regular file.
+            [`errors.SSHTimeoutError`], [`errors.SSHError`]: As the transport.
+        """
+        self._require_session(Operation.SUBMIT)
+        command = (
+            f"cd {shlex.quote(workdir)} && test -f {shlex.quote(script)} && "
+            f"head -c {BATCH_SCRIPT_LIMIT + 1} -- {shlex.quote(script)}"
+        )
+        return self.transport.run_bounded(command, BATCH_SCRIPT_LIMIT)
+
     def submit(
         self,
         workdir: str,
@@ -1927,6 +2004,7 @@ class SlurmBackend:
         constraint: str | None = None,
         output: str | None = None,
         gpu_free_script: str | None = None,
+        script_bytes: bytes | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -2000,6 +2078,12 @@ class SlurmBackend:
                 flag is passed: a job on a CPU-only Platform. Written after `guard`
                 and before `sbatch`; if that fails, nothing is submitted. Needs
                 `gpu` of `0` and not `no_gpu`.
+            script_bytes (`bytes`, *optional*): Submit exactly these bytes, as read
+                and checked by [`backends.slurm.SlurmBackend.read_batch_script`],
+                instead of whatever `script` holds by then: they are written to a
+                private temporary directory under the script's own file name (so
+                Slurm's default job name is unchanged), submitted from `workdir`,
+                and removed afterwards. Not with `gpu_free_script`.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
@@ -2106,8 +2190,12 @@ class SlurmBackend:
                 raise ValueError("Invalid Slurm output path")
             args.append(f"--output={output}")
 
-        args.append(script if gpu_free_script is None else gpu_free_script)
-        args.extend(script_args)
+        if script_bytes is not None and gpu_free_script is not None:
+            raise ValueError("Submit either the checked script bytes or a GPU-free copy")
+        if script_bytes is not None and len(script_bytes) > BATCH_SCRIPT_LIMIT:
+            raise ValueError("The batch script is too large")
+        if script_bytes is None:
+            args.append(script if gpu_free_script is None else gpu_free_script)
 
         # The marker shows whether the remote shell reached sbatch if SSH later fails.
         # A guard runs before the marker: if it fails, sbatch provably never ran.
@@ -2116,21 +2204,33 @@ class SlurmBackend:
             prelude += f"mkdir -p -- {shlex.quote(output.rsplit('/', 1)[0])} && "
         if gpu_free_script is not None:
             # Under the guard's lease: the copy is of the very script it checked.
-            # Fails closed: a copy that still looks like it asks for a GPU is never
-            # submitted.
+            # Fails closed: a copy that still looks like it asks for a GPU, or one
+            # grep could not check (any status but 1, "no match"), is never submitted.
             copy = shlex.quote(gpu_free_script)
             refused = shlex.quote(
-                "nest: the GPU-free copy of the worker script still names a GPU; "
-                "nothing was submitted"
+                "nest: the GPU-free copy of the worker script still names a GPU, or "
+                "could not be checked; nothing was submitted"
             )
             prelude += (
                 f"sed -E {shlex.quote(_STRIP_GPU_DIRECTIVES)} -- {shlex.quote(script)} "
-                f"> {copy} && {{ ! grep -Eiq {shlex.quote(_GPU_DIRECTIVE_CHECK)} -- {copy} "
-                f"|| {{ echo {refused} >&2; false; }}; }} && "
+                f"> {copy} && {{ grep -Eiq {shlex.quote(_GPU_DIRECTIVE_CHECK)} -- {copy}; "
+                f"[ $? -eq 1 ] || {{ echo {refused} >&2; false; }}; }} && "
             )
-        command = (
-            f"cd {shlex.quote(workdir)} && {prelude}echo {_SUBMIT_MARKER} && {shlex.join(args)}"
-        )
+        if script_bytes is not None:
+            # The checked bytes, from standard input: what is submitted is what was
+            # checked, whatever the file holds by now. Slurm keeps its own copy, so
+            # the directory goes when the shell exits.
+            name = shlex.quote(PurePosixPath(script).name or "script")
+            prelude += (
+                "nest_dir=$(mktemp -d) && trap 'rm -rf -- \"$nest_dir\"' EXIT && "
+                f'nest_script="$nest_dir"/{name} && cat > "$nest_script" && '
+            )
+        submit = shlex.join(args)
+        if script_bytes is not None:
+            submit += ' "$nest_script"'
+        if script_args:
+            submit += " " + shlex.join(script_args)
+        command = f"cd {shlex.quote(workdir)} && {prelude}echo {_SUBMIT_MARKER} && {submit}"
         unknown = (
             f"The Slurm submission status of {script} is unknown and Nest will not resubmit "
             "it. Check the queue (for example `squeue --me`) before submitting again."
@@ -2138,7 +2238,7 @@ class SlurmBackend:
 
         self._require_session(Operation.SUBMIT)
         try:
-            result = self.transport.run(command)
+            result = self.transport.run(command, script_bytes)
         except SSHTimeoutError as exc:
             raise SubmissionUnknownError(
                 f"sbatch over SSH timed out after {self.transport.timeout:g} seconds. {unknown}"

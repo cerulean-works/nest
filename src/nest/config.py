@@ -2891,6 +2891,8 @@ def _profile(
         reader, prefix, provider_id, partition, partitions, shape.env_build_partition
     )
     slurm_profiles = _slurm_profiles(reader, prefix, partition, partitions, gpu_types)
+    if gpu == NO_PLATFORM_GPU:
+        _no_gpu_slurm_profiles(reader, prefix, slurm_profiles)
 
     if legacy and executor != "slurm" and (nodes_raw is None or account is None):
         # Without both a host and an account there is no backend, as before.
@@ -3351,8 +3353,8 @@ def _no_gpu_platform(
 ) -> tuple[JobShapePolicy, tuple[PartitionPolicy, ...]]:
     """
     Checks a CPU-only Platform's settings (`<prefix>GPU=none`) and marks every shape
-    `no_gpus` and `gpu_free`, so each worker job is submitted with
-    `--gpus-per-node=0`. Fails closed rather than ignore a setting that only makes
+    `no_gpus` and `gpu_free`, so each worker job is submitted with no GPU directive
+    at all. Fails closed rather than ignore a setting that only makes
     sense with GPUs: GPU memory, GPU caps, a GPU type inventory (which per-type caps
     and `partition="auto"` placement need), the CPU partition and its policy, and
     GPUs for environment builds. `MEMORY_PER_CPU` is required, so CPU-only calls
@@ -3403,6 +3405,26 @@ def _no_gpu_platform(
     return replace(shape, **marked), tuple(
         replace(p, shape=replace(p.shape, **marked)) for p in partitions
     )
+
+
+def _no_gpu_slurm_profiles(reader: _Reader, prefix: str, profiles: SlurmProfiles) -> None:
+    """
+    Refuses a Slurm profile of a CPU-only Platform that declares an exclusive node
+    with GPUs, whichever source (`SLURM_PROFILES`, `SLURM_PROFILES_FILE` or
+    `nest.toml`) it came from: an exclusive call would reserve and count GPUs the
+    Platform does not have.
+    """
+    with_gpus = sorted(
+        f"profile {profile.id!r} exclusive_nodes.{partition}.gpus={size.gpus}"
+        for profile in profiles.profiles
+        for partition, size in profile.exclusive_nodes
+        if size.gpus
+    )
+    if with_gpus:
+        reader.fail(
+            f"{prefix}GPU=none declares a Platform without GPUs, but its Slurm profiles "
+            f"reserve GPUs ({', '.join(with_gpus)}); set them to 0"
+        )
 
 
 def _partition_policy(

@@ -14,8 +14,10 @@ The registry tests run against a real PostgreSQL (`NEST_TEST_DATABASE_URL`) and 
 """
 
 import dataclasses
+import json
 import logging
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -44,6 +46,7 @@ from nest.backends.slurm import (
     SlurmBackend,
     SlurmConfig,
     WorkerShape,
+    batch_script_gpu_requests,
     check_worker_shape,
     submission_refusal,
     worker_shape,
@@ -65,6 +68,7 @@ from nest.errors import (
     SlurmSubmissionRefusedError,
 )
 from nest.proto import execution_pb2
+from nest.slurm_options import NodeSize
 
 # Module-level helpers run remotely, where this test module cannot be imported.
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -228,6 +232,56 @@ def test_the_field_is_read_from_nest_toml_too(tmp_path):
         load_controller_config(resolution.environ)
 
 
+def _exclusive(gpus: int) -> str:
+    return json.dumps(
+        {
+            "default": "whole",
+            "profiles": [
+                {
+                    "id": "whole",
+                    "version": 1,
+                    "overridable": ["sbatch.exclusive"],
+                    "exclusive_nodes": {"compute": {"cpus": 64, "gpus": gpus}},
+                }
+            ],
+        }
+    )
+
+
+def test_an_exclusive_node_with_gpus_refuses_startup(tmp_path):
+    text = _problems(NEST_PLATFORM_CPUONLY_SLURM_PROFILES=_exclusive(2))
+    assert "profile 'whole' exclusive_nodes.compute.gpus=2" in text
+    # From a file, and through nest.toml, too.
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(_exclusive(1))
+    text = _problems(NEST_PLATFORM_CPUONLY_SLURM_PROFILES_FILE=str(profiles))
+    assert "profile 'whole' exclusive_nodes.compute.gpus=1" in text
+    path = tmp_path / "nest.toml"
+    path.write_text(
+        '[[platforms]]\nid = "cpuonly"\nlogin_nodes = "login.example.edu"\n'
+        'account = "lab"\nworkdir = "/work/nest"\npartition = "compute"\ngpu = "none"\n'
+        f'memory_per_cpu = "2G"\nslurm_profiles_file = "{profiles}"\n'
+    )
+    base = {"NEST_EXECUTOR": "slurm", "NEST_DEFAULT_PLATFORM": "cpuonly"}
+    resolution = config_file.resolve({config_file.CONFIG_FILE_ENV: str(path), **base})
+    with pytest.raises(ConfigError, match="exclusive_nodes.compute.gpus=1"):
+        load_controller_config(resolution.environ)
+
+
+def test_an_exclusive_node_without_gpus_keeps_cpu_and_memory_limits():
+    profile = _platform(NEST_PLATFORM_CPUONLY_SLURM_PROFILES=_exclusive(0))
+    [whole] = profile.slurm_profiles.profiles[-1:]
+    assert dict(whole.exclusive_nodes)["compute"] == NodeSize(cpus=64, gpus=0)
+    assert profile.shape.no_gpus and profile.shape.memory_per_cpu_mb == 2048
+    # A GPU Platform keeps declaring the GPUs of its exclusive nodes.
+    gpu_platform = _platform(
+        NEST_PLATFORM_CPUONLY_GPU=None,
+        NEST_PLATFORM_CPUONLY_SLURM_PROFILES=_exclusive(2),
+    )
+    [whole] = gpu_platform.slurm_profiles.profiles[-1:]
+    assert dict(whole.exclusive_nodes)["compute"].gpus == 2
+
+
 def test_startup_has_no_gpu_warnings_for_a_cpu_only_platform(caplog):
     with caplog.at_level(logging.WARNING, logger="nest"):
         _warn_cpu_only_defaults(_platform())
@@ -359,7 +413,7 @@ def test_a_copy_that_still_names_a_gpu_is_refused_before_sbatch():
     with mock.patch.object(slurm.transport, "_process", return_value=_completed()) as run:
         slurm.submit("/nest", "scripts/worker.sbatch", gpu=0, gpu_free_script=copy)
     command = run.call_args.args[0]
-    check = command.index("! grep -Eiq")
+    check = command.index("grep -Eiq")
     assert check < command.index("echo nest-sbatch-started") < command.index(" sbatch ")
     # Run the real prelude on a script the strip can't clean: grep refuses it.
     with tempfile.TemporaryDirectory() as tmp:
@@ -372,13 +426,93 @@ def test_a_copy_that_still_names_a_gpu_is_refused_before_sbatch():
             ["bash", "-c", prelude + "echo submitted"], capture_output=True, check=False
         )
         assert result.returncode != 0 and b"submitted" not in result.stdout
-        assert b"still names a GPU; nothing was submitted" in result.stderr
+        assert b"still names a GPU, or could not be checked" in result.stderr
         script.write_text("#!/bin/bash\n#SBATCH --gpus=1\n#SBATCH --mem=1G\n")
         result = subprocess.run(
             ["bash", "-c", prelude + "echo submitted"], capture_output=True, check=False
         )
         assert result.stdout == b"submitted\n"
         assert target.read_text() == "#!/bin/bash\n#SBATCH --mem=1G\n"
+        # A check that cannot run (grep fails or is missing) refuses too.
+        for broken in ("grep() { return 2; }; ", "grep() { return 127; }; "):
+            result = subprocess.run(
+                ["bash", "-c", broken + prelude + "echo submitted"],
+                capture_output=True,
+                check=False,
+            )
+            assert result.returncode != 0 and b"submitted" not in result.stdout
+            assert b"could not be checked; nothing was submitted" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        "--gres=gpu:2",
+        "--gres gpu:1",
+        "--gres=tmp:1,gpu:1",
+        "--gres=gpu",
+        "--gre=gpu:1",
+        "--tres-per-task=gres/gpu:1",
+        "--gpus=1",
+        "--gpus-per-node=1",
+        "--gpus-per-task=1",
+        "--mem-per-gpu=10G",
+        "-G 1",
+        "-G1",
+        "-vG1",
+        "--GPUS=1",
+        "--mem=1G --gres='gpu:1'",
+    ],
+)
+def test_every_gpu_request_of_a_batch_script_is_found(directive):
+    text = f"#!/bin/bash\n# a comment\n\n#SBATCH --job-name=x\n#SBATCH {directive}\necho hi\n"
+    assert batch_script_gpu_requests(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "#!/bin/bash\n#SBATCH --gres=tmp\n#SBATCH --gres=tmp:10G -N1 -c4\necho hi\n",
+        "#!/bin/bash\n#SBATCH --job-name=gpu-test --comment=gpu\n",
+        "#!/bin/bash\n#SBATCH -pG\n",  # -p's value, not -G
+        "#!/bin/bash\necho hi\n#SBATCH --gpus=1\n",  # after the first command
+        "#!/bin/bash\n# SBATCH --gpus=1\n#sbatch --gres=gpu:1\n",  # not directives
+        "#!/bin/bash\n",
+    ],
+)
+def test_a_batch_script_without_gpu_requests_passes(text):
+    assert batch_script_gpu_requests(text) == ()
+
+
+def test_the_checked_bytes_are_what_sbatch_gets():
+    slurm = _backend(shape=CPU_SHAPE)
+    checked = b"#!/bin/bash\n#SBATCH --mem=1G\necho checked\n"
+    with mock.patch.object(slurm.transport, "_process", return_value=_completed()) as run:
+        slurm.submit("/nest", "jobs/run.sbatch", gpu=0, script_args=("a b",), script_bytes=checked)
+    command = run.call_args.args[0]
+    assert run.call_args.args[1] == checked  # sent on standard input
+    with tempfile.TemporaryDirectory() as tmp:
+        # The file on disk changed after the check: sbatch still gets the checked bytes.
+        Path(tmp, "jobs").mkdir()
+        Path(tmp, "jobs", "run.sbatch").write_text("#!/bin/bash\n#SBATCH --gpus=8\n")
+        fake = (
+            'sbatch() { s=${@:$#-1:1}; printf "%s|%s|" "$(basename -- "$s")" "${@:$#:1}"; '
+            'cat -- "$s"; echo "$s" > seen; }; '
+        )
+        local = command.replace("cd /nest", f"cd {shlex.quote(tmp)}", 1)
+        result = subprocess.run(
+            ["bash", "-c", fake + local], input=checked, capture_output=True, check=True
+        )
+        name, arg, body = result.stdout.decode().split("nest-sbatch-started\n", 1)[1].split("|")
+        assert (name, arg, body) == ("run.sbatch", "a b", checked.decode())
+        assert not Path(Path(tmp, "seen").read_text().strip()).exists()
+
+
+def test_the_checked_bytes_and_a_gpu_free_copy_are_exclusive():
+    with pytest.raises(ValueError, match="either"):
+        _backend(shape=CPU_SHAPE).submit(
+            "/nest", "a.sbatch", gpu=0, script_bytes=b"x", gpu_free_script="/n/worker.sbatch"
+        )
 
 
 def test_the_environment_build_script_carries_no_gpu_directive():
@@ -411,7 +545,7 @@ def test_submit_sends_a_gpu_free_copy_and_no_gpu_flag():
     command = run.call_args.args[0]
     sbatch = command.split("echo nest-sbatch-started && ", 1)[1]
     assert "--gpu" not in sbatch and "--gres" not in sbatch
-    assert f"-- scripts/worker.sbatch > {copy} && {{ ! grep -Eiq" in command
+    assert f"-- scripts/worker.sbatch > {copy} && {{ grep -Eiq" in command
     assert command.endswith(f"--cpus-per-task=2 --time=00:05:00 {copy}")
     for bad in (
         {"gpu": 1},
@@ -588,6 +722,64 @@ def test_a_batch_script_asking_for_gpus_is_refused(start, hpc):
     assert hpc.calls("sbatch") == []
 
 
+def _submit_job(stub, hpc, text, gpu=0):
+    (hpc.base / "job.sbatch").write_text(text)
+    return stub.SubmitJob(
+        execution_pb2.SubmitJobRequest(
+            workdir=str(hpc.base), script="job.sbatch", gpu=gpu, script_args=["a b"]
+        ),
+        timeout=30,
+    )
+
+
+@pytest.mark.parametrize("directive", ["--gres=gpu:2", "--gres gpu:1", "-G 1", "-G1"])
+def test_a_batch_script_whose_directives_ask_for_gpus_is_refused(start, hpc, directive):
+    # gpu=0 on the RPC: the script's own directives ask for the GPUs.
+    stub = start()
+    with pytest.raises(grpc.RpcError) as caught:
+        _submit_job(stub, hpc, f"#!/bin/bash\n#SBATCH {directive}\necho hi\n")
+    error = cast(grpc.Call, caught.value)
+    assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
+    assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "platform_has_no_gpu"
+    assert "#SBATCH directives" in (error.details() or "")
+    assert hpc.calls("sbatch") == []
+
+
+def test_a_gpu_free_batch_script_is_submitted_as_checked(start, hpc):
+    stub = start()
+    text = "#!/bin/bash\n#SBATCH --gres=tmp:1\necho hi\n#SBATCH --gpus=1\n"
+    job_id = _submit_job(stub, hpc, text).job_id
+    [job] = hpc.calls("sbatch")
+    # Slurm got the checked bytes, under the script's own name, with its arguments.
+    assert Path(job["script"]).name == "job.sbatch" and job["args"] == ["a b"]
+    assert job["cwd"] == str(hpc.base)
+    assert (hpc.state / f"job-{job_id}.sbatch").read_text() == text
+    assert not Path(job["script"]).exists()  # the private copy is gone
+
+
+def test_a_missing_batch_script_is_refused_before_anything_is_recorded(start, hpc):
+    stub = start()
+    with pytest.raises(grpc.RpcError) as caught:
+        stub.SubmitJob(
+            execution_pb2.SubmitJobRequest(workdir=str(hpc.base), script="absent.sbatch"),
+            timeout=30,
+        )
+    error = cast(grpc.Call, caught.value)
+    assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
+    assert "[batch_script_unreadable]" in (error.details() or "")
+    assert hpc.calls("sbatch") == []
+
+
+def test_a_gpu_platform_still_submits_batch_scripts(start, hpc):
+    stub = start(NEST_SLURM_GPU="available")
+    (hpc.base / "gpus.sbatch").write_text("#!/bin/bash\n#SBATCH --gpus=1\necho hi\n")
+    stub.SubmitJob(
+        execution_pb2.SubmitJobRequest(workdir=str(hpc.base), script="gpus.sbatch"), timeout=30
+    )
+    [job] = hpc.calls("sbatch")
+    assert job["script"].endswith("gpus.sbatch")
+
+
 @pytest.mark.parametrize("cpu_partition", [False, True])
 def test_gpu_platforms_submit_exactly_as_before(start, hpc, cpu_partition):
     # Every worker submission shape on a GPU Platform: the bundle's own script, and
@@ -749,6 +941,58 @@ class CpuOnlyPlatformTests(_CpuBase):
         [denied] = self.denials()[-1:]
         self.assertEqual(denied.reason, "platform_has_no_gpu")
         self.assertEqual(denied.details["platform"], "nano")
+
+    def submit_script(self, text):
+        return self.stub.SubmitJob(
+            execution_pb2.SubmitJobRequest(workdir=self._script_dir(text), script="hello.sbatch"),
+            timeout=60,
+            metadata=self.metadata(),
+        )
+
+    def test_a_batch_script_asking_for_gpus_is_refused_before_registering(self):
+        # gpu=0 on the RPC, GPU directives in the script.
+        for directive in ("--gres=gpu:1", "--gres=tmp:1,gpu:1", "--gpus-per-node=2"):
+            error = self.refused(
+                lambda directive=directive: self.submit_script(
+                    f"#!/bin/bash\n#SBATCH {directive}\necho hello\n"
+                )
+            )
+            self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertIn("[platform_has_no_gpu]", error.details())
+            self.assertIn(directive, error.details())
+        self.assertEqual(self.sbatch_calls(), [])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
+        # Admission refuses it on its own, too, after authorizing and before registering.
+        _, session_id = self.session(self.member)
+        user = Principal(self.member, "cli", frozenset({"jobs:run"}), session_id)
+        workdir = self._script_dir("#!/bin/bash\n#SBATCH -G 1\necho hello\n")
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            self.admission.admit(
+                user,
+                self.project,
+                SubmissionRequest("batch", workdir=workdir, script="hello.sbatch"),
+                execution_id=uuid.uuid4().hex,
+            )
+        self.assertEqual(caught.exception.reason, "platform_has_no_gpu")
+        self.assertEqual(caught.exception.details["gpu_directives"], ["-G 1"])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
+
+    def test_a_gpu_free_batch_script_is_submitted_as_checked(self):
+        self.batch()
+        [job] = self.sbatch_calls()
+        self.assertEqual(Path(job["script"]).name, "hello.sbatch")
+        self.assertFalse(any(f.startswith(("--gpu", "--gres")) for f in job["flags"]))
+        spool = self.hpc.state / f"job-{job['job_id']}.sbatch"
+        self.assertEqual(spool.read_text(), "#!/bin/bash\necho hello > hello.out\n")
+        [reservation] = self.sql("SELECT gpu FROM execution_reservations")
+        self.assertEqual(reservation["gpu"], 0)
+
+    def _script_dir(self, text):
+        workdir = self.hpc.base.parent / "gpu-batch"
+        workdir.mkdir(exist_ok=True)
+        (workdir / "hello.sbatch").write_text(text)
+        return str(workdir)
 
     def test_a_distributed_cpu_only_call_holds_no_gpu(self):
         _, session_id = self.session(self.member)
