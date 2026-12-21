@@ -103,12 +103,13 @@ install_files() {
     install -o root -g root -m 0755 "$src/lib.sh" "$src/runner-prepare.sh" "$src/runner-run.sh" \
         "$src/runner-stopped.sh" "$INSTALL_DIR/bin/"
     install -o root -g root -m 0755 "$src/container/entrypoint.sh" "$src/container/job-started.sh" \
+        "$src/container/job-gate.sh" "$src/container/check-job.sh" \
         "$src/container/egress-probe.sh" "$INSTALL_DIR/container/"
     # The only repository the job-started check accepts, read-only to every job.
     printf '%s\n%s\n' "$REPOSITORY" "$REPOSITORY_ID" > "$INSTALL_DIR/container/repository.new"
     chmod 0644 "$INSTALL_DIR/container/repository.new"
     mv -f "$INSTALL_DIR/container/repository.new" "$INSTALL_DIR/container/repository"
-    # The job's user in the runner image, whose processes a refusal kills.
+    # The job's user in the runner image: the only one the job gate serves.
     printf 'runner\n' > "$INSTALL_DIR/container/job-user"
     chmod 0644 "$INSTALL_DIR/container/job-user"
     install -o root -g root -m 0644 "$src/nest-ci-runner@.service" /etc/systemd/system/
@@ -183,6 +184,20 @@ check_signal() {
     rm -f -- "$dir/verdict"
 }
 
+# check_gate: in a container, the runner user may start the job gate through sudo,
+# and nothing else as root.
+check_gate() {
+    # shellcheck disable=SC2016 # run by the container's shell
+    if probe_container "$(runner_image)" -c '
+        sudo -n -l /opt/nest-ci/job-gate.sh >/dev/null 2>&1 || exit 1
+        ! sudo -n -l /bin/sh >/dev/null 2>&1 || exit 1
+        ! sudo -n -l /opt/nest-ci/job-gate.sh x >/dev/null 2>&1' </dev/null >/dev/null 2>&1; then
+        info "preflight: a container's runner user can start the job gate and nothing else as root: PASS"
+    else
+        die "preflight: the runner image's sudo rule is not the job gate alone: FAIL"
+    fi
+}
+
 # is_private ADDRESS: RFC 1918, CGNAT, IPv6 unique local.
 is_private() {
     case $1 in
@@ -242,6 +257,7 @@ check_egress() {
 preflight() {
     check_group
     check_signal
+    check_gate
     check_egress
 }
 

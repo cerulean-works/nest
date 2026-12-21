@@ -16,7 +16,7 @@ credential_path=$CONF_DIR/credential
 # Root-owned. The runner image every job's container starts from, by image ID.
 image_path=$CONF_DIR/image
 # Root-owned: the kit's scripts (bin/), and what each container mounts read-only
-# (container/: its entrypoint and the job-started check).
+# (container/: its entrypoint, the job-started hook, the job gate and check).
 INSTALL_DIR=/opt/nest-ci-runner
 # Root-only: each runner's single-use registration and runner ID.
 RUN_DIR=/run/nest-ci-runner
@@ -47,6 +47,8 @@ load_config() {
     [[ ${RUNNER_VERSION:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "set RUNNER_VERSION in $CONF"
     [[ ${REGISTRY_MIRROR-} =~ ^(https://[A-Za-z0-9.-]+(:[0-9]+)?/?)?$ ]] \
         || die "REGISTRY_MIRROR must be empty or an https:// URL"
+    ACCEPT_SECONDS=${ACCEPT_SECONDS:-30}
+    [[ $ACCEPT_SECONDS =~ ^[1-9][0-9]{0,2}$ ]] || die "ACCEPT_SECONDS must be 1-999"
 }
 
 # check_capacity: the configured runners fit the host's CPUs and memory with
@@ -171,8 +173,13 @@ prepare_runner() {
         die "runner $n: GitHub refused the registration (see the token's permissions and expiry)"
     fi
     jq -r '.runner.id' "$response" | root_file "$dir/runner-id"
-    # Read by docker run (--env-file), never put on a command line.
-    jq -r '"ACTIONS_RUNNER_INPUT_JITCONFIG=" + .encoded_jit_config' "$response" | root_file "$dir/env"
+    # Read by docker run (--env-file), never put on a command line. The ACCEPT token
+    # is new for every job: only this container's root learns it (entrypoint.sh), and
+    # run_runner takes no ACCEPT without it.
+    {
+        jq -r '"ACTIONS_RUNNER_INPUT_JITCONFIG=" + .encoded_jit_config' "$response"
+        printf 'NEST_CI_ACCEPT_TOKEN=%s\n' "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+    } | root_file "$dir/env"
     rm -f -- "$response"
     info "runner $n: registered as $name"
 }
@@ -205,16 +212,67 @@ container_args() {
     )
 }
 
-# run_runner N (root): runs runner N's container for one job and kills it the
-# moment its job check refuses the job. The check writes to the container's FIFO;
-# root holds the FIFO open for reading and writing, so a writer that closes it
-# without writing is no end of file, and any byte, or the reader failing, kills the
-# container. Returns the container's status, non-zero after a kill.
+# job_started NAME (root): the runner in container NAME has taken a job: its
+# Runner.Worker process, which the runner starts for a job, exists. Found by root
+# from the host's view of the container's processes, not from anything the job says.
+# The container's first process is looked up once (container_pid), then only its
+# PID namespace is searched.
+job_started() {
+    if ! [[ ${container_pid:-} =~ ^[1-9][0-9]*$ ]]; then
+        container_pid=$(docker inspect --format '{{.State.Pid}}' "$1" 2>/dev/null) || return 1
+        [[ $container_pid =~ ^[1-9][0-9]*$ ]] || return 1
+    fi
+    pgrep --ns "$container_pid" --nslist pid -x Runner.Worker >/dev/null
+}
+
+# github_job RUNNER_ID (root): what GitHub itself records for the job the runner
+# RUNNER_ID runs in REPOSITORY, independent of anything in the container. Returns 0
+# for a trusted event (as check-job.sh: a push to dev, main or release, a pull
+# request from a branch of REPOSITORY, a manual run), 1 for any other, 2 while
+# GitHub lists no such job.
+github_job() {
+    local id=$1 runs run jobs
+    runs=$(github_api GET "/repos/$REPOSITORY/actions/runs?status=in_progress&per_page=100") \
+        || return 2
+    for run in $(jq -r '.workflow_runs[]?.id' <<<"$runs"); do
+        [[ $run =~ ^[0-9]+$ ]] || continue
+        jobs=$(github_api GET "/repos/$REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100") \
+            || continue
+        jq -e --argjson id "$id" 'any(.jobs[]?; .runner_id == $id)' <<<"$jobs" >/dev/null || continue
+        jq -e --argjson repo "$REPOSITORY_ID" --argjson run "$run" '
+            .workflow_runs[] | select(.id == $run)
+            | .repository.id == $repo and (
+                (.event == "push" and (.head_branch | IN("dev", "main", "release")))
+                or (.event == "pull_request" and .head_repository.id == $repo)
+                or .event == "workflow_dispatch")' <<<"$runs" >/dev/null && return 0
+        return 1
+    done
+    return 2
+}
+
+# run_runner N (root): runs runner N's container for one job, and destroys it unless
+# the job is accepted. Root decides on its own, from the job's start (job_started),
+# and accepts a job only on both of:
+#   - the job gate's ACCEPT with this job's token (job-gate.sh) as the first message
+#     from the container. Anything else, before or after it (a refusal, a wrong or
+#     replayed token, a second message), kills the container;
+#   - GitHub's own record of the job (github_job) naming a trusted event. Another
+#     event kills the container at once, whatever the container says.
+# Both must hold within ACCEPT_SECONDS (default 30) of the job's start, or root kills
+# the container: a gate that refused, failed, hung, died or never started sends no
+# ACCEPT. Messages come through the container's FIFO; root holds it open for reading
+# and writing, so a writer that closes it without writing is no end of file, and the
+# reader failing kills the container too. Returns the container's status, non-zero
+# after a kill.
 run_runner() {
-    local n=$1 name fifo pid watcher finished status stopping=
+    local n=$1 name fifo token runner_id pid watcher finished status stopping=
     name=$(container_name "$n")
     fifo=$RUN_DIR/$n/verdict
     [ -p "$fifo" ] && [ ! -L "$fifo" ] || die "runner $n: $fifo is not a FIFO"
+    token=$(sed -n 's/^NEST_CI_ACCEPT_TOKEN=//p' "$RUN_DIR/$n/env")
+    [[ $token =~ ^[0-9a-f]{32}$ ]] || die "runner $n: no ACCEPT token"
+    runner_id=$(cat "$RUN_DIR/$n/runner-id")
+    [[ $runner_id =~ ^[0-9]+$ ]] || die "runner $n: no runner ID"
     container_args "$n"
     # Stopping the unit (SIGINT, the runner's graceful stop, which docker run passes
     # to the container) is not a lost signal.
@@ -224,11 +282,46 @@ run_runner() {
     pid=$!
     (
         trap 'exit 0' INT TERM
-        if read -r -n 1 -u 3 _; then
-            info "runner $n: the job check refused its job; killing the container"
-        else
-            info "runner $n: lost the job check's signal; killing the container"
-        fi
+        local started='' accepted='' trusted='' asked=-9 message reason
+        while :; do
+            if read -r -t 0.25 -u 3 message; then
+                if [ -z "$accepted" ] && [ "$message" = "accept $token" ]; then
+                    accepted=yes
+                    info "runner $n: the job gate accepted the job"
+                    continue
+                fi
+                case $message in
+                refuse) reason="the job gate refused the job" ;;
+                *) reason="an unexpected message from the container" ;;
+                esac
+                break
+            elif [ $? -le 128 ]; then
+                reason="lost the job gate's channel"
+                break
+            fi
+            if [ -z "$started" ]; then
+                job_started "$name" || continue
+                started=$SECONDS
+            fi
+            if [ -z "$trusted" ] && [ $((SECONDS - asked)) -ge 3 ]; then
+                asked=$SECONDS
+                status=0
+                github_job "$runner_id" || status=$?
+                if [ "$status" = 0 ]; then
+                    trusted=yes
+                    info "runner $n: GitHub records a trusted event for the job"
+                elif [ "$status" = 1 ]; then
+                    reason="GitHub records an event the pool does not run"
+                    break
+                fi
+            fi
+            [ -z "$accepted" ] || [ -z "$trusted" ] || continue
+            if [ $((SECONDS - started)) -ge "${ACCEPT_SECONDS:-30}" ]; then
+                reason="no ACCEPT and trusted event within ${ACCEPT_SECONDS:-30} s of the job's start"
+                break
+            fi
+        done
+        info "runner $n: $reason; killing the container"
         docker kill --signal KILL "$name" >/dev/null 2>&1 || true
     ) &
     watcher=$!
@@ -244,8 +337,8 @@ run_runner() {
         wait "$watcher" 2>/dev/null || true
         return "$status"
     fi
-    # The watcher ended first: it killed a refused job's container, or the signal is
-    # lost, which kills it here too, unless the unit is stopping.
+    # The watcher ended first: it killed the container of a job it did not accept, or
+    # its channel is lost, which kills it here too, unless the unit is stopping.
     [ -n "$stopping" ] || docker kill --signal KILL "$name" >/dev/null 2>&1 || true
     status=0
     wait "$pid" 2>/dev/null || status=$?

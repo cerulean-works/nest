@@ -7,8 +7,8 @@
 # It holds what GitHub-hosted runners have and the routed jobs use without sudo: Git,
 # Python, the PostgreSQL 17 client tools, shellcheck, Chromium's libraries, and
 # Docker Engine with Compose and Buildx for the container's own daemon. The
-# entrypoint and the job-started check are not in the image: the host mounts them
-# read-only (/opt/nest-ci).
+# entrypoint, the job-started hook and the job gate are not in the image: the host
+# mounts them read-only (/opt/nest-ci).
 ARG BASE_IMAGE=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 FROM ${BASE_IMAGE}
 
@@ -25,7 +25,7 @@ RUN [[ $RUNNER_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git gnupg iproute2 \
         iptables jq openssl procps python3 python3-venv shellcheck tar unzip util-linux \
-        xz-utils zstd postgresql-common \
+        xz-utils zstd postgresql-common sudo \
     && install -m 0755 -d /etc/apt/keyrings \
     && curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc \
     && . /etc/os-release \
@@ -41,7 +41,10 @@ RUN python3 -m venv /tmp/playwright \
     && /tmp/playwright/bin/playwright install-deps chromium \
     && rm -rf /tmp/playwright /root/.cache /var/lib/apt/lists/*
 
-# The job's user: no sudo; in the docker group of the container's own daemon.
+# The job's user: in the docker group of the container's own daemon. Its one sudo
+# rule starts the root-owned job gate (sudoers); it has no other root access.
+COPY --chmod=0440 sudoers /etc/sudoers.d/nest-ci
+RUN visudo --check --quiet --file /etc/sudoers.d/nest-ci
 RUN useradd --create-home --uid 1001 --shell /bin/bash runner \
     && usermod --append --groups docker runner \
     && curl -fsSL -o /tmp/runner.tar.gz \

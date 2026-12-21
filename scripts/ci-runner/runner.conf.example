@@ -43,6 +43,12 @@ SYSBOX_SHA256=50cde0e1124c2f028792ca66ab6b3949730ec38768dca1ef93d669802275ddd9
 # verified against that digest whatever serves them. Empty pulls from Docker Hub.
 REGISTRY_MIRROR=https://mirror.gcr.io
 
+# Seconds from a job's start (its runner's Runner.Worker appearing) within which the
+# job gate's ACCEPT must reach root, or root destroys the container. The gate stops
+# the worker at once, so this bound matters only for a gate that never starts; it
+# must cover the runner's "Set up job" (downloading the job's actions).
+ACCEPT_SECONDS=30
+
 # Optional: where sysbox keeps each container's inner Docker storage (the images and
 # containers a job pulls and starts), removed with the container. Empty keeps
 # sysbox's default under /var/lib. Point it at the data disk when /var/lib is small.

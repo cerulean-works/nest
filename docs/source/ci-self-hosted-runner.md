@@ -85,7 +85,7 @@ runners.
 Three required layers keep untrusted code off the machine. No single one of them
 may be all that stands in the way.
 
-1. **The pool's job check, which kills what it refuses.** See
+1. **The pool's job check: root accepts a job only on a positive verdict.** See
    [The job check](#the-job-check).
 2. **Fork pull request approval.** The repository requires approval for every
    external contributor's workflow runs. A maintainer must never approve a fork pull
@@ -108,18 +108,15 @@ runner group is described in [Install](#install).
 
 ### The job check
 
-Every job runs `job-started.sh` as the runner's job-started hook, before any step or
-service container. It is root-owned on the host in `/opt/nest-ci-runner/container`
-and mounted read-only into each runner container. It reads the job's event from what
-the runner sets from GitHub's job message (`GITHUB_EVENT_NAME`, `GITHUB_REF`,
+A job on the pool runs only if root on the host accepts it, and root accepts a job
+only on a positive verdict. Every way a check can fail, refuse, hang, crash, be
+killed or never start ends with the container destroyed.
+
+**What a job must be.** `check-job.sh` reads the job's event from what the runner
+sets from GitHub's job message (`GITHUB_EVENT_NAME`, `GITHUB_REF`,
 `GITHUB_REPOSITORY`, `GITHUB_REPOSITORY_ID` and the payload at `GITHUB_EVENT_PATH`),
 and the allowed repository, by name and numeric ID, from a root-owned file next to
-it. The runner starts the hook with its own shell and the `github` and `runner`
-contexts, not the workflow's `env:` or `defaults.run.shell`, and none of the job's
-code runs before its verdict. The kill below reads no environment variable, so it
-holds even if a job's environment reaches the hook.
-
-It accepts only:
+it. It accepts only:
 
 - a push to `dev`, `main` or `release`, whose payload names that ref;
 - a pull request whose head and base repository are `cerulean-works/nest`, by ID and
@@ -131,46 +128,85 @@ name. It refuses everything else, including `pull_request_target`, `workflow_run
 and scheduled runs: the route never sends a scheduled run to the pool, so the check
 refuses one on purpose.
 
-**A refusal kills the job, and the check never returns.** A hook's failing exit marks
-the job failed, but the runner still runs the job's `if: always()` and
-`if: failure()` steps, so any return from a refused check would be a bypass. The
-runner waits for the hook before it starts a step. On refusal the check:
+**In the container: the gate.** The runner runs `job-started.sh` as its job-started
+hook, before any step or service container. A hook that fails, or dies, still lets
+the runner go on to the job's `if: always()` steps, so the hook doesn't decide
+anything. It hands over at once, through the runner image's one sudo rule, to
+`job-gate.sh`, which runs as the container's root. The gate:
 
-1. writes to a FIFO that root's `nest-ci-runner@N` unit passes into the container.
-   Root holds that FIFO open, and on any byte kills the container with `SIGKILL`,
-   removes it, deletes the runner's registration and starts a fresh runner. Root acts
-   on what it controls, the unit and its container, not on anything the job or the
-   hook's environment says. This is the authoritative layer.
-2. then blocks. If root hasn't killed the container within a moment (2 s), the check
-   runs `kill -KILL -1` as the runner user, which in the container's PID namespace
-   kills every process of that user, itself and the runner included. It keeps
-   blocking if it survives.
+1. stops the runner's worker (`SIGSTOP`), the one process that starts a job's steps,
+   before anything else. A stopped worker starts nothing, whatever then happens to
+   the hook, the gate or the check, and nothing resumes it: no code of the job has
+   run, and the gate runs as root, which the job's user can't signal;
+2. refuses unless it runs for the first time in the container, was started by the
+   worker, and the job's user runs nothing but the runner itself. A step that calls
+   the gate after the hook did meets none of these;
+3. runs `check-job.sh` as the job's user, for 20 s at most;
+4. if the check accepts the job, sends root on the host `accept` with the
+   container's token, resumes the worker and returns;
+5. on anything else, tells root on the host to kill the container, kills every
+   other process in the container after 2 s at most (the timer starts before it
+   writes to root), and blocks.
 
-An `EXIT`, `INT`, `TERM` or `HUP` during the check, including a check that fails or
-is stopped before its verdict, takes the same path. Processes under another user,
-such as the container's inner `dockerd` (root in the container), are out of the
-runner user's reach; root's container kill covers them.
+The token is new for every job. Root puts it in the container's environment, and
+the entrypoint moves it, before anything else runs, to a file only the container's
+root can read. The job's user can't read it, so it can't forge an `accept`.
 
-The FIFO is `/run/nest-ci-runner/N/verdict` on the host: root-owned, mode 0602, in a
-directory only root can enter. No host user can reach it through that directory.
-Inside the container it is the only writable host object, and a container that
-writes to it only gets itself killed, so a forged signal is harmless. If root's
-reader fails, it kills the container too. Before it starts any runner,
-`setup-runners.sh` checks that a container's unprivileged user can signal root this
-way.
+**On the host: root decides on its own.** Root's `nest-ci-runner@N` unit watches its
+container from outside:
+
+- It sees the job start itself: the runner's `Runner.Worker` process appearing among
+  the container's processes. Nothing the job or the gate says tells it that.
+- It asks GitHub which job the runner's registration (by runner ID) is running, and
+  checks that run's event with the same rules as `check-job.sh`. GitHub's record
+  doesn't come from the container, so no step can change it. An event the pool
+  doesn't run kills the container at once.
+- It takes the first message from the container as the gate's verdict. Only
+  `accept` with this job's token counts. A refusal, a wrong, missing or replayed
+  token, or any second message kills the container.
+- Unless both the `accept` and GitHub's trusted event arrive within
+  `ACCEPT_SECONDS` (30 s by default) of the job's start, it kills the container.
+
+Killing the container destroys it. The unit then deletes the runner's registration
+and starts a fresh runner. If the unit's own process dies, systemd's stop removes the
+container too.
+
+The channel is a FIFO, `/run/nest-ci-runner/N/verdict` on the host: root-owned, mode
+0602, in a directory only root can enter. No host user can reach it through that
+directory. Inside the container it is the only writable host object. Root holds it
+open, and if root's reader fails, it kills the container.
+
+**What the bound covers.** The gate stops the worker in its first moments, so after
+that no failure lets a step run. Only a hook that never reaches the gate leaves the
+worker running until the bound: the runner failing to start the hook, or the hook's
+shell killed in the instant before it starts sudo. No job code runs before the hook,
+so no job can cause either. If it happens, the steps run until root destroys the
+container, and no step can get the job accepted: it can't read the token, can't
+start the gate a second time, and can't change GitHub's record of a fork's job.
 
 The check can't run before the runner starts: with JIT registration, GitHub gives a
 runner its job only after the runner connects, so nothing on the host knows the job
-in advance. It runs as the first thing the runner does with the job instead.
+in advance.
 
-`tests/test_ci_routing.py` runs the check against fixture payloads (among them a fork
-pull request whose edited workflow asks for `runs-on: [self-hosted, nest-ci]`, the
-right name on another repository ID, and a missing, broken or mismatched payload for
-every accepted event). It also simulates a runner that starts a job's next step,
-such as an `if: always()` step, as soon as the check returns. With no delay before
-the next step, with the hook's environment cleared, and with root's kill or the local
-fallback alone, no step runs and the check never returns. A run with a real runner is part of the operator's
-[acceptance](#acceptance).
+`tests/test_ci_routing.py` tests each part:
+
+- `check-job.sh`, against fixture payloads. Among them: a fork pull request whose
+  edited workflow asks for `runs-on: [self-hosted, nest-ci]`, the right name on
+  another repository ID, and a missing, broken or mismatched payload for every
+  accepted event.
+- Root's decision, with the container simulated. These cases destroy the container:
+  no message (the gate was killed, crashed, hung or never started), an `accept` after
+  the bound, a refusal, a forged or token-less `accept`, a second message, a fork's
+  job even with the right token, and a job GitHub doesn't list for the runner. An
+  accepted, trusted job runs to its end.
+- The gate, in a disposable container with the runner image's sudo rule and a
+  stand-in for the worker that starts the job's steps the moment the hook returns.
+  An accepted job sends its token and runs its steps. A refused job runs no step.
+  With the hook and gate killed before the verdict (as by an OOM kill or a crash),
+  the worker stays stopped and nothing is sent. The job's user can't kill the gate.
+  A step can't start the gate again, and can't read the token.
+
+A run with a real runner is part of the operator's [acceptance](#acceptance).
 
 ## How jobs are isolated
 
@@ -185,10 +221,11 @@ Each job runs in a **disposable runner container**, one per job:
   daemon of its own for the job's service containers, Compose projects and image
   builds. It is not `--privileged`, has no added capabilities, no host devices, and
   no Docker socket or other directory of the host. It gets only the read-only
-  entrypoint and job check, and its FIFO to root.
-- The job runs as the image's unprivileged `runner` user, without sudo. That user is
-  in the container's `docker` group and can therefore become the container's root;
-  the boundary is the container, not that user.
+  entrypoint, hook, gate and job check, and its FIFO to root.
+- The job runs as the image's unprivileged `runner` user. Its one sudo rule starts
+  the job gate, with no arguments. That user is in the container's `docker` group
+  and can therefore become the container's root once its job runs; the boundary is
+  the container, not that user. The gate's work is done before any step starts.
 - Runner N has CPUs (N−1)×C … N×C−1 (`nproc`, and with it pytest's worker count,
   is `CPUS_PER_RUNNER`), `MEMORY_GB_PER_RUNNER` of memory with no swap, and at most
   `PIDS_PER_RUNNER` processes. Its container has a Docker network of its own, so
@@ -211,7 +248,7 @@ These outlive a job, and no job can write them:
 | Shared component | Why a job can't change it |
 | --- | --- |
 | The runner image | Root builds it on the host from pinned inputs (`scripts/ci-runner/image/Dockerfile`); every container starts from it, and a job's changes stay in that container's own layer. |
-| `/opt/nest-ci-runner/container` (entrypoint, job check, repository) | Root-owned on the host, mounted read-only. |
+| `/opt/nest-ci-runner/container` (entrypoint, hook, gate, job check, repository) | Root-owned on the host, mounted read-only. |
 | The registry mirror | A public pull-through cache of Docker Hub; jobs can only pull from it. The `tests.yml` images are pinned by digest, so Docker verifies them whatever serves them. |
 | The host's kernel, Docker and sysbox | Shared by every container. This is what the container isolation relies on; keep them updated. |
 
@@ -274,9 +311,10 @@ configuration, never the credential.
 ### What the token is
 
 - A **fine-grained personal access token** with resource owner `cerulean-works`,
-  **Repository access: Public repositories (read-only)** or none, and only the
+  **Repository access: Public repositories (read-only)**, and only the
   organization permission **Self-hosted runners: Read and write**. No repository
-  permissions.
+  permissions. The read-only access to public repositories is what lets root read
+  GitHub's record of each job (the Actions runs and jobs of `cerulean-works/nest`).
 - **Expiry:** 90 days at most, or the organization's policy if shorter. An
   organization owner approves it if the organization requires that.
 - **Where it lives:** `/etc/nest-ci-runner/credential` on the host, owned by root,
@@ -288,7 +326,7 @@ configuration, never the credential.
 ### What it can reach
 
 It can list, register and remove self-hosted runners and read runner groups across
-the organization. It can't read or change code, settings, branch protection,
+the organization, and read what anyone can read of public repositories. It can't read or change code, settings, branch protection,
 rulesets, secrets or collaborators of any repository.
 
 What a stolen token could still do is register a runner, with any labels, in any
@@ -361,18 +399,21 @@ Docker objects:
   `HOST_RESERVE_GB` to spare, and stops and disables runners above `RUNNER_COUNT`
   left from a larger pool (a runner above it also refuses to start);
 - installs the kit's scripts in `/opt/nest-ci-runner/bin`, and the container
-  entrypoint, the job check and the repository it accepts in
-  `/opt/nest-ci-runner/container`;
+  entrypoint, the job-started hook, the job gate, the job check and the repository it
+  accepts in `/opt/nest-ci-runner/container`;
 - builds the runner image from `scripts/ci-runner/image/Dockerfile`: Ubuntu 24.04 by
   digest; the runner release you pinned, checked against its SHA-256; Docker Engine;
   Git, Python, shellcheck, the PostgreSQL 17 client tools and Chromium's system
-  libraries at `uv.lock`'s Playwright version;
+  libraries at `uv.lock`'s Playwright version, and the one sudo rule that starts
+  the job gate;
 - creates a Docker network per runner;
 - asks for the token if none is stored;
 - runs the **preflight checks**, and starts no runner unless all pass:
   - the runner group exists, is limited to selected repositories, allows public
     repositories, and serves `cerulean-works/nest` alone;
   - a probe container's unprivileged user can signal root through its FIFO;
+  - in a probe container, the runner user may start the job gate through sudo, and
+    nothing else as root;
   - from a probe container on a runner's network, as a job would run, no connection
     opens to the network's gateway, to the host's private addresses on the ports it
     listens on, or to the cloud metadata address, and one to GitHub does. The targets
@@ -390,8 +431,11 @@ pool. Once the change is approved, the operator installs the pool and, before
 setting `NEST_CI_SELF_HOSTED=true`, with `dispatch`:
 
 1. Run one real job on the pool, and one job the check deliberately rejects (step 4
-   below). The rejected job's later steps, including `if: always()`, must not run,
-   and the unit's journal must show the container killed, removed and replaced.
+   below). The real job's journal must show the gate's `accept` and GitHub's
+   trusted event, well within `ACCEPT_SECONDS` of the job's start (raise it if the
+   runner's "Set up job" comes close). The rejected job's later steps, including
+   `if: always()`, must not run, and the unit's journal must show the container
+   killed, removed and replaced.
 2. Run each routed workflow by hand twice at the same time, and compare with the last
    GitHub-hosted runs (wall times, results).
 3. Check that the jobs' inner Docker works under sysbox: the smoke groups and the
@@ -399,7 +443,7 @@ setting `NEST_CI_SELF_HOSTED=true`, with `dispatch`:
 4. From a branch of a fork, open a pull request whose workflow asks for
    `runs-on: [self-hosted, linux, x64, nest-ci]` and has `if: always()` and
    `if: failure()` steps that would print a marker. Approve its run once, without
-   merging. The job must fail at the job check, its marker steps must not run, and
+   merging. The job must stop at the job check, its marker steps must not run, and
    the unit's journal must show the container killed.
 5. Confirm the registry mirror serves the jobs' pulls (`docker info` in a job shows
    it) and that Docker Hub's anonymous budget isn't drawn down.
@@ -451,6 +495,11 @@ their own. If a runner keeps failing to start, read its journal:
 - *runner N is not configured*: a leftover unit from a larger pool. Run
   `setup-runners.sh`, which disables it.
 - *no runner image yet* or *no Docker network*: run `setup-runners.sh` again.
+- *no ACCEPT and trusted event within … s of the job's start*: a job that should
+  run was killed. If its log shows the gate's `accepted`, GitHub's record came too
+  late, or the token can't read the repository's Actions runs (it needs
+  **Public repositories (read-only)**). If not, the runner's "Set up job" took
+  longer than `ACCEPT_SECONDS`; raise it.
 
 A stale runner under **Organization settings → Actions → Runner groups** can be
 removed there. The kit removes a runner that stopped before it took a job.

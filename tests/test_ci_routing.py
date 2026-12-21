@@ -2,7 +2,6 @@
 untrusted events and publishing jobs never get the self-hosted labels, and the jobs
 that do run there cannot collide with another run on the same host."""
 
-import getpass
 import json
 import os
 import re
@@ -294,24 +293,15 @@ def pull_request(
     )
 
 
-def hook_kit(
-    tmp: Path,
-    repository: str | None = f"{REPOSITORY}\n{REPOSITORY_ID}\n",
-    job_user: str | None = None,
-    kill_wait: str = "0",
-) -> Path:
-    """The job check as a runner container has it: in a read-only directory with the
-    `repository` file, and the FIFO to root next to that directory."""
+def check_kit(tmp: Path, repository: str | None = f"{REPOSITORY}\n{REPOSITORY_ID}\n") -> Path:
+    """check-job.sh as a runner container has it: in a read-only directory with the
+    `repository` file."""
     kit = tmp / "nest-ci"
     kit.mkdir()
-    shutil.copy(KIT_CONTAINER / "job-started.sh", kit / "job-started.sh")
+    shutil.copy(KIT_CONTAINER / "check-job.sh", kit / "check-job.sh")
     if repository is not None:
         (kit / "repository").write_text(repository)
-    if job_user is not None:
-        (kit / "job-user").write_text(job_user + "\n")
-    (kit / "kill-wait-seconds").write_text(kill_wait + "\n")
-    (tmp / "nest-ci-verdict").touch()
-    return kit / "job-started.sh"
+    return kit / "check-job.sh"
 
 
 def hook_env(tmp: Path, payload: dict | str | None, env: dict[str, str]) -> dict[str, str]:
@@ -327,48 +317,40 @@ def hook_env(tmp: Path, payload: dict | str | None, env: dict[str, str]) -> dict
     return variables | env
 
 
-def run_hook(
+def run_check(
     payload: dict | str | None,
     repository: str | None = f"{REPOSITORY}\n{REPOSITORY_ID}\n",
     **env: str,
-) -> tuple[subprocess.CompletedProcess, str]:
-    """Runs job-started.sh as the runner would, in a session of its own, as the job's
-    user; returns its result and what it sent root through the FIFO. A refused job
-    never returns: the check kills itself (SIGKILL, status 137)."""
+) -> subprocess.CompletedProcess:
+    """Runs check-job.sh as the job gate does: with the runner's GITHUB_* only."""
     with tempfile.TemporaryDirectory() as tmp_name:
         tmp = Path(tmp_name)
-        hook = hook_kit(tmp, repository, job_user=getpass.getuser())
-        result = subprocess.run(
-            ["setsid", "--wait", "bash", str(hook)],
+        check = check_kit(tmp, repository)
+        return subprocess.run(
+            ["bash", str(check)],
             env=hook_env(tmp, payload, env),
             capture_output=True,
             text=True,
             check=False,
             timeout=60,
         )
-        return result, (tmp / "nest-ci-verdict").read_text()
 
 
-@unittest.skipUnless(
-    all(shutil.which(c) for c in ("bash", "jq", "setsid", "pkill", "ps")),
-    "needs bash, jq, setsid, pkill and ps",
-)
-class JobStartedHookTest(unittest.TestCase):
-    """The pool's own check of every job (scripts/ci-runner/container/job-started.sh,
-    root-owned on the host and mounted read-only into each runner container). A pull
-    request runs its merge commit's workflows, so a fork can rewrite them to ask for
-    the pool's labels; this check, not the route job, is what refuses it."""
+@unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+class JobCheckTest(unittest.TestCase):
+    """The pool's own check of every job's event (scripts/ci-runner/container/
+    check-job.sh, root-owned on the host and mounted read-only into each runner
+    container), which the job gate runs. A pull request runs its merge commit's
+    workflows, so a fork can rewrite them to ask for the pool's labels; this check,
+    and GitHub's own record of the job (HostGateTest), not the route job, refuse it."""
 
     def accepted(self, payload, repository=f"{REPOSITORY}\n{REPOSITORY_ID}\n", **env) -> bool:
-        result, verdict = run_hook(payload, repository, **env)
+        result = run_check(payload, repository, **env)
         if result.returncode:
-            # A refusal never returns: it tells root to kill the container, and is
-            # killed.
-            self.assertIn(result.returncode, (-9, 137), result.stderr)
+            self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn("::error::The nest-ci runner pool refuses this job", result.stdout)
-            self.assertEqual(verdict, "x")
         else:
-            self.assertEqual(verdict, "")
+            self.assertIn("nest-ci runner pool: accepted", result.stdout)
         return result.returncode == 0
 
     def test_trusted_events_are_accepted(self) -> None:
@@ -479,75 +461,103 @@ class JobStartedHookTest(unittest.TestCase):
                     )
 
 
-@unittest.skipUnless(
-    all(shutil.which(c) for c in ("bash", "jq", "setsid", "pkill", "ps")),
-    "needs bash, jq, setsid, pkill and ps",
-)
-class RefusedJobIsKilledTest(unittest.TestCase):
-    """A hook that returns, even failing, lets the runner run `if: always()` and
-    `if: failure()` steps, so a refused job's check never returns: it asks root to kill
-    the container and blocks, and kills its own user's processes if root hasn't within
-    a moment. The runner is simulated by a session that runs the check and then, at
-    once, the job's steps. (In the container the check kills every process of its
-    user; that runs only from the container's /opt/nest-ci mount, so here the check
-    kills its own session. ContainerFallbackTest runs the container's kill in a
-    disposable container.)"""
+TOKEN = "0123456789abcdef0123456789abcdef"
 
-    # What a runner session does: the job check, then the job's steps, which a
-    # fork's workflow marks `if: always()` and `if: failure()`.
-    SESSION = r"""
-echo $$ > "$WORK/session"
-if [ "${CLEAR_ENV:-no}" = yes ]; then env -i /bin/bash "$HOOK" || true; else bash "$HOOK" || true; fi
-echo "if: always()" >> "$WORK/sentinel"
-echo "if: failure()" >> "$WORK/sentinel"
-"""
 
-    def run_job(
-        self, payload: dict, job_user: str | None, kill_wait: str = "0", clear_env: str = "no"
-    ) -> tuple[int, str, str]:
-        with tempfile.TemporaryDirectory() as tmp_name:
-            tmp = Path(tmp_name)
-            hook = hook_kit(tmp, job_user=job_user, kill_wait=kill_wait)
-            fifo = tmp / "run" / "2" / "verdict"
-            fifo.parent.mkdir(parents=True)
-            os.mkfifo(fifo, 0o602)
-            # The container's view of the FIFO.
-            (tmp / "nest-ci-verdict").unlink()
-            (tmp / "nest-ci-verdict").symlink_to(fifo)
-            (tmp / "session.sh").write_text(self.SESSION)
-            (tmp / "log").touch()
-            (tmp / "conf").mkdir()
-            (tmp / "conf" / "image").write_text("sha256:" + "a" * 64 + "\n")
-            # `docker run` starts the simulated runner in a session of its own;
-            # `docker kill` kills that session, as removing the container would.
-            stubs = r"""
+def runs_fixture(event: str, head_branch: str, head_id: int | None) -> str:
+    head = None if head_id is None else {"id": head_id}
+    run = {
+        "id": 99,
+        "event": event,
+        "head_branch": head_branch,
+        "repository": {"id": REPOSITORY_ID},
+        "head_repository": head,
+    }
+    return json.dumps({"workflow_runs": [run]})
+
+
+TRUSTED_RUNS = runs_fixture("push", "dev", REPOSITORY_ID)
+FORK_RUNS = runs_fixture("pull_request", "main", REPOSITORY_ID + 1)
+
+# Stand-ins for what run_runner reaches outside the shell: `docker run` runs the
+# simulated container (container.sh) in a session of its own and `docker kill` kills
+# that session; the job starts when the container says so; GitHub lists one run,
+# STUB_RUNS, whose one job runs on runner STUB_JOB_RUNNER.
+HOST_GATE_STUBS = r"""
 docker() {
     printf '%s\n' "docker $1" >> "$LOG"
     case $1 in
-    run) setsid --wait bash "$WORK/session.sh" ;;
+    run) setsid --wait bash "$WORK/container.sh" ;;
     kill) pkill -KILL -s "$(cat "$WORK/session")" ;;
     esac
 }
+job_started() { [ -e "$WORK/started" ]; }
+github_api() {
+    case $2 in
+    */jobs*) printf '{"jobs": [{"id": 1, "runner_id": %s}]}\n' "${STUB_JOB_RUNNER:-4242}" ;;
+    *) printf '%s\n' "$STUB_RUNS" ;;
+    esac
+}
 """
+
+# Pieces of a simulated runner container.
+SESSION = 'echo $$ > "$WORK/session"\n'
+JOB_STARTS = 'touch "$WORK/started"\n'
+ACCEPT = 'printf "accept %s\\n" "$TOKEN" > "$FIFO"\n'
+STEPS = 'echo step >> "$WORK/marker"\n'
+# A worker stopped by the gate, or a job still running.
+HOLDS = "exec sleep 600\n"
+
+
+def gate_dir(tmp: Path, token: str = TOKEN) -> Path:
+    """Runner 2's root-only directory as runner-prepare.sh leaves it."""
+    run = tmp / "run" / "2"
+    run.mkdir(parents=True)
+    os.mkfifo(run / "verdict", 0o602)
+    (run / "env").write_text(f"ACTIONS_RUNNER_INPUT_JITCONFIG=x\nNEST_CI_ACCEPT_TOKEN={token}\n")
+    (run / "runner-id").write_text("4242\n")
+    (tmp / "conf").mkdir()
+    (tmp / "conf" / "image").write_text("sha256:" + "a" * 64 + "\n")
+    (tmp / "log").touch()
+    return run
+
+
+@unittest.skipUnless(
+    all(shutil.which(c) for c in ("bash", "jq", "setsid", "pkill")),
+    "needs bash, jq, setsid and pkill",
+)
+class HostGateTest(unittest.TestCase):
+    """Root on the host (run_runner) destroys a job's container unless, within
+    ACCEPT_SECONDS of the job's start, the job gate's ACCEPT with that job's token is
+    the container's first message and GitHub's own record of the job names a trusted
+    event. Nothing here waits on time to synchronise: each case runs until run_runner
+    returns."""
+
+    def run_job(
+        self, container: str, runs: str = TRUSTED_RUNS, job_runner: str = "4242"
+    ) -> tuple[int, str, str]:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            run = gate_dir(tmp)
+            (tmp / "container.sh").write_text(SESSION + container)
             script = (
-                f". {RUNNER_KIT / 'lib.sh'}\n{stubs}\n"
+                f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
                 f"CONF_DIR={tmp}/conf image_path={tmp}/conf/image RUN_DIR={tmp}/run\n"
-                f"REPOSITORY={REPOSITORY} CPUS_PER_RUNNER=1 MEMORY_GB_PER_RUNNER=1 "
-                "PIDS_PER_RUNNER=100 REGISTRY_MIRROR=\n"
+                f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID} CPUS_PER_RUNNER=1 "
+                "MEMORY_GB_PER_RUNNER=1 PIDS_PER_RUNNER=100 REGISTRY_MIRROR= ACCEPT_SECONDS=1\n"
                 'status=0; run_runner 2 || status=$?; echo "status=$status"\n'
             )
-            env = hook_env(tmp, payload, {})
-            env |= {
-                "LOG": str(tmp / "log"),
-                "WORK": str(tmp),
-                "HOOK": str(hook),
-                "CLEAR_ENV": clear_env,
-                "GITHUB_EVENT_NAME": "pull_request",
-                "GITHUB_REF": "refs/pull/7/merge",
-            }
             result = subprocess.run(
                 ["bash", "-c", "set -euo pipefail\n" + script],
-                env=env,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "LOG": str(tmp / "log"),
+                    "WORK": str(tmp),
+                    "FIFO": str(run / "verdict"),
+                    "TOKEN": TOKEN,
+                    "STUB_RUNS": runs,
+                    "STUB_JOB_RUNNER": job_runner,
+                },
                 capture_output=True,
                 text=True,
                 check=False,
@@ -556,115 +566,83 @@ docker() {
             self.assertEqual(result.returncode, 0, result.stderr)
             found = re.search(r"status=(\d+)", result.stdout)
             assert found is not None, result.stdout
-            sentinel = tmp / "sentinel"
-            return (
-                int(found.group(1)),
-                sentinel.read_text() if sentinel.exists() else "",
-                (tmp / "log").read_text(),
-            )
+            return int(found.group(1)), (tmp / "log").read_text(), result.stdout
 
-    def test_no_step_of_a_refused_job_runs(self) -> None:
-        fork = pull_request("someone/nest", False, head_id=REPOSITORY_ID + 1)
-        me = getpass.getuser()
-        for job_user, kill_wait, clear_env in (
-            # Root kills it while the check blocks.
-            (None, "30", "no"),
-            # Root doesn't: the check kills its own user's processes.
-            (me, "0", "no"),
-            # Either way with the check's environment cleared: no GITHUB_* at all.
-            (None, "30", "yes"),
-            (me, "0", "yes"),
-        ):
-            with self.subTest(job_user=job_user, kill_wait=kill_wait, clear_env=clear_env):
-                status, sentinel, log = self.run_job(fork, job_user, kill_wait, clear_env)
-                # No marker of a next step, ever.
-                self.assertEqual(sentinel, "")
-                self.assertNotEqual(status, 0)
-                self.assertIn("docker kill", log)
-
-    def test_a_refused_check_never_returns(self) -> None:
-        # Neither root nor its own kill acts (no reader, no job user): it blocks.
-        with tempfile.TemporaryDirectory() as tmp_name:
-            tmp = Path(tmp_name)
-            hook = hook_kit(tmp)
-            process = subprocess.Popen(
-                ["setsid", "bash", str(hook)],
-                env=hook_env(
-                    tmp,
-                    payload_for("push", "refs/heads/feature"),
-                    {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/feature"},
-                ),
-                stdout=subprocess.DEVNULL,
-            )
-            try:
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    process.wait(timeout=3)
-                self.assertEqual((tmp / "nest-ci-verdict").read_text(), "x")
-            finally:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-
-    def test_an_accepted_job_runs_its_steps_and_is_not_killed(self) -> None:
-        status, sentinel, log = self.run_job(
-            pull_request(REPOSITORY, False), job_user=getpass.getuser()
-        )
-        self.assertEqual(sentinel, "if: always()\nif: failure()\n")
-        self.assertEqual(status, 0)
+    def test_an_accepted_trusted_job_runs_to_its_end(self) -> None:
+        # The job outlasts the bound: an accepted job is not killed.
+        status, log, out = self.run_job(JOB_STARTS + ACCEPT + STEPS + "sleep 3\n")
+        self.assertEqual(status, 0, out)
         self.assertNotIn("docker kill", log)
+        self.assertIn("the job gate accepted the job", out)
+        self.assertIn("GitHub records a trusted event", out)
 
-    def test_a_check_that_does_not_finish_kills_too(self) -> None:
-        # Interrupted before its verdict (here while it waits for its setting), the
-        # check kills as a refusal does: every exit but an acceptance kills.
-        with tempfile.TemporaryDirectory() as tmp_name:
-            tmp = Path(tmp_name)
-            hook = hook_kit(tmp, repository=None, job_user=getpass.getuser())
-            os.mkfifo(hook.parent / "repository")
-            (tmp / "session.sh").write_text(
-                f'bash "{hook}" & echo $! > "{tmp}/hook"; wait\n'
-                f'echo "if: always()" >> "{tmp}/sentinel"\n'
-            )
-            process = subprocess.Popen(
-                ["setsid", "--wait", "bash", str(tmp / "session.sh")],
-                env=hook_env(tmp, payload_for("push", "refs/heads/dev"), {}),
-            )
-            for _ in range(50):
-                if (tmp / "hook").exists() and (tmp / "hook").read_text().strip():
-                    break
-                time.sleep(0.1)
-            time.sleep(0.3)
-            os.kill(int((tmp / "hook").read_text()), signal.SIGTERM)
-            process.wait(timeout=30)
-            self.assertEqual((tmp / "nest-ci-verdict").read_text(), "x")
-            self.assertFalse((tmp / "sentinel").exists())
+    def test_anything_but_a_timely_accept_of_a_trusted_job_destroys_the_container(
+        self,
+    ) -> None:
+        other = "f" * 32
+        for name, container, runs, job_runner, reason in (
+            # The gate was killed (SIGKILL, OOM) or crashed before its verdict, hangs,
+            # or never started: no message at all.
+            ("no ACCEPT", JOB_STARTS + HOLDS, TRUSTED_RUNS, "4242", "no ACCEPT"),
+            ("ACCEPT after the bound", JOB_STARTS + "sleep 3\n" + ACCEPT + HOLDS,
+             TRUSTED_RUNS, "4242", "no ACCEPT"),
+            ("refusal", JOB_STARTS + 'echo refuse > "$FIFO"\n' + HOLDS, TRUSTED_RUNS,
+             "4242", "refused"),
+            # A step's guess, or another job's or container's token.
+            ("forged ACCEPT", JOB_STARTS + f'echo "accept {other}" > "$FIFO"\n' + STEPS + HOLDS,
+             TRUSTED_RUNS, "4242", "unexpected message"),
+            ("ACCEPT without a token", JOB_STARTS + 'echo accept > "$FIFO"\n' + HOLDS,
+             TRUSTED_RUNS, "4242", "unexpected message"),
+            ("second message", JOB_STARTS + ACCEPT + ACCEPT + HOLDS, TRUSTED_RUNS, "4242",
+             "unexpected message"),
+            # Even the right token does not make a fork's job trusted.
+            ("fork job", JOB_STARTS + ACCEPT + HOLDS, FORK_RUNS, "4242", "GitHub records"),
+            ("fork job, hook dead", JOB_STARTS + STEPS + HOLDS, FORK_RUNS, "4242",
+             "GitHub records"),
+            ("no job on this runner at GitHub", JOB_STARTS + ACCEPT + HOLDS, TRUSTED_RUNS,
+             "7", "no ACCEPT"),
+        ):  # fmt: skip
+            with self.subTest(name):
+                status, log, out = self.run_job(container, runs, job_runner)
+                self.assertNotEqual(status, 0, out)
+                self.assertIn("docker kill", log)
+                self.assertIn(reason, out)
 
-    def test_the_kill_needs_no_environment_and_covers_the_whole_container(self) -> None:
-        hook = (KIT_CONTAINER / "job-started.sh").read_text()
-        self.assertNotIn("NEST_CI_SESSION", hook)
-        self.assertIn("trap '[ \"$verdict\" = accepted ] || kill_job' EXIT", hook)
-        kill = hook[hook.index("kill_own_processes() {") : hook.index("trap '[ ")]
-        # Root is told first, since the kill takes the check with it; then the check
-        # blocks, and never returns.
-        self.assertLess(kill.index("-verdict"), kill.index("kill_own_processes\n"))
-        self.assertTrue(kill.rstrip().endswith("while :; do sleep 3600; done\n}"))
-        self.assertIn('if [ "$here" = /opt/nest-ci ]; then\n        # In the container', kill)
-        self.assertEqual(hook.count("verdict=accepted"), 1)
-        self.assertTrue(
-            hook.rstrip().endswith('echo "nest-ci runner pool: accepted $event on $ref"')
+    def test_github_names_only_the_trusted_events(self) -> None:
+        script = (
+            f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+            f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n"
+            'status=0; github_job 4242 || status=$?; echo "$status"\n'
         )
-        setup = (RUNNER_KIT / "setup-runners.sh").read_text()
-        self.assertIn("printf 'runner\\n' > \"$INSTALL_DIR/container/job-user\"", setup)
+        for runs, expected in (
+            (TRUSTED_RUNS, "0"),
+            (runs_fixture("push", "main", REPOSITORY_ID), "0"),
+            (runs_fixture("pull_request", "feature", REPOSITORY_ID), "0"),
+            (runs_fixture("workflow_dispatch", "feature", REPOSITORY_ID), "0"),
+            (runs_fixture("push", "feature", REPOSITORY_ID), "1"),
+            (runs_fixture("push", "v0.1.0", REPOSITORY_ID), "1"),
+            (FORK_RUNS, "1"),
+            (runs_fixture("pull_request", "main", None), "1"),
+            (runs_fixture("pull_request_target", "main", REPOSITORY_ID), "1"),
+            (runs_fixture("schedule", "dev", REPOSITORY_ID), "1"),
+            ('{"workflow_runs": []}', "2"),
+        ):
+            with self.subTest(runs=runs):
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env={"PATH": os.environ["PATH"], "STUB_RUNS": runs},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.stdout.strip(), expected, result.stderr)
 
     def test_stopping_the_unit_lets_the_running_job_finish(self) -> None:
         # systemd's stop signal reaches the orchestrator and its watcher; that is no
         # lost signal, so the container is not killed.
         with tempfile.TemporaryDirectory() as tmp_name:
             tmp = Path(tmp_name)
-            fifo = tmp / "run" / "2" / "verdict"
-            fifo.parent.mkdir(parents=True)
-            os.mkfifo(fifo, 0o602)
-            (tmp / "conf").mkdir()
-            (tmp / "conf" / "image").write_text("sha256:" + "a" * 64 + "\n")
-            (tmp / "log").touch()
+            gate_dir(tmp)
             script = (
                 f". {RUNNER_KIT / 'lib.sh'}\n"
                 'docker() { printf "%s\\n" "docker $1" >> "$LOG"; '
@@ -699,70 +677,258 @@ def docker_works() -> bool:
     return result.returncode == 0
 
 
-class ContainerFallbackTest(unittest.TestCase):
-    """The check's local fallback as it runs in a runner container: from the
-    /opt/nest-ci mount, as the job's unprivileged user, with no root watcher on the
-    FIFO. It must kill every process of that user, the simulated runner included, so
-    no later step runs. It runs in a disposable container with its own user and PID
-    namespace, never as the test's own user."""
-
-    # The runner stand-in: a background process of the job's user, the check, then
-    # the job's next steps at once.
-    JOB = r"""
-sleep 300 &
-if [ "$1" = cleared ]; then env -i /bin/bash /opt/nest-ci/job-started.sh || true
-else GITHUB_REPOSITORY=someone/nest GITHUB_REPOSITORY_ID=1 bash /opt/nest-ci/job-started.sh || true
-fi
-echo "if: always()" >> /out/sentinel
-echo "if: failure()" >> /out/sentinel
+# A runner container's insides, as far as the gate sees them: the runner image's
+# sudo rule and users, and a stand-in for the runner's worker under its process name.
+GATE_IMAGE = """\
+FROM {base}
+RUN apt-get update \\
+    && apt-get install -y --no-install-recommends jq procps sudo \\
+    && rm -rf /var/lib/apt/lists/*
+COPY sudoers /etc/sudoers.d/nest-ci
+RUN chmod 0440 /etc/sudoers.d/nest-ci && visudo --check --quiet --file /etc/sudoers.d/nest-ci \\
+    && useradd --create-home --uid 1001 --shell /bin/bash runner \\
+    && cp /usr/bin/bash /usr/local/bin/Runner.Worker
 """
 
-    def setUp(self) -> None:
+# Root in the container: writes the token as the entrypoint does, starts the
+# simulated worker as the job's user, then plays SCENARIO.
+GATE_SIM = r"""
+set -u
+install -d -m 0700 /run/nest-ci-gate
+(umask 077; printf '%s\n' "$TOKEN" > /run/nest-ci-gate/token)
+as_runner() { setpriv --reuid=runner --regid=runner --init-groups "$@"; }
+as_runner env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    HOME=/home/runner GITHUB_EVENT_NAME="$EVENT" GITHUB_EVENT_PATH=/out/event.json \
+    GITHUB_REF="$REF" GITHUB_REPOSITORY="$REPO" GITHUB_REPOSITORY_ID="$REPO_ID" \
+    SKIP_HOOK="$SKIP_HOOK" SECOND_GATE="$SECOND_GATE" FORGE="$FORGE" \
+    /usr/local/bin/Runner.Worker /job/worker.sh &
+worker=$!
+stopped() { [ "$(awk '{print $3}' "/proc/$worker/stat" 2>/dev/null)" = T ]; }
+wait_stopped() {
+    for _ in $(seq 300); do stopped && return 0; sleep 0.1; done
+    echo "worker never stopped" >> /out/result
+    exit 1
+}
+case $SCENARIO in
+run)
+    wait "$worker"
+    echo "worker=$?" >> /out/result
+    ;;
+kill-gate)
+    # What an OOM kill or a crash does to the hook and the gate: no trap runs.
+    wait_stopped
+    pkill -KILL -f job-gate.sh || true
+    pkill -KILL -f check-job.sh || true
+    stopped && echo "worker=stopped" >> /out/result
+    ;;
+user-kill)
+    # The job's user kills what it can: the hook's sudo and the check.
+    wait_stopped
+    gate=$(pgrep -f '^bash /opt/nest-ci/job-gate.sh')
+    if as_runner kill -KILL "$gate" 2>/dev/null; then
+        echo gate-killed >> /out/result
+    else
+        echo gate-unkillable >> /out/result
+    fi
+    as_runner pkill -KILL -x sudo || true
+    as_runner pkill -KILL -f check-job.sh || true
+    wait "$worker"
+    echo "worker=$?" >> /out/result
+    ;;
+esac
+"""
+
+# The simulated worker: the hook, then at once the job's steps, which a fork's
+# workflow marks `if: always()`.
+GATE_WORKER = r"""
+if [ "$SKIP_HOOK" != yes ]; then bash /opt/nest-ci/job-started.sh; fi
+echo always >> /out/marker
+if [ "$SECOND_GATE" = yes ]; then
+    sudo -n /opt/nest-ci/job-gate.sh
+    echo after-second-gate >> /out/marker
+fi
+if [ -n "$FORGE" ]; then
+    if cat /run/nest-ci-gate/token > /dev/null 2>&1; then
+        echo token-read >> /out/result
+    else
+        echo token-unreadable >> /out/result
+    fi
+    printf 'accept %s\n' "$FORGE" > /opt/nest-ci-verdict
+fi
+"""
+
+
+class ContainerGateTest(unittest.TestCase):
+    """The job gate in a disposable container with the runner image's sudo rule:
+    the hook, the root gate and check-job.sh as the runner container runs them, with
+    a stand-in for the runner's worker that starts the job's steps the moment the
+    hook returns, and the test in root-on-the-host's place reading what the gate
+    sends."""
+
+    image = ""
+
+    @classmethod
+    def setUpClass(cls) -> None:
         if not docker_works():
             if DOCKER_REQUIRED:
-                self.fail("NEST_TEST_DOCKER_REQUIRED=1 but Docker is not usable")
-            self.skipTest("needs a usable Docker daemon")
+                raise AssertionError("NEST_TEST_DOCKER_REQUIRED=1 but Docker is not usable")
+            raise unittest.SkipTest("needs a usable Docker daemon")
         dockerfile = (RUNNER_KIT / "image" / "Dockerfile").read_text()
         found = re.search(r"^ARG BASE_IMAGE=(\S+@sha256:[0-9a-f]{64})$", dockerfile, re.MULTILINE)
         assert found is not None
-        self.image = found.group(1)
+        cls.image = f"nest-ci-gate-test:{os.getpid()}"
+        with tempfile.TemporaryDirectory() as context:
+            Path(context, "Dockerfile").write_text(GATE_IMAGE.format(base=found.group(1)))
+            shutil.copy(RUNNER_KIT / "image" / "sudoers", Path(context, "sudoers"))
+            subprocess.run(
+                ["docker", "build", "--quiet", "--tag", cls.image, context],
+                capture_output=True,
+                check=True,
+                timeout=600,
+            )
 
-    def test_the_fallback_kills_every_process_of_the_job_user(self) -> None:
-        for environment in ("cleared", "refused"):
-            with self.subTest(environment=environment), tempfile.TemporaryDirectory() as tmp_name:
-                tmp = Path(tmp_name)
-                # The base image's unprivileged user stands in for `runner`.
-                hook_kit(tmp, job_user="ubuntu", kill_wait="0")
-                (tmp / "nest-ci-verdict").chmod(0o666)
-                out = tmp / "out"
-                out.mkdir()
-                out.chmod(0o777)
-                (tmp / "job.sh").write_text(self.JOB)
-                name = f"nest-ci-fallback-test-{os.getpid()}-{environment}"
-                command = [
-                    "docker", "run", "--rm", "--name", name, "--init",
-                    "--network", "none", "--user", "ubuntu", "--pids-limit", "64",
-                    "--volume", f"{tmp / 'nest-ci'}:/opt/nest-ci:ro",
-                    "--volume", f"{tmp / 'nest-ci-verdict'}:/opt/nest-ci-verdict",
-                    "--volume", f"{tmp / 'job.sh'}:/job.sh:ro",
-                    "--volume", f"{out}:/out",
-                    self.image, "bash", "/job.sh", environment,
-                ]  # fmt: skip
-                try:
-                    result = subprocess.run(
-                        command, capture_output=True, text=True, check=False, timeout=180
-                    )
-                except subprocess.TimeoutExpired:
-                    subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
-                    self.fail("the fallback did not end the job")
-                self.assertIn(
-                    "::error::The nest-ci runner pool refuses this job",
-                    result.stdout,
-                    result.stderr,
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.image:
+            subprocess.run(["docker", "rmi", "-f", cls.image], capture_output=True, check=False)
+
+    def run_gate(
+        self,
+        scenario: str,
+        payload: dict,
+        event: str = "push",
+        ref: str = "refs/heads/dev",
+        hangs: bool = False,
+        skip_hook: bool = False,
+        second_gate: bool = False,
+        forge: str = "",
+    ) -> tuple[int, str, str, str]:
+        """Returns the container's status, what the gate sent root, the steps that
+        ran, and the scenario's notes."""
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            kit = tmp / "nest-ci"
+            kit.mkdir()
+            for script in ("job-started.sh", "job-gate.sh", "check-job.sh"):
+                shutil.copy(KIT_CONTAINER / script, kit / script)
+            (kit / "job-user").write_text("runner\n")
+            if hangs:
+                # The check blocks reading its setting, as a hung check would.
+                os.mkfifo(kit / "repository")
+            else:
+                (kit / "repository").write_text(f"{REPOSITORY}\n{REPOSITORY_ID}\n")
+            verdict = tmp / "verdict"
+            verdict.touch()
+            verdict.chmod(0o666)
+            out = tmp / "out"
+            out.mkdir()
+            out.chmod(0o777)
+            (out / "event.json").write_text(json.dumps(payload))
+            (out / "event.json").chmod(0o644)
+            job = tmp / "job"
+            job.mkdir()
+            (job / "sim.sh").write_text(GATE_SIM)
+            (job / "worker.sh").write_text(GATE_WORKER)
+            name = f"nest-ci-gate-test-{os.getpid()}-{time.monotonic_ns()}"
+            variables = {
+                "TOKEN": TOKEN,
+                "SCENARIO": scenario,
+                "EVENT": event,
+                "REF": ref,
+                "REPO": REPOSITORY,
+                "REPO_ID": str(REPOSITORY_ID),
+                "SKIP_HOOK": "yes" if skip_hook else "no",
+                "SECOND_GATE": "yes" if second_gate else "no",
+                "FORGE": forge,
+            }
+            command = ["docker", "run", "--rm", "--init", "--name", name, "--network", "none"]
+            for key, value in variables.items():
+                command += ["--env", f"{key}={value}"]
+            command += [
+                "--volume", f"{kit}:/opt/nest-ci:ro",
+                "--volume", f"{verdict}:/opt/nest-ci-verdict",
+                "--volume", f"{job}:/job:ro",
+                "--volume", f"{out}:/out",
+                self.image, "bash", "/job/sim.sh",
+            ]  # fmt: skip
+            try:
+                result = subprocess.run(
+                    command, capture_output=True, text=True, check=False, timeout=120
                 )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual((tmp / "nest-ci-verdict").read_text(), "x")
-                self.assertFalse((out / "sentinel").exists())
+            except subprocess.TimeoutExpired:
+                subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
+                self.fail(f"{scenario}: the container did not end")
+
+            def read(path: Path) -> str:
+                return path.read_text() if path.exists() else ""
+
+            return (
+                result.returncode,
+                verdict.read_text(),
+                read(out / "marker"),
+                read(out / "result") + result.stdout + result.stderr,
+            )
+
+    def test_an_accepted_job_sends_its_token_and_runs_its_steps(self) -> None:
+        status, verdict, steps, notes = self.run_gate("run", payload_for("push", "refs/heads/dev"))
+        self.assertEqual(verdict, f"accept {TOKEN}\n", notes)
+        self.assertEqual(steps, "always\n", notes)
+        self.assertIn("worker=0", notes)
+        self.assertEqual(status, 0, notes)
+
+    def test_a_refused_job_runs_no_step(self) -> None:
+        fork = pull_request("someone/nest", True, head_id=REPOSITORY_ID + 1)
+        status, verdict, steps, notes = self.run_gate(
+            "run", fork, event="pull_request", ref="refs/pull/7/merge"
+        )
+        self.assertEqual(verdict, "refuse\n", notes)
+        self.assertEqual(steps, "", notes)
+        self.assertNotEqual(status, 0, notes)
+
+    def test_a_gate_killed_before_its_verdict_leaves_the_worker_stopped(self) -> None:
+        # SIGKILL of the hook and the gate, as an OOM kill or a crash: no trap, no
+        # message. The worker stays stopped, so no step runs; root on the host
+        # destroys the container at the bound (HostGateTest).
+        _status, verdict, steps, notes = self.run_gate(
+            "kill-gate", payload_for("push", "refs/heads/dev"), hangs=True
+        )
+        self.assertIn("worker=stopped", notes)
+        self.assertEqual(verdict, "", notes)
+        self.assertEqual(steps, "", notes)
+
+    def test_the_jobs_user_cannot_kill_the_gate_or_get_past_it(self) -> None:
+        status, verdict, steps, notes = self.run_gate(
+            "user-kill", payload_for("push", "refs/heads/dev"), hangs=True
+        )
+        self.assertIn("gate-unkillable", notes)
+        self.assertEqual(verdict, "refuse\n", notes)
+        self.assertEqual(steps, "", notes)
+        self.assertNotEqual(status, 0, notes)
+
+    def test_a_step_cannot_start_the_gate_again(self) -> None:
+        status, verdict, steps, notes = self.run_gate(
+            "run", payload_for("push", "refs/heads/dev"), second_gate=True
+        )
+        # Its ACCEPT came first; the second start refuses, which root takes as a kill.
+        self.assertEqual(verdict, "refuse\n", notes)
+        self.assertEqual(steps, "always\n", notes)
+        self.assertNotEqual(status, 0, notes)
+
+    def test_a_step_cannot_read_the_token_to_forge_an_accept(self) -> None:
+        # The hook never ran, so the job's steps run; one tries to forge the ACCEPT.
+        # Without the token root rejects it, and GitHub's record of a fork's job
+        # rejects even the right one (HostGateTest).
+        guess = "f" * 32
+        fork = pull_request("someone/nest", True, head_id=REPOSITORY_ID + 1)
+        _status, verdict, steps, notes = self.run_gate(
+            "run", fork, event="pull_request", ref="refs/pull/7/merge", skip_hook=True,
+            forge=guess,
+        )  # fmt: skip
+        # Without the hook its steps ran, until root on the host destroys it.
+        self.assertEqual(steps, "always\n", notes)
+        self.assertIn("token-unreadable", notes)
+        self.assertEqual(verdict, f"accept {guess}\n", notes)
+        self.assertNotIn(TOKEN, verdict)
 
 
 # Stand-ins for the commands lib.sh runs as root: each records its arguments.
@@ -905,6 +1071,8 @@ class HostSideTest(unittest.TestCase):
                     env={
                         "PATH": f"{bin_dir}:{os.environ['PATH']}",
                         "ACTIONS_RUNNER_INPUT_JITCONFIG": "x",
+                        "NEST_CI_ACCEPT_TOKEN": TOKEN,
+                        "NEST_CI_GATE_DIR": str(tmp / "gate"),
                         "NEST_CI_REGISTRY_MIRROR": mirror,
                         "NEST_CI_DOCKERD_LOG": str(tmp / "dockerd.log"),
                     },
@@ -920,6 +1088,11 @@ class HostSideTest(unittest.TestCase):
                 self.assertEqual("--registry-mirror" in args, flag, args)
                 if flag:
                     self.assertEqual(args[args.index("--registry-mirror") + 1], mirror)
+                # The ACCEPT token, for the gate alone.
+                token = tmp / "gate" / "token"
+                self.assertEqual(token.read_text(), TOKEN + "\n")
+                self.assertEqual(token.stat().st_mode & 0o777, 0o600)
+                self.assertEqual((tmp / "gate").stat().st_mode & 0o777, 0o700)
 
     def test_the_settings_are_checked(self) -> None:
         conf = (RUNNER_KIT / "runner.conf.example").read_text()
@@ -984,12 +1157,15 @@ class HostSideTest(unittest.TestCase):
             self.assertNotIn("SECRETJIT", result.stdout + result.stderr)
             self.assertEqual(victim.read_text(), "untouched\n")
             for name, content in (
-                ("env", "ACTIONS_RUNNER_INPUT_JITCONFIG=SECRETJIT\n"),
-                ("runner-id", "4242\n"),
+                (
+                    "env",
+                    r"ACTIONS_RUNNER_INPUT_JITCONFIG=SECRETJIT\nNEST_CI_ACCEPT_TOKEN=[0-9a-f]{32}\n",
+                ),
+                ("runner-id", r"4242\n"),
             ):
                 path = run / name
                 self.assertFalse(path.is_symlink(), name)
-                self.assertEqual(path.read_text(), content)
+                self.assertRegex(path.read_text(), f"^{content}$")
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600, name)
             verdict = (run / "verdict").lstat()
             self.assertTrue(stat.S_ISFIFO(verdict.st_mode))
@@ -1076,10 +1252,27 @@ class HostSideTest(unittest.TestCase):
         dockerfile = (RUNNER_KIT / "image" / "Dockerfile").read_text()
         self.assertRegex(dockerfile, r"ARG BASE_IMAGE=ubuntu:24\.04@sha256:[0-9a-f]{64}\n")
         self.assertIn("sha256sum --check", dockerfile)
-        # The routed jobs need no sudo. The boundary is the container, whose root is an
-        # unprivileged user on the host, not the runner user inside it.
-        code = "\n".join(line for line in dockerfile.splitlines() if not line.startswith("#"))
-        self.assertNotRegex(code, r"\bsudo\b")
+        # The routed jobs need no sudo: the runner user's one rule starts the job gate,
+        # with no arguments and only the runner's GITHUB_* variables.
+        self.assertIn("COPY --chmod=0440 sudoers /etc/sudoers.d/nest-ci\n", dockerfile)
+        rules = [
+            line
+            for line in (RUNNER_KIT / "image" / "sudoers").read_text().splitlines()
+            if line and not line.startswith("#")
+        ]
+        self.assertEqual(
+            rules,
+            [
+                "Defaults!/opt/nest-ci/job-gate.sh env_reset",
+                (
+                    'Defaults!/opt/nest-ci/job-gate.sh env_keep = "GITHUB_EVENT_NAME '
+                    'GITHUB_EVENT_PATH GITHUB_REF GITHUB_REPOSITORY GITHUB_REPOSITORY_ID"'
+                ),
+                'runner ALL=(root) NOPASSWD: /opt/nest-ci/job-gate.sh ""',
+            ],
+        )
+        hook = (KIT_CONTAINER / "job-started.sh").read_text()
+        self.assertIn("exec sudo -n /opt/nest-ci/job-gate.sh\n", hook)
 
     def test_the_credential_is_root_only_and_stays_on_the_host(self) -> None:
         setup = (RUNNER_KIT / "setup-runners.sh").read_text()
