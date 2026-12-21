@@ -1,0 +1,7 @@
+# Periodic cleanup of the Nest CI runners (scripts/ci-runner/periodic-cleanup.sh).
+[Unit]
+Description=Nest CI runner cleanup
+
+[Service]
+Type=oneshot
+ExecStart=/opt/nest-ci-runner/bin/periodic-cleanup.sh

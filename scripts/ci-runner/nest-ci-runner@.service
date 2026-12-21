@@ -1,0 +1,31 @@
+# One Nest CI runner, %i being its number (docs/source/ci-self-hosted-runner.md).
+# Installed by scripts/ci-runner/setup-runners.sh, which adds the CPU and memory
+# limits in nest-ci-runner@%i.service.d/limits.conf.
+[Unit]
+Description=Nest CI runner %i
+Wants=network-online.target
+After=network-online.target
+# Keep restarting: in jit mode every job ends the runner.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=nest-ci-%i
+# As root ("+"): clean the previous job's work, Docker objects and temporary files,
+# and in jit mode mint this run's single-use registration.
+ExecStartPre=+/opt/nest-ci-runner/bin/runner-prepare.sh %i
+ExecStart=/opt/nest-ci-runner/bin/runner-exec.sh %i
+ExecStopPost=+/opt/nest-ci-runner/bin/runner-stopped.sh %i
+Restart=always
+RestartSec=5
+# SIGINT is the runner's own graceful stop.
+KillSignal=SIGINT
+TimeoutStopSec=60
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

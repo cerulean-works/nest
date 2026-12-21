@@ -1,0 +1,81 @@
+name: CI route
+
+# Decides once per run where the Tests, Code Quality, Console and Controller container
+# jobs run (#463). The self-hosted pool (docs/source/ci-self-hosted-runner.md) gets only
+# trusted code. With the repository variable NEST_CI_SELF_HOSTED set to `true`, that is:
+#
+#   - a push to dev, main or release;
+#   - a pull request whose head branch is in this repository (never a fork);
+#   - a manual run (workflow_dispatch needs write access to the repository).
+#
+# Set to `dispatch`, only manual runs use the pool, to try it before moving the rest.
+# Everything else, and everything while the variable is unset or any other value,
+# runs on the GitHub-hosted label the caller passes. Jobs that publish, deploy or hold
+# packages: write / id-token: write never call this; tests/test_ci_routing.py checks
+# both rules.
+
+on:
+  workflow_call:
+    inputs:
+      hosted:
+        description: The GitHub-hosted runner label to use when not routed to the pool.
+        type: string
+        required: true
+    outputs:
+      runs-on:
+        description: JSON for runs-on, either the hosted label or the pool's label set.
+        value: ${{ jobs.route.outputs.runs-on }}
+      self-hosted:
+        description: "`true` when routed to the self-hosted pool, else `false`."
+        value: ${{ jobs.route.outputs.self-hosted }}
+
+permissions: {}
+
+jobs:
+  route:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    outputs:
+      runs-on: ${{ steps.route.outputs.runs-on }}
+      self-hosted: ${{ steps.route.outputs.self-hosted }}
+    steps:
+      - name: Choose the runner
+        id: route
+        env:
+          ENABLED: ${{ vars.NEST_CI_SELF_HOSTED }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          HOSTED: ${{ inputs.hosted }}
+        run: |
+          set -euo pipefail
+          [[ $HOSTED =~ ^[a-z0-9][a-z0-9.-]*$ ]] || { echo "::error::bad hosted label '$HOSTED'"; exit 1; }
+          trusted=false
+          case $EVENT in
+          push)
+            case $REF in refs/heads/dev | refs/heads/main | refs/heads/release) trusted=true ;; esac
+            ;;
+          pull_request)
+            # A fork's head repository has another name; a deleted one has none.
+            if [ -n "$HEAD_REPOSITORY" ] && [ "$HEAD_REPOSITORY" = "$REPOSITORY" ]; then
+              trusted=true
+            fi
+            ;;
+          workflow_dispatch)
+            trusted=true
+            ;;
+          esac
+          if [ "$trusted" = true ] && { [ "$ENABLED" = true ] || { [ "$ENABLED" = dispatch ] && [ "$EVENT" = workflow_dispatch ]; }; }; then
+            self_hosted=true
+            runs_on='["self-hosted","linux","x64","nest-ci"]'
+          else
+            self_hosted=false
+            runs_on="\"$HOSTED\""
+          fi
+          echo "runner: $runs_on (event $EVENT, trusted $trusted, NEST_CI_SELF_HOSTED '${ENABLED}')"
+          {
+            echo "self-hosted=$self_hosted"
+            echo "runs-on=$runs_on"
+          } >> "$GITHUB_OUTPUT"

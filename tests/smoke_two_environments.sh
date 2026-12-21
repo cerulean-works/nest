@@ -33,24 +33,25 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+. tests/smoke_isolation.sh
 fixture=$(mktemp -d)
 # The prebuilt Controller image. Each deployment gets its own tag of it, as on the
 # host, where each application builds its own checkout under its own tag (#118).
 base_image=${NEST_CONTROLLER_IMAGE:-nest-controller:test}
 unset NEST_CONTROLLER_IMAGE
 read -r -a traefik_tags <<<"${NEST_SMOKE_TRAEFIK_TAGS:-v3.3 v3.6.2}"
-label=nest-multi-smoke
-edge=nest-multi-smoke-edge
-outside=nest-multi-smoke-outside
+label=$(smoke_name nest-multi-smoke)
+edge=$label-edge
+outside=$label-outside
 edge_proxy=10.232.0.7
-traefik=nest-multi-smoke-traefik
+traefik=$label-traefik
 dyn=$fixture/dynamic
 doctor=(python3 scripts/nest-deploy-doctor.py)
-declare -A project=([main]=nest-main-smoke [release]=nest-release-smoke)
+declare -A project=([main]=$(smoke_name nest-main-smoke) [release]=$(smoke_name nest-release-smoke))
 declare -A subnet=([main]=10.253.250.0/28 [release]=10.253.251.0/28)
 declare -A gateway_ip=([main]=10.253.250.3 [release]=10.253.251.3)
 declare -A host=([main]=grpc.main.smoke.test [release]=grpc.release.smoke.test)
-declare -A image=([main]=nest-controller:multi-smoke-main [release]=nest-controller:multi-smoke-release)
+declare -A image=([main]=nest-controller:$(smoke_name multi-smoke-main) [release]=nest-controller:$(smoke_name multi-smoke-release))
 # One throwaway password per deployment, kept across every rewrite of its .env.
 declare -A password=([main]="smoke-main-$(openssl rand -hex 8)" [release]="smoke-release-$(openssl rand -hex 8)")
 mkdir -p "$dyn"

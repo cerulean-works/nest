@@ -135,6 +135,8 @@ guide:
     sections:
       - local: developing
         title: Develop Nest and its docs
+      - local: ci-self-hosted-runner
+        title: Run CI on a self-hosted runner
       - local: releasing
         title: Release checklist
 reference:

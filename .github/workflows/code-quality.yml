@@ -5,6 +5,8 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+  # Manual runs, on GitHub-hosted runners or the self-hosted pool (ci-route.yml).
+  workflow_dispatch:
 
 permissions: {}
 
@@ -14,9 +16,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # GitHub-hosted, or the self-hosted pool for trusted events (#463).
+  route:
+    uses: ./.github/workflows/ci-route.yml
+    with:
+      hosted: ubuntu-latest
+
   lint:
+    needs: route
     name: Lint, Format and Type Check
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
     timeout-minutes: 10
     permissions:
       contents: read

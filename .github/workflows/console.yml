@@ -5,6 +5,8 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+  # Manual runs, on GitHub-hosted runners or the self-hosted pool (ci-route.yml).
+  workflow_dispatch:
 
 permissions: {}
 
@@ -14,9 +16,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # GitHub-hosted, or the self-hosted pool for trusted events (#463).
+  route:
+    uses: ./.github/workflows/ci-route.yml
+    with:
+      hosted: ubuntu-latest
+
   console:
+    needs: route
     name: Check, test and build the Console
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -43,13 +52,17 @@ jobs:
         run: pnpm run lint
 
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
-      # outside Azure sometimes get 403 from; see the script for what it removes.
+      # outside Azure sometimes get 403 from; see the script for what it removes. The
+      # self-hosted pool has no sudo; its host provides Chromium's system libraries.
       - name: Drop the unused Microsoft apt source
+        if: needs.route.outputs.self-hosted != 'true'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
 
       # The component tests measure layout in a real browser.
       - name: Install the test browser
-        run: pnpm exec playwright install --with-deps --only-shell chromium
+        env:
+          WITH_DEPS: ${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}
+        run: pnpm exec playwright install $WITH_DEPS --only-shell chromium
 
       - name: Unit tests
         run: pnpm test

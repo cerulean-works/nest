@@ -34,10 +34,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 fixture=$(mktemp -d)
-export COMPOSE_PROJECT_NAME=nest-grpc-smoke
+. tests/smoke_isolation.sh
+export COMPOSE_PROJECT_NAME=$(smoke_name nest-grpc-smoke)
 export NEST_CONTROLLER_IMAGE=${NEST_CONTROLLER_IMAGE:-nest-controller:test}
 project=$COMPOSE_PROJECT_NAME
-edge_network=nest-grpc-smoke-edge
+edge_network=$(smoke_name nest-grpc-smoke-edge)
 edge_subnet=10.231.0.0/24
 edge_proxy=10.231.0.7
 origin_subnet=10.253.250.0/28
