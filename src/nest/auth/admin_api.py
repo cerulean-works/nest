@@ -136,6 +136,7 @@ from ..db.limits import LIMIT_NAMES, PlatformCeiling, ProjectLimit, UsageTotals,
 from ..db.platforms import Platform
 from ..db.projects import SUPPORT_MAX_DURATION, Project
 from ..db.scratch import StorageSummary
+from .api_tokens_api import ADMIN_TOKEN_ROUTES, admin_api_tokens
 from .ci_access_api import ADMIN_CI_ROUTES, admin_ci_access_api
 from .usage_api import admin_usage_api
 
@@ -145,6 +146,7 @@ if TYPE_CHECKING:
 __all__ = ["ADMIN_ROUTES", "admin_api"]
 
 ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
+    **ADMIN_TOKEN_ROUTES,
     ("users",): ("GET",),
     ("users", "{id}"): ("GET",),
     ("users", "{id}", "projects"): ("GET",),
@@ -550,7 +552,7 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
     parts = rest.split("/") if rest else []
     shape: list[str] = []
     for i, part in enumerate(parts):
-        if i == 1 and parts[0] in ("users", "projects", "ci-access"):
+        if i == 1 and parts[0] in ("users", "projects", "ci-access", "api-tokens"):
             if _uuid_or_none(part) is None:
                 handler._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
@@ -577,6 +579,9 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
         return
     if route == ("usage",):
         admin_usage_api(handler, who)
+        return
+    if route[0] == "api-tokens":
+        admin_api_tokens(handler, method, route, parts, who, body)
         return
     limit = int(query("limit") or 50)
     if route == ("users",):

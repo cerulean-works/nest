@@ -6,9 +6,10 @@ An attempt's GPU-hours are its allocated GPUs (`alloc_gpus`, read from the recor
 allocation ran (`end_time - start_time`), attributed to the execution's owner (a
 User, or a service principal for CI) and its Project.
 
-**GPU type.** GPUs of one type count under the logical type the inventory mapped
-(`observed_gpu_type`), else the typed GRES Slurm named; a type named with zero GPUs
-gets none. An allocation of several
+**GPU type.** GPUs count under the logical type the inventory mapped their typed
+GRES to when Slurm's record was collected (`observed_gpu_type`, and for each type of
+an allocation of several, `observed_gpu_types`), else the typed GRES Slurm named; a
+type named with zero GPUs gets none. An allocation of several
 types is split by each type's count: `gres/gpu:h100=1,gres/gpu:a100=1` for an hour
 is one H100-hour and one A100-hour. GPUs Slurm named no type for, or whose split
 the record does not tell, count under `unknown`, never under another type, so the
@@ -48,13 +49,20 @@ The functions take the caller's cursor: who may see which figures is decided by
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, LiteralString
 from uuid import UUID
 
+import psycopg
 from psycopg import sql
+
+from .._logging import get_logger
+from ._transaction import transaction
+from .connection import Database, DatabaseError
+
+logger = get_logger("nest.db.gpu_usage")
 
 __all__ = [
     "GROUPS",
@@ -64,6 +72,7 @@ __all__ = [
     "Uncounted",
     "UsageFilter",
     "gpu_usage",
+    "read_snapshot",
     "snapshot",
     "uncounted",
 ]
@@ -72,9 +81,10 @@ GROUPS = ("user", "project", "platform", "gpu_type", "day", "month")
 """What [`db.gpu_usage.gpu_usage`] can group by, in any combination (at most one
 of `day` and `month`)."""
 
-UNCOUNTED_GROUPS = ("user", "project", "platform")
+UNCOUNTED_GROUPS = ("user", "project", "platform", "day", "month")
 """What [`db.gpu_usage.uncounted`] can group by: an attempt not yet recorded has
-no allocated GPU type and no allocation to clip."""
+no allocated GPU type. By `day` or `month` it counts in every period its possible
+allocation overlaps within the range."""
 
 MAX_RANGE = timedelta(days=731)
 """The longest range a query may name."""
@@ -97,18 +107,21 @@ several types its record does not tell."""
 _TYPED_GPU: LiteralString = "'gres/gpu:([A-Za-z0-9_.-]+)=([0-9]+)'"
 
 # How many GPUs of each type an attempt allocated: each type with a positive typed
-# count, under the logical type the inventory mapped when it is the only one, else
-# Slurm's name. GPUs no typed entry accounts for, or all of them when the typed
-# entries add up to more than the total, are `unknown`; a type named with zero GPUs
-# gets none.
+# count, under the logical type the inventory mapped it to (`observed_gpu_type` for
+# one type, `observed_gpu_types` for each of several, 0051), else Slurm's name.
+# GPUs no typed entry accounts for, or all of them when the typed entries add up to
+# more than the total, are `unknown`; a type named with zero GPUs gets none. Two
+# GRES names the inventory maps to one type count together under it.
 _PARTS: LiteralString = (
     "CROSS JOIN LATERAL (SELECT count(DISTINCT m[1]) AS types, "
     "COALESCE(sum(m[2]::numeric), 0) AS gpus FROM regexp_matches(acc.alloc_tres, "
     + _TYPED_GPU
     + ", 'g') AS m WHERE m[2]::numeric > 0) typed "
     "CROSS JOIN LATERAL ("
-    "SELECT CASE WHEN typed.types = 1 THEN COALESCE(acc.observed_gpu_type, m[1]) "
-    "ELSE m[1] END AS gpu_type, sum(m[2]::numeric) AS gpus "
+    "SELECT CASE WHEN typed.types = 1 THEN COALESCE(acc.observed_gpu_type, "
+    "acc.observed_gpu_types ->> m[1], m[1]) "
+    "ELSE COALESCE(acc.observed_gpu_types ->> m[1], m[1]) END AS gpu_type, "
+    "sum(m[2]::numeric) AS gpus "
     "FROM regexp_matches(acc.alloc_tres, "
     + _TYPED_GPU
     + ", 'g') AS m WHERE m[2]::numeric > 0 AND typed.gpus <= acc.alloc_gpus GROUP BY m[1] "
@@ -141,23 +154,37 @@ _INCOMPLETE: LiteralString = (
     "OR (acc.alloc_gpus IS NULL AND acc.alloc_tres LIKE '%%gres/gpu%%'))"
 )
 
-# Attempts whose allocation may overlap the range (from submission to when Nest saw
-# them end, or open while live) and that the GPU-hours cannot count.
-_UNCOUNTED: LiteralString = (
-    "SELECT e.project_id, e.owner_user_id AS user_id, "
+# Attempts the GPU-hours cannot count, each with the span its allocation may
+# overlap: from submission to when Nest saw it end, or open while live. Three
+# branches, each served by an index (0014 `execution_attempts_live`, 0051
+# `execution_attempt_accounting_unsettled` and `_incomplete`), so a read does not
+# scan every attempt ever run.
+_OWNER: LiteralString = (
+    "e.project_id, e.owner_user_id AS user_id, "
     "e.owner_service_principal_id AS service_principal_id, t.platform_id, "
-    "CASE WHEN acc.attempt_id IS NULL THEN 'running' "
-    "WHEN acc.status IN ('pending', 'unavailable') THEN acc.status "
-    "ELSE 'incomplete' END AS kind "
+)
+_UNCOUNTED: LiteralString = (
+    "SELECT " + _OWNER + "'running' AS kind, COALESCE(t.submitted_at, t.created_at) AS since, "
+    "COALESCE(t.finished_at, 'infinity'::timestamptz) AS until "
     "FROM execution_attempts t "
     "JOIN executions e ON e.execution_id = t.execution_id "
-    "LEFT JOIN execution_attempt_accounting acc ON acc.attempt_id = t.id "
-    "WHERE COALESCE(t.submitted_at, t.created_at) < %(end)s "
-    "AND COALESCE(t.finished_at, acc.enqueued_at, 'infinity'::timestamptz) > %(start)s "
-    "AND ((acc.attempt_id IS NULL AND t.slurm_job_id IS NOT NULL "
-    "AND t.status IN ('submitted', 'running', 'unknown')) "
-    "OR acc.status IN ('pending', 'unavailable') "
-    "OR (acc.status = 'recorded' AND " + _INCOMPLETE + "))"
+    "WHERE t.status IN ('submitted', 'running', 'unknown') AND t.slurm_job_id IS NOT NULL "
+    "AND NOT EXISTS (SELECT 1 FROM execution_attempt_accounting acc "
+    "WHERE acc.attempt_id = t.id) "
+    "UNION ALL "
+    "SELECT " + _OWNER + "acc.status AS kind, COALESCE(t.submitted_at, t.created_at), "
+    "COALESCE(t.finished_at, acc.enqueued_at, 'infinity'::timestamptz) "
+    "FROM execution_attempt_accounting acc "
+    "JOIN execution_attempts t ON t.id = acc.attempt_id "
+    "JOIN executions e ON e.execution_id = t.execution_id "
+    "WHERE acc.status IN ('pending', 'unavailable') "
+    "UNION ALL "
+    "SELECT " + _OWNER + "'incomplete', COALESCE(t.submitted_at, t.created_at), "
+    "COALESCE(t.finished_at, acc.enqueued_at, 'infinity'::timestamptz) "
+    "FROM execution_attempt_accounting acc "
+    "JOIN execution_attempts t ON t.id = acc.attempt_id "
+    "JOIN executions e ON e.execution_id = t.execution_id "
+    "WHERE acc.status = 'recorded' AND " + _INCOMPLETE
 )
 
 
@@ -197,14 +224,16 @@ class UsageFilter:
         if self.end - self.start > MAX_RANGE:
             raise ValueError(f"the range must be at most {MAX_RANGE.days} days")
 
-    def _where(self, prefix: LiteralString) -> tuple[sql.Composable, dict[str, object]]:
+    def _where(
+        self, project: str, user: str, platform: str
+    ) -> tuple[sql.Composable, dict[str, object]]:
         """The filter's conditions on the query's columns, and their parameters."""
         conditions: list[sql.Composable] = []
         params: dict[str, object] = {"start": self.start, "end": self.end}
         for name, column, values in (
-            ("project_ids", "e.project_id", self.project_ids),
-            ("user_ids", "e.owner_user_id", self.user_ids),
-            ("platform_ids", prefix + ".platform_id", self.platform_ids),
+            ("project_ids", project, self.project_ids),
+            ("user_ids", user, self.user_ids),
+            ("platform_ids", platform, self.platform_ids),
         ):
             if values is not None:
                 conditions.append(
@@ -271,6 +300,7 @@ class Uncounted:
     service_principal_id: UUID | None = None
     project_id: UUID | None = None
     platform_id: UUID | None = None
+    period: date | None = None
 
     @property
     def total(self) -> int:
@@ -311,7 +341,7 @@ def gpu_usage(
         `ValueError`: If `group_by` names an unknown group, or both `day` and `month`.
     """
     columns = _group_columns(group_by, GROUPS)
-    where, params = usage_filter._where("acc")
+    where, params = usage_filter._where("e.project_id", "e.owner_user_id", "acc.platform_id")
     if usage_filter.gpu_types is not None:
         where = where + sql.SQL(" AND part.gpu_type = ANY(%(gpu_types)s)")
         params["gpu_types"] = list(usage_filter.gpu_types)
@@ -361,25 +391,42 @@ def uncounted(
 ) -> list[Uncounted]:
     """
     How many of the filtered attempts [`db.gpu_usage.gpu_usage`] cannot count yet,
-    grouped by any of `user`, `project` and `platform`. Without `group_by` the
+    grouped by any of [`db.gpu_usage.UNCOUNTED_GROUPS`]. Without `group_by` the
     answer is one row; grouped, only groups with something left out have one.
 
     Raises:
-        `ValueError`: If `group_by` names another group.
+        `ValueError`: If `group_by` names another group, or both `day` and `month`.
     """
     columns = _group_columns(group_by, UNCOUNTED_GROUPS)
-    where, params = usage_filter._where("t")
+    where, params = usage_filter._where("x.project_id", "x.user_id", "x.platform_id")
+    unit: LiteralString | None = (
+        "day" if "day" in group_by else "month" if "month" in group_by else None
+    )
+    if unit is None:
+        spans = sql.SQL("SELECT x.*, NULL::date AS period FROM uncounted x")
+    else:
+        _utc(cursor)
+        # Each period of the range the attempt's possible allocation overlaps.
+        spans = sql.SQL(
+            "SELECT x.*, p.period::date AS period FROM uncounted x "
+            "CROSS JOIN LATERAL generate_series(date_trunc({unit}, GREATEST(x.since, "
+            "%(start)s)), LEAST(x.until, %(end)s), {step}) AS p(period) "
+            "WHERE p.period < LEAST(x.until, %(end)s)"
+        ).format(unit=sql.Literal(unit), step=sql.SQL(_STEPS[unit]))
     keys = sql.SQL(", ").join(sql.Identifier(c) for c in columns)
     query = sql.SQL(
+        "WITH uncounted AS (SELECT * FROM ({branches}) x "
+        "WHERE x.since < %(end)s AND x.until > %(start)s{where}), spans AS ({spans}) "
         "SELECT {select}count(*) FILTER (WHERE kind = 'running') AS running, "
         "count(*) FILTER (WHERE kind = 'pending') AS pending, "
         "count(*) FILTER (WHERE kind = 'unavailable') AS unavailable, "
         "count(*) FILTER (WHERE kind = 'incomplete') AS incomplete "
-        "FROM ({uncounted}{where}) x {group}"
+        "FROM spans {group}"
     ).format(
-        select=keys + sql.SQL(", ") if columns else sql.SQL(""),
-        uncounted=sql.SQL(_UNCOUNTED),
+        branches=sql.SQL(_UNCOUNTED),
         where=where,
+        spans=spans,
+        select=keys + sql.SQL(", ") if columns else sql.SQL(""),
         group=sql.SQL("GROUP BY {} ORDER BY {}").format(keys, keys) if columns else sql.SQL(""),
     )
     rows = cursor.execute(query, params).fetchall()
@@ -404,6 +451,43 @@ def snapshot(cursor: Any) -> None:
     the authorization reads in the same transaction share-lock the rows they read.)
     """
     cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+
+
+SNAPSHOT_ATTEMPTS = 3
+"""How many times [`db.gpu_usage.read_snapshot`] runs a read that a concurrent
+change made fail to serialize."""
+
+_RETRYABLE = frozenset({"40001", "40P01"})
+"""`serialization_failure` and `deadlock_detected`: the read changed nothing, so
+running it again in a new snapshot is safe."""
+
+
+def read_snapshot[T](
+    database: Database,
+    what: str,
+    read: Callable[[psycopg.Cursor[dict[str, Any]]], T],
+    *,
+    attempts: int = SNAPSHOT_ATTEMPTS,
+) -> T:
+    """
+    Runs `read` in one transaction that reads one snapshot ([`db.gpu_usage.snapshot`]),
+    and runs it again in a fresh one, at most `attempts` times in all, when a
+    concurrent change makes it fail to serialize (such as a role change while the
+    authorization read share-locks it). `read` must change nothing.
+
+    Raises:
+        [`db.DatabaseError`]: The last failure, or any other.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            with database.connection() as conn, transaction(database, conn, what) as cursor:
+                snapshot(cursor)
+                return read(cursor)
+        except DatabaseError as exc:
+            if getattr(exc, "sqlstate", None) not in _RETRYABLE or attempt >= attempts:
+                raise
+            logger.info("GPU usage read retried sqlstate=%s attempt=%s", exc.sqlstate, attempt)
+    raise AssertionError("unreachable")
 
 
 def utc_day(value: date) -> datetime:

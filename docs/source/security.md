@@ -167,6 +167,34 @@ the same checks: resolve and authorize the Platform with
 principal, and answer refusals as not found. A Web UI may hide controls that will
 be refused; that is never the check. None of these interfaces exists yet.
 
+## Personal API tokens
+
+A personal API token ([Read GPU usage from a service](usage-api)) reads GPU usage
+for a service and nothing else. It is accepted only by `GET /api/v1/usage`, only in
+the `Authorization: Bearer` header, and only from a server: a request carrying a
+browser's `Origin` or `Sec-Fetch-Site` header is refused and no CORS header is
+sent. Every other route, the Console, the sign-in and CLI session routes and the
+gRPC Controller refuse it, so a token can't sign in, make tokens or run work.
+
+- **Never more than its owner.** Each call intersects the token's scopes and
+  Project allowlist with its owner's roles, read in the same database snapshot as
+  the figures. A removed role, a lost `platform_admin`, a disabled or deleted
+  owner, revocation and expiry take effect on the next call; nothing is cached.
+  `admin.usage.read` needs an active `platform_admin` both to be granted and on
+  every call, and lasts 90 days at most.
+- **The secret is not stored.** A token is `nest_pat_<id>_<secret>`; the row keeps a
+  16-byte salt and the scrypt hash of the secret, found by the id and compared with
+  `hmac.compare_digest`. An unknown id costs the same scrypt. The value is shown
+  once, in the answer that made it (`Cache-Control: no-store`), and never logged.
+- **Refusals don't say why.** A wrong, expired or revoked token is `401`; a
+  Project it may not read is `404`, whether or not the Project exists. Each token
+  is limited to 60 requests a minute.
+- **Management is a browser's.** Tokens are made, rotated and revoked only with a
+  browser session and its same-origin check. Disabling or deleting a User, or
+  revoking all their sessions, revokes their tokens; a platform administrator can
+  revoke anyone's, with a reason. Every change, and every API call with its query's
+  shape, is in the security audit log, never the value, hash, name or address.
+
 ## Deployment credentials
 
 Keep SSH keys, `known_hosts`, and the Tailscale Auth Key in the ignored `ssh/` and

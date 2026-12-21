@@ -121,6 +121,7 @@ from ..authz import (
     ProviderPolicy,
     UserDeletionBlockedError,
 )
+from ..authz.api_tokens import ApiTokenService
 from ..authz.ci_access import CIAccessService, CIAccessSettings
 from ..authz.email_test import EmailTestService
 from ..authz.limits import LimitService, ProjectLimitsView
@@ -132,7 +133,9 @@ from ..authz.workload import (
     is_service_token,
 )
 from ..config import (
+    ACCOUNT_API_PATH,
     ADMIN_API_PATH,
+    API_V1_PATH,
     AUTH_CLI_PREFIX,
     AUTH_SESSION_PATHS,
     CLI_SCOPES,
@@ -183,6 +186,7 @@ from ..db import (
     UserNotFoundError,
     hash_token,
 )
+from ..db.api_tokens import is_api_token
 from ..db.limits import (
     AboveCeilingError,
     LimitError,
@@ -190,6 +194,7 @@ from ..db.limits import (
     LimitVersionConflictError,
 )
 from .admin_api import admin_api, limits_view_json
+from .api_tokens_api import RateLimiter, account_api, token_api
 from .ci_access import GitHubRepositoryLookup
 from .ci_access_api import project_ci_access_api
 from .cli import (
@@ -1508,7 +1513,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _bearer_grant(self) -> AccessGrant | None:
         token = self._bearer_token()
-        if token is None or is_service_token(token):
+        if token is None or is_service_token(token) or is_api_token(token):
             return None
         return self.app.sessions.authenticate(hash_token(token), kind="cli")
 
@@ -1712,8 +1717,22 @@ class _Handler(BaseHTTPRequestHandler):
     def _api(self, method: str, path: str):
         """Authenticates, parses and routes a Projects API request."""
         token = self._bearer_token()
+        if token is not None and is_api_token(token):
+            token_api(self, method, path, token)
+            return
         if token is not None and is_service_token(token):
             self._service_api(method, path, token)
+            return
+        if path == API_V1_PATH or path.startswith(API_V1_PATH + "/"):
+            # Only personal API tokens call it; a session is refused as such.
+            if self._principal() is None:
+                self._json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "unauthenticated"},
+                    headers={"WWW-Authenticate": 'Bearer realm="nest"'},
+                )
+            else:
+                self._json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "reason": "token_only"})
             return
         if path == WORKLOAD_API_PATH or path.startswith(WORKLOAD_API_PATH + "/"):
             # Only service sessions call it; a User's session is refused as such.
@@ -1871,6 +1890,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == ADMIN_API_PATH or path.startswith(ADMIN_API_PATH + "/"):
             admin_api(self, method, path, who, body)
+            return
+        if path == ACCOUNT_API_PATH or path.startswith(ACCOUNT_API_PATH + "/"):
+            account_api(self, method, path, who, body)
             return
         if path == USAGE_API_PATH or path.startswith(USAGE_API_PATH + "/"):
             own_usage_api(self, method, path, who)
@@ -2448,6 +2470,8 @@ def _is_api(path: str) -> bool:
             ORGANIZATIONS_API_PATH,
             ADMIN_API_PATH,
             USAGE_API_PATH,
+            ACCOUNT_API_PATH,
+            API_V1_PATH,
         )
     )
 
@@ -2833,6 +2857,8 @@ class AuthHTTPServer(ThreadingHTTPServer):
             sign_in.database, self.projects, deployment=admission_limits
         )
         self.usage = usage or UsageService(sign_in.database, self.projects)
+        self.api_tokens = ApiTokenService(sign_in.database, self.projects.authorizer.audit)
+        self.api_token_limiter = RateLimiter()
         self.ci_access = ci_access or CIAccessService(
             sign_in.database,
             self.projects,

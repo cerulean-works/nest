@@ -99,9 +99,14 @@ with `'`.
 | `GET` | `/api/usage?from&to` | Any signed-in User (browser, or a CLI session with `projects:read` or `jobs:run`) |
 | `GET` | `/api/projects/<id>/usage?from&to[&format=csv]` | Any member; `members` and CSV for Owners, Admins and support access through the browser |
 | `GET` | `/api/admin/usage?from&to[&format=csv]` | An active `platform_admin` through the browser |
+| `GET` | `/api/v1/usage` | A personal API token ([Read GPU usage from a service](usage-api)) |
 
 `from` and `to` are dates (midnight UTC) or ISO 8601 times with an offset; `to` is
 exclusive and defaults to now, `from` to 30 days earlier; a range is at most 731
 days. Each figure has `gpu_hours`, `gpu_seconds`, `attempts`, `uncounted` and
 `breakdown`; each pair of the platform answer has `uncounted` too. Refusals: `404 not_found` (not a member), `403 forbidden` with
 `role`, `browser_only` or `platform_admin_required`, and `400 invalid_request`.
+
+A service reads the same figures with a personal API token from `GET /api/v1/usage`,
+grouped and filtered as it asks and in pages: see [Read GPU usage from a
+service](usage-api).

@@ -14,6 +14,7 @@
 	import DeleteUserDialog from '#lib/components/admin/DeleteUserDialog.svelte';
 	import PlatformRoleDialog from '#lib/components/admin/PlatformRoleDialog.svelte';
 	import ActivityList from '#lib/components/admin/ActivityList.svelte';
+	import ApiTokenTable from '#lib/components/admin/ApiTokenTable.svelte';
 	import { nameOf, statusOf } from '#lib/components/admin/admin.ts';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
@@ -270,6 +271,13 @@
 					<EmptyState title="No active sessions" class="py-4" />
 				{/snippet}
 			</Table>
+		</Section>
+		<Section id="api-tokens-h" title="API tokens">
+			{#if data.tokens}
+				<ApiTokenTable tokens={data.tokens} label="Their API tokens" owners={false} />
+			{:else}
+				<p class="text-body text-muted-foreground">Their API tokens couldn’t be read.</p>
+			{/if}
 		</Section>
 		<Section id="projects-h" title="Projects">
 			{#if data.memberships}

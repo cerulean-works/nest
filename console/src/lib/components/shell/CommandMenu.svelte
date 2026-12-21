@@ -57,6 +57,13 @@
 			keywords: ['gpu', 'hours', 'showback', 'accounting']
 		},
 		{
+			id: 'api-tokens',
+			label: 'API tokens',
+			href: resolve('/account/api-tokens'),
+			icon: 'key-round',
+			keywords: ['token', 'key', 'bearer', 'service', 'integration', 'account']
+		},
+		{
 			id: 'projects',
 			label: 'Your projects',
 			href: resolve('/projects'),
@@ -125,6 +132,14 @@
 			icon: 'settings',
 			group: 'Platform',
 			keywords: ['config', 'configuration', 'drift', 'replica', 'install', 'platform', 'admin']
+		},
+		{
+			id: 'admin-api-tokens',
+			label: 'API tokens',
+			href: resolve('/admin/api-tokens'),
+			icon: 'key-round',
+			group: 'Platform',
+			keywords: ['token', 'key', 'revoke', 'service', 'platform', 'admin']
 		},
 		{
 			id: 'admin-ci-access',

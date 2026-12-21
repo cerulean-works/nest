@@ -275,6 +275,13 @@
 				>
 					<Icon name="git-fork" /> CI access
 				</a>
+				<a
+					class={ITEM}
+					href={resolve('/admin/api-tokens')}
+					aria-current={current(route === '/admin/api-tokens')}
+				>
+					<Icon name="key-round" /> API tokens
+				</a>
 			</div>
 		{/if}
 	</nav>
