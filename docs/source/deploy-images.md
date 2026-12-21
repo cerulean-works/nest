@@ -180,6 +180,13 @@ the reviewed image.
   (`KEY: VALUE`, `export`, multi-line values); the doctor does not, so a line in
   any of them fails, by its number, rather than being read differently from
   Compose.
+- `compose_config`: preflight runs `docker compose --env-file <file> config`
+  on the `compose.dokploy.yaml` next to `--env-file`, every profile enabled, and
+  compares each image setting and `NEST_DEPLOY_CHANNEL` as Compose renders them
+  with what the doctor read, and every service image with the checked settings
+  and the file's pinned defaults. Any difference fails, so a line Compose reads
+  differently from the doctor cannot pass. Run preflight where Docker Compose is
+  installed (the deploy host): Compose missing, or `config` failing, fails too.
 - `image_source`: the image checks read every `NEST_*_IMAGE` from `--env-file`
   alone, since Dokploy deploys that file, not the shell that runs preflight. A
   shell variable that sets one differently, empty, or where the file has no line
@@ -205,7 +212,7 @@ the reviewed image.
 - `image_bundle`: every `NEST_*_IMAGE` equals its line in `--images`, the
   record that `resolve --verify --expect` checked. No record fails.
 
-`--allow-unpinned-images` turns these four into warnings, for development stacks
+`--allow-unpinned-images` turns these five into warnings, for development stacks
 only; never use it for Main or Release. Preflight cannot see a save Dokploy has
 not made yet, so run it on exactly the lines you are about to save.
 

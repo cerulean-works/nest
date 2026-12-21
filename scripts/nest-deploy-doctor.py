@@ -155,6 +155,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -2109,6 +2110,95 @@ def deployed_image_settings(
     return deployed, Check("image_source", "PASS", f"image settings read from {env_file}")
 
 
+COMPOSE_IMAGE_FIELD = re.compile(
+    r"(?m)^\s+image:\s*(?:\$\{(NEST_\w+_IMAGE):-([^}\s]+)\}|([^$\s]+))\s*$"
+)
+
+
+def compose_config_check(
+    images: dict[str, str],
+    channel: str,
+    env_file: str | None,
+    project: str,
+    docker: Docker,
+    deploy: bool,
+) -> Check:
+    """Compose itself agrees with what the doctor read (#469, Commander ruling
+    issuecomment-7925778401). `docker compose --env-file <file> config` renders the
+    deploy file next to `--env-file`, every profile enabled, plus an override that
+    renders each image setting and `NEST_DEPLOY_CHANNEL` as Compose interpolates
+    them. Any setting that differs from the doctor's reading, and any service image
+    that is neither a reviewed setting nor the deploy file's own pinned default,
+    fails: a syntax Compose reads differently from the doctor cannot pass. Compose
+    missing, or `config` failing, fails too, unless `--allow-unpinned-images`."""
+    bad = "FAIL" if deploy else "WARN"
+    if not env_file:
+        return Check("compose_config", "SKIP", "no --env-file to render")
+    compose = Path(env_file).resolve().parent / "compose.dokploy.yaml"
+    try:
+        text = compose.read_text(encoding="utf-8")
+    except OSError as error:
+        return Check("compose_config", bad, f"cannot read {compose}: {error}")
+    names = [name for name, _ in (*DEPLOY_IMAGES, *UPSTREAM_IMAGES)]
+    with tempfile.TemporaryDirectory() as tmp:
+        override = Path(tmp) / "nest-settings.yaml"
+        override.write_text(
+            "x-nest-settings:\n"
+            + "".join(f"  {name}: ${{{name}-}}\n" for name in (*names, "NEST_DEPLOY_CHANNEL")),
+            encoding="utf-8",
+        )
+        argv = [
+            "docker", "compose", "-p", project, "-f", str(compose), "-f", str(override),
+            "--env-file", env_file, "--profile", "*", "config", "--format", "json",
+        ]  # fmt: skip
+        try:
+            result = docker.run(argv)
+        except DockerError as error:
+            return Check("compose_config", bad, f"cannot run docker compose: {error}")
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout).strip().splitlines()
+        return Check(
+            "compose_config",
+            bad,
+            f"docker compose config failed: {message[-1] if message else 'no output'}",
+        )
+    try:
+        rendered = json.loads(result.stdout)
+        settings = rendered["x-nest-settings"]
+        services = rendered["services"]
+    except (ValueError, KeyError, TypeError):
+        return Check("compose_config", bad, "docker compose config gave no readable rendering")
+    problems = [
+        f"{name} is {settings.get(name) or '(unset)'} for Compose, "
+        f"{images.get(name) or '(unset)'} for the doctor"
+        for name in names
+        if (settings.get(name) or "") != (images.get(name) or "")
+    ]
+    if channel and settings.get("NEST_DEPLOY_CHANNEL") != channel:
+        problems.append(
+            f"NEST_DEPLOY_CHANNEL is {settings.get('NEST_DEPLOY_CHANNEL') or '(unset)'} for "
+            f"Compose, {channel} for the doctor"
+        )
+    allowed = {
+        (images.get(name) or default) if name else literal
+        for name, default, literal in COMPOSE_IMAGE_FIELD.findall(text)
+    }
+    problems += [
+        f"service {service} renders image {spec.get('image')}, which is not a checked setting"
+        for service, spec in sorted(services.items())
+        if spec.get("image") not in allowed
+    ]
+    if problems:
+        return Check(
+            "compose_config",
+            "FAIL",
+            "Compose reads the deployment differently from the doctor: " + "; ".join(problems),
+        )
+    return Check(
+        "compose_config", "PASS", "docker compose config renders the image settings checked"
+    )
+
+
 def deployment_channel(env_file: str | None, environ: Mapping[str, str]) -> tuple[str, str]:
     """The channel the deployment declares, read from `--env-file` alone (#469
     review): Dokploy deploys from that file, and no container reads the value, so
@@ -2910,6 +3000,16 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
         )
     )
     checks.append(image_bundle_check(images, args.images, args.allow_unpinned_images))
+    checks.append(
+        compose_config_check(
+            images,
+            deployment_channel(args.env_file, environ)[0],
+            args.env_file,
+            args.project,
+            docker,
+            not args.allow_unpinned_images,
+        )
+    )
     stale = stale_internal_ca_check(values, profiles, args.project, docker)
     if stale is not None:
         checks.append(stale)
@@ -4128,7 +4228,7 @@ def parser() -> argparse.ArgumentParser:
         "--allow-unpinned-images",
         action="store_true",
         help="report unpinned or unverified images (image_source, image_pinning, image_revision, "
-        "image_bundle) as WARN, not FAIL (development builds only)",
+        "image_bundle, compose_config) as WARN, not FAIL (development builds only)",
     )
     check.add_argument(
         "--channel",

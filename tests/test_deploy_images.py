@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -551,6 +552,114 @@ REVISION_IMAGES = {
     "NEST_GRPC_CERTIFICATES_IMAGE": "ghcr.io/cerulean-works/nest-grpc-certificates@sha256:"
     + "cf" * 32,
 }
+
+
+def compose_works() -> bool:
+    """`docker compose config` needs the Compose plugin, not a daemon."""
+    if not shutil.which("docker"):
+        return False
+    done = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False)
+    return done.returncode == 0
+
+
+@requires_repository
+class ComposeConfigCheckTests(unittest.TestCase):
+    """Commander ruling on #469 (issuecomment-7925778401): preflight compares what
+    `docker compose config` renders with what the doctor read, so any syntax the
+    two read differently fails, whatever the doctor's own grammar accepts."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doctor = load("nest_deploy_doctor_compose", DOCTOR)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        shutil.copy(ROOT / "compose.dokploy.yaml", self.dir / "compose.dokploy.yaml")
+        self.env_file = self.dir / ".env"
+        self.env_file.write_text("")
+        self.settings = {**REVISION_IMAGES, "NEST_DEPLOY_CHANNEL": "main"}
+
+    def stub(self, settings=None, services=None, returncode=0, missing=False):
+        def run(argv):
+            if missing:
+                raise self.doctor.DockerError("docker is not installed")
+            self.assertEqual(argv[:2], ["docker", "compose"])
+            self.assertIn("--env-file", argv)
+            rendered = {
+                "x-nest-settings": self.settings if settings is None else settings,
+                "services": services or {},
+            }
+            return self.doctor.Result(returncode, json.dumps(rendered), "config failed")
+
+        return self.doctor.Docker(run=run)
+
+    def check(self, docker, deploy=True, images=None):
+        return self.doctor.compose_config_check(
+            dict(REVISION_IMAGES) if images is None else images,
+            "main",
+            str(self.env_file),
+            "nest",
+            docker,
+            deploy,
+        )
+
+    def test_a_matching_rendering_passes(self):
+        controller = REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]
+        services = {"controller": {"image": controller}, "migrate": {"image": controller}}
+        check = self.check(self.stub(services=services))
+        self.assertEqual(check.status, "PASS", check.detail)
+
+    def test_a_different_rendering_fails(self):
+        stale = "ghcr.io/cerulean-works/nest-controller@sha256:" + "0" * 64
+        cases = {
+            "another Controller": {**self.settings, "NEST_CONTROLLER_IMAGE": stale},
+            "an upstream image the doctor did not read": {
+                **self.settings,
+                "NEST_POSTGRES_IMAGE": "postgres:latest",
+            },
+            "another channel": {**self.settings, "NEST_DEPLOY_CHANNEL": "release"},
+        }
+        for name, settings in cases.items():
+            with self.subTest(name):
+                check = self.check(self.stub(settings))
+                self.assertEqual(check.status, "FAIL", check.detail)
+        unchecked = self.check(self.stub(services={"controller": {"image": stale}}))
+        self.assertEqual(unchecked.status, "FAIL", unchecked.detail)
+        self.assertIn("not a checked setting", unchecked.detail)
+
+    def test_no_compose_or_a_failing_config_fails_in_deploy_mode(self):
+        for name, docker in {
+            "Compose missing": self.stub(missing=True),
+            "config failing": self.stub(returncode=1),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.check(docker).status, "FAIL")
+                self.assertEqual(self.check(docker, deploy=False).status, "WARN")
+
+    @unittest.skipUnless(compose_works(), "needs the docker compose plugin")
+    def test_real_compose_catches_a_value_the_doctor_reads_differently(self):
+        """The escaped-quote repro (wayne-cerulean, 5007600523), checked by Compose
+        itself rather than the doctor's grammar: the doctor's reading is the hidden
+        approved digest; Compose renders the stale one."""
+        approved = REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]
+        stale = "ghcr.io/cerulean-works/nest-controller@sha256:" + "0" * 64
+        others = "".join(
+            f"{k}={v}\n" for k, v in REVISION_IMAGES.items() if k != "NEST_CONTROLLER_IMAGE"
+        )
+        docker = self.doctor.Docker()
+        self.env_file.write_text(
+            f"NEST_DEPLOY_CHANNEL=main\n{others}NEST_CONTROLLER_IMAGE={approved}\n"
+        )
+        self.assertEqual(self.check(docker).status, "PASS", self.check(docker).detail)
+        self.env_file.write_text(
+            f"NEST_DEPLOY_CHANNEL=main\n{others}NEST_CONTROLLER_IMAGE={stale}\n"
+            f"NEST_X='a\\'\nNEST_CONTROLLER_IMAGE={approved}\nY=b'\n"
+        )
+        check = self.check(docker)
+        self.assertEqual(check.status, "FAIL", check.detail)
+        self.assertIn(stale, check.detail)
 
 
 @requires_repository

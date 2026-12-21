@@ -36,8 +36,10 @@
   the new `image_bundle` unless the images equal the recorded set
   (`--images`), the new `image_source` when the shell overrides an image
   setting of `--env-file` (whose values the image checks read alone) or an image
-  setting is interpolated, and the new `env_file_syntax` on any env-file line
-  that is not `KEY=VALUE`; `--allow-unpinned-images` is the explicit development escape.
+  setting is interpolated, the new `env_file_syntax` on any env-file line
+  that is not `KEY=VALUE`, and the new `compose_config` when `docker compose
+  config` renders the image settings or channel differently from the doctor (or
+  Compose is unavailable); `--allow-unpinned-images` is the explicit development escape.
   Preflight is the mandatory dry run before every save: the guard, which runs on
   its own literal digest, keeps unreviewed images from running, but a refused
   value can stop replaced services, so the docs recommend a guard-first Dokploy

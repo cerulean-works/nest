@@ -106,10 +106,13 @@ class FakeDocker:
         logs=None,
         volumes=(),
         labels=None,
+        compose=None,
     ):
         self.containers = {c["Id"]: c for c in containers}
         # Image reference -> its labels, for `docker image inspect`.
         self.labels = labels or {}
+        # The settings `docker compose config` renders, or None for no Compose.
+        self.compose = compose
         self.volumes = set(volumes)
         # Container ID -> its full log text, or None when Docker cannot read it.
         self.logs = logs or {}
@@ -166,6 +169,10 @@ class FakeDocker:
             if self.routes is None:
                 return R(1, "", "no ip")
             return R(0, json.dumps(self.routes))
+        if argv[:2] == ["docker", "compose"] and "config" in argv:
+            if self.compose is None:
+                return R(1, "", "docker: 'compose' is not a docker command.")
+            return R(0, json.dumps({"x-nest-settings": self.compose, "services": {}}))
         if argv[:3] == ["docker", "image", "inspect"] and argv[-1] in self.labels:
             return R(0, json.dumps(self.labels[argv[-1]]))
         if argv[:3] in (["docker", "image", "inspect"], ["docker", "buildx", "imagetools"]):
@@ -969,6 +976,7 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(checks["image_bundle"].startswith("WARN"), checks["image_bundle"])
 
     @unittest.skipUnless(shutil.which("git"), "needs git for the checkout")
+    @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
     def test_the_channel_and_images_come_from_the_env_file_not_the_shell(self):
         """Review of #469 (P2, lkw50197 and wayne-cerulean): a real env file, main
         images at the checkout's commit with their recorded set. Preflight passes
@@ -979,7 +987,7 @@ class PreflightTests(unittest.TestCase):
         repo = Path(tmp.name)
         git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
         subprocess.run([*git, "init", "-q"], check=True)
-        (repo / "compose.dokploy.yaml").write_text("services: {}\n")
+        shutil.copy(ROOT / "compose.dokploy.yaml", repo / "compose.dokploy.yaml")
         subprocess.run([*git, "add", "."], check=True)
         subprocess.run([*git, "commit", "-qm", "one"], check=True)
         head = subprocess.run(
@@ -998,11 +1006,20 @@ class PreflightTests(unittest.TestCase):
         labels[PINNED_IMAGES["NEST_CONTROLLER_IMAGE"]]["works.cerulean.nest.channel"] = "main"
         env_file = repo / ".env"
 
-        def preflight(declaration, shell="main", file_images=images, shell_images=None):
+        # What Compose renders for the approved file (stubbed; compose_config's own
+        # tests run the real one where it is installed).
+        rendered = {**PINNED_IMAGES, "NEST_DEPLOY_CHANNEL": "main"}
+
+        def preflight(
+            declaration, shell="main", file_images=images, shell_images=None, compose=rendered
+        ):
             env_file.write_text(declaration + file_images)
             out = io.StringIO()
             fake = FakeDocker(
-                networks=self.gateway_networks(), traefik=self.traefik(), labels=labels
+                networks=self.gateway_networks(),
+                traefik=self.traefik(),
+                labels=labels,
+                compose=compose,
             )
             environ = {**self.gateway_env()}
             if shell is not None:
@@ -1133,6 +1150,21 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(lines["image_revision"].startswith("PASS"), lines["image_revision"])
         self.assertTrue(lines["image_source"].startswith("PASS"), lines["image_source"])
         self.assertTrue(lines["env_file_syntax"].startswith("PASS"), lines["env_file_syntax"])
+        self.assertTrue(lines["compose_config"].startswith("PASS"), lines["compose_config"])
+        # Commander ruling on #469 (issuecomment-7925778401): Compose reading the
+        # file differently from the doctor fails, as does no Compose at all.
+        for name, compose in {
+            "Compose renders another Controller": {
+                **rendered,
+                "NEST_CONTROLLER_IMAGE": stale,
+            },
+            "Compose renders another channel": {**rendered, "NEST_DEPLOY_CHANNEL": "release"},
+            "no Compose": None,
+        }.items():
+            with self.subTest(name):
+                code, lines = preflight(main, compose=compose)
+                self.assertEqual(code, 1, lines)
+                self.assertTrue(lines["compose_config"].startswith("FAIL"), lines)
         # Commander ruling on #469 (issuecomment-7925417096): no whitespace on
         # either side of `=`, even where Compose would read the same value.
         for line in ("NEST_X= c", "NEST_X= 'a b'", "NEST_X =c", "NEST_X='a", 'NEST_X="a'):
