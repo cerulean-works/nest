@@ -113,8 +113,11 @@ encrypted network such as the Tailnet. See
 
 ### Images
 
-Each host builds the Controller image from its checkout. `NEST_CONTROLLER_IMAGE`
-accepts a prebuilt image instead.
+The file-based deployments build the Controller image from their checkout;
+`NEST_CONTROLLER_IMAGE` accepts a prebuilt image instead. `compose.dokploy.yaml`
+never builds on the host: CI publishes every image it runs to GHCR, and the
+deployment pins each by digest (see
+[Deploy prebuilt, digest-pinned images](deploy-images)).
 
 The HPC runtime image is published by CI to
 `ghcr.io/cerulean-works/nest-hpc-runtime` with immutable commit tags, an SBOM and

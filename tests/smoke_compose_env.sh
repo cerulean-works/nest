@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 fixture=$(mktemp -d)
 export COMPOSE_PROJECT_NAME=nest-env-smoke
 export NEST_CONTROLLER_IMAGE=${NEST_CONTROLLER_IMAGE:-nest-controller:test}
-compose=(docker compose -f compose.dokploy.yaml --env-file "$fixture/.env" --profile local-db --profile migrate)
+compose=(docker compose -f compose.dokploy.yaml -f compose.build.yaml --env-file "$fixture/.env" --profile local-db --profile migrate)
 
 cleanup() {
     "${compose[@]}" logs --no-color controller migrate || true

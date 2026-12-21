@@ -884,15 +884,22 @@ class HostedRolloutApprovalTests(unittest.TestCase):
         rollout = gateway[gateway.index("### Roll out to Main and Release") :]
         rollout = rollout.split(" 1. ", 1)[0]
         for text in (trust, rollout):
+            # The sign-off for Main and Release is recorded on the PR (#469); each
+            # deployment's rollout still needs its operator's approval.
             self.assertRegex(text, r"maintainers' (explicit )?sign-off")
-            self.assertIn("recorded on the pull request or issue", text)
+            self.assertIn("recorded on #469", text)
             self.assertIn("operator's approval", text)
         recovery = " ".join((DOCS / "deployment-recovery.md").read_text().split())
         self.assertIn("maintainers have signed off", recovery)
-        # The sign-off is for following by name; the pinned default needs none.
-        default = gateway[gateway.index("**The default.**") :].split(" - ", 1)[0]
-        self.assertNotIn("after a sign-off", default)
-        self.assertIn("needs no sign-off", default)
+        # The sign-off is for following by name; the pin, its rollback, needs none.
+        pinned = gateway[gateway.index("**The rollback.**") :].split(" - ", 1)[0]
+        self.assertNotIn("after a sign-off", pinned)
+        self.assertIn("needs no sign-off", pinned)
+        # Conditions of the sign-off: the residual risk is stated with its
+        # mitigation, and edge_proxy_runtime is a required post-deploy check.
+        self.assertIn("Accepted residual risk (#469)", gateway)
+        self.assertIn("restrict Dokploy deploy rights", gateway)
+        self.assertIn("required post-deploy check", rollout + gateway)
 
     def test_main_layout_says_to_start_from_the_running_values(self):
         layout = " ".join(

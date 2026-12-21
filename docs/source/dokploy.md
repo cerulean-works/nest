@@ -41,9 +41,16 @@ A failed migration stops the deployment before the Controller starts.
    (`secrets.<name>.environment`, Compose v2.23 and later).
 2. Enable **Isolated Deployments**. Add no host ports. Add a Domain only for the
    Google sign-in listener (step 6).
-3. Paste the variables below into **Environment**. Dokploy writes them to the
-   `.env` file next to the Compose file, and Compose passes only the variables
-   each service lists. Unlisted variables reach no container.
+3. Paste the variables below into **Environment**, including the digest-pinned
+   `NEST_*_IMAGE` lines of [Deploy prebuilt, digest-pinned images](deploy-images).
+   Dokploy writes them to the `.env` file next to the Compose file, and Compose
+   passes only the variables each service lists. Unlisted variables reach no
+   container. Treat every save as a rollout: depending on the Dokploy version a
+   save may start a deploy, and in any case the next deploy uses what is saved.
+   Run the mandatory preflight on the lines before saving
+   ([Preflight before every save](deploy-images#preflight-before-every-save)),
+   set the [recommended deploy command](deploy-images#recommended-dokploy-deploy-command),
+   and never enable "fresh volumes" (`down --volumes` deletes the database).
 4. Before the first deploy of this file, and whenever you change
    `NEST_GRPC_ORIGIN_SUBNET`, run the read-only preflight on the Dokploy host. The
    Controller always joins the internal `grpc-origin` network. Its default subnet
@@ -51,13 +58,16 @@ A failed migration stops the deployment before the Controller starts.
    deploy fails at network creation:
 
    ```bash
-   python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file .env
+   python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file .env \
+     --images nest-images-<channel>.env
    ```
 
    On a failure, set `NEST_GRPC_ORIGIN_SUBNET` and `NEST_GRPC_GATEWAY_ADDRESS` as
    [Preflight and recover a Dokploy deployment](deployment-recovery#before-a-deploy-preflight)
    describes.
-5. Deploy. Check the logs of `migrate` and `controller`, then run the checks in
+5. Deploy. The deploy only pulls the pinned images; `compose.dokploy.yaml` has
+   nothing to build, so its log shows pulls and no build. Check the logs of
+   `migrate` and `controller`, then run the checks in
    [Verify](#verify). If the deploy waits on `migrate` and does not finish, run
    `python3 scripts/nest-deploy-doctor.py migrate-status --project <appName>` and
    follow [Recover a stuck migrate](deployment-recovery#recover-a-stuck-migrate).
@@ -80,6 +90,18 @@ and strips carriage returns.
 ```ini
 # --- Profiles: a local PostgreSQL and automatic migrations ---------------------
 COMPOSE_PROFILES='local-db,migrate'
+
+# --- Images: prebuilt by CI, pinned by digest; the host never builds ------------
+# The channel this deployment runs, main or release: preflight refuses images
+# built for another channel, and refuses to run without this line.
+NEST_DEPLOY_CHANNEL='main'
+# The lines CI recorded for that channel (nest-images-<channel>.env; see "Deploy
+# prebuilt, digest-pinned images"), pasted unchanged. Every image line is
+# required, whatever the profiles: preflight checks all of them.
+NEST_CONTROLLER_IMAGE='ghcr.io/cerulean-works/nest-controller@sha256:<digest>'
+NEST_POSTGRES_TLS_IMAGE='ghcr.io/cerulean-works/nest-postgres-tls@sha256:<digest>'
+NEST_GRPC_GATEWAY_IMAGE='ghcr.io/cerulean-works/nest-grpc-gateway@sha256:<digest>'
+NEST_GRPC_CERTIFICATES_IMAGE='ghcr.io/cerulean-works/nest-grpc-certificates@sha256:<digest>'
 
 # --- Database -----------------------------------------------------------------
 # With local-db the server is `postgres`. For an external server, use its URL with
@@ -160,12 +182,18 @@ to `.env` next to `compose.dokploy.yaml`, and Compose substitutes each
 start. To change one, for example to approve a new Project in
 `NEST_PROVIDER_ALLOWED_PROJECTS`:
 
-1. Edit the value in **Environment** and save.
-2. Press **Deploy**. This recreates the containers whose configuration changed;
-   the named volumes, including `tailscale-state` and `postgres-data`, are kept.
-   Restarting a container from Dokploy's container view, or `docker restart`,
-   keeps the environment the container was created with, so the old value stays
-   in effect.
+1. Edit the value in **Environment**, run the mandatory preflight on it, and
+   save. **Treat every save as a rollout**: depending on the Dokploy version and
+   setup a save may start a deploy by itself, and otherwise the next deploy uses
+   it. Give it the approvals a deploy needs, and put several changes into one
+   save. The deploy pulls the pinned
+   images (nothing is built) and recreates the containers whose configuration
+   changed; the named volumes, including `tailscale-state` and `postgres-data`,
+   are kept.
+2. If the save did not start a deploy (check the application's deployment list),
+   press **Deploy**. Restarting a container from Dokploy's container view, or
+   `docker restart`, keeps the environment the container was created with, so the
+   old value stays in effect.
 3. Check what the running Controller received, in the `controller` terminal:
 
    ```bash
@@ -280,7 +308,10 @@ tailscale serve status --json
 ```bash
 # host: the migration finished, nothing is stuck, the network settings are consistent
 python3 scripts/nest-deploy-doctor.py migrate-status --project <appName>
-python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file .env
+python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file .env \
+  --images nest-images-<channel>.env
+# host, with public-grpc (required after every deploy): edge_proxy_runtime must pass
+python3 scripts/nest-deploy-doctor.py gateway-runtime --project <appName>
 # host, with local-db: the internal CA's modes, certificate lifetime and names
 python3 scripts/nest-deploy-doctor.py database-tls-runtime --project <appName>
 ```
@@ -356,7 +387,8 @@ Nest limits the exposure it controls:
   inspect`, and the Controller never receives the Auth Key.
 - No credential is baked into the image, a build argument or the repository. The
   build context excludes `.env`, `ssh/`, `secrets/` and `files/`, and the hygiene
-  test fails on committed keys.
+  test fails on committed keys. The images are built by CI, not on the host, and
+  can be public (see [Registry access](deploy-images#registry-access)).
 
 Use the file alternatives where a secret-file mount is available and the
 environment exposure above is not acceptable. Restrict access to Dokploy, the
