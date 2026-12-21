@@ -75,17 +75,20 @@ def is_rate_limited(exc: BaseException) -> bool:
 
 def retry_after(exc: BaseException) -> float:
     """
-    Seconds the refusal's `retry-after` asks for, at most [`polling.MAX_RETRY_AFTER`];
-    `0` when it names none or a value that is not finite.
+    Seconds the refusal's `retry-after` asks for, at most [`polling.MAX_RETRY_AFTER`]:
+    a huge, overflowing or non-finite value is that maximum; `0` when it names
+    none, a negative one, or one that is not a number (the backoff alone applies).
     """
-    raw = _trailing(exc).get("retry-after", "")
-    if not (raw.isascii() and raw.isdecimal()):
-        return 0.0
+    raw = _trailing(exc).get("retry-after", "").strip()
     try:
         seconds = float(raw)
     except OverflowError:
+        return MAX_RETRY_AFTER
+    except ValueError:
         return 0.0
-    return min(seconds, MAX_RETRY_AFTER) if math.isfinite(seconds) else 0.0
+    if math.isnan(seconds):
+        return MAX_RETRY_AFTER
+    return min(max(seconds, 0.0), MAX_RETRY_AFTER)
 
 
 class Pacer:
@@ -116,12 +119,15 @@ class Pacer:
     def after_refusal(self, exc: BaseException) -> float | None:
         """
         The pause before retrying after a `rate_limited` refusal `exc`: exponential
-        in the refusals so far, jittered over its upper half and at least the
-        Controller's `retry-after`; `None` once `max_refusals` came in a row.
+        in the refusals so far, jittered over its upper half. A `retry-after` is a
+        floor with extra non-negative jitter of up to half of it on top, so pollers
+        refused together neither retry early nor come back in lockstep. `None`
+        once `max_refusals` came in a row.
         """
         self.refusals += 1
         if self.refusals > self.max_refusals:
             return None
         ceiling = min(BACKOFF_BASE * 2 ** (self.refusals - 1), BACKOFF_CAP)
         pause = ceiling / 2 + self._random() * ceiling / 2
-        return max(pause, retry_after(exc))
+        floor = retry_after(exc)
+        return max(pause, floor + self._random() * floor / 2)

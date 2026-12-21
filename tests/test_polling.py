@@ -89,13 +89,28 @@ def test_retry_after_is_clamped_and_non_finite_values_are_ignored():
         def trailing_metadata(self):
             return (("nest-error-kind", "rate_limited"), ("retry-after", self.raw))
 
-    assert retry_after(_Raw("86400")) == MAX_RETRY_AFTER
-    assert retry_after(_Raw("9" * 400)) == 0.0  # float() would give inf
-    assert retry_after(_Raw("1e999")) == 0.0
-    assert retry_after(_Raw("-5")) == 0.0
-    pause = Pacer(rng=lambda: 1.0).after_refusal(_Raw("86400"))
-    assert pause == MAX_RETRY_AFTER
-    assert 0 < (Pacer().after_refusal(_Raw("9" * 400)) or 0) <= BACKOFF_CAP
+    for huge in ("86400", "9" * 400, "1e308", "1e999", "inf", "nan", "Infinity"):
+        assert retry_after(_Raw(huge)) == MAX_RETRY_AFTER, huge
+    for none in ("-5", "-inf", "soon", ""):
+        assert retry_after(_Raw(none)) == 0.0, none
+    for raw in ("86400", "9" * 400, "inf", "nan", "1e308", "-5"):
+        pause = Pacer().after_refusal(_Raw(raw))
+        assert pause is not None and 0 < pause <= MAX_RETRY_AFTER * 1.5, raw
+
+
+def test_retry_after_floor_gets_non_negative_jitter_and_never_retries_early():
+    """Waiters refused together with a dominating floor come back at different times."""
+    rng = random.Random(7)
+    retries = []
+    for _ in range(30):
+        pacer = Pacer(rng=rng.random)
+        run = [p for _ in range(MAX_REFUSALS) if (p := pacer.after_refusal(_Limited(60.0)))]
+        assert len(run) == MAX_REFUSALS
+        assert all(60.0 <= p <= 90.0 for p in run)  # floor .. floor + 50%
+        assert pacer.after_refusal(_Limited(60.0)) is None  # still bounded
+        retries.append(run[0])
+    assert len({round(p, 3) for p in retries}) == 30
+    assert max(retries) - min(retries) > 10
 
 
 def test_the_sdk_refusal_wrapper_is_recognised():
@@ -217,3 +232,64 @@ def test_without_jitter_or_backoff_the_same_pollers_lose_progress():
     buckets = TokenBuckets(60, clock=lambda: now[0])
     refused = sum(buckets.allow("user") is not None for _ in range(20))  # back to back
     assert refused == 14  # the 6-token burst serves 6 of 20
+
+
+def test_result_retries_the_read_after_a_terminal_poll_used_the_last_token(monkeypatch):
+    """With burst=1 the terminal GetExecution consumes the only token; the result read waits."""
+    clock = _Clock()
+    monkeypatch.setattr(execution_module.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(execution_module.time, "sleep", clock.sleep)
+    buckets = TokenBuckets(60, burst=1, clock=clock.monotonic)
+    reads = []
+
+    def status(self):
+        assert buckets.allow("user") is None  # the terminal poll takes the token
+        return mock.Mock(terminal=True, state="SUCCEEDED", error_kind="")
+
+    def connected(config, call, **kwargs):
+        wait = buckets.allow("user")
+        reads.append(clock.now)
+        if wait is not None:
+            raise _Limited(wait)
+        return mock.Mock(result=b"42")
+
+    monkeypatch.setattr(execution_module.Execution, "status", status)
+    monkeypatch.setattr(execution_module, "_connected", connected)
+    monkeypatch.setattr(execution_module, "load_client_config", mock.Mock())
+    monkeypatch.setattr(execution_module, "_decode_remote_result", lambda raw: raw)
+    assert execution_module.Execution("a" * 32).result() == b"42"
+    assert len(reads) >= 2 and reads[-1] >= 1.0  # waited for a token, no early retry
+
+
+def test_result_does_not_retry_other_refusals_or_past_the_deadline(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(execution_module.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(execution_module.time, "sleep", clock.sleep)
+    monkeypatch.setattr(
+        execution_module.Execution,
+        "wait",
+        lambda self, timeout=None, poll_interval=5.0: mock.Mock(
+            terminal=True, state="SUCCEEDED", error_kind=""
+        ),
+    )
+    monkeypatch.setattr(execution_module, "load_client_config", mock.Mock())
+    calls = []
+
+    def capped(config, call, **kwargs):
+        calls.append(1)
+        raise _Limited(kind=None)  # the concurrent-RPC cap
+
+    monkeypatch.setattr(execution_module, "_connected", capped)
+    with pytest.raises(_Limited):
+        execution_module.Execution("a" * 32).result()
+    assert len(calls) == 1
+
+    calls.clear()
+    monkeypatch.setattr(
+        execution_module,
+        "_connected",
+        lambda *a, **k: calls.append(1) or (_ for _ in ()).throw(_Limited(30.0)),
+    )
+    with pytest.raises(_Limited):
+        execution_module.Execution("a" * 32).result(timeout=5.0)
+    assert len(calls) == 1 and clock.slept == []  # the backoff would pass the deadline

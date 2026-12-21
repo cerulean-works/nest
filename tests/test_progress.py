@@ -24,6 +24,7 @@ import grpc
 import pytest
 
 from nest import client as client_module
+from nest import polling as polling_module
 from nest import progress as progress_module
 from nest.client import execute_remote, poll_metadata, source_setting
 from nest.config import load_client_config
@@ -1208,3 +1209,48 @@ def test_a_failure_with_an_id_and_a_console_names_id_kind_and_reason():
         f"nest: Failed while preparing after 0s. Error: RuntimeError. Execution {EXECUTION_ID}. "
         f"See {url}"
     )
+
+
+class _Limited(grpc.RpcError):
+    def code(self):
+        return grpc.StatusCode.RESOURCE_EXHAUSTED
+
+    def details(self):
+        return "rate limit exceeded"
+
+    def trailing_metadata(self):
+        return (("nest-error-kind", "rate_limited"), ("retry-after", "60"))
+
+
+def test_catch_up_waits_out_an_active_rate_limit_backoff(fast_polls):
+    polls = Polls(_Limited(), status("SUCCEEDED", job=9, terminal=True))
+    progress, _ = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    progress.observe(recorded("PREPARING", BUILDING, "environment_build"))
+    deadline = time.monotonic() + 5
+    while polls.count < 1 and time.monotonic() < deadline:
+        threading.Event().wait(0.01)
+    threading.Event().wait(0.05)  # the poller is now backing off for 60 s or more
+    assert polls.count == 1
+    progress.catch_up()
+    assert polls.count == 1  # skipped: no GetExecution before the backoff ends
+    progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
+    progress.close()
+    assert polls.count == 1
+
+
+def test_polling_gives_up_after_bounded_rate_limit_refusals(fast_polls, monkeypatch):
+    monkeypatch.setattr(polling_module, "BACKOFF_BASE", 0.001)
+    monkeypatch.setattr(polling_module, "BACKOFF_CAP", 0.002)
+    polls = Polls(*(_Limited() for _ in range(50)))
+    monkeypatch.setattr(polling_module, "retry_after", lambda exc: 0.0)
+    progress, _ = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    deadline = time.monotonic() + 5
+    while not progress._lost and time.monotonic() < deadline:
+        threading.Event().wait(0.01)
+    assert progress._lost
+    assert polls.count == polling_module.MAX_REFUSALS + 1
+    progress.close()

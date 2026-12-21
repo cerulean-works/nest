@@ -309,6 +309,8 @@ class Progress:
         self._execution_id: str | None = None
         self._url: str | None = None
         self._poller: Callable[[], Any] | None = None
+        # Monotonic time before which no poll is sent: a `rate_limited` backoff.
+        self._not_before = 0.0
         # Polling stopped before the call ran: the phase is only the last one seen.
         self._lost = False
 
@@ -429,7 +431,8 @@ class Progress:
         cannot be loaded here) before the polls saw its job: polls once more, in
         this process's poll slot, so how the environment became ready and the
         Slurm job are reported before how the call ended (#320). Nothing is polled
-        once the job was seen or after polling was refused, and an error leaves
+        once the job was seen, after polling was refused, or while the polls back
+        off from a `rate_limited` refusal, and an error leaves
         progress as it was.
         """
         if not self.enabled or self._poller is None:
@@ -438,6 +441,10 @@ class Progress:
             if self._started is None or self._stop.is_set() or self._lost:
                 return
             if _RANK[self._phase] >= _RANK["queued"]:
+                return
+            if time.monotonic() < self._not_before:
+                # Backing off from a rate limit: the advisory poll is skipped, never
+                # sent early and never delaying the call's own result or error.
                 return
         # Called while the call's own error propagates: nothing here may replace it.
         try:
@@ -587,6 +594,8 @@ class Progress:
                         self._lose()
                         return
                     pause = refused
+                    with self._lock:
+                        self._not_before = time.monotonic() + refused
                     continue
                 if code not in _RETRIED:
                     logger.debug("Progress polling stopped status=%s", getattr(code, "name", code))
@@ -600,6 +609,8 @@ class Progress:
                 logger.debug("Progress polling stopped", exc_info=True)
                 self._lose()
                 return
+            with self._lock:
+                self._not_before = 0.0
             if status.terminal:
                 self._ended(status)
                 return

@@ -933,6 +933,7 @@ class Execution:
                 unknown (it is never resubmitted; an operator reconciles it).
             `TimeoutError`: If `timeout` seconds pass first. Nothing is cancelled.
         """
+        deadline = None if timeout is None else time.monotonic() + timeout
         status = self.wait(timeout, poll_interval)
         details = {
             "execution_id": self.id,
@@ -963,8 +964,19 @@ class Execution:
                     self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
                 )
 
-        with request_context():
-            response = _connected(config, fetch)
+        pacer = Pacer()
+        while True:
+            try:
+                with request_context():
+                    response = _connected(config, fetch)
+                break
+            except Exception as exc:
+                # The terminal poll may have used the last token: only a read-only
+                # rate_limited refusal is retried, as `wait` retries its polls.
+                pause = pacer.after_refusal(exc) if is_rate_limited(exc) else None
+                if pause is None or (deadline is not None and time.monotonic() + pause >= deadline):
+                    raise
+                time.sleep(pause)
         return _decode_remote_result(response.result)
 
     def cancel(self) -> CancelOutcome:

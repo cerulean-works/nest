@@ -133,7 +133,7 @@ result = job.result()  # later, from this or another process (Execution.find)
 | `job.id` | The stable Nest execution ID (32 hexadecimal characters). |
 | `job.status()` | Asks the Controller for the current state, and once it is final the job's exit code and the function's outcome. |
 | `job.logs(tail=65536, offset=None, stream="output", rank=None)` | Reads what the function printed (or, for a Platform administrator, with `stream="worker"`, the worker job's log): its last `tail` bytes, or `tail` bytes from `offset` (see [Exit codes and logs](#exit-codes-and-logs)). |
-| `job.wait(timeout=None)` | Polls until the execution is final, or `UNKNOWN`, with jittered pauses. A `rate_limited` refusal is retried up to 8 times in a row with exponential, jittered backoff, never sooner than the Controller's `retry-after`. A timeout raises `TimeoutError` and cancels nothing. |
+| `job.wait(timeout=None)` | Polls until the execution is final, or `UNKNOWN`, with jittered pauses. A `rate_limited` refusal is retried up to 8 times in a row with exponential, jittered backoff, never sooner than the Controller's `retry-after` (clamped to 300 s, plus random jitter). `job.result()` retries its result read the same way. A timeout raises `TimeoutError` and cancels nothing. |
 | `job.result(timeout=None)` | Waits, then returns the function's value, or raises (below). |
 | `job.cancel()` | Asks the Controller to cancel it. Safe to repeat. |
 | `nest.Execution.attach(id)` | A handle for an existing ID, such as one printed by another process. |
