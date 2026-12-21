@@ -92,11 +92,16 @@ and strips carriage returns.
 COMPOSE_PROFILES='local-db,migrate'
 
 # --- Images: prebuilt by CI, pinned by digest; the host never builds ------------
-# The lines CI recorded for this deployment's channel (see "Deploy prebuilt,
-# digest-pinned images"). NEST_POSTGRES_TLS_IMAGE is for local-db; the public-grpc
-# profiles add NEST_GRPC_GATEWAY_IMAGE and NEST_GRPC_CERTIFICATES_IMAGE.
+# The channel this deployment runs, main or release: preflight refuses images
+# built for another channel, and refuses to run without this line.
+NEST_DEPLOY_CHANNEL='main'
+# The lines CI recorded for that channel (nest-images-<channel>.env; see "Deploy
+# prebuilt, digest-pinned images"), pasted unchanged. Every image line is
+# required, whatever the profiles: preflight checks all of them.
 NEST_CONTROLLER_IMAGE='ghcr.io/cerulean-works/nest-controller@sha256:<digest>'
 NEST_POSTGRES_TLS_IMAGE='ghcr.io/cerulean-works/nest-postgres-tls@sha256:<digest>'
+NEST_GRPC_GATEWAY_IMAGE='ghcr.io/cerulean-works/nest-grpc-gateway@sha256:<digest>'
+NEST_GRPC_CERTIFICATES_IMAGE='ghcr.io/cerulean-works/nest-grpc-certificates@sha256:<digest>'
 
 # --- Database -----------------------------------------------------------------
 # With local-db the server is `postgres`. For an external server, use its URL with

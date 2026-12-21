@@ -500,6 +500,30 @@ class ImagePinningCheckTests(unittest.TestCase):
         check = self.doctor.image_pinning_check(values, allow_unpinned=True)
         self.assertEqual(check.status, "WARN")
 
+    def test_every_env_example_can_pass_the_image_checks(self):
+        """Review of #469 (P2): each documented deployment environment sets every
+        image line and NEST_DEPLOY_CHANNEL, which preflight requires."""
+        required = {name for name, _ in self.doctor.DEPLOY_IMAGES} | {"NEST_DEPLOY_CHANNEL"}
+        dokploy = (ROOT / "docs/source/dokploy.md").read_text()
+        block = dokploy.split("### Environment values", 1)[1].split("```ini", 1)[1]
+        block = block.split("```", 1)[0]
+        sources = {
+            "docs/source/dokploy.md": block,
+            "deploy/environments/main.env.example": (
+                ROOT / "deploy/environments/main.env.example"
+            ).read_text(),
+            "deploy/environments/release.env.example": (
+                ROOT / "deploy/environments/release.env.example"
+            ).read_text(),
+        }
+        for name, text in sources.items():
+            with self.subTest(name):
+                keys = set(re.findall(r"(?m)^(NEST_\w+)=", text))
+                self.assertLessEqual(required, keys, sorted(required - keys))
+                channel = re.search(r"(?m)^NEST_DEPLOY_CHANNEL='(\w+)'", text)
+                assert channel is not None
+                self.assertIn(channel.group(1), self.doctor.CHANNELS)
+
     def test_the_doctor_knows_every_image_the_deploy_file_references(self):
         """The doctor's image lists are every `${NEST_*_IMAGE:-...}` the deploy file
         uses, in any profile, so a new image cannot go unchecked."""
