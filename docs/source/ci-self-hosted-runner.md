@@ -218,6 +218,19 @@ other things, it downloads the job's actions). For a job root vetted, a hook tha
 dies before its gate's stop lets the steps run before the `accept`, which is then
 defence in depth; root still destroys the container at the bound.
 
+Every Docker and `pgrep` call root makes for a job is bounded to 10 s, and a check
+that times out kills the job. Two cases remain, both accepted:
+
+- With Docker that slow and a hook that dies before its gate, an unheld job has up
+  to 10 s before root's check times out and kills it.
+- When `docker kill` hangs or fails, root kills the container without Docker: it
+  writes to the container's `cgroup.kill` (cgroup v2), found from the container ID
+  `docker run` recorded, or else sends `SIGKILL` to the container's init process,
+  recorded at its start. Either way it retires the runner. Only if all three fail
+  (dockerd hung, and both the cgroup and the init-process kill failed) can the
+  container go on running. Root then logs an `ALERT` in the unit's journal, exits
+  non-zero and keeps the runner retired.
+
 The check can't run before the runner starts: with JIT registration, GitHub gives a
 runner its job only after the runner connects, so nothing on the host knows the job
 in advance.
@@ -581,6 +594,9 @@ their own. If a runner keeps failing to start, read its journal:
 - *GitHub's record of the job could not be read, or is ambiguous*: the API call
   failed (check the token and the host's egress to GitHub), or GitHub listed more
   than one job on the runner. Root never releases a job it can't read.
+- *ALERT: … neither Docker, its cgroup nor its init process killed its container*:
+  the container may still run. Stop it by hand, from the host
+  (`/run/nest-ci-runner/N/cid` has its ID), before anything else below.
 - *marked unusable*: Docker didn't kill or remove the runner's container within
   10 s, twice. Every Docker and `pgrep` call root makes for a job has that bound, and
   a check that times out kills the job. The runner's registration is deleted and it

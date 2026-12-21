@@ -168,17 +168,53 @@ retire_runner() {
         || info "runner $n: GitHub did not delete runner $id (removed already, or the call failed)"
 }
 
+# kill_outside_docker N (root): kills runner N's container without asking dockerd:
+# through its cgroup v2 (cgroup.kill), found from the container ID docker run wrote
+# to its cidfile, or else with SIGKILL to the container's init process recorded at
+# its start, if that process is still in the container's cgroup. Returns 0 when it
+# killed it, 1 when it could not, and 2 when nothing of the container is left.
+kill_outside_docker() {
+    local n=$1 id='' pid='' cgroup found=''
+    [ ! -f "$RUN_DIR/$n/cid" ] || id=$(cat "$RUN_DIR/$n/cid")
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || return 2
+    for cgroup in "${CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/docker-$id.scope" \
+        "${CGROUP_ROOT:-/sys/fs/cgroup}/docker/$id"; do
+        [ -e "$cgroup/cgroup.kill" ] || continue
+        found=yes
+        { echo 1 >"$cgroup/cgroup.kill"; } 2>/dev/null && return 0
+    done
+    [ ! -f "$RUN_DIR/$n/init-pid" ] || pid=$(cat "$RUN_DIR/$n/init-pid")
+    if [[ $pid =~ ^[1-9][0-9]*$ ]] && grep -qF "$id" "/proc/$pid/cgroup" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null && return 0
+        return 1
+    fi
+    [ -n "$found" ] || return 2
+    return 1
+}
+
 # destroy_container N (root): kills runner N's container. A Docker that doesn't
-# answer in time is asked once more, then the runner is retired. Returns 1 then.
+# answer in time is asked once more. If Docker hangs or fails while anything of the
+# container is left, root kills it outside Docker (kill_outside_docker) and retires
+# the runner; if that fails too, it raises an alert. Returns 1 when it retired it.
 destroy_container() {
-    local n=$1 status
+    local n=$1 status outside=0
     for _ in 1 2; do
         status=0
         bounded "${COMMAND_SECONDS:-10}" docker kill --signal KILL "$(container_name "$n")" \
             >/dev/null 2>&1 || status=$?
-        [ "$status" = 124 ] || return 0
+        [ "$status" = 124 ] || break
     done
-    retire_runner "$n" "Docker did not kill its container"
+    [ "$status" != 0 ] || return 0
+    kill_outside_docker "$n" || outside=$?
+    # Docker failed at once because the container is gone already.
+    [ "$status" = 124 ] || [ "$outside" != 2 ] || return 0
+    if [ "$outside" = 0 ]; then
+        retire_runner "$n" "Docker did not kill its container; root killed it outside Docker"
+    else
+        echo "nest-ci-runner: ALERT: runner $n: neither Docker, its cgroup nor its init" \
+            "process killed its container, which may still run" | tee /dev/stderr
+        retire_runner "$n" "Docker did not kill its container"
+    fi
     return 1
 }
 
@@ -208,7 +244,8 @@ prepare_runner() {
     [ ! -e "$dir/unusable" ] \
         || die "runner $n: marked unusable (see its journal); remove $dir/unusable to use it again"
     remove_container "$n" || die "runner $n: Docker did not remove its last container"
-    rm -f -- "$dir/env" "$dir/runner-id" "$dir/runner-name" "$dir/verdict" "$dir/accepted"
+    rm -f -- "$dir/env" "$dir/runner-id" "$dir/runner-name" "$dir/verdict" "$dir/accepted" \
+        "$dir/cid" "$dir/init-pid"
     # The job check's signal to root (run_runner): the one host file a container
     # gets to write. Root-owned, writable but not readable by others; nobody else on
     # the host can reach it through the root-only directory, and a write only gets
@@ -255,6 +292,7 @@ container_args() {
     args=(
         --rm --init
         --name "$(container_name "$n")"
+        --cidfile "$RUN_DIR/$n/cid"
         --hostname "$(container_name "$n")"
         --runtime sysbox-runc
         --network "$(network_name "$n")"
@@ -456,6 +494,9 @@ run_runner() {
                 # docker run read the registration when it created the container;
                 # it stays in no file once the container exists.
                 [ -z "$container_pid" ] || rm -f -- "$RUN_DIR/$n/env"
+                # Its init process, for a kill without Docker (kill_outside_docker).
+                [ -z "$container_pid" ] || [ -e "$RUN_DIR/$n/init-pid" ] \
+                    || printf '%s\n' "$container_pid" >"$RUN_DIR/$n/init-pid"
                 if [ "$status" = 1 ]; then
                     [ -z "$container_pid" ] && [ $((SECONDS - since)) -ge 120 ] || continue
                     reason="cannot see the container's processes"
@@ -587,7 +628,7 @@ stop_runner() {
     dir=$RUN_DIR/$n
     # A Docker that doesn't answer retires the runner, which deletes its registration.
     remove_container "$n" || true
-    rm -f -- "$dir/env" "$dir/verdict" "$dir/accepted"
+    rm -f -- "$dir/env" "$dir/verdict" "$dir/accepted" "$dir/cid" "$dir/init-pid"
     [ ! -f "$dir/runner-id" ] || id=$(cat "$dir/runner-id")
     rm -f -- "$dir/runner-id" "$dir/runner-name"
     [[ $id =~ ^[0-9]+$ ]] || return 0

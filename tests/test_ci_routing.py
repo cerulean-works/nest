@@ -465,6 +465,7 @@ TOKEN = "0123456789abcdef0123456789abcdef"
 
 
 RUNNER_NAME = "nest-ci-2-0123abcd"
+CID = "c" * 64
 HEAD_SHA = "a" * 40
 
 
@@ -514,7 +515,20 @@ HOST_GATE_STUBS = r"""
 docker() {
     printf '%s\n' "docker $1" >> "$LOG"
     case $1 in
-    run) setsid --wait bash "$WORK/container.sh" >/dev/null 2>&1 ;;
+    run)
+        # Docker records the container's ID (--cidfile). A fake cgroup.kill (a FIFO,
+        # only where a test makes one) stands in for the kernel: a write to it kills
+        # the container.
+        while [ $# -gt 0 ]; do
+            [ "$1" != --cidfile ] || printf '%s\n' "$CID" >"$2"
+            shift
+        done
+        kill_file=$CGROUP_ROOT/system.slice/docker-$CID.scope/cgroup.kill
+        if [ -p "$kill_file" ]; then
+            (read -r _ <"$kill_file" && pkill -KILL -s "$(cat "$WORK/session")") &
+        fi
+        setsid --wait bash "$WORK/container.sh" >/dev/null 2>&1
+        ;;
     # A hung Docker (STUB_KILL=hang, STUB_LS=hang, STUB_INSPECT=hang) never answers.
     kill)
         [ "${STUB_KILL:-}" != hang ] || exec sleep 600
@@ -618,6 +632,7 @@ class HostGateTest(unittest.TestCase):
         inspect: str = "",
         pgrep: str = "",
         hang: str = "",
+        cgroup: bool = False,
     ) -> tuple[int, str, str, bool]:
         """Returns run_runner's status, the stubs' log, its output, and whether the
         registration file is gone."""
@@ -649,6 +664,10 @@ class HostGateTest(unittest.TestCase):
                 'status=0; run_runner 2 || status=$?; echo "status=$status"\n'
             )
             jobs = jobs or jobs_fixture()
+            if cgroup:
+                scope = tmp / "cgroup" / "system.slice" / f"docker-{CID}.scope"
+                scope.mkdir(parents=True)
+                os.mkfifo(scope / "cgroup.kill")
             result = subprocess.run(
                 ["bash", "-c", "set -euo pipefail\n" + script],
                 env={
@@ -666,6 +685,10 @@ class HostGateTest(unittest.TestCase):
                     "STUB_INSPECT": inspect,
                     "STUB_LS": "hang" if hang == "ls" else "",
                     "STUB_KILL": "hang" if hang == "kill" else "",
+                    # Never the host's: a fake hierarchy, which exists only if a test
+                    # makes one.
+                    "CGROUP_ROOT": str(tmp / "cgroup"),
+                    "CID": CID,
                 },
                 capture_output=True,
                 text=True,
@@ -826,7 +849,12 @@ class HostGateTest(unittest.TestCase):
         ):
             with self.subTest(name):
                 start = time.monotonic()
-                status, log, out, _ = self.run_job(runner, **options)
+                status, log, out, _ = self.run_job(
+                    runner,
+                    inspect=options["inspect"],
+                    pgrep=options.get("pgrep", ""),
+                    hang=options.get("hang", ""),
+                )
                 self.assertLess(time.monotonic() - start, 3, out)
                 self.assertNotEqual(status, 0, out)
                 self.assertIn("cannot tell whether the job started", out)
@@ -847,15 +875,33 @@ class HostGateTest(unittest.TestCase):
         self.assertIn("cannot tell whether the job still runs", out)
         self.assertIn("docker kill", log)
 
-    def test_a_hung_docker_kill_retires_the_runner(self) -> None:
-        # Root kills a fork's job, and docker kill never answers, twice: root stops
-        # waiting, marks the runner unusable and deletes its registration.
+    def test_a_hung_docker_kill_falls_back_to_the_cgroup(self) -> None:
+        # Root kills a fork's job, and docker kill never answers, twice: root kills
+        # the container through its cgroup (cgroup.kill), so the step it would run
+        # after 5 s never runs, and retires the runner.
+        status, log, out, _ = self.run_job(
+            JOB_STARTS + 'sleep 5\necho step >> "$WORK/marker"\n' + HOLDS,
+            FORK_RUNS,
+            hang="kill",
+            cgroup=True,
+        )
+        self.assertNotEqual(status, 0, out)
+        self.assertEqual(log.count("docker kill"), 2, log)
+        self.assertIn("root killed it outside Docker; marked unusable", out)
+        self.assertTrue(self.last_unusable, out)
+        self.assertEqual(self.last_marker, "", out)
+        self.assertEqual(log.count("kill -CONT"), 0, log)
+
+    def test_a_container_nothing_can_kill_raises_an_alert(self) -> None:
+        # docker kill hangs, and there is no cgroup to write to and no init process
+        # of the container's to kill: root alerts, retires the runner and stops
+        # waiting, with a non-zero status.
         start = time.monotonic()
         status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, FORK_RUNS, hang="kill")
         self.assertLess(time.monotonic() - start, 20, out)
         self.assertNotEqual(status, 0, out)
         self.assertEqual(log.count("docker kill"), 2, log)
-        self.assertIn("Docker did not kill its container; marked unusable", out)
+        self.assertIn("ALERT: runner 2: neither Docker, its cgroup nor its init process", out)
         self.assertTrue(self.last_unusable, out)
         self.assertEqual(log.count("kill -CONT"), 0, log)
 
@@ -1427,6 +1473,8 @@ class HostSideTest(unittest.TestCase):
         ):
             self.assertIn(wanted, options)
         self.assertEqual(args[-1], "sha256:" + "a" * 64)
+        # The container's ID, for a kill without Docker.
+        self.assertRegex(options, r"--cidfile \S+/run/2/cid ")
         for forbidden in (
             "--privileged",
             "docker.sock",
