@@ -440,7 +440,8 @@ def test_a_copy_that_still_names_a_gpu_is_refused_before_sbatch():
         script, target = Path(tmp, "worker.sbatch"), Path(tmp, "copy", "worker.sbatch")
         target.parent.mkdir()
         script.write_text("#!/bin/bash\n  #SBATCH --gpus=1\n")
-        prelude = command[command.index("sed -E") : command.index("echo nest-sbatch-started")]
+        # The copy's own steps, up to the scrub of Slurm variables (tested below).
+        prelude = command[command.index("sed -E") : command.index('{ { command [ "$nest_unmasked"')]
         prelude = prelude.replace("scripts/worker.sbatch", str(script)).replace(copy, str(target))
         result = subprocess.run(
             ["bash", "-c", prelude + "echo submitted"], capture_output=True, check=False
@@ -756,7 +757,8 @@ def _run_submission(tmp_path, shape, prologue="", shell="dash", tools=None):
         slurm.submit(str(tmp_path), "job.sbatch", gpu=0)
     env = {"PATH": path, "NOT_SLURM": "1", **SCHEDULER_INPUT}
     return subprocess.run(
-        [_shell(shell), "-c", prologue + run.call_args.args[0]],
+        # The prologue is a line of its own, as a login shell's rc files are.
+        [_shell(shell), "-c", prologue + "\n" + run.call_args.args[0]],
         env=env,
         capture_output=True,
         text=True,
@@ -781,7 +783,7 @@ def test_a_gpu_less_platform_submits_without_slurm_input_variables(tmp_path, she
 @pytest.mark.parametrize("shell", SHELLS)
 def test_a_slurm_input_variable_that_cannot_be_unset_stops_the_submission(tmp_path, shell):
     # dash and zsh stop at the failed `unset` itself; bash goes on to Nest's refusal.
-    done = _run_submission(tmp_path, CPU_SHAPE, prologue="readonly SBATCH_GRES; ", shell=shell)
+    done = _run_submission(tmp_path, CPU_SHAPE, prologue="readonly SBATCH_GRES", shell=shell)
     assert done.returncode != 0
     assert "nest-sbatch-started" not in done.stdout and "42" not in done.stdout
     assert "SBATCH_GRES" in done.stderr
@@ -814,12 +816,42 @@ def test_a_variable_still_set_after_the_unset_stops_the_submission(tmp_path, she
     _assert_refused(_run_submission(tmp_path, CPU_SHAPE, shell=shell, tools=tools))
 
 
+def _masks(shell):
+    """Ordinary masking a login shell's rc files could define: functions named
+    `printf`, `[` (which dash cannot define) and `env`, and aliases where the shell
+    expands them in a script (dash and zsh)."""
+    functions = "printf() { :; }; env() { echo SBATCH_GRES=gpu:1; }"
+    if shell != "dash":
+        functions += "; [() { return 0; }"
+    if shell == "bash":
+        return functions
+    return functions + "\nalias printf=true env=true sed=true"
+
+
 @pytest.mark.parametrize("shell", SHELLS)
-def test_a_login_shell_function_cannot_stand_in_for_env(tmp_path, shell):
-    prologue = "env() { return 1; }; sed() { return 0; }; awk() { return 1; }; "
-    done = _run_submission(tmp_path, CPU_SHAPE, prologue=prologue, shell=shell)
+def test_masking_functions_and_aliases_are_removed_before_the_scrub(tmp_path, shell):
+    done = _run_submission(tmp_path, CPU_SHAPE, prologue=_masks(shell), shell=shell)
     assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines() == ["nest-sbatch-started", "42"]
     assert done.stderr.splitlines() == ["SLURM_CONF=/placeholder/slurm.conf"]
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_masking_cannot_hide_a_leftover_slurm_variable(tmp_path, shell):
+    # An `env` that always lists SBATCH_GRES=gpu:1, under the masking above.
+    tools = {"env": '/usr/bin/env "$@"; echo SBATCH_GRES=gpu:1'}
+    done = _run_submission(tmp_path, CPU_SHAPE, prologue=_masks(shell), shell=shell, tools=tools)
+    _assert_refused(done)
+
+
+def test_a_masking_function_that_cannot_be_removed_stops_the_submission(tmp_path):
+    # bash can make a function read-only, so `unset -f` fails: nothing is submitted.
+    done = _run_submission(
+        tmp_path, CPU_SHAPE, prologue="printf() { :; }; readonly -f printf", shell="bash"
+    )
+    assert done.returncode != 0
+    assert "nest-sbatch-started" not in done.stdout and "42" not in done.stdout
+    assert "nothing was submitted" in done.stderr
 
 
 @pytest.mark.parametrize("shell", SHELLS)

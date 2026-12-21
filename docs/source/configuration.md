@@ -604,9 +604,14 @@ mirrors it for display. On `none`:
   (worker jobs, environment builds and `SubmitJob` scripts, with or without the
   Execution Registry) first unsets each exported `SBATCH_*`, `SLURM_*`, `SALLOC_*`
   and `SRUN_*` variable of the login shell, except `SLURM_CONF`, which selects the
-  login node's own Slurm configuration. If the environment cannot be listed, or
-  one is still set afterwards (a read-only variable), nothing is submitted. GPU
-  Platforms keep their environment.
+  login node's own Slurm configuration. It first removes every alias and the shell
+  functions named as the commands it calls, then calls them through `command`. If
+  that removal fails, the environment cannot be listed, or a variable is still
+  set afterwards (a read-only one), nothing is submitted. GPU Platforms keep their
+  environment. This is a guard against stray variables, not a boundary against
+  the account's own shell: its rc files (`.bashrc`, `.zshenv`, ...) run before
+  any Nest command and are outside Nest's trust boundary, since anyone who can
+  write them can request GPUs directly as that account.
 - **Slurm's refusal reaches the user, sanitized.** When `sbatch` itself refuses
   the job (a partition QoS with `DenyOnLimit`, for example), the call fails with
   `FAILED_PRECONDITION` (`slurm_submission_refused`) and Slurm's `error:` lines
@@ -648,6 +653,14 @@ enabled for users, the operator's live check on that site must confirm all three
 
 If any check fails, the Platform stays disabled, or is configured with
 `gpu = "available"` as a GPU-capable Platform.
+
+These checks, not Nest's, are the real `gpu = "none"` gate. The submission
+account is shared by every user of the Platform, so its rc files are outside
+Nest's trust boundary: whoever can write them can run `sbatch` with GPUs as that
+account, whatever Nest checks. Set the account's login shell to `/bin/sh` (dash,
+which reads no rc file for `ssh` commands unless `ENV` is set), or keep its rc
+files, and the directory they are in, unwritable by jobs and by the users who
+submit them.
 
 #### GPU type inventory
 

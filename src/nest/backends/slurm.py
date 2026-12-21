@@ -1189,17 +1189,42 @@ def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
     return tuple(found)
 
 
+_SCRUB_NAMES = ("unalias", "unset", "command", "printf", "[", "test", "env", "sed", "awk", "false")
+"""The names the scrub calls: any alias or shell function of the same name is
+removed first (see [`backends.slurm._scheduler_unmask`])."""
+
+
+def _scheduler_unmask() -> str:
+    """
+    The first line of a Platform without GPUs' submission command, ending in a
+    newline: it removes every alias (`\\unalias -a`) and every shell function named
+    as one of `_SCRUB_NAMES` (`\\unset -f`), so a login shell's rc files cannot
+    stand in for what the scrub calls, and sets `nest_unmasked=1` only when both
+    succeed; [`backends.slurm._scheduler_scrub`] refuses otherwise. It is a line of
+    its own because a shell expands aliases as it reads each line. zsh is switched
+    to its `sh` emulation first, where `unset -f` of a name that is no function
+    succeeds and `command` runs builtins, as in dash and bash (which have no
+    `emulate`, so that step is not checked).
+    """
+    return (
+        "\\builtin emulate sh 2>/dev/null; nest_unmasked= && \\unalias -a && "
+        f"\\unset -f {shlex.join(_SCRUB_NAMES)} && nest_unmasked=1\n"
+    )
+
+
 def _scheduler_scrub() -> str:
     """
     The shell fragment, ending in `&& `, that unsets every exported Slurm input
     variable (`SBATCH_*`, `SLURM_*`, `SALLOC_*`, `SRUN_*`; not `SLURM_CONF`) before a
     Platform without GPUs runs `sbatch`, so the submission environment cannot add a
-    GPU request (`SBATCH_GRES=gpu:1`) nor pass one to the job's own commands. Fails
-    closed, before the submission marker, so `sbatch` provably never ran: if the
-    environment cannot be listed (`env` fails or prints nothing, before the unset or
-    for the final check), if any variable cannot be unset (a read-only one) or is
-    still set afterwards, or if the check itself fails. `command` keeps a login
-    shell's functions from standing in for `env`, `sed` and `awk`.
+    GPU request (`SBATCH_GRES=gpu:1`) nor pass one to the job's own commands. It
+    calls everything through `command`, after
+    [`backends.slurm._scheduler_unmask`] removed the aliases and functions of those
+    names. Fails closed, before the submission marker, so `sbatch` provably never
+    ran: if that removal failed, if the environment cannot be listed (`env` fails or
+    prints nothing, before the unset or for the final check), if any variable
+    cannot be unset (a read-only one) or is still set afterwards, or if the check
+    itself fails.
     """
     names = shlex.quote(f"s/^({_SCHEDULER_NAME})=.*/\\1/p")
     # Exits 0 when one is left, 1 when none is, and 2 when awk itself fails.
@@ -1211,18 +1236,21 @@ def _scheduler_scrub() -> str:
         "nest: the Slurm input variables (SBATCH_*, SLURM_*, SALLOC_*, SRUN_*) could "
         "not be cleared from the submission environment; nothing was submitted"
     )
-    listed = 'nest_env=$(command env) && [ -n "$nest_env" ]'
-    # Each step's status is checked: the listing, the names sed found in it (the
-    # pipeline's status is sed's), every unset, and the final listing and check.
+    listed = 'nest_env=$(command env) && command [ -n "$nest_env" ]'
+    # Each step's status is checked: the unmasking, the listing, the names sed found
+    # in it (the pipeline's status is sed's), every unset, and the final check.
     return (
-        f"{{ {{ {listed} && "
-        f"nest_names=$(printf '%s\\n' \"$nest_env\" | command sed -n -E {names}) && "
+        '{ { command [ "$nest_unmasked" = 1 ] && '
+        f"{listed} && "
+        f"nest_names=$(command printf '%s\\n' \"$nest_env\" | command sed -n -E {names}) && "
         "nest_failed= && "
-        f"for nest_var in $(printf '%s\\n' \"$nest_names\"); do "
-        f'[ "$nest_var" = {_KEPT_SCHEDULER_VARIABLE} ] || unset "$nest_var" || nest_failed=1; '
-        f'done && [ -z "$nest_failed" ] && {listed} && '
-        f"{{ printf '%s\\n' \"$nest_env\" | command awk {left}; [ $? -eq 1 ]; }}; }} "
-        f"|| {{ echo {refused} >&2; false; }}; }} && "
+        f"for nest_var in $(command printf '%s\\n' \"$nest_names\"); do "
+        f'command [ "$nest_var" = {_KEPT_SCHEDULER_VARIABLE} ] || '
+        'command unset "$nest_var" || nest_failed=1; '
+        f'done && command [ -z "$nest_failed" ] && {listed} && '
+        f"{{ command printf '%s\\n' \"$nest_env\" | command awk {left}; "
+        "command [ $? -eq 1 ]; }; } "
+        f"|| {{ command printf '%s\\n' {refused} >&2; command false; }}; }} && "
     )
 
 
@@ -2457,6 +2485,8 @@ class SlurmBackend:
         if script_args:
             submit += " " + shlex.join(script_args)
         command = f"cd {shlex.quote(workdir)} && {prelude}echo {_SUBMIT_MARKER} && {submit}"
+        if self.config.shape.no_gpus:
+            command = _scheduler_unmask() + command
         unknown = (
             f"The Slurm submission status of {script} is unknown and Nest will not resubmit "
             "it. Check the queue (for example `squeue --me`) before submitting again."
