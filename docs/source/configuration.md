@@ -514,7 +514,8 @@ mirrors it for display. On `none`:
 - **No GPU directive is ever sent.** Every worker job, single-process or
   distributed (`nodes=`), runs a copy of `scripts/worker.sbatch` without its
   `#SBATCH` GPU lines (any option naming `gpu`, such as `--gpus-per-task`,
-  `--gpu-bind` or `--mem-per-gpu`, plus `--gres` and `-G`, with `=` or a space),
+  `--gpu-bind` or `--mem-per-gpu`, plus every `--gres` and TRES `gres/` request
+  and `-G`, with `=` or a space),
   written to the attempt's own directory just before `sbatch` under the same worker
   bundle lease, and gets no `--gpus*`, `--gres` or `-G` flag. If the copy still
   names a GPU anywhere in an `#SBATCH` line, nothing is submitted.
@@ -544,8 +545,9 @@ mirrors it for display. On `none`:
   registered or submitted, and its `#SBATCH` directives are checked as `sbatch`
   reads them (up to the first command): any `--gpus*` or other option naming
   `gpu` (`--gpus-per-node`, `--mem-per-gpu`), `-G` (`-G 1`, `-G1`), or a `--gres` or
-  `--tres-per-task` list with a `gpu` item (`--gres=gpu:2`, `--gres gpu:1`,
-  `--gres=tmp:1,gpu:1`) is refused with `FAILED_PRECONDITION`
+  `--tres-per-task` list with an item of the GPU family of GRES, `gpu`, `shard` or
+  `mps` (`--gres=gpu:2`, `--gres gpu:1`, `--gres=tmp:1,gpu:1`,
+  `--gres=gpu:0,shard:1`, `--gres shard:1`, `--gres=mps:50`) is refused with `FAILED_PRECONDITION`
   (`platform_has_no_gpu`), naming the directives, even when the call's own `gpu` is
   0. Nest never removes them for you. A script without them (`--gres=tmp` is fine)
   is submitted as exactly the bytes that were checked: they are sent to `sbatch`

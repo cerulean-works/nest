@@ -162,7 +162,8 @@
   (`platform_has_no_gpu`) before anything is registered or submitted, and GPU
   limits and per-type caps are not evaluated there. A `SubmitJob` script whose
   `#SBATCH` directives ask for GPUs (`--gres=gpu:2`, `--gres gpu:1`, `--gpus*`,
-  `-G 1`, `-G1`, `--gres=tmp:1,gpu:1`) is refused the same way before it is
+  `-G 1`, `-G1`, `--gres=tmp:1,gpu:1`, and GPU shares: `--gres=shard:1`,
+  `--gres=mps:50`) is refused the same way before it is
   registered, even with `gpu=0`; any other script is submitted as exactly the
   bytes checked. A Slurm profile whose exclusive nodes declare GPUs refuses
   startup. `memory=` above CPUs times

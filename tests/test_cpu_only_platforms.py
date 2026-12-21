@@ -382,6 +382,12 @@ GPU_DIRECTIVES = (
     "--mem-per-gpu 10G",
     "--cpus-per-gpu=4",
     "--ntasks=1 --gpus=1",
+    "--gres=shard:1",
+    "--gres shard:1",
+    "--gres=gpu:0,shard:1",
+    "--gres=mps:50",
+    "--tres-per-task=gres/shard:1",
+    "--tres-per-task=gres/mps:25",
 )
 
 
@@ -455,6 +461,13 @@ def test_a_copy_that_still_names_a_gpu_is_refused_before_sbatch():
         "--gres=gpu",
         "--gre=gpu:1",
         "--tres-per-task=gres/gpu:1",
+        "--gres=shard:1",
+        "--gres shard:1",
+        "--gres=gpu:0,shard:1",
+        "--gres=mps:50",
+        "--gres mps:25",
+        "--gres=tmp:1,mps:10",
+        "--tres-per-task=gres/shard:1",
         "--gpus=1",
         "--gpus-per-node=1",
         "--gpus-per-task=1",
@@ -476,6 +489,7 @@ def test_every_gpu_request_of_a_batch_script_is_found(directive):
     [
         "#!/bin/bash\n#SBATCH --gres=tmp\n#SBATCH --gres=tmp:10G -N1 -c4\necho hi\n",
         "#!/bin/bash\n#SBATCH --job-name=gpu-test --comment=gpu\n",
+        "#!/bin/bash\n#SBATCH --job-name=sharded-x --comment=mps\n#SBATCH --gres=tmp\n",
         "#!/bin/bash\n#SBATCH -pG\n",  # -p's value, not -G
         "#!/bin/bash\necho hi\n#SBATCH --gpus=1\n",  # after the first command
         "#!/bin/bash\n# SBATCH --gpus=1\n#sbatch --gres=gpu:1\n",  # not directives
@@ -734,7 +748,10 @@ def _submit_job(stub, hpc, text, gpu=0):
     )
 
 
-@pytest.mark.parametrize("directive", ["--gres=gpu:2", "--gres gpu:1", "-G 1", "-G1"])
+@pytest.mark.parametrize(
+    "directive",
+    ["--gres=gpu:2", "--gres gpu:1", "-G 1", "-G1", "--gres=gpu:0,shard:1", "--gres=mps:50"],
+)
 def test_a_batch_script_whose_directives_ask_for_gpus_is_refused(start, hpc, directive):
     # gpu=0 on the RPC: the script's own directives ask for the GPUs.
     stub = start()
@@ -774,7 +791,9 @@ def test_a_missing_batch_script_is_refused_before_anything_is_recorded(start, hp
 
 def test_a_gpu_platform_still_submits_batch_scripts(start, hpc):
     stub = start(NEST_SLURM_GPU="available")
-    (hpc.base / "gpus.sbatch").write_text("#!/bin/bash\n#SBATCH --gpus=1\necho hi\n")
+    (hpc.base / "gpus.sbatch").write_text(
+        "#!/bin/bash\n#SBATCH --gpus=1\n#SBATCH --gres=shard:1\necho hi\n"
+    )
     stub.SubmitJob(
         execution_pb2.SubmitJobRequest(workdir=str(hpc.base), script="gpus.sbatch"), timeout=30
     )
@@ -953,7 +972,13 @@ class CpuOnlyPlatformTests(_CpuBase):
 
     def test_a_batch_script_asking_for_gpus_is_refused_before_registering(self):
         # gpu=0 on the RPC, GPU directives in the script.
-        for directive in ("--gres=gpu:1", "--gres=tmp:1,gpu:1", "--gpus-per-node=2"):
+        for directive in (
+            "--gres=gpu:1",
+            "--gres=tmp:1,gpu:1",
+            "--gpus-per-node=2",
+            "--gres shard:1",
+            "--gres=mps:50",
+        ):
             error = self.refused(
                 lambda directive=directive: self.submit_script(
                     f"#!/bin/bash\n#SBATCH {directive}\necho hello\n"

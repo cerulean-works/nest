@@ -126,11 +126,18 @@ _GPU_FREE_SCRIPT = re.compile(r"/(?:[A-Za-z0-9_.-]+/)+worker\.sbatch")
 """Where a GPU-less job's copy of the worker script is written: an attempt's own
 directory (see `SlurmBackend.submit`'s `gpu_free_script`)."""
 
-_STRIP_GPU_DIRECTIVES = r"/^#SBATCH([[:space:]].*)?([Gg][Pp][Uu]|--gres|[[:space:]]-G)/d"
+GPU_GRES_NAMES = frozenset({"gpu", "shard", "mps"})
+"""The GPU family of Slurm GRES: GPUs, and GPU shares (`shard`, CUDA `mps`). A
+Platform without GPUs refuses every one of them."""
+
+_STRIP_GPU_DIRECTIVES = (
+    r"/^#SBATCH([[:space:]].*)?([Gg][Pp][Uu]|--gres|[Gg][Rr][Ee][Ss]\/|[[:space:]]-G)/d"
+)
 """`sed -E` program that drops every `#SBATCH` line naming GPUs from a batch script:
 any option mentioning `gpu` (`--gpus`, `--gpus-per-node`, `--gpus-per-task`,
-`--gpu-bind`, `--mem-per-gpu`, `--cpus-per-gpu`, ...), `--gres` and `-G`, with `=`
-or a space."""
+`--gpu-bind`, `--mem-per-gpu`, `--cpus-per-gpu`, ...), every `--gres` and TRES
+`gres/` request (so the whole GPU family, `gpu`, `shard` and `mps`), and `-G`, with
+`=` or a space."""
 
 _GPU_DIRECTIVE_CHECK = r"^[[:space:]]*#SBATCH.*(gpu|gres|[[:space:]]-g)"
 """`grep -Ei` pattern the stripped copy must not match, broader than the strip (any
@@ -959,14 +966,22 @@ _GRES_OPTIONS = ("--gres", "--tres-per-task")
 _SHORT_FLAGS = frozenset("hHkOQsvVW")
 
 
+def _gpu_gres(item: str) -> bool:
+    """Whether one GRES/TRES list item (`gpu:2`, `shard:1`, `gres/mps:50`) is of the
+    GPU family ([`backends.slurm.GPU_GRES_NAMES`]), whatever its count or type."""
+    item = item.strip().removeprefix("gres/").removeprefix("gres:")
+    return item.split(":", 1)[0] in GPU_GRES_NAMES
+
+
 def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
     """
     The `#SBATCH` directives of a batch script that ask for GPUs, read as `sbatch`
     reads them: `#SBATCH` lines up to the first line that is neither blank nor a
     comment. A directive asks for GPUs when it names a `--gpu*` option (or any long
     option with `gpu` in its name, such as `--mem-per-gpu`), the short `-G` (`-G 1`,
-    `-G1`), or a GRES/TRES list with a `gpu` item (`--gres=gpu:2`, `--gres gpu:1`,
-    `--gres=tmp:1,gpu:1`, `--tres-per-task=gres/gpu:1`). Errs towards refusing: a
+    `-G1`), or a GRES/TRES list with an item of the GPU family, `gpu`, `shard` or
+    `mps` (`--gres=gpu:2`, `--gres gpu:1`, `--gres=tmp:1,gpu:1`, `--gres=gpu:0,shard:1`,
+    `--gres=mps:50`, `--tres-per-task=gres/gpu:1`). Errs towards refusing: a
     directive it cannot tokenize is read word by word.
 
     Returns:
@@ -993,7 +1008,7 @@ def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
                     found.append(token)
                 elif len(lowered) >= 4 and any(o.startswith(lowered) for o in _GRES_OPTIONS):
                     items = (value if has_value else following).lower().split(",")
-                    if any(i.startswith(("gpu", "gres/gpu", "gres:gpu")) for i in items):
+                    if any(_gpu_gres(item) for item in items):
                         found.append(token if has_value else f"{token} {following}")
             elif token.startswith("-") and len(token) > 1:
                 for letter in token[1:]:
