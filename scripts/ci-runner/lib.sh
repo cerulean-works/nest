@@ -47,7 +47,7 @@ load_config() {
     [[ ${RUNNER_VERSION:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "set RUNNER_VERSION in $CONF"
     [[ ${REGISTRY_MIRROR-} =~ ^(https://[A-Za-z0-9.-]+(:[0-9]+)?/?)?$ ]] \
         || die "REGISTRY_MIRROR must be empty or an https:// URL"
-    ACCEPT_SECONDS=${ACCEPT_SECONDS:-30}
+    ACCEPT_SECONDS=${ACCEPT_SECONDS:-20}
     [[ $ACCEPT_SECONDS =~ ^[1-9][0-9]{0,2}$ ]] || die "ACCEPT_SECONDS must be 1-999"
 }
 
@@ -212,17 +212,27 @@ container_args() {
     )
 }
 
-# job_started NAME (root): the runner in container NAME has taken a job: its
-# Runner.Worker process, which the runner starts for a job, exists. Found by root
-# from the host's view of the container's processes, not from anything the job says.
-# The container's first process is looked up once (container_pid), then only its
-# PID namespace is searched.
-job_started() {
+# find_worker NAME (root): the host PIDs of the Runner.Worker process, which the
+# runner starts for a job, in container NAME, into `worker`. Found by root from the
+# host's view of the container's processes, not from anything the job says. Returns
+# 0 when found, 1 while there is none (or the container has not started), and 2 when
+# root cannot tell, which run_runner treats as a reason to kill. The container's
+# first process is looked up once (container_pid), then only its PID namespace is
+# searched.
+find_worker() {
+    local status=0
+    worker=
     if ! [[ ${container_pid:-} =~ ^[1-9][0-9]*$ ]]; then
         container_pid=$(docker inspect --format '{{.State.Pid}}' "$1" 2>/dev/null) || return 1
         [[ $container_pid =~ ^[1-9][0-9]*$ ]] || return 1
     fi
-    pgrep --ns "$container_pid" --nslist pid -x Runner.Worker >/dev/null
+    # pgrep finds nothing, rather than failing, in a namespace that is gone.
+    readlink "/proc/$container_pid/ns/pid" >/dev/null 2>&1 || return 2
+    worker=$(pgrep --ns "$container_pid" --nslist pid -x Runner.Worker) || status=$?
+    [ "$status" -le 1 ] || return 2
+    [ "$status" = 0 ] || return 1
+    [[ $worker =~ ^[1-9][0-9]*(\ [1-9][0-9]*)*$ ]] || return 2
+    worker=${worker//$'\n'/ }
 }
 
 # github_job RUNNER_ID (root): what GitHub itself records for the job the runner
@@ -251,19 +261,26 @@ github_job() {
 }
 
 # run_runner N (root): runs runner N's container for one job, and destroys it unless
-# the job is accepted. Root decides on its own, from the job's start (job_started),
-# and accepts a job only on both of:
-#   - the job gate's ACCEPT with this job's token (job-gate.sh) as the first message
-#     from the container. Anything else, before or after it (a refusal, a wrong or
-#     replayed token, a second message), kills the container;
-#   - GitHub's own record of the job (github_job) naming a trusted event. Another
-#     event kills the container at once, whatever the container says.
-# Both must hold within ACCEPT_SECONDS (default 30) of the job's start, or root kills
-# the container: a gate that refused, failed, hung, died or never started sends no
-# ACCEPT. Messages come through the container's FIFO; root holds it open for reading
-# and writing, so a writer that closes it without writing is no end of file, and the
-# reader failing kills the container too. Returns the container's status, non-zero
-# after a kill.
+# the job is accepted. Root decides on its own, from the job's start, which it sees
+# itself (find_worker):
+#   1. It holds the runner's worker (SIGSTOP) the moment it sees it, while the
+#      runner is still setting up the job: before the job-started hook, so before
+#      any step.
+#   2. It releases the worker (SIGCONT) only once GitHub's own record of the job
+#      (github_job) names a trusted event, within ACCEPT_SECONDS. Another event
+#      kills the container at once, whatever the container says. So a job GitHub
+#      doesn't record as trusted never runs a step, even if its hook dies.
+#   3. The worker then runs the job-started hook, whose gate (job-gate.sh) stops it
+#      again and sends ACCEPT with this job's token. Root resumes the worker, so the
+#      job's steps start, only for that ACCEPT as the first message from the
+#      container, within ACCEPT_SECONDS of the release. Anything else, before or
+#      after it (a refusal, a wrong or replayed token, a second message), kills the
+#      container; without it the container is killed at the bound.
+# Not seeing the worker is no reason to wait for ever: when root cannot tell, or
+# cannot see the container's processes at all, it kills the container. Messages come
+# through the container's FIFO; root holds it open for reading and writing, so a
+# writer that closes it without writing is no end of file, and the reader failing
+# kills the container too. Returns the container's status, non-zero after a kill.
 run_runner() {
     local n=$1 name fifo token runner_id pid watcher finished status stopping=
     name=$(container_name "$n")
@@ -282,12 +299,20 @@ run_runner() {
     pid=$!
     (
         trap 'exit 0' INT TERM
-        local started='' accepted='' trusted='' asked=-9 message reason
+        local started='' trusted='' accepted='' released=0 asked=-9 since=$SECONDS
+        local worker='' container_pid='' message reason bound=${ACCEPT_SECONDS:-20}
         while :; do
-            if read -r -t 0.25 -u 3 message; then
-                if [ -z "$accepted" ] && [ "$message" = "accept $token" ]; then
+            if read -r -t 0.1 -u 3 message; then
+                # The gate stopped the worker again before it sent this; root alone
+                # resumes it, once, for the first ACCEPT of this job's token.
+                if [ -n "$trusted" ] && [ -z "$accepted" ] && [ "$message" = "accept $token" ]; then
+                    # shellcheck disable=SC2086 # one or more PIDs
+                    if ! kill -CONT $worker; then
+                        reason="could not resume the runner's worker"
+                        break
+                    fi
                     accepted=yes
-                    info "runner $n: the job gate accepted the job"
+                    info "runner $n: the job gate accepted the job; its steps start"
                     continue
                 fi
                 case $message in
@@ -300,26 +325,55 @@ run_runner() {
                 break
             fi
             if [ -z "$started" ]; then
-                job_started "$name" || continue
-                started=$SECONDS
-            fi
-            if [ -z "$trusted" ] && [ $((SECONDS - asked)) -ge 3 ]; then
-                asked=$SECONDS
                 status=0
-                github_job "$runner_id" || status=$?
-                if [ "$status" = 0 ]; then
-                    trusted=yes
-                    info "runner $n: GitHub records a trusted event for the job"
-                elif [ "$status" = 1 ]; then
-                    reason="GitHub records an event the pool does not run"
+                find_worker "$name" || status=$?
+                # docker run read the registration when it created the container;
+                # it stays in no file once the container exists.
+                [ -z "$container_pid" ] || rm -f -- "$RUN_DIR/$n/env"
+                if [ "$status" = 1 ]; then
+                    [ -z "$container_pid" ] && [ $((SECONDS - since)) -ge 120 ] || continue
+                    reason="cannot see the container's processes"
+                    break
+                elif [ "$status" != 0 ]; then
+                    reason="cannot tell whether the job started"
                     break
                 fi
+                # shellcheck disable=SC2086 # one or more PIDs
+                if ! kill -STOP $worker; then
+                    reason="could not hold the runner's worker"
+                    break
+                fi
+                started=$SECONDS
+                info "runner $n: the job started; holding its worker until GitHub's record"
             fi
-            [ -z "$accepted" ] || [ -z "$trusted" ] || continue
-            if [ $((SECONDS - started)) -ge "${ACCEPT_SECONDS:-30}" ]; then
-                reason="no ACCEPT and trusted event within ${ACCEPT_SECONDS:-30} s of the job's start"
+            if [ -z "$trusted" ]; then
+                if [ $((SECONDS - asked)) -ge 2 ]; then
+                    asked=$SECONDS
+                    status=0
+                    github_job "$runner_id" || status=$?
+                    if [ "$status" = 0 ]; then
+                        # shellcheck disable=SC2086 # one or more PIDs
+                        if ! kill -CONT $worker; then
+                            reason="could not release the runner's worker"
+                            break
+                        fi
+                        trusted=yes
+                        released=$SECONDS
+                        info "runner $n: GitHub records a trusted event; releasing the worker"
+                        continue
+                    elif [ "$status" = 1 ]; then
+                        reason="GitHub records an event the pool does not run"
+                        break
+                    fi
+                fi
+                [ $((SECONDS - started)) -ge "$bound" ] || continue
+                reason="GitHub records no trusted event for the job within $bound s"
                 break
             fi
+            [ -z "$accepted" ] || continue
+            [ $((SECONDS - released)) -ge "$bound" ] || continue
+            reason="no ACCEPT within $bound s of releasing the worker"
+            break
         done
         info "runner $n: $reason; killing the container"
         docker kill --signal KILL "$name" >/dev/null 2>&1 || true

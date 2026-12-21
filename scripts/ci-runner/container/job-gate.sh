@@ -16,12 +16,13 @@
 #      calling the gate after the hook did meets none of these;
 #   3. it runs check-job.sh as the job's user, bounded in time;
 #   4. only if that accepts the job, it sends root on the host ACCEPT with this
-#      container's token (written by the entrypoint where only this container's root
-#      reads it), resumes the worker and returns;
+#      job's token (written by the entrypoint where only this container's root reads
+#      it before the job's steps) and returns. Root on the host resumes the worker;
 #   5. on anything else, it tells root on the host to kill the container, kills every
 #      other process in the container, and blocks.
-# Root on the host does not depend on any of this: it destroys the container unless
-# the token's ACCEPT arrives within ACCEPT_SECONDS of the worker starting (run_runner).
+# Root on the host does not depend on any of this (run_runner): it holds the worker
+# from the job's start until GitHub's own record names a trusted event, and destroys
+# the container unless this ACCEPT follows within ACCEPT_SECONDS.
 set -euo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 here=$(cd "$(dirname "$0")" && pwd)
@@ -51,11 +52,21 @@ job_user=$(head -n 1 "$here/job-user")
     echo "::error::nest-ci gate: not started by the job's user" >&2
     exit 1
 }
-# The hook's shell replaced itself with sudo, so the worker is the first ancestor
-# that is not sudo (which may run the gate from a process of its own).
-worker=$PPID
-for _ in 1 2 3; do
-    [ "$(ps -o comm= -p "$worker")" = sudo ] || break
+# The worker is the first ancestor that is neither sudo (which may run the gate
+# from a process of its own) nor the hook's shell.
+worker=$PPID hook=
+for _ in 1 2 3 4; do
+    case $(ps -o comm= -p "$worker") in
+    sudo) ;;
+    bash)
+        # The runner starts the hook as `bash [options] SCRIPT`.
+        mapfile -d '' -t args < "/proc/$worker/cmdline"
+        [ -z "$hook" ] && [ "${#args[@]}" -ge 2 ] && [ "${args[-1]}" = "$here/job-started.sh" ] \
+            || break
+        hook=$worker
+        ;;
+    *) break ;;
+    esac
     worker=$(ps -o ppid= -p "$worker" | tr -d ' ')
 done
 if ! [[ $worker =~ ^[1-9][0-9]*$ ]] \
@@ -71,9 +82,10 @@ mkdir /run/nest-ci-gate/started 2>/dev/null || {
     echo "::error::nest-ci gate: already started once in this container" >&2
     exit 1
 }
-# No step has run: the job's user runs only the runner itself (and sudo's
-# processes, which run as root).
-while read -r comm; do
+# No step has run: the job's user runs only the runner itself and the hook (sudo's
+# processes run as root).
+while read -r pid comm; do
+    [ "$pid" != "$hook" ] || continue
     case $comm in
     setsid | run.sh | run-helper.sh | Runner.Listener | Runner.Worker) ;;
     *)
@@ -81,7 +93,7 @@ while read -r comm; do
         exit 1
         ;;
     esac
-done < <(ps -u "$job_user" -o comm=)
+done < <(ps -u "$job_user" -o pid=,comm=)
 
 token=$(< /run/nest-ci-gate/token)
 [[ $token =~ ^[0-9a-f]{32}$ ]] || {
@@ -97,7 +109,7 @@ timeout --kill-after=2 20 \
     GITHUB_REPOSITORY_ID="${GITHUB_REPOSITORY_ID:-}" \
     bash "$here/check-job.sh"
 
-# A builtin write, so the token is on no command line.
+# A builtin write, so the token is on no command line. The worker stays stopped:
+# root on the host resumes it for this ACCEPT.
 printf 'accept %s\n' "$token" > "$here-verdict"
 verdict=accepted
-kill -CONT "$worker"

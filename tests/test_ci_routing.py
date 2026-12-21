@@ -481,8 +481,9 @@ FORK_RUNS = runs_fixture("pull_request", "main", REPOSITORY_ID + 1)
 
 # Stand-ins for what run_runner reaches outside the shell: `docker run` runs the
 # simulated container (container.sh) in a session of its own and `docker kill` kills
-# that session; the job starts when the container says so; GitHub lists one run,
-# STUB_RUNS, whose one job runs on runner STUB_JOB_RUNNER.
+# that session; root finds the worker once the container says the job started (or
+# cannot tell, STUB_FIND=2); holding and resuming the worker is logged; GitHub lists
+# one run, STUB_RUNS, whose one job runs on runner STUB_JOB_RUNNER.
 HOST_GATE_STUBS = r"""
 docker() {
     printf '%s\n' "docker $1" >> "$LOG"
@@ -491,7 +492,17 @@ docker() {
     kill) pkill -KILL -s "$(cat "$WORK/session")" ;;
     esac
 }
-job_started() { [ -e "$WORK/started" ]; }
+find_worker() {
+    container_pid=1 worker=4711
+    [ "${STUB_FIND:-}" != 2 ] || return 2
+    [ -e "$WORK/started" ]
+}
+kill() {
+    case $1 in
+    -STOP | -CONT) printf '%s\n' "kill $1 $2" >> "$LOG" ;;
+    *) builtin kill "$@" ;;
+    esac
+}
 github_api() {
     case $2 in
     */jobs*) printf '{"jobs": [{"id": 1, "runner_id": %s}]}\n' "${STUB_JOB_RUNNER:-4242}" ;;
@@ -500,12 +511,16 @@ github_api() {
 }
 """
 
-# Pieces of a simulated runner container.
+# Pieces of a simulated runner container. The worker is held from the job's start;
+# the gate can reach root only after root released it, and its steps run only after
+# root resumed it for the ACCEPT.
 SESSION = 'echo $$ > "$WORK/session"\n'
 JOB_STARTS = 'touch "$WORK/started"\n'
+RELEASED = 'until grep -q "kill -CONT" "$LOG"; do sleep 0.05; done\n'
 ACCEPT = 'printf "accept %s\\n" "$TOKEN" > "$FIFO"\n'
+RESUMED = 'until [ "$(grep -c "kill -CONT" "$LOG")" = 2 ]; do sleep 0.05; done\n'
 STEPS = 'echo step >> "$WORK/marker"\n'
-# A worker stopped by the gate, or a job still running.
+# A stopped worker, or a job still running.
 HOLDS = "exec sleep 600\n"
 
 
@@ -527,15 +542,17 @@ def gate_dir(tmp: Path, token: str = TOKEN) -> Path:
     "needs bash, jq, setsid and pkill",
 )
 class HostGateTest(unittest.TestCase):
-    """Root on the host (run_runner) destroys a job's container unless, within
-    ACCEPT_SECONDS of the job's start, the job gate's ACCEPT with that job's token is
-    the container's first message and GitHub's own record of the job names a trusted
-    event. Nothing here waits on time to synchronise: each case runs until run_runner
-    returns."""
+    """Root on the host (run_runner) holds a job's worker from the job's start,
+    releases it only once GitHub's own record names a trusted event, resumes it for
+    the job's steps only on the gate's ACCEPT with that job's token, and destroys the
+    container on anything else or at the bound. Nothing here waits on time to
+    synchronise: each case runs until run_runner returns."""
 
     def run_job(
-        self, container: str, runs: str = TRUSTED_RUNS, job_runner: str = "4242"
-    ) -> tuple[int, str, str]:
+        self, container: str, runs: str = TRUSTED_RUNS, job_runner: str = "4242", find: str = ""
+    ) -> tuple[int, str, str, bool]:
+        """Returns run_runner's status, the stubs' log, its output, and whether the
+        registration file is gone."""
         with tempfile.TemporaryDirectory() as tmp_name:
             tmp = Path(tmp_name)
             run = gate_dir(tmp)
@@ -544,7 +561,7 @@ class HostGateTest(unittest.TestCase):
                 f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
                 f"CONF_DIR={tmp}/conf image_path={tmp}/conf/image RUN_DIR={tmp}/run\n"
                 f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID} CPUS_PER_RUNNER=1 "
-                "MEMORY_GB_PER_RUNNER=1 PIDS_PER_RUNNER=100 REGISTRY_MIRROR= ACCEPT_SECONDS=1\n"
+                "MEMORY_GB_PER_RUNNER=1 PIDS_PER_RUNNER=100 REGISTRY_MIRROR= ACCEPT_SECONDS=2\n"
                 'status=0; run_runner 2 || status=$?; echo "status=$status"\n'
             )
             result = subprocess.run(
@@ -557,6 +574,7 @@ class HostGateTest(unittest.TestCase):
                     "TOKEN": TOKEN,
                     "STUB_RUNS": runs,
                     "STUB_JOB_RUNNER": job_runner,
+                    "STUB_FIND": find,
                 },
                 capture_output=True,
                 text=True,
@@ -566,47 +584,106 @@ class HostGateTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             found = re.search(r"status=(\d+)", result.stdout)
             assert found is not None, result.stdout
-            return int(found.group(1)), (tmp / "log").read_text(), result.stdout
+            return (
+                int(found.group(1)),
+                (tmp / "log").read_text(),
+                result.stdout,
+                not (run / "env").exists(),
+            )
 
     def test_an_accepted_trusted_job_runs_to_its_end(self) -> None:
         # The job outlasts the bound: an accepted job is not killed.
-        status, log, out = self.run_job(JOB_STARTS + ACCEPT + STEPS + "sleep 3\n")
+        status, log, out, gone = self.run_job(
+            JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + "sleep 3\n"
+        )
         self.assertEqual(status, 0, out)
         self.assertNotIn("docker kill", log)
-        self.assertIn("the job gate accepted the job", out)
-        self.assertIn("GitHub records a trusted event", out)
+        self.assertEqual(
+            [line for line in log.splitlines() if line.startswith("kill")],
+            ["kill -STOP 4711", "kill -CONT 4711", "kill -CONT 4711"],
+        )
+        self.assertIn("releasing the worker", out)
+        self.assertIn("its steps start", out)
+        self.assertTrue(gone, "the registration file outlived the container's start")
 
     def test_anything_but_a_timely_accept_of_a_trusted_job_destroys_the_container(
         self,
     ) -> None:
         other = "f" * 32
-        for name, container, runs, job_runner, reason in (
-            # The gate was killed (SIGKILL, OOM) or crashed before its verdict, hangs,
-            # or never started: no message at all.
-            ("no ACCEPT", JOB_STARTS + HOLDS, TRUSTED_RUNS, "4242", "no ACCEPT"),
-            ("ACCEPT after the bound", JOB_STARTS + "sleep 3\n" + ACCEPT + HOLDS,
-             TRUSTED_RUNS, "4242", "no ACCEPT"),
-            ("refusal", JOB_STARTS + 'echo refuse > "$FIFO"\n' + HOLDS, TRUSTED_RUNS,
-             "4242", "refused"),
+        trusted = JOB_STARTS + RELEASED
+        # `resumes`: SIGCONTs root sent: its release on GitHub's record, then the
+        # one for the ACCEPT.
+        for name, container, runs, job_runner, find, reason, resumes in (
+            # The hook or the gate was killed (SIGKILL, OOM), crashed, hung or never
+            # started: no message at all.
+            ("no ACCEPT", trusted + HOLDS, TRUSTED_RUNS, "4242", "", "no ACCEPT", 1),
+            ("ACCEPT after the bound", trusted + "sleep 4\n" + ACCEPT + HOLDS,
+             TRUSTED_RUNS, "4242", "", "no ACCEPT", 1),
+            ("refusal", trusted + 'echo refuse > "$FIFO"\n' + HOLDS, TRUSTED_RUNS, "4242",
+             "", "refused", 1),
             # A step's guess, or another job's or container's token.
-            ("forged ACCEPT", JOB_STARTS + f'echo "accept {other}" > "$FIFO"\n' + STEPS + HOLDS,
-             TRUSTED_RUNS, "4242", "unexpected message"),
-            ("ACCEPT without a token", JOB_STARTS + 'echo accept > "$FIFO"\n' + HOLDS,
-             TRUSTED_RUNS, "4242", "unexpected message"),
-            ("second message", JOB_STARTS + ACCEPT + ACCEPT + HOLDS, TRUSTED_RUNS, "4242",
-             "unexpected message"),
-            # Even the right token does not make a fork's job trusted.
-            ("fork job", JOB_STARTS + ACCEPT + HOLDS, FORK_RUNS, "4242", "GitHub records"),
-            ("fork job, hook dead", JOB_STARTS + STEPS + HOLDS, FORK_RUNS, "4242",
-             "GitHub records"),
-            ("no job on this runner at GitHub", JOB_STARTS + ACCEPT + HOLDS, TRUSTED_RUNS,
-             "7", "no ACCEPT"),
+            ("forged ACCEPT", trusted + f'echo "accept {other}" > "$FIFO"\n' + HOLDS,
+             TRUSTED_RUNS, "4242", "", "unexpected message", 1),
+            ("ACCEPT without a token", trusted + 'echo accept > "$FIFO"\n' + HOLDS,
+             TRUSTED_RUNS, "4242", "", "unexpected message", 1),
+            # A replay after the acceptance has no effect but the kill.
+            ("ACCEPT replayed", trusted + ACCEPT + RESUMED + ACCEPT + HOLDS, TRUSTED_RUNS,
+             "4242", "", "unexpected message", 2),
+            # The worker is held until GitHub's record: no step runs for any of these,
+            # even if the hook died before its gate.
+            ("fork job", JOB_STARTS + HOLDS, FORK_RUNS, "4242", "", "GitHub records an event",
+             0),
+            ("no job on this runner at GitHub", JOB_STARTS + HOLDS, TRUSTED_RUNS, "7", "",
+             "GitHub records no trusted event", 0),
+            ("ACCEPT while held", JOB_STARTS + ACCEPT + HOLDS, TRUSTED_RUNS, "7", "",
+             "unexpected message", 0),
+            # Root cannot tell whether the job started: started, not accepted.
+            ("cannot tell", HOLDS, TRUSTED_RUNS, "4242", "2", "cannot tell", 0),
         ):  # fmt: skip
             with self.subTest(name):
-                status, log, out = self.run_job(container, runs, job_runner)
+                status, log, out, _ = self.run_job(container, runs, job_runner, find)
                 self.assertNotEqual(status, 0, out)
                 self.assertIn("docker kill", log)
                 self.assertIn(reason, out)
+                self.assertEqual(log.count("kill -CONT"), resumes, log)
+
+    def test_root_finds_holds_and_releases_a_real_worker(self) -> None:
+        # find_worker and the signals, on a real process named Runner.Worker in this
+        # test's own PID namespace, standing in for the container's.
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            shutil.copy(shutil.which("sleep") or "/bin/sleep", tmp / "Runner.Worker")
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\n"
+                'docker() { [ "${STUB_INSPECT:-ok}" = ok ] && echo $$; }\n'
+                "state() { awk '{print $3}' \"/proc/$1/stat\"; }\n"
+                's=0; STUB_INSPECT=no find_worker x || s=$?; echo "no-container=$s"\n'
+                's=0; find_worker x || s=$?; echo "none=$s"\n'
+                f'"{tmp}/Runner.Worker" 30 & w=$!\n'
+                's=0; find_worker x || s=$?; echo "found=$s same=$([ "$worker" = "$w" ] && echo yes)"\n'
+                'kill -STOP $worker; echo "held=$(state "$w")"\n'
+                'kill -CONT $worker; echo "released=$(state "$w")"\n'
+                "kill $w\n"
+                's=0; container_pid=999999999; find_worker x || s=$?; echo "gone=$s"\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", script],
+                env={"PATH": os.environ["PATH"]},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            out = result.stdout
+            for expected in (
+                "no-container=1",
+                "none=1",
+                "found=0 same=yes",
+                "held=T",
+                "gone=2",
+            ):
+                self.assertIn(expected, out, result.stderr)
+            self.assertRegex(out, r"released=[SR]")
 
     def test_github_names_only_the_trusted_events(self) -> None:
         script = (
@@ -696,6 +773,7 @@ GATE_SIM = r"""
 set -u
 # sudo looks up the hostname, which has no address without a network.
 echo "127.0.0.1 $(hostname)" >> /etc/hosts
+[ "$BREAK_SUDO" != yes ] || chmod 0 /usr/bin/sudo
 install -d -m 0700 /run/nest-ci-gate
 (umask 077; printf '%s\n' "$TOKEN" > /run/nest-ci-gate/token)
 as_runner() { setpriv --reuid=runner --regid=runner --init-groups "$@"; }
@@ -714,6 +792,15 @@ wait_stopped() {
 }
 case $SCENARIO in
 run)
+    # Root on the host: resume the worker, which the gate stopped, for this job's
+    # ACCEPT only.
+    while kill -0 "$worker" 2>/dev/null; do
+        if grep -qx "accept $TOKEN" /opt/nest-ci-verdict && stopped; then
+            kill -CONT "$worker"
+            break
+        fi
+        sleep 0.05
+    done
     wait "$worker"
     echo "worker=$?" >> /out/result
     ;;
@@ -805,6 +892,7 @@ class ContainerGateTest(unittest.TestCase):
         skip_hook: bool = False,
         second_gate: bool = False,
         forge: str = "",
+        break_sudo: bool = False,
     ) -> tuple[int, str, str, str]:
         """Returns the container's status, what the gate sent root, the steps that
         ran, and the scenario's notes."""
@@ -843,6 +931,7 @@ class ContainerGateTest(unittest.TestCase):
                 "SKIP_HOOK": "yes" if skip_hook else "no",
                 "SECOND_GATE": "yes" if second_gate else "no",
                 "FORGE": forge,
+                "BREAK_SUDO": "yes" if break_sudo else "no",
             }
             command = ["docker", "run", "--rm", "--init", "--name", name, "--network", "none"]
             for key, value in variables.items():
@@ -907,6 +996,13 @@ class ContainerGateTest(unittest.TestCase):
         self.assertEqual(verdict, "refuse\n", notes)
         self.assertEqual(steps, "", notes)
         self.assertNotEqual(status, 0, notes)
+
+    def test_a_hook_whose_sudo_fails_refuses_the_job(self) -> None:
+        _status, verdict, steps, notes = self.run_gate(
+            "run", payload_for("push", "refs/heads/dev"), break_sudo=True
+        )
+        self.assertEqual(verdict, "refuse\n", notes)
+        self.assertEqual(steps, "", notes)
 
     def test_a_step_cannot_start_the_gate_again(self) -> None:
         status, verdict, steps, notes = self.run_gate(
@@ -1275,14 +1371,33 @@ class HostSideTest(unittest.TestCase):
             ],
         )
         hook = (KIT_CONTAINER / "job-started.sh").read_text()
-        self.assertIn("exec sudo -n /opt/nest-ci/job-gate.sh\n", hook)
+        self.assertIn("sudo -n /opt/nest-ci/job-gate.sh && exit 0\n", hook)
 
     def test_the_credential_is_root_only_and_stays_on_the_host(self) -> None:
         setup = (RUNNER_KIT / "setup-runners.sh").read_text()
         self.assertIn('chmod 0400 "$credential_path"', setup)
-        for script in KIT_CONTAINER.iterdir():
-            self.assertNotIn("credential", script.read_text(), script.name)
-        self.assertNotIn("credential", " ".join(self.container_args()))
+        # Nothing a container gets mentions it or GitHub's API: not the mounted
+        # scripts, not the image's build context. Root alone calls GitHub, on the host.
+        for path in [*KIT_CONTAINER.iterdir(), *(RUNNER_KIT / "image").iterdir()]:
+            text = path.read_text()
+            for word in ("credential", "github_api", "api.github.com", "/etc/nest-ci-runner"):
+                self.assertNotIn(word, text, path.name)
+        args = self.container_args()
+        self.assertNotIn("credential", " ".join(args))
+        self.assertNotIn("/etc/nest-ci-runner", " ".join(args))
+        # A container's only host paths: the read-only kit and its own FIFO. Its inner
+        # Docker daemon runs inside it, so `docker run -v /:/x` there mounts the
+        # container's files, not the host's.
+        mounts = [args[i + 1] for i, arg in enumerate(args) if arg in ("--mount", "--volume", "-v")]
+        self.assertEqual(len(mounts), 2, mounts)
+        self.assertEqual(
+            mounts[0], "type=bind,source=/opt/nest-ci-runner/container,target=/opt/nest-ci,readonly"
+        )
+        self.assertRegex(mounts[1], r"^type=bind,source=\S+/2/verdict,target=/opt/nest-ci-verdict$")
+        self.assertNotIn("/var/run/docker.sock", " ".join(args))
+        # The registration reaches the container only through --env-file, which root
+        # deletes once the container exists (HostGateTest).
+        self.assertRegex(" ".join(args), r"--env-file \S+/2/env ")
 
     def test_ci_images_are_pinned_by_digest(self) -> None:
         workflow = (WORKFLOWS / "tests.yml").read_text()
