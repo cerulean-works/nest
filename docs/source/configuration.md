@@ -93,7 +93,7 @@ environment. Prefer the file form where a secret-file mount is available; see
 | `NEST_SERVICE_TOKEN` | Unset | A CI service session token (`nest_svc_...`) from the [workload exchange](workload-identity). Calls authenticate as that service principal instead of a User, with no browser. Needs `NEST_AUTH_URL` (or `NEST_PROFILE=hosted`), and is sent only to the Controller that origin pairs with; the hosted default alone never sends it. Never written to disk or logged. Can't be combined with `NEST_SERVICE_PRINCIPAL_ID`. |
 | `NEST_SERVICE_PRINCIPAL_ID` | Unset | With `NEST_WORKLOAD_AUDIENCE`, the SDK requests the GitHub Actions job's OIDC token (the job needs `permissions: id-token: write`) and exchanges it at `NEST_AUTH_URL` for a service session, held in memory only. A UUID; not a secret. |
 | `NEST_WORKLOAD_AUDIENCE` | Unset | The audience of that OIDC token: the Controller's `NEST_WORKLOAD_OIDC_AUDIENCE`. |
-| `NEST_PROGRESS` | `auto` | How a blocking `.remote()` call reports its progress (submitted, environment build, queued on Slurm, running, finished or failed) while it waits. Always on stderr, never stdout. `auto`: one updating line with a spinner and the elapsed time when stderr is a terminal (and `TERM` is not `dumb`), else plain lines. `plain`: always plain lines without control codes. `off`: quiet, nothing is printed and no status polls are sent. The phases come from `GetExecution`, polled with the call's own session and Project once the Controller admits the call: every 5 to 30 seconds, at most once every 5 seconds per process, and no more once the call is running. Polls count against the Controller's `NEST_GRPC_RATE_LIMIT_PER_USER` and `NEST_GRPC_RATE_LIMIT_PER_PEER`, and any refusal ends them. Each poll of a queued call asks Slurm for the job's state through the Controller. A Controller that sends no execution ID, or refuses `GetExecution`, gets no polls, and the call is unaffected. The environment build shows only on a Controller whose `GetExecution` reports `stage`. `Environment ready (cached)` and `Environment built in …` (the recorded time of the build job) come from the Controller's build record (`environment_build`); without it the lines are `Environment ready` and `Environment built (about …)`, timed by the polls. |
+| `NEST_PROGRESS` | `auto` | How a blocking `.remote()` call reports its progress (submitted, environment build, queued on Slurm, running, finished or failed) while it waits. Always on stderr, never stdout. `auto`: one updating line with a spinner and the elapsed time when stderr is a terminal (and `TERM` is not `dumb`), else plain lines. `plain`: always plain lines without control codes. `off`: quiet, nothing is printed and no status polls are sent. The phases come from `GetExecution`, polled with the call's own session and Project once the Controller admits the call: every 5 to 30 seconds, at most once every 5 seconds per process, and no more once the call is running. Polls count against the Controller's `NEST_GRPC_RATE_LIMIT_PER_USER` and `NEST_GRPC_RATE_LIMIT_PER_PEER`: each pause is jittered by up to 20% so executions watched together do not poll back to back, a `rate_limited` refusal is retried up to 8 times in a row with exponential, jittered backoff (2 s, doubling to 60 s, never sooner than the Controller's `retry-after`, which gets up to 50% extra random delay on top; a `retry-after` above 300 s, or one that is not finite, is not waited out and the refusal is raised at once), and any other refusal ends them. A catch-up poll after the call ended is skipped while a poll is in flight or the polls are backing off. `Execution.wait()` and `Execution.result()` pace and retry their reads the same way, the result read included. Each poll of a queued call asks Slurm for the job's state through the Controller. A Controller that sends no execution ID, or refuses `GetExecution`, gets no polls, and the call is unaffected. The environment build shows only on a Controller whose `GetExecution` reports `stage`. `Environment ready (cached)` and `Environment built in …` (the recorded time of the build job) come from the Controller's build record (`environment_build`); without it the lines are `Environment ready` and `Environment built (about …)`, timed by the polls. |
 
 Set these in the process running your Nest application. They do not configure
 where the Controller listens. Invalid client settings raise `nest.config.ConfigError`
@@ -305,6 +305,7 @@ on a trusted private network such as an authorized Tailnet.
 | `NEST_GRPC_MAX_WORKERS`, `NEST_GRPC_MAX_CONCURRENT_RPCS` | `4`, `32` | RPC worker threads, and RPCs running or queued at once; more get `RESOURCE_EXHAUSTED`. |
 | `NEST_GRPC_MAX_MESSAGE_BYTES`, `NEST_GRPC_MAX_METADATA_BYTES` | `4194304`, `16384` | Largest message (after decompression) and request metadata. Change the message size only with the SDK and gateway. |
 | `NEST_GRPC_RATE_LIMIT_PER_PEER`, `NEST_GRPC_RATE_LIMIT_PER_USER` | `600`, `300` | Calls per minute per client address (before authentication) and per Nest User (after); `0` turns one off. |
+| `NEST_GRPC_RATE_BURST_PER_PEER`, `NEST_GRPC_RATE_BURST_PER_USER` | `max(5, rate // 10)` of the matching limit: `60`, `30` | Calls one client address or User may send back to back before the sustained rate applies (the token bucket's size; it refills at the rate limit). A whole number from 1 up to the matching `NEST_GRPC_RATE_LIMIT_PER_*`, which must be above 0; anything else stops the Controller at startup. Raise it to keep a low sustained rate while letting a client that polls many executions at once through, for example `NEST_GRPC_RATE_LIMIT_PER_USER=60` with `NEST_GRPC_RATE_BURST_PER_USER=30`. Unset keeps today's formula, so a deployment is unchanged until it sets one. |
 | `NEST_GRPC_ALLOWED_PEERS`, `NEST_GRPC_TRUSTED_PROXIES` | Unset | Networks the Controller accepts connections from (origin bypass protection), and gateways whose `x-forwarded-for` is trusted. An IPv4-mapped peer is compared as its IPv4 address. Write IPv4 ranges as IPv4: an IPv4-mapped IPv6 entry such as `::ffff:10.0.0.0/104` is refused. See [Public API security](public-api-security). |
 | `NEST_PUBLIC_PILOT` | `false` | `true` marks this Controller as the origin of the public gRPC gateway's bounded trusted pilot. Startup then fails unless session authentication, `NEST_EXECUTOR=slurm`, `NEST_EXECUTION_REGISTRY=required`, `NEST_LIMIT_BATCH_SCRIPTS=refuse`, `NEST_ADMISSION_POLICY=bounded`, `NEST_GRPC_ALLOWED_PEERS`, `NEST_GRPC_TRUSTED_PROXIES` inside them, nonzero rate limits, the 4 MiB message limit, no wildcard Provider approval, TLS or explicit private plaintext, and `NEST_ENVIRONMENT_TIMEOUT` plus `NEST_RESULT_TIMEOUT` under 1200 seconds all hold. See [Public gRPC gateway](public-grpc-gateway). |
 | `NEST_ADMISSION_POLICY` | `bounded` | `bounded` enforces Nest's compute quotas (`NEST_LIMIT_*`). `slurm` leaves compute allocation to Slurm's associations, QoS and partition limits: it requires `NEST_EXECUTION_REGISTRY=required`, refuses explicit compute-quota variables, keeps the submission rate, build and batch-script limits, and is refused with `NEST_PUBLIC_PILOT=true`. Trusted deployments only. See [Slurm-authoritative admission](admission-limits#slurm-authoritative-admission). |
@@ -359,6 +360,7 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_TIME` | `00:05:00` | Default `sbatch --time`. |
 | `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_MEMORY_PER_CPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
 | `NEST_PLATFORM_<ID>_CPU_PARTITION`, `_CPU_ONLY_ON_GPU_PARTITION` | Unset, `hold_gpu` | Where CPU-only calls run and what they hold elsewhere; see [CPU-only calls](#cpu-only-calls). |
+| `NEST_PLATFORM_<ID>_GPU` | `available` | `none` for a Platform with no GPUs at all; see [CPU-only Platforms](#cpu-only-platforms). |
 | `NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, `_INTERCONNECT_PREFLIGHT_TIMEOUT` | `warn`, `60` | See [Interconnect preflight](#interconnect-preflight). |
 | `NEST_PLATFORM_<ID>_ENV_BUILD_GPUS`, `_ENV_BUILD_CPUS`, `_ENV_BUILD_PARTITION` | `0`, `4`, unset | The environment build job's allocation; see [Environment build](#environment-build). |
 | `NEST_PLATFORM_<ID>_ENV_LINK_MODE` | `copy` | `copy` or `hardlink`; see [Environment build](#environment-build). |
@@ -500,6 +502,169 @@ follow the same rules, one rank per node.
 Before `--gpus-per-node=0` is relied on, check with a small approved job that the
 site accepts it on the CPU partition (`scontrol show job <id>` shows no
 `gres/gpu` in `ReqTRES`).
+
+#### CPU-only Platforms
+
+A Platform whose batch partitions have no GPUs at all (a CPU-only Slurm cluster)
+sets its profile field `gpu` to `none`: `gpu = "none"` in its `nest.toml`
+`[[platforms]]` entry, or `NEST_PLATFORM_<ID>_GPU=none` (`NEST_SLURM_GPU` for the
+legacy settings). The default, `available`, is every Platform's behavior so far.
+The profile field is the source of truth; the recorded Platform's `gpu` only
+mirrors it for display. On `none`:
+
+- **No GPU directive is ever sent.** Every worker job, single-process or
+  distributed (`nodes=`), runs a copy of `scripts/worker.sbatch` without its
+  `#SBATCH` GPU lines (any option naming `gpu`, such as `--gpus-per-task`,
+  `--gpu-bind` or `--mem-per-gpu`, plus every `--gres` and TRES `gres/` request
+  and `-G`, with `=` or a space),
+  written to the attempt's own directory just before `sbatch` under the same worker
+  bundle lease, and gets no `--gpus*`, `--gres` or `-G` flag. If the copy still
+  names a GPU anywhere in an `#SBATCH` line, nothing is submitted.
+  Neither `--gpus-per-node=0` nor the script's GPU default reaches Slurm, so a site
+  whose submit filter refuses any GPU option accepts the job. The environment build
+  script has no GPU line, and `ENV_BUILD_GPUS` must stay `0`.
+- **Every job names its partition, account and time.** `PARTITION` is required
+  (such a site may have no default partition, and Nest's built-in default is a GPU
+  partition), as is `ACCOUNT` (the user's default account may not be usable).
+  Worker jobs and `SubmitJob` batch scripts pass `--partition`, `--account` and
+  `--time` (the call's `time=`, or `TIME`). Environment builds pass `--account` and
+  their partition but keep the build script's own `#SBATCH --time`.
+- **Memory comes with CPUs.** `MEMORY_PER_CPU` is required, and each listed
+  partition may set its own (`PARTITION_<KEY>_MEMORY_PER_CPU`, which such sites
+  often fix per partition). A call without `memory=` asks for its CPUs per node
+  times that. A call whose `memory=` is more than that is refused with
+  `INVALID_ARGUMENT` (`shape_memory_per_cpu`) before anything is registered or
+  submitted, never silently clamped: ask for more `cpu`, or leave `memory` unset.
+- **A call with GPUs is refused.** `gpu` above 0, on any partition and for
+  `SubmitJob` too, is refused with `FAILED_PRECONDITION` (`platform_has_no_gpu`)
+  before anything is registered or submitted, naming the Platform. GPU limits and
+  per-type caps are never evaluated there; CPU, memory, node, time and job limits
+  still are. `hold_gpu` and `cpu_only_on_gpu_partition` never apply: a CPU-only call
+  holds no GPU wherever it runs, recorded as the `cpu_only` rule `no_gpu_platform`.
+- **A batch script's directives are checked strictly.** A `SubmitJob` script is
+  read from the login node after the call is authorized and before anything is
+  registered or submitted, and is refused with `FAILED_PRECONDITION` unless:
+  - it has plain Unix lines: no `\r` (including DOS `\r\n` line ends), `\v`, `\f`
+    or NUL anywhere (`unsupported_batch_characters`, naming the character and its
+    line);
+  - it uses no other scheduler's directives `sbatch` would translate, `#PBS` or
+    `#BSUB` at the start of a line anywhere (`#PBS -l nodes=1:gpus=2`,
+    `naccelerators`, `accelerator=true`; `unsupported_batch_directive`). Every job
+    on the Platform is also submitted with `--ignore-pbs`, so `sbatch` never
+    translates them;
+  - every `#SBATCH` line (and line of the deprecated `#SLURM` form `sbatch` still
+    parses), anywhere in the script, is in a strict grammar: after the prefix,
+    tokens separated by spaces or tabs only, each `-x`, `--name` or
+    `--name=value`, where a bare value right after `-x` or `--name` is that
+    option's (`-c 4`, `--gres gpu:1`). Names are letters, digits and `-`; values
+    are letters, digits and `._:,=/@%+-` and a bare one does not start with `-`. A
+    line with a quote, `\`, `` ` ``, `$`, a `#` comment or any other character, an
+    attached short value (`-c4`, `-G1`), or a bare token that is no option's value
+    is refused (`unsupported_batch_directive`, naming the line). Write such options
+    in the plain forms; ask on an issue if a directive needs more;
+  - no directive asks for GPUs: any `--gpus*` or other option naming `gpu`
+    (`--gpus-per-node`, `--mem-per-gpu`), `-G` (`-G 1`), or a `--gres` or
+    `--tres-per-task` list with an item of the GPU family of GRES, `gpu`, `shard` or
+    `mps` (`--gres=gpu:2`, `--gres gpu:1`, `--gres=tmp:1,gpu:1`,
+    `--gres=gpu:0,shard:1`, `--gres shard:1`, `--gres=mps:50`, and the TRES
+    `type/name=count` form, `--tres-per-task=gres/gpu=1`), or `--ntasks-per-tres`
+    (sbatch's alias of `--ntasks-per-gpu`), is refused with
+    `platform_has_no_gpu`, naming the directives, even when the call's own `gpu` is
+    0. Nest never removes them for you;
+  - and every directive option is on a closed allowlist, spelled exactly (no
+    abbreviations such as `--job` or `--gre`): `-J`/`--job-name`, `-N`/`--nodes`,
+    `-n`/`--ntasks`, `--ntasks-per-node`, `-c`/`--cpus-per-task`, `--mem`,
+    `--mem-per-cpu`, `-t`/`--time`, `-o`/`--output`, `-e`/`--error`,
+    `-a`/`--array`, `-d`/`--dependency`, `--open-mode`, `--mail-type`,
+    `--mail-user`, `--comment`, `--signal`, `--requeue`, `--no-requeue`,
+    `-D`/`--chdir` and `--export`. `--requeue` and `--no-requeue` take no value;
+    the others need one, and an `--export` item may not name an `SBATCH_*`,
+    `SLURM_*`, `SALLOC_*` or `SRUN_*` variable (`--export=ALL,SBATCH_GPUS=1`), which
+    the job's own `sbatch` or `srun` would read. Any other option is refused, not removed
+    (`unsupported_batch_option`, naming the line and the option): the partition and
+    account (`-p`, `-A`), which Nest sets from the Platform, `--exclusive`, `-C`,
+    `-w`, `-x`, `--reservation`, and every GRES, GPU and TRES option (`--gres=tmp`
+    too). The allowlist is closed by default and widened only through an issue.
+
+  A script that passes is submitted as exactly the bytes
+  that were checked: they are sent to `sbatch` from a private temporary copy under
+  the script's own name, run from the call's `workdir`, so a later change to the
+  file cannot add a GPU request. A script that cannot be read, or is larger than
+  4 MiB, is refused (`batch_script_unreadable`). This holds under
+  `NEST_LIMIT_BATCH_SCRIPTS=trusted` too; GPU Platforms submit batch scripts as
+  before. These checks are a guard that gives a clear, early answer, not the
+  security boundary: under `NEST_LIMIT_BATCH_SCRIPTS=trusted` a script's own
+  commands can still run `sbatch` or `srun` with GPU options as the Platform's
+  account, which only the site's policy can stop (see
+  [Enabling a CPU-only Platform](#enabling-a-cpu-only-platform)). The definitive
+  Nest guard, a command-line GPU override on every GPU-less `sbatch` once a site
+  dry-run shows its submit filter accepts one, is tracked in #468.
+- **No Slurm input variable reaches `sbatch`.** `sbatch` also reads options from
+  the submitting shell's environment (`SBATCH_GRES`, `SBATCH_GPUS`, ...), which the
+  job then inherits for its own `salloc`/`srun`. Every `sbatch` on the Platform
+  (worker jobs, environment builds and `SubmitJob` scripts, with or without the
+  Execution Registry) first unsets each exported `SBATCH_*`, `SLURM_*`, `SALLOC_*`
+  and `SRUN_*` variable of the login shell, except `SLURM_CONF`, which selects the
+  login node's own Slurm configuration. The submission command first removes every
+  alias and the shell functions named as the commands it runs, and then runs each
+  of them, `sbatch` included, through `command`, which no alias or function of the
+  same name stands in for (in zsh, which expands aliases before running anything,
+  that is what holds). If that removal fails, the environment cannot be listed, a
+  variable is still set afterwards (a read-only one), or the final check does not
+  positively report that none is left (a failing tool is never read as an empty
+  result), nothing is submitted. GPU Platforms keep their environment. This is a guard against stray variables, not a boundary against
+  the account's own shell: its rc files (`.bashrc`, `.zshenv`, ...) run before
+  any Nest command and are outside Nest's trust boundary, since anyone who can
+  write them can request GPUs directly as that account.
+- **Slurm's refusal reaches the user, sanitized.** When `sbatch` itself refuses
+  the job (a partition QoS with `DenyOnLimit`, for example), the call fails with
+  `FAILED_PRECONDITION` (`slurm_submission_refused`) and Slurm's `error:` lines
+  only, with hosts, addresses, paths, user, account, QoS, partition and job IDs
+  removed. The Controller log keeps the full output. Nothing was submitted.
+
+Startup fails closed rather than ignore a setting that only applies to GPUs:
+`MEMORY_PER_GPU` and `MAX_GPUS` (also a partition's own), `GPU_TYPES` and
+`GPU_TYPES_FILE` (the GPU type inventory, which per-type caps and
+`partition="auto"` placement need, so neither is offered), `CPU_PARTITION`,
+`CPU_ONLY_ON_GPU_PARTITION`, and `ENV_BUILD_GPUS` above 0 are refused with a
+message naming each, and so is a Slurm profile (`SLURM_PROFILES`,
+`SLURM_PROFILES_FILE` or `nest.toml`) whose `exclusive_nodes` declares a node with
+GPUs, named by profile and field (`exclusive_nodes.<partition>.gpus`). Exclusive nodes with `gpus` 0 stay valid,
+and reserve and count CPUs and memory as on any Platform. The Platform is recorded as `gpu: none` (see
+[Platforms without GPUs](platforms#platforms-without-gpus)), and the Console
+and `nest platforms` mark it "CPU only".
+
+##### Enabling a CPU-only Platform
+
+Nest's checks keep GPU requests out of what it submits, but Slurm and the site's
+policy are the boundary: a trusted batch script can call `sbatch` or `srun`
+itself, as the Platform's account. Before a Platform with `gpu = "none"` is
+enabled for users, the operator's live check on that site must confirm all three:
+
+1. **The account cannot reach a GPU.** The Slurm account(s) and QoS the Platform
+   uses have no association with any GPU partition and cannot obtain GPU GRES
+   (`sacctmgr show assoc`, `scontrol show partition`).
+2. **The submission environment passes no Slurm input variables.** The login
+   shell of the Platform's SSH user sets no `SBATCH_*`, `SLURM_*` (other than
+   `SLURM_CONF`), `SALLOC_*` or `SRUN_*` variable. Nest unsets them before every
+   `sbatch` and refuses to submit if one cannot be unset, so this confirms that
+   nothing relies on them: in particular, a site that selects its cluster with
+   `SBATCH_CLUSTERS` or `SLURM_CLUSTERS` would submit to the login node's default
+   cluster instead.
+3. **The site rejects a GPU request from that account.** A dry run with that
+   account, such as `sbatch --test-only --account=<account> --partition=<partition>
+   --gpus=1 --wrap=true`, is rejected by the site. `--test-only` submits nothing.
+
+If any check fails, the Platform stays disabled, or is configured with
+`gpu = "available"` as a GPU-capable Platform.
+
+These checks, not Nest's, are the real `gpu = "none"` gate. The submission
+account is shared by every user of the Platform, so its rc files are outside
+Nest's trust boundary: whoever can write them can run `sbatch` with GPUs as that
+account, whatever Nest checks. Set the account's login shell to `/bin/sh` (dash,
+which reads no rc file for `ssh` commands unless `ENV` is set), or keep its rc
+files, and the directory they are in, unwritable by jobs and by the users who
+submit them.
 
 #### GPU type inventory
 

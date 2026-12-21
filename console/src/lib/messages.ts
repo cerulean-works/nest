@@ -163,3 +163,16 @@ export function when(iso: string | null | undefined): string {
 
 /** What the Console says about a Platform whose compute nodes have no network (#435). */
 export const COMPUTE_NETWORK_NOTICE = 'Compute nodes on this Platform have no internet access.';
+
+/** How the Console marks a Platform without GPUs (#460). */
+export const CPU_ONLY_LABEL = 'CPU only';
+
+/**
+ * A Platform's name with `CPU only` after it when the server reports it has no GPUs (`gpu`
+ * `none`); a Platform with GPUs, or a server that says nothing, keeps its plain name.
+ */
+export function platformName(platform: { display_name: string; gpu?: string | null }): string {
+	return platform.gpu === 'none'
+		? `${platform.display_name} · ${CPU_ONLY_LABEL}`
+		: platform.display_name;
+}

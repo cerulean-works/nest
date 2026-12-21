@@ -381,6 +381,24 @@ class ComputeNetworkUpgradeTests(PostgresTestCase):
         self.assertEqual(row, ("full",))
 
 
+class PlatformGpuUpgradeTests(PostgresTestCase):
+    def test_existing_platforms_have_gpus_after_0050(self):
+        """#460: no existing Platform changes when the column is added."""
+        url = self.database()
+        migrations = load_migrations()
+        labels = [m.label for m in migrations]
+        at = labels.index("0050_platform_gpu")
+        with connect(url) as conn:
+            upgrade(conn, migrations[:at])
+            conn.execute("SELECT set_config('nest.audit_operator', 'psql-ops', false)")
+            conn.execute("INSERT INTO hpc_platforms (slug, display_name) VALUES ('old', 'Old')")
+            self.assertEqual(
+                [m.label for m in upgrade(conn, migrations[: at + 1])], ["0050_platform_gpu"]
+            )
+            row = conn.execute("SELECT gpu FROM hpc_platforms WHERE slug = 'old'").fetchone()
+        self.assertEqual(row, ("available",))
+
+
 class RegistryTests(_Base):
     def test_same_operator_platforms_are_independent(self):
         nano4, f1 = self.nchc()
@@ -557,6 +575,30 @@ class EnvironmentSyncTests(_Base):
         self.assertEqual(len(self.audit("platform.changed")), count)
         self.store.sync_environment({"nano4": profile})
         self.assertEqual(self.get("nano4").compute_network, "full")
+
+    def test_gpu_follows_the_environment_and_defaults_to_available(self):
+        """#460: recorded with the Platform at every start, audited, `available` when unset."""
+        profile = self.profiles("ln01")["nano4"]
+        self.store.sync_environment({"nano4": profile})
+        self.assertEqual(self.get("nano4").gpu, "available")
+        self.assertFalse(self.get("nano4").cpu_only)
+        cpu_only = ProviderProfile("nano4", "A", profile.login_nodes, account="acct", gpu="none")
+        self.store.sync_environment({"nano4": cpu_only})
+        self.assertEqual(self.get("nano4").gpu, "none")
+        self.assertTrue(self.get("nano4").cpu_only)
+        count = len(self.audit("platform.changed"))
+        self.assertTrue(count)
+        self.store.sync_environment({"nano4": cpu_only})
+        self.assertEqual(len(self.audit("platform.changed")), count)
+        self.store.sync_environment({"nano4": profile})
+        self.assertEqual(self.get("nano4").gpu, "available")
+
+    def test_operator_platforms_have_gpus(self):
+        created = self.store.create_platform("lab", "Lab", **OPS)
+        self.assertEqual(created.gpu, "available")
+        self.conn.execute("SELECT set_config('nest.audit_operator', 'psql-ops', false)")
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.conn.execute("UPDATE hpc_platforms SET gpu = 'some' WHERE slug = 'lab'")
 
     def test_operator_platforms_are_full(self):
         created = self.store.create_platform("lab", "Lab", **OPS)
@@ -862,6 +904,8 @@ class PlatformsAPITests(_Base):
         # #435: what the Console and the SDK see; an existing Platform stays full.
         self.assertEqual(body["platforms"][0]["compute_network"], "full")
         self.assertEqual(one["compute_network"], "full")
+        # #460: whether it has GPUs; an existing Platform does.
+        self.assertEqual((body["platforms"][0]["gpu"], one["gpu"]), ("available", "available"))
 
     def test_unauthorized_discovery_over_http(self):
         carol = self.token(self.carol)

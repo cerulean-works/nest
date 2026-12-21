@@ -18,7 +18,7 @@
 		parseLimit,
 		typedOf
 	} from '#lib/limits.ts';
-	import { when } from '#lib/messages.ts';
+	import { platformName, when } from '#lib/messages.ts';
 	import type { AdminLimits, LimitName, Platform } from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
@@ -186,7 +186,11 @@
 					>
 				{/if}
 			{/snippet}
-			<Section title={platform.display_name} count={platform.slug} id={`ceilings-${platform.slug}`}>
+			<Section
+				title={platformName(platform)}
+				count={platform.slug}
+				id={`ceilings-${platform.slug}`}
+			>
 				<Table
 					label={`Ceilings on ${platform.display_name}`}
 					columns={columnsFor(view, platform, actionsCell)}

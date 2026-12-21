@@ -69,6 +69,9 @@ jobs:
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y postgresql-client-17
           echo "NEST_TEST_PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
+      # The Slurm submission command is tested under dash, bash and zsh login shells.
+      - name: Install zsh for the submission shell tests
+        run: sudo apt-get install -y zsh
       - name: Start a TLS-enabled PostgreSQL for the TLS verification tests
         run: |
           certs="$RUNNER_TEMP/postgres-tls"

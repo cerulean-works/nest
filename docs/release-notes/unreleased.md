@@ -12,6 +12,16 @@
   `release/v<version>`, for the release pull request into `main` (#420, #421).
   The `v0.1.0b1` notes name the old branch.
 
+## gRPC rate limits
+
+- **Configurable burst, and polite SDK polling (#462).**
+  `NEST_GRPC_RATE_BURST_PER_USER` and `NEST_GRPC_RATE_BURST_PER_PEER` (also
+  `grpc.rate_burst_per_user` / `_per_peer` in `nest.toml`) set the token bucket's
+  size; unset keeps `max(5, rate // 10)`, so nothing changes until an operator
+  sets one. A value outside 1 to the matching rate limit stops startup. The SDK
+  jitters its status polls and retries a `rate_limited` refusal with bounded
+  exponential backoff (honoring `retry-after`) instead of ending progress.
+
 ## Console
 
 - **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*
@@ -170,6 +180,57 @@
   `platform_disk_reports`.
 
 ## Platforms
+
+- **CPU-only Platforms (#460).** A new per-Platform setting,
+  `NEST_PLATFORM_<ID>_GPU=available|none` (`NEST_SLURM_GPU` in the single-Platform
+  form), defaults to `available`, so existing Platforms are unchanged. On `none`,
+  startup requires `PARTITION`, `ACCOUNT` and `MEMORY_PER_CPU` and refuses every
+  GPU-only setting (`MEMORY_PER_GPU`, `MAX_GPUS`, the GPU type inventory and so
+  `partition="auto"`, `CPU_PARTITION`, `CPU_ONLY_ON_GPU_PARTITION`, `ENV_BUILD_GPUS`
+  above 0). Worker jobs, distributed or not, carry no GPU directive at all: they
+  run a copy of `worker.sbatch` without its `#SBATCH` GPU default and get no GPU
+  flag. A call with `gpu` above 0 is refused with `FAILED_PRECONDITION`
+  (`platform_has_no_gpu`) before anything is registered or submitted, and GPU
+  limits and per-type caps are not evaluated there. A `SubmitJob` script whose
+  `#SBATCH` (or legacy `#SLURM`) directives ask for GPUs (`--gres=gpu:2`, `--gres gpu:1`, `--gpus*`,
+  `-G 1`, `--gres=tmp:1,gpu:1`, and GPU shares: `--gres=shard:1`,
+  `--gres=mps:50`, `--tres-per-task=gres/gpu=1`) is refused the same way before it is
+  registered, even with `gpu=0`. A script with `#PBS` or `#BSUB` lines, which
+  `sbatch` would translate, is refused (`unsupported_batch_directive`), and every
+  job there is submitted with `--ignore-pbs`. A script with `\r` (DOS line ends),
+  `\v`, `\f` or NUL is refused (`unsupported_batch_characters`), and so is one
+  whose `#SBATCH` lines leave a strict grammar (plain `-x`, `-x value`, `--name`,
+  `--name=value` or `--name value` tokens; no quotes, escapes, `$`, `` ` `` or `#`
+  comments; `unsupported_batch_directive`, naming the line), and so is any
+  directive option outside a closed allowlist matched exactly
+  (`-J`/`--job-name`, `-N`, `-n`, `--ntasks-per-node`, `-c`, `--mem`,
+  `--mem-per-cpu`, `-t`, `-o`, `-e`, `-a`, `-d`, `--open-mode`, `--mail-type`,
+  `--mail-user`, `--comment`, `--signal`, `--requeue`, `--no-requeue`, `-D`,
+  `--export`; `unsupported_batch_option`, naming the line and option): partition,
+  account, exclusivity, node selection, reservations and every other GRES and TRES
+  option, and an `--export` item naming an `SBATCH_*`, `SLURM_*`, `SALLOC_*` or
+  `SRUN_*` variable. The allowlist is widened only through an issue. These checks are a guard, not the security boundary: a trusted script's
+  own commands can still call `sbatch` or `srun`. The definitive Nest guard,
+  a command-line GPU override after a site dry-run, is tracked in #468. Any other script is submitted as
+  exactly the bytes checked. Every `sbatch` there first unsets the login shell's
+  `SBATCH_*`, `SLURM_*` (except `SLURM_CONF`), `SALLOC_*` and `SRUN_*` variables,
+  and runs every command of the submission, `sbatch` included, through `command`
+  after removing every alias and the functions named as them; nothing is submitted
+  if any step fails. The account's rc files are
+  outside Nest's trust boundary: set its login shell to `/bin/sh`, or keep them
+  unwritable by jobs. **Before enabling a GPU-less
+  Platform**, the operator's live check must confirm that its Slurm account(s) and
+  QoS reach no GPU partition or GPU GRES, that the submission environment passes
+  no such variables, and that a `--test-only` GPU request with that account is
+  rejected by the site; otherwise the Platform stays disabled or is marked
+  GPU-capable (see
+  [Enabling a CPU-only Platform](../source/configuration.md#enabling-a-cpu-only-platform)). A Slurm profile whose exclusive nodes declare GPUs refuses
+  startup. `memory=` above CPUs times
+  `MEMORY_PER_CPU` is refused (`shape_memory_per_cpu`), and a job `sbatch` refuses
+  fails with `slurm_submission_refused` and Slurm's sanitized reason. Database
+  migration `0050_platform_gpu` adds `hpc_platforms.gpu` (`available` for every
+  existing row); the Platforms API, `nest platforms` and the Console show "CPU
+  only". GPU Platforms submit exactly as before.
 
 - **Platforms whose compute nodes have no network (#435, Phase 1).** A new
   per-Platform setting, `NEST_PLATFORM_<ID>_COMPUTE_NETWORK=full|none`

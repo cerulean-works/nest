@@ -19,7 +19,7 @@
 	import { effectOf, policyLine } from '#lib/components/admin/provider.ts';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
-	import { day, title } from '#lib/messages.ts';
+	import { CPU_ONLY_LABEL, day, title } from '#lib/messages.ts';
 	import { supportLabel } from '#lib/projects.ts';
 	import type {
 		AccountLink,
@@ -261,7 +261,9 @@
 					<div class={BUTTON_ROW}>
 						<span class="min-w-0 flex-1"
 							><span class="font-medium">{p.display_name}</span>
-							<span class="text-muted-foreground">({p.slug})</span></span
+							<span class="text-muted-foreground">({p.slug})</span>
+							{#if p.gpu === 'none'}<span class="text-muted-foreground">· {CPU_ONLY_LABEL}</span
+								>{/if}</span
 						>
 						<Button
 							size="sm"

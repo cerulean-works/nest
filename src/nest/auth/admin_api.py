@@ -337,6 +337,7 @@ def platform_json(platform: Platform) -> dict[str, object]:
         "source": platform.source,
         "status": platform.status,
         "is_default": platform.is_default,
+        "gpu": platform.gpu,
     }
 
 

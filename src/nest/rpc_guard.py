@@ -40,7 +40,7 @@ import grpc
 from google.protobuf.message import DecodeError
 
 from ._logging import client_context, current_client, get_logger
-from .config import Network, RpcPolicy
+from .config import Network, RpcPolicy, default_grpc_burst
 from .errors import ERROR_KIND_METADATA
 
 logger = get_logger("nest.rpc_guard")
@@ -179,19 +179,21 @@ def client_address(
 
 class TokenBuckets:
     """
-    Per-key token buckets: `rate` calls per minute, with a burst of a tenth of a
-    minute's worth (at least 5). A rate of `0` allows everything.
+    Per-key token buckets: `rate` calls per minute, with a burst of `burst` calls,
+    by default a tenth of a minute's worth (at least 5). A rate of `0` allows
+    everything.
     """
 
     def __init__(
         self,
         rate: int,
         *,
+        burst: int | None = None,
         max_keys: int = MAX_TRACKED_KEYS,
         clock: Callable[[], float] = time.monotonic,
     ):
         self.rate = rate
-        self.capacity = float(max(5, rate // 10))
+        self.capacity = float(burst if burst is not None else default_grpc_burst(rate))
         self.per_second = rate / 60.0
         self.max_keys = max_keys
         self.clock = clock
@@ -242,8 +244,8 @@ class RpcGuard(grpc.ServerInterceptor):
 
     def __init__(self, policy: RpcPolicy, *, clock: Callable[[], float] = time.monotonic):
         self.policy = policy
-        self.peers = TokenBuckets(policy.peer_rate, clock=clock)
-        self.users = TokenBuckets(policy.user_rate, clock=clock)
+        self.peers = TokenBuckets(policy.peer_rate, burst=policy.peer_burst, clock=clock)
+        self.users = TokenBuckets(policy.user_rate, burst=policy.user_burst, clock=clock)
 
     def allow_user(self, context, user_id: object) -> None:
         """Applies the per-User rate limit after authentication; aborts when exceeded."""

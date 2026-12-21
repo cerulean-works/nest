@@ -15,7 +15,14 @@ from urllib.parse import quote, urlencode
 from uuid import UUID
 
 from .compute_network import DEFAULT_COMPUTE_NETWORK, NO_NETWORK
-from .config import PLATFORMS_API_PATH, PROJECTS_API_PATH, CLIAuthConfig, load_cli_auth_config
+from .config import (
+    DEFAULT_PLATFORM_GPU,
+    NO_PLATFORM_GPU,
+    PLATFORMS_API_PATH,
+    PROJECTS_API_PATH,
+    CLIAuthConfig,
+    load_cli_auth_config,
+)
 from .login import AuthClient, AuthError, ensure_session
 
 
@@ -40,6 +47,9 @@ class PlatformInfo:
         compute_network (`str`): `full` when its compute nodes reach the network,
             `none` when they have no internet access (see the *Run where compute
             nodes have no network* guide). An older server says nothing: `full`.
+        gpu (`str`): `available` when its nodes have GPUs, `none` for a CPU-only
+            Platform, where a call with `gpu` above 0 is refused. An older server says
+            nothing: `available`.
     """
 
     id: UUID
@@ -51,6 +61,12 @@ class PlatformInfo:
     transport_modes: tuple[str, ...]
     login_node_count: int
     compute_network: str = DEFAULT_COMPUTE_NETWORK
+    gpu: str = DEFAULT_PLATFORM_GPU
+
+    @property
+    def cpu_only(self) -> bool:
+        """Whether it has no GPUs."""
+        return self.gpu == NO_PLATFORM_GPU
 
     @property
     def offline(self) -> bool:
@@ -73,6 +89,7 @@ class PlatformInfo:
                 if payload.get("compute_network") == NO_NETWORK
                 else DEFAULT_COMPUTE_NETWORK
             ),
+            gpu=NO_PLATFORM_GPU if payload.get("gpu") == NO_PLATFORM_GPU else DEFAULT_PLATFORM_GPU,
         )
 
 

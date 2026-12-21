@@ -23,7 +23,9 @@ and never again once the call is running. A worker job that queued and finished
 between two polls is still named once ("Ran on Slurm (job N)"), and when the
 call ends with the function's exception or a result that cannot be loaded here
 (#320), one last poll first reports the phases the polls missed. Polls count against the Controller's
-rate limits, so any refusal (`RESOURCE_EXHAUSTED` included) ends them. A
+rate limits: each pause is jittered, a `rate_limited` refusal is retried a bounded
+number of times with exponential, jittered backoff ([`polling.Pacer`], #462), and any
+other refusal ends the polls. A
 Controller that sends no execution ID, or refuses `GetExecution`, gets no polls;
 the call itself is never affected by progress. The environment build shows only on a Controller whose
 `ExecutionStatus` carries `stage`; an older one reports "Preparing" until the job
@@ -65,6 +67,7 @@ from .errors import (
     check_executions_hint,
     is_unconfirmed,
 )
+from .polling import BACKOFF_BASE, MAX_RETRY_AFTER, Pacer, is_rate_limited, retry_after
 
 logger = get_logger("nest.progress")
 
@@ -306,6 +309,10 @@ class Progress:
         self._execution_id: str | None = None
         self._url: str | None = None
         self._poller: Callable[[], Any] | None = None
+        # Monotonic time before which no poll is sent: a `rate_limited` backoff.
+        self._not_before = 0.0
+        # Polls (the poller thread's or a catch-up) between dispatch and answer.
+        self._inflight = 0
         # Polling stopped before the call ran: the phase is only the last one seen.
         self._lost = False
 
@@ -420,27 +427,79 @@ class Progress:
                 self._enter(phase, text)
             return True
 
+    def _dispatch(self, *, catch_up: bool, take: bool = True) -> float | None:
+        """
+        The one atomic check both paths (the poller thread and `catch_up`) make
+        before a `GetExecution`: `None` when it may go out now, and with `take` the
+        in-flight mark is taken in the same step (the caller releases it after
+        handling the answer). Otherwise how long to hold off: `0` for good (the
+        call ended or polling was lost, or, for a catch-up, the job was already
+        seen), the rest of a `rate_limited` backoff, or a short wait while another
+        poll is in flight. Never held across the request.
+        """
+        with self._lock:
+            if self._started is None or self._stop.is_set() or self._lost:
+                return 0.0
+            if catch_up and _RANK[self._phase] >= _RANK["queued"]:
+                return 0.0
+            backoff = self._not_before - time.monotonic()
+            if backoff > 0:
+                return backoff
+            if self._inflight:
+                return FIRST_POLL
+            if take:
+                self._inflight += 1
+            return None
+
+    def _refused(self, exc: BaseException) -> float | None:
+        """
+        Records a `rate_limited` refusal of a poll (either path) before its in-flight
+        mark is released: no poll goes out until the pause ends. `None` when `exc` is
+        not one, or when the hint is beyond what is waited out, in which case polling
+        is lost.
+        """
+        if not is_rate_limited(exc):
+            return None
+        wait = retry_after(exc)
+        if wait > MAX_RETRY_AFTER:
+            self._lose()
+            return None
+        pause = max(wait, BACKOFF_BASE)
+        with self._lock:
+            self._not_before = max(self._not_before, time.monotonic() + pause)
+        return pause
+
     def catch_up(self) -> None:
         """
         The worker ran and returned (the function's exception, or a result that
         cannot be loaded here) before the polls saw its job: polls once more, in
         this process's poll slot, so how the environment became ready and the
         Slurm job are reported before how the call ended (#320). Nothing is polled
-        once the job was seen or after polling was refused, and an error leaves
+        once the job was seen, after polling was refused, or while the polls back
+        off from a `rate_limited` refusal, and an error leaves
         progress as it was.
         """
         if not self.enabled or self._poller is None:
             return
-        with self._lock:
-            if self._started is None or self._stop.is_set() or self._lost:
-                return
-            if _RANK[self._phase] >= _RANK["queued"]:
-                return
+        if self._dispatch(catch_up=True, take=False) is not None:
+            return
         # Called while the call's own error propagates: nothing here may replace it.
         try:
             if not self._turn(self._stop):
                 return
-            status = self._poller()
+            # The wait for the poll slot may have outlasted a poll that was refused
+            # (or started) meanwhile: decide again, taking the in-flight mark, at
+            # dispatch.
+            if self._dispatch(catch_up=True) is not None:
+                return
+            try:
+                status = self._poller()
+            except grpc.RpcError as exc:
+                self._refused(exc)  # before the mark is released
+                raise
+            finally:
+                with self._lock:
+                    self._inflight -= 1
             # The poller may still answer meanwhile: phases never move backwards and
             # each line is printed once, so the two cannot repeat or reorder one.
             if status.terminal:
@@ -570,31 +629,59 @@ class Progress:
     def _poll(self, poll: Callable[[], Any]) -> None:
         stop = self._stop
         interval = FIRST_POLL
-        while not stop.wait(interval) and self._turn(stop):
+        pacer = Pacer()
+        pause = pacer.jittered(interval)
+        while not stop.wait(pause) and self._turn(stop):
+            held = self._dispatch(catch_up=False)
+            if held is not None:
+                if held == 0.0:
+                    return
+                pause = held
+                continue
             try:
-                status = poll()
-            except grpc.RpcError as exc:
-                code = exc.code() if isinstance(exc, grpc.Call) else None
-                if code not in _RETRIED:
-                    logger.debug("Progress polling stopped status=%s", getattr(code, "name", code))
+                try:
+                    status = poll()
+                except grpc.RpcError as exc:
+                    code = exc.code() if isinstance(exc, grpc.Call) else None
+                    if is_rate_limited(exc):
+                        refused = pacer.after_refusal(exc)
+                        if refused is None:
+                            logger.debug("Progress polling stopped: still rate limited")
+                            self._lose()
+                            return
+                        pause = refused
+                        with self._lock:
+                            self._not_before = max(self._not_before, time.monotonic() + refused)
+                        continue
+                    if code not in _RETRIED:
+                        logger.debug(
+                            "Progress polling stopped status=%s", getattr(code, "name", code)
+                        )
+                        self._lose()
+                        return
+                    interval = min(interval * POLL_BACKOFF, MAX_POLL)
+                    pause = pacer.jittered(interval)
+                    continue
+                except Exception:
+                    # Progress is advisory: a closed channel or anything else ends it.
+                    logger.debug("Progress polling stopped", exc_info=True)
                     self._lose()
                     return
-                interval = min(interval * POLL_BACKOFF, MAX_POLL)
-                continue
-            except Exception:
-                # Progress is advisory: a closed channel or anything else ends it.
-                logger.debug("Progress polling stopped", exc_info=True)
-                self._lose()
-                return
-            if status.terminal:
-                self._ended(status)
-                return
-            changed = self.observe(status)
-            if status.state == "RUNNING":
-                # Nothing is reported after this until the call itself ends.
-                return
-            longest = BUILD_POLL if self._phase == "build" else MAX_POLL
-            interval = FIRST_POLL if changed else min(interval * POLL_BACKOFF, longest)
+                with self._lock:
+                    self._not_before = 0.0
+                if status.terminal:
+                    self._ended(status)
+                    return
+                changed = self.observe(status)
+                if status.state == "RUNNING":
+                    # Nothing is reported after this until the call itself ends.
+                    return
+                longest = BUILD_POLL if self._phase == "build" else MAX_POLL
+                interval = FIRST_POLL if changed else min(interval * POLL_BACKOFF, longest)
+                pause = pacer.after_poll(interval)
+            finally:
+                with self._lock:
+                    self._inflight -= 1
 
     def _ended(self, status: Any) -> None:
         """

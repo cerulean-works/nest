@@ -214,6 +214,8 @@ SETTINGS: tuple[FileKey, ...] = (
         ("max_metadata_bytes", "NEST_GRPC_MAX_METADATA_BYTES", "integer"),
         ("rate_limit_per_peer", "NEST_GRPC_RATE_LIMIT_PER_PEER", "integer"),
         ("rate_limit_per_user", "NEST_GRPC_RATE_LIMIT_PER_USER", "integer"),
+        ("rate_burst_per_peer", "NEST_GRPC_RATE_BURST_PER_PEER", "integer"),
+        ("rate_burst_per_user", "NEST_GRPC_RATE_BURST_PER_USER", "integer"),
         ("allowed_peers", "NEST_GRPC_ALLOWED_PEERS", "list"),
         ("trusted_proxies", "NEST_GRPC_TRUSTED_PROXIES", "list"),
     ),
