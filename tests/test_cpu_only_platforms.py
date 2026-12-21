@@ -34,6 +34,7 @@ from test_controller import controller_at_free_port
 from test_cpu_only_calls import _CpuBase
 
 import nest
+from nest import config_file
 from nest.admission import AdmissionRefusedError, SubmissionRequest
 from nest.authz import Principal
 from nest.backends.slurm import (
@@ -206,6 +207,25 @@ def test_the_legacy_settings_read_it_too():
         }
     ).platform
     assert profile is not None and profile.cpu_only and profile.shape.no_gpus
+
+
+def test_the_field_is_read_from_nest_toml_too(tmp_path):
+    # Not an env-only switch: `gpu` is a key of a `[[platforms]]` entry, read through
+    # the same profile path (and startup validation) as every other Platform field.
+    path = tmp_path / "nest.toml"
+    entry = (
+        '[[platforms]]\nid = "cpuonly"\nlogin_nodes = "login.example.edu"\n'
+        'account = "lab"\nworkdir = "/work/nest"\npartition = "compute"\ngpu = "none"\n'
+    )
+    base = {"NEST_EXECUTOR": "slurm", "NEST_DEFAULT_PLATFORM": "cpuonly"}
+    path.write_text(entry + 'memory_per_cpu = "2G"\n')
+    resolution = config_file.resolve({config_file.CONFIG_FILE_ENV: str(path), **base})
+    profile = load_controller_config(resolution.environ).platform
+    assert profile is not None and profile.gpu == "none" and profile.shape.no_gpus
+    path.write_text(entry + 'memory_per_gpu = "200G"\n')
+    resolution = config_file.resolve({config_file.CONFIG_FILE_ENV: str(path), **base})
+    with pytest.raises(ConfigError, match="MEMORY_PER_GPU"):
+        load_controller_config(resolution.environ)
 
 
 def test_startup_has_no_gpu_warnings_for_a_cpu_only_platform(caplog):
