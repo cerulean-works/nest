@@ -1256,8 +1256,12 @@ def test_polling_gives_up_after_bounded_rate_limit_refusals(fast_polls, monkeypa
     progress.close()
 
 
-def _watch_catch_up(progress):
-    """Sets `held` once a catch-up's dispatch check found a poll in flight; records slot takes."""
+def _watch_catch_up(progress, catching=None, gate=None):
+    """
+    Sets `held` once a catch-up's dispatch check found a poll in flight. Records only
+    the `catching` thread's slot takes (with the polls then in flight); any other
+    thread's slot acquisition waits for `gate`, so the test sets the interleaving.
+    """
     held, log = threading.Event(), []
     real_dispatch, real_turn = progress._dispatch, progress._turn
 
@@ -1268,8 +1272,11 @@ def _watch_catch_up(progress):
         return answer
 
     def turn(stop):
-        with progress._lock:
-            log.append(("slot", progress._inflight))
+        if threading.current_thread() is catching:
+            with progress._lock:
+                log.append(progress._inflight)
+        elif gate is not None:
+            gate.wait(5)
         return real_turn(stop)
 
     progress._dispatch = dispatch
@@ -1336,17 +1343,21 @@ def test_catch_up_polls_again_once_the_poll_in_flight_was_answered_too_early(fas
     progress.start()
     progress.accepted(EXECUTION_ID, poll=poll)
     assert entered.wait(5)
-    held, log = _watch_catch_up(progress)
+    # The background poller's next slot waits until the catch-up is done.
+    gate = threading.Event()
+    held, log = _watch_catch_up(progress, catching, gate)
     catching.start()
     assert held.wait(5)
     assert calls == [False]
     release.set()
     catching.join(5)
     assert not catching.is_alive()
-    assert calls.count(True) == 1  # the catch-up itself made the request that saw the end
+    # The poll in flight, then the catch-up's own request that saw the end.
+    assert calls == [False, True]
     assert not overlapped
-    # Its slot was taken after the poll in flight had ended, not reserved before.
-    assert log and all(inflight == 0 for _, inflight in log)
+    # Its one slot was taken after the poll in flight had ended, not reserved before.
+    assert log == [0]
+    gate.set()
     progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
     progress.close()
     assert lines(stream)[1:4] == [
