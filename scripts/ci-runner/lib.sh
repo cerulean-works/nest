@@ -134,10 +134,67 @@ runner_image() {
     printf '%s\n' "$image"
 }
 
+# bounded SECONDS COMMAND [ARG...]: COMMAND, in a process group of its own, killed
+# with every process in it after SECONDS. Returns its status, or 124 when it took too
+# long. Every Docker and pgrep call on a job's path goes through this, with
+# COMMAND_SECONDS (10): a hung check is a failed check.
+bounded() (
+    local limit=$1 pid watchdog status=0 fired=0
+    shift
+    # The shell's own job notices go nowhere; the command keeps its stderr.
+    exec 3>&2 2>/dev/null
+    set -m
+    "$@" 2>&3 3>&- &
+    pid=$!
+    { sleep "$limit"; kill -KILL -- "-$pid"; } >/dev/null 3>&- &
+    watchdog=$!
+    wait "$pid" || status=$?
+    kill -KILL -- "-$watchdog"
+    wait "$watchdog" || fired=$?
+    [ "$fired" != 0 ] || exit 124
+    exit "$status"
+)
+
+# retire_runner N REASON (root): takes runner N out of service when Docker no longer
+# answers for its container: marks it unusable, so it never registers again until an
+# operator removes the mark, and deletes its registration.
+retire_runner() {
+    local n=$1 id=
+    : >"$RUN_DIR/$n/unusable"
+    info "runner $n: $2; marked unusable until $RUN_DIR/$n/unusable is removed"
+    [ ! -f "$RUN_DIR/$n/runner-id" ] || id=$(cat "$RUN_DIR/$n/runner-id")
+    [[ $id =~ ^[0-9]+$ ]] || return 0
+    github_api DELETE "$(runners_api)/actions/runners/$id" >/dev/null 2>&1 \
+        || info "runner $n: GitHub did not delete runner $id (removed already, or the call failed)"
+}
+
+# destroy_container N (root): kills runner N's container. A Docker that doesn't
+# answer in time is asked once more, then the runner is retired. Returns 1 then.
+destroy_container() {
+    local n=$1 status
+    for _ in 1 2; do
+        status=0
+        bounded "${COMMAND_SECONDS:-10}" docker kill --signal KILL "$(container_name "$n")" \
+            >/dev/null 2>&1 || status=$?
+        [ "$status" = 124 ] || return 0
+    done
+    retire_runner "$n" "Docker did not kill its container"
+    return 1
+}
+
 # remove_container N (root): runner N's container, if any, with the Docker daemon
-# inside it and everything that daemon stored.
+# inside it and everything that daemon stored. As destroy_container, a Docker that
+# doesn't answer in time retires the runner, and this returns 1.
 remove_container() {
-    docker rm --force --volumes "$(container_name "$1")" >/dev/null 2>&1 || true
+    local status
+    for _ in 1 2; do
+        status=0
+        bounded "${COMMAND_SECONDS:-10}" docker rm --force --volumes "$(container_name "$1")" \
+            >/dev/null 2>&1 || status=$?
+        [ "$status" = 124 ] || return 0
+    done
+    retire_runner "$1" "Docker did not remove its container"
+    return 1
 }
 
 # prepare_runner N (root): what runner N's next container needs: no leftover
@@ -146,9 +203,11 @@ prepare_runner() {
     local n=$1 dir group name request response
     dir=$RUN_DIR/$n
     check_capacity
-    remove_container "$n"
     root_dir "$RUN_DIR" 0700
     root_dir "$dir" 0700
+    [ ! -e "$dir/unusable" ] \
+        || die "runner $n: marked unusable (see its journal); remove $dir/unusable to use it again"
+    remove_container "$n" || die "runner $n: Docker did not remove its last container"
     rm -f -- "$dir/env" "$dir/runner-id" "$dir/runner-name" "$dir/verdict" "$dir/accepted"
     # The job check's signal to root (run_runner): the one host file a container
     # gets to write. Root-owned, writable but not readable by others; nobody else on
@@ -225,19 +284,23 @@ find_worker() {
     local status=0
     worker=
     if ! [[ ${container_pid:-} =~ ^[1-9][0-9]*$ ]]; then
-        container_pid=$(docker container ls --all --quiet --filter "name=^$1\$") || return 2
+        container_pid=$(bounded "${COMMAND_SECONDS:-10}" \
+            docker container ls --all --quiet --filter "name=^$1\$") || return 2
         [ -n "$container_pid" ] || return 1
-        container_pid=$(docker inspect --format '{{.State.Pid}}' "$1") || return 2
+        container_pid=$(bounded "${COMMAND_SECONDS:-10}" \
+            docker inspect --format '{{.State.Pid}}' "$1") || return 2
         [[ $container_pid =~ ^[0-9]+$ ]] || return 2
         if [ "$container_pid" = 0 ]; then
             container_pid=
             return 1
         fi
     fi
-    # pgrep finds nothing, rather than failing, in a namespace that is gone.
+    # pgrep finds nothing, rather than failing, in a namespace that is gone. (A
+    # procfs link: the kernel answers it, nothing that can hang.)
     readlink "/proc/$container_pid/ns/pid" >/dev/null 2>&1 || return 2
     # With its diagnostics: only a clean no-match (1, with no output at all) is none.
-    worker=$(pgrep --ns "$container_pid" --nslist pid -x Runner.Worker 2>&1) || status=$?
+    worker=$(bounded "${COMMAND_SECONDS:-10}" \
+        pgrep --ns "$container_pid" --nslist pid -x Runner.Worker 2>&1) || status=$?
     [ "$status" -le 1 ] || return 2
     if [ "$status" = 1 ]; then
         [ -z "$worker" ] || return 2
@@ -446,7 +509,18 @@ run_runner() {
                 # which it gets JOB_END_SECONDS for, success or failure.
                 if [ -z "$ended" ] && [ $((SECONDS - asked)) -ge 1 ]; then
                     asked=$SECONDS
-                    find_worker "$name" || ended=$SECONDS
+                    status=0
+                    find_worker "$name" || status=$?
+                    # A namespace that is gone: the container's processes ended.
+                    if [ "$status" = 0 ]; then
+                        :
+                    elif [ "$status" = 1 ] \
+                        || ! readlink "/proc/$container_pid/ns/pid" >/dev/null 2>&1; then
+                        ended=$SECONDS
+                    else
+                        reason="cannot tell whether the job still runs"
+                        break
+                    fi
                 fi
                 [ -n "$ended" ] && [ $((SECONDS - ended)) -ge "${JOB_END_SECONDS:-10}" ] || continue
                 reason="the job ended" code=0
@@ -458,7 +532,7 @@ run_runner() {
         done
         info "runner $n: $reason; killing the container"
         # For the job's end, the orchestrator kills it, so it knows why.
-        [ "$code" = 0 ] || docker kill --signal KILL "$name" >/dev/null 2>&1 || true
+        [ "$code" = 0 ] || destroy_container "$n" || code=3
         exit "$code"
     ) &
     watcher=$!
@@ -469,6 +543,12 @@ run_runner() {
         # Without a PID, a stop signal interrupted the wait.
         [ -z "${finished:-}" ] || break
     done
+    # Docker kept the container of a job root killed: stop waiting on the client.
+    if [ "$finished" = "$watcher" ] && [ "$status" = 3 ]; then
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        return 1
+    fi
     if [ "$finished" = "$pid" ]; then
         kill "$watcher" 2>/dev/null || true
         wait "$watcher" 2>/dev/null || true
@@ -478,13 +558,21 @@ run_runner() {
     fi
     # The job ended and the runner did not leave in time.
     if [ "$status" = 0 ] && [ -z "$stopping" ]; then
-        docker kill --signal KILL "$name" >/dev/null 2>&1 || true
+        if ! destroy_container "$n"; then
+            kill -KILL "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            return 1
+        fi
         wait "$pid" 2>/dev/null || true
         return 0
     fi
     # The watcher ended first: it killed the container of a job it did not accept, or
     # its channel is lost, which kills it here too, unless the unit is stopping.
-    [ -n "$stopping" ] || docker kill --signal KILL "$name" >/dev/null 2>&1 || true
+    if [ -z "$stopping" ] && ! destroy_container "$n"; then
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        return 1
+    fi
     status=0
     wait "$pid" 2>/dev/null || status=$?
     if [ -n "$stopping" ]; then return "$status"; fi
@@ -497,7 +585,8 @@ run_runner() {
 stop_runner() {
     local n=$1 dir id=
     dir=$RUN_DIR/$n
-    remove_container "$n"
+    # A Docker that doesn't answer retires the runner, which deletes its registration.
+    remove_container "$n" || true
     rm -f -- "$dir/env" "$dir/verdict" "$dir/accepted"
     [ ! -f "$dir/runner-id" ] || id=$(cat "$dir/runner-id")
     rm -f -- "$dir/runner-id" "$dir/runner-name"

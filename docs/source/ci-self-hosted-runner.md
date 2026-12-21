@@ -581,6 +581,12 @@ their own. If a runner keeps failing to start, read its journal:
 - *GitHub's record of the job could not be read, or is ambiguous*: the API call
   failed (check the token and the host's egress to GitHub), or GitHub listed more
   than one job on the runner. Root never releases a job it can't read.
+- *marked unusable*: Docker didn't kill or remove the runner's container within
+  10 s, twice. Every Docker and `pgrep` call root makes for a job has that bound, and
+  a check that times out kills the job. The runner's registration is deleted and it
+  doesn't start again. Check `systemctl status docker sysbox`, make sure the
+  container is gone (`docker ps -a`), then remove `/run/nest-ci-runner/N/unusable`
+  and restart the unit.
 - *the job ended; killing the container*: normal. The job's worker ended and the
   runner didn't leave within 10 s.
 - *cannot tell whether the job started* or *cannot see the container's

@@ -514,12 +514,20 @@ HOST_GATE_STUBS = r"""
 docker() {
     printf '%s\n' "docker $1" >> "$LOG"
     case $1 in
-    run) setsid --wait bash "$WORK/container.sh" ;;
-    kill) pkill -KILL -s "$(cat "$WORK/session")" ;;
+    run) setsid --wait bash "$WORK/container.sh" >/dev/null 2>&1 ;;
+    # A hung Docker (STUB_KILL=hang, STUB_LS=hang, STUB_INSPECT=hang) never answers.
+    kill)
+        [ "${STUB_KILL:-}" != hang ] || exec sleep 600
+        pkill -KILL -s "$(cat "$WORK/session")"
+        ;;
     # For the real find_worker (REAL_FIND=yes): Docker lists the container, and
     # inspecting it fails or answers STUB_INSPECT.
-    container) echo 0123456789ab ;;
+    container)
+        [ "${STUB_LS:-}" != hang ] || exec sleep 600
+        echo 0123456789ab
+        ;;
     inspect)
+        [ "${STUB_INSPECT:-}" != hang ] || exec sleep 600
         [ "${STUB_INSPECT:-fail}" != fail ] || return 1
         # "self": a PID whose namespace exists, so root goes on to pgrep.
         if [ "$STUB_INSPECT" = self ]; then echo $$; else echo "$STUB_INSPECT"; fi
@@ -593,8 +601,10 @@ class HostGateTest(unittest.TestCase):
     container on anything else or at the bound. Nothing here waits on time to
     synchronise: each case runs until run_runner returns."""
 
-    # The step marker of the last run_job: what the simulated runner ran.
+    # The step marker of the last run_job: what the simulated runner ran; and
+    # whether it left the runner marked unusable.
     last_marker = ""
+    last_unusable = False
 
     def run_job(
         self,
@@ -607,6 +617,7 @@ class HostGateTest(unittest.TestCase):
         compare: str = "",
         inspect: str = "",
         pgrep: str = "",
+        hang: str = "",
     ) -> tuple[int, str, str, bool]:
         """Returns run_runner's status, the stubs' log, its output, and whether the
         registration file is gone."""
@@ -617,7 +628,12 @@ class HostGateTest(unittest.TestCase):
             real_find = (
                 f'eval "$(. {RUNNER_KIT / "lib.sh"}; declare -f find_worker)"\n' if inspect else ""
             )
-            if pgrep:
+            if pgrep == "hang":
+                real_find += "pgrep() { exec sleep 600; }\n"
+            elif pgrep == "hang-after-accept":
+                # The worker is there until the job runs; then pgrep never answers.
+                real_find += 'pgrep() { [ ! -e "$WORK/hang" ] || exec sleep 600; echo 4711; }\n'
+            elif pgrep:
                 # A faulty pgrep: STATUS, then what it writes to stdout and stderr.
                 code, stdout, stderr = pgrep.split("|")
                 real_find += (
@@ -629,7 +645,7 @@ class HostGateTest(unittest.TestCase):
                 f"CONF_DIR={tmp}/conf image_path={tmp}/conf/image RUN_DIR={tmp}/run\n"
                 f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID} CPUS_PER_RUNNER=1 "
                 "MEMORY_GB_PER_RUNNER=1 PIDS_PER_RUNNER=100 REGISTRY_MIRROR= ACCEPT_SECONDS=2 "
-                "JOB_END_SECONDS=1\n"
+                "JOB_END_SECONDS=1 COMMAND_SECONDS=1\n"
                 'status=0; run_runner 2 || status=$?; echo "status=$status"\n'
             )
             jobs = jobs or jobs_fixture()
@@ -648,6 +664,8 @@ class HostGateTest(unittest.TestCase):
                     "STUB_DELAY": delay,
                     "STUB_COMPARE": compare,
                     "STUB_INSPECT": inspect,
+                    "STUB_LS": "hang" if hang == "ls" else "",
+                    "STUB_KILL": "hang" if hang == "kill" else "",
                 },
                 capture_output=True,
                 text=True,
@@ -657,8 +675,13 @@ class HostGateTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             found = re.search(r"status=(\d+)", result.stdout)
             assert found is not None, result.stdout
+            # What a hung docker kill left running.
+            session = tmp / "session"
+            if session.exists():
+                subprocess.run(["pkill", "-KILL", "-s", session.read_text().strip()], check=False)
             marker = tmp / "marker"
             self.last_marker = marker.read_text() if marker.exists() else ""
+            self.last_unusable = (run / "unusable").exists()
             return (
                 int(found.group(1)),
                 (tmp / "log").read_text(),
@@ -791,6 +814,50 @@ class HostGateTest(unittest.TestCase):
                 self.assertNotIn("kill -STOP", log)
                 self.assertNotIn("kill -CONT", log)
                 self.assertNotIn("step", self.last_marker, out)
+
+    def test_a_hung_check_before_the_first_hold_kills_at_once(self) -> None:
+        # Docker's list or inspect, or pgrep, never answers (COMMAND_SECONDS=1). The
+        # runner would run a step after 3 s and end with status 0.
+        runner = 'sleep 3\necho step >> "$WORK/marker"\n'
+        for name, options in (
+            ("ls", {"inspect": "self", "hang": "ls"}),
+            ("inspect", {"inspect": "hang"}),
+            ("pgrep", {"inspect": "self", "pgrep": "hang"}),
+        ):
+            with self.subTest(name):
+                start = time.monotonic()
+                status, log, out, _ = self.run_job(runner, **options)
+                self.assertLess(time.monotonic() - start, 3, out)
+                self.assertNotEqual(status, 0, out)
+                self.assertIn("cannot tell whether the job started", out)
+                self.assertIn("docker kill", log)
+                self.assertNotIn("kill -", log)
+                self.assertEqual(self.last_marker, "", out)
+
+    def test_a_hung_check_after_the_accept_kills_the_job(self) -> None:
+        # Once the job runs, pgrep stops answering: root can't see the job end, so
+        # it destroys the container instead of waiting for ever.
+        status, log, out, _ = self.run_job(
+            RELEASED + ACCEPT + RESUMED + 'touch "$WORK/hang"\n' + HOLDS,
+            inspect="self",
+            pgrep="hang-after-accept",
+        )
+        self.assertNotEqual(status, 0, out)
+        self.assertIn("its steps start", out)
+        self.assertIn("cannot tell whether the job still runs", out)
+        self.assertIn("docker kill", log)
+
+    def test_a_hung_docker_kill_retires_the_runner(self) -> None:
+        # Root kills a fork's job, and docker kill never answers, twice: root stops
+        # waiting, marks the runner unusable and deletes its registration.
+        start = time.monotonic()
+        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, FORK_RUNS, hang="kill")
+        self.assertLess(time.monotonic() - start, 20, out)
+        self.assertNotEqual(status, 0, out)
+        self.assertEqual(log.count("docker kill"), 2, log)
+        self.assertIn("Docker did not kill its container; marked unusable", out)
+        self.assertTrue(self.last_unusable, out)
+        self.assertEqual(log.count("kill -CONT"), 0, log)
 
     def test_a_tag_named_like_a_branch_is_killed(self) -> None:
         # A push of a tag named dev: GitHub's run reads head_branch "dev", but its
@@ -1283,7 +1350,10 @@ class ContainerGateTest(unittest.TestCase):
 STUBS = r"""
 docker() {
     printf '%s\n' "docker $*" >> "$LOG"
-    case $1 in network) [ "${STUB_NETWORK:-yes}" = yes ] ;; esac
+    case $1 in
+    network) [ "${STUB_NETWORK:-yes}" = yes ] ;;
+    rm) [ "${STUB_RM:-}" != hang ] || exec sleep 600 ;;
+    esac
 }
 github_api() {
     printf '%s\n' "github_api $1 $2" >> "$LOG"
@@ -1590,6 +1660,33 @@ class HostSideTest(unittest.TestCase):
                     "github_api DELETE /orgs/cerulean-works/actions/runners/4242",
                 ],
             )
+
+    def test_a_hung_docker_rm_retires_the_runner(self) -> None:
+        # docker rm never answers: the unit's stop still ends, retires the runner
+        # (marked unusable, registration deleted), and the runner never registers
+        # again until an operator removes the mark.
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            run = tmp / "run" / "2"
+            run.mkdir(parents=True, mode=0o700)
+            (tmp / "run").chmod(0o700)
+            (run / "runner-id").write_text("4242\n")
+            start = time.monotonic()
+            result = self.run_lib(
+                tmp,
+                "COMMAND_SECONDS=1\nstop_runner 2\necho stopped\n"
+                's=0; (prepare_runner 2) || s=$?; echo "prepare=$s"\n',
+                STUB_RM="hang",
+            )
+            self.assertLess(time.monotonic() - start, 20, result.stderr)
+            self.assertIn("stopped", result.stdout, result.stderr)
+            self.assertIn("Docker did not remove its container; marked unusable", result.stdout)
+            self.assertTrue((run / "unusable").exists())
+            self.assertIn("github_api DELETE /orgs/cerulean-works/actions/runners/4242",
+                          (tmp / "log").read_text())  # fmt: skip
+            self.assertRegex(result.stdout, r"prepare=[1-9]")
+            self.assertIn("marked unusable", result.stderr)
+            self.assertNotIn("github_api POST", (tmp / "log").read_text())
 
     def test_the_unit_runs_root_owned_scripts_and_the_entrypoint_drops_root(self) -> None:
         unit = (RUNNER_KIT / "nest-ci-runner@.service").read_text()
