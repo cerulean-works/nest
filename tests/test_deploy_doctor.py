@@ -1089,6 +1089,20 @@ class PreflightTests(unittest.TestCase):
                 "env_file_syntax",
             ),
             "a multi-line quoted value": (images + "NEST_X='a\nb'\n", None, "env_file_syntax"),
+            # Review of #469 (lkw50197, 6447989130): Compose trims `= '` and reads
+            # a multi-line value that swallows the approved Controller line, keeping
+            # the stale digest before it.
+            "a stale digest hidden by a quote after whitespace": (
+                "".join(
+                    f"{k}='{v}'\n" for k, v in PINNED_IMAGES.items() if k != "NEST_CONTROLLER_IMAGE"
+                )
+                + f"NEST_CONTROLLER_IMAGE='{stale}'\n"
+                + "NEST_X= 'a\n"
+                + f"NEST_CONTROLLER_IMAGE='{PINNED_IMAGES['NEST_CONTROLLER_IMAGE']}'\n"
+                + "Y=b'\n",
+                None,
+                "env_file_syntax",
+            ),
         }
         for name, (file_images, shell_images, check) in ruled.items():
             with self.subTest(name):
@@ -1100,6 +1114,9 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(lines["image_revision"].startswith("PASS"), lines["image_revision"])
         self.assertTrue(lines["image_source"].startswith("PASS"), lines["image_source"])
         self.assertTrue(lines["env_file_syntax"].startswith("PASS"), lines["env_file_syntax"])
+        # Whitespace after `=` before a value on one line reads the same in both.
+        code, lines = preflight(main + "NEST_X= 'a b'\nNEST_Y= c\n")
+        self.assertEqual(code, 0, lines)
         # The same values in the shell as in the file are no conflict.
         code, lines = preflight(main, shell_images=PINNED_IMAGES)
         self.assertEqual(code, 0, lines)

@@ -2021,7 +2021,9 @@ def deploy_images(values: dict[str, str]) -> list[tuple[str, str]]:
     return [(name, values.get(name, "").strip()) for name, _profile in DEPLOY_IMAGES]
 
 
-ENV_FILE_LINE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^'\"].*|)")
+# Compose trims the value before it looks for a quote, so the unquoted form may
+# not begin with whitespace either: `KEY= 'a` opens a multi-line value.
+ENV_FILE_LINE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\s*(?:'[^']*'|\"[^\"]*\"|[^'\"\s].*|)")
 
 
 def env_file_syntax_check(env_file: str | None) -> Check | None:
