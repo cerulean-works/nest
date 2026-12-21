@@ -47,9 +47,17 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - name: No build key in any deploy Compose file
         run: uv run --frozen python scripts/deploy-images.py check
-      - name: The deploy file renders alone and with the development build override
+      - name: The effective configuration, every profile, builds nothing and pins every image
         run: |
-          NEST_TAILSCALE_AUTHKEY= docker compose -f compose.dokploy.yaml --profile '*' config --quiet
+          # As a deployment renders it: every NEST_*_IMAGE set to a digest reference.
+          digest="@sha256:$(printf '%064d' 0 | tr 0 a)"
+          NEST_TAILSCALE_AUTHKEY= \
+            NEST_CONTROLLER_IMAGE="$REGISTRY/nest-controller$digest" \
+            NEST_POSTGRES_TLS_IMAGE="$REGISTRY/nest-postgres-tls$digest" \
+            NEST_GRPC_GATEWAY_IMAGE="$REGISTRY/nest-grpc-gateway$digest" \
+            NEST_GRPC_CERTIFICATES_IMAGE="$REGISTRY/nest-grpc-certificates$digest" \
+            docker compose -f compose.dokploy.yaml --profile '*' config --format json |
+            uv run --frozen python scripts/deploy-images.py check-rendered --require-digests
           NEST_TAILSCALE_AUTHKEY= docker compose -f compose.dokploy.yaml -f compose.build.yaml \
             --profile '*' config --quiet
       - name: Build matrix
@@ -116,6 +124,7 @@ jobs:
         env:
           CONTEXT: ${{ matrix.context }}
           BUILD_ARGS: ${{ matrix.build_args }}
+          CHANNELS: ${{ matrix.channels }}
         run: |
           out="$RUNNER_TEMP/image"
           mapfile -t args < "$out/args"
@@ -127,6 +136,7 @@ jobs:
             --build-arg "NEST_BUILD_REVISION=$GITHUB_SHA" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "works.cerulean.nest.channel=$CHANNELS" \
             --provenance mode=max \
             --sbom true \
             --metadata-file "$out/build-metadata.json" \
@@ -152,6 +162,9 @@ jobs:
             docker run --rm --entrypoint sh "$IMAGE:ci" -c \
               'for f in gateway-entrypoint.sh publish-certificate.sh renew-certificate.sh envoy.yaml.template; do test -s /opt/nest-grpc/$f; done' ;;
           esac
+          # The labels `scripts/deploy-images.py resolve` binds a digest to.
+          test "$(docker image inspect "$IMAGE:ci" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
+          test "$(docker image inspect "$IMAGE:ci" --format '{{index .Config.Labels "works.cerulean.nest.channel"}}')" = "$CHANNELS"
           # Nothing secret is baked in: the configuration carries no credential-like
           # variable (the images hold only this public repository's files).
           if docker image inspect "$IMAGE:ci" --format '{{range .Config.Env}}{{println .}}{{end}}' |
@@ -327,15 +340,21 @@ jobs:
       contents: read
       packages: write
       attestations: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check the tagged commit is on main
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Check the tag is a release tag on main
         id: commit
         run: |
+          # Only vX.Y.Z[aN|bN|rcN] writes immutable tags to the packages; a stray v*
+          # ref (such as vtest) stops here.
+          uv run --frozen python scripts/deploy-images.py version-tag "$GITHUB_REF_NAME"
           commit=$(git rev-parse "$GITHUB_REF^{commit}")
           git fetch --no-tags origin main
           if ! git merge-base --is-ancestor "$commit" FETCH_HEAD; then
@@ -343,8 +362,6 @@ jobs:
             exit 1
           fi
           echo "sha=$commit" >> "$GITHUB_OUTPUT"
-
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
       - name: Install skopeo
         run: command -v skopeo || { sudo apt-get update && sudo apt-get install -y skopeo; }
@@ -361,10 +378,31 @@ jobs:
         run: |
           out="$RUNNER_TEMP/promote"
           mkdir -p "$out"
-          # A tag pushed by hand can arrive while main's run of the same commit is
-          # still building: wait for it (its build jobs time out after 30 minutes).
+          # The approval record is the `deploy-images` artifact of main's successful run
+          # for this commit, never a freshly resolved tag: the registry's release
+          # digests must equal it, and each must also be bound to the commit and the
+          # release channel (labels and provenance). A tag repointed at any other
+          # digest, even another attested build of the same commit, is refused. A tag
+          # pushed by hand can arrive while main's run is still building: wait for it
+          # (its build jobs time out after 30 minutes).
           deadline=$((SECONDS + 45 * 60))
-          until NEST_DIGESTS=$(uv run --frozen python scripts/deploy-images.py resolve release "$COMMIT" --verify 2>"$out/resolve.err"); do
+          record="$out/record/nest-images-release.env"
+          until [ -s "$record" ] && NEST_DIGESTS=$(uv run --frozen python scripts/deploy-images.py \
+            resolve release "$COMMIT" --verify --expect "$record" 2>"$out/resolve.err"); do
+            if [ ! -s "$record" ]; then
+              run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-images.yml/runs?head_sha=$COMMIT&event=push&branch=main&status=success&per_page=1" \
+                --jq '.workflow_runs[0].id // empty')
+              if [ -n "$run" ]; then
+                gh run download "$run" --repo "$GITHUB_REPOSITORY" --name deploy-images --dir "$out/record"
+                continue
+              fi
+              : > "$out/resolve.err"
+            fi
+            if grep -q ': refused$' "$out/resolve.err"; then
+              cat "$out/resolve.err"
+              echo "::error::A release tag names a digest that is not this commit's release image; nothing was promoted."
+              exit 1
+            fi
             if [ "$SECONDS" -ge "$deadline" ]; then
               cat "$out/resolve.err"
               echo "::error::main's run of $COMMIT has not published every release image. Wait for it, then re-run this job."

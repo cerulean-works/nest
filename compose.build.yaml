@@ -4,13 +4,20 @@
 #
 #   docker compose -f compose.dokploy.yaml -f compose.build.yaml up -d --build
 #
-# Each service keeps the image name compose.dokploy.yaml gives it (the NEST_*_IMAGE
-# variable, else a `:local` tag), so set those variables to tags, not digests:
-# Docker cannot tag a build with a digest. The build arguments are the ones CI builds
-# with (.github/workflows/deploy-images.yml); NEST_ENVOY_IMAGE, NEST_LEGO_IMAGE and
-# NEST_POSTGRES_IMAGE choose the bases here exactly as they do there.
+# Each service is built under its NEST_*_IMAGE variable, else a `:local` tag (the
+# deploy file's own default names no buildable image), so set those variables to
+# tags, not digests: Docker cannot tag a build with a digest. The build arguments
+# are the ones CI builds with (.github/workflows/deploy-images.yml);
+# NEST_ENVOY_IMAGE, NEST_LEGO_IMAGE and NEST_POSTGRES_IMAGE choose the bases here
+# exactly as they do there.
 services:
+  # Development builds use tags, which the deploy file's image guard refuses.
+  image-guard:
+    environment:
+      NEST_IMAGE_GUARD: development
+
   controller:
+    image: ${NEST_CONTROLLER_IMAGE:-nest-controller:local}
     build:
       context: .
       args:
@@ -20,6 +27,7 @@ services:
     pull_policy: build
 
   migrate:
+    image: ${NEST_CONTROLLER_IMAGE:-nest-controller:local}
     build:
       context: .
       args:
@@ -28,6 +36,7 @@ services:
     pull_policy: build
 
   postgres-tls:
+    image: ${NEST_POSTGRES_TLS_IMAGE:-nest-postgres-tls:local}
     build:
       context: ./deploy/postgres-tls
       args:
@@ -35,6 +44,7 @@ services:
     pull_policy: build
 
   grpc-gateway:
+    image: ${NEST_GRPC_GATEWAY_IMAGE:-nest-grpc-gateway:local}
     build:
       context: ./deploy/public-grpc
       args:
@@ -43,6 +53,7 @@ services:
 
   # The gateway's build: same base image, same scripts.
   grpc-certificate-publisher:
+    image: ${NEST_GRPC_GATEWAY_IMAGE:-nest-grpc-gateway:local}
     build:
       context: ./deploy/public-grpc
       args:
@@ -50,6 +61,7 @@ services:
     pull_policy: build
 
   grpc-certificates:
+    image: ${NEST_GRPC_CERTIFICATES_IMAGE:-nest-grpc-certificates:local}
     build:
       context: ./deploy/public-grpc
       args:

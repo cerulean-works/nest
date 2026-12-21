@@ -320,10 +320,12 @@ name avoids that outage. The rule stays a single host; what changes is where the
 address comes from.
 
 Following changes the public-ingress trust boundary (**Trust assumption**
-below). The Main and Release env examples follow by name and never pin an IP
-(#467); a deployment that still pins `NEST_GRPC_EDGE_PROXY` follows the name only
-once that pin is deleted from its environment, which needs the maintainers'
-sign-off on that boundary (see [Roll out to Main and Release](#roll-out-to-main-and-release)).
+below). The maintainers signed off on that change for Main and Release on #469,
+so following by name is the default in the Main and Release env examples, which
+never pin an IP (#467). The pin stays documented and supported as the rollback.
+A live deployment that still pins `NEST_GRPC_EDGE_PROXY` follows the name only
+once the operator deletes that pin from its environment (see
+[Roll out to Main and Release](#roll-out-to-main-and-release)).
 
 **How it works.** With `NEST_GRPC_EDGE_PROXY` unset (the opt-in):
 
@@ -400,9 +402,9 @@ check on the same TCP connection.
 
 **Trust assumption.** Following the name moves Envoy's origin protection from an
 IP pin to trust in a DNS name. That is a change to the public-ingress trust
-boundary. Before the rollout below, it needs the maintainers' explicit sign-off,
-recorded on the pull request or issue that tracks the rollout, plus the operator's
-approval for each deployment.
+boundary. The maintainers' sign-off for Main and Release is recorded on #469; any
+other deployment needs its own, and each rollout still needs the operator's
+approval for that deployment.
 
 - **What is trusted.** The gateway trusts the one container that Docker's DNS
   answers for the edge name, at an address on one of its own networks. In
@@ -439,13 +441,18 @@ approval for each deployment.
     starts the claimant before Traefik.
   - The same applies to anyone with Docker access on the host. Such a person can
     change the gateway itself anyway.
-- **The default.** Pinning `NEST_GRPC_EDGE_PROXY` removes the dependency on DNS,
+  - **Accepted residual risk (#469).** The maintainers accepted the first case
+    for Main and Release: a claimant that appears while Traefik is absent is
+    followed. The mitigation is to restrict Dokploy deploy rights on the
+    projects that share `dokploy-network` to the people trusted with the edge.
+    Where that cannot be guaranteed, pin instead.
+- **The rollback.** Pinning `NEST_GRPC_EDGE_PROXY` removes the dependency on DNS,
   at the cost of the outage when Traefik moves. It needs no sign-off and stays
   fully supported: it is the rollback for following by name and what the generic
   staging example sets. Keep it on any host where other deployers are not
   trusted with the edge.
 
-**Pinned, the default.** An explicit `NEST_GRPC_EDGE_PROXY` keeps its exact checks
+**Pinned, the rollback.** An explicit `NEST_GRPC_EDGE_PROXY` keeps its exact checks
 (an IPv4 /8 to /32 or IPv6 /32 to /128 CIDR, no default route) and is never
 re-resolved. The name is then used only by `gateway-runtime`, to find the
 container it compares the pinned peer with.
@@ -455,10 +462,10 @@ container it compares the pinned peer with.
 The change ships in the gateway's files and `compose.dokploy.yaml`. A deployment
 that keeps its pin behaves exactly as before, also after the new files are
 deployed. Following takes effect only when a deployment's pin is removed and its
-`grpc-gateway` container is recreated. That is a deploy: do it only with the
-maintainers' sign-off on the trust assumption above, recorded on the pull request
-or issue that tracks the rollout, and with the operator's approval for that
-deployment. Go one deployment at a time (Release,
+`grpc-gateway` container is recreated. That is a deploy: the maintainers'
+sign-off on the trust assumption above is recorded on #469, and each deployment
+still needs its operator's approval. Removing the pin from a live deployment is
+an operator action. Go one deployment at a time (Release,
 then Main), and leave Dokploy, Traefik and every other service as they are.
 
 1. Before: `python3 scripts/nest-deploy-doctor.py gateway-runtime --project <appName>`.
@@ -472,7 +479,10 @@ then Main), and leave Dokploy, Traefik and every other service as they are.
    `edge proxy <address>/32 (followed: dokploy-traefik, re-resolved every 10s)`,
    then `edge proxy dokploy-traefik is <address>/32; Envoy enforces it`.
    Connections open on the old gateway end with its container.
-4. After: every `gateway-runtime` line `PASS`, with
+4. After, **required**: `gateway-runtime` must pass `edge_proxy_runtime`. This
+   is a required post-deploy check for every Main and Release deploy, not only
+   this one: run it after each save of the Environment tab. Every
+   `gateway-runtime` line `PASS`, with
    `PASS edge_proxy_runtime: Envoy admits only <address>/32, which is dokploy-traefik on dokploy-network (following dokploy-traefik)`,
    `docker inspect --format '{{.State.Health.Status}}'` on the gateway `healthy`,
    and the no-credential checks of [Validate](#validate) from outside the Tailnet.

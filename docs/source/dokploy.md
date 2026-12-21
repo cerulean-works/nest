@@ -298,6 +298,8 @@ tailscale serve status --json
 # host: the migration finished, nothing is stuck, the network settings are consistent
 python3 scripts/nest-deploy-doctor.py migrate-status --project <appName>
 python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file .env
+# host, with public-grpc (required after every deploy): edge_proxy_runtime must pass
+python3 scripts/nest-deploy-doctor.py gateway-runtime --project <appName>
 # host, with local-db: the internal CA's modes, certificate lifetime and names
 python3 scripts/nest-deploy-doctor.py database-tls-runtime --project <appName>
 ```

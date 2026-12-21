@@ -6,8 +6,12 @@
 #      output shows a pull and no build, and the container runs the pinned digest;
 #   2. pushing other content over the same tag afterwards changes nothing: a forced
 #      redeploy, again with no local copy, pulls the pinned digest, not the tag;
-#   3. compose.dokploy.yaml alone builds nothing, and the development override
+#   3. an unset or empty image variable fails the deploy at its pull and starts
+#      nothing, even with a stale image under the old local default on the host;
+#   4. compose.dokploy.yaml alone builds nothing, and the development override
 #      compose.build.yaml still builds the image and starts the service.
+#   5. the image-guard service refuses an image named by tag before anything
+#      starts, and passes when every image is a digest.
 #
 # Uses the postgres-tls service (no network, no credentials) as the deployed
 # service; every published service is pinned the same way (scripts/deploy-images.py
@@ -108,7 +112,29 @@ docker exec "$container" test ! -e /tampered || fail "the redeploy runs the tamp
 echo "PASS: the tag now names $moved, but the redeploy still runs $pinned"
 "${compose[@]}" down --timeout 10 --volumes >/dev/null 2>&1
 
-# 3. Only the development override builds.
+# 3. Fail closed (review of #469): with a stale image under the old local default on
+# the host, an unset or empty NEST_POSTGRES_TLS_IMAGE fails the deploy at its pull
+# and creates nothing, rather than running that image.
+docker tag "$pinned" nest-postgres-tls:local
+cleanup_images+=(nest-postgres-tls:local)
+for value in unset empty; do
+    if [ "$value" = unset ]; then
+        printf "NEST_TAILSCALE_AUTHKEY=''\n" > "$fixture/.env"
+    else
+        printf "NEST_TAILSCALE_AUTHKEY=''\nNEST_POSTGRES_TLS_IMAGE=''\n" > "$fixture/.env"
+    fi
+    if "${compose[@]}" up -d --build --no-deps postgres-tls > "$fixture/unset.log" 2>&1; then
+        cat "$fixture/unset.log"
+        fail "a deploy with NEST_POSTGRES_TLS_IMAGE $value succeeded"
+    fi
+    grep -q 'nest-image-not-set.invalid' "$fixture/unset.log" \
+        || { cat "$fixture/unset.log"; fail "the $value failure does not name the missing image"; }
+    test -z "$("${compose[@]}" ps --all --quiet postgres-tls)" \
+        || fail "a deploy with NEST_POSTGRES_TLS_IMAGE $value created a container"
+done
+echo "PASS: an unset or empty image variable fails at the pull and runs nothing local"
+
+# 4. Only the development override builds.
 write_env nest-postgres-tls:smoke-local
 "${compose[@]}" build > "$fixture/build-deploy-file.log" 2>&1 \
     || { cat "$fixture/build-deploy-file.log"; fail "compose build of the deploy file failed"; }
@@ -120,3 +146,24 @@ fi
 docker image inspect nest-postgres-tls:smoke-local >/dev/null \
     || fail "the development override built no image"
 echo "PASS: only compose.build.yaml builds, and its build starts healthy"
+"${build[@]}" down --timeout 10 --volumes >/dev/null 2>&1
+
+# 5. The image guard (review of #469): with its dependencies, as a deploy starts it,
+# postgres-tls waits for image-guard, which refuses an image named by tag and starts
+# nothing; with every image a digest it passes and postgres-tls starts.
+printf "NEST_TAILSCALE_AUTHKEY=''\nNEST_CONTROLLER_IMAGE='%s'\nNEST_POSTGRES_TLS_IMAGE='%s'\n" \
+    "$pinned" "$tag" > "$fixture/.env"
+if "${compose[@]}" up -d --no-build postgres-tls > "$fixture/guard.log" 2>&1; then
+    cat "$fixture/guard.log"
+    fail "the image guard let a tag through"
+fi
+"${compose[@]}" logs image-guard 2>&1 | grep -q 'refusing to deploy.*NEST_POSTGRES_TLS_IMAGE=' \
+    || { cat "$fixture/guard.log"; "${compose[@]}" logs image-guard; fail "the guard did not name the tag"; }
+test -z "$("${compose[@]}" ps --all --quiet postgres-tls | xargs -r docker inspect --format '{{.State.StartedAt}}' | grep -v '^0001-')" \
+    || fail "postgres-tls started although the guard refused"
+"${compose[@]}" down --timeout 10 --volumes >/dev/null 2>&1
+write_env "$pinned"
+printf "NEST_CONTROLLER_IMAGE='%s'\n" "$pinned" >> "$fixture/.env"
+"${compose[@]}" up -d --no-build --wait --wait-timeout 120 postgres-tls > "$fixture/guard-pass.log" 2>&1 \
+    || { cat "$fixture/guard-pass.log"; "${compose[@]}" logs image-guard; fail "the guard refused digests"; }
+echo "PASS: the image guard refuses a tag before anything starts and passes digests"

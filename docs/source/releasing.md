@@ -254,7 +254,9 @@ order below follows from that.
      SHA**.
    - **Resolve the Release images** of the candidate, the `release-<candidate>`
      digests `main` published (`scripts/deploy-images.py resolve release
-     <candidate> --verify`, see [Deploy prebuilt images](deploy-images)), and
+     <candidate> --verify --expect nest-images-release.env`, with the record from
+     the candidate's `deploy-images` artifact; see
+     [Deploy prebuilt images](deploy-images)), and
      record them with the approval, next to the deployment's current
      `NEST_*_IMAGE` lines as the image rollback target. The tag later promotes
      exactly these digests. Saving them in Dokploy's Environment tab redeploys

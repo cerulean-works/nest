@@ -161,10 +161,15 @@ other's revision.
 - Set each application's `NEST_*_IMAGE` lines to digest references, as the
   templates show. Changing them is a deploy, and saving them in the Environment tab
   starts that deploy.
-- `preflight`'s `controller_image` passes for a digest reference. For a tag, it
-  fails while another deployment's `controller` or `migrate` container uses the
-  same tag (a warning if that deployment is stopped). `image_pinning` warns for
-  every image of an enabled profile that is not pinned by digest.
+- `preflight`'s `controller_image` passes for a digest reference and fails when
+  the variable is unset. For a tag, it fails while another deployment's
+  `controller` or `migrate` container uses the same tag (a warning if that
+  deployment is stopped). `image_pinning` fails for every image of an enabled
+  profile that is not pinned by digest (`--allow-unpinned-images` makes that a
+  warning on development stacks), and `image_revision` fails when the Controller
+  image was built from another tree than the checkout.
+- After each deploy, `gateway-runtime`'s `edge_proxy_runtime` must pass for an
+  application with `public-grpc`; it is a required post-deploy check.
 - `controller_revision` warns when the Controller and the deployment's last
   migration ran different images.
 - `tests/smoke_two_environments.sh` checks the tag case with development builds
@@ -495,7 +500,7 @@ cluster).
 | Resource | Isolated by | What must differ | Checked by |
 | --- | --- | --- | --- |
 | Containers, `tailnet`, `grpc-origin`, `acme` networks | Compose project (appName) | one Dokploy application each; never the default project `nest` twice | `preflight` `project_identity` |
-| Controller and migrate image (the revision), and the other prebuilt images | **not isolated by the project**: an image tag is shared by the whole Docker daemon; a digest is immutable | `NEST_*_IMAGE`: each application's own digest references, never a shared tag ([Deploy prebuilt, digest-pinned images](deploy-images)) | `preflight` `controller_image`, `controller_revision`, `image_pinning` |
+| Controller and migrate image (the revision), and the other prebuilt images | **not isolated by the project**: an image tag is shared by the whole Docker daemon; a digest is immutable | `NEST_*_IMAGE`: each application's own digest references, never a shared tag ([Deploy prebuilt, digest-pinned images](deploy-images)) | `preflight` `controller_image`, `controller_revision`, `image_pinning`, `image_revision` |
 | `grpc-origin` subnet and gateway address | settings | `NEST_GRPC_ORIGIN_SUBNET`, `NEST_GRPC_ORIGIN_IP_RANGE` (optional), `NEST_GRPC_GATEWAY_ADDRESS`, `NEST_GRPC_TRUSTED_PROXIES`, `NEST_GRPC_ALLOWED_PEERS` | `preflight` `origin_subnet_free` (names the other deployment) |
 | `controller-grpc-origin` (gateway upstream) | it exists only on the project's own `grpc-origin` | nothing; keep it | `gateway-runtime` `upstream_alias`, `upstream_dns` |
 | Gateway name on the edge network | **`NEST_GRPC_EDGE_ALIAS`** (default `nest-grpc-gateway`) | one unique alias per deployment | `preflight` and `gateway-runtime` `edge_alias`; the entrypoint refuses a Compose service name |

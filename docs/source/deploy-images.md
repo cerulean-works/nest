@@ -21,16 +21,28 @@ only pulls and recreates containers (#467).
 | `NEST_GRPC_CERTIFICATES_IMAGE` | `ghcr.io/cerulean-works/nest-grpc-certificates` | `grpc-certificates` (profile `public-grpc-acme`) | `deploy/public-grpc` on `goacme/lego:v4.25.2` |
 
 `postgres` and `tailscale` run their upstream images unchanged
-(`NEST_POSTGRES_IMAGE`, `NEST_TAILSCALE_IMAGE`). All images are `linux/amd64`.
-The list lives in `scripts/deploy-images.py`; the
-[`Deploy images` workflow](#how-ci-publishes-them) and the checks read it from
-there.
+(`NEST_POSTGRES_IMAGE`, `NEST_TAILSCALE_IMAGE`); their defaults in
+`compose.dokploy.yaml` are pinned by digest too, and an override must be a digest
+reference. All images are `linux/amd64`. The list lives in
+`scripts/deploy-images.py`; the [`Deploy images` workflow](#how-ci-publishes-them)
+and the checks read it from there.
 
-A variable you leave unset falls back to a `:local` tag, such as
-`nest-controller:local`. That tag exists only for
-[development builds](#build-locally) and is never published, so a deploy that
-needs the image fails at its pull instead of running something unreviewed. Set
-only the variables for the profiles you enable.
+**Unset fails closed.** A variable you leave unset (or empty) falls back to
+`nest-image-not-set.invalid/<image>@sha256:000…0`. The `.invalid` domain never
+resolves and no image has that digest, so nothing on the host can answer to it:
+not a stale `:local` build, not an image someone tagged by hand. Set only the
+variables for the profiles you enable.
+
+**The image guard.** `compose.dokploy.yaml` starts a one-shot `image-guard`
+service first, and every other service waits for it to exit successfully
+(`depends_on: condition: service_completed_successfully`). It runs on the pinned
+Tailscale image with no network, no capabilities and a read-only filesystem, and
+refuses the deploy before any other container starts if an image is not an
+`image@sha256:<64 hex>` reference: `NEST_CONTROLLER_IMAGE` and
+`NEST_TAILSCALE_IMAGE` always, the others when their profile is in
+`COMPOSE_PROFILES` (an image set for a disabled profile must still be a digest).
+Its log says which variable is wrong. Only `compose.build.yaml` switches it to
+development mode.
 
 ## How CI publishes them
 
@@ -66,7 +78,19 @@ pins the digest itself.
 ## Pin a deployment
 
 **Main** deploys the images of the merged `main` commit it runs: the `main` lines
-of that commit's `Deploy images` run.
+of that commit's `Deploy images` run. Compose cannot see which checkout Dokploy
+cloned, so nothing in the deploy file can tie the checkout to the images. Keep
+the two together by procedure:
+
+- **Turn Main's auto-deploy off.** A push to `main` would otherwise redeploy the
+  new checkout with the previous commit's images.
+- **One save per rollout.** After the commit's `Deploy images` run succeeds,
+  point the application at that commit and paste that run's `main` lines in a
+  single Environment save.
+- **Preflight first.** Before saving, run the doctor's `preflight` against that
+  checkout and the new lines. `image_revision` fails when the Controller image
+  was built from another tree than the checkout next to `--env-file`, so a
+  mismatch is caught before the deploy, and before `migrate` runs.
 
 **Release** deploys the digests approved at promotion: the `release` lines of the
 approved candidate commit, which the release tag then promotes unchanged as
@@ -83,9 +107,15 @@ python3 scripts/deploy-images.py resolve release <commit> --verify
 python3 scripts/deploy-images.py resolve release v<version> --verify
 ```
 
-It reads each tag's digest from the registry (`skopeo`, else `docker buildx
-imagetools`), checks its provenance with `gh attestation verify` when `--verify` is
-given, and prints the lines to paste:
+It reads each tag's digest from the registry with `skopeo` (required), and
+refuses (`…: refused`, exit 1) an image whose `org.opencontainers.image.revision`
+label is not that commit, or a Controller whose `works.cerulean.nest.channel`
+label is not that channel. With `--verify` it checks each digest's provenance
+with `gh attestation verify`, bound to this workflow on `refs/heads/main`, to the
+commit (`--source-digest`) and to GitHub-hosted runners. With `--expect FILE` it
+also refuses unless the digests equal a recorded `nest-images-<channel>.env`,
+such as the one in the commit's `deploy-images` artifact or the release's
+`deploy-images-v<version>` artifact. It prints the lines to paste:
 
 ```ini
 NEST_CONTROLLER_IMAGE=ghcr.io/cerulean-works/nest-controller@sha256:<digest>
@@ -96,9 +126,10 @@ NEST_GRPC_CERTIFICATES_IMAGE=ghcr.io/cerulean-works/nest-grpc-certificates@sha25
 
 The values must be digest references. A tag, even `main-<commit>`, names whatever
 the registry says at pull time; a digest names the content, and Docker refuses an
-image whose content does not match it. The deployment doctor's `preflight` warns
-(`image_pinning`) for every image of an enabled profile that is not pinned by
-digest.
+image whose content does not match it. The image guard refuses anything else at
+deploy time, and the deployment doctor's `preflight` fails (`image_pinning`)
+before it for every image of an enabled profile that is unset or not pinned by
+digest (a warning with `--allow-unpinned-images`, for development stacks only).
 
 **Saving Dokploy's Environment tab redeploys the application**, even with
 auto-deploy off. Pasting new lines and saving *is* the rollout: record the
@@ -106,10 +137,20 @@ previous lines first (they are the rollback), and save only when you would press
 Deploy. Each save then only pulls the pinned images and recreates the containers
 whose configuration changed; nothing is built.
 
-To roll back an image, paste the previous digests and save. This changes the
-images only: the schema a newer Controller migrated stays migrated, so a rollback
-across a migration needs the steps in [Releasing](releasing) and
-[Database](database).
+**Roll back the checkout and the digests together.** A rollback points the
+application back at the previous compose revision *and* pastes the previous
+lines in the same save; the images and the deploy file of one commit belong
+together, and `preflight` (`image_revision`) must pass for the pair before you
+save. The schema a newer Controller migrated stays migrated: check the schema
+compatibility first, and a rollback across a migration needs the backup and
+restore steps in [Releasing](releasing) and [Database](database).
+
+**After every deploy (required):** run `preflight` and, with the `public-grpc`
+profile, `gateway-runtime`, which must pass `edge_proxy_runtime` (the peer Envoy
+admits is Traefik's current address; see
+[Follow the edge proxy](public-grpc-gateway#follow-the-edge-proxy)). Main and
+Release follow the edge proxy by name by default; a pinned
+`NEST_GRPC_EDGE_PROXY` is the rollback.
 
 ## Registry access
 
@@ -156,14 +197,24 @@ from the checkout; they are not deploy files for a shared production host.
 
 - `scripts/deploy-images.py check` (in the `Deploy images` workflow and
   `tests/test_deploy_images.py`): no deploy Compose file has a `build:` key, a build
-  pull policy or an `extends:`, each published service reads its image from its
-  variable, and `compose.build.yaml` builds exactly those services.
+  pull policy, an `extends:` or an `include:` (or any unknown top-level key); each
+  published service reads its image from its variable with the fail-closed
+  default; `postgres` and `tailscale` default to digests; the `image-guard`
+  service exists, checks every image variable, and every service depends on it;
+  and `compose.build.yaml` builds exactly the published services.
+- `scripts/deploy-images.py check-rendered --require-digests` (in the workflow):
+  `docker compose config` of every profile, with sample digests, builds nothing
+  and names only digest references.
 - `tests/smoke_deploy_images.sh` (the `Deploy images` workflow's smoke job): on a host with no image cache, a deploy of
   `compose.dokploy.yaml` from a local registry only pulls; a tag pushed over with
-  other content after the deploy does not change what a redeploy runs; and the
-  development override still builds and starts the services.
+  other content after the deploy does not change what a redeploy runs; an unset or
+  empty variable fails at the pull and runs nothing, even with a stale `:local`
+  image on the host; the development override still builds and starts the
+  services; and the image guard refuses a tag before anything starts and passes
+  digests.
 
 Not checked here: a live deploy on Dokploy. Before switching an existing
 deployment, confirm on its host that the deploy log shows pulls and no build, that
-`docker inspect` of each container names the pinned digest, and that the
-deployment doctor's `preflight` passes.
+`image-guard` exited 0, that `docker inspect` of each container names the pinned
+digest, and that the deployment doctor's `preflight` and `gateway-runtime`
+(`edge_proxy_runtime`) pass.

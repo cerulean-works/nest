@@ -150,6 +150,7 @@ import datetime
 import importlib
 import ipaddress
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -179,7 +180,11 @@ DEFAULT_MIN_AGE = 300.0
 DEFAULT_SETTLE = 10.0
 
 DEFAULT_EDGE_ALIAS = "nest-grpc-gateway"
-DEFAULT_CONTROLLER_IMAGE = "nest-controller:local"
+# compose.dokploy.yaml's default for an unset or empty NEST_*_IMAGE: a registry under
+# `.invalid`, which never resolves, so such a deploy fails at its pull (#467).
+UNSET_IMAGE_REGISTRY = "nest-image-not-set.invalid"
+DEFAULT_CONTROLLER_IMAGE = f"{UNSET_IMAGE_REGISTRY}/nest-controller@sha256:{'0' * 64}"
+REVISION_LABEL = "org.opencontainers.image.revision"
 # The images compose.dokploy.yaml runs that CI builds and publishes (#467), with the
 # profile that runs each (None: always). A deployment pins each by digest.
 DEPLOY_IMAGES = (
@@ -187,6 +192,12 @@ DEPLOY_IMAGES = (
     ("NEST_POSTGRES_TLS_IMAGE", "local-db"),
     ("NEST_GRPC_GATEWAY_IMAGE", "public-grpc"),
     ("NEST_GRPC_CERTIFICATES_IMAGE", "public-grpc-acme"),
+)
+# Upstream images compose.dokploy.yaml runs unchanged, with defaults pinned by digest
+# in the file: unset is fine, but a value set for them must be a digest reference.
+UPSTREAM_IMAGES = (
+    ("NEST_TAILSCALE_IMAGE", None),
+    ("NEST_POSTGRES_IMAGE", "local-db"),
 )
 DIGEST_REFERENCE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 DEFAULT_PUBLIC_HOST = "grpc.nest.cerulean.works"
@@ -257,6 +268,8 @@ SETTINGS = (
     "NEST_POSTGRES_TLS_IMAGE",
     "NEST_GRPC_GATEWAY_IMAGE",
     "NEST_GRPC_CERTIFICATES_IMAGE",
+    "NEST_TAILSCALE_IMAGE",
+    "NEST_POSTGRES_IMAGE",
     "NEST_PUBLIC_PILOT",
     # HPC targets, compared with other deployments on this host and never printed.
     *HPC_SETTINGS,
@@ -1920,30 +1933,144 @@ def normalize_image(reference: str) -> str:
     return f"{registry}/{path}" + (f":{tag}" if tag else "") + (f"@{digest}" if at else "")
 
 
-def image_pinning_check(values: dict[str, str], profiles: set[str]) -> Check:
+def image_pinning_check(
+    values: dict[str, str], profiles: set[str], allow_unpinned: bool = False
+) -> Check:
     """Every prebuilt image the deployment runs is pinned by digest (#467). A tag,
-    even a commit tag, can be moved in the registry, which would change what the
-    next pull runs without any change to the deployment; a digest cannot. The local
-    defaults (`nest-controller:local` and the like) exist only for compose.build.yaml
-    and are never published, so a deploy without the variable fails at its pull.
-    A warning, not a failure: a development host legitimately builds tags."""
+    even a commit tag, can be moved in the registry, and a tag the host already has
+    (such as a former local build) is run without a pull, so either would change what
+    runs without any change to the deployment; a digest cannot. An unset variable
+    fails at the pull (the deploy file's default names an `.invalid` registry), and
+    is reported here first. FAIL, unless `--allow-unpinned-images` (a development
+    host that builds tags with compose.build.yaml) makes it a WARN."""
     loose = []
     for name, profile in DEPLOY_IMAGES:
         if profile is not None and profile not in profiles:
             continue
         value = values.get(name, "").strip()
-        if not DIGEST_REFERENCE.fullmatch(value):
-            loose.append(f"{name}={value}" if value else f"{name} (unset)")
+        if not value or value.split("/", 1)[0] == UNSET_IMAGE_REGISTRY:
+            loose.append(f"{name} (unset: the deploy fails at its pull)")
+        elif not DIGEST_REFERENCE.fullmatch(value):
+            loose.append(f"{name}={value}")
+    for name, profile in UPSTREAM_IMAGES:
+        value = values.get(name, "").strip()
+        if (
+            (profile is None or profile in profiles)
+            and value
+            and not DIGEST_REFERENCE.fullmatch(value)
+        ):
+            loose.append(f"{name}={value}")
     if loose:
         return Check(
             "image_pinning",
-            "WARN",
+            "WARN" if allow_unpinned else "FAIL",
             "not pinned by digest: "
             + ", ".join(loose)
             + ". Deploy the image@sha256 references CI recorded for this channel "
             "(docs/source/deploy-images.md); never build on the deployment host",
         )
     return Check("image_pinning", "PASS", "every prebuilt image is pinned by digest")
+
+
+def git_output(checkout: str, *args: str) -> str | None:
+    try:
+        done = subprocess.run(
+            ["git", "-C", checkout, *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def image_labels(docker: Docker, reference: str) -> dict[str, str] | None:
+    """The labels of an image: from the host's copy, else read from the registry
+    with `docker buildx imagetools` (linux/amd64). None when neither can read it."""
+    result = docker.run(
+        ["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", reference]
+    )
+    if result.returncode == 0:
+        try:
+            return json.loads(result.stdout or "null") or {}
+        except ValueError:
+            return None
+    result = docker.run(
+        ["docker", "buildx", "imagetools", "inspect", reference, "--format", "{{json .Image}}"]
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        image = json.loads(result.stdout or "null") or {}
+    except ValueError:
+        return None
+    if "config" not in image:
+        image = image.get("linux/amd64") or {}
+    return (image.get("config") or {}).get("Labels") or {}
+
+
+def image_revision_check(values: dict[str, str], docker: Docker, env_file: str | None) -> Check:
+    """The Controller image is the checkout's revision (#467 review). Dokploy runs
+    the checkout's compose.dokploy.yaml with the image digests saved in the
+    Environment tab; a deploy of a new commit before its digests are pasted (or the
+    reverse) pairs a service definition with another commit's image. Compares the
+    image's revision label with the checkout next to `--env-file`: the same commit,
+    or the same tree (Release deploys a `release` merge of the candidate)."""
+    image = values.get("NEST_CONTROLLER_IMAGE", "").strip()
+    if not DIGEST_REFERENCE.fullmatch(image) or image.startswith(UNSET_IMAGE_REGISTRY + "/"):
+        return Check("image_revision", "SKIP", "NEST_CONTROLLER_IMAGE is not pinned by digest")
+    if not env_file:
+        return Check("image_revision", "SKIP", "no --env-file, so no checkout to compare with")
+    checkout = os.path.dirname(os.path.abspath(env_file))
+    head = git_output(checkout, "rev-parse", "HEAD")
+    if head is None:
+        return Check(
+            "image_revision",
+            "WARN",
+            "the directory of --env-file is not a Git checkout; not compared",
+        )
+    found = image_labels(docker, image)
+    if found is None:
+        return Check(
+            "image_revision",
+            "WARN",
+            "could not read the image's labels (not on this host, and the registry was not "
+            "readable); compare with `scripts/deploy-images.py resolve` before deploying",
+        )
+    built = found.get(REVISION_LABEL, "")
+    if built == head:
+        return Check(
+            "image_revision", "PASS", f"the Controller image is the checkout's commit {head[:12]}"
+        )
+    if not re.fullmatch(r"[0-9a-f]{40}", built):
+        return Check(
+            "image_revision",
+            "FAIL",
+            f"the Controller image has no revision label ({REVISION_LABEL})",
+        )
+    tree = git_output(checkout, "rev-parse", f"{built}^{{tree}}")
+    if tree is None:
+        return Check(
+            "image_revision",
+            "WARN",
+            f"the Controller image was built from {built[:12]}, which this checkout "
+            f"({head[:12]}) does not have; check that they are one revision",
+        )
+    if tree == git_output(checkout, "rev-parse", "HEAD^{tree}"):
+        return Check(
+            "image_revision",
+            "PASS",
+            f"the Controller image's commit {built[:12]} has the checkout's tree ({head[:12]})",
+        )
+    return Check(
+        "image_revision",
+        "FAIL",
+        f"the Controller image was built from {built[:12]}, but the checkout is {head[:12]} "
+        "with another tree: deploy the digests CI recorded for the checkout's commit "
+        "(docs/source/deploy-images.md)",
+    )
 
 
 def controller_image_checks(values, project, docker, others, verdict, projects) -> list[Check]:
@@ -1956,8 +2083,17 @@ def controller_image_checks(values, project, docker, others, verdict, projects) 
     #119). Also reports when this deployment's Controller and its last migration ran
     different images."""
     checks = []
-    image = values.get("NEST_CONTROLLER_IMAGE", DEFAULT_CONTROLLER_IMAGE)
-    if DIGEST_REFERENCE.fullmatch(image.strip()):
+    image = values.get("NEST_CONTROLLER_IMAGE", "").strip() or DEFAULT_CONTROLLER_IMAGE
+    if image.split("/", 1)[0] == UNSET_IMAGE_REGISTRY:
+        checks.append(
+            Check(
+                "controller_image",
+                "FAIL",
+                "NEST_CONTROLLER_IMAGE is unset: the deploy fails at its pull. Set it to the "
+                "digest reference CI recorded (docs/source/deploy-images.md)",
+            )
+        )
+    elif DIGEST_REFERENCE.fullmatch(image):
         checks.append(
             Check(
                 "controller_image",
@@ -2541,7 +2677,8 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
         )
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
     checks.append(database_tls_check(values, profiles))
-    checks.append(image_pinning_check(values, profiles))
+    checks.append(image_pinning_check(values, profiles, args.allow_unpinned_images))
+    checks.append(image_revision_check(values, docker, args.env_file))
     stale = stale_internal_ca_check(values, profiles, args.project, docker)
     if stale is not None:
         checks.append(stale)
@@ -3755,6 +3892,11 @@ def parser() -> argparse.ArgumentParser:
         "--traefik-dynamic-dir",
         default=DEFAULT_TRAEFIK_DYNAMIC_DIR,
         help="Traefik's file-provider directory, read for route collisions",
+    )
+    check.add_argument(
+        "--allow-unpinned-images",
+        action="store_true",
+        help="report an image not pinned by digest as WARN, not FAIL (development builds only)",
     )
     check.add_argument(
         "--retire-route",

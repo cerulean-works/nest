@@ -19,10 +19,18 @@ Subcommands:
                      For an operator, off the deployment host: resolves each image's
                      tag (`<channel>-<commit>`, or a release `v<version>`) to its
                      digest and prints the NEST_*_IMAGE lines to paste into the
-                     deployment's environment. --verify also checks each digest's
-                     build provenance with `gh attestation verify` (main branch,
-                     this workflow). Needs `docker buildx` (or skopeo) and registry
-                     read access; prints no credential.
+                     deployment's environment. Each image's revision label must be
+                     the commit (a vX tag's commit, from GitHub) and the Controller's
+                     channel label the channel. --verify also checks each digest's
+                     provenance with `gh attestation verify`: this workflow, on
+                     main, from that commit, on a GitHub-hosted runner. Needs
+                     skopeo and registry read access; prints no credential.
+                     --expect FILE also requires the digests to equal a recorded
+                     nest-images-<channel>.env (the approval record).
+  check-rendered [--require-digests]
+                     Checks `docker compose config --format json` (stdin): no service
+                     builds; with --require-digests every image is a digest reference.
+  version-tag NAME   Exits 0 only for a release tag name, vX.Y.Z[aN|bN|rcN].
 
 See docs/source/deploy-images.md.
 """
@@ -72,7 +80,28 @@ IMAGES = {
         "NEST_LEGO_IMAGE",
     ),
 }
+# The deploy file's default for an unset or empty NEST_*_IMAGE: a registry under
+# `.invalid` (RFC 6761), which never resolves, with a digest no image has. No local
+# image can carry that reference, so such a deploy fails at its pull (#467 review).
+UNSET_REGISTRY = "nest-image-not-set.invalid"
+UNSET_DIGEST = "sha256:" + "0" * 64
+# Labels CI sets on every image, checked by `resolve` against the commit and channel
+# asked for, so a tag repointed at another commit's or channel's digest is refused.
+REVISION_LABEL = "org.opencontainers.image.revision"
+CHANNEL_LABEL = "works.cerulean.nest.channel"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+DIGEST_REFERENCE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
+# The upstream images the deploy file runs unchanged (and the guard's image): their
+# defaults are pinned by digest in the file, and a value set for them must be one.
+UPSTREAM_IMAGES = {
+    "postgres": "NEST_POSTGRES_IMAGE",
+    "tailscale": "NEST_TAILSCALE_IMAGE",
+    "image-guard": "NEST_TAILSCALE_IMAGE",
+}
+GUARD = "image-guard"
+# Top-level keys a deploy file may use; `include` (or anything else) could load
+# services that build, so it is refused (review of #469).
+TOP_LEVEL = {"name", "services", "networks", "volumes", "secrets", "configs"}
 COMMIT = re.compile(r"[0-9a-f]{40}")
 VERSION_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?")
 
@@ -99,8 +128,19 @@ def check(files: list[Path]) -> list[str]:
     service_image = {
         service: variable for variable, _, services, _ in IMAGES.values() for service in services
     }
+    service_repository = {
+        service: repository
+        for repository, (_, _, services, _) in IMAGES.items()
+        for service in services
+    }
     for path in files:
-        services = (load_yaml(path).get("services")) or {}
+        document = load_yaml(path)
+        for key in document:
+            if key not in TOP_LEVEL and not str(key).startswith("x-"):
+                problems.append(f"{path.name}: top-level {key}: is not allowed in a deploy file")
+        services = document.get("services") or {}
+        if GUARD not in services:
+            problems.append(f"{path.name}: no {GUARD} service")
         for name, service in services.items():
             service = service or {}
             where = f"{path.name}: service {name}"
@@ -113,16 +153,71 @@ def check(files: list[Path]) -> list[str]:
             image = str(service.get("image", ""))
             if not image:
                 problems.append(f"{where} has no image:")
+            if name != GUARD:
+                needs = (service.get("depends_on") or {}).get(GUARD) or {}
+                if needs.get("condition") != "service_completed_successfully":
+                    problems.append(
+                        f"{where} must depend on {GUARD} (service_completed_successfully)"
+                    )
+            upstream = UPSTREAM_IMAGES.get(name)
+            if upstream:
+                match = re.fullmatch(r"\$\{" + upstream + r":-([^}]+)\}", image)
+                if not match or not DIGEST_REFERENCE.fullmatch(match.group(1)):
+                    problems.append(
+                        f"{where}: image must be ${{{upstream}:-<image>@sha256:<digest>}}, "
+                        f"got {image!r}"
+                    )
             variable = service_image.get(name)
-            if variable and not image.startswith("${" + variable + ":-"):
-                problems.append(f"{where}: image must be ${{{variable}:-...}}, got {image!r}")
-    built = set(load_yaml(ROOT / BUILD_OVERRIDE).get("services") or {})
-    if built != set(service_image):
+            if variable and image != unset_default(service_repository[name]):
+                problems.append(
+                    f"{where}: image must be {unset_default(service_repository[name])}, so an "
+                    f"unset {variable} fails closed; got {image!r}"
+                )
+    if GUARD in services:
+        script = " ".join(services[GUARD].get("entrypoint") or [])
+        environment = services[GUARD].get("environment") or {}
+        for variable in sorted({v for v, *_ in IMAGES.values()} | set(UPSTREAM_IMAGES.values())):
+            if f"check {variable} " not in script or variable not in environment:
+                problems.append(f"{path.name}: {GUARD} does not check {variable}")
+    built = {
+        name: service
+        for name, service in (load_yaml(ROOT / BUILD_OVERRIDE).get("services") or {}).items()
+        if name != GUARD
+    }
+    if set(built) != set(service_image):
         problems.append(
             f"{BUILD_OVERRIDE} builds {sorted(built)}, but the published services are "
             f"{sorted(service_image)}"
         )
+    for name, service in built.items():
+        if name in service_image:
+            local = f"${{{service_image[name]}:-{service_repository[name]}:local}}"
+            if (service or {}).get("image") != local:
+                problems.append(f"{BUILD_OVERRIDE}: service {name} must build image {local}")
     return problems
+
+
+def check_rendered(rendered: dict, require_digests: bool) -> list[str]:
+    """The effective configuration (`docker compose config --format json`, every
+    profile) builds nothing; with `require_digests` every image is a digest
+    reference, as a deployment's environment must make it."""
+    problems = []
+    for name, service in (rendered.get("services") or {}).items():
+        if "build" in service or service.get("pull_policy") == "build":
+            problems.append(f"rendered service {name} builds")
+        image = str(service.get("image", ""))
+        if require_digests and not DIGEST_REFERENCE.fullmatch(image):
+            problems.append(f"rendered service {name}: image {image!r} is not a digest reference")
+        if image.split("/", 1)[0] == UNSET_REGISTRY and require_digests:
+            problems.append(f"rendered service {name}: its image variable is unset")
+    return problems
+
+
+def unset_default(repository: str) -> str:
+    """The `image:` a deploy file gives a published service, such as
+    `${NEST_CONTROLLER_IMAGE:-nest-image-not-set.invalid/nest-controller@sha256:0...}`."""
+    variable = IMAGES[repository][0]
+    return f"${{{variable}:-{UNSET_REGISTRY}/{repository}@{UNSET_DIGEST}}}"
 
 
 def matrix() -> dict:
@@ -189,45 +284,85 @@ def tag_for(channel: str, ref: str) -> str:
     )
 
 
+def skopeo(argv: list[str], run, *, text: bool = False):
+    if not shutil.which("skopeo"):
+        raise SystemExit("resolve needs skopeo (it reads digests and labels from the registry)")
+    return run(["skopeo", *argv], capture_output=True, check=True, text=text).stdout
+
+
 def remote_digest(reference: str, run=subprocess.run) -> str:
     """The digest a tag resolves to, read from the registry, never from a local
     image: the manifest's own sha256, as `docker pull ...@digest` checks it."""
-    if shutil.which("skopeo"):
-        raw = run(
-            ["skopeo", "inspect", "--raw", f"docker://{reference}"],
-            capture_output=True,
-            check=True,
-        ).stdout
-        return "sha256:" + hashlib.sha256(raw).hexdigest()
+    raw = skopeo(["inspect", "--raw", f"docker://{reference}"], run)
+    if isinstance(raw, str):
+        raw = raw.encode()
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def labels(reference: str, run=subprocess.run) -> dict[str, str]:
+    """The linux/amd64 image configuration's labels of a digest reference."""
+    out = skopeo(
+        ["inspect", "--override-os", "linux", "--override-arch", "amd64", f"docker://{reference}"],
+        run,
+        text=True,
+    )
+    return json.loads(out).get("Labels") or {}
+
+
+def tag_commit(tag: str, run=subprocess.run) -> str:
+    """The commit a release tag names, from GitHub (annotated tags peeled)."""
     out = run(
-        ["docker", "buildx", "imagetools", "inspect", reference, "--format", "{{json .Manifest}}"],
+        ["gh", "api", f"repos/{REPOSITORY}/commits/{tag}", "--jq", ".sha"],
         capture_output=True,
         text=True,
         check=True,
-    ).stdout
-    return json.loads(out)["digest"]
+    ).stdout.strip()
+    if not COMMIT.fullmatch(out):
+        raise SystemExit(f"could not read the commit of {tag}: {out!r}")
+    return out
 
 
 def resolve(channel: str, ref: str, verify: bool, run=subprocess.run) -> list[str]:
+    """Each image's digest for CHANNEL at REF, bound to that commit and channel: the
+    image's revision label must be the commit and the Controller's channel label the
+    channel, and with `verify` its provenance must come from this workflow on main,
+    on a GitHub-hosted runner, from that same commit. A tag pointed at any other
+    digest (another commit's, or the other channel's Controller) is refused."""
     tag = tag_for(channel, ref)
+    commit = ref if COMMIT.fullmatch(ref) else tag_commit(ref, run)
     digests = {}
     for name in IMAGES:
         digest = remote_digest(f"{REGISTRY}/{name}:{tag}", run)
         if not DIGEST.fullmatch(digest):
             raise SystemExit(f"{REGISTRY}/{name}:{tag} resolved to {digest!r}")
+        pinned = f"{REGISTRY}/{name}@{digest}"
+        found = labels(pinned, run)
+        if found.get(REVISION_LABEL) != commit:
+            raise SystemExit(
+                f"{REGISTRY}/{name}:{tag} is {digest}, built from "
+                f"{found.get(REVISION_LABEL)!r}, not {commit}: refused"
+            )
+        if name == "nest-controller" and found.get(CHANNEL_LABEL) != channel:
+            raise SystemExit(
+                f"{REGISTRY}/{name}:{tag} is {digest}, the {found.get(CHANNEL_LABEL)!r} "
+                f"channel's Controller, not {channel}: refused"
+            )
         if verify:
             run(
                 [
                     "gh",
                     "attestation",
                     "verify",
-                    f"oci://{REGISTRY}/{name}@{digest}",
+                    f"oci://{pinned}",
                     "--repo",
                     REPOSITORY,
                     "--signer-workflow",
                     f"{REPOSITORY}/{WORKFLOW}",
                     "--source-ref",
                     "refs/heads/main",
+                    "--source-digest",
+                    commit,
+                    "--deny-self-hosted-runners",
                 ],
                 check=True,
                 stdout=subprocess.DEVNULL,
@@ -249,6 +384,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("channel", choices=CHANNELS)
     p.add_argument("ref")
     p.add_argument("--verify", action="store_true")
+    p.add_argument(
+        "--expect",
+        type=Path,
+        help="a recorded nest-images-<channel>.env; fail unless every line matches it",
+    )
+    p = sub.add_parser(
+        "check-rendered", help="check `docker compose config --format json` on stdin"
+    )
+    p.add_argument("--require-digests", action="store_true")
+    p = sub.add_parser("version-tag", help="exit 0 only for a release tag name, vX.Y.Z[aN|bN|rcN]")
+    p.add_argument("name")
     args = parser.parse_args(argv)
 
     if args.command == "check":
@@ -259,13 +405,36 @@ def main(argv: list[str] | None = None) -> int:
         if not problems:
             print("OK: " + ", ".join(f.name for f in files) + " pull prebuilt images only")
         return 1 if problems else 0
+    if args.command == "check-rendered":
+        problems = check_rendered(json.load(sys.stdin), args.require_digests)
+        for problem in problems:
+            print(f"error: {problem}", file=sys.stderr)
+        if not problems:
+            print("OK: the rendered configuration builds nothing")
+        return 1 if problems else 0
+    if args.command == "version-tag":
+        if VERSION_TAG.fullmatch(args.name):
+            return 0
+        print(f"error: {args.name!r} is not a release tag (vX.Y.Z[aN|bN|rcN])", file=sys.stderr)
+        return 1
     if args.command == "matrix":
         print(json.dumps(matrix()))
         return 0
     if args.command == "env":
         print("\n".join(env_lines(args.channel, recorded(args.channel, args.directory))))
         return 0
-    print("\n".join(resolve(args.channel, args.ref, args.verify)))
+    lines = resolve(args.channel, args.ref, args.verify)
+    if args.expect is not None:
+        expected = [x.strip() for x in args.expect.read_text().splitlines() if x.strip()]
+        if sorted(expected) != sorted(lines):
+            print(
+                f"error: the registry's digests differ from the record {args.expect}: refused",
+                file=sys.stderr,
+            )
+            for line in sorted(set(lines) ^ set(expected)):
+                print(f"  {'record ' if line in expected else 'registry'} {line}", file=sys.stderr)
+            return 1
+    print("\n".join(lines))
     return 0
 
 

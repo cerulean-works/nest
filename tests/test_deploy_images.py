@@ -3,6 +3,7 @@ Deploy images workflow and the deployment doctor's image_pinning check."""
 
 import hashlib
 import importlib.util
+import json
 import re
 import subprocess
 import sys
@@ -69,18 +70,51 @@ class DeployComposeTests(unittest.TestCase):
         )
         text = "\n".join(problems)
         self.assertIn("pull_policy: build", text)
-        self.assertIn("image must be ${NEST_GRPC_GATEWAY_IMAGE:-...}", text)
+        self.assertIn("unset NEST_GRPC_GATEWAY_IMAGE fails closed", text)
         self.assertIn("uses extends:", text)
+
+    def test_an_unset_image_must_fail_closed(self):
+        """Review of #469 (P2): a local fallback such as `nest-controller:local` (or an
+        empty `:-`) would run whatever stale image the host has under that name."""
+        for fallback in (
+            "nest-controller:local",
+            "",
+            "ghcr.io/cerulean-works/nest-controller:main",
+        ):
+            with self.subTest(fallback=fallback):
+                problems = self.check_text(
+                    f"services:\n  controller:\n    image: ${{NEST_CONTROLLER_IMAGE:-{fallback}}}\n"
+                )
+                self.assertTrue(any("fails closed" in p for p in problems), problems)
+        default = self.images.unset_default("nest-controller")
+        self.assertRegex(
+            default,
+            r"^\$\{NEST_CONTROLLER_IMAGE:-nest-image-not-set\.invalid/nest-controller@sha256:0{64}\}$",
+        )
+        compose = (ROOT / "compose.dokploy.yaml").read_text()
+        for repository in self.images.IMAGES:
+            self.assertIn(f"image: {self.images.unset_default(repository)}", compose)
+        self.assertNotIn(":local}", compose)
 
     def test_the_override_builds_exactly_the_published_services(self):
         import yaml
 
         built = yaml.safe_load((ROOT / "compose.build.yaml").read_text())["services"]
-        published = {s for _, _, services, _ in self.images.IMAGES.values() for s in services}
-        self.assertEqual(set(built), published)
+        # The override only switches the image guard to development mode.
+        self.assertEqual(
+            built.pop("image-guard"), {"environment": {"NEST_IMAGE_GUARD": "development"}}
+        )
+        published = {
+            service: (repository, variable)
+            for repository, (variable, _, services, _) in self.images.IMAGES.items()
+            for service in services
+        }
+        self.assertEqual(set(built), set(published))
         for name, service in built.items():
+            repository, variable = published[name]
             self.assertEqual(service["pull_policy"], "build", name)
-            self.assertNotIn("image", service, f"{name}: keep the deploy file's image")
+            # A buildable local tag: the deploy file's fail-closed default is not one.
+            self.assertEqual(service["image"], f"${{{variable}:-{repository}:local}}", name)
 
     def test_the_matrix_builds_each_image_on_the_override_base(self):
         include = self.images.matrix()["include"]
@@ -96,7 +130,7 @@ class DeployComposeTests(unittest.TestCase):
         self.assertIn("${NEST_POSTGRES_IMAGE:-" + bases["nest-postgres-tls"] + "}", override)
         # The deployed PostgreSQL and the TLS sidecar's base are one release.
         compose = (ROOT / "compose.dokploy.yaml").read_text()
-        self.assertIn("${NEST_POSTGRES_IMAGE:-" + bases["nest-postgres-tls"] + "}", compose)
+        self.assertIn("${NEST_POSTGRES_IMAGE:-" + bases["nest-postgres-tls"] + "@sha256:", compose)
         for entry in include:
             channels = entry["channels"].split()
             if entry["image"] == "nest-controller":
@@ -122,7 +156,9 @@ class DeployComposeTests(unittest.TestCase):
             all(re.fullmatch(r"NEST_\w+_IMAGE=ghcr\.io/\S+@sha256:[0-9a-f]{64}", x) for x in lines)
         )
 
-    def test_resolve_pins_the_registry_digest_and_verifies_provenance(self):
+    def fake_registry(self, *, revision=COMMIT, channel="release", verify_ok=True, tag_sha=COMMIT):
+        """A `run` answering skopeo (manifest and labels), `gh api` and
+        `gh attestation verify`, and recording every call."""
         calls = []
         manifest = b'{"schemaVersion": 2}'
 
@@ -132,24 +168,84 @@ class DeployComposeTests(unittest.TestCase):
 
         def run(argv, **kwargs):
             calls.append(argv)
-            return Done(manifest if argv[0] == "skopeo" else b"")
+            if argv[:3] == ["skopeo", "inspect", "--raw"]:
+                return Done(manifest)
+            if argv[:2] == ["skopeo", "inspect"]:
+                labels = {"org.opencontainers.image.revision": revision}
+                labels["works.cerulean.nest.channel"] = (
+                    channel if "nest-controller@" in argv[-1] else "main release"
+                )
+                return Done(json.dumps({"Labels": labels}))
+            if argv[:2] == ["gh", "api"]:
+                return Done(tag_sha + "\n")
+            if argv[:3] == ["gh", "attestation", "verify"]:
+                if not verify_ok:
+                    raise subprocess.CalledProcessError(1, argv)
+                return Done(b"")
+            raise AssertionError(argv)
 
+        return run, calls, "sha256:" + hashlib.sha256(manifest).hexdigest()
+
+    def resolve(self, channel, ref, verify, run):
         real = self.images.shutil.which
-        self.images.shutil.which = lambda name: "/usr/bin/skopeo"
+        self.images.shutil.which = lambda name: "/usr/bin/" + name
         try:
-            lines = self.images.resolve("release", COMMIT, True, run=run)
+            return self.images.resolve(channel, ref, verify, run=run)
         finally:
             self.images.shutil.which = real
-        digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
+
+    def test_resolve_pins_the_registry_digest_bound_to_commit_and_channel(self):
+        run, calls, digest = self.fake_registry()
+        lines = self.resolve("release", COMMIT, True, run)
         self.assertTrue(all(line.endswith("@" + digest) for line in lines), lines)
-        inspected = [c[-1] for c in calls if c[0] == "skopeo"]
+        inspected = [c[-1] for c in calls if c[:3] == ["skopeo", "inspect", "--raw"]]
         self.assertIn(
             f"docker://ghcr.io/cerulean-works/nest-controller:release-{COMMIT}", inspected
         )
         verified = [c for c in calls if c[:3] == ["gh", "attestation", "verify"]]
         self.assertEqual(len(verified), len(self.images.IMAGES))
-        self.assertIn("cerulean-works/nest/.github/workflows/deploy-images.yml", verified[0])
-        self.assertIn("refs/heads/main", verified[0])
+        for argv in verified:
+            self.assertIn("cerulean-works/nest/.github/workflows/deploy-images.yml", argv)
+            self.assertEqual(argv[argv.index("--source-ref") + 1], "refs/heads/main")
+            self.assertEqual(argv[argv.index("--source-digest") + 1], COMMIT)
+            self.assertIn("--deny-self-hosted-runners", argv)
+            self.assertIn("@" + digest, argv[3])
+
+    def test_a_release_tag_is_bound_to_its_commit(self):
+        run, calls, _ = self.fake_registry()
+        self.resolve("release", "v0.1.0b2", True, run)
+        self.assertIn(
+            ["gh", "api", "repos/cerulean-works/nest/commits/v0.1.0b2", "--jq", ".sha"], calls
+        )
+        verified = [c for c in calls if c[:3] == ["gh", "attestation", "verify"]]
+        self.assertEqual(verified[0][verified[0].index("--source-digest") + 1], COMMIT)
+
+    def test_a_repointed_tag_is_refused(self):
+        """Review of #469 (P2): another commit's digest, or the other channel's
+        Controller of the same commit, under `release-<commit>`, is never accepted."""
+        cases = {
+            "another commit": {"revision": "f" * 40},
+            "the main channel": {"channel": "main"},
+            "a tag on another commit": {"tag_sha": "e" * 40},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name), self.assertRaises(SystemExit) as raised:
+                run, _, _ = self.fake_registry(**kwargs)
+                ref = "v0.1.0b2" if "tag_sha" in kwargs else COMMIT
+                self.resolve("release", ref, False, run)
+            self.assertTrue(str(raised.exception.code).endswith(": refused"), raised.exception.code)
+        run, _, _ = self.fake_registry(verify_ok=False)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.resolve("release", COMMIT, True, run)
+
+    def test_resolve_needs_skopeo(self):
+        real = self.images.shutil.which
+        self.images.shutil.which = lambda name: None
+        try:
+            with self.assertRaises(SystemExit):
+                self.images.resolve("main", COMMIT, False, run=lambda *a, **k: None)
+        finally:
+            self.images.shutil.which = real
 
     def test_refs_are_full_commits_or_release_tags(self):
         self.assertEqual(self.images.tag_for("main", COMMIT), f"main-{COMMIT}")
@@ -157,6 +253,155 @@ class DeployComposeTests(unittest.TestCase):
         for channel, ref in (("main", "v0.1.0"), ("main", "main"), ("release", COMMIT[:12])):
             with self.subTest(ref=ref), self.assertRaises(SystemExit):
                 self.images.tag_for(channel, ref)
+
+    def test_only_release_tag_names_are_promoted(self):
+        """Review of #469 (P3): a stray v* ref writes no immutable image tag."""
+        for name, code in (
+            ("v0.1.0", 0),
+            ("v1.2.3rc4", 0),
+            ("vtest", 1),
+            ("v1.2", 1),
+            ("v1.2.3-x", 1),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.images.main(["version-tag", name]), code)
+
+
+@requires_repository
+class ImageGuardTests(unittest.TestCase):
+    """Review of #469 (P2): the deploy file refuses, before any service starts, an
+    image that is not pinned by digest. Runs the guard's own script with /bin/sh."""
+
+    PINNED = "ghcr.io/cerulean-works/nest-controller@" + DIGEST
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+
+        compose = yaml.safe_load((ROOT / "compose.dokploy.yaml").read_text())
+        cls.services = compose["services"]
+        guard = cls.services["image-guard"]
+        cls.script = guard["entrypoint"][2].replace("$$", "$")
+        cls.defaults = guard["environment"]
+
+    def guard(self, **environment):
+        env = {"PATH": "/usr/bin:/bin"}
+        for name, expression in self.defaults.items():
+            match = re.fullmatch(r"\$\{(\w+):-(.*)\}", expression)
+            assert match and match.group(1) == name, expression
+            env[name] = environment.get(name) or match.group(2)
+        env.update({k: v for k, v in environment.items() if k not in env})
+        return subprocess.run(
+            ["/bin/sh", "-c", self.script], env=env, capture_output=True, text=True, check=False
+        )
+
+    def test_every_service_waits_for_the_guard(self):
+        for name, service in self.services.items():
+            if name == "image-guard":
+                continue
+            with self.subTest(name):
+                self.assertEqual(
+                    service["depends_on"]["image-guard"],
+                    {"condition": "service_completed_successfully"},
+                )
+        guard = self.services["image-guard"]
+        self.assertEqual(guard["network_mode"], "none")
+        self.assertEqual(guard["cap_drop"], ["ALL"])
+        self.assertNotIn("profiles", guard)
+
+    def test_digests_pass_and_anything_else_is_refused(self):
+        tls = {"COMPOSE_PROFILES": "local-db,migrate", "NEST_POSTGRES_TLS_IMAGE": self.PINNED}
+        cases = {
+            "controller unset": ({}, 1),
+            "controller pinned": ({"NEST_CONTROLLER_IMAGE": self.PINNED}, 0),
+            "controller tag": ({"NEST_CONTROLLER_IMAGE": "nest-controller:main"}, 1),
+            "short digest": ({"NEST_CONTROLLER_IMAGE": "x@sha256:abc"}, 1),
+            "upper-case digest": ({"NEST_CONTROLLER_IMAGE": "x@" + DIGEST.upper()}, 1),
+            "local-db with its image unset": (
+                {"NEST_CONTROLLER_IMAGE": self.PINNED, "COMPOSE_PROFILES": "local-db"},
+                1,
+            ),
+            "local-db pinned": ({"NEST_CONTROLLER_IMAGE": self.PINNED, **tls}, 0),
+            "postgres by tag": (
+                {"NEST_CONTROLLER_IMAGE": self.PINNED, **tls, "NEST_POSTGRES_IMAGE": "postgres:17"},
+                1,
+            ),
+            "gateway by tag with its profile off": (
+                {"NEST_CONTROLLER_IMAGE": self.PINNED, "NEST_GRPC_GATEWAY_IMAGE": "gw:1"},
+                1,
+            ),
+            "gateway unset with its profile on": (
+                {"NEST_CONTROLLER_IMAGE": self.PINNED, "COMPOSE_PROFILES": "public-grpc"},
+                1,
+            ),
+            "tailscale by tag": (
+                {
+                    "NEST_CONTROLLER_IMAGE": self.PINNED,
+                    "NEST_TAILSCALE_IMAGE": "tailscale/tailscale:latest",
+                },
+                1,
+            ),
+            "development override": ({"NEST_IMAGE_GUARD": "development"}, 0),
+        }
+        for name, (environment, code) in cases.items():
+            with self.subTest(name):
+                done = self.guard(**environment)
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                if code:
+                    self.assertIn("refusing to deploy", done.stderr)
+
+    def test_check_requires_the_guard_and_rejects_include(self):
+        images = load("deploy_images", SCRIPT)
+        text = (ROOT / "compose.dokploy.yaml").read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "compose.dokploy.yaml"
+            path.write_text("include:\n  - other.yaml\n" + text)
+            self.assertTrue(any("include" in x for x in images.check([path])))
+            path.write_text(
+                text.replace(
+                    "      image-guard:\n        condition: service_completed_successfully\n", "", 1
+                )
+            )
+            self.assertTrue(any("image-guard" in x for x in images.check([path])))
+
+
+@requires_repository
+class RenderedAndRecordTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.images = load("deploy_images", SCRIPT)
+
+    def test_the_rendered_config_builds_nothing_and_needs_digests(self):
+        pinned = {"image": "ghcr.io/cerulean-works/nest-controller@" + DIGEST}
+        self.assertEqual(self.images.check_rendered({"services": {"controller": pinned}}, True), [])
+        unset = {"image": "nest-image-not-set.invalid/nest-controller@sha256:" + "0" * 64}
+        cases = {
+            "builds": {"image": pinned["image"], "build": {"context": "."}},
+            "tag": {"image": "nest-controller:main"},
+            "unset": unset,
+        }
+        for name, service in cases.items():
+            with self.subTest(name):
+                problems = self.images.check_rendered({"services": {"controller": service}}, True)
+                self.assertTrue(problems, name)
+        # Without --require-digests (the dev override), only a build is a problem.
+        self.assertEqual(self.images.check_rendered({"services": {"c": cases["tag"]}}, False), [])
+
+    def test_resolve_expect_refuses_digests_other_than_the_record(self):
+        line = "NEST_CONTROLLER_IMAGE=ghcr.io/cerulean-works/nest-controller@" + DIGEST
+        other = "NEST_CONTROLLER_IMAGE=ghcr.io/cerulean-works/nest-controller@sha256:" + "cd" * 32
+        real = self.images.resolve
+        self.images.resolve = lambda channel, ref, verify, run=None: [line]
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                record = Path(directory) / "nest-images-release.env"
+                record.write_text(line + "\n")
+                argv = ["resolve", "release", COMMIT, "--expect", str(record)]
+                self.assertEqual(self.images.main(argv), 0)
+                record.write_text(other + "\n")
+                self.assertEqual(self.images.main(argv), 1)
+        finally:
+            self.images.resolve = real
 
 
 @requires_repository
@@ -185,6 +430,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("resolve release", promote)
         self.assertIn("--verify", promote)
         self.assertNotIn("buildx build", promote)
+        self.assertLess(
+            promote.index("deploy-images.py version-tag"), promote.index("publish-runtime-tag.sh")
+        )
+        build_step = self.TEXT.split("\n  build:\n", 1)[1]
+        self.assertIn('--label "works.cerulean.nest.channel=$CHANNELS"', build_step)
+        self.assertIn('--label "org.opencontainers.image.revision=$GITHUB_SHA"', build_step)
         # Immutable tags, through the script that refuses to move one.
         self.assertNotIn("--move", self.TEXT)
         self.assertIn("scripts/publish-runtime-tag.sh", publish)
@@ -201,21 +452,90 @@ class ImagePinningCheckTests(unittest.TestCase):
     def setUpClass(cls):
         cls.doctor = load("nest_deploy_doctor_images", DOCTOR)
 
-    def test_digests_pass_and_tags_warn_for_enabled_profiles_only(self):
+    def test_digests_pass_and_anything_else_fails_for_enabled_profiles_only(self):
         pinned = "ghcr.io/cerulean-works/nest-controller@" + DIGEST
         check = self.doctor.image_pinning_check({"NEST_CONTROLLER_IMAGE": pinned}, set())
         self.assertEqual(check.status, "PASS", check.detail)
-        check = self.doctor.image_pinning_check(
-            {"NEST_CONTROLLER_IMAGE": pinned, "NEST_GRPC_GATEWAY_IMAGE": "x/gw:main-" + COMMIT},
-            {"public-grpc", "local-db"},
+        values = {"NEST_CONTROLLER_IMAGE": pinned, "NEST_GRPC_GATEWAY_IMAGE": "x/gw:main-" + COMMIT}
+        check = self.doctor.image_pinning_check(values, {"public-grpc", "local-db"})
+        self.assertEqual(check.status, "FAIL")
+        self.assertIn("NEST_GRPC_GATEWAY_IMAGE=x/gw:main-", check.detail)
+        self.assertIn("NEST_POSTGRES_TLS_IMAGE (unset", check.detail)
+        self.assertNotIn("NEST_GRPC_CERTIFICATES_IMAGE", check.detail)
+        self.assertEqual(self.doctor.image_pinning_check({}, set()).status, "FAIL")
+        # The deploy file's own fail-closed default counts as unset.
+        default = {"NEST_CONTROLLER_IMAGE": self.doctor.DEFAULT_CONTROLLER_IMAGE}
+        self.assertIn("unset", self.doctor.image_pinning_check(default, set()).detail)
+        # A development host that builds tags may downgrade it.
+        check = self.doctor.image_pinning_check(values, {"public-grpc"}, allow_unpinned=True)
+        self.assertEqual(check.status, "WARN")
+
+
+@requires_repository
+class ImageRevisionCheckTests(unittest.TestCase):
+    """Review of #469 (P2): the deployed checkout and the Controller digest are one
+    revision (the same commit, or the same tree for a `release` merge)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doctor = load("nest_deploy_doctor_revision", DOCTOR)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name)
+        git = [
+            "git",
+            "-C",
+            str(self.repo),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+        ]
+        self.git = lambda *a: subprocess.run(
+            [*git, *a], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        self.git("init", "-q")
+        (self.repo / "compose.dokploy.yaml").write_text("services: {}\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "one")
+        self.first = self.git("rev-parse", "HEAD")
+        (self.repo / ".env").write_text("")
+        self.env_file = str(self.repo / ".env")
+        self.image = "ghcr.io/cerulean-works/nest-controller@" + DIGEST
+
+    def check(self, revision, *, readable=True):
+        def run(argv):
+            R = self.doctor.Result
+            if argv[:3] == ["docker", "image", "inspect"] and readable:
+                labels = {"org.opencontainers.image.revision": revision}
+                return R(0, json.dumps(labels))
+            return R(1, "", "Error: No such image")
+
+        values = {"NEST_CONTROLLER_IMAGE": self.image}
+        return self.doctor.image_revision_check(values, self.doctor.Docker(run=run), self.env_file)
+
+    def test_same_commit_passes_and_another_tree_fails(self):
+        self.assertEqual(self.check(self.first).status, "PASS")
+        (self.repo / "compose.dokploy.yaml").write_text("services: {changed: {}}\n")
+        self.git("commit", "-qam", "two")
+        check = self.check(self.first)
+        self.assertEqual(check.status, "FAIL", check.detail)
+        self.assertIn(self.first[:12], check.detail)
+
+    def test_a_release_merge_with_the_same_tree_passes(self):
+        self.git("commit", "-q", "--allow-empty", "-m", "merge-like, same tree")
+        self.assertEqual(self.check(self.first).status, "PASS")
+
+    def test_unknown_or_unreadable_is_a_warning(self):
+        self.assertEqual(self.check("a" * 40).status, "WARN")
+        self.assertEqual(self.check(self.first, readable=False).status, "WARN")
+        self.assertEqual(self.check("").status, "FAIL")
+        check = self.doctor.image_revision_check(
+            {"NEST_CONTROLLER_IMAGE": self.image}, self.doctor.Docker(run=None), None
         )
-        self.assertEqual(check.status, "WARN")
-        text = check.detail
-        self.assertIn("NEST_GRPC_GATEWAY_IMAGE=x/gw:main-", text)
-        self.assertIn("NEST_POSTGRES_TLS_IMAGE (unset)", text)
-        self.assertNotIn("NEST_GRPC_CERTIFICATES_IMAGE", text)
-        check = self.doctor.image_pinning_check({}, set())
-        self.assertEqual(check.status, "WARN")
+        self.assertEqual(check.status, "SKIP")
 
 
 if __name__ == "__main__":

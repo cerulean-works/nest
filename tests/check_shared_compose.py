@@ -409,7 +409,8 @@ def check_local_db_tls_configs():
         "postgres-data",
         "/var/lib/postgresql/data",
     ), "the data volume"
-    assert postgres["image"] == "postgres:17.12-bookworm"
+    # The upstream image pinned by digest (#467 review), on the same release.
+    assert postgres["image"].startswith("postgres:17.12-bookworm@sha256:")
     assert postgres["environment"] == {
         "POSTGRES_DB": "nest",
         "POSTGRES_USER": "nest",
@@ -469,7 +470,10 @@ def check_dokploy_config_file(dokploy):
 def check_dokploy(dokploy):
     """The environment-first file needs no host file and keeps state in volumes."""
     services = dokploy["services"]
-    assert set(services) == {"controller", "tailscale"}, "Optional services need a profile"
+    # image-guard (#467) is the one-shot every service waits for; it has no profile.
+    assert set(services) == {"image-guard", "controller", "tailscale"}, (
+        "Optional services need a profile"
+    )
     controller, sidecar = services["controller"], services["tailscale"]
     # No host mount: only the local-db internal CA certificates, read-only (#432).
     [trust] = controller["volumes"]
@@ -525,6 +529,7 @@ def check_dokploy(dokploy):
         NEST_DATABASE_URL="postgresql://nest@postgres:5432/nest",
     )
     assert set(full["services"]) == {
+        "image-guard",
         "controller",
         "tailscale",
         "postgres",
@@ -587,6 +592,7 @@ def check_no_checkout_mounts():
         NEST_DATABASE_PASSWORD="p",
     )
     assert set(rendered["services"]) == {
+        "image-guard",
         "controller",
         "migrate",
         "postgres",
@@ -617,6 +623,7 @@ def check_public_gateway():
     )
     services = public["services"]
     assert set(services) == {
+        "image-guard",
         "controller",
         "tailscale",
         "grpc-gateway",
@@ -637,8 +644,10 @@ def check_public_gateway():
     for name in ("grpc-gateway", "grpc-certificate-publisher", "grpc-certificates"):
         service = services[name]
         assert "build" not in service and service.get("pull_policy") != "build", name
-    assert services["grpc-gateway"]["image"] == "nest-grpc-gateway:local"
-    assert services["grpc-certificates"]["image"] == "nest-grpc-certificates:local"
+    # Unset, they fall back to a reference that can never be pulled (fail closed).
+    unset = "nest-image-not-set.invalid/{}@sha256:" + "0" * 64
+    assert services["grpc-gateway"]["image"] == unset.format("nest-grpc-gateway")
+    assert services["grpc-certificates"]["image"] == unset.format("nest-grpc-certificates")
     # The development override builds them from deploy/public-grpc as before.
     built = render(
         "compose.dokploy.yaml",

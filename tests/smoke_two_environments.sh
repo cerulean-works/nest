@@ -219,7 +219,7 @@ preflight() { # env [extra args]
     local name=$1
     shift
     "${doctor[@]}" preflight --project "${project[$name]}" --env-file "$fixture/$name.env" \
-        --traefik-container "$traefik" --traefik-dynamic-dir "$dyn" "$@"
+        --traefik-container "$traefik" --traefik-dynamic-dir "$dyn" --allow-unpinned-images "$@"
 }
 
 runtime() { "${doctor[@]}" gateway-runtime --project "${project[$1]}"; }

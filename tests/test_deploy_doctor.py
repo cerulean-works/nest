@@ -160,8 +160,21 @@ class FakeDocker:
         raise AssertionError(f"unexpected command {argv}")
 
 
+# Digest references for every prebuilt image (#467), which preflight requires; a
+# test that checks image pinning itself passes its own values.
+PINNED_IMAGES = {
+    "NEST_CONTROLLER_IMAGE": "ghcr.io/cerulean-works/nest-controller@sha256:" + "c" * 64,
+    "NEST_POSTGRES_TLS_IMAGE": "ghcr.io/cerulean-works/nest-postgres-tls@sha256:" + "d" * 64,
+    "NEST_GRPC_GATEWAY_IMAGE": "ghcr.io/cerulean-works/nest-grpc-gateway@sha256:" + "e" * 64,
+    "NEST_GRPC_CERTIFICATES_IMAGE": "ghcr.io/cerulean-works/nest-grpc-certificates@sha256:"
+    + "f" * 64,
+}
+
+
 def run(argv, fake, environ=None):
     out = io.StringIO()
+    if argv and argv[0] == "preflight":
+        environ = {**PINNED_IMAGES, **(environ or {})}
     with redirect_stdout(out):
         code = doctor.main(argv, docker=doctor.Docker(run=fake), environ=environ or {})
     return code, out.getvalue()

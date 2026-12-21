@@ -526,6 +526,10 @@ RELEASE_ENV = {
     "NEST_PLATFORMS_ENV": "NEST_PLATFORMS=lab\\nNEST_PLATFORM_LAB_LOGIN_NODES=login.hpc.example\\n"
     "NEST_PLATFORM_LAB_ACCOUNT=acct-not-printed\\nNEST_PLATFORM_LAB_WORKDIR=/home/svc/nest-release",
     "NEST_LIMIT_ACTIVE_PER_PLATFORM": "2",
+    # Every prebuilt image pinned by digest (#467).
+    "NEST_CONTROLLER_IMAGE": "ghcr.io/cerulean-works/nest-controller@sha256:" + "c" * 64,
+    "NEST_POSTGRES_TLS_IMAGE": "ghcr.io/cerulean-works/nest-postgres-tls@sha256:" + "d" * 64,
+    "NEST_GRPC_GATEWAY_IMAGE": "ghcr.io/cerulean-works/nest-grpc-gateway@sha256:" + "e" * 64,
 }
 
 MAIN_CONTROLLER_ENV = {
@@ -930,11 +934,12 @@ class IsolationPreflightTests(unittest.TestCase):
         _, checks = self.preflight(with_image(main_deployment(), "nest-controller:release"), env)
         self.assertEqual(checks["controller_image"][0], "FAIL", checks["controller_image"][1])
         self.assertIn("is also the image of main", checks["controller_image"][1])
-        # Both on today's default: the same collision.
-        _, checks = self.preflight(
-            with_image(main_deployment(), "nest-controller:local"), dict(RELEASE_ENV)
-        )
+        # Unset (#467 review): compose.dokploy.yaml's default names an `.invalid`
+        # registry, so the deploy fails at its pull; preflight says so first.
+        unset = {k: v for k, v in RELEASE_ENV.items() if k != "NEST_CONTROLLER_IMAGE"}
+        _, checks = self.preflight(with_image(main_deployment(), "nest-controller:local"), unset)
         self.assertEqual(checks["controller_image"][0], "FAIL")
+        self.assertIn("is unset", checks["controller_image"][1])
         # An implicit :latest and docker.io/library/ name the same image (#343).
         env_bare = {**RELEASE_ENV, "NEST_CONTROLLER_IMAGE": "nest-controller"}
         for spelled in ("nest-controller:latest", "docker.io/library/nest-controller:latest"):
