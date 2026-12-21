@@ -595,11 +595,11 @@ def checked_batch_script(backend: SlurmBackend, platform: str, workdir: str, scr
     scheduler's directives `sbatch` would translate (see
     [`backends.slurm.batch_script_translated_directives`]), writes every `#SBATCH`
     line in the strict grammar (see
-    [`backends.slurm.batch_script_unsupported_directive`]), no directive asks for
-    GPUs, and every directive option is on the allowlist (see
-    [`backends.slurm.batch_script_unsupported_option`]) (see [`backends.slurm.batch_script_gpu_requests`]); the caller submits exactly those
-    bytes. Raises [`admission.AdmissionRefusedError`] otherwise, before anything is
-    registered or submitted.
+    [`backends.slurm.batch_script_unsupported_directive`]), uses only allowlisted
+    options (see [`backends.slurm.batch_script_unsupported_option`]), and no
+    directive asks for GPUs (see [`backends.slurm.batch_script_gpu_requests`]); the
+    caller submits exactly those bytes. Raises [`admission.AdmissionRefusedError`]
+    otherwise, before anything is registered or submitted.
     """
     try:
         text = backend.read_batch_script(workdir, script)
@@ -616,14 +616,13 @@ def checked_batch_script(backend: SlurmBackend, platform: str, workdir: str, scr
     unparsable = batch_script_unsupported_directive(decoded)
     if unparsable is not None:
         raise unsupported_directive_line_refusal(platform, *unparsable)
-    directives = batch_script_gpu_requests(decoded)
-    if directives:
-        raise no_gpu_script_refusal(platform, directives)
-    # The allowlist is what keeps every other option out; the GPU check above only
-    # gives a GPU request its clearer refusal.
     disallowed = batch_script_unsupported_option(decoded)
     if disallowed is not None:
         raise unsupported_option_refusal(platform, *disallowed)
+    # No allowlisted option asks for a GPU today; this keeps it so if the list grows.
+    directives = batch_script_gpu_requests(decoded)
+    if directives:
+        raise no_gpu_script_refusal(platform, directives)
     return text
 
 

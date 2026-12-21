@@ -2025,8 +2025,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             context (`grpc.ServicerContext`): RPC context for reporting failures.
                 Uses `INVALID_ARGUMENT` for a negative GPU or CPU count or a script
                 argument containing a NUL byte, `FAILED_PRECONDITION` for an absent
-                backend, a rejected submission, or a script whose `#SBATCH` directives
-                ask for GPUs on a CPU-only Platform (`platform_has_no_gpu`), and the status and kind of other
+                backend, a rejected submission, or, on a CPU-only Platform, a script
+                Nest cannot check or whose directives use an option off the allowlist
+                (`unsupported_batch_option`, GPU options included), and the status
+                and kind of other
                 [`errors.InfrastructureError`] failures, such as `UNKNOWN` with kind
                 `submission_unknown` when SSH timed out during `sbatch`. Never resubmits.
 

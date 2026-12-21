@@ -39,9 +39,10 @@ from test_slurm_allocation import _profiles as _slurm_profile_document
 
 import nest
 from nest import config_file
-from nest.admission import AdmissionRefusedError, SubmissionRequest
+from nest.admission import AdmissionRefusedError, SubmissionRequest, checked_batch_script
 from nest.authz import Principal
 from nest.backends.slurm import (
+    _ALLOWED_DIRECTIVE_OPTIONS,
     _GPU_DIRECTIVE_CHECK,
     _STRIP_GPU_DIRECTIVES,
     InvalidShapeError,
@@ -577,8 +578,7 @@ UNGRAMMATICAL_DIRECTIVES = (
 )
 
 
-# Each a directive line the option allowlist refuses, with the option and why. The
-# GPU ones are refused before the allowlist, as GPU requests (platform_has_no_gpu).
+# Each a directive line the option allowlist refuses, with the option and why.
 DISALLOWED_OPTIONS = (
     ("#SBATCH -p cpu", "-p", "is not allowed"),
     ("#SBATCH -A acct", "-A", "is not allowed"),
@@ -593,12 +593,31 @@ DISALLOWED_OPTIONS = (
     ("#SBATCH --gre=tmp", "--gre", "is not allowed"),  # and of --gres
     ("#SLURM --requeue now", "--requeue now", "takes no value"),
     ("#SBATCH -J", "-J", "needs a value"),
+    # Only the job's own environment, whose sbatch/srun would read them.
+    ("#SBATCH --export=SBATCH_GRES=gpu:1", "--export", "names the Slurm variable SBATCH_GRES"),
+    ("#SBATCH --export=ALL,SBATCH_GPUS=1", "--export", "names the Slurm variable SBATCH_GPUS"),
+    ("#SBATCH --export ALL,SRUN_GPUS=1", "--export", "names the Slurm variable SRUN_GPUS"),
+    ("#SBATCH --export=SLURM_CONF", "--export", "names the Slurm variable SLURM_CONF"),
 )
+# Each a directive asking for GPUs, with the option the allowlist names: refused as
+# any other option is (unsupported_batch_option), before the GPU check.
 GPU_OPTIONS = (
-    "#SBATCH --tres-per-task=gres/gpu=1",
-    "#SBATCH --tres-per-task=cpu=2,gres/shard=1",
-    "#SBATCH --ntasks-per-tres=1",
-    "#SBATCH --tres-bind=gres/gpu:closest",
+    ("#SBATCH --gres=gpu:2", "--gres"),
+    ("#SBATCH --gres gpu:1", "--gres"),
+    ("#SBATCH --gres=tmp:1,gpu:1", "--gres"),
+    ("#SBATCH --gres=gpu:0,shard:1", "--gres"),
+    ("#SBATCH --gres=mps:50", "--gres"),
+    ("#SBATCH --gpus-per-node=2", "--gpus-per-node"),
+    ("#SBATCH --mem-per-gpu=8G", "--mem-per-gpu"),
+    ("#SBATCH -G 1", "-G"),
+    ("#SLURM --gres=gpu:1", "--gres"),
+    ("#SLURM -G 1", "-G"),
+    ("#SBATCH --tres-per-task=gres/gpu=1", "--tres-per-task"),
+    ("#SBATCH --tres-per-task gres/shard=1", "--tres-per-task"),
+    ("#SBATCH --tres-per-task=cpu=2,gres/shard=1", "--tres-per-task"),
+    ("#SBATCH --tres-per-task=cpu=2,gres/mps=1", "--tres-per-task"),
+    ("#SBATCH --ntasks-per-tres=1", "--ntasks-per-tres"),
+    ("#SBATCH --tres-bind=gres/gpu:closest", "--tres-bind"),
 )
 ALLOWED_SCRIPT = (
     "#!/bin/bash\n#SBATCH -J etl -N 1 -n 4 --ntasks-per-node 4 -c 2 --mem=8G\n"
@@ -616,11 +635,29 @@ def test_options_outside_the_allowlist_are_refused(directive, option, why):
     assert batch_script_unsupported_option(text) == (3, option, why)
 
 
-@pytest.mark.parametrize("directive", GPU_OPTIONS)
-def test_gpu_options_are_refused_by_both_checks(directive):
+@pytest.mark.parametrize(("directive", "option"), GPU_OPTIONS)
+def test_gpu_options_are_refused_by_both_checks(directive, option):
     text = f"#!/bin/bash\n{directive}\n"
-    assert batch_script_gpu_requests(text)
-    assert batch_script_unsupported_option(text) is not None
+    assert batch_script_unsupported_option(text) == (2, option, "is not allowed")
+    assert batch_script_gpu_requests(text)  # the second layer, should the list grow
+
+
+def test_the_gpu_check_still_refuses_should_the_allowlist_grow():
+    backend = mock.Mock()
+    backend.read_batch_script.return_value = b"#!/bin/bash\n#SBATCH --gres=gpu:1\n"
+    widened = {**_ALLOWED_DIRECTIVE_OPTIONS, "--gres": True}
+    with (
+        mock.patch.dict("nest.backends.slurm._ALLOWED_DIRECTIVE_OPTIONS", widened),
+        pytest.raises(AdmissionRefusedError) as caught,
+    ):
+        checked_batch_script(backend, "cpu-cluster", "/work", "job.sbatch")
+    assert caught.value.reason == "platform_has_no_gpu"
+    assert caught.value.details["gpu_directives"] == ["--gres=gpu:1"]
+
+
+def test_export_may_name_other_variables():
+    for value in ("ALL,STAGE=1", "NONE", "MY_SBATCH_GRES=1", "STAGE=SBATCH_GRES"):
+        assert batch_script_unsupported_option(f"#SBATCH --export={value}\n") is None
 
 
 def test_a_script_of_allowed_options_passes():
@@ -670,6 +707,63 @@ def test_a_gpu_less_platform_always_ignores_pbs():
             slurm.submit("/nest", "job.sbatch", gpu=0)
         sbatch = run.call_args.args[0].split("echo nest-sbatch-started && ", 1)[1]
         assert ("--ignore-pbs" in sbatch.split()) is ignored, sbatch
+
+
+SCHEDULER_INPUT = {
+    "SBATCH_GRES": "gpu:1",
+    "SBATCH_GPUS": "2",
+    "SLURM_GPUS_PER_NODE": "1",
+    "SALLOC_GPUS": "1",
+    "SRUN_GPUS": "1",
+    "SLURM_CONF": "/placeholder/slurm.conf",  # which cluster: kept
+}
+"""Slurm input variables a submission environment could carry."""
+
+
+def _run_submission(tmp_path, shape, prologue="", shell="sh"):
+    """Runs `submit`'s remote command in a local shell against an `sbatch` that prints
+    the Slurm variables it was given."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "sbatch").write_text(
+        "#!/bin/sh\nenv | grep -E '^(SBATCH|SLURM|SALLOC|SRUN)_' | sort >&2\necho 42\n"
+    )
+    (bin_dir / "sbatch").chmod(0o755)
+    slurm = _backend(shape=shape)
+    with mock.patch.object(slurm.transport, "_process", return_value=_completed()) as run:
+        slurm.submit(str(tmp_path), "job.sbatch", gpu=0)
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "NOT_SLURM": "1", **SCHEDULER_INPUT}
+    return subprocess.run(
+        [shell, "-c", prologue + run.call_args.args[0]],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_a_gpu_less_platform_submits_without_slurm_input_variables(tmp_path):
+    done = _run_submission(tmp_path, CPU_SHAPE)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines() == ["nest-sbatch-started", "42"]
+    assert done.stderr.splitlines() == ["SLURM_CONF=/placeholder/slurm.conf"]
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+def test_a_slurm_input_variable_that_cannot_be_unset_stops_the_submission(tmp_path, shell):
+    # A POSIX `sh` stops at the failed `unset`; bash goes on to Nest's own check.
+    done = _run_submission(tmp_path, CPU_SHAPE, prologue="readonly SBATCH_GRES; ", shell=shell)
+    assert done.returncode != 0
+    assert "nest-sbatch-started" not in done.stdout and "42" not in done.stdout
+    assert "SBATCH_GRES" in done.stderr
+    if shell == "bash":
+        assert "Slurm input variables" in done.stderr and "nothing was submitted" in done.stderr
+
+
+def test_a_gpu_platform_submits_with_its_environment_as_before(tmp_path):
+    done = _run_submission(tmp_path, JobShapePolicy())
+    assert done.returncode == 0, done.stderr
+    assert done.stderr.splitlines() == sorted(f"{k}={v}" for k, v in SCHEDULER_INPUT.items())
 
 
 def test_the_checked_bytes_are_what_sbatch_gets():
@@ -920,30 +1014,16 @@ def _submit_job(stub, hpc, text, gpu=0):
     )
 
 
-@pytest.mark.parametrize(
-    "directive",
-    [
-        "#SBATCH --gres=gpu:2",
-        "#SBATCH --gres gpu:1",
-        "#SBATCH -G 1",
-        "#SBATCH --gres=gpu:0,shard:1",
-        "#SBATCH --gres=mps:50",
-        "#SLURM --gres=gpu:1",
-        "#SLURM -G 1",
-        "#SBATCH --tres-per-task=gres/gpu=1",
-        "#SBATCH --tres-per-task gres/shard=1",
-        "#SBATCH --tres-per-task=cpu=2,gres/mps=1",
-    ],
-)
-def test_a_batch_script_whose_directives_ask_for_gpus_is_refused(start, hpc, directive):
+@pytest.mark.parametrize(("directive", "option"), GPU_OPTIONS)
+def test_a_batch_script_whose_directives_ask_for_gpus_is_refused(start, hpc, directive, option):
     # gpu=0 on the RPC: the script's own directives ask for the GPUs.
     stub = start()
     with pytest.raises(grpc.RpcError) as caught:
         _submit_job(stub, hpc, f"#!/bin/bash\n{directive}\necho hi\n")
     error = cast(grpc.Call, caught.value)
     assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
-    assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "platform_has_no_gpu"
-    assert "#SBATCH directives" in (error.details() or "")
+    assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "unsupported_batch_option"
+    assert f"on line 2, {option} is not allowed" in (error.details() or "")
     assert hpc.calls("sbatch") == []
 
 
@@ -956,17 +1036,6 @@ def test_a_batch_script_with_a_disallowed_option_is_refused(start, hpc, directiv
     assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
     assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "unsupported_batch_option"
     assert f"on line 2, {option} {why}" in (error.details() or "")
-    assert hpc.calls("sbatch") == []
-
-
-@pytest.mark.parametrize("directive", GPU_OPTIONS)
-def test_a_batch_script_with_a_gpu_option_is_refused(start, hpc, directive):
-    stub = start()
-    with pytest.raises(grpc.RpcError) as caught:
-        _submit_job(stub, hpc, f"#!/bin/bash\n{directive}\necho hi\n")
-    error = cast(grpc.Call, caught.value)
-    assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
-    assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "platform_has_no_gpu"
     assert hpc.calls("sbatch") == []
 
 
@@ -1038,6 +1107,33 @@ def test_a_gpu_free_batch_script_is_submitted_as_checked(start, hpc):
     assert job["cwd"] == str(hpc.base)
     assert (hpc.state / f"job-{job_id}.sbatch").read_text() == text
     assert not Path(job["script"]).exists()  # the private copy is gone
+
+
+def test_slurm_input_variables_never_reach_a_gpu_less_sbatch(start, hpc, monkeypatch):
+    for name, value in SCHEDULER_INPUT.items():
+        monkeypatch.setenv(name, value)
+    stub = start()
+    _submit_job(stub, hpc, ALLOWED_SCRIPT)
+
+    @nest.remote(cpu=1)
+    def single():
+        return 42
+
+    assert single.remote() == 42
+    jobs = hpc.calls("sbatch")
+    assert len(jobs) >= 2 and _workers(hpc)
+    assert all(job["scheduler_env"] == ["SLURM_CONF"] for job in jobs)
+
+
+def test_a_gpu_platform_still_passes_its_environment_to_sbatch(start, hpc, monkeypatch):
+    monkeypatch.setenv("SBATCH_COMMENT", "kept")
+    stub = start(NEST_SLURM_GPU="available")
+    (hpc.base / "plain.sbatch").write_text("#!/bin/bash\necho hi\n")
+    stub.SubmitJob(
+        execution_pb2.SubmitJobRequest(workdir=str(hpc.base), script="plain.sbatch"), timeout=30
+    )
+    [job] = hpc.calls("sbatch")
+    assert "SBATCH_COMMENT" in job["scheduler_env"]
 
 
 def test_a_missing_batch_script_is_refused_before_anything_is_recorded(start, hpc):
@@ -1236,25 +1332,16 @@ class CpuOnlyPlatformTests(_CpuBase):
         )
 
     def test_a_batch_script_asking_for_gpus_is_refused_before_registering(self):
-        # gpu=0 on the RPC, GPU directives in the script.
-        for directive in (
-            "--gres=gpu:1",
-            "--gres=tmp:1,gpu:1",
-            "--gpus-per-node=2",
-            "--gres shard:1",
-            "--gres=mps:50",
-            "#SLURM --gres=gpu:1",
-            "--tres-per-task=gres/gpu=1",
-            "--tres-per-task gres/shard=1",
-            "--tres-per-task=cpu=2,gres/mps=1",
-        ):
-            line = directive if directive.startswith("#") else f"#SBATCH {directive}"
+        # gpu=0 on the RPC, GPU directives in the script: off the allowlist.
+        for directive, option in GPU_OPTIONS:
             error = self.refused(
-                lambda line=line: self.submit_script(f"#!/bin/bash\n{line}\necho hello\n")
+                lambda directive=directive: self.submit_script(
+                    f"#!/bin/bash\n{directive}\necho hello\n"
+                )
             )
             self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
-            self.assertIn("[platform_has_no_gpu]", error.details())
-            self.assertIn(directive.removeprefix("#SLURM "), error.details())
+            self.assertIn("[unsupported_batch_option]", error.details())
+            self.assertIn(f"on line 2, {option} is not allowed", error.details())
         self.assertEqual(self.sbatch_calls(), [])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
@@ -1269,8 +1356,8 @@ class CpuOnlyPlatformTests(_CpuBase):
                 SubmissionRequest("batch", workdir=workdir, script="hello.sbatch"),
                 execution_id=uuid.uuid4().hex,
             )
-        self.assertEqual(caught.exception.reason, "platform_has_no_gpu")
-        self.assertEqual(caught.exception.details["gpu_directives"], ["-G 1"])
+        self.assertEqual(caught.exception.reason, "unsupported_batch_option")
+        self.assertEqual(caught.exception.details["option"], "-G")
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
 
     def test_a_batch_script_sbatch_would_translate_is_refused_before_registering(self):
@@ -1292,13 +1379,6 @@ class CpuOnlyPlatformTests(_CpuBase):
             self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
             self.assertIn("[unsupported_batch_option]", error.details())
             self.assertIn(f"on line 2, {option} {why}", error.details())
-        for directive in GPU_OPTIONS:
-            error = self.refused(
-                lambda directive=directive: self.submit_script(
-                    f"#!/bin/bash\n{directive}\necho hello\n"
-                )
-            )
-            self.assertIn("[platform_has_no_gpu]", error.details())
         self.assertEqual(self.sbatch_calls(), [])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
@@ -1309,6 +1389,12 @@ class CpuOnlyPlatformTests(_CpuBase):
         self.assertIn("--ignore-pbs", job["flags"])
         spool = self.hpc.state / f"job-{job['job_id']}.sbatch"
         self.assertEqual(spool.read_text(), ALLOWED_SCRIPT)
+
+    def test_slurm_input_variables_never_reach_sbatch(self):
+        with mock.patch.dict("os.environ", SCHEDULER_INPUT):
+            self.submit_script(ALLOWED_SCRIPT)
+        [job] = self.sbatch_calls()
+        self.assertEqual(job["scheduler_env"], ["SLURM_CONF"])
 
     def test_a_batch_script_outside_the_strict_grammar_is_refused_before_registering(self):
         for directive, why in UNGRAMMATICAL_DIRECTIVES:

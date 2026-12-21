@@ -133,13 +133,16 @@ for what changes at run time.
 
 For a CPU-only cluster, set `NEST_PLATFORM_<ID>_GPU=none` with the settings
 [CPU-only Platforms](configuration#cpu-only-platforms) requires, and restart the
-Controller. Every other Platform, including every operator-managed one, keeps
+Controller. Before users may run there, complete the live check in
+[Enabling a CPU-only Platform](configuration#enabling-a-cpu-only-platform): site
+policy, not Nest, is what keeps the Platform's account off GPUs. Every other Platform, including every operator-managed one, keeps
 `available` (migration `0050_platform_gpu` adds the column with that default).
 `nest platforms list` then marks the Platform `[CPU only]`, `nest platforms show
 <slug>` prints `gpus: none (CPU only)`, and the Console shows "CPU only" next to
 its name where administrators grant it, and on its Platform ceilings. A call with
-`gpu` above 0 on it, or a `SubmitJob` script whose `#SBATCH` directives ask for
-GPUs, is refused with `platform_has_no_gpu`.
+`gpu` above 0 on it is refused with `platform_has_no_gpu`, and a `SubmitJob` script
+whose `#SBATCH` directives use an option off the allowlist, GPU options included,
+with `unsupported_batch_option`.
 
 ## Discover Platforms
 

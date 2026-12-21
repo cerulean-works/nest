@@ -144,6 +144,15 @@ _GPU_DIRECTIVE_CHECK = r"^[[:space:]]*#S(BATCH|LURM).*(gpu|gres|[[:space:]]-g)"
 """`grep -Ei` pattern the stripped copy must not match, broader than the strip (any
 case, leading blanks): if it does, the submission is refused before `sbatch`."""
 
+_SCHEDULER_VARIABLES = ("SBATCH", "SLURM", "SALLOC", "SRUN")
+"""Prefixes (before `_`) of the input variables `sbatch` reads options from, such as
+`SBATCH_GRES`, `SBATCH_GPUS` and `SBATCH_PARTITION`, and of the `SALLOC_*`/`SRUN_*`
+variables a job's own commands would read. A Platform without GPUs submits without
+them (see [`backends.slurm.SlurmBackend.submit`]), except `SLURM_CONF`."""
+_KEPT_SCHEDULER_VARIABLE = "SLURM_CONF"
+"""Kept: it selects the login node's own Slurm configuration, not what a job asks for."""
+_SCHEDULER_NAME = "(" + "|".join(_SCHEDULER_VARIABLES) + ")_[A-Za-z0-9_]*"
+
 _SUBMIT_MARKER = "nest-sbatch-started"
 """Printed before `sbatch` so an SSH failure can show whether submission began."""
 
@@ -1115,7 +1124,8 @@ def batch_script_unsupported_option(text: str) -> tuple[int, str, str] | None:
     The first directive option, on any `#SBATCH`/`#SLURM` line in the strict grammar,
     that a Platform without GPUs does not allow: its 1-based line number, the option
     as written, and why (not on the allowlist, which matches names exactly; a value
-    on a flag; or no value where one is needed). `None` when every option is
+    on a flag; no value where one is needed; or an `--export` item naming a Slurm
+    input variable, `SBATCH_*`, `SLURM_*`, `SALLOC_*` or `SRUN_*`). `None` when every option is
     allowed. Lines outside the grammar are left to
     [`backends.slurm.batch_script_unsupported_directive`].
     """
@@ -1131,6 +1141,13 @@ def batch_script_unsupported_option(text: str) -> tuple[int, str, str] | None:
                 return number, name, "needs a value"
             if not takes_value and value is not None:
                 return number, written, "takes no value"
+            if name == "--export" and value is not None:
+                # Only the job's own environment, but its `sbatch`/`srun` would read
+                # them; the submission environment carries none either.
+                for item in value.split(","):
+                    variable = item.split("=", 1)[0]
+                    if re.fullmatch(_SCHEDULER_NAME, variable):
+                        return number, name, f"names the Slurm variable {variable}"
     return None
 
 
@@ -1170,6 +1187,33 @@ def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
             ):
                 found.append(written)
     return tuple(found)
+
+
+def _scheduler_scrub() -> str:
+    """
+    The shell fragment, ending in `&& `, that unsets every exported Slurm input
+    variable (`SBATCH_*`, `SLURM_*`, `SALLOC_*`, `SRUN_*`; not `SLURM_CONF`) before a
+    Platform without GPUs runs `sbatch`, so the submission environment cannot add a
+    GPU request (`SBATCH_GRES=gpu:1`) nor pass one to the job's own commands. Fails
+    closed: if any is still set afterwards (a read-only variable), or the check
+    cannot run, the fragment fails before the submission marker, so `sbatch`
+    provably never ran.
+    """
+    names = shlex.quote(f"s/^({_SCHEDULER_NAME})=.*/\\1/p")
+    # Exits 0 when one is left, 1 when none is, and 2 when awk itself fails.
+    left = shlex.quote(
+        f"/^{_SCHEDULER_NAME}=/ && !/^{_KEPT_SCHEDULER_VARIABLE}=/ {{ left = 1 }} "
+        "END { exit !left }"
+    )
+    refused = shlex.quote(
+        "nest: Slurm input variables (SBATCH_*, SLURM_*, SALLOC_*, SRUN_*) are still "
+        "set in the submission environment; nothing was submitted"
+    )
+    return (
+        f"{{ for nest_var in $(env | sed -n -E {names}); do "
+        f'[ "$nest_var" = {_KEPT_SCHEDULER_VARIABLE} ] || unset "$nest_var"; done; '
+        f"env | awk {left}; [ $? -eq 1 ] || {{ echo {refused} >&2; false; }}; }} && "
+    )
 
 
 _REFUSAL_LINE = re.compile(r"^\s*(?:sbatch:\s*)?error:\s*(?P<reason>.+?)\s*$", re.IGNORECASE)
@@ -2395,6 +2439,8 @@ class SlurmBackend:
                 "nest_dir=$(mktemp -d) && trap 'rm -rf -- \"$nest_dir\"' EXIT && "
                 f'nest_script="$nest_dir"/{name} && cat > "$nest_script" && '
             )
+        if self.config.shape.no_gpus:
+            prelude += _scheduler_scrub()
         submit = shlex.join(args)
         if script_bytes is not None:
             submit += ' "$nest_script"'
