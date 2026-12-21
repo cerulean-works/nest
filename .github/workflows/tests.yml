@@ -73,8 +73,8 @@ jobs:
           cache-dependency-glob: uv.lock
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
       # outside Azure sometimes get 403 from; see the script for what it removes. The
-      # self-hosted pool has no sudo; its host provides these packages instead
-      # (scripts/ci-runner/provision-host.sh).
+      # self-hosted pool has no sudo; its runner image has these packages instead
+      # (scripts/ci-runner/image/Dockerfile).
       - name: Drop the unused Microsoft apt source
         if: needs.route.outputs.self-hosted != 'true'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
@@ -139,7 +139,7 @@ jobs:
             echo "NEST_TEST_PROMTOOL_REQUIRED=1"
           } >> "$GITHUB_ENV"
       # The tests launch headless Chromium, which runs the headless shell only. The
-      # self-hosted host has Chromium's system libraries already and no sudo.
+      # self-hosted runner image has Chromium's system libraries already and no sudo.
       - name: Install Chromium for the real-browser tests
         env:
           WITH_DEPS: ${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}

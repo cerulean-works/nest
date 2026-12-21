@@ -24,8 +24,8 @@ jobs:
 
   # The smoke groups are independent, so each runs on its own runner with its own
   # image build (about 10 seconds). On GitHub-hosted runners each job has a Docker
-  # daemon of its own; each self-hosted runner has one too (rootless, per runner
-  # user), and NEST_SMOKE_ID still gives every Compose project, network, container
+  # daemon of its own; so does each self-hosted job (inside its disposable runner
+  # container), and NEST_SMOKE_ID still gives every Compose project, network, container
   # and image tag a name of this run and group. Groups are balanced by measured duration.
   smoke:
     needs: route

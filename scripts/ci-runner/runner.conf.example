@@ -1,29 +1,42 @@
 # Nest self-hosted CI runner settings (docs/source/ci-self-hosted-runner.md).
 # Installed as /etc/nest-ci-runner/runner.conf, root-owned, mode 0644. Holds no secret:
-# the credential lives in a root-only file of its own.
+# the token lives in /etc/nest-ci-runner/credential, root-only.
 
-# The organization and the runner group limited to the Nest repository.
-GITHUB_ORG=cerulean-works
-RUNNER_GROUP=nest-ci
+# The repository the runners serve. The job-started check refuses any other.
+REPOSITORY=cerulean-works/nest
 
-# How many runners, and the CPUs and memory each gets. Runner N uses CPUs
-# (N-1)*CPUS_PER_RUNNER .. N*CPUS_PER_RUNNER-1; pytest starts one worker per CPU.
+# Where runners register. repo: as repository runners, with a fine-grained token for
+# this repository with Administration: Read and write. org: in the organization's
+# RUNNER_GROUP (limited to REPOSITORY), with an organization token with Self-hosted
+# runners: Read and write. See "The registration token" in the docs.
+RUNNER_SCOPE=repo
+# RUNNER_GROUP=nest-ci
+
+# How many runners, and the CPUs and memory each one's container gets: the runner,
+# the job's own processes, and the container's Docker daemon and service containers.
+# Runner N uses CPUs (N-1)*CPUS_PER_RUNNER .. N*CPUS_PER_RUNNER-1; pytest starts one
+# worker per CPU. setup-runners.sh refuses settings where
+# RUNNER_COUNT x MEMORY_GB_PER_RUNNER + HOST_RESERVE_GB exceeds the host's memory:
+# 4 x 12 + 12 = 60 fits a 64 GB host.
 RUNNER_COUNT=4
 CPUS_PER_RUNNER=8
-MEMORY_PER_RUNNER=14G
+MEMORY_GB_PER_RUNNER=12
+HOST_RESERVE_GB=12
+PIDS_PER_RUNNER=16384
 
-# The actions/runner release, and the SHA-256 of actions-runner-linux-x64-<version>.tar.gz
-# from that release's notes. Copy both from https://github.com/actions/runner/releases.
+# The actions/runner release baked into the runner image, and the SHA-256 of
+# actions-runner-linux-x64-<version>.tar.gz from that release's notes. Copy both from
+# https://github.com/actions/runner/releases.
 RUNNER_VERSION=
 RUNNER_SHA256=
 
-# jit: each job gets a fresh, single-use runner registration, minted by root from a
-#      fine-grained token with only the organization's "Self-hosted runners" write
-#      permission (/etc/nest-ci-runner/credential, root-only).
-# token: no stored credential. setup-runners.sh registers each runner once from a
-#      registration token you give it, and the runners stay registered between jobs.
-REGISTRATION_MODE=jit
+# The sysbox-ce release provision-host.sh installs, and the SHA-256 of
+# sysbox-ce_<version>.linux_amd64.deb from that release's notes
+# (https://github.com/nestybox/sysbox/releases).
+SYSBOX_VERSION=0.7.2
+SYSBOX_SHA256=50cde0e1124c2f028792ca66ab6b3949730ec38768dca1ef93d669802275ddd9
 
-# Each runner's Docker data is pruned of images and build cache when its file system
-# is fuller than this percentage.
-DISK_PRUNE_PERCENT=70
+# Optional: where sysbox keeps each container's inner Docker storage (the images and
+# containers a job pulls and starts), removed with the container. Empty keeps
+# sysbox's default under /var/lib. Point it at the data disk when /var/lib is small.
+SYSBOX_DATA_ROOT=

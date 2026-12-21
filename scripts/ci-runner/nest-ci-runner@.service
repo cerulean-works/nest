@@ -1,31 +1,26 @@
 # One Nest CI runner, %i being its number (docs/source/ci-self-hosted-runner.md).
-# Installed by scripts/ci-runner/setup-runners.sh, which adds the CPU and memory
-# limits in nest-ci-runner@%i.service.d/limits.conf.
+# Every start runs one job in a new runner container on sysbox-runc, and every stop
+# removes that container. Root-owned; installed by scripts/ci-runner/setup-runners.sh.
 [Unit]
 Description=Nest CI runner %i
+Requires=docker.service sysbox.service
+After=docker.service sysbox.service network-online.target
 Wants=network-online.target
-After=network-online.target
-# Keep restarting: in jit mode every job ends the runner.
+# Keep restarting: every job ends the runner.
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=nest-ci-%i
-# As root ("+"): clean the previous job's work, Docker objects and temporary files,
-# and in jit mode mint this run's single-use registration.
-ExecStartPre=+/opt/nest-ci-runner/bin/runner-prepare.sh %i
-ExecStart=/opt/nest-ci-runner/bin/runner-exec.sh %i
-ExecStopPost=+/opt/nest-ci-runner/bin/runner-stopped.sh %i
+ExecStartPre=/opt/nest-ci-runner/bin/runner-prepare.sh %i
+ExecStart=/opt/nest-ci-runner/bin/runner-run.sh %i
+ExecStopPost=/opt/nest-ci-runner/bin/runner-stopped.sh %i
 Restart=always
-RestartSec=5
-# SIGINT is the runner's own graceful stop.
+RestartSec=2
+# docker run passes SIGINT, the runner's own graceful stop, to the container.
 KillSignal=SIGINT
 TimeoutStopSec=60
 NoNewPrivileges=yes
-ProtectSystem=full
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target

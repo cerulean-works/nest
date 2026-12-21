@@ -1,85 +1,87 @@
 #!/usr/bin/env bash
-# Installs what the Nest CI jobs expect on a dedicated Ubuntu 24.04 (or later) x64 CI
-# host, as root, from a checkout of the Nest repository:
+# Prepares a dedicated Ubuntu 24.04 (or later) x64 CI host for the Nest runners, as
+# root, from a checkout of the Nest repository, after runner.conf is in place:
 #
 #   sudo bash scripts/ci-runner/provision-host.sh
 #
-# Docker Engine with its rootless extras (each runner gets a rootless daemon of its
-# own; the root daemon is stopped and disabled), the tools the workflows and smoke
-# tests call, the PostgreSQL 17 client tools, and the system libraries of Playwright's
-# Chromium at the version uv.lock pins. GitHub-hosted runners install the last two with
-# sudo in the job; the pool's jobs have no sudo. Safe to run again, e.g. after a
-# Playwright upgrade. See docs/source/ci-self-hosted-runner.md.
+# Installs Docker Engine if it is missing (an existing one, its data root, logging
+# and prune timers are left as they are), and the sysbox-ce release pinned in
+# runner.conf, from its upstream .deb after checking its SHA-256. Never touches the
+# host's firewall. Safe to run again. See docs/source/ci-self-hosted-runner.md.
 set -euo pipefail
 
-cd "$(dirname "$0")/../.."
-[ "$(id -u)" = 0 ] || {
-    echo "run as root" >&2
-    exit 1
-}
+src=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib.sh
+. "$src/lib.sh"
+[ "$(id -u)" = 0 ] || die "run as root"
 . /etc/os-release
-[ "$ID" = ubuntu ] || {
-    echo "expects Ubuntu, found $ID" >&2
-    exit 1
-}
-[ "$(uname -m)" = x86_64 ] || {
-    echo "expects x86_64" >&2
-    exit 1
-}
+[ "$ID" = ubuntu ] || die "expects Ubuntu, found $ID"
+[ "$(uname -m)" = x86_64 ] || die "expects x86_64"
+load_config
+[[ ${SYSBOX_VERSION:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "set SYSBOX_VERSION in $CONF"
+[[ ${SYSBOX_SHA256:-} =~ ^[0-9a-f]{64}$ ]] || die "set SYSBOX_SHA256 in $CONF"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y ca-certificates curl git jq openssl python3 python3-venv shellcheck \
-    tar unzip uidmap dbus-user-session slirp4netns passt systemd-container
+apt-get install -y ca-certificates curl jq python3
 
-# Docker's own apt repository, for docker-ce-rootless-extras and the Compose and
-# Buildx plugins the smoke tests use.
-install -m 0755 -d /etc/apt/keyrings
-curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-chmod a+r /etc/apt/keyrings/docker.asc
-echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" \
-    > /etc/apt/sources.list.d/docker.list
-# The PostgreSQL project's repository, for postgresql-client-17 (the backup and
-# restore tests), as the hosted job adds it.
-apt-get install -y postgresql-common
-/usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-apt-get update
-apt-get install -y docker-ce docker-ce-cli containerd.io docker-ce-rootless-extras \
-    docker-buildx-plugin docker-compose-plugin postgresql-client-17
+if ! command -v dockerd >/dev/null; then
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+    chmod a+r /etc/apt/keyrings/docker.asc
+    echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" \
+        > /etc/apt/sources.list.d/docker.list
+    apt-get update
+    apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin
+fi
+systemctl enable --now docker.service
 
-# No root daemon: a job that reached it would be root on the host. Each runner user
-# runs a rootless one (setup-runners.sh).
-systemctl disable --now docker.service docker.socket containerd.service || true
-
-# Ubuntu 24.04 confines unprivileged user namespaces with AppArmor; rootlesskit needs
-# a profile that allows them (Docker's rootless documentation).
-if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-    cat > /etc/apparmor.d/nest-ci-rootlesskit <<'EOF'
-abi <abi/4.0>,
-include <tunables/global>
-
-/usr/bin/rootlesskit flags=(unconfined) {
-  userns,
-
-  include if exists <local/nest-ci-rootlesskit>
+runner_containers() {
+    docker ps --quiet --filter label=org.cerulean-works.nest-ci.runner
 }
-EOF
-    systemctl restart apparmor.service
+
+# The package's version is <version>.linux.
+# shellcheck disable=SC2016 # dpkg-query's own format
+installed=$(dpkg-query -W -f '${Version}' sysbox-ce 2>/dev/null || true)
+if [ "${installed%.linux}" != "$SYSBOX_VERSION" ]; then
+    [ -z "$(runner_containers)" ] \
+        || die "runner containers are running; stop them first: systemctl stop 'nest-ci-runner@*'"
+    download=$(mktemp -d)
+    trap 'rm -rf "$download"' EXIT
+    deb=$download/sysbox-ce_$SYSBOX_VERSION.linux_amd64.deb
+    curl -fsSL -o "$deb" \
+        "https://github.com/nestybox/sysbox/releases/download/v$SYSBOX_VERSION/sysbox-ce_$SYSBOX_VERSION.linux_amd64.deb"
+    echo "$SYSBOX_SHA256  $deb" | sha256sum --check --quiet \
+        || die "sysbox-ce $SYSBOX_VERSION does not match SYSBOX_SHA256"
+    # Its installer adds the sysbox-runc runtime to /etc/docker/daemon.json, and a
+    # "bip" and "default-address-pools" when those are not set; it restarts Docker
+    # only when no container exists.
+    apt-get install -y "$deb"
 fi
 
-# Chromium's system libraries, from the Playwright version the lockfile pins.
-playwright=$(python3 - <<'PY'
-import tomllib
-with open("uv.lock", "rb") as f:
-    lock = tomllib.load(f)
-print(next(p["version"] for p in lock["package"] if p["name"] == "playwright"))
-PY
-)
-venv=$(mktemp -d)
-trap 'rm -rf "$venv"' EXIT
-python3 -m venv "$venv"
-"$venv/bin/pip" install --quiet "playwright==$playwright"
-"$venv/bin/playwright" install-deps chromium
+dropin=/etc/systemd/system/sysbox-mgr.service.d/nest-ci.conf
+if [ -n "${SYSBOX_DATA_ROOT:-}" ]; then
+    [[ $SYSBOX_DATA_ROOT =~ ^/[A-Za-z0-9._/-]+$ ]] || die "SYSBOX_DATA_ROOT must be an absolute path"
+    root_dir "$SYSBOX_DATA_ROOT" 0700
+    want=$(printf '[Service]\nExecStart=\nExecStart=/usr/bin/sysbox-mgr --data-root %s\n' "$SYSBOX_DATA_ROOT")
+else
+    want=
+fi
+if [ "$want" != "$(cat "$dropin" 2>/dev/null || true)" ]; then
+    [ -z "$(runner_containers)" ] \
+        || die "runner containers are running; stop them first: systemctl stop 'nest-ci-runner@*'"
+    if [ -n "$want" ]; then
+        install -d -m 0755 "$(dirname "$dropin")"
+        printf '%s\n' "$want" > "$dropin"
+    else
+        rm -f "$dropin"
+    fi
+    systemctl daemon-reload
+    systemctl restart sysbox.service
+fi
+systemctl enable --now sysbox.service
 
-echo "Provisioned: Docker $(docker --version | cut -d' ' -f3 | tr -d ,), Playwright $playwright system libraries."
-echo "Next: install /etc/nest-ci-runner/runner.conf and run scripts/ci-runner/setup-runners.sh."
+docker info --format '{{json .Runtimes}}' | jq -e 'has("sysbox-runc")' >/dev/null \
+    || die "Docker does not list the sysbox-runc runtime; restart Docker once no container runs"
+info "provisioned: Docker $(docker version --format '{{.Server.Version}}'), sysbox $SYSBOX_VERSION"
+info "next: scripts/ci-runner/setup-runners.sh"
