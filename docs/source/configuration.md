@@ -505,8 +505,11 @@ site accepts it on the CPU partition (`scontrol show job <id>` shows no
 #### CPU-only Platforms
 
 A Platform whose batch partitions have no GPUs at all (a CPU-only Slurm cluster)
-sets `NEST_PLATFORM_<ID>_GPU=none` (`NEST_SLURM_GPU` for the legacy settings). The
-default, `available`, is every Platform's behavior so far. On `none`:
+sets its profile field `gpu` to `none`: `gpu = "none"` in its `nest.toml`
+`[[platforms]]` entry, or `NEST_PLATFORM_<ID>_GPU=none` (`NEST_SLURM_GPU` for the
+legacy settings). The default, `available`, is every Platform's behavior so far.
+The profile field is the source of truth; the recorded Platform's `gpu` only
+mirrors it for display. On `none`:
 
 - **No GPU directive is ever sent.** Every worker job, single-process or
   distributed (`nodes=`), runs a copy of `scripts/worker.sbatch` without its
