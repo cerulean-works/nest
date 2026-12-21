@@ -968,10 +968,12 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(checks["image_revision"].startswith("WARN"), checks["image_revision"])
         self.assertTrue(checks["image_bundle"].startswith("WARN"), checks["image_bundle"])
 
-    def test_the_channel_comes_from_the_env_file_not_the_shell(self):
-        """Review of #469 (P2): a real env file, main images at the checkout's commit
-        with their recorded set, and a shell declaring main. Preflight passes only
-        when the file itself declares main; the shell never stands in for it."""
+    @unittest.skipUnless(shutil.which("git"), "needs git for the checkout")
+    def test_the_channel_and_images_come_from_the_env_file_not_the_shell(self):
+        """Review of #469 (P2, lkw50197 and wayne-cerulean): a real env file, main
+        images at the checkout's commit with their recorded set. Preflight passes
+        only when the file itself declares main and the reviewed digests; the
+        shell never stands in for, or overrides, either."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         repo = Path(tmp.name)
@@ -996,8 +998,8 @@ class PreflightTests(unittest.TestCase):
         labels[PINNED_IMAGES["NEST_CONTROLLER_IMAGE"]]["works.cerulean.nest.channel"] = "main"
         env_file = repo / ".env"
 
-        def preflight(declaration, shell="main"):
-            env_file.write_text(declaration + images)
+        def preflight(declaration, shell="main", file_images=images, shell_images=None):
+            env_file.write_text(declaration + file_images)
             out = io.StringIO()
             fake = FakeDocker(
                 networks=self.gateway_networks(), traefik=self.traefik(), labels=labels
@@ -1005,6 +1007,7 @@ class PreflightTests(unittest.TestCase):
             environ = {**self.gateway_env()}
             if shell is not None:
                 environ["NEST_DEPLOY_CHANNEL"] = shell
+            environ.update(shell_images or {})
             with redirect_stdout(out):
                 code = doctor.main(
                     [
@@ -1031,9 +1034,38 @@ class PreflightTests(unittest.TestCase):
                 code, lines = preflight(declaration)
                 self.assertEqual(code, 1, lines)
                 self.assertTrue(lines["image_revision"].startswith("FAIL"), lines)
-        code, lines = preflight("NEST_DEPLOY_CHANNEL='main'\n")
+        main = "NEST_DEPLOY_CHANNEL='main'\n"
+        stale = "ghcr.io/cerulean-works/nest-stale@sha256:" + "0" * 63 + "1"
+        image_cases = {
+            "a stale file, the reviewed digests in the shell": (
+                "".join(f"{k}='{stale}'\n" for k in PINNED_IMAGES),
+                PINNED_IMAGES,
+            ),
+            "an image only in the shell": (
+                "".join(
+                    f"{k}='{v}'\n" for k, v in PINNED_IMAGES.items() if k != "NEST_CONTROLLER_IMAGE"
+                ),
+                {"NEST_CONTROLLER_IMAGE": PINNED_IMAGES["NEST_CONTROLLER_IMAGE"]},
+            ),
+            "an upstream image only in the shell": (
+                images,
+                {"NEST_TAILSCALE_IMAGE": "tailscale/tailscale@sha256:" + "a" * 64},
+            ),
+            **{f"the shell changes {name}": (images, {name: stale}) for name in PINNED_IMAGES},
+            **{f"the shell empties {name}": (images, {name: ""}) for name in PINNED_IMAGES},
+        }
+        for name, (file_images, shell_images) in image_cases.items():
+            with self.subTest(name):
+                code, lines = preflight(main, file_images=file_images, shell_images=shell_images)
+                self.assertEqual(code, 1, lines)
+                self.assertTrue(lines["image_source"].startswith("FAIL"), lines["image_source"])
+        code, lines = preflight(main)
         self.assertEqual(code, 0, lines)
         self.assertTrue(lines["image_revision"].startswith("PASS"), lines["image_revision"])
+        self.assertTrue(lines["image_source"].startswith("PASS"), lines["image_source"])
+        # The same values in the shell as in the file are no conflict.
+        code, lines = preflight(main, shell_images=PINNED_IMAGES)
+        self.assertEqual(code, 0, lines)
         code, lines = preflight("NEST_DEPLOY_CHANNEL='main'\n", shell=None)
         self.assertEqual(code, 0, lines)
 

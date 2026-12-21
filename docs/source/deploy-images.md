@@ -173,6 +173,11 @@ These checks cover every image the deploy file references, whatever profiles
 Compose's profile selection, so a service a profile leaves off must still name
 the reviewed image.
 
+- `image_source`: the image checks read every `NEST_*_IMAGE` from `--env-file`
+  alone, since Dokploy deploys that file, not the shell that runs preflight. A
+  shell variable that sets one differently, empty, or where the file has no line
+  fails; unset it. (`NEST_DEPLOY_CHANNEL` is read the same way, under
+  `image_revision`.)
 - `image_pinning`: every Nest image, and any `postgres` or `tailscale` override,
   is an `image@sha256` reference. Third-party images get only this check.
 - `image_revision`: every Nest image (the Controller, which
@@ -192,7 +197,7 @@ the reviewed image.
 - `image_bundle`: every `NEST_*_IMAGE` equals its line in `--images`, the
   record that `resolve --verify --expect` checked. No record fails.
 
-`--allow-unpinned-images` turns these three into warnings, for development stacks
+`--allow-unpinned-images` turns these four into warnings, for development stacks
 only; never use it for Main or Release. Preflight cannot see a save Dokploy has
 not made yet, so run it on exactly the lines you are about to save.
 

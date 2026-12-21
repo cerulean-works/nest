@@ -2021,6 +2021,43 @@ def deploy_images(values: dict[str, str]) -> list[tuple[str, str]]:
     return [(name, values.get(name, "").strip()) for name, _profile in DEPLOY_IMAGES]
 
 
+def deployed_image_settings(
+    values: dict[str, str], env_file: str | None, environ: Mapping[str, str], allow: bool = False
+) -> tuple[dict[str, str], Check]:
+    """The image settings as Dokploy deploys them: from `--env-file` alone (#469
+    review). `settings` lets the shell override the file, as `docker compose` does,
+    but Dokploy deploys the file, so the image checks must see the file's digests.
+    Returns `values` with every `NEST_*_IMAGE` taken from the file, and an
+    `image_source` check that fails when the shell sets one (empty included) that
+    the file lacks or sets differently. Without `--env-file` there is no deployed
+    file: the merged values are returned, and `image_revision` fails closed."""
+    names = [name for name, _ in (*DEPLOY_IMAGES, *UPSTREAM_IMAGES)]
+    if not env_file:
+        return values, Check(
+            "image_source", "SKIP", "no --env-file; the image settings are the shell's"
+        )
+    try:
+        from_file = read_env_file(env_file, all_nest=True)
+    except (OSError, UnicodeDecodeError) as error:
+        return values, Check("image_source", "FAIL", f"cannot read {env_file}: {error}")
+    deployed = {k: v for k, v in values.items() if k not in names}
+    differing = []
+    for name in names:
+        value, interpolated = from_file.get(name, ("", False))
+        if name in from_file and not interpolated and value.strip():
+            deployed[name] = value.strip()
+        if name in environ and (name not in from_file or environ[name].strip() != value.strip()):
+            differing.append(name)
+    if differing:
+        return deployed, Check(
+            "image_source",
+            "WARN" if allow else "FAIL",
+            f"the shell sets {', '.join(differing)} differently from {env_file}, or where it "
+            "has no line; Dokploy deploys the file, so the image checks read it: unset them",
+        )
+    return deployed, Check("image_source", "PASS", f"image settings read from {env_file}")
+
+
 def deployment_channel(env_file: str | None, environ: Mapping[str, str]) -> tuple[str, str]:
     """The channel the deployment declares, read from `--env-file` alone (#469
     review): Dokploy deploys from that file, and no container reads the value, so
@@ -2808,13 +2845,17 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
         )
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
     checks.append(database_tls_check(values, profiles))
-    checks.append(image_pinning_check(values, args.allow_unpinned_images))
+    images, source = deployed_image_settings(
+        values, args.env_file, environ, args.allow_unpinned_images
+    )
+    checks.append(source)
+    checks.append(image_pinning_check(images, args.allow_unpinned_images))
     checks.append(
         image_revision_check(
-            values, docker, args.env_file, args.allow_unpinned_images, args.channel, environ
+            images, docker, args.env_file, args.allow_unpinned_images, args.channel, environ
         )
     )
-    checks.append(image_bundle_check(values, args.images, args.allow_unpinned_images))
+    checks.append(image_bundle_check(images, args.images, args.allow_unpinned_images))
     stale = stale_internal_ca_check(values, profiles, args.project, docker)
     if stale is not None:
         checks.append(stale)
@@ -4032,7 +4073,7 @@ def parser() -> argparse.ArgumentParser:
     check.add_argument(
         "--allow-unpinned-images",
         action="store_true",
-        help="report unpinned or unverified images (image_pinning, image_revision, "
+        help="report unpinned or unverified images (image_source, image_pinning, image_revision, "
         "image_bundle) as WARN, not FAIL (development builds only)",
     )
     check.add_argument(
