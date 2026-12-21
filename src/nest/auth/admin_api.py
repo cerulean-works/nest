@@ -37,6 +37,7 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `GET` | `/api/admin/email/tests` | Recent test messages, newest first |
 | `POST` | `/api/admin/email/tests` | Queue the fixed test message: `{"recipient", "request_id"}` |
 | `GET` | `/api/admin/email/tests/<id>` | One test message's delivery state |
+| `GET` | `/api/admin/usage?from&to&format` | GPU-hours of every Project, User and User x Project pair; `format=csv` exports them (see [`auth.usage_api`]) |
 | `GET` | `/api/admin/ci-access?status&limit` | CI access requests (G02e), pending by default |
 | `GET` | `/api/admin/ci-access/<id>` | One CI access request |
 | `POST` | `/api/admin/ci-access/<id>/approve`, `/reject`, `/revoke` | Decide or revoke it (see [`auth.ci_access_api`]) |
@@ -136,6 +137,7 @@ from ..db.platforms import Platform
 from ..db.projects import SUPPORT_MAX_DURATION, Project
 from ..db.scratch import StorageSummary
 from .ci_access_api import ADMIN_CI_ROUTES, admin_ci_access_api
+from .usage_api import admin_usage_api
 
 if TYPE_CHECKING:
     from .web import _Handler
@@ -170,6 +172,7 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("provider-policy",): ("GET",),
     ("settings",): ("GET",),
     ("audit",): ("GET",),
+    ("usage",): ("GET",),
     ("email",): ("GET",),
     ("email", "tests"): ("GET", "POST"),
     ("email", "tests", "{n}"): ("GET",),
@@ -571,6 +574,9 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
         return
     if route[0] == "ci-access":
         admin_ci_access_api(handler, method, route, parts, who, body)
+        return
+    if route == ("usage",):
+        admin_usage_api(handler, who)
         return
     limit = int(query("limit") or 50)
     if route == ("users",):

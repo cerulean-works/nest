@@ -1,0 +1,107 @@
+# See GPU usage
+
+Nest shows how many GPU-hours its jobs used: your own, each of your Projects', and,
+for a Project's Owner and Admins and for platform administrators, everyone's. It is
+read-only showback. Nothing here sets a budget, enforces a quota or puts a price on
+the hours; for limits on what may run at once, see [Usage limits](admission-limits).
+
+## What is counted
+
+The GPU-hours of one attempt are the GPUs Slurm allocated to it (`AllocTRES`:
+`gres/gpu`, or the sum of its typed `gres/gpu:<type>` entries, over every node of
+the allocation) times how long the allocation ran (Slurm's `End` − `Start`). They
+are attributed to the execution's owner (the User who submitted it, or the CI
+identity of an approved workflow) and to its Project.
+
+- Only **Nest-submitted jobs** count, and only those whose Slurm accounting Nest
+  recorded: the Controller collects it with `sacct` after each attempt ends (see
+  [Slurm accounting per attempt](console-executions)). A job someone ran with their
+  own HPC access, and an attempt run under a user's own HPC identity, are not
+  counted.
+- **Attempts that ended before Nest began recording Slurm accounting** (schema
+  migration 0031) have no record and are not counted.
+- A failed or cancelled attempt counts the time its allocation ran. An attempt that
+  allocated no GPU counts nothing.
+- **Grouping.** Where more than one Platform or GPU type was used, the figures are
+  also split by both. The GPU type is the logical type the Platform's inventory maps
+  Slurm's typed GRES to, else the type Slurm named. A job with GPUs of several
+  types is split by each type's count: one H100 and one A100 for an hour is one
+  H100-hour and one A100-hour; the job is one attempt in each type's row and one,
+  not two, in the total. GPUs Slurm named no type for, or whose split its record
+  doesn't tell, count under `unknown` (a type named with zero GPUs gets none), never
+  under another type, so the GPU types of a range add up to its total.
+- A job Slurm requeued counts only its final run, the record Nest attaches to the
+  attempt; the time its earlier runs held GPUs is not counted.
+
+### Not counted yet
+
+So that a total is never silently low, every figure carries how many attempts it
+leaves out, and the Console says so beside it: under your own figures, beside each
+Project's total (counts only, no names) and beside each pair on **Platform → Usage**:
+
+| Kind | Which attempts |
+| --- | --- |
+| `running` | Live now (submitted, running, or `unknown` with a Slurm job), with no accounting record yet |
+| `pending` | Ended; the collector hasn't got Slurm's final record yet |
+| `unavailable` | Ended; Slurm gave no final record before the collector's deadline |
+| `incomplete` | Recorded without a start, an end or an `AllocTRES`, with an end before its start, or with GPUs in a form Nest doesn't read |
+
+Each is counted in **every range its allocation may overlap**: from when it was
+submitted to when Nest saw it end (or now, while it is live). An attempt that ran
+from November into December and is still `pending` is flagged in both months.
+They may include attempts that used no GPU: until Slurm reports the allocation,
+nothing says. Every view reads its figures and what they leave out from one
+database snapshot, so an attempt the collector records mid-read is counted once,
+in one or the other, and each view and export reports the same counts.
+
+### Time ranges
+
+The Console offers *This month*, *Last 30 days* (the default) and *Custom* dates.
+Days are UTC. **Each attempt's allocation is clipped to the range**: a job that ran
+from 23:00 to 01:00 adds one hour to the day that ends at midnight and one to the
+next, so consecutive ranges add up to their total and no hour is counted twice. An
+attempt counts in *Attempts* in every range it ran in.
+
+## Who sees what
+
+| Who | Where | Sees |
+| --- | --- | --- |
+| Any signed-in User | **GPU usage** in the sidebar | Your own GPU-hours, in total and in each Project you belong to, beside each Project's total; your hours in Projects you have left, together |
+| Every member of a Project | The Project's **GPU usage** page | The Project's total, by Platform and GPU type, and your own. No other member's figure: the server leaves the field out of a Member's or Viewer's answer, it doesn't send zeros |
+| The Project's Owner and Admins | The same page | Also each member's GPU-hours, with name, email and role (the members listing's rules, [#447](console#last-sign-in-and-last-active)), members who have left together, CI identities together, and *Export CSV* |
+| A platform administrator with live support access to the Project | The same page | What its Owner and Admins see. Each read is recorded in the security audit log (`project.usage.read`, `support: true`) |
+| A platform administrator | **Platform → Usage** | Every Project's and every User's total, each User × Project pair, and *Export CSV* of everything. Each read is recorded (`admin.usage.read`) |
+
+A platform administrator with no role in a Project gets *not found* on its Project
+pages, as on every other Project page; **Platform → Usage** or support access is the
+way in. Audit records hold the range and the format (`json` or `csv`), never a
+name, address or figure, and no figure is written to logs or metrics.
+
+## Export
+
+*Export CSV* downloads the range shown, one row per owner, Project, Platform and GPU
+type, with the columns `from`, `to`, `project_id`, `project`, `owner_kind` (`user`,
+`former` or `service`), `user_id`, `name`, `email`, `platform`, `gpu_type`,
+`gpu_hours`, `gpu_seconds`, `attempts`, `uncounted_running`, `uncounted_pending`,
+`uncounted_unavailable` and `uncounted_incomplete`. An owner with attempts not
+counted yet also has one row without a Platform and GPU type that holds those
+counts, so a range with only unsettled work doesn't export an empty file. Names and
+addresses appear only for current members (Project export) or for every User
+(platform export), as those viewers already see them in the Console. Control
+characters are removed from every cell, and a cell whose first visible character
+could start a formula (`=`, `+`, `-`, `@` or their full-width forms) is prefixed
+with `'`.
+
+## API
+
+| Method | Route | Who |
+| --- | --- | --- |
+| `GET` | `/api/usage?from&to` | Any signed-in User (browser, or a CLI session with `projects:read` or `jobs:run`) |
+| `GET` | `/api/projects/<id>/usage?from&to[&format=csv]` | Any member; `members` and CSV for Owners, Admins and support access through the browser |
+| `GET` | `/api/admin/usage?from&to[&format=csv]` | An active `platform_admin` through the browser |
+
+`from` and `to` are dates (midnight UTC) or ISO 8601 times with an offset; `to` is
+exclusive and defaults to now, `from` to 30 days earlier; a range is at most 731
+days. Each figure has `gpu_hours`, `gpu_seconds`, `attempts`, `uncounted` and
+`breakdown`; each pair of the platform answer has `uncounted` too. Refusals: `404 not_found` (not a member), `403 forbidden` with
+`role`, `browser_only` or `platform_admin_required`, and `400 invalid_request`.
