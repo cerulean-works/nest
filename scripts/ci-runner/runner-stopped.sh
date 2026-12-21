@@ -3,6 +3,7 @@
 # registration if it is still listed: after a job GitHub has removed it already, but
 # a runner stopped before it took a job would otherwise stay listed as offline.
 set -euo pipefail
+# shellcheck source=lib.sh
 . /opt/nest-ci-runner/bin/lib.sh
 
 n=${1:-}

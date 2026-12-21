@@ -6,6 +6,7 @@
 # mode mints the single-use registration this run of the runner takes one job with.
 # Never prints the credential or the registration.
 set -euo pipefail
+# shellcheck source=lib.sh
 . /opt/nest-ci-runner/bin/lib.sh
 
 n=${1:-}

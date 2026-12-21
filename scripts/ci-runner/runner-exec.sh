@@ -4,6 +4,7 @@
 # registration runner-prepare.sh left, through the environment rather than the
 # command line, and exits after one job; systemd then starts a fresh one.
 set -euo pipefail
+# shellcheck source=lib.sh
 . /opt/nest-ci-runner/bin/lib.sh
 
 n=${1:-}

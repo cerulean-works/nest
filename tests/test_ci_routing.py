@@ -294,7 +294,9 @@ class RunnerKitSecretsTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("shellcheck"), "needs shellcheck")
     def test_shellcheck(self) -> None:
-        subprocess.run(["shellcheck", "-x", *map(str, self.scripts())], check=True)
+        subprocess.run(
+            ["shellcheck", "-x", "--source-path=SCRIPTDIR", *map(str, self.scripts())], check=True
+        )
 
 
 if __name__ == "__main__":

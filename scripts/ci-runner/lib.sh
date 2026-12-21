@@ -1,6 +1,7 @@
 # Shared by the Nest self-hosted CI runner scripts; sourced, never run.
 # Never enable tracing (set -x) in these scripts: some of them handle a credential.
 # shellcheck shell=bash
+# shellcheck disable=SC2034 # the settings below are for the scripts that source this
 
 CONF_DIR=/etc/nest-ci-runner
 CONF=$CONF_DIR/runner.conf

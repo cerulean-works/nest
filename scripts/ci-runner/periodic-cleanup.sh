@@ -4,6 +4,7 @@
 # images and build cache above DISK_PRUNE_PERCENT; a busy runner is left alone and
 # cleaned before its next job anyway. Also warns when the host's own disk fills.
 set -euo pipefail
+# shellcheck source=lib.sh
 . /opt/nest-ci-runner/bin/lib.sh
 load_config
 

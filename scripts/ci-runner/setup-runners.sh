@@ -15,6 +15,7 @@
 set -euo pipefail
 
 src=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib.sh
 . "$src/lib.sh"
 [ "$(id -u)" = 0 ] || die "run as root"
 
@@ -137,6 +138,7 @@ register_token_mode() {
     home=$(instance_home "$n")
     systemctl stop "nest-ci-runner@$n.service" 2>/dev/null || true
     rm -f "$home/runner/.runner" "$home/runner/.credentials" "$home/runner/.credentials_rsaparams"
+    # shellcheck disable=SC2154 # set by read_secret through printf -v
     export ACTIONS_RUNNER_INPUT_TOKEN="$registration_token"
     runuser -u "$user" -- env -C "$home/runner" HOME="$home" ./config.sh --unattended --replace \
         --url "https://github.com/$GITHUB_ORG" --runnergroup "$RUNNER_GROUP" \

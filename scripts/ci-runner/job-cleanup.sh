@@ -32,6 +32,7 @@ full)
     ;;
 after-job)
     # The runner names its service containers' network github_network_<id>.
+    # shellcheck disable=SC2016 # a Go template, not a shell expansion
     keep=$(docker network ls --quiet --filter name=github_network_ \
         | xargs -r docker network inspect --format '{{range $id, $c := .Containers}}{{$id}} {{end}}')
     for container in $(docker ps --all --quiet --no-trunc); do
