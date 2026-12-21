@@ -50,6 +50,7 @@ Profiles and job records in an externally managed PostgreSQL database (see
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -61,12 +62,14 @@ from email.headerregistry import Address
 from email.utils import parseaddr
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from types import MappingProxyType
+from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import interconnect
 from ._logging import LOG_LEVELS, parse_log_level
+from .compute_network import COMPUTE_NETWORK_MODES, DEFAULT_COMPUTE_NETWORK
 from .gpu_types import PlatformCapabilities, parse_gpu_type, parse_inventory
 from .runtime_files import (
     RuntimeFileError,
@@ -355,6 +358,7 @@ PLATFORM_FIELDS = (
     "WORKDIR",
     "OPERATOR",
     "NAME",
+    "COMPUTE_NETWORK",
     "PARTITIONS",
     "GPU_TYPES",
     "GPU_TYPES_FILE",
@@ -389,6 +393,7 @@ DATABASE_SETTINGS = (
     "NEST_DATABASE_SSLCERT_DATA",
     "NEST_DATABASE_SSLKEY",
     "NEST_DATABASE_SSLKEY_DATA",
+    "NEST_DATABASE_INTERNAL_CA_FILE",
     "NEST_DATABASE_POOL_MIN_SIZE",
     "NEST_DATABASE_POOL_MAX_SIZE",
     "NEST_DATABASE_CONNECT_TIMEOUT",
@@ -603,7 +608,6 @@ BOOTSTRAP_SETTINGS = ("NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL",)
 
 RESERVED_SETTINGS = (
     "NEST_AUTH_TOKEN_FILE",
-    "NEST_RETENTION_DAYS",
     "NEST_INTEGRATIONS",
 )
 """Settings reserved by the contract for features that do not exist yet."""
@@ -617,6 +621,7 @@ SECRET_SETTINGS = (
     "NEST_SMTP_PASSWORD",
     "NEST_GOOGLE_CLIENT_SECRET",
     "NEST_TAILSCALE_AUTHKEY",
+    "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY",
 )
 """Variables whose values are never echoed in errors or logs, and never passed to
 SSH, local workers, or other child processes (see [`config.child_environ`])."""
@@ -629,6 +634,10 @@ _PLATFORMS_ENV_KEY = re.compile(
 )
 
 _PROVIDER_ID = re.compile(r"[a-z][a-z0-9_]{0,31}")
+
+_WORKDIR_PART = re.compile(r"[A-Za-z0-9_.-]+")
+"""One component of an HPC work directory, as an `sbatch --output` path below it
+allows ([`backends.slurm`])."""
 _PLATFORM_ID = _PROVIDER_ID
 _OPERATOR = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?")
 _DISPLAY_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,100}")
@@ -1164,6 +1173,10 @@ class PlatformProfile:
             organization that operates the Platform. Metadata only; it never selects
             a login node or account.
         display_name (`str | None`): `NEST_PLATFORM_<ID>_NAME`: human-readable name.
+        compute_network (`str`): `<prefix>COMPUTE_NETWORK`: `full` (the
+            default) when the compute nodes reach the network, `none` when they do not
+            (see [`compute_network`]). On `none`, environment builds run `uv sync`
+            offline and fail fast when that fails, and users are told.
         shape ([`config.JobShapePolicy`]): The site's node size and job-size ceilings
             for the default partition, from the `<prefix>CPUS_PER_NODE`,
             `MEMORY_PER_GPU`, `DISTRIBUTED_CPUS`, `MAX_GPUS` and `MAX_NODES` settings.
@@ -1192,6 +1205,7 @@ class PlatformProfile:
     ssh_user: str | None = None
     operator: str | None = None
     display_name: str | None = None
+    compute_network: str = DEFAULT_COMPUTE_NETWORK
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
     partitions: tuple[PartitionPolicy, ...] = ()
     gpu_types: PlatformCapabilities | None = None
@@ -1288,7 +1302,9 @@ class DatabaseConfig:
         sslmode (`str | None`): libpq `sslmode` from `NEST_DATABASE_SSLMODE`. `None`
             keeps the URL's own `sslmode`, or libpq's default (`prefer`). Defaults to
             `verify-full` when only a CA file is given.
-        sslrootcert (`str | None`): CA bundle used to verify the server certificate.
+        sslrootcert (`str | None`): CA bundle used to verify the server certificate:
+            `NEST_DATABASE_SSLROOTCERT`, or else `NEST_DATABASE_INTERNAL_CA_FILE` when
+            that file exists.
         sslcert (`str | None`): Client certificate for certificate authentication.
         sslkey (`str | None`): Client private key. Must not be readable by others.
         sslrootcert_data, sslcert_data (`str | None`): The CA bundle and client
@@ -1511,7 +1527,9 @@ class ConsoleConnectConfig:
             the SDK.
         install_ref (`str`): `NEST_CONSOLE_INSTALL_REF`, the Git ref of the install
             command the panel shows: `main` (the default, for a Main deployment) or a
-            release tag such as `v0.1.0a5` (for a Release deployment).
+            release tag such as `v0.1.0a5` (for a Release deployment). Unset, it is the
+            release tag the image was built from (`NEST_BUILD_TAG`), else on the
+            `release` build channel `v` plus the package version (#424), else `main`.
         build_revision (`str | None`): `NEST_BUILD_REVISION`, the full commit the
             Controller image was built from (set by the image build, not by the
             operator), or `None` when the build did not record it. With
@@ -2129,7 +2147,59 @@ Seconds a `pending` execution without an attempt stays unchanged before the
 recovery sweep settles it `failed` (`admission_abandoned`, #349).
 """
 MIN_ADMISSION_ABANDON_AFTER = 3600.0
+DEFAULT_ARCHIVE_INTERVAL = 60.0
+"""Seconds between the run archiver's batches (#392)."""
+DEFAULT_ARCHIVE_BATCH = 20
+"""Most final attempts one run archive batch archives."""
+MAX_ARCHIVE_BATCH = 500
+MAX_RETENTION_DAYS = 36500
+"""Largest `NEST_RETENTION_DAYS`: a hundred years."""
 MAX_ADMISSION_ABANDON_AFTER = 30 * 86400.0
+DEFAULT_DISK_HIGH_PERCENT = 85
+DEFAULT_DISK_CRITICAL_PERCENT = 95
+DEFAULT_SCRATCH_INTERVAL = 600.0
+"""Seconds between scratch maintenance passes (#431 Phase 2)."""
+MAX_ENV_GC_DAYS = 3650
+
+_S3_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
+_S3_REGION = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+
+
+@dataclass(frozen=True)
+class ArchiveS3Config:
+    """
+    The S3 run archive backend's settings (`NEST_ARCHIVE_S3_*`; see
+    [`archive.S3ArchiveStore`]).
+
+    Attributes:
+        bucket (`str`), region (`str`): `NEST_ARCHIVE_S3_BUCKET` and `_REGION`.
+        endpoint_url (`str | None`): `NEST_ARCHIVE_S3_ENDPOINT`, an `https://` URL of
+            an S3-compatible service (`http://` only to a loopback address); AWS
+            when unset.
+        path_style (`bool`): `NEST_ARCHIVE_S3_PATH_STYLE`.
+        prefix (`str | None`): `NEST_ARCHIVE_S3_PREFIX`, a key prefix in the bucket.
+        access_key_id (`str`): `NEST_ARCHIVE_S3_ACCESS_KEY_ID`.
+        secret_access_key (`Secret`): `NEST_ARCHIVE_S3_SECRET_ACCESS_KEY`, or the
+            file named by `NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE`. Never logged.
+    """
+
+    bucket: str
+    region: str
+    access_key_id: str
+    secret_access_key: Secret
+    endpoint_url: str | None = None
+    path_style: bool = False
+    prefix: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        """The settings without the credentials."""
+        return {
+            "bucket": self.bucket,
+            "region": self.region,
+            "endpoint_url": self.endpoint_url,
+            "path_style": self.path_style,
+            "prefix": self.prefix,
+        }
 
 
 @dataclass(frozen=True)
@@ -2208,6 +2278,32 @@ class ControllerConfig:
             directory the Controller delivers to its Platforms (see
             [`worker_bundle.WorkerBundle`]). Unset runs the Platforms' legacy
             `project/` checkouts.
+        archive_backend (`str`): `NEST_ARCHIVE_BACKEND`: `none` (the default: no
+            run archive, every log is read from the cluster), `s3` (see
+            [`archive.S3ArchiveStore`]) or `local` (see
+            [`archive.LocalArchiveStore`]; development and tests only).
+        archive_local_dir (`str | None`): `NEST_ARCHIVE_LOCAL_DIR`, the local
+            backend's directory.
+        archive_s3 ([`config.ArchiveS3Config`] | `None`): The S3 backend's settings.
+        archive_interval (`float`), archive_batch (`int`): `NEST_ARCHIVE_INTERVAL`
+            and `NEST_ARCHIVE_BATCH` (see [`archive.RunArchiver`]).
+        archive_sweep (`bool`): `NEST_ARCHIVE_SWEEP`: delete verified cluster
+            copies of archived files (see [`archive.RunSweeper`]). Off by default.
+        retention_days (`int | None`): `NEST_RETENTION_DAYS`: days after an attempt
+            ended and was archived before the sweep deletes its cluster copies.
+            Has an effect only with `archive_sweep`, which requires it.
+        input_delete_at_terminal (`bool`): `NEST_INPUT_DELETE_AT_TERMINAL`: delete
+            each final attempt's `input.pkl` (see [`scratch.ScratchMaintainer`]).
+            Off by default.
+        env_gc_days (`int | None`): `NEST_ENV_GC_DAYS`: remove environments unused
+            for that many days and stale runtimes; unset (the default) is off.
+        disk_check (`bool`): `NEST_DISK_CHECK`: report how full the work file
+            systems are. Off by default.
+        disk_high_percent (`int`), disk_critical_percent (`int`):
+            `NEST_DISK_HIGH_PERCENT` and `NEST_DISK_CRITICAL_PERCENT`, the disk
+            check's levels; 85 and 95.
+        scratch_interval (`float`): `NEST_SCRATCH_INTERVAL`, seconds between
+            scratch maintenance passes; 600.
 
     `providers`, `default_provider`, and `provider` are deprecated read-only aliases
     of `platforms`, `default_platform`, and `platform`.
@@ -2249,6 +2345,19 @@ class ControllerConfig:
     accounting_deadline: float = DEFAULT_ACCOUNTING_DEADLINE
     submission_reconcile: bool = True
     admission_abandon_after: float = DEFAULT_ADMISSION_ABANDON_AFTER
+    archive_backend: str = "none"
+    archive_local_dir: str | None = None
+    archive_s3: ArchiveS3Config | None = None
+    archive_interval: float = DEFAULT_ARCHIVE_INTERVAL
+    archive_batch: int = DEFAULT_ARCHIVE_BATCH
+    archive_sweep: bool = False
+    retention_days: int | None = None
+    input_delete_at_terminal: bool = False
+    env_gc_days: int | None = None
+    disk_check: bool = False
+    disk_high_percent: int = DEFAULT_DISK_HIGH_PERCENT
+    disk_critical_percent: int = DEFAULT_DISK_CRITICAL_PERCENT
+    scratch_interval: float = DEFAULT_SCRATCH_INTERVAL
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -2324,6 +2433,19 @@ class ControllerConfig:
             "accounting_deadline": self.accounting_deadline,
             "submission_reconcile": self.submission_reconcile,
             "admission_abandon_after": self.admission_abandon_after,
+            "archive_backend": self.archive_backend,
+            "archive_local_dir": self.archive_local_dir,
+            "archive_s3": self.archive_s3.as_dict() if self.archive_s3 else None,
+            "archive_interval": self.archive_interval,
+            "archive_batch": self.archive_batch,
+            "archive_sweep": self.archive_sweep,
+            "retention_days": self.retention_days,
+            "input_delete_at_terminal": self.input_delete_at_terminal,
+            "env_gc_days": self.env_gc_days,
+            "disk_check": self.disk_check,
+            "disk_high_percent": self.disk_high_percent,
+            "disk_critical_percent": self.disk_critical_percent,
+            "scratch_interval": self.scratch_interval,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -2689,6 +2811,16 @@ def _slurm_fields(reader: _Reader, *, account: str, partition: str, time: str, w
     workdir_value = reader.get(workdir)
     if workdir_value is not None and not workdir_value.startswith("/"):
         reader.fail(f"{workdir} must be an absolute HPC path, got {workdir_value!r}")
+    elif workdir_value is not None and not all(
+        _WORKDIR_PART.fullmatch(part) and part not in (".", "..")
+        for part in workdir_value.rstrip("/").split("/")[1:]
+    ):
+        # Every attempt's `sbatch --output` is a path below it, and only these
+        # characters pass that check (#431): refused here, not at each submission.
+        reader.fail(
+            f"{workdir} may use only letters, digits, '_', '.' and '-' in each path "
+            f"component (no empty, '.' or '..' component), got {workdir_value!r}"
+        )
     return account_value, partition_value, time_value, workdir_value
 
 
@@ -2768,6 +2900,9 @@ def _profile(
         reader.fail(f"{prefix}SSH_USER is not a valid user name: {user!r}")
     if mode == "B" and user is None:
         reader.fail(f"{prefix}SSH_USER is required when {prefix}SSH_MODE=B")
+    compute_network = reader.choice(
+        prefix + "COMPUTE_NETWORK", COMPUTE_NETWORK_MODES, DEFAULT_COMPUTE_NETWORK, lower=True
+    )
     operator = display_name = None
     if platform:
         operator = reader.get(prefix + "OPERATOR")
@@ -2794,6 +2929,7 @@ def _profile(
         ssh_user=user,
         operator=operator,
         display_name=display_name,
+        compute_network=compute_network,
         shape=shape,
         partitions=partitions,
         gpu_types=gpu_types,
@@ -3322,7 +3458,12 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
                 "NEST_DATABASE_REQUIRED=true but NEST_DATABASE_URL is unset; set it to the "
                 f"externally managed PostgreSQL database, such as {_DATABASE_URL_EXAMPLE}"
             )
-        stray = [name for name in DATABASE_SETTINGS[2:] if reader.get(name) is not None]
+        # The internal CA path is set by compose.dokploy.yaml for every deployment.
+        stray = [
+            name
+            for name in DATABASE_SETTINGS[2:]
+            if name != "NEST_DATABASE_INTERNAL_CA_FILE" and reader.get(name) is not None
+        ]
         if stray:
             reader.fail(
                 ", ".join(stray) + " have no effect without NEST_DATABASE_URL; set or unset"
@@ -3396,6 +3537,9 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
             "Set both NEST_DATABASE_SSLCERT and NEST_DATABASE_SSLKEY (or their _DATA forms), "
             "or neither"
         )
+    if _use_internal_ca(reader, given["sslrootcert"], query, sslmode or url_sslmode):
+        files["sslrootcert"] = reader.readable_file("NEST_DATABASE_INTERNAL_CA_FILE")
+        given["sslrootcert"] = True
     if given["sslrootcert"] and not sslmode and url_sslmode is None:
         sslmode = "verify-full"
     effective = sslmode or url_sslmode
@@ -3438,6 +3582,27 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
     )
 
 
+def _use_internal_ca(
+    reader: _Reader, ca_given: bool, query: dict[str, list[str]], sslmode: str | None
+) -> bool:
+    """
+    Whether to verify the server with `NEST_DATABASE_INTERNAL_CA_FILE`, the CA the
+    local-db server's certificate comes from (#432, docs/source/database-tls.md).
+
+    Only as a default: a CA set any other way (`NEST_DATABASE_SSLROOTCERT[_DATA]`, the
+    URL's `sslrootcert`) or an explicit `sslmode` weaker than `verify-ca` wins, and a
+    missing file (no local-db server, so no CA was written) is no CA.
+    """
+    path = reader.get("NEST_DATABASE_INTERNAL_CA_FILE")
+    return (
+        path is not None
+        and not ca_given
+        and "sslrootcert" not in query
+        and sslmode in (None, "", "verify-ca", "verify-full")
+        and os.path.isfile(path)
+    )
+
+
 def _require_verified_tls(
     reader: _Reader, parts, query: dict[str, list[str]], sslmode: str | None, ca_given: bool
 ) -> None:
@@ -3463,7 +3628,8 @@ def _require_verified_tls(
     if not ca_given and not query.get("sslrootcert"):
         reader.fail(
             f"{prefix} the CA that signed the database server certificate: set "
-            "NEST_DATABASE_SSLROOTCERT or NEST_DATABASE_SSLROOTCERT_DATA"
+            "NEST_DATABASE_SSLROOTCERT or NEST_DATABASE_SSLROOTCERT_DATA, or use the "
+            "local-db server's internal CA"
         )
     # libpq lets the query's `host` override the URL's, so both are checked.
     # libpq percent-decodes the URL's host (`%2Fvar%2Frun%2Fpostgresql` is a socket).
@@ -3950,7 +4116,11 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
             "NEST_CONSOLE_HOSTED_PROFILE=pilot offers the Cerulean-hosted profile, which "
             f"sends only the session of {HOSTED_AUTH_URL}; this Nest signs in at {origin}"
         )
-    install_ref = reader.get("NEST_CONSOLE_INSTALL_REF") or "main"
+    install_ref = reader.get("NEST_CONSOLE_INSTALL_REF")
+    if not install_ref:
+        install_ref = _image_install_ref(
+            reader.get("NEST_BUILD_TAG") or "", reader.get("NEST_BUILD_CHANNEL") or ""
+        )
     if not _INSTALL_REF.fullmatch(install_ref):
         reader.fail(
             "NEST_CONSOLE_INSTALL_REF must be main or a release tag such as v0.1.0a5; "
@@ -3971,6 +4141,35 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
         install_ref=install_ref,
         build_revision=build_revision,
     )
+
+
+def _image_install_ref(build_tag: str, channel: str) -> str:
+    """
+    The install ref an image defaults to when none is set (#424). On the `release`
+    channel (`NEST_BUILD_CHANNEL`) it is `v` plus the package version, which must be
+    a final or pre-release; a recorded `NEST_BUILD_TAG` counts only when it equals
+    that ref. Any other version (`.dev`, local, post) warns and gives `main`, so the
+    Console keeps the revision pin. On other channels it is the recorded release
+    tag, else `main`. An invalid record is ignored.
+    """
+    tagged = build_tag if build_tag != "main" and _INSTALL_REF.fullmatch(build_tag) else None
+    if channel != "release":
+        return tagged or "main"
+    from . import __version__
+
+    ref = f"v{__version__}"
+    if ref == "vmain" or not _INSTALL_REF.fullmatch(ref):
+        logging.getLogger(__name__).warning(
+            "NEST_BUILD_CHANNEL=release, but version %r is not a release; "
+            "the Console install command keeps the build's commit",
+            __version__,
+        )
+        return "main"
+    if tagged and tagged != ref:
+        logging.getLogger(__name__).warning(
+            "NEST_BUILD_TAG %s is not this build's version %s; using %s", tagged, __version__, ref
+        )
+    return ref
 
 
 _INSTALL_REF = re.compile(r"main|v\d{1,4}\.\d{1,4}\.\d{1,4}(?:(?:a|b|rc)\d{1,4})?")
@@ -4173,6 +4372,8 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
             environment_timeout=float(timeouts["environment_timeout"] or 0),
             result_timeout=float(timeouts["result_timeout"] or 0),
         )
+    archive = _archive(reader, execution_registry, database)
+    scratch = _scratch(reader, execution_registry, database)
     _reserved(reader)
 
     if reader.problems:
@@ -4208,7 +4409,258 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         accounting_deadline=accounting_deadline,
         submission_reconcile=submission_reconcile,
         admission_abandon_after=admission_abandon_after,
+        **archive,
+        **scratch,
         **timeouts,
+    )
+
+
+def _archive(
+    reader: _Reader, execution_registry: str, database: DatabaseConfig | None
+) -> dict[str, Any]:
+    """
+    Reads the run archive's settings (#392, #431): `NEST_ARCHIVE_BACKEND` (`none`,
+    the default, `s3` or `local`), the S3 backend's `NEST_ARCHIVE_S3_*` and the
+    local backend's `NEST_ARCHIVE_LOCAL_DIR` (an existing absolute directory), the
+    archiver's interval and batch, and the verified sweep (`NEST_ARCHIVE_SWEEP`,
+    off by default, which needs `NEST_RETENTION_DAYS`). An archive needs the
+    Execution Registry, whose final attempts it archives.
+
+    `local` is refused unless `NEST_ARCHIVE_ALLOW_UNSAFE` is set, for development
+    and test deployments only: it is not a durable deployment archive. `s3`, the
+    durable backend, needs no override (Commander decision on #452).
+
+    The sweep is refused unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE` is set, whatever
+    the backend, until its enablement gates are resolved (#453 review).
+
+    Returns:
+        `dict[str, Any]`: The `archive_*` and `retention_days` fields of
+            [`config.ControllerConfig`].
+    """
+    from .archive import ARCHIVE_BACKENDS, check_key
+
+    backend = reader.choice("NEST_ARCHIVE_BACKEND", ARCHIVE_BACKENDS, "none")
+    local_dir = reader.get("NEST_ARCHIVE_LOCAL_DIR")
+    interval = reader.seconds("NEST_ARCHIVE_INTERVAL", DEFAULT_ARCHIVE_INTERVAL)
+    batch = reader.integer("NEST_ARCHIVE_BATCH", DEFAULT_ARCHIVE_BATCH, 1)
+    if batch > MAX_ARCHIVE_BATCH:
+        reader.fail(f"NEST_ARCHIVE_BATCH must be at most {MAX_ARCHIVE_BATCH}, got {batch}")
+    if backend == "local":
+        if local_dir is None:
+            reader.fail("NEST_ARCHIVE_BACKEND=local needs NEST_ARCHIVE_LOCAL_DIR")
+        elif not (os.path.isabs(local_dir) and os.path.isdir(local_dir)):
+            reader.fail(
+                f"NEST_ARCHIVE_LOCAL_DIR must name an existing absolute directory, got {local_dir!r}"
+            )
+    elif local_dir is not None:
+        reader.fail("NEST_ARCHIVE_LOCAL_DIR needs NEST_ARCHIVE_BACKEND=local")
+    s3 = _archive_s3(reader, check_key) if backend == "s3" else None
+    if backend != "s3":
+        for name in _ARCHIVE_S3_SETTINGS:
+            if reader.get(name) is not None:
+                reader.fail(f"{name} needs NEST_ARCHIVE_BACKEND=s3")
+    if backend != "none" and (execution_registry != "required" or database is None):
+        reader.fail(
+            f"NEST_ARCHIVE_BACKEND={backend} needs NEST_EXECUTION_REGISTRY=required and "
+            "a database: the run archive archives the registry's final attempts"
+        )
+    allow_unsafe = reader.boolean("NEST_ARCHIVE_ALLOW_UNSAFE")
+    if backend == "local" and not allow_unsafe:
+        reader.fail(
+            "NEST_ARCHIVE_BACKEND=local is a local directory for development and tests, not "
+            "a durable deployment archive. Use NEST_ARCHIVE_BACKEND=s3 on a deployment; only "
+            "on a development or test deployment, set NEST_ARCHIVE_ALLOW_UNSAFE=1"
+        )
+    sweep = reader.boolean("NEST_ARCHIVE_SWEEP")
+    retention: int | None = None
+    raw = reader.get("NEST_RETENTION_DAYS")
+    if raw is not None:
+        if not raw.isdecimal() or not 1 <= int(raw) <= MAX_RETENTION_DAYS:
+            reader.fail(
+                f"NEST_RETENTION_DAYS must be a whole number of days from 1 to "
+                f"{MAX_RETENTION_DAYS}, got {raw!r}"
+            )
+        else:
+            retention = int(raw)
+    if sweep and backend == "none":
+        reader.fail("NEST_ARCHIVE_SWEEP needs a run archive: set NEST_ARCHIVE_BACKEND")
+    if sweep and raw is None:
+        reader.fail(
+            "NEST_ARCHIVE_SWEEP needs NEST_RETENTION_DAYS: how many days after an attempt "
+            "ended and was archived its cluster copies are kept. There is no default"
+        )
+    if sweep and not reader.boolean("NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE"):
+        reader.fail(
+            "NEST_ARCHIVE_SWEEP deletes cluster files and is not yet safe to enable: its "
+            "enablement gates are open (see the run archive documentation). Only on a "
+            "development or test deployment, set NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=1"
+        )
+    return {
+        "archive_backend": backend,
+        "archive_local_dir": local_dir,
+        "archive_s3": s3,
+        "archive_interval": interval,
+        "archive_batch": batch,
+        "archive_sweep": sweep,
+        "retention_days": retention,
+    }
+
+
+def _scratch(
+    reader: _Reader, execution_registry: str, database: DatabaseConfig | None
+) -> dict[str, Any]:
+    """
+    Reads scratch maintenance's settings (#431 Phase 2, PR C; see
+    [`scratch.ScratchMaintainer`]): `NEST_INPUT_DELETE_AT_TERMINAL`,
+    `NEST_ENV_GC_DAYS` (unset is off), `NEST_DISK_CHECK` with
+    `NEST_DISK_HIGH_PERCENT` and `NEST_DISK_CRITICAL_PERCENT`, and
+    `NEST_SCRATCH_INTERVAL`. Each is off by default and needs the Execution
+    Registry, which decides what is final or unused. Input deletion and
+    environment GC are refused unless `NEST_MAINTENANCE_ALLOW_UNSAFE` is set,
+    while their enablement gate (no-requeue) is open; the archive and sweep
+    overrides do not cover them.
+
+    Returns:
+        `dict[str, Any]`: The matching fields of [`config.ControllerConfig`].
+    """
+    delete_inputs = reader.boolean("NEST_INPUT_DELETE_AT_TERMINAL")
+    disk_check = reader.boolean("NEST_DISK_CHECK")
+    high = reader.integer("NEST_DISK_HIGH_PERCENT", DEFAULT_DISK_HIGH_PERCENT, 1)
+    critical = reader.integer("NEST_DISK_CRITICAL_PERCENT", DEFAULT_DISK_CRITICAL_PERCENT, 1)
+    if not high <= critical <= 100:
+        reader.fail(
+            "NEST_DISK_HIGH_PERCENT must be at most NEST_DISK_CRITICAL_PERCENT, which must be "
+            f"at most 100, got {high} and {critical}"
+        )
+    interval = reader.seconds("NEST_SCRATCH_INTERVAL", DEFAULT_SCRATCH_INTERVAL)
+    gc_days: int | None = None
+    raw = reader.get("NEST_ENV_GC_DAYS")
+    if raw is not None:
+        if not raw.isdecimal() or not 1 <= int(raw) <= MAX_ENV_GC_DAYS:
+            reader.fail(
+                f"NEST_ENV_GC_DAYS must be a whole number of days from 1 to {MAX_ENV_GC_DAYS}, "
+                f"got {raw!r}"
+            )
+        else:
+            gc_days = int(raw)
+    enabled = [
+        name
+        for name, on in (
+            ("NEST_INPUT_DELETE_AT_TERMINAL", delete_inputs),
+            ("NEST_ENV_GC_DAYS", gc_days is not None),
+            ("NEST_DISK_CHECK", disk_check),
+        )
+        if on
+    ]
+    destructive = [name for name in enabled if name != "NEST_DISK_CHECK"]
+    if destructive and not reader.boolean("NEST_MAINTENANCE_ALLOW_UNSAFE"):
+        reader.fail(
+            f"{', '.join(destructive)} deletes cluster files and is not yet safe to enable: "
+            "Slurm can requeue a job after the registry shows it final, and nothing yet "
+            "prevents that (see scratch maintenance in the run documentation). Only on a "
+            "development or test deployment, set NEST_MAINTENANCE_ALLOW_UNSAFE=1"
+        )
+    if enabled and (execution_registry != "required" or database is None):
+        reader.fail(
+            f"{', '.join(enabled)} needs NEST_EXECUTION_REGISTRY=required and a database: "
+            "the registry decides which runs are final and which environments are unused"
+        )
+    return {
+        "input_delete_at_terminal": delete_inputs,
+        "env_gc_days": gc_days,
+        "disk_check": disk_check,
+        "disk_high_percent": high,
+        "disk_critical_percent": critical,
+        "scratch_interval": interval,
+    }
+
+
+_ARCHIVE_S3_SETTINGS = (
+    "NEST_ARCHIVE_S3_BUCKET",
+    "NEST_ARCHIVE_S3_REGION",
+    "NEST_ARCHIVE_S3_ENDPOINT",
+    "NEST_ARCHIVE_S3_PATH_STYLE",
+    "NEST_ARCHIVE_S3_PREFIX",
+    "NEST_ARCHIVE_S3_ACCESS_KEY_ID",
+    "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY",
+    "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE",
+)
+"""The S3 run archive backend's settings."""
+
+
+def _archive_s3(reader: _Reader, check_key: Callable[[str], str]) -> ArchiveS3Config | None:
+    """
+    Reads `NEST_ARCHIVE_S3_*`. Bucket, region and both credentials are required;
+    the secret key comes from the environment or a file, and no message shows
+    it. The `s3` extra must be installed.
+    """
+    import importlib.util
+
+    before = len(reader.problems)
+    bucket = reader.get("NEST_ARCHIVE_S3_BUCKET")
+    region = reader.get("NEST_ARCHIVE_S3_REGION")
+    endpoint = reader.get("NEST_ARCHIVE_S3_ENDPOINT")
+    path_style = reader.boolean("NEST_ARCHIVE_S3_PATH_STYLE")
+    prefix = reader.get("NEST_ARCHIVE_S3_PREFIX")
+    access_key_id = reader.get("NEST_ARCHIVE_S3_ACCESS_KEY_ID")
+    secret_raw, secret_file, has_secret = reader.secret_source(
+        "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY", "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE"
+    )
+    if bucket is None:
+        reader.fail("NEST_ARCHIVE_BACKEND=s3 needs NEST_ARCHIVE_S3_BUCKET")
+    elif not _S3_BUCKET.fullmatch(bucket) or ".." in bucket:
+        reader.fail(f"NEST_ARCHIVE_S3_BUCKET is not a valid bucket name, got {bucket!r}")
+    if region is None:
+        reader.fail("NEST_ARCHIVE_BACKEND=s3 needs NEST_ARCHIVE_S3_REGION")
+    elif not _S3_REGION.fullmatch(region):
+        reader.fail(f"NEST_ARCHIVE_S3_REGION is not a valid region, got {region!r}")
+    if endpoint is not None:
+        parsed = urlsplit(endpoint)
+        loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+        if (
+            parsed.scheme not in ("https", "http")
+            or (parsed.scheme == "http" and not loopback)
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            reader.fail(
+                "NEST_ARCHIVE_S3_ENDPOINT must be an https:// URL with no path, user or query "
+                "(http:// only to a loopback address)"
+            )
+    if prefix is not None:
+        try:
+            check_key(prefix)
+        except ValueError:
+            reader.fail(
+                "NEST_ARCHIVE_S3_PREFIX must be a relative path of letters, digits, '_', '-' "
+                "and '.' (no component starting with '.')"
+            )
+    if access_key_id is None or not has_secret:
+        reader.fail(
+            "NEST_ARCHIVE_BACKEND=s3 needs NEST_ARCHIVE_S3_ACCESS_KEY_ID and "
+            "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE (recommended) or "
+            "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY"
+        )
+    if importlib.util.find_spec("boto3") is None:
+        reader.fail("NEST_ARCHIVE_BACKEND=s3 needs the s3 extra: install cerulean-nest[s3]")
+    if len(reader.problems) > before:
+        return None
+    if secret_file is not None:
+        secret_raw = reader._file_text("NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE", secret_file)
+    if secret_raw is None or bucket is None or region is None or access_key_id is None:
+        return None
+    return ArchiveS3Config(
+        bucket=bucket,
+        region=region,
+        access_key_id=access_key_id,
+        secret_access_key=Secret(secret_raw.strip()),
+        endpoint_url=endpoint.rstrip("/") if endpoint else None,
+        path_style=path_style,
+        prefix=prefix,
     )
 
 

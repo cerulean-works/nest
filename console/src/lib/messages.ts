@@ -160,3 +160,6 @@ export function when(iso: string | null | undefined): string {
 				minute: '2-digit'
 			});
 }
+
+/** What the Console says about a Platform whose compute nodes have no network (#435). */
+export const COMPUTE_NETWORK_NOTICE = 'Compute nodes on this Platform have no internet access.';

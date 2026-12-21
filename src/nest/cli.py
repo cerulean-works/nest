@@ -97,6 +97,7 @@ from uuid import UUID
 
 import grpc
 
+from .compute_network import DOCS_URL, NOTICE
 from .config import (
     HOSTED_AUTH_URL,
     LEGACY_HOSTED_AUTH_URLS,
@@ -370,6 +371,7 @@ def _platform_json(info: PlatformInfo) -> dict[str, object]:
         "is_default": info.is_default,
         "transport_modes": list(info.transport_modes),
         "login_node_count": info.login_node_count,
+        "compute_network": info.compute_network,
     }
 
 
@@ -410,6 +412,9 @@ def _platforms(config, args) -> int:
             print(f"  ssh modes:   {','.join(info.transport_modes) or '-'}")
             print(f"  login nodes: {info.login_node_count}")
             print(f"  default:     {'yes' if info.is_default else 'no'}")
+            print(f"  network:     {info.compute_network}")
+            if info.offline:
+                print(f"  note:        {NOTICE} See {DOCS_URL}")
         return 0
     infos, default = list_platforms(config, project_id=args.project_id)
     if args.json:
@@ -424,7 +429,8 @@ def _platforms(config, args) -> int:
         for info in infos:
             marker = "*" if info.id == default else " "
             operator = f" ({info.operator_name})" if info.operator_name else ""
-            print(f"{marker} {info.slug:<16} {info.display_name}{operator}  id={info.id}")
+            offline = "  [no internet on compute nodes]" if info.offline else ""
+            print(f"{marker} {info.slug:<16} {info.display_name}{operator}  id={info.id}{offline}")
     return 0
 
 
@@ -1230,6 +1236,15 @@ def _print_status(status) -> None:
     print(f"  evidence:   {status.evidence}")
 
 
+_LOG_SOURCE_NOTES = {
+    "archive": "nest: the cluster log is gone; reading the run archive's copy",
+    "excerpt": (
+        "nest: the cluster log is gone; showing the masked excerpt Nest kept, "
+        "which leaves out the middle of a long log"
+    ),
+}
+
+
 def _log_json(log) -> str:
     import base64
 
@@ -1244,6 +1259,7 @@ def _log_json(log) -> str:
             "state": log.state,
             "terminal": log.terminal,
             "stream": log.stream,
+            "source": log.source,
             "text": log.text,
             "data_base64": base64.b64encode(log.data).decode(),
         }
@@ -1350,11 +1366,15 @@ def _execution(args) -> int:
     log = job.logs(args.tail, offset=args.offset, stream=stream, rank=args.rank)
     interval = max(args.interval, 0.5)
     first = True
+    noted: set[str] = set()
     while True:
         if args.json:
             if first or log.data or log.complete:
                 print(_log_json(log), flush=True)
         elif log.data:
+            if log.source in _LOG_SOURCE_NOTES and log.source not in noted:
+                noted.add(log.source)
+                print(_LOG_SOURCE_NOTES[log.source], file=sys.stderr, flush=True)
             sys.stdout.buffer.write(log.data)
             sys.stdout.buffer.flush()
         if not args.follow:

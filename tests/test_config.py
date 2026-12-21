@@ -336,7 +336,6 @@ class ValidationTests(unittest.TestCase):
     def test_reserved_settings_fail_instead_of_being_ignored(self):
         for name, value in (
             ("NEST_AUTH_TOKEN_FILE", "/run/secrets/token"),
-            ("NEST_RETENTION_DAYS", "30"),
             ("NEST_INTEGRATIONS", "slack"),
         ):
             with self.subTest(name=name):

@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import cloudpickle
 import grpc
 import psycopg
 
+from . import __version__ as nest_version
 from . import config_file
 from . import function_name as nest_function
 from . import python_version as nest_python
@@ -38,6 +40,15 @@ from .admission import (
     completion,
     digest,
     missing_outcome,
+)
+from .archive import (
+    ArchiveError,
+    ArchiveReader,
+    ArchiveStore,
+    LocalArchiveStore,
+    RunArchiver,
+    RunSweeper,
+    S3ArchiveStore,
 )
 from .audit import AuditLog, audit_interface
 from .auth.web import start_auth_service
@@ -68,10 +79,14 @@ from .backends.slurm import (
     StagedSource,
     check_worker_shape,
     environment_id,
+    member_build_log,
     new_execution_id,
+    operator_side_build_failure,
+    operator_side_build_message,
     submission_tag,
     worker_shape,
 )
+from .compute_network import COMPUTE_NETWORK_METADATA, NO_NETWORK
 from .config import (
     AUTO_PARTITION,
     ConfigError,
@@ -99,8 +114,10 @@ from .db import (
     verify,
 )
 from .db.accounting import AccountingQueue
+from .db.archive import ArchiveIndex
 from .db.executions import ListingTimeoutError, request_digest
 from .db.limits import UsageTotals
+from .db.scratch import ScratchIndex
 from .detached import (
     STATES,
     DetachedRunner,
@@ -108,8 +125,10 @@ from .detached import (
     execution_status,
     execution_summary,
     observed_status,
+    operator_detail_in,
     page_position,
     page_token,
+    withhold_operator_detail,
     withhold_output,
 )
 from .errors import (
@@ -132,9 +151,17 @@ from .executor import execute
 from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
 from .gpu_types import GpuTypeError, PlatformCapabilities, parse_gpu_type
 from .mail import start_email_service
-from .outcome import MAX_RANK, WORKER_PROTOCOL, InvalidOutcomeError, separates_output
+from .outcome import (
+    MAX_RANK,
+    WORKER_PROTOCOL,
+    InvalidOutcomeError,
+    safe_worker_log,
+    separates_output,
+)
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
+from .scratch import DiskThresholds, ScratchMaintainer
+from .settings_monitor import SettingsMonitor
 from .slurm_options import SlurmOptionError, SlurmOptions
 from .source import InvalidSourceError
 from .source import verify as verify_source
@@ -247,7 +274,20 @@ _METADATA_VALUE = re.compile(r"[\x21-\x7e]{1,200}")
 """Pending reasons sent as metadata: short and printable ASCII, as gRPC requires."""
 
 
-def _abort_infrastructure(context, exc: InfrastructureError, status=None, execution_id=None):
+def _network_metadata(backend) -> tuple[tuple[str, str], ...]:
+    """
+    The metadata that tells the SDK a call's Platform has no compute network (#435),
+    so it warns once: `nest-compute-network: none`, or nothing for `full`.
+    """
+    config = getattr(backend, "config", None)
+    if getattr(config, "compute_network", None) == NO_NETWORK:
+        return ((COMPUTE_NETWORK_METADATA, NO_NETWORK),)
+    return ()
+
+
+def _abort_infrastructure(
+    context, exc: InfrastructureError, status=None, execution_id=None, *, named_id=None
+):
     """
     Aborts an RPC with an infrastructure error's status, kind, job ID, and pending reason,
     and for a failed environment build the sanitized end of its log (#234).
@@ -258,6 +298,9 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
         status (`grpc.StatusCode`, *optional*): Overrides the error's own status.
         execution_id (`str`, *optional*): The registry execution, sent as
             `nest-execution-id`.
+        named_id (`str`, *optional*): The execution ID an operator-side build failure's
+            message names when `execution_id` is unset (a call without the registry,
+            which sends no `nest-execution-id`).
     """
     metadata = [(ERROR_KIND_METADATA, exc.kind)]
     if exc.job_id is not None:
@@ -270,10 +313,44 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
     context.set_trailing_metadata(tuple(metadata))
     details = str(exc)
     tail = exc.log_tail if isinstance(exc, SlurmJobError) else None
-    if tail:
+    if operator_side_build_failure(details):
+        # The node and the Platform settings to change are the operator's (#427): they stay
+        # in this log and the Platform administrators' views of the execution.
+        logger.warning(
+            "Environment build failed for an operator-side reason execution_id=%s job_id=%s "
+            "error=%s log_tail=%r",
+            execution_id or named_id,
+            exc.job_id,
+            details,
+            tail,
+        )
+        details = operator_side_build_message(execution_id or named_id)
+    elif tail:
         # Only to this caller, whose call it was: the attempt records the message alone.
-        details += f"\nLast lines of the environment build log:\n{strip_sgr(tail)}"
+        # Lines meant for operators stay in this log (#427).
+        shown = member_build_log(tail)
+        if shown != tail:
+            logger.warning(
+                "Environment build log lines kept from the caller execution_id=%s job_id=%s "
+                "log_tail=%r",
+                execution_id or named_id,
+                exc.job_id,
+                tail,
+            )
+        if shown:
+            details += f"\nLast lines of the environment build log:\n{strip_sgr(shown)}"
     context.abort(status or exc.status, _status_details(details))
+
+
+def _holds_output(attempt) -> bool:
+    """Whether an attempt's worker log may hold the function's output or error
+    text: it has a Slurm job and its worker predates
+    [`outcome.SAFE_WORKER_LOG_PROTOCOL`] (or is unknown), #430."""
+    return (
+        attempt is not None
+        and attempt.slurm_job_id is not None
+        and not safe_worker_log(attempt.worker_protocol)
+    )
 
 
 def _abort_denied(context, exc: AccessDeniedError | ServiceDeniedError, what: str):
@@ -853,7 +930,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         def before(step: str, worker: bool = False):
             def hook() -> None:
                 check(step)
-                admission_service.fence(admission, step, worker=worker)
+                # Both sbatch calls below write their log into the attempt's own
+                # directory, which the fence records (#431).
+                admission_service.fence(admission, step, worker=worker, log_in_attempt=True)
 
             return hook
 
@@ -897,6 +976,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     # build and the worker do there, not the login node's, where the
                     # inventory verifies it for this partition and its build's.
                     architecture=architecture,
+                    # Its log goes into the attempt's own directory, never one named
+                    # by a Slurm job ID alone that Slurm may hand out again.
+                    log_in_attempt=(admission.execution_id, admission.attempt.attempt_number),
                 )
             except (InfrastructureError, RuntimeError, ValueError) as exc:
                 if build.may_be_running and not isinstance(exc, SlurmJobError):
@@ -934,6 +1016,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             before_submit=before("the worker's sbatch", worker=True),
             # Its own directory: a retry under the same key never touches it.
             attempt=(admission.attempt.attempt_number if protocol >= WORKER_PROTOCOL else None),
+            # The worker's log goes there too (see `before`).
+            log_in_attempt=True,
             nodes=request.nodes,
             worker_protocol=protocol,
             source=_staged_source(request),
@@ -1043,7 +1127,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         step = "the execution ID was sent"
         self._abandon_if_gone(context, admission_service, admission, step)
         try:
-            context.send_initial_metadata(((EXECUTION_ID_METADATA, admission.execution_id),))
+            context.send_initial_metadata(
+                (
+                    (EXECUTION_ID_METADATA, admission.execution_id),
+                    *_network_metadata(admission.backend),
+                )
+            )
         except grpc.RpcError:
             # The client went away between the check and the send.
             error = ClientGoneError(
@@ -1756,6 +1845,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             backend = self._require_slurm_backend(context)
             self._check_cpu_only_legacy(request, context, backend)
             self._require_legacy_authority(context, principal, attribution, execution_id)
+            network = _network_metadata(backend)
+            if network:
+                # Before the work, so the SDK warns while it waits (#435).
+                with contextlib.suppress(grpc.RpcError):
+                    context.send_initial_metadata(network)
             job_dir = None
             if self.jobs is not None:
                 try:
@@ -1831,7 +1925,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             except InfrastructureError as exc:
                 logger.exception("Slurm execution failed kind=%s", exc.kind)
                 self._fail_record(record, exc)
-                _abort_infrastructure(context, exc)
+                _abort_infrastructure(context, exc, named_id=execution_id)
             except (RuntimeError, ValueError) as exc:
                 logger.exception("Slurm execution failed")
                 self._fail_record(record, exc)
@@ -2145,33 +2239,60 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         assert record is not None
         return record
 
-    def _require_platform_admin(
-        self, context, principal: Principal | ServiceCaller | None, record: dict, execution_id: str
-    ) -> None:
+    def _authorize_worker_log(
+        self,
+        context,
+        principal: Principal | ServiceCaller | None,
+        execution_id: str,
+        *,
+        audited: dict[str, object] | None = None,
+        holds_output: bool = False,
+    ) -> dict:
         """
-        Refuses a read reserved for Platform administrators (the worker job log,
-        #287) unless the caller is an active `platform_admin`: `PERMISSION_DENIED`
-        `platform_admin_required`. A service principal is never one.
+        Checks a read of an execution's worker job log (#287); returns its record.
+        With `holds_output` (an attempt from before the safe worker log), the caller
+        also needs the output's permission (`PERMISSION_DENIED` `role`).
+        An active `platform_admin` with any role in the execution's Project reads
+        it (#430, [`authz.ExecutionAccess.authorize_platform_log`]); anyone else
+        who may open the execution is `PERMISSION_DENIED`
+        `platform_admin_required`, and a non-member `NOT_FOUND`. A service
+        principal is never a platform administrator.
         """
-        access = self.access
-        assert access is not None and principal is not None
+        access, admission = self.access, self.admission
+        assert access is not None and admission is not None and principal is not None
         message = "Only a Platform administrator reads an execution's worker job log"
-        if isinstance(principal, ServiceCaller):
+
+        def refuse() -> None:
             context.set_trailing_metadata(((ERROR_KIND_METADATA, "platform_admin_required"),))
             context.abort(grpc.StatusCode.PERMISSION_DENIED, f"{message} [platform_admin_required]")
+
+        if isinstance(principal, ServiceCaller):
+            self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
+            refuse()
             raise AssertionError("context.abort raises")  # noqa: TRY004
         user = principal
+        record: dict | None = None
 
         def check() -> None:
-            access.require_platform_admin(
-                user, record["project_id"], execution_id=execution_id, read="worker_log"
+            nonlocal record
+            record = admission.registry.execution_owner(execution_id)
+            access.authorize_platform_log(
+                user,
+                record,
+                execution_id,
+                read="worker_log",
+                audited=audited,
+                holds_output=holds_output,
             )
 
         try:
             self._guarded(context, check)
-        except AccessDeniedError:
-            context.set_trailing_metadata(((ERROR_KIND_METADATA, "platform_admin_required"),))
-            context.abort(grpc.StatusCode.PERMISSION_DENIED, f"{message} [platform_admin_required]")
+        except AccessDeniedError as exc:
+            if exc.reason == "platform_admin_required":
+                refuse()
+            _abort_denied(context, exc, "Execution")
+        assert record is not None
+        return record
 
     @staticmethod
     def _owner(principal: Principal | ServiceCaller) -> dict:
@@ -2386,7 +2507,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
             handed_off = True
             logger.info("Detached execution accepted execution_id=%s", admission.execution_id)
-            context.set_trailing_metadata(((EXECUTION_ID_METADATA, admission.execution_id),))
+            context.set_trailing_metadata(
+                (
+                    (EXECUTION_ID_METADATA, admission.execution_id),
+                    *_network_metadata(admission.backend),
+                )
+            )
             return execution_status(admission.execution, admission.attempt, "recorded")
         finally:
             if not handed_off:
@@ -2708,11 +2834,24 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         [`controller.ExecutionService._observed_status`] as `principal` may see it:
         its error message and a build's failure reason and `log_tail` are part of
         the run's output (#234, #338), withheld without `artifact.read_sensitive`.
+        Anyone but a Platform administrator sees a build failure attributed to the
+        operator as such, and any other build log without the lines meant for operators
+        ([`detached.withhold_operator_detail`], #427).
         """
         status = self._observed_status(context, record)
         if not self._reads_output(context, principal, record):
             withhold_output(status)
+        elif operator_detail_in(status) and not self._platform_admin(context, principal):
+            withhold_operator_detail(status)
         return status
+
+    def _platform_admin(self, context, principal: Principal | ServiceCaller | None) -> bool:
+        """Whether `principal` is an active `platform_admin` now; a service principal is not."""
+        if not isinstance(principal, Principal):
+            return False
+        access = self.access
+        assert access is not None
+        return self._guarded(context, lambda: access.is_platform_admin(principal))
 
     def _reads_output(
         self, context, principal: Principal | ServiceCaller | None, record: dict
@@ -2764,6 +2903,100 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             context.abort(grpc.StatusCode.NOT_FOUND, "Execution not found")
             raise AssertionError("context.abort raises")
         return found.execution_id
+
+    def _fallback_source(
+        self, context, admission: RegistryAdmission, attempt, stream: str, rank: int | None
+    ) -> str | None:
+        """Where an attempt's missing cluster log can be read: `archive`, `excerpt` or `None`."""
+        archive = admission.archive
+        assert archive is not None
+        return self._guarded(context, lambda: archive.source(attempt.id, stream, rank))
+
+    def _archived_window(
+        self,
+        context,
+        admission: RegistryAdmission,
+        attempt,
+        stream: str,
+        rank: int | None,
+        source: str,
+        *,
+        offset: int | None,
+        limit: int,
+    ):
+        """A window of an archived log or its excerpt; `UNAVAILABLE` when the store fails."""
+        archive = admission.archive
+        assert archive is not None
+        read = archive.log_window if source == "archive" else archive.excerpt_window
+        try:
+            return self._guarded(
+                context, lambda: read(attempt.id, stream, rank, offset=offset, limit=limit)
+            )
+        except ArchiveError as exc:
+            logger.error("Run archive not read execution_id=%s: %s", attempt.execution_id, exc)
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "archive_unavailable"),))
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "The run archive could not be read now; retry later [archive_unavailable]",
+            )
+            raise AssertionError("context.abort raises") from None
+
+    def _archived_result(
+        self, context, principal, admission: RegistryAdmission, attempt
+    ) -> bytes | None:
+        """
+        A finished attempt's archived result, when the run archive is kept, its
+        cluster copy is missing (not merely unreadable now) and an archived copy is
+        indexed; `None` otherwise. The read is authorized again and recorded
+        (`run.read`, `read: result`, `source: archive`) before the archive is
+        read; an archived copy that cannot be read or does not match its record is
+        `UNAVAILABLE` (`archive_unavailable`), never the cluster's error.
+        """
+        archive = admission.archive
+        if archive is None or attempt.worker_protocol is None:
+            return None
+        if attempt.worker_protocol < WORKER_PROTOCOL:
+            return None  # Its result is in the shared execution directory.
+        try:
+            present = admission.backend.read_artifact_window(
+                attempt.execution_id,
+                attempt.attempt_number,
+                "output.pkl",
+                job_id=attempt.slurm_job_id,
+                offset=0,
+                limit=1,
+            )
+        except InfrastructureError:
+            return None
+        if present is not None:
+            return None
+        if not self._guarded(context, lambda: archive.has_result(attempt.id)):
+            return None
+        self._authorize_execution(
+            context,
+            principal,
+            Action.RUN_READ,
+            attempt.execution_id,
+            audited={"read": "result", "source": "archive"},
+            output=True,
+        )
+        try:
+            data = self._guarded(context, lambda: archive.result(attempt.id))
+        except ArchiveError as exc:
+            data = None
+            logger.error("Run archive not read execution_id=%s: %s", attempt.execution_id, exc)
+        if data is None:
+            context.set_trailing_metadata(
+                (
+                    (ERROR_KIND_METADATA, "archive_unavailable"),
+                    (EXECUTION_ID_METADATA, attempt.execution_id),
+                )
+            )
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "The run archive could not be read now; retry later [archive_unavailable]",
+            )
+        return data
 
     @_logged_rpc
     def GetExecutionResult(self, request, context):
@@ -2826,10 +3059,13 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         try:
             result = admission.backend.download_result(attempt.slurm_job_id, job_dir)
         except InfrastructureError as exc:
-            logger.warning(
-                "Execution result not read execution_id=%s kind=%s", execution_id, exc.kind
-            )
-            _abort_infrastructure(context, exc, execution_id=execution_id)
+            archived = self._archived_result(context, principal, admission, attempt)
+            if archived is None:
+                logger.warning(
+                    "Execution result not read execution_id=%s kind=%s", execution_id, exc.kind
+                )
+                _abort_infrastructure(context, exc, execution_id=execution_id)
+            result = archived
         context.set_trailing_metadata(((EXECUTION_ID_METADATA, execution_id),))
         return execution_pb2.ExecuteResponse(result=result)
 
@@ -2845,9 +3081,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
           call). An attempt whose worker predates protocol 5 has none:
           `FAILED_PRECONDITION` with `nest-error-kind` `output_not_separated`.
         - `worker`: the job's whole Slurm output file, with the platform's own
-          lines. Needs an active `platform_admin` besides the checks below
-          (`PERMISSION_DENIED` `platform_admin_required`); a service principal is
-          never one.
+          lines. Needs an active `platform_admin` with any role in the
+          execution's Project, instead of `artifact.read_sensitive` (#430;
+          `PERMISSION_DENIED` `platform_admin_required` otherwise); a service
+          principal is never one.
 
         Without `offset` it answers the log's last `limit` bytes; with one, at most
         `limit` bytes from there, so a client follows a live log by passing back
@@ -2857,11 +3094,16 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         Authorized like `GetExecution` (`run.read` in the execution's Project, the
         served Platform eligible; an execution the caller may not see is
-        `NOT_FOUND`) and, as for the result, `artifact.read_sensitive` (an Owner or
+        `NOT_FOUND`) and, for the output as for the result, `artifact.read_sensitive` (an Owner or
         Admin reads any execution's log, a member only their own, and a viewer none:
         `PERMISSION_DENIED`), and every allowed read that is not refused below is
         recorded in the audit log (`run.read` with `read: output` or `read:
-        worker_log`) before anything is read. `state` and
+        worker_log`, and `source: cluster`) before anything is read. With a run
+        archive (`NEST_ARCHIVE_BACKEND`, #392), a final execution whose cluster
+        file is missing is answered from its verified archived copy, else its
+        excerpt, after the same checks and recorded again with that `source`
+        first; `source` in the answer says which, and an archive that cannot be
+        read now is `UNAVAILABLE` (`archive_unavailable`). `state` and
         `terminal` are refreshed from Slurm first, as `GetExecution` does, so a
         client that only follows the log still sees it end. An execution with
         no Slurm job yet, or whose output file does not exist, answers
@@ -2892,9 +3134,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 grpc.StatusCode.INVALID_ARGUMENT,
                 f"rank must be from 0 to {MAX_RANK}, for the output stream",
             )
-        record = self._authorize_execution(
-            context, principal, Action.RUN_READ, execution_id, output=True
-        )
+        if stream == "worker":
+            record = self._authorize_worker_log(context, principal, execution_id)
+        else:
+            record = self._authorize_execution(
+                context, principal, Action.RUN_READ, execution_id, output=True
+            )
         execution, attempt = self._latest(context, record)
         assert execution is not None
         distributed = bool(execution.requested_options.get("nodes"))
@@ -2925,8 +3170,6 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
 
         refuse_inoperable(attempt)
-        if stream == "worker":
-            self._require_platform_admin(context, principal, record, execution_id)
         # Only a read that can go ahead is recorded, before anything is read (no
         # SSH call yet), and it is refused if it cannot be recorded. Authorizing
         # again here also covers access revoked since the check above.
@@ -2934,17 +3177,29 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             "read": "worker_log" if stream == "worker" else "output",
             "offset": offset,
             "limit": limit,
+            "source": "cluster",
         }
         if rank is not None:
             audited["rank"] = rank
-        record = self._authorize_execution(
-            context, principal, Action.RUN_READ, execution_id, audited=audited, output=True
-        )
+        # The worker log of an attempt from before the safe worker log may hold
+        # the function's output or error text, so it also needs the output's
+        # permission (#430).
+        holds_output = stream == "worker" and _holds_output(attempt)
+        if stream == "worker":
+            record = self._authorize_worker_log(
+                context, principal, execution_id, audited=audited, holds_output=holds_output
+            )
+        else:
+            record = self._authorize_execution(
+                context, principal, Action.RUN_READ, execution_id, audited=audited, output=True
+            )
         # The state is refreshed from Slurm before the log is read, so once it is
         # final, the bytes read include everything the job wrote.
         state = self._observed_status(context, record, exit_code=False)
         _, attempt = self._latest(context, record)
         refuse_inoperable(attempt)  # It may have got its Slurm job meanwhile.
+        if stream == "worker" and not holds_output and _holds_output(attempt):
+            self._authorize_worker_log(context, principal, execution_id, holds_output=True)
         job_id = attempt.slurm_job_id if attempt is not None else None
         answer = execution_pb2.ExecutionLog(
             execution_id=execution_id,
@@ -2965,7 +3220,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             )
         try:
             if stream == "worker":
-                window = admission.backend.read_log_window(job_id, offset=offset, limit=limit)
+                window = admission.backend.read_log_window(
+                    job_id, offset=offset, limit=limit, in_attempt=attempt.worker_log_owner
+                )
             else:
                 window = admission.backend.read_output_window(
                     execution_id,
@@ -2979,8 +3236,37 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             logger.warning("Execution log not read execution_id=%s kind=%s", execution_id, exc.kind)
             _abort_infrastructure(context, exc, execution_id=execution_id)
             raise AssertionError("context.abort raises") from None
+        source = "cluster"
+        if window is None and state.terminal and admission.archive is not None:
+            # The cluster file is missing: its archived copy, else its excerpt,
+            # read after the same checks and recorded before it is read.
+            found = self._fallback_source(context, admission, attempt, stream, rank)
+            if found is not None:
+                source = found
+                fallback = {**audited, "source": source}
+                if stream == "worker":
+                    self._authorize_worker_log(
+                        context,
+                        principal,
+                        execution_id,
+                        audited=fallback,
+                        holds_output=_holds_output(attempt),
+                    )
+                else:
+                    self._authorize_execution(
+                        context,
+                        principal,
+                        Action.RUN_READ,
+                        execution_id,
+                        audited=fallback,
+                        output=True,
+                    )
+                window = self._archived_window(
+                    context, admission, attempt, stream, rank, source, offset=offset, limit=limit
+                )
         if window is None:
             return answer
+        answer.source = source
         answer.exists = True
         answer.data = window.data
         answer.offset = window.offset
@@ -3206,6 +3492,7 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             time=profile.time,
             shape=profile.shape,
             platform_id=profile.id,
+            compute_network=profile.compute_network,
             work_root=f"{workdir.rstrip('/')}/jobs" if workdir else None,
             worker_workdir=workdir,
             ssh_timeout=config.ssh_timeout,
@@ -3218,6 +3505,7 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             # Room for the ExecuteResponse envelope (a tag and a length varint).
             max_result_bytes=config.rpc.max_message_bytes - 16,
             worker_bundle=bundle,
+            environment_marks=config.env_gc_days is not None,
         )
     )
 
@@ -3298,8 +3586,9 @@ def open_database(config: ControllerConfig) -> Database | None:
     """
     Connects to the configured database and checks it before the Controller serves.
 
-    Verifies connectivity, the schema version, and every applied migration's
-    checksum, then records the environment's HPC Platform Profiles and mirrors them
+    Verifies connectivity, the schema version, every applied migration's checksum,
+    and the forward guard (no `controller_requirements` row this build does not
+    support, see [`db.SUPPORTED_REQUIREMENTS`]), then records the environment's HPC Platform Profiles and mirrors them
     in the HPC Platform Catalog (see [`db.PlatformStore.sync_environment`]). Never applies
     migrations; run `nest-db upgrade` first.
 
@@ -3557,6 +3846,112 @@ def build_collector(
     )
 
 
+def build_archive(
+    config: ControllerConfig, database: Database | None, admission: RegistryAdmission | None
+) -> RunArchiver | None:
+    """
+    The run archive (#392, #431 Phase 1), or `None` when `NEST_ARCHIVE_BACKEND` is
+    `none` (the default) or there is no Execution Registry. Sets the admission's
+    fallback reads and returns the served Platform's archiver, which shares the
+    admission's backend, and so its SSH transport.
+    """
+    if config.archive_backend == "none" or admission is None or database is None:
+        return None
+    store: ArchiveStore
+    if config.archive_backend == "s3":
+        s3 = config.archive_s3
+        assert s3 is not None
+        store = S3ArchiveStore(
+            bucket=s3.bucket,
+            region=s3.region,
+            access_key_id=s3.access_key_id,
+            secret_access_key=s3.secret_access_key.reveal(),
+            endpoint_url=s3.endpoint_url,
+            path_style=s3.path_style,
+            prefix=s3.prefix,
+        )
+    else:
+        assert config.archive_local_dir is not None
+        store = LocalArchiveStore(config.archive_local_dir)
+        logger.warning(
+            "NEST_ARCHIVE_BACKEND=local: the run archive is a local directory, for development "
+            "and tests only; it is not a durable deployment archive"
+        )
+    index = ArchiveIndex(database)
+    admission.archive = ArchiveReader(index, store)
+    sweeper = None
+    if config.archive_sweep:
+        assert config.retention_days is not None
+        sweeper = RunSweeper(
+            index,
+            store,
+            admission.backend,
+            admission.platform_id,
+            retention=timedelta(days=config.retention_days),
+            batch=config.archive_batch,
+            audit=AuditLog(database),
+        )
+    logger.info(
+        "Run archiver platform_id=%s backend=%s interval=%g batch=%s sweep=%s retention_days=%s",
+        admission.platform_id,
+        config.archive_backend,
+        config.archive_interval,
+        config.archive_batch,
+        "on" if sweeper is not None else "off",
+        config.retention_days,
+    )
+    return RunArchiver(
+        index,
+        store,
+        admission.backend,
+        admission.platform_id,
+        interval=config.archive_interval,
+        batch=config.archive_batch,
+        sweeper=sweeper,
+    )
+
+
+SCRATCH_BATCH = 50
+"""Most input.pkl deletions one scratch maintenance pass makes."""
+
+
+def build_scratch(
+    config: ControllerConfig, database: Database | None, admission: RegistryAdmission | None
+) -> ScratchMaintainer | None:
+    """
+    Scratch maintenance of the served Platform (#431 Phase 2, PR C), or `None`
+    when none of its tasks is enabled (the default) or there is no Execution
+    Registry. Shares the admission's backend, and so its SSH transport.
+    """
+    enabled = config.input_delete_at_terminal or config.env_gc_days is not None
+    if not (enabled or config.disk_check) or admission is None or database is None:
+        return None
+    logger.info(
+        "Scratch maintenance platform_id=%s interval=%g input_delete=%s env_gc_days=%s disk=%s",
+        admission.platform_id,
+        config.scratch_interval,
+        "on" if config.input_delete_at_terminal else "off",
+        config.env_gc_days,
+        "on" if config.disk_check else "off",
+    )
+    return ScratchMaintainer(
+        ScratchIndex(database),
+        admission.backend,
+        admission.platform_id,
+        interval=config.scratch_interval,
+        batch=SCRATCH_BATCH,
+        delete_inputs=config.input_delete_at_terminal,
+        after_archive=config.archive_backend != "none",
+        env_gc_days=config.env_gc_days,
+        disk=(
+            DiskThresholds(config.disk_high_percent, config.disk_critical_percent)
+            if config.disk_check
+            else None
+        ),
+        audit=AuditLog(database),
+    )
+
+
 def build_server(config: ControllerConfig, guard: RpcGuard | None = None) -> grpc.Server:
     """
     The bounded gRPC server (H07): `max_workers` threads, at most
@@ -3684,6 +4079,9 @@ def main():
         logger.error("%s", exc)
         raise SystemExit(3) from None
     email = start_email_service(config.email, database)
+    # Stored runtime settings and this replica's heartbeat (#428). This release only
+    # reads them: the forward guard refuses a database that stores a section.
+    settings_monitor = SettingsMonitor(settings, database, nest_version=nest_version).start()
 
     guard = RpcGuard(config.rpc)
     server = build_server(config, guard)
@@ -3718,6 +4116,8 @@ def main():
     )
 
     collector = build_collector(config, database, admission)
+    archiver = build_archive(config, database, admission)
+    scratch = build_scratch(config, database, admission)
 
     detached = DetachedRunner(DETACHED_PREPARATIONS) if admission is not None else None
     execution_pb2_grpc.add_ExecutionServiceServicer_to_server(
@@ -3756,6 +4156,10 @@ def main():
             sweeper.start()
         if collector is not None:
             collector.start()
+        if archiver is not None:
+            archiver.start()
+        if scratch is not None:
+            scratch.start()
         server.start()
         record_start(config, database)
         auth = start_auth_service(
@@ -3778,6 +4182,7 @@ def main():
             admission=admission,
             # One per-User budget for those pages' SSH-reaching routes and the RPCs.
             execution_limiter=guard.users,
+            runtime_settings=settings_monitor,
             workload=(
                 WorkloadExchange(config.workload, database)
                 if config.workload is not None and database is not None
@@ -3819,6 +4224,11 @@ def main():
             sweeper.stop()
         if collector is not None:
             collector.stop()
+        settings_monitor.stop()
+        if archiver is not None:
+            archiver.stop()
+        if scratch is not None:
+            scratch.stop()
         if auth is not None:
             auth.stop()
         if email.worker is not None:

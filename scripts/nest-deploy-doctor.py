@@ -12,6 +12,7 @@ check reuses `nest.config.load_database_config`, so it reads the URL as the Cont
     python3 scripts/nest-deploy-doctor.py recover-migrate --project APP [--apply]
     python3 scripts/nest-deploy-doctor.py log-leak-check --project APP < token-file
     python3 scripts/nest-deploy-doctor.py gateway-runtime --project APP
+    python3 scripts/nest-deploy-doctor.py database-tls-runtime --project APP
 
 `--project` is the Compose project name: Dokploy's application name (its `appName`,
 shown by `docker compose ls`), or `nest` for a plain `docker compose` run of the
@@ -31,6 +32,9 @@ preflight
     edge proxy and no other container on the edge network, and which Traefik
     passthrough file matches the installed Traefik. It never creates, changes or
     deletes anything.
+
+    Without `local-db`, `internal_ca_stale` warns when a `postgres-tls-trust` volume
+    of an earlier local-db remains (#432): its CA would verify no external database.
 
     CI Executions (D10): `service_execution` fails on any workload setting the
     Controller would refuse to start with: `NEST_SERVICE_EXECUTION` neither `enabled`
@@ -119,6 +123,21 @@ gateway-runtime
     `context.peer()` reports, mapped IPv4 included. A check that cannot run fails.
     Only addresses and network names are printed, never other settings. It changes
     nothing; the probe connection is closed without data.
+
+database-tls-runtime
+    After a deploy with the `local-db` profile (#432). Reads `nest-postgres-tls status`
+    from the running postgres-tls container: the CA volume and key are 0700/0600
+    root, the server certificate volume 0750 root:postgres with the key 0600
+    postgres, and the clients' CA bundle 0644 (`internal_ca_modes`); the server
+    certificate is from the active CA and not expired, and a warning when less than
+    a quarter of its lifetime is left, since it is reissued with a third left
+    (`internal_ca_leaf`); the CA has more than a year (or two certificate lifetimes)
+    left, else a warning to run rotate-ca (`internal_ca_expiry`); no rotate-ca was
+    interrupted, else a warning to rerun it (`internal_ca_rotation`); it gives exactly
+    `postgres` and NEST_POSTGRES_TLS_HOSTNAME
+    (`internal_ca_san`); and the running postgres presents it, so the last rotation
+    was reloaded (`internal_ca_served`, skipped with an operator certificate). Prints
+    only modes, names, times and fingerprints, never a key. It changes nothing.
 
 Exit codes: 0 ok, 1 a check failed, 2 usage or Docker error, 3 stuck, 4 migration
 failed, 5 still in progress or timed out, 6 no migrate container found.
@@ -1618,9 +1637,14 @@ def database_url_empty_host(query_string: str) -> bool:
 
 def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     """Whether this deployment's database connection is configured for verified TLS
-    (#127, docs/source/database-tls.md). Reads only whether each setting is set and
-    the URL's host name; never prints a value, a certificate or a key. A hosted
-    deployment without it is reported, not failed: the policy is the operator's."""
+    (#127, #432, docs/source/database-tls.md). Reads only whether each setting is set
+    and the URL's host name; never prints a value, a certificate or a key. A hosted
+    deployment without it is reported, not failed: the policy is the operator's.
+
+    With the `local-db` profile the server's certificate comes from the deployment's
+    internal CA, which the Controller and migrate trust without a setting, unless
+    NEST_POSTGRES_TLS_CERT and NEST_POSTGRES_TLS_KEY override it; the clients then
+    need the operator's CA. Half of either is a failure."""
     import urllib.parse
 
     values = {k: v for k, v in values.items() if v.strip()}  # blank is unset, as in Nest
@@ -1639,6 +1663,10 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
         n
         for n in ("NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY")
         if values.get(n, "").strip() not in ("", "none")
+    ]
+    internal = local_db and not server
+    client_ca = [
+        n for n in ("NEST_DATABASE_SSLROOTCERT", "NEST_DATABASE_SSLROOTCERT_DATA") if n in values
     ]
     url = values.get("NEST_DATABASE_URL", "")
     if not url:
@@ -1664,6 +1692,25 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
             "NEST_POSTGRES_TLS_HOSTNAME must be one lowercase DNS label (letters, digits, "
             "hyphens), such as nest-postgres-main",
         )
+    if local_db and len(server) == 1:
+        missing = ({"NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY"} - set(server)).pop()
+        return Check(
+            "database_tls",
+            "FAIL",
+            f"{missing} unset: the local-db server would not start; set both "
+            "NEST_POSTGRES_TLS_CERT and NEST_POSTGRES_TLS_KEY (an operator override), or "
+            "neither (the internal CA)",
+        )
+    if internal and (client_ca or query.get("sslrootcert")):
+        given = client_ca[0] if client_ca else "the sslrootcert of NEST_DATABASE_URL"
+        return Check(
+            "database_tls",
+            "FAIL",
+            f"{given} is set but NEST_POSTGRES_TLS_CERT and NEST_POSTGRES_TLS_KEY are not: "
+            "the local-db server presents its internal CA's certificate, which the clients "
+            f"would verify against that CA instead and refuse; remove {given} (or set all "
+            "three for an operator override). See docs/source/database-tls.md",
+        )
     if not required:
         if server:
             return Check(
@@ -1676,26 +1723,36 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
             return Check(
                 "database_tls",
                 "WARN",
-                "hosted (public-grpc) deployment without NEST_DATABASE_TLS_REQUIRED=true: the "
-                "database connection may be unencrypted and unverified (libpq sslmode=prefer). "
-                "See docs/source/database-tls.md",
+                "hosted (public-grpc) deployment without NEST_DATABASE_TLS_REQUIRED=true: "
+                + (
+                    "the local-db internal CA gives verify-full by default, but nothing "
+                    "requires it. "
+                    if internal
+                    else "the database connection may be unencrypted and unverified (libpq "
+                    "sslmode=prefer). "
+                )
+                + "See docs/source/database-tls.md",
             )
         return Check(
             "database_tls", "SKIP", f"{setting_name('NEST_DATABASE_TLS_REQUIRED')} is not set"
         )
-    loader_problems = nest_database_problems(values)
+    # The internal CA is a file in the Controller container: it stands in as a CA.
+    placeholder = "-----BEGIN CERTIFICATE-----"
+    client = {**values, "NEST_DATABASE_SSLROOTCERT_DATA": placeholder} if internal else values
+    loader_problems = nest_database_problems(client)
     if loader_problems is None:
-        problems = database_tls_client_problems(values, parts, query)
+        problems = database_tls_client_problems(client, parts, query)
     else:
         problems = loader_problems
-    if local_db:
-        if len(server) != 2:
-            missing = {"NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY"} - set(server)
+    name = values.get("NEST_POSTGRES_TLS_HOSTNAME", "").lower()
+    if internal:
+        names = {"postgres", name} - {""}
+        if host not in names:
             problems.append(
-                f"{' and '.join(sorted(missing))} unset: the local-db server would "
-                + ("not start" if server else "have no TLS and every connection would be refused")
+                f"NEST_DATABASE_URL names {host or 'no host'}, which the internal CA's "
+                f"certificate does not give ({', '.join(sorted(names))})"
             )
-        name = values.get("NEST_POSTGRES_TLS_HOSTNAME", "").lower()
+    elif local_db:
         if not name:
             problems.append("NEST_POSTGRES_TLS_HOSTNAME is unset")
         elif name != host:
@@ -1710,20 +1767,46 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
             + ("the Controller's loader refuses it: " if loader_problems else "")
             + "; ".join(problems),
         )
-    if local_db and host == "postgres":
+    if local_db and not internal and host == "postgres":
         return Check(
             "database_tls",
             "WARN",
             "verified TLS to the generic name postgres; give each deployment its own "
             "NEST_POSTGRES_TLS_HOSTNAME (such as nest-postgres-main) and its own CA",
         )
-    where = f"local-db server {host}" if local_db else f"external database {host}"
+    if internal:
+        where = f"the local-db server {host}, with its internal CA"
+    elif local_db:
+        where = f"the local-db server {host}, with the operator's certificate and CA"
+    else:
+        where = f"the external database {host}"
     scope = (
         f"; {DATABASE_FILES_NOT_CHECKED}"
         if loader_problems is not None
         else "; Nest is not importable here, so the doctor's own reading was used, not the loader"
     )
-    return Check("database_tls", "PASS", f"verify-full with a configured CA to the {where}{scope}")
+    return Check("database_tls", "PASS", f"verify-full to {where}{scope}")
+
+
+def stale_internal_ca_check(
+    values: dict[str, str], profiles: set[str], project: str, docker: Docker
+) -> Check | None:
+    """#432: without `local-db`, a `postgres-tls-trust` volume left from an earlier
+    local-db would still give the Controller and migrate its CA, which verifies no
+    external database. Warned, not failed: the connection then fails closed."""
+    if "local-db" in profiles or not values.get("NEST_DATABASE_URL", "").strip():
+        return None
+    volume = f"{project}_postgres-tls-trust"
+    if docker.run(["docker", "volume", "inspect", volume]).returncode != 0:
+        return None
+    return Check(
+        "internal_ca_stale",
+        "WARN",
+        f"profile local-db is off but volume {volume} remains: with no CA set, the Controller "
+        "and migrate would verify the database with the old internal CA and refuse it. Set "
+        "the database's CA, or delete the postgres-tls* volumes "
+        "(docs/source/database-tls.md, Leave local-db)",
+    )
 
 
 def service_execution_check(values: dict[str, str]) -> Check:
@@ -2420,6 +2503,9 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
         )
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
     checks.append(database_tls_check(values, profiles))
+    stale = stale_internal_ca_check(values, profiles, args.project, docker)
+    if stale is not None:
+        checks.append(stale)
     checks.append(service_execution_check(values))
     checks += check_routes(values, args.traefik_dynamic_dir, public_grpc)
     if public_grpc:
@@ -3452,6 +3538,157 @@ def gateway_runtime(args, docker: Docker, sleep: Callable[[float], None] | None 
     return 1 if any(c.status == "FAIL" for c in checks) else 0
 
 
+INTERNAL_CA_MODES = {
+    # status key: (expected mode:owner[:group], what it is)
+    "tls_dir": ("750:root:postgres", "server certificate volume"),
+    "ca_dir": ("700:root", "CA key volume"),
+    "ca_key": ("600:root", "CA key"),
+    "leaf_key": ("600:postgres", "server key"),
+    "trust": ("644:root", "clients' CA bundle"),
+}
+SERVED_FINGERPRINT = (
+    "openssl s_client -starttls postgres -connect 127.0.0.1:5432 </dev/null 2>/dev/null"
+    " | openssl x509 -noout -fingerprint -sha256"
+)
+
+
+def internal_ca_checks(status: dict[str, str], served: str | None) -> list[Check]:
+    """The internal CA's state as `nest-postgres-tls status` reports it (#432): the
+    volume and key modes, the server certificate's remaining lifetime and names, and
+    whether the server presents it. Only modes, names, times and fingerprints."""
+    checks = []
+    override = status.get("mode") == "override"
+    wrong = []
+    for key, (expected, what) in INTERNAL_CA_MODES.items():
+        if key == "trust" and override:
+            continue
+        found = status.get(key)
+        if found != expected:
+            wrong.append(f"{what} is {found or 'missing'}, not {expected}")
+    checks.append(
+        Check("internal_ca_modes", "FAIL", "; ".join(wrong))
+        if wrong
+        else Check("internal_ca_modes", "PASS", "CA keys 0700/0600 root; server key 0600 postgres")
+    )
+    try:
+        left = int(status["leaf_seconds_left"])
+        lifetime = int(status["leaf_lifetime"])
+    except (KeyError, ValueError):
+        return [*checks, Check("internal_ca_leaf", "FAIL", "no server certificate reported")]
+    days = f"{left / 86400:.1f} days" if abs(left) >= 86400 else f"{left} s"
+    if status.get("leaf_verifies") != "yes":
+        checks.append(
+            Check("internal_ca_leaf", "FAIL", "the server certificate is not from the active CA")
+        )
+    elif left <= 0:
+        checks.append(Check("internal_ca_leaf", "FAIL", f"the server certificate expired ({days})"))
+    elif left < lifetime // 4:
+        # Reissued with a third left, looked at every twelfth of the lifetime at most.
+        checks.append(
+            Check(
+                "internal_ca_leaf",
+                "WARN",
+                f"{days} left of {lifetime} s: it should have been reissued with a third left; "
+                "check the postgres-tls logs",
+            )
+        )
+    else:
+        checks.append(Check("internal_ca_leaf", "PASS", f"{days} left, reissued with a third left"))
+    try:
+        ca_left = int(status["ca_seconds_left"])
+    except (KeyError, ValueError):
+        checks.append(Check("internal_ca_expiry", "FAIL", "no CA expiry reported"))
+    else:
+        # Leaves are capped at the CA's end, so warn a year (or two leaf lifetimes) ahead.
+        margin = max(365 * 86400, 2 * lifetime)
+        if ca_left <= 0:
+            checks.append(
+                Check("internal_ca_expiry", "FAIL", "the internal CA has expired; run rotate-ca")
+            )
+        elif ca_left < margin:
+            checks.append(
+                Check(
+                    "internal_ca_expiry",
+                    "WARN",
+                    f"the internal CA expires in {ca_left / 86400:.0f} days; run "
+                    "`nest-postgres-tls rotate-ca` (docs/source/database-tls.md, Rotate the CA)",
+                )
+            )
+        else:
+            checks.append(Check("internal_ca_expiry", "PASS", f"{ca_left / 86400:.0f} days left"))
+    if status.get("rotation") == "interrupted":
+        checks.append(
+            Check(
+                "internal_ca_rotation",
+                "WARN",
+                "an interrupted rotate-ca; run `nest-postgres-tls rotate-ca` again to finish "
+                "it (docs/source/database-tls.md, Rotate the CA)",
+            )
+        )
+    san = sorted(filter(None, status.get("leaf_san", "").split(",")))
+    names = sorted(filter(None, status.get("names", "").split(",")))
+    if "postgres" not in san or san != names:
+        checks.append(
+            Check(
+                "internal_ca_san",
+                "FAIL",
+                f"the certificate gives {','.join(san) or 'no name'}, not {','.join(names)}",
+            )
+        )
+    else:
+        checks.append(Check("internal_ca_san", "PASS", "DNS:" + ", DNS:".join(san)))
+    if override:
+        checks.append(
+            Check(
+                "internal_ca_served",
+                "SKIP",
+                "NEST_POSTGRES_TLS_CERT overrides the internal CA; the server presents the "
+                "operator's certificate",
+            )
+        )
+    elif served is None:
+        checks.append(Check("internal_ca_served", "FAIL", "could not read the served certificate"))
+    elif served != status.get("leaf_fingerprint"):
+        checks.append(
+            Check(
+                "internal_ca_served",
+                "FAIL",
+                "the server presents another certificate than the current one; it reloads "
+                "within seconds of a rotation (postgres healthcheck), so check its health",
+            )
+        )
+    else:
+        checks.append(
+            Check("internal_ca_served", "PASS", "the server presents the current certificate")
+        )
+    return checks
+
+
+def database_tls_runtime(args, docker: Docker) -> int:
+    """`database-tls-runtime`: the running internal CA and server (#432)."""
+    issuer, problem = _one_running(docker, args.project, "postgres-tls")
+    if issuer is None:
+        emit([problem] if problem else [], args.json)
+        return 1
+    result = docker.exec(issuer["Id"], ["nest-postgres-tls", "status"])
+    if result.returncode != 0:
+        emit([Check("internal_ca_status", "FAIL", "nest-postgres-tls status failed")], args.json)
+        return 1
+    status = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    served = None
+    if status.get("mode") != "override":
+        server, problem = _one_running(docker, args.project, "postgres")
+        if server is None:
+            emit([problem] if problem else [], args.json)
+            return 1
+        found = docker.exec(server["Id"], ["sh", "-c", SERVED_FINGERPRINT])
+        if found.returncode == 0 and "=" in found.stdout:
+            served = found.stdout.strip().split("=", 1)[1]
+    checks = internal_ca_checks(status, served)
+    emit(checks, args.json)
+    return 1 if any(c.status == "FAIL" for c in checks) else 0
+
+
 def emit(checks: list[Check], as_json: bool) -> None:
     for check in checks:
         print(json.dumps(check.__dict__) if as_json else check.line())
@@ -3524,6 +3761,11 @@ def parser() -> argparse.ArgumentParser:
         "--canary", help="a synthetic, non-secret marker to look for instead of a real token"
     )
     commands.add_parser(
+        "database-tls-runtime",
+        parents=[common],
+        help="check the local-db internal CA: volume modes, certificate lifetime, names, reload",
+    )
+    commands.add_parser(
         "gateway-runtime",
         parents=[common],
         help="check the running gateway's edge proxy peer, upstream DNS, trust and private path",
@@ -3547,6 +3789,8 @@ def main(argv: Sequence[str] | None = None, docker: Docker | None = None, enviro
             return log_leak_check(args, docker)
         if args.command == "gateway-runtime":
             return gateway_runtime(args, docker)
+        if args.command == "database-tls-runtime":
+            return database_tls_runtime(args, docker)
         return recover_migrate(args, docker)
     except (DockerError, OSError, ValueError) as error:
         print(f"nest-deploy-doctor: {error}", file=sys.stderr)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import socket
 import subprocess
@@ -147,8 +148,13 @@ def test_allocation_takes_the_platform_values_and_explicit_overrides():
     assert environment_build_allocation(site) == (1, 12, "cpu")
 
 
-def _sbatch_args(shape: JobShapePolicy, **kwargs) -> list[str]:
+def _sbatch_args(shape: JobShapePolicy, compute_network: str = "full", **kwargs) -> list[str]:
     """The `sbatch` command line `build_environment` sends, via a fake transport."""
+    return _build_command(shape, compute_network, **kwargs).split(" && ")[-1].split()
+
+
+def _build_command(shape: JobShapePolicy, compute_network: str = "full", **kwargs) -> str:
+    """The whole remote command `build_environment` sends, via a fake transport."""
     backend = SlurmBackend(
         SlurmConfig(
             ssh_host="hpc",
@@ -156,7 +162,9 @@ def _sbatch_args(shape: JobShapePolicy, **kwargs) -> list[str]:
             partition="h200_256gpu",
             time="00:05:00",
             worker_workdir=WORKDIR,
+            work_root=f"{WORKDIR}/jobs",
             shape=shape,
+            compute_network=compute_network,
         )
     )
     result = mock.Mock(returncode=0, stdout=b"12345\n", stderr=b"")
@@ -167,8 +175,18 @@ def _sbatch_args(shape: JobShapePolicy, **kwargs) -> list[str]:
         job_id = backend.build_environment(f"{WORKDIR}/environments/{ENV_ID}", **kwargs)
     assert job_id == 12345
     [call] = run.call_args_list
-    command = call.args[0]
-    return command.split(" && ")[-1].split()
+    return call.args[0]
+
+
+def test_a_build_for_an_attempt_writes_its_log_into_the_attempts_own_directory():
+    execution_id = "b" * 32
+    command = _build_command(JobShapePolicy(), log_in_attempt=(execution_id, 2))
+    directory = f"{WORKDIR}/jobs/{execution_id}/attempts/2"
+    # Made before sbatch, in the same shell: if that fails, nothing is submitted.
+    assert f"mkdir -p -- {directory} && echo nest-sbatch-started && sbatch " in command
+    assert f"--output={directory}/env-%j.out" in command.split()
+    # Without an attempt, the script's own #SBATCH --output applies, as before.
+    assert "--output" not in _build_command(JobShapePolicy())
 
 
 def test_default_build_sbatch_has_no_gpu_flag():
@@ -179,12 +197,13 @@ def test_default_build_sbatch_has_no_gpu_flag():
     assert not [arg for arg in args if arg.startswith(("--gpus", "--gres"))]
     # The build keeps its script's time limit, not the worker default.
     assert not [arg for arg in args if arg.startswith("--time")]
-    assert args[-5:] == [
+    assert args[-6:] == [
         "project/scripts/environment-smoke.sbatch",
         ENV_ID,
         WORKDIR,
         "copy",
         "apptainer",
+        "full",
     ]
 
 
@@ -241,7 +260,7 @@ def test_link_mode_is_a_platform_setting_that_reaches_the_build_script():
     assert _legacy_shape().env_link_mode == "copy"
     shape = _legacy_shape(NEST_SLURM_ENV_LINK_MODE="Hardlink")
     assert shape.env_link_mode == "hardlink"
-    assert _sbatch_args(shape, account="proj", partition="h200_256gpu")[-2] == "hardlink"
+    assert _sbatch_args(shape, account="proj", partition="h200_256gpu")[-3] == "hardlink"
     with pytest.raises(ConfigError) as caught:
         load_controller_config(_legacy(NEST_SLURM_ENV_LINK_MODE="symlink"))
     assert "NEST_SLURM_ENV_LINK_MODE must be one of hardlink, copy" in str(caught.value)
@@ -253,7 +272,7 @@ def test_apptainer_is_a_platform_setting_that_reaches_the_build_script():
     assert _legacy_shape().env_build_apptainer == "apptainer"
     shape = _legacy_shape(NEST_SLURM_ENV_BUILD_APPTAINER="/opt/apptainer/bin/apptainer")
     args = _sbatch_args(shape, account="proj", partition="h200_256gpu")
-    assert args[-1] == "/opt/apptainer/bin/apptainer"
+    assert args[-2] == "/opt/apptainer/bin/apptainer"
     platform = load_controller_config(
         _platform(NEST_PLATFORM_LAB_ENV_BUILD_APPTAINER="/usr/local/bin/apptainer")
     ).provider
@@ -611,3 +630,34 @@ def test_a_worker_exiting_127_suggests_worker_exclude():
     assert backend().suggest_worker_exclude(_record("127:0", None)) is None
     assert backend().suggest_worker_exclude(_record("127:0", "gpu[07-08]")) is None
     assert backend().suggest_worker_exclude(_record(None, "gpu07")) is None
+
+
+def test_only_the_apptainer_check_exits_4(tmp_path):
+    # #427: the Controller attributes exit status 4 to the operator. Past the check, the
+    # build runs the caller's code (a dependency, uv, the verify step's Python), which
+    # can exit 4 and print the check's line: the script then leaves with 1.
+    workdir = tmp_path / "nest"
+    (workdir / "images").mkdir(parents=True)
+    (workdir / "images" / "uv-python314.sif").write_bytes(b"image")
+    (workdir / "environments" / ENV_ID).mkdir(parents=True)
+    (workdir / "environments" / ENV_ID / "uv.lock").write_text("version = 1\n")
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    apptainer = tools / "apptainer"
+    apptainer.write_text(
+        "#!/bin/sh\necho \"error: apptainer not found on gpu07 (looked for 'x').\" >&2\nexit 4\n"
+    )
+    apptainer.chmod(0o755)
+    bash = shutil.which("bash")
+    assert bash is not None
+    result = subprocess.run(
+        [bash, str(BUILD_SCRIPT), ENV_ID, str(workdir), "copy", str(apptainer)],
+        env={"PATH": f"{tools}{os.pathsep}/usr/bin{os.pathsep}/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert "Environment cache miss" in output
+    assert "error: apptainer not found on gpu07" in output
+    assert result.returncode == 1, output

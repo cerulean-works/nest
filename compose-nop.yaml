@@ -3,7 +3,11 @@ name: nest
 services:
   controller:
     image: ${NEST_CONTROLLER_IMAGE:-nest-controller:local}
-    build: .
+    build:
+      context: .
+      args:
+        # The channel the Console derives its install ref from (#424).
+        NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}
     pull_policy: build
     init: true
     restart: unless-stopped
@@ -107,6 +111,7 @@ services:
       NEST_DATABASE_SSLROOTCERT_DATA: ${NEST_DATABASE_SSLROOTCERT_DATA:-}
       NEST_DATABASE_SSLCERT_DATA: ${NEST_DATABASE_SSLCERT_DATA:-}
       NEST_DATABASE_SSLKEY_DATA: ${NEST_DATABASE_SSLKEY_DATA:-}
+      NEST_DATABASE_INTERNAL_CA_FILE: ${NEST_DATABASE_INTERNAL_CA_FILE:-}
       NEST_DATABASE_POOL_MIN_SIZE: ${NEST_DATABASE_POOL_MIN_SIZE:-}
       NEST_DATABASE_POOL_MAX_SIZE: ${NEST_DATABASE_POOL_MAX_SIZE:-}
       NEST_DATABASE_CONNECT_TIMEOUT: ${NEST_DATABASE_CONNECT_TIMEOUT:-}

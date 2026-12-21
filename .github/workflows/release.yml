@@ -3,7 +3,7 @@ name: Release
 # Two manual steps, each run by hand on main (Actions > Release > Run workflow).
 # Nothing here runs on a push or a merge, and the workflow never pushes to main.
 #
-# 1. prepare: sets the version on a new branch `release/v<version>`, pushes the branch,
+# 1. prepare: sets the version on a new branch `release-prep/v<version>`, pushes the branch,
 #    opens its pull request into main and stops. The pull request is opened with
 #    GITHUB_TOKEN, so no checks run on it (it only bumps the version); it needs the
 #    usual review, and a maintainer merges it.
@@ -32,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: prepare (open the release/v<version> pull request) or publish (an exact commit of main)
+        description: prepare (open the release-prep/v<version> pull request) or publish (an exact commit of main)
         type: choice
         options: [prepare, publish]
         default: prepare
@@ -143,8 +143,8 @@ jobs:
           if released and version <= max(released):
               sys.exit(f"::error::{wanted} is not newer than the latest release, v{max(released)}.")
           PY
-          if git ls-remote --exit-code --heads origin "release/v$next" >/dev/null; then
-            echo "::error::The branch release/v$next already exists: merge or close its pull request, or delete the branch, first."
+          if git ls-remote --exit-code --heads origin "release-prep/v$next" >/dev/null; then
+            echo "::error::The branch release-prep/v$next already exists: merge or close its pull request, or delete the branch, first."
             exit 1
           fi
           echo "current=$current" >> "$GITHUB_OUTPUT"
@@ -170,7 +170,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NEXT: ${{ steps.version.outputs.next }}
         run: |
-          branch="release/v$NEXT"
+          branch="release-prep/v$NEXT"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch --create "$branch"

@@ -1,0 +1,593 @@
+{
+  "uid": "nest-pilot",
+  "title": "Nest hosted pilot",
+  "tags": [
+    "nest"
+  ],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "editable": true,
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Service state",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "max by (component, status) (nest_container_health{job=\"nest\"}) == 1",
+          "legendFormat": "{{component}} {{status}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Container restarts (30 min)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "max by (component) (increase(nest_container_restarts_total{job=\"nest\"}[30m]))",
+          "legendFormat": "{{component}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Sign-ins by outcome and reason (1 h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum by (outcome, reason) (increase(nest_sign_in_total{job=\"nest\"}[1h]))",
+          "legendFormat": "{{outcome}} {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "nest login approvals (1 h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum by (outcome, reason) (increase(nest_cli_approval_total{job=\"nest\"}[1h]))",
+          "legendFormat": "{{outcome}} {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Hosted pilot approval checks (1 h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum by (result) (increase(nest_pilot_approval_checks_total{job=\"nest\"}[1h]))",
+          "legendFormat": "{{result}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Remote calls by outcome and cause (1 h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum by (outcome, cause) (increase(nest_remote_calls_total{job=\"nest\"}[1h]))",
+          "legendFormat": "{{outcome}} {{cause}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Remote-call platform failure share (1 h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum(increase(nest_remote_calls_total{job=\"nest\",outcome=\"failed\",cause=~\"platform|other\"}[1h])) / sum(increase(nest_remote_calls_total{job=\"nest\",outcome=~\"succeeded|failed\"}[1h]))",
+          "legendFormat": "platform failures"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Environment builds by outcome and side (6 h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum by (outcome, side) (increase(nest_env_builds_total{job=\"nest\"}[6h]))",
+          "legendFormat": "{{outcome}} {{side}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Run archive, sweep and input.pkl outcomes (6 h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "label_replace(sum by (outcome) (increase(nest_run_archive_total{job=\"nest\"}[6h])), \"task\", \"archive\", \"\", \"\") or label_replace(sum by (outcome) (increase(nest_run_sweep_total{job=\"nest\"}[6h])), \"task\", \"sweep\", \"\", \"\") or label_replace(sum by (outcome) (increase(nest_input_deletions_total{job=\"nest\"}[6h])), \"task\", \"input\", \"\", \"\")",
+          "legendFormat": "{{task}} {{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Disk checks by level (1 h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum by (level) (increase(nest_disk_checks_total{job=\"nest\"}[1h]))",
+          "legendFormat": "{{level}}"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Gateway requests per minute by code",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum by (code) (rate(nest_gateway_requests_total{job=\"nest\"}[5m])) * 60",
+          "legendFormat": "{{code}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "RESOURCE_EXHAUSTED by source (15 min)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum by (source) (increase(nest_gateway_resource_exhausted_total{job=\"nest\"}[15m]))",
+          "legendFormat": "{{source}}"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Gateway response flags (15 min)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 48
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum by (flag) (increase(nest_gateway_response_flags_total{job=\"nest\"}[15m]))",
+          "legendFormat": "{{flag}}"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Controller refused and rate-limited (15 min)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 48
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum(increase(nest_controller_rpc_refused_total{job=\"nest\"}[15m])) or sum by (scope) (increase(nest_controller_rpc_rate_limited_total{job=\"nest\"}[15m]))",
+          "legendFormat": "{{scope}}"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Certificate days left",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "d"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "min(nest_public_tls_certificate_days_left{job=\"nest\"})",
+          "legendFormat": "days left"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Hours since a passing public probe",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "h"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "(time() - max(nest_public_probe_last_success_timestamp_seconds{job=\"nest\"})) / 3600",
+          "legendFormat": "hours"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Migration status",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 64
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "max by (status) (nest_migration_status{job=\"nest\"}) == 1",
+          "legendFormat": "{{status}}"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Seconds since each collector succeeded",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 64
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "time() - max by (collector) (nest_monitor_last_success_timestamp_seconds{job=\"nest\"})",
+          "legendFormat": "{{collector}}"
+        }
+      ]
+    }
+  ]
+}

@@ -63,6 +63,18 @@ Controller run from a source checkout can set `NEST_BUILD_REVISION` itself; in t
 image, the recorded commit wins over the environment, so a stale setting cannot
 pin another commit.
 
+When that commit is exactly a release tag (`v*`), the image also records the tag
+(`/opt/nest/RELEASE_TAG`, read from the checkout's tag refs by
+`docker/build-tag.sh`, or from `--build-arg NEST_BUILD_TAG=<tag>`), and the
+entrypoint sets `NEST_BUILD_TAG`. The Console then defaults its install ref to it
+unless `NEST_CONSOLE_INSTALL_REF` or `install_ref` is set. Untagged builds record
+nothing and keep `main`. The same commit built before and after it is tagged
+therefore gives different images. With `NEST_BUILD_CHANNEL=release` (a Compose build
+argument, `main` by default; the Release deployment sets it once), the Console
+instead defaults to `v` plus the package version, which is the tag because the
+`release` branch only receives tagged trees; a `.dev`, local or post version logs a
+warning and keeps the commit pin.
+
 The Controller listens on the configured network address.
 
 The same settings can instead live in a configuration file, `/etc/nest/nest.toml`
@@ -287,7 +299,15 @@ neither the login node's shell profile nor a `module load` done there. On a site
 where `apptainer` is on `PATH` only after one of those, or where some nodes of
 the build's partition lack it, a build fails with
 `apptainer not found on <node> (looked for 'apptainer')` before `uv sync` runs.
-The call's error is the build's failure, and its build log shows that line.
+The build log shows that line and the settings below to Platform administrators
+(the Console's run page and `GetExecution`) and in the Controller log. When Slurm
+accounting reports the build's exit status 4, the Controller attributes the failure
+to the operator, and a Project member is told only that the environment build failed
+for an operator-side reason, with the execution ID to send to the operator. Without
+that exit status (accounting unavailable, for example) the failure is not attributed,
+but members still never see the build log's lines that name a node or a Platform
+setting. A failing `uv sync`, or a lockfile with Git dependencies on an image without
+`git`, still shows the caller its own output.
 
 Fix it with one of these Platform settings (see
 [Environment build](configuration#environment-build)):

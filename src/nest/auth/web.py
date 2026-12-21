@@ -91,6 +91,7 @@ from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qs, quote, urlsplit
 from uuid import UUID
 
+from .. import signals
 from .._logging import get_logger
 from ..audit import audit_interface
 from ..authz import (
@@ -212,6 +213,7 @@ if TYPE_CHECKING:
     from ..admission import RegistryAdmission
     from ..mail import EmailService
     from ..rpc_guard import TokenBuckets
+    from ..settings_monitor import SettingsMonitor
 
 logger = get_logger("nest.auth.web")
 
@@ -839,8 +841,10 @@ class _Handler(BaseHTTPRequestHandler):
             )
         except SignInError as exc:
             logger.info("Sign-in refused reason=%s", exc.reason)
+            signals.emit("sign_in", outcome="failed", reason=exc.reason)
             self._page(exc.status, "Sign-in failed", str(exc), retry=True)
             return
+        signals.emit("sign_in", outcome="ok", reason="none")
         self._set_session_cookies(
             result.access_token,
             result.access_expires_at,
@@ -1118,6 +1122,7 @@ class _Handler(BaseHTTPRequestHandler):
         grant = self._browser_grant()
         token = self._read_cookie(self.app.session_cookie) or ""
         if grant is None:
+            signals.emit("cli_approval", outcome="failed", reason="not_signed_in")
             self._page(
                 HTTPStatus.UNAUTHORIZED,
                 "Not signed in",
@@ -1128,6 +1133,7 @@ class _Handler(BaseHTTPRequestHandler):
         decision = form.get("decision")
         request = self.app.cli.find(code) if code else None
         if request is None or decision not in ("approve", "deny"):
+            signals.emit("cli_approval", outcome="failed", reason="unknown_code")
             self._page(
                 HTTPStatus.NOT_FOUND,
                 "Unknown code",
@@ -1137,6 +1143,7 @@ class _Handler(BaseHTTPRequestHandler):
         csrf = form.get("csrf") or ""
         if not hmac.compare_digest(csrf.encode(), _approval_csrf(token, request.id).encode()):
             logger.warning("CLI approval refused reason=csrf request_id=%s", request.id)
+            signals.emit("cli_approval", outcome="failed", reason="csrf")
             self._page(
                 HTTPStatus.FORBIDDEN,
                 "Not approved",
@@ -1156,6 +1163,7 @@ class _Handler(BaseHTTPRequestHandler):
             # CLISignIn already reports a disabled User as DecidingSessionNotActiveError;
             # UserNotActiveError is caught too for a replacement `cli` service.
             logger.warning("CLI approval refused reason=session_ended request_id=%s", request.id)
+            signals.emit("cli_approval", outcome="failed", reason="session_ended")
             self._page(
                 HTTPStatus.UNAUTHORIZED,
                 "Not signed in",
@@ -1163,12 +1171,14 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if decided is None:
+            signals.emit("cli_approval", outcome="failed", reason="not_waiting")
             self._page(
                 HTTPStatus.CONFLICT,
                 "Not approved",
                 "This sign-in is no longer waiting for approval. Run nest login again.",
             )
         elif approve:
+            signals.emit("cli_approval", outcome="approved", reason="none")
             self._page(
                 HTTPStatus.OK,
                 "CLI sign-in approved",
@@ -1176,6 +1186,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "to your terminal.",
             )
         else:
+            signals.emit("cli_approval", outcome="denied", reason="none")
             self._page(
                 HTTPStatus.OK,
                 "CLI sign-in denied",
@@ -1928,6 +1939,11 @@ class _Handler(BaseHTTPRequestHandler):
                 for member, row in zip(listed, members, strict=True):
                     seen = activity.get(member.user_id)
                     row["last_active_on"] = seen.isoformat() if seen else None
+            # Owners, Admins and platform support only: the address, else no key at all.
+            emails = service.member_emails(who, pid)
+            if emails is not None:
+                for member, row in zip(listed, members, strict=True):
+                    row["email"] = emails.get(member.user_id)
             self._json(HTTPStatus.OK, {"members": members})
         elif action == "members":
             # Exactly one of `user_id` and `email` (stage 2: the Console adds by email).
@@ -1969,7 +1985,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         access = self.app.eligibility
         eligibility: list[dict[str, object]] | None = None
+        compute_network: str | None = None
         if access is not None:
+            compute_network = self._compute_network(access)
             eligibility = [
                 {
                     "id": str(p.id),
@@ -1991,8 +2009,22 @@ class _Handler(BaseHTTPRequestHandler):
                 eligibility,
                 pilot_approved=self._pilot_approved(who),
                 operator=self._platform_admin(who),
+                compute_network=compute_network,
             ),
         )
+
+    @staticmethod
+    def _compute_network(access) -> str | None:
+        """
+        Whether the compute nodes of the Controller's Platform reach the network, as
+        recorded with the Platform (#435); `None` where there is no such Platform.
+        Says nothing about who may run there: the eligibility does.
+        """
+        platform_id = getattr(access, "platform_id", None)
+        if platform_id is None:
+            return None
+        platform = access.platforms.store.get_platform(platform_id)
+        return platform.compute_network if platform is not None else None
 
     def _platform_admin(self, who: Principal) -> bool:
         """
@@ -2016,9 +2048,11 @@ class _Handler(BaseHTTPRequestHandler):
             approved = self.app.pilot.is_approved(who.user_id)
         except DatabaseError:
             logger.warning("Hosted pilot check failed: not offering it")
+            signals.emit("pilot_approval", result="unavailable")
             return None
         if approved:
             logger.info("Hosted pilot profile offered user_id=%s", who.user_id)
+        signals.emit("pilot_approval", result="approved" if approved else "not_approved")
         return approved
 
     def _platforms_api(self, method: str, path: str, who: Principal):
@@ -2493,6 +2527,7 @@ def _platform_json(summary: PlatformSummary) -> dict[str, object]:
         "is_default": platform.is_default,
         "transport_modes": list(summary.transport_modes),
         "login_node_count": summary.login_node_count,
+        "compute_network": platform.compute_network,
     }
 
 
@@ -2738,8 +2773,10 @@ class AuthHTTPServer(ThreadingHTTPServer):
         ci_access: CIAccessService | None = None,
         admission: RegistryAdmission | None = None,
         execution_limiter: TokenBuckets | None = None,
+        runtime_settings: SettingsMonitor | None = None,
     ):
         self.sign_in = sign_in
+        self.runtime_settings = runtime_settings
         self.eligibility = eligibility
         self.executions = (
             ExecutionConsole(eligibility, admission, execution_limiter)
@@ -2862,6 +2899,7 @@ def start_auth_service(
     admission_limits: AdmissionLimits | None = None,
     admission: RegistryAdmission | None = None,
     execution_limiter: TokenBuckets | None = None,
+    runtime_settings: SettingsMonitor | None = None,
 ) -> AuthService:
     """
     Starts the auth listener when Google sign-in is configured.
@@ -2891,6 +2929,8 @@ def start_auth_service(
             Execution Registry admission, for the Console's Executions pages.
         execution_limiter ([`rpc_guard.TokenBuckets`], *optional*): The per-User
             rate limit those pages' HPC-reaching routes share with the RPCs.
+        runtime_settings ([`settings_monitor.SettingsMonitor`], *optional*): The
+            Controller's runtime settings, for the Console's read-only view.
 
     Raises:
         `OSError`: If `NEST_AUTH_HTTP_BIND` cannot be bound.
@@ -2912,6 +2952,7 @@ def start_auth_service(
         admission_limits=admission_limits,
         admission=admission,
         execution_limiter=execution_limiter,
+        runtime_settings=runtime_settings,
     )
     thread = threading.Thread(target=server.serve_forever, name="nest-auth-http", daemon=True)
     thread.start()

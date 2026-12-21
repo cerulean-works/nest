@@ -27,6 +27,8 @@ guide:
         title: Select a Slurm partition
       - local: remote-errors
         title: Handle remote errors
+      - local: offline-compute
+        title: Run where compute nodes have no network
       - local: detached-executions
         title: Submit detached executions and cancel them
       - local: project-selection
@@ -121,6 +123,14 @@ guide:
         title: Benchmark Slurm launch settings for performance profiles
       - local: gpu-types
         title: Explicit GPU types and runtime-compatible placement
+  - title: Design proposals
+    sections:
+      - local: nest-agent-design
+        title: "Design: Nest Agent, run archive and Platform onboarding"
+      - local: runtime-settings-design
+        title: "Design: runtime settings in the database"
+      - local: performance-profiles-design
+        title: "Design: benchmark-driven Slurm performance profiles"
   - title: Contributing
     sections:
       - local: developing

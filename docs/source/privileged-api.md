@@ -62,9 +62,11 @@ credential.
 | `POST` | `/api/admin/projects/<id>/accounts/unlink` | `platform`, `account`, `reason` | `{"changed": true}` |
 | `GET` | `/api/admin/platforms` | | Every Platform, including disabled ones |
 | `GET` | `/api/admin/platforms/<platform>/accounts` | | Its registered Slurm accounts |
+| `GET` | `/api/admin/platforms/<platform>/storage` | | Its run storage health, counts only: `archive` (`pending`, `archived`, `failed`, `refused`), `sweep` (`swept`, `refused`), `input_deletion` (`deleted`, `missing`, `refused`) and `disk` (`level`, `used_percent`, `checked_at`; `null` before the first check). See [Scratch maintenance](console-executions#for-operators-scratch-maintenance) |
 | `GET` | `/api/admin/provider-approvals` | `provider`, `project_id`, `status`, `limit`, `after` | `{"provider_approvals": [...], "next_after"}` |
 | `POST` | `/api/admin/provider-approvals/approve`, `/revoke` | `provider`, `project_id`, `reason` | `{"changed": bool, "policy"}` |
 | `GET` | `/api/admin/provider-policy` | | `{"source", "provider", "approvals_effective"}` |
+| `GET` | `/api/admin/settings` | | Read-only runtime settings: `{"database", "stale", "sections", "replicas", ...}`, each section with its `owner` (`bootstrap` or `database`), whether this Controller `applied` the stored version, the stored version, `valid`, `problems` and `fields` (`key`, `env`, `source` and `value` in force, `stored`, `safety`, `drifted`); each replica with its lease and drift reports (see [Runtime settings](console#runtime-settings)) |
 | `GET` | `/api/admin/audit` | `limit`, `before`, `event`, `project_id`, `actor_user_id`, `target_user_id` | `{"events": [...], "next_after"}` (newest first; pass `next_after` as `before`) |
 | `GET` | `/api/admin/email` | | `{"enabled", "provider", "sender", "tls_mode", "authenticated", "custom_ca", "max_attempts", "public_url", "limits"}` |
 | `GET` | `/api/admin/email/tests` | | `{"tests": [...]}`: the last 20 test messages of the past 30 days, newest first |

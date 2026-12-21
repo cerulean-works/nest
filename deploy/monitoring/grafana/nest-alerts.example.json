@@ -8,6 +8,874 @@
       "interval": "1m",
       "rules": [
         {
+          "uid": "nest-service-down",
+          "title": "NestServiceDown",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(max by (component) (nest_container_health{job=\"nest\",status=~\"not_running|unhealthy\"}) == 1) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "3m",
+          "labels": {
+            "service": "nest",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "The Controller or the gateway is not running or is unhealthy",
+            "description": "For 3 minutes, the service's container is not running (or more than one runs), or Docker reports its healthcheck failing. nest_container_health's component label tells which. Run nest-deploy-doctor.py preflight; nothing restarts it automatically.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#service-health"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-service-stuck-starting",
+          "title": "NestServiceStuckStarting",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(max by (component) (nest_container_health{job=\"nest\",status=\"starting\"}) == 1) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "10m",
+          "labels": {
+            "service": "nest",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "The Controller or the gateway has not finished starting",
+            "description": "For 10 minutes, Docker has reported the service's healthcheck as starting: it never passed since the container started. nest_container_health's component label tells which. Read its log; nothing restarts it automatically.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#service-health"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-service-restarting",
+          "title": "NestServiceRestarting",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(max by (component) (increase(nest_container_restarts_total{job=\"nest\"}[30m])) >= 2) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The Controller or the gateway keeps restarting",
+            "description": "Docker restarted the service's containers at least twice in 30 minutes, counted across container replacements. Read its log for the exit reason first.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#service-health"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-sign-in-operator-failures",
+          "title": "NestSignInOperatorFailures",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_sign_in_total{job=\"nest\",outcome=\"failed\",reason=~\"busy|exchange_failed|provider_unavailable|invalid_token|other\"}[30m])) >= 3) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "5m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Sign-ins are failing for reasons only the operator can fix",
+            "description": "At least 3 Google sign-ins in 30 minutes failed because Google could not be reached or refused the exchange, its token did not verify, or sign-ins were over capacity. nest_sign_in_total's reason label tells which.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#sign-in-and-pilot-approval"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-sign-in-failure-ratio-high",
+          "title": "NestSignInFailureRatioHigh",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count((sum(increase(nest_sign_in_total{job=\"nest\",outcome=\"failed\"}[1h])) / sum(increase(nest_sign_in_total{job=\"nest\"}[1h])) > 0.5) and on() (sum(increase(nest_sign_in_total{job=\"nest\"}[1h])) >= 6)) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "10m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Most sign-ins are failing",
+            "description": "Over half of at least 6 Google sign-ins in an hour failed, for 10 minutes, whatever the reason: a wrong redirect URL or cookie origin fails everyone with invalid_state.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#sign-in-and-pilot-approval"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-pilot-approval-unavailable",
+          "title": "NestPilotApprovalUnavailable",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_pilot_approval_checks_total{job=\"nest\",result=\"unavailable\"}[15m])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The hosted pilot approval check is failing",
+            "description": "The Console could not read a User's hosted pilot approval because the database did not answer, so it offered them no pilot profile.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#sign-in-and-pilot-approval"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-remote-call-platform-failures-high",
+          "title": "NestRemoteCallPlatformFailuresHigh",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count((sum(increase(nest_remote_calls_total{job=\"nest\",outcome=\"failed\",cause=~\"platform|other\"}[1h])) / sum(increase(nest_remote_calls_total{job=\"nest\",outcome=~\"succeeded|failed\"}[1h])) > 0.25) and on() (sum(increase(nest_remote_calls_total{job=\"nest\",outcome=~\"succeeded|failed\"}[1h])) >= 4)) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "15m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Over a quarter of remote calls fail for platform reasons",
+            "description": "Over 25% of at least 4 execution attempts finished in an hour failed for a reason other than the function raising or its environment build failing (Slurm, the worker, the Controller, a timeout), for 15 minutes.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#remote-calls"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-env-build-operator-failure",
+          "title": "NestEnvBuildOperatorFailure",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_env_builds_total{job=\"nest\",outcome=\"failed\",side=\"operator\"}[1h])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "An environment build failed for an operator-side reason",
+            "description": "The Controller attributed a build failure to the operator from Slurm's exit status (no apptainer on the build node). Members were told to contact the operator; the admin build log names the node.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#environment-builds"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-run-archive-failed",
+          "title": "NestRunArchiveFailed",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_run_archive_total{job=\"nest\",outcome=~\"failed|refused\"}[1h])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A run was not archived",
+            "description": "The run archive stopped retrying a run (archive_failed) or refused it for its logs' provenance (archive_refused). Its cluster files are kept; the Controller log names the run.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#storage-signals"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-scratch-refused",
+          "title": "NestScratchRefused",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_run_sweep_total{job=\"nest\",outcome=\"refused\"}[1h])) + sum(increase(nest_input_deletions_total{job=\"nest\",outcome=\"refused\"}[1h])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The sweep or input.pkl deletion refused a run's files",
+            "description": "A cluster copy did not match its archive (sweep_refused), or something other than a plain file had the name input.pkl. Nothing more of that run is deleted; an operator should look at its directory.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#storage-signals"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-env-gc-failed",
+          "title": "NestEnvGcFailed",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_env_gc_total{job=\"nest\",outcome=\"failed\"}[26h])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "An environment GC pass failed",
+            "description": "The daily environment GC pass did not finish (the login node, the lock or the database). Nothing more was removed; unused environments keep their space.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#storage-signals"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-disk-high",
+          "title": "NestDiskHigh",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_disk_checks_total{job=\"nest\",level=~\"high|critical\"}[30m])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A work file system is filling up",
+            "description": "A disk check found a work file system at least NEST_DISK_HIGH_PERCENT full.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#storage-signals"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-disk-critical",
+          "title": "NestDiskCritical",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_disk_checks_total{job=\"nest\",level=\"critical\"}[30m])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "A work file system is nearly full",
+            "description": "A disk check found a work file system at least NEST_DISK_CRITICAL_PERCENT full: new runs may fail to stage. Free space or enable environment GC.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#storage-signals"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
+          "uid": "nest-controller-signal-unparsed",
+          "title": "NestControllerSignalUnparsed",
+          "condition": "C",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 900,
+                "to": 0
+              },
+              "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
+              "model": {
+                "refId": "A",
+                "expr": "count(sum(increase(nest_controller_signal_unparsed_total{job=\"nest\"}[1h])) > 0) or vector(0)",
+                "instant": true,
+                "range": false,
+                "intervalMs": 60000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "C",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "C",
+                "type": "threshold",
+                "expression": "A",
+                "conditions": [
+                  {
+                    "evaluator": {
+                      "type": "gt",
+                      "params": [
+                        0
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "noDataState": "Alerting",
+          "execErrState": "Error",
+          "for": "0m",
+          "labels": {
+            "service": "nest",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The Controller writes signals the monitor does not know",
+            "description": "Sign-in, approval, remote-call or build counters may be incomplete: the Controller is newer than scripts/nest-monitor.py. Update the monitor's checkout.",
+            "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#collectors"
+          },
+          "isPaused": false,
+          "notification_settings": {
+            "receiver": "nest-pilot"
+          }
+        },
+        {
           "uid": "nest-public-probe-failed",
           "title": "NestPublicProbeFailed",
           "condition": "C",
@@ -579,7 +1447,7 @@
               "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
               "model": {
                 "refId": "A",
-                "expr": "count(time() - max by (collector) (nest_monitor_last_success_timestamp_seconds{job=\"nest\",collector=~\"gateway|controller|migration\"}) > 900) or vector(0)",
+                "expr": "count(time() - max by (collector) (nest_monitor_last_success_timestamp_seconds{job=\"nest\",collector=~\"gateway|controller|migration|health\"}) > 900) or vector(0)",
                 "instant": true,
                 "range": false,
                 "intervalMs": 60000,
@@ -619,7 +1487,7 @@
           },
           "annotations": {
             "summary": "A Nest monitoring collector has not succeeded for 15 minutes",
-            "description": "Its signals are stale: the container it reads is missing or not running, or Docker cannot be queried. See the collector's journal.",
+            "description": "Its signals are stale: the container it reads is missing or not running, or Docker cannot be queried. See the collector's journal. The health collector reports a stopped container as a result, not a failure (NestServiceDown).",
             "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#collectors"
           },
           "isPaused": false,
@@ -641,7 +1509,7 @@
               "datasourceUid": "PROMETHEUS_DATASOURCE_UID",
               "model": {
                 "refId": "A",
-                "expr": "count((count(nest_monitor_last_run_timestamp_seconds{job=\"nest\",collector=~\"probe|gateway|controller|migration\"}) < 4) or absent(nest_monitor_last_run_timestamp_seconds{job=\"nest\",collector=~\"probe|gateway|controller|migration\"})) or vector(0)",
+                "expr": "count((count(nest_monitor_last_run_timestamp_seconds{job=\"nest\",collector=~\"probe|gateway|controller|migration|health\"}) < 5) or absent(nest_monitor_last_run_timestamp_seconds{job=\"nest\",collector=~\"probe|gateway|controller|migration|health\"})) or vector(0)",
                 "instant": true,
                 "range": false,
                 "intervalMs": 60000,

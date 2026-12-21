@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 from uuid import UUID
 
+from .compute_network import DEFAULT_COMPUTE_NETWORK, NO_NETWORK
 from .config import PLATFORMS_API_PATH, PROJECTS_API_PATH, CLIAuthConfig, load_cli_auth_config
 from .login import AuthClient, AuthError, ensure_session
 
@@ -36,6 +37,9 @@ class PlatformInfo:
         is_default (`bool`): Whether it is the server's default Platform.
         transport_modes (`tuple[str, ...]`): Approved SSH modes of its login nodes.
         login_node_count (`int`): Approved, active login nodes.
+        compute_network (`str`): `full` when its compute nodes reach the network,
+            `none` when they have no internet access (see the *Run where compute
+            nodes have no network* guide). An older server says nothing: `full`.
     """
 
     id: UUID
@@ -46,6 +50,12 @@ class PlatformInfo:
     is_default: bool
     transport_modes: tuple[str, ...]
     login_node_count: int
+    compute_network: str = DEFAULT_COMPUTE_NETWORK
+
+    @property
+    def offline(self) -> bool:
+        """Whether its compute nodes have no internet access."""
+        return self.compute_network == NO_NETWORK
 
     @classmethod
     def from_json(cls, payload: dict[str, Any]) -> PlatformInfo:
@@ -58,6 +68,11 @@ class PlatformInfo:
             is_default=bool(payload.get("is_default")),
             transport_modes=tuple(payload.get("transport_modes") or ()),
             login_node_count=int(payload.get("login_node_count") or 0),
+            compute_network=(
+                NO_NETWORK
+                if payload.get("compute_network") == NO_NETWORK
+                else DEFAULT_COMPUTE_NETWORK
+            ),
         )
 
 

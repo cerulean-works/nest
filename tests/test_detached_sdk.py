@@ -4,6 +4,7 @@ import logging
 import os
 import tempfile
 import uuid
+import warnings
 from concurrent import futures
 from types import SimpleNamespace
 from unittest import mock
@@ -50,6 +51,7 @@ class ScriptedController(execution_pb2_grpc.ExecutionServiceServicer):
         self.lose_reply_first = 0
         self.accepted = {}
         self.lookups = []
+        self.trailing: tuple[tuple[str, str], ...] = ()
 
     def SubmitExecution(self, request, context):
         metadata = dict(context.invocation_metadata())
@@ -76,6 +78,8 @@ class ScriptedController(execution_pb2_grpc.ExecutionServiceServicer):
         if self.unavailable_first:
             self.unavailable_first -= 1
             context.abort(grpc.StatusCode.UNAVAILABLE, "reply lost")
+        if self.trailing:
+            context.set_trailing_metadata(self.trailing)
         return status("PREPARING")
 
     def GetExecution(self, request, context):
@@ -135,6 +139,29 @@ def test_submit_returns_a_handle_and_result_waits(controller):
     assert key and key.startswith("nest-submit-")
     func, args, kwargs = cloudpickle.loads(payload)
     assert (func(*args, **kwargs), args) == (42, (21,))
+
+
+def test_a_submission_to_a_platform_without_compute_network_warns_once(controller):
+    """#435: the Controller's `nest-compute-network: none`, once per Controller."""
+    from nest import client as nest_client
+    from nest.compute_network import COMPUTE_NETWORK_METADATA, NoComputeNetworkWarning
+
+    controller.trailing = ((COMPUTE_NETWORK_METADATA, "none"),)
+    with mock.patch.object(nest_client, "_warned_offline", set()):
+        with pytest.warns(NoComputeNetworkWarning, match="no internet access"):
+            double.submit(21)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", NoComputeNetworkWarning)
+            double.submit(22)
+
+
+def test_a_submission_to_a_full_platform_does_not_warn(controller):
+    from nest import client as nest_client
+    from nest.compute_network import NoComputeNetworkWarning
+
+    with mock.patch.object(nest_client, "_warned_offline", set()), warnings.catch_warnings():
+        warnings.simplefilter("error", NoComputeNetworkWarning)
+        assert double.submit(21).id == EXECUTION_ID
 
 
 def test_a_lost_reply_is_resent_with_the_same_key(controller):

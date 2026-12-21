@@ -1250,6 +1250,21 @@ class AdminHTTPTests(_Base):
         self.assertEqual([p["slug"] for p in platforms["platforms"]], ["nano"])
         status, accounts = self.call("GET", "/api/admin/platforms/nano/accounts", cookie=r)
         self.assertEqual([a["account_name"] for a in accounts["accounts"]], ["chem"])
+        # Run storage health: counts only, all zero with nothing enabled.
+        status, storage = self.call("GET", "/api/admin/platforms/nano/storage", cookie=r)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            storage,
+            {
+                "archive": {"pending": 0, "archived": 0, "failed": 0, "refused": 0},
+                "sweep": {"swept": 0, "refused": 0},
+                "input_deletion": {"deleted": 0, "missing": 0, "refused": 0},
+                "disk": None,
+            },
+        )
+        self.assertEqual(self.call("GET", "/api/admin/platforms/nope/storage", cookie=r)[0], 404)
+        o = self.token(owner)
+        self.assertEqual(self.call("GET", "/api/admin/platforms/nano/storage", cookie=o)[0], 403)
         # The Owner manages members as before; the administrator is not one.
         o = self.token(owner)
         self.assertEqual(self.call("GET", f"/api/projects/{pid}", cookie=o)[1]["role"], "owner")
@@ -1393,6 +1408,47 @@ class AdminHTTPTests(_Base):
         status, scoped = self.call("GET", f"/api/projects/{pid}/members", bearer=cli)
         self.assertEqual(status, 200)
         self.assertFalse(any("last_active_on" in row for row in scoped["members"]))
+
+    def test_members_listing_carries_emails_only_for_owner_admin_and_support(self):
+        owner, admin, member, viewer = (
+            self.user(n) for n in ("owner", "admin", "member", "viewer")
+        )
+        pid = owned_project(self.projects, owner, "lab").id
+        for who, role in ((admin, "admin"), (member, "member"), (viewer, "viewer")):
+            self.projects.add_member(browser(owner), pid, who, role)
+        helper = self.admin("helper")
+        path = f"/api/projects/{pid}/members"
+        expected = {
+            str(u): f"{n}@example.com"
+            for u, n in ((owner, "owner"), (admin, "admin"), (member, "member"), (viewer, "viewer"))
+        }
+
+        for who in (owner, admin):
+            status, listed = self.call("GET", path, cookie=self.token(who))
+            self.assertEqual(status, 200)
+            self.assertEqual({m["user_id"]: m["email"] for m in listed["members"]}, expected)
+        # Member and Viewer: no key at all, not null; the address appears nowhere.
+        for who in (member, viewer):
+            status, listed = self.call("GET", path, cookie=self.token(who))
+            self.assertEqual(status, 200)
+            self.assertEqual(len(listed["members"]), 4)
+            self.assertFalse(any("email" in row for row in listed["members"]))
+            self.assertNotIn("@example.com", json.dumps(listed))
+        # A CLI session gets none, even the Owner's.
+        status, scoped = self.call("GET", path, bearer=self.token(owner, "cli", "projects:read"))
+        self.assertEqual(status, 200)
+        self.assertFalse(any("email" in row for row in scoped["members"]))
+        # A platform admin with no role still gets 404 and no members.
+        status, answer = self.call("GET", path, cookie=self.token(helper))
+        self.assertEqual(status, 404)
+        self.assertNotIn("members", answer)
+        # With live support access they see the addresses, as the Project's own admins do.
+        self.admin_service.join_as_support(browser(helper), pid, reason="Investigate run 42")
+        status, listed = self.call("GET", path, cookie=self.token(helper))
+        self.assertEqual(status, 200)
+        shown = {m["user_id"]: m["email"] for m in listed["members"]}
+        self.assertEqual({k: shown[k] for k in expected}, expected)
+        self.assertEqual(shown[str(helper)], "helper@example.com")
 
     def test_every_project_creation_route_requires_an_audit_reason(self):
         """Regression: `POST /api/projects` must not let an admin omit the reason."""

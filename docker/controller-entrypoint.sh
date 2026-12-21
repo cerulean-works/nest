@@ -21,6 +21,18 @@ if [ -s /opt/nest/REVISION ]; then
     NEST_BUILD_REVISION=$(cat /opt/nest/REVISION)
     export NEST_BUILD_REVISION
 fi
+# The release tag of that commit, when it is exactly one: the Console's default
+# install ref (docker/build-tag.sh). Untagged images record nothing.
+if [ -s /opt/nest/RELEASE_TAG ]; then
+    NEST_BUILD_TAG=$(cat /opt/nest/RELEASE_TAG)
+    export NEST_BUILD_TAG
+fi
+# The channel the image was built for (`main` or `release`), with the release tag
+# above the source of the Console's default install ref.
+if [ -s /opt/nest/CHANNEL ]; then
+    NEST_BUILD_CHANNEL=$(cat /opt/nest/CHANNEL)
+    export NEST_BUILD_CHANNEL
+fi
 
 if [ "$(id -u)" = 0 ]; then
     mkdir -p /home/nest/.ssh

@@ -307,9 +307,17 @@ For `v0.1.0a5`, the tag waits for all of these:
   `examples/hosted_remote.py` no longer offers `@main` to Release users;
 - the Console's install command (`nest.auth.console.INSTALL_COMMAND`, served by
   `GET /api/connect`) pins the `v0.1.0a5` tag on the Release deployment and
-  `@main` on the Main deployment. The deployment setting `NEST_CONSOLE_INSTALL_REF`
-  (default `main`) provides this; the operator records the running value of
-  each deployment read-only. It accepts only `main` or a tag, so before the tag
+  `@main` on the Main deployment. The image derives its default (#424): the
+  release tag it was built from when the build checkout or `--build-arg
+  NEST_BUILD_TAG` is exactly that tag, else, when the Release deployment sets
+  `NEST_BUILD_CHANNEL=release` (once, in its environment; it never changes per
+  release), `v` plus the package version, since `release` only receives tagged trees.
+  A version that is not a final or pre-release (`.dev`, local, post) logs a warning
+  and keeps the build's commit instead. So after that one-time setting, setting
+  `NEST_CONSOLE_INSTALL_REF` per release is optional; an explicit
+  `NEST_CONSOLE_INSTALL_REF` or `install_ref` still overrides, and the Main
+  deployment and untagged builds keep `main`. The operator
+  records the running value of each deployment read-only. It accepts only `main` or a tag, so before the tag
   the Release Console cannot show the Early Access commit, and users follow the
   Quickstart;
 - Main and Release run as independent deployments on the shared host (#118),
@@ -383,13 +391,23 @@ verified **before** the tag, as release-specific gates.
    sets the version with `uv version`, moves the docs' release pins with
    `scripts/release/set_version.py` (which also turns
    `docs/release-notes/unreleased.md` into `v<version>.md`), pushes the result as
-   the branch `release/v<version>`, opens its pull request into `main`, and stops.
+   the branch `release-prep/v<version>`, opens its pull request into `main`, and stops.
    The workflow opens the pull request with its `GITHUB_TOKEN`, so no checks run
    on it: it only changes the version, and `main`'s checks run on the merge
    commit, which `publish` requires. It needs the usual review, and a maintainer
    merges it. Add the rest of the release-prep changes
    to the branch (checklist step 2). Merging it publishes nothing. Closing it and
    deleting the branch drops the release.
+
+   Because that pull request gets no pre-merge CI, run the docs tests locally on
+   the branch before merging it (they read the version pins `prepare` moves):
+
+   ```console
+   uv run pytest tests/test_docs_release.py tests/test_docs_quickstart.py tests/test_docs_channel.py
+   ```
+
+   The branch prefix is `release-prep/`, not `release/`: a ref named `release/...`
+   cannot coexist with the long-lived `release` branch.
 
    **The first release on PyPI** is the one exception. The docs still install the
    last tag in `GIT_ONLY_TAGS` from Git (`nest @ git+…@<tag>`), and `set_version.py` moves only
@@ -462,7 +480,7 @@ create, change or check these settings:
    approve pull requests**, so that `prepare` can open the release pull request.
    No job of the workflow approves or merges a pull request.
 
-The workflow needs no ruleset bypass. It pushes the `release/v<version>` branch,
+The workflow needs no ruleset bypass. It pushes the `release-prep/v<version>` branch,
 opens its pull request and creates the tag with its own `GITHUB_TOKEN`; if a
 setting or ruleset refuses any of them, that run fails, and a refused tag fails `publish` before
 anything is uploaded.

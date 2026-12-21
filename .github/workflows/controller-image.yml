@@ -38,6 +38,20 @@ jobs:
               # exports it for the Console's install command (#395).
               test "$(docker run --rm nest-controller:test sh -c 'echo "$NEST_BUILD_REVISION"')" \
                 = "$(git rev-parse HEAD)"
+              # The release channel records itself and derives the install ref from
+              # the package version with no pin set (#424); the default stays `main`.
+              test "$(docker run --rm nest-controller:test cat /opt/nest/CHANNEL)" = main
+              docker build --build-arg NEST_BUILD_CHANNEL=release -t nest-controller:release .
+              test "$(docker run --rm nest-controller:release sh -c 'echo "$NEST_BUILD_CHANNEL"')" \
+                = release
+              derived=$(docker run --rm nest-controller:release python -c \
+                'from nest.config import _image_install_ref as f; print(f("", "release"))')
+              version=$(docker run --rm nest-controller:release python -c \
+                'import nest; print(nest.__version__)')
+              case "$version" in
+              *[!0-9.abrc]*) test "$derived" = main ;;
+              *) test "$derived" = "v$version" ;;
+              esac
               # The image has no test runner (pytest is a development dependency), so
               # the run installs the locked `test` group, hash-checked, outside its venv.
               uv export --frozen --only-group test --no-emit-project \
@@ -64,8 +78,11 @@ jobs:
             title: Test the documented PostgreSQL 17 to 18 upgrade and rollback
             script: bash tests/smoke_compose_postgres_upgrade.sh
           - group: postgres-tls
-            title: Test verified TLS for the local-db PostgreSQL, its upgrade and rollback (#127)
+            title: Test the operator certificate override of the local-db PostgreSQL TLS (#127, #432)
             script: bash tests/smoke_compose_postgres_tls.sh
+          - group: postgres-internal-ca
+            title: Test the local-db internal CA, leaf and CA rotation without downtime (#432)
+            script: bash tests/smoke_compose_postgres_internal_ca.sh
           - group: tailnet-ssh
             title: Test Controller-to-Login-Node SSH through the Tailnet proxy path
             script: bash tests/smoke_tailnet_ssh.sh

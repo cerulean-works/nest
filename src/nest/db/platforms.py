@@ -29,6 +29,7 @@ import psycopg
 from psycopg import errors as pg_errors
 
 from .._logging import get_logger
+from ..compute_network import DEFAULT_COMPUTE_NETWORK
 from ..config import PlatformProfile
 from ._transaction import as_uuid, audit_context, transaction
 from .connection import Database, DatabaseError
@@ -62,11 +63,14 @@ _UNSET: Any = object()
 
 _PLATFORM_COLUMNS = (
     "id, slug, display_name, operator_name, scheduler, source, status, is_default, "
-    "created_at, updated_at, disabled_at"
+    "created_at, updated_at, disabled_at, "
+    # Added by 0043; read through to_jsonb so code runs on an older schema too.
+    "COALESCE(to_jsonb(hpc_platforms) ->> 'compute_network', 'full') AS compute_network"
 )
 _P_PLATFORM_COLUMNS = (
     "p.id, p.slug, p.display_name, p.operator_name, p.scheduler, p.source, p.status, "
-    "p.is_default, p.created_at, p.updated_at, p.disabled_at"
+    "p.is_default, p.created_at, p.updated_at, p.disabled_at, "
+    "COALESCE(to_jsonb(p) ->> 'compute_network', 'full') AS compute_network"
 )
 _NODE_COLUMNS = (
     "id, platform_id, host, port, transport_modes, priority, status, host_key_pin_ref, "
@@ -145,6 +149,9 @@ class Platform:
         is_default (`bool`): Whether this is the server's default Platform.
         created_at, updated_at (`datetime`): Row timestamps.
         disabled_at (`datetime | None`): When it was disabled.
+        compute_network (`str`): `full` when its compute nodes reach the network,
+            `none` when they do not (`NEST_PLATFORM_<ID>_COMPUTE_NETWORK`, migration
+            `0043`). An operator-managed Platform is `full`.
     """
 
     id: UUID
@@ -158,6 +165,7 @@ class Platform:
     created_at: datetime
     updated_at: datetime
     disabled_at: datetime | None
+    compute_network: str = DEFAULT_COMPUTE_NETWORK
 
     @property
     def active(self) -> bool:
@@ -930,7 +938,9 @@ class PlatformStore:
         Each profile becomes (or stays) the `env` Platform whose slug is the
         profile's ID, keeping its immutable Platform ID across restarts. Its display
         name and operator label follow `NEST_PLATFORM_<ID>_NAME` and `_OPERATOR`; a
-        profile without an operator label keeps the recorded one. Its login
+        profile without an operator label keeps the recorded one. Its
+        `compute_network` follows `NEST_PLATFORM_<ID>_COMPUTE_NETWORK` (`full` when
+        unset). Its login
         nodes are rewritten to the profile's, in order of priority, approved for the
         profile's SSH mode; a Mode B node's host-key pin reference is the
         operator-vetted `NEST_SSH_KNOWN_HOSTS` (`env:NEST_SSH_KNOWN_HOSTS`).
@@ -966,7 +976,8 @@ class PlatformStore:
         self, cursor: psycopg.Cursor[dict[str, Any]], profile: PlatformProfile
     ) -> UUID:
         row = cursor.execute(
-            "SELECT id, source FROM hpc_platforms WHERE slug = %s FOR NO KEY UPDATE",
+            "SELECT id, source, COALESCE(to_jsonb(hpc_platforms) ->> 'compute_network', "
+            "'full') AS compute_network FROM hpc_platforms WHERE slug = %s FOR NO KEY UPDATE",
             (profile.id,),
         ).fetchone()
         if row is not None and row["source"] != "env":
@@ -980,7 +991,7 @@ class PlatformStore:
         if row is None:
             row = cursor.execute(
                 "INSERT INTO hpc_platforms (slug, display_name, operator_name, source) "
-                "VALUES (%s, %s, %s, 'env') RETURNING id",
+                "VALUES (%s, %s, %s, 'env') RETURNING id, 'full' AS compute_network",
                 (profile.id, display_name, profile.operator),
             ).fetchone()
             assert row is not None
@@ -994,6 +1005,13 @@ class PlatformStore:
                 "OR display_name IS DISTINCT FROM %s "
                 "OR operator_name IS DISTINCT FROM COALESCE(%s, operator_name))",
                 (display_name, profile.operator, row["id"], display_name, profile.operator),
+            )
+        if row["compute_network"] != profile.compute_network:
+            # Written only when it changes, so a schema before 0043 (where every
+            # Platform is `full`) is never asked for the column.
+            cursor.execute(
+                "UPDATE hpc_platforms SET compute_network = %s, updated_at = now() WHERE id = %s",
+                (profile.compute_network, row["id"]),
             )
         platform_id: UUID = row["id"]
         pin = ENVIRONMENT_HOST_KEY_PIN if profile.ssh_mode == "B" else None

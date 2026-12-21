@@ -3,7 +3,7 @@ Moves the docs' release pins from one version to the next.
 
 The Release workflow's `prepare` (`.github/workflows/release.yml`) runs this after
 `uv version` has set the new version in `pyproject.toml` and `uv.lock`, and pushes the
-result as the branch `release/v<version>`; a maintainer opens the release pull request
+result as the branch `release-prep/v<version>`; a maintainer opens the release pull request
 from it. Run it by hand the same way:
 
     uv version 0.1.0a7

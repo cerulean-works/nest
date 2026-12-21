@@ -240,6 +240,17 @@ earlier protocol has no `user.out`: its output is only in the job's log. A
 Controller with a worker bundle runs protocol 5 itself; a legacy `project/`
 checkout needs its `scripts/worker.sbatch` and Nest code updated together.
 
+From protocol 7 the job's log never holds the message or traceback of an
+exception the call raised, `sys.exit("...")` and every other `BaseException`
+included: the worker logs only the exception's type, and the message and
+traceback go to `user.out` and the error record (#430). Earlier workers logged
+the whole exception, so the job's log of an attempt pinned below protocol 7 (or
+to no protocol) is treated as holding the run's output: reading it also needs
+permission to read the output (see
+[Who sees what](console-executions#who-sees-what)). Code the function leaves
+running after it returns, such as a thread or an `atexit` handler, can still
+write to the job's log.
+
 A worker script that declares no protocol predates the outcome record. By
 default the Controller refuses it (`NEST_LEGACY_WORKERS=refuse`): the `Execute`
 fails with `FAILED_PRECONDITION` (`worker_protocol_unsupported`) before anything

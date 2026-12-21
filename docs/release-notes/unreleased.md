@@ -1,0 +1,165 @@
+# Nest — changes since v0.1.0b1 (unreleased)
+
+> **Draft for the maintainer.** Entries for the next release after `v0.1.0b1`,
+> collected as pull requests merge. The next version is not chosen yet: when it
+> is, the release-prep pull request renames this file to `v<version>.md`, adds the
+> changes merged without an entry here (`git log --first-parent v0.1.0b1..<candidate>`),
+> and adds the release's gates and status.
+
+## Releasing
+
+- **The `Release` workflow's `prepare` pushes `release-prep/v<version>`**, not
+  `release/v<version>`, for the release pull request into `main` (#420, #421).
+  The `v0.1.0b1` notes name the old branch.
+
+## Console
+
+- **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*
+  shows each deployment setting that will become Console-tunable (`console.*`,
+  `limits.*`) with its effective value and source, and every Controller replica's
+  lease and drift report. Migration 0046 adds `config_versions`, the immutable
+  settings store shared with Platforms (#436 Phase 3), and the replica heartbeat;
+  `nest-controller config show --database` reports the source `database vN`.
+  Nothing writes a settings version yet. Storing one registers forward-guard
+  requirements that this release does not support, so this release refuses to
+  start on a database that holds one.
+
+- **The Release Console derives its install ref (#424).** With
+  `NEST_BUILD_CHANNEL=release` (set once in the Release deployment's environment),
+  the *Connect* page installs `v` plus the package version when
+  `NEST_CONSOLE_INSTALL_REF` and `install_ref` are unset, so no per-release pin is
+  needed; a `.dev`, local or post version logs a warning and keeps the commit pin.
+  An image built from exactly a `v*` tag (checkout or `NEST_BUILD_TAG` build
+  argument) records that tag too. Main and untagged builds keep `main`; the file
+  and the environment still win.
+- **Platform administrators read the Worker log and Environment build log with
+  any Project role** (#430), as the docs said, not only when they may also read
+  the run's Output. Output stays with the submitter and Project admins (`403
+  role`); a missing platform role is `403 platform_admin_required`; a
+  non-member, platform administrator or not, still gets `404` and joins with
+  support access. The run page says why a log tab is missing.
+- **Worker protocol 7: the worker log no longer holds the call's error text.**
+  A function that raises, calls `sys.exit("...")` or raises any other
+  `BaseException` leaves only the exception's type in the job log; the message
+  and traceback go to the Output and the error record. `sys.exit()` and other
+  `BaseException`s are now recorded as the call raising them. A run of an
+  earlier worker (protocol 6 or older, including `v0.1.0b1`'s) logged the whole
+  exception, so its Worker log also needs permission to read the Output.
+  Update a legacy `project/` checkout's `scripts/worker.sbatch` and Nest code
+  together; a Controller with a worker bundle runs protocol 7 itself.
+
+## Database
+
+- **Controller forward guard (#431, Phase 2b).** Database migration
+  `0044_controller_requirements` adds the empty table `controller_requirements`.
+  A Controller refuses to start (exit status 3) while it lists a requirement the
+  Controller does not support, and `nest-db verify` and `nest-db status` report
+  it. Nothing in this release writes a row, so behaviour is unchanged. Later
+  features that a rolled-back Controller would silently ignore (database-backed
+  Platforms and settings, agent transport) write their requirement, so this must
+  be in a deployed release first. See *Controller requirements*.
+- **Runtime settings storage (#428 item 1).** Database migration
+  `0046_config_versions` adds `config_versions` (immutable, numbered settings
+  versions; storing one records `config_db_settings` and
+  `config_schema_<section>_v<N>` in `controller_requirements`), and
+  `controller_replicas` and `config_drift_reports` for each Controller's lease and
+  drift report, written every 30 seconds. See *Runtime
+  settings* in the database docs.
+
+## Run archive
+
+- **Run archive, Phase 1 (#392, #431).** Do not enable it on a deployment yet:
+  the Controller refuses to start with an archive unless
+  `NEST_ARCHIVE_ALLOW_UNSAFE=1` (development and tests only). Off by default: with
+  `NEST_ARCHIVE_BACKEND=none` nothing changes. With `local` (development and
+  tests only), a background archiver copies each finished Mode A run's output,
+  worker and build logs, result and source archive (never `input.pkl`) into
+  `NEST_ARCHIVE_LOCAL_DIR`, verified by size and sha256, with a manifest per log
+  stream (256 MiB per stream: head and tail, gap recorded), and keeps a masked
+  excerpt of at most 64 KiB per stream in the database. Reads fall back to the
+  archive, then the excerpt, only when the cluster file is missing, under the
+  same access rules. `run.read` audit events gain `source` (`cluster`, `archive`
+  or `excerpt`), and so do `GetExecutionLog` (field 11), the SDK's
+  `ExecutionLog.source`, `nest execution logs` (a note on stderr, `source` in
+  `--json`) and the Console's log routes. Nothing is deleted from the cluster and nothing in the archive
+  expires. Database migration `0045_run_archive` adds four tables, empty while
+  the archive is off. See *For operators: run archive*.
+- **Run archive gates, Phase 2 (#431).** Every fenced archive write also checks
+  that its lease has not run out, so an archiver whose lease expired writes
+  nothing even before another claims the run. A file is identified by device,
+  inode and its modification and change times to the nanosecond, at every read
+  and once more after the last, so a same-size rewrite is refused, and so is a
+  file the login node cannot identify. Worker and build jobs submitted through
+  the Execution Registry now write their Slurm output into the attempt's own
+  directory (`jobs/<execution ID>/attempts/<n>/worker-<job>.out`, `env-<job>.out`)
+  through `sbatch --output`, so a reused Slurm job ID can never make the archive
+  keep another Project's log; reads of those logs go there too. A worker or
+  build log written before this release is refused by the archive
+  (`provenance_mismatch`), without being read, and the run is never changed.
+  The gates are necessary but not sufficient: enabling the archive still needs
+  `NEST_ARCHIVE_ALLOW_UNSAFE=1` until the durable backend and the verified sweep
+  land, and `local` always needs it. Database migration
+  `0047_attempt_log_paths` adds `execution_attempts.worker_log_in_attempt` and
+  `build_log_in_attempt` (both `false` for existing attempts).
+- **S3 backend and verified sweep, Phase 2 (#431).** `NEST_ARCHIVE_BACKEND=s3`
+  archives into an S3-compatible bucket (`NEST_ARCHIVE_S3_BUCKET`, `_REGION`,
+  `_ENDPOINT`, `_PATH_STYLE`, `_PREFIX`, `_ACCESS_KEY_ID` and
+  `_SECRET_ACCESS_KEY[_FILE]`). It needs the new optional `s3` extra
+  (`cerulean-nest[s3]`, boto3), which the Controller image installs; nothing
+  imports it otherwise. Each object is sent with its sha256 and
+  `If-None-Match: *`, then verified by reading it back. `s3` starts without
+  `NEST_ARCHIVE_ALLOW_UNSAFE`; `local` still needs it. The verified sweep
+  (`NEST_ARCHIVE_SWEEP`, off by default) deletes a run's cluster copies of
+  files the archive holds whole, `NEST_RETENTION_DAYS` after the run ended and
+  was archived, only once the archived bytes and the cluster file both match
+  the recorded size and sha256; any mismatch keeps the run's remaining files
+  for good. It is not yet safe to enable: a Controller with the sweep on
+  refuses to start unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development
+  and test only) until its enablement gates, listed in the run archive
+  documentation, are resolved. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
+  sweep and has no effect without it. `NEST_SLURM_WORKDIR`
+  (`NEST_PLATFORM_<ID>_WORKDIR`) is now checked at startup for the characters an
+  `sbatch --output` path allows. Database migration `0048_run_archive_sweep`
+  adds the sweep's outcome to `run_archive_jobs`.
+- **Scratch maintenance and storage reporting, Phase 2 (#431).** Three
+  Controller tasks, each off by default and needing the Execution Registry:
+  `NEST_INPUT_DELETE_AT_TERMINAL=true` deletes each final attempt's
+  `input.pkl` (only that file, only in the attempt's own directory, never a
+  live attempt's; only once Slurm accounting settles its job in a listed final
+  state, and after its archive when the archive is on);
+  `NEST_ENV_GC_DAYS` removes environments unused for that many days and stale
+  runtimes, only when the database knows the environment, no live execution
+  asks for it, and its use mark on the login node (renewed by every cache hit
+  under a shared lock) is as old; `NEST_DISK_CHECK` reports how full the work
+  file systems are against `NEST_DISK_HIGH_PERCENT` and
+  `NEST_DISK_CRITICAL_PERCENT`. The run archive, the sweep and these tasks now
+  write bounded `nest.signal` lines that `scripts/nest-monitor.py` counts
+  (`nest_run_archive_total`, `nest_run_sweep_total`,
+  `nest_input_deletions_total`, `nest_env_gc_total`, `nest_disk_checks_total`),
+  and `GET /api/admin/platforms/<platform>/storage` gives platform
+  administrators the counts and the latest disk level. With
+  `NEST_ENV_GC_DAYS` set, cache hits renew `environments/<id>/.last-used`
+  under a shared lock and so need write access to `environments/`; without it
+  a cache hit only reads, as before. Input deletion and environment GC are not
+  yet safe to enable on a deployment (Slurm can requeue a job after it is
+  recorded final), so the Controller refuses either unless
+  `NEST_MAINTENANCE_ALLOW_UNSAFE=true` is set, for development and test only.
+  Database migration
+  `0049_scratch_maintenance` adds `attempt_input_deletions` and
+  `platform_disk_reports`.
+
+## Platforms
+
+- **Platforms whose compute nodes have no network (#435, Phase 1).** A new
+  per-Platform setting, `NEST_PLATFORM_<ID>_COMPUTE_NETWORK=full|none`
+  (`NEST_SLURM_COMPUTE_NETWORK` in the single-Platform form), defaults to `full`,
+  so existing Platforms are unchanged. It is validated at startup and recorded with
+  the Platform: database migration `0043_platform_compute_network` adds
+  `hpc_platforms.compute_network` (`full` for every existing row). On `none`, the
+  Console's *Connect* and run pages say the compute nodes have no internet access,
+  the Platforms API and `nest platforms` report it, the SDK warns once per session,
+  environment builds run `uv sync` offline and fail fast when it fails (exit status
+  5, reserved to that branch and read from Slurm accounting), and a recognised network error gets a
+  hint from its recorded exception type. The build script takes a fifth argument,
+  so deploy `scripts/` (the worker bundle) of the same commit. See *Run where
+  compute nodes have no network*.

@@ -9,6 +9,10 @@ file. An applied migration that was edited or renamed, or a database newer than 
 code, is detected.
 
 Only `nest-db upgrade` applies migrations; the Controller only verifies them.
+
+The `controller_requirements` table is the forward guard: it lists features the
+database needs from every Controller that serves it. Verification also fails while
+it names a requirement this build does not support (see [`db.SUPPORTED_REQUIREMENTS`]).
 """
 
 from __future__ import annotations
@@ -32,6 +36,11 @@ MIGRATION_LOCK_ID = 0x4E455354_4D494752
 
 _FILENAME = re.compile(r"(\d{4})_([a-z0-9_]+)\.sql")
 
+GUARD_MIGRATION = "controller_requirements"
+"""Name of the migration that creates `controller_requirements`."""
+
+_REQUIREMENT = re.compile(r"[a-z][a-z0-9_]{0,62}")
+
 _CREATE_TABLE = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version     integer PRIMARY KEY,
@@ -40,6 +49,14 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     applied_at  timestamptz NOT NULL DEFAULT now(),
     duration_ms integer NOT NULL
 )
+"""
+
+
+SUPPORTED_REQUIREMENTS: frozenset[str] = frozenset()
+"""
+Requirements in `controller_requirements` this build supports. A database listing
+any other one is refused. The release that adds a feature needing a requirement
+adds its name here in the same change as the code that writes the row.
 """
 
 
@@ -85,11 +102,25 @@ class SchemaStatus:
         migrations (`list[Migration]`): Every migration in the code.
         applied (`dict[int, AppliedMigration]`): Rows of `schema_migrations`.
         initialized (`bool`): Whether `schema_migrations` exists.
+        requirements (`dict[str, str | None]`): Rows of `controller_requirements`,
+            each requirement with the Nest version that wrote it, if recorded.
+        supported (`frozenset[str]`): Requirements this code supports.
+        guard_problems (`list[str]`): Why `controller_requirements` could not be
+            read although its migration is applied: missing, unreadable or
+            holding a malformed row. Any of these refuses the database.
     """
 
     migrations: list[Migration]
     applied: dict[int, AppliedMigration] = field(default_factory=dict)
     initialized: bool = True
+    requirements: dict[str, str | None] = field(default_factory=dict)
+    supported: frozenset[str] = SUPPORTED_REQUIREMENTS
+    guard_problems: list[str] = field(default_factory=list)
+
+    @property
+    def unsupported(self) -> list[str]:
+        """Requirements the database lists that this code does not support."""
+        return sorted(r for r in self.requirements if r not in self.supported)
 
     @property
     def pending(self) -> list[Migration]:
@@ -158,7 +189,9 @@ class SchemaStatus:
         """Actionable descriptions of everything that makes the schema unusable."""
         if not self.initialized:
             return ["The database has no Nest schema; run `nest-db upgrade`"]
-        problems = self.history_problems
+        problems = list(self.guard_problems)
+        problems += [self._unsupported_problem(r) for r in self.unsupported]
+        problems += self.history_problems
         if self.pending:
             problems.append(
                 f"The schema is at version {self.current_version} but this Nest needs "
@@ -171,6 +204,17 @@ class SchemaStatus:
     @property
     def ok(self) -> bool:
         return not self.problems
+
+    def _unsupported_problem(self, requirement: str) -> str:
+        version = self.requirements[requirement]
+        written = f" (written by Nest {version})" if version else ""
+        return (
+            f"The database requires `{requirement}`{written}, which this Nest version does "
+            "not support; deploy a Nest version that supports it"
+            + (f" ({version} or later)" if version else "")
+            + ". Rolling back below it is not supported while it is listed: see "
+            '"Controller requirements" in the database docs'
+        )
 
 
 def load_migrations(directory: Path | None = None) -> list[Migration]:
@@ -223,22 +267,83 @@ def _applied(conn: psycopg.Connection) -> tuple[bool, dict[int, AppliedMigration
     return True, {row[0]: AppliedMigration(*row) for row in rows}
 
 
-def schema_status(conn: psycopg.Connection, migrations: list[Migration] | None = None):
+_RESTORE = "; restore the database from a backup taken with this release or later"
+
+
+def _requirements(
+    conn: psycopg.Connection, migrations: list[Migration], applied: dict[int, AppliedMigration]
+) -> tuple[dict[str, str | None], list[str]]:
     """
-    Reads the applied history and compares it with the code. Changes nothing.
+    Reads `controller_requirements`, failing closed.
+
+    The table may only be absent while its migration is not applied (an older
+    schema, or this code predates it). Once applied, a missing table, a failed read
+    or a malformed row is a problem, never an empty guard.
+    """
+    guard = next((m for m in migrations if m.name == GUARD_MIGRATION), None)
+    exists = conn.execute("SELECT to_regclass('controller_requirements') IS NOT NULL").fetchone()
+    if not exists or not exists[0]:
+        if guard is None or guard.version not in applied:
+            return {}, []
+        return {}, [
+            f"`controller_requirements` is missing although migration {guard.label} is "
+            "applied, so this Controller cannot tell which features the database needs" + _RESTORE
+        ]
+    try:
+        with conn.transaction():
+            rows = conn.execute(
+                "SELECT requirement, added_by_version FROM controller_requirements"
+            ).fetchall()
+    except psycopg.Error as exc:
+        detail = " ".join(str(exc).split())
+        return {}, [f"`controller_requirements` cannot be read ({detail})" + _RESTORE]
+    requirements: dict[str, str | None] = {}
+    malformed = 0
+    for requirement, version in rows:
+        if (
+            not isinstance(requirement, str)
+            or not _REQUIREMENT.fullmatch(requirement)
+            or not (version is None or isinstance(version, str))
+        ):
+            malformed += 1
+            continue
+        requirements[requirement] = version
+    if malformed:
+        return requirements, [
+            f"`controller_requirements` holds {malformed} malformed row(s), so this "
+            "Controller cannot tell which features the database needs" + _RESTORE
+        ]
+    return requirements, []
+
+
+def schema_status(
+    conn: psycopg.Connection,
+    migrations: list[Migration] | None = None,
+    *,
+    supported: frozenset[str] | None = None,
+):
+    """
+    Reads the applied history and the forward guard, and compares them with the
+    code. Changes nothing.
 
     Args:
         conn (`psycopg.Connection`): Open connection.
         migrations (`list[Migration]`, *optional*): Defaults to [`db.load_migrations`].
+        supported (`frozenset[str]`, *optional*): Requirements the code supports.
+            Defaults to [`db.SUPPORTED_REQUIREMENTS`].
 
     Returns:
         [`db.SchemaStatus`]: The comparison.
     """
     migrations = load_migrations() if migrations is None else migrations
     initialized, applied = _applied(conn)
+    requirements, guard_problems = (
+        _requirements(conn, migrations, applied) if initialized else ({}, [])
+    )
     if not conn.autocommit:
         conn.rollback()
-    return SchemaStatus(migrations, applied, initialized)
+    supported = SUPPORTED_REQUIREMENTS if supported is None else supported
+    return SchemaStatus(migrations, applied, initialized, requirements, supported, guard_problems)
 
 
 def _lock(conn: psycopg.Connection, timeout: float) -> None:
@@ -320,14 +425,20 @@ def upgrade(
             conn.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_ID,))
 
 
-def verify(conn: psycopg.Connection, migrations: list[Migration] | None = None) -> None:
+def verify(
+    conn: psycopg.Connection,
+    migrations: list[Migration] | None = None,
+    *,
+    supported: frozenset[str] | None = None,
+) -> None:
     """
     Checks that every migration is applied with its recorded version, name and
-    checksum, and that the database has no version this code lacks.
+    checksum, that the database has no version this code lacks, and that
+    `controller_requirements` names no requirement this code does not support.
 
     Raises:
         [`db.MigrationError`]: Listing each problem and how to fix it.
     """
-    status = schema_status(conn, migrations)
+    status = schema_status(conn, migrations, supported=supported)
     if not status.ok:
         raise MigrationError("; ".join(status.problems))

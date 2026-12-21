@@ -26,6 +26,11 @@ Homepage = "https://github.com/cerulean-works/nest"
 Repository = "https://github.com/cerulean-works/nest"
 Releases = "https://github.com/cerulean-works/nest/releases"
 
+[project.optional-dependencies]
+s3 = [
+    "boto3>=1.40",
+]
+
 [build-system]
 requires = ["uv_build>=0.13.0,<0.14.0"]
 build-backend = "uv_build"
@@ -44,6 +49,7 @@ test = [
 dev = [
     { include-group = "test" },
     "grpcio-tools>=1.84.0",
+    "moto[s3]>=5.1",
     "playwright>=1.65.2",
     "pytest-xdist>=3.8.0",
     "ruff>=0.17.1",

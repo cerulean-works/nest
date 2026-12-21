@@ -379,6 +379,7 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "/api/admin/projects/",
                 "/api/admin/provider-approvals/approve",
                 "/api/admin/provider-approvals/revoke",
+                "/api/admin/settings",
                 "/api/admin/users",
                 "/api/admin/users/",
             },
@@ -2025,6 +2026,19 @@ class ConnectAPITests(_ConsoleBase):
         )
         self.assertEqual(body["eligibility"], {"evaluated": True, "projects": []})
 
+    def test_connect_says_whether_compute_nodes_reach_the_network(self):
+        """#435: the Controller's Platform's setting, as recorded with the Platform."""
+        user = self.user("someone")
+        _, body = self.call("GET", "/api/connect", self.token(user))
+        self.assertEqual(body["compute_network"], "full")
+        with self.db.connection() as conn:
+            conn.execute("SELECT set_config('nest.audit_operator', 'psql-ops', false)")
+            conn.execute(
+                "UPDATE hpc_platforms SET compute_network = 'none' WHERE id = %s", (self.nano.id,)
+            )
+        _, body = self.call("GET", "/api/connect", self.token(user))
+        self.assertEqual(body["compute_network"], "none")
+
     def test_the_install_is_pinned_to_the_commit_this_controller_was_built_from(self):
         # #395: the image's commit (NEST_BUILD_REVISION), unless a release tag is set.
         server = self.http.server
@@ -2365,6 +2379,25 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         commands = self.page.locator("#main pre").all_inner_texts()
         self.assertFalse(any("rm -rf" in c or "onerror" in c for c in commands))
         self.page.screenshot(path=os.path.join(_evidence(), "console-connect.png"), full_page=True)
+        self.assert_clean()
+
+    def test_connect_says_when_compute_nodes_have_no_internet(self):
+        """#435: the notice for a `none` Platform, and none for a `full` one."""
+        self.sign_in()
+        self.open_connect()
+        self.page.get_by_text("Install Nest").first.wait_for()
+        self.assertEqual(self.page.get_by_test_id("compute-network-notice").count(), 0)
+        with self.db.connection() as conn:
+            conn.execute("SELECT set_config('nest.audit_operator', 'psql-ops', false)")
+            conn.execute(
+                "UPDATE hpc_platforms SET compute_network = 'none' WHERE id = %s", (self.nano.id,)
+            )
+        self.open_connect()
+        notice = self.page.get_by_test_id("compute-network-notice")
+        notice.wait_for()
+        self.assertEqual(
+            notice.inner_text(), "Compute nodes on this Platform have no internet access."
+        )
         self.assert_clean()
 
     def test_connect_offers_the_last_project_opened_and_follows_revocation(self):

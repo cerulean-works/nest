@@ -6,6 +6,10 @@ its default. This page covers what Nest launches today, what is known about NCHC
 Nano4, the benchmark harness in `benchmarks/slurm-profiles/`, the profile data
 format, and the runbook for an approved benchmark run.
 
+The current launch-default audit, capability inventory, draft evidence schema and
+Stage B benchmark plan are in
+[Design: benchmark-driven Slurm performance profiles](performance-profiles-design).
+
 Nest aims to give ordinary users HPC-tuned launch settings without asking them to
 learn Slurm, while experienced users keep explicit overrides. A tuned default is
 only worth using if measurements on the target Platform show it helps.
@@ -71,16 +75,157 @@ the runtime image is x86_64 and no setting here carries over.
 ## The benchmark harness
 
 `benchmarks/slurm-profiles/nest_bench.py` is one standard-library Python file
-(Python 3.9 or later), independent of the Nest SDK, Controller and worker. It never
-calls `sbatch`, `scancel` or any other Slurm command on its own: it writes batch
-scripts, runs inside their `srun` tasks, and reads what they wrote.
+(Python 3.9 or later), independent of the Nest SDK, Controller and worker. The
+only Slurm commands it runs itself are `sbatch` and `sacct`, from `submit` and
+`reconcile`, and `submit` refuses to run without an operator approval record for
+the exact plan. It never cancels a job.
 
 | Command | Where it runs | What it does |
 | --- | --- | --- |
 | `validate-profile PROFILE` | anywhere | Checks a Platform profile |
-| `plan MATRIX --out DIR` | anywhere | Validates a matrix, writes `plan.json`, `profile.json`, a copy of the harness and one `job-N.sbatch` per job; refuses a plan above the matrix's budget |
+| `plan MATRIX --out DIR` | anywhere | Validates a matrix and its budget, writes `plan.json`, `profile.json`, a copy of the harness and one `job-N.sbatch` per job. Submits nothing |
+| `approve --plan … --approver … --expires … --out APPROVAL` | anywhere | Writes the operator's approval record for one plan digest, its Platform and budget. Submits nothing |
+| `submit --plan … --approval … --approval-digest …` | login node, after a GO | Checks the approval, budget and plan directory, then runs `sbatch` once per planned job, one job at a time, recording each in `submissions.json` |
 | `run …` | inside one `srun` task | Probes the task's layout, runs one workload, writes one JSON record |
-| `report --plan … --results …` | anywhere | Aggregates records into a report with dispersion and baseline comparison |
+| `reconcile --plan … --approval …` | login node | Checks every submitted job against `sacct` and writes `accounting.json` |
+| `report --plan … --results … --accounting …` | anywhere | Aggregates records into a report with dispersion, baseline comparison, provenance and a `verdict` |
+
+### Plan, approval and accounting records
+
+Every record carries a `sha256:` digest of its canonical JSON (sorted keys, no
+whitespace), computed without its own `digest` field. Each command checks the
+digest of what it reads and refuses an edited record.
+
+| Schema | Written by | Binds |
+| --- | --- | --- |
+| `nest.bench.plan/v2` | `plan` | The matrix as resolved: profile digest, harness SHA-256, `candidate` (Nest commit, runtime image digest, and the runtime file and environment lock by absolute path and SHA-256), runner, allocation, variants, step order and `budget` (`max_jobs`, `max_gpu_hours`, `gpu_hours_reserved`, `max_nodes_per_job: 4`, `exclusive: false`) |
+| `nest.bench.approval/v1` | `approve` | `approver`, the plan digest, the Platform ID, the budget (`jobs`, `nodes_per_job`, `max_gpu_hours`, copied from the plan), the operator's `claims_dir` and the validity window `approved_at` to `expires_at` (UTC) |
+| `nest.bench.submissions/v1` | `submit` | The plan and approval digests, the scheduler variables scrubbed, the `SLURM_CONF` kept, and per planned job its index, Slurm job ID, submission time, `sbatch` command and terminal state; why the run stopped, if it did |
+| `nest.bench.accounting/v1` | `reconcile` | The plan, harness, candidate and approval, and per job the `sacct` state, exit code, account, partition, QoS, `AllocTRES`, node list, elapsed time and GPU-hours, plus every problem found |
+| `nest.bench.report/v2` | `report` | Everything above that the measurements depend on: the plan digest, harness SHA-256, candidate, approval, accounting digest and per-job provenance, plus a `verdict` |
+
+**Budget rules.** These are checked when planning and again by `submit` before
+any `sbatch`:
+
+- At most 4 nodes per job (`allocation.nodes`).
+- No `--exclusive`. A matrix that sets `allocation.exclusive` is refused, and
+  `submit` refuses a job script that differs from the planned one.
+- No requeue. Every job is submitted with `--no-requeue`, so Slurm never reruns
+  a preempted or failed benchmark job on its own. A site that forces requeue
+  regardless still shows up in reconciliation as a second accounting record.
+- An explicit, finite total GPU-hour cap, `budget.max_gpu_hours`. The plan's
+  worst case must fit under it: every job holding its whole time limit, rounded up
+  to whole minutes as Slurm schedules it, computed in integer GPU-seconds.
+  `gpu_hours_reserved` is that bound rounded up to 0.001.
+- GPUs only. A plan with `gpus_per_node: 0` cannot be approved: on a GPU
+  partition Slurm may still allocate a default GPU, so its GPU use is not
+  bounded. CPU-only tuning is out of scope for Stage B.
+
+**Approval check.** `submit` refuses unless the approval's digest equals the
+`--approval-digest` given in the GO, the record is unedited, it names this plan's
+digest, Platform and exact budget, the time now is inside its validity window,
+the plan is not for a synthetic profile and it names a complete candidate. The
+approval is reloaded from its file and checked again before every `sbatch`, so an
+approval file edited or removed mid-run stops the run before the next job.
+
+**Candidate.** The candidate names the Nest commit and the runtime image's OCI
+digest as provenance, and two files by absolute path and SHA-256: `runtime_file`,
+the runtime the runner executes (for example the local SIF, whose hash differs
+from the OCI digest), and `environment_lock`, the benchmark environment's lock
+file. The runner must use both: the runtime file's path and the lock's directory
+must each be one of its words. `approve` refuses unless both files on disk have
+the planned hashes, `submit` checks them before the first and every later
+`sbatch`, and each job checks them again before its first step. A runtime or lock
+replaced after approval, between jobs or while a job waits in the queue never
+runs. `approve`,
+`submit` and `reconcile` re-validate every field of `plan.json` by rebuilding it
+from its own fields and `profile.json`. A hand-made plan with a self-consistent
+digest is therefore refused, and so is non-finite JSON (`NaN`, `Infinity`).
+`submit` refuses a plan directory whose harness copy or job scripts differ from
+the plan.
+
+**Single use.** A plan is submitted at most once. `approve` binds the operator's
+claims directory into the approval record (`approve --claims-dir`, default
+`~/.nest-bench/claims`), and `submit` takes no claims directory of its own: an
+approval naming another directory has another digest, which is not the GO's.
+Before the first `sbatch`, `submit` creates `<digest>.claim` exclusively in that
+directory and fsyncs the file and the directory. Two concurrent runs, or a replay
+from a pristine copy of the plan directory, find the claim and stop. `submissions.json` is also created exclusively. Keep the
+claims directory on persistent storage that only the operator's identity can
+write, and never delete a claim: a plan that must run again needs a new plan,
+approval and GO.
+
+**Submission.** One job at a time:
+
+- `submit` runs `sbatch` and `sacct` without any `SBATCH_*`, `SLURM_*`,
+  `SALLOC_*`, `SRUN_*` or `SACCT_*` variables. Variables such as
+  `SBATCH_EXCLUSIVE`, `SBATCH_ARRAY_INX` or `SLURM_CLUSTERS` would otherwise
+  change the request without changing any digest. The ledger lists the names it
+  scrubbed. `SLURM_CONF` alone is kept, because it selects which cluster's
+  configuration the commands use; the ledger records its value.
+- It passes the plan's allocation as options and the batch script on standard
+  input. The script is rendered from the verified plan, not read from disk.
+- Before each job it reloads the approval file and re-checks its digest and
+  validity, `plan.json`, the harness copy, the job scripts and the candidate files.
+- Before its first step, each job checks the SHA-256 of the plan directory's
+  `nest_bench.py` and `plan.json`, and of the candidate runtime file and
+  environment lock, and exits if any changed. A failed step
+  fails the job.
+- `submit` records the job before and after `sbatch`. It keeps the cluster that
+  `sbatch --parsable` reports, and polls `sacct` at `--poll-seconds` (default 60)
+  until the job ends, for at most `--max-wait-hours` (default 48).
+- Before the next job, the finished job must reconcile with `sacct` (as below),
+  every planned step must be in `steps.txt` with status 0, every rank's records
+  must be present, `ok` and within the rank contract, and the GPU-hours used plus
+  the worst case of the remaining jobs must fit the cap.
+
+It stops at the first problem: an `sbatch` failure or missing job ID, a job that
+does not end `COMPLETED` with exit code `0:0`, a reconciliation or results
+problem, a budget that no longer fits, or a state still unknown when the wait
+runs out. It never retries, resubmits or cancels. A job still running when the
+wait runs out is left alone; check it with `squeue` and `sacct`.
+
+**Reconciliation.** `reconcile` queries `sacct -X --duplicates` for every
+submitted job, with times in epoch seconds. Without `--duplicates`, `sacct` shows
+only the latest run under a job ID and hides requeued runs. Records submitted
+more than five minutes before the job's ledger time belong to an earlier job with
+a reused ID and are ignored. A job is reconciled only when:
+
+- it has exactly one accounting record (a requeue adds one);
+- the record's `Submit` time matches the submission;
+- it ended `COMPLETED` with exit code `0:0`;
+- its job name is the planned one, and it ran on the cluster `sbatch` reported;
+- it ran under the planned account, partition and QoS;
+- `AllocTRES` is well formed (no malformed parts, repeated keys or non-numeric
+  counts) and shows the planned node count and GPUs, and at least the planned
+  CPUs;
+- `ElapsedRaw` is within the time limit.
+
+The run as a whole is unreconciled if any of these hold:
+
+- the ledger is malformed (it is type-checked on load);
+- a planned job was submitted twice or never, or two submissions share a job ID;
+- a recorded `sbatch` command is not the planned one;
+- a submission's outcome is unknown, or a job was submitted outside the
+  approval's validity;
+- the run stopped or did not finish;
+- jobs ran as different Slurm users;
+- the GPU-hours used exceed the approved cap. This counts elapsed time ×
+  allocated GPUs over every accounted run, requeued ones included.
+
+Rerun `reconcile` if `sacct` lags behind; it rewrites `accounting.json`.
+
+**Verdict.** A report is evidence only when `verdict` is `ok`:
+
+- the accounting record reconciled;
+- the jobs that left results are exactly the submitted ones;
+- each job's results carry the planned job index the ledger gives it;
+- every completed job left results.
+
+Without `--accounting` the verdict is `unreconciled`, and with a failed
+reconciliation it is `failed`. In both cases every variant that would otherwise
+be `ok` is `unreconciled`, so no comparison is made, and `report` exits with
+status 1 after writing the report.
 
 **Controlled comparison.** Every variant runs in the same allocation, step after
 step, so nodes, allocation and workload stay fixed and only the `srun` step options
@@ -156,7 +301,8 @@ rank are reported separately: availability is not use, and a multi-node run that
 only shows `NET/Socket` is flagged `socket_fallback`.
 
 **Reproducibility.** A plan records its digest, the harness's SHA-256, the profile's
-digest, the full allocation and every step's order. Records carry the plan digest;
+digest, the candidate Nest commit and runtime image, the full allocation and every
+step's order. Records carry the plan digest;
 `report` refuses records of another plan and `run` refuses an edited plan.
 Records also carry Python, PyTorch, CUDA build, NCCL and NumPy versions, and each
 job saves `srun --version`, `apptainer --version` and `scontrol show job` (for
@@ -254,26 +400,38 @@ Controller that lists the `slurm_profile` capability (the `slurm` capability alo
 covers step and allocation options). Setting `default` to `tuned` applies its step
 defaults to every distributed call without `slurm=`, so roll the worker bundle out
 first; a single-process call never gets step defaults. `native` always exists
-unless the operator redefines it. To roll back, set `default` back to `native`.
-Removing the profile from `SLURM_PROFILES` also stops it applying, but a caller
+unless the operator redefines it. Removing the profile from `SLURM_PROFILES` also stops it applying, but a caller
 that still selects it by name is then refused (`slurm_profile_unknown`) instead of
 running native, so move those callers off it first.
 
+To roll back a tuned default, don't switch `default` back to `native`. Publish a
+new `version` of the same entry whose `defaults` are the previous version's
+defaults exactly (its `srun` and `sbatch` values), with `overridable`,
+`restricted` and `exclusive_nodes` unchanged, so every request and Project default
+that was accepted before is still accepted; attempts keep the `id@version` they
+ran with. The built-in `native@0` permits no allocation option, so switching
+`default` to it would refuse callers that use `sbatch.qos`, `sbatch.account` or
+`sbatch.exclusive` through the tuned entry. See
+[Override precedence and fallback](performance-profiles-design#35-override-precedence-and-fallback).
+
 ## Operator runbook
 
-A benchmark run needs **explicit operator authorization in the relevant HPC
-session before any submission, installation or configuration change**. Do not use shared
-Main or Release capacity without that approval.
+A benchmark run needs a **GO from the operator in the relevant HPC session**,
+naming the approval record's digest, before any submission, installation or
+configuration change. Implementation and review alone authorize nothing. Do not
+use shared Main or Release capacity without that approval. Everything below uses
+placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
 
 1. **Prepare the approval request.** Write down the Platform, partition, Slurm
-   account, Nest Project and HPC identity; the candidate Nest commit, runtime image
-   digest and benchmark environment lock; the job count *including any environment
-   build*; the GPU-hour ceiling from `plan` (`budget.gpu_hours_reserved` is an upper
-   bound); isolation (no other users' jobs touched; shared account capacity, such
-   as Nano4's `MaxTRESPA gres/gpu=256` across every user of the account,
-   considered); stop conditions (any failed or unknown submission, a budget
-   overrun, or unexpected allocation); cleanup; and the baseline and rollback
-   (none needed: nothing in Nest changes).
+   account, QoS, Nest Project and HPC identity; the candidate Nest commit, runtime
+   image digest and benchmark environment lock; the job count, *including any
+   environment build and dry timing*; walltime per job; the total GPU-hour cap;
+   concurrency (one benchmark job at a time) and the shared account's GPU limit
+   across its other users; isolation (no other users' jobs touched, no
+   `--exclusive`); stop conditions (any failed or unknown submission, unexpected
+   `AllocTRES`, a budget overrun, a broken rank layout); cleanup; and the baseline
+   and rollback (none needed: nothing in Nest changes). See the
+   [Stage B checklist](performance-profiles-design#46-stage-b-budget-and-approval-checklist).
 2. **Prepare the runner.** The batch script runs
    `srun … <runner> nest_bench.py run …`. The runner must reach PyTorch (and NumPy
    for `cpu-triad`) built for the Platform, for example the canonical runtime image
@@ -285,6 +443,10 @@ Main or Release capacity without that approval.
               "--project", "/path/to/bench-env", "python"]
    ```
 
+   The runner must name the candidate runtime file (`/path/to/runtime.sif`) and
+   the directory of the candidate environment lock (`/path/to/bench-env`) as
+   words of their own.
+
    Do not use `--cleanenv` unless you pass `SLURM_*`, `MASTER_ADDR`,
    `MASTER_PORT`, `CUDA_VISIBLE_DEVICES` and the `NCCL_*` variables with `--env`.
    Building the benchmark environment is a job and counts toward the budget.
@@ -292,50 +454,99 @@ Main or Release capacity without that approval.
    runner (interpreter start, PyTorch/CUDA import and NCCL setup on every rank add
    to each step); that timing job is part of the approved budget too. The draft
    matrix's 72 steps in 45 minutes is a placeholder, not a measured fit.
-3. **Plan.** Copy `matrix.nano4-h200.json`, set `allocation.account` to the
-   approved account (planning refuses `null`), adjust variants, `jobs`, `rounds`
-   and the budget to the approval, then:
+3. **Plan.** Copy the draft matrix in `benchmarks/slurm-profiles/`, set
+   `allocation.account` to the approved account (planning refuses `null`), set
+   `candidate` to the exact Nest commit and runtime image digest, and the runtime
+   file and environment lock by absolute path and SHA-256 (`sha256sum`), and adjust variants, `jobs`, `rounds`, `allocation.nodes` (at most 4) and
+   `budget` (`max_jobs` and the total `max_gpu_hours`) to the request. Then:
 
    ```bash
    python3 benchmarks/slurm-profiles/nest_bench.py plan my-matrix.json --out /path/to/plan
    ```
 
    Review `plan.json` (allocation, variants and their `support`, step count,
-   budget) and the `job-N.sbatch` files before submitting anything.
-4. **Submit, only after approval**, from the plan directory, one `sbatch job-N.sbatch`
-   per approved job. Record every job ID. Poll with bounded intervals (`squeue`,
-   `sacct`); do not resubmit a job whose submission status is unknown.
-5. **Verify the allocation.** The report's `allocations` copies each job's
+   `budget.gpu_hours_reserved` against `budget.max_gpu_hours`) and the
+   `job-N.sbatch` files. Send the plan digest that `plan` prints, with the request,
+   for approval. Changing anything afterwards changes the digest and needs a new
+   approval.
+4. **Record the approval.** After the operator approves that plan digest and
+   budget, write the approval record from the reviewed plan:
+
+   ```bash
+   python3 /path/to/plan/nest_bench.py approve --plan /path/to/plan/plan.json \
+       --approver <operator> --expires 2026-01-31T09:00:00Z \
+       --claims-dir /path/to/operator/claims --out /path/to/approval.json
+   ```
+
+   It checks the candidate files on disk, copies the plan digest, `<platform-id>`
+   and budget from the plan, binds the claims directory and prints the approval
+   digest. The operator's GO names that digest. Keep the record with
+   the plan directory; it is not a secret, but it stays operator-only like the
+   report.
+5. **Submit, only after the GO**, on the login node with the approved identity:
+
+   ```bash
+   python3 /path/to/plan/nest_bench.py submit --plan /path/to/plan/plan.json \
+       --approval /path/to/approval.json --approval-digest sha256:<digest from the GO>
+   ```
+
+   `submit` refuses before any `sbatch` if the approval does not match, has
+   expired or is not yet valid, the budget rules fail, a candidate file changed,
+   or the plan was already claimed in the approval's claims directory. It submits one job at
+   a time and stops at the first failed or unknown submission or job. Do not
+   resubmit or retry. A stopped run needs a new plan, approval and GO. If `submit`
+   stopped because a job's state is unknown, check that job with `squeue` and
+   `sacct` before doing anything else.
+6. **Reconcile with Slurm accounting.**
+
+   ```bash
+   python3 /path/to/plan/nest_bench.py reconcile --plan /path/to/plan/plan.json \
+       --approval /path/to/approval.json
+   ```
+
+   It exits with status 1 and lists every problem when a job is missing from
+   `sacct`, was requeued, did not complete, ran outside the planned account,
+   partition, QoS, nodes, GPUs or time limit, or when the GPU-hours used exceed
+   the approved cap. Rerun it if `sacct` is only lagging. Otherwise report the
+   problem and stop; don't fix it by editing records.
+7. **Verify the layout.** The report's `allocations` copies each job's
    `AllocTRES`, node list and state from `results/<job>/job.txt` as captured when
-   the job started; reconcile every job's terminal state separately with `sacct`.
-   The layout checks refuse a step whose ranks ran on the wrong number of hosts,
-   whose global ranks are not `node_rank × tasks_per_node + local_rank`, or whose
-   ranks on one host see different or repeated GPU lists. Review CPU masks and
-   memory locality in the probe records. NCCL transport from a single-node plan is
+   the job started; `provenance` holds the terminal values from `sacct`. The
+   layout checks refuse a step whose ranks ran on the wrong number of hosts, whose
+   global ranks are not `node_rank × tasks_per_node + local_rank`, or whose ranks
+   on one host see different or repeated GPU lists. Review CPU masks and memory
+   locality in the probe records. NCCL transport from a single-node plan is
    labelled as no evidence of inter-node transport.
-6. **Report.**
+8. **Report.**
 
    ```bash
    python3 /path/to/plan/nest_bench.py report --plan /path/to/plan/plan.json \
-       --results /path/to/plan/results --out report.json
+       --results /path/to/plan/results --accounting /path/to/plan/accounting.json \
+       --out report.json
    ```
 
-   Publish the report with its digest, every job ID and state from `sacct`,
-   failures, variability, and `unsupported`/`unverified` variants. Do not retry
+   Only a report with `verdict: ok` is evidence. The full report, with host names,
+   node lists, job IDs, `AllocTRES` and paths, stays operator-only. Post a
+   sanitized summary on the issue: report, plan and approval digests, the number
+   of jobs and their terminal states, GPU-hours used against the cap, variant
+   statistics and outcomes, failures, variability, and `unsupported`/`unverified`
+   variants, with no host, node, account, partition or path names. Do not retry
    silently or expand the budget.
-7. **Propose defaults.** A profile change cites the report digest for each
-   measured value, states where it applies, keeps override precedence and a
-   rollback to `native`, and is reviewed separately from the harness. Write the
-   entry as described in
-   [Platform Slurm profiles](slurm-options#platform-slurm-profiles) (see
-   [the mapping](#map-a-benchmark-profile-to-an-operator-profile)); it reaches calls
-   only when the operator sets it in the Platform's `SLURM_PROFILES` and, for a
-   restricted profile, grants it to a Project's account.
+9. **Propose defaults.** A profile change cites the report digest for each
+   measured value, states where it applies, keeps override precedence, and is
+   reviewed separately from the harness. Its rollback publishes a defaults-only
+   version of the same entry, as described
+   [above](#map-a-benchmark-profile-to-an-operator-profile). Write the entry as
+   described in [Platform Slurm profiles](slurm-options#platform-slurm-profiles);
+   it reaches calls only when the operator sets it in the Platform's
+   `SLURM_PROFILES` and, for a restricted profile, grants it to a Project's
+   account. Promotion follows the
+   [Stage C gate](performance-profiles-design#37-promotion-gate-stage-c).
 
 ## Develop and test
 
 ```bash
-uv run pytest tests/test_slurm_profile_bench.py
+uv run pytest tests/test_slurm_profile_bench.py tests/test_slurm_profile_bench_approval.py
 uv run ruff check benchmarks && uv run ruff format --check benchmarks
 ```
 
@@ -343,4 +554,10 @@ The tests cover matrix and profile validation, refusals, the two contrasting
 profiles, plan determinism and budget, script rendering and quoting, the probe
 against a fake sysfs/procfs node, NCCL log classification, report statistics and
 outcomes, and a plan → run → report pass through the CLI on a fake two-node
-allocation. None of them submits a job.
+allocation. `test_slurm_profile_bench_approval.py` runs plan → approve → submit →
+reconcile → report against the `FakeHpc` test backend, whose `sbatch`, `srun`,
+`sacct` and `scontrol` are local shims. It also covers a missing, mismatched,
+edited, expired or not-yet-valid approval, budget violations (more than 4 nodes,
+`--exclusive`, a GPU-hour overrun) and accounting mismatches (`AllocTRES`, state,
+account, partition, elapsed time, missing or requeued jobs, stray results). None
+of the tests runs a real Slurm command.

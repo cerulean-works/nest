@@ -433,7 +433,8 @@ on one host:
   `prometheus`. Each set is limited to `job="nest",environment="<name>"`, and has
   its own group, rule UIDs and titles and an `environment` label, so a Main alert
   never fires for Release and Main's series never satisfy a Release rule. The same
-  `nest` scrape job serves both.
+  `nest` scrape job serves both. Render the dashboard the same way
+  (`nest_alerts.py dashboard --environment release ...`); each has its own UID.
 - An environment name is a lower-case letter followed by up to 7 lower-case letters or digits. Without
   `--environment`, the output is exactly the single-deployment output. Re-render
   and re-provision when moving an existing single deployment to a named one, and
@@ -493,7 +494,7 @@ cluster).
 | Gateway name on the edge network | **`NEST_GRPC_EDGE_ALIAS`** (default `nest-grpc-gateway`) | one unique alias per deployment | `preflight` and `gateway-runtime` `edge_alias`; the entrypoint refuses a Compose service name |
 | Traefik route | its own file, rendered with **`render.sh --instance`** | router, service and serversTransport names, SNI name, target alias | `preflight` `route_names`, `route_sni`, `route_target` |
 | Public name and certificate | `NEST_GRPC_PUBLIC_HOST`; `grpc-certificates` and `grpc-acme-state` volumes | name; ACME account; Cloudflare token where practical | `preflight` `public_host` |
-| PostgreSQL | `postgres-data` volume, `postgres` on the project's `tailnet` only | password (`NEST_DATABASE_PASSWORD`); with verified TLS, its own CA and server name (`nest-postgres-main` / `nest-postgres-release`, [database TLS](database-tls)) | `preflight` `database_host` (no other container on the edge answers to `postgres`), `database_tls` |
+| PostgreSQL | `postgres-data` volume, `postgres` on the project's `tailnet` only; its internal CA in the `postgres-tls*` volumes | password (`NEST_DATABASE_PASSWORD`); its own internal CA, created per deployment, and server name (`nest-postgres-main` / `nest-postgres-release`, [database TLS](database-tls)) | `preflight` `database_host` (no other container on the edge answers to `postgres`), `database_tls`; `database-tls-runtime` |
 | Tailnet node | `tailscale-state` volume | `NEST_TAILSCALE_HOSTNAME`; its own enrollment key | `preflight` `tailnet_hostname` |
 | Web origin, OAuth callback, cookies | Dokploy Domain per application; host-only `__Host-` cookies | `NEST_GOOGLE_REDIRECT_URL`, `NEST_PUBLIC_URL`, Google client secret where practical | manual |
 | HPC workdir (runtime, environments, jobs) | settings | `NEST_SLURM_WORKDIR` or each `NEST_PLATFORM_<ID>_WORKDIR` | `preflight` `hpc_workdir` |

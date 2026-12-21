@@ -4,6 +4,7 @@
 	import type { Shell } from '#lib/api.ts';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
+	import ComputeNetworkNotice from '#lib/components/platform/ComputeNetworkNotice.svelte';
 	import { eligibility } from '#lib/components/project/eligibility.ts';
 	import { lastProject, rememberProject } from '#lib/components/project/load.ts';
 	import SignedOutGate from '#lib/components/project/SignedOutGate.svelte';
@@ -135,6 +136,7 @@
 					{:else if project && e?.eligible}
 						<Notice tone="ok">{name} can run on this Controller.</Notice>
 					{/if}
+					<ComputeNetworkNotice computeNetwork={info.compute_network} />
 
 					{#if profiles.length > 1}
 						<fieldset class="grid gap-2">

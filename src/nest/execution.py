@@ -59,7 +59,9 @@ from .client import (
     choose_gpu_type,
     choose_partition,
     require_request_features,
+    warn_no_compute_network,
 )
+from .compute_network import offline_in
 from .config import ClientConfig, load_client_config
 from .errors import (
     IDEMPOTENCY_METADATA,
@@ -236,6 +238,10 @@ class ExecutionLog:
             reaches `size`, no more output follows.
         stream (`str`): `output` or `worker`; `legacy` from a Controller that
             predates separate logs, whose only log is the worker job log.
+        source (`str`): Where `data` came from: `cluster`; `archive`, the run
+            archive's copy once the cluster file is gone; or `excerpt`, the masked
+            head and tail the database keeps, which leaves out the middle of a long
+            log. `cluster` from a Controller that predates the archive.
     """
 
     execution_id: str
@@ -248,6 +254,7 @@ class ExecutionLog:
     state: str = ""
     terminal: bool = False
     stream: str = "output"
+    source: str = "cluster"
 
     @property
     def text(self) -> str:
@@ -281,6 +288,7 @@ class ExecutionLog:
             terminal=log.terminal,
             # An older Controller sends no stream: its only log is the worker job log.
             stream=log.stream or "legacy",
+            source=log.source or "cluster",
         )
 
 
@@ -539,7 +547,11 @@ def _send_submission(
         for retry in range(SUBMIT_RETRIES + 1):
             try:
                 with rpc_context("the submission", timeout, submits=True):
-                    return send(request, timeout=timeout, metadata=metadata)
+                    reply, call = send.with_call(request, timeout=timeout, metadata=metadata)
+                # The Platform has no compute network: say so once (#435).
+                if offline_in(call.trailing_metadata()):
+                    warn_no_compute_network(config.address)
+                return reply
             except grpc.RpcError as exc:
                 call = cast(grpc.Call, exc)
                 code = call.code()
@@ -808,8 +820,10 @@ class Execution:
         the whole worker job log, with the platform's own lines; only a Platform
         administrator may (`PERMISSION_DENIED`, `platform_admin_required`).
 
-        Needs `run.read` in the execution's Project and access to its output, like
-        `result()`; every read is recorded in the Controller's audit log.
+        Needs `run.read` in the execution's Project and, for the output, access to
+        it, like `result()`; the worker log needs the Platform administrator role
+        with any Project role instead. Every read is recorded in the Controller's
+        audit log.
 
         Args:
             tail (`int`, *optional*, defaults to 64 KiB): Most bytes returned, 1 to

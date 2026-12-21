@@ -48,8 +48,9 @@ ZeroDivisionError: division by zero
 ```
 
 - **Only your frames.** The frames of Nest's worker that called your function
-  are left out. The worker log, which only Platform administrators read, keeps
-  the complete traceback.
+  are left out. The worker log, which Platform administrators read, records
+  only the exception's type, never its message or traceback, since they may
+  not be allowed to read your output.
 - **Paths relative to your project.** A file of the [source project](source-packaging)
   Nest sent shows its path in the project and its lines, even for a function
   defined in the script you ran. A file of the standard library or an
@@ -417,7 +418,8 @@ could run the function twice. The message names the execution ID and the
 `output.pkl` path that a submitted worker writes. Before calling again:
 
 1. Run `squeue --me --name=nest-worker` on the login node, or check
-   `worker-<job_id>.out` files in `NEST_SLURM_WORKDIR`.
+   `worker-<job_id>.out` files in `NEST_SLURM_WORKDIR` (or, with the Execution
+   Registry, in `NEST_SLURM_WORKDIR/jobs/<execution ID>/attempts/<attempt>/`).
 2. If a job exists, wait for it or `scancel` it.
 3. Call `.remote()` again only once no job is running for that execution.
 

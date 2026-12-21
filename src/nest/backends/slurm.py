@@ -15,6 +15,14 @@ from .. import partition_discovery as discovery
 from .. import python_version as nest_python
 from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation, redact
+from ..compute_network import (
+    DEFAULT_COMPUTE_NETWORK,
+    ENV_BUILD_OFFLINE_EXIT,
+    NO_NETWORK,
+    OFFLINE_BUILD_MESSAGE,
+    OFFLINE_BUILD_REASON,
+    check_compute_network,
+)
 from ..config import (
     DEFAULT_PARTITION,
     JobShapePolicy,
@@ -108,6 +116,10 @@ WORKER_SCRIPT = "project/scripts/worker.sbatch"
 """The worker script of a legacy Nest checkout, used when no worker bundle is set."""
 ENVIRONMENT_SCRIPT = "project/scripts/environment-smoke.sbatch"
 """The environment build script of a legacy Nest checkout."""
+
+_OUTPUT_PATH = re.compile(r"/(?:[A-Za-z0-9_.-]+/)+(?:worker|env)-%j\.out")
+"""An `sbatch --output` Nest passes: an attempt's own directory (see
+`SlurmBackend.log_path`), then the job's log name with Slurm's `%j` for its ID."""
 
 _SUBMIT_MARKER = "nest-sbatch-started"
 """Printed before `sbatch` so an SSH failure can show whether submission began."""
@@ -582,16 +594,28 @@ class LogWindow:
         offset (`int`): Where `data` starts in the file.
         size (`int`): The file's size when it was read. Smaller than `offset` only
             when the read started past the end, such as after the file was replaced.
+        end (`int | None`): Where the next read continues when `data` is not the
+            file's bytes one for one, such as a masked excerpt; `None` for a plain
+            read.
+        identity (`str | None`): The file read, as its device and inode and its
+            modification and change times to the nanosecond on the login node, so
+            a reader of several windows can tell the file was replaced or
+            rewritten between them; `None` when unknown.
+        age (`int | None`): Seconds since the file was last modified, by the login
+            node's clock; `None` when unknown.
     """
 
     data: bytes
     offset: int
     size: int
+    end: int | None = None
+    identity: str | None = None
+    age: int | None = None
 
     @property
     def next_offset(self) -> int:
-        """Where the next read continues: `offset + len(data)`."""
-        return self.offset + len(self.data)
+        """Where the next read continues: `end`, or else `offset + len(data)`."""
+        return self.offset + len(self.data) if self.end is None else self.end
 
 
 def _pending_detail(info: SlurmJobInfo) -> str:
@@ -682,6 +706,14 @@ class SlurmConfig:
             worker job shapes. Unset checks nothing and adds no memory request.
         platform_id (`str`, *optional*): The Platform's ID, recorded in a distributed
             call's interconnect report. Empty records none.
+        compute_network (`str`, *optional*, defaults to `"full"`): Whether the
+            Platform's compute nodes reach the network (see [`compute_network`]). On
+            `none`, environment builds run `uv sync` offline and a build that needs
+            downloads fails fast with [`compute_network.OFFLINE_BUILD_MESSAGE`].
+        environment_marks (`bool`, *optional*, defaults to `False`): Renew an
+            environment's use mark on every cache hit, under the shared lock
+            environment GC takes exclusively. Set only with `NEST_ENV_GC_DAYS`; off,
+            a cache hit only reads, as before.
     """
 
     ssh_host: str
@@ -707,8 +739,11 @@ class SlurmConfig:
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
     platform_id: str = ""
     worker_bundle: WorkerBundle | None = None
+    compute_network: str = DEFAULT_COMPUTE_NETWORK
+    environment_marks: bool = False
 
     def __post_init__(self):
+        check_compute_network(self.compute_network)
         if not re.fullmatch(r"[a-z0-9_-]{0,64}", self.platform_id):
             raise ValueError(f"Invalid Platform ID {self.platform_id!r}")
         if self.max_result_bytes is not None and self.max_result_bytes < 1:
@@ -753,6 +788,61 @@ def environment_id(pyproject_toml: bytes, uv_lock: bytes) -> str:
 _APPTAINER_MISSING = re.compile(
     r"^error: apptainer not found on ([A-Za-z0-9][A-Za-z0-9._-]{0,252}) \(looked for ", re.MULTILINE
 )
+
+_USER_SIDE_BUILD_FAILURE = re.compile(r"^error: uv sync failed with exit status ", re.MULTILINE)
+
+APPTAINER_MISSING_EXIT = (4, 0)
+"""The `ExitCode` of a build whose script found no `apptainer`. `environment-smoke.sbatch`
+exits 4 only there, before any of the build's own code runs: once that check passed, an
+`EXIT` trap turns any later exit status 4 (a dependency, uv, the verify step) into 1."""
+
+OPERATOR_SIDE_BUILD_REASON = " (operator-side: no apptainer on the build node)"
+"""Ends the message of an environment build failure the Controller attributed to the
+operator (#427), and so its recorded failure reason and error message. Written only by
+[`backends.slurm.SlurmBackend`] from Slurm's exit code, never read from the build log."""
+
+_OPERATOR_ONLY_LINE = re.compile(
+    r"^(?:error: apptainer not found on .*"
+    r"|.*(?:\bNEST_SLURM_|\bNEST_PLATFORM_|\bENV_BUILD_\w|\bWORKER_EXCLUDE\b).*)(?:\n|$)",
+    re.MULTILINE,
+)
+"""A build log line meant for operators: the script's `apptainer not found on <node>` and the
+hints naming Platform settings, or the Controller's exclude suggestion."""
+
+
+def operator_side_build_failure(reason: str | None) -> bool:
+    """
+    Whether an environment build's failure reason (or the attempt's error message) is one
+    the Controller attributed to the operator ([`backends.slurm.OPERATOR_SIDE_BUILD_REASON`],
+    #427). A Project member is then shown [`backends.slurm.operator_side_build_message`].
+    """
+    return bool(reason) and reason.endswith(OPERATOR_SIDE_BUILD_REASON)
+
+
+def member_build_log(log_tail: str | None) -> str | None:
+    """
+    A failed build's log excerpt as a Project member may see it (#427): without the lines
+    meant for operators, whatever the failure was attributed to, so a node name or a
+    Platform setting never reaches them even from an excerpt that could not be attributed.
+    The build's own output stays; it loses only lines that mimic the operator's.
+    """
+    if not log_tail:
+        return log_tail
+    return _OPERATOR_ONLY_LINE.sub("", log_tail).strip("\n") or None
+
+
+def operator_side_build_message(execution_id: str | None) -> str:
+    """What a Project member is told about an operator-side environment build failure."""
+    if not execution_id:
+        return (
+            "The environment build failed for an operator-side reason. "
+            "Contact the Nest operator of this deployment."
+        )
+    return (
+        "The environment build failed for an operator-side reason "
+        f"(execution {execution_id}). Contact the Nest operator of this deployment "
+        "and give them the execution ID."
+    )
 
 
 def environment_build_allocation(
@@ -1205,6 +1295,43 @@ class BuildProgress:
     def may_be_running(self) -> bool:
         """Whether a build job may exist that Slurm has not reported finished."""
         return self.started and not self.done
+
+
+ENVIRONMENT_USE_MARK = ".last-used"
+"""The file in an environment's directory whose modification time is its last use:
+renewed by every cache hit, read by environment GC."""
+ENVIRONMENT_GC_LOCK = ".gc.lock"
+"""The lock in `environments/` that cache hits hold shared and environment GC exclusively."""
+ENVIRONMENT_GC_TRASH = ".gc-trash"
+"""Where environment GC moves what it removes, under the lock, before deleting it."""
+MAX_LISTED_ENVIRONMENTS = 20000
+"""Most environments one GC pass lists."""
+MAX_GC_CHUNK = 400
+"""Most idle environments one GC command considers, so its command line stays far
+below the kernel's limit on one argument (128 KiB)."""
+
+
+@dataclass
+class EnvironmentCollection:
+    """
+    What one environment GC pass did on the login node.
+
+    Attributes:
+        removed (`list[str]`): Environments removed whole.
+        runtimes (`list[tuple[str, str]]`): Stale runtimes removed, by environment
+            and runtime ID.
+        kept (`dict[str, str]`): Expired environments kept, with why: `unmarked`
+            (no use mark), `recent` (used within the period) or `absent`.
+        image_unreadable (`bool`): No runtime was considered: the image could not
+            be read, or was replaced within the period.
+        done (`bool`): The pass finished.
+    """
+
+    removed: list[str] = field(default_factory=list)
+    runtimes: list[tuple[str, str]] = field(default_factory=list)
+    kept: dict[str, str] = field(default_factory=dict)
+    image_unreadable: bool = False
+    done: bool = False
 
 
 class SlurmBackend:
@@ -1717,6 +1844,7 @@ class SlurmBackend:
         no_gpu: bool = False,
         exclude: str | None = None,
         constraint: str | None = None,
+        output: str | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1778,6 +1906,12 @@ class SlurmBackend:
                 `--gpus-per-node=0`, which overrides the script's own GPU directive,
                 so the job holds no GPU: a CPU-only call on the Platform's CPU
                 partition. Needs `gpu` of `0`.
+            output (`str`, *optional*): The job's Slurm output file, an absolute
+                path ending in `worker-%j.out` or `env-%j.out` (see
+                [`backends.slurm.SlurmBackend.log_path`]), passed as `--output`,
+                which overrides the script's `#SBATCH --output`. Its directory is
+                made before `sbatch`; if that fails, nothing is submitted. Unset
+                keeps the script's.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
@@ -1872,12 +2006,19 @@ class SlurmBackend:
 
         args.extend(allocation_options)
 
+        if output is not None:
+            if not _OUTPUT_PATH.fullmatch(output) or "/../" in output or "/./" in output:
+                raise ValueError("Invalid Slurm output path")
+            args.append(f"--output={output}")
+
         args.append(script)
         args.extend(script_args)
 
         # The marker shows whether the remote shell reached sbatch if SSH later fails.
         # A guard runs before the marker: if it fails, sbatch provably never ran.
         prelude = f"{{ {guard}; }} && " if guard is not None else ""
+        if output is not None:
+            prelude += f"mkdir -p -- {shlex.quote(output.rsplit('/', 1)[0])} && "
         command = (
             f"cd {shlex.quote(workdir)} && {prelude}echo {_SUBMIT_MARKER} && {shlex.join(args)}"
         )
@@ -2085,7 +2226,10 @@ class SlurmBackend:
     MAX_LOG_BYTES = 1024 * 1024
     """Most bytes [`backends.slurm.SlurmBackend.read_log_window`] returns at once."""
 
-    _LOG_HEADER = re.compile(rb"nest-log ([0-9]{1,19}) ([0-9]{1,19})\n")
+    _LOG_HEADER = re.compile(
+        rb"nest-log ([0-9]{1,19}) ([0-9]{1,19})"
+        rb"(?: ([0-9]{1,20}:[0-9]{1,20}@[0-9:._@-]{1,80}) (-?[0-9]{1,19}))?\n"
+    )
 
     @operation(logger, "Slurm read_log_window")
     def read_log_window(
@@ -2095,16 +2239,19 @@ class SlurmBackend:
         offset: int | None = None,
         limit: int = DEFAULT_LOG_BYTES,
         job: str = "worker",
+        in_attempt: tuple[str, int | None] | None = None,
     ) -> LogWindow | None:
         """
         Reads a bounded part of a worker job's Slurm output file. Read-only.
 
-        The path is fixed by this backend: `<worker_workdir>/worker-<job_id>.out`,
-        the worker script's `#SBATCH --output`, from an integer job ID (for an
-        environment build, `env-<job_id>.out`). Nothing a client sends becomes part
-        of it. A path that is not a regular file, or is a symbolic link, is
-        reported as no log and never followed. All of a distributed call's ranks
-        write to this one file.
+        The path is fixed by this backend ([`backends.slurm.SlurmBackend.log_path`]):
+        with `in_attempt`, `worker-<job_id>.out` in that attempt's own directory,
+        where a Controller that recorded it passed `sbatch --output`; otherwise
+        `<worker_workdir>/worker-<job_id>.out`, the worker script's own
+        `#SBATCH --output` (for an environment build, `env-<job_id>.out`). Only
+        validated IDs and integers become part of it. A path that is not a regular
+        file, or is a symbolic link, is reported as no log and never followed. All
+        of a distributed call's ranks write to this one file.
 
         Args:
             job_id (`int`): Slurm job ID of a worker job (or a build job).
@@ -2114,6 +2261,9 @@ class SlurmBackend:
                 last `limit` bytes.
             limit (`int`, *optional*): Most bytes returned, 1 to
                 [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
+            in_attempt (`tuple[str, int | None]`, *optional*): The execution ID and
+                attempt number (`None` for a legacy worker's shared directory) whose
+                directory holds the log; unset reads the work directory's.
 
         Returns:
             [`backends.slurm.LogWindow`] or `None`: The bytes read and where they
@@ -2132,19 +2282,47 @@ class SlurmBackend:
             raise ValueError("offset must be a non-negative integer")
         if type(limit) is not int or not 1 <= limit <= self.MAX_LOG_BYTES:
             raise ValueError(f"limit must be between 1 and {self.MAX_LOG_BYTES}")
+        root, relative = self.log_path(job_id, job=job, in_attempt=in_attempt)
+        self._require_session(Operation.LOGS, job_id)
+        return self._read_window(root, relative, offset=offset, limit=limit, job_id=job_id)
+
+    def log_path(
+        self, job_id: int | str, *, job: str = "worker", in_attempt: tuple[str, int | None] | None
+    ) -> tuple[str, str]:
+        """
+        Where a worker or environment build job's Slurm output is: a root the
+        operator configured and a path below it. Runs no command.
+
+        With `in_attempt`, the attempt's own directory
+        ([`backends.slurm.SlurmBackend.attempt_dir`]) under `work_root`, which only
+        that attempt's `sbatch --output` names, so the file is its job's whatever
+        ID Slurm hands out later (#431). Without, `worker_workdir`, where the job
+        scripts' `#SBATCH --output` writes it by job ID alone. `job_id` may be
+        `"%j"`, Slurm's placeholder, for the `--output` of a submission.
+
+        Returns:
+            `tuple[str, str]`: The root and the relative path,
+                `<execution_id>[/attempts/<n>]/<prefix>-<job_id>.out` or
+                `<prefix>-<job_id>.out`.
+
+        Raises:
+            `ValueError`: If an argument is invalid or the root is not configured.
+        """
         prefix = self._LOG_PREFIXES.get(job)
         if prefix is None:
             raise ValueError(f"Unknown job kind {job!r}")
-        if not self.config.worker_workdir:
-            raise ValueError("worker_workdir is not configured")
-        self._require_session(Operation.LOGS, job_id)
-        return self._read_window(
-            self.config.worker_workdir,
-            f"{prefix}-{job_id}.out",
-            offset=offset,
-            limit=limit,
-            job_id=job_id,
-        )
+        if job_id != "%j" and (type(job_id) is not int or job_id < 1):
+            raise ValueError("job_id must be a positive integer")
+        name = f"{prefix}-{job_id}.out"
+        if in_attempt is None:
+            if not self.config.worker_workdir:
+                raise ValueError("worker_workdir is not configured")
+            return self.config.worker_workdir, name
+        execution_id, attempt = in_attempt
+        self.attempt_dir(execution_id, attempt)  # Validates both, and work_root.
+        assert self.config.work_root is not None
+        directory = execution_id if attempt is None else f"{execution_id}/attempts/{attempt}"
+        return self.config.work_root, f"{directory}/{name}"
 
     @operation(logger, "Slurm read_output_window")
     def read_output_window(
@@ -2212,6 +2390,328 @@ class SlurmBackend:
             job_id=job_id,
         )
 
+    ARCHIVED_FILES: ClassVar[tuple[str, ...]] = ("output.pkl", nest_source.ARCHIVE_FILE)
+    """The files of an attempt's artifact directory the run archive copies (#392):
+    its serialized result and its source archive. Never `input.pkl`, which may hold
+    user data."""
+
+    @operation(logger, "Slurm read_artifact_window")
+    def read_artifact_window(
+        self,
+        execution_id: str,
+        attempt: int,
+        name: str,
+        *,
+        job_id: int | None = None,
+        offset: int = 0,
+        limit: int = DEFAULT_LOG_BYTES,
+    ) -> LogWindow | None:
+        """
+        Reads a bounded part of one of an attempt's
+        [`backends.slurm.SlurmBackend.ARCHIVED_FILES`] in its own artifact directory
+        ([`backends.slurm.SlurmBackend.attempt_dir`]), for the run archive (#392).
+        Read-only, and never unpickled or extracted.
+
+        The path and the checks are those of
+        [`backends.slurm.SlurmBackend.read_output_window`]: only a validated
+        execution ID, an integer and a name from the fixed list become part of it,
+        and a path that is not a regular file, or is a symbolic link, is reported
+        as no file.
+
+        Returns:
+            [`backends.slurm.LogWindow`] or `None`: The bytes read, or `None` when
+                the file does not exist (yet, or any more).
+
+        Raises:
+            `ValueError`: If an argument is invalid, `name` is not in the list, or
+                `work_root` is missing.
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote read fails.
+        """
+        if name not in self.ARCHIVED_FILES:
+            raise ValueError(f"The run archive does not read {name!r}")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= self.MAX_LOG_BYTES:
+            raise ValueError(f"limit must be between 1 and {self.MAX_LOG_BYTES}")
+        if type(attempt) is not int:
+            raise ValueError("Invalid attempt number")
+        self.attempt_dir(execution_id, attempt)  # Validates both, and work_root.
+        assert self.config.work_root is not None
+        self._require_session(Operation.RESULT, job_id)
+        return self._read_window(
+            self.config.work_root,
+            f"{execution_id}/attempts/{attempt}/{name}",
+            offset=offset,
+            limit=limit,
+            job_id=job_id,
+        )
+
+    def archived_file_path(
+        self,
+        kind: str,
+        execution_id: str,
+        attempt: int,
+        *,
+        rank: int | None = None,
+        job_id: int | None = None,
+    ) -> tuple[str, str]:
+        """
+        Where the run archive read one of an attempt's files, in the attempt's own
+        directory only: its function output (`output`, per `rank`), its worker or
+        environment build log (`worker`, `build`, named by `job_id`) or its result
+        (`result`). Runs no command.
+
+        Returns:
+            `tuple[str, str]`: `work_root` and the path below it.
+
+        Raises:
+            `ValueError`: If an argument is invalid or `work_root` is missing.
+        """
+        if type(attempt) is not int:
+            raise ValueError("Invalid attempt number")
+        self.attempt_dir(execution_id, attempt)  # Validates both, and work_root.
+        assert self.config.work_root is not None
+        relative = f"{execution_id}/attempts/{attempt}"
+        if kind == "output":
+            if rank is not None and (type(rank) is not int or not 0 <= rank <= outcome.MAX_RANK):
+                raise ValueError(f"rank must be an integer from 0 to {outcome.MAX_RANK}")
+            ranked = f"{relative}/ranks/{rank}" if rank is not None else relative
+            return self.config.work_root, f"{ranked}/{user_output.USER_OUTPUT_FILE}"
+        if kind in ("worker", "build"):
+            if job_id is None:
+                raise ValueError("A log's path needs its job ID")
+            job = "worker" if kind == "worker" else "environment"
+            return self.log_path(job_id, job=job, in_attempt=(execution_id, attempt))
+        if kind == "result":
+            return self.config.work_root, f"{relative}/output.pkl"
+        raise ValueError(f"Unknown archived file kind {kind!r}")
+
+    _SWEEP_ANSWER = re.compile(
+        rb"nest-sweep (deleted|missing|noroot|fence|fenced|mismatch [a-z-]{1,20})\n"
+    )
+
+    SWEEP_QUARANTINE = ".nest-sweep-"
+    """Prefix of the private directory a file is moved into, beside itself, while the
+    sweep checks it: `.nest-sweep-<name>.<random>/f`."""
+
+    SWEEP_FENCE = ".nest-sweep.fence"
+    """The file in an attempt's directory holding the newest sweep generation that
+    fenced it; `.nest-sweep.lock` beside it serializes every remote sweep step."""
+
+    def attempt_fence_path(self, execution_id: str, attempt: int) -> tuple[str, str]:
+        """`work_root` and an attempt's directory below it, where its sweep is fenced."""
+        if type(attempt) is not int:
+            raise ValueError("Invalid attempt number")
+        self.attempt_dir(execution_id, attempt)  # Validates both, and work_root.
+        assert self.config.work_root is not None
+        return self.config.work_root, f"{execution_id}/attempts/{attempt}"
+
+    def _sweep_prelude(self, root: str, fence: str, generation: int) -> str:
+        """
+        Shell that enters the attempt's directory `<root>/<fence>` (its physical path
+        must be exactly that: no symbolic link below `root`), holds
+        `.nest-sweep.lock` there until the command ends, and refuses (`fenced`) a
+        `generation` older than the one recorded in `.nest-sweep.fence`, which it
+        raises to `generation` otherwise. The working directory then pins the
+        attempt's directory whatever is renamed above it.
+        """
+        if not self._RELATIVE_LOG_PATH.fullmatch(fence) or ".." in fence.split("/"):
+            raise ValueError("Invalid attempt directory")
+        if type(generation) is not int or generation < 1:
+            raise ValueError("generation must be a positive integer")
+        lock, mark = ".nest-sweep.lock", self.SWEEP_FENCE
+        return (
+            f"r=$(cd -P -- {shlex.quote(root)} 2>/dev/null && pwd -P) "
+            "|| { echo 'nest-sweep noroot'; exit 0; }; "
+            f'a="$r/{fence}"; '
+            "cd -P -- \"$a\" 2>/dev/null || { echo 'nest-sweep missing'; exit 0; }; "
+            '[ "$(pwd -P)" = "$a" ] || { echo \'nest-sweep mismatch path\'; exit 0; }; '
+            f"{{ test -L {lock} || test -L {mark}; }} "
+            "&& { echo 'nest-sweep mismatch fence'; exit 0; }; "
+            f"exec 9>>{lock} || exit 1; flock -x -w 30 9 || exit 1; "
+            f"g=0; ! test -e {mark} || g=$(cat {mark}) || exit 1; "
+            "case $g in ''|*[!0-9]*) echo 'nest-sweep mismatch fence'; exit 0;; esac; "
+            f"[ \"$g\" -le {generation} ] || {{ echo 'nest-sweep fenced'; exit 0; }}; "
+            f'[ "$g" -eq {generation} ] || '
+            f"{{ printf '%s\\n' {generation} > {mark}.tmp && mv -f -- {mark}.tmp {mark}; }} "
+            "|| exit 1; "
+        )
+
+    def _sweep_answer(self, command: str, job_id: int | None) -> str:
+        try:
+            output = self._ssh_bounded(command, 256)
+        except InfrastructureError as exc:
+            exc.job_id = job_id
+            raise
+        answer = self._SWEEP_ANSWER.fullmatch(output)
+        if answer is None:
+            raise InfrastructureError(
+                "The login node answered something other than a sweep result", job_id=job_id
+            )
+        result = answer.group(1).decode()
+        if result == "noroot":
+            raise InfrastructureError(
+                "The work directory could not be resolved on the login node", job_id=job_id
+            )
+        return result
+
+    @operation(logger, "Slurm sweep_fence")
+    def sweep_fence(
+        self, root: str, fence: str, *, generation: int, job_id: int | None = None
+    ) -> str:
+        """
+        Fences an attempt's directory for sweep `generation` before anything else
+        of its sweep happens, so every remote step of an older generation is
+        refused from then on (#431 Phase 2).
+
+        Returns:
+            `str`: `fence`; `fenced` when a newer generation fenced it already;
+                `missing` when the directory is gone; or `mismatch <why>`.
+
+        Raises:
+            `ValueError`, [`errors.SessionUnavailableError`],
+            [`errors.InfrastructureError`]: As
+                [`backends.slurm.SlurmBackend.delete_verified_file`].
+        """
+        self._require_session(Operation.PREPARE, job_id)
+        command = self._sweep_prelude(root, fence, generation) + "echo 'nest-sweep fence'"
+        return self._sweep_answer(command, job_id)
+
+    @operation(logger, "Slurm delete_verified_file")
+    def delete_verified_file(
+        self,
+        root: str,
+        relative: str,
+        *,
+        fence: str,
+        generation: int,
+        size: int,
+        sha256: str,
+        job_id: int | None = None,
+    ) -> str:
+        """
+        Deletes the bytes of `<root>/<relative>` only when it is the file the run
+        archive holds, exactly `size` bytes with sha256 `sha256`. The one write the
+        run archive's sweep makes (#431 Phase 2). `relative` lies in the attempt's
+        directory `fence`.
+
+        1. The command runs fenced ([`backends.slurm.SlurmBackend.sweep_fence`]):
+           in the attempt's directory, pinned as its working directory, under
+           its lock, and refused (`fenced`) for an older `generation`.
+        2. Only when the name is a regular file (a symbolic link is neither
+           followed nor moved), it moves it into a new private directory beside
+           it, `.nest-sweep-<name>.<random>/f` (`mktemp -d`, then a rename into
+           it). Anything put at the old name afterwards is not touched.
+        3. It opens what it moved, read-write, once, and checks through that
+           descriptor: a writable regular file, the same size, device, inode,
+           link count and nanosecond times as the moved name before and after
+           hashing, exactly that size and sha256, and no other hard link
+           (`linked`), since destroying the inode empties every link to it.
+        4. It marks the quarantine directory (`t`), then destroys the bytes
+           through that descriptor (truncating the inode it hashed, by
+           `/proc/$$/fd/3`), not by any name, so a file swapped in under a name
+           after the check is never what is destroyed. Only then does it remove
+           the emptied name and directory, and only while the name is still
+           that inode.
+
+        On a mismatch it puts the file back with `ln -P -T`, which never replaces
+        a file or enters a directory that took the old name meanwhile (then the
+        file stays in its quarantine directory for an operator). A sweep interrupted after step 2
+        is finished or restored by the next: one quarantine directory and no
+        file at the old name are checked the same way; more than one is refused.
+        A marked quarantine is never restored: its file is removed when it is
+        empty (the destruction finished) and otherwise kept for an operator.
+
+        The fence, lock and quarantine guard against Nest's own Controllers
+        acting late (a paused or partitioned sweeper, an interrupted command).
+        They are not a defence against processes running as the HPC identity,
+        which in Mode A can already change or delete any run file.
+
+        Returns:
+            `str`: `deleted`; `missing` when there is no such file (any more);
+                `fenced` when a newer sweep generation fenced the attempt; or
+                `mismatch <why>` when there is one but it is not that file, which
+                is kept.
+
+        Raises:
+            `ValueError`: If an argument is invalid.
+            [`errors.SessionUnavailableError`]: If the transport cannot write now.
+            [`errors.InfrastructureError`]: If `root` cannot be resolved (the work
+                directory may be unmounted, so nothing is known), the remote
+                command fails, or the login node answers something else.
+        """
+        if not self._RELATIVE_LOG_PATH.fullmatch(relative) or ".." in relative.split("/"):
+            raise ValueError("Invalid file path")
+        if not relative.startswith(fence + "/"):
+            raise ValueError("The file is not in the attempt's directory")
+        sub, _, name = relative[len(fence) + 1 :].rpartition("/")
+        if name.startswith("."):
+            raise ValueError("Invalid file path")
+        if type(size) is not int or size < 0 or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise ValueError("size and sha256 must describe the archived file")
+        self._require_session(Operation.PREPARE, job_id)
+        fd = "/proc/$$/fd/3"
+        prefix = shlex.quote(f"{self.SWEEP_QUARANTINE}{name}.")
+        enter = (
+            f'd="$a/{sub}"; '
+            "cd -P -- \"$d\" 2>/dev/null || { echo 'nest-sweep missing'; exit 0; }; "
+            '[ "$(pwd -P)" = "$d" ] || { echo \'nest-sweep mismatch path\'; exit 0; }; '
+            if sub
+            else ""
+        )
+        command = (
+            self._sweep_prelude(fence=fence, root=root, generation=generation)
+            + enter
+            + f"n={shlex.quote(name)}; p={prefix}; "
+            'e() { test -e "$1" || test -L "$1"; }; '
+            'c=0; for x in ./"$p"*; do test -d "$x" && ! test -L "$x" '
+            "&& { c=$((c + 1)); qd=$x; }; done; "
+            'if e "$n"; then '
+            "[ $c -eq 0 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
+            '{ test -f "$n" && ! test -L "$n"; } '
+            "|| { echo 'nest-sweep mismatch not-a-file'; exit 0; }; "
+            'qd=$(mktemp -d "./${p}XXXXXXXX") || exit 1; '
+            'mv -- "$n" "$qd/f" || exit 1; '
+            "else [ $c -eq 0 ] && { echo 'nest-sweep missing'; exit 0; }; "
+            "[ $c -eq 1 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
+            'e "$qd/f" || { rm -f -- "$qd/t"; rmdir -- "$qd" 2>/dev/null; '
+            "echo 'nest-sweep missing'; exit 0; }; "
+            # Marked: an earlier sweep verified this file and began destroying
+            # it. Its emptied inode is never put back under the old name.
+            'if test -e "$qd/t" && test -f "$qd/f" && ! test -L "$qd/f" '
+            f'&& ! test -s "$qd/f" && [ {size} -gt 0 ]; then '
+            'rm -f -- "$qd/f" "$qd/t" && rmdir -- "$qd"; '
+            "echo 'nest-sweep deleted'; exit 0; fi; "
+            'fi; q="$qd/f"; '
+            ": nest-sweep-quarantined; "
+            'k() { ! test -e "$qd/t" && ln -P -T -- "$q" "$n" 2>/dev/null '
+            '&& { rm -f -- "$q"; rmdir -- "$qd"; }; '
+            'echo "nest-sweep mismatch $1"; exit 0; }; '
+            '{ test -f "$q" && ! test -L "$q"; } || k not-a-file; '
+            'test -w "$q" || k read-only; '
+            '{ command exec 3<>"$q"; } 2>/dev/null || k unreadable; '
+            f"b=$(stat -L -c '%s %d:%i %h %y %z' {fd}) || exit 1; "
+            "o=$(stat -c '%s %d:%i %h %y %z' -- \"$q\" 2>/dev/null) || k gone; "
+            '[ "$b" = "$o" ] || k changed; '
+            "h=$(sha256sum <&3) || exit 1; h=${h%% *}; "
+            "o=$(stat -c '%s %d:%i %h %y %z' -- \"$q\" 2>/dev/null) || k gone; "
+            '[ "$b" = "$o" ] || k changed; '
+            f'set -- $b; i=$2; [ "$1" = {size} ] && [ "$h" = {sha256} ] || k digest; '
+            '[ "$3" = 1 ] || k linked; '
+            ": nest-sweep-verified; "
+            ': > "$qd/t" || exit 1; '
+            ": nest-sweep-marked; "
+            f": > {fd} || exit 1; "
+            ": nest-sweep-truncated; "
+            f"set -- $(stat -L -c '%s %d:%i' {fd}); "
+            '[ "$1" = 0 ] && [ "$2" = "$i" ] || exit 1; '
+            '[ "$(stat -c \'%d:%i\' -- "$q" 2>/dev/null)" = "$i" ] '
+            '&& rm -f -- "$q" "$qd/t" && rmdir -- "$qd" 2>/dev/null; '
+            "echo 'nest-sweep deleted'"
+        )
+        return self._sweep_answer(command, job_id)
+
     _RELATIVE_LOG_PATH = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 
     def _read_window(
@@ -2240,12 +2740,15 @@ class SlurmBackend:
             'test -f "$p" || exit 0; '
             'exec 3<"$p" 2>/dev/null || exit 0; '
             f'test -f {fd} && [ "$(readlink {fd})" = "$p" ] || exit 0; '
-            f"s=$(stat -L -c %s {fd}) || exit 1; s=$((s)); st={start}; "
-            'printf \'nest-log %s %s\\n\' "$s" "$st"; '
+            # %y and %z are the times to the nanosecond: "date time zone".
+            f"m=$(stat -L -c '%s %d:%i %y %z %Y' {fd}) || exit 1; set -- $m; "
+            f"s=$(($1)); st={start}; a=$(( $(date +%s) - $9 )); "
+            "printf 'nest-log %s %s %s@%s_%s@%s_%s %s\\n' "
+            '"$s" "$st" "$2" "$3" "$4" "$6" "$7" "$a"; '
             f'if [ "$st" -lt "$s" ]; then tail -c +$((st + 1)) <&3 | head -c {limit}; fi'
         )
         try:
-            output = self._ssh_bounded(command, limit + 64)
+            output = self._ssh_bounded(command, limit + 256)
         except InfrastructureError as exc:
             exc.job_id = job_id
             raise
@@ -2257,11 +2760,13 @@ class SlurmBackend:
                 "The login node answered something other than a log window", job_id=job_id
             )
         size, begin = int(header.group(1)), int(header.group(2))
+        identity = header.group(3).decode() if header.group(3) else None
+        age = int(header.group(4)) if header.group(4) else None
         data = output[header.end() :][:limit]
         # A file that grew between measuring and reading is at least that long.
         if data:
             size = max(size, begin + len(data))
-        return LogWindow(data=data, offset=begin, size=size)
+        return LogWindow(data=data, offset=begin, size=size, identity=identity, age=age)
 
     _ACCOUNTING_FIELDS: ClassVar[tuple[str, ...]] = (
         "JobID",
@@ -2804,6 +3309,7 @@ class SlurmBackend:
         step_options: tuple[str, ...] = (),
         allocation_options: tuple[str, ...] = (),
         submission_tag: str | None = None,
+        log_in_attempt: bool = False,
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -2890,6 +3396,10 @@ class SlurmBackend:
                 [`backends.slurm.submission_tag`], passed to the worker's `sbatch`
                 as `--comment` (never to an environment build's), checked before
                 anything is staged. Unset passes nothing.
+            log_in_attempt (`bool`, *optional*, defaults to `False`): Write the
+                worker job's Slurm output into the attempt's own directory
+                (`sbatch --output`, see [`backends.slurm.SlurmBackend.log_path`])
+                instead of the work directory. Needs `execution_id`.
 
         Every worker job also requests `--mem` per node when the call sets
         `memory_mb` or the Platform (or the selected partition) sets
@@ -2912,6 +3422,11 @@ class SlurmBackend:
         """
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
+
+        if log_in_attempt:
+            if execution_id is None:
+                raise ValueError("An attempt's own log needs its execution ID")
+            self.log_path("%j", in_attempt=(execution_id, attempt))  # Validates.
 
         if environment_id is not None and not re.fullmatch(r"[0-9a-f]{64}", environment_id):
             raise ValueError("Invalid environment ID")
@@ -3010,6 +3525,12 @@ class SlurmBackend:
         # Only passed when set; the operator's exclude, which no user option can change.
         worker_exclude = self.config.shape.worker_exclude
         placement = {"exclude": worker_exclude} if worker_exclude is not None else {}
+        # Only passed when set: an attempt's own log, named by its directory.
+        output = (
+            {"output": "/".join(self.log_path("%j", in_attempt=(execution_id, attempt)))}
+            if log_in_attempt
+            else {}
+        )
         # Submit Slurm job exactly once; an ambiguous outcome is reported, not retried.
         try:
             if shape.distributed:
@@ -3029,6 +3550,7 @@ class SlurmBackend:
                     gpu_enforcement=gpu_enforcement,
                     allocation_options=allocation_options,
                     comment=submission_tag,
+                    **output,
                     **no_gpu,
                     **placement,
                 )
@@ -3048,6 +3570,7 @@ class SlurmBackend:
                     gpu_enforcement=gpu_enforcement,
                     allocation_options=allocation_options,
                     comment=submission_tag,
+                    **output,
                     **no_gpu,
                     **placement,
                 )
@@ -3488,9 +4011,17 @@ class SlurmBackend:
             """
             quoted = [shlex.quote(paths[name]) for name in names]
 
+            # With environment GC on, a found environment's use mark is renewed,
+            # under a shared lock GC takes exclusively, before it is used, so GC
+            # never removes an environment a submission has just found ready.
+            # Off, a cache hit only reads.
+            mark = ""
+            if self.config.environment_marks:
+                mark = f"touch -- {shlex.quote(f'{env_dir}/{ENVIRONMENT_USE_MARK}')} && "
             command = (
-                f"if [ -f {quoted[0]} ] && [ -f {quoted[1]} ]; then "
-                f"sha256sum {' '.join(quoted)}; "
+                (f"{self._environment_use_lock()} && " if mark else "")
+                + f"if [ -f {quoted[0]} ] && [ -f {quoted[1]} ]; then "
+                f"{mark}sha256sum {' '.join(quoted)}; "
                 f"fi"
             )
 
@@ -3541,6 +4072,7 @@ class SlurmBackend:
         cpu: int = 0,
         account: str | None = None,
         partition: str | None = None,
+        log_in_attempt: tuple[str, int] | None = None,
     ) -> int:
         """
         Submits the environment build script for a staged environment directory.
@@ -3548,7 +4080,8 @@ class SlurmBackend:
         The build asks for the Platform's environment-build allocation
         ([`config.JobShapePolicy`] `env_build_*`): by default no GPU flag and
         `--cpus-per-task=4`, on the call's partition. The script is also told the
-        Platform's `ENV_LINK_MODE` and `ENV_BUILD_APPTAINER`. The time limit stays the one in
+        Platform's `ENV_LINK_MODE`, `ENV_BUILD_APPTAINER` and `COMPUTE_NETWORK` (on `none`,
+        `uv sync` runs offline). The time limit stays the one in
         `scripts/environment-smoke.sbatch`.
 
         Args:
@@ -3566,6 +4099,10 @@ class SlurmBackend:
                 Platform Profile's default account instead. Unset uses the defaults.
                 The Platform's `ENV_BUILD_PARTITION`, when the operator sets it,
                 takes the place of `partition`; the account is never changed.
+            log_in_attempt (`tuple[str, int]`, *optional*): The execution ID and
+                attempt number whose own directory gets the build's Slurm output
+                (`env-<job>.out`, see [`backends.slurm.SlurmBackend.log_path`]);
+                unset writes it to the work directory.
 
         Returns:
             `int`: Environment build job ID. Does not wait for completion.
@@ -3593,6 +4130,11 @@ class SlurmBackend:
             raise ValueError("Resource counts cannot be negative")
 
         gpu, cpu, partition = environment_build_allocation(self.config.shape, gpu, cpu, partition)
+        output = (
+            {"output": "/".join(self.log_path("%j", job="environment", in_attempt=log_in_attempt))}
+            if log_in_attempt is not None
+            else {}
+        )
         return self._submit_pinned(
             "environment-smoke.sbatch",
             workdir=self.config.worker_workdir,
@@ -3609,10 +4151,18 @@ class SlurmBackend:
                 self.config.worker_workdir,
                 self.config.shape.env_link_mode,
                 self.config.shape.env_build_apptainer,
+                self.config.compute_network,
             ),
+            **output,
         )
 
-    def build_log_tail(self, job_id: int, *, account: str | None = None) -> str | None:
+    def build_log_tail(
+        self,
+        job_id: int,
+        *,
+        account: str | None = None,
+        in_attempt: tuple[str, int] | None = None,
+    ) -> str | None:
         """
         The sanitized last lines of an environment build's log (`env-<job_id>.out`)
         for its failure to be explained to the call's Project (#234), as
@@ -3625,12 +4175,16 @@ class SlurmBackend:
             job_id (`int`): The build job.
             account (`str`, *optional*): The Slurm account it was charged to,
                 hidden from the excerpt like the Platform's default account.
+            in_attempt (`tuple[str, int]`, *optional*): The attempt whose own
+                directory holds the log, as the build was submitted.
         """
         # The build runs code the caller's lockfile pulls in, as the service user, in
         # the shared work directory: it could put a link where its log goes. The
         # windowed read never follows one and reads only a regular file.
         try:
-            window = self.read_log_window(job_id, job="environment", limit=BUILD_LOG_TAIL_BYTES)
+            window = self.read_log_window(
+                job_id, job="environment", limit=BUILD_LOG_TAIL_BYTES, in_attempt=in_attempt
+            )
         except (InfrastructureError, ValueError) as exc:
             logger.warning(
                 "Environment build log not read job_id=%s error=%s", job_id, type(exc).__name__
@@ -3646,11 +4200,72 @@ class SlurmBackend:
             names=tuple(n for n in (account, config.account, config.ssh_user) if n),
         )
 
+    def _attribute_build_failure(self, exc: SlurmJobError, job_id: int) -> None:
+        """
+        Marks a failed build as operator-side (#427) when Slurm accounting reports the exit
+        status the build script gives a node without `apptainer`
+        ([`backends.slurm.APPTAINER_MISSING_EXIT`]), the excerpt shows that line, and no
+        `uv sync` failed: the message gains [`backends.slurm.OPERATOR_SIDE_BUILD_REASON`] and
+        the excerpt the exclude suggestion. Only that check exits 4, before any of the
+        build's own code runs, so the build cannot make the exit status. Without accounting nothing is
+        attributed; [`backends.slurm.member_build_log`] still keeps the operator's lines
+        from members.
+        """
+        tail = exc.log_tail or ""
+        if _APPTAINER_MISSING.search(tail) is None or _USER_SIDE_BUILD_FAILURE.search(tail):
+            return
+        try:
+            record = self.accounting(job_id)
+        except (InfrastructureError, ValueError) as error:
+            logger.warning(
+                "Environment build exit status not read job_id=%s error=%s",
+                job_id,
+                type(error).__name__,
+            )
+            return
+        if record is None or parse_exit_code(record.exit_code) != APPTAINER_MISSING_EXIT:
+            return
+        exc.args = (f"{exc}{OPERATOR_SIDE_BUILD_REASON}",)
+        exc.log_tail = self._suggest_exclude(job_id, tail)
+
+    def _attribute_offline_build(self, exc: SlurmJobError, job_id: int) -> None:
+        """
+        Explains a failed build on a Platform whose compute nodes have no network (#435)
+        when Slurm accounting reports the exit status the build script gives a `uv sync`
+        that failed offline ([`compute_network.ENV_BUILD_OFFLINE_EXIT`]): the message
+        becomes [`compute_network.OFFLINE_BUILD_MESSAGE`] and ends with
+        [`compute_network.OFFLINE_BUILD_REASON`]. The script sets that status itself, so
+        no output of the build makes it, and the build log is never read for it. On a
+        `full` Platform, or without accounting, nothing changes.
+        """
+        if self.config.compute_network != NO_NETWORK:
+            return
+        try:
+            record = self.accounting(job_id)
+        except (InfrastructureError, ValueError) as error:
+            logger.warning(
+                "Environment build exit status not read job_id=%s error=%s",
+                job_id,
+                type(error).__name__,
+            )
+            return
+        if record is None or parse_exit_code(record.exit_code) != ENV_BUILD_OFFLINE_EXIT:
+            return
+        logger.warning(
+            "Environment build's offline uv sync failed on a Platform without compute network "
+            "job_id=%s platform=%s",
+            job_id,
+            self.config.platform_id or "-",
+        )
+        exc.args = (f"{exc}: {OFFLINE_BUILD_MESSAGE}{OFFLINE_BUILD_REASON}",)
+
     def _suggest_exclude(self, job_id: int, log_tail: str | None) -> str | None:
         """
         Records the node of the build script's own `apptainer not found on <node>` line in
         the Controller log and, when the Platform's `ENV_BUILD_EXCLUDE` lacks it, adds a line to
-        the excerpt suggesting `ENV_BUILD_EXCLUDE`.
+        the excerpt suggesting `ENV_BUILD_EXCLUDE`. Only for a failure
+        [`backends.slurm.SlurmBackend._attribute_build_failure`] attributed to the operator,
+        so the build's own output never plants a node in it.
         """
         match = _APPTAINER_MISSING.search(log_tail or "")
         if match is None:
@@ -3810,6 +4425,258 @@ class SlurmBackend:
         _RUNTIME_DIGESTS[cache_key] = (lines[0], digest)
         return digest
 
+    def _environments_dir(self) -> str:
+        if not self.config.worker_workdir:
+            raise ValueError("worker_workdir is not configured")
+        return f"{self.config.worker_workdir.rstrip('/')}/environments"
+
+    def _environment_use_lock(self) -> str:
+        """Shell holding a shared lock on `environments/.gc.lock` until the command ends."""
+        envs = shlex.quote(self._environments_dir())
+        wait = max(1, min(30, int(self.config.ssh_timeout / 2)))
+        return f"mkdir -p {envs} && exec 9>>{envs}/{ENVIRONMENT_GC_LOCK} && flock -s -w {wait} 9"
+
+    @operation(logger, "Slurm environment_ids")
+    def environment_ids(self) -> list[str]:
+        """
+        The environment directories under `worker_workdir/environments`, by name
+        (64 hexadecimal characters; anything else there is left out). At most
+        [`backends.slurm.MAX_LISTED_ENVIRONMENTS`].
+
+        Raises:
+            `ValueError`: If `worker_workdir` is missing.
+            [`errors.InfrastructureError`]: If the listing fails.
+        """
+        envs = shlex.quote(self._environments_dir())
+        self._require_session(Operation.PREPARE)
+        output = self._ssh_bounded(
+            f"cd -P -- {envs} 2>/dev/null || exit 0; for d in *; do "
+            'case "$d" in *[!0-9a-f]*) continue ;; esac; '
+            '[ ${#d} -eq 64 ] && test -d "$d" && ! test -L "$d" && printf "%s\\n" "$d"; '
+            "done | head -n " + str(MAX_LISTED_ENVIRONMENTS),
+            65 * MAX_LISTED_ENVIRONMENTS + 1,
+        )
+        return [line for line in output.decode().split() if re.fullmatch(r"[0-9a-f]{64}", line)]
+
+    _GC_LINE = re.compile(
+        r"nest-gc (removed|unmarked|recent|absent) ([0-9a-f]{64})"
+        r"|nest-gc runtime ([0-9a-f]{64}) ([0-9a-f]{64})"
+        r"|nest-gc (noroot|mismatch|busy|noimage|done)"
+    )
+
+    @operation(logger, "Slurm collect_environments")
+    def collect_environments(
+        self, *, expired: list[str], idle: list[str], days: int
+    ) -> EnvironmentCollection:
+        """
+        Removes unused environments and stale runtimes on the login node, the
+        one write environment GC makes (#431 Phase 2). The caller decides from
+        the database which environments are `expired` (removable whole) and
+        `idle` (their stale runtimes removable); this only checks the login
+        node's own evidence and fails closed:
+
+        - Everything happens under an exclusive `flock` on
+          `environments/.gc.lock`, which every cache hit holds shared while it
+          renews the environment's use mark (`.last-used`; see
+          [`backends.slurm.SlurmBackend.stage_environment_bytes`]). An `expired`
+          environment is removed only when that mark is a regular file last
+          renewed more than `days` days ago; one without the mark (never used by
+          a Controller that renews it) or with a fresh one is kept.
+        - A runtime (`<environment>/runtimes/<runtime ID>`) of an `idle`
+          environment is removed only when its ID is none of the current image's
+          (one per architecture in `gpu_types.ARCHITECTURES`, named as the build
+          and worker scripts name them), the image itself was last replaced
+          more than `days` days ago, so no job of the old image can have started
+          since, and the environment's use mark is older than `days` days, as for
+          removing it whole. Without a readable image, or when the image changed
+          between hashing it and taking the lock, no runtime is removed.
+        - A directory is moved into `environments/.gc-trash/` under the lock, and
+          deleted after the lock is released, in the background.
+
+        Returns:
+            [`backends.slurm.EnvironmentCollection`]: What was removed and kept.
+
+        Raises:
+            `ValueError`: If an ID or `days` is invalid, or `worker_workdir` is missing.
+            [`errors.InfrastructureError`]: If the command fails, the directory
+                cannot be resolved or the lock is busy.
+        """
+        for env in (*expired, *idle):
+            if not re.fullmatch(r"[0-9a-f]{64}", env):
+                raise ValueError("Invalid environment ID")
+        if type(days) is not int or days < 1:
+            raise ValueError("days must be a positive integer")
+        if not set(expired) <= set(idle) or len(idle) > MAX_GC_CHUNK:
+            raise ValueError(f"At most {MAX_GC_CHUNK} idle environments, expired among them")
+        self._require_session(Operation.PREPARE)
+        environments = self._environments_dir()
+        envs = shlex.quote(environments)
+        image = shlex.quote(f"{environments.removesuffix('/environments')}/images/uv-python314.sif")
+        minutes = days * 1440
+        archs = " ".join(sorted(ARCHITECTURES))
+        wait = max(1, min(30, int(self.config.ssh_timeout / 2)))
+        lock, trash, mark = ENVIRONMENT_GC_LOCK, ENVIRONMENT_GC_TRASH, ENVIRONMENT_USE_MARK
+        command = (
+            f"cd -P -- {envs} 2>/dev/null || {{ echo 'nest-gc noroot'; exit 0; }}; "
+            f"{{ test -L {lock} || test -L {trash}; }} && {{ echo 'nest-gc mismatch'; exit 0; }}; "
+            "keep=; s=; "
+            f'if test -r {image} && [ -n "$(find {image} -maxdepth 0 ! -cmin -{minutes} -print)" ]; '
+            f"then s=$(stat -L -c '%d %i %s %Y %Z' {image}) && "
+            f"h=$(sha256sum < {image}) && h=${{h%% *}} && for a in {archs}; do "
+            """keep="$keep $(printf '%s:%s' "$h" "$a" | sha256sum | cut -d' ' -f1)"; """
+            "done || keep=; fi; "
+            f"exec 9>>{lock} || exit 1; flock -x -w {wait} 9 || {{ echo 'nest-gc busy'; exit 0; }}; "
+            # The image hashed is the one runtimes are judged by only if it was not
+            # replaced (or changed) before the lock was taken.
+            f"""[ -n "$s" ] && [ "$(stat -L -c '%d %i %s %Y %Z' {image} 2>/dev/null)" = "$s" ] """
+            "|| keep=; "
+            "[ -n \"$keep\" ] || echo 'nest-gc noimage'; "
+            f"mkdir -p {trash} && t=$(mktemp -d {trash}/XXXXXXXX) || exit 1; "
+            f"for id in {' '.join(expired)}; do "
+            '{ test -d "$id" && ! test -L "$id"; } || { echo "nest-gc absent $id"; continue; }; '
+            f'm="$id/{mark}"; '
+            '{ test -f "$m" && ! test -L "$m"; } || { echo "nest-gc unmarked $id"; continue; }; '
+            f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] '
+            '|| { echo "nest-gc recent $id"; continue; }; '
+            'mv -- "$id" "$t/$id" && echo "nest-gc removed $id"; '
+            "done; "
+            'if [ -n "$keep" ]; then '
+            f"for id in {' '.join(idle)}; do "
+            '{ test -d "$id/runtimes" && ! test -L "$id" && ! test -L "$id/runtimes"; } '
+            "|| continue; "
+            # Only in an environment no Controller staged a run for within the
+            # period, as for removing it whole.
+            f'm="$id/{mark}"; {{ test -f "$m" && ! test -L "$m"; }} || continue; '
+            f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] || continue; '
+            'for r in "$id"/runtimes/*; do rid=${r##*/}; '
+            'case "$rid" in *[!0-9a-f]*) continue ;; esac; [ ${#rid} -eq 64 ] || continue; '
+            'case " $keep " in *" $rid "*) continue ;; esac; '
+            '{ test -d "$r" && ! test -L "$r"; } || continue; '
+            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" && echo "nest-gc runtime $id $rid"; '
+            "done; done; fi; "
+            "exec 9>&-; "
+            # Deleting can take long on a parallel file system: it runs on after
+            # this command answers, and a leftover from an interrupted one is
+            # deleted by a later pass.
+            f"old=$(find {trash} -mindepth 1 -maxdepth 1 -type d -mmin +1440 -print); "
+            'nohup rm -rf -- "$t" $old </dev/null >/dev/null 2>&1 & '
+            "echo 'nest-gc done'"
+        )
+        output = self._ssh_bounded(command, 200 * (len(expired) + len(idle)) + 4096)
+        result = EnvironmentCollection()
+        for raw in output.decode(errors="replace").splitlines():
+            found = self._GC_LINE.fullmatch(raw.strip())
+            if found is None:
+                raise InfrastructureError(
+                    "The login node answered something other than a GC result"
+                )
+            if found.group(1) == "removed":
+                result.removed.append(found.group(2))
+            elif found.group(1) is not None:
+                result.kept[found.group(2)] = found.group(1)
+            elif found.group(3) is not None:
+                result.runtimes.append((found.group(3), found.group(4)))
+            elif found.group(5) == "noimage":
+                result.image_unreadable = True
+            elif found.group(5) == "done":
+                result.done = True
+            elif found.group(5) == "noroot":
+                return result
+            else:
+                raise InfrastructureError(f"Environment GC refused: {found.group(5)}")
+        if not result.done:
+            raise InfrastructureError("Environment GC did not finish")
+        return result
+
+    _INPUT_ANSWER = re.compile(
+        rb"nest-input (deleted|missing|noroot|noenter|mismatch [a-z-]{1,20})\n"
+    )
+
+    @operation(logger, "Slurm delete_input")
+    def delete_input(self, execution_id: str, attempt: int, *, job_id: int | None = None) -> str:
+        """
+        Deletes a final attempt's `input.pkl` (maintainer decision 6 on #431): only
+        a regular file of that name, in the attempt's own directory, whose
+        physical path must be exactly `<work_root>/<execution>/attempts/<n>` (no
+        symbolic link below `work_root`). Nothing else is removed.
+
+        Returns:
+            `str`: `deleted`, `missing` (no such file or directory), or
+                `mismatch <why>` when something else has the name or the path is
+                not the attempt's own; then nothing is removed.
+
+        Raises:
+            `ValueError`: If an argument is invalid or `work_root` is missing.
+            [`errors.InfrastructureError`]: If `work_root` cannot be resolved,
+                the command fails, or the login node answers something else.
+        """
+        root, relative = self.attempt_fence_path(execution_id, attempt)
+        self._require_session(Operation.PREPARE, job_id)
+        command = (
+            f"r=$(cd -P -- {shlex.quote(root)} 2>/dev/null && pwd -P) "
+            "|| { echo 'nest-input noroot'; exit 0; }; "
+            f'a="$r/{relative}"; '
+            # `missing` only when the deepest part of the path that exists can be
+            # entered: a directory that cannot be entered (or searched, so what is
+            # below it cannot be seen) is not known to be gone, and is retried.
+            'cd -P -- "$a" 2>/dev/null || { d="$a"; '
+            'while ! test -e "$d" && ! test -L "$d"; do d=${d%/*}; done; '
+            'if [ "$d" != "$a" ] && (cd -P -- "$d") 2>/dev/null; '
+            "then echo 'nest-input missing'; else echo 'nest-input noenter'; fi; exit 0; }; "
+            '[ "$(pwd -P)" = "$a" ] || { echo \'nest-input mismatch path\'; exit 0; }; '
+            "if test -L input.pkl; then echo 'nest-input mismatch link'; "
+            "elif test -f input.pkl; then rm -f -- input.pkl && echo 'nest-input deleted'; "
+            "elif test -e input.pkl; then echo 'nest-input mismatch not-a-file'; "
+            "else echo 'nest-input missing'; fi"
+        )
+        try:
+            output = self._ssh_bounded(command, 256)
+        except InfrastructureError as exc:
+            exc.job_id = job_id
+            raise
+        answer = self._INPUT_ANSWER.fullmatch(output)
+        if answer is None:
+            raise InfrastructureError(
+                "The login node answered something other than an input deletion", job_id=job_id
+            )
+        result = answer.group(1).decode()
+        if result == "noroot":
+            raise InfrastructureError(
+                "The work directory could not be resolved on the login node", job_id=job_id
+            )
+        if result == "noenter":
+            # It exists but cannot be entered now: not known to be gone, so retried.
+            raise InfrastructureError(
+                "The attempt directory could not be entered on the login node", job_id=job_id
+            )
+        return result
+
+    @operation(logger, "Slurm disk_usage")
+    def disk_usage(self) -> int:
+        """
+        How full the fullest of the Platform's work file systems is
+        (`worker_workdir` and `work_root`), in percent as `df -P` reports it.
+
+        Raises:
+            `ValueError`: If neither directory is configured, or the answer is malformed.
+            [`errors.InfrastructureError`]: If `df` fails.
+        """
+        paths = sorted(
+            {p for p in (self.config.worker_workdir, self.config.work_root) if p is not None}
+        )
+        if not paths:
+            raise ValueError("No work directory is configured")
+        self._require_session(Operation.PREPARE)
+        output = self._ssh_bounded(
+            f"df -P -k -- {' '.join(shlex.quote(p) for p in paths)} | tail -n +2 | "
+            "awk '{print $5}'",
+            1024,
+        )
+        used = [int(v[:-1]) for v in output.decode().split() if re.fullmatch(r"[0-9]{1,3}%", v)]
+        if len(used) != len(paths) or any(v > 100 for v in used):
+            raise ValueError("Malformed disk usage")
+        return max(used)
+
     def environment_ready(self, env_dir: str, *, architecture: str | None = None) -> bool:
         """
         Checks the readiness marker and Python path for the current runtime.
@@ -3915,6 +4782,7 @@ class SlurmBackend:
         account: str | None = None,
         partition: str | None = None,
         architecture: str | None = None,
+        log_in_attempt: tuple[str, int] | None = None,
     ) -> str:
         """
         Stages dependency files and reuses or builds their runtime environment.
@@ -3941,6 +4809,9 @@ class SlurmBackend:
                 nodes the build and the worker run on, whose runtime is checked
                 (see [`backends.slurm.SlurmBackend.runtime_id`]). Unset uses the
                 login node's.
+            log_in_attempt (`tuple[str, int]`, *optional*): Passed to
+                [`backends.slurm.SlurmBackend.build_environment`]: the attempt whose
+                own directory gets the build's log.
 
         Returns:
             `str`: Remote environment directory after its runtime is ready.
@@ -3967,7 +4838,12 @@ class SlurmBackend:
         if progress is not None:
             progress.submitting(Path(env_dir).name)
         job_id = self.build_environment(
-            env_dir, gpu=gpu, cpu=cpu, account=account, partition=partition
+            env_dir,
+            gpu=gpu,
+            cpu=cpu,
+            account=account,
+            partition=partition,
+            log_in_attempt=log_in_attempt,
         )
         if progress is not None:
             progress.submitted(job_id)
@@ -3985,8 +4861,9 @@ class SlurmBackend:
         except SlurmJobError as exc:
             # Slurm reported a final failure state; any other error leaves the
             # build's outcome unknown, so nothing more is reported.
-            exc.log_tail = self.build_log_tail(job_id, account=account)
-            exc.log_tail = self._suggest_exclude(job_id, exc.log_tail)
+            exc.log_tail = self.build_log_tail(job_id, account=account, in_attempt=log_in_attempt)
+            self._attribute_build_failure(exc, job_id)
+            self._attribute_offline_build(exc, job_id)
             if progress is not None:
                 progress.failed(str(exc), exc.log_tail)
             raise

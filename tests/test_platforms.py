@@ -83,7 +83,7 @@ def cli(user_id: uuid.UUID, *scopes: str) -> Principal:
 
 
 def platform(slug: str = "nano4", **fields) -> Platform:
-    values = {
+    values: dict[str, Any] = {
         "id": uuid.uuid4(),
         "slug": slug,
         "display_name": slug,
@@ -360,6 +360,27 @@ class UpgradePathTests(PostgresTestCase):
         self.assertEqual((platform.id, platform.operator_name), (mirrored["nano4"], "nchc"))
 
 
+class ComputeNetworkUpgradeTests(PostgresTestCase):
+    def test_existing_platforms_are_full_after_0043(self):
+        """#435: no existing Platform changes when the column is added."""
+        url = self.database()
+        migrations = load_migrations()
+        labels = [m.label for m in migrations]
+        at = labels.index("0043_platform_compute_network")
+        with connect(url) as conn:
+            upgrade(conn, migrations[:at])
+            conn.execute("SELECT set_config('nest.audit_operator', 'psql-ops', false)")
+            conn.execute("INSERT INTO hpc_platforms (slug, display_name) VALUES ('old', 'Old')")
+            self.assertEqual(
+                [m.label for m in upgrade(conn, migrations[: at + 1])],
+                ["0043_platform_compute_network"],
+            )
+            row = conn.execute(
+                "SELECT compute_network FROM hpc_platforms WHERE slug = 'old'"
+            ).fetchone()
+        self.assertEqual(row, ("full",))
+
+
 class RegistryTests(_Base):
     def test_same_operator_platforms_are_independent(self):
         nano4, f1 = self.nchc()
@@ -518,6 +539,33 @@ class EnvironmentSyncTests(_Base):
         self.assertEqual(self.get(first["nano4"]).status, "disabled")
         self.assertEqual(self.store.sync_environment(self.profiles("ln01")), first)
         self.assertTrue(self.get("nano4").active)
+
+    def test_compute_network_follows_the_environment_and_defaults_to_full(self):
+        """#435: recorded with the Platform at every start, audited, `full` when unset."""
+        profile = self.profiles("ln01")["nano4"]
+        self.store.sync_environment({"nano4": profile})
+        self.assertEqual(self.get("nano4").compute_network, "full")
+        offline = ProviderProfile(
+            "nano4", "A", profile.login_nodes, account="acct", compute_network="none"
+        )
+        self.store.sync_environment({"nano4": offline})
+        self.assertEqual(self.get("nano4").compute_network, "none")
+        self.assertTrue(self.audit("platform.changed"))
+        # An unchanged restart records nothing new; unsetting it returns to full.
+        count = len(self.audit("platform.changed"))
+        self.store.sync_environment({"nano4": offline})
+        self.assertEqual(len(self.audit("platform.changed")), count)
+        self.store.sync_environment({"nano4": profile})
+        self.assertEqual(self.get("nano4").compute_network, "full")
+
+    def test_operator_platforms_are_full(self):
+        created = self.store.create_platform("lab", "Lab", **OPS)
+        self.assertEqual(created.compute_network, "full")
+        self.conn.execute("SELECT set_config('nest.audit_operator', 'psql-ops', false)")
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.conn.execute(
+                "UPDATE hpc_platforms SET compute_network = 'some' WHERE slug = 'lab'"
+            )
 
     def test_env_platforms_are_not_changed_by_hand(self):
         mirrored = self.store.sync_environment(self.profiles("ln01"))
@@ -811,6 +859,9 @@ class PlatformsAPITests(_Base):
         )
         status, _ = self.call(f"/api/platforms/{self.nano4.id}?project_id={self.lab}", alice)
         self.assertEqual(status, 200)
+        # #435: what the Console and the SDK see; an existing Platform stays full.
+        self.assertEqual(body["platforms"][0]["compute_network"], "full")
+        self.assertEqual(one["compute_network"], "full")
 
     def test_unauthorized_discovery_over_http(self):
         carol = self.token(self.carol)

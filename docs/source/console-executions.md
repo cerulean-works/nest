@@ -14,11 +14,22 @@ Open a Project in the Console and choose **Executions** in the sidebar
 One rule applies to another member's run, the same in the Console, the CLI and
 the API. The server decides on every route, using the Controller's own checks:
 
-| | Owner | Admin | Member | Viewer |
-| --- | --- | --- | --- | --- |
-| List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name | every run | every run | every run | every run |
-| Read a run's **Output** (stdout and stderr), result and error text (`artifact.read_sensitive`) | every run | every run | own runs | no |
-| Cancel a run (`run.cancel`) | own runs | own runs | own runs | no |
+| | Owner | Admin | Member | Viewer | Refused with (a member) |
+| --- | --- | --- | --- | --- | --- |
+| List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name | every run | every run | every run | every run | never refused |
+| Read a run's **Output** (stdout and stderr), result and error text (`artifact.read_sensitive`) | every run | every run | own runs | no | `403`, `role` |
+| Read the **Worker log** and **Environment build log** (active Platform administrators only) | every run | every run | every run | every run | `403`, `platform_admin_required`; `role` for a run before worker protocol 7 |
+| Cancel a run (`run.cancel`) | own runs | own runs | own runs | no | `403`, `role` or `not_own_run` |
+
+Without a role in the Project, every row is refused with `404 not_found`,
+Platform administrators included.
+
+A refusal never says whether a run exists to someone outside its Project: they
+get `404 not_found`, exactly as for a run that doesn't exist. A member who may
+open the run but lacks a permission gets `403 forbidden` with a `reason` naming
+what is missing: `role` when their Project role doesn't allow it (the Output,
+cancelling), `platform_admin_required` when only an active Platform
+administrator may (the Worker log and the Environment build log).
 
 - Every role with `run.read` sees every run of the Project, as `nest execution
   status`, `ListExecutions` and `GetExecution` show it. **Only mine** narrows the
@@ -32,10 +43,33 @@ the API. The server decides on every route, using the Controller's own checks:
   reason and last log lines. Everyone else sees the state, the error kind, the
   exit code and the times, without that text.
 - Admins can read other members' output, but they can't cancel their runs.
-- The **Worker log** and **Environment build log** are for Platform
-  administrators who may also read the run's output, whatever their Project role.
+- The **Worker log** and **Environment build log** are for active Platform
+  administrators with any role in the run's Project, Owner to Viewer, whether
+  or not they may read the run's Output. A Platform administrator who is a
+  Member sees both tabs on another member's run, and the Output still says it is
+  visible to the submitter and Project admins. Everyone else is refused with
+  `403 forbidden` (`platform_admin_required`).
+- The Worker log never gives away the Output. From worker protocol 7, a
+  function that raises, calls `sys.exit("...")` or raises any other
+  `BaseException` leaves only the exception's type in the worker log (`User
+  function failed ... error_type=...`); the message and traceback go to the
+  Output and the result. A run of an earlier worker may hold its output or
+  error text in the worker log (before protocol 5 all its output; protocols 5
+  and 6, including `v0.1.0b1`, a raised exception's message and traceback), so
+  its Worker log also needs permission to read the Output (`403 forbidden`,
+  `role`). The page says why the tab is missing, and the Environment build log
+  stays offered.
 - Someone who isn't a member of the Project gets "not available" for its runs,
-  exactly as for a run that doesn't exist.
+  exactly as for a run that doesn't exist (`404`). That includes a Platform
+  administrator: being one carries no Project permission, so Platform
+  administrators read the Worker log and Environment build log only in Projects
+  where they hold a role. To read them in a Project you aren't in, join it with
+  [support access](platform-admin#join-a-project-as-support) (#335): it is
+  audited, time-limited, and the Project's Owner and Admins are notified. Any
+  support role, `viewer` included, then opens both tabs.
+- The run page never hides these tabs silently: when you may open the run but
+  not these logs, it says what is missing (the Platform administrator role, or
+  a session allowed to read sensitive logs).
 
 The page lists only the runs whose latest attempt is on the Controller's own HPC
 Platform. A run in another Project returns "not available", in the same way as a
@@ -66,7 +100,8 @@ On narrow screens the table drops columns as the width shrinks, until only
   To ask Slurm for the current state, open the run.
 - **Duration** runs from the time Nest accepted the run to the end, so it
   includes time in the queue. The list doesn't use Slurm's start time; the run page shows the **Queue wait**.
-- Filter by state, by the time Nest accepted the run, and by **Only mine**. The
+- Filter by state, by the time Nest accepted the run, and by **Only mine**, a toggle button that
+  shows a check while it's on. The
   list shows 50 runs at a time, newest first; **Show more** loads the next 50.
 - The function's name and the Python version are what the SDK sent with the
   call (`__module__`, `__qualname__` and the interpreter's major.minor). The
@@ -144,8 +179,8 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   gives up to the last 1 MiB as a text file, and `nest execution logs <ID>`
   reads all of it.
 - **Worker log**: a second tab with the worker job's whole Slurm output file,
-  shown only to Platform administrators who may also read the run's output.
-  Anyone else doesn't get the tab, and the route answers `403`
+  shown only to Platform administrators with any role in the Project. Anyone
+  else doesn't get the tab, and the route answers `403`
   (`platform_admin_required`). A run from before worker protocol 5, which keeps the function's output
   apart (a run of protocol 4 or earlier), has its output only here; its **Output** says so.
   Keeping the two apart is for readability, not isolation: in Mode A the job
@@ -177,7 +212,7 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   exactly as the worker log. Everyone who may open the run sees the build's
   state; whoever may read its output also sees the failure reason and the
   sanitized last lines above, never the whole log. The tab is offered to an active platform
-  administrator who may also open the run; the server checks the role again
+  administrator with any role in the Project; the server checks the role again
   on every read.
 - While a run is live, the page reads its state and log again every 10 seconds.
   Use **Refresh** to read them sooner. Logs aren't streamed live.
@@ -187,9 +222,15 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   Nest never treats a cancellation request as proof that Slurm cancelled the run.
 
 Every log read from the Console is recorded in the security audit log as
-`run.read` with `read: output`, `read: worker_log` or `read: build_log` and
-`via: console` before anything is read. A refused worker log or build log read
-is recorded as a denied `artifact.read_sensitive` (`platform_admin_required`).
+`run.read` with `read: output`, `read: worker_log` or `read: build_log`,
+`via: console` and `source: cluster` before anything is read. With a
+[run archive](#for-operators-run-archive), a read of a missing cluster file
+that falls back is recorded again, with `source: archive` or `source:
+excerpt`, before the archive is read. A worker log or build log read also
+records `platform_admin_only: true` when only the Platform administrator role
+allowed it, because the reader's Project role doesn't open the run's Output. A
+refused worker log or build log read is recorded as a denied
+`artifact.read_sensitive` (`platform_admin_required`).
 Every cancellation is recorded as `run.cancel`.
 
 When no log can be shown, the page says why:
@@ -202,7 +243,7 @@ When no log can be shown, the page says why:
 | The Slurm job left no log file | The run ended and its output file doesn't exist: the job never wrote one (for example, cancelled while queued), or it was removed since (see below) |
 | The HPC login node couldn't be reached | The Controller couldn't read it now; nothing is guessed. Try again |
 | A batch job writes its output wherever its own script says | Batch jobs have no worker log |
-| This run started before Nest kept a function's output apart | Its worker is protocol 4 or earlier, before protocol 5: the output is only in the worker log, which only Platform administrators see |
+| This run started before Nest kept a function's output apart | Its worker is protocol 4 or earlier, before protocol 5: the output is only in the worker log, which only Platform administrators who may also read the Output see |
 
 ## For operators: Slurm accounting
 
@@ -276,19 +317,282 @@ Console and `GetExecution` never include it.
 Nest keeps no copy of a log. The Console reads the function's output where the
 worker wrote it, `<NEST_SLURM_WORKDIR>/jobs/<execution ID>/attempts/<attempt>/user.out`
 (per rank `ranks/<rank>/user.out`), and the worker log where the worker script
-wrote it, `<NEST_SLURM_WORKDIR>/worker-<job ID>.out`, through the Controller's
-own SSH channel. It uses one bounded `wc`/`tail` per
+wrote it, through the Controller's own SSH channel. A run submitted by this
+release writes its worker log into its attempt's own directory,
+`<NEST_SLURM_WORKDIR>/jobs/<execution ID>/attempts/<attempt>/worker-<job ID>.out`,
+and its environment build log beside it as `env-<job ID>.out`. A run submitted
+before migration 0047 keeps them at `<NEST_SLURM_WORKDIR>/worker-<job ID>.out`
+and `env-<job ID>.out`, where the worker script names them by Slurm job ID
+alone. It uses one bounded `wc`/`tail` per
 read, with the transport's timeout. Both paths come from the recorded execution,
 attempt and Slurm job IDs; nothing in the request names them.
 
-Nest never deletes these files. `NEST_RETENTION_DAYS` is still reserved and has
-no effect (see [Configuration](configuration)). A log therefore stays readable
+Nest deletes these files only with the run archive's verified sweep turned on
+(`NEST_ARCHIVE_SWEEP`, off by default; see [run archive](#for-operators-run-archive)),
+`NEST_RETENTION_DAYS` after the run ended and was archived. Otherwise a log stays readable
 until something else removes it: an operator's cleanup, or the HPC site's purge
 policy for the work directory's file system. After that, the run's page shows
 "The Slurm job left no log file" and keeps every other recorded detail of the run.
 The registry records stay until the operator removes them. To keep logs for a
-fixed time, run your own cleanup of `worker-*.out` files older than that time.
-Environment build logs (`env-*.out`) follow the same rules.
+fixed time, run your own cleanup of `worker-*.out` files older than that time,
+in the work directory and in each attempt's directory. Environment build logs
+(`env-*.out`) follow the same rules. A Controller with
+a [run archive](#for-operators-run-archive) still shows the log once the file
+is gone.
+
+## For operators: run archive
+
+> [!NOTE]
+> On a deployment, use `NEST_ARCHIVE_BACKEND=s3`. The `local` backend is for
+> development and tests only: the Controller refuses to start with it unless
+> `NEST_ARCHIVE_ALLOW_UNSAFE=1`. Enabling the archive on a deployment is an
+> operator decision; the bucket, its credentials and the sweep's retention are
+> deployment settings. Runs submitted before migration 0047 have their worker
+> and build logs refused (see below).
+
+Off by default. With `NEST_ARCHIVE_BACKEND` set (see
+[Configuration](configuration#controller)), the Controller keeps a copy of each
+finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
+
+- **What.** For every attempt that ended `succeeded`, `failed` or `cancelled`
+  with a Slurm job, on this Controller's Platform, run as the Controller's own
+  identity: the function's output (`user.out`, every rank of a distributed
+  call), the worker log, the environment build log, the result (`output.pkl`)
+  and the source archive (`source.tar.gz`). Never `input.pkl`, which may hold
+  user data. A batch job (`SubmitJob`) is not archived.
+- **How.** A background archiver reads each file through the same SSH channel
+  and bounded reads as the Console, a batch every `NEST_ARCHIVE_INTERVAL`
+  seconds, newest runs first (enabling it also archives earlier finished runs,
+  a batch at a time). Each object is written, then verified against the store
+  by size and sha256 before it is recorded. A log stream is stored as segments
+  of at most 4 MiB, each checked against its sha256 on every read, with a
+  verified manifest listing them. A stream longer than 256 MiB keeps its first
+  and last 128 MiB, and the manifest records the gap. A result or source
+  archive larger than that stays only on the cluster. A file is archived only
+  once it has been unmodified for a few seconds and stays the same file while
+  it is read: the login node identifies it by device, inode and its
+  modification and change times to the nanosecond, at every window and once
+  more after the last, so a file rewritten in place, even at the same size, is
+  refused rather than archived as a mix, and so is one it cannot identify. Each
+  file comes from the attempt's own directory, which only that attempt's
+  `sbatch --output` names, so a Slurm job ID handed out again can never make
+  the archive keep another run's log. A worker or build log the Controller did
+  not record writing there (a run submitted before migration 0047) is not
+  archived: nothing of it is kept, the run is logged as `archive_refused`, a
+  read of that log from the archive answers `archive_unavailable`, and the run
+  itself is unchanged. Two Controllers never archive the same run at once:
+  each claim is fenced, and a Controller whose claim ran out writes nothing
+  more, whether or not another has claimed the run since. A failed run is retried with backoff; after 10 tries it
+  is logged as `archive_failed`.
+- **Excerpts.** The database also keeps up to 64 KiB of each log stream (the
+  whole file, or its first and last 32 KiB, cut to whole lines), with every
+  secret the Controller registered masked when written and again when shown.
+- **Reads.** The cluster file is always read first. Only when it is missing
+  does a read fall back to the archived copy, then to the excerpt, for the
+  Console's log views, `GetExecutionLog` (`source` in the answer) and
+  `GetExecutionResult`. An excerpt read gives its head, then its tail, and
+  `next_offset` skips what it leaves out, so a follower stops at the end. A
+  result read from the archive is authorized again and recorded (`run.read`,
+  `read: result`, `source: archive`) first. The same access rules apply whatever the source: the
+  output stays with its submitter and the Project's Owners and Admins, the
+  worker and build logs with Platform administrators who have a Project role.
+  An archive that cannot be read now is `503 archive_unavailable`
+  (`UNAVAILABLE` over gRPC); nothing else is guessed.
+- **Retention.** Nothing in the archive expires. Cluster copies are deleted
+  only by the verified sweep, below.
+- **Sweep.** Off unless `NEST_ARCHIVE_SWEEP=true`, which also needs
+  `NEST_RETENTION_DAYS` (no default). After each archive batch, the archiver
+  takes runs archived successfully at least that many days after they ended
+  and were archived, oldest first, and for each deletes its cluster copy of
+  every file the archive holds whole: each log stream archived `complete`
+  (never a truncated or missing one) and the result, only in the attempt's own
+  directory. Before each file it reads every archived byte back from the store
+  and checks each object's and the whole file's size and sha256 against the
+  index; then the login node hashes the cluster file and deletes it only if it
+  is still a regular file, reached without a symbolic link, of exactly that
+  size and sha256, unchanged while hashed. The login node never deletes by a
+  path it has not just checked: it works inside the file's directory (reached
+  without a symbolic link, and pinned as its working directory), moves the
+  file into a new private directory beside it,
+  `.nest-sweep-<name>.<random>/f`, opens it once and checks it through that
+  descriptor, and destroys the bytes through the same descriptor, so a file
+  put under any of its names after the check is never what is destroyed. A
+  file with another hard link anywhere is kept (`mismatch linked`), since
+  destroying it would empty that link too, and so is a read-only one. A
+  file that does not match is linked back to its name (or, if something took
+  that name meanwhile, left in its `.nest-sweep-` directory for an operator).
+  An interrupted sweep is finished or restored by the next one; a file whose
+  destruction had begun is never restored. Each run is
+  claimed by one Controller at a time (renewed before every deletion and
+  checked when the outcome is recorded), and every claim has a newer
+  generation: before deleting anything the sweep records it in the attempt
+  directory's `.nest-sweep.fence`, under `flock` on `.nest-sweep.lock` beside
+  it, and the login node refuses every later step of an older generation. So a
+  Controller that paused past its claim deletes nothing once another has taken
+  the run over, and replicas never sweep the same run. The sweep needs
+  `flock` (util-linux) on the login node, with locks on the work directory's
+  file system that exclude across login nodes (not Lustre's `localflock`).
+  An unreadable fence is retried, never settled as a refusal. The fence, lock
+  and quarantine guard against Nest's own Controllers acting late; they do not
+  defend against processes running as the HPC identity, which in Mode A can
+  already change or delete any run file.
+  replicas never sweep the same run. A mismatch anywhere keeps every
+  remaining file of that run for good (`sweep_refused` in the log); an error
+  reaching the store, the database or the login node deletes nothing more and
+  tries again later. The source archive and `input.pkl` are never swept, and
+  neither is a run submitted by a worker older than the per-attempt directory
+  layout. Each run's outcome is recorded on its archive row and audited as
+  `artifact.swept` (`succeeded`, or `failed` with `copy_mismatch`); `swept_bytes`
+  counts the bytes the recording sweep deleted. Once a run is swept, the archive
+  holds its only copy: protect the bucket with versioning or Object Lock and no
+  lifecycle expiration.
+- **The sweep is not yet safe to enable.** A Controller with
+  `NEST_ARCHIVE_SWEEP=true` refuses to start unless
+  `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` is set too, whatever the backend
+  (the backend's `NEST_ARCHIVE_ALLOW_UNSAFE` does not cover it). Set it only on
+  a development or test deployment until these enablement gates are resolved:
+  - *Concurrent append:* a process still writing to the file after its last
+    hash and before its bytes are destroyed loses what it wrote, which the
+    archive does not hold.
+  - *Name windows:* between the final check of the quarantined name and its
+    removal, and between the size check of an empty marked quarantine and its
+    removal in recovery, a file put under that name is removed unverified.
+  - *Late hard links:* a hard link made after the link-count check is emptied
+    with the checked file.
+  - *Fence and lock hardening:* `.nest-sweep.lock` and `.nest-sweep.fence`
+    live in the attempt's own, mutable directory.
+  - *flock site validation:* the work directory's file system must make
+    `flock` exclude across login nodes (Phase 0 site check).
+  - *Same-UID tampering* (the name windows and fence above, by a process
+    running as the HPC identity) is outside the trusted Mode A model and
+    becomes a blocking (P2) gate before any layout where the sweep runs as
+    a different UID from the jobs (Phase 7 per-user agents).
+- **Backend.** `s3` writes to an S3-compatible bucket (see
+  [Configuration](configuration#controller)). Each object is checked against
+  its size and sha256 before it is sent, sent with its sha256 checksum and
+  `If-None-Match: *` (so it never replaces an object already there), and then
+  verified by reading it back and hashing it, and against the store's own
+  checksum when the store reports one. The service must support conditional
+  writes (`If-None-Match`); one that refuses them fails the archive, which
+  then retries and reports `archive_failed`. Errors name the S3 error code
+  only. `local` writes into `NEST_ARCHIVE_LOCAL_DIR` and is for development
+  and tests only: it is not a durable deployment archive.
+
+Migration `0045_run_archive` adds four tables (`run_archive_jobs`,
+`run_log_excerpts`, `run_artifacts`, `run_log_streams`), empty while the archive
+is off. Migration `0047_attempt_log_paths` records, per attempt, whether its
+worker and build logs are in its own directory. Migration
+`0048_run_archive_sweep` adds the sweep's outcome to `run_archive_jobs`. To stop
+sweeping, unset `NEST_ARCHIVE_SWEEP` and restart. To stop archiving, set `NEST_ARCHIVE_BACKEND=none` and restart: reads go
+to the cluster only again. See [0045: Run archive](database#0045-run-archive)
+for upgrade and rollback.
+
+## For operators: scratch maintenance
+
+Off by default. Three tasks keep a Platform's cluster storage in check (#431
+Phase 2). Each needs the Execution Registry and runs on one background loop per
+Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
+[Configuration](configuration#controller).
+
+> **Not yet safe to enable on a deployment.** Input deletion and environment
+> GC delete cluster files, and their enablement gate is open: Slurm can rerun a
+> job after the Execution Registry has recorded it final. `scontrol requeue`
+> reruns even a `COMPLETED` batch job, and a node failure or preemption can
+> requeue a job (`JobRequeue`) after its attempt was settled. Nest submits jobs
+> requeueable today, so no recorded state proves that a job will not run again
+> in the same attempt directory and read `input.pkl` or its environment. Until
+> jobs are submitted with requeue disabled and that is recorded per attempt (a
+> follow-up on #431), the Controller refuses to start with
+> `NEST_INPUT_DELETE_AT_TERMINAL=true` or `NEST_ENV_GC_DAYS` set unless
+> `NEST_MAINTENANCE_ALLOW_UNSAFE=true` is set too. The archive and sweep
+> overrides do not cover it. Set it only on a development or test deployment.
+> The disk check deletes nothing and needs no override.
+
+- **input.pkl at terminal** (`NEST_INPUT_DELETE_AT_TERMINAL=true`). A run's
+  `input.pkl` holds the function and its arguments, which may be user data; it
+  is never archived. With this on, each attempt that ended `succeeded`,
+  `failed` or `cancelled` on this Controller's Platform, run as the
+  Controller's own identity in its own attempt directory, has its `input.pkl`
+  deleted, newest first. Only that one name is removed, and only when it is a
+  regular file in the attempt's own directory, reached without a symbolic link;
+  a link, a directory or a directory reached through a link is kept and
+  recorded `refused`, for good. No other file is touched, so the result, logs
+  and source archive stay where the run left them. A live attempt is never
+  touched: a retry of a failed run is a new attempt with its own directory and
+  its own `input.pkl`. Slurm itself can requeue a job after a node failure or
+  preemption and rerun it in the same attempt directory, so an attempt with a
+  Slurm job waits until Slurm accounting has settled that job (`recorded`) in
+  one of `COMPLETED`, `FAILED`, `CANCELLED`, `TIMEOUT`, `OUT_OF_MEMORY` or
+  `DEADLINE`. Any other state, including `PREEMPTED` and `NODE_FAIL` (which
+  Slurm also logs for a run it requeues) and any state not on that list, is
+  not due, and neither is an attempt whose accounting is `unavailable`. This
+  narrows the requeue window but does not close it (see the note above). With the run archive on, an attempt also waits until its archive is
+  no longer pending. An attempt directory that exists but cannot be entered is
+  retried, never recorded `missing`, and a failed try waits 10 minutes,
+  doubling up to a day, before it is tried again, so it never holds the
+  others back. Each attempt's outcome (`deleted`, `missing`
+  or `refused`) is recorded once in `attempt_input_deletions`; a try the login
+  node does not answer is retried on the next pass. Per maintainer decision 6
+  on #431 this is recommended on once validated on a deployment; turning it on
+  is an operator decision, since it deletes data on upgrade for every earlier
+  run, a batch at a time.
+- **Environment GC** (`NEST_ENV_GC_DAYS=<days>`, at least 1). At most once a
+  day, the Controller lists `environments/` under the work directory and asks
+  its database which of them it may consider. An environment is removed whole
+  only when every one of these holds:
+  1. an attempt on this Platform ran an execution that asked for it (an
+     environment this database does not know is never removed);
+  2. no `pending` or `active` execution on any Platform asks for it;
+  3. no execution has asked for it in the last `NEST_ENV_GC_DAYS` days;
+  4. on the login node, its use mark `.last-used` is a regular file last
+     renewed more than `NEST_ENV_GC_DAYS` days ago. Every cache hit renews the
+     mark under a shared `flock` on `environments/.gc.lock`, which GC holds
+     exclusively while it checks and moves, so a submission that has just found
+     the environment ready always wins. An environment with no mark (never used
+     by a Controller of this release) is kept.
+
+  For an environment that meets 1 and 2, its stale runtimes
+  (`runtimes/<runtime ID>` that the current image names for no architecture)
+  are removed too, but only when the environment's use mark is as old as for
+  removing it whole (4 above; a run staged since the database was read renews
+  it), and only once the image itself was last replaced more than
+  `NEST_ENV_GC_DAYS` days ago, so no job of the older image can have started
+  since. Without a readable image, or when the image changed between hashing
+  it and taking the lock, no runtime is removed. What GC removes is
+  first moved into `environments/.gc-trash/` under the lock and deleted after
+  it, in the background. A removed environment costs a rebuild the next time a
+  run asks for it. Removals are audited as `environment.collected` (counts
+  only). GC is age-only: the per-Platform size cap and LRU eviction in the
+  [design](nest-agent-design) are not implemented. One pass considers at most
+  2,000 idle environments, 400 per login-node command, and the next pass goes
+  on after the last one, so environments that are kept every time never hold
+  others back. With GC on, every cache hit renews the use mark, so the
+  Controller's identity needs write access to `environments/` and each
+  environment's directory (`.gc.lock`, `.last-used`); with GC off, a cache hit
+  only reads, as before. GC needs `flock` with locks that exclude across login nodes, as the
+  sweep does. **Do not enable it on a work directory that another deployment
+  also serves** (a Controller older than this release, or one with GC off,
+  does not renew the use mark, and one with its own database has runs this
+  database does not see), so an environment only it uses can look unused here.
+- **Disk check** (`NEST_DISK_CHECK=true`). Each pass runs `df -P` on the work
+  directory and the jobs directory and records the fullest one as `ok`, `high`
+  (at least `NEST_DISK_HIGH_PERCENT`, 85) or `critical` (at least
+  `NEST_DISK_CRITICAL_PERCENT`, 95), or `unknown` when the login node did not
+  answer. `high` and `critical` are also logged as `disk_high` and
+  `disk_critical` warnings. Only the level and percentage are kept: no path,
+  host or file system name.
+
+**Reporting.** Each outcome of these tasks, of the run archive and of the
+sweep is a bounded `nest.signal` line, counted by `scripts/nest-monitor.py
+controller` (see [Monitoring](monitoring#storage-signals)): archive
+`archived`, `retry`, `failed` or `refused`; sweep `swept`, `refused` or
+`retry`; input.pkl `deleted`, `missing`, `refused` or `retry`; environment GC
+`removed`, `runtime_removed` or `failed`; disk `ok`, `high`, `critical` or
+`unknown`. Platform administrators read the same picture as counts from
+`GET /api/admin/platforms/<platform>/storage` (see
+[Privileged API](privileged-api)). Migration `0049_scratch_maintenance` adds
+`attempt_input_deletions` and `platform_disk_reports`, empty while the tasks
+are off. To stop a task, unset its setting and restart.
 
 The routes behind the page are `GET /api/projects/<id>/executions` (with
 `state`, `created_after`, `created_before`, `mine`, `limit` and `page_token`),

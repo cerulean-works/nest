@@ -4,7 +4,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /usr/local/bin/uv
 WORKDIR /opt/nest
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src/ ./src/
-RUN uv sync --locked --no-dev --no-editable --compile-bytecode
+RUN uv sync --locked --no-dev --extra s3 --no-editable --compile-bytecode
 
 # The worker bundle the Controller delivers to its Platforms: the batch scripts and
 # this version of `nest` with its locked runtime dependencies, installed for the
@@ -19,11 +19,21 @@ RUN NEST_WORKER_MACHINE="$NEST_WORKER_MACHINE" PYTHON=/opt/nest/.venv/bin/python
 # The commit this image is built from, for the Console's install command
 # (NEST_BUILD_REVISION): the build argument when given, else read from the build
 # context's `.git` metadata, else empty (the Console then offers `@main` and says
-# so). See docker/build-revision.sh and docs/source/deploy.md.
+# so). When that commit is exactly a `v*` release tag, the tag is recorded too
+# (NEST_BUILD_TAG argument, else the context's tag refs), as the Console's default
+# install ref; an untagged build records nothing. The build channel (NEST_BUILD_CHANNEL,
+# `main` or `release`) is recorded too: on `release` the Console derives the ref from
+# the package version (#424). See docker/build-tag.sh.
+# See docker/build-revision.sh and docs/source/deploy.md.
 FROM python:3.14-slim-bookworm AS build-revision
 ARG NEST_BUILD_REVISION=""
+ARG NEST_BUILD_TAG=""
+ARG NEST_BUILD_CHANNEL="main"
 RUN --mount=type=bind,target=/context \
-    sh /context/docker/build-revision.sh "$NEST_BUILD_REVISION" /context > /revision
+    sh /context/docker/build-revision.sh "$NEST_BUILD_REVISION" /context > /revision \
+    && sh /context/docker/build-tag.sh "$(cat /revision)" "$NEST_BUILD_TAG" /context > /release-tag
+# Anything but `release` is `main`.
+RUN if [ "$NEST_BUILD_CHANNEL" = release ]; then echo release; else echo main; fi > /channel
 
 # HPC runtime image, converted to `images/uv-python314.sif` on the cluster. It runs
 # `uv sync` for user environments and `uv run` for the deployed Nest runtime, so it
@@ -64,6 +74,8 @@ WORKDIR /opt/nest
 COPY --from=builder /opt/nest/.venv/ /opt/nest/.venv/
 COPY --from=worker-bundle /opt/nest-worker-bundle/ /opt/nest/worker-bundle/
 COPY --from=build-revision /revision /opt/nest/REVISION
+COPY --from=build-revision /release-tag /opt/nest/RELEASE_TAG
+COPY --from=build-revision /channel /opt/nest/CHANNEL
 COPY --chmod=755 docker/controller-entrypoint.sh /usr/local/bin/nest-controller-entrypoint
 
 ENV PATH="/opt/nest/.venv/bin:$PATH" \

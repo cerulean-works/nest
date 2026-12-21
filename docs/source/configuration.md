@@ -266,6 +266,28 @@ on a trusted private network such as an authorized Tailnet.
 | `NEST_ACCOUNTING_DEADLINE` | `86400` | Seconds after a job ends that a missing or not yet final accounting record is retried before it is stored as `unavailable`. Nothing is assumed in its place. |
 | `NEST_SUBMISSION_RECONCILE` | `true` | Record the Slurm job of an attempt whose `sbatch` outcome was lost (`submission_unknown`) when exactly one job in Slurm accounting carries its Nest identifier. Read-only on the cluster; no match leaves the attempt `unknown` for an operator. `false` turns it off. See [Reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt). Needs the Execution Registry. |
 | `NEST_ADMISSION_ABANDON_AFTER` | `86400` | Seconds a `pending` execution with no attempt (its admission was refused, or stopped before recording an attempt) stays unchanged before the recovery sweep settles it `failed` with `error_kind` `admission_abandoned`, audited as `execution.settled`. 3600 (1 hour) to 2592000 (30 days). Never touches an execution with an attempt, and deletes nothing. See [Executions with no attempt](execution-registry#executions-with-no-attempt). Needs the Execution Registry. |
+| `NEST_ARCHIVE_BACKEND` | `none` | The run archive (#392): `none` keeps no copy, and every log is read from the cluster as before. `s3` archives each finished run's logs, result and source archive into an S3-compatible bucket (`NEST_ARCHIVE_S3_*`); it needs the `s3` extra (`cerulean-nest[s3]`, included in the Controller image). `local` archives each finished run's logs, result and source archive into `NEST_ARCHIVE_LOCAL_DIR`, keeps a log excerpt of at most 64 KiB per stream in the database, and reads from them when the cluster file is missing. `local` is for development and tests only, not a durable deployment archive. Needs the Execution Registry. See [Run archive](console-executions#for-operators-run-archive). |
+| `NEST_ARCHIVE_LOCAL_DIR` | Unset | The `local` backend's directory: an existing absolute path the Controller may write. Only with `NEST_ARCHIVE_BACKEND=local`. It holds the function's output and results, so keep it as private as the database. |
+| `NEST_ARCHIVE_INTERVAL` | `60` | Seconds between the run archiver's batches. |
+| `NEST_ARCHIVE_BATCH` | `20` | Most finished runs one archiver batch archives, 1 to 500. |
+| `NEST_ARCHIVE_ALLOW_UNSAFE` | `false` | Required to start with `NEST_ARCHIVE_BACKEND=local`, which is for development and tests only and always needs this override. Set it only on a development or test deployment. `s3`, the durable backend, does not need it. |
+| `NEST_ARCHIVE_S3_BUCKET` | Unset | The bucket, with `NEST_ARCHIVE_BACKEND=s3` (required). |
+| `NEST_ARCHIVE_S3_REGION` | Unset | The region requests are signed for (SigV4), with `NEST_ARCHIVE_BACKEND=s3` (required). |
+| `NEST_ARCHIVE_S3_ENDPOINT` | Unset | An S3-compatible service's `https://` URL, with no path, user or query (`http://` only to a loopback address). Unset uses AWS. |
+| `NEST_ARCHIVE_S3_PATH_STYLE` | `false` | Path-style addressing (`<endpoint>/<bucket>/<key>`) instead of virtual hosts, as many S3-compatible services need. |
+| `NEST_ARCHIVE_S3_PREFIX` | Unset | A key prefix inside the bucket, such as `main`, so deployments can share one bucket without sharing keys. Letters, digits, `_`, `-`, `.` and `/`. |
+| `NEST_ARCHIVE_S3_ACCESS_KEY_ID` | Unset | The access key ID of the archive's own service credentials (required with `s3`). |
+| `NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE` | Unset | A file holding the secret access key on one line (recommended). Or set `NEST_ARCHIVE_S3_SECRET_ACCESS_KEY` directly; one of them is required with `s3`. A secret: never logged, shown in errors or passed to child processes. Give the credentials only `GetObject`, `PutObject`, `ListBucket` (and no delete) on the bucket or prefix. Once the sweep runs, the archive holds the only copy: enable bucket versioning or Object Lock, and set no lifecycle expiration or transition rule on the prefix. Ambient `AWS_ENDPOINT_URL*` settings and `~/.aws/config` endpoints are ignored. |
+| `NEST_ARCHIVE_SWEEP` | `false` | The verified sweep: delete a finished run's cluster copies of files the archive holds whole and verified, `NEST_RETENTION_DAYS` after the run ended and was archived. Each file is deleted only after its archived bytes are read back and match the recorded size and sha256 and the cluster file still matches them too; any mismatch keeps every remaining file of that run for good. Off by default; needs an archive, `NEST_RETENTION_DAYS` and `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE`. See [Run archive](console-executions#for-operators-run-archive). |
+| `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE` | `false` | Required to start with `NEST_ARCHIVE_SWEEP=true` while the sweep's enablement gates are open (listed in [Run archive](console-executions#for-operators-run-archive)), with any backend; `NEST_ARCHIVE_ALLOW_UNSAFE` does not cover it. Set it only on a development or test deployment. |
+| `NEST_RETENTION_DAYS` | Unset | Days after a run ended and was archived before the sweep deletes its cluster copies, 1 to 36500. Required by `NEST_ARCHIVE_SWEEP`, with no default; has no effect without it. Never applies to the archive, which keeps everything. |
+| `NEST_INPUT_DELETE_AT_TERMINAL` | `false` | Delete each final attempt's `input.pkl` from its own attempt directory, and nothing else (maintainer decision 6 on #431: it may hold user data and is never archived). Only once Slurm accounting has settled the attempt's job in `COMPLETED`, `FAILED`, `CANCELLED`, `TIMEOUT`, `OUT_OF_MEMORY` or `DEADLINE` (a requeued job reruns in the same directory), and with the run archive on, only after its archive is no longer pending. Needs the Execution Registry and `NEST_MAINTENANCE_ALLOW_UNSAFE`. Recommended on once validated and once its no-requeue gate is closed; see [Scratch maintenance](console-executions#for-operators-scratch-maintenance). |
+| `NEST_ENV_GC_DAYS` | Unset (off) | Environment GC, at most daily: remove an environment no execution has asked for in this many days (1 to 3650), known to this database, asked for by no live execution, and whose use mark on the login node is as old; and stale runtimes of environments no live execution uses whose use mark is as old, once the image is that old. Never an environment the database does not know or one without a use mark. At most 2,000 environments per pass, continuing where the last pass stopped. Age-only: no size cap or LRU. With it on, cache hits renew `environments/<id>/.last-used` and need write access there. Needs the Execution Registry and `NEST_MAINTENANCE_ALLOW_UNSAFE`. Do not enable on a work directory another deployment also serves. |
+| `NEST_MAINTENANCE_ALLOW_UNSAFE` | `false` | Required to start with `NEST_INPUT_DELETE_AT_TERMINAL=true` or `NEST_ENV_GC_DAYS` set while their enablement gate is open: Slurm can requeue a job after the registry records it final, and jobs are not yet submitted with requeue disabled. `NEST_ARCHIVE_ALLOW_UNSAFE` and `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE` do not cover it. Set it only on a development or test deployment. See [Scratch maintenance](console-executions#for-operators-scratch-maintenance). |
+| `NEST_DISK_CHECK` | `false` | Report how full the work and jobs directories' file systems are, each scratch pass, as `ok`, `high`, `critical` or `unknown` (a `nest.signal` line, the `disk_high`/`disk_critical` warnings and the Platform's storage summary). Needs the Execution Registry. |
+| `NEST_DISK_HIGH_PERCENT` | `85` | The disk check's `high` level, in percent used; at most `NEST_DISK_CRITICAL_PERCENT`. |
+| `NEST_DISK_CRITICAL_PERCENT` | `95` | The disk check's `critical` level, in percent used; at most 100. |
+| `NEST_SCRATCH_INTERVAL` | `600` | Seconds between scratch maintenance passes (input.pkl deletion and the disk check; environment GC runs at most daily). |
 | `NEST_PENDING_BLOCKED_TIMEOUT` | `120` | Seconds a job may stay pending for a reason it cannot outwait, such as `PartitionConfig`, `InvalidQOS`, a per-job limit, or a hold, before the call raises `JobBlockedError`. `0` stops at the first such observation. Set it above `NEST_RESULT_TIMEOUT` to wait for the full deadline instead. |
 | `NEST_PENDING_LIMIT_TIMEOUT` | Unset | Seconds a job may stay pending on a QoS or association usage limit, such as `MaxGRESPerAccount`, before the call raises `JobBlockedError`. `0` stops at the first such observation. Unset waits until `NEST_RESULT_TIMEOUT`, since such limits clear as the account's other jobs finish. |
 | `NEST_CANCEL_BLOCKED_JOBS` | `false` | Whether to `scancel` a job when the call raises `JobBlockedError`. The job is never resubmitted. |
@@ -345,6 +367,7 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER` | `apptainer` | The Apptainer executable the build runs; see [Environment build](#environment-build). |
 | `NEST_PLATFORM_<ID>_OPERATOR` | Unset | Operator label: lowercase letters, digits, `.`, `-` and `_`, at most 64. Input is lowercased. |
 | `NEST_PLATFORM_<ID>_NAME` | Unset | Display name, 1 to 100 printable characters. |
+| `NEST_PLATFORM_<ID>_COMPUTE_NETWORK` | `full` | Whether the compute nodes reach the network: `full` or `none` (input is lowercased; anything else is refused at startup). See [Compute nodes without a network](#compute-nodes-without-a-network). |
 
 ```bash
 NEST_EXECUTOR=slurm
@@ -548,6 +571,51 @@ the Controller change together: deploy the `scripts/` of the same commit (see
 [Deploy a Slurm Controller](deploy)). The script's runtime-image requirements
 are unchanged, so the published image stays compatible.
 
+#### Compute nodes without a network
+
+Some sites give their compute nodes no outbound network, usually on purpose. Tell
+Nest with `NEST_PLATFORM_<ID>_COMPUTE_NETWORK=none` (`NEST_SLURM_COMPUTE_NETWORK`
+in the single-Platform form). The default, `full`, is what Nest has always assumed,
+so a Platform that sets nothing is unchanged.
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `NEST_SLURM_COMPUTE_NETWORK` | `full` | `full`: compute nodes reach the Internet. `none`: they reach nothing outside the cluster. Read once at startup and recorded with the Platform (database migration `0043`); restart the Controller after a change. |
+
+On a `none` Platform:
+
+- **Users are told before and during a run.** The Console's *Connect* page and
+  every run page say "Compute nodes on this Platform have no internet access", the
+  Platforms API and `nest platforms show` report `compute_network: none`, and the
+  SDK warns once per session (a `NoComputeNetworkWarning`) when a call is admitted
+  there.
+- **Environment builds run `uv sync` offline** (`UV_OFFLINE=1`), from the
+  deployment's own uv cache (`<WORKDIR>/cache/uv`). A build whose packages are all
+  in the cache still succeeds. When the offline `uv sync` fails (most often a
+  package missing from the cache), the build fails at once with exit status 5
+  instead of hanging on the network; the Controller reads that status from Slurm
+  accounting (never from the build log) and the call fails with `The environment
+  build failed with the network disabled (…): this Platform's compute nodes have
+  no network; see <guide>`, pointing at uv's error in
+  the build log. The script reserves 5 for that branch: any other exit 5 (a
+  dependency's code, the verify step) leaves with 1. Without Slurm accounting the
+  build still fails fast, with uv's own error.
+- **A failure a missing network explains gets a hint.** When a function raises a
+  known network error (such as `requests.exceptions.ConnectionError`,
+  `socket.gaierror` or `huggingface_hub`'s `LocalEntryNotFoundError`), the run page
+  and the SDK's exception say why and link the guide. Nest decides this from the
+  exception type the worker records, not from the function's output. The notice
+  and the hint follow the Platform's current setting: after you change it, the run
+  pages of earlier runs follow the new value too.
+- **Run it with the worker bundle** (`NEST_WORKER_BUNDLE`). Without one, the legacy
+  `NEST_SLURM_WORKDIR/project` checkout's worker runs `uv run` there, which is not
+  made offline: if that checkout's `.venv` is out of date, uv tries the network.
+
+Nothing is tunnelled or proxied: Nest does not give the compute nodes a network.
+Users pre-stage what their functions need; see
+[Run where compute nodes have no network](offline-compute). Building environments
+on such a Platform without a pre-filled cache is planned separately.
+
 #### Interconnect preflight
 
 Before the ranks of a multi-node GPU call start, the worker checks each node's
@@ -653,6 +721,7 @@ for TLS, pooling, migrations, and backups.
 | `NEST_DATABASE_PASSWORD_FILE` | Unset | Absolute path to a file holding the password, on one line. Do not also put a password in the URL. |
 | `NEST_DATABASE_SSLMODE` | URL's `sslmode`, else libpq's `prefer` | One of `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`. Use `verify-full` for remote databases. `verify-full` when only `NEST_DATABASE_SSLROOTCERT` is set. |
 | `NEST_DATABASE_SSLROOTCERT` | Unset | Absolute path to the CA bundle that verifies the server certificate. |
+| `NEST_DATABASE_INTERNAL_CA_FILE` | Unset (`compose.dokploy.yaml` sets it) | Absolute path to the `local-db` server's internal CA bundle ([database TLS](database-tls)). It is the CA, selecting `verify-full`, only when no CA is set any other way, `sslmode` is unset or `verify-ca`/`verify-full`, and the file exists; otherwise it has no effect. Allowed without `NEST_DATABASE_URL`. |
 | `NEST_DATABASE_SSLCERT`, `NEST_DATABASE_SSLKEY` | Unset | Client certificate and key, set together. The key must not be readable by group or others. |
 | `NEST_DATABASE_SSLROOTCERT_DATA`, `NEST_DATABASE_SSLCERT_DATA`, `NEST_DATABASE_SSLKEY_DATA` | Unset | The same PEM files inline. libpq reads only files, so Nest writes them to a private `0700` directory (`0600` files) each time it connects. The key is a secret. Same rules as the file forms, including `verify-full` when a CA is given. |
 | `NEST_DATABASE_POOL_MIN_SIZE` | `1` | Connections kept open. `0` or more. |
@@ -753,7 +822,9 @@ without them Main's Connect page offers no Project selection or run commands.
 | `NEST_CONSOLE_CONTROLLER_ADDRESS` | Unset | The Controller's `host:port` as its users reach it, such as `nest-controller-release.tail8e5ba1.ts.net:50051` (Release's Tailnet) or `grpc.main.nest.cerulean.works:443` (Main's public gateway, with `NEST_CONSOLE_CONTROLLER_TLS=true`, labelled *Public gateway*). Shown first. Only a plain `host:port` is accepted, so nothing in it can change the copied shell commands. The hosted public gateway is refused here: offer it with `NEST_CONSOLE_HOSTED_PROFILE`. |
 | `NEST_CONSOLE_CONTROLLER_TLS` | Unset | Required with a non-loopback address: `true` when that address serves TLS, `false` only for an encrypted, access-controlled private network such as an authorized Tailnet. With the hosted sign-in origin, a non-hosted address must be `true`, because the SDK sends the hosted session to it only over TLS (the copied settings then also name it in `NEST_HOSTED_SESSION_ADDRESS`). |
 | `NEST_CONSOLE_HOSTED_PROFILE` | `off` | `pilot` also offers the hosted connection profile (`NEST_PROFILE=hosted`), labelled as a pilot. Offered only on the canonical hosted sign-in origin (`https://nest.cerulean.works`), and only to Users an operator approved with `nest-db pilot approve` (default deny; see [Hosted pilot visibility](origin-migration#hosted-pilot-visibility)). On the earlier origin it is accepted, so an upgrade before the origin move still starts, but not offered; set it only once the operator has approved the [gateway pilot](public-grpc-gateway) and announced it to its cohort. It never changes the SDK's default. Since v0.1.0a5 the hosted profile is the SDK's default (`nest.config.HOSTED_PROFILE_DEFAULT` is `True`), so a Controller of v0.1.0a5 or later labels it, for approved Users only, as the default that needs no setting. Users not in the pilot are shown no hosted profile either way. |
-| `NEST_CONSOLE_INSTALL_REF` | `main` | The Git ref of the one-time install command the *Connect* panel shows: `main` for a Main deployment, or the release tag, such as `v0.1.0a5`, for a Release deployment. Only `main` or a `vX.Y.Z[aN|bN|rcN]` tag is accepted. With `main`, the panel installs the commit in `NEST_BUILD_REVISION` instead, when the Controller knows it. |
+| `NEST_CONSOLE_INSTALL_REF` | The release tag the image was built from (`NEST_BUILD_TAG`), else `main` | The Git ref of the one-time install command the *Connect* panel shows: `main` for a Main deployment, or the release tag, such as `v0.1.0a5`, for a Release deployment. Only `main` or a `vX.Y.Z[aN|bN|rcN]` tag is accepted. Unset, an image built from a checkout that is exactly a `v*` tag (or with `--build-arg NEST_BUILD_TAG`) defaults to that tag; one built with `NEST_BUILD_CHANNEL=release` (set once on the Release deployment) defaults to `v` plus its package version when that is a final or pre-release, else it warns and keeps the commit pin. `install_ref` in `nest.toml` and then this variable override the image's tag. With `main`, the panel installs the commit in `NEST_BUILD_REVISION` instead, when the Controller knows it. |
+| `NEST_BUILD_TAG` | Set by the Controller image | The release tag (`vX.Y.Z[aN|bN|rcN]`) of the commit the image was built from, recorded only when that commit is exactly a tag; untagged images record nothing. Not an operator setting. It is the first default of `NEST_CONSOLE_INSTALL_REF`; an invalid value is ignored and the default stays `main`. |
+| `NEST_BUILD_CHANNEL` | `main` (a build argument, also set in Compose) | The channel the image was built for: `release` on the Release deployment, set once in its environment, else `main`. On `release`, the *Connect* panel defaults to the tag `v` plus the package version (#424). |
 | `NEST_BUILD_REVISION` | Set by the Controller image | The full 40-character commit the Controller was built from. Not an operator setting: the image records it at build time and its entrypoint sets it (see [Deploy](deploy#configuration)). Unless `NEST_CONSOLE_INSTALL_REF` names a release tag, the *Connect* panel's install command pins this commit, or falls back to `main` with a note when it is unset. Anything but a full lowercase commit is refused at startup. |
 
 ### Platform administrator bootstrap
@@ -770,7 +841,6 @@ Controller refuses to start when one is set, rather than ignoring it:
 | Variable | Planned use |
 | --- | --- |
 | `NEST_AUTH_TOKEN_FILE` | Static service tokens. Callers authenticate with Nest sessions (`NEST_CONTROLLER_AUTH`). |
-| `NEST_RETENTION_DAYS` | Retention of job records and staged files. |
 | `NEST_INTEGRATIONS` | Optional integrations, comma-separated. |
 
 Direct backend users can set [`backends.slurm.SlurmConfig`] instead. Review the
@@ -934,6 +1004,11 @@ Command log lines include a UTC timestamp, severity, module, process ID and
 `request_id`. Execution stages also record elapsed milliseconds. Startup and
 shutdown messages use `request_id=-` because they are outside any request.
 
+The `nest.signal` logger writes at `INFO` whatever `NEST_LOG_LEVEL` is. Its lines,
+such as `signal sign_in outcome=failed reason=busy`, are what the hosted pilot
+monitor counts ([Monitor the hosted pilot](monitoring#sign-in-and-pilot-approval)).
+They hold only values from fixed lists: no address, token, email or ID.
+
 ### Enable client logs
 
 Importing Nest does not configure application logging. In your client program,
@@ -969,8 +1044,11 @@ logging setup replaces the application's root logger handlers.
 3. For Slurm execution, find `Execution scheduled` to map the request to its
    `job_id`, `execution_id`, `environment_id` and `job_dir`. Environment preparation
    separately records its build job ID and cache hits or misses.
-4. Inspect `worker-<job_id>.out` or `env-<build_job_id>.out` in
-   `NEST_SLURM_WORKDIR`. These filenames come from the deployed batch scripts.
+4. Inspect `worker-<job_id>.out` or `env-<build_job_id>.out`: in the attempt's
+   directory, `NEST_SLURM_WORKDIR/jobs/<execution ID>/attempts/<attempt>/`, for
+   a call submitted through the Execution Registry (the Controller passes
+   `sbatch --output`), otherwise in `NEST_SLURM_WORKDIR`, where the deployed
+   batch scripts' `#SBATCH --output` names them.
    The worker and isolated user interpreter receive the request ID and log level
    explicitly, including when Apptainer clears the host environment.
 

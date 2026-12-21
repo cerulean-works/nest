@@ -717,6 +717,15 @@ class GoogleSignInFlowTests(PostgresTestCase):
         ):
             self.assertNotIn(secret, output)
         self.assertIn("Signed in user_id=", output)
+        # The monitor's bounded signal lines (#114): outcome and reason only.
+        signals = [line for line in logs.output if line.startswith("INFO:nest.signal:")]
+        self.assertEqual(
+            signals,
+            [
+                "INFO:nest.signal:signal sign_in outcome=ok reason=none",
+                "INFO:nest.signal:signal sign_in outcome=failed reason=invalid_state",
+            ],
+        )
 
     def test_sign_in_cookie_is_scoped_to_the_callback(self):
         browser = Browser()
