@@ -131,8 +131,9 @@ class BlackholeProxy:
 
     def await_close(self, timeout: float = 10) -> bool:
         """Waits until a relayed connection is closed, such as the dead one the
-        client dropped: grpc finishes closing it shortly after the failed call
-        returns, and a call sent before then can still land on it."""
+        client dropped. The client's channel can still count that connection as
+        ready for a moment afterwards: before a reconnect call, also wait for
+        [`_ProxiedServer.watch_for_drop`]."""
         return self.closed.acquire(timeout=timeout)
 
     def close(self) -> None:
@@ -206,10 +207,11 @@ class _ProxiedServer(unittest.TestCase):
         self.assertIsInstance(outcome[0], grpc.RpcError)
         return cast(grpc.Call, outcome[0]), elapsed
 
-    def idle_blackholed_connection(self, channel: grpc.Channel) -> threading.Event:
+    def watch_for_drop(self, channel: grpc.Channel) -> threading.Event:
         """
-        Makes one call, lets the connection go quiet, blackholes it, and returns
-        an event set once the channel leaves its connected state.
+        Returns an event set once the channel, having been connected, leaves
+        that state. Until then grpc still sends new calls to the old connection,
+        even one already closing, and they fail with its close reason.
         """
         states: list[grpc.ChannelConnectivity] = []
         dropped = threading.Event()
@@ -225,6 +227,14 @@ class _ProxiedServer(unittest.TestCase):
 
         channel.subscribe(watch)
         self.addCleanup(channel.unsubscribe, watch)
+        return dropped
+
+    def idle_blackholed_connection(self, channel: grpc.Channel) -> threading.Event:
+        """
+        Makes one call, lets the connection go quiet, blackholes it, and returns
+        an event set once the channel leaves its connected state.
+        """
+        dropped = self.watch_for_drop(channel)
         self.assertEqual(self.call(channel, b"", 5), b"ok")
         # A reply makes grpc send a flow-control (BDP) PING, whose unanswered
         # timeout would close the connection by itself; let it be answered first.
@@ -252,12 +262,14 @@ class KeepaliveTests(_ProxiedServer):
             keepalive=KEEPALIVE, keepalive_timeout=KEEPALIVE_TIMEOUT, keepalive_without_calls=True
         )
         deadline = 60.0
+        dropped = self.watch_for_drop(channel)
         error, elapsed = self.silent_call_on_a_blackholed_connection(channel, deadline)
         self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE, error)
         self.assertLess(elapsed, KEEPALIVE + KEEPALIVE_TIMEOUT + SLACK)
         # Far from the call's own deadline.
         self.assertLess(elapsed, deadline / 4)
         # The next call on the same channel opens a new connection and succeeds.
+        self.assertTrue(dropped.wait(5))
         self.assertTrue(self.proxy.await_close())
         self.proxy.blackholed.clear()
         accepted = self.proxy.accepted
@@ -405,9 +417,11 @@ class GatewayKeepaliveTests(_ProxiedServer):
         channel = self.channel(
             keepalive=KEEPALIVE, keepalive_timeout=KEEPALIVE_TIMEOUT, keepalive_without_calls=True
         )
+        dropped = self.watch_for_drop(channel)
         error, elapsed = self.silent_call_on_a_blackholed_connection(channel, 60.0)
         self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE, error)
         self.assertLess(elapsed, KEEPALIVE + KEEPALIVE_TIMEOUT + SLACK)
+        self.assertTrue(dropped.wait(5))
         self.assertTrue(self.proxy.await_close())
         self.proxy.blackholed.clear()
         self.release.set()
