@@ -162,12 +162,16 @@
   (`platform_has_no_gpu`) before anything is registered or submitted, and GPU
   limits and per-type caps are not evaluated there. A `SubmitJob` script whose
   `#SBATCH` (or legacy `#SLURM`) directives ask for GPUs (`--gres=gpu:2`, `--gres gpu:1`, `--gpus*`,
-  `-G 1`, `-G1`, `--gres=tmp:1,gpu:1`, and GPU shares: `--gres=shard:1`,
+  `-G 1`, `--gres=tmp:1,gpu:1`, and GPU shares: `--gres=shard:1`,
   `--gres=mps:50`) is refused the same way before it is
   registered, even with `gpu=0`. A script with `#PBS` or `#BSUB` lines, which
   `sbatch` would translate, is refused (`unsupported_batch_directive`), and every
   job there is submitted with `--ignore-pbs`. A script with `\r` (DOS line ends),
-  `\v`, `\f` or NUL is refused (`unsupported_batch_characters`). Any other script is submitted as
+  `\v`, `\f` or NUL is refused (`unsupported_batch_characters`), and so is one
+  whose `#SBATCH` lines leave a strict grammar (plain `-x`, `-x value`, `--name`,
+  `--name=value` or `--name value` tokens; no quotes, escapes, `$`, `` ` `` or `#`
+  comments; `unsupported_batch_directive`, naming the line). The definitive guard,
+  a command-line GPU override after a site dry-run, is tracked in #468. Any other script is submitted as
   exactly the bytes checked. A Slurm profile whose exclusive nodes declare GPUs refuses
   startup. `memory=` above CPUs times
   `MEMORY_PER_CPU` is refused (`shape_memory_per_cpu`), and a job `sbatch` refuses

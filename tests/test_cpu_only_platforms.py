@@ -51,6 +51,7 @@ from nest.backends.slurm import (
     batch_script_gpu_requests,
     batch_script_translated_directives,
     batch_script_unsupported_character,
+    batch_script_unsupported_directive,
     check_worker_shape,
     submission_refusal,
     worker_shape,
@@ -495,11 +496,10 @@ def test_every_gpu_request_of_a_batch_script_is_found(directive):
 @pytest.mark.parametrize(
     "text",
     [
-        "#!/bin/bash\n#SBATCH --gres=tmp\n#SBATCH --gres=tmp:10G -N1 -c4\necho hi\n",
+        "#!/bin/bash\n#SBATCH --gres=tmp\n#SBATCH --gres=tmp:10G -N 1\t-c 4\necho hi\n",
         "#!/bin/bash\n#SBATCH --job-name=gpu-test --comment=gpu\n",
         "#!/bin/bash\n#SBATCH --job-name=sharded-x --comment=mps\n#SBATCH --gres=tmp\n",
-        "#!/bin/bash\n#SBATCH -pG\n",  # -p's value, not -G
-        "#!/bin/bash\necho hi\n#SBATCH --gpus=1\n",  # after the first command
+        "#!/bin/bash\n#SBATCH -p G\n",  # -p's value, not -G
         "#!/bin/bash\n# SBATCH --gpus=1\n#sbatch --gres=gpu:1\n",  # not directives
         "#!/bin/bash\n",
     ],
@@ -535,11 +535,54 @@ def test_characters_sbatch_reads_differently_are_found(text, character, line):
 
 
 def test_lines_are_split_on_newlines_only():
-    # Unicode line breaks Python's splitlines() honours are not breaks to sbatch.
+    # Unicode line breaks Python's splitlines() honours are not breaks to sbatch: the
+    # directive line keeps them, and the strict grammar refuses them.
     text = "#!/bin/bash\n#SBATCH --mem=1G\x1c--gpus=1 --gres=gpu:1\necho hi\n"
     assert batch_script_unsupported_character(text) is None
-    assert batch_script_gpu_requests(text) == ("--gres=gpu:1",)
-    assert batch_script_gpu_requests("#!/bin/bash\n#SBATCH -c1\u2028echo\n#SBATCH -G1\n")
+    assert batch_script_unsupported_directive(text) == (2, "the character '\\\\x1c'")
+    assert batch_script_gpu_requests(text) == ("--mem=1G\x1c--gpus=1 --gres=gpu:1",)
+    assert batch_script_gpu_requests("#!/bin/bash\n#SBATCH -c 1\u2028echo\n#SBATCH -G 1\n")
+
+
+def test_directive_lines_count_anywhere():
+    # Every directive line is checked, even after the first command (which sbatch
+    # ignores): never fewer than sbatch reads.
+    assert batch_script_gpu_requests("#!/bin/bash\necho hi\n#SBATCH --gpus=1\n") == ("--gpus=1",)
+    assert batch_script_unsupported_directive("#!/bin/bash\necho\n#SBATCH -J 'x'\n") == (
+        3,
+        'the character "\'"',
+    )
+
+
+# Each a directive line outside the strict grammar, with what Nest names.
+UNGRAMMATICAL_DIRECTIVES = (
+    ('#SBATCH "--g\\pus=1"', "the character '\"'"),
+    ("#SBATCH --gres='g\\pu:1'", 'the character "\'"'),
+    ("#SBATCH '-\\G' 1", 'the character "\'"'),
+    ('#SBATCH --job-name="my job"', "the character '\"'"),
+    ("#SBATCH --comment=$VAR", "the character '$'"),
+    ("#SBATCH --comment=`id`", "the character '`'"),
+    ("#SBATCH --mem=1G # trailing comment", "the character '#'"),
+    ("#SBATCH -G1", "the token '-G1'"),
+    ("#SLURM --mem 1G 2G", "the token '2G'"),
+)
+
+
+@pytest.mark.parametrize(("directive", "why"), UNGRAMMATICAL_DIRECTIVES)
+def test_directives_outside_the_strict_grammar_are_refused(directive, why):
+    text = f"#!/bin/bash\n#SBATCH -c 1\n{directive}\necho hi\n"
+    assert batch_script_unsupported_directive(text) == (3, why)
+    assert batch_script_gpu_requests(text)  # and never read as asking for none
+
+
+def test_the_strict_grammar_binds_bare_values_to_the_option_before():
+    text = "#!/bin/bash\n#SBATCH -N 2 --ntasks-per-node 4\t--exclusive -p cpu --mem=8G\n"
+    assert batch_script_unsupported_directive(text) is None
+    assert batch_script_gpu_requests(text) == ()
+    assert batch_script_gpu_requests("#SBATCH --exclusive --gres gpu:1 -G 2\n") == (
+        "--gres gpu:1",
+        "-G 2",
+    )
 
 
 @pytest.mark.parametrize("text", TRANSLATED_SCRIPTS)
@@ -817,7 +860,6 @@ def _submit_job(stub, hpc, text, gpu=0):
         "#SBATCH --gres=gpu:2",
         "#SBATCH --gres gpu:1",
         "#SBATCH -G 1",
-        "#SBATCH -G1",
         "#SBATCH --gres=gpu:0,shard:1",
         "#SBATCH --gres=mps:50",
         "#SLURM --gres=gpu:1",
@@ -833,6 +875,19 @@ def test_a_batch_script_whose_directives_ask_for_gpus_is_refused(start, hpc, dir
     assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
     assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "platform_has_no_gpu"
     assert "#SBATCH directives" in (error.details() or "")
+    assert hpc.calls("sbatch") == []
+
+
+@pytest.mark.parametrize(("directive", "why"), UNGRAMMATICAL_DIRECTIVES)
+def test_a_batch_script_outside_the_strict_grammar_is_refused(start, hpc, directive, why):
+    stub = start()
+    with pytest.raises(grpc.RpcError) as caught:
+        _submit_job(stub, hpc, f"#!/bin/bash\n{directive}\necho hi\n")
+    error = cast(grpc.Call, caught.value)
+    assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
+    kind = dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA]
+    assert kind == "unsupported_batch_directive"
+    assert f"line 2 has {why}" in (error.details() or "")
     assert hpc.calls("sbatch") == []
 
 
@@ -874,7 +929,7 @@ def test_a_gpu_platform_still_submits_a_crlf_batch_script_as_before(start, hpc):
 
 def test_a_gpu_free_batch_script_is_submitted_as_checked(start, hpc):
     stub = start()
-    text = "#!/bin/bash\n#SBATCH --gres=tmp:1\necho hi\n#SBATCH --gpus=1\n"
+    text = "#!/bin/bash\n#SBATCH --gres=tmp:1\necho hi\n#SBATCH --comment=late\n"
     job_id = _submit_job(stub, hpc, text).job_id
     [job] = hpc.calls("sbatch")
     # Slurm got the checked bytes, under the script's own name, with its arguments.
@@ -1120,6 +1175,20 @@ class CpuOnlyPlatformTests(_CpuBase):
             error = self.refused(lambda text=text: self.submit_script(text))
             self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
             self.assertIn("[unsupported_batch_directive]", error.details())
+        self.assertEqual(self.sbatch_calls(), [])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
+
+    def test_a_batch_script_outside_the_strict_grammar_is_refused_before_registering(self):
+        for directive, why in UNGRAMMATICAL_DIRECTIVES:
+            error = self.refused(
+                lambda directive=directive: self.submit_script(
+                    f"#!/bin/bash\n{directive}\necho hello\n"
+                )
+            )
+            self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertIn("[unsupported_batch_directive]", error.details())
+            self.assertIn(f"line 2 has {why}", error.details())
         self.assertEqual(self.sbatch_calls(), [])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])

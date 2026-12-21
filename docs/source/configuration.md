@@ -540,33 +540,44 @@ mirrors it for display. On `none`:
   per-type caps are never evaluated there; CPU, memory, node, time and job limits
   still are. `hold_gpu` and `cpu_only_on_gpu_partition` never apply: a CPU-only call
   holds no GPU wherever it runs, recorded as the `cpu_only` rule `no_gpu_platform`.
-- **A batch script that asks for GPUs is refused.** A `SubmitJob` script is read
-  from the login node after the call is authorized and before anything is
-  registered or submitted, and its `#SBATCH` directives (and the deprecated
-  `#SLURM` form `sbatch` still parses) are checked as `sbatch` reads them (up to
-  the first command): any `--gpus*` or other option naming
-  `gpu` (`--gpus-per-node`, `--mem-per-gpu`), `-G` (`-G 1`, `-G1`), or a `--gres` or
-  `--tres-per-task` list with an item of the GPU family of GRES, `gpu`, `shard` or
-  `mps` (`--gres=gpu:2`, `--gres gpu:1`, `--gres=tmp:1,gpu:1`,
-  `--gres=gpu:0,shard:1`, `--gres shard:1`, `--gres=mps:50`) is refused with `FAILED_PRECONDITION`
-  (`platform_has_no_gpu`), naming the directives, even when the call's own `gpu` is
-  0. Nest never removes them for you. A script without them (`--gres=tmp` is fine)
-  is submitted as exactly the bytes that were checked: they are sent to `sbatch`
-  from a private temporary copy under the script's own name, run from the call's
-  `workdir`, so a later change to the file cannot add a GPU request. A script that
-  cannot be read, or is larger than 4 MiB, is refused (`batch_script_unreadable`).
-  Only `#SBATCH` (and `#SLURM`) directives are allowed: a script with lines
-  `sbatch` would translate from another scheduler, `#PBS` or `#BSUB` at the start of
-  a line anywhere in the script (`#PBS -l nodes=1:gpus=2`, `naccelerators`,
-  `accelerator=true`), is refused with `FAILED_PRECONDITION`
-  (`unsupported_batch_directive`); write them as `#SBATCH` options. Every job on
-  the Platform is also submitted with `--ignore-pbs`, so `sbatch` never translates
-  them. The script must have plain Unix lines: one with `\r` (including DOS `\r\n`
-  line ends), `\v`, `\f` or NUL anywhere, around which `sbatch` would read lines
-  and arguments differently from the check, is refused with `FAILED_PRECONDITION`
-  (`unsupported_batch_characters`), naming the character and its line.
-  This holds under `NEST_LIMIT_BATCH_SCRIPTS=trusted` too; GPU Platforms submit
-  batch scripts as before.
+- **A batch script's directives are checked strictly.** A `SubmitJob` script is
+  read from the login node after the call is authorized and before anything is
+  registered or submitted, and is refused with `FAILED_PRECONDITION` unless:
+  - it has plain Unix lines: no `\r` (including DOS `\r\n` line ends), `\v`, `\f`
+    or NUL anywhere (`unsupported_batch_characters`, naming the character and its
+    line);
+  - it uses no other scheduler's directives `sbatch` would translate, `#PBS` or
+    `#BSUB` at the start of a line anywhere (`#PBS -l nodes=1:gpus=2`,
+    `naccelerators`, `accelerator=true`; `unsupported_batch_directive`). Every job
+    on the Platform is also submitted with `--ignore-pbs`, so `sbatch` never
+    translates them;
+  - every `#SBATCH` line (and line of the deprecated `#SLURM` form `sbatch` still
+    parses), anywhere in the script, is in a strict grammar: after the prefix,
+    tokens separated by spaces or tabs only, each `-x`, `--name` or
+    `--name=value`, where a bare value right after `-x` or `--name` is that
+    option's (`-c 4`, `--gres gpu:1`). Names are letters, digits and `-`; values
+    are letters, digits and `._:,=/@%+-` and a bare one does not start with `-`. A
+    line with a quote, `\`, `` ` ``, `$`, a `#` comment or any other character, an
+    attached short value (`-c4`, `-G1`), or a bare token that is no option's value
+    is refused (`unsupported_batch_directive`, naming the line). Write such options
+    in the plain forms; ask on an issue if a directive needs more;
+  - and no directive asks for GPUs: any `--gpus*` or other option naming `gpu`
+    (`--gpus-per-node`, `--mem-per-gpu`), `-G` (`-G 1`), or a `--gres` or
+    `--tres-per-task` list with an item of the GPU family of GRES, `gpu`, `shard` or
+    `mps` (`--gres=gpu:2`, `--gres gpu:1`, `--gres=tmp:1,gpu:1`,
+    `--gres=gpu:0,shard:1`, `--gres shard:1`, `--gres=mps:50`), is refused with
+    `platform_has_no_gpu`, naming the directives, even when the call's own `gpu` is
+    0. Nest never removes them for you.
+
+  A script that passes (`--gres=tmp` is fine) is submitted as exactly the bytes
+  that were checked: they are sent to `sbatch` from a private temporary copy under
+  the script's own name, run from the call's `workdir`, so a later change to the
+  file cannot add a GPU request. A script that cannot be read, or is larger than
+  4 MiB, is refused (`batch_script_unreadable`). This holds under
+  `NEST_LIMIT_BATCH_SCRIPTS=trusted` too; GPU Platforms submit batch scripts as
+  before. These checks give a clear, early answer; the definitive guard, a
+  command-line GPU override on every GPU-less `sbatch` once a site dry-run shows
+  its submit filter accepts one, is tracked in #468.
 - **Slurm's refusal reaches the user, sanitized.** When `sbatch` itself refuses
   the job (a partition QoS with `DenyOnLimit`, for example), the call fails with
   `FAILED_PRECONDITION` (`slurm_submission_refused`) and Slurm's `error:` lines

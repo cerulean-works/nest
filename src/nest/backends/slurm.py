@@ -4,7 +4,7 @@ import shlex
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -969,9 +969,13 @@ _TRANSLATED_MAGIC = ("#PBS", "#BSUB")
 # Long options whose value lists GRES/TRES (`gpu:1`, `gres/gpu:1`), matched as getopt
 # does, by any unambiguous prefix of at least `--gr`/`--tr`.
 _GRES_OPTIONS = ("--gres", "--tres-per-task")
-# Short sbatch options that take no argument, so another letter may follow in the same
-# token; any other letter takes the rest of the token (or the next one) as its value.
-_SHORT_FLAGS = frozenset("hHkOQsvVW")
+# The strict directive grammar of a Platform without GPUs: after the prefix, tokens
+# separated by spaces or tabs only, each `-x`, `--name` or `--name=value`, or a bare
+# value (not starting with `-`) for the option just before it.
+_DIRECTIVE_CHARACTERS = re.compile(r"[A-Za-z0-9._:,=/@%+ \t-]*")
+_SHORT_OPTION = re.compile(r"-[A-Za-z0-9]")
+_LONG_OPTION = re.compile(r"--([A-Za-z0-9][A-Za-z0-9-]*)(?:=([A-Za-z0-9._:,=/@%+-]+))?")
+_DIRECTIVE_VALUE = re.compile(r"[A-Za-z0-9._:,=/@%+][A-Za-z0-9._:,=/@%+-]*")
 
 
 def _gpu_gres(item: str) -> bool:
@@ -1021,52 +1025,94 @@ def batch_script_translated_directives(text: str) -> tuple[str, ...]:
     return tuple(found)
 
 
+def _directive_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Each `#SBATCH`/`#SLURM` line of a script, anywhere in it (lines split on `\n`
+    only, as sbatch splits them), as its 1-based number and the text after the prefix.
+    A prefix after leading blanks counts too, though sbatch ignores it."""
+    for number, line in enumerate(text.split("\n"), start=1):
+        stripped = line.lstrip(_C_SPACE)
+        magic = next((m for m in _DIRECTIVE_MAGIC if stripped.startswith(m)), None)
+        if magic is not None:
+            yield number, stripped[len(magic) :]
+
+
+def _directive_options(rest: str) -> list[tuple[str, str | None, str]] | str:
+    """
+    The options of one directive line (the text after its prefix) under the strict
+    grammar, as `(name, value, as written)`: a name is `-x` or `--name`, and a value
+    is `--name=value`'s or a bare token's. A bare value binds to the option right
+    before it when that option has no value yet (`-x value`, `--name value`); any
+    other bare token is refused. Returns why the line is refused instead, when it
+    has a character outside the grammar (`\\`, quotes, `` ` ``, `$`, `#`, ...) or a
+    token that is none of these forms.
+    """
+    if not _DIRECTIVE_CHARACTERS.fullmatch(rest):
+        bad = next(c for c in rest if not _DIRECTIVE_CHARACTERS.fullmatch(c))
+        return f"the character {repr(bad)[1:-1]!r}"
+    options: list[tuple[str, str | None, str]] = []
+    bindable = False
+    for token in re.split(r"[ \t]+", rest.strip(" \t")) if rest.strip(" \t") else ():
+        if _SHORT_OPTION.fullmatch(token):
+            options.append((token, None, token))
+            bindable = True
+        elif match := _LONG_OPTION.fullmatch(token):
+            options.append((f"--{match[1]}", match[2], token))
+            bindable = match[2] is None
+        elif bindable and _DIRECTIVE_VALUE.fullmatch(token):
+            name, _, written = options[-1]
+            options[-1] = (name, token, f"{written} {token}")
+            bindable = False
+        else:
+            return f"the token {token!r}"
+    return options
+
+
+def batch_script_unsupported_directive(text: str) -> tuple[int, str] | None:
+    """
+    The first `#SBATCH`/`#SLURM` line, anywhere in a batch script, that the strict
+    grammar of a Platform without GPUs refuses (see `_directive_options`), as its
+    1-based number and why; `None` when every directive line is in the grammar.
+    """
+    for number, rest in _directive_lines(text):
+        parsed = _directive_options(rest)
+        if isinstance(parsed, str):
+            return number, parsed
+    return None
+
+
 def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
     """
-    The directives of a batch script that ask for GPUs, read as `sbatch` reads them:
-    `#SBATCH` lines, and lines of its deprecated but still parsed `#SLURM` form, up
-    to the first line that is neither blank nor a comment. A directive asks for GPUs when it names a `--gpu*` option (or any long
-    option with `gpu` in its name, such as `--mem-per-gpu`), the short `-G` (`-G 1`,
-    `-G1`), or a GRES/TRES list with an item of the GPU family, `gpu`, `shard` or
-    `mps` (`--gres=gpu:2`, `--gres gpu:1`, `--gres=tmp:1,gpu:1`, `--gres=gpu:0,shard:1`,
-    `--gres=mps:50`, `--tres-per-task=gres/gpu:1`). Errs towards refusing: a
-    directive it cannot tokenize is read word by word.
+    The directives of a batch script that ask for GPUs: every `#SBATCH` line, and
+    every line of sbatch's deprecated but still parsed `#SLURM` form, anywhere in the
+    script, read with the strict grammar (see `_directive_options`). A directive
+    asks for GPUs when it names a `--gpu*` option (or any long option with `gpu` in
+    its name, such as `--mem-per-gpu`), `-G` (`-G 1`), or a GRES/TRES list with an
+    item of the GPU family, `gpu`, `shard` or `mps` (`--gres=gpu:2`, `--gres gpu:1`,
+    `--gres=tmp:1,gpu:1`, `--gres=gpu:0,shard:1`, `--gres=mps:50`,
+    `--tres-per-task=gres/gpu:1`). A line outside the grammar counts as one, whole:
+    it cannot be read, so it is never taken to ask for none.
 
     Returns:
         `tuple[str, ...]`: Each GPU-requesting option, as written, in order.
     """
     found: list[str] = []
-    for line in text.split("\n"):
-        # sbatch's `next_line` splits on `\n` only, and its `isspace` blanks are these.
-        stripped = line.strip(_C_SPACE)
-        if stripped and not stripped.startswith("#"):
-            break
-        magic = next((m for m in _DIRECTIVE_MAGIC if stripped.startswith(m)), None)
-        if magic is None:
+    for _, rest in _directive_lines(text):
+        parsed = _directive_options(rest)
+        if isinstance(parsed, str):
+            found.append(rest.strip(_C_SPACE))
             continue
-        rest = stripped[len(magic) :]
-        try:
-            tokens = shlex.split(rest)
-        except ValueError:
-            tokens = rest.split()
-        for index, token in enumerate(tokens):
-            following = tokens[index + 1] if index + 1 < len(tokens) else ""
-            if token.startswith("--"):
-                name, has_value, value = token.partition("=")
-                lowered = name.lower()
-                if "gpu" in lowered:
-                    found.append(token)
-                elif len(lowered) >= 4 and any(o.startswith(lowered) for o in _GRES_OPTIONS):
-                    items = (value if has_value else following).lower().split(",")
-                    if any(_gpu_gres(item) for item in items):
-                        found.append(token if has_value else f"{token} {following}")
-            elif token.startswith("-") and len(token) > 1:
-                for letter in token[1:]:
-                    if letter == "G":
-                        found.append(token if len(token) > 2 else f"{token} {following}")
-                        break
-                    if letter not in _SHORT_FLAGS:
-                        break
+        for name, value, written in parsed:
+            lowered = name.lower()
+            if (
+                name == "-G"
+                or "gpu" in lowered
+                or (
+                    len(lowered) >= 4
+                    and any(o.startswith(lowered) for o in _GRES_OPTIONS)
+                    and any(_gpu_gres(item) for item in (value or "").lower().split(","))
+                )
+            ):
+                found.append(written)
     return tuple(found)
 
 
