@@ -1092,6 +1092,25 @@ class PreflightTests(unittest.TestCase):
             # Review of #469 (lkw50197, 6447989130): Compose trims `= '` and reads
             # a multi-line value that swallows the approved Controller line, keeping
             # the stale digest before it.
+            **{
+                # Review of #469 (wayne-cerulean, 5007600523): Compose reads `\'`
+                # and `\"` as escapes, so the quote stays open and swallows the
+                # approved Controller line.
+                f"a stale digest hidden by an escaped {quote} quote": (
+                    "".join(
+                        f"{k}='{v}'\n"
+                        for k, v in PINNED_IMAGES.items()
+                        if k != "NEST_CONTROLLER_IMAGE"
+                    )
+                    + f"NEST_CONTROLLER_IMAGE='{stale}'\n"
+                    + f"NEST_X={quote}a\\{quote}\n"
+                    + f"NEST_CONTROLLER_IMAGE='{PINNED_IMAGES['NEST_CONTROLLER_IMAGE']}'\n"
+                    + f"Y=b{quote}\n",
+                    None,
+                    "env_file_syntax",
+                )
+                for quote in ("'", '"')
+            },
             "a stale digest hidden by a quote after whitespace": (
                 "".join(
                     f"{k}='{v}'\n" for k, v in PINNED_IMAGES.items() if k != "NEST_CONTROLLER_IMAGE"

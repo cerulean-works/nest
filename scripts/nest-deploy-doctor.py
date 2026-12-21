@@ -2023,8 +2023,12 @@ def deploy_images(values: dict[str, str]) -> list[tuple[str, str]]:
 
 # No whitespace on either side of `=` (Compose trims it before it looks for a
 # quote, so `KEY= 'a` opens a multi-line value), and a quote opened must close on
-# the same line.
-ENV_FILE_LINE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^'\"\s].*|)")
+# the same line: inside quotes, no backslash before a quote or a backslash, since
+# Compose reads `\'` and `\"` as escapes that leave the quote open.
+ENV_FILE_LINE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*="
+    r"(?:'(?:[^'\\]|\\[^'\\])*'|\"(?:[^\"\\]|\\[^\"\\])*\"|[^'\"\s].*|)"
+)
 
 
 def env_file_syntax_check(env_file: str | None) -> Check | None:

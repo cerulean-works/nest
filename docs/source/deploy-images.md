@@ -175,7 +175,8 @@ the reviewed image.
 
 - `env_file_syntax`: every line of `--env-file` is `KEY=VALUE`, with no space
   on either side of `=`, the value unquoted or in one pair of quotes closed on
-  that line. Compose also reads other forms
+  that line (no `\'` or `\"` escape inside them, which Compose reads as leaving
+  the quote open). Compose also reads other forms
   (`KEY: VALUE`, `export`, multi-line values); the doctor does not, so a line in
   any of them fails, by its number, rather than being read differently from
   Compose.
