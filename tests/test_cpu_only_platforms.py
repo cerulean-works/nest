@@ -18,6 +18,7 @@ import logging
 import re
 import subprocess
 import sys
+import tempfile
 import uuid
 from contextlib import ExitStack
 from pathlib import Path
@@ -36,6 +37,7 @@ import nest
 from nest.admission import AdmissionRefusedError, SubmissionRequest
 from nest.authz import Principal
 from nest.backends.slurm import (
+    _GPU_DIRECTIVE_CHECK,
     _STRIP_GPU_DIRECTIVES,
     InvalidShapeError,
     SlurmBackend,
@@ -285,6 +287,80 @@ def test_the_gpu_free_copy_drops_only_gpu_directives():
         )
 
 
+GPU_DIRECTIVES = (
+    "--gpus-per-node=1",
+    "--gpus-per-node 1",
+    "--gpus=2",
+    "--gpus 2",
+    "-G 1",
+    "-G1",
+    "--gres=gpu:1",
+    "--gres gpu:a100:1",
+    "--gpus-per-task=1",
+    "--gpus-per-task 1",
+    "--gpus-per-socket=1",
+    "--gpu-bind=closest",
+    "--gpu-bind closest",
+    "--gpu-freq=high",
+    "--mem-per-gpu=10G",
+    "--mem-per-gpu 10G",
+    "--cpus-per-gpu=4",
+    "--ntasks=1 --gpus=1",
+)
+
+
+def _still_names_a_gpu(text: str) -> bool:
+    found = subprocess.run(
+        ["grep", "-Eiq", _GPU_DIRECTIVE_CHECK], input=text, text=True, check=False
+    )
+    return found.returncode == 0
+
+
+@pytest.mark.parametrize("directive", GPU_DIRECTIVES)
+def test_every_gpu_directive_form_is_stripped(directive):
+    script = f"#!/bin/bash\n#SBATCH {directive}\n#SBATCH --mem=1G\n#SBATCH -J job\necho hi\n"
+    assert _still_names_a_gpu(script)
+    copy = _strip(script)
+    assert copy == "#!/bin/bash\n#SBATCH --mem=1G\n#SBATCH -J job\necho hi\n"
+    assert not _still_names_a_gpu(copy)
+
+
+def test_the_real_worker_script_passes_the_check_once_stripped():
+    original = (SCRIPTS / "worker.sbatch").read_text()
+    assert _still_names_a_gpu(original)
+    assert not _still_names_a_gpu(_strip(original))
+
+
+def test_a_copy_that_still_names_a_gpu_is_refused_before_sbatch():
+    # Not a directive the strip knows (leading blanks), so the check must catch it.
+    assert _still_names_a_gpu(_strip("#!/bin/bash\n  #SBATCH --gpus=1\n"))
+    slurm = _backend(shape=CPU_SHAPE)
+    copy = "/nest/jobs/abc/attempts/1/worker.sbatch"
+    with mock.patch.object(slurm.transport, "_process", return_value=_completed()) as run:
+        slurm.submit("/nest", "scripts/worker.sbatch", gpu=0, gpu_free_script=copy)
+    command = run.call_args.args[0]
+    check = command.index("! grep -Eiq")
+    assert check < command.index("echo nest-sbatch-started") < command.index(" sbatch ")
+    # Run the real prelude on a script the strip can't clean: grep refuses it.
+    with tempfile.TemporaryDirectory() as tmp:
+        script, target = Path(tmp, "worker.sbatch"), Path(tmp, "copy", "worker.sbatch")
+        target.parent.mkdir()
+        script.write_text("#!/bin/bash\n  #SBATCH --gpus=1\n")
+        prelude = command[command.index("sed -E") : command.index("echo nest-sbatch-started")]
+        prelude = prelude.replace("scripts/worker.sbatch", str(script)).replace(copy, str(target))
+        result = subprocess.run(
+            ["bash", "-c", prelude + "echo submitted"], capture_output=True, check=False
+        )
+        assert result.returncode != 0 and b"submitted" not in result.stdout
+        assert b"still names a GPU; nothing was submitted" in result.stderr
+        script.write_text("#!/bin/bash\n#SBATCH --gpus=1\n#SBATCH --mem=1G\n")
+        result = subprocess.run(
+            ["bash", "-c", prelude + "echo submitted"], capture_output=True, check=False
+        )
+        assert result.stdout == b"submitted\n"
+        assert target.read_text() == "#!/bin/bash\n#SBATCH --mem=1G\n"
+
+
 def test_the_environment_build_script_carries_no_gpu_directive():
     assert not _GPU_DIRECTIVE.search((SCRIPTS / "environment-smoke.sbatch").read_text())
 
@@ -315,7 +391,7 @@ def test_submit_sends_a_gpu_free_copy_and_no_gpu_flag():
     command = run.call_args.args[0]
     sbatch = command.split("echo nest-sbatch-started && ", 1)[1]
     assert "--gpu" not in sbatch and "--gres" not in sbatch
-    assert f"-- scripts/worker.sbatch > {copy} && echo nest-sbatch-started" in command
+    assert f"-- scripts/worker.sbatch > {copy} && {{ ! grep -Eiq" in command
     assert command.endswith(f"--cpus-per-task=2 --time=00:05:00 {copy}")
     for bad in (
         {"gpu": 1},

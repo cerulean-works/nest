@@ -126,9 +126,15 @@ _GPU_FREE_SCRIPT = re.compile(r"/(?:[A-Za-z0-9_.-]+/)+worker\.sbatch")
 """Where a GPU-less job's copy of the worker script is written: an attempt's own
 directory (see `SlurmBackend.submit`'s `gpu_free_script`)."""
 
-_STRIP_GPU_DIRECTIVES = r"/^#SBATCH[[:space:]](.*[[:space:]])?(--gpu|--gres|-G)/d"
-"""`sed -E` program that drops every `#SBATCH` line naming GPUs (`--gpus*`,
-`--gpu-*`, `--gres`, `-G`) from a batch script."""
+_STRIP_GPU_DIRECTIVES = r"/^#SBATCH([[:space:]].*)?([Gg][Pp][Uu]|--gres|[[:space:]]-G)/d"
+"""`sed -E` program that drops every `#SBATCH` line naming GPUs from a batch script:
+any option mentioning `gpu` (`--gpus`, `--gpus-per-node`, `--gpus-per-task`,
+`--gpu-bind`, `--mem-per-gpu`, `--cpus-per-gpu`, ...), `--gres` and `-G`, with `=`
+or a space."""
+
+_GPU_DIRECTIVE_CHECK = r"^[[:space:]]*#SBATCH.*(gpu|gres|[[:space:]]-g)"
+"""`grep -Ei` pattern the stripped copy must not match, broader than the strip (any
+case, leading blanks): if it does, the submission is refused before `sbatch`."""
 
 _SUBMIT_MARKER = "nest-sbatch-started"
 """Printed before `sbatch` so an SSH failure can show whether submission began."""
@@ -2110,9 +2116,17 @@ class SlurmBackend:
             prelude += f"mkdir -p -- {shlex.quote(output.rsplit('/', 1)[0])} && "
         if gpu_free_script is not None:
             # Under the guard's lease: the copy is of the very script it checked.
+            # Fails closed: a copy that still looks like it asks for a GPU is never
+            # submitted.
+            copy = shlex.quote(gpu_free_script)
+            refused = shlex.quote(
+                "nest: the GPU-free copy of the worker script still names a GPU; "
+                "nothing was submitted"
+            )
             prelude += (
                 f"sed -E {shlex.quote(_STRIP_GPU_DIRECTIVES)} -- {shlex.quote(script)} "
-                f"> {shlex.quote(gpu_free_script)} && "
+                f"> {copy} && {{ ! grep -Eiq {shlex.quote(_GPU_DIRECTIVE_CHECK)} -- {copy} "
+                f"|| {{ echo {refused} >&2; false; }}; }} && "
             )
         command = (
             f"cd {shlex.quote(workdir)} && {prelude}echo {_SUBMIT_MARKER} && {shlex.join(args)}"

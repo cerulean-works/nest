@@ -510,8 +510,11 @@ default, `available`, is every Platform's behavior so far. On `none`:
 
 - **No GPU directive is ever sent.** Every worker job, single-process or
   distributed (`nodes=`), runs a copy of `scripts/worker.sbatch` without its
-  `#SBATCH` GPU lines (written to the attempt's own directory just before `sbatch`,
-  under the same worker bundle lease), and gets no `--gpus*`, `--gres` or `-G` flag.
+  `#SBATCH` GPU lines (any option naming `gpu`, such as `--gpus-per-task`,
+  `--gpu-bind` or `--mem-per-gpu`, plus `--gres` and `-G`, with `=` or a space),
+  written to the attempt's own directory just before `sbatch` under the same worker
+  bundle lease, and gets no `--gpus*`, `--gres` or `-G` flag. If the copy still
+  names a GPU anywhere in an `#SBATCH` line, nothing is submitted.
   Neither `--gpus-per-node=0` nor the script's GPU default reaches Slurm, so a site
   whose submit filter refuses any GPU option accepts the job. The environment build
   script has no GPU line, and `ENV_BUILD_GPUS` must stay `0`.
