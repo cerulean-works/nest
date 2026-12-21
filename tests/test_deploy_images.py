@@ -581,7 +581,13 @@ class ComposeConfigCheckTests(unittest.TestCase):
         shutil.copy(ROOT / "compose.dokploy.yaml", self.dir / "compose.dokploy.yaml")
         self.env_file = self.dir / ".env"
         self.env_file.write_text("")
-        self.settings = {**REVISION_IMAGES, "NEST_DEPLOY_CHANNEL": "main"}
+        # As Compose renders the override: an unset upstream setting is "".
+        self.settings = {
+            **REVISION_IMAGES,
+            "NEST_POSTGRES_IMAGE": "",
+            "NEST_TAILSCALE_IMAGE": "",
+            "NEST_DEPLOY_CHANNEL": "main",
+        }
 
     def services(self, settings=None):
         """Every service of the deploy file on the image the settings give it."""
@@ -667,6 +673,21 @@ class ComposeConfigCheckTests(unittest.TestCase):
             with self.subTest(name):
                 check = self.check(self.stub(services=services))
                 self.assertEqual(check.status, "FAIL", check.detail)
+
+    def test_a_setting_missing_or_not_a_string_fails(self):
+        """Review of #469 (lkw50197, 6448635632): every service correct, only one
+        rendered setting missing or of another type."""
+        for name in ("NEST_TAILSCALE_IMAGE", "NEST_POSTGRES_IMAGE", "NEST_DEPLOY_CHANNEL"):
+            missing = {k: v for k, v in self.settings.items() if k != name}
+            cases: dict[str, dict[str, object]] = {"missing": dict(missing)}
+            cases |= {
+                repr(value): {**self.settings, name: value} for value in (None, False, 0, [], {})
+            }
+            for case, settings in cases.items():
+                with self.subTest(name=name, case=case):
+                    check = self.check(self.stub(settings, services=self.services()))
+                    self.assertEqual(check.status, "FAIL", check.detail)
+                    self.assertIn(name, check.detail)
 
     def test_output_of_another_shape_fails(self):
         bodies = {

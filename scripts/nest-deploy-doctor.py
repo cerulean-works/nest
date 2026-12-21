@@ -2198,6 +2198,17 @@ def compose_config_check(
         or not all(isinstance(spec, dict) for spec in services.values())
     ):
         return Check("compose_config", bad, "docker compose config gave no readable rendering")
+    # The override renders every key, an unset one as "": a key missing or not a
+    # string is not evidence (review of #469, lkw50197 6448635632).
+    malformed = [
+        name for name in (*names, "NEST_DEPLOY_CHANNEL") if not isinstance(settings.get(name), str)
+    ]
+    if malformed:
+        return Check(
+            "compose_config",
+            bad,
+            f"docker compose config rendered no string for {', '.join(malformed)}",
+        )
     problems = [
         f"{name} is {settings.get(name) or '(unset)'} for Compose, "
         f"{images.get(name) or '(unset)'} for the doctor"

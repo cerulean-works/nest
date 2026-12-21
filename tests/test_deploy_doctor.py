@@ -1015,7 +1015,12 @@ class PreflightTests(unittest.TestCase):
 
         # What Compose renders for the approved file (stubbed; compose_config's own
         # tests run the real one where it is installed).
-        rendered = {**PINNED_IMAGES, "NEST_DEPLOY_CHANNEL": "main"}
+        rendered = {
+            **PINNED_IMAGES,
+            "NEST_POSTGRES_IMAGE": "",
+            "NEST_TAILSCALE_IMAGE": "",
+            "NEST_DEPLOY_CHANNEL": "main",
+        }
 
         def preflight(
             declaration, shell="main", file_images=images, shell_images=None, compose=rendered
