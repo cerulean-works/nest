@@ -212,6 +212,11 @@ def revoke_user_tokens(cursor: psycopg.Cursor[Any], user_id: UUID, reason: str) 
     """
     if reason not in REVOKE_REASONS:
         raise ValueError(f"Unknown revocation reason {reason!r}")
+    # A database still below migration 0051 (mid-upgrade) has no tokens to revoke.
+    row = cursor.execute("SELECT to_regclass('api_tokens') IS NOT NULL AS present").fetchone()
+    present = row["present"] if isinstance(row, dict) else bool(row and row[0])
+    if not present:
+        return 0
     cursor.execute(
         "UPDATE api_tokens SET revoked_at = now(), revoked_reason = %s "
         "WHERE user_id = %s AND revoked_at IS NULL",

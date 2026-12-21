@@ -87,7 +87,10 @@ _MANAGERS = ("owner", "admin")
 
 
 def _deny(reason: str) -> AccessDeniedError:
-    return AccessDeniedError("api_token", Decision(False, reason))
+    denied = AccessDeniedError("api_token", Decision(False, reason))
+    # As for workload refusals: a `not_found` never says whether the object exists.
+    denied.visible = denied.visible and reason != "not_found"
+    return denied
 
 
 def check_name(name: object) -> str:

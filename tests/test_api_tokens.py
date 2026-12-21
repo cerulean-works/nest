@@ -260,3 +260,11 @@ class CpuOnlyPlatformTests(unittest.TestCase):
         self.assertIsNone(by_slug["cpu-cluster"]["gpu_seconds"])
         self.assertEqual(by_slug["cpu-cluster"]["platform"]["gpu"], "none")
         self.assertEqual(by_slug["cpu-cluster"]["attempts_counted"], 3)
+
+
+class RefusalTests(unittest.TestCase):
+    def test_not_found_never_says_the_object_exists(self):
+        from nest.authz.api_tokens import _deny
+
+        self.assertFalse(_deny("not_found").visible)
+        self.assertTrue(_deny("platform_admin_required").visible)
