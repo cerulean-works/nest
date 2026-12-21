@@ -160,7 +160,11 @@
   run a copy of `worker.sbatch` without its `#SBATCH` GPU default and get no GPU
   flag. A call with `gpu` above 0 is refused with `FAILED_PRECONDITION`
   (`platform_has_no_gpu`) before anything is registered or submitted, and GPU
-  limits and per-type caps are not evaluated there. A `SubmitJob` script is checked before it is registered. A script with `#PBS` or `#BSUB` lines, which
+  limits and per-type caps are not evaluated there. A `SubmitJob` script whose
+  `#SBATCH` (or legacy `#SLURM`) directives ask for GPUs (`--gres=gpu:2`, `--gres gpu:1`, `--gpus*`,
+  `-G 1`, `--gres=tmp:1,gpu:1`, and GPU shares: `--gres=shard:1`,
+  `--gres=mps:50`, `--tres-per-task=gres/gpu=1`) is refused the same way before it is
+  registered, even with `gpu=0`. A script with `#PBS` or `#BSUB` lines, which
   `sbatch` would translate, is refused (`unsupported_batch_directive`), and every
   job there is submitted with `--ignore-pbs`. A script with `\r` (DOS line ends),
   `\v`, `\f` or NUL is refused (`unsupported_batch_characters`), and so is one
@@ -172,12 +176,9 @@
   `--mem-per-cpu`, `-t`, `-o`, `-e`, `-a`, `-d`, `--open-mode`, `--mail-type`,
   `--mail-user`, `--comment`, `--signal`, `--requeue`, `--no-requeue`, `-D`,
   `--export`; `unsupported_batch_option`, naming the line and option): partition,
-  account, exclusivity, node selection, reservations and every GRES, GPU and TRES
-  option (`--gres=gpu:2`, `-G 1`, `--gpus*`, `--tres-per-task=gres/gpu=1`,
-  `--ntasks-per-tres`), even with `gpu=0`, and an `--export` item naming an
-  `SBATCH_*`, `SLURM_*`, `SALLOC_*` or `SRUN_*` variable. The allowlist is widened
-  only through an issue; a GPU request would still be refused
-  (`platform_has_no_gpu`). These checks are a guard, not the security boundary: a trusted script's
+  account, exclusivity, node selection, reservations and every other GRES and TRES
+  option, and an `--export` item naming an `SBATCH_*`, `SLURM_*`, `SALLOC_*` or
+  `SRUN_*` variable. The allowlist is widened only through an issue. These checks are a guard, not the security boundary: a trusted script's
   own commands can still call `sbatch` or `srun`. The definitive Nest guard,
   a command-line GPU override after a site dry-run, is tracked in #468. Any other script is submitted as
   exactly the bytes checked. Every `sbatch` there first unsets the login shell's

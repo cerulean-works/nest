@@ -42,7 +42,6 @@ from nest import config_file
 from nest.admission import AdmissionRefusedError, SubmissionRequest, checked_batch_script
 from nest.authz import Principal
 from nest.backends.slurm import (
-    _ALLOWED_DIRECTIVE_OPTIONS,
     _GPU_DIRECTIVE_CHECK,
     _STRIP_GPU_DIRECTIVES,
     InvalidShapeError,
@@ -599,8 +598,8 @@ DISALLOWED_OPTIONS = (
     ("#SBATCH --export ALL,SRUN_GPUS=1", "--export", "names the Slurm variable SRUN_GPUS"),
     ("#SBATCH --export=SLURM_CONF", "--export", "names the Slurm variable SLURM_CONF"),
 )
-# Each a directive asking for GPUs, with the option the allowlist names: refused as
-# any other option is (unsupported_batch_option), before the GPU check.
+# Each a directive asking for GPUs, with its option: refused as a GPU request
+# (platform_has_no_gpu), before the allowlist, which would refuse it too.
 GPU_OPTIONS = (
     ("#SBATCH --gres=gpu:2", "--gres"),
     ("#SBATCH --gres gpu:1", "--gres"),
@@ -642,17 +641,17 @@ def test_gpu_options_are_refused_by_both_checks(directive, option):
     assert batch_script_gpu_requests(text)  # the second layer, should the list grow
 
 
-def test_the_gpu_check_still_refuses_should_the_allowlist_grow():
+def test_a_gpu_option_gets_the_gpu_refusal_and_any_other_the_allowlist_one():
     backend = mock.Mock()
-    backend.read_batch_script.return_value = b"#!/bin/bash\n#SBATCH --gres=gpu:1\n"
-    widened = {**_ALLOWED_DIRECTIVE_OPTIONS, "--gres": True}
-    with (
-        mock.patch.dict("nest.backends.slurm._ALLOWED_DIRECTIVE_OPTIONS", widened),
-        pytest.raises(AdmissionRefusedError) as caught,
+    for text, reason in (
+        ("#!/bin/bash\n#SBATCH -J a --gres=gpu:1\n", "platform_has_no_gpu"),
+        ("#!/bin/bash\n#SBATCH -p cpu --gres=gpu:1\n", "platform_has_no_gpu"),
+        ("#!/bin/bash\n#SBATCH -p cpu\n", "unsupported_batch_option"),
     ):
-        checked_batch_script(backend, "cpu-cluster", "/work", "job.sbatch")
-    assert caught.value.reason == "platform_has_no_gpu"
-    assert caught.value.details["gpu_directives"] == ["--gres=gpu:1"]
+        backend.read_batch_script.return_value = text.encode()
+        with pytest.raises(AdmissionRefusedError) as caught:
+            checked_batch_script(backend, "cpu-cluster", "/work", "job.sbatch")
+        assert caught.value.reason == reason
 
 
 def test_export_may_name_other_variables():
@@ -1022,8 +1021,9 @@ def test_a_batch_script_whose_directives_ask_for_gpus_is_refused(start, hpc, dir
         _submit_job(stub, hpc, f"#!/bin/bash\n{directive}\necho hi\n")
     error = cast(grpc.Call, caught.value)
     assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
-    assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "unsupported_batch_option"
-    assert f"on line 2, {option} is not allowed" in (error.details() or "")
+    assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "platform_has_no_gpu"
+    assert "#SBATCH directives" in (error.details() or "")
+    assert option in (error.details() or "")
     assert hpc.calls("sbatch") == []
 
 
@@ -1332,7 +1332,7 @@ class CpuOnlyPlatformTests(_CpuBase):
         )
 
     def test_a_batch_script_asking_for_gpus_is_refused_before_registering(self):
-        # gpu=0 on the RPC, GPU directives in the script: off the allowlist.
+        # gpu=0 on the RPC, GPU directives in the script.
         for directive, option in GPU_OPTIONS:
             error = self.refused(
                 lambda directive=directive: self.submit_script(
@@ -1340,8 +1340,8 @@ class CpuOnlyPlatformTests(_CpuBase):
                 )
             )
             self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
-            self.assertIn("[unsupported_batch_option]", error.details())
-            self.assertIn(f"on line 2, {option} is not allowed", error.details())
+            self.assertIn("[platform_has_no_gpu]", error.details())
+            self.assertIn(option, error.details())
         self.assertEqual(self.sbatch_calls(), [])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
@@ -1356,8 +1356,8 @@ class CpuOnlyPlatformTests(_CpuBase):
                 SubmissionRequest("batch", workdir=workdir, script="hello.sbatch"),
                 execution_id=uuid.uuid4().hex,
             )
-        self.assertEqual(caught.exception.reason, "unsupported_batch_option")
-        self.assertEqual(caught.exception.details["option"], "-G")
+        self.assertEqual(caught.exception.reason, "platform_has_no_gpu")
+        self.assertEqual(caught.exception.details["gpu_directives"], ["-G 1"])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
 
     def test_a_batch_script_sbatch_would_translate_is_refused_before_registering(self):

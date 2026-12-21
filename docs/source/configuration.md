@@ -561,6 +561,15 @@ mirrors it for display. On `none`:
     attached short value (`-c4`, `-G1`), or a bare token that is no option's value
     is refused (`unsupported_batch_directive`, naming the line). Write such options
     in the plain forms; ask on an issue if a directive needs more;
+  - no directive asks for GPUs: any `--gpus*` or other option naming `gpu`
+    (`--gpus-per-node`, `--mem-per-gpu`), `-G` (`-G 1`), or a `--gres` or
+    `--tres-per-task` list with an item of the GPU family of GRES, `gpu`, `shard` or
+    `mps` (`--gres=gpu:2`, `--gres gpu:1`, `--gres=tmp:1,gpu:1`,
+    `--gres=gpu:0,shard:1`, `--gres shard:1`, `--gres=mps:50`, and the TRES
+    `type/name=count` form, `--tres-per-task=gres/gpu=1`), or `--ntasks-per-tres`
+    (sbatch's alias of `--ntasks-per-gpu`), is refused with
+    `platform_has_no_gpu`, naming the directives, even when the call's own `gpu` is
+    0. Nest never removes them for you;
   - and every directive option is on a closed allowlist, spelled exactly (no
     abbreviations such as `--job` or `--gre`): `-J`/`--job-name`, `-N`/`--nodes`,
     `-n`/`--ntasks`, `--ntasks-per-node`, `-c`/`--cpus-per-task`, `--mem`,
@@ -569,17 +578,12 @@ mirrors it for display. On `none`:
     `--mail-user`, `--comment`, `--signal`, `--requeue`, `--no-requeue`,
     `-D`/`--chdir` and `--export`. `--requeue` and `--no-requeue` take no value;
     the others need one, and an `--export` item may not name an `SBATCH_*`,
-    `SLURM_*`, `SALLOC_*` or `SRUN_*` variable (`--export=ALL,SBATCH_GPUS=1`),
-    which the job's own `sbatch` or `srun` would read. Any other option is
-    refused, not removed (`unsupported_batch_option`, naming the line and the
-    option): the partition and account (`-p`, `-A`), which Nest sets from the
-    Platform, `--exclusive`, `-C`, `-w`, `-x`, `--reservation`, and every GRES,
-    GPU and TRES option (`--gres=gpu:2`, `-G 1`, `--gpus-per-node`,
-    `--tres-per-task=gres/gpu=1`, `--ntasks-per-tres`, `--gres=tmp` too), even
-    when the call's own `gpu` is 0. The allowlist is closed by default and widened
-    only through an issue; should it grow, a directive asking for GPUs (an option
-    naming `gpu`, `-G`, or a GRES/TRES item of the GPU family `gpu`, `shard` or
-    `mps`) is still refused, with `platform_has_no_gpu`.
+    `SLURM_*`, `SALLOC_*` or `SRUN_*` variable (`--export=ALL,SBATCH_GPUS=1`), which
+    the job's own `sbatch` or `srun` would read. Any other option is refused, not removed
+    (`unsupported_batch_option`, naming the line and the option): the partition and
+    account (`-p`, `-A`), which Nest sets from the Platform, `--exclusive`, `-C`,
+    `-w`, `-x`, `--reservation`, and every GRES, GPU and TRES option (`--gres=tmp`
+    too). The allowlist is closed by default and widened only through an issue.
 
   A script that passes is submitted as exactly the bytes
   that were checked: they are sent to `sbatch` from a private temporary copy under
