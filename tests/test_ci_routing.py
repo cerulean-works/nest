@@ -465,6 +465,7 @@ TOKEN = "0123456789abcdef0123456789abcdef"
 
 
 RUNNER_NAME = "nest-ci-2-0123abcd"
+HEAD_SHA = "a" * 40
 
 
 def runs_fixture(
@@ -475,6 +476,7 @@ def runs_fixture(
     fork: bool = False,
     status: str = "in_progress",
     repository: tuple[int, str] = (REPOSITORY_ID, REPOSITORY),
+    head_sha: str = HEAD_SHA,
 ) -> str:
     """GitHub's in-progress runs, as root reads them: one run, id 99."""
     head = None if head_id is None else {"id": head_id, "full_name": head_name, "fork": fork}
@@ -483,6 +485,7 @@ def runs_fixture(
         "status": status,
         "event": event,
         "head_branch": head_branch,
+        "head_sha": head_sha,
         "repository": {"id": repository[0], "full_name": repository[1]},
         "head_repository": head,
     }
@@ -504,8 +507,9 @@ FORK_RUNS = runs_fixture("pull_request", "main", REPOSITORY_ID + 1)
 # simulated container (container.sh) in a session of its own and `docker kill` kills
 # that session; root finds the worker once the container says the job started (or
 # cannot tell, STUB_FIND=2) until it says the worker ended; holding and resuming the
-# worker is logged; GitHub lists STUB_RUNS and their jobs STUB_JOBS, or fails
-# (STUB_API=fail).
+# worker is logged; GitHub lists STUB_RUNS (after STUB_DELAY seconds) and their jobs
+# STUB_JOBS, or fails (STUB_API=fail), and compares a push's head with its branch's
+# tip as STUB_COMPARE says.
 HOST_GATE_STUBS = r"""
 docker() {
     printf '%s\n' "docker $1" >> "$LOG"
@@ -529,7 +533,16 @@ github_api() {
     [ "${STUB_API:-}" != fail ] || return 22
     case $2 in
     */jobs*) printf '%s\n' "$STUB_JOBS" ;;
-    *) printf '%s\n' "$STUB_RUNS" ;;
+    */branches/*) printf '{"commit": {"sha": "%s"}}\n' "${STUB_TIP:-$(printf 'b%.0s' {1..40})}" ;;
+    */compare/*)
+        [ "${STUB_COMPARE:-identical}" != fail ] || return 22
+        printf '{"status": "%s"}\n' "${STUB_COMPARE:-identical}"
+        ;;
+    *)
+        # A slow GitHub, which answers whatever the deadline.
+        sleep "${STUB_DELAY:-0}"
+        printf '%s\n' "$STUB_RUNS"
+        ;;
     esac
 }
 """
@@ -579,6 +592,8 @@ class HostGateTest(unittest.TestCase):
         jobs: str = "",
         find: str = "",
         api: str = "",
+        delay: str = "",
+        compare: str = "",
     ) -> tuple[int, str, str, bool]:
         """Returns run_runner's status, the stubs' log, its output, and whether the
         registration file is gone."""
@@ -607,6 +622,8 @@ class HostGateTest(unittest.TestCase):
                     "STUB_JOBS": jobs,
                     "STUB_FIND": find,
                     "STUB_API": api,
+                    "STUB_DELAY": delay,
+                    "STUB_COMPARE": compare,
                 },
                 capture_output=True,
                 text=True,
@@ -723,6 +740,59 @@ class HostGateTest(unittest.TestCase):
         self.assertIn("the job ended", out)
         self.assertIn("docker kill", log)
 
+    def test_a_tag_named_like_a_branch_is_killed(self) -> None:
+        # A push of a tag named dev: GitHub's run reads head_branch "dev", but its
+        # head is not on the dev branch. Never released, whatever the hook does.
+        for compare in ("ahead", "diverged", "fail"):
+            with self.subTest(compare):
+                status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, compare=compare)
+                self.assertNotEqual(status, 0, out)
+                self.assertIn("docker kill", log)
+                self.assertEqual(log.count("kill -CONT"), 0, out)
+
+    def test_a_late_record_releases_nothing(self) -> None:
+        # GitHub answers "trusted" 6 s into a 2 s bound: root kills the container
+        # instead of releasing the worker.
+        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, delay="6")
+        self.assertNotEqual(status, 0, out)
+        self.assertIn("docker kill", log)
+        self.assertEqual(log.count("kill -CONT"), 0, out)
+        self.assertIn("GitHub records no trusted event for the job within 2 s", out)
+
+    def test_every_github_call_ends_by_the_deadline(self) -> None:
+        # github_api with a curl that answers after 10 s: the call, retries included,
+        # gets only the time left, and none once it is past.
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            (tmp / "bin").mkdir()
+            fake = tmp / "bin" / "curl"
+            fake.write_text('#!/bin/sh\necho "$@" >> "$LOG"\nexec sleep 10\n')
+            fake.chmod(0o755)
+            (tmp / "credential").write_text("")
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\n"
+                f"id() {{ echo 0; }}; credential_path={tmp}/credential\n"
+                "start=$SECONDS; s=0; api_deadline=$((SECONDS + 2)) github_api GET /x || s=$?\n"
+                'echo "late=$s took=$((SECONDS - start))"\n'
+                's=0; api_deadline=$((SECONDS - 1)) github_api GET /x || s=$?; echo "past=$s"\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", script],
+                env={"PATH": f"{tmp}/bin:{os.environ['PATH']}", "LOG": str(tmp / "log")},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            found = re.search(r"late=(\d+) took=(\d+)", result.stdout)
+            assert found is not None, result.stdout + result.stderr
+            self.assertNotEqual(found.group(1), "0")
+            self.assertLessEqual(int(found.group(2)), 4)
+            self.assertIn("past=28", result.stdout)
+            calls = (tmp / "log").read_text().splitlines()
+            self.assertEqual(len(calls), 1, calls)
+            self.assertRegex(calls[0], r"--max-time [12] .*--retry-max-time [12] ")
+
     def test_github_names_only_the_trusted_events(self) -> None:
         script = (
             f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
@@ -756,6 +826,15 @@ class HostGateTest(unittest.TestCase):
             (TRUSTED_RUNS, jobs_fixture({}, {"id": 2}), "", "3"),
             (TRUSTED_RUNS, "", "fail", "3"),
             ("not json", "", "", "3"),
+            # A push whose head reads "dev" but isn't on the branch: a tag named dev.
+            (TRUSTED_RUNS, "", "ahead", "1"),
+            (TRUSTED_RUNS, "", "diverged", "1"),
+            (TRUSTED_RUNS, "", "behind", "0"),
+            (TRUSTED_RUNS, "", "compare-fail", "3"),
+            (TRUSTED_RUNS, "", "nonsense", "3"),
+            (runs_fixture("push", "dev", same, head_sha="nope"), "", "", "1"),
+            # Not a push: no branch to compare.
+            (runs_fixture("pull_request", "feature", same), "", "ahead", "0"),
             (TRUSTED_RUNS, "not json", "", "3"),
         ):
             with self.subTest(runs=runs, jobs=jobs, api=api):
@@ -765,7 +844,10 @@ class HostGateTest(unittest.TestCase):
                         "PATH": os.environ["PATH"],
                         "STUB_RUNS": runs,
                         "STUB_JOBS": jobs or jobs_fixture(),
-                        "STUB_API": api,
+                        "STUB_API": api if api in ("", "fail") else "",
+                        "STUB_COMPARE": (
+                            api.removeprefix("compare-") if api not in ("", "fail") else ""
+                        ),
                     },
                     capture_output=True,
                     text=True,

@@ -150,14 +150,17 @@ refuses one on purpose.
      fork's run, or one waiting for an approval, is never accepted. With the head in
      the repository, a pull request's branch, a push and a manual run all come from
      someone with write access to it;
-   - a push to `dev`, `main` or `release`, a pull request or a manual run.
+   - a push to `dev`, `main` or `release`, a pull request or a manual run;
+   - for a push, of a commit on that branch. A run's record names a push to a tag
+     `dev` the same way as one to the branch `dev`, so root asks GitHub for the
+     branch's tip and compares: the run's head must be the tip, or behind it.
 
    Any other job kills the container at once, and so does a lookup that fails or is
    ambiguous (more than one job on the runner). Everything `check-job.sh` checks is
    checked here first, so a hook that dies after the release can't let a job root
-   hasn't vetted run. The one thing GitHub's run record doesn't tell root is whether
-   a push was to a branch or to a tag of the same name, and pushing a tag needs write
-   access too.
+   hasn't vetted run. Every call to GitHub ends by the deadline below, and root checks
+   the deadline again right before it releases the worker: a record that comes late
+   releases nothing.
 4. **The gate stops the worker again and sends `accept`** with this job's token (see
    below). Root resumes the worker, and the job's steps start, only for that
    `accept`, as the first message from the container. A refusal, a wrong, missing or
@@ -235,9 +238,14 @@ in advance.
     Never released: a fork's pull request, a fork with the repository's ID, a push
     to another branch, a scheduled run, another repository, another runner's job,
     two jobs on the runner, no job, and a failed lookup.
+  - Never released either: a push of a tag named `dev` (its head is ahead of the
+    branch, or has diverged from it, or the compare fails), and a trusted record
+    that GitHub sends 6 s into a 2 s bound.
+  - Every call to GitHub gets only the time left before the deadline, retries
+    included, and none once it is past.
   - Root's GitHub check against every field it reads: the repository's and head's
-    ID and name, the fork flag, the run's and job's status, the runner's name, and
-    each event.
+    ID and name, the fork flag, the run's and job's status, the runner's name, each
+    event, and the compare of a push's head with its branch.
   - These destroy it after the release, without resuming the worker for steps: no
     message (the hook or gate was killed, crashed, hung or never started), an
     `accept` after the bound, a refusal, and a forged or token-less `accept`.
@@ -562,7 +570,7 @@ their own. If a runner keeps failing to start, read its journal:
   `setup-runners.sh`, which disables it.
 - *no runner image yet* or *no Docker network*: run `setup-runners.sh` again.
 - *GitHub records no trusted event for the job within … s*: GitHub's record came
-  too late, or the token can't read the repository's Actions runs (it needs
+  too late (or GitHub answered after the deadline), or the token can't read the repository's Actions runs (it needs
   **Public repositories (read-only)**). The job's worker was never released.
 - *no ACCEPT within … s of releasing the worker*: if the job's log shows the gate's
   `accepted`, the runner's "Set up job" took longer than `ACCEPT_SECONDS`; raise

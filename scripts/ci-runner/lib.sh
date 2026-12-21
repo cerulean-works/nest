@@ -245,11 +245,15 @@ find_worker() {
 #     (or one waiting for an approval) is never accepted;
 #   - a push to dev, main or release, a pull request or a manual run. With the head
 #     in REPOSITORY, the pull request's branch and the push or run come from someone
-#     with write access to it.
+#     with write access to it;
+#   - for a push, of a commit on that branch: the run's record names a push to a tag
+#     the same way as one to the branch, so the run's head must be the branch's tip
+#     at GitHub, or behind it (the compare API).
 # Returns 0 for a trusted job, 1 for any other, 2 while GitHub lists no job on the
 # runner, 3 when the lookup failed or is ambiguous (more than one job on the runner).
+# Every call ends by api_deadline, if set (see github_api).
 github_job() {
-    local id=$1 name=$2 runs run jobs count found=''
+    local id=$1 name=$2 runs run jobs count found='' push=''
     runs=$(github_api GET "/repos/$REPOSITORY/actions/runs?status=in_progress&per_page=100") \
         || return 3
     jq -e '.workflow_runs | type == "array"' <<<"$runs" >/dev/null 2>&1 || return 3
@@ -275,8 +279,30 @@ github_job() {
               and ((.event == "push" and (.head_branch | IN("dev", "main", "release")))
                    or .event == "pull_request" or .event == "workflow_dispatch")' \
             <<<"$runs" >/dev/null 2>&1 || return 1
+        push=$(jq -r --argjson run "$run" '.workflow_runs[] | select(.id == $run)
+            | if .event == "push" then .head_branch + " " + .head_sha else "" end' <<<"$runs") \
+            || return 3
     done
     [ -n "$found" ] || return 2
+    # shellcheck disable=SC2086 # the branch and the commit
+    [ -z "$push" ] || github_on_branch $push
+}
+
+# github_on_branch BRANCH SHA (root): whether the commit SHA is BRANCH's tip at GitHub
+# or behind it. Returns 0 if so, 1 if not, 3 when the lookup failed.
+github_on_branch() {
+    local branch=$1 sha=$2 tip status
+    [[ $branch =~ ^(dev|main|release)$ ]] && [[ $sha =~ ^[0-9a-f]{40}$ ]] || return 1
+    tip=$(github_api GET "/repos/$REPOSITORY/branches/$branch" | jq -er '.commit.sha') \
+        || return 3
+    [[ $tip =~ ^[0-9a-f]{40}$ ]] || return 3
+    status=$(github_api GET "/repos/$REPOSITORY/compare/$tip...$sha" | jq -er '.status') \
+        || return 3
+    case $status in
+    identical | behind) return 0 ;;
+    ahead | diverged) return 1 ;;
+    *) return 3 ;;
+    esac
 }
 
 # run_runner N (root): runs runner N's container for one job, and destroys it unless
@@ -375,8 +401,13 @@ run_runner() {
                 if [ $((SECONDS - asked)) -ge 2 ]; then
                     asked=$SECONDS
                     status=0
-                    github_job "$runner_id" "$runner_name" || status=$?
-                    if [ "$status" = 0 ]; then
+                    api_deadline=$((started + bound)) github_job "$runner_id" "$runner_name" \
+                        || status=$?
+                    # A record that came after the deadline releases nothing.
+                    if [ $((SECONDS - started)) -ge "$bound" ]; then
+                        reason="GitHub records no trusted event for the job within $bound s"
+                        break
+                    elif [ "$status" = 0 ]; then
                         # shellcheck disable=SC2086 # one or more PIDs
                         if ! kill -CONT $worker; then
                             reason="could not release the runner's worker"
@@ -457,22 +488,30 @@ stop_runner() {
     [ ! -f "$dir/runner-id" ] || id=$(cat "$dir/runner-id")
     rm -f -- "$dir/runner-id" "$dir/runner-name"
     [[ $id =~ ^[0-9]+$ ]] || return 0
-    # 404 when GitHub already removed it; nothing to report either way.
-    github_api DELETE "$(runners_api)/actions/runners/$id" >/dev/null 2>&1 || true
+    # 404 when GitHub already removed it.
+    github_api DELETE "$(runners_api)/actions/runners/$id" >/dev/null 2>&1 \
+        || info "runner $n: GitHub did not delete runner $id (removed already, or the call failed)"
 }
 
 # github_api METHOD PATH [JSON]: the GitHub REST API, authenticated by the root-only
-# curl config, so the token is never on a command line or in the environment.
+# curl config, so the token is never on a command line or in the environment. With
+# api_deadline set (a value of $SECONDS), the call, retries included, ends by then,
+# and fails if it is already past.
 github_api() {
-    local method=$1 path=$2 body=${3:-}
+    local method=$1 path=$2 body=${3:-} time=30
+    if [ -n "${api_deadline:-}" ]; then
+        time=$((api_deadline - SECONDS))
+        [ "$time" -gt 0 ] || return 28
+        [ "$time" -le 30 ] || time=30
+    fi
     [ "$(id -u)" = 0 ] || die "only root reads the credential"
     [ -f "$credential_path" ] || die "missing $credential_path (setup-runners.sh --credential)"
     local args=(--config "$credential_path" --silent --show-error --fail-with-body
-        --max-time 30 --retry 3 --retry-all-errors
+        --max-time "$time" --retry 3 --retry-max-time "$time" --retry-all-errors
         -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28"
         -X "$method")
     if [ -n "$body" ]; then
         args+=(-H "Content-Type: application/json" --data-binary "$body")
     fi
-    curl "${args[@]}" "https://api.github.com$path"
+    timeout --kill-after=1 "$time" curl "${args[@]}" "https://api.github.com$path"
 }
