@@ -2021,9 +2021,10 @@ def deploy_images(values: dict[str, str]) -> list[tuple[str, str]]:
     return [(name, values.get(name, "").strip()) for name, _profile in DEPLOY_IMAGES]
 
 
-# Compose trims the value before it looks for a quote, so the unquoted form may
-# not begin with whitespace either: `KEY= 'a` opens a multi-line value.
-ENV_FILE_LINE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\s*(?:'[^']*'|\"[^\"]*\"|[^'\"\s].*|)")
+# No whitespace on either side of `=` (Compose trims it before it looks for a
+# quote, so `KEY= 'a` opens a multi-line value), and a quote opened must close on
+# the same line.
+ENV_FILE_LINE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^'\"\s].*|)")
 
 
 def env_file_syntax_check(env_file: str | None) -> Check | None:
@@ -2049,8 +2050,8 @@ def env_file_syntax_check(env_file: str | None) -> Check | None:
         return Check(
             "env_file_syntax",
             "FAIL",
-            f"{env_file} line {', '.join(bad)} is not KEY=VALUE (no `KEY: VALUE`, `export` or "
-            "multi-line value): write each setting as KEY=VALUE on one line",
+            f"{env_file} line {', '.join(bad)} is not KEY=VALUE (no `KEY: VALUE`, `export`, "
+            "space around `=` or multi-line value): write each setting as KEY=VALUE on one line",
         )
     return Check("env_file_syntax", "PASS", f"every line of {env_file} is KEY=VALUE")
 

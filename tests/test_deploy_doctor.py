@@ -1114,9 +1114,13 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(lines["image_revision"].startswith("PASS"), lines["image_revision"])
         self.assertTrue(lines["image_source"].startswith("PASS"), lines["image_source"])
         self.assertTrue(lines["env_file_syntax"].startswith("PASS"), lines["env_file_syntax"])
-        # Whitespace after `=` before a value on one line reads the same in both.
-        code, lines = preflight(main + "NEST_X= 'a b'\nNEST_Y= c\n")
-        self.assertEqual(code, 0, lines)
+        # Commander ruling on #469 (issuecomment-7925417096): no whitespace on
+        # either side of `=`, even where Compose would read the same value.
+        for line in ("NEST_X= c", "NEST_X= 'a b'", "NEST_X =c", "NEST_X='a", 'NEST_X="a'):
+            with self.subTest(line=line):
+                code, lines = preflight(main + line + "\n")
+                self.assertEqual(code, 1, lines)
+                self.assertRegex(lines["env_file_syntax"], r"^FAIL .* line 2 is not KEY=VALUE")
         # The same values in the shell as in the file are no conflict.
         code, lines = preflight(main, shell_images=PINNED_IMAGES)
         self.assertEqual(code, 0, lines)
