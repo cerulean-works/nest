@@ -1195,9 +1195,11 @@ def _scheduler_scrub() -> str:
     variable (`SBATCH_*`, `SLURM_*`, `SALLOC_*`, `SRUN_*`; not `SLURM_CONF`) before a
     Platform without GPUs runs `sbatch`, so the submission environment cannot add a
     GPU request (`SBATCH_GRES=gpu:1`) nor pass one to the job's own commands. Fails
-    closed: if any is still set afterwards (a read-only variable), or the check
-    cannot run, the fragment fails before the submission marker, so `sbatch`
-    provably never ran.
+    closed, before the submission marker, so `sbatch` provably never ran: if the
+    environment cannot be listed (`env` fails or prints nothing, before the unset or
+    for the final check), if any variable cannot be unset (a read-only one) or is
+    still set afterwards, or if the check itself fails. `command` keeps a login
+    shell's functions from standing in for `env`, `sed` and `awk`.
     """
     names = shlex.quote(f"s/^({_SCHEDULER_NAME})=.*/\\1/p")
     # Exits 0 when one is left, 1 when none is, and 2 when awk itself fails.
@@ -1206,13 +1208,17 @@ def _scheduler_scrub() -> str:
         "END { exit !left }"
     )
     refused = shlex.quote(
-        "nest: Slurm input variables (SBATCH_*, SLURM_*, SALLOC_*, SRUN_*) are still "
-        "set in the submission environment; nothing was submitted"
+        "nest: the Slurm input variables (SBATCH_*, SLURM_*, SALLOC_*, SRUN_*) could "
+        "not be cleared from the submission environment; nothing was submitted"
     )
+    listed = 'nest_env=$(command env) && [ -n "$nest_env" ]'
     return (
-        f"{{ for nest_var in $(env | sed -n -E {names}); do "
-        f'[ "$nest_var" = {_KEPT_SCHEDULER_VARIABLE} ] || unset "$nest_var"; done; '
-        f"env | awk {left}; [ $? -eq 1 ] || {{ echo {refused} >&2; false; }}; }} && "
+        f"{{ {{ {listed} && "
+        f"for nest_var in $(printf '%s\\n' \"$nest_env\" | command sed -n -E {names}); do "
+        f'[ "$nest_var" = {_KEPT_SCHEDULER_VARIABLE} ] || unset "$nest_var"; '
+        f"done && {listed} && "
+        f"{{ printf '%s\\n' \"$nest_env\" | command awk {left}; [ $? -eq 1 ]; }}; }} "
+        f"|| {{ echo {refused} >&2; false; }}; }} && "
     )
 
 

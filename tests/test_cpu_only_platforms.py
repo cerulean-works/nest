@@ -719,19 +719,27 @@ SCHEDULER_INPUT = {
 """Slurm input variables a submission environment could carry."""
 
 
-def _run_submission(tmp_path, shape, prologue="", shell="sh"):
+def _run_submission(tmp_path, shape, prologue="", shell="sh", env_tool=None):
     """Runs `submit`'s remote command in a local shell against an `sbatch` that prints
-    the Slurm variables it was given."""
+    the Slurm variables it was given; `env_tool`, a shell script, stands in for `env`
+    on the login node."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    path = f"{bin_dir}:/usr/bin:/bin"
+    if env_tool is not None:
+        tool_dir = tmp_path / "tool"
+        tool_dir.mkdir()
+        (tool_dir / "env").write_text(f"#!/bin/sh\n{env_tool}\n")
+        (tool_dir / "env").chmod(0o755)
+        path = f"{tool_dir}:{path}"
     (bin_dir / "sbatch").write_text(
-        "#!/bin/sh\nenv | grep -E '^(SBATCH|SLURM|SALLOC|SRUN)_' | sort >&2\necho 42\n"
+        "#!/bin/sh\n/usr/bin/env | grep -E '^(SBATCH|SLURM|SALLOC|SRUN)_' | sort >&2\necho 42\n"
     )
     (bin_dir / "sbatch").chmod(0o755)
     slurm = _backend(shape=shape)
     with mock.patch.object(slurm.transport, "_process", return_value=_completed()) as run:
         slurm.submit(str(tmp_path), "job.sbatch", gpu=0)
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "NOT_SLURM": "1", **SCHEDULER_INPUT}
+    env = {"PATH": path, "NOT_SLURM": "1", **SCHEDULER_INPUT}
     return subprocess.run(
         [shell, "-c", prologue + run.call_args.args[0]],
         env=env,
@@ -756,7 +764,23 @@ def test_a_slurm_input_variable_that_cannot_be_unset_stops_the_submission(tmp_pa
     assert "nest-sbatch-started" not in done.stdout and "42" not in done.stdout
     assert "SBATCH_GRES" in done.stderr
     if shell == "bash":
-        assert "Slurm input variables" in done.stderr and "nothing was submitted" in done.stderr
+        assert "could not be cleared" in done.stderr and "nothing was submitted" in done.stderr
+
+
+@pytest.mark.parametrize("env_tool", ["exit 1", "exit 0", "kill -9 $$"])
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+def test_an_environment_that_cannot_be_listed_stops_the_submission(tmp_path, shell, env_tool):
+    # A failing `env`, or one that prints nothing, is never read as "no variables".
+    done = _run_submission(tmp_path, CPU_SHAPE, shell=shell, env_tool=env_tool)
+    assert done.returncode != 0
+    assert "nest-sbatch-started" not in done.stdout and "42" not in done.stdout
+    assert "could not be cleared" in done.stderr and "nothing was submitted" in done.stderr
+
+
+def test_a_login_shell_function_cannot_stand_in_for_env(tmp_path):
+    done = _run_submission(tmp_path, CPU_SHAPE, prologue="env() { return 1; }; ", shell="bash")
+    assert done.returncode == 0, done.stderr
+    assert done.stderr.splitlines() == ["SLURM_CONF=/placeholder/slurm.conf"]
 
 
 def test_a_gpu_platform_submits_with_its_environment_as_before(tmp_path):

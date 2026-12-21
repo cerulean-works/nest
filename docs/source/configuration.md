@@ -604,8 +604,9 @@ mirrors it for display. On `none`:
   (worker jobs, environment builds and `SubmitJob` scripts, with or without the
   Execution Registry) first unsets each exported `SBATCH_*`, `SLURM_*`, `SALLOC_*`
   and `SRUN_*` variable of the login shell, except `SLURM_CONF`, which selects the
-  login node's own Slurm configuration. If one is still set afterwards (a
-  read-only variable), nothing is submitted. GPU Platforms keep their environment.
+  login node's own Slurm configuration. If the environment cannot be listed, or
+  one is still set afterwards (a read-only variable), nothing is submitted. GPU
+  Platforms keep their environment.
 - **Slurm's refusal reaches the user, sanitized.** When `sbatch` itself refuses
   the job (a partition QoS with `DenyOnLimit`, for example), the call fails with
   `FAILED_PRECONDITION` (`slurm_submission_refused`) and Slurm's `error:` lines
@@ -638,7 +639,9 @@ enabled for users, the operator's live check on that site must confirm all three
    shell of the Platform's SSH user sets no `SBATCH_*`, `SLURM_*` (other than
    `SLURM_CONF`), `SALLOC_*` or `SRUN_*` variable. Nest unsets them before every
    `sbatch` and refuses to submit if one cannot be unset, so this confirms that
-   nothing relies on them.
+   nothing relies on them: in particular, a site that selects its cluster with
+   `SBATCH_CLUSTERS` or `SLURM_CLUSTERS` would submit to the login node's default
+   cluster instead.
 3. **The site rejects a GPU request from that account.** A dry run with that
    account, such as `sbatch --test-only --account=<account> --partition=<partition>
    --gpus=1 --wrap=true`, is rejected by the site. `--test-only` submits nothing.
