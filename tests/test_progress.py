@@ -1256,6 +1256,27 @@ def test_polling_gives_up_after_bounded_rate_limit_refusals(fast_polls, monkeypa
     progress.close()
 
 
+def _watch_catch_up(progress):
+    """Sets `held` once a catch-up's dispatch check found a poll in flight; records slot takes."""
+    held, log = threading.Event(), []
+    real_dispatch, real_turn = progress._dispatch, progress._turn
+
+    def dispatch(*, catch_up, take=True):
+        answer = real_dispatch(catch_up=catch_up, take=take)
+        if catch_up and answer is not None and answer > 0:
+            held.set()
+        return answer
+
+    def turn(stop):
+        with progress._lock:
+            log.append(("slot", progress._inflight))
+        return real_turn(stop)
+
+    progress._dispatch = dispatch
+    progress._turn = turn
+    return held, log
+
+
 def test_catch_up_waits_for_a_poll_in_flight_and_sends_no_second_request_if_it_is_refused(
     fast_polls,
 ):
@@ -1274,12 +1295,15 @@ def test_catch_up_waits_for_a_poll_in_flight_and_sends_no_second_request_if_it_i
     progress.accepted(EXECUTION_ID, poll=poll)
     progress.observe(recorded("PREPARING", BUILDING, "environment_build"))
     assert entered.wait(5)
+    held, _ = _watch_catch_up(progress)
     catching = threading.Thread(target=progress.catch_up)  # while the first RPC is outstanding
     catching.start()
+    assert held.wait(5)  # the catch-up saw the poll in flight; only now is it answered
+    assert count[0] == 1
     release.set()
     catching.join(5)
     assert not catching.is_alive()
-    assert count[0] == 1
+    assert count[0] == 1  # the refusal's backoff ended the catch-up without a request
     progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
     progress.close()
     assert count[0] == 1
@@ -1288,28 +1312,41 @@ def test_catch_up_waits_for_a_poll_in_flight_and_sends_no_second_request_if_it_i
 def test_catch_up_polls_again_once_the_poll_in_flight_was_answered_too_early(fast_polls):
     """#470: that poll saw the call before the worker returned, so only a catch-up sees the end."""
     entered, release = threading.Event(), threading.Event()
-    answers = [recorded("PREPARING", BUILDING, "environment_build"), None]
     final = recorded("SUCCEEDED", BUILT, job=41)
     final.terminal = True
-    seen = []
+    catching = threading.Thread(target=lambda: progress.catch_up())
+    calls, running, overlapped = [], [0], []
 
     def poll():
-        seen.append(threading.current_thread().name)
-        if len(seen) == 1:
-            entered.set()
-            release.wait(5)
-            return answers[0]
-        return final
+        running[0] += 1
+        if running[0] > 1:
+            overlapped.append(True)
+        try:
+            calls.append(threading.current_thread() is catching)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(5)
+            if threading.current_thread() is catching:
+                return final
+            return recorded("PREPARING", BUILDING, "environment_build")
+        finally:
+            running[0] -= 1
 
     progress, stream = plain()
     progress.start()
     progress.accepted(EXECUTION_ID, poll=poll)
     assert entered.wait(5)
-    catching = threading.Thread(target=progress.catch_up)
+    held, log = _watch_catch_up(progress)
     catching.start()
+    assert held.wait(5)
+    assert calls == [False]
     release.set()
     catching.join(5)
     assert not catching.is_alive()
+    assert calls.count(True) == 1  # the catch-up itself made the request that saw the end
+    assert not overlapped
+    # Its slot was taken after the poll in flight had ended, not reserved before.
+    assert log and all(inflight == 0 for _, inflight in log)
     progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
     progress.close()
     assert lines(stream)[1:4] == [
