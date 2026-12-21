@@ -2110,9 +2110,26 @@ def deployed_image_settings(
     return deployed, Check("image_source", "PASS", f"image settings read from {env_file}")
 
 
-COMPOSE_IMAGE_FIELD = re.compile(
-    r"(?m)^\s+image:\s*(?:\$\{(NEST_\w+_IMAGE):-([^}\s]+)\}|([^$\s]+))\s*$"
-)
+SERVICE_LINE = re.compile(r"  ([A-Za-z0-9._-]+):\s*")
+SERVICE_IMAGE_LINE = re.compile(r"    image:\s*(?:\$\{(NEST_\w+_IMAGE):-([^}\s]+)\}|([^$\s]+))\s*")
+
+
+def compose_services(text: str) -> dict[str, tuple[str, str]]:
+    """Each service of compose.dokploy.yaml, every profile included, and its image:
+    the `NEST_*_IMAGE` variable and its pinned default, or `""` and the literal
+    image. Read by line, as the file is laid out (a test checks it against a YAML
+    parse), since the doctor runs on the host without third-party modules."""
+    block = re.search(r"(?ms)^services:[ \t]*\n(.*?)(?=^\S|\Z)", text)
+    services: dict[str, tuple[str, str]] = {}
+    current = None
+    for line in block.group(1).splitlines() if block else ():
+        if match := SERVICE_LINE.fullmatch(line):
+            current = match.group(1)
+            services[current] = ("", "")
+        elif current and (match := SERVICE_IMAGE_LINE.fullmatch(line)):
+            variable, default, literal = match.groups()
+            services[current] = (variable or "", default or literal)
+    return services
 
 
 def compose_config_check(
@@ -2122,24 +2139,30 @@ def compose_config_check(
     project: str,
     docker: Docker,
     deploy: bool,
+    environ: Mapping[str, str] | None = None,
 ) -> Check:
     """Compose itself agrees with what the doctor read (#469, Commander ruling
     issuecomment-7925778401). `docker compose --env-file <file> config` renders the
     deploy file next to `--env-file`, every profile enabled, plus an override that
     renders each image setting and `NEST_DEPLOY_CHANNEL` as Compose interpolates
-    them. Any setting that differs from the doctor's reading, and any service image
-    that is neither a reviewed setting nor the deploy file's own pinned default,
-    fails: a syntax Compose reads differently from the doctor cannot pass. Compose
-    missing, or `config` failing, fails too, unless `--allow-unpinned-images`."""
+    them. Compose runs without the shell's `NEST_*` and `COMPOSE_*` variables, which
+    would win over the file, since Dokploy deploys the file alone. Any setting that
+    differs from the doctor's reading, any service missing, added or with another
+    image than the doctor expects, or output of another shape fails: a syntax
+    Compose reads differently from the doctor cannot pass. Compose missing, or
+    `config` failing, fails too, unless `--allow-unpinned-images`."""
     bad = "FAIL" if deploy else "WARN"
     if not env_file:
         return Check("compose_config", "SKIP", "no --env-file to render")
     compose = Path(env_file).resolve().parent / "compose.dokploy.yaml"
     try:
-        text = compose.read_text(encoding="utf-8")
+        expected = compose_services(compose.read_text(encoding="utf-8"))
     except OSError as error:
         return Check("compose_config", bad, f"cannot read {compose}: {error}")
     names = [name for name, _ in (*DEPLOY_IMAGES, *UPSTREAM_IMAGES)]
+    shell = sorted(
+        {key for key in (*os.environ, *(environ or {})) if key.startswith(("NEST_", "COMPOSE_"))}
+    )
     with tempfile.TemporaryDirectory() as tmp:
         override = Path(tmp) / "nest-settings.yaml"
         override.write_text(
@@ -2148,6 +2171,7 @@ def compose_config_check(
             encoding="utf-8",
         )
         argv = [
+            "env", *(arg for key in shell for arg in ("-u", key)),
             "docker", "compose", "-p", project, "-f", str(compose), "-f", str(override),
             "--env-file", env_file, "--profile", "*", "config", "--format", "json",
         ]  # fmt: skip
@@ -2164,9 +2188,15 @@ def compose_config_check(
         )
     try:
         rendered = json.loads(result.stdout)
-        settings = rendered["x-nest-settings"]
-        services = rendered["services"]
-    except (ValueError, KeyError, TypeError):
+    except ValueError:
+        rendered = None
+    settings = rendered.get("x-nest-settings") if isinstance(rendered, dict) else None
+    services = rendered.get("services") if isinstance(rendered, dict) else None
+    if (
+        not isinstance(settings, dict)
+        or not isinstance(services, dict)
+        or not all(isinstance(spec, dict) for spec in services.values())
+    ):
         return Check("compose_config", bad, "docker compose config gave no readable rendering")
     problems = [
         f"{name} is {settings.get(name) or '(unset)'} for Compose, "
@@ -2179,15 +2209,20 @@ def compose_config_check(
             f"NEST_DEPLOY_CHANNEL is {settings.get('NEST_DEPLOY_CHANNEL') or '(unset)'} for "
             f"Compose, {channel} for the doctor"
         )
-    allowed = {
-        (images.get(name) or default) if name else literal
-        for name, default, literal in COMPOSE_IMAGE_FIELD.findall(text)
-    }
-    problems += [
-        f"service {service} renders image {spec.get('image')}, which is not a checked setting"
-        for service, spec in sorted(services.items())
-        if spec.get("image") not in allowed
-    ]
+    if not expected:
+        problems.append(f"{compose} lists no services")
+    for service in sorted(set(expected) | set(services)):
+        if service not in services:
+            problems.append(f"Compose renders no service {service}")
+            continue
+        if service not in expected:
+            problems.append(f"Compose renders service {service}, which {compose} does not list")
+            continue
+        variable, default = expected[service]
+        want = (images.get(variable) or default) if variable else default
+        got = services[service].get("image")
+        if got != want:
+            problems.append(f"service {service} renders image {got}, not {want or '(none)'}")
     if problems:
         return Check(
             "compose_config",
@@ -3008,6 +3043,7 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
             args.project,
             docker,
             not args.allow_unpinned_images,
+            environ,
         )
     )
     stale = stale_internal_ca_check(values, profiles, args.project, docker)

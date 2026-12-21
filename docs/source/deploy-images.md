@@ -183,8 +183,10 @@ the reviewed image.
 - `compose_config`: preflight runs `docker compose --env-file <file> config`
   on the `compose.dokploy.yaml` next to `--env-file`, every profile enabled, and
   compares each image setting and `NEST_DEPLOY_CHANNEL` as Compose renders them
-  with what the doctor read, and every service image with the checked settings
-  and the file's pinned defaults. Any difference fails, so a line Compose reads
+  with what the doctor read, and every service the file lists with the image
+  the doctor expects for it. Compose runs without the shell's `NEST_*` and
+  `COMPOSE_*` variables, which it would otherwise prefer to the file. Any
+  difference, a service missing or added, or unreadable output fails, so a line Compose reads
   differently from the doctor cannot pass. Run preflight where Docker Compose is
   installed (the deploy host): Compose missing, or `config` failing, fails too.
 - `image_source`: the image checks read every `NEST_*_IMAGE` from `--env-file`

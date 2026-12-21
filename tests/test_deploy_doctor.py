@@ -169,10 +169,17 @@ class FakeDocker:
             if self.routes is None:
                 return R(1, "", "no ip")
             return R(0, json.dumps(self.routes))
-        if argv[:2] == ["docker", "compose"] and "config" in argv:
+        if "compose" in argv and "config" in argv:
             if self.compose is None:
                 return R(1, "", "docker: 'compose' is not a docker command.")
-            return R(0, json.dumps({"x-nest-settings": self.compose, "services": {}}))
+            # Every service of the deploy file, on the image these settings give it.
+            services = {
+                name: {"image": (self.compose.get(variable) or default) if variable else default}
+                for name, (variable, default) in doctor.compose_services(
+                    (ROOT / "compose.dokploy.yaml").read_text()
+                ).items()
+            }
+            return R(0, json.dumps({"x-nest-settings": self.compose, "services": services}))
         if argv[:3] == ["docker", "image", "inspect"] and argv[-1] in self.labels:
             return R(0, json.dumps(self.labels[argv[-1]]))
         if argv[:3] in (["docker", "image", "inspect"], ["docker", "buildx", "imagetools"]):
@@ -1110,7 +1117,7 @@ class PreflightTests(unittest.TestCase):
             # a multi-line value that swallows the approved Controller line, keeping
             # the stale digest before it.
             **{
-                # Review of #469 (wayne-cerulean, 5007600523): Compose reads `\'`
+                # Review of #469 (wayne-cerulean, 6448204013): Compose reads `\'`
                 # and `\"` as escapes, so the quote stays open and swallows the
                 # approved Controller line.
                 f"a stale digest hidden by an escaped {quote} quote": (

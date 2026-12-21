@@ -4,6 +4,7 @@ Deploy images workflow and the deployment doctor's image_pinning check."""
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "deploy-images.py"
@@ -581,18 +583,30 @@ class ComposeConfigCheckTests(unittest.TestCase):
         self.env_file.write_text("")
         self.settings = {**REVISION_IMAGES, "NEST_DEPLOY_CHANNEL": "main"}
 
-    def stub(self, settings=None, services=None, returncode=0, missing=False):
+    def services(self, settings=None):
+        """Every service of the deploy file on the image the settings give it."""
+        settings = self.settings if settings is None else settings
+        return {
+            name: {"image": (settings.get(variable) or default) if variable else default}
+            for name, (variable, default) in self.doctor.compose_services(
+                (ROOT / "compose.dokploy.yaml").read_text()
+            ).items()
+        }
+
+    def stub(self, settings=None, services=None, returncode=0, missing=False, body=None):
         def run(argv):
             if missing:
                 raise self.doctor.DockerError("docker is not installed")
-            self.assertEqual(argv[:2], ["docker", "compose"])
+            self.calls.append(argv)
             self.assertIn("--env-file", argv)
             rendered = {
                 "x-nest-settings": self.settings if settings is None else settings,
-                "services": services or {},
+                "services": self.services(settings) if services is None else services,
             }
-            return self.doctor.Result(returncode, json.dumps(rendered), "config failed")
+            out = json.dumps(rendered) if body is None else body
+            return self.doctor.Result(returncode, out, "config failed")
 
+        self.calls = []
         return self.doctor.Docker(run=run)
 
     def check(self, docker, deploy=True, images=None):
@@ -605,11 +619,69 @@ class ComposeConfigCheckTests(unittest.TestCase):
             deploy,
         )
 
+    def test_the_services_read_match_a_yaml_parse(self):
+        import yaml
+
+        parsed = yaml.safe_load((ROOT / "compose.dokploy.yaml").read_text())["services"]
+        read = self.doctor.compose_services((ROOT / "compose.dokploy.yaml").read_text())
+        self.assertEqual(set(read), set(parsed))
+        for name, (variable, default) in read.items():
+            with self.subTest(name):
+                image = parsed[name]["image"]
+                if variable:
+                    self.assertEqual(image, f"${{{variable}:-{default}}}")
+                else:
+                    self.assertEqual(image, default)
+
     def test_a_matching_rendering_passes(self):
-        controller = REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]
-        services = {"controller": {"image": controller}, "migrate": {"image": controller}}
-        check = self.check(self.stub(services=services))
+        check = self.check(self.stub())
         self.assertEqual(check.status, "PASS", check.detail)
+
+    def test_compose_runs_without_the_shells_settings(self):
+        """Review of #469 (wayne-cerulean 6448418924, lkw50197 6448463446): Compose
+        lets the shell win over --env-file, and Dokploy deploys the file alone."""
+        with mock.patch.dict(
+            os.environ, {"NEST_CONTROLLER_IMAGE": "x", "COMPOSE_PROFILES": "*", "OTHER": "y"}
+        ):
+            self.check(self.stub())
+        argv = self.calls[0]
+        self.assertEqual(argv[0], "env")
+        unset = {argv[i + 1] for i, arg in enumerate(argv) if arg == "-u"}
+        self.assertLessEqual({"NEST_CONTROLLER_IMAGE", "COMPOSE_PROFILES"}, unset)
+        self.assertNotIn("OTHER", unset)
+
+    def test_a_missing_added_or_misimaged_service_fails(self):
+        """Review of #469 (P2): every service of the deploy file, each on its own
+        expected image, not membership in a global set."""
+        full = self.services()
+        gateway = REVISION_IMAGES["NEST_GRPC_GATEWAY_IMAGE"]
+        cases = {
+            "no services": {},
+            "no controller": {k: v for k, v in full.items() if k != "controller"},
+            "only the guard": {"image-guard": full["image-guard"]},
+            "an extra service": {**full, "extra": {"image": gateway}},
+            "migrate on the gateway's image": {**full, "migrate": {"image": gateway}},
+            "a service with no image": {**full, "controller": {}},
+        }
+        for name, services in cases.items():
+            with self.subTest(name):
+                check = self.check(self.stub(services=services))
+                self.assertEqual(check.status, "FAIL", check.detail)
+
+    def test_output_of_another_shape_fails(self):
+        bodies = {
+            "not JSON": "services: {}",
+            "truncated": '{"services": ',
+            "null": "null",
+            "a list": "[]",
+            "settings a list": json.dumps({"x-nest-settings": [], "services": {}}),
+            "services a list": json.dumps({"x-nest-settings": {}, "services": []}),
+            "a service a list": json.dumps({"x-nest-settings": {}, "services": {"c": []}}),
+        }
+        for name, body in bodies.items():
+            with self.subTest(name):
+                check = self.check(self.stub(body=body))
+                self.assertEqual(check.status, "FAIL", check.detail)
 
     def test_a_different_rendering_fails(self):
         stale = "ghcr.io/cerulean-works/nest-controller@sha256:" + "0" * 64
@@ -625,9 +697,11 @@ class ComposeConfigCheckTests(unittest.TestCase):
             with self.subTest(name):
                 check = self.check(self.stub(settings))
                 self.assertEqual(check.status, "FAIL", check.detail)
-        unchecked = self.check(self.stub(services={"controller": {"image": stale}}))
+        unchecked = self.check(
+            self.stub(services={**self.services(), "controller": {"image": stale}})
+        )
         self.assertEqual(unchecked.status, "FAIL", unchecked.detail)
-        self.assertIn("not a checked setting", unchecked.detail)
+        self.assertIn(f"service controller renders image {stale}", unchecked.detail)
 
     def test_no_compose_or_a_failing_config_fails_in_deploy_mode(self):
         for name, docker in {
@@ -640,7 +714,7 @@ class ComposeConfigCheckTests(unittest.TestCase):
 
     @unittest.skipUnless(compose_works(), "needs the docker compose plugin")
     def test_real_compose_catches_a_value_the_doctor_reads_differently(self):
-        """The escaped-quote repro (wayne-cerulean, 5007600523), checked by Compose
+        """The escaped-quote repro (wayne-cerulean, 6448204013), checked by Compose
         itself rather than the doctor's grammar: the doctor's reading is the hidden
         approved digest; Compose renders the stale one."""
         approved = REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]
@@ -658,6 +732,14 @@ class ComposeConfigCheckTests(unittest.TestCase):
             f"NEST_X='a\\'\nNEST_CONTROLLER_IMAGE={approved}\nY=b'\n"
         )
         check = self.check(docker)
+        self.assertEqual(check.status, "FAIL", check.detail)
+        self.assertIn(stale, check.detail)
+        # A shell exporting the approved digest and channel must not mask it
+        # (review of #469, wayne-cerulean 6448418924).
+        with mock.patch.dict(
+            os.environ, {"NEST_CONTROLLER_IMAGE": approved, "NEST_DEPLOY_CHANNEL": "main"}
+        ):
+            check = self.check(docker)
         self.assertEqual(check.status, "FAIL", check.detail)
         self.assertIn(stale, check.detail)
 
