@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Avatar, DropdownMenu, Icon, type IconName } from '@cerulean-works/ui';
+	import { resolve } from '$app/paths';
 	import type { Session } from '#lib/api.ts';
 	import { parseTheme, setTheme, type Theme } from '#lib/theme.ts';
 
@@ -24,7 +25,7 @@
 	];
 </script>
 
-<!-- Who is signed in: the appearance and signing out. -->
+<!-- Who is signed in: the appearance, their API tokens and signing out. -->
 <DropdownMenu.Root>
 	<DropdownMenu.Trigger
 		variant="ghost"
@@ -72,6 +73,9 @@
 			</DropdownMenu.RadioGroup>
 		</DropdownMenu.Group>
 		<DropdownMenu.Separator />
+		<DropdownMenu.Item icon="key-round" href={resolve('/account/api-tokens')}
+			>API tokens</DropdownMenu.Item
+		>
 		<DropdownMenu.Item icon="log-out" onSelect={onsignout}>Sign out</DropdownMenu.Item>
 	</DropdownMenu.Content>
 </DropdownMenu.Root>

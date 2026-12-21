@@ -58,6 +58,22 @@
   Update a legacy `project/` checkout's `scripts/worker.sbatch` and Nest code
   together; a Controller with a worker bundle runs protocol 7 itself.
 
+- **API tokens and the Usage API (#457).** *Account → API tokens* makes
+  personal tokens a service uses to read GPU-hours from `GET /api/v1/usage`
+  (grouped by user, Project, Platform, GPU type and day or month, filtered and
+  paged). A token reads at most what its owner can at each call, within its
+  scopes (`usage.read`; `users.read_identity` for names and emails;
+  `admin.usage.read` for platform administrators, 90 days at most) and Projects;
+  every token expires within a year and is shown once. *Platform → All API tokens* and
+  a user's page list and revoke anyone's. Disabling or deleting a User, or
+  revoking all their sessions, revokes their tokens. See *Read GPU usage from a
+  service*.
+- **GPU usage: mixed-type allocations map each type through the inventory**
+  (#458 follow-up): accounting recorded from now on keeps each typed GRES's
+  logical GPU type, so a job with H100s and A100s counts under the inventory's
+  names, not Slurm's. Reads retry a serialization failure up to three times, and
+  attempts not counted yet can be grouped by day or month.
+
 ## Database
 
 - **Controller forward guard (#431, Phase 2b).** Database migration
@@ -75,6 +91,11 @@
   `controller_replicas` and `config_drift_reports` for each Controller's lease and
   drift report, written every 30 seconds. See *Runtime
   settings* in the database docs.
+- **Personal API tokens (#457).** Database migration `0051_api_tokens` adds
+  `api_tokens` (salted HMAC-SHA256 per token, never the secret),
+  `execution_attempt_accounting.observed_gpu_types` and three partial indexes for
+  the GPU-hour reads. Additive; building the indexes reads the accounting table
+  once. See *0051: Personal API tokens* in the database docs.
 
 ## Run archive
 

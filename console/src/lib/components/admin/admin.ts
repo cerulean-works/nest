@@ -146,7 +146,10 @@ const EVENTS: Record<string, string> = {
 	'ci_access.rejected': 'CI access rejected',
 	'ci_access.withdrawn': 'CI access request withdrawn',
 	'ci_access.expired': 'CI access request expired',
-	'ci_access.revoked': 'CI access revoked'
+	'ci_access.revoked': 'CI access revoked',
+	'api_token.create': 'API token created',
+	'api_token.rotate': 'API token rotated',
+	'api_token.revoke': 'API token revoked'
 };
 
 export const eventName = (e: AuditEvent) => EVENTS[e.event] ?? e.event;

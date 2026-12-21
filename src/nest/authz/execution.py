@@ -69,6 +69,7 @@ from ..audit import AuditLog
 from ..config import ALL_PROJECTS
 from ..db._transaction import transaction
 from ..db.accounts import SlurmAccountStore
+from ..db.api_tokens import is_api_token
 from ..db.approvals import ProviderApprovalStore
 from ..db.connection import Database
 from ..db.hpc_access import HPCAccessStore
@@ -544,6 +545,9 @@ class ExecutionAccess:
             token = token.strip()
             if scheme.lower() != "bearer" or not token or len(token) > 512:
                 reason = "malformed_token"
+        if reason is None and is_api_token(token):
+            # A personal API token reads the Usage API over HTTP only (#457).
+            reason = "api_token"
         if reason is None and is_service_token(token):
             caller = self.services.authenticate(token) if self.services else None
             if caller is not None:

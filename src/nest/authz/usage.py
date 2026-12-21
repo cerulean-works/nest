@@ -26,8 +26,7 @@ personal; a refusal is recorded like every other.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Generator, Iterable
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -36,7 +35,7 @@ from uuid import UUID
 import psycopg
 
 from ..db import gpu_usage
-from ..db._transaction import as_uuid, transaction
+from ..db._transaction import as_uuid
 from ..db.connection import Database
 from ..db.gpu_usage import GpuUsage, Uncounted, UsageFilter
 from ..db.projects import LIVE_MEMBERSHIP
@@ -312,11 +311,8 @@ class UsageService:
         if not allowed:
             self.authorizer.denied(principal, "usage.read", None, allowed.reason)
             raise AccessDeniedError("usage.read", allowed)
-        with (
-            self.database.connection() as conn,
-            transaction(self.database, conn, "read one's GPU usage") as cursor,
-        ):
-            gpu_usage.snapshot(cursor)
+
+        def read(cursor: Any) -> OwnUsage:
             memberships = cursor.execute(
                 "SELECT m.project_id, m.role, p.name FROM project_memberships m "
                 "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
@@ -347,28 +343,31 @@ class UsageService:
             platforms = _platforms(
                 cursor, [*own_rows, *(r for rows in project_rows.values() for r in rows)]
             )
-        projects = [
-            ProjectTotals(
-                m["project_id"],
-                m["name"],
-                m["role"],
-                _figures(
-                    own_by_project.get(m["project_id"], []), own_uncounted.get(m["project_id"])
-                ),
-                _figures(
-                    project_rows.get(m["project_id"], []), project_uncounted.get(m["project_id"])
-                ),
+            projects = [
+                ProjectTotals(
+                    m["project_id"],
+                    m["name"],
+                    m["role"],
+                    _figures(
+                        own_by_project.get(m["project_id"], []), own_uncounted.get(m["project_id"])
+                    ),
+                    _figures(
+                        project_rows.get(m["project_id"], []),
+                        project_uncounted.get(m["project_id"]),
+                    ),
+                )
+                for m in readable
+            ]
+            listed = set(ids)
+            elsewhere = _figures(
+                (r for r in own_rows if r.project_id not in listed),
+                _summed(u for pid, u in own_uncounted.items() if pid not in listed),
             )
-            for m in readable
-        ]
-        listed = set(ids)
-        elsewhere = _figures(
-            (r for r in own_rows if r.project_id not in listed),
-            _summed(u for pid, u in own_uncounted.items() if pid not in listed),
-        )
-        return OwnUsage(
-            start, end, _figures(own_rows, own_left_out), projects, elsewhere, platforms
-        )
+            return OwnUsage(
+                start, end, _figures(own_rows, own_left_out), projects, elsewhere, platforms
+            )
+
+        return gpu_usage.read_snapshot(self.database, "read one's GPU usage", read)
 
     # One Project --------------------------------------------------------------------
 
@@ -406,20 +405,21 @@ class UsageService:
                 session lacks a `projects:read` or `jobs:run` scope.
         """
         pid = as_uuid(project_id, "project_id")
-        support = False
-        usage: ProjectUsage | None = None
-        with (
-            self.database.connection() as conn,
-            transaction(self.database, conn, "read a Project's GPU usage") as cursor,
-        ):
-            gpu_usage.snapshot(cursor)
+
+        def read(cursor: Any) -> tuple[Decision, bool, ProjectUsage | None]:
             role = Authorizer.role_in(cursor, pid, principal.user_id)
             decision = decide(principal, role, Action.USAGE_READ)
-            if decision:
-                assert role is not None
-                support = self._support(cursor, principal, pid)
-                managers = bool(decide(principal, role, Action.USAGE_MEMBERS_READ)) or support
-                usage = self._project(cursor, principal, pid, role, start, end, managers)
+            if not decision:
+                return decision, False, None
+            assert role is not None
+            support = self._support(cursor, principal, pid)
+            managers = bool(decide(principal, role, Action.USAGE_MEMBERS_READ)) or support
+            usage = self._project(cursor, principal, pid, role, start, end, managers)
+            return decision, support, usage
+
+        decision, support, usage = gpu_usage.read_snapshot(
+            self.database, "read a Project's GPU usage", read
+        )
         if usage is None:
             self.authorizer.denied(principal, PROJECT_READ_EVENT, pid, decision.reason)
             raise AccessDeniedError(PROJECT_READ_EVENT, decision)
@@ -517,27 +517,30 @@ class UsageService:
 
     # Platform administrators ------------------------------------------------------
 
-    @contextmanager
-    def _platform_admin(
-        self, principal: Principal, details: dict[str, object]
-    ) -> Generator[psycopg.Cursor[dict[str, Any]]]:
+    def _platform_admin[T](
+        self,
+        principal: Principal,
+        details: dict[str, object],
+        read: Callable[[psycopg.Cursor[dict[str, Any]]], T],
+    ) -> T:
+        """`read`, in one snapshot, once the caller is an active `platform_admin`
+        through a browser session; otherwise the refusal is recorded."""
         if principal.session_kind != "browser":
             self.authorizer.denied(principal, ADMIN_READ_EVENT, None, "browser_only", details)
             raise AccessDeniedError(ADMIN_READ_EVENT, Decision(False, "browser_only"))
-        allowed = False
-        with (
-            self.database.connection() as conn,
-            transaction(self.database, conn, "read every Project's GPU usage") as cursor,
-        ):
-            gpu_usage.snapshot(cursor)
-            if is_platform_admin(cursor, principal.user_id):
-                allowed = True
-                yield cursor
-        if not allowed:
+
+        def checked(cursor: psycopg.Cursor[dict[str, Any]]) -> list[T]:
+            if not is_platform_admin(cursor, principal.user_id):
+                return []
+            return [read(cursor)]
+
+        answer = gpu_usage.read_snapshot(self.database, "read every Project's GPU usage", checked)
+        if not answer:
             self.authorizer.denied(
                 principal, ADMIN_READ_EVENT, None, "platform_admin_required", details
             )
             raise AccessDeniedError(ADMIN_READ_EVENT, Decision(False, "platform_admin_required"))
+        return answer[0]
 
     def admin_usage(
         self, principal: Principal, start: datetime, end: datetime, *, export: str = "json"
@@ -555,7 +558,8 @@ class UsageService:
             "from": start.isoformat(),
             "to": end.isoformat(),
         }
-        with self._platform_admin(principal, details) as cursor:
+
+        def read(cursor: Any):
             scope = UsageFilter(start, end)
             pairs = gpu_usage.gpu_usage(cursor, scope, ("user", "project", *_BREAKDOWN))
             left_out = gpu_usage.uncounted(cursor, scope, ("user", "project"))
@@ -576,6 +580,11 @@ class UsageService:
                 ).fetchall()
             }
             platforms = _platforms(cursor, pairs)
+            return pairs, left_out, project_names, user_names, platforms
+
+        pairs, left_out, project_names, user_names, platforms = self._platform_admin(
+            principal, details, read
+        )
         self.audit.record(
             ADMIN_READ_EVENT,
             "succeeded",

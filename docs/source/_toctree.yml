@@ -47,6 +47,8 @@ guide:
         title: See your Executions in the browser
       - local: gpu-usage
         title: See GPU usage
+      - local: usage-api
+        title: Read GPU usage from a service
       - local: ci-access
         title: Request CI access for a Project
       - local: hosted-connection
