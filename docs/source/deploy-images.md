@@ -173,10 +173,16 @@ These checks cover every image the deploy file references, whatever profiles
 Compose's profile selection, so a service a profile leaves off must still name
 the reviewed image.
 
+- `env_file_syntax`: every line of `--env-file` is `KEY=VALUE`, the value
+  unquoted or in one pair of quotes on that line. Compose also reads other forms
+  (`KEY: VALUE`, `export`, multi-line values); the doctor does not, so a line in
+  any of them fails, by its number, rather than being read differently from
+  Compose.
 - `image_source`: the image checks read every `NEST_*_IMAGE` from `--env-file`
   alone, since Dokploy deploys that file, not the shell that runs preflight. A
   shell variable that sets one differently, empty, or where the file has no line
-  fails; unset it. (`NEST_DEPLOY_CHANNEL` is read the same way, under
+  fails; unset it. So does a `$` in any image setting, even an optional upstream
+  one: an image line is a literal `image@sha256:<digest>`. (`NEST_DEPLOY_CHANNEL` is read the same way, under
   `image_revision`.)
 - `image_pinning`: every Nest image, and any `postgres` or `tailscale` override,
   is an `image@sha256` reference. Third-party images get only this check.

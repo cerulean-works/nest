@@ -523,6 +523,11 @@ class ImagePinningCheckTests(unittest.TestCase):
                 channel = re.search(r"(?m)^NEST_DEPLOY_CHANNEL='(\w+)'", text)
                 assert channel is not None
                 self.assertIn(channel.group(1), self.doctor.CHANNELS)
+                # Every line is the KEY=VALUE form preflight accepts.
+                for line in text.splitlines():
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        self.assertIsNotNone(self.doctor.ENV_FILE_LINE.fullmatch(line), line)
 
     def test_the_doctor_knows_every_image_the_deploy_file_references(self):
         """The doctor's image lists are every `${NEST_*_IMAGE:-...}` the deploy file

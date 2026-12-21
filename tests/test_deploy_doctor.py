@@ -1059,10 +1059,47 @@ class PreflightTests(unittest.TestCase):
                 code, lines = preflight(main, file_images=file_images, shell_images=shell_images)
                 self.assertEqual(code, 1, lines)
                 self.assertTrue(lines["image_source"].startswith("FAIL"), lines["image_source"])
+        # Commander ruling on #469 (issuecomment-7903862901): what Compose would
+        # read differently from this tool fails, rather than being parsed.
+        expression = "${PG_REF:-postgres:latest}"
+        ruled = {
+            "colon syntax overrides PostgreSQL to a tag": (
+                images + "NEST_POSTGRES_IMAGE: postgres:latest\n",
+                None,
+                "env_file_syntax",
+            ),
+            "colon syntax overrides the Controller digest": (
+                images + f"NEST_CONTROLLER_IMAGE: {stale}\n",
+                None,
+                "env_file_syntax",
+            ),
+            "an interpolation the shell matches": (
+                images + f"NEST_POSTGRES_IMAGE={expression}\n",
+                {"NEST_POSTGRES_IMAGE": expression},
+                "image_source",
+            ),
+            "an interpolated Nest image": (
+                images + "NEST_CONTROLLER_IMAGE=${CONTROLLER}\n",
+                None,
+                "image_source",
+            ),
+            "an export line": (
+                images + "export NEST_DEPLOY_CHANNEL=main\n",
+                None,
+                "env_file_syntax",
+            ),
+            "a multi-line quoted value": (images + "NEST_X='a\nb'\n", None, "env_file_syntax"),
+        }
+        for name, (file_images, shell_images, check) in ruled.items():
+            with self.subTest(name):
+                code, lines = preflight(main, file_images=file_images, shell_images=shell_images)
+                self.assertEqual(code, 1, lines)
+                self.assertTrue(lines[check].startswith("FAIL"), lines[check])
         code, lines = preflight(main)
         self.assertEqual(code, 0, lines)
         self.assertTrue(lines["image_revision"].startswith("PASS"), lines["image_revision"])
         self.assertTrue(lines["image_source"].startswith("PASS"), lines["image_source"])
+        self.assertTrue(lines["env_file_syntax"].startswith("PASS"), lines["env_file_syntax"])
         # The same values in the shell as in the file are no conflict.
         code, lines = preflight(main, shell_images=PINNED_IMAGES)
         self.assertEqual(code, 0, lines)
@@ -1264,7 +1301,13 @@ class PreflightTests(unittest.TestCase):
         fake = FakeDocker()
         code, out = run(["preflight", "--env-file", handle.name], fake)
         Path(handle.name).unlink()
-        self.assertEqual(code, 0, out)
+        # `export` is not the KEY=VALUE form preflight accepts (#469 review).
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"FAIL env_file_syntax: \S+ line 4 is not KEY=VALUE")
+        self.assertEqual(
+            [line for line in out.splitlines() if line.startswith("FAIL")],
+            [line for line in out.splitlines() if line.startswith("FAIL env_file_syntax")],
+        )
         self.assertNotIn("s3cret", out)
         self.assertNotIn("tskey", out)
 

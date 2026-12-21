@@ -2021,6 +2021,38 @@ def deploy_images(values: dict[str, str]) -> list[tuple[str, str]]:
     return [(name, values.get(name, "").strip()) for name, _profile in DEPLOY_IMAGES]
 
 
+ENV_FILE_LINE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^'\"].*|)")
+
+
+def env_file_syntax_check(env_file: str | None) -> Check | None:
+    """Every assignment in `--env-file` is the one form this tool reads the way
+    Compose does (#469 review, Commander ruling): `KEY=VALUE`, the value unquoted
+    or in one pair of quotes on that line. Compose also accepts `KEY: VALUE`,
+    `export`, and multi-line quoted values; rather than reimplementing its parser,
+    any line in another form fails, by its number, so what the image checks read
+    is what Compose deploys."""
+    if not env_file:
+        return None
+    try:
+        with open(env_file, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except (OSError, UnicodeDecodeError) as error:
+        return Check("env_file_syntax", "FAIL", f"cannot read {env_file}: {error}")
+    bad = [
+        str(number)
+        for number, raw in enumerate(lines, 1)
+        if (line := raw.strip()) and not line.startswith("#") and not ENV_FILE_LINE.fullmatch(line)
+    ]
+    if bad:
+        return Check(
+            "env_file_syntax",
+            "FAIL",
+            f"{env_file} line {', '.join(bad)} is not KEY=VALUE (no `KEY: VALUE`, `export` or "
+            "multi-line value): write each setting as KEY=VALUE on one line",
+        )
+    return Check("env_file_syntax", "PASS", f"every line of {env_file} is KEY=VALUE")
+
+
 def deployed_image_settings(
     values: dict[str, str], env_file: str | None, environ: Mapping[str, str], allow: bool = False
 ) -> tuple[dict[str, str], Check]:
@@ -2042,12 +2074,24 @@ def deployed_image_settings(
         return values, Check("image_source", "FAIL", f"cannot read {env_file}: {error}")
     deployed = {k: v for k, v in values.items() if k not in names}
     differing = []
+    interpolated = []
     for name in names:
-        value, interpolated = from_file.get(name, ("", False))
-        if name in from_file and not interpolated and value.strip():
+        value, _ = from_file.get(name, ("", False))
+        if "$" in value:
+            # Literal digests only: an interpolated image is not evidence, even
+            # for an optional upstream override, nor when the shell matches it.
+            interpolated.append(name)
+        elif name in from_file and value.strip():
             deployed[name] = value.strip()
         if name in environ and (name not in from_file or environ[name].strip() != value.strip()):
             differing.append(name)
+    if interpolated:
+        return deployed, Check(
+            "image_source",
+            "FAIL",
+            f"{', '.join(interpolated)} in {env_file} contains `$`: an image setting must be a "
+            "literal image@sha256:<digest>, never interpolated",
+        )
     if differing:
         return deployed, Check(
             "image_source",
@@ -2845,6 +2889,9 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
         )
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
     checks.append(database_tls_check(values, profiles))
+    syntax = env_file_syntax_check(args.env_file)
+    if syntax is not None:
+        checks.append(syntax)
     images, source = deployed_image_settings(
         values, args.env_file, environ, args.allow_unpinned_images
     )
