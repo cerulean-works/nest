@@ -113,7 +113,7 @@ write_env() {
 write_env "$gateway_origin/32"
 # #246: the gRPC services run images with their scripts baked in, built here once.
 "${compose[@]}" build --quiet grpc-gateway grpc-certificate-publisher postgres-tls
-"${compose[@]}" up --no-start --no-build --pull missing --no-deps postgres controller grpc-gateway edge-proxy >/dev/null 2>&1
+"${compose[@]}" up --no-start --no-build --pull missing --no-deps image-guard postgres controller grpc-gateway edge-proxy >/dev/null 2>&1
 tailnet_subnet=$(docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "${project}_tailnet")
 [ -n "$tailnet_subnet" ] || fail "no Tailnet bridge subnet"
 outside_subnet=$(docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "${project}_outside")
