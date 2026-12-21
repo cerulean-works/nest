@@ -83,19 +83,17 @@
 		pending = true;
 		error = null;
 		try {
-			issued = await change(
-				() =>
-					post<IssuedToken>('/api/account/api-tokens', {
-						name: name.trim(),
-						scopes: [
-							USAGE_SCOPE,
-							...(identity ? [IDENTITY_SCOPE] : []),
-							...(platform ? [ADMIN_SCOPE] : [])
-						],
-						...(reach === 'all' ? { all_projects: true } : { project_ids: chosen }),
-						expires_in_days: Number(days)
-					}),
-				'Token created.'
+			issued = await change(() =>
+				post<IssuedToken>('/api/account/api-tokens', {
+					name: name.trim(),
+					scopes: [
+						USAGE_SCOPE,
+						...(identity ? [IDENTITY_SCOPE] : []),
+						...(platform ? [ADMIN_SCOPE] : [])
+					],
+					...(reach === 'all' ? { all_projects: true } : { project_ids: chosen }),
+					expires_in_days: Number(days)
+				})
 			);
 		} catch (failure) {
 			error = (failure as Error).message;
@@ -108,12 +106,7 @@
 <Dialog.Root bind:open>
 	<Dialog.Content class="max-h-[calc(100dvh-2rem)] max-w-lg overflow-y-auto">
 		<Dialog.Header>
-			<Dialog.Title>{issued ? `${issued.name} is ready` : 'New API token'}</Dialog.Title>
-			<Dialog.Description>
-				{issued
-					? 'A service sends it as a Bearer token to read GPU usage.'
-					: 'It reads GPU usage for a service, never more than you can see yourself.'}
-			</Dialog.Description>
+			<Dialog.Title>{issued ? 'Copy your new token' : 'New API token'}</Dialog.Title>
 		</Dialog.Header>
 		{#if issued}
 			<TokenValue value={issued.value} />
@@ -168,7 +161,7 @@
 				</fieldset>
 
 				<fieldset class="grid justify-items-start gap-2">
-					<legend class="mb-2 text-body font-medium">Also</legend>
+					<legend class="mb-2 text-body font-medium">Access</legend>
 					<Label class="font-normal">
 						<Checkbox bind:checked={identity} />
 						Names and emails of people you can see
@@ -176,7 +169,7 @@
 					{#if admin}
 						<Label class="font-normal">
 							<Checkbox bind:checked={platform} />
-							Every Project’s usage, while you’re a platform administrator
+							Platform-wide: every Project’s usage
 						</Label>
 					{/if}
 				</fieldset>
@@ -196,7 +189,9 @@
 				<FormError {error} />
 				<Dialog.Footer>
 					<Dialog.Close>Cancel</Dialog.Close>
-					<Button type="submit" variant="primary" {pending}>Create token</Button>
+					<Button type="submit" variant="primary" {pending} disabled={!!problem}
+						>Create token</Button
+					>
 				</Dialog.Footer>
 			</form>
 		{/if}

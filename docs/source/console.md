@@ -38,7 +38,7 @@ use, but hiding a control changes nothing on the server.
 | Platform: Email | `/console#/admin/email` | `platform_admin` | Whether email delivery is on and its non-secret settings; send a test email to one address and watch its delivery state ([Send a test email from the Console](email#send-a-test-email-from-the-console)) |
 | Platform: Usage limits | `/console#/admin/limits` | `platform_admin` | Each Platform's ceilings, set, changed and cleared with a reason, beside this Nest's own limits; the Projects that set limits of their own |
 | Platform: Usage | `/console#/admin/usage` | `platform_admin` | Every Project's and User's GPU-hours and each User × Project pair, sortable, with CSV export; each read is audited (see [See GPU usage](gpu-usage)) |
-| Platform: API tokens | `/console#/admin/api-tokens` | `platform_admin` | Everyone's API tokens, never their values, with owner, scopes, Projects, last use and expiry; revoke with a reason. A user's own are also on their page in *Users* (see [Read GPU usage from a service](usage-api)) |
+| Platform: All API tokens | `/console#/admin/api-tokens` | `platform_admin` | Everyone's API tokens, never their values, with owner, scopes, Projects, last use and expiry; revoke with a reason. A user's own are also on their page in *Users* (see [Read GPU usage from a service](usage-api)) |
 | Platform: CI access | `/console#/admin/ci-access` | `platform_admin` | Requests for CI access across Projects; approve, reject or revoke with a reason (see [Approve CI access requests](ci-access-approval)) |
 
 The sidebar lists Home, Invitations (with the number pending) and Connect, then

@@ -272,13 +272,6 @@
 				{/snippet}
 			</Table>
 		</Section>
-		<Section id="api-tokens-h" title="API tokens">
-			{#if data.tokens}
-				<ApiTokenTable tokens={data.tokens} label="Their API tokens" owners={false} />
-			{:else}
-				<p class="text-body text-muted-foreground">Their API tokens couldn’t be read.</p>
-			{/if}
-		</Section>
 		<Section id="projects-h" title="Projects">
 			{#if data.memberships}
 				<Table
@@ -295,6 +288,13 @@
 				</Table>
 			{:else}
 				<p class="text-body text-muted-foreground">Their Projects couldn’t be read.</p>
+			{/if}
+		</Section>
+		<Section id="api-tokens-h" title="API tokens">
+			{#if data.tokens}
+				<ApiTokenTable tokens={data.tokens} label="Their API tokens" owners={false} />
+			{:else}
+				<p class="text-body text-muted-foreground">Their API tokens couldn’t be read.</p>
 			{/if}
 		</Section>
 		<Section id="activity-h" title="Recent activity">

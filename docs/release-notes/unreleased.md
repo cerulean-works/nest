@@ -54,7 +54,7 @@
   paged). A token reads at most what its owner can at each call, within its
   scopes (`usage.read`; `users.read_identity` for names and emails;
   `admin.usage.read` for platform administrators, 90 days at most) and Projects;
-  every token expires within a year and is shown once. *Platform → API tokens* and
+  every token expires within a year and is shown once. *Platform → All API tokens* and
   a user's page list and revoke anyone's. Disabling or deleting a User, or
   revoking all their sessions, revokes their tokens. See *Read GPU usage from a
   service*.

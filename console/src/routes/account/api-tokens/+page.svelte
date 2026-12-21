@@ -1,14 +1,14 @@
 <script lang="ts">
-	import { Button, EmptyState, StateMark } from '@cerulean-works/ui';
+	import { Button, EmptyState, hint, StateMark } from '@cerulean-works/ui';
 	import { post, q, type Shell } from '#lib/api.ts';
-	import { byState, reach, stateOf, type ApiToken } from '#lib/api-tokens.ts';
+	import { byState, reach, stateOf, tail, type ApiToken } from '#lib/api-tokens.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import CreateTokenDialog from '#lib/components/account/CreateTokenDialog.svelte';
 	import RotateTokenDialog from '#lib/components/account/RotateTokenDialog.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { change } from '#lib/change.ts';
-	import { day, when } from '#lib/messages.ts';
+	import { day, short } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
@@ -22,24 +22,31 @@
 	};
 
 	const COLUMNS: Column<ApiToken>[] = [
-		{ id: 'name', label: 'Token', minWidth: 200, cell: nameCell },
-		{ id: 'state', label: 'Status', from: 'sm', width: 130, cell: stateCell },
+		{ id: 'name', label: 'Token', minWidth: 110, cell: nameCell },
+		{
+			id: 'access',
+			label: 'Access',
+			from: 'md',
+			minWidth: 140,
+			cell: accessCell
+		},
+		{ id: 'state', label: 'Status', width: 90, cell: stateCell },
 		{
 			id: 'used',
 			label: 'Last used',
-			from: 'md',
+			from: 'sm',
 			width: 130,
-			format: (t) => (t.last_used_at ? when(t.last_used_at) : 'Never')
+			format: (t) => (t.last_used_at ? short(t.last_used_at) : t.state === 'active' ? 'Never' : '—')
 		},
 		{
 			id: 'expires',
 			label: 'Expires',
-			from: 'sm',
+			from: 'md',
 			align: 'end',
 			width: 110,
-			format: (t) => day(t.expires_at)
+			format: (t) => (t.state === 'revoked' ? '—' : day(t.expires_at))
 		},
-		{ id: 'actions', label: '', align: 'end', minWidth: 130, cell: actions }
+		{ id: 'actions', label: '', align: 'end', minWidth: 112, cell: actions }
 	];
 
 	let creating = $state(false);
@@ -49,17 +56,22 @@
 </script>
 
 {#snippet nameCell(t: ApiToken)}
-	<span class="min-w-0 truncate" data-cell-hint>
-		<span class="font-medium">{t.name}</span>
-		<span class="text-muted-foreground">
-			<span class="font-mono text-small">{t.prefix}…</span> · {reach(t, projectName)}
-		</span>
+	<span
+		class={['min-w-0 truncate', t.state !== 'active' && 'text-muted-foreground']}
+		data-cell-hint
+	>
+		<span class={[t.state === 'active' && 'font-medium']}>{t.name}</span>
+		<span class="font-mono text-small text-muted-foreground max-sm:hidden">…{tail(t)}</span>
 	</span>
+{/snippet}
+
+{#snippet accessCell(t: ApiToken)}
+	<span class="min-w-0 truncate text-muted-foreground" data-cell-hint>{reach(t, projectName)}</span>
 {/snippet}
 
 {#snippet stateCell(t: ApiToken)}
 	{@const s = stateOf(t)}
-	<StateMark state={s.tone} label={s.text} />
+	<span {@attach hint(s.detail)}><StateMark state={s.tone} label={s.text} /></span>
 {/snippet}
 
 {#snippet actions(t: ApiToken)}
@@ -88,7 +100,7 @@
 	{/if}
 {/snippet}
 
-<Page title="API tokens">
+<Page title="API tokens" breadcrumbs={[{ label: 'Account' }]}>
 	{#snippet actions()}
 		<Button size="sm" variant="primary" icon="plus" onclick={() => (creating = true)}>
 			New token

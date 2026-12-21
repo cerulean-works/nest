@@ -135,7 +135,7 @@
 		},
 		{
 			id: 'admin-api-tokens',
-			label: 'API tokens',
+			label: 'All API tokens',
 			href: resolve('/admin/api-tokens'),
 			icon: 'key-round',
 			group: 'Platform',

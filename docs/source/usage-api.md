@@ -52,7 +52,7 @@ Support access to a Project is not used by a token.
 
 When the owner is disabled, deleted, or all their sessions are revoked
 (`nest-db sessions revoke --user-id`), their tokens are revoked too. A platform administrator can see
-and revoke anyone's tokens, never their values: **Platform → API tokens**, or the
+and revoke anyone's tokens, never their values: **Platform → All API tokens**, or the
 *API tokens* section of a user's page.
 
 ## Call the API

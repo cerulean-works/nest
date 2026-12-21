@@ -15,10 +15,10 @@
 
 	/** When the old value stops: at once, or after the service has picked up the new one. */
 	const OVERLAPS = [
-		{ value: '0', label: 'Now' },
-		{ value: '1', label: 'In 1 hour' },
-		{ value: '24', label: 'In 1 day' },
-		{ value: '168', label: 'In 7 days' }
+		{ value: '0', label: 'Immediately' },
+		{ value: '1', label: 'After 1 hour' },
+		{ value: '24', label: 'After 1 day' },
+		{ value: '168', label: 'After 7 days' }
 	];
 
 	let days = $state('90');
@@ -49,13 +49,11 @@
 		pending = true;
 		error = null;
 		try {
-			issued = await change(
-				() =>
-					post<IssuedToken>(`/api/account/api-tokens/${q(token.id)}/rotate`, {
-						expires_in_days: Number(days),
-						overlap_hours: Number(overlap)
-					}),
-				'Token rotated.'
+			issued = await change(() =>
+				post<IssuedToken>(`/api/account/api-tokens/${q(token.id)}/rotate`, {
+					expires_in_days: Number(days),
+					overlap_hours: Number(overlap)
+				})
 			);
 		} catch (failure) {
 			error = (failure as Error).message;
@@ -68,12 +66,7 @@
 <Dialog.Root bind:open>
 	<Dialog.Content class="max-w-lg">
 		<Dialog.Header>
-			<Dialog.Title>{issued ? 'New value for ' : 'Rotate '}{token.name}</Dialog.Title>
-			<Dialog.Description>
-				{issued
-					? 'Put it in the service before the old value stops.'
-					: 'A new value with the same access. The old one stops when you choose.'}
-			</Dialog.Description>
+			<Dialog.Title>{issued ? 'Copy the new value' : `Rotate ${token.name}`}</Dialog.Title>
 		</Dialog.Header>
 		{#if issued}
 			<TokenValue value={issued.value} />
@@ -84,7 +77,7 @@
 			<form class="grid gap-4" {onsubmit}>
 				<div class="grid gap-3 sm:grid-cols-2">
 					<div class="grid gap-1.5">
-						<Label for="rotate-overlap">Old value stops</Label>
+						<Label for="rotate-overlap">Old value stops working</Label>
 						<Select.Root type="single" bind:value={overlap} items={OVERLAPS}>
 							<Select.Trigger id="rotate-overlap" class="w-full" />
 							<Select.Content>

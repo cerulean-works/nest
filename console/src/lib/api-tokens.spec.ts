@@ -24,19 +24,19 @@ describe('API tokens', () => {
 		expect(stateOf(token()).text).toBe('Active');
 		expect(stateOf(token({ state: 'expired' })).text).toBe('Expired');
 		expect(stateOf(token({ state: 'revoked', revoked_reason: 'rotated' })).text).toBe('Replaced');
-		expect(stateOf(token({ state: 'revoked', revoked_reason: 'admin' })).text).toBe(
-			'Revoked by an administrator'
-		);
+		const admin = stateOf(token({ state: 'revoked', revoked_reason: 'admin' }));
+		expect([admin.text, admin.detail]).toEqual(['Revoked', 'Revoked by an administrator']);
 	});
 
 	it('says what a token reads', () => {
 		const names = (id: string) => ({ p1: 'Vision' })[id];
-		expect(reach(token(), names)).toBe('GPU usage · Vision');
-		expect(reach(token({ project_ids: ['p1', 'p2'] }), names)).toBe('GPU usage · 2 Projects');
-		expect(reach(token({ project_ids: ['gone'] }), names)).toBe('GPU usage · a Project you left');
+		expect(reach(token(), names)).toBe('Vision');
+		expect(reach(token())).toBe('1 Project');
+		expect(reach(token({ project_ids: ['p1', 'p2'] }), names)).toBe('2 Projects');
+		expect(reach(token({ project_ids: ['gone'] }), names)).toBe('A Project you left');
 		expect(
 			reach(token({ all_projects: true, scopes: ['usage.read', 'users.read_identity'] }), names)
-		).toBe('GPU usage, Names and emails · all Projects');
+		).toBe('All Projects · Names and emails');
 	});
 
 	it('lists active tokens first, newest first', () => {

@@ -280,7 +280,7 @@
 					href={resolve('/admin/api-tokens')}
 					aria-current={current(route === '/admin/api-tokens')}
 				>
-					<Icon name="key-round" /> API tokens
+					<Icon name="key-round" /> All API tokens
 				</a>
 			</div>
 		{/if}
