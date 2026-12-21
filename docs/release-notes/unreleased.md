@@ -150,6 +150,23 @@
 
 ## Platforms
 
+- **CPU-only Platforms (#460).** A new per-Platform setting,
+  `NEST_PLATFORM_<ID>_GPU=available|none` (`NEST_SLURM_GPU` in the single-Platform
+  form), defaults to `available`, so existing Platforms are unchanged. On `none`,
+  startup requires `PARTITION`, `ACCOUNT` and `MEMORY_PER_CPU` and refuses every
+  GPU-only setting (`MEMORY_PER_GPU`, `MAX_GPUS`, the GPU type inventory and so
+  `partition="auto"`, `CPU_PARTITION`, `CPU_ONLY_ON_GPU_PARTITION`, `ENV_BUILD_GPUS`
+  above 0). Worker jobs, distributed or not, carry no GPU directive at all: they
+  run a copy of `worker.sbatch` without its `#SBATCH` GPU default and get no GPU
+  flag. A call with `gpu` above 0 is refused with `FAILED_PRECONDITION`
+  (`platform_has_no_gpu`) before anything is registered or submitted, and GPU
+  limits and per-type caps are not evaluated there. `memory=` above CPUs times
+  `MEMORY_PER_CPU` is refused (`shape_memory_per_cpu`), and a job `sbatch` refuses
+  fails with `slurm_submission_refused` and Slurm's sanitized reason. Database
+  migration `0050_platform_gpu` adds `hpc_platforms.gpu` (`available` for every
+  existing row); the Platforms API, `nest platforms` and the Console show "CPU
+  only". GPU Platforms submit exactly as before.
+
 - **Platforms whose compute nodes have no network (#435, Phase 1).** A new
   per-Platform setting, `NEST_PLATFORM_<ID>_COMPUTE_NETWORK=full|none`
   (`NEST_SLURM_COMPUTE_NETWORK` in the single-Platform form), defaults to `full`,

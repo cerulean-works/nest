@@ -359,6 +359,7 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_TIME` | `00:05:00` | Default `sbatch --time`. |
 | `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_MEMORY_PER_CPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
 | `NEST_PLATFORM_<ID>_CPU_PARTITION`, `_CPU_ONLY_ON_GPU_PARTITION` | Unset, `hold_gpu` | Where CPU-only calls run and what they hold elsewhere; see [CPU-only calls](#cpu-only-calls). |
+| `NEST_PLATFORM_<ID>_GPU` | `available` | `none` for a Platform with no GPUs at all; see [CPU-only Platforms](#cpu-only-platforms). |
 | `NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, `_INTERCONNECT_PREFLIGHT_TIMEOUT` | `warn`, `60` | See [Interconnect preflight](#interconnect-preflight). |
 | `NEST_PLATFORM_<ID>_ENV_BUILD_GPUS`, `_ENV_BUILD_CPUS`, `_ENV_BUILD_PARTITION` | `0`, `4`, unset | The environment build job's allocation; see [Environment build](#environment-build). |
 | `NEST_PLATFORM_<ID>_ENV_LINK_MODE` | `copy` | `copy` or `hardlink`; see [Environment build](#environment-build). |
@@ -500,6 +501,51 @@ follow the same rules, one rank per node.
 Before `--gpus-per-node=0` is relied on, check with a small approved job that the
 site accepts it on the CPU partition (`scontrol show job <id>` shows no
 `gres/gpu` in `ReqTRES`).
+
+#### CPU-only Platforms
+
+A Platform whose batch partitions have no GPUs at all (a CPU-only Slurm cluster)
+sets `NEST_PLATFORM_<ID>_GPU=none` (`NEST_SLURM_GPU` for the legacy settings). The
+default, `available`, is every Platform's behavior so far. On `none`:
+
+- **No GPU directive is ever sent.** Every worker job, single-process or
+  distributed (`nodes=`), runs a copy of `scripts/worker.sbatch` without its
+  `#SBATCH` GPU lines (written to the attempt's own directory just before `sbatch`,
+  under the same worker bundle lease), and gets no `--gpus*`, `--gres` or `-G` flag.
+  Neither `--gpus-per-node=0` nor the script's GPU default reaches Slurm, so a site
+  whose submit filter refuses any GPU option accepts the job. The environment build
+  script has no GPU line, and `ENV_BUILD_GPUS` must stay `0`.
+- **Every job names its partition, account and time.** `PARTITION` is required
+  (such a site may have no default partition, and Nest's built-in default is a GPU
+  partition), as is `ACCOUNT` (the user's default account may not be usable), and
+  every job passes `--partition`, `--account` and `--time` (the call's `time=`, or
+  `TIME`).
+- **Memory comes with CPUs.** `MEMORY_PER_CPU` is required, and each listed
+  partition may set its own (`PARTITION_<KEY>_MEMORY_PER_CPU`, which such sites
+  often fix per partition). A call without `memory=` asks for its CPUs per node
+  times that. A call whose `memory=` is more than that is refused with
+  `INVALID_ARGUMENT` (`shape_memory_per_cpu`) before anything is registered or
+  submitted, never silently clamped: ask for more `cpu`, or leave `memory` unset.
+- **A call with GPUs is refused.** `gpu` above 0, on any partition and for
+  `SubmitJob` too, is refused with `FAILED_PRECONDITION` (`platform_has_no_gpu`)
+  before anything is registered or submitted, naming the Platform. GPU limits and
+  per-type caps are never evaluated there; CPU, memory, node, time and job limits
+  still are. `hold_gpu` and `cpu_only_on_gpu_partition` never apply: a CPU-only call
+  holds no GPU wherever it runs, recorded as the `cpu_only` rule `no_gpu_platform`.
+- **Slurm's refusal reaches the user, sanitized.** When `sbatch` itself refuses
+  the job (a partition QoS with `DenyOnLimit`, for example), the call fails with
+  `FAILED_PRECONDITION` (`slurm_submission_refused`) and Slurm's `error:` lines
+  only, with hosts, addresses, paths, user, account, QoS, partition and job IDs
+  removed. The Controller log keeps the full output. Nothing was submitted.
+
+Startup fails closed rather than ignore a setting that only applies to GPUs:
+`MEMORY_PER_GPU` and `MAX_GPUS` (also a partition's own), `GPU_TYPES` and
+`GPU_TYPES_FILE` (the GPU type inventory, which per-type caps and
+`partition="auto"` placement need, so neither is offered), `CPU_PARTITION`,
+`CPU_ONLY_ON_GPU_PARTITION`, and `ENV_BUILD_GPUS` above 0 are refused with a
+message naming each. The Platform is recorded as `gpu: none` (see
+[Platforms without GPUs](platforms#platforms-without-gpus)), and the Console
+and `nest platforms` mark it "CPU only".
 
 #### GPU type inventory
 

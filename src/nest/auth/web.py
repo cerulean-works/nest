@@ -2528,6 +2528,7 @@ def _platform_json(summary: PlatformSummary) -> dict[str, object]:
         "transport_modes": list(summary.transport_modes),
         "login_node_count": summary.login_node_count,
         "compute_network": platform.compute_network,
+        "gpu": platform.gpu,
     }
 
 

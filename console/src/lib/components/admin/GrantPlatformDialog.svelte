@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Input, Label, Select } from '@cerulean-works/ui';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
+	import { platformName } from '#lib/messages.ts';
 	import type { Platform } from '#lib/types.ts';
 	import { adminChange } from './admin.ts';
 
@@ -20,7 +21,7 @@
 	});
 	const chosen = $derived(choices.find((p) => p.slug === platform));
 	const options = $derived(
-		choices.map((p) => ({ value: p.slug, label: `${p.display_name} (${p.slug})` }))
+		choices.map((p) => ({ value: p.slug, label: `${platformName(p)} (${p.slug})` }))
 	);
 </script>
 

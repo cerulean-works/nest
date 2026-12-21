@@ -30,7 +30,7 @@ from psycopg import errors as pg_errors
 
 from .._logging import get_logger
 from ..compute_network import DEFAULT_COMPUTE_NETWORK
-from ..config import PlatformProfile
+from ..config import DEFAULT_PLATFORM_GPU, NO_PLATFORM_GPU, PlatformProfile
 from ._transaction import as_uuid, audit_context, transaction
 from .connection import Database, DatabaseError
 from .projects import LIVE_MEMBERSHIP
@@ -65,12 +65,15 @@ _PLATFORM_COLUMNS = (
     "id, slug, display_name, operator_name, scheduler, source, status, is_default, "
     "created_at, updated_at, disabled_at, "
     # Added by 0043; read through to_jsonb so code runs on an older schema too.
-    "COALESCE(to_jsonb(hpc_platforms) ->> 'compute_network', 'full') AS compute_network"
+    "COALESCE(to_jsonb(hpc_platforms) ->> 'compute_network', 'full') AS compute_network, "
+    # Added by 0050, read the same way.
+    "COALESCE(to_jsonb(hpc_platforms) ->> 'gpu', 'available') AS gpu"
 )
 _P_PLATFORM_COLUMNS = (
     "p.id, p.slug, p.display_name, p.operator_name, p.scheduler, p.source, p.status, "
     "p.is_default, p.created_at, p.updated_at, p.disabled_at, "
-    "COALESCE(to_jsonb(p) ->> 'compute_network', 'full') AS compute_network"
+    "COALESCE(to_jsonb(p) ->> 'compute_network', 'full') AS compute_network, "
+    "COALESCE(to_jsonb(p) ->> 'gpu', 'available') AS gpu"
 )
 _NODE_COLUMNS = (
     "id, platform_id, host, port, transport_modes, priority, status, host_key_pin_ref, "
@@ -152,6 +155,9 @@ class Platform:
         compute_network (`str`): `full` when its compute nodes reach the network,
             `none` when they do not (`NEST_PLATFORM_<ID>_COMPUTE_NETWORK`, migration
             `0043`). An operator-managed Platform is `full`.
+        gpu (`str`): `available` when its nodes have GPUs, `none` for a CPU-only
+            Platform (`NEST_PLATFORM_<ID>_GPU`, migration `0050`). An
+            operator-managed Platform is `available`.
     """
 
     id: UUID
@@ -166,10 +172,16 @@ class Platform:
     updated_at: datetime
     disabled_at: datetime | None
     compute_network: str = DEFAULT_COMPUTE_NETWORK
+    gpu: str = DEFAULT_PLATFORM_GPU
 
     @property
     def active(self) -> bool:
         return self.status == "active"
+
+    @property
+    def cpu_only(self) -> bool:
+        """Whether the Platform has no GPUs."""
+        return self.gpu == NO_PLATFORM_GPU
 
 
 @dataclass(frozen=True)
@@ -940,7 +952,7 @@ class PlatformStore:
         name and operator label follow `NEST_PLATFORM_<ID>_NAME` and `_OPERATOR`; a
         profile without an operator label keeps the recorded one. Its
         `compute_network` follows `NEST_PLATFORM_<ID>_COMPUTE_NETWORK` (`full` when
-        unset). Its login
+        unset), and its `gpu` `NEST_PLATFORM_<ID>_GPU` (`available` when unset). Its login
         nodes are rewritten to the profile's, in order of priority, approved for the
         profile's SSH mode; a Mode B node's host-key pin reference is the
         operator-vetted `NEST_SSH_KNOWN_HOSTS` (`env:NEST_SSH_KNOWN_HOSTS`).
@@ -977,7 +989,8 @@ class PlatformStore:
     ) -> UUID:
         row = cursor.execute(
             "SELECT id, source, COALESCE(to_jsonb(hpc_platforms) ->> 'compute_network', "
-            "'full') AS compute_network FROM hpc_platforms WHERE slug = %s FOR NO KEY UPDATE",
+            "'full') AS compute_network, COALESCE(to_jsonb(hpc_platforms) ->> 'gpu', "
+            "'available') AS gpu FROM hpc_platforms WHERE slug = %s FOR NO KEY UPDATE",
             (profile.id,),
         ).fetchone()
         if row is not None and row["source"] != "env":
@@ -991,7 +1004,8 @@ class PlatformStore:
         if row is None:
             row = cursor.execute(
                 "INSERT INTO hpc_platforms (slug, display_name, operator_name, source) "
-                "VALUES (%s, %s, %s, 'env') RETURNING id, 'full' AS compute_network",
+                "VALUES (%s, %s, %s, 'env') "
+                "RETURNING id, 'full' AS compute_network, 'available' AS gpu",
                 (profile.id, display_name, profile.operator),
             ).fetchone()
             assert row is not None
@@ -1012,6 +1026,12 @@ class PlatformStore:
             cursor.execute(
                 "UPDATE hpc_platforms SET compute_network = %s, updated_at = now() WHERE id = %s",
                 (profile.compute_network, row["id"]),
+            )
+        if row["gpu"] != profile.gpu:
+            # Likewise: a schema before 0050 (every Platform `available`) never sees it.
+            cursor.execute(
+                "UPDATE hpc_platforms SET gpu = %s, updated_at = now() WHERE id = %s",
+                (profile.gpu, row["id"]),
             )
         platform_id: UUID = row["id"]
         pin = ENVIRONMENT_HOST_KEY_PIN if profile.ssh_mode == "B" else None

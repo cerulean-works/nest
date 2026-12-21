@@ -336,7 +336,11 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   the Platform refuses such calls (`CPU_ONLY_ON_GPU_PARTITION=refuse`,
   `cpu_only_on_gpu_partition`). That GPU is not visible to the function (see
   [Run functions on GPUs](gpus)). The attempt's `cpu_only` option records which
-  applied and how many GPUs the job holds.
+  applied and how many GPUs the job holds. On a
+  [CPU-only Platform](configuration#cpu-only-platforms) (`GPU=none`) every job is
+  reserved with **no GPU** and a call asking for GPUs is refused
+  (`platform_has_no_gpu`) before any limit is evaluated, so GPU limits and
+  per-type caps never apply there; CPU, memory, node, walltime and job limits do.
 - **Distributed `Execute` (`nodes=N`).** The whole job: `--nodes=N
   --ntasks-per-node=R --gpus-per-node=G --cpus-per-task=C`, with one rank per GPU
   (`R = G`, or one CPU-only rank per node), reserved as `N × G` GPUs, `N × R × C`

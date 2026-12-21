@@ -41,6 +41,7 @@ from ..errors import (
     RemoteCommandError,
     SessionUnavailableError,
     SlurmJobError,
+    SlurmSubmissionRefusedError,
     SSHError,
     SSHTimeoutError,
     SubmissionUnknownError,
@@ -120,6 +121,14 @@ ENVIRONMENT_SCRIPT = "project/scripts/environment-smoke.sbatch"
 _OUTPUT_PATH = re.compile(r"/(?:[A-Za-z0-9_.-]+/)+(?:worker|env)-%j\.out")
 """An `sbatch --output` Nest passes: an attempt's own directory (see
 `SlurmBackend.log_path`), then the job's log name with Slurm's `%j` for its ID."""
+
+_GPU_FREE_SCRIPT = re.compile(r"/(?:[A-Za-z0-9_.-]+/)+worker\.sbatch")
+"""Where a GPU-less job's copy of the worker script is written: an attempt's own
+directory (see `SlurmBackend.submit`'s `gpu_free_script`)."""
+
+_STRIP_GPU_DIRECTIVES = r"/^#SBATCH[[:space:]](.*[[:space:]])?(--gpu|--gres|-G)/d"
+"""`sed -E` program that drops every `#SBATCH` line naming GPUs (`--gpus*`,
+`--gpu-*`, `--gres`, `-G`) from a batch script."""
 
 _SUBMIT_MARKER = "nest-sbatch-started"
 """Printed before `sbatch` so an SSH failure can show whether submission began."""
@@ -932,6 +941,49 @@ class ShapeMemoryUnsetError(InvalidShapeError):
         )
 
 
+_REFUSAL_LINE = re.compile(r"^\s*(?:sbatch:\s*)?error:\s*(?P<reason>.+?)\s*$", re.IGNORECASE)
+_REDACTIONS = (
+    (re.compile(r"(?<![\w.-])/[^\s'\"]*"), "<path>"),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b"), "<address>"),
+    (re.compile(r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.[A-Za-z]{2,}\b"), "<host>"),
+    (
+        re.compile(r"\b(?:uid|gid|user|account|partition|qos|job ?id)[=:]\s*\S+", re.IGNORECASE),
+        "<name>",
+    ),
+)
+_REFUSAL_LINES = 3
+_REFUSAL_CHARS = 300
+
+
+def submission_refusal(stderr: str, *, names: tuple[str, ...] = ()) -> str:
+    """
+    Slurm's reason for refusing a job, safe to show a user: only its `error:` lines
+    (at most three, each at most 300 characters), with every host, address and
+    path, every `key=value` naming a user, account, partition, QoS or job ID, and
+    each of `names` (such as the call's account and partition) removed. Nothing
+    else of `stderr` (warnings, the login banner, the command) is kept.
+
+    Returns:
+        `str`: The sanitized reason, or `Slurm gave no reason` when none is left.
+    """
+    reasons: list[str] = []
+    for line in stderr.splitlines():
+        match = _REFUSAL_LINE.match(line)
+        if match is None:
+            continue
+        reason = match.group("reason")
+        for name in sorted((n for n in names if n), key=len, reverse=True):
+            reason = re.sub(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", "<name>", reason)
+        for pattern, replacement in _REDACTIONS:
+            reason = pattern.sub(replacement, reason)
+        reason = " ".join(reason.split())[:_REFUSAL_CHARS].strip(" ,;:")
+        if reason and reason not in reasons:
+            reasons.append(reason)
+        if len(reasons) == _REFUSAL_LINES:
+            break
+    return "; ".join(reasons) or "Slurm gave no reason"
+
+
 def worker_shape(
     gpu: int, cpu: int, nodes: int, policy: JobShapePolicy, memory_mb: int | None = None
 ) -> WorkerShape:
@@ -941,8 +993,9 @@ def worker_shape(
     values.
 
     `0` GPUs or CPUs take the worker script's default (one each), except that a
-    CPU-only call (`gpu=0`) on the Platform's CPU partition (`policy.gpu_free`) holds
-    no GPU; a distributed rank with `0` CPUs takes the Platform's
+    CPU-only call (`gpu=0`) on the Platform's CPU partition, or on any partition of a
+    CPU-only Platform (`policy.gpu_free`), holds no GPU and is submitted with
+    `--gpus-per-node=0`, distributed or not; a distributed rank with `0` CPUs takes the Platform's
     `DISTRIBUTED_CPUS`. Memory per node is, in order: the call's own `memory_mb`
     (`@nest.remote(memory=...)`); for a CPU-only call, the node's CPUs times
     `MEMORY_PER_CPU`, when set; else the node's requested GPUs (the worker's default
@@ -954,6 +1007,9 @@ def worker_shape(
         raise ValueError("Resource counts cannot be negative")
     if memory_mb is not None and memory_mb < 1:
         raise ValueError("Memory must be positive")
+    if gpu and policy.no_gpus:
+        # Admission refuses it first (platform_has_no_gpu); never submitted.
+        raise ValueError("A Platform without GPUs cannot run a call with GPUs")
     distributed = nodes > 0
     gpus_per_node = gpu or (0 if policy.gpu_free else WORKER_DEFAULT_GPUS)
     if distributed:
@@ -993,7 +1049,10 @@ def check_worker_shape(shape: WorkerShape, policy: JobShapePolicy) -> None:
             get a deliberate memory request.
         [`backends.slurm.InvalidShapeError`]: If the job needs more GPUs than one job
             can hold (`MAX_GPUS`), more CPUs on a node than it has (`CPUS_PER_NODE`),
-            or more nodes than the partition has (`MAX_NODES`).
+            or more nodes than the partition has (`MAX_NODES`); or, on a CPU-only
+            Platform, more memory per node than its CPUs on the node may hold
+            (`shape_memory_per_cpu`: CPUs times `MEMORY_PER_CPU`, which such a site
+            fixes per partition and enforces by refusing the job).
     """
     if shape.distributed and shape.memory_mb is None:
         raise ShapeMemoryUnsetError()
@@ -1016,6 +1075,22 @@ def check_worker_shape(shape: WorkerShape, policy: JobShapePolicy) -> None:
         raise InvalidShapeError(
             "shape_nodes",
             f"The job asks for {shape.nodes} nodes, but the partition has {policy.max_nodes}",
+        )
+    per_cpu = policy.memory_per_cpu_mb
+    if (
+        policy.no_gpus
+        and per_cpu is not None
+        and shape.memory_mb is not None
+        and shape.memory_mb > node_cpus * per_cpu
+    ):
+        # Refused, never clamped: a smaller allocation than asked for would fail later
+        # and less clearly, out of memory.
+        raise InvalidShapeError(
+            "shape_memory_per_cpu",
+            f"memory= asks for {shape.memory_mb}M per node, but on this CPU-only Platform "
+            f"memory comes with CPUs: {per_cpu}M per CPU, so {node_cpus} CPU(s) per node "
+            f"hold at most {node_cpus * per_cpu}M. Ask for more CPUs (cpu=) or less memory, "
+            "or leave memory unset to get exactly that",
         )
 
 
@@ -1845,6 +1920,7 @@ class SlurmBackend:
         exclude: str | None = None,
         constraint: str | None = None,
         output: str | None = None,
+        gpu_free_script: str | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1912,6 +1988,12 @@ class SlurmBackend:
                 which overrides the script's `#SBATCH --output`. Its directory is
                 made before `sbatch`; if that fails, nothing is submitted. Unset
                 keeps the script's.
+            gpu_free_script (`str`, *optional*): Submit a copy of `script` written
+                to this path (an absolute path ending in `worker.sbatch`) without its
+                `#SBATCH` GPU directives, so the job requests no GPU at all and no GPU
+                flag is passed: a job on a CPU-only Platform. Written after `guard`
+                and before `sbatch`; if that fails, nothing is submitted. Needs
+                `gpu` of `0` and not `no_gpu`.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
@@ -1966,8 +2048,15 @@ class SlurmBackend:
         elif single_task:
             args.extend(("--nodes=1", "--ntasks=1"))
 
-        if no_gpu and (gpu > 0 or gpu_enforcement is not None):
+        if (no_gpu or gpu_free_script is not None) and (gpu > 0 or gpu_enforcement is not None):
             raise ValueError("A job without GPUs cannot request GPUs or a GPU type")
+        if gpu_free_script is not None and (
+            no_gpu
+            or not _GPU_FREE_SCRIPT.fullmatch(gpu_free_script)
+            or "/../" in gpu_free_script
+            or "/./" in gpu_free_script
+        ):
+            raise ValueError("Invalid GPU-free script path")
 
         if gpu_enforcement is not None:
             if gpu < 1 or not gpu_enforcement.enforced:
@@ -2011,7 +2100,7 @@ class SlurmBackend:
                 raise ValueError("Invalid Slurm output path")
             args.append(f"--output={output}")
 
-        args.append(script)
+        args.append(script if gpu_free_script is None else gpu_free_script)
         args.extend(script_args)
 
         # The marker shows whether the remote shell reached sbatch if SSH later fails.
@@ -2019,6 +2108,12 @@ class SlurmBackend:
         prelude = f"{{ {guard}; }} && " if guard is not None else ""
         if output is not None:
             prelude += f"mkdir -p -- {shlex.quote(output.rsplit('/', 1)[0])} && "
+        if gpu_free_script is not None:
+            # Under the guard's lease: the copy is of the very script it checked.
+            prelude += (
+                f"sed -E {shlex.quote(_STRIP_GPU_DIRECTIVES)} -- {shlex.quote(script)} "
+                f"> {shlex.quote(gpu_free_script)} && "
+            )
         command = (
             f"cd {shlex.quote(workdir)} && {prelude}echo {_SUBMIT_MARKER} && {shlex.join(args)}"
         )
@@ -2041,6 +2136,29 @@ class SlurmBackend:
             error = self.transport.error(result)
             if isinstance(error, SSHError) and _SUBMIT_MARKER in stdout:
                 raise SubmissionUnknownError(f"SSH disconnected during sbatch: {error}. {unknown}")
+            if (
+                self.config.shape.no_gpus
+                and isinstance(error, RemoteCommandError)
+                and _SUBMIT_MARKER in stdout
+            ):
+                # sbatch itself refused the job: only Slurm's sanitized reason is
+                # shown; the Controller log keeps the full output.
+                logger.warning("sbatch refused the job: %s", error)
+                reason = submission_refusal(
+                    result.stderr.decode(errors="replace"),
+                    names=(
+                        account or self.config.account,
+                        partition or self.config.partition,
+                        self.config.platform_id,
+                        self.config.ssh_host,
+                        *self.config.allowed_hosts,
+                        *((self.config.ssh_user,) if self.config.ssh_user else ()),
+                    ),
+                )
+                raise SlurmSubmissionRefusedError(
+                    f"Slurm refused the job: {reason}. Nothing was submitted",
+                    returncode=result.returncode,
+                )
             raise error
 
         lines = [line.strip() for line in stdout.splitlines()]
@@ -3520,8 +3638,14 @@ class SlurmBackend:
         if before_submit is not None:
             before_submit()
 
-        # Only passed when set: a CPU-only job on the CPU partition holds no GPU.
-        no_gpu = {"no_gpu": True} if shape.gpus_per_node == 0 else {}
+        # Only passed when set: a CPU-only job on the CPU partition holds no GPU, by
+        # overriding the script's default; on a CPU-only Platform no GPU directive is
+        # sent at all, and the job runs a copy of the script without its own.
+        no_gpu: dict[str, bool | str] = {}
+        if (partition_shape or self.config.shape).no_gpus:
+            no_gpu = {"gpu_free_script": f"{job_dir}/worker.sbatch"}
+        elif shape.gpus_per_node == 0:
+            no_gpu = {"no_gpu": True}
         # Only passed when set; the operator's exclude, which no user option can change.
         worker_exclude = self.config.shape.worker_exclude
         placement = {"exclude": worker_exclude} if worker_exclude is not None else {}

@@ -444,6 +444,21 @@ class AdmissionRefusedError(Exception):
         super().__init__(message)
 
 
+def no_gpu_refusal(platform: str, gpu: int) -> AdmissionRefusedError:
+    """
+    The refusal of a call with `gpu` GPUs on `platform`, a CPU-only Platform
+    (`NEST_PLATFORM_<ID>_GPU=none`): `platform_has_no_gpu`, `FAILED_PRECONDITION`.
+    """
+    return AdmissionRefusedError(
+        "platform_has_no_gpu",
+        f"Platform {platform!r} is CPU only: it has no GPUs, but this call asks for "
+        f"gpu={gpu}. Leave gpu unset (or 0) to run on its CPUs, or choose a Platform "
+        "with GPUs. Nothing was submitted",
+        grpc.StatusCode.FAILED_PRECONDITION,
+        {"platform": platform, "gpu": gpu},
+    )
+
+
 _PER_REQUEST_LIMITS = frozenset(
     {
         "cpu_per_request",
@@ -1078,6 +1093,9 @@ class RegistryAdmission:
                 f"This Controller does not submit to Platform {platform.slug!r}; it was "
                 f"selected ({selection.origin}) but no other Platform is used instead",
             )
+        if request.gpu > 0 and self.profile.cpu_only:
+            # Before authority, accounts or limits: GPU caps never apply here.
+            raise no_gpu_refusal(platform.slug, request.gpu)
         # D01: authorized before any login node, relay or staging is touched.
         try:
             decision = self.authority.resolve(principal, project_id, platform.id, request.authority)
@@ -2091,6 +2109,8 @@ class RegistryAdmission:
         """
         if request.kind != "execution" or request.gpu > 0:
             return None
+        if shape.no_gpus:
+            return "no_gpu_platform"
         if shape.gpu_free:
             return "cpu_partition"
         if self.profile.shape.cpu_only_on_gpu_partition == "hold_gpu":
