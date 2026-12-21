@@ -555,6 +555,13 @@ mirrors it for display. On `none`:
   from a private temporary copy under the script's own name, run from the call's
   `workdir`, so a later change to the file cannot add a GPU request. A script that
   cannot be read, or is larger than 4 MiB, is refused (`batch_script_unreadable`).
+  Only `#SBATCH` (and `#SLURM`) directives are allowed: a script with lines
+  `sbatch` would translate from another scheduler, `#PBS` or `#BSUB` at the start of
+  a line anywhere in the script (`#PBS -l nodes=1:gpus=2`, `naccelerators`,
+  `accelerator=true`), is refused with `FAILED_PRECONDITION`
+  (`unsupported_batch_directive`); write them as `#SBATCH` options. Every job on
+  the Platform is also submitted with `--ignore-pbs`, so `sbatch` never translates
+  them.
   This holds under `NEST_LIMIT_BATCH_SCRIPTS=trusted` too; GPU Platforms submit
   batch scripts as before.
 - **Slurm's refusal reaches the user, sanitized.** When `sbatch` itself refuses

@@ -962,6 +962,10 @@ own default `max_script_size`."""
 # The comment prefixes sbatch reads options from: `#SBATCH`, and the deprecated
 # `#SLURM` it still parses (with a warning).
 _DIRECTIVE_MAGIC = ("#SBATCH", "#SLURM")
+# The other script formats sbatch translates into its own options unless given
+# `--ignore-pbs` (`xlate_batch_script`): lines beginning, at their first column and
+# in this case, with `#PBS` or `#BSUB`, anywhere in the script.
+_TRANSLATED_MAGIC = ("#PBS", "#BSUB")
 # Long options whose value lists GRES/TRES (`gpu:1`, `gres/gpu:1`), matched as getopt
 # does, by any unambiguous prefix of at least `--gr`/`--tr`.
 _GRES_OPTIONS = ("--gres", "--tres-per-task")
@@ -975,6 +979,24 @@ def _gpu_gres(item: str) -> bool:
     GPU family ([`backends.slurm.GPU_GRES_NAMES`]), whatever its count or type."""
     item = item.strip().removeprefix("gres/").removeprefix("gres:")
     return item.split(":", 1)[0] in GPU_GRES_NAMES
+
+
+def batch_script_translated_directives(text: str) -> tuple[str, ...]:
+    """
+    The other schedulers' directive prefixes a batch script uses that `sbatch` would
+    translate into its own options (`#PBS`, `#BSUB`), matched as `sbatch` matches
+    them: a line beginning with the prefix, in that case, anywhere in the script.
+    A Platform without GPUs refuses them rather than check a second grammar.
+
+    Returns:
+        `tuple[str, ...]`: Each prefix found, once, in order.
+    """
+    found: list[str] = []
+    for line in text.split("\n"):
+        for magic in _TRANSLATED_MAGIC:
+            if line.startswith(magic) and magic not in found:
+                found.append(magic)
+    return tuple(found)
 
 
 def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
@@ -2136,6 +2158,9 @@ class SlurmBackend:
         args = [
             "sbatch",
             "--parsable",
+            # A Platform without GPUs never lets sbatch translate `#PBS`/`#BSUB`
+            # lines into options Nest did not check; GPU Platforms keep their argv.
+            *(("--ignore-pbs",) if self.config.shape.no_gpus else ()),
             f"--account={account or self.config.account}",
             f"--partition={partition or self.config.partition}",
         ]

@@ -134,6 +134,7 @@ from .backends.slurm import (
     SlurmBackend,
     SlurmJobInfo,
     batch_script_gpu_requests,
+    batch_script_translated_directives,
     check_worker_shape,
     environment_build_allocation,
     operator_side_build_failure,
@@ -479,6 +480,24 @@ def no_gpu_script_refusal(platform: str, directives: tuple[str, ...]) -> Admissi
     )
 
 
+def unsupported_directive_refusal(
+    platform: str, prefixes: tuple[str, ...]
+) -> AdmissionRefusedError:
+    """
+    The refusal of a batch script using another scheduler's directives (`#PBS`,
+    `#BSUB`), which `sbatch` would translate, on `platform`, a CPU-only Platform:
+    `unsupported_batch_directive`, `FAILED_PRECONDITION`.
+    """
+    return AdmissionRefusedError(
+        "unsupported_batch_directive",
+        f"Platform {platform!r} is CPU only, and its batch scripts may use only #SBATCH "
+        f"directives, whose GPU requests Nest checks; this one uses {', '.join(prefixes)}. "
+        "Write them as #SBATCH options. Nothing was submitted",
+        grpc.StatusCode.FAILED_PRECONDITION,
+        {"platform": platform, "directives": list(prefixes)},
+    )
+
+
 def unreadable_script_refusal(error: InfrastructureError) -> AdmissionRefusedError:
     """
     The refusal of a batch script a CPU-only Platform could not read to check:
@@ -506,9 +525,10 @@ def unreadable_script_refusal(error: InfrastructureError) -> AdmissionRefusedErr
 
 def checked_batch_script(backend: SlurmBackend, platform: str, workdir: str, script: str) -> bytes:
     """
-    Reads `script` from `workdir` on a CPU-only Platform and returns its bytes when no
-    `#SBATCH` directive asks for GPUs (see
-    [`backends.slurm.batch_script_gpu_requests`]); the caller submits exactly those
+    Reads `script` from `workdir` on a CPU-only Platform and returns its bytes when it
+    uses no other scheduler's directives `sbatch` would translate (see
+    [`backends.slurm.batch_script_translated_directives`]) and no `#SBATCH` directive
+    asks for GPUs (see [`backends.slurm.batch_script_gpu_requests`]); the caller submits exactly those
     bytes. Raises [`admission.AdmissionRefusedError`] otherwise, before anything is
     registered or submitted.
     """
@@ -517,7 +537,11 @@ def checked_batch_script(backend: SlurmBackend, platform: str, workdir: str, scr
     except InfrastructureError as exc:
         logger.warning("Batch script could not be checked script=%s: %s", script, exc)
         raise unreadable_script_refusal(exc) from None
-    directives = batch_script_gpu_requests(text.decode(errors="replace"))
+    decoded = text.decode(errors="replace")
+    translated = batch_script_translated_directives(decoded)
+    if translated:
+        raise unsupported_directive_refusal(platform, translated)
+    directives = batch_script_gpu_requests(decoded)
     if directives:
         raise no_gpu_script_refusal(platform, directives)
     return text

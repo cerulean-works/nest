@@ -49,6 +49,7 @@ from nest.backends.slurm import (
     SlurmConfig,
     WorkerShape,
     batch_script_gpu_requests,
+    batch_script_translated_directives,
     check_worker_shape,
     submission_refusal,
     worker_shape,
@@ -506,6 +507,36 @@ def test_a_batch_script_without_gpu_requests_passes(text):
     assert batch_script_gpu_requests(text) == ()
 
 
+TRANSLATED_SCRIPTS = (
+    "#!/bin/bash\n#PBS -l nodes=1:gpus=2\necho hi\n",
+    "#!/bin/bash\n#PBS -l naccelerators=1\necho hi\n",
+    "#!/bin/bash\n#PBS -l accelerator=true\necho hi\n",
+    "#!/bin/bash\n#SBATCH --mem=1G\necho hi\n#PBS -l nodes=1:gpus=1\n",  # after a command
+    "#!/bin/bash\n#BSUB -gpu num=1\necho hi\n",
+)
+
+
+@pytest.mark.parametrize("text", TRANSLATED_SCRIPTS)
+def test_directives_sbatch_would_translate_are_found_anywhere(text):
+    assert batch_script_translated_directives(text) in (("#PBS",), ("#BSUB",))
+    assert batch_script_gpu_requests(text) == ()  # which the #SBATCH check alone misses
+
+
+def test_only_lines_sbatch_would_translate_count():
+    # sbatch matches the prefix at the line's first column, in this case.
+    text = "#!/bin/bash\n  #PBS -l gpus=1\n#pbs -l gpus=1\n# PBS\necho '#PBS'\n"
+    assert batch_script_translated_directives(text) == ()
+
+
+def test_a_gpu_less_platform_always_ignores_pbs():
+    for shape, ignored in ((CPU_SHAPE, True), (JobShapePolicy(), False)):
+        slurm = _backend(shape=shape)
+        with mock.patch.object(slurm.transport, "_process", return_value=_completed()) as run:
+            slurm.submit("/nest", "job.sbatch", gpu=0)
+        sbatch = run.call_args.args[0].split("echo nest-sbatch-started && ", 1)[1]
+        assert ("--ignore-pbs" in sbatch.split()) is ignored, sbatch
+
+
 def test_the_checked_bytes_are_what_sbatch_gets():
     slurm = _backend(shape=CPU_SHAPE)
     checked = b"#!/bin/bash\n#SBATCH --mem=1G\necho checked\n"
@@ -779,6 +810,18 @@ def test_a_batch_script_whose_directives_ask_for_gpus_is_refused(start, hpc, dir
     assert hpc.calls("sbatch") == []
 
 
+@pytest.mark.parametrize("text", TRANSLATED_SCRIPTS)
+def test_a_batch_script_sbatch_would_translate_is_refused(start, hpc, text):
+    stub = start()
+    with pytest.raises(grpc.RpcError) as caught:
+        _submit_job(stub, hpc, text)
+    error = cast(grpc.Call, caught.value)
+    assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
+    kind = dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA]
+    assert kind == "unsupported_batch_directive"
+    assert hpc.calls("sbatch") == []
+
+
 def test_a_gpu_free_batch_script_is_submitted_as_checked(start, hpc):
     stub = start()
     text = "#!/bin/bash\n#SBATCH --gres=tmp:1\necho hi\n#SBATCH --gpus=1\n"
@@ -786,6 +829,7 @@ def test_a_gpu_free_batch_script_is_submitted_as_checked(start, hpc):
     [job] = hpc.calls("sbatch")
     # Slurm got the checked bytes, under the script's own name, with its arguments.
     assert Path(job["script"]).name == "job.sbatch" and job["args"] == ["a b"]
+    assert "--ignore-pbs" in job["flags"]
     assert job["cwd"] == str(hpc.base)
     assert (hpc.state / f"job-{job_id}.sbatch").read_text() == text
     assert not Path(job["script"]).exists()  # the private copy is gone
@@ -814,6 +858,7 @@ def test_a_gpu_platform_still_submits_batch_scripts(start, hpc):
     )
     [job] = hpc.calls("sbatch")
     assert job["script"].endswith("gpus.sbatch")
+    assert "--ignore-pbs" not in job["flags"]
 
 
 @pytest.mark.parametrize("cpu_partition", [False, True])
@@ -1020,9 +1065,19 @@ class CpuOnlyPlatformTests(_CpuBase):
         self.assertEqual(caught.exception.details["gpu_directives"], ["-G 1"])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
 
+    def test_a_batch_script_sbatch_would_translate_is_refused_before_registering(self):
+        for text in TRANSLATED_SCRIPTS:
+            error = self.refused(lambda text=text: self.submit_script(text))
+            self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertIn("[unsupported_batch_directive]", error.details())
+        self.assertEqual(self.sbatch_calls(), [])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
+
     def test_a_gpu_free_batch_script_is_submitted_as_checked(self):
         self.batch()
         [job] = self.sbatch_calls()
+        self.assertIn("--ignore-pbs", job["flags"])
         self.assertEqual(Path(job["script"]).name, "hello.sbatch")
         self.assertFalse(any(f.startswith(("--gpu", "--gres")) for f in job["flags"]))
         spool = self.hpc.state / f"job-{job['job_id']}.sbatch"
