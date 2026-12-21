@@ -400,12 +400,13 @@ def uncounted(
 
 def snapshot(cursor: Any) -> None:
     """
-    Makes the rest of the caller's transaction read one snapshot (`REPEATABLE READ`,
-    read only), so an attempt the collector settles between two reads is counted
+    Makes the rest of the caller's transaction read one snapshot (`REPEATABLE READ`),
+    so an attempt the collector settles between two reads is counted
     exactly once: by [`db.gpu_usage.gpu_usage`] or by [`db.gpu_usage.uncounted`].
-    Call it first in the transaction, before any other statement.
+    Call it first in the transaction, before any other statement. (Not read only:
+    the authorization reads in the same transaction share-lock the rows they read.)
     """
-    cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
 
 
 def utc_day(value: date) -> datetime:
