@@ -8,13 +8,21 @@ end against PostgreSQL and the real auth listener, is in
 
 import hashlib
 import hmac
+import json
 import unittest
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest import mock
 from uuid import uuid4
 
-from nest.auth.api_tokens_api import RateLimiter, parse_usage_query, token_json, usage_page_json
+from nest.auth.api_tokens_api import (
+    USAGE_PARAMETERS,
+    RateLimiter,
+    parse_usage_query,
+    token_json,
+    usage_page_json,
+)
 from nest.authz.api_tokens import (
     UsagePage,
     UsageQuery,
@@ -82,15 +90,15 @@ class TokenFormTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(_parse(value))
 
-    def test_only_a_salted_scrypt_of_the_secret_is_kept(self):
+    def test_only_a_salted_hmac_of_the_secret_is_kept(self):
         salt = bytes(range(16))
         digest = _hash("secret", salt)
         self.assertEqual(len(digest), 32)
         self.assertNotEqual(digest, hashlib.sha256(b"secret").digest())
         self.assertNotEqual(digest, _hash("secret", bytes(16)))
-        self.assertEqual(digest, hashlib.scrypt(b"secret", salt=salt, n=2**14, r=8, p=1, dklen=32))
+        self.assertEqual(digest, hmac.new(salt, b"secret", hashlib.sha256).digest())
 
-    def test_an_unknown_or_malformed_token_costs_one_scrypt_and_a_constant_time_compare(self):
+    def test_an_unknown_or_malformed_token_costs_one_hmac_and_a_constant_time_compare(self):
         database = mock.Mock()
         store = ApiTokenStore(database)
         with (
@@ -156,7 +164,8 @@ class ScopeAndNameTests(unittest.TestCase):
 
     def test_a_name_is_trimmed_and_holds_no_control_characters(self):
         self.assertEqual(check_name("  Canopy sync "), "Canopy sync")
-        for name in ("", "   ", "x" * 101, "a\nb", "a\x00", 3):
+        self.assertEqual(check_name("Café ☕ 日本"), "Café ☕ 日本")
+        for name in ("", "   ", "x" * 101, "a\nb", "a\x00", "a\x7fb", "a\x85b", "a\u2028b", 3):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 check_name(name)
 
@@ -268,3 +277,38 @@ class RefusalTests(unittest.TestCase):
 
         self.assertFalse(_deny("not_found").visible)
         self.assertTrue(_deny("platform_admin_required").visible)
+
+
+class OpenApiTests(unittest.TestCase):
+    """The published spec and the server cannot drift apart."""
+
+    spec = json.loads(
+        (Path(__file__).parents[1] / "docs/source/usage-api.openapi.json").read_text()
+    )
+
+    def test_the_spec_names_exactly_the_parameters_the_server_reads(self):
+        operation = self.spec["paths"]["/api/v1/usage"]["get"]
+        self.assertEqual({p["name"] for p in operation["parameters"]}, set(USAGE_PARAMETERS))
+
+    def test_the_spec_lists_the_groups_and_row_fields_the_server_answers(self):
+        from nest.db.gpu_usage import GROUPS
+
+        operation = self.spec["paths"]["/api/v1/usage"]["get"]
+        group_by = next(p for p in operation["parameters"] if p["name"] == "group_by")
+        self.assertEqual(group_by["schema"]["items"]["enum"], list(GROUPS))
+        start = datetime(2026, 11, 1, tzinfo=UTC)
+        page = UsagePage(
+            UsageQuery(start, start + timedelta(days=1), group_by=GROUPS[:-1]),
+            start,
+            [UsageRow(key=("k",), platform_id=uuid4(), owner_kind="user", user_id=uuid4())],
+            None,
+            {},
+            identity=False,
+            admin=False,
+        )
+        answer = usage_page_json(page)
+        schemas = self.spec["components"]["schemas"]
+        self.assertEqual(set(answer), set(schemas["UsagePage"]["properties"]))
+        rows = answer["rows"]
+        assert isinstance(rows, list)
+        self.assertLessEqual(set(rows[0]), set(schemas["UsageRow"]["properties"]))

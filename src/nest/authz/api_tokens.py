@@ -36,6 +36,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import unicodedata
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -103,7 +104,9 @@ def check_name(name: object) -> str:
     if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100:
         raise ValueError("name must be 1 to 100 characters")
     name = name.strip()
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+    # Cc covers C0, DEL and C1, as PostgreSQL's [[:cntrl:]] does; line and paragraph
+    # separators would break a name across lines.
+    if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in name):
         raise ValueError("name must not hold control characters")
     return name
 

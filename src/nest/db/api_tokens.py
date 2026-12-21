@@ -3,10 +3,12 @@ Personal API tokens (#457, migration 0051): what is stored, and how a presented
 token is checked.
 
 A token is `nest_pat_<id>_<secret>`: `<id>` is the row's UUID as 32 hex digits,
-`<secret>` 43 URL-safe characters (256 random bits). Only scrypt of the secret
-with the row's own salt is stored, so neither the database nor a backup holds a
-usable token. A presented token is found by its id and its secret compared in
-constant time; a token whose id names no row costs the same scrypt, so the
+`<secret>` 43 URL-safe characters (256 random bits). Only HMAC-SHA256 of the
+secret, keyed by the row's own salt, is stored, so neither the database nor a
+backup holds a usable token. A slow KDF adds nothing for a 256-bit random secret
+and would let unauthenticated requests buy CPU and memory, so the check is one
+cheap HMAC. A presented token is found by its id and its secret compared in
+constant time; a token whose id names no row costs the same HMAC, so the
 answer's timing does not tell which ids exist. The secret is returned once, by
 [`db.ApiTokenStore.create`] and [`db.ApiTokenStore.rotate`], and never logged.
 
@@ -89,7 +91,6 @@ REVOKE_REASONS = (
 _ID_HEX = 32
 _SECRET_LENGTH = 43
 _SALT_BYTES = 16
-_SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 32}
 _DUMMY_SALT = bytes(_SALT_BYTES)
 
 _USED_EVERY = timedelta(minutes=1)
@@ -109,7 +110,7 @@ def is_api_token(token: str) -> bool:
 
 
 def _hash(secret: str, salt: bytes) -> bytes:
-    return hashlib.scrypt(secret.encode(), salt=salt, **_SCRYPT)
+    return hmac.new(salt, secret.encode(), hashlib.sha256).digest()
 
 
 def _parse(token: str) -> tuple[UUID, str] | None:
@@ -444,7 +445,7 @@ class ApiTokenStore:
                     "WHERE t.id = %s AND t.revoked_at IS NULL AND t.expires_at > now()",
                     (token_id,),
                 ).fetchone()
-        # Always one scrypt, so a missing, revoked or malformed token is not faster.
+        # Always one HMAC, so a missing, revoked or malformed token is not faster.
         salt = bytes(row["salt"]) if row else _DUMMY_SALT
         expected = bytes(row["secret_hash"]) if row else bytes(32)
         matches = hmac.compare_digest(_hash(secret, salt), expected)

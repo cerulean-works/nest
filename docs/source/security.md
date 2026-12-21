@@ -183,8 +183,10 @@ gRPC Controller refuse it, so a token can't sign in, make tokens or run work.
   `admin.usage.read` needs an active `platform_admin` both to be granted and on
   every call, and lasts 90 days at most.
 - **The secret is not stored.** A token is `nest_pat_<id>_<secret>`; the row keeps a
-  16-byte salt and the scrypt hash of the secret, found by the id and compared with
-  `hmac.compare_digest`. An unknown id costs the same scrypt. The value is shown
+  16-byte salt and HMAC-SHA256 of the secret keyed by it, found by the id and
+  compared with `hmac.compare_digest`. An unknown id costs the same HMAC. The
+  secret is 256 random bits, so a slow KDF would add nothing but a cost any
+  unauthenticated request could impose. The value is shown
   once, in the answer that made it (`Cache-Control: no-store`), and never logged.
 - **Refusals don't say why.** A wrong, expired or revoked token is `401`; a
   Project it may not read is `404`, whether or not the Project exists. Each token

@@ -194,7 +194,7 @@ from ..db.limits import (
     LimitVersionConflictError,
 )
 from .admin_api import admin_api, limits_view_json
-from .api_tokens_api import RateLimiter, account_api, token_api
+from .api_tokens_api import FAILURE_LIMIT, RateLimiter, account_api, token_api
 from .ci_access import GitHubRepositoryLookup
 from .ci_access_api import project_ci_access_api
 from .cli import (
@@ -2860,6 +2860,7 @@ class AuthHTTPServer(ThreadingHTTPServer):
         self.usage = usage or UsageService(sign_in.database, self.projects)
         self.api_tokens = ApiTokenService(sign_in.database, self.projects.authorizer.audit)
         self.api_token_limiter = RateLimiter()
+        self.api_token_failures = RateLimiter(limit=FAILURE_LIMIT)
         self.ci_access = ci_access or CIAccessService(
             sign_in.database,
             self.projects,

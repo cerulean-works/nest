@@ -577,3 +577,25 @@ class UsageTests(_TokenBase):
         self.assertGreaterEqual(int(headers["Retry-After"]), 1)
         # Another token keeps its own allowance.
         self.assertEqual(self.read(self.value(self.member))[0], 200)
+
+    def test_a_wrong_secret_does_not_use_up_the_tokens_allowance(self):
+        assert self.http.server is not None
+        self.http.server.api_token_limiter = RateLimiter(limit=2, window=60)
+        value = self.value(self.owner)
+        forged = value[:-1] + ("A" if value[-1] != "A" else "B")
+        for _ in range(5):
+            self.assertEqual(self.call("GET", USAGE, bearer=forged)[0], 401)
+        self.assertEqual(self.read(value)[0], 200)
+
+    def test_failed_checks_are_limited_by_address_and_valid_tokens_still_pass(self):
+        assert self.http.server is not None
+        self.http.server.api_token_failures = RateLimiter(limit=3, window=60)
+        value = self.value(self.owner)
+        bogus = "nest_pat_" + "0" * 32 + "_" + "a" * 43
+        for _ in range(3):
+            self.assertEqual(self.call("GET", USAGE, bearer=bogus)[0], 401)
+        status, headers, answer = self.call("GET", USAGE, bearer=bogus)
+        self.assertEqual((status, answer["error"]), (429, "rate_limited"))
+        self.assertGreaterEqual(int(headers["Retry-After"]), 1)
+        # A valid token from the same address is still answered.
+        self.assertEqual(self.read(value)[0], 200)

@@ -68,6 +68,10 @@ sends no CORS headers, and a request with a browser's `Origin` or
 never belongs in a web page. A browser session is refused on `/api/v1`
 (`403`, `reason` `token_only`).
 
+The OpenAPI 3.1 document for this API is `docs/source/usage-api.openapi.json` in
+the Nest repository, at the same revision as the server; the test suite keeps the
+two in step.
+
 ### Query
 
 | Parameter | Meaning |
@@ -81,7 +85,14 @@ never belongs in a web page. A browser session is refused on `/api/v1`
 The figures follow [What is counted](gpu-usage#what-is-counted): each attempt's
 allocation is clipped to the range (and to each `day` or `month`, in UTC), a job
 with GPUs of several types is split by type, and GPUs without a known type count
-under `unknown`. Each figure comes from one database snapshot.
+under `unknown`.
+
+**Each page is one database snapshot,** read at its `as_of`; the next page is read
+afresh. A cursor pins the query and the range, not the moment, so the pages of one
+pull can come from slightly different moments, and a group that first appears
+between two reads can fall before the cursor and be missed in that pull. Where
+totals must agree to the attempt, read the range in one page (up to 1000 rows), or
+pull again when the pages' `as_of` differ.
 
 ### Answer
 
@@ -127,7 +138,7 @@ sort by their keys, and `next_cursor` is `null` on the last page.
 | `403` | `forbidden` | `reason` `cross_origin` (sent by a browser), `token_only` (a session on `/api/v1`), `api_token` (a token on any other route) |
 | `404` | `not_found` | A `project_id` the token may not read |
 | `405` | | Anything but `GET` (with `Allow: GET`) |
-| `429` | `rate_limited` | More than 60 requests a minute for one token; wait `Retry-After` seconds |
+| `429` | `rate_limited` | More than 60 requests a minute for one token, counted only once the token is checked; or, for a request whose token fails the check, more than 300 failed checks a minute from its address. Wait `Retry-After` seconds |
 
 ## Audit
 

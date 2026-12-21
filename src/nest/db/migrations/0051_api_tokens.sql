@@ -9,8 +9,8 @@
 -- allowlist with the owner's roles read at that call, so a removed role, a
 -- revoked platform_admin or a disabled User takes effect on the next call.
 --
--- The secret is never stored: only secret_hash, scrypt of the secret with the
--- row's salt. The token presented is `nest_pat_<id>_<secret>`, so the row is
+-- The secret is never stored: only secret_hash, HMAC-SHA256 of the secret keyed
+-- by the row's salt. The token presented is `nest_pat_<id>_<secret>`, so the row is
 -- found by its id and the secret compared in constant time.
 --
 --   scopes        usage.read; users.read_identity (emails and display names,

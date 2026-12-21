@@ -92,7 +92,7 @@
   drift report, written every 30 seconds. See *Runtime
   settings* in the database docs.
 - **Personal API tokens (#457).** Database migration `0051_api_tokens` adds
-  `api_tokens` (scrypt hash and salt per token, never the secret),
+  `api_tokens` (salted HMAC-SHA256 per token, never the secret),
   `execution_attempt_accounting.observed_gpu_types` and three partial indexes for
   the GPU-hour reads. Additive; building the indexes reads the accounting table
   once. See *0051: Personal API tokens* in the database docs.

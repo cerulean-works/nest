@@ -37,7 +37,8 @@ Refusals: `401 unauthenticated` (no token, or one that is malformed, wrong,
 expired, revoked or whose owner is no longer active: never which), `404
 not_found` (a `project_id` the token may not read, whether or not it exists),
 `403 forbidden` (`api_token` on any other route, `cross_origin` from a browser,
-`token_only` for a session on `/api/v1`), `429 rate_limited` with `Retry-After`,
+`token_only` for a session on `/api/v1`), `429 rate_limited` with `Retry-After`
+(per token once it is checked; per address for failed checks),
 and `400 invalid_request`.
 """
 
@@ -88,6 +89,15 @@ RATE_LIMIT = 60
 """Usage API calls one token may make per [`auth.api_tokens_api.RATE_WINDOW`]."""
 
 RATE_WINDOW = 60.0
+USAGE_PARAMETERS = frozenset(
+    ("from", "to", "group_by", "project_id", "user_id", "platform", "gpu_type", "limit", "cursor")
+)
+"""The query parameters of `GET /api/v1/usage`, as `docs/source/usage-api.openapi.json`
+describes them."""
+
+FAILURE_LIMIT = 300
+"""Failed token checks answered `401` per peer address per window; past it they are
+answered `429`. A valid token is never charged to it or refused by it."""
 """Seconds."""
 
 _UNAUTHENTICATED = {"WWW-Authenticate": 'Bearer realm="nest"'}
@@ -262,18 +272,7 @@ def parse_usage_query(raw: str) -> UsageQuery:
         `ValueError`: If any parameter is malformed or unknown.
     """
     query = parse_qs(raw, keep_blank_values=True, max_num_fields=400, strict_parsing=False)
-    known = {
-        "from",
-        "to",
-        "group_by",
-        "project_id",
-        "user_id",
-        "platform",
-        "gpu_type",
-        "limit",
-        "cursor",
-    }
-    unknown = set(query) - known
+    unknown = set(query) - USAGE_PARAMETERS
     if unknown:
         raise ValueError(f"unknown parameter {min(unknown)}")
     cursor = _one(query, "cursor")
@@ -370,10 +369,13 @@ def usage_page_json(page: UsagePage) -> dict[str, object]:
     }
 
 
-def _token_id(value: str) -> str:
-    """The id part of a presented token, for rate limiting before it is checked."""
-    body = value[len(API_TOKEN_PREFIX) :]
-    return body[:32] if len(body) >= 32 else "malformed"
+def _rate_limited(handler: _Handler, wait: float) -> None:
+    retry = max(1, int(wait + 0.999))
+    handler._json(
+        HTTPStatus.TOO_MANY_REQUESTS,
+        {"error": "rate_limited", "retry_after": retry},
+        headers={"Retry-After": str(retry)},
+    )
 
 
 def token_api(handler: _Handler, method: str, path: str, value: str) -> None:
@@ -386,19 +388,21 @@ def token_api(handler: _Handler, method: str, path: str, value: str) -> None:
         handler._json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "reason": "cross_origin"})
         return
     service: ApiTokenService | None = getattr(handler.app, "api_tokens", None)
-    limiter: RateLimiter = handler.app.api_token_limiter
-    wait = limiter.acquire(_token_id(value))
-    if wait:
-        retry = max(1, int(wait + 0.999))
-        handler._json(
-            HTTPStatus.TOO_MANY_REQUESTS,
-            {"error": "rate_limited", "retry_after": retry},
-            headers={"Retry-After": str(retry)},
-        )
-        return
+    failures: RateLimiter = handler.app.api_token_failures
+    peer = str(handler.client_address[0])
+    # A check is one HMAC and one lookup by primary key, as a session's is. Failed
+    # checks are counted by address and answered 429 past the limit; a valid token
+    # always passes it, so a flood of bad ones locks no integration out. A token's
+    # own allowance is charged only once it is proven: knowing its id is not enough.
     token = service.authenticate(value) if service is not None else None
     if service is None or token is None:
+        if wait := failures.acquire(peer):
+            _rate_limited(handler, wait)
+            return
         handler._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthenticated"}, _UNAUTHENTICATED)
+        return
+    if wait := handler.app.api_token_limiter.acquire(str(token.id)):
+        _rate_limited(handler, wait)
         return
     if path.rstrip("/") != USAGE_V1_API_PATH:
         service.denied(token, "api_token", {"route": "other", "method": method})
