@@ -161,7 +161,7 @@
   flag. A call with `gpu` above 0 is refused with `FAILED_PRECONDITION`
   (`platform_has_no_gpu`) before anything is registered or submitted, and GPU
   limits and per-type caps are not evaluated there. A `SubmitJob` script whose
-  `#SBATCH` directives ask for GPUs (`--gres=gpu:2`, `--gres gpu:1`, `--gpus*`,
+  `#SBATCH` (or legacy `#SLURM`) directives ask for GPUs (`--gres=gpu:2`, `--gres gpu:1`, `--gpus*`,
   `-G 1`, `-G1`, `--gres=tmp:1,gpu:1`, and GPU shares: `--gres=shard:1`,
   `--gres=mps:50`) is refused the same way before it is
   registered, even with `gpu=0`; any other script is submitted as exactly the

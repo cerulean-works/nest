@@ -131,15 +131,16 @@ GPU_GRES_NAMES = frozenset({"gpu", "shard", "mps"})
 Platform without GPUs refuses every one of them."""
 
 _STRIP_GPU_DIRECTIVES = (
-    r"/^#SBATCH([[:space:]].*)?([Gg][Pp][Uu]|--gres|[Gg][Rr][Ee][Ss]\/|[[:space:]]-G)/d"
+    r"/^#S(BATCH|LURM)([[:space:]].*)?([Gg][Pp][Uu]|--gres|[Gg][Rr][Ee][Ss]\/|[[:space:]]-G)/d"
 )
-"""`sed -E` program that drops every `#SBATCH` line naming GPUs from a batch script:
+"""`sed -E` program that drops every directive line (`#SBATCH`, or Slurm's legacy
+`#SLURM`) naming GPUs from a batch script:
 any option mentioning `gpu` (`--gpus`, `--gpus-per-node`, `--gpus-per-task`,
 `--gpu-bind`, `--mem-per-gpu`, `--cpus-per-gpu`, ...), every `--gres` and TRES
 `gres/` request (so the whole GPU family, `gpu`, `shard` and `mps`), and `-G`, with
 `=` or a space."""
 
-_GPU_DIRECTIVE_CHECK = r"^[[:space:]]*#SBATCH.*(gpu|gres|[[:space:]]-g)"
+_GPU_DIRECTIVE_CHECK = r"^[[:space:]]*#S(BATCH|LURM).*(gpu|gres|[[:space:]]-g)"
 """`grep -Ei` pattern the stripped copy must not match, broader than the strip (any
 case, leading blanks): if it does, the submission is refused before `sbatch`."""
 
@@ -958,6 +959,9 @@ BATCH_SCRIPT_LIMIT = 4 * 1024 * 1024
 """The largest batch script, in bytes, a CPU-only Platform reads and checks: Slurm's
 own default `max_script_size`."""
 
+# The comment prefixes sbatch reads options from: `#SBATCH`, and the deprecated
+# `#SLURM` it still parses (with a warning).
+_DIRECTIVE_MAGIC = ("#SBATCH", "#SLURM")
 # Long options whose value lists GRES/TRES (`gpu:1`, `gres/gpu:1`), matched as getopt
 # does, by any unambiguous prefix of at least `--gr`/`--tr`.
 _GRES_OPTIONS = ("--gres", "--tres-per-task")
@@ -975,9 +979,9 @@ def _gpu_gres(item: str) -> bool:
 
 def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
     """
-    The `#SBATCH` directives of a batch script that ask for GPUs, read as `sbatch`
-    reads them: `#SBATCH` lines up to the first line that is neither blank nor a
-    comment. A directive asks for GPUs when it names a `--gpu*` option (or any long
+    The directives of a batch script that ask for GPUs, read as `sbatch` reads them:
+    `#SBATCH` lines, and lines of its deprecated but still parsed `#SLURM` form, up
+    to the first line that is neither blank nor a comment. A directive asks for GPUs when it names a `--gpu*` option (or any long
     option with `gpu` in its name, such as `--mem-per-gpu`), the short `-G` (`-G 1`,
     `-G1`), or a GRES/TRES list with an item of the GPU family, `gpu`, `shard` or
     `mps` (`--gres=gpu:2`, `--gres gpu:1`, `--gres=tmp:1,gpu:1`, `--gres=gpu:0,shard:1`,
@@ -992,9 +996,10 @@ def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
         stripped = line.strip()
         if stripped and not stripped.startswith("#"):
             break
-        if not stripped.startswith("#SBATCH"):
+        magic = next((m for m in _DIRECTIVE_MAGIC if stripped.startswith(m)), None)
+        if magic is None:
             continue
-        rest = stripped[len("#SBATCH") :]
+        rest = stripped[len(magic) :]
         try:
             tokens = shlex.split(rest)
         except ValueError:

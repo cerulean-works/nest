@@ -542,8 +542,9 @@ mirrors it for display. On `none`:
   holds no GPU wherever it runs, recorded as the `cpu_only` rule `no_gpu_platform`.
 - **A batch script that asks for GPUs is refused.** A `SubmitJob` script is read
   from the login node after the call is authorized and before anything is
-  registered or submitted, and its `#SBATCH` directives are checked as `sbatch`
-  reads them (up to the first command): any `--gpus*` or other option naming
+  registered or submitted, and its `#SBATCH` directives (and the deprecated
+  `#SLURM` form `sbatch` still parses) are checked as `sbatch` reads them (up to
+  the first command): any `--gpus*` or other option naming
   `gpu` (`--gpus-per-node`, `--mem-per-gpu`), `-G` (`-G 1`, `-G1`), or a `--gres` or
   `--tres-per-task` list with an item of the GPU family of GRES, `gpu`, `shard` or
   `mps` (`--gres=gpu:2`, `--gres gpu:1`, `--gres=tmp:1,gpu:1`,

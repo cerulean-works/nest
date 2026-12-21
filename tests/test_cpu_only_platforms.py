@@ -405,6 +405,10 @@ def test_every_gpu_directive_form_is_stripped(directive):
     copy = _strip(script)
     assert copy == "#!/bin/bash\n#SBATCH --mem=1G\n#SBATCH -J job\necho hi\n"
     assert not _still_names_a_gpu(copy)
+    # The deprecated `#SLURM` form sbatch still parses is dropped and checked too.
+    legacy = script.replace(f"#SBATCH {directive}", f"#SLURM {directive}")
+    assert _still_names_a_gpu(legacy)
+    assert _strip(legacy) == copy
 
 
 def test_the_real_worker_script_passes_the_check_once_stripped():
@@ -482,6 +486,8 @@ def test_a_copy_that_still_names_a_gpu_is_refused_before_sbatch():
 def test_every_gpu_request_of_a_batch_script_is_found(directive):
     text = f"#!/bin/bash\n# a comment\n\n#SBATCH --job-name=x\n#SBATCH {directive}\necho hi\n"
     assert batch_script_gpu_requests(text)
+    # sbatch still parses the deprecated `#SLURM` form, so it is read too.
+    assert batch_script_gpu_requests(text.replace("#SBATCH", "#SLURM"))
 
 
 @pytest.mark.parametrize(
@@ -750,13 +756,22 @@ def _submit_job(stub, hpc, text, gpu=0):
 
 @pytest.mark.parametrize(
     "directive",
-    ["--gres=gpu:2", "--gres gpu:1", "-G 1", "-G1", "--gres=gpu:0,shard:1", "--gres=mps:50"],
+    [
+        "#SBATCH --gres=gpu:2",
+        "#SBATCH --gres gpu:1",
+        "#SBATCH -G 1",
+        "#SBATCH -G1",
+        "#SBATCH --gres=gpu:0,shard:1",
+        "#SBATCH --gres=mps:50",
+        "#SLURM --gres=gpu:1",
+        "#SLURM -G 1",
+    ],
 )
 def test_a_batch_script_whose_directives_ask_for_gpus_is_refused(start, hpc, directive):
     # gpu=0 on the RPC: the script's own directives ask for the GPUs.
     stub = start()
     with pytest.raises(grpc.RpcError) as caught:
-        _submit_job(stub, hpc, f"#!/bin/bash\n#SBATCH {directive}\necho hi\n")
+        _submit_job(stub, hpc, f"#!/bin/bash\n{directive}\necho hi\n")
     error = cast(grpc.Call, caught.value)
     assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
     assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "platform_has_no_gpu"
@@ -978,15 +993,15 @@ class CpuOnlyPlatformTests(_CpuBase):
             "--gpus-per-node=2",
             "--gres shard:1",
             "--gres=mps:50",
+            "#SLURM --gres=gpu:1",
         ):
+            line = directive if directive.startswith("#") else f"#SBATCH {directive}"
             error = self.refused(
-                lambda directive=directive: self.submit_script(
-                    f"#!/bin/bash\n#SBATCH {directive}\necho hello\n"
-                )
+                lambda line=line: self.submit_script(f"#!/bin/bash\n{line}\necho hello\n")
             )
             self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
             self.assertIn("[platform_has_no_gpu]", error.details())
-            self.assertIn(directive, error.details())
+            self.assertIn(directive.removeprefix("#SLURM "), error.details())
         self.assertEqual(self.sbatch_calls(), [])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
