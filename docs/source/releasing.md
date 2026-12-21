@@ -259,8 +259,10 @@ order below follows from that.
      [Deploy prebuilt images](deploy-images)), and
      record them with the approval, next to the deployment's current
      `NEST_*_IMAGE` lines as the image rollback target. The tag later promotes
-     exactly these digests. Saving them in Dokploy's Environment tab redeploys
-     the application, so it is part of the rollout, not a preparation step.
+     exactly these digests. Saving them in Dokploy's Environment tab is part of
+     the rollout, not a preparation step: treat every save as a rollout, and run
+     the mandatory preflight (`--env-file` with these lines, `--images` with the
+     record) before it.
    - **Freeze `release`:** merge no other promotion into `release` from the
      approval until the deployed commit is confirmed below.
    - **Immediately before pressing Deploy,** run `git fetch origin` and check that

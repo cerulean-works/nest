@@ -157,6 +157,9 @@ class FakeDocker:
             if self.routes is None:
                 return R(1, "", "no ip")
             return R(0, json.dumps(self.routes))
+        if argv[:3] in (["docker", "image", "inspect"], ["docker", "buildx", "imagetools"]):
+            # No image labels readable: image_revision has no evidence.
+            return R(1, "", "Error: No such image")
         raise AssertionError(f"unexpected command {argv}")
 
 
@@ -175,6 +178,11 @@ def run(argv, fake, environ=None):
     out = io.StringIO()
     if argv and argv[0] == "preflight":
         environ = {**PINNED_IMAGES, **(environ or {})}
+        # These tests have no checkout or image labels to verify: image_revision
+        # and image_bundle are tested in tests/test_deploy_images.py, and fail
+        # closed without this development escape.
+        if "--allow-unpinned-images" not in argv:
+            argv = [*argv, "--allow-unpinned-images"]
     with redirect_stdout(out):
         code = doctor.main(argv, docker=doctor.Docker(run=fake), environ=environ or {})
     return code, out.getvalue()
@@ -902,6 +910,27 @@ class PreflightTests(unittest.TestCase):
         ):
             self.assertTrue(checks[name].startswith("PASS"), checks[name])
         self.assertIn("nest-grpc.yml", checks["traefik_version"])
+
+    def test_unverified_images_fail_preflight_unless_the_development_escape(self):
+        """Review of #469 (P2): image_revision and image_bundle fail closed. Without
+        a checkout, labels or a recorded set, preflight exits non-zero."""
+        environ = {**PINNED_IMAGES, **self.gateway_env()}
+        out = io.StringIO()
+        fake = FakeDocker(networks=self.gateway_networks(), traefik=self.traefik())
+        with redirect_stdout(out):
+            code = doctor.main(
+                ["preflight", "--project", "nest"], docker=doctor.Docker(run=fake), environ=environ
+            )
+        checks = {line.split()[1].rstrip(":"): line for line in out.getvalue().splitlines()}
+        self.assertEqual(code, 1, checks)
+        self.assertTrue(checks["image_revision"].startswith("FAIL"), checks["image_revision"])
+        self.assertTrue(checks["image_bundle"].startswith("FAIL"), checks["image_bundle"])
+        code, checks = self.preflight(
+            self.gateway_env(), networks=self.gateway_networks(), traefik=self.traefik()
+        )
+        self.assertEqual(code, 0, checks)
+        self.assertTrue(checks["image_revision"].startswith("WARN"), checks["image_revision"])
+        self.assertTrue(checks["image_bundle"].startswith("WARN"), checks["image_bundle"])
 
     def test_gateway_mismatches_fail_closed(self):
         cases = {

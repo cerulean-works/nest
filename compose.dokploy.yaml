@@ -26,10 +26,12 @@ services:
   # `.invalid` registry); this also stops a tag, such as a stale local build the host
   # still has, or a mutable upstream tag set in NEST_POSTGRES_IMAGE or
   # NEST_TAILSCALE_IMAGE, before migrate or any container runs. The check lives in
-  # this file, not in an image, and runs on the digest-pinned Tailscale image with no
-  # network and no privileges. compose.build.yaml (development only) turns it off.
+  # this file, not in an image. Its own image is a literal digest that no setting
+  # can change (review of #469): a variable here would let the image under check run
+  # the check. No network, no privileges. compose.build.yaml (development only) turns
+  # it off.
   image-guard:
-    image: ${NEST_TAILSCALE_IMAGE:-tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c}
+    image: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
     restart: "no"
     entrypoint:
       - /bin/sh

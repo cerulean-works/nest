@@ -166,8 +166,11 @@ other's revision.
   `controller` or `migrate` container uses the same tag (a warning if that
   deployment is stopped). `image_pinning` fails for every image of an enabled
   profile that is not pinned by digest (`--allow-unpinned-images` makes that a
-  warning on development stacks), and `image_revision` fails when the Controller
-  image was built from another tree than the checkout.
+  warning on development stacks); `image_revision` fails unless every Nest image
+  is the checkout's revision, with proof (missing evidence fails), and
+  `image_bundle` fails unless the images equal the recorded set given with
+  `--images`. Preflight with `--images` is the mandatory dry run before every
+  save.
 - After each deploy, `gateway-runtime`'s `edge_proxy_runtime` must pass for an
   application with `public-grpc`; it is a required post-deploy check.
 - `controller_revision` warns when the Controller and the deployment's last

@@ -606,6 +606,9 @@ class IsolationPreflightTests(unittest.TestCase):
                     project,
                     "--traefik-dynamic-dir",
                     routes_dir or empty,
+                    # No checkout or labels here: image_revision and image_bundle are
+                    # tested in tests/test_deploy_images.py.
+                    "--allow-unpinned-images",
                     *extra,
                 ],
                 docker=doctor.Docker(run=fake),

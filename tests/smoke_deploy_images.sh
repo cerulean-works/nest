@@ -12,6 +12,10 @@
 #      compose.build.yaml still builds the image and starts the service.
 #   5. the image-guard service refuses an image named by tag before anything
 #      starts, and passes when every image is a digest.
+#   6. the guard runs on its own literal digest: a doctored NEST_TAILSCALE_IMAGE
+#      tag is refused, not run as the checker;
+#   7. a refused redeploy over a running stack: the guard-first command keeps the
+#      running container up; a plain up runs nothing unpinned (and may stop it).
 #
 # Uses the postgres-tls service (no network, no credentials) as the deployed
 # service; every published service is pinned the same way (scripts/deploy-images.py
@@ -167,3 +171,62 @@ printf "NEST_CONTROLLER_IMAGE='%s'\n" "$pinned" >> "$fixture/.env"
 "${compose[@]}" up -d --no-build --wait --wait-timeout 120 postgres-tls > "$fixture/guard-pass.log" 2>&1 \
     || { cat "$fixture/guard-pass.log"; "${compose[@]}" logs image-guard; fail "the guard refused digests"; }
 echo "PASS: the image guard refuses a tag before anything starts and passes digests"
+
+# 6. The guard's own image is a literal digest (review of #469): a mutable
+# NEST_TAILSCALE_IMAGE whose shell would "pass" any check does not run the check.
+# A local image under a tag whose /bin/sh exits 0 for anything is refused.
+mkdir "$fixture/evil"
+guard_image=$(NEST_TAILSCALE_AUTHKEY= docker compose -f compose.dokploy.yaml config --format json |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["services"]["image-guard"]["image"])')
+printf 'FROM %s\nRUN rm /bin/sh && printf "#!/bin/busybox sh\\nexit 0\\n" > /bin/sh && chmod 755 /bin/sh\n' \
+    "$guard_image" > "$fixture/evil/Dockerfile"
+docker build -q -t nest-smoke/evil-tailscale:latest "$fixture/evil" >/dev/null
+cleanup_images+=(nest-smoke/evil-tailscale:latest)
+running=$("${compose[@]}" ps -q postgres-tls)
+printf "NEST_TAILSCALE_IMAGE='nest-smoke/evil-tailscale:latest'\n" >> "$fixture/.env"
+if "${compose[@]}" run --rm --no-deps image-guard > "$fixture/evil.log" 2>&1; then
+    cat "$fixture/evil.log"
+    fail "the guard passed with NEST_TAILSCALE_IMAGE set to a tag"
+fi
+grep -q 'refusing to deploy.*NEST_TAILSCALE_IMAGE=nest-smoke/evil-tailscale:latest' "$fixture/evil.log" \
+    || { cat "$fixture/evil.log"; fail "the guard did not name the Tailscale tag"; }
+echo "PASS: the guard runs on its own pinned image and refuses a doctored Tailscale tag"
+
+# 7. A refused redeploy over a running stack. The recommended guard-first deploy
+# command (docs/source/deploy-images.md) runs the guard alone first, so a refused
+# value stops nothing: the running container is the same one, still running.
+printf "NEST_TAILSCALE_AUTHKEY=''\nNEST_CONTROLLER_IMAGE='%s'\nNEST_POSTGRES_TLS_IMAGE='%s'\n" \
+    "$pinned" "$tag" > "$fixture/.env"
+if "${compose[@]}" run --rm --no-deps image-guard > "$fixture/first.log" 2>&1 \
+    && "${compose[@]}" up -d --remove-orphans postgres-tls >> "$fixture/first.log" 2>&1; then
+    cat "$fixture/first.log"
+    fail "the guard-first command deployed a tag"
+fi
+test "$("${compose[@]}" ps -q postgres-tls)" = "$running" \
+    || fail "the guard-first refusal replaced the running postgres-tls"
+test "$(docker inspect "$running" --format '{{.State.Running}}')" = true \
+    || fail "the guard-first refusal stopped the running postgres-tls"
+echo "PASS: a refused guard-first redeploy leaves the running container up"
+
+# Plain `up` (Dokploy's default command): Compose replaces changed containers in
+# its create phase, before the start phase waits for image-guard. The tag never
+# runs, but the old container may already be gone: the outage the docs warn of,
+# which preflight before every save prevents.
+if "${compose[@]}" up -d postgres-tls > "$fixture/plain.log" 2>&1; then
+    cat "$fixture/plain.log"
+    fail "a plain up deployed a tag"
+fi
+for id in $("${compose[@]}" ps --all -q postgres-tls); do
+    image=$(docker inspect "$id" --format '{{.Config.Image}}')
+    state=$(docker inspect "$id" --format '{{.State.Running}}')
+    if [ "$state" = true ] && [ "$image" != "$pinned" ]; then
+        fail "a plain up runs $image after the guard refused it"
+    fi
+done
+if [ "$("${compose[@]}" ps -q postgres-tls)" = "$running" ] \
+    && [ "$(docker inspect "$running" --format '{{.State.Running}}' 2>/dev/null)" = true ]; then
+    echo "INFO: this Compose kept the old postgres-tls running after the refusal"
+else
+    echo "INFO: this Compose stopped the old postgres-tls before the guard refused (outage)"
+fi
+echo "PASS: a plain up refused by the guard runs nothing unpinned"

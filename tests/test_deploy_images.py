@@ -350,6 +350,29 @@ class ImageGuardTests(unittest.TestCase):
                 if code:
                     self.assertIn("refusing to deploy", done.stderr)
 
+    def test_the_guard_image_is_a_literal_digest_no_setting_changes(self):
+        """Review of #469 (P2): the guard never runs on an image a deployment
+        setting chooses, which could be the very image under check."""
+        guard = self.services["image-guard"]
+        self.assertRegex(guard["image"], r"^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$")
+        self.assertNotIn("$", guard["image"])
+        images = load("deploy_images", SCRIPT)
+        text = (ROOT / "compose.dokploy.yaml").read_text()
+        literal = guard["image"]
+        for replacement in (
+            "${NEST_TAILSCALE_IMAGE:-" + literal + "}",
+            "tailscale/tailscale:v1.104.4",
+            "tailscale/tailscale@sha256:abc",
+            "${NEST_GUARD_IMAGE}",
+        ):
+            with self.subTest(replacement), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "compose.dokploy.yaml"
+                path.write_text(text.replace(f"image: {literal}\n", f"image: {replacement}\n", 1))
+                problems = images.check([path])
+                self.assertTrue(
+                    any("image-guard: image must be a literal" in x for x in problems), problems
+                )
+
     def test_check_requires_the_guard_and_rejects_include(self):
         images = load("deploy_images", SCRIPT)
         text = (ROOT / "compose.dokploy.yaml").read_text()
@@ -471,6 +494,12 @@ class ImagePinningCheckTests(unittest.TestCase):
         self.assertEqual(check.status, "WARN")
 
 
+REVISION_IMAGES = {
+    "NEST_CONTROLLER_IMAGE": "ghcr.io/cerulean-works/nest-controller@" + DIGEST,
+    "NEST_GRPC_GATEWAY_IMAGE": "ghcr.io/cerulean-works/nest-grpc-gateway@sha256:" + "cd" * 32,
+}
+
+
 @requires_repository
 class ImageRevisionCheckTests(unittest.TestCase):
     """Review of #469 (P2): the deployed checkout and the Controller digest are one
@@ -505,16 +534,33 @@ class ImageRevisionCheckTests(unittest.TestCase):
         self.env_file = str(self.repo / ".env")
         self.image = "ghcr.io/cerulean-works/nest-controller@" + DIGEST
 
-    def check(self, revision, *, readable=True):
+    def fake(self, revisions, readable=True):
+        """A docker whose `image inspect` answers each image's revision label."""
+
         def run(argv):
             R = self.doctor.Result
             if argv[:3] == ["docker", "image", "inspect"] and readable:
-                labels = {"org.opencontainers.image.revision": revision}
+                labels = {}
+                if revisions.get(argv[-1]) is not None:
+                    labels["org.opencontainers.image.revision"] = revisions[argv[-1]]
                 return R(0, json.dumps(labels))
             return R(1, "", "Error: No such image")
 
-        values = {"NEST_CONTROLLER_IMAGE": self.image}
-        return self.doctor.image_revision_check(values, self.doctor.Docker(run=run), self.env_file)
+        return self.doctor.Docker(run=run)
+
+    def check(self, revision, *, readable=True, gateway=None, profiles=(), allow=False, env=True):
+        values = dict(REVISION_IMAGES)
+        revisions = {
+            values["NEST_CONTROLLER_IMAGE"]: revision,
+            values["NEST_GRPC_GATEWAY_IMAGE"]: revision if gateway is None else gateway,
+        }
+        return self.doctor.image_revision_check(
+            values,
+            set(profiles),
+            self.fake(revisions, readable),
+            self.env_file if env else None,
+            allow,
+        )
 
     def test_same_commit_passes_and_another_tree_fails(self):
         self.assertEqual(self.check(self.first).status, "PASS")
@@ -528,14 +574,60 @@ class ImageRevisionCheckTests(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", "merge-like, same tree")
         self.assertEqual(self.check(self.first).status, "PASS")
 
-    def test_unknown_or_unreadable_is_a_warning(self):
-        self.assertEqual(self.check("a" * 40).status, "WARN")
-        self.assertEqual(self.check(self.first, readable=False).status, "WARN")
-        self.assertEqual(self.check("").status, "FAIL")
+    def test_every_enabled_image_is_checked(self):
+        """Review of #469 (P2): a correct Controller with another commit's gateway
+        is not the reviewed set."""
+        (self.repo / "compose.dokploy.yaml").write_text("services: {changed: {}}\n")
+        self.git("commit", "-qam", "two")
+        head = self.git("rev-parse", "HEAD")
+        mixed = self.check(head, gateway=self.first, profiles=("public-grpc",))
+        self.assertEqual(mixed.status, "FAIL", mixed.detail)
+        self.assertIn("NEST_GRPC_GATEWAY_IMAGE", mixed.detail)
+        # The gateway's profile off: only the Controller is deployed.
+        self.assertEqual(self.check(head, gateway=self.first).status, "PASS")
+
+    def test_unknown_or_unreadable_evidence_fails_closed(self):
+        """Review of #469 (P2): no evidence is never a pass."""
+        cases = {
+            "a commit the checkout lacks": self.check("a" * 40),
+            "unreadable labels": self.check(self.first, readable=False),
+            "no revision label": self.check(None),
+            "no --env-file": self.check(self.first, env=False),
+        }
+        for name, check in cases.items():
+            with self.subTest(name):
+                self.assertEqual(check.status, "FAIL", check.detail)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        values = dict(REVISION_IMAGES)
         check = self.doctor.image_revision_check(
-            {"NEST_CONTROLLER_IMAGE": self.image}, self.doctor.Docker(run=None), None
+            values, set(), self.fake({}), str(Path(outside.name) / ".env")
         )
-        self.assertEqual(check.status, "SKIP")
+        self.assertEqual(check.status, "FAIL", "not a Git checkout")
+        unpinned = self.doctor.image_revision_check(
+            {"NEST_CONTROLLER_IMAGE": "nest-controller:main"}, set(), self.fake({}), self.env_file
+        )
+        self.assertEqual(unpinned.status, "FAIL")
+        # The development escape is explicit.
+        self.assertEqual(self.check(self.first, readable=False, allow=True).status, "WARN")
+
+    def test_the_images_must_be_the_recorded_set(self):
+        record = self.repo / "nest-images-main.env"
+        record.write_text("\n".join(f"{k}={v}" for k, v in REVISION_IMAGES.items()) + "\n")
+        bundle = self.doctor.image_bundle_check
+        values = dict(REVISION_IMAGES)
+        self.assertEqual(bundle(values, {"public-grpc"}, str(record)).status, "PASS")
+        other = {**values, "NEST_GRPC_GATEWAY_IMAGE": "ghcr.io/x/nest-grpc-gateway@" + DIGEST}
+        check = bundle(other, {"public-grpc"}, str(record))
+        self.assertEqual(check.status, "FAIL", check.detail)
+        self.assertIn("NEST_GRPC_GATEWAY_IMAGE is not the recorded digest", check.detail)
+        # Only the enabled profiles' images count.
+        self.assertEqual(bundle(other, set(), str(record)).status, "PASS")
+        record.write_text(f"NEST_CONTROLLER_IMAGE={values['NEST_CONTROLLER_IMAGE']}\n")
+        self.assertIn("not in the record", bundle(values, {"public-grpc"}, str(record)).detail)
+        self.assertEqual(bundle(values, set(), None).status, "FAIL")
+        self.assertEqual(bundle(values, set(), str(self.repo / "missing.env")).status, "FAIL")
+        self.assertEqual(bundle(values, set(), None, True).status, "WARN")
 
 
 if __name__ == "__main__":

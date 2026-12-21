@@ -91,13 +91,15 @@ REVISION_LABEL = "org.opencontainers.image.revision"
 CHANNEL_LABEL = "works.cerulean.nest.channel"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 DIGEST_REFERENCE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
-# The upstream images the deploy file runs unchanged (and the guard's image): their
-# defaults are pinned by digest in the file, and a value set for them must be one.
+# The upstream images the deploy file runs unchanged: their defaults are pinned by
+# digest in the file, and a value set for them must be one.
 UPSTREAM_IMAGES = {
     "postgres": "NEST_POSTGRES_IMAGE",
     "tailscale": "NEST_TAILSCALE_IMAGE",
-    "image-guard": "NEST_TAILSCALE_IMAGE",
 }
+# The guard's own image is a literal digest reference: no variable, so nothing it
+# checks can choose what runs the check (review of #469).
+LITERAL_DIGEST_REFERENCE = re.compile(r"[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}")
 GUARD = "image-guard"
 # Top-level keys a deploy file may use; `include` (or anything else) could load
 # services that build, so it is refused (review of #469).
@@ -159,6 +161,11 @@ def check(files: list[Path]) -> list[str]:
                     problems.append(
                         f"{where} must depend on {GUARD} (service_completed_successfully)"
                     )
+            if name == GUARD and not LITERAL_DIGEST_REFERENCE.fullmatch(image):
+                problems.append(
+                    f"{where}: image must be a literal <image>@sha256:<digest>, with no "
+                    f"variable; got {image!r}"
+                )
             upstream = UPSTREAM_IMAGES.get(name)
             if upstream:
                 match = re.fullmatch(r"\$\{" + upstream + r":-([^}]+)\}", image)
@@ -179,11 +186,10 @@ def check(files: list[Path]) -> list[str]:
         for variable in sorted({v for v, *_ in IMAGES.values()} | set(UPSTREAM_IMAGES.values())):
             if f"check {variable} " not in script or variable not in environment:
                 problems.append(f"{path.name}: {GUARD} does not check {variable}")
-    built = {
-        name: service
-        for name, service in (load_yaml(ROOT / BUILD_OVERRIDE).get("services") or {}).items()
-        if name != GUARD
-    }
+    override = load_yaml(ROOT / BUILD_OVERRIDE).get("services") or {}
+    if set(override.get(GUARD) or {}) - {"environment"}:
+        problems.append(f"{BUILD_OVERRIDE}: {GUARD} may only set its environment")
+    built = {name: service for name, service in override.items() if name != GUARD}
     if set(built) != set(service_image):
         problems.append(
             f"{BUILD_OVERRIDE} builds {sorted(built)}, but the published services are "

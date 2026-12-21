@@ -45,8 +45,12 @@ A failed migration stops the deployment before the Controller starts.
    `NEST_*_IMAGE` lines of [Deploy prebuilt, digest-pinned images](deploy-images).
    Dokploy writes them to the `.env` file next to the Compose file, and Compose
    passes only the variables each service lists. Unlisted variables reach no
-   container. Saving the Environment tab redeploys the application, even with
-   auto-deploy off, so on an existing application a save is a rollout.
+   container. Treat every save as a rollout: depending on the Dokploy version a
+   save may start a deploy, and in any case the next deploy uses what is saved.
+   Run the mandatory preflight on the lines before saving
+   ([Preflight before every save](deploy-images#preflight-before-every-save)),
+   set the [recommended deploy command](deploy-images#recommended-dokploy-deploy-command),
+   and never enable "fresh volumes" (`down --volumes` deletes the database).
 4. Before the first deploy of this file, and whenever you change
    `NEST_GRPC_ORIGIN_SUBNET`, run the read-only preflight on the Dokploy host. The
    Controller always joins the internal `grpc-origin` network. Its default subnet
@@ -54,7 +58,8 @@ A failed migration stops the deployment before the Controller starts.
    deploy fails at network creation:
 
    ```bash
-   python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file .env
+   python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file .env \
+     --images nest-images-<channel>.env
    ```
 
    On a failure, set `NEST_GRPC_ORIGIN_SUBNET` and `NEST_GRPC_GATEWAY_ADDRESS` as
@@ -172,10 +177,11 @@ to `.env` next to `compose.dokploy.yaml`, and Compose substitutes each
 start. To change one, for example to approve a new Project in
 `NEST_PROVIDER_ALLOWED_PROJECTS`:
 
-1. Edit the value in **Environment** and save. **Saving redeploys the
-   application**, even with auto-deploy off: Dokploy runs the deploy as if you had
-   pressed **Deploy**. Treat every save as a rollout, with the approvals a deploy
-   needs, and put several changes into one save. The deploy pulls the pinned
+1. Edit the value in **Environment**, run the mandatory preflight on it, and
+   save. **Treat every save as a rollout**: depending on the Dokploy version and
+   setup a save may start a deploy by itself, and otherwise the next deploy uses
+   it. Give it the approvals a deploy needs, and put several changes into one
+   save. The deploy pulls the pinned
    images (nothing is built) and recreates the containers whose configuration
    changed; the named volumes, including `tailscale-state` and `postgres-data`,
    are kept.
@@ -297,7 +303,8 @@ tailscale serve status --json
 ```bash
 # host: the migration finished, nothing is stuck, the network settings are consistent
 python3 scripts/nest-deploy-doctor.py migrate-status --project <appName>
-python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file .env
+python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file .env \
+  --images nest-images-<channel>.env
 # host, with public-grpc (required after every deploy): edge_proxy_runtime must pass
 python3 scripts/nest-deploy-doctor.py gateway-runtime --project <appName>
 # host, with local-db: the internal CA's modes, certificate lifetime and names

@@ -159,6 +159,7 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 DEFAULT_ORIGIN_SUBNET = "172.31.250.0/28"
 DEFAULT_GATEWAY_ADDRESS = "172.31.250.2"
@@ -2011,65 +2012,134 @@ def image_labels(docker: Docker, reference: str) -> dict[str, str] | None:
     return (image.get("config") or {}).get("Labels") or {}
 
 
-def image_revision_check(values: dict[str, str], docker: Docker, env_file: str | None) -> Check:
-    """The Controller image is the checkout's revision (#467 review). Dokploy runs
-    the checkout's compose.dokploy.yaml with the image digests saved in the
-    Environment tab; a deploy of a new commit before its digests are pasted (or the
-    reverse) pairs a service definition with another commit's image. Compares the
-    image's revision label with the checkout next to `--env-file`: the same commit,
-    or the same tree (Release deploys a `release` merge of the candidate)."""
-    image = values.get("NEST_CONTROLLER_IMAGE", "").strip()
-    if not DIGEST_REFERENCE.fullmatch(image) or image.startswith(UNSET_IMAGE_REGISTRY + "/"):
-        return Check("image_revision", "SKIP", "NEST_CONTROLLER_IMAGE is not pinned by digest")
+def enabled_deploy_images(values: dict[str, str], profiles: set[str]) -> list[tuple[str, str]]:
+    """(variable, value) of every prebuilt Nest image an enabled profile runs."""
+    return [
+        (name, values.get(name, "").strip())
+        for name, profile in DEPLOY_IMAGES
+        if profile is None or profile in profiles
+    ]
+
+
+def image_revision_check(
+    values: dict[str, str],
+    profiles: set[str],
+    docker: Docker,
+    env_file: str | None,
+    allow_unverified: bool = False,
+) -> Check:
+    """Every prebuilt image is the checkout's revision (#467 review). Dokploy runs
+    the checkout's compose.dokploy.yaml with the image digests saved in its
+    Environment; a deploy of a new commit before its digests are saved (or the
+    reverse) pairs a service definition with another commit's image. Compares each
+    enabled image's revision label with the checkout next to `--env-file`: the same
+    commit, or the same tree (Release deploys a `release` merge of the candidate).
+    Fails closed: evidence that cannot be read (no checkout, no labels, a commit
+    the checkout lacks) is a FAIL, unless `--allow-unpinned-images` (development
+    only) makes it a WARN."""
+    bad = "WARN" if allow_unverified else "FAIL"
     if not env_file:
-        return Check("image_revision", "SKIP", "no --env-file, so no checkout to compare with")
+        return Check(
+            "image_revision", bad, "no --env-file, so no checkout to compare the images with"
+        )
     checkout = os.path.dirname(os.path.abspath(env_file))
     head = git_output(checkout, "rev-parse", "HEAD")
     if head is None:
         return Check(
             "image_revision",
-            "WARN",
-            "the directory of --env-file is not a Git checkout; not compared",
+            bad,
+            "the directory of --env-file is not a Git checkout; the images are not verified",
         )
-    found = image_labels(docker, image)
-    if found is None:
+    tree = git_output(checkout, "rev-parse", "HEAD^{tree}")
+    problems = []
+    for name, image in enabled_deploy_images(values, profiles):
+        if not DIGEST_REFERENCE.fullmatch(image) or image.startswith(UNSET_IMAGE_REGISTRY + "/"):
+            problems.append(f"{name} is not pinned by digest")
+            continue
+        found = image_labels(docker, image)
+        if found is None:
+            problems.append(
+                f"{name}: could not read its labels (not on this host, and the registry was "
+                "not readable)"
+            )
+            continue
+        built = found.get(REVISION_LABEL, "")
+        if built == head:
+            continue
+        if not re.fullmatch(r"[0-9a-f]{40}", built):
+            problems.append(f"{name} has no revision label ({REVISION_LABEL})")
+            continue
+        built_tree = git_output(checkout, "rev-parse", f"{built}^{{tree}}")
+        if built_tree is None:
+            problems.append(
+                f"{name} was built from {built[:12]}, which this checkout ({head[:12]}) "
+                "does not have"
+            )
+        elif built_tree != tree:
+            problems.append(
+                f"{name} was built from {built[:12]}, but the checkout is {head[:12]} with "
+                "another tree"
+            )
+    if problems:
         return Check(
             "image_revision",
-            "WARN",
-            "could not read the image's labels (not on this host, and the registry was not "
-            "readable); compare with `scripts/deploy-images.py resolve` before deploying",
-        )
-    built = found.get(REVISION_LABEL, "")
-    if built == head:
-        return Check(
-            "image_revision", "PASS", f"the Controller image is the checkout's commit {head[:12]}"
-        )
-    if not re.fullmatch(r"[0-9a-f]{40}", built):
-        return Check(
-            "image_revision",
-            "FAIL",
-            f"the Controller image has no revision label ({REVISION_LABEL})",
-        )
-    tree = git_output(checkout, "rev-parse", f"{built}^{{tree}}")
-    if tree is None:
-        return Check(
-            "image_revision",
-            "WARN",
-            f"the Controller image was built from {built[:12]}, which this checkout "
-            f"({head[:12]}) does not have; check that they are one revision",
-        )
-    if tree == git_output(checkout, "rev-parse", "HEAD^{tree}"):
-        return Check(
-            "image_revision",
-            "PASS",
-            f"the Controller image's commit {built[:12]} has the checkout's tree ({head[:12]})",
+            bad,
+            "; ".join(problems)
+            + ". Deploy the digests CI recorded for the checkout's commit, verified with "
+            "`scripts/deploy-images.py resolve --verify --expect` (docs/source/deploy-images.md)",
         )
     return Check(
         "image_revision",
-        "FAIL",
-        f"the Controller image was built from {built[:12]}, but the checkout is {head[:12]} "
-        "with another tree: deploy the digests CI recorded for the checkout's commit "
-        "(docs/source/deploy-images.md)",
+        "PASS",
+        f"every prebuilt image is the checkout's revision ({head[:12]}, same commit or tree)",
+    )
+
+
+def image_bundle_check(
+    values: dict[str, str],
+    profiles: set[str],
+    images_file: str | None,
+    allow_unverified: bool = False,
+) -> Check:
+    """The deployment's images are exactly the approved, recorded set (#467 review):
+    each enabled `NEST_*_IMAGE` equals its line in `--images`, the
+    `nest-images-<channel>.env` that CI recorded for the commit (the release's for a
+    Release) and `scripts/deploy-images.py resolve --verify --expect` checked
+    against the registry. A correct Controller with another commit's or channel's
+    gateway is then refused. No record is a FAIL, unless `--allow-unpinned-images`."""
+    bad = "WARN" if allow_unverified else "FAIL"
+    if not images_file:
+        return Check(
+            "image_bundle",
+            bad,
+            "no --images record: pass the nest-images-<channel>.env CI recorded for this "
+            "commit (docs/source/deploy-images.md)",
+        )
+    try:
+        text = Path(images_file).read_text()
+    except OSError as error:
+        return Check("image_bundle", bad, f"cannot read --images {images_file}: {error.strerror}")
+    record = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, _, value = line.partition("=")
+            record[key.strip()] = value.strip()
+    problems = []
+    for name, image in enabled_deploy_images(values, profiles):
+        expected = record.get(name)
+        if expected is None:
+            problems.append(f"{name} is not in the record")
+        elif image != expected:
+            problems.append(f"{name} is not the recorded digest")
+    if problems:
+        return Check(
+            "image_bundle",
+            bad,
+            "; ".join(problems) + f" ({images_file}). Deploy the recorded lines unchanged",
+        )
+    return Check(
+        "image_bundle", "PASS", f"every prebuilt image is the recorded one ({images_file})"
     )
 
 
@@ -2678,7 +2748,10 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
     checks.append(database_tls_check(values, profiles))
     checks.append(image_pinning_check(values, profiles, args.allow_unpinned_images))
-    checks.append(image_revision_check(values, docker, args.env_file))
+    checks.append(
+        image_revision_check(values, profiles, docker, args.env_file, args.allow_unpinned_images)
+    )
+    checks.append(image_bundle_check(values, profiles, args.images, args.allow_unpinned_images))
     stale = stale_internal_ca_check(values, profiles, args.project, docker)
     if stale is not None:
         checks.append(stale)
@@ -3896,7 +3969,14 @@ def parser() -> argparse.ArgumentParser:
     check.add_argument(
         "--allow-unpinned-images",
         action="store_true",
-        help="report an image not pinned by digest as WARN, not FAIL (development builds only)",
+        help="report unpinned or unverified images (image_pinning, image_revision, "
+        "image_bundle) as WARN, not FAIL (development builds only)",
+    )
+    check.add_argument(
+        "--images",
+        metavar="FILE",
+        help="the nest-images-<channel>.env CI recorded for the deployed commit; every "
+        "enabled NEST_*_IMAGE must equal it",
     )
     check.add_argument(
         "--retire-route",

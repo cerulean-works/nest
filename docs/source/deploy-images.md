@@ -35,14 +35,25 @@ variables for the profiles you enable.
 
 **The image guard.** `compose.dokploy.yaml` starts a one-shot `image-guard`
 service first, and every other service waits for it to exit successfully
-(`depends_on: condition: service_completed_successfully`). It runs on the pinned
-Tailscale image with no network, no capabilities and a read-only filesystem, and
-refuses the deploy before any other container starts if an image is not an
+(`depends_on: condition: service_completed_successfully`). Its own image is a
+literal digest in `compose.dokploy.yaml` that no setting can change, so the image
+under check never runs the check. It has no network, no capabilities and a
+read-only filesystem, and refuses the deploy before any other container starts
+if an image is not an
 `image@sha256:<64 hex>` reference: `NEST_CONTROLLER_IMAGE` and
 `NEST_TAILSCALE_IMAGE` always, the others when their profile is in
 `COMPOSE_PROFILES` (an image set for a disabled profile must still be a digest).
 Its log says which variable is wrong. Only `compose.build.yaml` switches it to
 development mode.
+
+**The guard keeps unreviewed images from running; it does not keep the running
+revision up.** Compose replaces every container whose configuration changed in
+its create phase, and only then, in its start phase, waits for `image-guard`. So
+a refused value that pulls (a tag, for example) leaves the replaced services
+stopped until a corrected deploy: it fails closed, with an outage. An unset
+image fails at its pull, before any container is touched. What keeps the running
+revision up is the [mandatory dry run](#preflight-before-every-save) before every
+save, and the [guard-first deploy command](#recommended-dokploy-deploy-command).
 
 ## How CI publishes them
 
@@ -87,10 +98,9 @@ the two together by procedure:
 - **One save per rollout.** After the commit's `Deploy images` run succeeds,
   point the application at that commit and paste that run's `main` lines in a
   single Environment save.
-- **Preflight first.** Before saving, run the doctor's `preflight` against that
-  checkout and the new lines. `image_revision` fails when the Controller image
-  was built from another tree than the checkout next to `--env-file`, so a
-  mismatch is caught before the deploy, and before `migrate` runs.
+- **Preflight first.** The [mandatory dry run](#preflight-before-every-save)
+  must pass on that checkout, the new lines and the commit's recorded set before
+  you save.
 
 **Release** deploys the digests approved at promotion: the `release` lines of the
 approved candidate commit, which the release tag then promotes unchanged as
@@ -100,12 +110,15 @@ Resolve and verify them from a workstation with registry read access, not on the
 deployment host:
 
 ```bash
-# Main: the merged main commit
-python3 scripts/deploy-images.py resolve main <commit> --verify
+# Main: the merged main commit, against its run's deploy-images artifact
+python3 scripts/deploy-images.py resolve main <commit> --verify --expect nest-images-main.env
 # Release: the approved candidate commit, or its tag once published
-python3 scripts/deploy-images.py resolve release <commit> --verify
-python3 scripts/deploy-images.py resolve release v<version> --verify
+python3 scripts/deploy-images.py resolve release <commit> --verify --expect nest-images-release.env
+python3 scripts/deploy-images.py resolve release v<version> --verify --expect nest-images-release.env
 ```
+
+`--verify --expect` is mandatory in a Main or Release rollout; the command
+without them is for inspection only.
 
 It reads each tag's digest from the registry with `skopeo` (required), and
 refuses (`…: refused`, exit 1) an image whose `org.opencontainers.image.revision`
@@ -131,21 +144,76 @@ deploy time, and the deployment doctor's `preflight` fails (`image_pinning`)
 before it for every image of an enabled profile that is unset or not pinned by
 digest (a warning with `--allow-unpinned-images`, for development stacks only).
 
-**Saving Dokploy's Environment tab redeploys the application**, even with
-auto-deploy off. Pasting new lines and saving *is* the rollout: record the
-previous lines first (they are the rollback), and save only when you would press
-Deploy. Each save then only pulls the pinned images and recreates the containers
-whose configuration changed; nothing is built.
+**Treat every save of Dokploy's Environment tab as a rollout.** Whether a save
+starts a deploy by itself depends on the Dokploy version and setup (in Dokploy
+v0.31.13's source it only stores the variables, which the next deploy uses), so
+never leave a partial or unverified set saved: record the previous lines first
+(they are the rollback), save the full verified set only when you would press
+Deploy, and deploy. A deploy only pulls the pinned images and recreates the
+containers whose configuration changed; nothing is built.
+
+### Preflight before every save
+
+The doctor's `preflight` is a mandatory dry run before every save or deploy of a
+Main or Release application. Run it on the host, from the checkout the deploy
+will use, with the new lines in `--env-file` and the record those lines came
+from:
+
+```bash
+python3 scripts/nest-deploy-doctor.py preflight --project <appName> \
+  --env-file .env --images nest-images-<channel>.env
+```
+
+It must exit 0. The image checks fail closed:
+
+- `image_pinning`: every image of an enabled profile, and any `postgres` or
+  `tailscale` override, is an `image@sha256` reference. Third-party images get
+  only this check.
+- `image_revision`: every Nest image of an enabled profile (the Controller, which
+  `migrate` runs too, `postgres-tls`, the gateway and its publisher, the ACME
+  client) has an `org.opencontainers.image.revision` label that is the checkout's
+  commit, or a commit with the same tree (Release's merge of the candidate).
+  Missing evidence fails: no `--env-file`, a directory that is not a Git
+  checkout, labels that cannot be read, no label, or a commit the checkout lacks.
+- `image_bundle`: every enabled `NEST_*_IMAGE` equals its line in `--images`, the
+  record that `resolve --verify --expect` checked. No record fails.
+
+`--allow-unpinned-images` turns these three into warnings, for development stacks
+only; never use it for Main or Release. Preflight cannot see a save Dokploy has
+not made yet, so run it on exactly the lines you are about to save.
+
+### Recommended Dokploy deploy command
+
+Dokploy's default compose command is a single `up`. Set the application's custom
+compose command (Advanced, **Command**) so that the guard runs alone first and a
+refusal stops nothing:
+
+```text
+compose -p <appName> -f compose.dokploy.yaml --env-file .env run --rm --no-deps image-guard && docker compose -p <appName> -f compose.dokploy.yaml --env-file .env up -d --remove-orphans
+```
+
+Dokploy prefixes `docker` and allows only `&&`-chained `docker compose` commands.
+`<appName>` is the application's Dokploy app name, the Compose project. The first
+command only starts the guard; if it refuses, `&&` skips the `up` and every
+running container stays as it was (`tests/smoke_deploy_images.sh` checks this
+command shape). Dokploy runs the first command with a cleared environment and the
+second with its own, so keep `NEST_*` variables out of the Dokploy server's
+environment. Applying the command is an operator action; check the deploy log
+for the guard's line before the `up`.
+
+**Never enable "fresh volumes"** on these applications: Dokploy then runs
+`docker compose down --volumes` before the deploy, which deletes the database,
+the Tailscale state and the certificates.
 
 **Roll back the checkout and the digests together.** A rollback points the
 application back at the previous compose revision *and* pastes the previous
 lines in the same save; the images and the deploy file of one commit belong
-together, and `preflight` (`image_revision`) must pass for the pair before you
-save. The schema a newer Controller migrated stays migrated: check the schema
+together, and [preflight](#preflight-before-every-save) must pass for the pair,
+with the previous commit's record, before you save. The schema a newer Controller migrated stays migrated: check the schema
 compatibility first, and a rollback across a migration needs the backup and
 restore steps in [Releasing](releasing) and [Database](database).
 
-**After every deploy (required):** run `preflight` and, with the `public-grpc`
+**After every deploy (required):** run `preflight` again (with `--images`) and, with the `public-grpc`
 profile, `gateway-runtime`, which must pass `edge_proxy_runtime` (the peer Envoy
 admits is Traefik's current address; see
 [Follow the edge proxy](public-grpc-gateway#follow-the-edge-proxy)). Main and
@@ -200,8 +268,10 @@ from the checkout; they are not deploy files for a shared production host.
   pull policy, an `extends:` or an `include:` (or any unknown top-level key); each
   published service reads its image from its variable with the fail-closed
   default; `postgres` and `tailscale` default to digests; the `image-guard`
-  service exists, checks every image variable, and every service depends on it;
-  and `compose.build.yaml` builds exactly the published services.
+  service exists, runs on a literal digest with no variable, checks every image
+  variable, and every service depends on it; and `compose.build.yaml` builds
+  exactly the published services and changes nothing of the guard but its
+  environment.
 - `scripts/deploy-images.py check-rendered --require-digests` (in the workflow):
   `docker compose config` of every profile, with sample digests, builds nothing
   and names only digest references.
@@ -210,8 +280,11 @@ from the checkout; they are not deploy files for a shared production host.
   other content after the deploy does not change what a redeploy runs; an unset or
   empty variable fails at the pull and runs nothing, even with a stale `:local`
   image on the host; the development override still builds and starts the
-  services; and the image guard refuses a tag before anything starts and passes
-  digests.
+  services; the image guard refuses a tag before anything starts and passes
+  digests; a doctored `NEST_TAILSCALE_IMAGE` tag whose shell passes anything does
+  not run the check; and a refused redeploy over a running stack keeps the running
+  container with the guard-first command, while a plain `up` runs nothing
+  unpinned.
 
 Not checked here: a live deploy on Dokploy. Before switching an existing
 deployment, confirm on its host that the deploy log shows pulls and no build, that

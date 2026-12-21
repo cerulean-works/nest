@@ -28,15 +28,20 @@
   which every service waits for, refuses any image that is not a digest before
   anything starts; the upstream `postgres` and `tailscale` defaults are pinned by
   digest too. Development builds use `compose.build.yaml`. The deployment doctor
-  fails `image_pinning` on an unpinned image (`--allow-unpinned-images` for
-  development) and the new `image_revision` when the Controller image is not the
-  checkout's revision. `scripts/deploy-images.py resolve` refuses an image whose
+  fails `image_pinning` on an unpinned image, the new `image_revision` unless
+  every Nest image provably is the checkout's revision (missing evidence fails),
+  and the new `image_bundle` unless the images equal the recorded set
+  (`--images`); `--allow-unpinned-images` is the explicit development escape.
+  Preflight is the mandatory dry run before every save: the guard, which runs on
+  its own literal digest, keeps unreviewed images from running, but a refused
+  value can stop replaced services, so the docs recommend a guard-first Dokploy
+  deploy command and warn never to enable "fresh volumes". `scripts/deploy-images.py resolve` refuses an image whose
   revision or channel label does not match, binds `--verify` to the commit, and
   compares with a recorded run with `--expect`; only `vX.Y.Z[aN|bN|rcN]` tags are
   promoted. Turn Main's auto-deploy off and roll out a commit with one
   Environment save of its lines; roll back the checkout and the digests together.
   `Deploy images` joins the Release workflow's required and tag workflows. Docs:
-  an Environment save redeploys; the Main and Release examples follow the edge
+  treat every Environment save as a rollout; the Main and Release examples follow the edge
   proxy by name (signed off on #469), with the pin kept as the rollback and
   `edge_proxy_runtime` a required post-deploy check; restarting existing
   containers in order after a host-wide Docker restart.
