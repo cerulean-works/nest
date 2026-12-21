@@ -925,6 +925,19 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(code, 1, checks)
         self.assertTrue(checks["image_revision"].startswith("FAIL"), checks["image_revision"])
         self.assertTrue(checks["image_bundle"].startswith("FAIL"), checks["image_bundle"])
+        self.assertIn("NEST_DEPLOY_CHANNEL", checks["image_revision"])
+        # A Release deployment checked as Main exits non-zero too.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = doctor.main(
+                ["preflight", "--project", "nest", "--channel", "main"],
+                docker=doctor.Docker(
+                    run=FakeDocker(networks=self.gateway_networks(), traefik=self.traefik())
+                ),
+                environ={**environ, "NEST_DEPLOY_CHANNEL": "release"},
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("--channel main disagrees with the deployment's", out.getvalue())
         code, checks = self.preflight(
             self.gateway_env(), networks=self.gateway_networks(), traefik=self.traefik()
         )

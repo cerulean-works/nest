@@ -475,28 +475,52 @@ class ImagePinningCheckTests(unittest.TestCase):
     def setUpClass(cls):
         cls.doctor = load("nest_deploy_doctor_images", DOCTOR)
 
-    def test_digests_pass_and_anything_else_fails_for_enabled_profiles_only(self):
-        pinned = "ghcr.io/cerulean-works/nest-controller@" + DIGEST
-        check = self.doctor.image_pinning_check({"NEST_CONTROLLER_IMAGE": pinned}, set())
-        self.assertEqual(check.status, "PASS", check.detail)
-        values = {"NEST_CONTROLLER_IMAGE": pinned, "NEST_GRPC_GATEWAY_IMAGE": "x/gw:main-" + COMMIT}
-        check = self.doctor.image_pinning_check(values, {"public-grpc", "local-db"})
+    def test_every_referenced_image_is_checked_whatever_the_profiles(self):
+        """Review of #469 (P2): no profile selector can hide an image."""
+        pinned = {
+            name: f"ghcr.io/cerulean-works/x{i}@" + DIGEST
+            for i, (name, _) in enumerate(self.doctor.DEPLOY_IMAGES)
+        }
+        self.assertEqual(self.doctor.image_pinning_check(pinned).status, "PASS")
+        values = {**pinned, "NEST_GRPC_GATEWAY_IMAGE": "x/gw:main-" + COMMIT}
+        del values["NEST_POSTGRES_TLS_IMAGE"]
+        for profiles in ("", "*", "local-db", "unknown-profile"):
+            with self.subTest(profiles=profiles):
+                check = self.doctor.image_pinning_check({**values, "COMPOSE_PROFILES": profiles})
+                self.assertEqual(check.status, "FAIL")
+                self.assertIn("NEST_GRPC_GATEWAY_IMAGE=x/gw:main-", check.detail)
+                self.assertIn("NEST_POSTGRES_TLS_IMAGE (unset", check.detail)
+        check = self.doctor.image_pinning_check({**pinned, "NEST_POSTGRES_IMAGE": "postgres:17"})
         self.assertEqual(check.status, "FAIL")
-        self.assertIn("NEST_GRPC_GATEWAY_IMAGE=x/gw:main-", check.detail)
-        self.assertIn("NEST_POSTGRES_TLS_IMAGE (unset", check.detail)
-        self.assertNotIn("NEST_GRPC_CERTIFICATES_IMAGE", check.detail)
-        self.assertEqual(self.doctor.image_pinning_check({}, set()).status, "FAIL")
+        self.assertEqual(self.doctor.image_pinning_check({}).status, "FAIL")
         # The deploy file's own fail-closed default counts as unset.
-        default = {"NEST_CONTROLLER_IMAGE": self.doctor.DEFAULT_CONTROLLER_IMAGE}
-        self.assertIn("unset", self.doctor.image_pinning_check(default, set()).detail)
+        default = {**pinned, "NEST_CONTROLLER_IMAGE": self.doctor.DEFAULT_CONTROLLER_IMAGE}
+        self.assertIn("unset", self.doctor.image_pinning_check(default).detail)
         # A development host that builds tags may downgrade it.
-        check = self.doctor.image_pinning_check(values, {"public-grpc"}, allow_unpinned=True)
+        check = self.doctor.image_pinning_check(values, allow_unpinned=True)
         self.assertEqual(check.status, "WARN")
+
+    def test_the_doctor_knows_every_image_the_deploy_file_references(self):
+        """The doctor's image lists are every `${NEST_*_IMAGE:-...}` the deploy file
+        uses, in any profile, so a new image cannot go unchecked."""
+        import yaml
+
+        services = yaml.safe_load((ROOT / "compose.dokploy.yaml").read_text())["services"]
+        referenced = set()
+        for service in services.values():
+            referenced |= set(re.findall(r"\$\{(NEST_\w+_IMAGE):-", str(service.get("image", ""))))
+        known = {name for name, _ in self.doctor.DEPLOY_IMAGES} | {
+            name for name, _ in self.doctor.UPSTREAM_IMAGES
+        }
+        self.assertEqual(referenced, known)
 
 
 REVISION_IMAGES = {
     "NEST_CONTROLLER_IMAGE": "ghcr.io/cerulean-works/nest-controller@" + DIGEST,
+    "NEST_POSTGRES_TLS_IMAGE": "ghcr.io/cerulean-works/nest-postgres-tls@sha256:" + "ce" * 32,
     "NEST_GRPC_GATEWAY_IMAGE": "ghcr.io/cerulean-works/nest-grpc-gateway@sha256:" + "cd" * 32,
+    "NEST_GRPC_CERTIFICATES_IMAGE": "ghcr.io/cerulean-works/nest-grpc-certificates@sha256:"
+    + "cf" * 32,
 }
 
 
@@ -538,10 +562,8 @@ class ImageRevisionCheckTests(unittest.TestCase):
         """A docker whose `image inspect` answers each image's revision and channel
         labels (by default the Controller built for release, the others for both)."""
         if channels is None:
-            channels = {
-                REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]: "release",
-                REVISION_IMAGES["NEST_GRPC_GATEWAY_IMAGE"]: "main release",
-            }
+            channels = {image: "main release" for image in REVISION_IMAGES.values()}
+            channels[REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]] = "release"
 
         def run(argv):
             R = self.doctor.Result
@@ -562,20 +584,20 @@ class ImageRevisionCheckTests(unittest.TestCase):
         *,
         readable=True,
         gateway=None,
-        profiles=(),
         allow=False,
         env=True,
-        channel="release",
+        channel=None,
+        declared="release",
         channels=None,
     ):
         values = dict(REVISION_IMAGES)
-        revisions = {
-            values["NEST_CONTROLLER_IMAGE"]: revision,
-            values["NEST_GRPC_GATEWAY_IMAGE"]: revision if gateway is None else gateway,
-        }
+        if declared is not None:
+            values["NEST_DEPLOY_CHANNEL"] = declared
+        revisions = {image: revision for image in REVISION_IMAGES.values()}
+        if gateway is not None:
+            revisions[values["NEST_GRPC_GATEWAY_IMAGE"]] = gateway
         return self.doctor.image_revision_check(
             values,
-            set(profiles),
             self.fake(revisions, readable, channels),
             self.env_file if env else None,
             allow,
@@ -587,36 +609,58 @@ class ImageRevisionCheckTests(unittest.TestCase):
         every Nest image must name the deploying environment's channel."""
         controller = REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]
         gateway = REVISION_IMAGES["NEST_GRPC_GATEWAY_IMAGE"]
-        both = {controller: "release", gateway: "main release"}
+        others = {image: "main release" for image in REVISION_IMAGES.values()}
+        both = {**others, controller: "release"}
         self.assertEqual(self.check(self.first, channels=both).status, "PASS")
-        main_on_main = {controller: "main", gateway: "main release"}
+        main_on_main = {**others, controller: "main"}
         self.assertEqual(
-            self.check(self.first, channel="main", channels=main_on_main).status, "PASS"
+            self.check(self.first, declared="main", channels=main_on_main).status, "PASS"
         )
+        self.assertEqual(self.check(self.first, channel="release", channels=both).status, "PASS")
         cases = {
             "a main-channel Controller on Release": ("release", main_on_main, "Controller"),
             "a release-channel Controller on Main": ("main", both, "Controller"),
-            "a main-only gateway on Release": (
+            "a main-only gateway on Release": ("release", {**both, gateway: "main"}, "gateway"),
+            "a Controller with no channel": (
                 "release",
-                {controller: "release", gateway: "main"},
-                "gateway",
+                {k: v for k, v in both.items() if k != controller},
+                "no channel",
             ),
-            "a Controller with no channel": ("release", {gateway: "main release"}, "no channel"),
-            "a gateway with no channel": ("release", {controller: "release"}, "no channel"),
+            "a gateway with no channel": (
+                "release",
+                {k: v for k, v in both.items() if k != gateway},
+                "no channel",
+            ),
         }
-        for name, (channel, channels, _) in cases.items():
+        for name, (declared, channels, _) in cases.items():
             with self.subTest(name):
-                check = self.check(
-                    self.first, channel=channel, channels=channels, profiles=("public-grpc",)
-                )
+                check = self.check(self.first, declared=declared, channels=channels)
                 self.assertEqual(check.status, "FAIL", check.detail)
-        detail = self.check(self.first, channel="release", channels=main_on_main).detail
+        detail = self.check(self.first, declared="release", channels=main_on_main).detail
         self.assertIn("NEST_CONTROLLER_IMAGE was built for main, not for this release", detail)
-        # The deploying channel itself is required evidence.
-        for channel in (None, "", "staging"):
-            with self.subTest(channel=channel):
-                self.assertEqual(self.check(self.first, channel=channel).status, "FAIL")
-        self.assertEqual(self.check(self.first, channel=None, allow=True).status, "WARN")
+
+    def test_the_deployment_declares_its_channel(self):
+        """Review of #469 (P2): the channel comes from the deployment's own
+        environment, not only from the operator's flag."""
+        controller = REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]
+        main_images = {image: "main release" for image in REVISION_IMAGES.values()}
+        main_images[controller] = "main"
+        # An env without a channel, or with an unknown one, fails.
+        for declared in (None, "", "staging"):
+            with self.subTest(declared=declared):
+                check = self.check(self.first, declared=declared)
+                self.assertEqual(check.status, "FAIL", check.detail)
+                self.assertIn("NEST_DEPLOY_CHANNEL", check.detail)
+        # The env's channel and --channel disagree.
+        check = self.check(self.first, declared="release", channel="main", channels=main_images)
+        self.assertEqual(check.status, "FAIL", check.detail)
+        self.assertIn("disagrees", check.detail)
+        # A Release env checked as Main, with Main's images: still refused.
+        check = self.check(self.first, declared="release", channel="main", channels=main_images)
+        self.assertEqual(check.status, "FAIL")
+        check = self.check(self.first, declared="release", channels=main_images)
+        self.assertEqual(check.status, "FAIL", check.detail)
+        self.assertEqual(self.check(self.first, declared=None, allow=True).status, "WARN")
 
     def test_same_commit_passes_and_another_tree_fails(self):
         self.assertEqual(self.check(self.first).status, "PASS")
@@ -630,17 +674,25 @@ class ImageRevisionCheckTests(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", "merge-like, same tree")
         self.assertEqual(self.check(self.first).status, "PASS")
 
-    def test_every_enabled_image_is_checked(self):
-        """Review of #469 (P2): a correct Controller with another commit's gateway
-        is not the reviewed set."""
+    def test_every_referenced_image_is_checked_whatever_the_profiles(self):
+        """Review of #469 (P2, Commander guidance issuecomment-7902677849): a correct
+        Controller with another commit's gateway is not the reviewed set, and no
+        profile selector, `*` included, changes which images are checked."""
         (self.repo / "compose.dokploy.yaml").write_text("services: {changed: {}}\n")
         self.git("commit", "-qam", "two")
         head = self.git("rev-parse", "HEAD")
-        mixed = self.check(head, gateway=self.first, profiles=("public-grpc",))
-        self.assertEqual(mixed.status, "FAIL", mixed.detail)
-        self.assertIn("NEST_GRPC_GATEWAY_IMAGE", mixed.detail)
-        # The gateway's profile off: only the Controller is deployed.
-        self.assertEqual(self.check(head, gateway=self.first).status, "PASS")
+        for profiles in ("*", "", "public-grpc", "an-unknown-selector"):
+            with self.subTest(profiles=profiles):
+                values = {**REVISION_IMAGES, "NEST_DEPLOY_CHANNEL": "release"}
+                values["COMPOSE_PROFILES"] = profiles
+                revisions = {image: head for image in REVISION_IMAGES.values()}
+                revisions[values["NEST_GRPC_GATEWAY_IMAGE"]] = self.first
+                check = self.doctor.image_revision_check(
+                    values, self.fake(revisions), self.env_file
+                )
+                self.assertEqual(check.status, "FAIL", check.detail)
+                self.assertIn("NEST_GRPC_GATEWAY_IMAGE", check.detail)
+        self.assertEqual(self.check(head).status, "PASS")
 
     def test_unknown_or_unreadable_evidence_fails_closed(self):
         """Review of #469 (P2): no evidence is never a pass."""
@@ -657,12 +709,15 @@ class ImageRevisionCheckTests(unittest.TestCase):
         self.addCleanup(outside.cleanup)
         values = dict(REVISION_IMAGES)
         check = self.doctor.image_revision_check(
-            values, set(), self.fake({}), str(Path(outside.name) / ".env"), False, "release"
+            values, self.fake({}), str(Path(outside.name) / ".env"), False, "release"
         )
         self.assertEqual(check.status, "FAIL", "not a Git checkout")
         unpinned = self.doctor.image_revision_check(
-            {"NEST_CONTROLLER_IMAGE": "nest-controller:main"},
-            set(),
+            {
+                **REVISION_IMAGES,
+                "NEST_DEPLOY_CHANNEL": "release",
+                "NEST_CONTROLLER_IMAGE": "x:main",
+            },
             self.fake({}),
             self.env_file,
             False,
@@ -677,18 +732,19 @@ class ImageRevisionCheckTests(unittest.TestCase):
         record.write_text("\n".join(f"{k}={v}" for k, v in REVISION_IMAGES.items()) + "\n")
         bundle = self.doctor.image_bundle_check
         values = dict(REVISION_IMAGES)
-        self.assertEqual(bundle(values, {"public-grpc"}, str(record)).status, "PASS")
+        self.assertEqual(bundle(values, str(record)).status, "PASS")
         other = {**values, "NEST_GRPC_GATEWAY_IMAGE": "ghcr.io/x/nest-grpc-gateway@" + DIGEST}
-        check = bundle(other, {"public-grpc"}, str(record))
-        self.assertEqual(check.status, "FAIL", check.detail)
-        self.assertIn("NEST_GRPC_GATEWAY_IMAGE is not the recorded digest", check.detail)
-        # Only the enabled profiles' images count.
-        self.assertEqual(bundle(other, set(), str(record)).status, "PASS")
+        # Whatever the profiles, `*` included, every image counts.
+        for profiles in ("", "*", "local-db"):
+            with self.subTest(profiles=profiles):
+                check = bundle({**other, "COMPOSE_PROFILES": profiles}, str(record))
+                self.assertEqual(check.status, "FAIL", check.detail)
+                self.assertIn("NEST_GRPC_GATEWAY_IMAGE is not the recorded digest", check.detail)
         record.write_text(f"NEST_CONTROLLER_IMAGE={values['NEST_CONTROLLER_IMAGE']}\n")
-        self.assertIn("not in the record", bundle(values, {"public-grpc"}, str(record)).detail)
-        self.assertEqual(bundle(values, set(), None).status, "FAIL")
-        self.assertEqual(bundle(values, set(), str(self.repo / "missing.env")).status, "FAIL")
-        self.assertEqual(bundle(values, set(), None, True).status, "WARN")
+        self.assertIn("not in the record", bundle(values, str(record)).detail)
+        self.assertEqual(bundle(values, None).status, "FAIL")
+        self.assertEqual(bundle(values, str(self.repo / "missing.env")).status, "FAIL")
+        self.assertEqual(bundle(values, None, True).status, "WARN")
 
 
 if __name__ == "__main__":

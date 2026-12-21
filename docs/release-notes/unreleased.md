@@ -28,9 +28,11 @@
   which every service waits for, refuses any image that is not a digest before
   anything starts; the upstream `postgres` and `tailscale` defaults are pinned by
   digest too. Development builds use `compose.build.yaml`. The deployment doctor
-  fails `image_pinning` on an unpinned image, the new `image_revision` unless
+  checks every image the deploy file references whatever the profiles: it fails
+  `image_pinning` on an unpinned image, the new `image_revision` unless
   every Nest image provably is the checkout's revision and built for the
-  deploying `--channel` (missing evidence fails),
+  channel the deployment declares in the new `NEST_DEPLOY_CHANNEL` (missing
+  evidence fails),
   and the new `image_bundle` unless the images equal the recorded set
   (`--images`); `--allow-unpinned-images` is the explicit development escape.
   Preflight is the mandatory dry run before every save: the guard, which runs on

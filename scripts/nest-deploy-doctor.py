@@ -275,6 +275,8 @@ SETTINGS = (
     "NEST_GRPC_CERTIFICATES_IMAGE",
     "NEST_TAILSCALE_IMAGE",
     "NEST_POSTGRES_IMAGE",
+    # The channel this deployment runs (#467 review): main or release.
+    "NEST_DEPLOY_CHANNEL",
     "NEST_PUBLIC_PILOT",
     # HPC targets, compared with other deployments on this host and never printed.
     *HPC_SETTINGS,
@@ -1938,32 +1940,28 @@ def normalize_image(reference: str) -> str:
     return f"{registry}/{path}" + (f":{tag}" if tag else "") + (f"@{digest}" if at else "")
 
 
-def image_pinning_check(
-    values: dict[str, str], profiles: set[str], allow_unpinned: bool = False
-) -> Check:
+def image_pinning_check(values: dict[str, str], allow_unpinned: bool = False) -> Check:
     """Every prebuilt image the deployment runs is pinned by digest (#467). A tag,
     even a commit tag, can be moved in the registry, and a tag the host already has
     (such as a former local build) is run without a pull, so either would change what
     runs without any change to the deployment; a digest cannot. An unset variable
     fails at the pull (the deploy file's default names an `.invalid` registry), and
     is reported here first. FAIL, unless `--allow-unpinned-images` (a development
-    host that builds tags with compose.build.yaml) makes it a WARN."""
+    host that builds tags with compose.build.yaml) makes it a WARN.
+
+    Every image the deploy file references is checked, whatever profiles are
+    enabled (#469 review): Compose's own profile selection (`*`, unknown or future
+    selectors) is not reimplemented here, so a profile cannot hide an image."""
     loose = []
-    for name, profile in DEPLOY_IMAGES:
-        if profile is not None and profile not in profiles:
-            continue
+    for name, _profile in DEPLOY_IMAGES:
         value = values.get(name, "").strip()
         if not value or value.split("/", 1)[0] == UNSET_IMAGE_REGISTRY:
             loose.append(f"{name} (unset: the deploy fails at its pull)")
         elif not DIGEST_REFERENCE.fullmatch(value):
             loose.append(f"{name}={value}")
-    for name, profile in UPSTREAM_IMAGES:
+    for name, _profile in UPSTREAM_IMAGES:
         value = values.get(name, "").strip()
-        if (
-            (profile is None or profile in profiles)
-            and value
-            and not DIGEST_REFERENCE.fullmatch(value)
-        ):
+        if value and not DIGEST_REFERENCE.fullmatch(value):
             loose.append(f"{name}={value}")
     if loose:
         return Check(
@@ -2016,18 +2014,16 @@ def image_labels(docker: Docker, reference: str) -> dict[str, str] | None:
     return (image.get("config") or {}).get("Labels") or {}
 
 
-def enabled_deploy_images(values: dict[str, str], profiles: set[str]) -> list[tuple[str, str]]:
-    """(variable, value) of every prebuilt Nest image an enabled profile runs."""
-    return [
-        (name, values.get(name, "").strip())
-        for name, profile in DEPLOY_IMAGES
-        if profile is None or profile in profiles
-    ]
+def deploy_images(values: dict[str, str]) -> list[tuple[str, str]]:
+    """(variable, value) of every prebuilt Nest image the deploy file references,
+    whatever profiles are enabled (#469 review): a service a profile leaves off
+    must still name the reviewed image, so that no profile selector (`*`, an
+    unknown or future one) can deploy an unchecked image."""
+    return [(name, values.get(name, "").strip()) for name, _profile in DEPLOY_IMAGES]
 
 
 def image_revision_check(
     values: dict[str, str],
-    profiles: set[str],
     docker: Docker,
     env_file: str | None,
     allow_unverified: bool = False,
@@ -2036,22 +2032,31 @@ def image_revision_check(
     """Every prebuilt image is the checkout's revision (#467 review). Dokploy runs
     the checkout's compose.dokploy.yaml with the image digests saved in its
     Environment; a deploy of a new commit before its digests are saved (or the
-    reverse) pairs a service definition with another commit's image. Compares each
-    enabled image's revision label with the checkout next to `--env-file`: the same
+    reverse) pairs a service definition with another commit's image. Compares the
+    revision label of every image the deploy file references with the checkout next to `--env-file`: the same
     commit, or the same tree (Release deploys a `release` merge of the candidate).
-    Each image's channel label must also name the deploying environment's channel
-    (`--channel`): a main-channel Controller on Release, or the reverse, is refused.
-    Fails closed: evidence that cannot be read (no checkout, no labels, no channel
-    label, no `--channel`, a commit the checkout lacks) is a FAIL, unless
+    Each image's channel label must also name the channel the deployment declares
+    (`NEST_DEPLOY_CHANNEL`, which `--channel`, when given, must agree with): a
+    main-channel Controller on Release, or the reverse, is refused. Fails closed:
+    evidence that cannot be read (no checkout, no labels, no channel label, no
+    declared channel, a commit the checkout lacks) is a FAIL, unless
     `--allow-unpinned-images` (development only) makes it a WARN."""
     bad = "WARN" if allow_unverified else "FAIL"
-    if channel not in CHANNELS:
+    declared = values.get("NEST_DEPLOY_CHANNEL", "").strip()
+    if declared not in CHANNELS:
         return Check(
             "image_revision",
             bad,
-            "no --channel main|release: the deploying environment's channel is unknown, so the "
-            "images' channels are not verified",
+            "NEST_DEPLOY_CHANNEL is not main or release: the deployment does not declare its "
+            "channel, so the images' channels are not verified",
         )
+    if channel is not None and channel != declared:
+        return Check(
+            "image_revision",
+            bad,
+            f"--channel {channel} disagrees with the deployment's NEST_DEPLOY_CHANNEL={declared}",
+        )
+    channel = declared
     if not env_file:
         return Check(
             "image_revision", bad, "no --env-file, so no checkout to compare the images with"
@@ -2066,7 +2071,7 @@ def image_revision_check(
         )
     tree = git_output(checkout, "rev-parse", "HEAD^{tree}")
     problems = []
-    for name, image in enabled_deploy_images(values, profiles):
+    for name, image in deploy_images(values):
         if not DIGEST_REFERENCE.fullmatch(image) or image.startswith(UNSET_IMAGE_REGISTRY + "/"):
             problems.append(f"{name} is not pinned by digest")
             continue
@@ -2119,12 +2124,11 @@ def image_revision_check(
 
 def image_bundle_check(
     values: dict[str, str],
-    profiles: set[str],
     images_file: str | None,
     allow_unverified: bool = False,
 ) -> Check:
     """The deployment's images are exactly the approved, recorded set (#467 review):
-    each enabled `NEST_*_IMAGE` equals its line in `--images`, the
+    every `NEST_*_IMAGE` (whatever profiles are enabled) equals its line in `--images`, the
     `nest-images-<channel>.env` that CI recorded for the commit (the release's for a
     Release) and `scripts/deploy-images.py resolve --verify --expect` checked
     against the registry. A correct Controller with another commit's or channel's
@@ -2148,7 +2152,7 @@ def image_bundle_check(
             key, _, value = line.partition("=")
             record[key.strip()] = value.strip()
     problems = []
-    for name, image in enabled_deploy_images(values, profiles):
+    for name, image in deploy_images(values):
         expected = record.get(name)
         if expected is None:
             problems.append(f"{name} is not in the record")
@@ -2769,13 +2773,13 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
         )
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
     checks.append(database_tls_check(values, profiles))
-    checks.append(image_pinning_check(values, profiles, args.allow_unpinned_images))
+    checks.append(image_pinning_check(values, args.allow_unpinned_images))
     checks.append(
         image_revision_check(
-            values, profiles, docker, args.env_file, args.allow_unpinned_images, args.channel
+            values, docker, args.env_file, args.allow_unpinned_images, args.channel
         )
     )
-    checks.append(image_bundle_check(values, profiles, args.images, args.allow_unpinned_images))
+    checks.append(image_bundle_check(values, args.images, args.allow_unpinned_images))
     stale = stale_internal_ca_check(values, profiles, args.project, docker)
     if stale is not None:
         checks.append(stale)
@@ -3999,8 +4003,8 @@ def parser() -> argparse.ArgumentParser:
     check.add_argument(
         "--channel",
         choices=CHANNELS,
-        help="the deploying environment's channel; every prebuilt image's channel label must "
-        "name it",
+        help="the channel you expect to deploy; it must agree with the deployment's "
+        "NEST_DEPLOY_CHANNEL, which every prebuilt image's channel label must name",
     )
     check.add_argument(
         "--images",

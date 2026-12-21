@@ -164,10 +164,10 @@ other's revision.
 - `preflight`'s `controller_image` passes for a digest reference and fails when
   the variable is unset. For a tag, it fails while another deployment's
   `controller` or `migrate` container uses the same tag (a warning if that
-  deployment is stopped). `image_pinning` fails for every image of an enabled
-  profile that is not pinned by digest (`--allow-unpinned-images` makes that a
+  deployment is stopped). `image_pinning` fails for every image the deploy
+  file references, in any profile, that is not pinned by digest (`--allow-unpinned-images` makes that a
   warning on development stacks); `image_revision` fails unless every Nest image
-  is the checkout's revision, built for the application's `--channel`, with
+  is the checkout's revision, built for the application's `NEST_DEPLOY_CHANNEL`, with
   proof (missing evidence fails), and
   `image_bundle` fails unless the images equal the recorded set given with
   `--images`. Preflight with `--images` is the mandatory dry run before every

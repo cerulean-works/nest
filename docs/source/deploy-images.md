@@ -30,8 +30,10 @@ and the checks read it from there.
 **Unset fails closed.** A variable you leave unset (or empty) falls back to
 `nest-image-not-set.invalid/<image>@sha256:000…0`. The `.invalid` domain never
 resolves and no image has that digest, so nothing on the host can answer to it:
-not a stale `:local` build, not an image someone tagged by hand. Set only the
-variables for the profiles you enable.
+not a stale `:local` build, not an image someone tagged by hand. Set all four
+`NEST_*_IMAGE` lines CI recorded, whatever profiles the deployment enables: the
+preflight checks every image the deploy file references, so no profile selector
+(`*`, an unknown or a future one) can bring in an unchecked image.
 
 **The image guard.** `compose.dokploy.yaml` starts a one-shot `image-guard`
 service first, and every other service waits for it to exit successfully
@@ -141,8 +143,8 @@ The values must be digest references. A tag, even `main-<commit>`, names whateve
 the registry says at pull time; a digest names the content, and Docker refuses an
 image whose content does not match it. The image guard refuses anything else at
 deploy time, and the deployment doctor's `preflight` fails (`image_pinning`)
-before it for every image of an enabled profile that is unset or not pinned by
-digest (a warning with `--allow-unpinned-images`, for development stacks only).
+before it for every image the deploy file references, in any profile, that is
+unset or not pinned by digest (a warning with `--allow-unpinned-images`, for development stacks only).
 
 **Treat every save of Dokploy's Environment tab as a rollout.** Whether a save
 starts a deploy by itself depends on the Dokploy version and setup (in Dokploy
@@ -161,24 +163,30 @@ from:
 
 ```bash
 python3 scripts/nest-deploy-doctor.py preflight --project <appName> \
-  --env-file .env --channel <main|release> --images nest-images-<channel>.env
+  --env-file .env --images nest-images-<channel>.env
 ```
 
 It must exit 0. The image checks fail closed:
 
-- `image_pinning`: every image of an enabled profile, and any `postgres` or
-  `tailscale` override, is an `image@sha256` reference. Third-party images get
-  only this check.
-- `image_revision`: every Nest image of an enabled profile (the Controller, which
+These checks cover every image the deploy file references, whatever profiles
+`COMPOSE_PROFILES` enables (`*` included): the doctor does not reimplement
+Compose's profile selection, so a service a profile leaves off must still name
+the reviewed image.
+
+- `image_pinning`: every Nest image, and any `postgres` or `tailscale` override,
+  is an `image@sha256` reference. Third-party images get only this check.
+- `image_revision`: every Nest image (the Controller, which
   `migrate` runs too, `postgres-tls`, the gateway and its publisher, the ACME
   client) has an `org.opencontainers.image.revision` label that is the checkout's
   commit, or a commit with the same tree (Release's merge of the candidate), and
-  a `works.cerulean.nest.channel` label that names the deploying environment's
-  `--channel`: a main-channel Controller on Release, or a release one on Main, is
-  refused. Missing evidence fails: no `--env-file` or `--channel`, a directory
+  a `works.cerulean.nest.channel` label that names the channel the deployment
+  declares in `NEST_DEPLOY_CHANNEL` (`main` or `release`, in its Environment): a
+  main-channel Controller on Release, or a release one on Main, is refused. An
+  optional `--channel` must agree with it. Missing evidence fails: no
+  `--env-file`, no or an unknown `NEST_DEPLOY_CHANNEL`, a directory
   that is not a Git checkout, labels that cannot be read, no revision or channel
   label, or a commit the checkout lacks.
-- `image_bundle`: every enabled `NEST_*_IMAGE` equals its line in `--images`, the
+- `image_bundle`: every `NEST_*_IMAGE` equals its line in `--images`, the
   record that `resolve --verify --expect` checked. No record fails.
 
 `--allow-unpinned-images` turns these three into warnings, for development stacks
