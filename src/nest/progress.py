@@ -67,7 +67,7 @@ from .errors import (
     check_executions_hint,
     is_unconfirmed,
 )
-from .polling import Pacer, is_rate_limited
+from .polling import BACKOFF_BASE, MAX_RETRY_AFTER, Pacer, is_rate_limited, retry_after
 
 logger = get_logger("nest.progress")
 
@@ -427,23 +427,47 @@ class Progress:
                 self._enter(phase, text)
             return True
 
-    def _claim(self, *, again: bool = False) -> bool:
+    def _dispatch(self, *, catch_up: bool, take: bool = True) -> float | None:
         """
-        Whether a catch-up poll may be sent now: the call is still waiting to be
-        seen, no poll is in flight, and the polls are not backing off from a
-        `rate_limited` refusal. With `again`, also takes the in-flight mark (the
-        caller then releases it). Never held across the request.
+        The one atomic check both paths (the poller thread and `catch_up`) make
+        before a `GetExecution`: `None` when it may go out now, and with `take` the
+        in-flight mark is taken in the same step (the caller releases it after
+        handling the answer). Otherwise how long to hold off: `0` for good (the
+        call ended or polling was lost, or, for a catch-up, the job was already
+        seen), the rest of a `rate_limited` backoff, or a short wait while another
+        poll is in flight. Never held across the request.
         """
         with self._lock:
             if self._started is None or self._stop.is_set() or self._lost:
-                return False
-            if _RANK[self._phase] >= _RANK["queued"]:
-                return False
-            if self._inflight or time.monotonic() < self._not_before:
-                return False
-            if again:
+                return 0.0
+            if catch_up and _RANK[self._phase] >= _RANK["queued"]:
+                return 0.0
+            backoff = self._not_before - time.monotonic()
+            if backoff > 0:
+                return backoff
+            if self._inflight:
+                return FIRST_POLL
+            if take:
                 self._inflight += 1
-            return True
+            return None
+
+    def _refused(self, exc: BaseException) -> float | None:
+        """
+        Records a `rate_limited` refusal of a poll (either path) before its in-flight
+        mark is released: no poll goes out until the pause ends. `None` when `exc` is
+        not one, or when the hint is beyond what is waited out, in which case polling
+        is lost.
+        """
+        if not is_rate_limited(exc):
+            return None
+        wait = retry_after(exc)
+        if wait > MAX_RETRY_AFTER:
+            self._lose()
+            return None
+        pause = max(wait, BACKOFF_BASE)
+        with self._lock:
+            self._not_before = max(self._not_before, time.monotonic() + pause)
+        return pause
 
     def catch_up(self) -> None:
         """
@@ -457,18 +481,22 @@ class Progress:
         """
         if not self.enabled or self._poller is None:
             return
-        if not self._claim():
+        if self._dispatch(catch_up=True, take=False) is not None:
             return
         # Called while the call's own error propagates: nothing here may replace it.
         try:
             if not self._turn(self._stop):
                 return
             # The wait for the poll slot may have outlasted a poll that was refused
-            # meanwhile: decide again, and mark this poll in flight, at dispatch.
-            if not self._claim(again=True):
+            # (or started) meanwhile: decide again, taking the in-flight mark, at
+            # dispatch.
+            if self._dispatch(catch_up=True) is not None:
                 return
             try:
                 status = self._poller()
+            except grpc.RpcError as exc:
+                self._refused(exc)  # before the mark is released
+                raise
             finally:
                 with self._lock:
                     self._inflight -= 1
@@ -604,8 +632,12 @@ class Progress:
         pacer = Pacer()
         pause = pacer.jittered(interval)
         while not stop.wait(pause) and self._turn(stop):
-            with self._lock:
-                self._inflight += 1
+            held = self._dispatch(catch_up=False)
+            if held is not None:
+                if held == 0.0:
+                    return
+                pause = held
+                continue
             try:
                 try:
                     status = poll()
@@ -619,7 +651,7 @@ class Progress:
                             return
                         pause = refused
                         with self._lock:
-                            self._not_before = time.monotonic() + refused
+                            self._not_before = max(self._not_before, time.monotonic() + refused)
                         continue
                     if code not in _RETRIED:
                         logger.debug(

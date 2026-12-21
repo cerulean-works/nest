@@ -1300,3 +1300,68 @@ def test_catch_up_rechecks_the_backoff_after_waiting_for_its_poll_slot(fast_poll
     progress.catch_up()
     assert polls.count == 0
     assert progress._inflight == 0
+
+
+def _watched(poll):
+    """A started call last seen building, whose background poller has not polled yet."""
+    progress, _ = plain()
+    progress.start()
+    # FIRST_POLL is 5 s here: the background thread never polls during the test.
+    progress.accepted(EXECUTION_ID, poll=poll)
+    progress.observe(recorded("PREPARING", BUILDING, "environment_build"))
+    return progress
+
+
+def test_background_poll_waits_while_a_catch_up_is_in_flight(monkeypatch):
+    monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.0)
+    entered, release = threading.Event(), threading.Event()
+    count = [0]
+
+    def poll():
+        count[0] += 1
+        entered.set()
+        release.wait(5)
+        return status("SUCCEEDED", job=9, terminal=True)
+
+    progress = _watched(poll)
+    catching = threading.Thread(target=progress.catch_up)
+    catching.start()
+    assert entered.wait(5)
+    # The reverse interleaving: the poller's turn comes while the catch-up RPC is out.
+    held = progress._dispatch(catch_up=False)
+    assert held is not None and held > 0
+    assert count[0] == 1
+    release.set()
+    catching.join(5)
+    assert progress._inflight == 0
+    progress.finished()
+    progress.close()
+
+
+def test_a_refused_catch_up_holds_the_background_poller_back(monkeypatch):
+    monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.0)
+    polls = Polls(_Limited())  # retry-after 60
+    progress = _watched(polls)
+    progress.catch_up()
+    assert polls.count == 1 and progress._inflight == 0
+    # The refusal was recorded before the mark was released: the poller's slot at
+    # t=5 finds the backoff, not a free path.
+    held = progress._dispatch(catch_up=False)
+    assert held is not None and 50 < held <= 60
+    assert progress._dispatch(catch_up=True) is not None
+    assert polls.count == 1
+    progress.close()
+
+
+def test_a_catch_up_refused_beyond_the_waiting_budget_loses_polling(monkeypatch):
+    monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.0)
+
+    class _Far(_Limited):
+        def trailing_metadata(self):
+            return (("nest-error-kind", "rate_limited"), ("retry-after", "86400"))
+
+    progress = _watched(Polls(_Far()))
+    progress.catch_up()
+    assert progress._lost
+    assert progress._dispatch(catch_up=False) == 0.0  # the background poller ends
+    progress.close()
