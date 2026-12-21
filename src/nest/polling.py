@@ -15,6 +15,7 @@ Both pollers that read `GetExecution` in a loop, a blocking call's progress line
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Callable
 
@@ -27,6 +28,7 @@ __all__ = [
     "BACKOFF_CAP",
     "JITTER",
     "MAX_REFUSALS",
+    "MAX_RETRY_AFTER",
     "Pacer",
     "is_rate_limited",
     "retry_after",
@@ -40,6 +42,10 @@ BACKOFF_BASE = 2.0
 
 BACKOFF_CAP = 60.0
 """Longest pause after a refusal, before the Controller's `retry-after` is applied."""
+
+MAX_RETRY_AFTER = 300.0
+"""Longest `retry-after` honored, in seconds. The Controller sends about 60 at most;
+a larger value from a proxy is clamped, a non-finite one ignored."""
 
 MAX_REFUSALS = 8
 """Consecutive `rate_limited` refusals after which a poller gives up."""
@@ -68,9 +74,18 @@ def is_rate_limited(exc: BaseException) -> bool:
 
 
 def retry_after(exc: BaseException) -> float:
-    """Seconds the refusal's `retry-after` asks for, or `0` when it names none."""
+    """
+    Seconds the refusal's `retry-after` asks for, at most [`polling.MAX_RETRY_AFTER`];
+    `0` when it names none or a value that is not finite.
+    """
     raw = _trailing(exc).get("retry-after", "")
-    return float(raw) if raw.isdecimal() else 0.0
+    if not (raw.isascii() and raw.isdecimal()):
+        return 0.0
+    try:
+        seconds = float(raw)
+    except OverflowError:
+        return 0.0
+    return min(seconds, MAX_RETRY_AFTER) if math.isfinite(seconds) else 0.0
 
 
 class Pacer:

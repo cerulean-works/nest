@@ -12,7 +12,15 @@ import pytest
 
 from nest import execution as execution_module
 from nest.client import _refusal
-from nest.polling import BACKOFF_CAP, JITTER, MAX_REFUSALS, Pacer, is_rate_limited, retry_after
+from nest.polling import (
+    BACKOFF_CAP,
+    JITTER,
+    MAX_REFUSALS,
+    MAX_RETRY_AFTER,
+    Pacer,
+    is_rate_limited,
+    retry_after,
+)
 from nest.rpc_guard import TokenBuckets
 
 
@@ -70,6 +78,24 @@ def test_only_the_rate_limited_kind_is_retried():
     assert not is_rate_limited(RuntimeError("x"))
     assert retry_after(_Limited(7.0)) == 7.0
     assert retry_after(RuntimeError("x")) == 0.0
+
+
+def test_retry_after_is_clamped_and_non_finite_values_are_ignored():
+    class _Raw(_Limited):
+        def __init__(self, raw):
+            super().__init__()
+            self.raw = raw
+
+        def trailing_metadata(self):
+            return (("nest-error-kind", "rate_limited"), ("retry-after", self.raw))
+
+    assert retry_after(_Raw("86400")) == MAX_RETRY_AFTER
+    assert retry_after(_Raw("9" * 400)) == 0.0  # float() would give inf
+    assert retry_after(_Raw("1e999")) == 0.0
+    assert retry_after(_Raw("-5")) == 0.0
+    pause = Pacer(rng=lambda: 1.0).after_refusal(_Raw("86400"))
+    assert pause == MAX_RETRY_AFTER
+    assert 0 < (Pacer().after_refusal(_Raw("9" * 400)) or 0) <= BACKOFF_CAP
 
 
 def test_the_sdk_refusal_wrapper_is_recognised():
