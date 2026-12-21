@@ -602,6 +602,13 @@ class ImageRevisionCheckTests(unittest.TestCase):
 
         return self.doctor.Docker(run=run)
 
+    def declare(self, channel, line=None):
+        """Writes the deployment's env file: `NEST_DEPLOY_CHANNEL=<channel>`, the
+        given raw line, or no channel line for `None`."""
+        if line is None and channel is not None:
+            line = f"NEST_DEPLOY_CHANNEL='{channel}'"
+        Path(self.env_file).write_text("" if line is None else line + "\n")
+
     def check(
         self,
         revision,
@@ -615,8 +622,7 @@ class ImageRevisionCheckTests(unittest.TestCase):
         channels=None,
     ):
         values = dict(REVISION_IMAGES)
-        if declared is not None:
-            values["NEST_DEPLOY_CHANNEL"] = declared
+        self.declare(declared)
         revisions = {image: revision for image in REVISION_IMAGES.values()}
         if gateway is not None:
             revisions[values["NEST_GRPC_GATEWAY_IMAGE"]] = gateway
@@ -686,6 +692,54 @@ class ImageRevisionCheckTests(unittest.TestCase):
         self.assertEqual(check.status, "FAIL", check.detail)
         self.assertEqual(self.check(self.first, declared=None, allow=True).status, "WARN")
 
+    def test_the_channel_is_read_from_the_env_file_alone(self):
+        """Review of #469 (P2, Commander guidance issuecomment-7902677849): Dokploy
+        deploys from the env file, so neither the merged settings nor the shell may
+        stand in for its NEST_DEPLOY_CHANNEL."""
+        controller = REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]
+        main_images = {image: "main release" for image in REVISION_IMAGES.values()}
+        main_images[controller] = "main"
+        docker = self.fake(
+            {image: self.first for image in REVISION_IMAGES.values()}, True, main_images
+        )
+
+        def check(line, shell=None, values_channel=None, channel=None):
+            self.declare(None, line)
+            values = dict(REVISION_IMAGES)
+            if values_channel is not None:
+                values["NEST_DEPLOY_CHANNEL"] = values_channel
+            environ = {} if shell is None else {"NEST_DEPLOY_CHANNEL": shell}
+            return self.doctor.image_revision_check(
+                values, docker, self.env_file, False, channel, environ
+            )
+
+        self.assertNotIn("NEST_DEPLOY_CHANNEL", self.doctor.SETTINGS)
+        refused = {
+            "a Release file, a main shell": ("NEST_DEPLOY_CHANNEL='release'", "main", "disagrees"),
+            "no line, a main shell": (None, "main", "does not declare"),
+            "no line, main in the merged settings": (None, None, "does not declare"),
+            "an unknown value, a main shell": ("NEST_DEPLOY_CHANNEL=staging", "main", "not main"),
+            "an interpolated value, a main shell": (
+                "NEST_DEPLOY_CHANNEL=${CHANNEL:-main}",
+                "main",
+                "contains `$`",
+            ),
+            "a main file, an empty shell variable": ("NEST_DEPLOY_CHANNEL='main'", "", "(empty)"),
+        }
+        for name, (line, shell, reason) in refused.items():
+            with self.subTest(name):
+                result = check(line, shell, values_channel="main")
+                self.assertEqual(result.status, "FAIL", result.detail)
+                self.assertIn(reason, result.detail)
+        # Matching declarations pass, with or without the shell variable.
+        self.assertEqual(check("NEST_DEPLOY_CHANNEL='main'").status, "PASS")
+        self.assertEqual(check("NEST_DEPLOY_CHANNEL=main", "main", channel="main").status, "PASS")
+        unreadable = self.doctor.image_revision_check(
+            dict(REVISION_IMAGES), docker, str(self.repo / "missing.env"), False, None, {}
+        )
+        self.assertEqual(unreadable.status, "FAIL", unreadable.detail)
+        self.assertIn("cannot read", unreadable.detail)
+
     def test_same_commit_passes_and_another_tree_fails(self):
         self.assertEqual(self.check(self.first).status, "PASS")
         (self.repo / "compose.dokploy.yaml").write_text("services: {changed: {}}\n")
@@ -707,8 +761,8 @@ class ImageRevisionCheckTests(unittest.TestCase):
         head = self.git("rev-parse", "HEAD")
         for profiles in ("*", "", "public-grpc", "an-unknown-selector"):
             with self.subTest(profiles=profiles):
-                values = {**REVISION_IMAGES, "NEST_DEPLOY_CHANNEL": "release"}
-                values["COMPOSE_PROFILES"] = profiles
+                self.declare("release")
+                values = {**REVISION_IMAGES, "COMPOSE_PROFILES": profiles}
                 revisions = {image: head for image in REVISION_IMAGES.values()}
                 revisions[values["NEST_GRPC_GATEWAY_IMAGE"]] = self.first
                 check = self.doctor.image_revision_check(
@@ -736,12 +790,9 @@ class ImageRevisionCheckTests(unittest.TestCase):
             values, self.fake({}), str(Path(outside.name) / ".env"), False, "release"
         )
         self.assertEqual(check.status, "FAIL", "not a Git checkout")
+        self.declare("release")
         unpinned = self.doctor.image_revision_check(
-            {
-                **REVISION_IMAGES,
-                "NEST_DEPLOY_CHANNEL": "release",
-                "NEST_CONTROLLER_IMAGE": "x:main",
-            },
+            {**REVISION_IMAGES, "NEST_CONTROLLER_IMAGE": "x:main"},
             self.fake({}),
             self.env_file,
             False,

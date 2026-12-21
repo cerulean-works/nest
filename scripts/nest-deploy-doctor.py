@@ -157,7 +157,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -276,7 +276,6 @@ SETTINGS = (
     "NEST_TAILSCALE_IMAGE",
     "NEST_POSTGRES_IMAGE",
     # The channel this deployment runs (#467 review): main or release.
-    "NEST_DEPLOY_CHANNEL",
     "NEST_PUBLIC_PILOT",
     # HPC targets, compared with other deployments on this host and never printed.
     *HPC_SETTINGS,
@@ -2022,12 +2021,52 @@ def deploy_images(values: dict[str, str]) -> list[tuple[str, str]]:
     return [(name, values.get(name, "").strip()) for name, _profile in DEPLOY_IMAGES]
 
 
+def deployment_channel(env_file: str | None, environ: Mapping[str, str]) -> tuple[str, str]:
+    """The channel the deployment declares, read from `--env-file` alone (#469
+    review): Dokploy deploys from that file, and no container reads the value, so
+    a shell variable must not stand in for it. Returns the channel and an empty
+    string, or an empty channel and why it is not evidence: no file, an unreadable
+    file, no line, a value Compose would interpolate, an unknown value, or a shell
+    `NEST_DEPLOY_CHANNEL` that disagrees with the file."""
+    if not env_file:
+        return "", "no --env-file, so the deployment's NEST_DEPLOY_CHANNEL is not read"
+    try:
+        from_file = read_env_file(env_file, all_nest=True)
+    except (OSError, UnicodeDecodeError) as error:
+        return "", f"cannot read NEST_DEPLOY_CHANNEL from {env_file}: {error}"
+    if "NEST_DEPLOY_CHANNEL" not in from_file:
+        return "", (
+            f"{env_file} does not declare NEST_DEPLOY_CHANNEL, so the images' channels are "
+            "not verified"
+        )
+    declared, interpolated = from_file["NEST_DEPLOY_CHANNEL"]
+    declared = declared.strip()
+    if interpolated:
+        return "", (
+            f"NEST_DEPLOY_CHANNEL in {env_file} contains `$`; write main or release literally"
+        )
+    if declared not in CHANNELS:
+        return "", (
+            f"NEST_DEPLOY_CHANNEL in {env_file} is not main or release: the deployment does "
+            "not declare its channel, so the images' channels are not verified"
+        )
+    shell = environ.get("NEST_DEPLOY_CHANNEL")
+    if shell is not None and shell.strip() != declared:
+        return "", (
+            f"the shell's NEST_DEPLOY_CHANNEL={shell.strip() or '(empty)'} disagrees with "
+            f"NEST_DEPLOY_CHANNEL={declared} in {env_file}; the file is what Dokploy deploys: "
+            "unset the shell variable"
+        )
+    return declared, ""
+
+
 def image_revision_check(
     values: dict[str, str],
     docker: Docker,
     env_file: str | None,
     allow_unverified: bool = False,
     channel: str | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> Check:
     """Every prebuilt image is the checkout's revision (#467 review). Dokploy runs
     the checkout's compose.dokploy.yaml with the image digests saved in its
@@ -2036,20 +2075,16 @@ def image_revision_check(
     revision label of every image the deploy file references with the checkout next to `--env-file`: the same
     commit, or the same tree (Release deploys a `release` merge of the candidate).
     Each image's channel label must also name the channel the deployment declares
-    (`NEST_DEPLOY_CHANNEL`, which `--channel`, when given, must agree with): a
+    (`NEST_DEPLOY_CHANNEL`, read from `--env-file` alone, see `deployment_channel`;
+    `--channel`, when given, must agree with it): a
     main-channel Controller on Release, or the reverse, is refused. Fails closed:
     evidence that cannot be read (no checkout, no labels, no channel label, no
     declared channel, a commit the checkout lacks) is a FAIL, unless
     `--allow-unpinned-images` (development only) makes it a WARN."""
     bad = "WARN" if allow_unverified else "FAIL"
-    declared = values.get("NEST_DEPLOY_CHANNEL", "").strip()
-    if declared not in CHANNELS:
-        return Check(
-            "image_revision",
-            bad,
-            "NEST_DEPLOY_CHANNEL is not main or release: the deployment does not declare its "
-            "channel, so the images' channels are not verified",
-        )
+    declared, problem = deployment_channel(env_file, environ or {})
+    if problem:
+        return Check("image_revision", bad, problem)
     if channel is not None and channel != declared:
         return Check(
             "image_revision",
@@ -2776,7 +2811,7 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
     checks.append(image_pinning_check(values, args.allow_unpinned_images))
     checks.append(
         image_revision_check(
-            values, docker, args.env_file, args.allow_unpinned_images, args.channel
+            values, docker, args.env_file, args.allow_unpinned_images, args.channel, environ
         )
     )
     checks.append(image_bundle_check(values, args.images, args.allow_unpinned_images))

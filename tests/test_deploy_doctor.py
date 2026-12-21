@@ -98,9 +98,18 @@ class FakeDocker:
     """Answers the docker commands the doctor runs, and records them."""
 
     def __init__(
-        self, containers=(), networks=(), routes=None, traefik=None, logs=None, volumes=()
+        self,
+        containers=(),
+        networks=(),
+        routes=None,
+        traefik=None,
+        logs=None,
+        volumes=(),
+        labels=None,
     ):
         self.containers = {c["Id"]: c for c in containers}
+        # Image reference -> its labels, for `docker image inspect`.
+        self.labels = labels or {}
         self.volumes = set(volumes)
         # Container ID -> its full log text, or None when Docker cannot read it.
         self.logs = logs or {}
@@ -157,6 +166,8 @@ class FakeDocker:
             if self.routes is None:
                 return R(1, "", "no ip")
             return R(0, json.dumps(self.routes))
+        if argv[:3] == ["docker", "image", "inspect"] and argv[-1] in self.labels:
+            return R(0, json.dumps(self.labels[argv[-1]]))
         if argv[:3] in (["docker", "image", "inspect"], ["docker", "buildx", "imagetools"]):
             # No image labels readable: image_revision has no evidence.
             return R(1, "", "Error: No such image")
@@ -927,14 +938,26 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(checks["image_bundle"].startswith("FAIL"), checks["image_bundle"])
         self.assertIn("NEST_DEPLOY_CHANNEL", checks["image_revision"])
         # A Release deployment checked as Main exits non-zero too.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env_file = Path(tmp.name) / ".env"
+        env_file.write_text("NEST_DEPLOY_CHANNEL='release'\n")
         out = io.StringIO()
         with redirect_stdout(out):
             code = doctor.main(
-                ["preflight", "--project", "nest", "--channel", "main"],
+                [
+                    "preflight",
+                    "--project",
+                    "nest",
+                    "--channel",
+                    "main",
+                    "--env-file",
+                    str(env_file),
+                ],
                 docker=doctor.Docker(
                     run=FakeDocker(networks=self.gateway_networks(), traefik=self.traefik())
                 ),
-                environ={**environ, "NEST_DEPLOY_CHANNEL": "release"},
+                environ=environ,
             )
         self.assertEqual(code, 1)
         self.assertIn("--channel main disagrees with the deployment's", out.getvalue())
@@ -944,6 +967,75 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(code, 0, checks)
         self.assertTrue(checks["image_revision"].startswith("WARN"), checks["image_revision"])
         self.assertTrue(checks["image_bundle"].startswith("WARN"), checks["image_bundle"])
+
+    def test_the_channel_comes_from_the_env_file_not_the_shell(self):
+        """Review of #469 (P2): a real env file, main images at the checkout's commit
+        with their recorded set, and a shell declaring main. Preflight passes only
+        when the file itself declares main; the shell never stands in for it."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name)
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        (repo / "compose.dokploy.yaml").write_text("services: {}\n")
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "one"], check=True)
+        head = subprocess.run(
+            [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        images = "".join(f"{k}='{v}'\n" for k, v in PINNED_IMAGES.items())
+        record = repo / "nest-images-main.env"
+        record.write_text("".join(f"{k}={v}\n" for k, v in PINNED_IMAGES.items()))
+        labels = {
+            image: {
+                "org.opencontainers.image.revision": head,
+                "works.cerulean.nest.channel": "main release",
+            }
+            for image in PINNED_IMAGES.values()
+        }
+        labels[PINNED_IMAGES["NEST_CONTROLLER_IMAGE"]]["works.cerulean.nest.channel"] = "main"
+        env_file = repo / ".env"
+
+        def preflight(declaration, shell="main"):
+            env_file.write_text(declaration + images)
+            out = io.StringIO()
+            fake = FakeDocker(
+                networks=self.gateway_networks(), traefik=self.traefik(), labels=labels
+            )
+            environ = {**self.gateway_env()}
+            if shell is not None:
+                environ["NEST_DEPLOY_CHANNEL"] = shell
+            with redirect_stdout(out):
+                code = doctor.main(
+                    [
+                        "preflight",
+                        "--project",
+                        "nest",
+                        "--env-file",
+                        str(env_file),
+                        "--images",
+                        str(record),
+                    ],
+                    docker=doctor.Docker(run=fake),
+                    environ=environ,
+                )
+            lines = {line.split()[1].rstrip(":"): line for line in out.getvalue().splitlines()}
+            return code, lines
+
+        for name, declaration in {
+            "the file declares release": "NEST_DEPLOY_CHANNEL='release'\n",
+            "the file declares no channel": "",
+            "the file interpolates the channel": "NEST_DEPLOY_CHANNEL=${CHANNEL}\n",
+        }.items():
+            with self.subTest(name):
+                code, lines = preflight(declaration)
+                self.assertEqual(code, 1, lines)
+                self.assertTrue(lines["image_revision"].startswith("FAIL"), lines)
+        code, lines = preflight("NEST_DEPLOY_CHANNEL='main'\n")
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(lines["image_revision"].startswith("PASS"), lines["image_revision"])
+        code, lines = preflight("NEST_DEPLOY_CHANNEL='main'\n", shell=None)
+        self.assertEqual(code, 0, lines)
 
     def test_gateway_mismatches_fail_closed(self):
         cases = {

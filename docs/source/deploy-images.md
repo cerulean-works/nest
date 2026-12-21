@@ -181,9 +181,12 @@ the reviewed image.
   commit, or a commit with the same tree (Release's merge of the candidate), and
   a `works.cerulean.nest.channel` label that names the channel the deployment
   declares in `NEST_DEPLOY_CHANNEL` (`main` or `release`, in its Environment): a
-  main-channel Controller on Release, or a release one on Main, is refused. An
-  optional `--channel` must agree with it. Missing evidence fails: no
-  `--env-file`, no or an unknown `NEST_DEPLOY_CHANNEL`, a directory
+  main-channel Controller on Release, or a release one on Main, is refused. The
+  channel is read from `--env-file` alone, since that is what Dokploy deploys: a
+  shell `NEST_DEPLOY_CHANNEL` that disagrees with the file fails, and never stands
+  in for a missing line. An optional `--channel` must agree with it. Missing
+  evidence fails: no `--env-file`, no, an unknown or a `$`-interpolated
+  `NEST_DEPLOY_CHANNEL` line, a directory
   that is not a Git checkout, labels that cannot be read, no revision or channel
   label, or a commit the checkout lacks.
 - `image_bundle`: every `NEST_*_IMAGE` equals its line in `--images`, the

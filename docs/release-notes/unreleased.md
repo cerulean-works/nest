@@ -31,8 +31,8 @@
   checks every image the deploy file references whatever the profiles: it fails
   `image_pinning` on an unpinned image, the new `image_revision` unless
   every Nest image provably is the checkout's revision and built for the
-  channel the deployment declares in the new `NEST_DEPLOY_CHANNEL` (missing
-  evidence fails),
+  channel the deployment declares in the new `NEST_DEPLOY_CHANNEL`, read from
+  `--env-file` alone (missing evidence, or a shell value that disagrees, fails),
   and the new `image_bundle` unless the images equal the recorded set
   (`--images`); `--allow-unpinned-images` is the explicit development escape.
   Preflight is the mandatory dry run before every save: the guard, which runs on
