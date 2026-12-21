@@ -126,12 +126,18 @@ from .authz.platforms import (
 from .authz.policy import Principal
 from .authz.workload import ServiceCaller, actor_fields
 from .backends.slurm import (
+    BATCH_SCRIPT_LIMIT,
     ENVIRONMENT_BUILD_TIME,
     WORKER_DEFAULT_MEMORY_MB,
     BuildEvent,
     InvalidShapeError,
     SlurmBackend,
     SlurmJobInfo,
+    batch_script_gpu_requests,
+    batch_script_translated_directives,
+    batch_script_unsupported_character,
+    batch_script_unsupported_directive,
+    batch_script_unsupported_option,
     check_worker_shape,
     environment_build_allocation,
     operator_side_build_failure,
@@ -192,6 +198,7 @@ from .errors import (
     DatabaseUnavailableError,
     GpuRuntimeMismatchError,
     InfrastructureError,
+    RemoteCommandError,
     ResultTooLargeError,
     SharedArtifactsRetryError,
     SlurmJobError,
@@ -442,6 +449,183 @@ class AdmissionRefusedError(Exception):
         self.code = code
         self.details = dict(details or {})
         super().__init__(message)
+
+
+def no_gpu_refusal(platform: str, gpu: int) -> AdmissionRefusedError:
+    """
+    The refusal of a call with `gpu` GPUs on `platform`, a CPU-only Platform
+    (`NEST_PLATFORM_<ID>_GPU=none`): `platform_has_no_gpu`, `FAILED_PRECONDITION`.
+    """
+    return AdmissionRefusedError(
+        "platform_has_no_gpu",
+        f"Platform {platform!r} is CPU only: it has no GPUs, but this call asks for "
+        f"gpu={gpu}. Leave gpu unset (or 0) to run on its CPUs, or choose a Platform "
+        "with GPUs. Nothing was submitted",
+        grpc.StatusCode.FAILED_PRECONDITION,
+        {"platform": platform, "gpu": gpu},
+    )
+
+
+def no_gpu_script_refusal(platform: str, directives: tuple[str, ...]) -> AdmissionRefusedError:
+    """
+    The refusal of a batch script whose `#SBATCH` directives ask for GPUs on
+    `platform`, a CPU-only Platform: `platform_has_no_gpu`, `FAILED_PRECONDITION`.
+    Nest never removes a caller's own GPU request.
+    """
+    shown = ", ".join(directive[:80] for directive in directives[:5])
+    return AdmissionRefusedError(
+        "platform_has_no_gpu",
+        f"Platform {platform!r} is CPU only: it has no GPUs, but the batch script asks "
+        f"for GPUs in its #SBATCH directives ({shown}). Remove them to run on its CPUs, "
+        "or choose a Platform with GPUs. Nothing was submitted",
+        grpc.StatusCode.FAILED_PRECONDITION,
+        {"platform": platform, "gpu_directives": list(directives[:5])},
+    )
+
+
+def unsupported_directive_refusal(
+    platform: str, prefixes: tuple[str, ...]
+) -> AdmissionRefusedError:
+    """
+    The refusal of a batch script using another scheduler's directives (`#PBS`,
+    `#BSUB`), which `sbatch` would translate, on `platform`, a CPU-only Platform:
+    `unsupported_batch_directive`, `FAILED_PRECONDITION`.
+    """
+    return AdmissionRefusedError(
+        "unsupported_batch_directive",
+        f"Platform {platform!r} is CPU only, and its batch scripts may use only #SBATCH "
+        f"directives, whose GPU requests Nest checks; this one uses {', '.join(prefixes)}. "
+        "Write them as #SBATCH options. Nothing was submitted",
+        grpc.StatusCode.FAILED_PRECONDITION,
+        {"platform": platform, "directives": list(prefixes)},
+    )
+
+
+def unsupported_directive_line_refusal(platform: str, line: int, why: str) -> AdmissionRefusedError:
+    """
+    The refusal of a batch script with an `#SBATCH`/`#SLURM` line outside the strict
+    directive grammar of `platform`, a CPU-only Platform (see
+    [`backends.slurm.batch_script_unsupported_directive`]):
+    `unsupported_batch_directive`, `FAILED_PRECONDITION`.
+    """
+    return AdmissionRefusedError(
+        "unsupported_batch_directive",
+        f"Platform {platform!r} is CPU only, and its batch scripts' #SBATCH directives "
+        "may use only options written as -x, -x value, --name, --name=value or --name "
+        "value, separated by spaces or tabs, with values of letters, digits and "
+        f"._:,=/@%+- (no quotes, escapes, $, ` or # comments); line {line} has {why}. "
+        "Nothing was submitted",
+        grpc.StatusCode.FAILED_PRECONDITION,
+        {"platform": platform, "line": line},
+    )
+
+
+def unsupported_option_refusal(
+    platform: str, line: int, option: str, why: str
+) -> AdmissionRefusedError:
+    """
+    The refusal of a batch script with a directive option a CPU-only Platform does
+    not allow (see [`backends.slurm.batch_script_unsupported_option`]):
+    `unsupported_batch_option`, `FAILED_PRECONDITION`.
+    """
+    return AdmissionRefusedError(
+        "unsupported_batch_option",
+        f"Platform {platform!r} is CPU only, and its batch scripts' #SBATCH directives "
+        "may use only -J/--job-name, -N/--nodes, -n/--ntasks, --ntasks-per-node, "
+        "-c/--cpus-per-task, --mem, --mem-per-cpu, -t/--time, -o/--output, -e/--error, "
+        "-a/--array, -d/--dependency, --open-mode, --mail-type, --mail-user, --comment, "
+        "--signal, --requeue, --no-requeue, -D/--chdir and --export, spelled out in "
+        f"full; on line {line}, {option} {why}. Nest sets the partition and account "
+        "itself. Nothing was submitted",
+        grpc.StatusCode.FAILED_PRECONDITION,
+        {"platform": platform, "line": line, "option": option},
+    )
+
+
+def unsupported_characters_refusal(
+    platform: str, character: str, line: int
+) -> AdmissionRefusedError:
+    """
+    The refusal of a batch script with a character Nest cannot read as sbatch does
+    (`\r`, `\v`, `\f`, NUL) on `platform`, a CPU-only Platform:
+    `unsupported_batch_characters`, `FAILED_PRECONDITION`.
+    """
+    return AdmissionRefusedError(
+        "unsupported_batch_characters",
+        f"Platform {platform!r} is CPU only, and its batch scripts are checked for GPU "
+        f"requests, which needs plain lines; this one has the character {character} on "
+        f"line {line}. "
+        "Save it with Unix line endings (\\n) and without \\r, \\v, \\f or NUL "
+        "characters. Nothing was submitted",
+        grpc.StatusCode.FAILED_PRECONDITION,
+        {"platform": platform, "character": character, "line": line},
+    )
+
+
+def unreadable_script_refusal(error: InfrastructureError) -> AdmissionRefusedError:
+    """
+    The refusal of a batch script a CPU-only Platform could not read to check:
+    `batch_script_unreadable`. Only the kind of failure is shown; the Controller
+    log keeps the rest.
+    """
+    too_large = isinstance(error, ResultTooLargeError)
+    return AdmissionRefusedError(
+        "batch_script_unreadable",
+        (
+            f"The batch script is larger than {BATCH_SCRIPT_LIMIT} bytes"
+            if too_large
+            else "The batch script could not be read from the working directory to check "
+            "its #SBATCH directives"
+        )
+        + ", and a Platform without GPUs submits only a script it has checked. "
+        "Nothing was submitted",
+        (
+            grpc.StatusCode.FAILED_PRECONDITION
+            if too_large or isinstance(error, RemoteCommandError)
+            else grpc.StatusCode.UNAVAILABLE
+        ),
+    )
+
+
+def checked_batch_script(backend: SlurmBackend, platform: str, workdir: str, script: str) -> bytes:
+    """
+    Reads `script` from `workdir` on a CPU-only Platform and returns its bytes when it
+    has only plain `\n` lines (see
+    [`backends.slurm.batch_script_unsupported_character`]), uses no other
+    scheduler's directives `sbatch` would translate (see
+    [`backends.slurm.batch_script_translated_directives`]), writes every `#SBATCH`
+    line in the strict grammar (see
+    [`backends.slurm.batch_script_unsupported_directive`]), no directive asks for
+    GPUs (see [`backends.slurm.batch_script_gpu_requests`]), and every directive
+    option is on the allowlist (see
+    [`backends.slurm.batch_script_unsupported_option`]); the caller submits exactly
+    those bytes. Raises [`admission.AdmissionRefusedError`]
+    otherwise, before anything is registered or submitted.
+    """
+    try:
+        text = backend.read_batch_script(workdir, script)
+    except InfrastructureError as exc:
+        logger.warning("Batch script could not be checked script=%s: %s", script, exc)
+        raise unreadable_script_refusal(exc) from None
+    decoded = text.decode(errors="replace")
+    unsupported = batch_script_unsupported_character(decoded)
+    if unsupported is not None:
+        raise unsupported_characters_refusal(platform, *unsupported)
+    translated = batch_script_translated_directives(decoded)
+    if translated:
+        raise unsupported_directive_refusal(platform, translated)
+    unparsable = batch_script_unsupported_directive(decoded)
+    if unparsable is not None:
+        raise unsupported_directive_line_refusal(platform, *unparsable)
+    directives = batch_script_gpu_requests(decoded)
+    if directives:
+        raise no_gpu_script_refusal(platform, directives)
+    # The allowlist is what keeps every other option out; the GPU check above only
+    # gives a GPU request its clearer refusal.
+    disallowed = batch_script_unsupported_option(decoded)
+    if disallowed is not None:
+        raise unsupported_option_refusal(platform, *disallowed)
+    return text
 
 
 _PER_REQUEST_LIMITS = frozenset(
@@ -787,6 +971,9 @@ class Admission:
     placement: PlacementDecision | None = None
     """The automatic placement decision of a `partition="auto"` call, whose
     submitted partitions `partition` lists; `None` for fixed placement."""
+    script: bytes | None = None
+    """The batch script as read and checked on a CPU-only Platform, submitted as
+    exactly these bytes; `None` submits the script file as it is."""
 
     @property
     def execution_id(self) -> str:
@@ -1078,6 +1265,9 @@ class RegistryAdmission:
                 f"This Controller does not submit to Platform {platform.slug!r}; it was "
                 f"selected ({selection.origin}) but no other Platform is used instead",
             )
+        if request.gpu > 0 and self.profile.cpu_only:
+            # Before authority, accounts or limits: GPU caps never apply here.
+            raise no_gpu_refusal(platform.slug, request.gpu)
         # D01: authorized before any login node, relay or staging is touched.
         try:
             decision = self.authority.resolve(principal, project_id, platform.id, request.authority)
@@ -1308,6 +1498,14 @@ class RegistryAdmission:
                     partition,
                     execution_id,
                 )
+        script = None
+        if request.kind == "batch" and self.profile.cpu_only:
+            # Authorized and within limits, and still before anything is registered:
+            # the script's own GPU directives are checked, and these bytes are what is
+            # submitted.
+            script = checked_batch_script(
+                backend, platform.slug, request.workdir or "", request.script or ""
+            )
         try:
             execution, created = self.registry.register(
                 project_id,
@@ -1507,6 +1705,7 @@ class RegistryAdmission:
             gpu=gpu,
             slurm=slurm,
             placement=placement,
+            script=script,
         )
 
     def _place(
@@ -2091,6 +2290,8 @@ class RegistryAdmission:
         """
         if request.kind != "execution" or request.gpu > 0:
             return None
+        if shape.no_gpus:
+            return "no_gpu_platform"
         if shape.gpu_free:
             return "cpu_partition"
         if self.profile.shape.cpu_only_on_gpu_partition == "hold_gpu":

@@ -268,6 +268,11 @@ export interface Platform {
 	source: string;
 	status: string;
 	is_default: boolean;
+	/**
+	 * `none` for a CPU-only Platform, which has no GPUs (#460); `available` otherwise. Absent
+	 * from a server that predates it.
+	 */
+	gpu?: 'available' | 'none';
 }
 
 export interface SlurmAccount {

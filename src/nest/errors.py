@@ -333,6 +333,19 @@ class RemoteCommandError(InfrastructureError):
         self.returncode = returncode
 
 
+class SlurmSubmissionRefusedError(RemoteCommandError):
+    """
+    Slurm refused the job at submission on a CPU-only Platform, for example because
+    the partition's QoS denies a job above a limit (`DenyOnLimit`). Nothing was
+    submitted. The message carries Slurm's own reason with every host, address,
+    path, account and partition name removed (see
+    [`backends.slurm.submission_refusal`]). Also a [`errors.RemoteCommandError`].
+    """
+
+    kind = "slurm_submission_refused"
+    status = grpc.StatusCode.FAILED_PRECONDITION
+
+
 class SlurmJobError(InfrastructureError):
     """
     A submitted Slurm job ended in a failure state such as `FAILED`, `NODE_FAIL` or
@@ -1113,6 +1126,7 @@ INFRASTRUCTURE_ERRORS: dict[str, type[InfrastructureError]] = {
         InfrastructureError,
         SSHError,
         RemoteCommandError,
+        SlurmSubmissionRefusedError,
         SlurmJobError,
         NestTimeoutError,
         SSHTimeoutError,

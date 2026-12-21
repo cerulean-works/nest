@@ -359,6 +359,7 @@ PLATFORM_FIELDS = (
     "OPERATOR",
     "NAME",
     "COMPUTE_NETWORK",
+    "GPU",
     "PARTITIONS",
     "GPU_TYPES",
     "GPU_TYPES_FILE",
@@ -369,6 +370,12 @@ PLATFORM_FIELDS = (
 """Suffixes of the `NEST_PLATFORM_<ID>_*` settings that define one HPC Platform. A
 listed partition's own `PARTITION_<KEY>_*` settings (see
 [`config.PARTITION_SHAPE_SETTINGS`]) are checked with `PARTITIONS`."""
+
+PLATFORM_GPU_MODES = ("available", "none")
+"""Values of `<prefix>GPU`: `available` (the default) when the Platform's nodes have
+GPUs, `none` for a CPU-only Platform (a Slurm cluster with no GPUs at all)."""
+DEFAULT_PLATFORM_GPU = "available"
+NO_PLATFORM_GPU = "none"
 
 EXECUTORS = ("local", "slurm")
 SSH_MODES = ("A", "B")
@@ -930,6 +937,10 @@ class JobShapePolicy:
         gpu_free (`bool`): Whether this shape is the `cpu_partition`'s: a CPU-only job
             on it is submitted with `--gpus-per-node=0` and holds no GPU. Derived from
             `CPU_PARTITION`, never set directly.
+        no_gpus (`bool`): Whether the Platform has no GPUs at all
+            (`<prefix>GPU=none`): every worker job is submitted with
+            `--gpus-per-node=0` (so `gpu_free` too), and admission refuses a call
+            with GPUs (`platform_has_no_gpu`). Derived from `GPU`, never set directly.
         distributed_cpus (`int`): `<prefix>DISTRIBUTED_CPUS`: CPUs per rank of a
             distributed call that leaves `cpu` unset. Defaults to 1.
         max_gpus (`int | None`): `<prefix>MAX_GPUS`: most GPUs one job can hold, such
@@ -991,6 +1002,7 @@ class JobShapePolicy:
     cpu_partition: str | None = None
     cpu_only_on_gpu_partition: str = DEFAULT_CPU_ONLY_POLICY
     gpu_free: bool = False
+    no_gpus: bool = False
 
     def __post_init__(self):
         if self.env_build_gpus < 0 or self.env_build_cpus < 1:
@@ -1043,6 +1055,7 @@ class JobShapePolicy:
             "cpu_partition": self.cpu_partition,
             "cpu_only_on_gpu_partition": self.cpu_only_on_gpu_partition,
             "gpu_free": self.gpu_free,
+            "no_gpus": self.no_gpus,
         }
 
 
@@ -1180,6 +1193,9 @@ class PlatformProfile:
             default) when the compute nodes reach the network, `none` when they do not
             (see [`compute_network`]). On `none`, environment builds run `uv sync`
             offline and fail fast when that fails, and users are told.
+        gpu (`str`): `<prefix>GPU`: `available` (the default) or `none` for a
+            CPU-only Platform, whose nodes have no GPUs; see
+            [`config.PlatformProfile.cpu_only`].
         shape ([`config.JobShapePolicy`]): The site's node size and job-size ceilings
             for the default partition, from the `<prefix>CPUS_PER_NODE`,
             `MEMORY_PER_GPU`, `DISTRIBUTED_CPUS`, `MAX_GPUS` and `MAX_NODES` settings.
@@ -1209,6 +1225,7 @@ class PlatformProfile:
     operator: str | None = None
     display_name: str | None = None
     compute_network: str = DEFAULT_COMPUTE_NETWORK
+    gpu: str = DEFAULT_PLATFORM_GPU
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
     partitions: tuple[PartitionPolicy, ...] = ()
     gpu_types: PlatformCapabilities | None = None
@@ -1222,6 +1239,11 @@ class PlatformProfile:
         if name == self.partition:
             return PartitionPolicy(self.partition, self.shape)
         return next((p for p in self.partitions if p.name == name), None)
+
+    @property
+    def cpu_only(self) -> bool:
+        """Whether the Platform has no GPUs (`<prefix>GPU=none`)."""
+        return self.gpu == NO_PLATFORM_GPU
 
     @property
     def slurm_account(self) -> tuple[str, str]:
@@ -2428,6 +2450,7 @@ class ControllerConfig:
                     "account": p.account,
                     "partition": p.partition,
                     "time": p.time,
+                    "gpu": p.gpu,
                     "workdir": p.workdir,
                     "ssh_user": p.ssh_user,
                     "shape": p.shape.summary(),
@@ -2882,10 +2905,15 @@ def _profile(
     shape = _shape_policy(reader, prefix)
     partitions = _partition_policies(reader, prefix, partition, shape)
     shape, partitions = _cpu_partition(reader, prefix, partition, shape, partitions)
+    gpu = reader.choice(prefix + "GPU", PLATFORM_GPU_MODES, DEFAULT_PLATFORM_GPU, lower=True)
+    if gpu == NO_PLATFORM_GPU:
+        shape, partitions = _no_gpu_platform(reader, prefix, shape, partitions)
     gpu_types = _gpu_type_inventory(
         reader, prefix, provider_id, partition, partitions, shape.env_build_partition
     )
     slurm_profiles = _slurm_profiles(reader, prefix, partition, partitions, gpu_types)
+    if gpu == NO_PLATFORM_GPU:
+        _no_gpu_slurm_profiles(reader, prefix, slurm_profiles)
 
     if legacy and executor != "slurm" and (nodes_raw is None or account is None):
         # Without both a host and an account there is no backend, as before.
@@ -2951,6 +2979,7 @@ def _profile(
         operator=operator,
         display_name=display_name,
         compute_network=compute_network,
+        gpu=gpu,
         shape=shape,
         partitions=partitions,
         gpu_types=gpu_types,
@@ -3335,6 +3364,88 @@ def _cpu_partition(
         for p in partitions
     )
     return shape, partitions
+
+
+def _no_gpu_platform(
+    reader: _Reader,
+    prefix: str,
+    shape: JobShapePolicy,
+    partitions: tuple[PartitionPolicy, ...],
+) -> tuple[JobShapePolicy, tuple[PartitionPolicy, ...]]:
+    """
+    Checks a CPU-only Platform's settings (`<prefix>GPU=none`) and marks every shape
+    `no_gpus` and `gpu_free`, so each worker job is submitted with no GPU directive
+    at all. Fails closed rather than ignore a setting that only makes
+    sense with GPUs: GPU memory, GPU caps, a GPU type inventory (which per-type caps
+    and `partition="auto"` placement need), the CPU partition and its policy, and
+    GPUs for environment builds. `MEMORY_PER_CPU` is required, so CPU-only calls
+    never fall back to a per-GPU memory size, and so is `PARTITION`: such a site
+    may have no default partition, and Nest's built-in default names a GPU one.
+    `ACCOUNT` is required for every Platform, and every job passes it, the
+    partition and its time limit explicitly.
+    """
+    keys = [f"PARTITION_{partition_setting_key(p.name)}_" for p in partitions]
+    gpu_settings = [
+        prefix + name
+        for name in (
+            "MEMORY_PER_GPU",
+            "MAX_GPUS",
+            "GPU_TYPES",
+            "GPU_TYPES_FILE",
+            "CPU_PARTITION",
+            "CPU_ONLY_ON_GPU_PARTITION",
+            *(key + setting for key in keys for setting in ("MEMORY_PER_GPU", "MAX_GPUS")),
+        )
+        if reader.get(prefix + name) is not None
+    ]
+    if gpu_settings:
+        reader.fail(
+            f"{prefix}GPU=none declares a Platform without GPUs, but "
+            + ", ".join(gpu_settings)
+            + " only apply to GPUs (memory per GPU, GPU caps, the GPU type inventory "
+            'that per-type caps and partition="auto" placement need, or the CPU '
+            "partition of a GPU Platform); unset them"
+        )
+    if shape.env_build_gpus:
+        reader.fail(
+            f"{prefix}GPU=none declares a Platform without GPUs, but "
+            f"{prefix}ENV_BUILD_GPUS is {shape.env_build_gpus}; unset it or set 0"
+        )
+    if reader.get(prefix + "PARTITION") is None:
+        reader.fail(
+            f"{prefix}GPU=none needs {prefix}PARTITION: every job names its partition, "
+            "and the built-in default is a GPU partition"
+        )
+    if shape.memory_per_cpu_mb is None:
+        reader.fail(
+            f"{prefix}GPU=none needs {prefix}MEMORY_PER_CPU (a Slurm size such as 4G): "
+            "every call on a Platform without GPUs is sized by CPU, with no per-GPU "
+            "memory to fall back to"
+        )
+    marked = {"gpu_free": True, "no_gpus": True}
+    return replace(shape, **marked), tuple(
+        replace(p, shape=replace(p.shape, **marked)) for p in partitions
+    )
+
+
+def _no_gpu_slurm_profiles(reader: _Reader, prefix: str, profiles: SlurmProfiles) -> None:
+    """
+    Refuses a Slurm profile of a CPU-only Platform that declares an exclusive node
+    with GPUs, whichever source (`SLURM_PROFILES`, `SLURM_PROFILES_FILE` or
+    `nest.toml`) it came from: an exclusive call would reserve and count GPUs the
+    Platform does not have.
+    """
+    with_gpus = sorted(
+        f"profile {profile.id!r} exclusive_nodes.{partition}.gpus={size.gpus}"
+        for profile in profiles.profiles
+        for partition, size in profile.exclusive_nodes
+        if size.gpus
+    )
+    if with_gpus:
+        reader.fail(
+            f"{prefix}GPU=none declares a Platform without GPUs, but its Slurm profiles "
+            f"reserve GPUs ({', '.join(with_gpus)}); set them to 0"
+        )
 
 
 def _partition_policy(
