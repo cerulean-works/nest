@@ -149,7 +149,7 @@ prepare_runner() {
     remove_container "$n"
     root_dir "$RUN_DIR" 0700
     root_dir "$dir" 0700
-    rm -f -- "$dir/env" "$dir/runner-id" "$dir/verdict"
+    rm -f -- "$dir/env" "$dir/runner-id" "$dir/runner-name" "$dir/verdict"
     # The job check's signal to root (run_runner): the one host file a container
     # gets to write. Root-owned, writable but not readable by others; nobody else on
     # the host can reach it through the root-only directory, and a write only gets
@@ -173,6 +173,7 @@ prepare_runner() {
         die "runner $n: GitHub refused the registration (see the token's permissions and expiry)"
     fi
     jq -r '.runner.id' "$response" | root_file "$dir/runner-id"
+    printf '%s\n' "$name" | root_file "$dir/runner-name"
     # Read by docker run (--env-file), never put on a command line. The ACCEPT token
     # is new for every job: only this container's root learns it (entrypoint.sh), and
     # run_runner takes no ACCEPT without it.
@@ -231,33 +232,51 @@ find_worker() {
     worker=$(pgrep --ns "$container_pid" --nslist pid -x Runner.Worker) || status=$?
     [ "$status" -le 1 ] || return 2
     [ "$status" = 0 ] || return 1
-    [[ $worker =~ ^[1-9][0-9]*(\ [1-9][0-9]*)*$ ]] || return 2
     worker=${worker//$'\n'/ }
+    [[ $worker =~ ^[1-9][0-9]*(\ [1-9][0-9]*)*$ ]] || return 2
 }
 
-# github_job RUNNER_ID (root): what GitHub itself records for the job the runner
-# RUNNER_ID runs in REPOSITORY, independent of anything in the container. Returns 0
-# for a trusted event (as check-job.sh: a push to dev, main or release, a pull
-# request from a branch of REPOSITORY, a manual run), 1 for any other, 2 while
-# GitHub lists no such job.
+# github_job RUNNER_ID RUNNER_NAME (root): root's own decision on the job the runner
+# runs, from GitHub's record alone, independent of anything in the container. It
+# finds the one in-progress job of REPOSITORY's in-progress runs that runs on this
+# runner (by ID and name), and accepts it only if its run is all of:
+#   - in REPOSITORY, by ID and name;
+#   - from REPOSITORY itself, by ID and name, and not from a fork. A fork's run
+#     (or one waiting for an approval) is never accepted;
+#   - a push to dev, main or release, a pull request or a manual run. With the head
+#     in REPOSITORY, the pull request's branch and the push or run come from someone
+#     with write access to it.
+# Returns 0 for a trusted job, 1 for any other, 2 while GitHub lists no job on the
+# runner, 3 when the lookup failed or is ambiguous (more than one job on the runner).
 github_job() {
-    local id=$1 runs run jobs
+    local id=$1 name=$2 runs run jobs count found=''
     runs=$(github_api GET "/repos/$REPOSITORY/actions/runs?status=in_progress&per_page=100") \
-        || return 2
-    for run in $(jq -r '.workflow_runs[]?.id' <<<"$runs"); do
-        [[ $run =~ ^[0-9]+$ ]] || continue
+        || return 3
+    jq -e '.workflow_runs | type == "array"' <<<"$runs" >/dev/null 2>&1 || return 3
+    for run in $(jq -r '.workflow_runs[].id' <<<"$runs"); do
+        [[ $run =~ ^[0-9]+$ ]] || return 3
         jobs=$(github_api GET "/repos/$REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100") \
-            || continue
-        jq -e --argjson id "$id" 'any(.jobs[]?; .runner_id == $id)' <<<"$jobs" >/dev/null || continue
-        jq -e --argjson repo "$REPOSITORY_ID" --argjson run "$run" '
+            || return 3
+        count=$(jq --argjson id "$id" '[.jobs[] | select(.runner_id == $id)] | length' \
+            <<<"$jobs" 2>/dev/null) || return 3
+        [ "$count" = 0 ] && continue
+        [ "$count" = 1 ] && [ -z "$found" ] || return 3
+        found=$run
+        jq -e --argjson id "$id" --arg name "$name" --argjson run "$run" '
+            .jobs[] | select(.runner_id == $id)
+            | .runner_name == $name and .run_id == $run and .status == "in_progress"' \
+            <<<"$jobs" >/dev/null 2>&1 || return 1
+        jq -e --argjson repo "$REPOSITORY_ID" --arg full "$REPOSITORY" --argjson run "$run" '
             .workflow_runs[] | select(.id == $run)
-            | .repository.id == $repo and (
-                (.event == "push" and (.head_branch | IN("dev", "main", "release")))
-                or (.event == "pull_request" and .head_repository.id == $repo)
-                or .event == "workflow_dispatch")' <<<"$runs" >/dev/null && return 0
-        return 1
+            | .status == "in_progress"
+              and .repository.id == $repo and .repository.full_name == $full
+              and .head_repository.id == $repo and .head_repository.full_name == $full
+              and .head_repository.fork == false
+              and ((.event == "push" and (.head_branch | IN("dev", "main", "release")))
+                   or .event == "pull_request" or .event == "workflow_dispatch")' \
+            <<<"$runs" >/dev/null 2>&1 || return 1
     done
-    return 2
+    [ -n "$found" ] || return 2
 }
 
 # run_runner N (root): runs runner N's container for one job, and destroys it unless
@@ -266,10 +285,11 @@ github_job() {
 #   1. It holds the runner's worker (SIGSTOP) the moment it sees it, while the
 #      runner is still setting up the job: before the job-started hook, so before
 #      any step.
-#   2. It releases the worker (SIGCONT) only once GitHub's own record of the job
-#      (github_job) names a trusted event, within ACCEPT_SECONDS. Another event
-#      kills the container at once, whatever the container says. So a job GitHub
-#      doesn't record as trusted never runs a step, even if its hook dies.
+#   2. It releases the worker (SIGCONT) only on its own complete decision from
+#      GitHub's record of the job (github_job), within ACCEPT_SECONDS. A job GitHub
+#      doesn't record as trusted, or a lookup that fails or is ambiguous, kills the
+#      container at once, whatever the container says. So no job root hasn't vetted
+#      runs a step, even if its hook dies after the release.
 #   3. The worker then runs the job-started hook, whose gate (job-gate.sh) stops it
 #      again and sends ACCEPT with this job's token. Root resumes the worker, so the
 #      job's steps start, only for that ACCEPT as the first message from the
@@ -280,9 +300,11 @@ github_job() {
 # cannot see the container's processes at all, it kills the container. Messages come
 # through the container's FIFO; root holds it open for reading and writing, so a
 # writer that closes it without writing is no end of file, and the reader failing
-# kills the container too. Returns the container's status, non-zero after a kill.
+# kills the container too. When an accepted job's worker ends, the container is
+# destroyed within JOB_END_SECONDS (10) if the runner hasn't left by then. Returns the
+# container's status, 0 for that, and non-zero after any other kill.
 run_runner() {
-    local n=$1 name fifo token runner_id pid watcher finished status stopping=
+    local n=$1 name fifo token runner_id runner_name pid watcher finished status stopping=
     name=$(container_name "$n")
     fifo=$RUN_DIR/$n/verdict
     [ -p "$fifo" ] && [ ! -L "$fifo" ] || die "runner $n: $fifo is not a FIFO"
@@ -290,6 +312,8 @@ run_runner() {
     [[ $token =~ ^[0-9a-f]{32}$ ]] || die "runner $n: no ACCEPT token"
     runner_id=$(cat "$RUN_DIR/$n/runner-id")
     [[ $runner_id =~ ^[0-9]+$ ]] || die "runner $n: no runner ID"
+    runner_name=$(cat "$RUN_DIR/$n/runner-name")
+    [[ $runner_name =~ ^nest-ci-[0-9]+-[0-9a-f]{8}$ ]] || die "runner $n: no runner name"
     container_args "$n"
     # Stopping the unit (SIGINT, the runner's graceful stop, which docker run passes
     # to the container) is not a lost signal.
@@ -298,9 +322,10 @@ run_runner() {
     docker run "${args[@]}" 3<&- &
     pid=$!
     (
-        trap 'exit 0' INT TERM
+        trap 'exit 2' INT TERM
         local started='' trusted='' accepted='' released=0 asked=-9 since=$SECONDS
         local worker='' container_pid='' message reason bound=${ACCEPT_SECONDS:-20}
+        local ended='' code=1
         while :; do
             if read -r -t 0.1 -u 3 message; then
                 # The gate stopped the worker again before it sent this; root alone
@@ -350,7 +375,7 @@ run_runner() {
                 if [ $((SECONDS - asked)) -ge 2 ]; then
                     asked=$SECONDS
                     status=0
-                    github_job "$runner_id" || status=$?
+                    github_job "$runner_id" "$runner_name" || status=$?
                     if [ "$status" = 0 ]; then
                         # shellcheck disable=SC2086 # one or more PIDs
                         if ! kill -CONT $worker; then
@@ -362,7 +387,10 @@ run_runner() {
                         info "runner $n: GitHub records a trusted event; releasing the worker"
                         continue
                     elif [ "$status" = 1 ]; then
-                        reason="GitHub records an event the pool does not run"
+                        reason="GitHub records a job the pool does not run"
+                        break
+                    elif [ "$status" != 2 ]; then
+                        reason="GitHub's record of the job could not be read, or is ambiguous"
                         break
                     fi
                 fi
@@ -370,13 +398,25 @@ run_runner() {
                 reason="GitHub records no trusted event for the job within $bound s"
                 break
             fi
-            [ -z "$accepted" ] || continue
+            if [ -n "$accepted" ]; then
+                # The job ends with its worker. The runner then has only to leave,
+                # which it gets JOB_END_SECONDS for, success or failure.
+                if [ -z "$ended" ] && [ $((SECONDS - asked)) -ge 1 ]; then
+                    asked=$SECONDS
+                    find_worker "$name" || ended=$SECONDS
+                fi
+                [ -n "$ended" ] && [ $((SECONDS - ended)) -ge "${JOB_END_SECONDS:-10}" ] || continue
+                reason="the job ended" code=0
+                break
+            fi
             [ $((SECONDS - released)) -ge "$bound" ] || continue
             reason="no ACCEPT within $bound s of releasing the worker"
             break
         done
         info "runner $n: $reason; killing the container"
-        docker kill --signal KILL "$name" >/dev/null 2>&1 || true
+        # For the job's end, the orchestrator kills it, so it knows why.
+        [ "$code" = 0 ] || docker kill --signal KILL "$name" >/dev/null 2>&1 || true
+        exit "$code"
     ) &
     watcher=$!
     exec 3<&-
@@ -390,6 +430,12 @@ run_runner() {
         kill "$watcher" 2>/dev/null || true
         wait "$watcher" 2>/dev/null || true
         return "$status"
+    fi
+    # The job ended and the runner did not leave in time.
+    if [ "$status" = 0 ] && [ -z "$stopping" ]; then
+        docker kill --signal KILL "$name" >/dev/null 2>&1 || true
+        wait "$pid" 2>/dev/null || true
+        return 0
     fi
     # The watcher ended first: it killed the container of a job it did not accept, or
     # its channel is lost, which kills it here too, unless the unit is stopping.
@@ -409,7 +455,7 @@ stop_runner() {
     remove_container "$n"
     rm -f -- "$dir/env" "$dir/verdict"
     [ ! -f "$dir/runner-id" ] || id=$(cat "$dir/runner-id")
-    rm -f -- "$dir/runner-id"
+    rm -f -- "$dir/runner-id" "$dir/runner-name"
     [[ $id =~ ^[0-9]+$ ]] || return 0
     # 404 when GitHub already removed it; nothing to report either way.
     github_api DELETE "$(runners_api)/actions/runners/$id" >/dev/null 2>&1 || true

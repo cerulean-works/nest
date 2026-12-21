@@ -109,8 +109,8 @@ runner group is described in [Install](#install).
 ### The job check
 
 A job on the pool runs only if root on the host accepts it, and root accepts a job
-only on a positive verdict: GitHub's own record of a trusted event, and the gate's
-`accept`. Every way a check can fail, refuse, hang, crash, be killed or never start
+only on a positive verdict: its own decision from GitHub's record of the job, and
+then the gate's `accept`. Every way a check can fail, refuse, hang, crash, be killed or never start
 ends with the container destroyed.
 
 **What a job must be.** `check-job.sh` reads the job's event from what the runner
@@ -140,11 +140,24 @@ refuses one on purpose.
 2. **It stops the worker (`SIGSTOP`) the moment it sees it.** The runner is still
    setting up the job then. The job-started hook comes after that, and the steps
    after the hook.
-3. **It asks GitHub which job the runner's registration (by runner ID) is running**,
-   and checks that run's event with the same rules as `check-job.sh`. GitHub's record
-   doesn't come from the container, so no step can change it. An event the pool
-   doesn't run kills the container at once. Only a trusted event releases the worker
-   (`SIGCONT`), so the hook can run.
+3. **It decides on the job from GitHub's record alone**, which doesn't come from the
+   container, so no step can change it. Among the repository's in-progress runs, it
+   finds the one in-progress job on this runner, by the registration's ID and name.
+   It releases the worker (`SIGCONT`), so the hook can run, only if that job's run is
+   all of:
+   - in `cerulean-works/nest`, by ID and name;
+   - from `cerulean-works/nest` itself, by ID and name, and not from a fork. A
+     fork's run, or one waiting for an approval, is never accepted. With the head in
+     the repository, a pull request's branch, a push and a manual run all come from
+     someone with write access to it;
+   - a push to `dev`, `main` or `release`, a pull request or a manual run.
+
+   Any other job kills the container at once, and so does a lookup that fails or is
+   ambiguous (more than one job on the runner). Everything `check-job.sh` checks is
+   checked here first, so a hook that dies after the release can't let a job root
+   hasn't vetted run. The one thing GitHub's run record doesn't tell root is whether
+   a push was to a branch or to a tag of the same name, and pushing a tag needs write
+   access too.
 4. **The gate stops the worker again and sends `accept`** with this job's token (see
    below). Root resumes the worker, and the job's steps start, only for that
    `accept`, as the first message from the container. A refusal, a wrong, missing or
@@ -155,7 +168,9 @@ refuses one on purpose.
    release. Otherwise root kills the container.
 
 Killing the container destroys it. The unit then deletes the runner's registration
-and starts a fresh runner. If the unit's own process dies, systemd's stop removes the
+and starts a fresh runner. An accepted job's container goes the same way when the
+job ends, success or failure: once its worker has ended, root destroys the container
+if the runner hasn't left within 10 s. If the unit's own process dies, systemd's stop removes the
 container too.
 
 **In the container: the gate.** The runner runs `job-started.sh` as its job-started
@@ -191,14 +206,14 @@ The channel is a FIFO, `/run/nest-ci-runner/N/verdict` on the host: root-owned, 
 directory. Inside the container it is the only writable host object. Root holds it
 open, and if root's reader fails, it kills the container.
 
-**What is left.** A job GitHub doesn't record as trusted runs no step: root holds its
-worker before the hook, and never releases it. One race remains: root finds the
+**What is left.** A job root hasn't vetted on GitHub's record runs no step: root
+holds its worker before the hook, and never releases it. One race remains: root finds the
 worker by polling every 0.1 s. A runner that got through setting up a job, its hook
 and the start of a step within that interval after starting the worker would run
 that step unheld. Setting up a job takes the runner far longer than that (among
-other things, it downloads the job's actions). For a job GitHub records as trusted,
-a hook that dies before its gate's stop lets the steps run before the `accept`; root
-still destroys the container at the bound.
+other things, it downloads the job's actions). For a job root vetted, a hook that
+dies before its gate's stop lets the steps run before the `accept`, which is then
+defence in depth; root still destroys the container at the bound.
 
 The check can't run before the runner starts: with JIT registration, GitHub gives a
 runner its job only after the runner connects, so nothing on the host knows the job
@@ -215,14 +230,24 @@ in advance.
   - These cases destroy the container without ever releasing the worker: a fork's
     job, a job GitHub doesn't list for the runner, an `accept` while the worker is
     held, and a job root can't tell has started.
+  - With the hook killed the moment root releases the worker, only vetted jobs (a
+    push to `dev`, a pull request from a branch, a manual run) were ever released.
+    Never released: a fork's pull request, a fork with the repository's ID, a push
+    to another branch, a scheduled run, another repository, another runner's job,
+    two jobs on the runner, no job, and a failed lookup.
+  - Root's GitHub check against every field it reads: the repository's and head's
+    ID and name, the fork flag, the run's and job's status, the runner's name, and
+    each event.
   - These destroy it after the release, without resuming the worker for steps: no
     message (the hook or gate was killed, crashed, hung or never started), an
     `accept` after the bound, a refusal, and a forged or token-less `accept`.
   - A replayed `accept` after the acceptance kills the container too.
   - An accepted, trusted job runs to its end, and root deletes the registration file
-    once the container exists.
-- Root's detection and signals on a real process named `Runner.Worker`, including a
-  PID namespace that is gone, which counts as "can't tell".
+    once the container exists. When the job's worker ends and the runner stays,
+    root destroys the container.
+- Root's detection and signals on a real process named `Runner.Worker`, in a
+  container's own PID namespace, including a namespace that is gone, which counts as
+  "can't tell".
 - The gate, in a disposable container with the runner image's sudo rule and a
   stand-in for the worker that starts the job's steps the moment the hook returns.
   The test plays root, resuming the worker only for the job's `accept`.
@@ -344,9 +369,10 @@ deletes once the container exists. In the container, the runner reads it from it
 environment and removes it from the environment it passes on, so the job's steps
 don't inherit it. The runner does keep it for as long as the job runs: in the
 environment its own processes started with, and in the credential files it writes
-to its directory. Both are readable by the job's user once a step runs. Only a job
-GitHub records as trusted gets that far, and root deletes the registration when the
-job ends.
+to its directory. Both are readable by the job's user once a step runs: **a running
+job can read its own runner's single-use credentials until the job ends.** Only a
+job root vetted on GitHub's record gets that far. When the job ends, success or
+failure, root destroys the container, and the unit deletes the registration.
 
 ### What the token is
 
@@ -541,6 +567,14 @@ their own. If a runner keeps failing to start, read its journal:
 - *no ACCEPT within … s of releasing the worker*: if the job's log shows the gate's
   `accepted`, the runner's "Set up job" took longer than `ACCEPT_SECONDS`; raise
   it. If not, the hook or gate never reached its verdict.
+- *GitHub records a job the pool does not run*: root's check refused the job, as for
+  a fork. If the job should have run, compare its run with the rules under
+  [The job check](#the-job-check).
+- *GitHub's record of the job could not be read, or is ambiguous*: the API call
+  failed (check the token and the host's egress to GitHub), or GitHub listed more
+  than one job on the runner. Root never releases a job it can't read.
+- *the job ended; killing the container*: normal. The job's worker ended and the
+  runner didn't leave within 10 s.
 - *cannot tell whether the job started* or *cannot see the container's
   processes*: root couldn't search the container's processes. Check that the unit
   runs as root and that `docker inspect` works on the host.

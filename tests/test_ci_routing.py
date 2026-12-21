@@ -464,26 +464,48 @@ class JobCheckTest(unittest.TestCase):
 TOKEN = "0123456789abcdef0123456789abcdef"
 
 
-def runs_fixture(event: str, head_branch: str, head_id: int | None) -> str:
-    head = None if head_id is None else {"id": head_id}
+RUNNER_NAME = "nest-ci-2-0123abcd"
+
+
+def runs_fixture(
+    event: str,
+    head_branch: str,
+    head_id: int | None,
+    head_name: str = REPOSITORY,
+    fork: bool = False,
+    status: str = "in_progress",
+    repository: tuple[int, str] = (REPOSITORY_ID, REPOSITORY),
+) -> str:
+    """GitHub's in-progress runs, as root reads them: one run, id 99."""
+    head = None if head_id is None else {"id": head_id, "full_name": head_name, "fork": fork}
     run = {
         "id": 99,
+        "status": status,
         "event": event,
         "head_branch": head_branch,
-        "repository": {"id": REPOSITORY_ID},
+        "repository": {"id": repository[0], "full_name": repository[1]},
         "head_repository": head,
     }
     return json.dumps({"workflow_runs": [run]})
 
 
+def jobs_fixture(*jobs: dict) -> str:
+    """Run 99's jobs; by default its one in-progress job on runner 4242."""
+    base = {"id": 1, "run_id": 99, "runner_id": 4242, "runner_name": RUNNER_NAME,
+            "status": "in_progress"}  # fmt: skip
+    return json.dumps({"jobs": [base | job for job in (jobs or ({},))]})
+
+
 TRUSTED_RUNS = runs_fixture("push", "dev", REPOSITORY_ID)
+OTHER_RUNNER = jobs_fixture({"runner_id": 7})
 FORK_RUNS = runs_fixture("pull_request", "main", REPOSITORY_ID + 1)
 
 # Stand-ins for what run_runner reaches outside the shell: `docker run` runs the
 # simulated container (container.sh) in a session of its own and `docker kill` kills
 # that session; root finds the worker once the container says the job started (or
-# cannot tell, STUB_FIND=2); holding and resuming the worker is logged; GitHub lists
-# one run, STUB_RUNS, whose one job runs on runner STUB_JOB_RUNNER.
+# cannot tell, STUB_FIND=2) until it says the worker ended; holding and resuming the
+# worker is logged; GitHub lists STUB_RUNS and their jobs STUB_JOBS, or fails
+# (STUB_API=fail).
 HOST_GATE_STUBS = r"""
 docker() {
     printf '%s\n' "docker $1" >> "$LOG"
@@ -504,8 +526,9 @@ kill() {
     esac
 }
 github_api() {
+    [ "${STUB_API:-}" != fail ] || return 22
     case $2 in
-    */jobs*) printf '{"jobs": [{"id": 1, "runner_id": %s}]}\n' "${STUB_JOB_RUNNER:-4242}" ;;
+    */jobs*) printf '%s\n' "$STUB_JOBS" ;;
     *) printf '%s\n' "$STUB_RUNS" ;;
     esac
 }
@@ -531,6 +554,7 @@ def gate_dir(tmp: Path, token: str = TOKEN) -> Path:
     os.mkfifo(run / "verdict", 0o602)
     (run / "env").write_text(f"ACTIONS_RUNNER_INPUT_JITCONFIG=x\nNEST_CI_ACCEPT_TOKEN={token}\n")
     (run / "runner-id").write_text("4242\n")
+    (run / "runner-name").write_text(f"{RUNNER_NAME}\n")
     (tmp / "conf").mkdir()
     (tmp / "conf" / "image").write_text("sha256:" + "a" * 64 + "\n")
     (tmp / "log").touch()
@@ -549,7 +573,12 @@ class HostGateTest(unittest.TestCase):
     synchronise: each case runs until run_runner returns."""
 
     def run_job(
-        self, container: str, runs: str = TRUSTED_RUNS, job_runner: str = "4242", find: str = ""
+        self,
+        container: str,
+        runs: str = TRUSTED_RUNS,
+        jobs: str = "",
+        find: str = "",
+        api: str = "",
     ) -> tuple[int, str, str, bool]:
         """Returns run_runner's status, the stubs' log, its output, and whether the
         registration file is gone."""
@@ -561,9 +590,11 @@ class HostGateTest(unittest.TestCase):
                 f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
                 f"CONF_DIR={tmp}/conf image_path={tmp}/conf/image RUN_DIR={tmp}/run\n"
                 f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID} CPUS_PER_RUNNER=1 "
-                "MEMORY_GB_PER_RUNNER=1 PIDS_PER_RUNNER=100 REGISTRY_MIRROR= ACCEPT_SECONDS=2\n"
+                "MEMORY_GB_PER_RUNNER=1 PIDS_PER_RUNNER=100 REGISTRY_MIRROR= ACCEPT_SECONDS=2 "
+                "JOB_END_SECONDS=1\n"
                 'status=0; run_runner 2 || status=$?; echo "status=$status"\n'
             )
+            jobs = jobs or jobs_fixture()
             result = subprocess.run(
                 ["bash", "-c", "set -euo pipefail\n" + script],
                 env={
@@ -573,8 +604,9 @@ class HostGateTest(unittest.TestCase):
                     "FIFO": str(run / "verdict"),
                     "TOKEN": TOKEN,
                     "STUB_RUNS": runs,
-                    "STUB_JOB_RUNNER": job_runner,
+                    "STUB_JOBS": jobs,
                     "STUB_FIND": find,
+                    "STUB_API": api,
                 },
                 capture_output=True,
                 text=True,
@@ -613,63 +645,128 @@ class HostGateTest(unittest.TestCase):
         trusted = JOB_STARTS + RELEASED
         # `resumes`: SIGCONTs root sent: its release on GitHub's record, then the
         # one for the ACCEPT.
-        for name, container, runs, job_runner, find, reason, resumes in (
+        for name, container, runs, jobs, find, reason, resumes in (
             # The hook or the gate was killed (SIGKILL, OOM), crashed, hung or never
             # started: no message at all.
-            ("no ACCEPT", trusted + HOLDS, TRUSTED_RUNS, "4242", "", "no ACCEPT", 1),
+            ("no ACCEPT", trusted + HOLDS, TRUSTED_RUNS, "", "", "no ACCEPT", 1),
             ("ACCEPT after the bound", trusted + "sleep 4\n" + ACCEPT + HOLDS,
-             TRUSTED_RUNS, "4242", "", "no ACCEPT", 1),
-            ("refusal", trusted + 'echo refuse > "$FIFO"\n' + HOLDS, TRUSTED_RUNS, "4242",
+             TRUSTED_RUNS, "", "", "no ACCEPT", 1),
+            ("refusal", trusted + 'echo refuse > "$FIFO"\n' + HOLDS, TRUSTED_RUNS, "",
              "", "refused", 1),
             # A step's guess, or another job's or container's token.
             ("forged ACCEPT", trusted + f'echo "accept {other}" > "$FIFO"\n' + HOLDS,
-             TRUSTED_RUNS, "4242", "", "unexpected message", 1),
+             TRUSTED_RUNS, "", "", "unexpected message", 1),
             ("ACCEPT without a token", trusted + 'echo accept > "$FIFO"\n' + HOLDS,
-             TRUSTED_RUNS, "4242", "", "unexpected message", 1),
+             TRUSTED_RUNS, "", "", "unexpected message", 1),
             # A replay after the acceptance has no effect but the kill.
             ("ACCEPT replayed", trusted + ACCEPT + RESUMED + ACCEPT + HOLDS, TRUSTED_RUNS,
-             "4242", "", "unexpected message", 2),
+             "", "", "unexpected message", 2),
             # The worker is held until GitHub's record: no step runs for any of these,
             # even if the hook died before its gate.
-            ("fork job", JOB_STARTS + HOLDS, FORK_RUNS, "4242", "", "GitHub records an event",
+            ("fork job", JOB_STARTS + HOLDS, FORK_RUNS, "", "", "GitHub records a job",
              0),
-            ("no job on this runner at GitHub", JOB_STARTS + HOLDS, TRUSTED_RUNS, "7", "",
+            ("no job on this runner at GitHub", JOB_STARTS + HOLDS, TRUSTED_RUNS, OTHER_RUNNER, "",
              "GitHub records no trusted event", 0),
-            ("ACCEPT while held", JOB_STARTS + ACCEPT + HOLDS, TRUSTED_RUNS, "7", "",
+            ("ACCEPT while held", JOB_STARTS + ACCEPT + HOLDS, TRUSTED_RUNS, OTHER_RUNNER, "",
              "unexpected message", 0),
             # Root cannot tell whether the job started: started, not accepted.
-            ("cannot tell", HOLDS, TRUSTED_RUNS, "4242", "2", "cannot tell", 0),
+            ("cannot tell", HOLDS, TRUSTED_RUNS, "", "2", "cannot tell", 0),
         ):  # fmt: skip
             with self.subTest(name):
-                status, log, out, _ = self.run_job(container, runs, job_runner, find)
+                status, log, out, _ = self.run_job(container, runs, jobs, find)
                 self.assertNotEqual(status, 0, out)
                 self.assertIn("docker kill", log)
                 self.assertIn(reason, out)
                 self.assertEqual(log.count("kill -CONT"), resumes, log)
 
+    def test_a_hook_killed_at_the_release_lets_only_vetted_jobs_run(self) -> None:
+        # The hook is SIGKILLed the moment root first resumes the worker, so the
+        # container never sends anything: only a job root vetted on GitHub's record
+        # alone ever got that release.
+        dies_at_release = JOB_STARTS + HOLDS
+        for name, runs, jobs, api, vetted in (
+            ("push to dev", TRUSTED_RUNS, "", "", True),
+            ("pull request from a branch",
+             runs_fixture("pull_request", "feature", REPOSITORY_ID), "", "", True),
+            ("manual run", runs_fixture("workflow_dispatch", "feature", REPOSITORY_ID), "", "",
+             True),
+            ("fork pull request", FORK_RUNS, "", "", False),
+            ("fork with this repository's ID",
+             runs_fixture("pull_request", "main", REPOSITORY_ID, fork=True), "", "", False),
+            ("push to another branch", runs_fixture("push", "feature", REPOSITORY_ID), "", "",
+             False),
+            ("scheduled run", runs_fixture("schedule", "dev", REPOSITORY_ID), "", "", False),
+            ("another repository",
+             runs_fixture("push", "dev", REPOSITORY_ID, repository=(1, "someone/nest")), "", "",
+             False),
+            ("job of another runner name", TRUSTED_RUNS, jobs_fixture({"runner_name": "x"}), "",
+             False),
+            ("two jobs on the runner", TRUSTED_RUNS, jobs_fixture({}, {"id": 2}), "", False),
+            ("no job on the runner", TRUSTED_RUNS, OTHER_RUNNER, "", False),
+            ("GitHub lookup fails", TRUSTED_RUNS, "", "fail", False),
+        ):  # fmt: skip
+            with self.subTest(name):
+                status, log, out, _ = self.run_job(dies_at_release, runs, jobs, api=api)
+                self.assertNotEqual(status, 0, out)
+                self.assertIn("docker kill", log)
+                self.assertEqual(log.count("kill -CONT"), 1 if vetted else 0, out)
+                if vetted:
+                    self.assertIn("no ACCEPT", out)
+
+    def test_the_container_is_destroyed_when_the_job_ends(self) -> None:
+        # The worker ends, success or failure, and the runner lingers: root destroys
+        # the container, and the unit's stop then deletes the registration.
+        status, log, out, _ = self.run_job(
+            JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + 'rm "$WORK/started"\n' + HOLDS
+        )
+        self.assertEqual(status, 0, out)
+        self.assertIn("the job ended", out)
+        self.assertIn("docker kill", log)
+
     def test_github_names_only_the_trusted_events(self) -> None:
         script = (
             f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
             f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n"
-            'status=0; github_job 4242 || status=$?; echo "$status"\n'
+            f'status=0; github_job 4242 {RUNNER_NAME} || status=$?; echo "$status"\n'
         )
-        for runs, expected in (
-            (TRUSTED_RUNS, "0"),
-            (runs_fixture("push", "main", REPOSITORY_ID), "0"),
-            (runs_fixture("pull_request", "feature", REPOSITORY_ID), "0"),
-            (runs_fixture("workflow_dispatch", "feature", REPOSITORY_ID), "0"),
-            (runs_fixture("push", "feature", REPOSITORY_ID), "1"),
-            (runs_fixture("push", "v0.1.0", REPOSITORY_ID), "1"),
-            (FORK_RUNS, "1"),
-            (runs_fixture("pull_request", "main", None), "1"),
-            (runs_fixture("pull_request_target", "main", REPOSITORY_ID), "1"),
-            (runs_fixture("schedule", "dev", REPOSITORY_ID), "1"),
-            ('{"workflow_runs": []}', "2"),
+        same = REPOSITORY_ID
+        for runs, jobs, api, expected in (
+            (TRUSTED_RUNS, "", "", "0"),
+            (runs_fixture("push", "main", same), "", "", "0"),
+            (runs_fixture("push", "release", same), "", "", "0"),
+            (runs_fixture("pull_request", "feature", same), "", "", "0"),
+            (runs_fixture("workflow_dispatch", "feature", same), "", "", "0"),
+            (runs_fixture("push", "feature", same), "", "", "1"),
+            (runs_fixture("push", "v0.1.0", same), "", "", "1"),
+            (FORK_RUNS, "", "", "1"),
+            (runs_fixture("pull_request", "main", None), "", "", "1"),
+            (runs_fixture("pull_request", "main", same, fork=True), "", "", "1"),
+            (runs_fixture("pull_request", "main", same, head_name="someone/nest"), "", "", "1"),
+            (runs_fixture("push", "dev", same, repository=(same, "someone/nest")), "", "", "1"),
+            (runs_fixture("push", "dev", same, repository=(1, REPOSITORY)), "", "", "1"),
+            (runs_fixture("push", "dev", same, status="queued"), "", "", "1"),
+            (runs_fixture("pull_request_target", "main", same), "", "", "1"),
+            (runs_fixture("schedule", "dev", same), "", "", "1"),
+            (runs_fixture("workflow_run", "dev", same), "", "", "1"),
+            (TRUSTED_RUNS, jobs_fixture({"runner_name": "nest-ci-3-0123abcd"}), "", "1"),
+            (TRUSTED_RUNS, jobs_fixture({"status": "completed"}), "", "1"),
+            (TRUSTED_RUNS, jobs_fixture({"run_id": 98}), "", "1"),
+            ('{"workflow_runs": []}', "", "", "2"),
+            (TRUSTED_RUNS, OTHER_RUNNER, "", "2"),
+            (TRUSTED_RUNS, jobs_fixture({}, {"id": 2}), "", "3"),
+            (TRUSTED_RUNS, "", "fail", "3"),
+            ("not json", "", "", "3"),
+            (TRUSTED_RUNS, "not json", "", "3"),
         ):
-            with self.subTest(runs=runs):
+            with self.subTest(runs=runs, jobs=jobs, api=api):
                 result = subprocess.run(
                     ["bash", "-c", script],
-                    env={"PATH": os.environ["PATH"], "STUB_RUNS": runs},
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "STUB_RUNS": runs,
+                        "STUB_JOBS": jobs or jobs_fixture(),
+                        "STUB_API": api,
+                    },
                     capture_output=True,
                     text=True,
                     check=False,
@@ -1248,7 +1345,7 @@ class HostSideTest(unittest.TestCase):
             (tmp / "run").chmod(0o700)
             victim = tmp / "victim"
             victim.write_text("untouched\n")
-            for name in ("env", "runner-id", "verdict"):
+            for name in ("env", "runner-id", "runner-name", "verdict"):
                 (run / name).symlink_to(victim)
             result = self.run_lib(tmp, "prepare_runner 2")
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -1260,6 +1357,7 @@ class HostSideTest(unittest.TestCase):
                     r"ACTIONS_RUNNER_INPUT_JITCONFIG=SECRETJIT\nNEST_CI_ACCEPT_TOKEN=[0-9a-f]{32}\n",
                 ),
                 ("runner-id", r"4242\n"),
+                ("runner-name", r"nest-ci-2-[0-9a-f]{8}\n"),
             ):
                 path = run / name
                 self.assertFalse(path.is_symlink(), name)
@@ -1268,7 +1366,10 @@ class HostSideTest(unittest.TestCase):
             verdict = (run / "verdict").lstat()
             self.assertTrue(stat.S_ISFIFO(verdict.st_mode))
             self.assertEqual(verdict.st_mode & 0o777, 0o602)
-            self.assertEqual(sorted(p.name for p in run.iterdir()), ["env", "runner-id", "verdict"])
+            self.assertEqual(
+                sorted(p.name for p in run.iterdir()),
+                ["env", "runner-id", "runner-name", "verdict"],
+            )
             log = (tmp / "log").read_text().splitlines()
             # The previous container goes before anything else.
             self.assertEqual(log[0], "docker rm --force --volumes nest-ci-runner-2")
@@ -1324,6 +1425,7 @@ class HostSideTest(unittest.TestCase):
             run.mkdir(parents=True)
             (run / "env").write_text("ACTIONS_RUNNER_INPUT_JITCONFIG=x\n")
             (run / "runner-id").write_text("4242\n")
+            (run / "runner-name").write_text(f"{RUNNER_NAME}\n")
             os.mkfifo(run / "verdict")
             result = self.run_lib(tmp, "stop_runner 2")
             self.assertEqual(result.returncode, 0, result.stderr)
