@@ -12,6 +12,16 @@
   `release/v<version>`, for the release pull request into `main` (#420, #421).
   The `v0.1.0b1` notes name the old branch.
 
+## gRPC rate limits
+
+- **Configurable burst, and polite SDK polling (#462).**
+  `NEST_GRPC_RATE_BURST_PER_USER` and `NEST_GRPC_RATE_BURST_PER_PEER` (also
+  `grpc.rate_burst_per_user` / `_per_peer` in `nest.toml`) set the token bucket's
+  size; unset keeps `max(5, rate // 10)`, so nothing changes until an operator
+  sets one. A value outside 1 to the matching rate limit stops startup. The SDK
+  jitters its status polls and retries a `rate_limited` refusal with bounded
+  exponential backoff (honoring `retry-after`) instead of ending progress.
+
 ## Console
 
 - **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*

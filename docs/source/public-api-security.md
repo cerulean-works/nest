@@ -127,6 +127,8 @@ result. These limits apply to it:
 | `NEST_GRPC_MAX_METADATA_BYTES` | `16384` | Largest request metadata, 1024 to 65536. |
 | `NEST_GRPC_RATE_LIMIT_PER_PEER` | `600` | Calls per minute per client address; `0` turns it off. |
 | `NEST_GRPC_RATE_LIMIT_PER_USER` | `300` | Calls per minute per authenticated User; `0` turns it off. |
+| `NEST_GRPC_RATE_BURST_PER_PEER` | `max(5, rate // 10)` | Calls one client address may send back to back; 1 to `NEST_GRPC_RATE_LIMIT_PER_PEER`. |
+| `NEST_GRPC_RATE_BURST_PER_USER` | `max(5, rate // 10)` | Calls one authenticated User may send back to back; 1 to `NEST_GRPC_RATE_LIMIT_PER_USER`. |
 | `NEST_GRPC_ALLOWED_PEERS` | Unset (all) | Comma-separated IP addresses or CIDR networks; connections from anywhere else are refused before authentication. |
 | `NEST_GRPC_TRUSTED_PROXIES` | Unset (none) | Gateways whose `x-forwarded-for` names the client address. |
 | `NEST_CONTROLLER_LOCAL_EXECUTION` | `true` on a loopback listener or without authentication, else `false` | Whether an authenticated Controller with `NEST_EXECUTOR=local` runs calls in its own process. Refused with `NEST_EXECUTOR=slurm`. |
