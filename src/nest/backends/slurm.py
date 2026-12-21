@@ -2513,9 +2513,7 @@ class SlurmBackend:
             submit += ' "$nest_script"'
         if script_args:
             submit += " " + shlex.join(script_args)
-        command = (
-            f"{c}cd {shlex.quote(workdir)} && {prelude}{c}echo {_SUBMIT_MARKER} && {submit}"
-        )
+        command = f"{c}cd {shlex.quote(workdir)} && {prelude}{c}echo {_SUBMIT_MARKER} && {submit}"
         if self.config.shape.no_gpus:
             command = _scheduler_unmask() + command
         unknown = (
