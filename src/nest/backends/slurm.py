@@ -1212,11 +1212,15 @@ def _scheduler_scrub() -> str:
         "not be cleared from the submission environment; nothing was submitted"
     )
     listed = 'nest_env=$(command env) && [ -n "$nest_env" ]'
+    # Each step's status is checked: the listing, the names sed found in it (the
+    # pipeline's status is sed's), every unset, and the final listing and check.
     return (
         f"{{ {{ {listed} && "
-        f"for nest_var in $(printf '%s\\n' \"$nest_env\" | command sed -n -E {names}); do "
-        f'[ "$nest_var" = {_KEPT_SCHEDULER_VARIABLE} ] || unset "$nest_var"; '
-        f"done && {listed} && "
+        f"nest_names=$(printf '%s\\n' \"$nest_env\" | command sed -n -E {names}) && "
+        "nest_failed= && "
+        f"for nest_var in $(printf '%s\\n' \"$nest_names\"); do "
+        f'[ "$nest_var" = {_KEPT_SCHEDULER_VARIABLE} ] || unset "$nest_var" || nest_failed=1; '
+        f'done && [ -z "$nest_failed" ] && {listed} && '
         f"{{ printf '%s\\n' \"$nest_env\" | command awk {left}; [ $? -eq 1 ]; }}; }} "
         f"|| {{ echo {refused} >&2; false; }}; }} && "
     )
