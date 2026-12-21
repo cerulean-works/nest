@@ -981,6 +981,28 @@ def _gpu_gres(item: str) -> bool:
     return item.split(":", 1)[0] in GPU_GRES_NAMES
 
 
+# The blanks of C's `isspace`, which sbatch uses to split arguments.
+_C_SPACE = " \t\n\v\f\r"
+# Characters a batch script on a Platform without GPUs may not contain: sbatch reads
+# lines and arguments around them differently from a plain `\n` split, and NUL
+# ends a C string early.
+_UNSUPPORTED_SCRIPT_CHARACTERS = frozenset("\r\v\f\0")
+
+
+def batch_script_unsupported_character(text: str) -> tuple[str, int] | None:
+    """
+    The first character of a batch script that a Platform without GPUs refuses
+    (`\r`, including a DOS `\r\n` line end, `\v`, `\f` or NUL), escaped, with its
+    1-based line number (lines split on `\n`, as sbatch splits them); `None` when the
+    script has none, so the directive checks read it exactly as sbatch does.
+    """
+    for number, line in enumerate(text.split("\n"), start=1):
+        for character in line:
+            if character in _UNSUPPORTED_SCRIPT_CHARACTERS:
+                return repr(character)[1:-1], number
+    return None
+
+
 def batch_script_translated_directives(text: str) -> tuple[str, ...]:
     """
     The other schedulers' directive prefixes a batch script uses that `sbatch` would
@@ -1014,8 +1036,9 @@ def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
         `tuple[str, ...]`: Each GPU-requesting option, as written, in order.
     """
     found: list[str] = []
-    for line in text.splitlines():
-        stripped = line.strip()
+    for line in text.split("\n"):
+        # sbatch's `next_line` splits on `\n` only, and its `isspace` blanks are these.
+        stripped = line.strip(_C_SPACE)
         if stripped and not stripped.startswith("#"):
             break
         magic = next((m for m in _DIRECTIVE_MAGIC if stripped.startswith(m)), None)

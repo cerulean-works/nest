@@ -135,6 +135,7 @@ from .backends.slurm import (
     SlurmJobInfo,
     batch_script_gpu_requests,
     batch_script_translated_directives,
+    batch_script_unsupported_character,
     check_worker_shape,
     environment_build_allocation,
     operator_side_build_failure,
@@ -498,6 +499,26 @@ def unsupported_directive_refusal(
     )
 
 
+def unsupported_characters_refusal(
+    platform: str, character: str, line: int
+) -> AdmissionRefusedError:
+    """
+    The refusal of a batch script with a character Nest cannot read as sbatch does
+    (`\r`, `\v`, `\f`, NUL) on `platform`, a CPU-only Platform:
+    `unsupported_batch_characters`, `FAILED_PRECONDITION`.
+    """
+    return AdmissionRefusedError(
+        "unsupported_batch_characters",
+        f"Platform {platform!r} is CPU only, and its batch scripts are checked for GPU "
+        f"requests, which needs plain lines; this one has the character {character} on "
+        f"line {line}. "
+        "Save it with Unix line endings (\\n) and without \\r, \\v, \\f or NUL "
+        "characters. Nothing was submitted",
+        grpc.StatusCode.FAILED_PRECONDITION,
+        {"platform": platform, "character": character, "line": line},
+    )
+
+
 def unreadable_script_refusal(error: InfrastructureError) -> AdmissionRefusedError:
     """
     The refusal of a batch script a CPU-only Platform could not read to check:
@@ -526,7 +547,9 @@ def unreadable_script_refusal(error: InfrastructureError) -> AdmissionRefusedErr
 def checked_batch_script(backend: SlurmBackend, platform: str, workdir: str, script: str) -> bytes:
     """
     Reads `script` from `workdir` on a CPU-only Platform and returns its bytes when it
-    uses no other scheduler's directives `sbatch` would translate (see
+    has only plain `\n` lines (see
+    [`backends.slurm.batch_script_unsupported_character`]), uses no other
+    scheduler's directives `sbatch` would translate (see
     [`backends.slurm.batch_script_translated_directives`]) and no `#SBATCH` directive
     asks for GPUs (see [`backends.slurm.batch_script_gpu_requests`]); the caller submits exactly those
     bytes. Raises [`admission.AdmissionRefusedError`] otherwise, before anything is
@@ -538,6 +561,9 @@ def checked_batch_script(backend: SlurmBackend, platform: str, workdir: str, scr
         logger.warning("Batch script could not be checked script=%s: %s", script, exc)
         raise unreadable_script_refusal(exc) from None
     decoded = text.decode(errors="replace")
+    unsupported = batch_script_unsupported_character(decoded)
+    if unsupported is not None:
+        raise unsupported_characters_refusal(platform, *unsupported)
     translated = batch_script_translated_directives(decoded)
     if translated:
         raise unsupported_directive_refusal(platform, translated)

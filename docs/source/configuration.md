@@ -561,7 +561,10 @@ mirrors it for display. On `none`:
   `accelerator=true`), is refused with `FAILED_PRECONDITION`
   (`unsupported_batch_directive`); write them as `#SBATCH` options. Every job on
   the Platform is also submitted with `--ignore-pbs`, so `sbatch` never translates
-  them.
+  them. The script must have plain Unix lines: one with `\r` (including DOS `\r\n`
+  line ends), `\v`, `\f` or NUL anywhere, around which `sbatch` would read lines
+  and arguments differently from the check, is refused with `FAILED_PRECONDITION`
+  (`unsupported_batch_characters`), naming the character and its line.
   This holds under `NEST_LIMIT_BATCH_SCRIPTS=trusted` too; GPU Platforms submit
   batch scripts as before.
 - **Slurm's refusal reaches the user, sanitized.** When `sbatch` itself refuses

@@ -50,6 +50,7 @@ from nest.backends.slurm import (
     WorkerShape,
     batch_script_gpu_requests,
     batch_script_translated_directives,
+    batch_script_unsupported_character,
     check_worker_shape,
     submission_refusal,
     worker_shape,
@@ -516,6 +517,31 @@ TRANSLATED_SCRIPTS = (
 )
 
 
+# Each with the escaped character and line Nest names. A lone \r, \v or \f inside a
+# directive is a blank to sbatch, so `--gpus=1` would be one of its arguments.
+UNSUPPORTED_CHARACTERS = (
+    ("#!/bin/bash\n#SBATCH --mem=1G\r--gpus=1\necho hi\n", "\\r", 2),
+    ("#!/bin/bash\n#SBATCH --mem=1G\x0b--gpus=1\necho hi\n", "\\x0b", 2),
+    ("#!/bin/bash\n#SBATCH --mem=1G\x0c--gpus=1\necho hi\n", "\\x0c", 2),
+    ("#!/bin/bash\n#SBATCH --mem=1G\necho hi\x00\n", "\\x00", 3),
+    ("#!/bin/bash\r\n#SBATCH --mem=1G\r\necho hi\r\n", "\\r", 1),  # CRLF
+    ("#!/bin/bash\n#SBATCH --mem=1G\rhi\n#SBATCH --gpus=1\n", "\\r", 2),
+)
+
+
+@pytest.mark.parametrize(("text", "character", "line"), UNSUPPORTED_CHARACTERS)
+def test_characters_sbatch_reads_differently_are_found(text, character, line):
+    assert batch_script_unsupported_character(text) == (character, line)
+
+
+def test_lines_are_split_on_newlines_only():
+    # Unicode line breaks Python's splitlines() honours are not breaks to sbatch.
+    text = "#!/bin/bash\n#SBATCH --mem=1G\x1c--gpus=1 --gres=gpu:1\necho hi\n"
+    assert batch_script_unsupported_character(text) is None
+    assert batch_script_gpu_requests(text) == ("--gres=gpu:1",)
+    assert batch_script_gpu_requests("#!/bin/bash\n#SBATCH -c1\u2028echo\n#SBATCH -G1\n")
+
+
 @pytest.mark.parametrize("text", TRANSLATED_SCRIPTS)
 def test_directives_sbatch_would_translate_are_found_anywhere(text):
     assert batch_script_translated_directives(text) in (("#PBS",), ("#BSUB",))
@@ -822,6 +848,30 @@ def test_a_batch_script_sbatch_would_translate_is_refused(start, hpc, text):
     assert hpc.calls("sbatch") == []
 
 
+@pytest.mark.parametrize(("text", "character", "line"), UNSUPPORTED_CHARACTERS)
+def test_a_batch_script_with_unsupported_characters_is_refused(start, hpc, text, character, line):
+    stub = start()
+    with pytest.raises(grpc.RpcError) as caught:
+        _submit_job(stub, hpc, text)
+    error = cast(grpc.Call, caught.value)
+    assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
+    kind = dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA]
+    assert kind == "unsupported_batch_characters"
+    assert f"the character {character} on line {line}" in (error.details() or "")
+    assert hpc.calls("sbatch") == []
+
+
+def test_a_gpu_platform_still_submits_a_crlf_batch_script_as_before(start, hpc):
+    # Not checked there: sbatch's own handling applies, as before.
+    stub = start(NEST_SLURM_GPU="available")
+    (hpc.base / "dos.sbatch").write_text("#!/bin/bash\r\necho hi\r\n")
+    stub.SubmitJob(
+        execution_pb2.SubmitJobRequest(workdir=str(hpc.base), script="dos.sbatch"), timeout=30
+    )
+    [job] = hpc.calls("sbatch")
+    assert job["script"].endswith("dos.sbatch") and "--ignore-pbs" not in job["flags"]
+
+
 def test_a_gpu_free_batch_script_is_submitted_as_checked(start, hpc):
     stub = start()
     text = "#!/bin/bash\n#SBATCH --gres=tmp:1\necho hi\n#SBATCH --gpus=1\n"
@@ -1070,6 +1120,16 @@ class CpuOnlyPlatformTests(_CpuBase):
             error = self.refused(lambda text=text: self.submit_script(text))
             self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
             self.assertIn("[unsupported_batch_directive]", error.details())
+        self.assertEqual(self.sbatch_calls(), [])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
+
+    def test_a_batch_script_with_unsupported_characters_is_refused_before_registering(self):
+        for text, character, line in UNSUPPORTED_CHARACTERS:
+            error = self.refused(lambda text=text: self.submit_script(text))
+            self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertIn("[unsupported_batch_characters]", error.details())
+            self.assertIn(f"the character {character} on line {line}", error.details())
         self.assertEqual(self.sbatch_calls(), [])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
