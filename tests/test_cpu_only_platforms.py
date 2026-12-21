@@ -434,7 +434,7 @@ def test_a_copy_that_still_names_a_gpu_is_refused_before_sbatch():
         slurm.submit("/nest", "scripts/worker.sbatch", gpu=0, gpu_free_script=copy)
     command = run.call_args.args[0]
     check = command.index("grep -Eiq")
-    assert check < command.index("echo nest-sbatch-started") < command.index(" sbatch ")
+    assert check < command.index("echo nest-sbatch-started") < command.rindex(" sbatch ")
     # Run the real prelude on a script the strip can't clean: grep refuses it.
     with tempfile.TemporaryDirectory() as tmp:
         script, target = Path(tmp, "worker.sbatch"), Path(tmp, "copy", "worker.sbatch")
@@ -455,11 +455,16 @@ def test_a_copy_that_still_names_a_gpu_is_refused_before_sbatch():
         assert result.stdout == b"submitted\n"
         assert target.read_text() == "#!/bin/bash\n#SBATCH --mem=1G\n"
         # A check that cannot run (grep fails or is missing) refuses too.
-        for broken in ("grep() { return 2; }; ", "grep() { return 127; }; "):
+        tool = Path(tmp, "tool")
+        tool.mkdir()
+        for broken in ("exit 2", "exit 127"):
+            (tool / "grep").write_text(f"#!/bin/sh\n{broken}\n")
+            (tool / "grep").chmod(0o755)
             result = subprocess.run(
-                ["bash", "-c", broken + prelude + "echo submitted"],
+                ["bash", "-c", prelude + "echo submitted"],
                 capture_output=True,
                 check=False,
+                env={**os.environ, "PATH": f"{tool}:{os.environ['PATH']}"},
             )
             assert result.returncode != 0 and b"submitted" not in result.stdout
             assert b"could not be checked; nothing was submitted" in result.stderr
@@ -734,10 +739,12 @@ def _shell(name):
     return name
 
 
-def _run_submission(tmp_path, shape, prologue="", shell="dash", tools=None):
+def _run_submission(tmp_path, shape, prologue="", shell="dash", tools=None, rc=None, **submit):
     """Runs `submit`'s remote command in a local shell against an `sbatch` that prints
     the Slurm variables it was given. `tools` maps a command (`env`, `sed`) to a shell
-    script that stands in for it on the login node."""
+    script that stands in for it on the login node; `rc` is planted as the shell's rc
+    file (zsh's `.zshenv`, bash's `BASH_ENV` with aliases on; for dash, which reads
+    none for `-c`, a leading line); `prologue` is a leading line in any shell."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     path = f"{bin_dir}:/usr/bin:/bin"
@@ -752,10 +759,19 @@ def _run_submission(tmp_path, shape, prologue="", shell="dash", tools=None):
         "#!/bin/sh\n/usr/bin/env | grep -E '^(SBATCH|SLURM|SALLOC|SRUN)_' | sort >&2\necho 42\n"
     )
     (bin_dir / "sbatch").chmod(0o755)
+    env = {"PATH": path, "NOT_SLURM": "1", **SCHEDULER_INPUT}
+    if rc is not None and shell == "zsh":
+        (tmp_path / "zdot").mkdir()
+        (tmp_path / "zdot" / ".zshenv").write_text(rc + "\n")
+        env["ZDOTDIR"] = str(tmp_path / "zdot")
+    elif rc is not None and shell == "bash":
+        (tmp_path / "bashrc").write_text("shopt -s expand_aliases\n" + rc + "\n")
+        env["BASH_ENV"] = str(tmp_path / "bashrc")
+    elif rc is not None:
+        prologue = rc + "\n" + prologue
     slurm = _backend(shape=shape)
     with mock.patch.object(slurm.transport, "_process", return_value=_completed()) as run:
-        slurm.submit(str(tmp_path), "job.sbatch", gpu=0)
-    env = {"PATH": path, "NOT_SLURM": "1", **SCHEDULER_INPUT}
+        slurm.submit(str(tmp_path), submit.pop("script", "job.sbatch"), gpu=0, **submit)
     return subprocess.run(
         # The prologue is a line of its own, as a login shell's rc files are.
         [_shell(shell), "-c", prologue + "\n" + run.call_args.args[0]],
@@ -818,21 +834,23 @@ def test_a_variable_still_set_after_the_unset_stops_the_submission(tmp_path, she
 
 def _masks(shell):
     """Ordinary masking a login shell's rc files could define: functions named
-    `printf`, `[` (which dash cannot define) and `env`, and aliases where the shell
-    expands them in a script (dash and zsh)."""
-    functions = "printf() { :; }; env() { echo SBATCH_GRES=gpu:1; }"
+    `printf`, `[` (which dash cannot define), `env` and `sbatch` (which adds a GPU
+    request), and aliases of the same names."""
+    functions = (
+        "printf() { :; }\nenv() { echo SBATCH_GRES=gpu:1; }\n"
+        'sbatch() { SBATCH_GPUS=1; export SBATCH_GPUS; command sbatch "$@"; }'
+    )
     if shell != "dash":
-        functions += "; [() { return 0; }"
-    if shell == "bash":
-        return functions
-    return functions + "\nalias printf=true env=true sed=true"
+        functions += "\n[() { return 0; }"
+    return functions + "\nalias printf=true env=true sed=true sbatch='SBATCH_GPUS=1 sbatch'"
 
 
 @pytest.mark.parametrize("shell", SHELLS)
 def test_masking_functions_and_aliases_are_removed_before_the_scrub(tmp_path, shell):
-    done = _run_submission(tmp_path, CPU_SHAPE, prologue=_masks(shell), shell=shell)
+    done = _run_submission(tmp_path, CPU_SHAPE, rc=_masks(shell), shell=shell)
     assert done.returncode == 0, done.stderr
     assert done.stdout.splitlines() == ["nest-sbatch-started", "42"]
+    # Neither the sbatch function nor its alias added SBATCH_GPUS.
     assert done.stderr.splitlines() == ["SLURM_CONF=/placeholder/slurm.conf"]
 
 
@@ -840,8 +858,36 @@ def test_masking_functions_and_aliases_are_removed_before_the_scrub(tmp_path, sh
 def test_masking_cannot_hide_a_leftover_slurm_variable(tmp_path, shell):
     # An `env` that always lists SBATCH_GRES=gpu:1, under the masking above.
     tools = {"env": '/usr/bin/env "$@"; echo SBATCH_GRES=gpu:1'}
-    done = _run_submission(tmp_path, CPU_SHAPE, prologue=_masks(shell), shell=shell, tools=tools)
+    done = _run_submission(tmp_path, CPU_SHAPE, rc=_masks(shell), shell=shell, tools=tools)
     _assert_refused(done)
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_masking_cannot_keep_a_gpu_line_in_the_worker_copy(tmp_path, shell):
+    # A `sed` that copies the script unchanged and a `grep` that finds nothing,
+    # as functions and as aliases: the copy is still stripped and checked.
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "worker.sbatch").write_text(
+        "#!/bin/bash\n#SBATCH --gres=gpu:1\n#SBATCH --mem=1G\necho hi\n"
+    )
+    (tmp_path / "attempt").mkdir()
+    copy = tmp_path / "attempt" / "worker.sbatch"
+    # Functions first: zsh would expand an alias of the same name in a definition.
+    rc = (
+        'sed() { /bin/cat "$4"; }\ngrep() { return 1; }\n' + _masks(shell) + "\n"
+        "alias sed='nest_s() { /bin/cat \"$4\"; }; nest_s' grep=false"
+    )
+    done = _run_submission(
+        tmp_path,
+        CPU_SHAPE,
+        rc=rc,
+        shell=shell,
+        script="scripts/worker.sbatch",
+        gpu_free_script=str(copy),
+    )
+    assert done.returncode == 0, done.stderr
+    assert copy.read_text() == "#!/bin/bash\n#SBATCH --mem=1G\necho hi\n"
+    assert done.stderr.splitlines() == ["SLURM_CONF=/placeholder/slurm.conf"]
 
 
 def test_a_masking_function_that_cannot_be_removed_stops_the_submission(tmp_path):
@@ -872,13 +918,22 @@ def test_the_checked_bytes_are_what_sbatch_gets():
         # The file on disk changed after the check: sbatch still gets the checked bytes.
         Path(tmp, "jobs").mkdir()
         Path(tmp, "jobs", "run.sbatch").write_text("#!/bin/bash\n#SBATCH --gpus=8\n")
-        fake = (
-            'sbatch() { s=${@:$#-1:1}; printf "%s|%s|" "$(basename -- "$s")" "${@:$#:1}"; '
-            'cat -- "$s"; echo "$s" > seen; }; '
+        # An sbatch on the login node that prints the script's name, the argument
+        # after it and its body, and records its path.
+        Path(tmp, "bin").mkdir()
+        fake = Path(tmp, "bin", "sbatch")
+        fake.write_text(
+            '#!/bin/bash\ns=${@:$#-1:1}; printf "%s|%s|" "$(basename -- "$s")" "${@:$#:1}"; '
+            'cat -- "$s"; echo "$s" > seen\n'
         )
+        fake.chmod(0o755)
         local = command.replace("cd /nest", f"cd {shlex.quote(tmp)}", 1)
         result = subprocess.run(
-            ["bash", "-c", fake + local], input=checked, capture_output=True, check=True
+            ["bash", "-c", local],
+            input=checked,
+            capture_output=True,
+            check=True,
+            env={**os.environ, "PATH": f"{tmp}/bin:{os.environ['PATH']}"},
         )
         name, arg, body = result.stdout.decode().split("nest-sbatch-started\n", 1)[1].split("|")
         assert (name, arg, body) == ("run.sbatch", "a b", checked.decode())
@@ -922,7 +977,7 @@ def test_submit_sends_a_gpu_free_copy_and_no_gpu_flag():
     command = run.call_args.args[0]
     sbatch = command.split("echo nest-sbatch-started && ", 1)[1]
     assert "--gpu" not in sbatch and "--gres" not in sbatch
-    assert f"-- scripts/worker.sbatch > {copy} && {{ grep -Eiq" in command
+    assert f"-- scripts/worker.sbatch > {copy} && {{ command grep -Eiq" in command
     assert command.endswith(f"--cpus-per-task=2 --time=00:05:00 {copy}")
     for bad in (
         {"gpu": 1},

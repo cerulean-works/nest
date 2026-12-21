@@ -1189,22 +1189,47 @@ def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
     return tuple(found)
 
 
-_SCRUB_NAMES = ("unalias", "unset", "command", "printf", "[", "test", "env", "sed", "awk", "false")
-"""The names the scrub calls: any alias or shell function of the same name is
-removed first (see [`backends.slurm._scheduler_unmask`])."""
+_SCRUB_NAMES = (
+    "unalias",
+    "unset",
+    "command",
+    "printf",
+    "[",
+    "test",
+    "env",
+    "sed",
+    "awk",
+    "false",
+    "grep",
+    "echo",
+    "cd",
+    "mkdir",
+    "mktemp",
+    "trap",
+    "rm",
+    "cat",
+    "sbatch",
+)
+"""The names a Platform without GPUs' submission command calls, all through
+`command`: any shell function of the same name is removed first (see
+[`backends.slurm._scheduler_unmask`])."""
 
 
 def _scheduler_unmask() -> str:
     """
     The first line of a Platform without GPUs' submission command, ending in a
     newline: it removes every alias (`\\unalias -a`) and every shell function named
-    as one of `_SCRUB_NAMES` (`\\unset -f`), so a login shell's rc files cannot
-    stand in for what the scrub calls, and sets `nest_unmasked=1` only when both
-    succeed; [`backends.slurm._scheduler_scrub`] refuses otherwise. It is a line of
-    its own because a shell expands aliases as it reads each line. zsh is switched
-    to its `sh` emulation first, where `unset -f` of a name that is no function
-    succeeds and `command` runs builtins, as in dash and bash (which have no
-    `emulate`, so that step is not checked).
+    as one of `_SCRUB_NAMES` (`\\unset -f`), and sets `nest_unmasked=1` only when
+    both succeed; [`backends.slurm._scheduler_scrub`] refuses otherwise. Every
+    command after it is called through `command`, which no alias or function of the
+    same name can stand in for. That, not `unalias`, is what holds in zsh, which
+    expands aliases as it parses the whole command string, before this line runs;
+    dash and bash read the string a line at a time, so there `unalias` applies to
+    the rest. zsh is switched to its `sh` emulation first, where `unset -f` of a
+    name that is no function succeeds and `command` runs builtins, as in dash and
+    bash (which have no `emulate`, so that step is not checked). Not a boundary:
+    the account's own rc files run before any of this (see the CPU-only Platforms
+    documentation).
     """
     return (
         "\\builtin emulate sh 2>/dev/null; nest_unmasked= && \\unalias -a && "
@@ -2452,8 +2477,12 @@ class SlurmBackend:
         # The marker shows whether the remote shell reached sbatch if SSH later fails.
         # A guard runs before the marker: if it fails, sbatch provably never ran.
         prelude = f"{{ {guard}; }} && " if guard is not None else ""
+        # On a Platform without GPUs every command below is called through `command`,
+        # past any alias or shell function of the same name (see `_scheduler_unmask`);
+        # GPU Platforms keep their command exactly.
+        c = "command " if self.config.shape.no_gpus else ""
         if output is not None:
-            prelude += f"mkdir -p -- {shlex.quote(output.rsplit('/', 1)[0])} && "
+            prelude += f"{c}mkdir -p -- {shlex.quote(output.rsplit('/', 1)[0])} && "
         if gpu_free_script is not None:
             # Under the guard's lease: the copy is of the very script it checked.
             # Fails closed: a copy that still looks like it asks for a GPU, or one
@@ -2464,9 +2493,9 @@ class SlurmBackend:
                 "could not be checked; nothing was submitted"
             )
             prelude += (
-                f"sed -E {shlex.quote(_STRIP_GPU_DIRECTIVES)} -- {shlex.quote(script)} "
-                f"> {copy} && {{ grep -Eiq {shlex.quote(_GPU_DIRECTIVE_CHECK)} -- {copy}; "
-                f"[ $? -eq 1 ] || {{ echo {refused} >&2; false; }}; }} && "
+                f"{c}sed -E {shlex.quote(_STRIP_GPU_DIRECTIVES)} -- {shlex.quote(script)} "
+                f"> {copy} && {{ {c}grep -Eiq {shlex.quote(_GPU_DIRECTIVE_CHECK)} -- {copy}; "
+                f"{c}[ $? -eq 1 ] || {{ {c}echo {refused} >&2; {c}false; }}; }} && "
             )
         if script_bytes is not None:
             # The checked bytes, from standard input: what is submitted is what was
@@ -2474,17 +2503,19 @@ class SlurmBackend:
             # the directory goes when the shell exits.
             name = shlex.quote(PurePosixPath(script).name or "script")
             prelude += (
-                "nest_dir=$(mktemp -d) && trap 'rm -rf -- \"$nest_dir\"' EXIT && "
-                f'nest_script="$nest_dir"/{name} && cat > "$nest_script" && '
+                f"nest_dir=$({c}mktemp -d) && {c}trap '{c}rm -rf -- \"$nest_dir\"' EXIT && "
+                f'nest_script="$nest_dir"/{name} && {c}cat > "$nest_script" && '
             )
         if self.config.shape.no_gpus:
             prelude += _scheduler_scrub()
-        submit = shlex.join(args)
+        submit = c + shlex.join(args)
         if script_bytes is not None:
             submit += ' "$nest_script"'
         if script_args:
             submit += " " + shlex.join(script_args)
-        command = f"cd {shlex.quote(workdir)} && {prelude}echo {_SUBMIT_MARKER} && {submit}"
+        command = (
+            f"{c}cd {shlex.quote(workdir)} && {prelude}{c}echo {_SUBMIT_MARKER} && {submit}"
+        )
         if self.config.shape.no_gpus:
             command = _scheduler_unmask() + command
         unknown = (

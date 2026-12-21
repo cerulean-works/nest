@@ -183,8 +183,9 @@
   a command-line GPU override after a site dry-run, is tracked in #468. Any other script is submitted as
   exactly the bytes checked. Every `sbatch` there first unsets the login shell's
   `SBATCH_*`, `SLURM_*` (except `SLURM_CONF`), `SALLOC_*` and `SRUN_*` variables,
-  calling its tools through `command` after removing every alias and the functions
-  named as them, and nothing is submitted if any step fails. The account's rc files are
+  and runs every command of the submission, `sbatch` included, through `command`
+  after removing every alias and the functions named as them; nothing is submitted
+  if any step fails. The account's rc files are
   outside Nest's trust boundary: set its login shell to `/bin/sh`, or keep them
   unwritable by jobs. **Before enabling a GPU-less
   Platform**, the operator's live check must confirm that its Slurm account(s) and
