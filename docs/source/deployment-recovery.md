@@ -57,10 +57,18 @@ is refused rather than guessed. Run it from a clean shell: Dokploy deploys from
 | `edge_alias`, `public_host` | With `public-grpc` only. `NEST_GRPC_EDGE_ALIAS` is malformed or a Compose service name, or another container on the edge network answers to it; or another deployment's gateway serves the same `NEST_GRPC_PUBLIC_HOST`. A conflict with a running deployment fails and one with a stopped deployment warns ([two deployments on one host](multi-environment)). |
 | `database_host` | The short database host name in `NEST_DATABASE_URL` (such as `postgres`) also names another project's container on the edge network, which the Controller joins. The URL is never printed. |
 | `tailnet_hostname` | Another deployment's Tailscale sidecar uses the same `NEST_TAILSCALE_HOSTNAME`. |
-| `controller_image`, `controller_revision` | Another deployment's `controller` or `migrate` container uses this deployment's `NEST_CONTROLLER_IMAGE` tag: a build of either retags it for both (FAIL; WARN if that deployment is stopped). A digest reference also FAILs, because `compose.dokploy.yaml` builds the image and Docker cannot tag a build with a digest. This deployment's Controller and its last migration ran different images (WARN). |
+| `controller_image`, `controller_revision` | `NEST_CONTROLLER_IMAGE` is unset (FAIL: the deploy file's fail-closed default is never pullable). `NEST_CONTROLLER_IMAGE` is a tag and another deployment's `controller` or `migrate` container uses the same tag: a build or pull of either retags it for both (FAIL; WARN if that deployment is stopped). A digest reference, the deployed form, always passes: it is immutable, so sharing it is harmless. This deployment's Controller and its last migration ran different images (WARN). |
+| `env_file_syntax` | A line of `--env-file` that is not `KEY=VALUE` on one line (`KEY: VALUE`, `export KEY=…`, a space before or after `=`, a quote not closed on the line), by its number. Compose reads those forms; the doctor refuses them rather than read them differently. |
+| `compose_config` | `docker compose --env-file <file> config` (every profile, on the `compose.dokploy.yaml` next to `--env-file`) renders an image setting or `NEST_DEPLOY_CHANNEL` differently from what the doctor read, misses or adds a service, or gives a service another image than the doctor expects (Compose runs without the shell's `NEST_*` and `COMPOSE_*` variables). Also a FAIL when Compose is missing or `config` fails: run preflight where Compose is installed. |
+| `image_source` | A `NEST_*_IMAGE` in `--env-file` contains `$` (image lines are literal digests), or a shell variable sets one differently from the file, empty, or where the file has no line. The image checks read the file alone, since Dokploy deploys it; unset the variable. SKIP without `--env-file`. |
+| `image_pinning` | A FAIL for each prebuilt image (`NEST_CONTROLLER_IMAGE`, `NEST_POSTGRES_TLS_IMAGE`, `NEST_GRPC_GATEWAY_IMAGE`, `NEST_GRPC_CERTIFICATES_IMAGE`), whatever profiles are enabled, that is unset or not an `image@sha256:<digest>` reference, and for `NEST_TAILSCALE_IMAGE` or `NEST_POSTGRES_IMAGE` set to anything but a digest: the deploy's `image-guard` would refuse it ([Deploy prebuilt, digest-pinned images](deploy-images)). `--allow-unpinned-images` turns these into WARNs, for development stacks only. |
+| `image_revision` | Any Nest image, whatever profiles are enabled (Controller and `migrate`; `postgres-tls`; gateway and publisher; ACME client) has an `org.opencontainers.image.revision` label that is neither the commit of the checkout next to `--env-file` nor a commit with the same tree, or a `works.cerulean.nest.channel` label that does not name the deployment's `NEST_DEPLOY_CHANNEL` (main or release; an optional `--channel` must agree with it). The channel is read from `--env-file` alone; a shell `NEST_DEPLOY_CHANNEL` that disagrees fails. Fails closed: no `--env-file`, no, an unknown or an interpolated `NEST_DEPLOY_CHANNEL` line in it, not a Git checkout, unreadable labels, no revision or channel label, a commit the checkout lacks, or an unpinned image are all FAIL. Run it on the checkout and lines you are about to save: it is what ties the deploy file to the images, before `migrate` runs. |
+| `image_bundle` | A `NEST_*_IMAGE` (any profile) differs from its line in `--images`, the `nest-images-<channel>.env` CI recorded for the commit, or is missing from it; no `--images` is a FAIL. |
 | `hpc_workdir`, `hpc_account` | Another deployment on this host uses the same or a nested HPC workdir (FAIL), or the same Slurm account (WARN: their admission limits add up), whatever login hosts each names: one cluster can have several login nodes. Values are never printed. This deployment's platforms file (`NEST_PLATFORMS_ENV_FILE`, default `./platforms.env` next to `--env-file`; FAIL if named but unreadable) and the Platform variables an `env_file` gives other Controllers are compared; a deployment whose targets cannot be read is a WARN, never a PASS. |
 | `route_change` | With `public-grpc` only. The settings would change the running gateway's edge alias or public name while an installed route file still dials that alias or routes that name. `--retire-route FILE` turns a recorded retirement into a WARN. |
 | `route_names`, `route_sni`, `route_target` | Read from `--traefik-dynamic-dir` (default `/etc/dokploy/traefik/dynamic`; SKIP if unreadable). A TCP router, service or transport name is defined in two files (Traefik keeps one definition and the other name is not routed), one SNI name has two routers, or this deployment's route does not dial exactly `NEST_GRPC_EDGE_ALIAS`:8443 (WARN while no route is installed). |
+
+`--allow-unpinned-images` turns `image_source`, `image_pinning`, `image_revision`, `image_bundle` and `compose_config` into WARNs, for development stacks only. Preflight with `--images` is the mandatory dry run before every save of a Main or Release application ([Preflight before every save](deploy-images#preflight-before-every-save)).
 
 If `origin_subnet_free` or `origin_routes` fails, pick a private /28 that
 `docker network inspect $(docker network ls -q) --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'`
@@ -147,14 +155,15 @@ while the Tailnet path keeps working. `gateway-runtime` reports it as
   address as a /32 (from `docker inspect dokploy-traefik --format '{{(index
   .NetworkSettings.Networks "dokploy-network").IPAddress}}'`) and recreate the
   gateway. Never widen it to the edge network's /24.
-- **Lasting fix, opt-in**: remove `NEST_GRPC_EDGE_PROXY` so the gateway
-  [follows the edge proxy by name](public-grpc-gateway#follow-the-edge-proxy). A
+- **Lasting fix**: remove `NEST_GRPC_EDGE_PROXY` so the gateway
+  [follows the edge proxy by name](public-grpc-gateway#follow-the-edge-proxy), as
+  the Main and Release env examples do (#467): never pin Traefik's IP. A
   recreated Traefik is then followed within `NEST_GRPC_EDGE_PROXY_REFRESH` seconds,
-  without a redeploy. This trusts the name rather than an address. Until the
-  maintainers have signed off on that trust assumption (described on that page),
-  with the sign-off recorded on the tracking pull request or issue, and the
-  operator has approved it for your deployment, keep the pin, as the env examples
-  do.
+  without a redeploy. This trusts the name rather than an address. The
+  maintainers have signed off on that trust assumption (described on that page)
+  for Main and Release on #469; removing an existing pin is still the operator's
+  action, approved for your deployment. Then `gateway-runtime`'s
+  `edge_proxy_runtime` must pass after the deploy. The pin stays the rollback.
 - **A following gateway refuses everyone**: `--health` says `edge proxy refused`,
   and `edge_proxy_runtime` reports `Envoy admits no peer` with the watcher state
   `refused: dokploy-traefik resolves to 2 addresses`. Another container claims the
@@ -175,15 +184,14 @@ did not recreate keeps the old, deleted directory and sees an empty
 `publish-certificate.sh --status` or a certificate renewal cannot run.
 
 The services now run images with these files baked in, built from
-`deploy/public-grpc/Dockerfile`, and nothing in `compose.dokploy.yaml` bind-mounts
+`deploy/public-grpc/Dockerfile` by CI and pinned by digest
+([Deploy prebuilt, digest-pinned images](deploy-images)), and nothing in `compose.dokploy.yaml` bind-mounts
 the checkout (`tests/check_shared_compose.py` fails if a service does;
 `tests/smoke_redeploy_reclone.sh` replaces a checkout under running services and
 checks them). A new
 revision of the scripts is a new image, so Compose recreates the service on the
 next deploy; a container that is not recreated keeps a complete, consistent copy.
-Like the Controller, which is also built with `pull_policy: build`, the services
-can be recreated by any deploy (`up -d --build`), even of an unchanged revision.
-The gateway restart that causes falls within the Controller's own restart.
+A deploy with unchanged digests and settings leaves them running.
 
 The first deploy of this change recreates the three services. A container left
 running from before it still has the bind mount. Check each running service:
@@ -202,15 +210,80 @@ done
 
 Each should list `envoy.yaml.template gateway-entrypoint.sh publish-certificate.sh
 renew-certificate.sh` and no `BIND`. If one lists nothing or shows a `BIND`,
-recreate it from the deployment's checkout (Dokploy's **Deploy** does the same):
+recreate it from the deployment's checkout and `.env` (Dokploy's **Deploy** does the
+same). It pulls the pinned image if the host lacks it and builds nothing:
 
 ```bash
-docker compose -p <appName> -f compose.dokploy.yaml up -d --build --force-recreate \
+docker compose -p <appName> -f compose.dokploy.yaml up -d --no-build --force-recreate \
   grpc-gateway grpc-certificate-publisher grpc-certificates
 ```
 
 Leave out `grpc-certificates` without the `public-grpc-acme` profile. Recreating
 the gateway briefly interrupts public gRPC; the certificate volumes are kept.
+
+## After a host-wide Docker restart
+
+When the Docker daemon itself restarts (a crash that systemd restarts, an upgrade
+or a reboot), every container on the host stops with it, including Main, Release
+and Dokploy's own services. Containers with `restart: unless-stopped` are normally
+started again by the daemon, but not in dependency order, and one that was stopped
+by hand, failed during the restart or was left `created` stays down. Bring the
+existing containers back **without a deploy**:
+
+- Do not press **Deploy** and do not save the Environment tab: either one is a
+  rollout that recreates containers (a save may start a deploy by itself,
+  depending on the Dokploy version). A deploy of `compose.dokploy.yaml` only pulls pinned images
+  ([Deploy prebuilt, digest-pinned images](deploy-images)), but recovery needs
+  neither a pull nor a recreate.
+- Do not use `docker compose up`: it recreates any container whose configuration
+  differs from the checkout and `.env` on disk. `docker start` starts exactly the
+  existing container, with the image and environment it was created with.
+
+First check what is down, for each Compose project on the host:
+
+```bash
+docker ps --all --filter label=com.docker.compose.project=<appName> \
+  --format '{{.Label "com.docker.compose.service"}} {{.Status}}'
+```
+
+Then start in this order, waiting for each step:
+
+1. **Dokploy and its Traefik** (`dokploy-traefik`). The gateway resolves its edge
+   proxy by name at start and refuses to start until it resolves to exactly one
+   address ([Follow the edge proxy](public-grpc-gateway#follow-the-edge-proxy)).
+2. **For each deployment**, one at a time (the one with users first), in
+   dependency order:
+
+   ```bash
+   P=<appName>
+   cid() { docker ps --all --quiet --filter "label=com.docker.compose.project=$P" \
+     --filter "label=com.docker.compose.service=$1"; }
+   healthy() { # service
+     for _ in $(seq 60); do
+       [ "$(docker inspect --format '{{.State.Health.Status}}' "$(cid "$1")")" = healthy ] && return
+       sleep 5
+     done
+     echo "$1 is not healthy" >&2; return 1
+   }
+   # Sidecar and database: the internal CA first, then PostgreSQL (local-db only).
+   docker start "$(cid tailscale)"
+   [ -n "$(cid postgres-tls)" ] && docker start "$(cid postgres-tls)" && healthy postgres-tls
+   [ -n "$(cid postgres)" ] && docker start "$(cid postgres)" && healthy postgres
+   # The Controller. Its image has not changed, so its last migration still
+   # applies; migrate is a one-shot and is not started.
+   docker start "$(cid controller)"
+   # Public gRPC (public-grpc profiles only): publisher, gateway, ACME client.
+   for s in grpc-certificate-publisher grpc-gateway grpc-certificates; do
+     [ -n "$(cid "$s")" ] && docker start "$(cid "$s")"
+   done
+   ```
+
+   A container that is already running is left as it is. If one exits again, read
+   its logs before anything else; do not recreate it to get past an error.
+3. **Verify** each deployment as after a deploy: `migrate-status` must not report
+   a stuck container, `preflight` and `gateway-runtime` must pass (commands in
+   [Before a deploy: preflight](#before-a-deploy-preflight) and the gateway page),
+   and the Controller must be healthy. Check the other deployment too.
 
 ## During or after a deploy: the migration
 

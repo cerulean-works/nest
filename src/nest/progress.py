@@ -481,17 +481,26 @@ class Progress:
         """
         if not self.enabled or self._poller is None:
             return
-        if self._dispatch(catch_up=True, take=False) is not None:
-            return
         # Called while the call's own error propagates: nothing here may replace it.
         try:
-            if not self._turn(self._stop):
-                return
-            # The wait for the poll slot may have outlasted a poll that was refused
-            # (or started) meanwhile: decide again, taking the in-flight mark, at
-            # dispatch.
-            if self._dispatch(catch_up=True) is not None:
-                return
+            # A poll in flight may have been answered before the worker returned, so
+            # it is waited out, not skipped (#470). Its end is waited for *before*
+            # taking the process's poll slot, and the slot is taken afresh each
+            # round: one reserved while waiting could be stale by the time the poll
+            # ends, and the request would follow another execution's too closely.
+            deadline = time.monotonic() + POLL_TIMEOUT
+            while True:
+                held = self._dispatch(catch_up=True, take=False)
+                if held is None:
+                    if not self._turn(self._stop):
+                        return
+                    held = self._dispatch(catch_up=True)  # the atomic check, taking the mark
+                    if held is None:
+                        break
+                if held == 0.0 or self._not_before > time.monotonic():
+                    return
+                if time.monotonic() >= deadline or self._stop.wait(min(held, FRAME)):
+                    return
             try:
                 status = self._poller()
             except grpc.RpcError as exc:

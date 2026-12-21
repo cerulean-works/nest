@@ -1,4 +1,5 @@
 import { get } from '#lib/api.ts';
+import type { AdminApiToken } from '#lib/api-tokens.ts';
 import { adminGet, isAdmin, isChange, nameOf } from '#lib/components/admin/admin.ts';
 import { namesFor } from '#lib/components/admin/names.ts';
 import type { AuditEvent, DirectoryUserDetail, Membership, RoleEvent } from '#lib/types.ts';
@@ -12,7 +13,7 @@ export const load: PageLoad = async ({ fetch, parent, params }) => {
 			(r) => r.events,
 			() => null
 		);
-	const [user, memberships, acted, targeted, roleEvents] = await Promise.all([
+	const [user, memberships, acted, targeted, roleEvents, tokens] = await Promise.all([
 		adminGet<DirectoryUserDetail>(`/api/admin/users/${id}`, fetch),
 		get<{ memberships: Membership[] }>(`/api/admin/users/${id}/projects`, fetch).then(
 			(r) => r.memberships,
@@ -23,6 +24,10 @@ export const load: PageLoad = async ({ fetch, parent, params }) => {
 		// Who granted or removed their service role, from the platform audit log.
 		get<{ events: RoleEvent[] }>(`/api/admin/users/${id}/role-events?limit=20`, fetch).then(
 			(r) => r.events,
+			() => null
+		),
+		get<{ tokens: AdminApiToken[] }>(`/api/admin/api-tokens?user_id=${id}`, fetch).then(
+			(r) => r.tokens,
 			() => null
 		)
 	]);
@@ -38,5 +43,5 @@ export const load: PageLoad = async ({ fetch, parent, params }) => {
 		{ [user.id]: nameOf(user) },
 		fetch
 	);
-	return { user, memberships, events, roleEvents, names };
+	return { user, memberships, events, roleEvents, names, tokens };
 };

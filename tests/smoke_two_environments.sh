@@ -59,7 +59,7 @@ mkdir -p "$dyn"
 compose() { # env args...
     local name=$1
     shift
-    docker compose -p "${project[$name]}" -f compose.dokploy.yaml -f tests/compose.multi-env-fixture.yaml \
+    docker compose -p "${project[$name]}" -f compose.dokploy.yaml -f compose.build.yaml -f tests/compose.multi-env-fixture.yaml \
         --env-file "$fixture/$name.env" --profile local-db --profile migrate --profile public-grpc "$@"
 }
 
@@ -220,7 +220,7 @@ preflight() { # env [extra args]
     local name=$1
     shift
     "${doctor[@]}" preflight --project "${project[$name]}" --env-file "$fixture/$name.env" \
-        --traefik-container "$traefik" --traefik-dynamic-dir "$dyn" "$@"
+        --traefik-container "$traefik" --traefik-dynamic-dir "$dyn" --allow-unpinned-images "$@"
 }
 
 runtime() { "${doctor[@]}" gateway-runtime --project "${project[$1]}"; }

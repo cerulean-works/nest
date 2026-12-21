@@ -409,7 +409,8 @@ def check_local_db_tls_configs():
         "postgres-data",
         "/var/lib/postgresql/data",
     ), "the data volume"
-    assert postgres["image"] == "postgres:17.12-bookworm"
+    # The upstream image pinned by digest (#467 review), on the same release.
+    assert postgres["image"].startswith("postgres:17.12-bookworm@sha256:")
     assert postgres["environment"] == {
         "POSTGRES_DB": "nest",
         "POSTGRES_USER": "nest",
@@ -469,7 +470,10 @@ def check_dokploy_config_file(dokploy):
 def check_dokploy(dokploy):
     """The environment-first file needs no host file and keeps state in volumes."""
     services = dokploy["services"]
-    assert set(services) == {"controller", "tailscale"}, "Optional services need a profile"
+    # image-guard (#467) is the one-shot every service waits for; it has no profile.
+    assert set(services) == {"image-guard", "controller", "tailscale"}, (
+        "Optional services need a profile"
+    )
     controller, sidecar = services["controller"], services["tailscale"]
     # No host mount: only the local-db internal CA certificates, read-only (#432).
     [trust] = controller["volumes"]
@@ -525,6 +529,7 @@ def check_dokploy(dokploy):
         NEST_DATABASE_URL="postgresql://nest@postgres:5432/nest",
     )
     assert set(full["services"]) == {
+        "image-guard",
         "controller",
         "tailscale",
         "postgres",
@@ -587,6 +592,7 @@ def check_no_checkout_mounts():
         NEST_DATABASE_PASSWORD="p",
     )
     assert set(rendered["services"]) == {
+        "image-guard",
         "controller",
         "migrate",
         "postgres",
@@ -617,6 +623,7 @@ def check_public_gateway():
     )
     services = public["services"]
     assert set(services) == {
+        "image-guard",
         "controller",
         "tailscale",
         "grpc-gateway",
@@ -630,16 +637,32 @@ def check_public_gateway():
     assert publisher["network_mode"] == "none" and not publisher.get("networks")
     assert not publisher.get("secrets")
     assert publisher["cap_drop"] == ["ALL"] and publisher["cap_add"] == ["CHOWN"]
-    # #246: the scripts come from an image built for this project, never a bind of
-    # the checkout; the publisher is the gateway's build (same base, same files).
-    assert publisher["read_only"] and publisher["build"] == services["grpc-gateway"]["build"]
+    # #246: the scripts come from an image, never a bind of the checkout. #467: that
+    # image is prebuilt by CI and pinned by digest; the deploy file builds nothing, and
+    # the publisher runs the gateway's image (same base, same files).
+    assert publisher["read_only"] and publisher["image"] == services["grpc-gateway"]["image"]
     for name in ("grpc-gateway", "grpc-certificate-publisher", "grpc-certificates"):
         service = services[name]
-        assert "image" not in service, f"{name}: a fixed tag would be shared by every project"
-        assert service["pull_policy"] == "build", name
-        assert service["build"]["context"] == str(ROOT / "deploy/public-grpc"), name
-    assert services["grpc-gateway"]["build"]["args"] == {"BASE_IMAGE": "envoyproxy/envoy:v1.36.2"}
-    assert services["grpc-certificates"]["build"]["args"] == {"BASE_IMAGE": "goacme/lego:v4.25.2"}
+        assert "build" not in service and service.get("pull_policy") != "build", name
+    # Unset, they fall back to a reference that can never be pulled (fail closed).
+    unset = "nest-image-not-set.invalid/{}@sha256:" + "0" * 64
+    assert services["grpc-gateway"]["image"] == unset.format("nest-grpc-gateway")
+    assert services["grpc-certificates"]["image"] == unset.format("nest-grpc-certificates")
+    # The development override builds them from deploy/public-grpc as before.
+    built = render(
+        "compose.dokploy.yaml",
+        overrides=("compose.build.yaml",),
+        profiles=("public-grpc", "public-grpc-acme"),
+        NEST_TAILSCALE_AUTHKEY="",
+        NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN="",
+        NEST_GRPC_EDGE_PROXY="10.0.1.7/32",
+    )["services"]
+    assert built["grpc-certificate-publisher"]["build"] == built["grpc-gateway"]["build"]
+    for name in ("grpc-gateway", "grpc-certificate-publisher", "grpc-certificates"):
+        assert built[name]["pull_policy"] == "build", name
+        assert built[name]["build"]["context"] == str(ROOT / "deploy/public-grpc"), name
+    assert built["grpc-gateway"]["build"]["args"] == {"BASE_IMAGE": "envoyproxy/envoy:v1.36.2"}
+    assert built["grpc-certificates"]["build"]["args"] == {"BASE_IMAGE": "goacme/lego:v4.25.2"}
     assert publisher["entrypoint"] == ["/bin/sh", "/opt/nest-grpc/publish-certificate.sh"]
     assert publisher["command"] == ["--watch"]
     assert publisher["environment"]["NEST_GRPC_GATEWAY_GID"] == "101"

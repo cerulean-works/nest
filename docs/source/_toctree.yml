@@ -47,6 +47,8 @@ guide:
         title: See your Executions in the browser
       - local: gpu-usage
         title: See GPU usage
+      - local: usage-api
+        title: Read GPU usage from a service
       - local: ci-access
         title: Request CI access for a Project
       - local: hosted-connection
@@ -57,6 +59,8 @@ guide:
     sections:
       - local: dokploy
         title: Deploy on Dokploy from environment variables
+      - local: deploy-images
+        title: Deploy prebuilt, digest-pinned images
       - local: deployment-recovery
         title: Preflight and recover a Dokploy deployment
       - local: multi-environment

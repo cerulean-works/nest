@@ -43,7 +43,7 @@ edge_subnet=10.231.0.0/24
 edge_proxy=10.231.0.7
 origin_subnet=10.253.250.0/28
 gateway_origin=10.253.250.3
-base=(docker compose -f compose.dokploy.yaml -f tests/compose.dokploy-edge-fixture.yaml
+base=(docker compose -f compose.dokploy.yaml -f compose.build.yaml -f tests/compose.dokploy-edge-fixture.yaml
     --env-file "$fixture/.env" --profile local-db --profile migrate --profile public-grpc)
 compose=("${base[@]}")
 doctor=(python3 scripts/nest-deploy-doctor.py)
@@ -114,7 +114,7 @@ write_env() {
 write_env "$gateway_origin/32"
 # #246: the gRPC services run images with their scripts baked in, built here once.
 "${compose[@]}" build --quiet grpc-gateway grpc-certificate-publisher postgres-tls
-"${compose[@]}" up --no-start --no-build --pull missing --no-deps postgres controller grpc-gateway edge-proxy >/dev/null 2>&1
+"${compose[@]}" up --no-start --no-build --pull missing --no-deps image-guard postgres controller grpc-gateway edge-proxy >/dev/null 2>&1
 tailnet_subnet=$(docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "${project}_tailnet")
 [ -n "$tailnet_subnet" ] || fail "no Tailnet bridge subnet"
 outside_subnet=$(docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "${project}_outside")

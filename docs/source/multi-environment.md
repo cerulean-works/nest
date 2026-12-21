@@ -5,8 +5,9 @@ Release, on the same Dokploy host and Traefik. It covers creating the Release
 application, routing each name, separating data and HPC capacity, monitoring,
 verification and rollback.
 
-Both deployments use the same reviewed `compose.dokploy.yaml`. Main is deployed
-from the `main` branch. Release is deployed from the current head of the `release`
+Both deployments use the same reviewed `compose.dokploy.yaml`, which only pulls
+prebuilt, digest-pinned images ([Deploy prebuilt, digest-pinned images](deploy-images)).
+Main is deployed from the `main` branch. Release is deployed from the current head of the `release`
 branch, only when the operator presses Deploy in Dokploy: merging into `release`
 does not deploy by itself, and a `v*` tag only labels a release. A Main
 deploy must never replace, route to, migrate, overwrite or use the state of the
@@ -143,28 +144,43 @@ more and inspects each container on its own:
 
 ## Keep each application's revision
 
-Both applications build the Controller image from their own checkout, Main from
-`main` and Release from `release`. The `controller` and `migrate` services use the
-same `NEST_CONTROLLER_IMAGE`, so within one application they always agree. An image
-tag, however, belongs to the whole Docker daemon, not to a Compose project. If both
-applications used the same tag (`nest-controller:local`, the default), Main's next
-build would retag it. Release's next recreate, restart recovery or migration would
-then run Main's revision.
+Neither application builds anything (#467). Each pins the prebuilt images CI
+published for its channel by digest: Main the `main` lines of its merged `main`
+commit, Release the `release` lines approved at promotion
+([Deploy prebuilt, digest-pinned images](deploy-images)). The `controller` and
+`migrate` services use the same `NEST_CONTROLLER_IMAGE`, so within one application
+they always agree.
 
-- Set a tag of its own in each application: `NEST_CONTROLLER_IMAGE='nest-controller:main'`
-  and `'nest-controller:release'`, as the templates do. Changing Main's tag is a
-  normal redeploy: it builds the same checkout under the new tag.
-- `preflight`'s `controller_image` fails while another deployment's `controller` or
-  `migrate` container uses the same tag (a warning if that deployment is stopped).
-  It also fails on a digest reference (`...@sha256:...`): `compose.dokploy.yaml`
-  builds the image (`pull_policy: build`), and Docker cannot tag a build with a
-  digest. Pinning Release to a reviewed digest needs a published Controller image and
-  a Compose definition that pulls it instead of building. Nest has neither today.
+A digest names content, not a mutable name, so Main's next deploy cannot change
+the revision Release's next recreate, restart recovery or migration runs, even if
+both happen to pin the same digest. An image **tag**, however, belongs to the whole
+Docker daemon, not to a Compose project: two applications that pulled or built the
+same tag (`nest-controller:local`, the development default) would replace each
+other's revision.
+
+- Set each application's `NEST_*_IMAGE` lines to digest references, as the
+  templates show. Changing them is a deploy, and saving them in the Environment tab
+  starts that deploy.
+- `preflight`'s `controller_image` passes for a digest reference and fails when
+  the variable is unset. For a tag, it fails while another deployment's
+  `controller` or `migrate` container uses the same tag (a warning if that
+  deployment is stopped). `image_pinning` fails for every image the deploy
+  file references, in any profile, that is not pinned by digest (`--allow-unpinned-images` makes that a
+  warning on development stacks); `image_revision` fails unless every Nest image
+  is the checkout's revision, built for the application's `NEST_DEPLOY_CHANNEL`, with
+  proof (missing evidence fails), and
+  `image_bundle` fails unless the images equal the recorded set given with
+  `--images`. Preflight with `--images` is the mandatory dry run before every
+  save.
+- After each deploy, `gateway-runtime`'s `edge_proxy_runtime` must pass for an
+  application with `public-grpc`; it is a required post-deploy check.
 - `controller_revision` warns when the Controller and the deployment's last
   migration ran different images.
-- `tests/smoke_two_environments.sh` checks this. It builds a new revision under
-  Main's tag, then recreates and migrates Main. Release's Controller and migrate,
-  recreated afterwards, still run Release's revision.
+- `tests/smoke_two_environments.sh` checks the tag case with development builds
+  (`compose.build.yaml`). It builds a new revision under Main's tag, then recreates
+  and migrates Main. Release's Controller and migrate, recreated afterwards, still
+  run Release's revision. `tests/smoke_deploy_images.sh` checks that a digest-pinned
+  deploy only pulls and that a moved tag does not change what it runs.
 
 ## Route each gRPC name
 
@@ -488,7 +504,7 @@ cluster).
 | Resource | Isolated by | What must differ | Checked by |
 | --- | --- | --- | --- |
 | Containers, `tailnet`, `grpc-origin`, `acme` networks | Compose project (appName) | one Dokploy application each; never the default project `nest` twice | `preflight` `project_identity` |
-| Controller and migrate image (the revision) | **not isolated by the project**: an image tag is shared by the whole Docker daemon | `NEST_CONTROLLER_IMAGE`: one tag per application (`nest-controller:main`, `nest-controller:release`) | `preflight` `controller_image`, `controller_revision` |
+| Controller and migrate image (the revision), and the other prebuilt images | **not isolated by the project**: an image tag is shared by the whole Docker daemon; a digest is immutable | `NEST_*_IMAGE`: each application's own digest references, never a shared tag ([Deploy prebuilt, digest-pinned images](deploy-images)) | `preflight` `controller_image`, `controller_revision`, `image_pinning`, `image_revision` |
 | `grpc-origin` subnet and gateway address | settings | `NEST_GRPC_ORIGIN_SUBNET`, `NEST_GRPC_ORIGIN_IP_RANGE` (optional), `NEST_GRPC_GATEWAY_ADDRESS`, `NEST_GRPC_TRUSTED_PROXIES`, `NEST_GRPC_ALLOWED_PEERS` | `preflight` `origin_subnet_free` (names the other deployment) |
 | `controller-grpc-origin` (gateway upstream) | it exists only on the project's own `grpc-origin` | nothing; keep it | `gateway-runtime` `upstream_alias`, `upstream_dns` |
 | Gateway name on the edge network | **`NEST_GRPC_EDGE_ALIAS`** (default `nest-grpc-gateway`) | one unique alias per deployment | `preflight` and `gateway-runtime` `edge_alias`; the entrypoint refuses a Compose service name |

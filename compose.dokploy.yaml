@@ -20,16 +20,89 @@
 name: nest
 
 services:
+  # Refuses the deploy before anything starts (#467 review): every service depends on
+  # this one-shot, which exits non-zero unless each image the deployment runs is an
+  # image@sha256 digest reference. An unset Nest image already fails at its pull (an
+  # `.invalid` registry); this also stops a tag, such as a stale local build the host
+  # still has, or a mutable upstream tag set in NEST_POSTGRES_IMAGE or
+  # NEST_TAILSCALE_IMAGE, before migrate or any container runs. The check lives in
+  # this file, not in an image. Its own image is a literal digest that no setting
+  # can change (review of #469): a variable here would let the image under check run
+  # the check. No network, no privileges. compose.build.yaml (development only) turns
+  # it off.
+  image-guard:
+    image: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
+    restart: "no"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        if [ "$${NEST_IMAGE_GUARD:-}" = development ]; then
+          echo "image-guard: compose.build.yaml development build; images not checked"
+          exit 0
+        fi
+        bad=""
+        # name value required|optional: a set value must be name@sha256:<64 hex>;
+        # `required` also refuses an unset one (the `.invalid` default).
+        check() {
+          case "$$2" in
+            ""|nest-image-not-set.invalid/*)
+              if [ "$$3" = required ]; then bad="$$bad $$1(unset)"; fi ;;
+            *@sha256:*)
+              digest=$${2##*@sha256:}
+              case "$$digest" in *[!0-9a-f]*) bad="$$bad $$1(malformed)" ;; esac
+              if [ "$${#digest}" -ne 64 ]; then bad="$$bad $$1(malformed)"; fi ;;
+            *) bad="$$bad $$1=$$2" ;;
+          esac
+        }
+        on() { case ",$${COMPOSE_PROFILES:-}," in *",$$1,"*) echo required ;; *) echo optional ;; esac; }
+        check NEST_CONTROLLER_IMAGE "$$NEST_CONTROLLER_IMAGE" required
+        check NEST_TAILSCALE_IMAGE "$$NEST_TAILSCALE_IMAGE" required
+        check NEST_POSTGRES_IMAGE "$$NEST_POSTGRES_IMAGE" "$$(on local-db)"
+        check NEST_POSTGRES_TLS_IMAGE "$$NEST_POSTGRES_TLS_IMAGE" "$$(on local-db)"
+        check NEST_GRPC_GATEWAY_IMAGE "$$NEST_GRPC_GATEWAY_IMAGE" "$$(on public-grpc)"
+        check NEST_GRPC_CERTIFICATES_IMAGE "$$NEST_GRPC_CERTIFICATES_IMAGE" "$$(on public-grpc-acme)"
+        if [ -n "$$bad" ]; then
+          echo "image-guard: refusing to deploy; not pinned by digest:$$bad" >&2
+          echo "image-guard: set the image@sha256 lines CI recorded (docs/source/deploy-images.md)" >&2
+          exit 1
+        fi
+        echo "image-guard: every image is pinned by digest"
+    environment:
+      # The values each service's image: resolves to, defaults included.
+      COMPOSE_PROFILES: ${COMPOSE_PROFILES:-}
+      NEST_CONTROLLER_IMAGE: ${NEST_CONTROLLER_IMAGE:-nest-image-not-set.invalid/nest-controller@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+      NEST_TAILSCALE_IMAGE: ${NEST_TAILSCALE_IMAGE:-tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c}
+      NEST_POSTGRES_IMAGE: ${NEST_POSTGRES_IMAGE:-postgres:17.12-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8}
+      NEST_POSTGRES_TLS_IMAGE: ${NEST_POSTGRES_TLS_IMAGE:-nest-image-not-set.invalid/nest-postgres-tls@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+      NEST_GRPC_GATEWAY_IMAGE: ${NEST_GRPC_GATEWAY_IMAGE:-nest-image-not-set.invalid/nest-grpc-gateway@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+      NEST_GRPC_CERTIFICATES_IMAGE: ${NEST_GRPC_CERTIFICATES_IMAGE:-nest-image-not-set.invalid/nest-grpc-certificates@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+    user: "65534:65534"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      traefik.enable: "false"
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "1"
+
   controller:
-    image: ${NEST_CONTROLLER_IMAGE:-nest-controller:local}
-    build:
-      context: .
-      args:
-        # The channel this deployment builds for: `release` (set once in the Release
-        # deployment's environment) lets the Console default its install ref to this
-        # version's tag; anything else is `main` (#424).
-        NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}
-    pull_policy: build
+    # A prebuilt image, never built on the deployment host (#467): CI publishes it
+    # per channel and records its digest (docs/source/deploy-images.md). Set
+    # NEST_CONTROLLER_IMAGE to that digest reference, ghcr.io/...@sha256:<hex>.
+    # Unset or empty, the reference names a registry under `.invalid`, which never
+    # resolves (RFC 6761) and that no local image can carry: the deploy fails at its
+    # pull instead of running a stale local image (fails closed). The same holds for
+    # every NEST_*_IMAGE below. compose.build.yaml, the development override, sets
+    # local tags instead.
+    image: ${NEST_CONTROLLER_IMAGE:-nest-image-not-set.invalid/nest-controller@sha256:0000000000000000000000000000000000000000000000000000000000000000}
     init: true
     restart: unless-stopped
     stop_grace_period: 20s
@@ -186,6 +259,8 @@ services:
       # docs/source/controller-config-file.md. Variables above override its keys.
       NEST_CONFIG_TOML: ${NEST_CONFIG_TOML:-}
     depends_on:
+      image-guard:
+        condition: service_completed_successfully
       tailscale:
         condition: service_healthy
       postgres:
@@ -233,13 +308,9 @@ services:
   # docs/source/deployment-recovery.md; never skip this step.
   migrate:
     profiles: [migrate]
-    image: ${NEST_CONTROLLER_IMAGE:-nest-controller:local}
-    build:
-      context: .
-      args:
-        # Identical to the Controller's build: both name one image tag (#424).
-        NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}
-    pull_policy: build
+    # The Controller's image: one digest for both, so a migration runs the schema
+    # of the revision that starts next.
+    image: ${NEST_CONTROLLER_IMAGE:-nest-image-not-set.invalid/nest-controller@sha256:0000000000000000000000000000000000000000000000000000000000000000}
     command: ["nest-db", "upgrade"]
     restart: "no"
     environment:
@@ -259,6 +330,8 @@ services:
       NEST_DATABASE_INTERNAL_CA_FILE: /var/lib/nest-database-ca/ca.crt
       NEST_DATABASE_CONNECT_TIMEOUT: ${NEST_DATABASE_CONNECT_TIMEOUT:-}
     depends_on:
+      image-guard:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
         required: false
@@ -290,10 +363,12 @@ services:
   # NEST_DATABASE_SSLROOTCERT_DATA. Setting only one of the two stops the container.
   postgres:
     profiles: [local-db]
-    image: ${NEST_POSTGRES_IMAGE:-postgres:17.12-bookworm}
+    image: ${NEST_POSTGRES_IMAGE:-postgres:17.12-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8}
     restart: unless-stopped
     stop_grace_period: 60s
     depends_on:
+      image-guard:
+        condition: service_completed_successfully
       postgres-tls:
         condition: service_healthy
     # Runs as root, as the image's own entrypoint does, only to install the key with
@@ -471,11 +546,13 @@ services:
   # `docker compose exec postgres-tls nest-postgres-tls rotate-ca` (see the docs).
   postgres-tls:
     profiles: [local-db]
-    build:
-      context: ./deploy/postgres-tls
-      args:
-        BASE_IMAGE: ${NEST_POSTGRES_IMAGE:-postgres:17.12-bookworm}
-    pull_policy: build
+    # deploy/postgres-tls on the PostgreSQL image, prebuilt by CI (#467):
+    # NEST_POSTGRES_TLS_IMAGE is its digest reference. Built on the same PostgreSQL
+    # release as NEST_POSTGRES_IMAGE's default; keep the two on one major version.
+    image: ${NEST_POSTGRES_TLS_IMAGE:-nest-image-not-set.invalid/nest-postgres-tls@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+    depends_on:
+      image-guard:
+        condition: service_completed_successfully
     restart: unless-stopped
     user: "0:0"
     environment:
@@ -512,7 +589,10 @@ services:
         max-file: "3"
 
   tailscale:
-    image: ${NEST_TAILSCALE_IMAGE:-tailscale/tailscale:v1.104.4}
+    image: ${NEST_TAILSCALE_IMAGE:-tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c}
+    depends_on:
+      image-guard:
+        condition: service_completed_successfully
     restart: unless-stopped
     # Chooses the auth key and Serve configuration, then runs the image's own
     # containerboot. Values are only tested and copied literally, never evaluated.
@@ -586,13 +666,10 @@ services:
   grpc-gateway:
     profiles: [public-grpc]
     # The Envoy image with this revision's scripts and template in /opt/nest-grpc
-    # (deploy/public-grpc/Dockerfile). No `image:` tag: Compose names the build after
-    # the project, so two deployments on one host never share it.
-    build:
-      context: ./deploy/public-grpc
-      args:
-        BASE_IMAGE: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
-    pull_policy: build
+    # (deploy/public-grpc/Dockerfile), prebuilt by CI (#467). NEST_GRPC_GATEWAY_IMAGE
+    # is its digest reference; a digest is immutable, so two deployments on one host
+    # may share it.
+    image: ${NEST_GRPC_GATEWAY_IMAGE:-nest-image-not-set.invalid/nest-grpc-gateway@sha256:0000000000000000000000000000000000000000000000000000000000000000}
     restart: unless-stopped
     user: "101:101"
     entrypoint: ["/bin/sh", "/opt/nest-grpc/gateway-entrypoint.sh"]
@@ -617,6 +694,8 @@ services:
       NEST_GRPC_CERT_DIR: /certs
       NEST_GRPC_RUN_DIR: /tmp/nest-grpc
     depends_on:
+      image-guard:
+        condition: service_completed_successfully
       controller:
         condition: service_started
     # Unhealthy while the edge proxy name does not resolve to exactly one address, or
@@ -674,12 +753,11 @@ services:
   # image, for openssl; no network, and root only to give the key to group 101.
   grpc-certificate-publisher:
     profiles: [public-grpc]
-    # The gateway's build: same base image, same scripts.
-    build:
-      context: ./deploy/public-grpc
-      args:
-        BASE_IMAGE: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
-    pull_policy: build
+    # The gateway's image: same Envoy base, same scripts.
+    image: ${NEST_GRPC_GATEWAY_IMAGE:-nest-image-not-set.invalid/nest-grpc-gateway@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+    depends_on:
+      image-guard:
+        condition: service_completed_successfully
     restart: unless-stopped
     user: "0:0"
     entrypoint: ["/bin/sh", "/opt/nest-grpc/publish-certificate.sh"]
@@ -719,12 +797,12 @@ services:
   # pair: a newly issued pair goes to the inbox for grpc-certificate-publisher.
   grpc-certificates:
     profiles: [public-grpc-acme]
-    # The ACME client's image with the same scripts (deploy/public-grpc/Dockerfile).
-    build:
-      context: ./deploy/public-grpc
-      args:
-        BASE_IMAGE: ${NEST_LEGO_IMAGE:-goacme/lego:v4.25.2}
-    pull_policy: build
+    # The ACME client's image with the same scripts (deploy/public-grpc/Dockerfile),
+    # prebuilt by CI (#467): NEST_GRPC_CERTIFICATES_IMAGE is its digest reference.
+    image: ${NEST_GRPC_CERTIFICATES_IMAGE:-nest-image-not-set.invalid/nest-grpc-certificates@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+    depends_on:
+      image-guard:
+        condition: service_completed_successfully
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/opt/nest-grpc/renew-certificate.sh"]
     environment:

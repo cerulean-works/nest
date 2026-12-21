@@ -37,6 +37,7 @@ REQUIRED_WORKFLOWS = (
     "Docs",
     "Controller container",
     "HPC runtime image",
+    "Deploy images",
 )
 """The `name:` of every workflow that must have passed on the commit to publish it.
 Every workflow that runs on a push to main is listed (tests/test_release_workflow.py

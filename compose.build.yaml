@@ -1,0 +1,69 @@
+# Development and test override for compose.dokploy.yaml: builds every image from
+# this checkout instead of pulling the prebuilt, digest-pinned images CI publishes.
+# Never use it on a deployment host (#467); a production deploy only pulls.
+#
+#   docker compose -f compose.dokploy.yaml -f compose.build.yaml up -d --build
+#
+# Each service is built under its NEST_*_IMAGE variable, else a `:local` tag (the
+# deploy file's own default names no buildable image), so set those variables to
+# tags, not digests: Docker cannot tag a build with a digest. The build arguments
+# are the ones CI builds with (.github/workflows/deploy-images.yml);
+# NEST_ENVOY_IMAGE, NEST_LEGO_IMAGE and NEST_POSTGRES_IMAGE choose the bases here
+# exactly as they do there.
+services:
+  # Development builds use tags, which the deploy file's image guard refuses.
+  image-guard:
+    environment:
+      NEST_IMAGE_GUARD: development
+
+  controller:
+    image: ${NEST_CONTROLLER_IMAGE:-nest-controller:local}
+    build:
+      context: .
+      args:
+        # The channel this build is for: `release` lets the Console default its
+        # install ref to this version's tag; anything else is `main` (#424).
+        NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}
+    pull_policy: build
+
+  migrate:
+    image: ${NEST_CONTROLLER_IMAGE:-nest-controller:local}
+    build:
+      context: .
+      args:
+        # Identical to the Controller's build: both name one image tag (#424).
+        NEST_BUILD_CHANNEL: ${NEST_BUILD_CHANNEL:-main}
+    pull_policy: build
+
+  postgres-tls:
+    image: ${NEST_POSTGRES_TLS_IMAGE:-nest-postgres-tls:local}
+    build:
+      context: ./deploy/postgres-tls
+      args:
+        BASE_IMAGE: ${NEST_POSTGRES_IMAGE:-postgres:17.12-bookworm}
+    pull_policy: build
+
+  grpc-gateway:
+    image: ${NEST_GRPC_GATEWAY_IMAGE:-nest-grpc-gateway:local}
+    build:
+      context: ./deploy/public-grpc
+      args:
+        BASE_IMAGE: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
+    pull_policy: build
+
+  # The gateway's build: same base image, same scripts.
+  grpc-certificate-publisher:
+    image: ${NEST_GRPC_GATEWAY_IMAGE:-nest-grpc-gateway:local}
+    build:
+      context: ./deploy/public-grpc
+      args:
+        BASE_IMAGE: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
+    pull_policy: build
+
+  grpc-certificates:
+    image: ${NEST_GRPC_CERTIFICATES_IMAGE:-nest-grpc-certificates:local}
+    build:
+      context: ./deploy/public-grpc
+      args:
+        BASE_IMAGE: ${NEST_LEGO_IMAGE:-goacme/lego:v4.25.2}
+    pull_policy: build

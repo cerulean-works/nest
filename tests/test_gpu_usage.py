@@ -7,7 +7,9 @@ from `sacct` on `FakeHpc` to the Console's answers, is in `test_console_usage.py
 """
 
 import unittest
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, date, datetime, timedelta
+from typing import LiteralString
 from unittest import mock
 
 from test_accounting import CONTROLLER_OWNED, NESTOP
@@ -20,6 +22,7 @@ from nest.backends.slurm import SlurmJobAccounting, parse_tres
 from nest.db import gpu_usage as gpu_usage_module
 from nest.db._transaction import transaction
 from nest.db.accounting import AccountingQueue
+from nest.db.connection import DatabaseError
 from nest.db.gpu_usage import Uncounted, UsageFilter, gpu_usage, snapshot, uncounted
 
 T0 = datetime(2026, 3, 1, tzinfo=UTC)
@@ -237,6 +240,60 @@ class GpuUsageTests(_Base):
         [row] = self.usage(("gpu_type",))
         self.assertEqual(row.gpu_type, "a100")
 
+    def settle_mapped(self, tres: str, mapped: dict[str, str]):
+        """An attempt recorded as the collector stores it with an inventory that maps
+        each of `mapped`'s GRES names (#457)."""
+        attempt = self.attempt()
+        parsed = parse_tres(tres)
+        self.assertTrue(
+            self.queue.record(
+                attempt.id,
+                SlurmJobAccounting(
+                    job_id=self.job,
+                    state="COMPLETED",
+                    submit_time=T0,
+                    start_time=T0,
+                    end_time=T0 + hours(1),
+                    alloc_tres=tres,
+                    alloc_gpus=parsed.gpus,
+                    gpu_type=parsed.gpu_type,
+                    raw="",
+                ),
+                observed_inventory_version=1,
+                observed_gpu_types=mapped,
+            )
+        )
+        return attempt
+
+    def test_each_type_of_a_mixed_allocation_counts_under_its_inventory_type(self):
+        self.settle_mapped(
+            "cpu=2,gres/gpu:nvidia_a100=1,gres/gpu:nvidia_h100=2", {"nvidia_a100": "a100"}
+        )
+        rows = {(r.gpu_type, r.gpu_hours, r.attempts) for r in self.usage(("gpu_type",))}
+        # The name the inventory does not map keeps Slurm's own.
+        self.assertEqual(rows, {("a100", 1.0, 1), ("nvidia_h100", 2.0, 1)})
+        [a100] = self.usage(gpu_types=["a100"])
+        self.assertEqual(a100.gpu_hours, 1.0)
+        self.assertEqual(self.usage(gpu_types=["nvidia_a100"])[0].gpu_seconds, 0)
+        [total] = self.usage()
+        self.assertEqual((total.gpu_hours, total.attempts), (3.0, 1))
+
+    def test_two_gres_names_of_one_inventory_type_count_together(self):
+        self.settle_mapped(
+            "gres/gpu:h100_a=1,gres/gpu:h100_b=2", {"h100_a": "h100", "h100_b": "h100"}
+        )
+        [row] = self.usage(("gpu_type",))
+        self.assertEqual((row.gpu_type, row.gpu_hours, row.attempts), ("h100", 3.0, 1))
+
+    def test_a_mapping_is_stored_only_with_its_inventory_version(self):
+        attempt = self.attempt()
+        with self.assertRaises(ValueError):
+            self.queue.record(
+                attempt.id,
+                SlurmJobAccounting(job_id=self.job, state="COMPLETED", raw=""),
+                observed_gpu_types={"nvidia_a100": "a100"},
+            )
+
     def test_each_allocation_is_clipped_to_the_range(self):
         # 2 GPUs from 23:00 to 01:00 across the end of March 1st.
         self.ran("gres/gpu=2", T0 + hours(23), T0 + hours(25))
@@ -326,6 +383,44 @@ class GpuUsageTests(_Base):
         [before] = self.left_out(start=november - timedelta(days=30), end=november)
         self.assertEqual(before.total, 0)
 
+    def test_an_attempt_left_out_counts_in_each_day_and_month_it_may_have_run_in(self):
+        pending = self.attempt()
+        # Submitted on March 1st at 20:00 and seen ending on March 3rd at 02:00.
+        self.backdate(pending, T0 + hours(20), T0 + hours(50))
+        days = {
+            u.period: u.pending
+            for u in self.left_out(("day",), start=T0, end=T0 + timedelta(days=5))
+        }
+        self.assertEqual(days, {date(2026, 3, 1): 1, date(2026, 3, 2): 1, date(2026, 3, 3): 1})
+        months = self.left_out(("month", "user"), start=T0 - hours(1), end=T0 + timedelta(days=5))
+        self.assertEqual(
+            [(u.period, u.user_id, u.pending) for u in months],
+            [(date(2026, 3, 1), self.owner, 1)],
+        )
+        # Clipped to the range: nothing in a day the range leaves out.
+        clipped = self.left_out(("day",), start=T0 + hours(30), end=T0 + hours(40))
+        self.assertEqual([(u.period, u.pending) for u in clipped], [(date(2026, 3, 2), 1)])
+        with self.assertRaises(ValueError):
+            self.left_out(("day", "month"))
+
+    def test_the_time_range_reads_can_use_their_indexes(self):
+        def plan(where: LiteralString, *params) -> str:
+            with self.db.connection() as conn:
+                conn.execute("SET enable_seqscan = off")
+                rows = conn.execute(
+                    "EXPLAIN SELECT attempt_id FROM execution_attempt_accounting acc WHERE "
+                    + where,
+                    params,
+                ).fetchall()
+            return "\n".join(row[0] for row in rows)
+
+        span = "acc.status = 'recorded' AND acc.start_time < %s AND acc.end_time > %s"
+        self.assertIn("accounting_recorded_span", plan(span, T0 + hours(1), T0))
+        unsettled = "acc.status IN ('pending', 'unavailable')"
+        self.assertIn("accounting_unsettled", plan(unsettled))
+        incomplete = "acc.status = 'recorded' AND " + gpu_usage_module._INCOMPLETE
+        self.assertIn("accounting_incomplete", plan(incomplete))
+
     def test_an_unknown_attempt_with_a_job_is_left_out_and_counted(self):
         live = self.attempt(status="running")
         self.backdate(live, T0, status="unknown")
@@ -406,3 +501,47 @@ class GpuUsageTests(_Base):
         self.assertEqual(usage.projects, [])
         self.assertEqual((usage.own.gpu_seconds, usage.own.uncounted.pending), (0, 1))
         self.assertEqual((usage.elsewhere.gpu_seconds, usage.elsewhere.uncounted.pending), (0, 1))
+
+
+class ReadSnapshotRetryTests(unittest.TestCase):
+    """`read_snapshot` runs a read again, a bounded number of times, only when a
+    concurrent change made it fail to serialize (#458 follow-up)."""
+
+    def attempt(self, failures: int, sqlstate: str = "40001"):
+        cursors: list[mock.Mock] = []
+
+        def read(cursor):
+            cursors.append(cursor)
+            if len(cursors) <= failures:
+                error = DatabaseError("Cannot read: could not serialize access")
+                error.sqlstate = sqlstate
+                raise error
+            return "answer"
+
+        @contextmanager
+        def fake_transaction(database, conn, what):
+            yield mock.Mock()
+
+        database = mock.Mock()
+        database.connection.side_effect = lambda: nullcontext(mock.Mock())
+        with mock.patch.object(gpu_usage_module, "transaction", fake_transaction):
+            try:
+                return gpu_usage_module.read_snapshot(database, "read", read), cursors
+            except DatabaseError:
+                return None, cursors
+
+    def test_a_serialization_failure_is_retried_in_a_fresh_snapshot(self):
+        answer, cursors = self.attempt(2)
+        self.assertEqual((answer, len(cursors)), ("answer", 3))
+        for cursor in cursors:
+            cursor.execute.assert_any_call("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+
+    def test_retries_are_bounded(self):
+        answer, cursors = self.attempt(gpu_usage_module.SNAPSHOT_ATTEMPTS)
+        self.assertIsNone(answer)
+        self.assertEqual(len(cursors), gpu_usage_module.SNAPSHOT_ATTEMPTS)
+
+    def test_any_other_error_is_not_retried(self):
+        answer, cursors = self.attempt(1, sqlstate="42P01")
+        self.assertIsNone(answer)
+        self.assertEqual(len(cursors), 1)

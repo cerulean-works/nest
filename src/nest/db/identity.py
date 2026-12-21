@@ -19,6 +19,7 @@ import psycopg
 
 from .._logging import get_logger
 from ._transaction import as_uuid, audit_context, transaction
+from .api_tokens import revoke_user_tokens
 from .connection import Database
 
 logger = get_logger("nest.db.identity")
@@ -419,6 +420,7 @@ class IdentityStore:
                     "WHERE user_id = %s AND revoked_at IS NULL",
                     (uid,),
                 )
+                revoke_user_tokens(cursor, uid, "user_disabled")
                 cursor.execute(
                     "DELETE FROM session_access_tokens WHERE session_id IN "
                     "(SELECT id FROM user_sessions WHERE user_id = %s)",
@@ -463,6 +465,7 @@ class IdentityStore:
                 "WHERE user_id = %s AND revoked_at IS NULL",
                 (uid,),
             )
+            revoke_user_tokens(cursor, uid, "user_deleted")
             cursor.execute(
                 "DELETE FROM session_access_tokens WHERE session_id IN "
                 "(SELECT id FROM user_sessions WHERE user_id = %s)",
@@ -601,7 +604,11 @@ class IdentityStore:
         reason: str = "admin_revoked",
         conn: psycopg.Connection | None = None,
     ) -> int:
-        """Revokes every active session of a User. Returns how many were revoked."""
+        """
+        Revokes every active session of a User, and every personal API token they
+        hold (an operator's "sign out everywhere"). Returns how many sessions were
+        revoked.
+        """
         uid = as_uuid(user_id, "user_id")
         with transaction(self.database, conn, "revoke sessions") as cursor:
             # Conflicts with a rotation's FOR SHARE, so this waits for one in progress;
@@ -618,7 +625,14 @@ class IdentityStore:
                 "(SELECT id FROM user_sessions WHERE user_id = %s)",
                 (uid,),
             )
-        logger.info("Sessions revoked user_id=%s count=%s reason=%s", uid, count, reason)
+            tokens = revoke_user_tokens(cursor, uid, "sessions_revoked")
+        logger.info(
+            "Sessions revoked user_id=%s count=%s api_tokens=%s reason=%s",
+            uid,
+            count,
+            tokens,
+            reason,
+        )
         return count
 
     # Platform and Organization roles -------------------------------------------

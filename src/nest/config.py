@@ -488,6 +488,17 @@ ORGANIZATIONS_API_PATH = "/api/organizations"
 USAGE_API_PATH = "/api/usage"
 """The signed-in User's own GPU-hours (#456), served by the auth listener."""
 
+ACCOUNT_API_PATH = "/api/account"
+"""Root of the signed-in User's own account API, such as their personal API tokens
+(#457), served by the auth listener."""
+
+API_V1_PATH = "/api/v1"
+"""Root of the versioned integrator API, called with a personal API token (#457)."""
+
+USAGE_V1_API_PATH = API_V1_PATH + "/usage"
+"""The Usage API (#457): GPU-hours for internal services, read with a personal API
+token as a Bearer token."""
+
 ADMIN_API_PATH = "/api/admin"
 """Root of the privileged management API (platform administrators only) served by
 the auth listener."""
@@ -4008,6 +4019,13 @@ def _google_redirect_url(reader: _Reader) -> str | None:
             f"use a callback path such as {_REDIRECT_EXAMPLE!r}"
         )
         return None
+    for root, what in ((ACCOUNT_API_PATH, "an account API"), (API_V1_PATH, "a Usage API")):
+        if parts.path == root or parts.path.startswith(root + "/"):
+            reader.fail(
+                f"NEST_GOOGLE_REDIRECT_URL must not use {parts.path}, {what} route; "
+                f"use a callback path such as {_REDIRECT_EXAMPLE!r}"
+            )
+            return None
     if parts.path == USAGE_API_PATH or parts.path.startswith(USAGE_API_PATH + "/"):
         reader.fail(
             f"NEST_GOOGLE_REDIRECT_URL must not use {parts.path}, a usage API route; "

@@ -484,6 +484,7 @@ and a database upgraded release by release end with the same schema.
 | 0047 | `attempt_log_paths` | **Attempt-specific log paths (#431 Phase 2):** `execution_attempts.worker_log_in_attempt` and `build_log_in_attempt`, set once when the Controller passes the attempt's sbatch fence for the worker or the environment build, saying that `sbatch --output` put that job's log in the attempt's own directory (`<attempt dir>/worker-<job>.out`, `env-<job>.out`) instead of the work directory under its Slurm job ID alone. Reads use the recorded place; the run archive copies a worker or build log only when its flag is set. Additive: existing attempts keep `false` |
 | 0048 | `run_archive_sweep` | **Verified sweep (#431 Phase 2):** `run_archive_jobs.sweep_status` (`swept` or `refused`), `swept_at`, `swept_bytes` and `sweep_error`, recorded once per archived attempt by the sweep while it holds the attempt's claim (`sweep_token`, `sweep_lease_until`, renewed before every deletion, and `sweep_generation`, raised by every claim and fenced on the login node) (`NEST_ARCHIVE_SWEEP`, off by default), and a partial index of archived attempts not swept yet. Written only with the sweep on. Additive: existing rows keep NULL |
 | 0049 | `scratch_maintenance` | **Scratch maintenance (#431 Phase 2):** `attempt_input_deletions`, what became of each final attempt's `input.pkl` (`deleted`, `missing` or `refused` with a detail), recorded once (`NEST_INPUT_DELETE_AT_TERMINAL`, off by default); `platform_disk_reports`, each Platform's latest disk level and percentage (`NEST_DISK_CHECK`, off by default). Written only with those settings on; empty otherwise. Additive |
+| 0051 | `api_tokens` | **Personal API tokens and the Usage API (#457):** `api_tokens`, each User's tokens: name, scopes (`usage.read`, optionally `users.read_identity` and `admin.usage.read`), the Project allowlist or `all_projects`, a per-token salt and HMAC-SHA256 of the secret keyed by it (never the secret), creation, a mandatory expiry (at most a year, 90 days with `admin.usage.read`), last use, rotation and revocation with its reason. `execution_attempt_accounting.observed_gpu_types`, the inventory's logical type for each GRES of a mixed-type allocation, written by the collector from now on. Partial indexes for the GPU-hour reads' time ranges. Additive: existing rows keep NULL |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -492,6 +493,20 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0051: Personal API tokens
+
+**Upgrade.** `nest-db upgrade` creates the empty table `api_tokens`, adds the
+nullable column `execution_attempt_accounting.observed_gpu_types` with two checks,
+and builds three partial indexes on `execution_attempt_accounting` (recorded rows
+by end time, unsettled rows, incomplete rows). No existing row changes. Building
+the indexes reads the accounting table once; on a large table, upgrade in a quiet
+period. Accounting recorded before the upgrade keeps counting a mixed-type
+allocation's GPUs under Slurm's GRES names, as before.
+
+**Rollback.** Restore the backup taken before the upgrade, as for every
+migration. Tokens made since are lost with it, so services using them get `401`
+until their owners make new ones.
 
 #### 0049: Scratch maintenance
 

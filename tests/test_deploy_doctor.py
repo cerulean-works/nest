@@ -98,9 +98,21 @@ class FakeDocker:
     """Answers the docker commands the doctor runs, and records them."""
 
     def __init__(
-        self, containers=(), networks=(), routes=None, traefik=None, logs=None, volumes=()
+        self,
+        containers=(),
+        networks=(),
+        routes=None,
+        traefik=None,
+        logs=None,
+        volumes=(),
+        labels=None,
+        compose=None,
     ):
         self.containers = {c["Id"]: c for c in containers}
+        # Image reference -> its labels, for `docker image inspect`.
+        self.labels = labels or {}
+        # The settings `docker compose config` renders, or None for no Compose.
+        self.compose = compose
         self.volumes = set(volumes)
         # Container ID -> its full log text, or None when Docker cannot read it.
         self.logs = logs or {}
@@ -157,11 +169,45 @@ class FakeDocker:
             if self.routes is None:
                 return R(1, "", "no ip")
             return R(0, json.dumps(self.routes))
+        if "compose" in argv and "config" in argv:
+            if self.compose is None:
+                return R(1, "", "docker: 'compose' is not a docker command.")
+            # Every service of the deploy file, on the image these settings give it.
+            services = {
+                name: {"image": (self.compose.get(variable) or default) if variable else default}
+                for name, (variable, default) in doctor.compose_services(
+                    (ROOT / "compose.dokploy.yaml").read_text()
+                ).items()
+            }
+            return R(0, json.dumps({"x-nest-settings": self.compose, "services": services}))
+        if argv[:3] == ["docker", "image", "inspect"] and argv[-1] in self.labels:
+            return R(0, json.dumps(self.labels[argv[-1]]))
+        if argv[:3] in (["docker", "image", "inspect"], ["docker", "buildx", "imagetools"]):
+            # No image labels readable: image_revision has no evidence.
+            return R(1, "", "Error: No such image")
         raise AssertionError(f"unexpected command {argv}")
+
+
+# Digest references for every prebuilt image (#467), which preflight requires; a
+# test that checks image pinning itself passes its own values.
+PINNED_IMAGES = {
+    "NEST_CONTROLLER_IMAGE": "ghcr.io/cerulean-works/nest-controller@sha256:" + "c" * 64,
+    "NEST_POSTGRES_TLS_IMAGE": "ghcr.io/cerulean-works/nest-postgres-tls@sha256:" + "d" * 64,
+    "NEST_GRPC_GATEWAY_IMAGE": "ghcr.io/cerulean-works/nest-grpc-gateway@sha256:" + "e" * 64,
+    "NEST_GRPC_CERTIFICATES_IMAGE": "ghcr.io/cerulean-works/nest-grpc-certificates@sha256:"
+    + "f" * 64,
+}
 
 
 def run(argv, fake, environ=None):
     out = io.StringIO()
+    if argv and argv[0] == "preflight":
+        environ = {**PINNED_IMAGES, **(environ or {})}
+        # These tests have no checkout or image labels to verify: image_revision
+        # and image_bundle are tested in tests/test_deploy_images.py, and fail
+        # closed without this development escape.
+        if "--allow-unpinned-images" not in argv:
+            argv = [*argv, "--allow-unpinned-images"]
     with redirect_stdout(out):
         code = doctor.main(argv, docker=doctor.Docker(run=fake), environ=environ or {})
     return code, out.getvalue()
@@ -890,6 +936,260 @@ class PreflightTests(unittest.TestCase):
             self.assertTrue(checks[name].startswith("PASS"), checks[name])
         self.assertIn("nest-grpc.yml", checks["traefik_version"])
 
+    def test_unverified_images_fail_preflight_unless_the_development_escape(self):
+        """Review of #469 (P2): image_revision and image_bundle fail closed. Without
+        a checkout, labels or a recorded set, preflight exits non-zero."""
+        environ = {**PINNED_IMAGES, **self.gateway_env()}
+        out = io.StringIO()
+        fake = FakeDocker(networks=self.gateway_networks(), traefik=self.traefik())
+        with redirect_stdout(out):
+            code = doctor.main(
+                ["preflight", "--project", "nest"], docker=doctor.Docker(run=fake), environ=environ
+            )
+        checks = {line.split()[1].rstrip(":"): line for line in out.getvalue().splitlines()}
+        self.assertEqual(code, 1, checks)
+        self.assertTrue(checks["image_revision"].startswith("FAIL"), checks["image_revision"])
+        self.assertTrue(checks["image_bundle"].startswith("FAIL"), checks["image_bundle"])
+        self.assertIn("NEST_DEPLOY_CHANNEL", checks["image_revision"])
+        # A Release deployment checked as Main exits non-zero too.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env_file = Path(tmp.name) / ".env"
+        env_file.write_text("NEST_DEPLOY_CHANNEL='release'\n")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = doctor.main(
+                [
+                    "preflight",
+                    "--project",
+                    "nest",
+                    "--channel",
+                    "main",
+                    "--env-file",
+                    str(env_file),
+                ],
+                docker=doctor.Docker(
+                    run=FakeDocker(networks=self.gateway_networks(), traefik=self.traefik())
+                ),
+                environ=environ,
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("--channel main disagrees with the deployment's", out.getvalue())
+        code, checks = self.preflight(
+            self.gateway_env(), networks=self.gateway_networks(), traefik=self.traefik()
+        )
+        self.assertEqual(code, 0, checks)
+        self.assertTrue(checks["image_revision"].startswith("WARN"), checks["image_revision"])
+        self.assertTrue(checks["image_bundle"].startswith("WARN"), checks["image_bundle"])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git for the checkout")
+    @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
+    def test_the_channel_and_images_come_from_the_env_file_not_the_shell(self):
+        """Review of #469 (P2, lkw50197 and wayne-cerulean): a real env file, main
+        images at the checkout's commit with their recorded set. Preflight passes
+        only when the file itself declares main and the reviewed digests; the
+        shell never stands in for, or overrides, either."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name)
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        shutil.copy(ROOT / "compose.dokploy.yaml", repo / "compose.dokploy.yaml")
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "one"], check=True)
+        head = subprocess.run(
+            [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        images = "".join(f"{k}='{v}'\n" for k, v in PINNED_IMAGES.items())
+        record = repo / "nest-images-main.env"
+        record.write_text("".join(f"{k}={v}\n" for k, v in PINNED_IMAGES.items()))
+        labels = {
+            image: {
+                "org.opencontainers.image.revision": head,
+                "works.cerulean.nest.channel": "main release",
+            }
+            for image in PINNED_IMAGES.values()
+        }
+        labels[PINNED_IMAGES["NEST_CONTROLLER_IMAGE"]]["works.cerulean.nest.channel"] = "main"
+        env_file = repo / ".env"
+
+        # What Compose renders for the approved file (stubbed; compose_config's own
+        # tests run the real one where it is installed).
+        rendered = {
+            **PINNED_IMAGES,
+            "NEST_POSTGRES_IMAGE": "",
+            "NEST_TAILSCALE_IMAGE": "",
+            "NEST_DEPLOY_CHANNEL": "main",
+        }
+
+        def preflight(
+            declaration, shell="main", file_images=images, shell_images=None, compose=rendered
+        ):
+            env_file.write_text(declaration + file_images)
+            out = io.StringIO()
+            fake = FakeDocker(
+                networks=self.gateway_networks(),
+                traefik=self.traefik(),
+                labels=labels,
+                compose=compose,
+            )
+            environ = {**self.gateway_env()}
+            if shell is not None:
+                environ["NEST_DEPLOY_CHANNEL"] = shell
+            environ.update(shell_images or {})
+            with redirect_stdout(out):
+                code = doctor.main(
+                    [
+                        "preflight",
+                        "--project",
+                        "nest",
+                        "--env-file",
+                        str(env_file),
+                        "--images",
+                        str(record),
+                    ],
+                    docker=doctor.Docker(run=fake),
+                    environ=environ,
+                )
+            lines = {line.split()[1].rstrip(":"): line for line in out.getvalue().splitlines()}
+            return code, lines
+
+        for name, declaration in {
+            "the file declares release": "NEST_DEPLOY_CHANNEL='release'\n",
+            "the file declares no channel": "",
+            "the file interpolates the channel": "NEST_DEPLOY_CHANNEL=${CHANNEL}\n",
+        }.items():
+            with self.subTest(name):
+                code, lines = preflight(declaration)
+                self.assertEqual(code, 1, lines)
+                self.assertTrue(lines["image_revision"].startswith("FAIL"), lines)
+        main = "NEST_DEPLOY_CHANNEL='main'\n"
+        stale = "ghcr.io/cerulean-works/nest-stale@sha256:" + "0" * 63 + "1"
+        image_cases = {
+            "a stale file, the reviewed digests in the shell": (
+                "".join(f"{k}='{stale}'\n" for k in PINNED_IMAGES),
+                PINNED_IMAGES,
+            ),
+            "an image only in the shell": (
+                "".join(
+                    f"{k}='{v}'\n" for k, v in PINNED_IMAGES.items() if k != "NEST_CONTROLLER_IMAGE"
+                ),
+                {"NEST_CONTROLLER_IMAGE": PINNED_IMAGES["NEST_CONTROLLER_IMAGE"]},
+            ),
+            "an upstream image only in the shell": (
+                images,
+                {"NEST_TAILSCALE_IMAGE": "tailscale/tailscale@sha256:" + "a" * 64},
+            ),
+            **{f"the shell changes {name}": (images, {name: stale}) for name in PINNED_IMAGES},
+            **{f"the shell empties {name}": (images, {name: ""}) for name in PINNED_IMAGES},
+        }
+        for name, (file_images, shell_images) in image_cases.items():
+            with self.subTest(name):
+                code, lines = preflight(main, file_images=file_images, shell_images=shell_images)
+                self.assertEqual(code, 1, lines)
+                self.assertTrue(lines["image_source"].startswith("FAIL"), lines["image_source"])
+        # Commander ruling on #469 (issuecomment-7903862901): what Compose would
+        # read differently from this tool fails, rather than being parsed.
+        expression = "${PG_REF:-postgres:latest}"
+        ruled = {
+            "colon syntax overrides PostgreSQL to a tag": (
+                images + "NEST_POSTGRES_IMAGE: postgres:latest\n",
+                None,
+                "env_file_syntax",
+            ),
+            "colon syntax overrides the Controller digest": (
+                images + f"NEST_CONTROLLER_IMAGE: {stale}\n",
+                None,
+                "env_file_syntax",
+            ),
+            "an interpolation the shell matches": (
+                images + f"NEST_POSTGRES_IMAGE={expression}\n",
+                {"NEST_POSTGRES_IMAGE": expression},
+                "image_source",
+            ),
+            "an interpolated Nest image": (
+                images + "NEST_CONTROLLER_IMAGE=${CONTROLLER}\n",
+                None,
+                "image_source",
+            ),
+            "an export line": (
+                images + "export NEST_DEPLOY_CHANNEL=main\n",
+                None,
+                "env_file_syntax",
+            ),
+            "a multi-line quoted value": (images + "NEST_X='a\nb'\n", None, "env_file_syntax"),
+            # Review of #469 (lkw50197, 6447989130): Compose trims `= '` and reads
+            # a multi-line value that swallows the approved Controller line, keeping
+            # the stale digest before it.
+            **{
+                # Review of #469 (wayne-cerulean, 6448204013): Compose reads `\'`
+                # and `\"` as escapes, so the quote stays open and swallows the
+                # approved Controller line.
+                f"a stale digest hidden by an escaped {quote} quote": (
+                    "".join(
+                        f"{k}='{v}'\n"
+                        for k, v in PINNED_IMAGES.items()
+                        if k != "NEST_CONTROLLER_IMAGE"
+                    )
+                    + f"NEST_CONTROLLER_IMAGE='{stale}'\n"
+                    + f"NEST_X={quote}a\\{quote}\n"
+                    + f"NEST_CONTROLLER_IMAGE='{PINNED_IMAGES['NEST_CONTROLLER_IMAGE']}'\n"
+                    + f"Y=b{quote}\n",
+                    None,
+                    "env_file_syntax",
+                )
+                for quote in ("'", '"')
+            },
+            "a stale digest hidden by a quote after whitespace": (
+                "".join(
+                    f"{k}='{v}'\n" for k, v in PINNED_IMAGES.items() if k != "NEST_CONTROLLER_IMAGE"
+                )
+                + f"NEST_CONTROLLER_IMAGE='{stale}'\n"
+                + "NEST_X= 'a\n"
+                + f"NEST_CONTROLLER_IMAGE='{PINNED_IMAGES['NEST_CONTROLLER_IMAGE']}'\n"
+                + "Y=b'\n",
+                None,
+                "env_file_syntax",
+            ),
+        }
+        for name, (file_images, shell_images, check) in ruled.items():
+            with self.subTest(name):
+                code, lines = preflight(main, file_images=file_images, shell_images=shell_images)
+                self.assertEqual(code, 1, lines)
+                self.assertTrue(lines[check].startswith("FAIL"), lines[check])
+        code, lines = preflight(main)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(lines["image_revision"].startswith("PASS"), lines["image_revision"])
+        self.assertTrue(lines["image_source"].startswith("PASS"), lines["image_source"])
+        self.assertTrue(lines["env_file_syntax"].startswith("PASS"), lines["env_file_syntax"])
+        self.assertTrue(lines["compose_config"].startswith("PASS"), lines["compose_config"])
+        # Commander ruling on #469 (issuecomment-7925778401): Compose reading the
+        # file differently from the doctor fails, as does no Compose at all.
+        for name, compose in {
+            "Compose renders another Controller": {
+                **rendered,
+                "NEST_CONTROLLER_IMAGE": stale,
+            },
+            "Compose renders another channel": {**rendered, "NEST_DEPLOY_CHANNEL": "release"},
+            "no Compose": None,
+        }.items():
+            with self.subTest(name):
+                code, lines = preflight(main, compose=compose)
+                self.assertEqual(code, 1, lines)
+                self.assertTrue(lines["compose_config"].startswith("FAIL"), lines)
+        # Commander ruling on #469 (issuecomment-7925417096): no whitespace on
+        # either side of `=`, even where Compose would read the same value.
+        for line in ("NEST_X= c", "NEST_X= 'a b'", "NEST_X =c", "NEST_X='a", 'NEST_X="a'):
+            with self.subTest(line=line):
+                code, lines = preflight(main + line + "\n")
+                self.assertEqual(code, 1, lines)
+                self.assertRegex(lines["env_file_syntax"], r"^FAIL .* line 2 is not KEY=VALUE")
+        # The same values in the shell as in the file are no conflict.
+        code, lines = preflight(main, shell_images=PINNED_IMAGES)
+        self.assertEqual(code, 0, lines)
+        code, lines = preflight("NEST_DEPLOY_CHANNEL='main'\n", shell=None)
+        self.assertEqual(code, 0, lines)
+
     def test_gateway_mismatches_fail_closed(self):
         cases = {
             "stale default trusted proxy": (
@@ -1085,7 +1385,13 @@ class PreflightTests(unittest.TestCase):
         fake = FakeDocker()
         code, out = run(["preflight", "--env-file", handle.name], fake)
         Path(handle.name).unlink()
-        self.assertEqual(code, 0, out)
+        # `export` is not the KEY=VALUE form preflight accepts (#469 review).
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"FAIL env_file_syntax: \S+ line 4 is not KEY=VALUE")
+        self.assertEqual(
+            [line for line in out.splitlines() if line.startswith("FAIL")],
+            [line for line in out.splitlines() if line.startswith("FAIL env_file_syntax")],
+        )
         self.assertNotIn("s3cret", out)
         self.assertNotIn("tskey", out)
 
