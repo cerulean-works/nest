@@ -14,9 +14,11 @@ from typing import Any
 from unittest import mock
 from uuid import uuid4
 
-from nest.auth.api_tokens_api import RateLimiter, parse_usage_query, token_json
+from nest.auth.api_tokens_api import RateLimiter, parse_usage_query, token_json, usage_page_json
 from nest.authz.api_tokens import (
+    UsagePage,
     UsageQuery,
+    UsageRow,
     check_name,
     check_scopes,
     decode_cursor,
@@ -229,3 +231,32 @@ class RateLimiterTests(unittest.TestCase):
         for key in "abcde":
             limiter.acquire(key, now=0)
         self.assertEqual(len(limiter._calls), 3)
+
+
+class CpuOnlyPlatformTests(unittest.TestCase):
+    def test_a_cpu_only_platform_has_no_gpu_hours_not_zero(self):
+        gpu, cpu = uuid4(), uuid4()
+        start = datetime(2026, 11, 1, tzinfo=UTC)
+        query = UsageQuery(start, start + timedelta(days=30), group_by=("platform",))
+        page = UsagePage(
+            query,
+            start + timedelta(days=30),
+            [
+                UsageRow(key=(str(gpu),), gpu_seconds=7200, attempts_counted=1, platform_id=gpu),
+                UsageRow(key=(str(cpu),), attempts_counted=3, platform_id=cpu),
+            ],
+            None,
+            {gpu: "gpu-cluster", cpu: "cpu-cluster"},
+            identity=False,
+            admin=False,
+            cpu_only=frozenset({cpu}),
+        )
+        rows = usage_page_json(page)["rows"]
+        assert isinstance(rows, list)
+        by_slug = {r["platform"]["slug"]: r for r in rows}
+        self.assertEqual(by_slug["gpu-cluster"]["gpu_hours"], 2.0)
+        self.assertEqual(by_slug["gpu-cluster"]["platform"]["gpu"], "available")
+        self.assertIsNone(by_slug["cpu-cluster"]["gpu_hours"])
+        self.assertIsNone(by_slug["cpu-cluster"]["gpu_seconds"])
+        self.assertEqual(by_slug["cpu-cluster"]["platform"]["gpu"], "none")
+        self.assertEqual(by_slug["cpu-cluster"]["attempts_counted"], 3)

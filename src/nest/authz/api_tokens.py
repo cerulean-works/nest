@@ -277,6 +277,7 @@ class UsagePage:
     platforms: dict[UUID, str]
     identity: bool
     admin: bool
+    cpu_only: frozenset[UUID] = frozenset()
 
 
 class ApiTokenService:
@@ -862,14 +863,24 @@ class ApiTokenService:
                 )
             )
         ids = {r.platform_id for r in result if r.platform_id is not None}
+        cpu_only: set[UUID] = set()
         if ids:
-            platforms = {
-                row["id"]: row["slug"]
-                for row in cursor.execute(
-                    "SELECT id, slug FROM hpc_platforms WHERE id = ANY(%s)", (list(ids),)
-                ).fetchall()
-            }
-        return UsagePage(query, as_of, result, next_key, platforms, identity_shown, admin)
+            for row in cursor.execute(
+                "SELECT id, slug, gpu FROM hpc_platforms WHERE id = ANY(%s)", (list(ids),)
+            ).fetchall():
+                platforms[row["id"]] = row["slug"]
+                if row["gpu"] == "none":
+                    cpu_only.add(row["id"])
+        return UsagePage(
+            query,
+            as_of,
+            result,
+            next_key,
+            platforms,
+            identity_shown,
+            admin,
+            frozenset(cpu_only),
+        )
 
 
 @dataclass

@@ -112,7 +112,7 @@ under `unknown`. Each figure comes from one database snapshot.
 Each row holds its groups' keys and the figures. With `user`: `owner_kind`
 (`user`, `former` or `service`), `user_id`, `service_principal_id`, and with
 `users.read_identity`, `display_name` and `email` where the owner may see them.
-With `platform`: `{"id", "slug"}`. With `day` or `month`: `period`, the first day.
+With `platform`: `{"id", "slug", "gpu"}`, where `gpu` is `none` for a CPU-only Platform; that row's `gpu_hours` and `gpu_seconds` are `null` (not applicable), not `0`. With `day` or `month`: `period`, the first day.
 The `attempts_*` counts other than `attempts_counted` are the attempts the
 figure leaves out ([Not counted yet](gpu-usage#not-counted-yet)); they have no
 GPU type, so with `gpu_type` they are in a row whose `gpu_type` is `null`. Rows

@@ -29,7 +29,8 @@ answers `api_version`, `as_of`, `from`, `to`, `group_by`, `rows` and
 `gpu_type`, `period`), `gpu_hours`, `gpu_seconds`, `attempts_counted`, and the
 attempts left out: `attempts_running`, `attempts_pending`,
 `attempts_unavailable`, `attempts_incomplete`. `email` and `display_name` appear
-only with `users.read_identity`, for people the token's owner may see. Rows sort
+only with `users.read_identity`, for people the token's owner may see. A
+CPU-only Platform's rows answer `gpu_hours` and `gpu_seconds` as `null`. Rows sort
 by their keys; a cursor is bound to its query and range.
 
 Refusals: `401 unauthenticated` (no token, or one that is malformed, wrong,
@@ -328,11 +329,15 @@ def usage_page_json(page: UsagePage) -> dict[str, object]:
                 item["display_name"] = row.display_name
         if "project" in group_by:
             item["project_id"] = str(row.project_id) if row.project_id else None
+        # A CPU-only Platform (#460) has no GPU-hours to count: n/a, not zero.
+        cpu_only = row.platform_id is not None and row.platform_id in page.cpu_only
         if "platform" in group_by:
-            # TODO(#460): once CPU-only Platforms land (PR #461), answer `gpu_hours`
-            # as `null` (n/a) for a Platform without GPUs instead of 0.
             item["platform"] = (
-                {"id": str(row.platform_id), "slug": page.platforms.get(row.platform_id)}
+                {
+                    "id": str(row.platform_id),
+                    "slug": page.platforms.get(row.platform_id),
+                    "gpu": "none" if cpu_only else "available",
+                }
                 if row.platform_id
                 else None
             )
@@ -343,8 +348,8 @@ def usage_page_json(page: UsagePage) -> dict[str, object]:
         left = row.uncounted
         item.update(
             {
-                "gpu_hours": _hours(row.gpu_seconds),
-                "gpu_seconds": row.gpu_seconds,
+                "gpu_hours": None if cpu_only else _hours(row.gpu_seconds),
+                "gpu_seconds": None if cpu_only else row.gpu_seconds,
                 "attempts_counted": row.attempts_counted,
                 "attempts_running": left.running,
                 "attempts_pending": left.pending,
