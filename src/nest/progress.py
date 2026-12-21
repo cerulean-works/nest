@@ -23,7 +23,9 @@ and never again once the call is running. A worker job that queued and finished
 between two polls is still named once ("Ran on Slurm (job N)"), and when the
 call ends with the function's exception or a result that cannot be loaded here
 (#320), one last poll first reports the phases the polls missed. Polls count against the Controller's
-rate limits, so any refusal (`RESOURCE_EXHAUSTED` included) ends them. A
+rate limits: each pause is jittered, a `rate_limited` refusal is retried a bounded
+number of times with exponential, jittered backoff ([`polling.Pacer`], #462), and any
+other refusal ends the polls. A
 Controller that sends no execution ID, or refuses `GetExecution`, gets no polls;
 the call itself is never affected by progress. The environment build shows only on a Controller whose
 `ExecutionStatus` carries `stage`; an older one reports "Preparing" until the job
@@ -65,6 +67,7 @@ from .errors import (
     check_executions_hint,
     is_unconfirmed,
 )
+from .polling import Pacer, is_rate_limited
 
 logger = get_logger("nest.progress")
 
@@ -570,16 +573,27 @@ class Progress:
     def _poll(self, poll: Callable[[], Any]) -> None:
         stop = self._stop
         interval = FIRST_POLL
-        while not stop.wait(interval) and self._turn(stop):
+        pacer = Pacer()
+        pause = pacer.jittered(interval)
+        while not stop.wait(pause) and self._turn(stop):
             try:
                 status = poll()
             except grpc.RpcError as exc:
                 code = exc.code() if isinstance(exc, grpc.Call) else None
+                if is_rate_limited(exc):
+                    refused = pacer.after_refusal(exc)
+                    if refused is None:
+                        logger.debug("Progress polling stopped: still rate limited")
+                        self._lose()
+                        return
+                    pause = refused
+                    continue
                 if code not in _RETRIED:
                     logger.debug("Progress polling stopped status=%s", getattr(code, "name", code))
                     self._lose()
                     return
                 interval = min(interval * POLL_BACKOFF, MAX_POLL)
+                pause = pacer.jittered(interval)
                 continue
             except Exception:
                 # Progress is advisory: a closed channel or anything else ends it.
@@ -595,6 +609,7 @@ class Progress:
                 return
             longest = BUILD_POLL if self._phase == "build" else MAX_POLL
             interval = FIRST_POLL if changed else min(interval * POLL_BACKOFF, longest)
+            pause = pacer.after_poll(interval)
 
     def _ended(self, status: Any) -> None:
         """

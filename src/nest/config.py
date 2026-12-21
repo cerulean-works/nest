@@ -1694,6 +1694,15 @@ DEFAULT_GRPC_MAX_METADATA_BYTES = 16 * 1024
 DEFAULT_GRPC_PEER_RATE = 600
 DEFAULT_GRPC_USER_RATE = 300
 
+
+def default_grpc_burst(rate: int) -> int:
+    """
+    The token-bucket burst a gRPC rate limit of `rate` calls a minute has without
+    `NEST_GRPC_RATE_BURST_PER_*`: a tenth of a minute's worth, and at least 5.
+    """
+    return max(5, rate // 10)
+
+
 MAX_LIMIT = 1_000_000
 """Upper bound of every count limit: a limit is always bounded, never unlimited."""
 
@@ -1992,6 +2001,11 @@ class RpcPolicy:
             client address, before authentication. `0` turns it off.
         user_rate (`int`): `NEST_GRPC_RATE_LIMIT_PER_USER`: calls per minute by one
             authenticated Nest User. `0` turns it off.
+        peer_burst (`int | None`): `NEST_GRPC_RATE_BURST_PER_PEER`: calls one client
+            address may send back to back before the rate applies. `None` is
+            [`config.default_grpc_burst`] of `peer_rate`.
+        user_burst (`int | None`): `NEST_GRPC_RATE_BURST_PER_USER`: the same for one
+            authenticated Nest User.
         allowed_peers (`tuple[Network, ...]`): `NEST_GRPC_ALLOWED_PEERS`: when set,
             only connections from these networks (the gateway's) are served.
         trusted_proxies (`tuple[Network, ...]`): `NEST_GRPC_TRUSTED_PROXIES`: the
@@ -2009,6 +2023,8 @@ class RpcPolicy:
     max_metadata_bytes: int = DEFAULT_GRPC_MAX_METADATA_BYTES
     peer_rate: int = DEFAULT_GRPC_PEER_RATE
     user_rate: int = DEFAULT_GRPC_USER_RATE
+    peer_burst: int | None = None
+    user_burst: int | None = None
     allowed_peers: tuple[Network, ...] = ()
     trusted_proxies: tuple[Network, ...] = ()
     local_execution: bool = True
@@ -2021,6 +2037,8 @@ class RpcPolicy:
             "max_metadata_bytes": self.max_metadata_bytes,
             "peer_rate": self.peer_rate,
             "user_rate": self.user_rate,
+            "peer_burst": self.peer_burst or default_grpc_burst(self.peer_rate),
+            "user_burst": self.user_burst or default_grpc_burst(self.user_rate),
             "allowed_peers": [str(n) for n in self.allowed_peers],
             "trusted_proxies": [str(n) for n in self.trusted_proxies],
             "local_execution": self.local_execution,
@@ -5108,6 +5126,22 @@ def _bounded(reader: _Reader, name: str, default: int, *, minimum: int = 1) -> i
     return value
 
 
+def _burst(reader: _Reader, name: str, rate_name: str, rate: int) -> int | None:
+    """
+    `name`, the calls a rate limit allows back to back, or `None` when unset (the
+    default formula applies). A whole number from 1 up to one minute's worth of
+    the limit (`rate`): a larger burst is no rate limit at all.
+    """
+    if reader.get(name) is None:
+        return None
+    burst = _bounded(reader, name, 1)
+    if rate == 0:
+        reader.fail(f"{name} needs {rate_name} above 0 (the limit is off)")
+    elif burst > rate:
+        reader.fail(f"{name} must be at most {rate_name} ({rate}), got {burst}")
+    return burst
+
+
 def _rpc_policy(reader: _Reader, bind: str, auth: str, executor: str) -> RpcPolicy:
     """Reads the `NEST_GRPC_*` listener bounds and `NEST_CONTROLLER_LOCAL_EXECUTION`."""
     workers = _bounded(reader, "NEST_GRPC_MAX_WORKERS", DEFAULT_GRPC_MAX_WORKERS)
@@ -5135,16 +5169,26 @@ def _rpc_policy(reader: _Reader, bind: str, auth: str, executor: str) -> RpcPoli
     )
     if local_raw is not None and executor != "local":
         reader.fail("NEST_CONTROLLER_LOCAL_EXECUTION applies only to NEST_EXECUTOR=local")
+    peer_rate = _bounded(reader, "NEST_GRPC_RATE_LIMIT_PER_PEER", DEFAULT_GRPC_PEER_RATE, minimum=0)
+    user_rate = _bounded(reader, "NEST_GRPC_RATE_LIMIT_PER_USER", DEFAULT_GRPC_USER_RATE, minimum=0)
     return RpcPolicy(
         max_workers=workers,
         max_concurrent_rpcs=concurrent,
         max_message_bytes=message,
         max_metadata_bytes=metadata,
-        peer_rate=_bounded(
-            reader, "NEST_GRPC_RATE_LIMIT_PER_PEER", DEFAULT_GRPC_PEER_RATE, minimum=0
+        peer_rate=peer_rate,
+        user_rate=user_rate,
+        peer_burst=_burst(
+            reader,
+            "NEST_GRPC_RATE_BURST_PER_PEER",
+            "NEST_GRPC_RATE_LIMIT_PER_PEER",
+            peer_rate,
         ),
-        user_rate=_bounded(
-            reader, "NEST_GRPC_RATE_LIMIT_PER_USER", DEFAULT_GRPC_USER_RATE, minimum=0
+        user_burst=_burst(
+            reader,
+            "NEST_GRPC_RATE_BURST_PER_USER",
+            "NEST_GRPC_RATE_LIMIT_PER_USER",
+            user_rate,
         ),
         allowed_peers=_networks(reader, "NEST_GRPC_ALLOWED_PEERS"),
         trusted_proxies=_networks(reader, "NEST_GRPC_TRUSTED_PROXIES"),
