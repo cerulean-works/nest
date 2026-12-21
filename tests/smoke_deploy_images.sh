@@ -24,10 +24,10 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+. tests/smoke_isolation.sh
 fixture=$(mktemp -d)
-project=nest-deploy-images-smoke
-registry_name=$project-registry
-export COMPOSE_PROJECT_NAME=$project
+export COMPOSE_PROJECT_NAME=$(smoke_name nest-deploy-images-smoke)
+registry_name=$COMPOSE_PROJECT_NAME-registry
 compose=(docker compose --progress plain -f compose.dokploy.yaml --env-file "$fixture/.env" --profile local-db)
 build=(docker compose --progress plain -f compose.dokploy.yaml -f compose.build.yaml --env-file "$fixture/.env" --profile local-db)
 
