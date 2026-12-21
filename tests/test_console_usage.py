@@ -365,6 +365,28 @@ class LeftOutTests(_UsageBase):
                     (str(self.member), "", "1"),
                 )
 
+    def test_a_mixed_type_job_counts_once_in_total_and_once_in_each_type(self):
+        self.ran(self.owner, "cpu=2,gres/gpu:a100=1,gres/gpu:h100=1,mem=1G,node=1", 1)
+        self.collect()
+        total = self.ok_usage(self.owner)["total"]
+        self.assertEqual((total["gpu_hours"], total["attempts"]), (2.0, 1))
+        self.assertEqual(
+            sorted((r["gpu_type"], r["gpu_hours"], r["attempts"]) for r in total["breakdown"]),
+            [("a100", 1.0, 1), ("h100", 1.0, 1)],
+        )
+        [pair] = self.ok_usage(self.root, "/api/admin/usage")["pairs"]
+        self.assertEqual((pair["gpu_hours"], pair["attempts"]), (2.0, 1))
+        for user, path in (
+            (self.owner, f"/api/projects/{self.project}/usage?format=csv"),
+            (self.root, "/api/admin/usage?format=csv"),
+        ):
+            with self.subTest(path=path):
+                rows = self.csv_rows(user, path)
+                self.assertEqual(
+                    sorted((r["gpu_type"], r["gpu_hours"], r["attempts"]) for r in rows),
+                    [("a100", "1.0", "1"), ("h100", "1.0", "1")],
+                )
+
     def test_names_never_reach_a_spreadsheet_as_formulas(self):
         names = {
             self.member: '\u3000\uff1dHYPERLINK("http://attacker.example")',
@@ -425,4 +447,22 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         table.wait_for()
         self.assertIn("owner@example.org", table.inner_text())
         self.shoot("usage-project", owner)
+        self.assertEqual(self.problems, [])
+
+    def test_unsettled_work_shows_beside_totals_that_leave_it_out(self):
+        # Only the owner's job, its accounting still pending: the member sees the
+        # Project's total flagged, with no name; the platform pair shows it too.
+        self.ran(self.owner, "cpu=1,gres/gpu=1,mem=1G,node=1", 1, collect=False)
+        self.collect()
+        page = self.go("/usage", "GPU usage")
+        note = page.get_by_text("In these Projects’ totals: 1 attempt isn’t counted", exact=False)
+        note.wait_for()
+        table = page.get_by_role("table", name="GPU-hours by Project")
+        self.assertIn("Not counted", table.inner_text())
+        self.assertNotIn("owner@example.org", page.content())
+        root = self.open_as(self.root)
+        self.go("/admin/usage", "Usage", root)
+        pairs = root.get_by_role("table", name="GPU-hours by user and Project")
+        pairs.wait_for()
+        self.assertIn("Not counted", pairs.inner_text())
         self.assertEqual(self.problems, [])

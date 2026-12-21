@@ -225,11 +225,13 @@ def _figures(rows: Iterable[GpuUsage], uncounted: Uncounted | None = None) -> Fi
     """Totals and the Platform x GPU type breakdown of rows that hold both keys."""
     seconds: dict[tuple[UUID | None, str | None], int] = defaultdict(int)
     attempts: dict[tuple[UUID | None, str | None], int] = defaultdict(int)
+    primary: dict[tuple[UUID | None, str | None], int] = defaultdict(int)
     for row in rows:
         key = (row.platform_id, row.gpu_type)
         seconds[key] += row.gpu_seconds
-        # An attempt with GPUs of several types has a row for each; count it once.
-        attempts[key] += row.primary_attempts
+        # Each type an attempt used counts it; the total counts it once.
+        attempts[key] += row.attempts
+        primary[key] += row.primary_attempts
     breakdown = sorted(
         (
             GpuUsage(
@@ -237,14 +239,14 @@ def _figures(rows: Iterable[GpuUsage], uncounted: Uncounted | None = None) -> Fi
                 attempts[k],
                 platform_id=k[0],
                 gpu_type=k[1],
-                primary_attempts=attempts[k],
+                primary_attempts=primary[k],
             )
             for k in seconds
         ),
         key=lambda u: (-u.gpu_seconds, str(u.platform_id), u.gpu_type or ""),
     )
     return Figures(
-        sum(seconds.values()), sum(attempts.values()), breakdown, uncounted or Uncounted()
+        sum(seconds.values()), sum(primary.values()), breakdown, uncounted or Uncounted()
     )
 
 

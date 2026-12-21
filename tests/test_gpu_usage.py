@@ -207,12 +207,25 @@ class GpuUsageTests(_Base):
             "gres/gpu=4,gres/gpu:h100=1,gres/gpu:a100=1",  # two GPUs untyped
             "gres/gpu=1,gres/gpu:h100=1,gres/gpu:a100=1",  # typed counts exceed the total
             "gres/gpu=4,gres/gpu:h100=2",  # one type, two GPUs untyped
+            "gres/gpu=4,gres/gpu:h100=0",  # a type named with no GPUs gets none
         ):
             self.ran(tres, T0, T0 + hours(1))
         rows = {u.gpu_type: u.gpu_hours for u in self.usage(("gpu_type",))}
-        self.assertEqual(rows, {"h100": 3.0, "a100": 1.0, "unknown": 5.0})
+        self.assertEqual(rows, {"h100": 3.0, "a100": 1.0, "unknown": 9.0})
         [total] = self.usage()
-        self.assertEqual((total.gpu_hours, total.attempts), (9.0, 3))
+        self.assertEqual((total.gpu_hours, total.attempts), (13.0, 4))
+
+    def test_a_mixed_type_job_is_one_attempt_in_total_and_one_in_each_type(self):
+        self.ran("cpu=2,gres/gpu:a100=1,gres/gpu:h100=1", T0, T0 + hours(1))
+        usage = UsageService(self.db).project_usage(
+            Principal(self.owner, "browser"), self.project, T0, T0 + hours(2)
+        )
+        for figures in (usage.total, usage.own):
+            self.assertEqual((figures.gpu_seconds, figures.attempts), (2 * 3600, 1))
+            self.assertEqual(
+                sorted((r.gpu_type, r.gpu_hours, r.attempts) for r in figures.breakdown),
+                [("a100", 1.0, 1), ("h100", 1.0, 1)],
+            )
 
     def test_the_inventorys_logical_type_wins_over_slurms_name(self):
         attempt = self.ran("cpu=1,gres/gpu:nvidia_a100=1", T0, T0 + hours(1))

@@ -7,7 +7,8 @@ allocation ran (`end_time - start_time`), attributed to the execution's owner (a
 User, or a service principal for CI) and its Project.
 
 **GPU type.** GPUs of one type count under the logical type the inventory mapped
-(`observed_gpu_type`), else the typed GRES Slurm named. An allocation of several
+(`observed_gpu_type`), else the typed GRES Slurm named; a type named with zero GPUs
+gets none. An allocation of several
 types is split by each type's count: `gres/gpu:h100=1,gres/gpu:a100=1` for an hour
 is one H100-hour and one A100-hour. GPUs Slurm named no type for, or whose split
 the record does not tell, count under `unknown`, never under another type, so the
@@ -95,28 +96,24 @@ several types its record does not tell."""
 
 _TYPED_GPU: LiteralString = "'gres/gpu:([A-Za-z0-9_.-]+)=([0-9]+)'"
 
-# How many GPUs of each type an attempt allocated. One type (or none) that accounts
-# for every GPU: all of them, under the logical type the inventory mapped, else
-# Slurm's. Several types: each its own count, under Slurm's names; GPUs no typed
-# entry accounts for, or all of them when the typed entries add up to more than
-# the total, are `unknown`.
+# How many GPUs of each type an attempt allocated: each type with a positive typed
+# count, under the logical type the inventory mapped when it is the only one, else
+# Slurm's name. GPUs no typed entry accounts for, or all of them when the typed
+# entries add up to more than the total, are `unknown`; a type named with zero GPUs
+# gets none.
 _PARTS: LiteralString = (
     "CROSS JOIN LATERAL (SELECT count(DISTINCT m[1]) AS types, "
-    "COALESCE(sum(m[2]::bigint), 0) AS gpus FROM regexp_matches(acc.alloc_tres, "
+    "COALESCE(sum(m[2]::numeric), 0) AS gpus FROM regexp_matches(acc.alloc_tres, "
     + _TYPED_GPU
-    + ", 'g') AS m) typed "
-    "CROSS JOIN LATERAL (SELECT (typed.types <= 1 AND typed.gpus IN (0, acc.alloc_gpus)) "
-    "AS whole) one "
+    + ", 'g') AS m WHERE m[2]::numeric > 0) typed "
     "CROSS JOIN LATERAL ("
-    "SELECT COALESCE(acc.observed_gpu_type, acc.gpu_type, 'unknown') AS gpu_type, "
-    "acc.alloc_gpus::bigint AS gpus WHERE one.whole "
-    "UNION ALL SELECT CASE WHEN typed.types = 1 THEN COALESCE(acc.observed_gpu_type, m[1]) "
-    "ELSE m[1] END, sum(m[2]::bigint) FROM regexp_matches(acc.alloc_tres, "
+    "SELECT CASE WHEN typed.types = 1 THEN COALESCE(acc.observed_gpu_type, m[1]) "
+    "ELSE m[1] END AS gpu_type, sum(m[2]::numeric) AS gpus "
+    "FROM regexp_matches(acc.alloc_tres, "
     + _TYPED_GPU
-    + ", 'g') AS m WHERE NOT one.whole AND typed.gpus <= acc.alloc_gpus GROUP BY m[1] "
+    + ", 'g') AS m WHERE m[2]::numeric > 0 AND typed.gpus <= acc.alloc_gpus GROUP BY m[1] "
     "UNION ALL SELECT 'unknown', CASE WHEN typed.gpus > acc.alloc_gpus THEN acc.alloc_gpus "
-    "ELSE acc.alloc_gpus - typed.gpus END WHERE NOT one.whole "
-    "AND typed.gpus <> acc.alloc_gpus) part "
+    "ELSE acc.alloc_gpus - typed.gpus END WHERE typed.gpus <> acc.alloc_gpus) part "
 )
 
 # Recorded attempts that allocated GPUs and whose allocation overlaps the range: one

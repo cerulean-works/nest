@@ -8,7 +8,7 @@
 	import UsageFacts from '#lib/components/usage/UsageFacts.svelte';
 	import { title } from '#lib/messages.ts';
 	import { UsageView } from '#lib/usage-view.svelte.ts';
-	import { hours, type OwnUsage } from '#lib/usage.ts';
+	import { elsewhereText, hours, sumUncounted, uncountedText, type OwnUsage } from '#lib/usage.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -35,9 +35,21 @@
 			align: 'end',
 			value: (p) => p.total.gpu_hours,
 			format: (p) => hours(p.total.gpu_hours)
+		},
+		{
+			id: 'uncounted',
+			label: 'Not counted',
+			align: 'end',
+			from: 'sm',
+			value: (p) => p.total.uncounted.total
 		}
 	];
 	let sort = $state({ id: 'own', desc: true });
+	// Attempts the Projects' totals leave out (counts only: no member is named).
+	const projectsLeftOut = $derived(
+		uncountedText(sumUncounted(usage.projects.map((p) => p.total.uncounted)))
+	);
+	const elsewhere = $derived(elsewhereText(usage.elsewhere));
 </script>
 
 {#snippet projectCell(p: Row)}
@@ -64,10 +76,13 @@
 				key={(p) => p.id}
 				bind:sort
 			/>
-			{#if usage.elsewhere.gpu_seconds}
+			{#if projectsLeftOut}
 				<p class="mt-2 text-body text-muted-foreground">
-					And {hours(usage.elsewhere.gpu_hours)} GPU-hours in Projects you no longer belong to.
+					In these Projects’ totals: {projectsLeftOut}
 				</p>
+			{/if}
+			{#if elsewhere}
+				<p class="mt-2 text-body text-muted-foreground">{elsewhere}</p>
 			{/if}
 		</Section>
 	</div>

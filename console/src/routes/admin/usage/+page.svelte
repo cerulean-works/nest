@@ -85,7 +85,14 @@
 			value: (p) => p.gpu_hours,
 			format: (p) => hours(p.gpu_hours)
 		},
-		{ id: 'attempts', label: 'Attempts', align: 'end', from: 'sm', value: (p) => p.attempts }
+		{ id: 'attempts', label: 'Attempts', align: 'end', from: 'sm', value: (p) => p.attempts },
+		{
+			id: 'uncounted',
+			label: 'Not counted',
+			align: 'end',
+			from: 'md',
+			value: (p) => p.uncounted.total
+		}
 	];
 	let projectSort = $state({ id: 'hours', desc: true });
 	let userSort = $state({ id: 'hours', desc: true });

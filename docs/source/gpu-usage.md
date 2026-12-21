@@ -26,8 +26,9 @@ identity of an approved workflow) and to its Project.
   also split by both. The GPU type is the logical type the Platform's inventory maps
   Slurm's typed GRES to, else the type Slurm named. A job with GPUs of several
   types is split by each type's count: one H100 and one A100 for an hour is one
-  H100-hour and one A100-hour (and one attempt in the total). GPUs Slurm named no
-  type for, or whose split its record doesn't tell, count under `unknown`, never
+  H100-hour and one A100-hour; the job is one attempt in each type's row and one,
+  not two, in the total. GPUs Slurm named no type for, or whose split its record
+  doesn't tell, count under `unknown` (a type named with zero GPUs gets none), never
   under another type, so the GPU types of a range add up to its total.
 - A job Slurm requeued counts only its final run, the record Nest attaches to the
   attempt; the time its earlier runs held GPUs is not counted.
@@ -35,7 +36,8 @@ identity of an approved workflow) and to its Project.
 ### Not counted yet
 
 So that a total is never silently low, every figure carries how many attempts it
-leaves out, and the Console says so beside it:
+leaves out, and the Console says so beside it: under your own figures, beside each
+Project's total (counts only, no names) and beside each pair on **Platform → Usage**:
 
 | Kind | Which attempts |
 | --- | --- |

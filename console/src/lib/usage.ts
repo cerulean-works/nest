@@ -68,6 +68,7 @@ export interface AdminUsage {
 		gpu_hours: number;
 		gpu_seconds: number;
 		attempts: number;
+		uncounted: Uncounted;
 	}[];
 }
 
@@ -132,6 +133,27 @@ export function uncountedText(left: Uncounted): string | null {
 	].filter(Boolean);
 	const noun = left.total === 1 ? 'attempt isn’t' : 'attempts aren’t';
 	return `${left.total} ${noun} counted: ${parts.join(', ')}.`;
+}
+
+/** Several figures' left-out attempts together. */
+export function sumUncounted(parts: Uncounted[]): Uncounted {
+	const sum = { running: 0, pending: 0, unavailable: 0, incomplete: 0, total: 0 };
+	for (const part of parts) {
+		sum.running += part.running;
+		sum.pending += part.pending;
+		sum.unavailable += part.unavailable;
+		sum.incomplete += part.incomplete;
+		sum.total += part.total;
+	}
+	return sum;
+}
+
+/** The caller's figures in Projects they no longer belong to, or null when there are none. */
+export function elsewhereText(elsewhere: Figures): string | null {
+	const left = uncountedText(elsewhere.uncounted);
+	if (!elsewhere.gpu_seconds && !left) return null;
+	const used = `And ${hours(elsewhere.gpu_hours)} GPU-hours in Projects you no longer belong to.`;
+	return left ? `${used} There: ${left}` : used;
 }
 
 /** Who a member row is. */
