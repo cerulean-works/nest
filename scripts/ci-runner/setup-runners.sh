@@ -108,6 +108,9 @@ install_files() {
     printf '%s\n%s\n' "$REPOSITORY" "$REPOSITORY_ID" > "$INSTALL_DIR/container/repository.new"
     chmod 0644 "$INSTALL_DIR/container/repository.new"
     mv -f "$INSTALL_DIR/container/repository.new" "$INSTALL_DIR/container/repository"
+    # The job's user in the runner image, whose processes a refusal kills.
+    printf 'runner\n' > "$INSTALL_DIR/container/job-user"
+    chmod 0644 "$INSTALL_DIR/container/job-user"
     install -o root -g root -m 0644 "$src/nest-ci-runner@.service" /etc/systemd/system/
 }
 

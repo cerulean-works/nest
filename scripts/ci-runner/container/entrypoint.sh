@@ -33,9 +33,6 @@ export HOME=/home/runner USER=runner LOGNAME=runner
 export ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/nest-ci/job-started.sh
 # The registration stays in the environment only: run.sh reads it from there.
 cd /home/runner/runner
-# The runner in a session of its own, whose ID the job check finds in
-# NEST_CI_SESSION: on refusal it kills that whole session, itself included, so no
-# later step of the job starts.
-# shellcheck disable=SC2016 # expanded by the session's shell
-exec setpriv --reuid=runner --regid=runner --init-groups \
-    setsid --wait sh -c 'NEST_CI_SESSION=$$ exec ./run.sh'
+# The runner in a session of its own, which the job check kills on refusal, together
+# with every other process of the runner user.
+exec setpriv --reuid=runner --regid=runner --init-groups setsid --wait ./run.sh

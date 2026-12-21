@@ -114,9 +114,10 @@ and mounted read-only into each runner container. It reads the job's event from 
 the runner sets from GitHub's job message (`GITHUB_EVENT_NAME`, `GITHUB_REF`,
 `GITHUB_REPOSITORY`, `GITHUB_REPOSITORY_ID` and the payload at `GITHUB_EVENT_PATH`),
 and the allowed repository, by name and numeric ID, from a root-owned file next to
-it. The runner starts hooks with an empty environment plus the `github` and `runner`
-contexts, and an explicit shell, so a workflow's `env:` and `defaults.run.shell`
-don't reach it, and none of the job's code runs before its verdict.
+it. The runner starts the hook with its own shell and the `github` and `runner`
+contexts, not the workflow's `env:` or `defaults.run.shell`, and none of the job's
+code runs before its verdict. The kill below reads no environment variable, so it
+holds even if a job's environment reaches the hook.
 
 It accepts only:
 
@@ -130,16 +131,25 @@ name. It refuses everything else, including `pull_request_target`, `workflow_run
 and scheduled runs: the route never sends a scheduled run to the pool, so the check
 refuses one on purpose.
 
-**A refusal kills the job.** A hook's failing exit marks the job failed, but the
-runner still runs the job's `if: always()` and `if: failure()` steps. So on refusal
-the check:
+**A refusal kills the job, and the check never returns.** A hook's failing exit marks
+the job failed, but the runner still runs the job's `if: always()` and
+`if: failure()` steps, so any return from a refused check would be a bypass. The
+runner waits for the hook before it starts a step. On refusal the check:
 
 1. writes to a FIFO that root's `nest-ci-runner@N` unit passes into the container.
    Root holds that FIFO open, and on any byte kills the container with `SIGKILL`,
-   then removes it. This is the authoritative layer.
-2. kills the runner's whole process session, itself included, so no later step
-   starts in the meantime. The entrypoint starts the runner in a session of its own
-   for this.
+   removes it, deletes the runner's registration and starts a fresh runner. Root acts
+   on what it controls, the unit and its container, not on anything the job or the
+   hook's environment says. This is the authoritative layer.
+2. then blocks. If root hasn't killed the container within a moment (2 s), the check
+   runs `kill -KILL -1` as the runner user, which in the container's PID namespace
+   kills every process of that user, itself and the runner included. It keeps
+   blocking if it survives.
+
+An `EXIT`, `INT`, `TERM` or `HUP` during the check, including a check that fails or
+is stopped before its verdict, takes the same path. Processes under another user,
+such as the container's inner `dockerd` (root in the container), are out of the
+runner user's reach; root's container kill covers them.
 
 The FIFO is `/run/nest-ci-runner/N/verdict` on the host: root-owned, mode 0602, in a
 directory only root can enter. No host user can reach it through that directory.
@@ -156,9 +166,10 @@ in advance. It runs as the first thing the runner does with the job instead.
 `tests/test_ci_routing.py` runs the check against fixture payloads (among them a fork
 pull request whose edited workflow asks for `runs-on: [self-hosted, nest-ci]`, the
 right name on another repository ID, and a missing, broken or mismatched payload for
-every accepted event). It also simulates a runner whose job has `if: always()` and
-`if: failure()` steps after a refusal, and checks that neither runs, with both layers
-and with root's kill alone. A run with a real runner is part of the operator's
+every accepted event). It also simulates a runner that starts a job's next step,
+such as an `if: always()` step, as soon as the check returns. With no delay before
+the next step, with the hook's environment cleared, and with root's kill or the local
+fallback alone, no step runs and the check never returns. A run with a real runner is part of the operator's
 [acceptance](#acceptance).
 
 ## How jobs are isolated
@@ -201,7 +212,7 @@ These outlive a job, and no job can write them:
 | --- | --- |
 | The runner image | Root builds it on the host from pinned inputs (`scripts/ci-runner/image/Dockerfile`); every container starts from it, and a job's changes stay in that container's own layer. |
 | `/opt/nest-ci-runner/container` (entrypoint, job check, repository) | Root-owned on the host, mounted read-only. |
-| The registry mirror | A public pull-through cache of Docker Hub; jobs can only pull from it. The images the workflows use are pinned by digest, so Docker verifies them whatever serves them. |
+| The registry mirror | A public pull-through cache of Docker Hub; jobs can only pull from it. The `tests.yml` images are pinned by digest, so Docker verifies them whatever serves them. |
 | The host's kernel, Docker and sysbox | Shared by every container. This is what the container isolation relies on; keep them updated. |
 
 **Docker Hub's pull limit.** Every job pulls its images again: about 3 per test shard
@@ -374,18 +385,23 @@ checks alone.
 
 ### Acceptance
 
-Before setting `NEST_CI_SELF_HOSTED=true`, with `dispatch`:
+The pool's barrier is proven by tests with simulated runners, not yet on a live
+pool. Once the change is approved, the operator installs the pool and, before
+setting `NEST_CI_SELF_HOSTED=true`, with `dispatch`:
 
-1. Run each routed workflow by hand twice at the same time, and compare with the last
+1. Run one real job on the pool, and one job the check deliberately rejects (step 4
+   below). The rejected job's later steps, including `if: always()`, must not run,
+   and the unit's journal must show the container killed, removed and replaced.
+2. Run each routed workflow by hand twice at the same time, and compare with the last
    GitHub-hosted runs (wall times, results).
-2. Check that the jobs' inner Docker works under sysbox: the smoke groups and the
+3. Check that the jobs' inner Docker works under sysbox: the smoke groups and the
    TLS, Envoy and Prometheus tests pass.
-3. From a branch of a fork, open a pull request whose workflow asks for
+4. From a branch of a fork, open a pull request whose workflow asks for
    `runs-on: [self-hosted, linux, x64, nest-ci]` and has `if: always()` and
    `if: failure()` steps that would print a marker. Approve its run once, without
    merging. The job must fail at the job check, its marker steps must not run, and
    the unit's journal must show the container killed.
-4. Confirm the registry mirror serves the jobs' pulls (`docker info` in a job shows
+5. Confirm the registry mirror serves the jobs' pulls (`docker info` in a job shows
    it) and that Docker Hub's anonymous budget isn't drawn down.
 
 ## Operate

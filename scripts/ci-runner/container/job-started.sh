@@ -17,26 +17,59 @@
 # match the event's name, repository and ref.
 #
 # The event comes from the runner, which sets GITHUB_* from GitHub's job message; a
-# workflow cannot override them, and its env: does not reach this hook.
+# workflow cannot override them, and the runner does not apply a workflow's env: to
+# hooks. Nothing below depends on any other environment variable.
 #
-# A non-zero exit of a hook does not stop a job's `if: always()` steps, so a refusal
-# kills instead:
-#   1. it signals root on the host through the FIFO mounted next to this directory
-#      (/opt/nest-ci-verdict), and root kills and removes this container;
-#   2. it kills the runner's whole session (NEST_CI_SESSION, set by the
-#      entrypoint), itself included, so no later step starts in the meantime.
+# A hook that returns, even with a failure, lets the runner go on to the job's
+# `if: always()` steps. So on any exit other than an acceptance (kill_job, from the
+# EXIT trap) this check never returns:
+#   1. it asks root on the host to kill the job, through the FIFO mounted next to
+#      this directory (/opt/nest-ci-verdict); root kills and removes this container,
+#      then deregisters and replaces the runner;
+#   2. it blocks meanwhile. The runner waits for its hook, so no step starts;
+#   3. if root has not killed it within a moment (2 s), it kills every process
+#      of the job's user in this container (the runner's listener and worker, and
+#      itself), then blocks for good should it survive even that.
+# The job's user is named in the root-written file `job-user` next to this script;
+# the kill of all its processes runs only from the runner container's own mount,
+# /opt/nest-ci. Root's kill covers the container's processes of other users, such
+# as its dockerd.
 set -euo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 here=$(cd "$(dirname "$0")" && pwd)
+verdict=refused
+
+# kill_own_processes: every process of the job's user here, the check included.
+kill_own_processes() {
+    local job_user session
+    job_user=$(head -n 1 "$here/job-user" 2>/dev/null) || job_user=
+    [ -n "$job_user" ] && [ "$(id -un)" = "$job_user" ] || return 0
+    if [ "$here" = /opt/nest-ci ]; then
+        # In the container's PID namespace: every process this user can signal.
+        kill -KILL -1 || true
+    fi
+    session=$(ps -o sid= -p $$ | tr -d ' ')
+    if [[ $session =~ ^[1-9][0-9]*$ ]] && [ "$session" != 1 ]; then
+        pkill -KILL -s "$session" || true
+    fi
+}
+
+kill_job() {
+    trap '' INT TERM HUP
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    timeout 5 sh -c 'printf x > "$1"' sh "$here-verdict" 2>/dev/null || true
+    local wait_seconds
+    wait_seconds=$(head -n 1 "$here/kill-wait-seconds" 2>/dev/null) || wait_seconds=
+    [[ $wait_seconds =~ ^[0-9]+$ ]] || wait_seconds=2
+    sleep "$wait_seconds"
+    kill_own_processes
+    while :; do sleep 3600; done
+}
+trap '[ "$verdict" = accepted ] || kill_job' EXIT
+trap 'exit 1' INT TERM HUP
 
 refuse() {
     echo "::error::The nest-ci runner pool refuses this job: $*. It runs only pushes to dev, main or release, pull requests from branches of ${allowed:-its repository}, and manual runs."
-    # shellcheck disable=SC2016 # expanded by the inner shell
-    timeout 5 sh -c 'printf x > "$1"' sh "$here-verdict" 2>/dev/null || true
-    if [[ ${NEST_CI_SESSION:-} =~ ^[1-9][0-9]*$ ]] \
-        && [ "$(ps -o sid= -p $$ | tr -d ' ')" = "$NEST_CI_SESSION" ]; then
-        pkill -KILL -s "$NEST_CI_SESSION" || true
-    fi
     exit 1
 }
 
@@ -82,4 +115,5 @@ workflow_dispatch)
 schedule) refuse "scheduled runs" ;;
 *) refuse "event ${event:-unknown}" ;;
 esac
+verdict=accepted
 echo "nest-ci runner pool: accepted $event on $ref"

@@ -64,6 +64,8 @@ jobs:
       NEST_TEST_DATABASE_REQUIRED: "1"
       # Fail, rather than skip, if the real-browser tests cannot run.
       NEST_TEST_BROWSER_REQUIRED: "1"
+      # Fail, rather than skip, if the runner pool's in-container kill cannot be tested.
+      NEST_TEST_DOCKER_REQUIRED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the latest version of uv and set the python version
