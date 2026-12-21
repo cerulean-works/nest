@@ -234,7 +234,7 @@ run_runner() {
     watcher=$!
     exec 3<&-
     while :; do
-        finished= status=0
+        finished='' status=0
         wait -n -p finished "$pid" "$watcher" || status=$?
         # Without a PID, a stop signal interrupted the wait.
         [ -z "${finished:-}" ] || break
