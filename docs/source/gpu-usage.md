@@ -26,19 +26,24 @@ identity of an approved workflow) and to its Project.
   also split by both. The GPU type is the logical type the Platform's inventory maps
   Slurm's typed GRES to, else the type Slurm named; *type not reported* when Slurm
   named none. A job with GPUs of two types counts all of them under the first.
+- A job Slurm requeued counts only its final run, the record Nest attaches to the
+  attempt; the time its earlier runs held GPUs is not counted.
 
 ### Not counted yet
 
 So that a total is never silently low, every figure carries how many attempts it
 leaves out, and the Console says so beside it:
 
-| Kind | Which attempts | Counted in a range by |
-| --- | --- | --- |
-| `running` | Submitted or running now, with no accounting record yet | Created before the range ends |
-| `pending` | Ended; the collector hasn't got Slurm's final record yet | When it ended |
-| `unavailable` | Ended; Slurm gave no final record before the collector's deadline | When it ended |
-| `incomplete` | Recorded without a start, an end or an `AllocTRES` | When it ended |
+| Kind | Which attempts |
+| --- | --- |
+| `running` | Live now (submitted, running, or `unknown` with a Slurm job), with no accounting record yet |
+| `pending` | Ended; the collector hasn't got Slurm's final record yet |
+| `unavailable` | Ended; Slurm gave no final record before the collector's deadline |
+| `incomplete` | Recorded without a start, an end or an `AllocTRES`, with an end before its start, or with GPUs in a form Nest doesn't read |
 
+Each is counted in **every range its allocation may overlap**: from when it was
+submitted to when Nest saw it end (or now, while it is live). An attempt that ran
+from November into December and is still `pending` is flagged in both months.
 They may include attempts that used no GPU: until Slurm reports the allocation,
 nothing says.
 

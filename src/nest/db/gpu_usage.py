@@ -18,14 +18,17 @@ adds time to.
 **What is not counted** ([`db.gpu_usage.uncounted`]), so a total is never
 silently understated:
 
-- `running`: attempts still submitted or running, without an accounting row yet
-  (created before the range's end);
+- `running`: attempts still live (submitted, running, or `unknown` with a Slurm
+  job), without an accounting row yet;
 - `pending`: final attempts whose accounting the collector has not settled yet;
 - `unavailable`: final attempts Slurm never gave a final record for;
-- `incomplete`: recorded rows without a start, an end or an `AllocTRES`.
+- `incomplete`: recorded rows without a start, an end or an `AllocTRES`, with an
+  end before the start, or with GPUs in a form Nest does not read.
 
-The last three are counted by when the attempt was queued for accounting (when it
-became final), inside the range. They may include attempts that used no GPU:
+Each is counted in every range its possible allocation overlaps: from its
+submission to when Nest saw it end, or still open while it is live. So an attempt
+that ran across two months and is still `pending` is flagged in both, rather than
+missing from the first. They may include attempts that used no GPU:
 until Slurm reports the allocation, nothing says. Attempts that ended before
 migration 0031, and attempts the Controller may not query with its own
 credentials (a user-owned HPC identity), have no accounting row and appear
@@ -92,6 +95,16 @@ _COUNTED: LiteralString = (
     "AND acc.start_time < %(end)s AND acc.end_time > %(start)s"
 )
 
+# Recorded, but nothing to count from: no start, end or AllocTRES, an end before the
+# start (clock skew), or GPUs in a form `parse_tres` does not read.
+_INCOMPLETE: LiteralString = (
+    "(acc.alloc_tres IS NULL OR acc.start_time IS NULL OR acc.end_time IS NULL "
+    "OR acc.end_time < acc.start_time "
+    "OR (acc.alloc_gpus IS NULL AND acc.alloc_tres LIKE '%%gres/gpu%%'))"
+)
+
+# Attempts whose allocation may overlap the range (from submission to when Nest saw
+# them end, or open while live) and that the GPU-hours cannot count.
 _UNCOUNTED: LiteralString = (
     "SELECT e.project_id, e.owner_user_id AS user_id, "
     "e.owner_service_principal_id AS service_principal_id, t.platform_id, "
@@ -101,11 +114,12 @@ _UNCOUNTED: LiteralString = (
     "FROM execution_attempts t "
     "JOIN executions e ON e.execution_id = t.execution_id "
     "LEFT JOIN execution_attempt_accounting acc ON acc.attempt_id = t.id "
-    "WHERE ((acc.attempt_id IS NULL AND t.status IN ('submitted', 'running') "
-    "AND t.created_at < %(end)s) "
-    "OR (acc.enqueued_at >= %(start)s AND acc.enqueued_at < %(end)s "
-    "AND (acc.status IN ('pending', 'unavailable') OR (acc.status = 'recorded' "
-    "AND (acc.alloc_tres IS NULL OR acc.start_time IS NULL OR acc.end_time IS NULL)))))"
+    "WHERE COALESCE(t.submitted_at, t.created_at) < %(end)s "
+    "AND COALESCE(t.finished_at, acc.enqueued_at, 'infinity'::timestamptz) > %(start)s "
+    "AND ((acc.attempt_id IS NULL AND t.slurm_job_id IS NOT NULL "
+    "AND t.status IN ('submitted', 'running', 'unknown')) "
+    "OR acc.status IN ('pending', 'unavailable') "
+    "OR (acc.status = 'recorded' AND " + _INCOMPLETE + "))"
 )
 
 

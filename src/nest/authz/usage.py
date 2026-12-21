@@ -295,7 +295,10 @@ class UsageService:
                 "SELECT m.project_id, m.role, p.name FROM project_memberships m "
                 "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
                 "JOIN users u ON u.id = m.user_id AND u.status = 'active' "
-                f"WHERE m.user_id = %s AND {LIVE_MEMBERSHIP} ORDER BY p.name, p.id",
+                # Support access is left out: it reads a Project's figures only through
+                # the Project's page, where each read is audited.
+                "WHERE m.user_id = %s AND m.support_expires_at IS NULL "
+                "ORDER BY p.name, p.id",
                 (principal.user_id,),
             ).fetchall()
             readable = [m for m in memberships if decide(principal, m["role"], Action.USAGE_READ)]

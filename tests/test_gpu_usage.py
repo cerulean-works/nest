@@ -219,6 +219,60 @@ class GpuUsageTests(_Base):
         with self.assertRaises(ValueError):
             self.left_out(("gpu_type",))
 
+    def backdate(self, attempt, submitted: datetime, finished: datetime | None = None, **set_):
+        """Moves an attempt's submission (and end) into the past, which Nest never does."""
+        self.conn.execute("ALTER TABLE execution_attempts DISABLE TRIGGER USER")
+        try:
+            self.conn.execute(
+                "UPDATE execution_attempts SET submitted_at = %s, "
+                "finished_at = COALESCE(%s, finished_at) WHERE id = %s",
+                (submitted, finished, attempt.id),
+            )
+            for column, value in set_.items():
+                self.conn.execute(
+                    f"UPDATE execution_attempts SET {column} = %s WHERE id = %s",
+                    (value, attempt.id),
+                )
+        finally:
+            self.conn.execute("ALTER TABLE execution_attempts ENABLE TRIGGER USER")
+
+    def test_an_attempt_left_out_is_flagged_in_every_range_it_may_have_run_in(self):
+        november, december = T0 + timedelta(days=245), T0 + timedelta(days=275)
+        # Ran from mid-November into December; its accounting is still pending, then gone.
+        pending = self.attempt()
+        self.backdate(pending, november + timedelta(days=14), december + timedelta(days=1))
+        gone = self.attempt()
+        self.backdate(gone, november + timedelta(days=14), december + timedelta(days=1))
+        self.conn.execute(
+            "UPDATE execution_attempt_accounting SET status = 'unavailable', settled_at = now() "
+            "WHERE attempt_id = %s",
+            (gone.id,),
+        )
+        for start, end in ((november, december), (december, december + timedelta(days=31))):
+            with self.subTest(start=start):
+                [left] = self.left_out(start=start, end=end)
+                self.assertEqual((left.pending, left.unavailable), (1, 1))
+        [before] = self.left_out(start=november - timedelta(days=30), end=november)
+        self.assertEqual(before.total, 0)
+
+    def test_an_unknown_attempt_with_a_job_is_left_out_and_counted(self):
+        live = self.attempt(status="running")
+        self.backdate(live, T0, status="unknown")
+        [left] = self.left_out(start=T0, end=T0 + timedelta(days=1))
+        self.assertEqual(left.running, 1)
+        # Still live: flagged in every later range too.
+        [later] = self.left_out(start=datetime.now(UTC), end=datetime.now(UTC) + hours(1))
+        self.assertEqual(later.running, 1)
+
+    def test_a_skewed_or_unreadable_record_is_incomplete_not_lost(self):
+        self.ran("gres/gpu=2", T0 + hours(2), T0 + hours(1))  # ends before it starts
+        self.ran("cpu=1,gres/gpu:a100=x", T0, T0 + hours(1))  # GPUs Nest can't read
+        self.ran("cpu=1,mem=1G", T0, T0 + hours(1))  # no GPU at all: nothing to flag
+        [total] = self.usage(end=datetime.now(UTC) + hours(1))
+        self.assertEqual(total.gpu_seconds, 0)
+        [left] = self.left_out(end=datetime.now(UTC) + hours(1))
+        self.assertEqual(left.incomplete, 2)
+
     def test_a_failed_or_cancelled_attempt_still_used_its_gpus(self):
         self.ran("gres/gpu=1", T0, T0 + hours(1), status="failed")
         self.ran("gres/gpu=1", T0, T0 + hours(2), status="cancelled")

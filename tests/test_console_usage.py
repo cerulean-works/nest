@@ -12,6 +12,8 @@ The browser test checks the Console shows a Member no per-member breakdown.
 import csv
 import io
 import json
+import urllib.error
+import urllib.request
 from datetime import UTC, datetime, timedelta
 
 from test_console_executions import _ConsoleExecutionsBase, _ExecutionsBrowserBase
@@ -175,6 +177,60 @@ class VisibilityTests(_UsageBase):
             len([r for r in self.admin_reads("project.usage.read") if r["outcome"] == "succeeded"]),
             1,
         )
+
+    def test_support_shows_in_own_usage_only_through_the_project_page(self):
+        AdminService(self.db).join_as_support(
+            browser(self.root), self.project, reason="Investigate usage"
+        )
+        # The unaudited own view lists no Project held only as support access.
+        self.assertEqual(self.ok_usage(self.root, "/api/usage")["projects"], [])
+
+    def test_an_expired_support_grant_is_answered_not_found(self):
+        AdminService(self.db).join_as_support(
+            browser(self.root), self.project, reason="Investigate usage"
+        )
+        self.sql(
+            "ALTER TABLE project_memberships DISABLE TRIGGER project_memberships_support_rules"
+        )
+        try:
+            self.sql(
+                "UPDATE project_memberships SET support_expires_at = now() - interval '1 second' "
+                "WHERE project_id = %s AND user_id = %s",
+                self.project,
+                self.root,
+            )
+        finally:
+            self.sql(
+                "ALTER TABLE project_memberships ENABLE TRIGGER project_memberships_support_rules"
+            )
+        status, answer, body = self.usage(self.root)
+        self.assertEqual((status, answer), (404, {"error": "not_found"}))
+        self.assertNotIn(b"members", body)
+
+    def test_an_owners_cli_session_gets_no_members_and_no_csv(self):
+        token = self.token(self.owner, "projects:read")
+
+        def get(path):
+            request = urllib.request.Request(
+                self.base + path, headers={"Authorization": f"Bearer {token}"}
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    return response.status, json.loads(response.read())
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    return exc.code, json.loads(exc.read())
+
+        status, answer = get(f"/api/projects/{self.project}/usage")
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(answer["total"]["gpu_hours"], 14.0)
+        self.assertNotIn("members", answer)
+        status, answer = get(f"/api/projects/{self.project}/usage?format=csv")
+        self.assertEqual((status, answer), (403, {"error": "forbidden", "reason": "browser_only"}))
+        status, answer = get("/api/usage")
+        self.assertEqual((status, answer["own"]["gpu_hours"]), (200, 8.0))
+        status, answer = get("/api/admin/usage")
+        self.assertEqual(status, 403)
 
     def test_the_csv_is_for_owners_admins_and_support_only(self):
         for user in (self.member, self.viewer):
