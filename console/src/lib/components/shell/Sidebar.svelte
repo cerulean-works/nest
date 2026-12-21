@@ -47,8 +47,8 @@
 	const current = (match: boolean) => (match ? ('page' as const) : undefined);
 </script>
 
-<!-- The Project open in the list: its pages, one step in. Every role reads Usage limits and
-     Executions (every run's metadata; output stays with its submitter and managers);
+<!-- The Project open in the list: its pages, one step in. Every role reads Usage limits, GPU
+     usage (its total and their own) and Executions (every run's metadata; output stays with its submitter and managers);
      Invitations, Activity and CI access are its managers' only, as the server allows. -->
 {#snippet children(id: string, role: string)}
 	<div class="ml-6 grid gap-px py-px" role="group" aria-label="Project pages">
@@ -72,6 +72,13 @@
 			aria-current={current(route === '/projects/[id]/limits')}
 		>
 			<Icon name="sliders-horizontal" /> Usage limits
+		</a>
+		<a
+			class={ITEM}
+			href={resolve('/projects/[id]/usage', { id })}
+			aria-current={current(route === '/projects/[id]/usage')}
+		>
+			<Icon name="chart-line" /> GPU usage
 		</a>
 		{#if MANAGERS.includes(role)}
 			<a
@@ -152,6 +159,9 @@
 			</a>
 			<a class={ITEM} href={resolve('/connect')} aria-current={current(route === '/connect')}>
 				<Icon name="plug" /> Connect
+			</a>
+			<a class={ITEM} href={resolve('/usage')} aria-current={current(route === '/usage')}>
+				<Icon name="chart-line" /> GPU usage
 			</a>
 		</div>
 
@@ -243,6 +253,13 @@
 					aria-current={current(route === '/admin/limits')}
 				>
 					<Icon name="sliders-horizontal" /> Usage limits
+				</a>
+				<a
+					class={ITEM}
+					href={resolve('/admin/usage')}
+					aria-current={current(route === '/admin/usage')}
+				>
+					<Icon name="chart-line" /> Usage
 				</a>
 				<a
 					class={ITEM}

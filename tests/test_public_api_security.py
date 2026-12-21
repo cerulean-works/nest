@@ -284,6 +284,43 @@ class AddressTests(unittest.TestCase):
         self.assertEqual(len(buckets), 3)
         self.assertIsNone(TokenBuckets(0).allow("x"))
 
+    def test_burst_is_configurable_and_defaults_to_the_formula(self):
+        clock = [0.0]
+        wide = TokenBuckets(60, burst=20, clock=lambda: clock[0])
+        self.assertEqual(sum(wide.allow("a") is None for _ in range(30)), 20)
+        self.assertEqual(TokenBuckets(60).capacity, 6.0)
+        self.assertEqual(TokenBuckets(600).capacity, 60.0)
+        self.assertEqual(TokenBuckets(10).capacity, 5.0)
+
+    def test_burst_settings_are_read_and_validated(self):
+        default = load_controller_config({}).rpc
+        self.assertEqual((default.peer_burst, default.user_burst), (None, None))
+        self.assertEqual(default.summary()["user_burst"], 30)
+        self.assertEqual(default.summary()["peer_burst"], 60)
+        config = load_controller_config(
+            {
+                "NEST_GRPC_RATE_LIMIT_PER_USER": "60",
+                "NEST_GRPC_RATE_BURST_PER_USER": "30",
+                "NEST_GRPC_RATE_BURST_PER_PEER": "600",
+            }
+        ).rpc
+        self.assertEqual((config.user_burst, config.peer_burst), (30, 600))
+        guard = RpcGuard(config)
+        self.assertEqual((guard.users.capacity, guard.peers.capacity), (30.0, 600.0))
+        for settings, message in (
+            ({"NEST_GRPC_RATE_BURST_PER_USER": "0"}, "at least 1"),
+            ({"NEST_GRPC_RATE_BURST_PER_USER": "-3"}, "at least 1"),
+            ({"NEST_GRPC_RATE_BURST_PER_USER": "many"}, "whole number"),
+            ({"NEST_GRPC_RATE_BURST_PER_USER": "301"}, "at most NEST_GRPC_RATE_LIMIT_PER_USER"),
+            ({"NEST_GRPC_RATE_BURST_PER_PEER": "601"}, "at most NEST_GRPC_RATE_LIMIT_PER_PEER"),
+            (
+                {"NEST_GRPC_RATE_LIMIT_PER_USER": "0", "NEST_GRPC_RATE_BURST_PER_USER": "5"},
+                "above 0",
+            ),
+        ):
+            with self.subTest(settings), self.assertRaisesRegex(ConfigError, message):
+                load_controller_config(settings)
+
 
 class _Aborted(Exception):
     pass

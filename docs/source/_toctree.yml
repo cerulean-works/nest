@@ -45,6 +45,8 @@ guide:
         title: Manage Projects in the browser
       - local: console-executions
         title: See your Executions in the browser
+      - local: gpu-usage
+        title: See GPU usage
       - local: ci-access
         title: Request CI access for a Project
       - local: hosted-connection

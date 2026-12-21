@@ -261,6 +261,8 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `max_metadata_bytes` | `NEST_GRPC_MAX_METADATA_BYTES` | integer |
 | `rate_limit_per_peer` | `NEST_GRPC_RATE_LIMIT_PER_PEER` | integer |
 | `rate_limit_per_user` | `NEST_GRPC_RATE_LIMIT_PER_USER` | integer |
+| `rate_burst_per_peer` | `NEST_GRPC_RATE_BURST_PER_PEER` | integer |
+| `rate_burst_per_user` | `NEST_GRPC_RATE_BURST_PER_USER` | integer |
 | `allowed_peers` | `NEST_GRPC_ALLOWED_PEERS` | array of strings |
 | `trusted_proxies` | `NEST_GRPC_TRUSTED_PROXIES` | array of strings |
 
@@ -308,6 +310,7 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `time` | `NEST_SLURM_TIME` | string |
 | `workdir` | `NEST_SLURM_WORKDIR` | string |
 | `compute_network` | `NEST_SLURM_COMPUTE_NETWORK` | string |
+| `gpu` | `NEST_SLURM_GPU` | string |
 | `partitions` | `NEST_SLURM_PARTITIONS` | array of strings |
 | `gpu_types` | `NEST_SLURM_GPU_TYPES` | string |
 | `gpu_types_file` | `NEST_SLURM_GPU_TYPES_FILE` | string |
@@ -444,6 +447,7 @@ One table per HPC Platform, in order; the first is the default unless
 | `operator` | `NEST_PLATFORM_<ID>_OPERATOR` | string |
 | `name` | `NEST_PLATFORM_<ID>_NAME` | string |
 | `compute_network` | `NEST_PLATFORM_<ID>_COMPUTE_NETWORK` | string |
+| `gpu` | `NEST_PLATFORM_<ID>_GPU` | string |
 | `partitions` | `NEST_PLATFORM_<ID>_PARTITIONS` | array of strings |
 | `gpu_types` | `NEST_PLATFORM_<ID>_GPU_TYPES` | string |
 | `gpu_types_file` | `NEST_PLATFORM_<ID>_GPU_TYPES_FILE` | string |

@@ -37,9 +37,11 @@ from .admission import (
     RegistryAdmission,
     SubmissionFencedError,
     SubmissionRequest,
+    checked_batch_script,
     completion,
     digest,
     missing_outcome,
+    no_gpu_refusal,
 )
 from .archive import (
     ArchiveError,
@@ -1254,6 +1256,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 time=admission.time,
                 script_args=tuple(request.script_args),
                 comment=submission_tag(admission.execution_id, admission.attempt.attempt_number),
+                script_bytes=admission.script,
             )
         except SubmissionFencedError as exc:
             context.set_trailing_metadata(
@@ -1587,7 +1590,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         hold, more CPUs than a node has, more nodes than the partition), from the
         Platform's site values, before anything is authorized or recorded; and a
         distributed call without Slurm, or with no `memory` on a Platform without
-        `MEMORY_PER_GPU` (`FAILED_PRECONDITION`, `shape_memory_unset`).
+        `MEMORY_PER_GPU` (`FAILED_PRECONDITION`, `shape_memory_unset`), and a call
+        with GPUs on a CPU-only Platform (`FAILED_PRECONDITION`,
+        `platform_has_no_gpu`).
         """
         if mode != "slurm":
             if request.nodes > 0:
@@ -1599,6 +1604,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
             return
         policy = getattr(getattr(self.slurm_backend, "config", None), "shape", None)
+        self._refuse_gpus_without_gpus(context, self.slurm_backend, request.gpu)
         if request.partition:
             # Admission checks a selected partition's shape after authorization, so
             # an unauthorized caller can't tell listed partitions from others here.
@@ -1634,6 +1640,22 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 code,
                 _status_details(f"{exc}; nothing was submitted [{exc.reason}]"),
             )
+
+    @staticmethod
+    def _refuse_gpus_without_gpus(context, backend, gpu: int) -> None:
+        """
+        Refuses `gpu` above 0 on a CPU-only Platform (`platform_has_no_gpu`,
+        `FAILED_PRECONDITION`), whatever partition the call names: every one is
+        GPU-less. Before any GPU limit or cap is read, and before anything is
+        recorded.
+        """
+        config = getattr(backend, "config", None)
+        policy = getattr(config, "shape", None)
+        if gpu <= 0 or not isinstance(policy, JobShapePolicy) or not policy.no_gpus:
+            return
+        refusal = no_gpu_refusal(getattr(config, "platform_id", "") or "this Platform", gpu)
+        context.set_trailing_metadata(((ERROR_KIND_METADATA, refusal.reason),))
+        context.abort(refusal.code, _status_details(f"{refusal} [{refusal.reason}]"))
 
     def _check_cpu_only_legacy(self, request, context, backend) -> None:
         """
@@ -2003,7 +2025,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             context (`grpc.ServicerContext`): RPC context for reporting failures.
                 Uses `INVALID_ARGUMENT` for a negative GPU or CPU count or a script
                 argument containing a NUL byte, `FAILED_PRECONDITION` for an absent
-                backend or a rejected submission, and the status and kind of other
+                backend, a rejected submission, or, on a CPU-only Platform, a script
+                whose directives ask for GPUs (`platform_has_no_gpu`) or use another
+                option off the allowlist (`unsupported_batch_option`), and the status
+                and kind of other
                 [`errors.InfrastructureError`] failures, such as `UNKNOWN` with kind
                 `submission_unknown` when SSH timed out during `sbatch`. Never resubmits.
 
@@ -2025,6 +2050,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 grpc.StatusCode.INVALID_ARGUMENT,
                 "Script arguments cannot contain NUL bytes",
             )
+        self._refuse_gpus_without_gpus(context, backend, request.gpu)
 
         if self.admission is None:
             self._refuse_unsupported_authority(context, principal, "SubmitJob")
@@ -2046,6 +2072,20 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 request, context, backend, principal, execution_id, attribution
             )
         self._require_legacy_authority(context, principal, attribution, execution_id)
+        script = None
+        policy = getattr(getattr(backend, "config", None), "shape", None)
+        if isinstance(policy, JobShapePolicy) and policy.no_gpus:
+            # Authorized, and before anything is recorded or submitted.
+            try:
+                script = checked_batch_script(
+                    backend,
+                    backend.config.platform_id or "this Platform",
+                    request.workdir,
+                    request.script,
+                )
+            except AdmissionRefusedError as exc:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
+                context.abort(exc.code, _status_details(f"{exc} [{exc.reason}]"))
         record = self._begin_record(
             context,
             "batch",
@@ -2069,6 +2109,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 partition=request.partition or None,
                 time=request.time or None,
                 script_args=tuple(request.script_args),
+                script_bytes=script,
             )
         except RemoteCommandError as exc:
             logger.exception("Batch job submission failed script=%s", request.script)
@@ -3517,6 +3558,8 @@ def _warn_cpu_only_defaults(profile: PlatformProfile) -> None:
     memory from `MEMORY_PER_GPU` without `MEMORY_PER_CPU`.
     """
     shape = profile.shape
+    if profile.cpu_only:
+        return  # Every call holds no GPU and is sized by MEMORY_PER_CPU (required).
     if shape.cpu_partition is None and shape.cpu_only_on_gpu_partition == "hold_gpu":
         logger.warning(
             "Platform %s has no CPU_PARTITION: CPU-only calls (gpu=0) hold the worker's "

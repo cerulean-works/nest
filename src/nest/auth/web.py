@@ -23,6 +23,10 @@ It serves these routes and nothing else:
   default Platform and what a request naming none resolves to, and `POST
   /api/projects/<id>/platforms/default` lets its Owners and Admins choose or clear
   that default among the eligible Platforms (see [`authz.PlatformCatalog`]).
+- `GET /api/usage`, `GET /api/projects/<id>/usage` and `GET /api/admin/usage` show
+  GPU-hours read-only: the caller's own, a Project's (each member's to its Owners
+  and Admins) and everything to platform administrators (#456, see
+  [`auth.usage_api`] and [`authz.UsageService`]).
 - `GET /api/projects/<id>/limits` describes a Project's usage limits, its
   Platforms' ceilings and its current use to any member, and `POST
   /api/projects/<id>/limits` and `/limits/clear` let its Owners and Admins set and
@@ -120,6 +124,7 @@ from ..authz import (
 from ..authz.ci_access import CIAccessService, CIAccessSettings
 from ..authz.email_test import EmailTestService
 from ..authz.limits import LimitService, ProjectLimitsView
+from ..authz.usage import UsageService
 from ..authz.workload import (
     ServiceAccess,
     ServiceCaller,
@@ -139,6 +144,7 @@ from ..config import (
     ORGANIZATIONS_API_PATH,
     PLATFORMS_API_PATH,
     PROJECTS_API_PATH,
+    USAGE_API_PATH,
     AdmissionLimits,
     ConsoleConnectConfig,
     GoogleAuthConfig,
@@ -207,6 +213,7 @@ from .console import (
 )
 from .executions_api import ExecutionConsole, project_executions_api
 from .google import SIGN_IN_TTL, GoogleSignIn, SignInError
+from .usage_api import own_usage_api, project_usage_api
 from .workload import WorkloadExchange, WorkloadExchangeError
 
 if TYPE_CHECKING:
@@ -1865,6 +1872,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path == ADMIN_API_PATH or path.startswith(ADMIN_API_PATH + "/"):
             admin_api(self, method, path, who, body)
             return
+        if path == USAGE_API_PATH or path.startswith(USAGE_API_PATH + "/"):
+            own_usage_api(self, method, path, who)
+            return
         service = self.app.projects
         rest = path[len(PROJECTS_API_PATH) :].strip("/")
         parts = rest.split("/") if rest else []
@@ -1876,6 +1886,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if len(parts) >= 2 and parts[1] == "limits":
             self._project_limits_api(method, parts, who, body)
+            return
+        if len(parts) >= 2 and parts[1] == "usage":
+            project_usage_api(self, method, parts, who)
             return
         if len(parts) >= 2 and parts[1] == "ci-access":
             project_ci_access_api(self, method, parts, who, body)
@@ -2434,6 +2447,7 @@ def _is_api(path: str) -> bool:
             PLATFORMS_API_PATH,
             ORGANIZATIONS_API_PATH,
             ADMIN_API_PATH,
+            USAGE_API_PATH,
         )
     )
 
@@ -2528,6 +2542,7 @@ def _platform_json(summary: PlatformSummary) -> dict[str, object]:
         "transport_modes": list(summary.transport_modes),
         "login_node_count": summary.login_node_count,
         "compute_network": platform.compute_network,
+        "gpu": platform.gpu,
     }
 
 
@@ -2735,6 +2750,8 @@ class AuthHTTPServer(ThreadingHTTPServer):
             pilot profile. Defaults to one on the sign-in's database.
         limits ([`authz.LimitService`], *optional*): Project usage limits and
             Platform ceilings (F02c). Defaults to one on the Projects service.
+        usage ([`authz.UsageService`], *optional*): GPU-hour showback (#456).
+            Defaults to one on the Projects service.
         admission_limits ([`config.AdmissionLimits`], *optional*): The deployment's
             limits the default `limits` service shows as context.
         ci_access ([`authz.CIAccessService`], *optional*): The Console's CI access
@@ -2769,6 +2786,7 @@ class AuthHTTPServer(ThreadingHTTPServer):
         workload: WorkloadExchange | None = None,
         pilot: HostedPilotStore | None = None,
         limits: LimitService | None = None,
+        usage: UsageService | None = None,
         admission_limits: AdmissionLimits | None = None,
         ci_access: CIAccessService | None = None,
         admission: RegistryAdmission | None = None,
@@ -2815,6 +2833,7 @@ class AuthHTTPServer(ThreadingHTTPServer):
         self.limits = limits or LimitService(
             sign_in.database, self.projects, deployment=admission_limits
         )
+        self.usage = usage or UsageService(sign_in.database, self.projects)
         self.ci_access = ci_access or CIAccessService(
             sign_in.database,
             self.projects,

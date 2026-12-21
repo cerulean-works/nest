@@ -23,9 +23,9 @@ RUN [[ $RUNNER_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
     && [[ $PLAYWRIGHT_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git gnupg iproute2 \
-        iptables jq openssl procps python3 python3-venv shellcheck tar unzip util-linux \
-        xz-utils zstd postgresql-common sudo \
+    && apt-get install -y --no-install-recommends ca-certificates curl gcc git gnupg iproute2 \
+        iptables jq libc6-dev openssl procps python3 python3-venv shellcheck tar unzip util-linux \
+        xz-utils zsh zstd postgresql-common sudo \
     && install -m 0755 -d /etc/apt/keyrings \
     && curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc \
     && . /etc/os-release \

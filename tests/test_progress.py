@@ -24,6 +24,7 @@ import grpc
 import pytest
 
 from nest import client as client_module
+from nest import polling as polling_module
 from nest import progress as progress_module
 from nest.client import execute_remote, poll_metadata, source_setting
 from nest.config import load_client_config
@@ -1208,3 +1209,159 @@ def test_a_failure_with_an_id_and_a_console_names_id_kind_and_reason():
         f"nest: Failed while preparing after 0s. Error: RuntimeError. Execution {EXECUTION_ID}. "
         f"See {url}"
     )
+
+
+class _Limited(grpc.RpcError):
+    def code(self):
+        return grpc.StatusCode.RESOURCE_EXHAUSTED
+
+    def details(self):
+        return "rate limit exceeded"
+
+    def trailing_metadata(self):
+        return (("nest-error-kind", "rate_limited"), ("retry-after", "60"))
+
+
+def test_catch_up_waits_out_an_active_rate_limit_backoff(fast_polls):
+    polls = Polls(_Limited(), status("SUCCEEDED", job=9, terminal=True))
+    progress, _ = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    progress.observe(recorded("PREPARING", BUILDING, "environment_build"))
+    deadline = time.monotonic() + 5
+    while polls.count < 1 and time.monotonic() < deadline:
+        threading.Event().wait(0.01)
+    threading.Event().wait(0.05)  # the poller is now backing off for 60 s or more
+    assert polls.count == 1
+    progress.catch_up()
+    assert polls.count == 1  # skipped: no GetExecution before the backoff ends
+    progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
+    progress.close()
+    assert polls.count == 1
+
+
+def test_polling_gives_up_after_bounded_rate_limit_refusals(fast_polls, monkeypatch):
+    monkeypatch.setattr(polling_module, "BACKOFF_BASE", 0.001)
+    monkeypatch.setattr(polling_module, "BACKOFF_CAP", 0.002)
+    polls = Polls(*(_Limited() for _ in range(50)))
+    monkeypatch.setattr(polling_module, "retry_after", lambda exc: 0.0)
+    progress, _ = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    deadline = time.monotonic() + 5
+    while not progress._lost and time.monotonic() < deadline:
+        threading.Event().wait(0.01)
+    assert progress._lost
+    assert polls.count == polling_module.MAX_REFUSALS + 1
+    progress.close()
+
+
+def test_catch_up_skips_while_a_poll_is_in_flight(fast_polls):
+    """The poller is inside GetExecution (it may yet be refused): no second request."""
+    entered, release = threading.Event(), threading.Event()
+    count = [0]
+
+    def poll():
+        count[0] += 1
+        entered.set()
+        release.wait(5)
+        raise _Limited()
+
+    progress, _ = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=poll)
+    progress.observe(recorded("PREPARING", BUILDING, "environment_build"))
+    assert entered.wait(5)
+    progress.catch_up()  # while the first RPC is outstanding
+    assert count[0] == 1
+    release.set()
+    progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
+    progress.close()
+    assert count[0] == 1
+
+
+def test_catch_up_rechecks_the_backoff_after_waiting_for_its_poll_slot(fast_polls, monkeypatch):
+    """A refusal that lands while catch_up waits in `_turn` still holds the request back."""
+    polls = Polls(status("SUCCEEDED", job=9, terminal=True))
+    progress, _ = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    progress.observe(recorded("PREPARING", BUILDING, "environment_build"))
+    progress._halt()  # no poller thread: only the catch-up path under test
+    progress._stop.clear()
+    real_turn = progress._turn
+
+    def refused_meanwhile(stop):
+        with progress._lock:
+            progress._not_before = time.monotonic() + 60
+        return real_turn(stop)
+
+    monkeypatch.setattr(progress, "_turn", refused_meanwhile)
+    progress.catch_up()
+    assert polls.count == 0
+    assert progress._inflight == 0
+
+
+def _watched(poll):
+    """A started call last seen building, whose background poller has not polled yet."""
+    progress, _ = plain()
+    progress.start()
+    # FIRST_POLL is 5 s here: the background thread never polls during the test.
+    progress.accepted(EXECUTION_ID, poll=poll)
+    progress.observe(recorded("PREPARING", BUILDING, "environment_build"))
+    return progress
+
+
+def test_background_poll_waits_while_a_catch_up_is_in_flight(monkeypatch):
+    monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.0)
+    entered, release = threading.Event(), threading.Event()
+    count = [0]
+
+    def poll():
+        count[0] += 1
+        entered.set()
+        release.wait(5)
+        return status("SUCCEEDED", job=9, terminal=True)
+
+    progress = _watched(poll)
+    catching = threading.Thread(target=progress.catch_up)
+    catching.start()
+    assert entered.wait(5)
+    # The reverse interleaving: the poller's turn comes while the catch-up RPC is out.
+    held = progress._dispatch(catch_up=False)
+    assert held is not None and held > 0
+    assert count[0] == 1
+    release.set()
+    catching.join(5)
+    assert progress._inflight == 0
+    progress.finished()
+    progress.close()
+
+
+def test_a_refused_catch_up_holds_the_background_poller_back(monkeypatch):
+    monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.0)
+    polls = Polls(_Limited())  # retry-after 60
+    progress = _watched(polls)
+    progress.catch_up()
+    assert polls.count == 1 and progress._inflight == 0
+    # The refusal was recorded before the mark was released: the poller's slot at
+    # t=5 finds the backoff, not a free path.
+    held = progress._dispatch(catch_up=False)
+    assert held is not None and 50 < held <= 60
+    assert progress._dispatch(catch_up=True) is not None
+    assert polls.count == 1
+    progress.close()
+
+
+def test_a_catch_up_refused_beyond_the_waiting_budget_loses_polling(monkeypatch):
+    monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.0)
+
+    class _Far(_Limited):
+        def trailing_metadata(self):
+            return (("nest-error-kind", "rate_limited"), ("retry-after", "86400"))
+
+    progress = _watched(Polls(_Far()))
+    progress.catch_up()
+    assert progress._lost
+    assert progress._dispatch(catch_up=False) == 0.0  # the background poller ends
+    progress.close()

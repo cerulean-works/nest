@@ -372,6 +372,7 @@ def _platform_json(info: PlatformInfo) -> dict[str, object]:
         "transport_modes": list(info.transport_modes),
         "login_node_count": info.login_node_count,
         "compute_network": info.compute_network,
+        "gpu": info.gpu,
     }
 
 
@@ -413,6 +414,7 @@ def _platforms(config, args) -> int:
             print(f"  login nodes: {info.login_node_count}")
             print(f"  default:     {'yes' if info.is_default else 'no'}")
             print(f"  network:     {info.compute_network}")
+            print(f"  gpus:        {'none (CPU only)' if info.cpu_only else 'available'}")
             if info.offline:
                 print(f"  note:        {NOTICE} See {DOCS_URL}")
         return 0
@@ -430,7 +432,11 @@ def _platforms(config, args) -> int:
             marker = "*" if info.id == default else " "
             operator = f" ({info.operator_name})" if info.operator_name else ""
             offline = "  [no internet on compute nodes]" if info.offline else ""
-            print(f"{marker} {info.slug:<16} {info.display_name}{operator}  id={info.id}{offline}")
+            cpu_only = "  [CPU only]" if info.cpu_only else ""
+            print(
+                f"{marker} {info.slug:<16} {info.display_name}{operator}  id={info.id}"
+                f"{cpu_only}{offline}"
+            )
     return 0
 
 
