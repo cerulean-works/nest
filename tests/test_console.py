@@ -405,8 +405,11 @@ class ConsoleHTTPTests(_ConsoleBase):
         )
         # In localStorage, two things per User: the ID of the Project last opened, which Connect
         # offers first, and the command menu's Recent (addresses and names, never a token); and
-        # whether the sidebar shows, and its width.
-        self.assertEqual(set(re.findall(r"localStorage\.(\w+)\(", bundle)), {"getItem", "setItem"})
+        # whether the sidebar shows, and its width. A Recent kept before sign-in is moved under
+        # the User and removed, so none stays outside one.
+        self.assertEqual(
+            set(re.findall(r"localStorage\.(\w+)\(", bundle)), {"getItem", "setItem", "removeItem"}
+        )
         self.assertEqual(
             set(re.findall(r"['\"`](nest\.[a-z.]+)['\"`]", bundle)),
             {"nest.console.project.", "nest.console.recent", "nest.console.sidebar"},

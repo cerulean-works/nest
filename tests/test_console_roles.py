@@ -75,7 +75,7 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
         self.assertEqual(reason.input_value(), "")
         posted = len(self.posted)
         dialog.get_by_role("button", name="Make administrator", exact=True).click()
-        dialog.get_by_text("Say why: the reason goes into the security audit log.").wait_for()
+        dialog.get_by_text("Say why: the reason is recorded.").wait_for()
         self.assertEqual(len(self.posted), posted)
         self.assertEqual(self.roles(self.bob), [])
 
