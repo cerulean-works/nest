@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, Section } from '@cerulean-works/ui';
+	import { EmptyState, Button, Section } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
@@ -137,7 +137,9 @@
 					rows={usage.projects}
 					key={(p) => p.id}
 					bind:sort={projectSort}
-				/>
+				>
+					{#snippet empty()}<EmptyState title="No GPU-hours in this range" compact />{/snippet}
+				</Table>
 			</Section>
 			<Section title="Users" id="usage-users">
 				<Table
@@ -146,7 +148,9 @@
 					rows={usage.users}
 					key={(u) => u.id}
 					bind:sort={userSort}
-				/>
+				>
+					{#snippet empty()}<EmptyState title="No GPU-hours in this range" compact />{/snippet}
+				</Table>
 			</Section>
 			<Section title="Users in Projects" id="usage-pairs">
 				<Table
@@ -155,7 +159,9 @@
 					rows={usage.pairs}
 					key={(p) => `${p.user_id ?? p.service_principal_id}:${p.project_id}`}
 					bind:sort={pairSort}
-				/>
+				>
+					{#snippet empty()}<EmptyState title="No GPU-hours in this range" compact />{/snippet}
+				</Table>
 			</Section>
 		</div>
 	</Page>

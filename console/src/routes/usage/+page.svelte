@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Section } from '@cerulean-works/ui';
+	import { EmptyState, Section } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
@@ -79,7 +79,9 @@
 				rows={usage.projects}
 				key={(p) => p.id}
 				bind:sort
-			/>
+			>
+				{#snippet empty()}<EmptyState title="No projects" compact />{/snippet}
+			</Table>
 			{#if projectsLeftOut}
 				<p class="mt-2 text-body text-muted-foreground">
 					In these projects’ totals: {projectsLeftOut}

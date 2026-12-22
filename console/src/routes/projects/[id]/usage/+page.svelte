@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, Section } from '@cerulean-works/ui';
+	import { EmptyState, Button, Section } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { q, type Shell } from '#lib/api.ts';
 	import Page from '#lib/components/Page.svelte';
@@ -92,7 +92,9 @@
 						rows={usage.members}
 						key={(m) => `${m.kind}:${m.user_id}`}
 						bind:sort
-					/>
+					>
+						{#snippet empty()}<EmptyState title="No GPU-hours in this range" compact />{/snippet}
+					</Table>
 				</Section>
 			{/if}
 		</div>

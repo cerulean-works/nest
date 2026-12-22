@@ -69,6 +69,9 @@
 						label: 'Platform ceiling',
 						from: 672,
 						width: 110,
+						// Shown while any row has one: a column of None says nothing.
+						hideSame: true,
+						value: (r: Row) => ceilingOf(v.ceilings, scope.id!, r.name)?.value ?? -1,
 						format: (r: Row) => {
 							const c = ceilingOf(v.ceilings, scope.id!, r.name);
 							return c ? formatLimit(r.name, c.value) : 'None';
@@ -77,7 +80,16 @@
 				]
 			: []),
 		{ id: 'use', label: 'In use', align: 'end', from: 480, cell: cells.use },
-		{ id: 'changed', label: 'Last changed', from: 896, minWidth: 190, cell: cells.changed },
+		{
+			id: 'changed',
+			label: 'Last changed',
+			from: 896,
+			minWidth: 190,
+			// Shown once a value has been set here: until then it is empty on every row.
+			hideSame: true,
+			value: (r) => projectLimit(v, scope.id, r.name)?.updated_at ?? '',
+			cell: cells.changed
+		},
 		{ id: 'actions', label: '', align: 'end', minWidth: 110, cell: cells.actions }
 	];
 
