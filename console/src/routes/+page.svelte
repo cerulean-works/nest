@@ -20,32 +20,28 @@
 
 	interface Step {
 		head: string;
-		text: string;
-		href: string | null;
-		action: string | null;
+		href: string;
+		action: string;
 	}
 
-	// Only what applies to this person now, most pressing first.
+	// Only what applies to this person now, most pressing first: one line each.
 	const steps = $derived.by(() => {
 		const list: Step[] = [];
 		if (pending)
 			list.push({
 				head: `${pending} pending invitation${pending === 1 ? '' : 's'}`,
-				text: 'Review and accept the Projects you were invited to.',
 				href: resolve('/invitations'),
 				action: 'Review invitations'
 			});
 		if (!projects.length)
 			list.push({
-				head: 'You aren’t in any Project yet',
-				text: 'A Project gives you access to run work. Ask a platform administrator to create one for you, or a Project’s Owner to invite you.',
+				head: 'You aren’t in any project yet',
 				href: resolve('/invitations'),
 				action: 'Join with an invitation link'
 			});
 		else
 			list.push({
 				head: 'Connect your computer',
-				text: 'Install Nest, sign in from the command line and choose your Project.',
 				href: resolve('/connect'),
 				action: 'Open the setup steps'
 			});
@@ -56,26 +52,18 @@
 			const needs = e.reasons.filter((r) => r !== 'role').map((r) => NEED[r] ?? 'a requirement');
 			if (!needs.length) continue;
 			list.push({
-				head: `${labelOf(p, projects)} can’t run work yet`,
-				text: `It needs ${needs.join(', ')}. A platform administrator sets these up.`,
+				head: `${labelOf(p, projects)} needs ${needs.join(', ')}`,
 				href: resolve('/projects/[id]', { id: p.id }),
-				action: 'Open the Project'
+				action: 'Open the project'
 			});
 		}
-		if (shell.admin)
-			list.push({
-				head: 'Platform administration',
-				text: 'Create Projects, set up where they run, and look up users.',
-				href: resolve('/admin'),
-				action: 'Open Platform'
-			});
 		return list;
 	});
 
 	const columns: Column<Project>[] = [
 		{ id: 'name', label: 'Project', minWidth: 160, cell: nameCell },
 		{ id: 'role', label: 'Your role', width: 110, format: (p) => title(p.role) },
-		{ id: 'status', label: 'On this Controller', from: 'sm', cell: statusCell },
+		{ id: 'status', label: 'On this controller', from: 'sm', cell: statusCell },
 		{ id: 'created', label: 'Created', from: 'md', align: 'end', format: (p) => day(p.created_at) }
 	];
 </script>
@@ -97,19 +85,13 @@
 		<Section title="Next steps" id="next-h">
 			<ul class="grid">
 				{#each steps as step (step.head)}
-					<li class="flex items-start gap-3 border-b border-divider py-3 last:border-b-0">
-						<span class="mt-2 size-1.5 flex-none rounded-full bg-primary" aria-hidden="true"></span>
-						<div class="min-w-0 flex-1 text-body">
-							<p class="font-medium">{step.head}</p>
-							<p class="text-muted-foreground">{step.text}</p>
-						</div>
-						{#if step.href && step.action}
-							<!-- Each step's href is built with resolve() above. -->
-							<Button variant="link" class="flex-none self-center" href={step.href}>
-								{step.action}
-								<Icon name="arrow-right" size="sm" />
-							</Button>
-						{/if}
+					<li class="flex h-11 items-center gap-3 border-b border-divider last:border-b-0">
+						<p class="min-w-0 flex-1 truncate text-body">{step.head}</p>
+						<!-- Each step's href is built with resolve() above. -->
+						<Button variant="link" class="flex-none" href={step.href}>
+							{step.action}
+							<Icon name="arrow-right" size="sm" />
+						</Button>
 					</li>
 				{/each}
 			</ul>

@@ -19,10 +19,10 @@ export function eligibility(connect: Connect | null, id: string): Eligibility {
 
 /** What a missing requirement is called, in a short "Needs ..." status. */
 export const NEED: Record<string, string> = {
-	controller: 'a Platform on this Controller',
-	role: 'the Member role',
-	provider: 'Provider approval',
-	platform: 'a Platform grant',
+	controller: 'a platform on this controller',
+	role: 'the member role',
+	provider: 'provider approval',
+	platform: 'a platform grant',
 	account: 'a Slurm account'
 };
 

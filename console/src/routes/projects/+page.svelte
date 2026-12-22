@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, EmptyState, Icon, Input, Label, Select, StateMark } from '@cerulean-works/ui';
+	import { Button, EmptyState, Icon, Input, Select, StateMark } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import type { Project, Shell } from '#lib/api.ts';
 	import Page from '#lib/components/Page.svelte';
@@ -34,7 +34,7 @@
 	const columns: Column<Project>[] = [
 		{ id: 'name', label: 'Project', minWidth: 160, cell: nameCell },
 		{ id: 'role', label: 'Your role', width: 110, format: (p) => title(p.role) },
-		{ id: 'status', label: 'On this Controller', from: 'sm', cell: statusCell },
+		{ id: 'status', label: 'On this controller', from: 'sm', cell: statusCell },
 		{ id: 'created', label: 'Created', from: 'md', align: 'end', format: (p) => day(p.created_at) }
 	];
 </script>
@@ -48,10 +48,40 @@
 	<StateMark state={s.state} label={s.text} />
 {/snippet}
 
+{#snippet filters()}
+	<div class="relative w-56" role="search">
+		<Icon
+			name="search"
+			size="sm"
+			class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
+		/>
+		<Input
+			type="search"
+			aria-label="Search projects"
+			autocomplete="off"
+			placeholder="Search"
+			class="h-7 pl-8"
+			bind:value={search}
+		/>
+	</div>
+	<Select.Root type="single" bind:value={role} items={ROLES}>
+		<!-- "All roles" has no value, which the Select shows as its placeholder. -->
+		<Select.Trigger aria-label="Role" variant="quiet" size="bar" placeholder="All roles" />
+		<Select.Content>
+			{#each ROLES as r (r.value)}<Select.Item value={r.value} label={r.label} />{/each}
+		</Select.Content>
+	</Select.Root>
+	{#if shown.length < list.length}
+		<span class="ml-auto text-small text-muted-foreground" aria-live="polite">
+			{shown.length} of {list.length}
+		</span>
+	{/if}
+{/snippet}
+
 {#if data.signedOut}
 	<SignedOutGate />
 {:else}
-	<Page title="Projects">
+	<Page title="Projects" toolbar={list.length ? filters : undefined}>
 		{#snippet actions()}
 			<!-- Platform administrators only, as the server allows. -->
 			{#if shell.admin}
@@ -61,54 +91,20 @@
 			{/if}
 		{/snippet}
 		{#if !list.length}
-			<EmptyState
-				icon="folder"
-				title="You aren’t in any Project yet"
-				description={shell.admin
-					? 'As a platform administrator, you can create one and choose its Owner. Projects you create for someone else are listed under Platform, not here.'
-					: 'Ask a platform administrator to create one for you, or a Project’s Owner to invite you. Then accept the invitation under Invitations.'}
-			>
+			<EmptyState icon="folder" title="You aren’t in any project yet">
 				{#snippet actions()}
 					{#if shell.admin}
 						<Button variant="primary" icon="plus" href={resolve('/projects/new')}>
 							New project
 						</Button>
 					{:else}
-						<Button variant="link" href={resolve('/invitations')}>Go to Invitations</Button>
+						<Button variant="link" href={resolve('/invitations')}
+							>Join with an invitation link</Button
+						>
 					{/if}
 				{/snippet}
 			</EmptyState>
 		{:else}
-			<div class="mb-2 flex flex-wrap items-end gap-3" role="search">
-				<div class="grid min-w-56 flex-1 gap-1.5">
-					<Label for="project-search">Search projects</Label>
-					<div class="relative">
-						<Icon
-							name="search"
-							size="sm"
-							class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
-						/>
-						<Input
-							id="project-search"
-							type="search"
-							autocomplete="off"
-							placeholder="Name, e.g. climate-lab"
-							class="pl-8"
-							bind:value={search}
-						/>
-					</div>
-				</div>
-				<div class="grid w-40 gap-1.5">
-					<Label for="project-role">Role</Label>
-					<Select.Root type="single" bind:value={role} items={ROLES}>
-						<!-- "All roles" has no value, which the Select shows as its placeholder. -->
-						<Select.Trigger id="project-role" class="w-full" placeholder="All roles" />
-						<Select.Content>
-							{#each ROLES as r (r.value)}<Select.Item value={r.value} label={r.label} />{/each}
-						</Select.Content>
-					</Select.Root>
-				</div>
-			</div>
 			<Table
 				label="Projects you’re a member of"
 				{columns}
@@ -117,11 +113,8 @@
 				href={(p) => resolve('/projects/[id]', { id: p.id })}
 				rowLabel={(p) => labelOf(p, list)}
 			>
-				{#snippet empty()}<EmptyState title="No Project matches" class="py-4" />{/snippet}
+				{#snippet empty()}<EmptyState title="No project matches" class="py-4" />{/snippet}
 			</Table>
-			<p class="pt-3 text-small text-muted-foreground" aria-live="polite">
-				{shown.length} of {list.length} shown
-			</p>
 		{/if}
 	</Page>
 {/if}
