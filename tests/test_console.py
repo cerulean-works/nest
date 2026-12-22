@@ -727,6 +727,19 @@ class _BrowserBase(_ConsoleBase):
         dialog.wait_for(state="detached")
         return text
 
+    def done(self):
+        """Closes the dialog that showed a link once."""
+        dialog = self.dialog()
+        dialog.get_by_role("button", name="Done").click()
+        dialog.wait_for(state="detached")
+
+    def row_action(self, menu: str, item: str):
+        """Chooses `item` from a table row's menu, which shows on hover."""
+        trigger = self.page.get_by_role("button", name=menu, exact=True)
+        trigger.hover()
+        trigger.click()
+        self.page.get_by_role("menuitem", name=item, exact=True).click()
+
     def dismiss(self) -> str:
         """Cancels the Console's own dialog; returns its text."""
         dialog = self.dialog()
@@ -1257,26 +1270,31 @@ class ConsoleBrowserTests(_BrowserBase):
         newcomer = self.identities.create_user(
             display_name="newcomer", email="newcomer@example.org"
         ).id
-        self.assertEqual(self.page.get_by_label("User ID").count(), 0)
-        email = self.page.get_by_label("Email", exact=True)
+        header = self.page.locator("[data-slot=page-header]")
+        header.get_by_role("button", name="Add member").click()
+        dialog = self.dialog()
+        self.assertEqual(dialog.get_by_label("User ID").count(), 0)
+        email = dialog.get_by_label("Email", exact=True)
         self.assertEqual(email.get_attribute("placeholder"), "ada@example.org")
         email.fill("Newcomer@Example.org")
-        self.pick(self.page.get_by_label("Role", exact=True), "member")
-        self.page.get_by_role("button", name="Add member").click()
+        self.pick(dialog.get_by_label("Role", exact=True), "member")
+        dialog.get_by_role("button", name="Add member").click()
         self.note("Newcomer@Example.org added.")
-        self.page.locator("[data-slot=page-header]").get_by_text("6\xa0members").wait_for()
+        dialog.wait_for(state="detached")
+        header.get_by_text("6\xa0members").wait_for()
         self.assertEqual(self.role(pid, newcomer), "member")
         # Adding them again reports the server's refusal and keeps the address.
+        header.get_by_role("button", name="Add member").click()
         email.fill("newcomer@example.org")
-        self.page.get_by_role("button", name="Add member").click()
-        self.page.get_by_role("alert").get_by_text("already a member").wait_for()
+        dialog.get_by_role("button", name="Add member").click()
+        dialog.get_by_role("alert").get_by_text("already a member").wait_for()
         self.assertEqual(email.input_value(), "newcomer@example.org")
         # Someone who has never signed in: the Console offers an invitation instead.
         email.fill("stranger@example.org")
-        self.page.get_by_role("button", name="Add member").click()
+        dialog.get_by_role("button", name="Add member").click()
         self.page.get_by_text("Nobody with that email has signed in to Nest yet.").wait_for()
         self.page.get_by_role("button", name="Send an invitation instead").click()
-        link = self.page.get_by_label("Invitation link", exact=True).input_value()
+        link = self.page.get_by_role("textbox", name="Invitation link", exact=True).input_value()
         self.assertTrue(link.startswith(self.base + "/invitations/accept#token="), link)
         self.assertEqual(
             self.conn.execute(
@@ -1285,9 +1303,10 @@ class ConsoleBrowserTests(_BrowserBase):
             ).fetchone(),
             ("pending",),
         )
+        self.done()
 
         # Change their role in a dialog, then remove them after confirming.
-        self.page.get_by_role("button", name="Change role of newcomer").click()
+        self.row_action("Actions for newcomer", "Change role…")
         dialog = self.dialog()
         self.pick(dialog.get_by_label("Role", exact=True), "viewer")
         dialog.get_by_role("button", name="Change role").click()
@@ -1297,10 +1316,10 @@ class ConsoleBrowserTests(_BrowserBase):
         owner_row = main.get_by_role("row").filter(has=self.page.get_by_text("owner", exact=True))
         self.assertEqual(owner_row.get_by_role("button").count(), 0)
         # Cancelling the confirmation changes nothing.
-        self.page.get_by_role("button", name="Remove newcomer").click()
+        self.row_action("Actions for newcomer", "Remove from project…")
         self.dismiss()
         self.assertEqual(self.role(pid, newcomer), "viewer")
-        self.page.get_by_role("button", name="Remove newcomer").click()
+        self.row_action("Actions for newcomer", "Remove from project…")
         self.assertIn("lose access to shared", self.confirm("Remove member"))
         self.note("Member removed.")
         self.assertIsNone(self.role(pid, newcomer))
@@ -1309,18 +1328,23 @@ class ConsoleBrowserTests(_BrowserBase):
         self.nav.get_by_role("group", name="Project pages").get_by_role(
             "link", name="Invitations"
         ).click()
-        self.page.get_by_role("heading", name="Email invitations").wait_for()
+        self.page.get_by_role("heading", name="Pending").wait_for()
+        self.page.get_by_role("button", name="Invite people").click()
         self.page.get_by_label("Emails", exact=True).fill("guest@example.org")
         self.page.get_by_label("Email the invitations").uncheck()
         self.page.get_by_role("button", name="Invite", exact=True).click()
         self.note("Invitation created.")
-        first = self.page.get_by_label("Invitation link", exact=True).input_value()
+        first = self.page.get_by_role("textbox", name="Invitation link", exact=True).input_value()
         self.assertTrue(first.startswith(self.base + "/invitations/accept#token="), first)
-        self.page.get_by_role("button", name="Resend invitation to guest@example.org").click()
+        self.done()
+        self.row_action("Actions for the invitation to guest@example.org", "Resend")
         self.note("Invitation renewed.")
-        renewed = self.page.get_by_label("New invitation link", exact=True).input_value()
+        renewed = self.page.get_by_role(
+            "textbox", name="New invitation link", exact=True
+        ).input_value()
         self.assertNotEqual(renewed, first)
-        self.page.get_by_role("button", name="Revoke invitation to guest@example.org").click()
+        self.done()
+        self.row_action("Actions for the invitation to guest@example.org", "Revoke…")
         self.confirm("Revoke invitation")
         self.note("Invitation revoked.")
         self.assertEqual(
@@ -1331,18 +1355,24 @@ class ConsoleBrowserTests(_BrowserBase):
             ("revoked",),
         )
 
-        # Two Invite Links: the older revoked, the newer joined by another user.
-        self.page.get_by_role("button", name="Create Invite Link").click()
-        self.note("Invite Link created.")
-        links = self.page.get_by_role("table", name="Invite Links")
-        links.get_by_role("button", name=re.compile("^Revoke Invite Link")).wait_for()
-        self.page.get_by_role("button", name="Create Invite Link").click()
-        links.get_by_role("button", name=re.compile("^Revoke Invite Link")).nth(1).wait_for()
-        invite_link = self.page.get_by_label("Invite Link", exact=True).input_value()
+        # Two invite links: the older revoked, the newer joined by another user.
+        links = self.page.get_by_role("table", name="Invite links")
+        link_actions = re.compile("^Actions for the .* invite link")
+        for count in (1, 2):
+            self.page.get_by_role("button", name="New invite link").click()
+            self.dialog().get_by_role("button", name="Create link").click()
+            self.note("Invite link created.")
+            invite_link = self.page.get_by_role(
+                "textbox", name="Invite link", exact=True
+            ).input_value()
+            self.done()
+            links.get_by_role("button", name=link_actions).nth(count - 1).wait_for()
         # Newest first: the older link is the last row.
-        links.get_by_role("button", name=re.compile("^Revoke Invite Link")).last.click()
+        links.get_by_role("row").last.hover()
+        links.get_by_role("button", name=link_actions).last.click()
+        self.page.get_by_role("menuitem", name="Revoke…").click()
         self.confirm("Revoke link")
-        self.note("Invite Link revoked.")
+        self.note("Invite link revoked.")
         self.assertEqual(
             self.conn.execute(
                 "SELECT array_agg(revoked_at IS NOT NULL ORDER BY created_at) "
@@ -1377,6 +1407,7 @@ class ConsoleBrowserTests(_BrowserBase):
         self.service.add_member(browser(users["owner"]), pid, me, "admin")
         self.invite(pid, users["owner"], "pending@example.org")
         self.go(f"/projects/{pid}/invitations", "Invitations")
+        self.page.get_by_role("button", name="Invite people").click()
         field = self.page.get_by_label("Emails", exact=True)
         # Pasted addresses, repeats counted once; one role and one request for all.
         field.fill(
@@ -1397,6 +1428,7 @@ class ConsoleBrowserTests(_BrowserBase):
             results.get_by_role("button", name=f"Copy invitation link for {address}").wait_for()
         self.assertEqual(results.get_by_role("button").count(), 2)
         # Only what is worth fixing stays in the field.
+        self.page.get_by_role("button", name="Fix the rest").click()
         self.assertEqual(field.input_value(), "not-an-address")
         self.assertEqual(
             [
@@ -1438,14 +1470,15 @@ class ConsoleBrowserTests(_BrowserBase):
         pid, users = self.team()
         self.service.add_member(browser(users["owner"]), pid, me, "viewer")
         self.go(f"/projects/{pid}", "Members")
-        self.page.get_by_text("Only the Project’s Owner and Admins can manage").wait_for()
-        for name in ("Add member", "Invite", "Create Invite Link", "Change role", "Remove"):
-            self.assertEqual(self.page.get_by_role("button", name=name, exact=True).count(), 0)
-        self.assertEqual(self.page.get_by_label("Email", exact=True).count(), 0)
+        self.page.get_by_role("table", name="Project members").wait_for()
+        self.assertEqual(self.page.get_by_role("button", name="Add member").count(), 0)
+        self.assertEqual(
+            self.page.get_by_role("button", name=re.compile("^Actions for")).count(), 0
+        )
         # A direct link to a manager's page says it isn't theirs.
         self.go(f"/projects/{pid}/invitations", "Invitations")
         self.page.get_by_text("Only the Project’s Owner and Admins can see this.").wait_for()
-        self.assertEqual(self.page.get_by_role("heading", name="Email invitations").count(), 0)
+        self.assertEqual(self.page.get_by_role("button", name="Invite people").count(), 0)
         # The same request the hidden form would send, made from the page itself.
         answer = self.page.evaluate(
             """async ([pid, user]) => {
@@ -1465,11 +1498,12 @@ class ConsoleBrowserTests(_BrowserBase):
             self.assertEqual(status, 403, path)
         # Leaving removes the membership and returns to the (now empty) list.
         self.go(f"/projects/{pid}", "Members")
-        self.page.get_by_role("button", name="Leave Project").click()
-        self.confirm("Leave Project")
-        self.note("You left the Project.")
+        self.page.get_by_role("button", name="Project actions").click()
+        self.page.get_by_role("menuitem", name="Leave project…").click()
+        self.confirm("Leave project")
+        self.note("You left the project.")
         self.page.get_by_role("heading", name="Projects", level=1).wait_for()
-        self.page.get_by_text("You aren’t in any Project yet").wait_for()
+        self.page.get_by_text("You aren’t in any project yet").wait_for()
         self.assertIsNone(self.role(pid, str(me)))
         self.assert_clean()
 
@@ -1481,9 +1515,11 @@ class ConsoleBrowserTests(_BrowserBase):
         self.service.add_member(browser(users["owner"]), pid, me, "admin")
         self.page.reload()
         self.page.get_by_role("heading", name="Members", level=1).wait_for()
-        self.service.remove_member(browser(users["owner"]), pid, me)
-        self.page.get_by_label("Email", exact=True).fill("late@example.org")
         self.page.get_by_role("button", name="Add member").click()
+        self.service.remove_member(browser(users["owner"]), pid, me)
+        dialog = self.dialog()
+        dialog.get_by_label("Email", exact=True).fill("late@example.org")
+        dialog.get_by_role("button", name="Add member").click()
         self.page.get_by_role("heading", name="Project not available", level=1).wait_for()
         self.note("This doesn’t exist, or you no longer have access to it.")
         self.assertEqual(self.problems, [])
@@ -1597,16 +1633,15 @@ class ConsoleBrowserTests(_BrowserBase):
         table = self.page.get_by_role("table", name="Projects you’re a member of")
         rows = table.locator("[data-keyrow]")
         self.assertEqual(rows.count(), 20)
-        self.page.get_by_text("20 of 20 shown").wait_for()
         search = self.page.get_by_label("Search projects")
         search.fill("course 1")
         self.assertEqual(rows.count(), 10)
         self.assertTrue(search.evaluate("e => e === document.activeElement"))
         self.pick(self.page.get_by_label("Role", exact=True), "member")
         self.assertEqual(rows.count(), 5)
-        self.page.get_by_text("5 of 20 shown").wait_for()
+        self.page.get_by_text("5 of 20", exact=True).wait_for()
         search.fill("nothing like it")
-        self.page.get_by_text("No Project matches").wait_for()
+        self.page.get_by_text("No project matches").wait_for()
         self.assert_clean()
 
     def test_layout_fits_a_phone_and_works_from_the_keyboard(self):
@@ -1636,14 +1671,16 @@ class ConsoleBrowserTests(_BrowserBase):
         newcomer = self.user("newcomer")
         self.service.add_member(browser(owner), project.id, newcomer, "viewer")
         self.page.reload()
-        remove = self.page.get_by_role("button", name="Remove newcomer")
-        remove.focus()
+        actions = self.page.get_by_role("button", name="Actions for newcomer")
+        actions.focus()
+        self.page.keyboard.press("Enter")
+        self.page.get_by_role("menuitem", name="Remove from project…").focus()
         self.page.keyboard.press("Enter")
         self.dialog()
         self.assertEqual(self.page.evaluate("document.activeElement.textContent.trim()"), "Cancel")
         self.page.keyboard.press("Escape")
         self.page.get_by_role("alertdialog").wait_for(state="detached")
-        self.assertTrue(remove.evaluate("e => e === document.activeElement"))
+        self.assertTrue(actions.evaluate("e => e === document.activeElement"))
         self.assertEqual(self.role(project.id, newcomer), "viewer")
         self.page.screenshot(path=os.path.join(_evidence(), "console-mobile.png"), full_page=True)
         self.assert_clean()
@@ -2859,7 +2896,7 @@ class ConsoleProjectCreationTests(_AdminBrowserBase):
         me = self.admin_signs_in()
         # Projects, empty: the admin is offered creation, in the header and the empty state.
         self.go("/projects", "Projects")
-        self.page.get_by_text("As a platform administrator, you can create one").wait_for()
+        self.page.get_by_text("You aren’t in any project yet").wait_for()
         self.assertEqual(self.page.get_by_role("link", name="New project").count(), 3)
         # The sidebar's action sits on the Projects heading now, not on Platform's.
         plus = self.nav.get_by_role("link", name="New project")
@@ -2967,7 +3004,8 @@ class ConsoleProjectCreationTests(_AdminBrowserBase):
         me = self.sign_in()
         # No Project: they are told whom to ask; there is no action anywhere.
         self.go("/projects", "Projects")
-        self.page.get_by_text("Ask a platform administrator to create one for you").wait_for()
+        self.page.get_by_text("You aren’t in any project yet").wait_for()
+        self.page.get_by_role("link", name="Join with an invitation link").wait_for()
         self.assertEqual(self.page.get_by_role("link", name="New project").count(), 0)
         self.page.keyboard.press("ControlOrMeta+k")
         menu = self.page.get_by_role("dialog")

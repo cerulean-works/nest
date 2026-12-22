@@ -4,12 +4,15 @@
 		Checkbox,
 		ConfirmDialog,
 		CopyButton,
-		EmptyState,
+		Dialog,
+		DropdownMenu,
 		FormError,
+		hint,
 		Input,
 		Label,
 		Section,
-		Select
+		Select,
+		toast
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { post, q, type Shell } from '#lib/api.ts';
@@ -53,6 +56,17 @@
 	// request still in flight must not show its link there.
 	let made = $state<{ id: string; label: string; link: string; lead?: string } | null>(null);
 	const shown = $derived(made?.id === data.id ? made : null);
+
+	let inviteOpen = $state(false);
+	let linkOpen = $state(false);
+	// Each opening starts on the form: a link shown once is never shown again.
+	$effect(() => {
+		if (inviteOpen || linkOpen) return;
+		made = null;
+		outcome = null;
+		inviteError = null;
+		linkError = null;
+	});
 
 	// Email invitations: any number of addresses typed or pasted, all with one role.
 	let email = $state('');
@@ -128,8 +142,9 @@
 				link: r.link,
 				lead: `Renewed for ${i.email}.`
 			};
+			inviteOpen = true;
 		} catch (failure) {
-			inviteError = (failure as Error).message;
+			toast.error((failure as Error).message);
 		}
 	}
 
@@ -154,9 +169,9 @@
 						role: linkRole,
 						max_uses: Number(uses)
 					}),
-				'Invite Link created.'
+				'Invite link created.'
 			);
-			made = { id: forId, label: 'Invite Link', link: r.link };
+			made = { id: forId, label: 'Invite link', link: r.link };
 		} catch (failure) {
 			linkError = (failure as Error).message;
 		} finally {
@@ -171,14 +186,13 @@
 		{ id: 'email', label: 'Email', minWidth: 160, format: (i) => i.email },
 		{ id: 'role', label: 'Role', width: 110, format: (i) => title(i.role) },
 		{
-			id: 'status',
-			label: 'Status',
+			id: 'delivery',
+			label: 'Delivery',
 			from: 'sm',
-			format: (i) =>
-				i.delivery ? `${title(i.status)} (email ${i.delivery.status})` : title(i.status)
+			format: (i) => (i.delivery ? `Email ${i.delivery.status}` : 'Link only')
 		},
 		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (i) => day(i.expires_at) },
-		{ id: 'actions', label: '', align: 'end', minWidth: 140, cell: inviteActions }
+		{ id: 'actions', label: '', align: 'end', width: 48, cell: inviteActions }
 	];
 	const RESULTS: Column<InviteOutcome>[] = [
 		{ id: 'email', label: 'Email', minWidth: 140, format: (r) => r.email },
@@ -190,27 +204,32 @@
 		{ id: 'used', label: 'Used', align: 'end', format: (l) => `${l.use_count} / ${l.max_uses}` },
 		{ id: 'status', label: 'Status', from: 'sm', width: 110, format: (l) => title(l.status) },
 		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (l) => day(l.expires_at) },
-		{ id: 'actions', label: '', align: 'end', minWidth: 80, cell: linkActions }
+		{ id: 'actions', label: '', align: 'end', width: 48, cell: linkActions }
 	];
 </script>
 
 {#snippet inviteActions(i: ProjectInvitation)}
-	<Button
-		size="xs"
-		variant="ghost"
-		aria-label="Resend invitation to {i.email}"
-		onclick={() => resend(i)}>Resend</Button
-	>
-	<Button
-		size="xs"
-		variant="ghost"
-		class="text-destructive"
-		aria-label="Revoke invitation to {i.email}"
-		onclick={() => {
-			revoking = i;
-			revokeOpen = true;
-		}}>Revoke</Button
-	>
+	<DropdownMenu.Root>
+		<DropdownMenu.Trigger
+			variant="ghost"
+			size="icon-xs"
+			icon="ellipsis"
+			class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100"
+			aria-label="Actions for the invitation to {i.email}"
+		/>
+		<DropdownMenu.Content align="end" class="min-w-44">
+			<DropdownMenu.Item icon="send" onSelect={() => resend(i)}>Resend</DropdownMenu.Item>
+			<DropdownMenu.Separator />
+			<DropdownMenu.Item
+				icon="x"
+				variant="destructive"
+				onSelect={() => {
+					revoking = i;
+					revokeOpen = true;
+				}}>Revoke…</DropdownMenu.Item
+			>
+		</DropdownMenu.Content>
+	</DropdownMenu.Root>
 {/snippet}
 
 {#snippet outcomeCell(r: InviteOutcome)}
@@ -229,16 +248,25 @@
 {/snippet}
 
 {#snippet linkActions(l: InviteLink)}
-	<Button
-		size="xs"
-		variant="ghost"
-		class="text-destructive"
-		aria-label="Revoke Invite Link for {title(l.role)}, {l.use_count} of {l.max_uses} used"
-		onclick={() => {
-			closing = l;
-			closeOpen = true;
-		}}>Revoke</Button
-	>
+	<DropdownMenu.Root>
+		<DropdownMenu.Trigger
+			variant="ghost"
+			size="icon-xs"
+			icon="ellipsis"
+			class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100"
+			aria-label="Actions for the {title(l.role)} invite link, {l.use_count} of {l.max_uses} used"
+		/>
+		<DropdownMenu.Content align="end" class="min-w-44">
+			<DropdownMenu.Item
+				icon="x"
+				variant="destructive"
+				onSelect={() => {
+					closing = l;
+					closeOpen = true;
+				}}>Revoke…</DropdownMenu.Item
+			>
+		</DropdownMenu.Content>
+	</DropdownMenu.Root>
 {/snippet}
 
 {#snippet roles(id: string, value: string, set: (role: string) => void)}
@@ -259,88 +287,121 @@
 		{breadcrumbs}
 	/>
 {:else}
-	<Page title="Invitations" {breadcrumbs} width="narrow">
-		{#if shown}
-			<div class="mb-6"><ShownOnce label={shown.label} link={shown.link} lead={shown.lead} /></div>
-		{/if}
+	<Page title="Invitations" {breadcrumbs}>
+		{#snippet actions()}
+			<Button variant="quiet" size="bar" icon="link" onclick={() => (linkOpen = true)}>
+				New invite link
+			</Button>
+			<Button variant="primary" size="bar" icon="plus" onclick={() => (inviteOpen = true)}>
+				Invite people
+			</Button>
+		{/snippet}
 
-		<Section title="Email invitations" id="inv-h">
-			<form class="grid gap-3" onsubmit={invite}>
-				<div class="grid gap-3 sm:grid-cols-[1fr_10rem]">
-					<InviteeField id="inv-email" bind:text={email} />
-					<div class="grid content-start gap-1.5">
-						<Label for="inv-role">Role</Label>
-						{@render roles('inv-role', role, (r) => (role = r))}
-					</div>
-				</div>
-				<p class="text-small text-muted-foreground">
-					{ROLE_HINT} One role applies to everyone in this invitation, up to {MAX_BATCH} addresses.
-				</p>
-				<Label>
-					<Checkbox bind:checked={send} />
-					Email the invitations (otherwise copy the links and send them yourself)
-				</Label>
-				<FormError error={inviteError} />
-				<div>
-					<Button type="submit" variant="primary" pending={inviting}>
-						{addresses.length > 1 ? `Invite ${addresses.length} people` : 'Invite'}
-					</Button>
-				</div>
-			</form>
+		<Section title="Pending" id="inv-h">
+			{#if invitations.length}
+				<Table
+					label="Pending email invitations"
+					columns={INVITES}
+					rows={invitations}
+					key={(i) => String(i.id)}
+				/>
+			{:else}
+				<p class="text-body text-muted-foreground">No pending invitations</p>
+			{/if}
+		</Section>
 
-			{#if results}
-				<h3 class="mt-6 mb-1 text-body font-medium">Results</h3>
+		<Section title="Invite links" id="links-h">
+			{#if links.length}
+				<Table label="Invite links" columns={LINKS} rows={links} key={(l) => String(l.id)} />
+			{:else}
+				<p class="text-body text-muted-foreground">No active invite links</p>
+			{/if}
+		</Section>
+	</Page>
+
+	<Dialog.Root bind:open={inviteOpen}>
+		<Dialog.Content class="max-h-[calc(100dvh-2rem)] max-w-lg overflow-y-auto">
+			<Dialog.Header>
+				<Dialog.Title>{shown && !results ? shown.label : 'Invite people'}</Dialog.Title>
+			</Dialog.Header>
+			{#if shown}
+				<ShownOnce label={shown.label} link={shown.link} lead={shown.lead} />
+				<Dialog.Footer><Dialog.Close>Done</Dialog.Close></Dialog.Footer>
+			{:else if results}
+				<Table label="Invitation results" columns={RESULTS} rows={results} key={(r) => r.email} />
 				{#if results.some((r) => r.status === 'created')}
-					<p class="mb-2 text-small text-muted-foreground">
+					<p class="text-small text-muted-foreground">
 						Each link is shown only once: copy the ones you’ll send yourself now.
 					</p>
 				{/if}
-				<Table label="Invitation results" columns={RESULTS} rows={results} key={(r) => r.email} />
-				{#if results.some((r) => r.status === 'invalid' || r.status === 'rate_limited')}
-					<p class="mt-2 text-small text-muted-foreground" role="status">
-						The addresses not invited are back in the field: fix or remove them, then invite again.
-					</p>
-				{/if}
+				<Dialog.Footer>
+					{#if results.some((r) => r.status === 'invalid' || r.status === 'rate_limited')}
+						<Button variant="quiet" class="mr-auto" onclick={() => (outcome = null)}>
+							Fix the rest
+						</Button>
+					{/if}
+					<Dialog.Close>Done</Dialog.Close>
+				</Dialog.Footer>
+			{:else}
+				<form class="grid gap-4" onsubmit={invite}>
+					<div class="grid gap-3 sm:grid-cols-[1fr_9rem]">
+						<InviteeField id="inv-email" bind:text={email} />
+						<div class="grid content-start gap-1.5">
+							<Label for="inv-role">
+								<span {@attach hint(`${ROLE_HINT} Up to ${MAX_BATCH} addresses, one role.`)}
+									>Role</span
+								>
+							</Label>
+							{@render roles('inv-role', role, (r) => (role = r))}
+						</div>
+					</div>
+					<Label>
+						<Checkbox bind:checked={send} />
+						Email the invitations
+					</Label>
+					<FormError error={inviteError} />
+					<Dialog.Footer>
+						<Dialog.Close>Cancel</Dialog.Close>
+						<Button type="submit" variant="primary" pending={inviting}>
+							{addresses.length > 1 ? `Invite ${addresses.length} people` : 'Invite'}
+						</Button>
+					</Dialog.Footer>
+				</form>
 			{/if}
+		</Dialog.Content>
+	</Dialog.Root>
 
-			<h3 class="mt-6 mb-1 text-body font-medium">Pending</h3>
-			<Table
-				label="Pending email invitations"
-				columns={INVITES}
-				rows={invitations}
-				key={(i) => String(i.id)}
-			>
-				{#snippet empty()}<EmptyState title="No pending invitations" class="py-4" />{/snippet}
-			</Table>
-		</Section>
-
-		<Section title="Invite Links" id="links-h">
-			<form class="grid gap-3" onsubmit={createLink}>
-				<div class="grid gap-3 sm:grid-cols-[10rem_8rem]">
-					<div class="grid gap-1.5">
-						<Label for="link-role">Role</Label>
-						{@render roles('link-role', linkRole, (r) => (linkRole = r))}
+	<Dialog.Root bind:open={linkOpen}>
+		<Dialog.Content class="max-w-md">
+			<Dialog.Header>
+				<Dialog.Title>New invite link</Dialog.Title>
+			</Dialog.Header>
+			{#if shown}
+				<ShownOnce label={shown.label} link={shown.link} />
+				<Dialog.Footer><Dialog.Close>Done</Dialog.Close></Dialog.Footer>
+			{:else}
+				<form class="grid gap-4" onsubmit={createLink}>
+					<div class="grid gap-3 sm:grid-cols-[1fr_8rem]">
+						<div class="grid gap-1.5">
+							<Label for="link-role"><span {@attach hint(ROLE_HINT)}>Role</span></Label>
+							{@render roles('link-role', linkRole, (r) => (linkRole = r))}
+						</div>
+						<div class="grid gap-1.5">
+							<Label for="link-uses">
+								<span {@attach hint('How many people can join with it, 1 to 1000')}>Uses</span>
+							</Label>
+							<Input id="link-uses" type="number" min={1} max={1000} required bind:value={uses} />
+						</div>
 					</div>
-					<div class="grid gap-1.5">
-						<Label for="link-uses">Uses</Label>
-						<Input id="link-uses" type="number" min={1} max={1000} required bind:value={uses} />
-					</div>
-				</div>
-				<p class="text-small text-muted-foreground">
-					How many people can join with this link, 1 to 1000.
-				</p>
-				<FormError error={linkError} />
-				<div>
-					<Button type="submit" variant="primary" pending={creating}>Create Invite Link</Button>
-				</div>
-			</form>
-
-			<h3 class="mt-6 mb-1 text-body font-medium">Active</h3>
-			<Table label="Invite Links" columns={LINKS} rows={links} key={(l) => String(l.id)}>
-				{#snippet empty()}<EmptyState title="No active Invite Links" class="py-4" />{/snippet}
-			</Table>
-		</Section>
-	</Page>
+					<FormError error={linkError} />
+					<Dialog.Footer>
+						<Dialog.Close>Cancel</Dialog.Close>
+						<Button type="submit" variant="primary" pending={creating}>Create link</Button>
+					</Dialog.Footer>
+				</form>
+			{/if}
+		</Dialog.Content>
+	</Dialog.Root>
 
 	<ConfirmDialog
 		bind:open={revokeOpen}
@@ -354,11 +415,11 @@
 	/>
 	<ConfirmDialog
 		bind:open={closeOpen}
-		title="Revoke this Invite Link?"
+		title="Revoke this invite link?"
 		description="Nobody else can join with it. People who already joined keep their role."
 		confirmLabel="Revoke link"
 		danger
 		onconfirm={() =>
-			change(() => post(`${path}/invite-links/${closing!.id}/revoke`), 'Invite Link revoked.')}
+			change(() => post(`${path}/invite-links/${closing!.id}/revoke`), 'Invite link revoked.')}
 	/>
 {/if}

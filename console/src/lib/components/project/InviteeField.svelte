@@ -15,13 +15,9 @@
 	<Textarea
 		{id}
 		rows={2}
-		aria-describedby="{id}-hint"
 		autocomplete="off"
 		spellcheck="false"
 		placeholder="ada@example.org, grace@example.org"
 		bind:value={text}
 	/>
-	<p id="{id}-hint" class="text-small text-muted-foreground">
-		Type or paste addresses, separated by commas, spaces or new lines.
-	</p>
 </div>

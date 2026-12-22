@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, Dialog, FormError, Input, Label } from '@cerulean-works/ui';
+	import { Button, Dialog, FormError, hint, Input, Label } from '@cerulean-works/ui';
 	import type { Snippet } from 'svelte';
 
 	interface Props {
@@ -84,7 +84,9 @@
 			{#if children}{@render children()}{/if}
 			{#if reason !== undefined}
 				<div class="grid gap-1.5">
-					<Label for="action-reason">Reason for the audit log</Label>
+					<Label for="action-reason"
+						><span {@attach hint('Recorded in the audit log')}>Reason</span></Label
+					>
 					<Input
 						id="action-reason"
 						bind:value={why}
