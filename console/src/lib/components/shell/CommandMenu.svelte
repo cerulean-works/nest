@@ -9,9 +9,10 @@
 		type Place
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
 	import { get, q, type Shell } from '#lib/api.ts';
 	import { labelOf, MANAGERS } from '#lib/projects.ts';
-	import { recent, type Visit } from '#lib/recent.svelte.ts';
+	import { recent } from '#lib/recent.ts';
 	import { parseTheme, setTheme, type Theme } from '#lib/theme.ts';
 	import type { AdminProject, DirectoryUser } from '#lib/types.ts';
 
@@ -26,8 +27,6 @@
 	// Project in place; Enter goes to the row's page.
 	const keymap = getKeymap();
 	const palette = getPalette();
-
-	$effect(() => recent.use(shell.session.user_id));
 
 	// ---- Places: the sidebar's rows, the palette's Go to rows, the G jumps and the ? sheet ----
 
@@ -174,25 +173,15 @@
 
 	// ---- Recent visits, first and lifted above an equal match elsewhere ---------------------
 
-	const VISIT_ICON: Record<Visit['kind'], IconName> = {
-		project: 'folder',
-		setup: 'sliders-horizontal',
-		user: 'user'
-	};
+	// Visits stored before ui kept them had a kind, not an icon: those show the clock.
 	$effect(() =>
-		palette.source({
-			id: 'recent',
-			order: -1,
-			boost: 1.25,
-			items: () =>
-				recent.all.slice(0, 4).map((v) => ({
-					id: v.href,
-					label: v.label,
-					group: 'Recent',
-					icon: VISIT_ICON[v.kind] ?? 'clock',
-					href: v.href
-				}))
-		})
+		palette.source(
+			recent.source({
+				current: () => page.url.hash,
+				shown: 4,
+				extend: (v) => ({ icon: v.icon ?? 'clock' })
+			})
+		)
 	);
 
 	// ---- Projects: each opens in place, onto the pages its role allows ----------------------

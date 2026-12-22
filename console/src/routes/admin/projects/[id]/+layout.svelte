@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
-	import { recent } from '#lib/recent.svelte.ts';
+	import { recent } from '#lib/recent.ts';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -15,7 +15,7 @@
 				recent.record({
 					href: resolve('/admin/projects/[id]', { id: p.id }),
 					label: p.name,
-					kind: 'setup'
+					icon: 'sliders-horizontal'
 				})
 			);
 	});

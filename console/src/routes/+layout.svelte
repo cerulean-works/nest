@@ -27,6 +27,7 @@
 	import SignIn from '#lib/components/SignIn.svelte';
 	import AccountMenu from '#lib/components/shell/AccountMenu.svelte';
 	import SidebarLists from '#lib/components/shell/SidebarLists.svelte';
+	import { recent } from '#lib/recent.ts';
 	import { dropShell, privilegedApi, refreshShell } from '#lib/shell.ts';
 	import type { LayoutProps } from './$types';
 
@@ -35,6 +36,10 @@
 	// The shared sidebar: beside the page in a wide window, hidden fully by `[`; a drawer in a
 	// narrow one. While it is hidden, each page header shows the button that brings it back.
 	const sidebar = setSidebar(new SidebarState({ key: 'nest.console.sidebar' }));
+	// Recent is kept per user: known before any page records a visit, so none is kept outside it.
+	$effect.pre(() => {
+		if (data.shell) recent.use(data.shell.session.user_id);
+	});
 	/** The `?` sheet of keyboard shortcuts. */
 	let sheet = $state(false);
 	/** Why the sign-in page shows, when it isn't a first visit. */

@@ -409,7 +409,7 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertEqual(set(re.findall(r"localStorage\.(\w+)\(", bundle)), {"getItem", "setItem"})
         self.assertEqual(
             set(re.findall(r"['\"`](nest\.[a-z.]+)['\"`]", bundle)),
-            {"nest.console.project.", "nest.console.recent.", "nest.console.sidebar"},
+            {"nest.console.project.", "nest.console.recent", "nest.console.sidebar"},
         )
         # Its tabs' session refreshes take turns through one lock: two tabs refreshing at once
         # would replay the rotated secret and end the session.

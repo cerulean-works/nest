@@ -3,7 +3,7 @@
 	import { page } from '$app/state';
 	import type { Shell } from '#lib/api.ts';
 	import { resolve } from '$app/paths';
-	import { recent } from '#lib/recent.svelte.ts';
+	import { recent } from '#lib/recent.ts';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -17,7 +17,7 @@
 				recent.record({
 					href: resolve('/projects/[id]', { id: p.id }),
 					label: p.name,
-					kind: 'project'
+					icon: 'folder'
 				})
 			);
 	});

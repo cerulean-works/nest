@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
-	import { recent } from '#lib/recent.svelte.ts';
+	import { recent } from '#lib/recent.ts';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -19,7 +19,7 @@
 				recent.record({
 					href: resolve('/admin/users/[id]', { id: u.id }),
 					label: u.display_name || u.email || 'Unnamed user',
-					kind: 'user'
+					icon: 'user'
 				})
 			);
 	});
