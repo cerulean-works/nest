@@ -6,6 +6,7 @@
 		hint,
 		KeyboardLayer,
 		Keymap,
+		NavigationProgress,
 		PaletteController,
 		placeAt,
 		setKeymap,
@@ -20,7 +21,7 @@
 	} from '@cerulean-works/ui';
 	import { afterNavigate, goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { page } from '$app/state';
+	import { navigating, page } from '$app/state';
 	import { read, RETURN_KEY, SHELL, SIGN_OUT, signOut, type Session } from '#lib/api.ts';
 	import Mark from '#lib/components/Mark.svelte';
 	import CommandMenu from '#lib/components/shell/CommandMenu.svelte';
@@ -271,5 +272,7 @@
 	<ShortcutSheet bind:open={sheet} />
 {/if}
 
+<!-- A slow page load shows a thin mark at the top; a quick one shows nothing. -->
+<NavigationProgress loading={!!navigating.to} />
 <HintLayer />
 <Toaster />
