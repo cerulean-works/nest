@@ -29,9 +29,11 @@
 
 	$effect(() => recent.use(shell.session.user_id));
 
-	// ---- Places: the palette's Go to rows, the G jumps and the ? sheet ----------------------
+	// ---- Places: the sidebar's rows, the palette's Go to rows, the G jumps and the ? sheet ----
 
-	const PLACES: Place[] = [
+	// The sidebar lists the first four; the others sit in its own lists or the account menu.
+	const invitations = $derived(shell.invitations || undefined);
+	const PLACES = $derived<Place[]>([
 		{ id: 'home', label: 'Home', href: resolve('/'), key: 'G H', icon: 'house' },
 		{
 			id: 'invitations',
@@ -39,7 +41,8 @@
 			href: resolve('/invitations'),
 			key: 'G I',
 			icon: 'inbox',
-			keywords: ['join', 'accept']
+			keywords: ['join', 'accept'],
+			count: invitations
 		},
 		{
 			id: 'connect',
@@ -63,16 +66,18 @@
 			href: resolve('/account/api-tokens'),
 			key: 'G T',
 			icon: 'key-round',
-			keywords: ['token', 'key', 'bearer', 'service', 'integration', 'account']
+			keywords: ['token', 'key', 'bearer', 'service', 'integration', 'account'],
+			nav: false
 		},
 		{
 			id: 'projects',
 			label: 'Your projects',
 			href: resolve('/projects'),
 			key: 'G P',
-			icon: 'folder'
+			icon: 'folder',
+			nav: false
 		}
-	];
+	]);
 	// Platform administrators only, as the server allows.
 	const ADMIN_PLACES: Place[] = [
 		{
@@ -80,7 +85,8 @@
 			label: 'New project',
 			href: resolve('/projects/new'),
 			icon: 'plus',
-			keywords: ['create', 'add', 'project', 'owner', 'admin']
+			keywords: ['create', 'add', 'project', 'owner', 'admin'],
+			nav: false
 		},
 		{
 			id: 'admin',
@@ -89,6 +95,7 @@
 			key: 'G A',
 			icon: 'layers',
 			group: 'Platform',
+			nav: false,
 			keywords: ['platform', 'admin', 'setup', 'ready']
 		},
 		{
@@ -98,6 +105,7 @@
 			key: 'G U',
 			icon: 'users',
 			group: 'Platform',
+			nav: false,
 			keywords: ['people', 'platform', 'admin', 'directory']
 		},
 		{
@@ -107,6 +115,7 @@
 			key: 'G E',
 			icon: 'mail',
 			group: 'Platform',
+			nav: false,
 			keywords: ['smtp', 'mail', 'test', 'platform', 'admin', 'delivery']
 		},
 		{
@@ -116,6 +125,7 @@
 			key: 'G L',
 			icon: 'sliders-horizontal',
 			group: 'Platform',
+			nav: false,
 			keywords: ['ceiling', 'quota', 'gpu', 'cpu', 'limit', 'platform', 'admin']
 		},
 		{
@@ -124,6 +134,7 @@
 			href: resolve('/admin/usage'),
 			icon: 'chart-line',
 			group: 'Platform',
+			nav: false,
 			keywords: ['gpu', 'hours', 'showback', 'accounting', 'export', 'csv', 'platform', 'admin']
 		},
 		{
@@ -133,6 +144,7 @@
 			key: 'G S',
 			icon: 'settings',
 			group: 'Platform',
+			nav: false,
 			keywords: ['config', 'configuration', 'drift', 'replica', 'install', 'platform', 'admin']
 		},
 		{
@@ -141,6 +153,7 @@
 			href: resolve('/admin/api-tokens'),
 			icon: 'key-round',
 			group: 'Platform',
+			nav: false,
 			keywords: ['token', 'key', 'revoke', 'service', 'platform', 'admin']
 		},
 		{
@@ -150,6 +163,7 @@
 			key: 'G X',
 			icon: 'git-fork',
 			group: 'Platform',
+			nav: false,
 			keywords: ['github', 'actions', 'approve', 'service principal', 'admin']
 		}
 	];

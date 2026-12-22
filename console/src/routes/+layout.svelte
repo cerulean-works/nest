@@ -7,36 +7,34 @@
 		KeyboardLayer,
 		Keymap,
 		PaletteController,
+		placeAt,
 		setKeymap,
 		setPalette,
-		Sheet,
+		setSidebar,
 		ShortcutSheet,
+		Sidebar,
+		SidebarState,
+		SidebarToggle,
 		toast,
-		Toaster,
-		type IconName
+		Toaster
 	} from '@cerulean-works/ui';
-	import { tick } from 'svelte';
 	import { afterNavigate, goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { read, RETURN_KEY, SHELL, SIGN_OUT, signOut, type Session } from '#lib/api.ts';
 	import Mark from '#lib/components/Mark.svelte';
 	import CommandMenu from '#lib/components/shell/CommandMenu.svelte';
-	import ResizeHandle from '#lib/components/ResizeHandle.svelte';
 	import SignIn from '#lib/components/SignIn.svelte';
-	import Sidebar from '#lib/components/shell/Sidebar.svelte';
-	import SidebarToggleIcon from '#lib/components/shell/SidebarToggleIcon.svelte';
+	import AccountMenu from '#lib/components/shell/AccountMenu.svelte';
+	import SidebarLists from '#lib/components/shell/SidebarLists.svelte';
 	import { dropShell, privilegedApi, refreshShell } from '#lib/shell.ts';
-	import { readCookie, readWidth, saveCookie, SIDEBAR_COOKIE, SIDEBAR_W } from '#lib/widths.ts';
 	import type { LayoutProps } from './$types';
 
 	let { data, children }: LayoutProps = $props();
 
-	// Wide windows show the sidebar beside the page, or a rail once it's hidden; narrow ones a
-	// top bar that opens it as a drawer (Flock's shell).
-	let collapsed = $state(readCookie(document.cookie, SIDEBAR_COOKIE) === 'collapsed');
-	let sidebarW = $state(readWidth(SIDEBAR_W, readCookie(document.cookie, SIDEBAR_W.cookie)));
-	let drawer = $state(false);
+	// The shared sidebar: beside the page in a wide window, hidden fully by `[`; a drawer in a
+	// narrow one. While it is hidden, each page header shows the button that brings it back.
+	const sidebar = setSidebar(new SidebarState({ key: 'nest.console.sidebar' }));
 	/** The `?` sheet of keyboard shortcuts. */
 	let sheet = $state(false);
 	/** Why the sign-in page shows, when it isn't a first visit. */
@@ -48,54 +46,26 @@
 	const keymap = setKeymap(new Keymap({ navigate: (href) => void goto(href) }));
 	const palette = setPalette(new PaletteController({ keymap }));
 
-	async function setCollapsed(value: boolean) {
-		collapsed = value;
-		saveCookie(SIDEBAR_COOKIE, value ? 'collapsed' : 'open');
-		// Focus left with the control that was removed: onto the one that undoes it.
-		await tick();
-		if (!document.activeElement || document.activeElement === document.body)
-			document
-				.querySelector<HTMLElement>(`[aria-label="${value ? 'Show sidebar' : 'Hide sidebar'}"]`)
-				?.focus();
-	}
-
-	$effect(() => {
-		if (!data.shell) return;
-		return keymap.register({
-			shortcuts: [
-				{
-					id: 'sidebar',
-					label: 'Hide or show the sidebar',
-					keys: '[',
-					run: () => void setCollapsed(!collapsed)
-				}
-			]
-		});
-	});
-
-	// The hidden sidebar's rail: its top-level places, as icons.
-	const RAIL = $derived<{ label: string; href: string; icon: IconName; here: boolean }[]>([
-		{ label: 'Home', href: resolve('/'), icon: 'house', here: page.route.id === '/' },
-		{
-			label: 'Invitations',
-			href: resolve('/invitations'),
-			icon: 'inbox',
-			here: page.route.id === '/invitations'
-		},
-		{
-			label: 'Connect',
-			href: resolve('/connect'),
-			icon: 'plug',
-			here: page.route.id === '/connect'
-		}
-	]);
+	// The page's place for the sidebar. ui's placeAt reads a root place as a prefix of every path
+	// (mailed to 032): on a page no other place covers, none is current, not Home.
+	// The route is in the address's hash, as the places' hrefs are (`#/invitations`).
+	const here = $derived(page.url.hash.split('?')[0] || resolve('/'));
+	const sidebarPath = $derived(
+		here === resolve('/') ||
+			placeAt(
+				keymap.places.filter((p) => p.nav !== false && p.href !== resolve('/')),
+				here
+			)
+			? here
+			: ''
+	);
 
 	// The page shows at once; the sidebar's Projects and counts are read again behind it, so it
 	// never shows access the server has since taken away. Read outside the navigation, so the
 	// next one never waits for it.
 	let first = true;
 	afterNavigate(() => {
-		drawer = false;
+		sidebar.chosen();
 		if (first) first = false;
 		else void refreshShell(fetch, privilegedApi(), invalidate);
 	});
@@ -129,7 +99,7 @@
 
 	async function leave() {
 		// The menu that asked closes first, so nothing it does on closing can cut the request.
-		drawer = false;
+		sidebar.chosen();
 		palette.open = false;
 		// A background read in flight now may answer for the session being ended: never shown.
 		dropShell();
@@ -255,110 +225,42 @@
 		>Skip to content</a
 	>
 	<div class="flex h-full">
-		{#if !collapsed}
-			<aside
-				class="relative hidden flex-none border-r border-divider bg-sidebar md:block"
-				style:width="{sidebarW}px"
-			>
-				<Sidebar
-					shell={data.shell}
-					oncollapse={() => setCollapsed(true)}
-					onsignout={leave}
-					onsearch={() => palette.show()}
-				/>
-				<ResizeHandle
-					value={sidebarW}
-					bounds={SIDEBAR_W}
-					label="Resize sidebar"
-					oncollapse={() => setCollapsed(true)}
-					onresize={(px) => (sidebarW = px)}
-					oncommit={(px) => saveCookie(SIDEBAR_W.cookie, px)}
-				/>
-			</aside>
-		{:else}
-			<aside
-				class="relative hidden w-12 flex-none flex-col items-center border-r border-divider bg-sidebar md:flex"
-				aria-label="Sidebar"
-			>
-				<!-- The edge opens it again, as a click on the open sidebar's edge closes it: the same
-				     7px target and hover line. The Show sidebar button is its keyboard way. -->
-				<Button
-					variant="ghost"
-					tabindex={-1}
-					aria-hidden="true"
-					class="group/edge absolute inset-y-0 -right-1 z-10 h-auto w-[7px] cursor-e-resize rounded-none border-0 p-0 hover:bg-transparent"
-					{@attach hint('Click to open  [')}
-					onclick={() => setCollapsed(false)}
-				>
-					<span class="absolute inset-y-0 left-[3px] w-px bg-transparent group-hover/edge:bg-border"
-					></span>
-				</Button>
-				<div class="flex h-11 flex-none items-center">
-					<Button
-						variant="ghost"
-						size="icon-sm"
-						class="text-muted-foreground hover:bg-sidebar-accent"
-						aria-label="Show sidebar"
-						{@attach hint('Show sidebar  [')}
-						onclick={() => setCollapsed(false)}
-					>
-						<SidebarToggleIcon open={false} />
-					</Button>
-				</div>
-				{#each RAIL as item (item.label)}
-					<Button
-						variant="ghost"
-						size="icon-sm"
-						icon={item.icon}
-						class={['mt-1 text-muted-foreground', item.here && 'bg-selection text-foreground']}
-						href={item.href}
-						aria-current={item.here ? 'page' : undefined}
-						aria-label={item.label}
-						{@attach hint(item.label)}
-					/>
-				{/each}
-			</aside>
-		{/if}
-		<div class="flex min-w-0 flex-1 flex-col bg-background">
-			<header
-				class="flex h-11 flex-none items-center gap-2 border-b border-divider bg-sidebar px-3 md:hidden"
-			>
-				<Button
-					variant="ghost"
-					size="icon-sm"
-					icon="menu"
-					class="text-muted-foreground"
-					aria-label="Show sidebar"
-					{@attach hint('Show sidebar')}
-					onclick={() => (drawer = true)}
-				/>
-				<a href={resolve('/')} class="flex items-center gap-2 rounded-md">
-					<Mark class="size-4" />
+		<Sidebar path={sidebarPath}>
+			{#snippet header()}
+				<!-- 44px, level with the page's header row. The mark sits in the rows' icon slot and the
+				     name on their labels' edge. -->
+				<a href={resolve('/')} class="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-1">
+					<Mark class="mx-1 size-4" />
 					<span class="text-large font-semibold">Nest</span>
 				</a>
-			</header>
-			<!-- The app's one landmark: each page's header and scrolling content sit inside it. -->
-			<main id="main" class="flex min-h-0 flex-1 flex-col focus-visible:outline-none" tabindex="-1">
-				{@render children()}
-			</main>
-		</div>
+				<Button
+					variant="ghost"
+					size="icon-bar"
+					icon="search"
+					aria-label="Search"
+					{@attach hint('Search  ⌘ K')}
+					onclick={() => {
+						sidebar.chosen();
+						palette.show();
+					}}
+				/>
+				<SidebarToggle />
+			{/snippet}
+			<SidebarLists shell={data.shell} />
+			{#snippet footer()}
+				<AccountMenu session={data.shell!.session} admin={data.shell!.admin} onsignout={leave} />
+			{/snippet}
+		</Sidebar>
+		<!-- The app's one landmark: each page's header and scrolling content sit inside it. -->
+		<main
+			id="main"
+			class="flex min-h-0 min-w-0 flex-1 flex-col bg-background focus-visible:outline-none"
+			tabindex="-1"
+		>
+			{@render children()}
+		</main>
 	</div>
 
-	<Sheet.Root bind:open={drawer}>
-		<Sheet.Content side="left" class="w-72 gap-0 p-0" showCloseButton={false}>
-			<Sheet.Title class="sr-only">Navigation</Sheet.Title>
-			<Sidebar
-				shell={data.shell}
-				drawer
-				oncollapse={() => (drawer = false)}
-				onsignout={leave}
-				onsearch={() => {
-					drawer = false;
-					palette.show();
-				}}
-			/>
-		</Sheet.Content>
-	</Sheet.Root>
 	<KeyboardLayer onpalette={() => palette.toggle()} onsheet={() => (sheet = true)} />
 	<CommandMenu shell={data.shell} onsignout={leave} />
 	<ShortcutSheet bind:open={sheet} />

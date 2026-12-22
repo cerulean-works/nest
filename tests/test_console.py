@@ -393,24 +393,23 @@ class ConsoleHTTPTests(_ConsoleBase):
         # What the browser keeps: no secret.
         self.assertEqual(
             set(re.findall(r"['\"`](nest-[a-z-]+)['\"`]", bundle)),
-            # Cookies: the appearance and the sidebar. Session storage: the page sign-in was
+            # Cookies: the appearance. Session storage: the page sign-in was
             # started from. The name of the lock that keeps tabs' refreshes apart, and of the
             # channel a sign-out is announced on to the other tabs (no payload but the event).
             {
                 "nest-theme",
-                "nest-sidebar",
-                "nest-sidebar-w",
                 "nest-console-return",
                 "nest-session-refresh",
                 "nest-console-sign-out",
             },
         )
         # In localStorage, two things per User: the ID of the Project last opened, which Connect
-        # offers first, and the command menu's Recent (addresses and names, never a token).
+        # offers first, and the command menu's Recent (addresses and names, never a token); and
+        # whether the sidebar shows, and its width.
         self.assertEqual(set(re.findall(r"localStorage\.(\w+)\(", bundle)), {"getItem", "setItem"})
         self.assertEqual(
             set(re.findall(r"['\"`](nest\.[a-z.]+)['\"`]", bundle)),
-            {"nest.console.project.", "nest.console.recent."},
+            {"nest.console.project.", "nest.console.recent.", "nest.console.sidebar"},
         )
         # Its tabs' session refreshes take turns through one lock: two tabs refreshing at once
         # would replay the rotated secret and end the session.
@@ -1170,7 +1169,7 @@ class ShellBrowserTests(_BrowserBase):
         self.page.keyboard.press("Enter")
         self.page.get_by_role("heading", name="Invitations", level=1).wait_for()
         # The sidebar's Search row opens it too; a Project opens by name.
-        self.nav.get_by_role("button", name=re.compile("^Search")).click()
+        self.page.get_by_role("button", name="Search", exact=True).click()
         menu.get_by_role("combobox").fill("beta")
         self.page.keyboard.press("Enter")
         self.page.get_by_role("heading", name="Members", level=1).wait_for()

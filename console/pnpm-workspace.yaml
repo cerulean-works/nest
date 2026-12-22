@@ -1,3 +1,3 @@
 allowBuilds:
   esbuild: true
-  '@cerulean-works/ui@https://codeload.github.com/cerulean-works/ui/tar.gz/472f2aefe342d52612b20a5b015e25214d8cc1d8': true
+  '@cerulean-works/ui@https://codeload.github.com/cerulean-works/ui/tar.gz/fd4097d71e0e0a452ebe14a9efe00934cdd8ab72': true

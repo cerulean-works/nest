@@ -113,11 +113,15 @@
 
 {#if usage}
 	<Page title="Usage" wide>
-		{#snippet actions()}
-			<RangePicker bind:range={view.range} />
-			<Button variant="quiet" size="bar" icon="download" href={exportHref} download
-				>Export CSV</Button
-			>
+		{#snippet toolbar()}
+			<!-- The range and the export, under the title: the title row keeps room for the trail at any width. -->
+			<div class="flex min-w-0 flex-1 items-center gap-1">
+				<RangePicker bind:range={view.range} />
+				<span class="flex-1"></span>
+				<Button variant="quiet" size="bar" icon="download" href={exportHref} download
+					>Export CSV</Button
+				>
+			</div>
 		{/snippet}
 		<div class="grid gap-6">
 			<div class="grid max-w-xs">

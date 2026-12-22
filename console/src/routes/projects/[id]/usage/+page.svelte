@@ -63,13 +63,17 @@
 	<Unavailable why={data.usage.ok ? 'missing' : data.usage.why} title="Usage" {breadcrumbs} />
 {:else}
 	<Page title="Usage" {breadcrumbs}>
-		{#snippet actions()}
-			<RangePicker bind:range={view.range} />
-			{#if usage.members}
-				<Button variant="quiet" size="bar" icon="download" href={exportHref} download
-					>Export CSV</Button
-				>
-			{/if}
+		{#snippet toolbar()}
+			<!-- The range and the export, under the title: the title row keeps room for the trail at any width. -->
+			<div class="flex min-w-0 flex-1 items-center gap-1">
+				<RangePicker bind:range={view.range} />
+				<span class="flex-1"></span>
+				{#if usage.members}
+					<Button variant="quiet" size="bar" icon="download" href={exportHref} download
+						>Export CSV</Button
+					>
+				{/if}
+			</div>
 		{/snippet}
 		<div class="grid gap-6">
 			<div class="grid max-w-lg grid-cols-2 gap-3">

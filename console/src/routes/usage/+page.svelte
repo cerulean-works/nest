@@ -59,8 +59,11 @@
 {/snippet}
 
 <Page title="Usage">
-	{#snippet actions()}
-		<RangePicker bind:range={view.range} />
+	{#snippet toolbar()}
+		<!-- The range and the export, under the title: the title row keeps room for the trail at any width. -->
+		<div class="flex min-w-0 flex-1 items-center gap-1">
+			<RangePicker bind:range={view.range} />
+		</div>
 	{/snippet}
 	<div class="grid gap-6">
 		<div class="grid max-w-xs">
