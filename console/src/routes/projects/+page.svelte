@@ -3,6 +3,7 @@
 	import { resolve } from '$app/paths';
 	import type { Project, Shell } from '#lib/api.ts';
 	import Page from '#lib/components/Page.svelte';
+	import ToolbarSearch from '#lib/components/ToolbarSearch.svelte';
 	import { eligibility, status } from '#lib/components/project/eligibility.ts';
 	import SignedOutGate from '#lib/components/project/SignedOutGate.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
@@ -49,21 +50,7 @@
 {/snippet}
 
 {#snippet filters()}
-	<div class="relative w-56" role="search">
-		<Icon
-			name="search"
-			size="sm"
-			class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
-		/>
-		<Input
-			type="search"
-			aria-label="Search projects"
-			autocomplete="off"
-			placeholder="Search"
-			class="h-7 pl-8"
-			bind:value={search}
-		/>
-	</div>
+	<ToolbarSearch label="Search projects" bind:value={search} />
 	<Select.Root type="single" bind:value={role} items={ROLES}>
 		<!-- "All roles" has no value, which the Select shows as its placeholder. -->
 		<Select.Trigger aria-label="Role" variant="quiet" size="bar" placeholder="All roles" />

@@ -27,7 +27,7 @@
 </svelte:head>
 
 <!-- `wide`: for a table page. The library's own `wide` caps the column at 1024 px, so a table stays
-     984 px on any desktop; `full` fills the pane, and the padding is the same as the capped one's. -->
+     984 px on any desktop; `full` fills the pane and leaves the vertical padding to the page. -->
 <Page
 	{title}
 	{breadcrumbs}
@@ -36,7 +36,7 @@
 	width={wide ? 'full' : rest.width}
 >
 	{#if wide}
-		<div class="px-5 pt-6 pb-16">{@render children()}</div>
+		<div class="pt-6 pb-16">{@render children()}</div>
 	{:else}
 		{@render children()}
 	{/if}

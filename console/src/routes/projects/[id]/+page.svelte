@@ -16,6 +16,7 @@
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
+	import ToolbarSearch from '#lib/components/ToolbarSearch.svelte';
 	import AddMemberDialog from '#lib/components/project/AddMemberDialog.svelte';
 	import { eligibility, status } from '#lib/components/project/eligibility.ts';
 	import { rememberProject } from '#lib/components/project/load.ts';
@@ -122,22 +123,7 @@
 {/snippet}
 
 {#snippet search()}
-	<div class="relative w-56" role="search">
-		<Icon
-			name="search"
-			size="sm"
-			class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
-		/>
-		<Input
-			type="search"
-			aria-label="Find a member"
-			autocomplete="off"
-			spellcheck="false"
-			placeholder="Search"
-			class="h-7 pl-8"
-			bind:value={query}
-		/>
-	</div>
+	<ToolbarSearch label="Find a member" bind:value={query} />
 {/snippet}
 
 {#if !read.ok}
