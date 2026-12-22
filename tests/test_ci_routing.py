@@ -529,9 +529,11 @@ docker() {
         fi
         setsid --wait bash "$WORK/container.sh" >/dev/null 2>&1
         ;;
-    # A hung Docker (STUB_KILL=hang, STUB_LS=hang, STUB_INSPECT=hang) never answers.
+    # A hung Docker (STUB_KILL=hang, STUB_LS=hang, STUB_INSPECT=hang) never answers;
+    # a failing one (STUB_KILL=fail) fails at once.
     kill)
         [ "${STUB_KILL:-}" != hang ] || exec sleep 600
+        [ "${STUB_KILL:-}" != fail ] || return 1
         pkill -KILL -s "$(cat "$WORK/session")"
         ;;
     # For the real find_worker (REAL_FIND=yes): Docker lists the container, and
@@ -684,7 +686,7 @@ class HostGateTest(unittest.TestCase):
                     "STUB_COMPARE": compare,
                     "STUB_INSPECT": inspect,
                     "STUB_LS": "hang" if hang == "ls" else "",
-                    "STUB_KILL": "hang" if hang == "kill" else "",
+                    "STUB_KILL": {"kill": "hang", "kill-fail": "fail"}.get(hang, ""),
                     # Never the host's: a fake hierarchy, which exists only if a test
                     # makes one.
                     "CGROUP_ROOT": str(tmp / "cgroup"),
@@ -901,6 +903,17 @@ class HostGateTest(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 20, out)
         self.assertNotEqual(status, 0, out)
         self.assertEqual(log.count("docker kill"), 2, log)
+        self.assertIn("ALERT: runner 2: neither Docker, its cgroup nor its init process", out)
+        self.assertTrue(self.last_unusable, out)
+        self.assertEqual(log.count("kill -CONT"), 0, log)
+
+    def test_a_failing_docker_kill_with_nothing_to_kill_raises_an_alert(self) -> None:
+        # docker kill fails at once, and there is no cgroup to write to and no init
+        # process of the container's to kill: that proves nothing gone, so root
+        # alerts, retires the runner and stops waiting, with a non-zero status.
+        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, FORK_RUNS, hang="kill-fail")
+        self.assertNotEqual(status, 0, out)
+        self.assertEqual(log.count("docker kill"), 1, log)
         self.assertIn("ALERT: runner 2: neither Docker, its cgroup nor its init process", out)
         self.assertTrue(self.last_unusable, out)
         self.assertEqual(log.count("kill -CONT"), 0, log)

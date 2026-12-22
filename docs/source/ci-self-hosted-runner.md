@@ -227,9 +227,9 @@ that times out kills the job. Two cases remain, both accepted:
   writes to the container's `cgroup.kill` (cgroup v2), found from the container ID
   `docker run` recorded, or else sends `SIGKILL` to the container's init process,
   recorded at its start. Either way it retires the runner. Only if all three fail
-  (dockerd hung, and both the cgroup and the init-process kill failed) can the
-  container go on running. Root then logs an `ALERT` in the unit's journal, exits
-  non-zero and keeps the runner retired.
+  (`docker kill` hung or failed, and neither a cgroup nor an init process was found
+  and killed) can the container go on running. Root then logs an `ALERT` in the
+  unit's journal, exits non-zero and keeps the runner retired.
 
 The check can't run before the runner starts: with JIT registration, GitHub gives a
 runner its job only after the runner connects, so nothing on the host knows the job
@@ -597,8 +597,8 @@ their own. If a runner keeps failing to start, read its journal:
 - *ALERT: … neither Docker, its cgroup nor its init process killed its container*:
   the container may still run. Stop it by hand, from the host
   (`/run/nest-ci-runner/N/cid` has its ID), before anything else below.
-- *marked unusable*: Docker didn't kill or remove the runner's container within
-  10 s, twice. Every Docker and `pgrep` call root makes for a job has that bound, and
+- *marked unusable*: Docker failed to kill the runner's container, or didn't kill
+  or remove it within 10 s, twice. Every Docker and `pgrep` call root makes for a job has that bound, and
   a check that times out kills the job. The runner's registration is deleted and it
   doesn't start again. Check `systemctl status docker sysbox`, make sure the
   container is gone (`docker ps -a`), then remove `/run/nest-ci-runner/N/unusable`

@@ -172,7 +172,7 @@ retire_runner() {
 # through its cgroup v2 (cgroup.kill), found from the container ID docker run wrote
 # to its cidfile, or else with SIGKILL to the container's init process recorded at
 # its start, if that process is still in the container's cgroup. Returns 0 when it
-# killed it, 1 when it could not, and 2 when nothing of the container is left.
+# killed it, 1 when it could not, and 2 when it found neither to kill it with.
 kill_outside_docker() {
     local n=$1 id='' pid='' cgroup found=''
     [ ! -f "$RUN_DIR/$n/cid" ] || id=$(cat "$RUN_DIR/$n/cid")
@@ -193,9 +193,9 @@ kill_outside_docker() {
 }
 
 # destroy_container N (root): kills runner N's container. A Docker that doesn't
-# answer in time is asked once more. If Docker hangs or fails while anything of the
-# container is left, root kills it outside Docker (kill_outside_docker) and retires
-# the runner; if that fails too, it raises an alert. Returns 1 when it retired it.
+# answer in time is asked once more. If Docker hangs or fails, root kills it outside
+# Docker (kill_outside_docker) and retires the runner; if that fails too, or finds
+# nothing to kill it with, it raises an alert. Returns 1 when it retired it.
 destroy_container() {
     local n=$1 status outside=0
     for _ in 1 2; do
@@ -206,8 +206,6 @@ destroy_container() {
     done
     [ "$status" != 0 ] || return 0
     kill_outside_docker "$n" || outside=$?
-    # Docker failed at once because the container is gone already.
-    [ "$status" = 124 ] || [ "$outside" != 2 ] || return 0
     if [ "$outside" = 0 ]; then
         retire_runner "$n" "Docker did not kill its container; root killed it outside Docker"
     else
