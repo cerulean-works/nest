@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, EmptyState, Properties, Property, StateMark } from '@cerulean-works/ui';
+	import { Button, EmptyState, Properties, Property, StateMark, ViewBar } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { ApiError, q } from '#lib/api.ts';
 	import { CAPABILITIES, EVENTS, MISSING, statusOf, type CIRequest } from '#lib/ci.ts';
@@ -122,26 +122,16 @@
 {#if list}
 	<Page title="CI access" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
 		{#snippet toolbar()}
-			<Button
-				size="bar"
-				variant={data.status === 'pending' ? 'quiet-on' : 'quiet'}
-				href={resolve('/admin/ci-access')}
-				aria-current={data.status === 'pending' ? 'page' : undefined}>Pending</Button
-			>
-			<Button
-				size="bar"
-				variant={data.status === 'all' ? 'quiet-on' : 'quiet'}
-				href={`${resolve('/admin/ci-access')}?status=all`}
-				aria-current={data.status === 'all' ? 'page' : undefined}>All</Button
-			>
+			<ViewBar
+				views={[
+					{ id: 'pending', label: 'Pending', href: resolve('/admin/ci-access') },
+					{ id: 'all', label: 'All', href: `${resolve('/admin/ci-access')}?status=all` }
+				]}
+				view={data.status}
+				count={`${list.requests.length} ${list.requests.length === 1 ? 'request' : 'requests'}`}
+			/>
 		{/snippet}
 
-		<p class="mb-4 max-w-2xl text-body text-muted-foreground">
-			Project Owners and Admins ask to let a GitHub Actions workflow run work in their project.
-			Approving creates its service principal, trust policy and grant in one step, exactly as
-			<code class="font-mono text-small">nest-db service-principal</code> would. Revoking ends it at its
-			next request.
-		</p>
 		{#if !list.enabled}
 			<Notice tone="warn" class="mb-4 max-w-2xl">
 				CI access isn’t enabled on this Nest: {list.missing.map((m) => MISSING[m]).join(' and ')}

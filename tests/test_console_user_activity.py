@@ -58,8 +58,9 @@ class ConsoleUserActivityTests(_AdminBrowserBase):
         self.assertNotIn("Never", bob.inner_text())
 
         # Latest sign-in first (the admin, who just signed in), never-signed-in last.
-        self.page.get_by_role("group", name="Sort users by").get_by_role(
-            "button", name="Last sign-in"
+        self.page.get_by_role("button", name="Display").click()
+        self.page.get_by_role("radiogroup", name="Sort users by").get_by_role(
+            "radio", name="Last sign-in"
         ).click()
         rows = table.get_by_role("row").filter(has=self.page.get_by_role("link"))
         # The admin joined last, so they come first only once the sort applies.

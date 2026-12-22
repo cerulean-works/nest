@@ -1,9 +1,9 @@
 <script lang="ts">
-	import { Button, EmptyState, FormError, StateMark } from '@cerulean-works/ui';
+	import { Button, EmptyState, FormError, Segmented, StateMark, ViewBar } from '@cerulean-works/ui';
+	import { untrack } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { get, q } from '#lib/api.ts';
 	import { nameOf, revoked } from '#lib/components/admin/admin.ts';
-	import SearchBox from '#lib/components/admin/SearchBox.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { day, describe, title } from '#lib/messages.ts';
@@ -25,7 +25,7 @@
 	let pending = $state(false);
 	let error = $state<string | null>(null);
 	/** `deleted` lists deleted users only, as history; they're hidden everywhere else. */
-	let view = $state<'current' | 'deleted'>('current');
+	const view = $derived(data.view);
 	/** `last_sign_in`: latest sign-in first, those who never signed in last (server-side). */
 	let sort = $state<'joined' | 'last_sign_in'>('joined');
 	const listing = $derived(shown ?? data.first);
@@ -62,11 +62,31 @@
 		}
 	}
 
-	function show(next: 'current' | 'deleted') {
-		if (view === next) return;
-		view = next;
-		void search(term);
-	}
+	// Another view is another listing: the one read with the page, or the search typed so far.
+	$effect(() => {
+		void data.first;
+		untrack(() => {
+			shown = null;
+			applied = '';
+			if (term) void search(term);
+		});
+	});
+
+	// The bar's search reads as typed, a moment after typing stops.
+	let query = $state('');
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	$effect(() => {
+		const text = query.trim();
+		clearTimeout(timer);
+		if (text === term) return;
+		timer = setTimeout(() => void search(text), 250);
+		return () => clearTimeout(timer);
+	});
+
+	const VIEWS = [
+		{ id: 'current', label: 'Current', href: resolve('/admin/users') },
+		{ id: 'deleted', label: 'Deleted', href: `${resolve('/admin/users')}?view=deleted` }
+	];
 
 	function order(next: 'joined' | 'last_sign_in') {
 		if (sort === next) return;
@@ -122,48 +142,34 @@
 {/snippet}
 
 <Page title="Users" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
+	{#snippet toolbar()}
+		<ViewBar
+			views={VIEWS}
+			{view}
+			count={listing && !listing.next_after
+				? `${listing.users.length} ${listing.users.length === 1 ? 'person' : 'people'}`
+				: undefined}
+			searchLabel="Find a person…"
+			bind:search={query}
+		>
+			{#snippet display()}
+				<div class="flex items-center justify-between gap-3">
+					<span class="text-body text-muted-foreground">Ordering</span>
+					<Segmented
+						size="sm"
+						label="Sort users by"
+						value={sort}
+						onchange={order}
+						options={[
+							{ value: 'joined', label: 'Joined' },
+							{ value: 'last_sign_in', label: 'Last sign-in' }
+						]}
+					/>
+				</div>
+			{/snippet}
+		</ViewBar>
+	{/snippet}
 	{#if listing}
-		<div class="mb-3 flex gap-1" role="group" aria-label="Which users">
-			<Button
-				size="sm"
-				variant={view === 'current' ? 'secondary' : 'ghost'}
-				aria-pressed={view === 'current'}
-				onclick={() => show('current')}>Current</Button
-			>
-			<Button
-				size="sm"
-				variant={view === 'deleted' ? 'secondary' : 'ghost'}
-				aria-pressed={view === 'deleted'}
-				onclick={() => show('deleted')}>Deleted</Button
-			>
-			<div class="ml-auto flex gap-1" role="group" aria-label="Sort users by">
-				<Button
-					size="sm"
-					variant={sort === 'joined' ? 'secondary' : 'ghost'}
-					aria-pressed={sort === 'joined'}
-					onclick={() => order('joined')}>Joined</Button
-				>
-				<Button
-					size="sm"
-					variant={sort === 'last_sign_in' ? 'secondary' : 'ghost'}
-					aria-pressed={sort === 'last_sign_in'}
-					onclick={() => order('last_sign_in')}>Last sign-in</Button
-				>
-			</div>
-		</div>
-		{#if view === 'deleted'}
-			<p class="mb-3 max-w-2xl text-body text-muted-foreground" data-testid="deleted-view">
-				Deleted users, kept as records. They can’t sign in and don’t appear anywhere else.
-			</p>
-		{/if}
-		<div class="mb-2">
-			<SearchBox
-				id="user-search"
-				label="Find a person"
-				placeholder="Name or email, e.g. ada@example.org"
-				onsearch={search}
-			/>
-		</div>
 		<Table
 			label={(view === 'deleted' ? 'Deleted users' : 'Users') +
 				(applied ? ` matching ${applied}` : '')}

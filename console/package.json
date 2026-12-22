@@ -16,7 +16,7 @@
 		"test": "npm run test:unit -- --run"
 	},
 	"devDependencies": {
-		"@cerulean-works/ui": "github:cerulean-works/ui#a638c00",
+		"@cerulean-works/ui": "github:cerulean-works/ui#472f2ae",
 		"@eslint/js": "^10.0.1",
 		"@sveltejs/adapter-static": "^4.0.1",
 		"@sveltejs/kit": "^3.0.0",
