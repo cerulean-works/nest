@@ -46,9 +46,9 @@ class UsageLimitsBrowserTests(_BrowserBase):
         self.assertEqual(
             pages.get_by_role("link", name="Limits").get_attribute("aria-current"), "page"
         )
-        self.page.get_by_text("Slurm’s own QoS and account limits still apply").wait_for()
+        self.page.get_by_text("Nest refuses new work that would go over these limits.").wait_for()
         everywhere = self.table("Limits: All platforms")
-        self.assertIn("No Nest limit, Slurm decides", everywhere.inner_text())
+        self.assertIn("None", everywhere.inner_text())
 
         self.page.get_by_role("button", name="Set gpus in use on All Platforms").click()
         dialog = self.dialog()
@@ -83,7 +83,7 @@ class UsageLimitsBrowserTests(_BrowserBase):
         # Columns: limit, Project's limit, applies, Platform ceiling, in use, changed, actions.
         self.assertEqual(
             self.row("Limits: Nano", "GPUs per job")[1:4],
-            ["Not set", "2\nPlatform ceiling", "2"],
+            ["None", "2\nPlatform ceiling", "2"],
         )
         self.page.get_by_role("button", name="Set gpus per job on Nano").click()
         dialog = self.dialog()

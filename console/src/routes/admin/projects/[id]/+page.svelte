@@ -5,8 +5,9 @@
 		CopyButton,
 		EmptyState,
 		Icon,
+		DropdownMenu,
+		hint,
 		Section,
-		StateMark,
 		ConfirmDialog
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
@@ -58,6 +59,9 @@
 		(page.data.shell as Shell).projects.find((p) => p.id === project?.id) ?? null
 	);
 
+	/** A provider by its platform's name where one is granted, else its slug: one name per thing. */
+	const providerName = (slug: string) =>
+		access?.platforms.find((p) => p.slug === slug)?.display_name ?? slug;
 	const platformName = (id: string) => {
 		const p = access?.platforms.find((x) => x.id === id) ?? data.catalog?.find((x) => x.id === id);
 		return p ? p.display_name : id;
@@ -86,10 +90,11 @@
 	let unlinkOpen = $state(false);
 	let revokeApprovalOpen = $state(false);
 
-	const ACTION: Record<Requirement, { label: string; open: () => void }> = {
-		provider: { label: 'Approve', open: () => (approving = true) },
-		platform: { label: 'Grant a platform', open: () => (granting = true) },
-		account: { label: 'Link an account', open: () => (linking = true) }
+	/** Where each requirement is acted on: its section, the one place with its button. */
+	const SECTION: Record<Requirement, string> = {
+		provider: 'provider-h',
+		platform: 'platforms-h',
+		account: 'accounts-h'
 	};
 
 	const MEMBER_COLUMNS: Column<AdminMember>[] = [
@@ -102,8 +107,7 @@
 		{ id: 'provider', label: 'Provider', width: 160, cell: providerCell },
 		{ id: 'status', label: 'Record', width: 120, cell: recordCell },
 		{ id: 'effect', label: 'Effect here', from: 480, cell: effectCell },
-		{ id: 'updated', label: 'Updated', from: 672, align: 'end', format: (a) => day(a.updated_at) },
-		{ id: 'actions', label: '', align: 'end', minWidth: 80, cell: approvalActionsCell }
+		{ id: 'updated', label: 'Updated', from: 672, align: 'end', format: (a) => day(a.updated_at) }
 	];
 	const BUTTON_ROW = 'flex items-center gap-3 border-b border-divider py-2 last:border-b-0';
 	/** A row's own action: quiet until the row is hovered or focused; the dialog carries the red. */
@@ -129,14 +133,12 @@
 {/snippet}
 
 {#snippet providerCell(a: ProviderApproval)}
-	<span class="min-w-0 truncate font-mono" data-cell-hint>{a.provider}</span>
+	<span class="min-w-0 truncate" data-cell-hint>{providerName(a.provider)}</span>
 {/snippet}
 
 {#snippet recordCell(a: ProviderApproval)}
-	<StateMark
-		state={a.status === 'approved' ? 'finished' : a.status === 'revoked' ? 'failed' : 'idle'}
-		label={title(a.status)}
-	/>
+	<!-- A record, not a state that needs a look: words only. -->
+	<span class="min-w-0 truncate">{title(a.status)}</span>
 {/snippet}
 
 {#snippet effectCell(a: ProviderApproval)}
@@ -145,19 +147,15 @@
 	</span>
 {/snippet}
 
-{#snippet approvalActionsCell(a: ProviderApproval)}
-	{#if a.status === 'approved'}
-		<Button
-			size="xs"
-			variant="ghost"
-			class="text-destructive"
-			aria-label="Revoke the {a.provider} approval"
-			onclick={() => {
-				revokingApproval = a;
-				revokeApprovalOpen = true;
-			}}>Revoke</Button
-		>
-	{/if}
+{#snippet approvalMenu(a: ProviderApproval)}
+	<DropdownMenu.Item
+		icon="octagon-x"
+		variant="destructive"
+		onSelect={() => {
+			revokingApproval = a;
+			revokeApprovalOpen = true;
+		}}>Revoke approval…</DropdownMenu.Item
+	>
 {/snippet}
 
 {#if access && project && readiness}
@@ -222,18 +220,19 @@
 							{/if}
 							<div class="min-w-0 flex-1">
 								<p class="font-medium">
-									{REQUIREMENTS[k].label}
+									{#if ok}
+										{REQUIREMENTS[k].label}
+									{:else}
+										<a class="underline-offset-4 hover:underline" href="#{SECTION[k]}"
+											>{REQUIREMENTS[k].label}</a
+										>
+									{/if}
 									<span class="sr-only">{ok ? '(in place)' : '(missing)'}</span>
 								</p>
 								{#if !ok}
 									<p class="text-small text-muted-foreground">{REQUIREMENTS[k].gloss}</p>
 								{/if}
 							</div>
-							{#if !ok}
-								<Button size="sm" variant="primary" onclick={ACTION[k].open}
-									>{ACTION[k].label}</Button
-								>
-							{/if}
 						</li>
 					{/each}
 				</ul>
@@ -269,8 +268,7 @@
 				{#each access.platforms as p (p.id)}
 					<div class="group/row {BUTTON_ROW}">
 						<span class="min-w-0 flex-1"
-							><span class="font-medium">{p.display_name}</span>
-							<span class="text-muted-foreground">({p.slug})</span>
+							><span class="font-medium" {@attach hint(p.slug)}>{p.display_name}</span>
 							{#if p.gpu === 'none'}<span class="text-muted-foreground">· {CPU_ONLY_LABEL}</span
 								>{/if}</span
 						>
@@ -286,7 +284,7 @@
 						>
 					</div>
 				{:else}
-					<p class="text-body text-muted-foreground">No platform granted yet.</p>
+					<EmptyState title="No platform granted" compact />
 				{/each}
 			</Section>
 
@@ -315,7 +313,7 @@
 						>
 					</div>
 				{:else}
-					<p class="text-body text-muted-foreground">No Slurm account linked yet.</p>
+					<EmptyState title="No Slurm account linked" compact />
 				{/each}
 			</Section>
 
@@ -330,8 +328,11 @@
 					rows={access.provider_approvals}
 					key={(a) => a.provider}
 					label="Provider approvals"
+					rowLabel={(a) => a.provider}
+					menu={approvalMenu}
+					hasMenu={(a) => a.status === 'approved'}
 				>
-					{#snippet empty()}<EmptyState title="No approval recorded yet" compact />{/snippet}
+					{#snippet empty()}<EmptyState title="No approval recorded" compact />{/snippet}
 				</Table>
 			</Section>
 

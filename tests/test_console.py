@@ -735,11 +735,15 @@ class _BrowserBase(_ConsoleBase):
         dialog.get_by_role("button", name="Done").click()
         dialog.wait_for(state="detached")
 
-    def row_action(self, menu: str, item: str):
-        """Chooses `item` from a table row's menu, which shows on hover."""
+    def open_row_menu(self, menu: str):
+        """Opens a table row's menu, which shows on hover."""
         trigger = self.page.get_by_role("button", name=menu, exact=True)
         trigger.hover()
         trigger.click()
+
+    def row_action(self, menu: str, item: str):
+        """Chooses `item` from a table row's menu."""
+        self.open_row_menu(menu)
         self.page.get_by_role("menuitem", name=item, exact=True).click()
 
     def dismiss(self) -> str:
@@ -1777,7 +1781,7 @@ class _AdminBrowserBase(_EligibilityBrowserBase):
 
     def effect(self, provider: str) -> str:
         row = self.page.get_by_role("table", name="Provider approvals").get_by_role(
-            "row", name=re.compile(f"^{provider} ")
+            "row", name=re.compile(f"^{provider} ", re.IGNORECASE)
         )
         return row.get_by_role("cell").nth(2).inner_text()
 
@@ -1814,7 +1818,7 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         self.assertFalse(authority.permits(WHO, pid, Action.RUN_SUBMIT, "nano"))
 
         # Every change asks for its reason, prefilled and editable; an empty one is refused.
-        self.page.get_by_role("button", name="Grant a Platform").click()
+        self.section("Platforms").get_by_role("button", name="Grant", exact=True).click()
         dialog = self.dialog()
         self.assertEqual(self.picked(dialog.get_by_label("Platform")), "nano")
         self.assertEqual(
@@ -1829,7 +1833,7 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         self.section("Platforms").get_by_role("button", name="Revoke Nano").wait_for()
 
         # The account is chosen from those registered on the granted Platform.
-        self.page.get_by_role("button", name="Link an account").click()
+        self.section("Slurm accounts").get_by_role("button", name="Link", exact=True).click()
         dialog = self.dialog()
         account = dialog.get_by_label("Slurm account")
         self.assertEqual(self.picked(account), "lab-acct")
@@ -1866,8 +1870,9 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         listed.get_by_role("link", name="lab").click()
         self.page.get_by_role("heading", name="lab", level=1).wait_for()
 
+        self.open_row_menu("Actions for nano")
         self.act(
-            self.page.get_by_role("button", name="Revoke the nano approval"),
+            self.page.get_by_role("menuitem", name="Revoke approval…"),
             reason="offboard lab",
             submit="Revoke approval",
         )
@@ -1973,8 +1978,9 @@ class ConsoleAdminEnvironmentModeTests(_AdminBrowserBase):
         self.assertTrue(listed.permits(WHO, pid, Action.RUN_SUBMIT, "nano"))
 
         # A recorded revocation does take effect, even for a listed Project.
+        self.open_row_menu("Actions for nano")
         self.act(
-            self.page.get_by_role("button", name="Revoke the nano approval"),
+            self.page.get_by_role("menuitem", name="Revoke approval…"),
             reason="offboard",
             submit="Revoke approval",
         )
@@ -1999,7 +2005,7 @@ class ConsoleAdminRevocationTests(_AdminBrowserBase):
 
         # The role is revoked while the page is open: the next change is refused by
         # the server and the Console drops its Platform pages.
-        self.page.get_by_role("button", name="Grant a Platform").click()
+        self.section("Platforms").get_by_role("button", name="Grant", exact=True).click()
         dialog = self.dialog()
         self.page.wait_for_load_state("networkidle")
         self.identities.revoke_platform_role(me, **OPS)

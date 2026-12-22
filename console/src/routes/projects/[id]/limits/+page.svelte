@@ -61,17 +61,21 @@
 		{ id: 'limit', label: 'Limit', minWidth: 130, cell: limitCell },
 		{ id: 'value', label: 'Project’s limit', minWidth: 100, cell: cells.value },
 		{ id: 'applies', label: 'Applies', from: 480, minWidth: 210, cell: cells.applies },
-		{
-			id: 'ceiling',
-			label: 'Platform ceiling',
-			from: 672,
-			width: 110,
-			format: (r) => {
-				if (!scope.id) return '';
-				const c = ceilingOf(v.ceilings, scope.id, r.name);
-				return c ? formatLimit(r.name, c.value) : 'None';
-			}
-		},
+		// All platforms have no one ceiling: the column is a platform's only.
+		...(scope.id
+			? [
+					{
+						id: 'ceiling',
+						label: 'Platform ceiling',
+						from: 672,
+						width: 110,
+						format: (r: Row) => {
+							const c = ceilingOf(v.ceilings, scope.id!, r.name);
+							return c ? formatLimit(r.name, c.value) : 'None';
+						}
+					}
+				]
+			: []),
 		{ id: 'use', label: 'In use', align: 'end', from: 480, cell: cells.use },
 		{ id: 'changed', label: 'Last changed', from: 896, minWidth: 190, cell: cells.changed },
 		{ id: 'actions', label: '', align: 'end', minWidth: 110, cell: cells.actions }
@@ -150,6 +154,10 @@
 		);
 	}
 
+	/** The page's one line says what limits do; how they combine is its hint. */
+	const ABOUT =
+		'Each is the smallest of the project’s own value, the platform’s ceiling and this Nest’s own setting. Slurm’s QoS and account limits still apply. Lowering a limit never stops queued or running work.';
+
 	const editingLabel = $derived(
 		editing ? (LIMITS.find((l) => l.name === editing!.name)?.label ?? '') : ''
 	);
@@ -163,18 +171,9 @@
 	<Unavailable why={data.limits.ok ? 'missing' : data.limits.why} title="Limits" {breadcrumbs} />
 {:else}
 	<Page title="Limits" {breadcrumbs}>
-		<div class="grid max-w-2xl gap-2 text-body text-muted-foreground">
-			<p>
-				Nest refuses new work that would go over these limits. Each one is the smallest of the
-				Project’s own value, the platform’s ceiling (set by a platform administrator) and this
-				Nest’s own setting.
-			</p>
-			<p>
-				Slurm’s own QoS and account limits still apply on each platform, and a shared Slurm account
-				may run out before any limit here is reached. Lowering a limit never stops work that is
-				already queued or running: it only refuses new work.
-			</p>
-		</div>
+		<p class="max-w-2xl text-body text-muted-foreground">
+			<span {@attach hint(ABOUT)}>Nest refuses new work that would go over these limits.</span>
+		</p>
 
 		{#if view.admission_policy === 'slurm'}
 			<Notice class="mt-4 max-w-2xl">
@@ -204,7 +203,7 @@
 						{/if}
 					</span>
 				{:else}
-					<span class="text-muted-foreground">Not set</span>
+					<span class="text-muted-foreground">None</span>
 				{/if}
 			{/snippet}
 
@@ -218,8 +217,8 @@
 						>
 					</span>
 				{:else}
-					<span class="min-w-0 truncate text-muted-foreground" data-cell-hint
-						>No Nest limit, Slurm decides</span
+					<span class="text-muted-foreground" {@attach hint('No Nest limit: Slurm decides')}
+						>None</span
 					>
 				{/if}
 			{/snippet}

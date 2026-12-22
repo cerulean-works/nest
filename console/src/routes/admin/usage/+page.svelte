@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, Section, StatTile } from '@cerulean-works/ui';
+	import { Button, Section } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
@@ -124,14 +124,11 @@
 			</div>
 		{/snippet}
 		<div class="grid gap-6">
-			<div class="grid max-w-xs">
-				<StatTile
-					title="GPU-hours, every project"
-					value={hours(usage.total.gpu_hours)}
-					unit="GPU-hours"
-				/>
-			</div>
-			<UsageFacts uncounted={usage.total.uncounted} failed={view.failed} />
+			<UsageFacts
+				stat="{hours(usage.total.gpu_hours)} GPU-hours across every project"
+				uncounted={usage.total.uncounted}
+				failed={view.failed}
+			/>
 			<Breakdown rows={usage.total.breakdown} label="GPU-hours by platform and GPU type" />
 			<Section title="Projects" id="usage-projects">
 				<Table

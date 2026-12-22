@@ -142,6 +142,9 @@
 	}
 
 	const editingLabel = $derived(editing ? labelOfLimit(editing.name) : '');
+	/** The page's one line says what a ceiling is; how it combines is its hint. */
+	const ABOUT =
+		'Project owners and admins set their own limits up to it. Admission applies the smallest of the project’s value, the ceiling and this Nest’s own setting (NEST_LIMIT_*). Lowering a ceiling stops no running work.';
 </script>
 
 {#snippet limitCell(r: Row)}
@@ -150,22 +153,14 @@
 
 <Page title="Limits" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
 	{#if view}
-		<div class="grid max-w-2xl gap-2 text-body text-muted-foreground">
-			<p>
-				A ceiling is the most any project may use on a platform. Project Owners and Admins set their
-				own limits up to it; admission applies the smallest of the project’s value, the ceiling and
-				this Nest’s own setting (<code class="font-mono text-small">NEST_LIMIT_*</code>).
-			</p>
-			<p>
-				Lowering a ceiling keeps projects’ stored values and stops no running work: it only refuses
-				new work above it. Every change is recorded in the security audit log with your reason.
-			</p>
-		</div>
+		<p class="max-w-2xl text-body text-muted-foreground">
+			<span {@attach hint(ABOUT)}>A ceiling is the most any project may use on a platform.</span>
+		</p>
 		{#if view.admission_policy === 'slurm'}
 			<Notice class="mt-4 max-w-2xl">
-				This Nest leaves its own compute quotas to Slurm (<code class="font-mono text-small"
-					>NEST_ADMISSION_POLICY=slurm</code
-				>). Ceilings and projects’ own limits still apply.
+				<span {@attach hint('NEST_ADMISSION_POLICY=slurm')}
+					>This Nest leaves its own compute quotas to Slurm</span
+				>. Ceilings and projects’ own limits still apply.
 			</Notice>
 		{/if}
 
