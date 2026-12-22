@@ -38,8 +38,8 @@ export function pageActions(group: () => string, actions: () => PageAction[]): v
 	$effect(() =>
 		palette.source({
 			id: 'page',
-			// First with nothing typed: what can be done here, above where to go.
-			order: -1,
+			// First with nothing typed: what can be done here, above Recent (-1) and where to go.
+			order: -2,
 			items: () =>
 				actions().map((a) => ({
 					id: a.id,

@@ -88,29 +88,31 @@
 	let wasInvite = false;
 	let wasLink = false;
 	$effect(() => {
+		// Only this project's answer goes: another's, not yet shown, waits for its own page.
 		if (wasInvite && !inviteOpen) {
-			made = null;
-			outcome = null;
+			if (made?.id === data.id) made = null;
+			if (outcome?.id === data.id) outcome = null;
 			inviteError = null;
 		}
 		wasInvite = inviteOpen;
 	});
 	$effect(() => {
 		if (wasLink && !linkOpen) {
-			madeLink = null;
+			if (madeLink?.id === data.id) madeLink = null;
 			linkError = null;
 		}
 		wasLink = linkOpen;
 	});
-	let inviteWaiting = $state(false);
-	let linkWaiting = $state(false);
+	// The project each waiting answer was for: it opens only on that project's page.
+	let inviteWaiting = $state<string | null>(null);
+	let linkWaiting = $state<string | null>(null);
 	$effect(() => {
-		if (inviteWaiting && !linkOpen) {
-			inviteWaiting = false;
+		if (inviteWaiting === data.id && !linkOpen) {
+			inviteWaiting = null;
 			inviteOpen = true;
 		}
-		if (linkWaiting && !inviteOpen) {
-			linkWaiting = false;
+		if (linkWaiting === data.id && !inviteOpen) {
+			linkWaiting = null;
 			linkOpen = true;
 		}
 	});
@@ -153,7 +155,7 @@
 			);
 			// Links are shown once: an answer that lands after Cancel is shown rather than lost (on
 			// the same project; another's page never shows it).
-			if (forId === data.id && !inviteOpen) inviteWaiting = true;
+			if (forId === data.id && !inviteOpen) inviteWaiting = forId;
 			const [only] = r.results;
 			if (r.results.length === 1 && only.status === 'created' && only.link) {
 				// One address: its link, shown once, as a single invitation always was.
@@ -221,7 +223,7 @@
 					}),
 				'Invite link created.'
 			);
-			if (forId === data.id && !linkOpen) linkWaiting = true;
+			if (forId === data.id && !linkOpen) linkWaiting = forId;
 			madeLink = { id: forId, label: 'Invite link', link: r.link };
 		} catch (failure) {
 			linkError = (failure as Error).message;

@@ -155,7 +155,7 @@
 		<ViewBar
 			views={VIEWS}
 			{view}
-			count={listing && !listing.next_after
+			count={listing && !listing.next_after && !pending && !error
 				? `${listing.users.length} ${listing.users.length === 1 ? 'person' : 'people'}`
 				: undefined}
 			searchLabel="Search people…"
@@ -193,11 +193,13 @@
 				<EmptyState
 					title={pending
 						? 'Reading…'
-						: applied
-							? `Nobody matches “${applied}”`
-							: view === 'deleted'
-								? 'No user has been deleted'
-								: 'Nobody has signed in yet'}
+						: error
+							? 'Not read'
+							: applied
+								? `Nobody matches “${applied}”`
+								: view === 'deleted'
+									? 'No user has been deleted'
+									: 'Nobody has signed in yet'}
 					compact
 				/>
 			{/snippet}
