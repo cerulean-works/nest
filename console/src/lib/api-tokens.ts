@@ -68,7 +68,7 @@ export function stateOf(t: ApiToken): { tone: StateTone; text: string; detail: s
 }
 
 /**
- * What a token may read, in a few words: its Projects, then any scope beyond GPU usage,
+ * What a token may read, in a few words: its projects, then any scope beyond GPU usage,
  * which every token has.
  */
 export function reach(t: ApiToken, names?: (id: string) => string | undefined): string {
@@ -78,7 +78,7 @@ export function reach(t: ApiToken, names?: (id: string) => string | undefined): 
 		? 'All projects'
 		: n === 1 && names
 			? (names(t.project_ids[0]) ?? 'A project you left')
-			: `${n} Project${n === 1 ? '' : 's'}`;
+			: `${n} project${n === 1 ? '' : 's'}`;
 	return [projects, ...extra].join(' · ');
 }
 

@@ -83,9 +83,9 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         text = dialog.inner_text()
         self.assertIn("Delete Bob Builder?", text)
         self.assertIn("1 session to revoke", text)
-        self.assertIn("1 Project", text)
+        self.assertIn("1 project", text)
         self.assertIn("none is in flight now, and none would be cancelled", text)
-        self.assertIn("No Project is deleted or given a new Owner.", text)
+        self.assertIn("No project is deleted or given a new Owner.", text)
         self.assertIn("live invite links, are revoked (1 invitation)", text)
         self.dismiss()
         self.assertEqual(self.status(self.bob), "active")
@@ -113,7 +113,7 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         self.assertEqual(self.status(self.bob), "deleted")
         self.assertEqual(self.live_sessions(self.bob), 0)
         # History is kept and shown: their Project, and the deletion in the audit log.
-        self.page.get_by_role("table", name="Their Projects").get_by_text("lab").wait_for()
+        self.page.get_by_role("table", name="Their projects").get_by_text("lab").wait_for()
         self.page.get_by_role("table", name="Recent activity").get_by_text(
             "User deleted"
         ).wait_for()
@@ -163,9 +163,9 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         blockers = dialog.get_by_test_id("delete-blockers").inner_text()
         self.assertIn("Only its current Owner can transfer it", blockers)
         self.assertIn("Owned: lab", blockers)
-        self.assertIn("only active Owner or Admin of a Project", blockers)
+        self.assertIn("only active Owner or Admin of a project", blockers)
         self.assertIn("Only Admin of: annex", blockers)
-        self.assertIn("only active admin of an Organization", blockers)
+        self.assertIn("only active admin of an organization", blockers)
         self.assertIn("Only org admin of: Physics", blockers)
         self.assertIn("Transfer these roles first, then delete.", blockers)
         self.assertEqual(dialog.get_by_label("Type owner@example.org to confirm").count(), 0)

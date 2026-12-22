@@ -133,7 +133,7 @@
 						size="sm"
 						bind:value={reach}
 						options={[
-							{ value: 'some', label: 'Chosen Projects' },
+							{ value: 'some', label: 'Chosen projects' },
 							{ value: 'all', label: admin && platform ? 'Every project' : 'All your projects' }
 						]}
 					/>
@@ -155,7 +155,7 @@
 						</div>
 					{:else}
 						<p class="text-small text-muted-foreground">
-							Including Projects you join later, while you’re in them.
+							Including projects you join later, while you’re in them.
 						</p>
 					{/if}
 				</fieldset>

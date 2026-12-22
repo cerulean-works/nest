@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { CopyBlock, EmptyState, Label, Section, Select } from '@cerulean-works/ui';
+	import { Chip, CopyBlock, EmptyState, Label, Section, Select } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import type { Shell } from '#lib/api.ts';
 	import Notice from '#lib/components/Notice.svelte';
@@ -156,9 +156,7 @@
 									/>
 									<span class="text-body">
 										<span class="font-medium">{p.label}</span>
-										{#if p.status === 'pilot'}<span class="ml-1 text-small text-state-preempting"
-												>Pilot</span
-											>{/if}
+										{#if p.status === 'pilot'}<Chip label="Pilot" class="ml-1" />{/if}
 										<span class="block text-muted-foreground">{p.summary}</span>
 									</span>
 								</label>
@@ -167,8 +165,7 @@
 					{:else if profiles.length === 1}
 						<p class="text-body text-muted-foreground">
 							<span class="font-medium text-foreground">{profiles[0].label}:</span>
-							{#if profiles[0].status === 'pilot'}<span class="text-state-preempting">Pilot.</span
-								>{/if}
+							{#if profiles[0].status === 'pilot'}<Chip label="Pilot" />{/if}
 							{profiles[0].summary}
 						</p>
 					{:else}

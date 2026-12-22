@@ -117,7 +117,7 @@
 
 {#snippet rolesCell(u: DirectoryUser)}
 	{#if u.platform_roles.includes('platform_admin')}
-		<StateMark state={u.status === 'active' ? 'running' : 'idle'} label="Platform admin" />
+		<span class={u.status === 'active' ? undefined : 'text-muted-foreground'}>Platform admin</span>
 	{/if}
 {/snippet}
 

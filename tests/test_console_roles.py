@@ -65,7 +65,7 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
         self.assertIn("Make platform administrator?", text)
         self.assertIn("What it doesn’t change", text)
         self.assertIn("Compute access", text)
-        self.assertIn("Their Projects and their role in each", text)
+        self.assertIn("Their projects and their role in each", text)
         self.assertEqual(self.roles(self.bob), [])
 
         # A reason is required: the dialog stays open and nothing is posted.

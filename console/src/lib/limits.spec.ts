@@ -108,14 +108,14 @@ describe('parseLimit', () => {
 			error: 'Enter at most 1,000,000.'
 		});
 		expect(parseLimit('gpu_per_project', '5', 1_000_000, 4)).toEqual({
-			error: 'This Platform’s ceiling is 4. A platform administrator sets it.'
+			error: 'This platform’s ceiling is 4. A platform administrator sets it.'
 		});
 	});
 
 	it('reads wall time in minutes and stores seconds', () => {
 		expect(parseLimit('walltime_seconds', '90', 100_000_000, null)).toEqual({ value: 5400 });
 		expect(parseLimit('walltime_seconds', '61', 100_000_000, 3600)).toEqual({
-			error: 'This Platform’s ceiling is 1 h. A platform administrator sets it.'
+			error: 'This platform’s ceiling is 1 h. A platform administrator sets it.'
 		});
 		expect(typedOf('walltime_seconds', 5400)).toBe('90');
 		expect(typedOf('gpu_per_project', null)).toBe('');

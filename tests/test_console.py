@@ -1720,7 +1720,7 @@ class _AdminBrowserBase(_EligibilityBrowserBase):
         self.page.get_by_role("option", name=re.compile("future owner")).click()
         self.page.get_by_role("button", name="Choose someone else").wait_for()
         reason = self.page.get_by_label("Reason", exact=True)
-        self.assertEqual(reason.input_value(), "New Project for future owner")
+        self.assertEqual(reason.input_value(), "New project for future owner")
         reason.fill(f"onboard {name}")
         self.page.get_by_role("button", name="Create project").click()
         self.page.get_by_role("heading", name=name, level=1).wait_for()

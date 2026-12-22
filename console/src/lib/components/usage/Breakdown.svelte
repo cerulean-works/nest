@@ -21,7 +21,7 @@
 
 <!-- Only when there is more than one platform or GPU type: one row would repeat the total. -->
 {#if rows.length > 1}
-	<Section title="By Platform and GPU type" id="usage-breakdown">
+	<Section title="By platform and GPU type" id="usage-breakdown">
 		<Table
 			{label}
 			columns={COLUMNS}

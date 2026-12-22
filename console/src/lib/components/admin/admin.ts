@@ -129,7 +129,7 @@ const EVENTS: Record<string, string> = {
 	'project.delete': 'Project deleted',
 	'project.update': 'Project renamed',
 	'project.transfer': 'Ownership transferred',
-	'project.platform.default.set': 'Default Platform set',
+	'project.platform.default.set': 'Default platform set',
 	'project.limits.updated': 'Usage limit set',
 	'project.limits.cleared': 'Usage limit cleared',
 	'platform.limit_ceiling.updated': 'Platform ceiling set',

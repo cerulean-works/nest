@@ -45,7 +45,7 @@
 		{#if grant}
 			<p>
 				A platform administrator manages Nest itself: the user directory, creating projects for
-				others, Platform grants, Slurm account links, Provider approvals, the audit log and other
+				others, platform grants, Slurm account links, Provider approvals, the audit log and other
 				administrators’ roles.
 			</p>
 		{:else}
@@ -56,7 +56,7 @@
 		{/if}
 		<p class="font-medium">What it doesn’t change</p>
 		<ul class="list-disc space-y-0.5 pl-5 text-muted-foreground">
-			<li>Their Projects and their role in each (Owner, Admin, Member or Viewer).</li>
+			<li>Their projects and their role in each (Owner, Admin, Member or Viewer).</li>
 			<li>
 				Compute access: no HPC platform, Slurm account, Provider approval or HPC identity is granted
 				or taken away.

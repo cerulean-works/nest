@@ -35,7 +35,7 @@
 	const label = $derived(project ? labelOf(project, shell.projects) : 'Project');
 	const breadcrumbs = $derived([{ label, href: resolve('/projects/[id]', { id: data.id }) }]);
 
-	/** "All Platforms", then each Platform the Project may use (or has limits on). */
+	/** "All platforms", then each platform the Project may use (or has limits on). */
 	const scopes = $derived(
 		view
 			? [
@@ -221,7 +221,7 @@
 					</span>
 				{:else}
 					<span class="min-w-0 truncate text-muted-foreground" data-cell-hint
-						>No Nest limit — Slurm decides</span
+						>No Nest limit, Slurm decides</span
 					>
 				{/if}
 			{/snippet}

@@ -1,5 +1,13 @@
 <script lang="ts">
-	import { Button, CopyButton, EmptyState, Icon, Section, StateMark } from '@cerulean-works/ui';
+	import {
+		Button,
+		Chip,
+		CopyButton,
+		EmptyState,
+		Icon,
+		Section,
+		StateMark
+	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import type { Shell } from '#lib/api.ts';
@@ -291,7 +299,7 @@
 							<span class="font-mono font-medium">{l.account.account_name}</span>
 							<span class="text-muted-foreground">on {platformName(l.platform_id)}</span>
 							{#if l.is_default}
-								<StateMark state="running" label="Default" class="ml-1 align-middle" />
+								<Chip label="Default" class="ml-1 align-middle" />
 							{/if}
 						</span>
 						<Button

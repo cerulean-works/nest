@@ -29,7 +29,7 @@
 	bind:open
 	title="Grant a platform"
 	description="Lets {projectName}’s members run work on this HPC system. They still need a Slurm account on it to be charged to."
-	submit="Grant Platform"
+	submit="Grant platform"
 	ready={!!platform.trim()}
 	reason="Grant {chosen?.display_name ?? (platform.trim() || 'a platform')} to {projectName}"
 	run={(reason) =>

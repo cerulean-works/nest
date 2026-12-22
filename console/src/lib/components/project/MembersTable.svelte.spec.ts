@@ -25,17 +25,12 @@ describe('MembersTable', () => {
 			{ ...ada, email: 'ada@example.org' },
 			{ ...bob, email: 'robert@lab.example' }
 		];
-		const view = render(MembersTable, { members, me: 'u1' });
+		const view = render(MembersTable, { members, me: 'u1', query: 'LAB.example' });
 		await expect.poll(() => headers(view.container)).toContain('Email');
-		const search = view.container.querySelector<HTMLInputElement>('#member-search')!;
-
-		search.value = 'LAB.example';
-		search.dispatchEvent(new Event('input', { bubbles: true }));
 		await expect.poll(() => view.container.textContent).toContain('Bob Stone');
 		expect(view.container.textContent).not.toContain('Ada Lovelace');
 
-		search.value = 'lovelace';
-		search.dispatchEvent(new Event('input', { bubbles: true }));
+		await view.rerender({ members, me: 'u1', query: 'lovelace' });
 		await expect.poll(() => view.container.textContent).toContain('Ada Lovelace');
 		expect(view.container.textContent).not.toContain('Bob Stone');
 	});

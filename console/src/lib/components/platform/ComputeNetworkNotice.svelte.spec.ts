@@ -7,7 +7,7 @@ describe('ComputeNetworkNotice', () => {
 		const view = render(ComputeNetworkNotice, { computeNetwork: 'none' });
 		await expect
 			.element(view.getByTestId('compute-network-notice'))
-			.toHaveTextContent('Compute nodes on this Platform have no internet access.');
+			.toHaveTextContent('Compute nodes on this platform have no internet access.');
 		expect(view.container.querySelector('a')).toBeNull();
 		expect(view.container.textContent).toContain('HF_HUB_OFFLINE=1');
 	});

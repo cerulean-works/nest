@@ -29,7 +29,7 @@
 	let pending = $state(false);
 	let error = $state<string | null>(null);
 
-	const suggested = $derived(owner ? `New Project for ${nameOf(owner)}` : 'New Project');
+	const suggested = $derived(owner ? `New project for ${nameOf(owner)}` : 'New project');
 	$effect(() => {
 		if (!edited) reason = suggested;
 	});

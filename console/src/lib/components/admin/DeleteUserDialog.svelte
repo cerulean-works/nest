@@ -119,10 +119,10 @@
 				</li>
 				<li>They can’t sign in, refresh a session, or start new work.</li>
 				<li>
-					Their Projects, Organizations and any platform role stop granting anything ({plural(
+					Their projects, organizations and any platform role stop granting anything ({plural(
 						impact.project_memberships,
-						'Project'
-					)}, {plural(impact.organization_memberships, 'Organization')}).
+						'project'
+					)}, {plural(impact.organization_memberships, 'organization')}).
 				</li>
 				<li>
 					Invitations they sent that are still pending, and their live invite links, are revoked ({plural(
@@ -143,7 +143,7 @@
 					{/if}
 				</li>
 				<li>
-					Their Projects, memberships, past invitations, HPC bindings ({impact.hpc_bindings}),
+					Their projects, memberships, past invitations, HPC bindings ({impact.hpc_bindings}),
 					accounting and the audit log, for history.
 				</li>
 				<li>No project is deleted or given a new Owner.</li>

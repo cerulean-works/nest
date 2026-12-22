@@ -143,7 +143,7 @@
 				<p class="font-medium">Deleted user</p>
 				<p class="text-muted-foreground">
 					Deleted {day(user.deleted_at)}. They can’t sign in or start work, and they’re hidden from
-					the directory. Their Projects, past work and audit history below are kept as records.
+					the directory. Their projects, past work and audit history below are kept as records.
 				</p>
 			</div>
 		{/if}
@@ -164,9 +164,11 @@
 				<!-- Property has no hook for a test ID, so the value carries it. -->
 				<span data-testid="service-role">
 					{#if isAdmin && active}
-						<StateMark state="running" label="Platform administrator" />
+						Platform administrator
 					{:else if isAdmin}
-						<StateMark state="idle" label="Platform administrator (inactive while disabled)" />
+						<span class="text-muted-foreground"
+							>Platform administrator, inactive while disabled</span
+						>
 					{:else}
 						None (a regular user)
 					{/if}
@@ -212,7 +214,7 @@
 				{:else if !active && !isAdmin}
 					Disabled users can’t be made platform administrators.
 				{:else if isAdmin}
-					{nameOf(user)} is a platform administrator. Their Projects and compute access are listed separately
+					{nameOf(user)} is a platform administrator. Their projects and compute access are listed separately
 					below.
 				{:else}
 					{nameOf(user)} is a regular user.
@@ -275,7 +277,7 @@
 		<Section id="projects-h" title="Projects">
 			{#if data.memberships}
 				<Table
-					label="Their Projects"
+					label="Their projects"
 					{columns}
 					rows={data.memberships}
 					key={(m) => m.project.id}
@@ -287,7 +289,7 @@
 					{/snippet}
 				</Table>
 			{:else}
-				<p class="text-body text-muted-foreground">Their Projects couldn’t be read.</p>
+				<p class="text-body text-muted-foreground">Their projects couldn’t be read.</p>
 			{/if}
 		</Section>
 		<Section id="api-tokens-h" title="API tokens">

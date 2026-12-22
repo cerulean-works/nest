@@ -1,4 +1,4 @@
-"""The Console's *Usage limits* pages (F02c), in Chromium.
+"""The Console's *Limits* pages (F02c), in Chromium.
 
 A Project's Owners and Admins set, change and clear its limits, a stale page's
 change is refused and read again rather than lost, a Platform's ceiling bounds
@@ -41,14 +41,14 @@ class UsageLimitsBrowserTests(_BrowserBase):
         pid, users = self.team()
         self.service.add_member(browser(users["owner"]), pid, me, "admin")
         self.platforms.grant_project("nano", pid, **OPS)
-        self.go(f"/projects/{pid}/limits", "Usage limits")
+        self.go(f"/projects/{pid}/limits", "Limits")
         pages = self.nav.get_by_role("group", name="Project pages")
         self.assertEqual(
-            pages.get_by_role("link", name="Usage limits").get_attribute("aria-current"), "page"
+            pages.get_by_role("link", name="Limits").get_attribute("aria-current"), "page"
         )
         self.page.get_by_text("Slurm’s own QoS and account limits still apply").wait_for()
-        everywhere = self.table("Usage limits: All Platforms")
-        self.assertIn("No Nest limit — Slurm decides", everywhere.inner_text())
+        everywhere = self.table("Limits: All platforms")
+        self.assertIn("No Nest limit, Slurm decides", everywhere.inner_text())
 
         self.page.get_by_role("button", name="Set gpus in use on All Platforms").click()
         dialog = self.dialog()
@@ -79,10 +79,10 @@ class UsageLimitsBrowserTests(_BrowserBase):
             browser(root), "nano", "gpu_per_request", 2, expected_version=0, reason="fair share"
         )
         self.page.reload()
-        self.table("Usage limits: Nano").wait_for()
+        self.table("Limits: Nano").wait_for()
         # Columns: limit, Project's limit, applies, Platform ceiling, in use, changed, actions.
         self.assertEqual(
-            self.row("Usage limits: Nano", "GPUs per job")[1:4],
+            self.row("Limits: Nano", "GPUs per job")[1:4],
             ["Not set", "2\nPlatform ceiling", "2"],
         )
         self.page.get_by_role("button", name="Set gpus per job on Nano").click()
@@ -96,8 +96,8 @@ class UsageLimitsBrowserTests(_BrowserBase):
         self.note("GPUs per job on Nano set to 1.")
         # Below the ceiling, the Project's value applies and the ceiling is still shown.
         self.assertEqual(
-            self.row("Usage limits: Nano", "GPUs per job")[1:4],
-            ["1", "1\nThis Project", "2"],
+            self.row("Limits: Nano", "GPUs per job")[1:4],
+            ["1", "1\nThis project", "2"],
         )
 
         self.page.get_by_role("button", name="Clear gpus in use on All Platforms").click()
@@ -122,9 +122,9 @@ class UsageLimitsBrowserTests(_BrowserBase):
         self.limits.set_project_limit(
             browser(users["owner"]), pid, None, "active_per_project", 3, expected_version=0
         )
-        self.go(f"/projects/{pid}/limits", "Usage limits")
+        self.go(f"/projects/{pid}/limits", "Limits")
         self.page.get_by_text("Only the Project’s Owner and Admins can change them.").wait_for()
-        self.assertIn("Jobs in flight", self.table("Usage limits: All Platforms").inner_text())
+        self.assertIn("Jobs in flight", self.table("Limits: All platforms").inner_text())
         for name in ("Set", "Change", "Clear"):
             self.assertEqual(self.page.get_by_role("button", name=name, exact=True).count(), 0)
         # The request the hidden button would send, made from the page itself.
@@ -162,8 +162,8 @@ class UsageLimitsBrowserTests(_BrowserBase):
             browser(root), pid, None, "active_per_project", 3, expected_version=1,
             reason="incident",
         )  # fmt: skip
-        self.go(f"/projects/{pid}/limits", "Usage limits")
-        table = "Usage limits: All Platforms"
+        self.go(f"/projects/{pid}/limits", "Limits")
+        table = "Limits: All platforms"
         self.table(table).wait_for()
         self.assertEqual(self.row(table, "Jobs in flight")[1], "3\nSet by a platform administrator")
         for name in ("Set", "Clear"):
@@ -201,8 +201,8 @@ class UsageLimitsBrowserTests(_BrowserBase):
         self.go("/admin/limits", "Administration not available")
         self.identities.grant_platform_role(me, **OPS)
         self.page.reload()
-        self.nav.get_by_role("link", name="Usage limits").click()
-        self.page.get_by_role("heading", name="Usage limits", level=1).wait_for()
+        self.nav.get_by_role("link", name="Limits", exact=True).last.click()
+        self.page.get_by_role("heading", name="Limits", level=1).wait_for()
         self.page.get_by_role("button", name="Set the ceiling of gpus per job on Nano").click()
         dialog = self.dialog()
         dialog.get_by_label("Ceiling", exact=True).fill("2")

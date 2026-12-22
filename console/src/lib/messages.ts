@@ -69,7 +69,7 @@ export const REASONS: Record<string, string> = {
 	last_project_admin:
 		'They are the only active Owner or Admin of a project. Make another member an Admin there, or re-enable its Owner, first.',
 	last_org_admin:
-		'They are the only active admin of an Organization. Add another org admin there first.'
+		'They are the only active admin of an organization. Add another org admin there first.'
 };
 
 /** What a Project still needs to run work on this Controller, for its members. */

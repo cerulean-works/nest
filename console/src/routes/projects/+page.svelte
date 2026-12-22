@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, EmptyState, Icon, Input, Select, StateMark } from '@cerulean-works/ui';
+	import { Button, EmptyState, Select, StateMark } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import type { Project, Shell } from '#lib/api.ts';
 	import Page from '#lib/components/Page.svelte';

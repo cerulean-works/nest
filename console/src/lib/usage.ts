@@ -119,7 +119,7 @@ export function hours(value: number): string {
 
 /** A breakdown row's name: `Platform · a100`. */
 export function breakdownLabel(row: BreakdownRow): string {
-	return `${row.platform?.name ?? 'Unknown Platform'} · ${row.gpu_type ?? 'type not reported'}`;
+	return `${row.platform?.name ?? 'Unknown platform'} · ${row.gpu_type ?? 'type not reported'}`;
 }
 
 /** What a figure leaves out, in one sentence, or null when nothing is. */
@@ -152,7 +152,7 @@ export function sumUncounted(parts: Uncounted[]): Uncounted {
 export function elsewhereText(elsewhere: Figures): string | null {
 	const left = uncountedText(elsewhere.uncounted);
 	if (!elsewhere.gpu_seconds && !left) return null;
-	const used = `And ${hours(elsewhere.gpu_hours)} GPU-hours in Projects you no longer belong to.`;
+	const used = `And ${hours(elsewhere.gpu_hours)} GPU-hours in projects you no longer belong to.`;
 	return left ? `${used} There: ${left}` : used;
 }
 

@@ -31,12 +31,12 @@ describe('API tokens', () => {
 	it('says what a token reads', () => {
 		const names = (id: string) => ({ p1: 'Vision' })[id];
 		expect(reach(token(), names)).toBe('Vision');
-		expect(reach(token())).toBe('1 Project');
-		expect(reach(token({ project_ids: ['p1', 'p2'] }), names)).toBe('2 Projects');
-		expect(reach(token({ project_ids: ['gone'] }), names)).toBe('A Project you left');
+		expect(reach(token())).toBe('1 project');
+		expect(reach(token({ project_ids: ['p1', 'p2'] }), names)).toBe('2 projects');
+		expect(reach(token({ project_ids: ['gone'] }), names)).toBe('A project you left');
 		expect(
 			reach(token({ all_projects: true, scopes: ['usage.read', 'users.read_identity'] }), names)
-		).toBe('All Projects · Names and emails');
+		).toBe('All projects · Names and emails');
 	});
 
 	it('lists active tokens first, newest first', () => {

@@ -4,8 +4,6 @@
 		ConfirmDialog,
 		DropdownMenu,
 		hint,
-		Icon,
-		Input,
 		Label,
 		Select,
 		toast

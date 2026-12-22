@@ -76,10 +76,10 @@ describe('left-out work', () => {
 	it('mentions Projects one left when they hold hours or unsettled work only', () => {
 		expect(elsewhereText(figures(0, 0))).toBeNull();
 		expect(elsewhereText(figures(2, 0))).toBe(
-			'And 2 GPU-hours in Projects you no longer belong to.'
+			'And 2 GPU-hours in projects you no longer belong to.'
 		);
 		expect(elsewhereText(figures(0, 1))).toBe(
-			'And 0 GPU-hours in Projects you no longer belong to. ' +
+			'And 0 GPU-hours in projects you no longer belong to. ' +
 				'There: 1 attempt isn’t counted: 1 waiting for Slurm accounting.'
 		);
 	});

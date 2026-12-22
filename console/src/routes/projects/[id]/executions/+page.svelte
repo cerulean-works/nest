@@ -21,7 +21,7 @@
 		type ExecutionList,
 		type ExecutionRow
 	} from '#lib/executions.ts';
-	import { describe, short, title, when } from '#lib/messages.ts';
+	import { describe, short, when } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
