@@ -435,14 +435,14 @@ class RangeTests(_UsageBase):
 class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
     def test_a_member_sees_no_per_member_breakdown(self):
         self.scenario()
-        page = self.go(f"/projects/{self.project}/usage", "GPU usage")
+        page = self.go(f"/projects/{self.project}/usage", "Usage")
         page.get_by_text("Nest-submitted jobs only", exact=False).first.wait_for()
         self.assertTrue(page.get_by_text("14", exact=False).first.is_visible())
         self.assertEqual(page.get_by_role("table", name="GPU-hours by member").count(), 0)
         self.assertEqual(page.get_by_role("link", name="Export CSV").count(), 0)
         self.assertNotIn("owner@example.org", page.content())
         owner = self.open_as(self.owner)
-        self.go(f"/projects/{self.project}/usage", "GPU usage", owner)
+        self.go(f"/projects/{self.project}/usage", "Usage", owner)
         table = owner.get_by_role("table", name="GPU-hours by member")
         table.wait_for()
         self.assertIn("owner@example.org", table.inner_text())
@@ -454,7 +454,7 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         # Project's total flagged, with no name; the platform pair shows it too.
         self.ran(self.owner, "cpu=1,gres/gpu=1,mem=1G,node=1", 1, collect=False)
         self.collect()
-        page = self.go("/usage", "GPU usage")
+        page = self.go("/usage", "Usage")
         note = page.get_by_text("In these Projects’ totals: 1 attempt isn’t counted", exact=False)
         note.wait_for()
         table = page.get_by_role("table", name="GPU-hours by Project")
