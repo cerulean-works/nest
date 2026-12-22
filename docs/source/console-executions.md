@@ -216,7 +216,7 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   administrator with any role in the Project; the server checks the role again
   on every read.
 - While a run is live, the page reads its state and log again every 10 seconds.
-  To read them sooner, choose *Refresh run* in the command menu (⌘K). Logs aren’t streamed live.
+  To read them sooner, choose *Refresh run* in the command menu (⌘K). Logs aren't streamed live.
 - **Cancel run** works only on your own run. It has the effect of `job.cancel()`:
   before any `sbatch`, the run is cancelled at once. After that, Nest sends
   `scancel` for the recorded job, and the state changes when Slurm reports it.
