@@ -171,7 +171,7 @@ enough of them finish. A Controller older than this setting ignores
 
 The `NEST_LIMIT_*` variables are one deployment-wide setting. On top of them, a
 Project's Owners and Admins may set the Project's **own** limits in the Console
-(*Project → Usage limits*), and platform administrators set a **ceiling** per
+(*Project → Limits*), and platform administrators set a **ceiling** per
 Platform that no Project may go above. They are stored in the database
 (`project_usage_limits`, `platform_limit_ceilings`, migration
 `0025_project_usage_limits`), take effect at the next admission, and need no

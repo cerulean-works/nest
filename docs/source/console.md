@@ -23,26 +23,26 @@ use, but hiding a control changes nothing on the server.
 | Your projects | `/console#/projects` | Any signed-in User | Searchable list with a role filter, your role and whether each Project can run here; platform administrators also get *New project* |
 | New project | `/console#/projects/new` | `platform_admin` | A name and an Owner found by searching names and email addresses. The old address `#/admin/new` opens this page |
 | Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin also see each member's email address (and search by name or email, and sort by either), add members by email, change roles and remove, and see the date each member was last active; Members and Viewers see no email; non-Owners leave |
-| Project: executions | `/console#/projects/<id>/executions`, `…/executions/<execution ID>` | Every role (every run's metadata); its submitter, Owner and Admins read its output; the submitter cancels | The Project's runs on this Controller's Platform with filters and pages; one run's state, attempt timeline, environment digests, log and result status; cancel your own live run (see [See your Executions in the browser](console-executions)) |
+| Project: runs | `/console#/projects/<id>/executions`, `…/executions/<execution ID>` | Every role (every run's metadata); its submitter, Owner and Admins read its output; the submitter cancels | The Project's runs on this Controller's Platform with filters and pages; one run's state, attempt timeline, environment digests, log and result status; cancel your own live run (see [See your Executions in the browser](console-executions)) |
 | Project: invitations | `/console#/projects/<id>/invitations` | Owner, Admin | Email invitations (invite, resend, revoke) and Invite Links (create, revoke) |
 | Project: activity | `/console#/projects/<id>/activity` | Owner, Admin | Recent membership changes (Project audit) |
-| Project: usage limits | `/console#/projects/<id>/limits` | Every role reads; Owner, Admin change | The Project's own limits, on every Platform and per Platform, beside the limit that applies and where it comes from, and what the Project's live work holds now; set, change and clear (see [Usage limits](#usage-limits)) |
-| Project: GPU usage | `/console#/projects/<id>/usage` | Every role reads the Project's total and their own; Owner, Admin (and support access) also each member's, and export CSV | GPU-hours of Nest-submitted jobs from recorded Slurm accounting, by Platform and GPU type, with what isn't counted yet (see [See GPU usage](gpu-usage)) |
+| Project: limits | `/console#/projects/<id>/limits` | Every role reads; Owner, Admin change | The Project's own limits, on every Platform and per Platform, beside the limit that applies and where it comes from, and what the Project's live work holds now; set, change and clear (see [Usage limits](#usage-limits)) |
+| Project: usage | `/console#/projects/<id>/usage` | Every role reads the Project's total and their own; Owner, Admin (and support access) also each member's, and export CSV | GPU-hours of Nest-submitted jobs from recorded Slurm accounting, by Platform and GPU type, with what isn't counted yet (see [See GPU usage](gpu-usage)) |
 | Project: CI access | `/console#/projects/<id>/ci-access`, `…/ci-access/<request>` | Owner, Admin | Request CI access for a GitHub Actions workflow, withdraw or revoke it; once approved, the workflow file to copy, the runs that signed in and their Executions (see [Request CI access for a Project](ci-access)) |
-| GPU usage | `/console#/usage` | Any signed-in User | Your own GPU-hours, in total and per Project, beside each Project's total, for a range you pick (see [See GPU usage](gpu-usage)) |
+| Usage | `/console#/usage` | Any signed-in User | Your own GPU-hours, in total and per Project, beside each Project's total, for a range you pick (see [See GPU usage](gpu-usage)) |
 | API tokens | `/console#/account/api-tokens` | Any signed-in User | Your personal API tokens for the Usage API: make one (name, Projects, scopes, expiry; its value shown once), rotate, revoke, and when each was last used (see [Read GPU usage from a service](usage-api)) |
 | Invitations | `/console#/invitations` | Any signed-in User | Accept or decline; join with an invitation link or Invite Link |
 | Platform: All projects | `/console#/admin` | `platform_admin` | Every Project, searched on the server by name, with its Owner, member count and whether it is ready to run |
 | Platform: a Project's setup | `/console#/admin/projects/<id>` | `platform_admin` | The *Ready to run* checklist, members, Platform grants, Slurm account links, Provider approvals and recent changes |
 | Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email, with each person's service role and last sign-in, sortable by it; a user's details, sign-ins, last activity, active sessions, API tokens, Projects and recent activity, and making another active user a platform administrator or removing the role, with its history (see [Last sign-in and last active](#last-sign-in-and-last-active)) |
 | Platform: Email | `/console#/admin/email` | `platform_admin` | Whether email delivery is on and its non-secret settings; send a test email to one address and watch its delivery state ([Send a test email from the Console](email#send-a-test-email-from-the-console)) |
-| Platform: Usage limits | `/console#/admin/limits` | `platform_admin` | Each Platform's ceilings, set, changed and cleared with a reason, beside this Nest's own limits; the Projects that set limits of their own |
+| Platform: Limits | `/console#/admin/limits` | `platform_admin` | Each Platform's ceilings, set, changed and cleared with a reason, beside this Nest's own limits; the Projects that set limits of their own |
 | Platform: Usage | `/console#/admin/usage` | `platform_admin` | Every Project's and User's GPU-hours and each User × Project pair, sortable, with CSV export; each read is audited (see [See GPU usage](gpu-usage)) |
 | Platform: All API tokens | `/console#/admin/api-tokens` | `platform_admin` | Everyone's API tokens, never their values, with owner, scopes, Projects, last use and expiry; revoke with a reason. A user's own are also on their page in *Users* (see [Read GPU usage from a service](usage-api)) |
 | Platform: CI access | `/console#/admin/ci-access` | `platform_admin` | Requests for CI access across Projects; approve, reject or revoke with a reason (see [Approve CI access requests](ci-access-approval)) |
 
-The sidebar lists Home, Invitations (with the number pending) and Connect, then
-your Projects. The Project you are viewing opens in place with its pages. Platform
+The sidebar lists Home, Invitations (with the number pending), Connect and Usage,
+then your Projects. The Project you are viewing opens in place with its pages. Platform
 administrators also see a **+** (*New project*) on the Projects heading, shown on
 hover or keyboard focus, and always on touch screens and in the phone menu, and a
 *Platform* section. **Cmd+K** on a Mac (Ctrl+K elsewhere), or
@@ -51,9 +51,14 @@ of your Projects and the theme by name; for a platform administrator it also off
 *New project* and searches every Project and every person on the server as you
 type. In lists, **j**
 and **k** (then the arrow keys) move through the rows, **Enter** opens one and
-**Escape** lets go. **[** hides and shows the sidebar. **G** then a letter jumps to
-a page (**G H** Home, **G I** Invitations, **G C** Connect, **G P** your Projects),
-and **?** lists every shortcut.
+**Escape** lets go. **[** hides the sidebar fully and shows it again (on a phone it
+opens over the page). **G** then a letter jumps to a page (**G H** Home, **G I**
+Invitations, **G C** Connect, **G P** your Projects, **G G** Usage, **G T** API
+tokens). A page's own actions are keys and command menu rows too: **C** creates
+what the page lists (a member, an invitation, a CI access request, an API token).
+A list's bar above it holds its views, its filters as chips (**Filter** or the
+command menu adds one, its ✕ removes it), how many it shows and its search. **?**
+lists every shortcut.
 
 Names several of your Projects share are told apart by the start of their ID
 (`Shared lab (3f0c1a2b)`), never by guessing. There is no global "current Project":
@@ -74,11 +79,11 @@ platform role (another administrator, or `nest-db admin`), and Organizations. **
 account binding** are not available in the Console: it has no navigation entry,
 count or placeholder data for them. GPU-hours used are shown read-only (see
 [See GPU usage](gpu-usage)). A Project's runs and their results are on its
-Executions page (see [Console executions](console-executions)).
+Runs page (see [Console executions](console-executions)).
 
 ## Usage limits
 
-*Project → Usage limits* shows one table for **All Platforms** and one for each
+*Project → Limits* shows one table for **All Platforms** and one for each
 Platform the Project is granted (and any it was granted and still has limits on).
 For each limit (GPUs, CPUs and nodes per job, wall time per job, GPUs and CPUs in
 use, jobs in flight) it shows:
@@ -104,7 +109,7 @@ same page read-only; a page whose Project you lost says it is not available, and
 an ended session shows sign-in. The page says plainly that Slurm's QoS and
 account limits still apply and that lowering a limit stops no running work.
 
-Platform administrators set ceilings on *Platform → Usage limits*, with a reason
+Platform administrators set ceilings on *Platform → Limits*, with a reason
 for the audit log, and see which Projects set limits of their own. Overriding a
 Project's limits is in the [privileged API](privileged-api), not the Console. See
 [Project usage limits and Platform ceilings](admission-limits#project-usage-limits-and-platform-ceilings).

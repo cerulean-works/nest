@@ -66,8 +66,8 @@ attempt counts in *Attempts* in every range it ran in.
 
 | Who | Where | Sees |
 | --- | --- | --- |
-| Any signed-in User | **GPU usage** in the sidebar | Your own GPU-hours, in total and in each Project you belong to, beside each Project's total; your hours in Projects you have left, together |
-| Every member of a Project | The Project's **GPU usage** page | The Project's total, by Platform and GPU type, and your own. No other member's figure: the server leaves the field out of a Member's or Viewer's answer, it doesn't send zeros |
+| Any signed-in User | **Usage** in the sidebar | Your own GPU-hours, in total and in each Project you belong to, beside each Project's total; your hours in Projects you have left, together |
+| Every member of a Project | The Project's **Usage** page | The Project's total, by Platform and GPU type, and your own. No other member's figure: the server leaves the field out of a Member's or Viewer's answer, it doesn't send zeros |
 | The Project's Owner and Admins | The same page | Also each member's GPU-hours, with name, email and role (the members listing's rules, [#447](console#last-sign-in-and-last-active)), members who have left together, CI identities together, and *Export CSV* |
 | A platform administrator with live support access to the Project | The same page | What its Owner and Admins see. Each read is recorded in the security audit log (`project.usage.read`, `support: true`) |
 | A platform administrator | **Platform → Usage** | Every Project's and every User's total, each User × Project pair, and *Export CSV* of everything. Each read is recorded (`admin.usage.read`) |

@@ -358,7 +358,7 @@ partitions or types.
   `default_gpu_type` and `native_multi_partition` are used by automatic placement
   only.
 - Per-type limits set by a Project's own administrators, or shown in the Console's
-  *Usage limits* page; the caps are operator configuration only.
+  *Limits* page; the caps are operator configuration only.
 
 ## Operator acceptance
 

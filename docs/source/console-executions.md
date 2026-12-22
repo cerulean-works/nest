@@ -1,12 +1,12 @@
 # See your Executions in the browser
 
-The Console's **Executions** page lists a Project's runs: every `.remote()` and
+The Console's **Runs** page lists a Project's runs: every `.remote()` and
 `.submit()` call, and every batch job, that the Controller admitted through its
 Execution Registry. You can open a run to see its state, the evidence Nest
 recorded for each attempt, its log, and whether it has a result. If you submitted
 a run that is still live, you can cancel it there.
 
-Open a Project in the Console and choose **Executions** in the sidebar
+Open a Project in the Console and choose **Runs** in the sidebar
 (`/console#/projects/<id>/executions`).
 
 ## Who sees what
@@ -100,8 +100,9 @@ On narrow screens the table drops columns as the width shrinks, until only
   To ask Slurm for the current state, open the run.
 - **Duration** runs from the time Nest accepted the run to the end, so it
   includes time in the queue. The list doesn't use Slurm's start time; the run page shows the **Queue wait**.
-- Filter by state, by the time Nest accepted the run, and by **Only mine**, a toggle button that
-  shows a check while it's on. The
+- **Filter** (or ⌘K, then *Filter*) narrows the list by state, by the time Nest accepted the
+  run, and to **Only my runs**; each filter shows as a chip above the list, and its ✕ removes it.
+  The
   list shows 50 runs at a time, newest first; **Show more** loads the next 50.
 - The function's name and the Python version are what the SDK sent with the
   call (`__module__`, `__qualname__` and the interpreter's major.minor). The
