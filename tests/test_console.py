@@ -1653,7 +1653,13 @@ class ConsoleBrowserTests(_BrowserBase):
         search.fill("course 1")
         self.assertEqual(rows.count(), 10)
         self.assertTrue(search.evaluate("e => e === document.activeElement"))
-        self.pick(self.page.get_by_label("Role", exact=True), "member")
+        self.page.locator("[data-slot=view-bar]").get_by_role(
+            "button", name="Filter", exact=True
+        ).click()
+        menu = self.page.get_by_role("dialog")
+        menu.get_by_role("option", name=re.compile("^Role")).click()
+        menu.get_by_role("option", name=re.compile("^Member")).click()
+        menu.wait_for(state="hidden")
         self.assertEqual(rows.count(), 5)
         self.page.get_by_text("5 of 20", exact=True).wait_for()
         search.fill("nothing like it")

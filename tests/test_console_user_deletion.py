@@ -135,7 +135,9 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         self.nav.get_by_role("link", name="Users").click()
         self.page.get_by_label("Find a person").fill("builder")
         self.page.get_by_text("Nobody matches “builder”").wait_for()
-        self.page.get_by_role("navigation", name="Views").get_by_role("link", name="Deleted").click()
+        self.page.get_by_role("navigation", name="Views").get_by_role(
+            "link", name="Deleted"
+        ).click()
         deleted = self.page.get_by_role("table", name="Deleted users matching builder")
         deleted.get_by_role("link", name="Bob Builder").wait_for()
         deleted.get_by_text("Deleted").wait_for()

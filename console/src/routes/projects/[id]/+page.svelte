@@ -6,7 +6,8 @@
 		hint,
 		Label,
 		Select,
-		toast
+		toast,
+		ViewBar
 	} from '@cerulean-works/ui';
 	import { goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
@@ -14,7 +15,6 @@
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import ToolbarSearch from '#lib/components/ToolbarSearch.svelte';
 	import { pageActions } from '#lib/page-actions.svelte.ts';
 	import AddMemberDialog from '#lib/components/project/AddMemberDialog.svelte';
 	import { eligibility, status } from '#lib/components/project/eligibility.ts';
@@ -150,7 +150,7 @@
 {/snippet}
 
 {#snippet search()}
-	<ToolbarSearch label="Find a member" bind:value={query} />
+	<ViewBar searchLabel="Find a member…" bind:search={query} />
 {/snippet}
 
 {#if !read.ok}

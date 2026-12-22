@@ -1337,7 +1337,9 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
         """Chooses a value of one of the listing's filters: Filter, then the field and the value
         in the command palette, which closes on the choice."""
         page = page or self.page
-        page.locator("[data-slot=view-bar]").get_by_role("button", name="Filter", exact=True).click()
+        page.locator("[data-slot=view-bar]").get_by_role(
+            "button", name="Filter", exact=True
+        ).click()
         menu = page.get_by_role("dialog")
         menu.get_by_role("option", name=re.compile(f"^{field}")).click()
         menu.get_by_role("option", name=re.compile(f"^{option}")).click()
@@ -1346,7 +1348,9 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
     def only_mine(self, page=None):
         """Turns on Only my runs from the Filter level, then closes the palette."""
         page = page or self.page
-        page.locator("[data-slot=view-bar]").get_by_role("button", name="Filter", exact=True).click()
+        page.locator("[data-slot=view-bar]").get_by_role(
+            "button", name="Filter", exact=True
+        ).click()
         menu = page.get_by_role("dialog")
         menu.get_by_role("option", name=re.compile("^Only my runs")).click()
         page.keyboard.press("Escape")

@@ -1,9 +1,15 @@
 <script lang="ts">
-	import { Button, EmptyState, Select, StateMark } from '@cerulean-works/ui';
+	import {
+		Button,
+		EmptyState,
+		getPalette,
+		StateMark,
+		ViewBar,
+		type Level
+	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import type { Project, Shell } from '#lib/api.ts';
 	import Page from '#lib/components/Page.svelte';
-	import ToolbarSearch from '#lib/components/ToolbarSearch.svelte';
 	import { eligibility, status } from '#lib/components/project/eligibility.ts';
 	import SignedOutGate from '#lib/components/project/SignedOutGate.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
@@ -18,10 +24,27 @@
 
 	let search = $state('');
 	let role = $state('');
-	const ROLES = [
-		{ value: '', label: 'All roles' },
-		...['owner', 'admin', 'member', 'viewer'].map((r) => ({ value: r, label: title(r) }))
-	];
+	const ROLES = ['owner', 'admin', 'member', 'viewer'];
+
+	// Role, chosen in the palette's Filter level and shown as a chip.
+	const palette = getPalette();
+	const roleLevel = (): Level => ({
+		id: 'projects-filter-role',
+		label: 'Role',
+		items: () =>
+			ROLES.map((r) => ({
+				id: r,
+				label: title(r),
+				group: 'Role',
+				checked: role === r,
+				run: () => (role = r)
+			}))
+	});
+	const filterLevel = (): Level => ({
+		id: 'projects-filter',
+		label: 'Filter',
+		items: () => [{ id: 'role', label: 'Role', group: 'Filter', icon: 'user', level: roleLevel }]
+	});
 
 	const shown = $derived.by(() => {
 		const term = search.trim().toLowerCase();
@@ -50,19 +73,25 @@
 {/snippet}
 
 {#snippet filters()}
-	<ToolbarSearch label="Search projects" bind:value={search} />
-	<Select.Root type="single" bind:value={role} items={ROLES}>
-		<!-- "All roles" has no value, which the Select shows as its placeholder. -->
-		<Select.Trigger aria-label="Role" variant="quiet" size="bar" placeholder="All roles" />
-		<Select.Content>
-			{#each ROLES as r (r.value)}<Select.Item value={r.value} label={r.label} />{/each}
-		</Select.Content>
-	</Select.Root>
-	{#if shown.length < list.length}
-		<span class="ml-auto text-small text-muted-foreground" aria-live="polite">
-			{shown.length} of {list.length}
-		</span>
-	{/if}
+	<ViewBar
+		filters={role
+			? [
+					{
+						id: 'role',
+						field: 'Role',
+						value: title(role),
+						onedit: () => palette.show(roleLevel()),
+						onremove: () => (role = '')
+					}
+				]
+			: []}
+		onfilter={() => palette.show(filterLevel())}
+		count={shown.length < list.length
+			? `${shown.length} of ${list.length}`
+			: `${list.length} ${list.length === 1 ? 'project' : 'projects'}`}
+		searchLabel="Search projects…"
+		bind:search
+	/>
 {/snippet}
 
 {#if data.signedOut}
