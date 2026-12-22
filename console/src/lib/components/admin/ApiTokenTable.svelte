@@ -23,19 +23,19 @@
 		...(owners
 			? [{ id: 'owner', label: 'Owner', from: 'sm', width: 150, cell: ownerCell } as const]
 			: []),
-		{ id: 'access', label: 'Access', from: 'lg', minWidth: 200, cell: accessCell },
+		{ id: 'access', label: 'Access', from: 'md', minWidth: 200, cell: accessCell },
 		{ id: 'state', label: 'Status', width: 90, cell: stateCell },
 		{
 			id: 'used',
 			label: 'Last used',
-			from: 'md',
+			from: 'sm',
 			width: 130,
 			format: (t) => (t.last_used_at ? short(t.last_used_at) : t.state === 'active' ? 'Never' : '—')
 		},
 		{
 			id: 'expires',
 			label: 'Expires',
-			from: 'md',
+			from: 'sm',
 			align: 'end',
 			width: 110,
 			format: (t) => (t.state === 'revoked' ? '—' : day(t.expires_at))

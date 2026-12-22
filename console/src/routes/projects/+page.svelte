@@ -59,7 +59,7 @@
 		{ id: 'name', label: 'Project', minWidth: 160, cell: nameCell },
 		{ id: 'role', label: 'Your role', width: 110, format: (p) => title(p.role) },
 		{ id: 'status', label: 'On this controller', from: 'sm', cell: statusCell },
-		{ id: 'created', label: 'Created', from: 'md', align: 'end', format: (p) => day(p.created_at) }
+		{ id: 'created', label: 'Created', from: 'sm', align: 'end', format: (p) => day(p.created_at) }
 	];
 </script>
 

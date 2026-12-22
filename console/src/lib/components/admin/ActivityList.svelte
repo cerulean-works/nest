@@ -27,7 +27,7 @@
 		{ id: 'when', label: 'When', value: (e) => new Date(e.occurred_at), cell: whenCell },
 		{ id: 'event', label: 'Change', cell: eventCell },
 		{ id: 'by', label: 'By', from: 'sm', width: 180, format: who },
-		{ id: 'reason', label: 'Reason', from: 'md', cell: reasonCell }
+		{ id: 'reason', label: 'Reason', from: 'sm', cell: reasonCell }
 	];
 </script>
 

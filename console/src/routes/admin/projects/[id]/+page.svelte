@@ -96,13 +96,13 @@
 		{ id: 'name', label: 'Name', minWidth: 160, cell: memberCell },
 		{ id: 'email', label: 'Email', from: 'sm', cell: emailCell },
 		{ id: 'role', label: 'Role', width: 110, cell: roleCell },
-		{ id: 'added', label: 'Added', from: 'md', align: 'end', format: (m) => day(m.created_at) }
+		{ id: 'added', label: 'Added', from: 'sm', align: 'end', format: (m) => day(m.created_at) }
 	];
 	const APPROVAL_COLUMNS: Column<ProviderApproval>[] = [
 		{ id: 'provider', label: 'Provider', width: 160, cell: providerCell },
 		{ id: 'status', label: 'Record', width: 120, cell: recordCell },
 		{ id: 'effect', label: 'Effect here', from: 'sm', cell: effectCell },
-		{ id: 'updated', label: 'Updated', from: 'md', align: 'end', format: (a) => day(a.updated_at) },
+		{ id: 'updated', label: 'Updated', from: 'sm', align: 'end', format: (a) => day(a.updated_at) },
 		{ id: 'actions', label: '', align: 'end', minWidth: 80, cell: approvalActionsCell }
 	];
 	const BUTTON_ROW = 'flex items-center gap-3 border-b border-divider py-2 last:border-b-0';

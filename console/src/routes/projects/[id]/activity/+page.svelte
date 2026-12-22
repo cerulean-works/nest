@@ -76,11 +76,11 @@
 		{
 			id: 'by',
 			label: 'By',
-			from: 'md',
+			from: 'sm',
 			width: 180,
 			format: (e) => (e.actor_user_id ? who(e.actor_user_id) : (e.actor_operator ?? ''))
 		},
-		{ id: 'reason', label: 'Reason', from: 'lg', format: (e) => e.reason ?? '' }
+		{ id: 'reason', label: 'Reason', from: 'md', format: (e) => e.reason ?? '' }
 	];
 </script>
 

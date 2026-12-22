@@ -47,7 +47,7 @@
 	);
 	const identityColumns: Column<Identity>[] = [
 		{ id: 'issuer', label: 'Signs in with', minWidth: 160, cell: issuerCell },
-		{ id: 'linked', label: 'Linked', from: 'md', align: 'end', format: (i) => day(i.created_at) },
+		{ id: 'linked', label: 'Linked', from: 'sm', align: 'end', format: (i) => day(i.created_at) },
 		{
 			id: 'last',
 			label: 'Last sign-in',
@@ -68,7 +68,7 @@
 			label: 'Last used',
 			format: (s) => (s.last_used_at ? when(s.last_used_at) : 'Not yet')
 		},
-		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (s) => when(s.expires_at) }
+		{ id: 'expires', label: 'Expires', from: 'sm', align: 'end', format: (s) => when(s.expires_at) }
 	];
 
 	const roleBy = (e: RoleEvent) =>
@@ -93,7 +93,7 @@
 		{ id: 'when', label: 'When', width: 150, cell: whenCell },
 		{ id: 'event', label: 'Change', format: roleChange },
 		{ id: 'by', label: 'By', from: 'sm', width: 180, format: roleBy },
-		{ id: 'reason', label: 'Reason', from: 'md', cell: reasonCell }
+		{ id: 'reason', label: 'Reason', from: 'sm', cell: reasonCell }
 	];
 
 	const columns: Column<Membership>[] = [
@@ -103,7 +103,7 @@
 		{
 			id: 'since',
 			label: 'Member since',
-			from: 'md',
+			from: 'sm',
 			align: 'end',
 			format: (m) => day(m.created_at)
 		}

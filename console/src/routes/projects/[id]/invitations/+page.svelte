@@ -53,11 +53,14 @@
 	const links = $derived(data.lists?.ok ? data.lists.value[1].invite_links : []);
 	const path = $derived(`/api/projects/${q(data.id)}`);
 
-	// The one secret the server shows once, whichever form made it.
+	// The secret the server shows once: an invitation's (Invite people) and an invite link's
+	// (New invite link), each kept for its own dialog, so neither answer replaces the other.
 	// Kept with the Project it was made for: the page is reused when another Project's opens, and a
 	// request still in flight must not show its link there.
 	let made = $state<{ id: string; label: string; link: string; lead?: string } | null>(null);
 	const shown = $derived(made?.id === data.id ? made : null);
+	let madeLink = $state<{ id: string; label: string; link: string } | null>(null);
+	const shownLink = $derived(madeLink?.id === data.id ? madeLink : null);
 
 	let inviteOpen = $state(false);
 	let linkOpen = $state(false);
@@ -79,13 +82,37 @@
 					]
 				: []
 	);
-	// Each opening starts on the form: a link shown once is never shown again.
+	// Closing a dialog lets its answer go: the next opening starts on the form, and a link shown
+	// once is never shown again. An answer that lands while its dialog is closed is kept and shown
+	// when it opens: at once, or after the other dialog closes (it never closes one showing a link).
+	let wasInvite = false;
+	let wasLink = false;
 	$effect(() => {
-		if (inviteOpen || linkOpen) return;
-		made = null;
-		outcome = null;
-		inviteError = null;
-		linkError = null;
+		if (wasInvite && !inviteOpen) {
+			made = null;
+			outcome = null;
+			inviteError = null;
+		}
+		wasInvite = inviteOpen;
+	});
+	$effect(() => {
+		if (wasLink && !linkOpen) {
+			madeLink = null;
+			linkError = null;
+		}
+		wasLink = linkOpen;
+	});
+	let inviteWaiting = $state(false);
+	let linkWaiting = $state(false);
+	$effect(() => {
+		if (inviteWaiting && !linkOpen) {
+			inviteWaiting = false;
+			inviteOpen = true;
+		}
+		if (linkWaiting && !inviteOpen) {
+			linkWaiting = false;
+			linkOpen = true;
+		}
 	});
 
 	// Email invitations: any number of addresses typed or pasted, all with one role.
@@ -124,12 +151,9 @@
 					}),
 				(r) => summarize(r.results)
 			);
-			// Links are shown once: an answer that lands after Cancel opens its dialog again rather
-			// than be lost (on the same project; another's page never shows it).
-			if (forId === data.id) {
-				linkOpen = false;
-				inviteOpen = true;
-			}
+			// Links are shown once: an answer that lands after Cancel is shown rather than lost (on
+			// the same project; another's page never shows it).
+			if (forId === data.id && !inviteOpen) inviteWaiting = true;
 			const [only] = r.results;
 			if (r.results.length === 1 && only.status === 'created' && only.link) {
 				// One address: its link, shown once, as a single invitation always was.
@@ -197,11 +221,8 @@
 					}),
 				'Invite link created.'
 			);
-			if (forId === data.id) {
-				inviteOpen = false;
-				linkOpen = true;
-			}
-			made = { id: forId, label: 'Invite link', link: r.link };
+			if (forId === data.id && !linkOpen) linkWaiting = true;
+			madeLink = { id: forId, label: 'Invite link', link: r.link };
 		} catch (failure) {
 			linkError = (failure as Error).message;
 		} finally {
@@ -221,7 +242,7 @@
 			from: 'sm',
 			format: (i) => (i.delivery ? `Email ${i.delivery.status}` : 'Link only')
 		},
-		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (i) => day(i.expires_at) }
+		{ id: 'expires', label: 'Expires', from: 'sm', align: 'end', format: (i) => day(i.expires_at) }
 	];
 	const RESULTS: Column<InviteOutcome>[] = [
 		{ id: 'email', label: 'Email', minWidth: 140, format: (r) => r.email },
@@ -232,7 +253,7 @@
 		{ id: 'role', label: 'Role', format: (l) => title(l.role) },
 		{ id: 'used', label: 'Used', align: 'end', format: (l) => `${l.use_count} / ${l.max_uses}` },
 		{ id: 'status', label: 'Status', from: 'sm', width: 110, format: (l) => title(l.status) },
-		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (l) => day(l.expires_at) }
+		{ id: 'expires', label: 'Expires', from: 'sm', align: 'end', format: (l) => day(l.expires_at) }
 	];
 </script>
 
@@ -398,8 +419,8 @@
 			<Dialog.Header>
 				<Dialog.Title>New invite link</Dialog.Title>
 			</Dialog.Header>
-			{#if shown}
-				<ShownOnce label={shown.label} link={shown.link} />
+			{#if shownLink}
+				<ShownOnce label={shownLink.label} link={shownLink.link} />
 				<Dialog.Footer><Dialog.Close>Done</Dialog.Close></Dialog.Footer>
 			{:else}
 				<form class="grid gap-4" onsubmit={createLink}>

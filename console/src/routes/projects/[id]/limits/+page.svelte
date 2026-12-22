@@ -64,7 +64,7 @@
 		{
 			id: 'ceiling',
 			label: 'Platform ceiling',
-			from: 'md',
+			from: 'sm',
 			width: 110,
 			format: (r) => {
 				if (!scope.id) return '';
@@ -73,7 +73,7 @@
 			}
 		},
 		{ id: 'use', label: 'In use', align: 'end', from: 'sm', cell: cells.use },
-		{ id: 'changed', label: 'Last changed', from: 'lg', minWidth: 190, cell: cells.changed },
+		{ id: 'changed', label: 'Last changed', from: 'md', minWidth: 190, cell: cells.changed },
 		{ id: 'actions', label: '', align: 'end', minWidth: 110, cell: cells.actions }
 	];
 

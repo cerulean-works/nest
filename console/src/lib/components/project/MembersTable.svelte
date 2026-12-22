@@ -45,7 +45,7 @@
 					{
 						id: 'active',
 						label: 'Last active',
-						from: 'md' as const,
+						from: 'sm' as const,
 						align: 'end' as const,
 						format: (m: Member) =>
 							m.last_active_on === null ? 'Never' : calendarDay(m.last_active_on)

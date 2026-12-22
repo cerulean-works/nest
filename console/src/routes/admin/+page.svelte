@@ -93,12 +93,12 @@
 		{
 			id: 'members',
 			label: 'Members',
-			from: 'md',
+			from: 'sm',
 			align: 'end',
 			format: (p) => String(p.member_count ?? '')
 		},
 		{ id: 'status', label: 'Status', cell: statusCell },
-		{ id: 'created', label: 'Created', from: 'lg', align: 'end', format: (p) => day(p.created_at) }
+		{ id: 'created', label: 'Created', from: 'md', align: 'end', format: (p) => day(p.created_at) }
 	];
 </script>
 

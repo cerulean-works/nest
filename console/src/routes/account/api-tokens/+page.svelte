@@ -26,7 +26,7 @@
 		{
 			id: 'access',
 			label: 'Access',
-			from: 'md',
+			from: 'sm',
 			minWidth: 140,
 			cell: accessCell
 		},
@@ -41,7 +41,7 @@
 		{
 			id: 'expires',
 			label: 'Expires',
-			from: 'md',
+			from: 'sm',
 			align: 'end',
 			width: 110,
 			format: (t) => (t.state === 'revoked' ? '—' : day(t.expires_at))

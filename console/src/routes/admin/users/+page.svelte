@@ -70,9 +70,12 @@
 			generation += 1;
 			latest += 1;
 			pending = false;
-			shown = null;
 			applied = '';
-			if (term || sort !== 'joined') void search(term);
+			// With a search or an order to keep, nothing shows until it is read again for this view
+			// (an error leaves it empty, never another listing).
+			const again = !!term || sort !== 'joined';
+			shown = again ? { users: [], next_after: null } : null;
+			if (again) void search(term);
 		});
 	});
 
@@ -120,11 +123,11 @@
 		{
 			id: 'signed-in',
 			label: 'Last sign-in',
-			from: 'md',
+			from: 'sm',
 			align: 'end',
 			format: (u) => (u.last_sign_in_at ? day(u.last_sign_in_at) : 'Never')
 		},
-		{ id: 'joined', label: 'Joined', from: 'lg', align: 'end', format: (u) => day(u.created_at) }
+		{ id: 'joined', label: 'Joined', from: 'md', align: 'end', format: (u) => day(u.created_at) }
 	];
 </script>
 
@@ -186,12 +189,15 @@
 			rowLabel={nameOf}
 		>
 			{#snippet empty()}
+				<!-- While a read is out, no verdict on who exists. -->
 				<EmptyState
-					title={applied
-						? `Nobody matches “${applied}”`
-						: view === 'deleted'
-							? 'No user has been deleted'
-							: 'Nobody has signed in yet'}
+					title={pending
+						? 'Reading…'
+						: applied
+							? `Nobody matches “${applied}”`
+							: view === 'deleted'
+								? 'No user has been deleted'
+								: 'Nobody has signed in yet'}
 					compact
 				/>
 			{/snippet}

@@ -50,7 +50,7 @@
 						id: 'uncounted',
 						label: 'Not counted',
 						align: 'end' as const,
-						from: 'md' as const,
+						from: 'sm' as const,
 						value: (r: R) => r.uncounted.total
 					}
 				])
@@ -67,7 +67,7 @@
 			value: (u) => u.display_name ?? u.email ?? u.id,
 			cell: userCell
 		},
-		{ id: 'email', label: 'Email', from: 'md', minWidth: 180, value: (u) => u.email ?? '' },
+		{ id: 'email', label: 'Email', from: 'sm', minWidth: 180, value: (u) => u.email ?? '' },
 		...figures<UserRow>()
 	];
 	const PAIRS: Column<PairRow>[] = [
@@ -90,7 +90,7 @@
 			id: 'uncounted',
 			label: 'Not counted',
 			align: 'end',
-			from: 'md',
+			from: 'sm',
 			value: (p) => p.uncounted.total
 		}
 	];

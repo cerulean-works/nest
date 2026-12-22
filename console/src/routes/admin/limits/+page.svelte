@@ -72,7 +72,7 @@
 		{
 			id: 'changed',
 			label: 'Last changed',
-			from: 'lg',
+			from: 'md',
 			width: 170,
 			format: (r) => {
 				const c = ceilingOf(v.ceilings, platform.id, r.name);

@@ -96,7 +96,7 @@
 		{ id: 'project', label: 'Project', minWidth: 160, cell: projectCell },
 		{ id: 'role', label: 'Role', width: 110, format: (i) => title(i.role) },
 		{ id: 'by', label: 'Invited by', from: 'sm', format: (i) => i.invited_by_name || '' },
-		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (i) => day(i.expires_at) },
+		{ id: 'expires', label: 'Expires', from: 'sm', align: 'end', format: (i) => day(i.expires_at) },
 		{ id: 'actions', label: '', align: 'end', minWidth: 150, cell: actionsCell }
 	];
 </script>

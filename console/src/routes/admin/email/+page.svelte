@@ -169,11 +169,11 @@
 		{
 			id: 'attempts',
 			label: 'Attempts',
-			from: 'md',
+			from: 'sm',
 			width: 90,
 			format: (t) => `${t.attempts} of ${t.max_attempts}`
 		},
-		{ id: 'detail', label: 'Details', from: 'lg', format: detailOf }
+		{ id: 'detail', label: 'Details', from: 'md', format: detailOf }
 	];
 
 	const TLS: Record<string, string> = {
@@ -186,8 +186,8 @@
 	<span class="min-w-0 truncate" data-cell-hint>
 		{when(t.created_at)}
 		<!-- The To column shows from sm up; narrower, the recipient is told here. -->
-		<span class="text-muted-foreground @min-[30rem]:hidden">to {t.recipient_hint}</span>
-		<span class="hidden text-muted-foreground @min-[30rem]:inline">
+		<span class="text-muted-foreground @min-[40rem]:hidden">to {t.recipient_hint}</span>
+		<span class="hidden text-muted-foreground @min-[40rem]:inline">
 			· by {t.requested_by.name ?? 'an administrator'}
 		</span>
 	</span>

@@ -32,7 +32,7 @@
 			id: 'created',
 			label: 'Requested',
 			align: 'end',
-			from: 'md',
+			from: 'sm',
 			format: (r) => day(r.created_at)
 		},
 		{ id: 'actions', label: '', align: 'end', minWidth: 120, cell: actionsCell }

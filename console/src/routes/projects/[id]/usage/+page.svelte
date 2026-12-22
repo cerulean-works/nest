@@ -32,11 +32,11 @@
 
 	const COLUMNS: Column<MemberUsage>[] = [
 		{ id: 'name', label: 'Member', minWidth: 150, value: memberName, hideable: false },
-		{ id: 'email', label: 'Email', from: 'md', minWidth: 180, value: (m) => m.email ?? '' },
+		{ id: 'email', label: 'Email', from: 'sm', minWidth: 180, value: (m) => m.email ?? '' },
 		{
 			id: 'role',
 			label: 'Role',
-			from: 'lg',
+			from: 'md',
 			width: 90,
 			value: (m) => (m.role ? title(m.role) : '')
 		},
@@ -52,7 +52,7 @@
 			id: 'uncounted',
 			label: 'Not counted',
 			align: 'end',
-			from: 'md',
+			from: 'sm',
 			value: (m) => m.uncounted.total
 		}
 	];
