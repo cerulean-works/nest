@@ -836,7 +836,9 @@ class EmailDisabledBrowserTests(_EmailBrowserBase):
     def test_disabled_delivery_shows_operator_guidance(self):
         self.open_email()
         self.page.get_by_text("Email delivery is off").wait_for()
-        self.page.get_by_text("NEST_EMAIL_ENABLED").first.wait_for()
+        # The settings by name are on the hint, for the operator.
+        self.page.get_by_text("The operator turns it on.").hover()
+        self.page.get_by_text("NEST_EMAIL_ENABLED", exact=False).first.wait_for()
         self.assertEqual(self.page.get_by_role("button", name="Send test email").count(), 0)
         self.assertNotIn(TESTS, self.posted)
         self.assert_clean()

@@ -8,7 +8,8 @@
 		Section,
 		StateMark,
 		toast,
-		type StateTone
+		type StateTone,
+		hint
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
@@ -227,16 +228,15 @@
 			{:else}
 				<div class="grid max-w-2xl gap-1 text-body">
 					<StateMark state="preempting" label="Email delivery is off." />
+					<!-- The settings by name are for the operator: on the hint, not in the line. -->
 					<p class="text-muted-foreground">
 						Nest sends no email; invitation links are shared by hand.
-					</p>
-					<p class="text-muted-foreground">
-						To turn it on, the operator sets
-						<code class="font-mono text-small">NEST_EMAIL_ENABLED=true</code>
-						with the sender (<code class="font-mono text-small">NEST_EMAIL_FROM</code>),
-						<code class="font-mono text-small">NEST_PUBLIC_URL</code>
-						and the SMTP settings (<code class="font-mono text-small">NEST_SMTP_*</code>), then
-						recreates the Controller. See <em>Email delivery</em> in the Nest documentation.
+						<span
+							class="underline decoration-dotted underline-offset-4"
+							{@attach hint(
+								'NEST_EMAIL_ENABLED=true, NEST_EMAIL_FROM, NEST_PUBLIC_URL and NEST_SMTP_*, then recreate the Controller (Email delivery in the Nest documentation)'
+							)}>The operator turns it on.</span
+						>
 					</p>
 				</div>
 			{/if}
