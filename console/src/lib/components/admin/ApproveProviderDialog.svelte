@@ -22,6 +22,7 @@
 </script>
 
 <ConfirmDialog
+	size="lg"
 	bind:open
 	title="Approve the Provider"
 	description="Records the operator’s sign-off that {projectName} may use this Controller’s HPC provider."

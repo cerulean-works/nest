@@ -55,14 +55,14 @@
 				(e.run_id ?? '—') +
 				(e.run_attempt && e.run_attempt !== '1' ? ` (attempt ${e.run_attempt})` : '')
 		},
-		{ id: 'event', label: 'Event', from: 'sm', width: 140, format: (e) => e.event_name ?? '—' },
-		{ id: 'state', label: 'Session', from: 'sm', width: 90, format: sessionState }
+		{ id: 'event', label: 'Event', from: 480, width: 140, format: (e) => e.event_name ?? '—' },
+		{ id: 'state', label: 'Session', from: 480, width: 90, format: sessionState }
 	];
 	const EXECUTIONS: Column<CIExecution>[] = [
 		{ id: 'id', label: 'Run', minWidth: 120, cell: executionCell },
-		{ id: 'kind', label: 'Kind', from: 'sm', width: 100, format: (e) => title(e.kind) },
+		{ id: 'kind', label: 'Kind', from: 480, width: 100, format: (e) => title(e.kind) },
 		{ id: 'status', label: 'Status', width: 110, format: (e) => title(e.status) },
-		{ id: 'created', label: 'Started', align: 'end', from: 'sm', format: (e) => when(e.created_at) }
+		{ id: 'created', label: 'Started', align: 'end', from: 480, format: (e) => when(e.created_at) }
 	];
 
 	function sessionState(e: CIExchange): string {

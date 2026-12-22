@@ -244,7 +244,7 @@
 			from: 'sm',
 			format: (i) => (i.delivery ? `Email ${i.delivery.status}` : 'Link only')
 		},
-		{ id: 'expires', label: 'Expires', from: 'sm', align: 'end', format: (i) => day(i.expires_at) }
+		{ id: 'expires', label: 'Expires', from: 672, align: 'end', format: (i) => day(i.expires_at) }
 	];
 	const RESULTS: Column<InviteOutcome>[] = [
 		{ id: 'email', label: 'Email', minWidth: 140, format: (r) => r.email },
@@ -254,8 +254,8 @@
 	const LINKS: Column<InviteLink>[] = [
 		{ id: 'role', label: 'Role', format: (l) => title(l.role) },
 		{ id: 'used', label: 'Used', align: 'end', format: (l) => `${l.use_count} / ${l.max_uses}` },
-		{ id: 'status', label: 'Status', from: 'sm', width: 110, format: (l) => title(l.status) },
-		{ id: 'expires', label: 'Expires', from: 'sm', align: 'end', format: (l) => day(l.expires_at) }
+		{ id: 'status', label: 'Status', from: 480, width: 110, format: (l) => title(l.status) },
+		{ id: 'expires', label: 'Expires', from: 672, align: 'end', format: (l) => day(l.expires_at) }
 	];
 </script>
 

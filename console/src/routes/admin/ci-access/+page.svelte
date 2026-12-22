@@ -23,7 +23,7 @@
 
 	const columns = $derived<Column<CIRequest>[]>([
 		{ id: 'request', label: 'Request', minWidth: 150, cell: requestCell },
-		{ id: 'project', label: 'Project', from: 'sm', cell: projectCell },
+		{ id: 'project', label: 'Project', from: 480, cell: projectCell },
 		// Every request in the queue waits for approval: only the whole list says each one's state.
 		...(data.status === 'all'
 			? [{ id: 'status', label: 'Status', width: 160, cell: statusCell }]
@@ -32,7 +32,7 @@
 			id: 'created',
 			label: 'Requested',
 			align: 'end',
-			from: 'sm',
+			from: 672,
 			format: (r) => day(r.created_at)
 		},
 		{ id: 'actions', label: '', align: 'end', minWidth: 120, cell: actionsCell }
@@ -161,6 +161,7 @@
 
 	{#if acting}
 		<ConfirmDialog
+			size="lg"
 			bind:open={approveOpen}
 			title="Approve CI access for {acting.repository}?"
 			description="This creates a service principal that GitHub Actions runs matching every line below can sign in as, with these capabilities in this project only."

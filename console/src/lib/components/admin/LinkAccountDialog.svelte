@@ -78,6 +78,7 @@
 </script>
 
 <ConfirmDialog
+	size="lg"
 	bind:open
 	title="Link a Slurm account"
 	description="The account on the platform that {projectName}’s work is charged to. Work that names no account uses the default."

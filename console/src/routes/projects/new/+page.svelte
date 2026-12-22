@@ -1,12 +1,22 @@
 <script lang="ts">
-	import { Button, EmptyState, FormError, Input, Label, toast } from '@cerulean-works/ui';
+	import {
+		Button,
+		CopyBlock,
+		EmptyState,
+		FormError,
+		hint,
+		Input,
+		Label,
+		Picker,
+		toast,
+		type PickerItem
+	} from '@cerulean-works/ui';
 	import { afterNavigate, goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { post, SHELL, type Shell } from '#lib/api.ts';
+	import { get, post, q, SHELL, type Shell } from '#lib/api.ts';
 	import { nameOf, revoked } from '#lib/components/admin/admin.ts';
 	import Page from '#lib/components/Page.svelte';
-	import PersonPicker from '#lib/components/PersonPicker.svelte';
 	import { describe } from '#lib/messages.ts';
 	import type { AdminProject, DirectoryUser } from '#lib/types.ts';
 
@@ -22,30 +32,59 @@
 	});
 
 	let name = $state('');
-	let owner = $state<DirectoryUser | null>(null);
+	let ownerId = $state<string | null>(null);
+	/** Everyone the search has shown, so the chosen id names its person. */
+	let people = $state.raw<Record<string, DirectoryUser>>({});
+	const owner = $derived(ownerId ? (people[ownerId] ?? null) : null);
+
+	/** The address to send someone who hasn't signed in yet: this Console's own. */
+	const signIn = `${location.origin}/console`;
+
+	/** Active people matching the text (disabled ones can't own a project), a few pages at most. */
+	async function findPeople(text: string, signal: AbortSignal): Promise<PickerItem[]> {
+		const eligible: DirectoryUser[] = [];
+		let after: string | null = null;
+		for (let pages = 0; pages < 4 && eligible.length < 10; pages++) {
+			const page: { users: DirectoryUser[]; next_after: string | null } = await get(
+				`/api/admin/users?limit=25&q=${q(text)}${after ? `&after=${q(after)}` : ''}`,
+				fetch,
+				signal
+			);
+			eligible.push(...page.users.filter((u) => u.status === 'active'));
+			after = page.next_after;
+			if (!after) break;
+		}
+		people = { ...people, ...Object.fromEntries(eligible.map((u) => [u.id, u])) };
+		const rows: PickerItem[] = eligible.map((u) => ({
+			value: u.id,
+			label: nameOf(u),
+			avatar: { name: nameOf(u) },
+			detail: u.display_name ? (u.email ?? undefined) : undefined,
+			keywords: u.email ? [u.email] : []
+		}));
+		// More match than are listed: a row that says so, not one to choose.
+		if (after)
+			rows.push({ value: '', label: 'More people match: type more of a name', disabled: true });
+		return rows;
+	}
 	let reason = $state('');
-	/** The reason as suggested, until the admin types their own. */
-	let edited = $state(false);
 	let pending = $state(false);
 	let error = $state<string | null>(null);
 
+	/** Said for the admin when they write no reason of their own. */
 	const suggested = $derived(owner ? `New project for ${nameOf(owner)}` : 'New project');
-	$effect(() => {
-		if (!edited) reason = suggested;
-	});
 
 	async function onsubmit(e: SubmitEvent) {
 		e.preventDefault();
 		error = null;
 		if (!name.trim()) return (error = 'Give the project a name.');
 		if (!owner) return (error = 'Choose its Owner: search for them by name or email.');
-		if (!reason.trim()) return (error = 'Say why: the reason goes into the security audit log.');
 		pending = true;
 		try {
 			const project = await post<AdminProject>('/api/admin/projects', {
 				name: name.trim(),
 				owner_user_id: owner.id,
-				reason: reason.trim()
+				reason: reason.trim() || suggested
 			});
 			const mine = owner.id === shell.session.user_id;
 			// Creating a Project grants no compute: its setup on the next page does, for its members.
@@ -83,11 +122,7 @@
 		breadcrumbs={[{ label: 'Projects', href: resolve('/projects') }]}
 		width="narrow"
 	>
-		<p class="max-w-xl text-muted-foreground">
-			Its owner invites everyone else; you join only if you name yourself. Its members can run work
-			once you finish its setup on the next page.
-		</p>
-		<form class="mt-6 grid max-w-lg gap-5" {onsubmit}>
+		<form class="grid max-w-lg gap-5" {onsubmit}>
 			<div class="grid gap-1.5">
 				<Label for="project-name">Project name</Label>
 				<Input
@@ -97,23 +132,43 @@
 					autocomplete="off"
 					placeholder="e.g. protein-folding"
 				/>
-				<p class="text-small text-muted-foreground">
-					What its members will see. You can have two with the same name.
-				</p>
 			</div>
-			<PersonPicker id="project-owner" label="Owner" bind:value={owner} />
+			<div class="grid gap-1.5">
+				<Label>
+					<span {@attach hint('They invite everyone else. You join only if you choose yourself.')}>
+						Owner
+					</span>
+				</Label>
+				<Picker
+					bind:value={ownerId}
+					label="Owner"
+					placeholder="Search by name or email…"
+					items={owner
+						? [{ value: owner.id, label: nameOf(owner), avatar: { name: nameOf(owner) } }]
+						: []}
+					search={findPeople}
+					minSearch={2}
+				>
+					{#snippet empty(typed)}
+						<div class="grid gap-1.5 text-body" role="status">
+							<p>
+								Nobody matching “{typed}” has signed in to Nest yet. Send them this link, then
+								search again:
+							</p>
+							<CopyBlock text={signIn} label="Copy sign-in link" />
+						</div>
+					{/snippet}
+				</Picker>
+			</div>
 			<div class="grid gap-1.5">
 				<Label for="project-reason">Reason</Label>
 				<Input
 					id="project-reason"
 					bind:value={reason}
-					oninput={() => (edited = true)}
 					maxlength={1000}
 					autocomplete="off"
+					placeholder={suggested}
 				/>
-				<p class="text-small text-muted-foreground">
-					Saved in the security audit log with your name. Edit it if there’s more to say.
-				</p>
 			</div>
 			<FormError {error} />
 			<div class="flex gap-2">

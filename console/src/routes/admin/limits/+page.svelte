@@ -40,7 +40,7 @@
 		{
 			id: 'changed',
 			label: 'Last changed',
-			from: 'sm',
+			from: 896,
 			width: 170,
 			format: (p) => when(p.updated_at)
 		}
@@ -64,7 +64,7 @@
 		{
 			id: 'deployment',
 			label: 'This Nest',
-			from: 'sm',
+			from: 480,
 			width: 110,
 			format: (r) =>
 				v.deployment[r.name] === null ? 'None' : formatLimit(r.name, v.deployment[r.name])
@@ -72,7 +72,7 @@
 		{
 			id: 'changed',
 			label: 'Last changed',
-			from: 'md',
+			from: 896,
 			width: 170,
 			format: (r) => {
 				const c = ceilingOf(v.ceilings, platform.id, r.name);
@@ -233,6 +233,7 @@
 
 {#if editing}
 	<ConfirmDialog
+		size="lg"
 		bind:open={editOpen}
 		title={`${editingLabel}: ceiling on ${editing.platform.display_name}`}
 		description="Projects can’t set more than this on this platform. Work already queued or running keeps going."

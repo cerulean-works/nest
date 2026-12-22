@@ -38,14 +38,14 @@
 				]
 			: []),
 		{ id: 'role', label: 'Role', cell: roleCell },
-		{ id: 'added', label: 'Added', from: 'sm', align: 'end', format: (m) => day(m.created_at) },
+		{ id: 'added', label: 'Added', from: 480, align: 'end', format: (m) => day(m.created_at) },
 		// Only where the server sent it (Owners and Admins): a date, never sessions or sign-ins.
 		...(members.some((m) => m.last_active_on !== undefined)
 			? [
 					{
 						id: 'active',
 						label: 'Last active',
-						from: 'sm' as const,
+						from: 672 as const,
 						align: 'end' as const,
 						format: (m: Member) =>
 							m.last_active_on === null ? 'Never' : calendarDay(m.last_active_on)

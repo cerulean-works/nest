@@ -197,7 +197,7 @@
 			id: 'created',
 			label: 'Requested',
 			align: 'end',
-			from: 'sm',
+			from: 480,
 			format: (r) => day(r.created_at)
 		}
 	];
@@ -548,6 +548,7 @@
 			change(() => post(`${path}/requests/${acting!.id}/revoke`, { reason }), 'CI access revoked.')}
 	/>
 	<ConfirmDialog
+		size="lg"
 		bind:open={limitOpen}
 		title="Change the session limit of {limiting?.repository ??
 			limiting?.name ??

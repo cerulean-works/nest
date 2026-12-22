@@ -65,7 +65,7 @@
 		{
 			id: 'role',
 			label: 'Role',
-			from: 'sm',
+			from: 480,
 			width: 160,
 			format: (e) =>
 				[e.old_role, e.new_role]
@@ -76,11 +76,11 @@
 		{
 			id: 'by',
 			label: 'By',
-			from: 'sm',
+			from: 672,
 			width: 180,
 			format: (e) => (e.actor_user_id ? who(e.actor_user_id) : (e.actor_operator ?? ''))
 		},
-		{ id: 'reason', label: 'Reason', from: 'md', format: (e) => e.reason ?? '' }
+		{ id: 'reason', label: 'Reason', from: 896, format: (e) => e.reason ?? '' }
 	];
 </script>
 

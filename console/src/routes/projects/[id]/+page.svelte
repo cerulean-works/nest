@@ -209,6 +209,7 @@
 	{#if manager}<AddMemberDialog bind:open={addOpen} project={data.id} />{/if}
 
 	<ConfirmDialog
+		size="lg"
 		bind:open={roleOpen}
 		title="Change {target ? nameOf(target) : ''}’s role"
 		confirmLabel="Change role"

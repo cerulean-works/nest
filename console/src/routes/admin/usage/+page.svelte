@@ -42,7 +42,7 @@
 			value: (r) => r.gpu_hours,
 			format: (r) => hours(r.gpu_hours)
 		},
-		{ id: 'attempts', label: 'Attempts', align: 'end', from: 'sm', value: (r) => r.attempts },
+		{ id: 'attempts', label: 'Attempts', align: 'end', from: 480, value: (r) => r.attempts },
 		...(hideCounts
 			? []
 			: [
@@ -50,7 +50,7 @@
 						id: 'uncounted',
 						label: 'Not counted',
 						align: 'end' as const,
-						from: 'sm' as const,
+						from: 672 as const,
 						value: (r: R) => r.uncounted.total
 					}
 				])
@@ -67,7 +67,7 @@
 			value: (u) => u.display_name ?? u.email ?? u.id,
 			cell: userCell
 		},
-		{ id: 'email', label: 'Email', from: 'sm', minWidth: 180, value: (u) => u.email ?? '' },
+		{ id: 'email', label: 'Email', from: 672, minWidth: 180, value: (u) => u.email ?? '' },
 		...figures<UserRow>()
 	];
 	const PAIRS: Column<PairRow>[] = [
@@ -85,12 +85,12 @@
 			value: (p) => p.gpu_hours,
 			format: (p) => hours(p.gpu_hours)
 		},
-		{ id: 'attempts', label: 'Attempts', align: 'end', from: 'sm', value: (p) => p.attempts },
+		{ id: 'attempts', label: 'Attempts', align: 'end', from: 480, value: (p) => p.attempts },
 		{
 			id: 'uncounted',
 			label: 'Not counted',
 			align: 'end',
-			from: 'sm',
+			from: 672,
 			value: (p) => p.uncounted.total
 		}
 	];

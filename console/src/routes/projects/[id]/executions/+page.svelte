@@ -216,11 +216,11 @@
 	const COLUMNS: Column<ExecutionRow>[] = [
 		{ id: 'id', label: 'Run', minWidth: 160, cell: runCell },
 		{ id: 'state', label: 'State', width: 150, cell: stateCell },
-		{ id: 'created', label: 'Accepted', from: 'sm', width: 140, cell: createdCell },
-		{ id: 'elapsed', label: 'Duration', align: 'end', from: 'sm', format: (r) => elapsed(r) },
-		{ id: 'owner', label: 'Submitter', from: 'md', width: 140, cell: ownerCell },
-		{ id: 'shape', label: 'Resources', from: 'md', minWidth: 170, cell: shapeCell },
-		{ id: 'job', label: 'Slurm job', align: 'end', from: 'md', cell: jobCell }
+		{ id: 'created', label: 'Accepted', from: 480, width: 140, cell: createdCell },
+		{ id: 'elapsed', label: 'Duration', align: 'end', from: 672, format: (r) => elapsed(r) },
+		{ id: 'owner', label: 'Submitter', from: 896, width: 140, cell: ownerCell },
+		{ id: 'shape', label: 'Resources', from: 896, minWidth: 170, cell: shapeCell },
+		{ id: 'job', label: 'Slurm job', align: 'end', from: 896, cell: jobCell }
 	];
 </script>
 

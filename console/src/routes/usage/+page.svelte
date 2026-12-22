@@ -21,7 +21,7 @@
 	type Row = OwnUsage['projects'][number];
 	const COLUMNS: Column<Row>[] = [
 		{ id: 'name', label: 'Project', minWidth: 160, value: (p) => p.name, cell: projectCell },
-		{ id: 'role', label: 'Role', from: 'sm', width: 100, value: (p) => title(p.role) },
+		{ id: 'role', label: 'Role', from: 480, width: 100, value: (p) => title(p.role) },
 		{
 			id: 'own',
 			label: 'Yours',
@@ -40,7 +40,7 @@
 			id: 'uncounted',
 			label: 'Not counted',
 			align: 'end',
-			from: 'sm',
+			from: 480,
 			value: (p) => p.total.uncounted.total
 		}
 	];

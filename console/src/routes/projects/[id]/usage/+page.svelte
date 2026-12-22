@@ -32,11 +32,11 @@
 
 	const COLUMNS: Column<MemberUsage>[] = [
 		{ id: 'name', label: 'Member', minWidth: 150, value: memberName, hideable: false },
-		{ id: 'email', label: 'Email', from: 'sm', minWidth: 180, value: (m) => m.email ?? '' },
+		{ id: 'email', label: 'Email', from: 672, minWidth: 180, value: (m) => m.email ?? '' },
 		{
 			id: 'role',
 			label: 'Role',
-			from: 'md',
+			from: 896,
 			width: 90,
 			value: (m) => (m.role ? title(m.role) : '')
 		},
@@ -47,12 +47,12 @@
 			value: (m) => m.gpu_hours,
 			format: (m) => hours(m.gpu_hours)
 		},
-		{ id: 'attempts', label: 'Attempts', align: 'end', from: 'sm', value: (m) => m.attempts },
+		{ id: 'attempts', label: 'Attempts', align: 'end', from: 480, value: (m) => m.attempts },
 		{
 			id: 'uncounted',
 			label: 'Not counted',
 			align: 'end',
-			from: 'sm',
+			from: 672,
 			value: (m) => m.uncounted.total
 		}
 	];

@@ -89,16 +89,16 @@
 
 	const columns: Column<AdminProject>[] = [
 		{ id: 'name', label: 'Project', minWidth: 160, cell: nameCell },
-		{ id: 'owner', label: 'Owner', from: 'sm', format: (p) => (p.owner ? nameOf(p.owner) : '') },
+		{ id: 'owner', label: 'Owner', from: 480, format: (p) => (p.owner ? nameOf(p.owner) : '') },
 		{
 			id: 'members',
 			label: 'Members',
-			from: 'sm',
+			from: 672,
 			align: 'end',
 			format: (p) => String(p.member_count ?? '')
 		},
 		{ id: 'status', label: 'Status', cell: statusCell },
-		{ id: 'created', label: 'Created', from: 'md', align: 'end', format: (p) => day(p.created_at) }
+		{ id: 'created', label: 'Created', from: 896, align: 'end', format: (p) => day(p.created_at) }
 	];
 </script>
 

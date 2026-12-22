@@ -117,17 +117,17 @@
 
 	const columns: Column<DirectoryUser>[] = [
 		{ id: 'name', label: 'Name', minWidth: 160, cell: nameCell },
-		{ id: 'email', label: 'Email', from: 'sm', format: (u) => u.email ?? '' },
+		{ id: 'email', label: 'Email', from: 480, format: (u) => u.email ?? '' },
 		{ id: 'status', label: 'Status', width: 110, cell: statusCell },
-		{ id: 'roles', label: 'Service role', from: 'sm', width: 140, cell: rolesCell },
+		{ id: 'roles', label: 'Service role', from: 480, width: 140, cell: rolesCell },
 		{
 			id: 'signed-in',
 			label: 'Last sign-in',
-			from: 'sm',
+			from: 672,
 			align: 'end',
 			format: (u) => (u.last_sign_in_at ? day(u.last_sign_in_at) : 'Never')
 		},
-		{ id: 'joined', label: 'Joined', from: 'md', align: 'end', format: (u) => day(u.created_at) }
+		{ id: 'joined', label: 'Joined', from: 896, align: 'end', format: (u) => day(u.created_at) }
 	];
 </script>
 

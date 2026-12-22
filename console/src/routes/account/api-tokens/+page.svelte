@@ -26,7 +26,7 @@
 		{
 			id: 'access',
 			label: 'Access',
-			from: 'sm',
+			from: 672,
 			minWidth: 140,
 			cell: accessCell
 		},
@@ -34,14 +34,14 @@
 		{
 			id: 'used',
 			label: 'Last used',
-			from: 'sm',
+			from: 480,
 			width: 130,
 			format: (t) => (t.last_used_at ? short(t.last_used_at) : t.state === 'active' ? 'Never' : '—')
 		},
 		{
 			id: 'expires',
 			label: 'Expires',
-			from: 'sm',
+			from: 672,
 			align: 'end',
 			width: 110,
 			format: (t) => (t.state === 'revoked' ? '—' : day(t.expires_at))

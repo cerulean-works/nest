@@ -47,7 +47,7 @@
 	);
 	const identityColumns: Column<Identity>[] = [
 		{ id: 'issuer', label: 'Signs in with', minWidth: 160, cell: issuerCell },
-		{ id: 'linked', label: 'Linked', from: 'sm', align: 'end', format: (i) => day(i.created_at) },
+		{ id: 'linked', label: 'Linked', from: 672, align: 'end', format: (i) => day(i.created_at) },
 		{
 			id: 'last',
 			label: 'Last sign-in',
@@ -62,13 +62,13 @@
 			width: 110,
 			format: (s) => (s.kind === 'cli' ? 'CLI' : 'Console')
 		},
-		{ id: 'created', label: 'Created', from: 'sm', format: (s) => when(s.created_at) },
+		{ id: 'created', label: 'Created', from: 480, format: (s) => when(s.created_at) },
 		{
 			id: 'used',
 			label: 'Last used',
 			format: (s) => (s.last_used_at ? when(s.last_used_at) : 'Not yet')
 		},
-		{ id: 'expires', label: 'Expires', from: 'sm', align: 'end', format: (s) => when(s.expires_at) }
+		{ id: 'expires', label: 'Expires', from: 672, align: 'end', format: (s) => when(s.expires_at) }
 	];
 
 	const roleBy = (e: RoleEvent) =>
@@ -92,18 +92,18 @@
 	const roleColumns: Column<RoleEvent>[] = [
 		{ id: 'when', label: 'When', width: 150, cell: whenCell },
 		{ id: 'event', label: 'Change', format: roleChange },
-		{ id: 'by', label: 'By', from: 'sm', width: 180, format: roleBy },
-		{ id: 'reason', label: 'Reason', from: 'sm', cell: reasonCell }
+		{ id: 'by', label: 'By', from: 480, width: 180, format: roleBy },
+		{ id: 'reason', label: 'Reason', from: 672, cell: reasonCell }
 	];
 
 	const columns: Column<Membership>[] = [
 		{ id: 'name', label: 'Project', minWidth: 160, cell: nameCell },
 		{ id: 'role', label: 'Role', width: 110, format: (m) => title(m.role) },
-		{ id: 'status', label: 'Status', from: 'sm', cell: statusCell },
+		{ id: 'status', label: 'Status', from: 480, cell: statusCell },
 		{
 			id: 'since',
 			label: 'Member since',
-			from: 'sm',
+			from: 672,
 			align: 'end',
 			format: (m) => day(m.created_at)
 		}

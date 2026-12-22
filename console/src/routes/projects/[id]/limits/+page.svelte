@@ -60,11 +60,11 @@
 	const columnsFor = (v: ProjectLimits, scope: Scope, cells: Cells): Column<Row>[] => [
 		{ id: 'limit', label: 'Limit', minWidth: 130, cell: limitCell },
 		{ id: 'value', label: 'Project’s limit', minWidth: 100, cell: cells.value },
-		{ id: 'applies', label: 'Applies', from: 'sm', minWidth: 210, cell: cells.applies },
+		{ id: 'applies', label: 'Applies', from: 480, minWidth: 210, cell: cells.applies },
 		{
 			id: 'ceiling',
 			label: 'Platform ceiling',
-			from: 'sm',
+			from: 672,
 			width: 110,
 			format: (r) => {
 				if (!scope.id) return '';
@@ -72,8 +72,8 @@
 				return c ? formatLimit(r.name, c.value) : 'None';
 			}
 		},
-		{ id: 'use', label: 'In use', align: 'end', from: 'sm', cell: cells.use },
-		{ id: 'changed', label: 'Last changed', from: 'md', minWidth: 190, cell: cells.changed },
+		{ id: 'use', label: 'In use', align: 'end', from: 480, cell: cells.use },
+		{ id: 'changed', label: 'Last changed', from: 896, minWidth: 190, cell: cells.changed },
 		{ id: 'actions', label: '', align: 'end', minWidth: 110, cell: cells.actions }
 	];
 
@@ -298,6 +298,7 @@
 
 	{#if editing}
 		<ConfirmDialog
+			size="lg"
 			bind:open={editOpen}
 			title={`${editingLabel} on ${editing.scope}`}
 			description="New work over the limit is refused. Work already queued or running keeps going."

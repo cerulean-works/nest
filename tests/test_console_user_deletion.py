@@ -145,7 +145,8 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         # The page header's action: since #146 the sidebar has a link of the same name.
         self.header().get_by_role("link", name="New project").click()
         self.page.get_by_role("heading", name="New project", level=1).wait_for()
-        self.page.get_by_role("combobox", name="Owner").fill("builder")
+        self.page.get_by_role("button", name="Owner").click()
+        self.page.get_by_placeholder("Search by name or email…").fill("builder")
         self.page.get_by_text("Nobody matching “builder” has signed in to Nest yet.").wait_for()
         self.assert_clean()
 

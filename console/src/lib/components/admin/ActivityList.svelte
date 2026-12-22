@@ -26,8 +26,8 @@
 	const columns: Column<AuditEvent>[] = [
 		{ id: 'when', label: 'When', value: (e) => new Date(e.occurred_at), cell: whenCell },
 		{ id: 'event', label: 'Change', cell: eventCell },
-		{ id: 'by', label: 'By', from: 'sm', width: 180, format: who },
-		{ id: 'reason', label: 'Reason', from: 'sm', cell: reasonCell }
+		{ id: 'by', label: 'By', from: 480, width: 180, format: who },
+		{ id: 'reason', label: 'Reason', from: 672, cell: reasonCell }
 	];
 </script>
 

@@ -25,6 +25,7 @@
 </script>
 
 <ConfirmDialog
+	size="lg"
 	bind:open
 	title="Grant a platform"
 	description="Lets {projectName}’s members run work on this HPC system. They still need a Slurm account on it to be charged to."

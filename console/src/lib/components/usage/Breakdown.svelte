@@ -14,7 +14,7 @@
 			value: (r) => r.gpu_hours,
 			format: (r) => hours(r.gpu_hours)
 		},
-		{ id: 'attempts', label: 'Attempts', align: 'end', from: 'sm', value: (r) => r.attempts }
+		{ id: 'attempts', label: 'Attempts', align: 'end', from: 480, value: (r) => r.attempts }
 	];
 	let sort = $state({ id: 'hours', desc: true });
 </script>

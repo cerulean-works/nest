@@ -158,7 +158,7 @@
 
 	const columns: Column<TestEmail>[] = [
 		{ id: 'when', label: 'Requested', minWidth: 160, cell: whenCell },
-		{ id: 'to', label: 'To', from: 'sm', format: (t) => t.recipient_hint },
+		{ id: 'to', label: 'To', from: 480, format: (t) => t.recipient_hint },
 		{
 			id: 'status',
 			label: 'Status',
@@ -169,11 +169,11 @@
 		{
 			id: 'attempts',
 			label: 'Attempts',
-			from: 'sm',
+			from: 672,
 			width: 90,
 			format: (t) => `${t.attempts} of ${t.max_attempts}`
 		},
-		{ id: 'detail', label: 'Details', from: 'md', format: detailOf }
+		{ id: 'detail', label: 'Details', from: 896, format: detailOf }
 	];
 
 	const TLS: Record<string, string> = {

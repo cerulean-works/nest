@@ -57,6 +57,7 @@
 
 <!-- Deletion is final and names its target: no suggested reason, and the admin types who. -->
 <ConfirmDialog
+	size="lg"
 	bind:open
 	title={`Delete ${name}?`}
 	description={`${name} will be signed out everywhere and can never sign in to this Nest again with the same account. Their history is kept.`}
