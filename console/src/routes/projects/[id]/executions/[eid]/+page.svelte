@@ -11,14 +11,15 @@
 		Section,
 		StateMark,
 		Tabs,
-		type StateTone
+		type StateTone,
+		Notice,
+		LogText
 	} from '@cerulean-works/ui';
 	import { onDestroy, untrack } from 'svelte';
 	import { invalidate, invalidateAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { ApiError, get, post, q, SHELL, SignedOut, type Shell } from '#lib/api.ts';
 	import { change } from '#lib/change.ts';
-	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import ComputeNetworkNotice from '#lib/components/platform/ComputeNetworkNotice.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
@@ -46,11 +47,9 @@
 		type LogStream,
 		type TimelineStep
 	} from '#lib/executions.ts';
-	import { WIDE_LABELS } from '#lib/facts.ts';
 	import { describe, when } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
-	import LogText from '#lib/components/executions/LogText.svelte';
-	import { logHighlight } from '#lib/log-view.svelte.ts';
+	import { logHighlight, NEST_LINES } from '#lib/log-view.svelte.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -318,7 +317,7 @@
 			</Notice>
 		{/if}
 
-		<Properties label="Run summary" class={WIDE_LABELS}>
+		<Properties label="Run summary" labels="wide">
 			<Property label="Run ID" mono>
 				<span class="min-w-0 break-all">{run.execution_id}</span>
 				<CopyButton text={run.execution_id} label="Copy run ID" size="icon-xs" />
@@ -489,7 +488,7 @@
 				{:else if acct.status === 'unavailable'}
 					<Notice tone="warn">Slurm sent no accounting record</Notice>
 				{:else}
-					<Properties label="Slurm accounting" class={WIDE_LABELS}>
+					<Properties label="Slurm accounting" labels="wide">
 						<Property label="Queue wait">
 							{#if acct.queue_wait_seconds === null}{@render missing('Not reported')}{:else}{span(
 									acct.queue_wait_seconds * 1000
@@ -523,7 +522,7 @@
 		{#if detail.attempts.length}
 			{@const a = detail.attempts[detail.attempts.length - 1]}
 			<Section title="Environment and runtime" id="identity-h">
-				<Properties class={WIDE_LABELS}>
+				<Properties labels="wide">
 					<Property label="Environment" mono={!!a.environment_digest}>
 						{#if a.environment_digest}<span class="min-w-0 break-all">{a.environment_digest}</span
 							>{:else}{@render missing('None sent (the worker’s own environment)')}{/if}
@@ -703,9 +702,16 @@
 	<span class="text-muted-foreground">{text}</span>
 {/snippet}
 
-<!-- Text, never markup: LogText renders text nodes and classes only. -->
+<!-- Text, never markup: LogText renders text nodes and classes only. Nest's own lines in the
+     worker log are muted while highlighting is on. -->
 {#snippet output(text: string, name: string, height = 'max-h-128', platform = false)}
-	<LogText {text} {name} {height} {platform} />
+	<LogText
+		{text}
+		{name}
+		class={height}
+		highlight={logHighlight.on}
+		muted={platform && logHighlight.on ? NEST_LINES : undefined}
+	/>
 {/snippet}
 
 <!-- The listener's own file download, not a Console page. -->

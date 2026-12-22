@@ -149,10 +149,42 @@ const EVENTS: Record<string, string> = {
 	'ci_access.revoked': 'CI access revoked',
 	'api_token.create': 'API token created',
 	'api_token.rotate': 'API token rotated',
-	'api_token.revoke': 'API token revoked'
+	'api_token.revoke': 'API token revoked',
+	// Written by the database as rows change.
+	'invitation.created': 'Invitation created',
+	'invitation.email_queued': 'Invitation email queued',
+	'invitation.email_failed': 'Invitation email failed',
+	'invitation.email_requeued': 'Invitation email sent again',
+	'invitation.token_issued': 'Invitation link issued',
+	'invite_link.created': 'Invite link created',
+	'invite_link.redeemed': 'Invite link used',
+	'invite_link.exhausted': 'Invite link used up',
+	'invite_link.revoked': 'Invite link revoked',
+	'platform.grant.added': 'Platform granted',
+	'platform.grant.removed': 'Platform revoked',
+	'provider.approval.granted': 'Provider approved',
+	'provider.approval.revoked': 'Provider approval revoked',
+	'slurm_account.link.added': 'Slurm account linked',
+	'slurm_account.link.changed': 'Slurm account link changed',
+	'slurm_account.link.removed': 'Slurm account unlinked',
+	'project.default_platform.set': 'Default platform set',
+	'project.default_platform.cleared': 'Default platform cleared',
+	'project.slurm_defaults.set': 'Slurm defaults set',
+	'project.slurm_defaults.cleared': 'Slurm defaults cleared',
+	'project.support_access.granted': 'Support access started',
+	'project.support_access.ended': 'Support access ended',
+	'project.support_access.role_changed': 'Support access role changed',
+	'project.authority_policy.set': 'Run identity policy set',
+	'service_principal.limits_changed': 'Session limit changed'
 };
 
-export const eventName = (e: AuditEvent) => EVENTS[e.event] ?? e.event;
+/** A key with no words of its own, as a sentence: `slurm_account.gpu_type.added` → "Slurm account gpu type added". */
+function sentence(key: string): string {
+	const words = key.replace(/[._]+/g, ' ').trim();
+	return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+export const eventName = (e: AuditEvent) => EVENTS[e.event] ?? sentence(e.event);
 
 /** A change worth showing: not a read, which every page view records. */
 export const isChange = (e: AuditEvent) => !/\.(list|read|policy|preview)$/.test(e.event);

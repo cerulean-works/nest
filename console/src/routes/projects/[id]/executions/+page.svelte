@@ -8,12 +8,12 @@
 		StateMark,
 		ViewBar,
 		type Level,
-		type ViewFilter
+		type ViewFilter,
+		Notice
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { get, q, type Shell } from '#lib/api.ts';
 	import ResourcesCell from '#lib/components/executions/ResourcesCell.svelte';
-	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';

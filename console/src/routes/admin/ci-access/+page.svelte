@@ -6,13 +6,13 @@
 		Property,
 		StateMark,
 		ViewBar,
-		ConfirmDialog
+		ConfirmDialog,
+		Notice
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { ApiError, q } from '#lib/api.ts';
 	import { CAPABILITIES, EVENTS, MISSING, statusOf, type CIRequest } from '#lib/ci.ts';
 	import { adminChange } from '#lib/components/admin/admin.ts';
-	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { day, when } from '#lib/messages.ts';

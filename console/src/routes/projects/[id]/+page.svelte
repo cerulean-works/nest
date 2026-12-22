@@ -7,12 +7,12 @@
 		Label,
 		Select,
 		toast,
-		ViewBar
+		ViewBar,
+		Notice
 	} from '@cerulean-works/ui';
 	import { goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { post, q, SHELL, type Shell } from '#lib/api.ts';
-	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import { pageActions } from '#lib/page-actions.svelte.ts';
 	import AddMemberDialog from '#lib/components/project/AddMemberDialog.svelte';
@@ -23,7 +23,7 @@
 	import MembersTable from '#lib/components/project/MembersTable.svelte';
 	import { change } from '#lib/change.ts';
 	import { day, describe, title } from '#lib/messages.ts';
-	import { labelOf, MANAGERS, memberName } from '#lib/projects.ts';
+	import { labelOf, MANAGERS, matchesMember, memberName } from '#lib/projects.ts';
 	import type { Member } from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
@@ -43,6 +43,7 @@
 	);
 	const e = $derived(eligibility(data.connect, data.id));
 	const path = $derived(`/api/projects/${q(data.id)}`);
+	const shownCount = $derived(members.filter((m) => matchesMember(m, query)).length);
 	const nameOf = memberName;
 
 	// Connect offers the last Project opened here first.
@@ -146,7 +147,10 @@
 	>
 		{#snippet badges()}
 			<span class="text-muted-foreground tabular-nums">
-				{members.length}<span class="sr-only">&nbsp;members</span>
+				<!-- While searching, how many match of how many there are. -->
+				{#if query.trim() && shownCount !== members.length}{shownCount} of {members.length}{:else}{members.length}{/if}<span
+					class="sr-only">&nbsp;members</span
+				>
 			</span>
 		{/snippet}
 		{#snippet actions()}

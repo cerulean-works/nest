@@ -9,8 +9,8 @@ importers:
   .:
     devDependencies:
       '@cerulean-works/ui':
-        specifier: github:cerulean-works/ui#e8c4fad
-        version: https://codeload.github.com/cerulean-works/ui/tar.gz/e8c4fad(@internationalized/date@3.12.4)(@sveltejs/kit@3.1.0(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.2(@typescript-eslint/types@8.71.2))(vite@8.3.4(@types/node@24.19.2)(jiti@2.7.0)))(svelte@5.57.2(@typescript-eslint/types@8.71.2))(typescript@6.0.3)(vite@8.3.4(@types/node@24.19.2)(jiti@2.7.0)))(svelte@5.57.2(@typescript-eslint/types@8.71.2))(tailwindcss@4.3.3)
+        specifier: github:cerulean-works/ui#d525d3a
+        version: https://codeload.github.com/cerulean-works/ui/tar.gz/d525d3a(@internationalized/date@3.12.4)(@sveltejs/kit@3.1.0(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.2(@typescript-eslint/types@8.71.2))(vite@8.3.4(@types/node@24.19.2)(jiti@2.7.0)))(svelte@5.57.2(@typescript-eslint/types@8.71.2))(typescript@6.0.3)(vite@8.3.4(@types/node@24.19.2)(jiti@2.7.0)))(svelte@5.57.2(@typescript-eslint/types@8.71.2))(tailwindcss@4.3.3)
       '@eslint/js':
         specifier: ^10.0.1
         version: 10.0.1(eslint@10.12.0(jiti@2.7.0))
@@ -92,8 +92,8 @@ packages:
   '@cacheable/utils@2.5.0':
     resolution: {integrity: sha512-buipgOVDkkPXNR5+xBpDw7Zk2n1EvU7qBJCNUcL7rhQ//kfpOXPAvQ511Os0vpLYJ1pZnvudNytkQt2hst3wqA==}
 
-  '@cerulean-works/ui@https://codeload.github.com/cerulean-works/ui/tar.gz/e8c4fad':
-    resolution: {tarball: https://codeload.github.com/cerulean-works/ui/tar.gz/e8c4fad}
+  '@cerulean-works/ui@https://codeload.github.com/cerulean-works/ui/tar.gz/d525d3a':
+    resolution: {tarball: https://codeload.github.com/cerulean-works/ui/tar.gz/d525d3a}
     version: 0.1.4
     peerDependencies:
       svelte: ^5.40.0
@@ -1521,7 +1521,7 @@ snapshots:
       hashery: 1.5.1
       keyv: 5.6.0
 
-  '@cerulean-works/ui@https://codeload.github.com/cerulean-works/ui/tar.gz/e8c4fad(@internationalized/date@3.12.4)(@sveltejs/kit@3.1.0(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.2(@typescript-eslint/types@8.71.2))(vite@8.3.4(@types/node@24.19.2)(jiti@2.7.0)))(svelte@5.57.2(@typescript-eslint/types@8.71.2))(typescript@6.0.3)(vite@8.3.4(@types/node@24.19.2)(jiti@2.7.0)))(svelte@5.57.2(@typescript-eslint/types@8.71.2))(tailwindcss@4.3.3)':
+  '@cerulean-works/ui@https://codeload.github.com/cerulean-works/ui/tar.gz/d525d3a(@internationalized/date@3.12.4)(@sveltejs/kit@3.1.0(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.2(@typescript-eslint/types@8.71.2))(vite@8.3.4(@types/node@24.19.2)(jiti@2.7.0)))(svelte@5.57.2(@typescript-eslint/types@8.71.2))(typescript@6.0.3)(vite@8.3.4(@types/node@24.19.2)(jiti@2.7.0)))(svelte@5.57.2(@typescript-eslint/types@8.71.2))(tailwindcss@4.3.3)':
     dependencies:
       '@lucide/svelte': 1.88.0(svelte@5.57.2(@typescript-eslint/types@8.71.2))
       bits-ui: 2.24.0(@internationalized/date@3.12.4)(@sveltejs/kit@3.1.0(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.2(@typescript-eslint/types@8.71.2))(vite@8.3.4(@types/node@24.19.2)(jiti@2.7.0)))(svelte@5.57.2(@typescript-eslint/types@8.71.2))(typescript@6.0.3)(vite@8.3.4(@types/node@24.19.2)(jiti@2.7.0)))(svelte@5.57.2(@typescript-eslint/types@8.71.2))

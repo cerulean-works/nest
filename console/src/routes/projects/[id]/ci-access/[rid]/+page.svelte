@@ -7,7 +7,8 @@
 		Property,
 		Section,
 		StateMark,
-		ConfirmDialog
+		ConfirmDialog,
+		Notice
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { post, q, type Shell } from '#lib/api.ts';
@@ -20,12 +21,10 @@
 		type CIExchange,
 		type CIExecution
 	} from '#lib/ci.ts';
-	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { change } from '#lib/change.ts';
-	import { WIDE_LABELS } from '#lib/facts.ts';
 	import { title, when } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
@@ -107,7 +106,7 @@
 			{/if}
 		{/snippet}
 
-		<Properties label="Request" class={WIDE_LABELS}>
+		<Properties label="Request" labels="wide">
 			<Property label="Status"><StateMark state={status.tone} label={status.text} /></Property>
 			<Property label="Repository">
 				{request.repository}

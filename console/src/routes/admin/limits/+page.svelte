@@ -6,14 +6,14 @@
 		Input,
 		Label,
 		Section,
-		ConfirmDialog
+		ConfirmDialog,
+		Notice
 	} from '@cerulean-works/ui';
 	import type { Snippet } from 'svelte';
 	import { invalidateAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { ApiError, q } from '#lib/api.ts';
 	import { adminChange } from '#lib/components/admin/admin.ts';
-	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import {

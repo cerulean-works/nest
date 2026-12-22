@@ -5,6 +5,10 @@
  */
 const KEY = 'nest.console.log-highlight';
 
+/** Lines Nest writes in a worker log, not the program: shown muted while highlighting is on. */
+export const NEST_LINES =
+	/^(Nest worker job_id=|Received execution ID: |Length: \d|Shell-escaped value: |Artifact directory: |Environment ID: |Worker bundle|Runtime ID: |User Python|Environment verified|Environment is not ready|nest: |hint: )/;
+
 class LogHighlight {
 	on = $state(true);
 

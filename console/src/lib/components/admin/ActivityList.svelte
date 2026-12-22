@@ -14,6 +14,8 @@
 
 	let { events, names, label }: Props = $props();
 
+	const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-|^[0-9a-f]{16,}$/i;
+
 	const who = (e: AuditEvent) =>
 		e.actor_user_id
 			? (names[e.actor_user_id] ?? 'Unknown user')
@@ -39,7 +41,8 @@
 		{#if e.target_user_id && names[e.target_user_id]}
 			<span class="text-muted-foreground">· {names[e.target_user_id]}</span>
 		{/if}
-		{#if e.resource_id && e.resource_type !== 'project' && e.resource_type !== 'user'}
+		<!-- What it acted on, when that is a name (a provider, a Slurm account); never a bare ID. -->
+		{#if e.resource_id && e.resource_type !== 'project' && e.resource_type !== 'user' && !ID.test(e.resource_id)}
 			<span class="font-mono text-small text-muted-foreground">{e.resource_id}</span>
 		{/if}
 		{#if outcomeNote(e)}

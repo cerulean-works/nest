@@ -1,10 +1,9 @@
 <script lang="ts">
-	import { Button, hint, Input, Label, Section, ConfirmDialog } from '@cerulean-works/ui';
+	import { Button, hint, Input, Label, Section, ConfirmDialog, Notice } from '@cerulean-works/ui';
 	import type { Snippet } from 'svelte';
 	import { invalidateAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { ApiError, post, q, type Shell } from '#lib/api.ts';
-	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';

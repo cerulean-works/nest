@@ -12,7 +12,8 @@
 		Section,
 		Select,
 		StateMark,
-		ConfirmDialog
+		ConfirmDialog,
+		Notice
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { ApiError, post, q, type Shell } from '#lib/api.ts';
@@ -32,7 +33,6 @@
 		type CIPrincipal,
 		type CIRequest
 	} from '#lib/ci.ts';
-	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';

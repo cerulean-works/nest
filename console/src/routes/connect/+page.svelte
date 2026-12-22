@@ -1,8 +1,7 @@
 <script lang="ts">
-	import { Chip, CopyBlock, EmptyState, Label, Section, Select } from '@cerulean-works/ui';
+	import { Chip, CopyBlock, EmptyState, Label, Section, Select, Notice } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import type { Shell } from '#lib/api.ts';
-	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import ComputeNetworkNotice from '#lib/components/platform/ComputeNetworkNotice.svelte';
 	import { eligibility } from '#lib/components/project/eligibility.ts';

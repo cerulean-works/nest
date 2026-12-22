@@ -1,5 +1,5 @@
 <script lang="ts">
-	import Notice from '#lib/components/Notice.svelte';
+	import { Notice } from '@cerulean-works/ui';
 	import { uncountedText, type Uncounted } from '#lib/usage.ts';
 
 	let { uncounted, failed = false }: { uncounted: Uncounted; failed?: boolean } = $props();

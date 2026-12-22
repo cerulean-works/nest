@@ -295,8 +295,15 @@
 {:else}
 	<Page title="Invitations" {breadcrumbs}>
 		{#snippet actions()}
-			<Button variant="quiet" size="bar" icon="link" onclick={() => (linkOpen = true)}>
-				New invite link
+			<!-- On a phone only its icon, so the trail keeps room. -->
+			<Button
+				variant="quiet"
+				size="bar"
+				icon="link"
+				aria-label="New invite link"
+				onclick={() => (linkOpen = true)}
+			>
+				<span class="max-sm:hidden">New invite link</span>
 			</Button>
 			<Button variant="primary" size="bar" icon="plus" onclick={() => (inviteOpen = true)}>
 				Invite people

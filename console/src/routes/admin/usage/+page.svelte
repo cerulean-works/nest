@@ -112,7 +112,7 @@
 {/snippet}
 
 {#if usage}
-	<Page title="Usage" wide>
+	<Page title="Usage" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
 		{#snippet toolbar()}
 			<!-- The range and the export, under the title: the title row keeps room for the trail at any width. -->
 			<div class="flex min-w-0 flex-1 items-center gap-1">

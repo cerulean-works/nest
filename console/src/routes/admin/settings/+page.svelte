@@ -1,7 +1,6 @@
 <script lang="ts">
-	import { EmptyState, hint, Section } from '@cerulean-works/ui';
+	import { EmptyState, hint, Section, Notice } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
-	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { short, when } from '#lib/messages.ts';

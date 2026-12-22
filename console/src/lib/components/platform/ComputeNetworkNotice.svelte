@@ -1,5 +1,5 @@
 <script lang="ts">
-	import Notice from '#lib/components/Notice.svelte';
+	import { Notice } from '@cerulean-works/ui';
 	import { COMPUTE_NETWORK_NOTICE } from '#lib/messages.ts';
 
 	interface Props {
