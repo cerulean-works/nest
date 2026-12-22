@@ -5,8 +5,8 @@
 	interface Props {
 		open: boolean;
 		title: string;
-		/** One sentence: what this does, and what it doesn't. */
-		description: string;
+		/** One sentence, only when it says what the title doesn't: a consequence, a limit. */
+		description?: string;
 		submit: string;
 		/**
 		 * Runs the change with the reason given; throws its failure's sentence (see `change`).
@@ -78,13 +78,13 @@
 	<Dialog.Content class="max-h-[calc(100dvh-2rem)] max-w-lg overflow-y-auto">
 		<Dialog.Header>
 			<Dialog.Title>{title}</Dialog.Title>
-			<Dialog.Description>{description}</Dialog.Description>
+			{#if description}<Dialog.Description>{description}</Dialog.Description>{/if}
 		</Dialog.Header>
 		<form class="grid gap-4" {onsubmit}>
 			{#if children}{@render children()}{/if}
 			{#if reason !== undefined}
 				<div class="grid gap-1.5">
-					<Label for="action-reason">Reason</Label>
+					<Label for="action-reason">Reason for the audit log</Label>
 					<Input
 						id="action-reason"
 						bind:value={why}
@@ -92,9 +92,6 @@
 						maxlength={1000}
 						autocomplete="off"
 					/>
-					<p class="text-small text-muted-foreground">
-						Saved in the security audit log with your name. Edit it if there's more to say.
-					</p>
 				</div>
 			{/if}
 			<FormError {error} />

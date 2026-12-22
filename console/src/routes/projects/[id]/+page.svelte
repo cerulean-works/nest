@@ -2,30 +2,28 @@
 	import {
 		Button,
 		ConfirmDialog,
-		CopyButton,
-		FormError,
+		DropdownMenu,
+		hint,
+		Icon,
 		Input,
 		Label,
-		Properties,
-		Property,
-		Section,
 		Select,
-		StateMark,
 		toast
 	} from '@cerulean-works/ui';
 	import { goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { ApiError, post, q, SHELL, type Shell } from '#lib/api.ts';
+	import { post, q, SHELL, type Shell } from '#lib/api.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
+	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import { eligibility } from '#lib/components/project/eligibility.ts';
+	import AddMemberDialog from '#lib/components/project/AddMemberDialog.svelte';
+	import { eligibility, status } from '#lib/components/project/eligibility.ts';
 	import { rememberProject } from '#lib/components/project/load.ts';
 	import { ROLE_HINT, ROLE_OPTIONS } from '#lib/components/project/roles.ts';
-	import ShownOnce from '#lib/components/project/ShownOnce.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import MembersTable from '#lib/components/project/MembersTable.svelte';
 	import { change } from '#lib/change.ts';
-	import { describe, INELIGIBLE, title, when } from '#lib/messages.ts';
+	import { day, describe, title } from '#lib/messages.ts';
 	import { labelOf, MANAGERS, memberName } from '#lib/projects.ts';
 	import type { Member } from '#lib/types.ts';
 	import type { PageProps } from './$types';
@@ -70,65 +68,12 @@
 		removeOpen = true;
 	}
 
-	// Adding someone who has signed in, by their email; anyone else gets an invitation.
-	let email = $state('');
-	let role = $state('member');
-	let adding = $state(false);
-	let addError = $state<string | null>(null);
-	/** The address nobody has signed in with yet: offer an invitation instead. */
-	let unknown = $state<string | null>(null);
-	let issued = $state<{ link: string; emailed: boolean; email: string } | null>(null);
+	let addOpen = $state(false);
+	let query = $state('');
 
-	async function add(ev: SubmitEvent) {
-		ev.preventDefault();
-		const address = email.trim();
-		adding = true;
-		addError = null;
-		unknown = null;
-		issued = null;
-		try {
-			await change(() => post(`${path}/members`, { email: address, role }), `${address} added.`);
-			email = '';
-		} catch (failure) {
-			const cause = (failure as Error).cause;
-			// A server before stage 2 knows only user IDs and answers invalid_request: the
-			// invitation is the way in there too.
-			if (
-				cause instanceof ApiError &&
-				(cause.code === 'no_account_for_email' || cause.code === 'invalid_request')
-			)
-				// Only while the field still holds that address: an edit since makes it stale.
-				unknown = email.trim() === address ? address : null;
-			else addError = (failure as Error).message;
-		} finally {
-			adding = false;
-		}
-	}
-
-	async function inviteInstead() {
-		// The offer is for the address it was made for, never a different one typed since.
-		if (!unknown || unknown !== email.trim()) return;
-		const address = unknown;
-		adding = true;
-		addError = null;
-		try {
-			const r = await change(
-				() =>
-					post<{ link: string; emailed: boolean }>(`${path}/invitations`, {
-						email: address,
-						role,
-						send_email: true
-					}),
-				(r) => (r.emailed ? 'Invitation sent.' : 'Invitation created.')
-			);
-			issued = { link: r.link, emailed: r.emailed, email: address };
-			unknown = null;
-			email = '';
-		} catch (failure) {
-			addError = (failure as Error).message;
-		} finally {
-			adding = false;
-		}
+	async function copyId() {
+		await navigator.clipboard.writeText(data.id);
+		toast.success('Project ID copied.');
 	}
 
 	async function leave() {
@@ -137,7 +82,7 @@
 		} catch (failure) {
 			throw new Error(describe(failure), { cause: failure });
 		}
-		toast.success('You left the Project.');
+		toast.success('You left the project.');
 		await invalidate(SHELL);
 		await goto(resolve('/projects'));
 	}
@@ -145,19 +90,25 @@
 
 {#snippet actionsCell(m: Member)}
 	{#if m.role !== 'owner' && m.user_id !== me}
-		<Button
-			size="xs"
-			variant="ghost"
-			aria-label="Change role of {nameOf(m)}"
-			onclick={() => changeRole(m)}>Change role</Button
-		>
-		<Button
-			size="xs"
-			variant="ghost"
-			class="text-destructive"
-			aria-label="Remove {nameOf(m)}"
-			onclick={() => remove(m)}>Remove</Button
-		>
+		<!-- Shown on the row's hover or focus: one control per row, never a column of red buttons. -->
+		<DropdownMenu.Root>
+			<DropdownMenu.Trigger
+				variant="ghost"
+				size="icon-xs"
+				icon="ellipsis"
+				class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100"
+				aria-label="Actions for {nameOf(m)}"
+			/>
+			<DropdownMenu.Content align="end" class="min-w-44">
+				<DropdownMenu.Item icon="user-cog" onSelect={() => changeRole(m)}
+					>Change role…</DropdownMenu.Item
+				>
+				<DropdownMenu.Separator />
+				<DropdownMenu.Item icon="user-minus" variant="destructive" onSelect={() => remove(m)}
+					>Remove from project…</DropdownMenu.Item
+				>
+			</DropdownMenu.Content>
+		</DropdownMenu.Root>
 	{/if}
 {/snippet}
 
@@ -170,114 +121,90 @@
 	</Select.Root>
 {/snippet}
 
+{#snippet search()}
+	<div class="relative w-56" role="search">
+		<Icon
+			name="search"
+			size="sm"
+			class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
+		/>
+		<Input
+			type="search"
+			aria-label="Find a member"
+			autocomplete="off"
+			spellcheck="false"
+			placeholder="Search"
+			class="h-7 pl-8"
+			bind:value={query}
+		/>
+	</div>
+{/snippet}
+
 {#if !read.ok}
 	<Unavailable why={read.why} />
 {:else if project}
-	<Page title="Members" breadcrumbs={[{ label, href: resolve('/projects/[id]', { id: data.id }) }]}>
+	<Page
+		title="Members"
+		breadcrumbs={[{ label, href: resolve('/projects/[id]', { id: data.id }) }]}
+		toolbar={members.some((m) => m.email !== undefined) ? search : undefined}
+	>
 		{#snippet badges()}
 			<span class="text-muted-foreground tabular-nums">
 				{members.length}<span class="sr-only">&nbsp;members</span>
 			</span>
 		{/snippet}
-		<Properties label="Project">
-			<Property label="Owner" value={owner ? nameOf(owner) : null} />
-			<Property label="Your role" value={title(project.role ?? '')} />
-			<Property label="Created" value={when(project.created_at)} />
-			<Property label="Project ID" mono>
-				{project.id}
-				<CopyButton text={project.id} label="Copy Project ID" size="icon-xs" />
-			</Property>
-		</Properties>
+		{#snippet actions()}
+			{#if manager}
+				<Button variant="primary" size="bar" icon="plus" onclick={() => (addOpen = true)}>
+					Add member
+				</Button>
+			{/if}
+			<DropdownMenu.Root>
+				<DropdownMenu.Trigger
+					variant="quiet"
+					size="icon-sm"
+					icon="ellipsis"
+					aria-label="Project actions"
+				/>
+				<DropdownMenu.Content align="end" class="min-w-56">
+					<DropdownMenu.Item icon="copy" onSelect={copyId}>Copy project ID</DropdownMenu.Item>
+					<DropdownMenu.Item disabled icon="calendar">
+						Created {day(project.created_at)}{owner ? ` for ${nameOf(owner)}` : ''}
+					</DropdownMenu.Item>
+					{#if project.role && project.role !== 'owner'}
+						<DropdownMenu.Separator />
+						<DropdownMenu.Item
+							icon="log-out"
+							variant="destructive"
+							onSelect={() => (leaveOpen = true)}>Leave project…</DropdownMenu.Item
+						>
+					{/if}
+				</DropdownMenu.Content>
+			</DropdownMenu.Root>
+		{/snippet}
 
 		{#if e.known && !e.eligible}
-			<div class="mt-4 grid gap-1 text-body">
-				<StateMark state="preempting" label="Running work here still needs:" />
-				<ul class="list-disc pl-8 text-muted-foreground">
-					{#each e.reasons as r (r)}<li>{INELIGIBLE[r] ?? 'A requirement is missing.'}</li>{/each}
-				</ul>
-			</div>
-		{/if}
-
-		<MembersTable {members} {me} actions={manager ? actionsCell : undefined} />
-
-		{#if manager}
-			<Section title="Add a member" id="add-h">
-				<form class="grid gap-3" onsubmit={add}>
-					<div class="grid gap-3 sm:grid-cols-[1fr_10rem]">
-						<div class="grid gap-1.5">
-							<Label for="add-email">Email</Label>
-							<Input
-								id="add-email"
-								type="email"
-								required
-								autocomplete="off"
-								spellcheck="false"
-								placeholder="ada@example.org"
-								bind:value={email}
-								oninput={() => (unknown = null)}
-							/>
-						</div>
-						<div class="grid gap-1.5">
-							<Label for="add-role">Role</Label>
-							{@render roles('add-role', role, (r) => (role = r))}
-						</div>
-					</div>
-					<p class="text-small text-muted-foreground">{ROLE_HINT}</p>
-					<FormError error={addError} />
-					{#if unknown}
-						<div class="grid gap-2 text-body" role="status">
-							<p>
-								Nobody with that email has signed in to Nest yet.
-								<span class="text-muted-foreground">
-									Send {unknown} an invitation instead: they join as {title(role)} when they sign in with
-									that address.
-								</span>
-							</p>
-							<div>
-								<Button size="sm" variant="primary" pending={adding} onclick={inviteInstead}>
-									Send an invitation instead
-								</Button>
-							</div>
-						</div>
-					{/if}
-					{#if issued}
-						<ShownOnce
-							label="Invitation link"
-							link={issued.link}
-							lead={issued.emailed
-								? `Invitation emailed to ${issued.email}.`
-								: `Invitation created for ${issued.email}. Send them this link.`}
-						/>
-					{/if}
-					<div>
-						<Button type="submit" variant="primary" pending={adding && !unknown}>Add member</Button>
-					</div>
-				</form>
-				<p class="mt-3 text-body text-muted-foreground">
-					To invite several people or share a link, use
+			<Notice tone="warn" class="mb-4">
+				Can’t run here yet: {status(e).text.replace(/^Needs/, 'needs')}.
+				{#if shell.admin}
 					<a
-						href={resolve('/projects/[id]/invitations', { id: data.id })}
-						class="text-link underline-offset-4 hover:underline">Invitations</a
-					>.
-				</p>
-			</Section>
-		{:else}
-			<p class="mt-6 text-body text-muted-foreground">
-				Only the Project’s Owner and Admins can manage its members and invitations.
-			</p>
+						class="text-link underline-offset-4 hover:underline"
+						href={resolve('/admin/projects/[id]', { id: data.id })}>Set it up</a
+					>
+				{:else}
+					A platform administrator sets it up.
+				{/if}
+			</Notice>
 		{/if}
 
-		{#if project.role && project.role !== 'owner'}
-			<Section title="Leave this Project" id="leave-h">
-				<Button variant="destructive" onclick={() => (leaveOpen = true)}>Leave Project</Button>
-			</Section>
-		{/if}
+		<MembersTable {members} {me} {query} actions={manager ? actionsCell : undefined} />
 	</Page>
+
+	{#if manager}<AddMemberDialog bind:open={addOpen} project={data.id} />{/if}
 
 	<ActionDialog
 		bind:open={roleOpen}
 		title="Change {target ? nameOf(target) : ''}’s role"
-		description="The new role takes effect at once. No role grants HPC access by itself."
 		submit="Change role"
 		ready={!!target && newRole !== target.role}
 		run={() =>
@@ -287,9 +214,8 @@
 			)}
 	>
 		<div class="grid gap-1.5">
-			<Label for="new-role">Role</Label>
+			<Label for="new-role"><span {@attach hint(ROLE_HINT)}>Role</span></Label>
 			{@render roles('new-role', newRole, (r) => (newRole = r))}
-			<p class="text-small text-muted-foreground">{ROLE_HINT}</p>
 		</div>
 	</ActionDialog>
 
@@ -309,7 +235,7 @@
 		bind:open={leaveOpen}
 		title="Leave {project.name}?"
 		description="You’ll lose access to it, including running work in it."
-		confirmLabel="Leave Project"
+		confirmLabel="Leave project"
 		danger
 		onconfirm={leave}
 	/>

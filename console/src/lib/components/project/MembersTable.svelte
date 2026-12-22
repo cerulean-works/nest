@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { Input, Label } from '@cerulean-works/ui';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { calendarDay, day, title } from '#lib/messages.ts';
 	import { matchesMember, memberName, supportLabel } from '#lib/projects.ts';
@@ -12,14 +11,15 @@
 		me: string;
 		/** The row's actions, in a last column; none for a caller who may not change members. */
 		actions?: Snippet<[Member]>;
+		/** Filters by name or email, where the server sent addresses; the page owns the field. */
+		query?: string;
 	}
 
-	let { members, me, actions }: Props = $props();
+	let { members, me, actions, query = '' }: Props = $props();
 
 	// Only where the server sent addresses (Owners, Admins, platform support): they alone get the
 	// column, the search and the sort by email. For everyone else the field is simply absent.
 	const showEmail = $derived(members.some((m) => m.email !== undefined));
-	let query = $state('');
 	const rows = $derived(showEmail ? members.filter((m) => matchesMember(m, query)) : members);
 
 	const columns = $derived<Column<Member>[]>([
@@ -51,7 +51,7 @@
 				]
 			: []),
 		...(actions
-			? [{ id: 'actions', label: '', align: 'end' as const, minWidth: 170, cell: actions }]
+			? [{ id: 'actions', label: '', align: 'end' as const, width: 48, cell: actions }]
 			: [])
 	]);
 </script>
@@ -78,18 +78,4 @@
 	</span>
 {/snippet}
 
-{#if showEmail}
-	<div class="mt-6 grid max-w-sm gap-1.5">
-		<Label for="member-search">Find a member</Label>
-		<Input
-			id="member-search"
-			type="search"
-			autocomplete="off"
-			spellcheck="false"
-			placeholder="Name or email"
-			bind:value={query}
-		/>
-	</div>
-{/if}
-
-<Table class="mt-6" label="Project members" {columns} {rows} key={(m) => m.user_id} />
+<Table label="Project members" {columns} {rows} key={(m) => m.user_id} />
