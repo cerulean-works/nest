@@ -182,7 +182,7 @@
 		</p>
 		<p class="mt-1 text-body text-muted-foreground">
 			{#if membership}
-				You’re a member here, as {title(membership.role).toLowerCase()}.
+				Your role here: {title(membership.role)}.
 				<a
 					href={resolve('/projects/[id]', { id: project.id })}
 					class="text-link underline-offset-4 hover:underline">Open it in your projects</a

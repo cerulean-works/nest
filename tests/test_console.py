@@ -2962,7 +2962,7 @@ class ConsoleProjectCreationTests(_AdminBrowserBase):
         self.page.get_by_role("button", name="Create project").click()
         self.page.get_by_role("heading", name="mine", level=1).wait_for()
         self.note("Created mine. You’re its Owner.")
-        self.page.locator("main").get_by_text("You’re a member here, as owner.").wait_for()
+        self.page.locator("main").get_by_text("Your role here: Owner.").wait_for()
         [(mine, actor, why)] = self.created("mine")
         self.assertEqual((actor, why), (str(me), "my own lab"))
         self.assertEqual(self.role(mine, me), "owner")
