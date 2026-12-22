@@ -115,7 +115,12 @@ class ListenerPagesShareTheConsoleStylesheet(unittest.TestCase):
             self.assertNotIn("style=", page, name)
             self.assertNotIn("<style", page, name)
             self.assertIn('class="scheme-auto"', page, name)
-            self.assertIn("Nest never asks for your HPC password or one-time code.", page, name)
+            # The reminder sits on the CLI sign-in pages only.
+            self.assertEqual(
+                "Nest never asks for your HPC password or one-time code." in page,
+                name in ("approve", "code"),
+                name,
+            )
         # The listener's old stylesheet is gone, so nothing can link a copy that drifts.
         self.assertIsNone(console_asset("console.css"))
 

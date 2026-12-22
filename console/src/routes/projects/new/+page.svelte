@@ -112,7 +112,7 @@
 			description="Ask a platform administrator to create one for you, or a project’s Owner to invite you."
 		>
 			{#snippet actions()}
-				<Button variant="link" href={resolve('/projects')}>Back to projects</Button>
+				<Button variant="link" href={resolve('/projects')}>Back to Projects</Button>
 			{/snippet}
 		</EmptyState>
 	</Page>

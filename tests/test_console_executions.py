@@ -1326,6 +1326,13 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
     def listing(self, page=None):
         return self.go(f"/projects/{self.project}/executions", "Runs", page)
 
+    def refresh_run(self):
+        """Reads the run again by hand: the run page's ⌘K row."""
+        self.page.keyboard.press("ControlOrMeta+k")
+        self.page.keyboard.type("Refresh run")
+        self.page.get_by_role("option", name=re.compile("^Refresh run")).wait_for()
+        self.page.keyboard.press("Enter")
+
     def detail(self, execution_id, page=None):
         return self.go(
             f"/projects/{self.project}/executions/{execution_id}",
@@ -1785,13 +1792,13 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
                 body=json.dumps({"error": "rate_limited", "limit": "user", "retry_after": 10}),
             ),
         )
-        self.page.get_by_role("button", name="Refresh").click()
+        self.refresh_run()
         self.page.get_by_text("Too many requests for now").wait_for()
         # The run last read stays, with its actions.
         self.assertIn("Running", self.page.get_by_label("Run summary").inner_text())
         self.page.get_by_role("button", name="Cancel run").wait_for()
         self.page.unroute(route)
-        self.page.get_by_role("button", name="Refresh").click()
+        self.refresh_run()
         self.page.get_by_text("Too many requests for now").wait_for(state="detached")
         self.assertEqual(self.problems, [])
 
@@ -1805,7 +1812,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
                 status=404, content_type="application/json", body=json.dumps({"error": "not_found"})
             ),
         )
-        self.page.get_by_role("button", name="Refresh").click()
+        self.refresh_run()
         self.page.get_by_role("heading", name="Project not available", level=1).wait_for()
         self.assertEqual(self.page.get_by_label("Run summary").count(), 0)
         self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
@@ -1815,7 +1822,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         second = self.submit_as(self.member, say("the second run"))
         first, _ = self.held_job()
         self.detail(first)
-        self.page.get_by_role("button", name="Refresh").click()  # a run read in place
+        self.refresh_run()  # a run read in place
         self.page.get_by_role("button", name="Cancel run").wait_for()
         self.page.evaluate(f"location.hash = '#/projects/{self.project}/executions/{second}'")
         self.page.get_by_role("heading", name=f"Run {second[:12]}", level=1).wait_for()
@@ -1833,7 +1840,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         held = []
         route = f"**/api/projects/{self.project}/executions/{first}"
         self.page.route(route, lambda r: held.append(r))  # answered only when released
-        self.page.get_by_role("button", name="Refresh").click()
+        self.refresh_run()
         for _ in range(50):
             if held:
                 break

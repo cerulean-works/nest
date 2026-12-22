@@ -44,16 +44,11 @@
 		align="start"
 		class="w-(--bits-dropdown-menu-anchor-width) min-w-60"
 	>
-		<div class="grid px-2 py-1.5 text-body">
-			<span class="truncate font-medium text-foreground">{name}</span>
-			{#if session.email}
-				<span class="truncate text-small text-muted-foreground">{session.email}</span>
-			{/if}
-			{#if admin}
-				<span class="truncate text-small text-muted-foreground">Platform administrator</span>
-			{/if}
-		</div>
-		<DropdownMenu.Separator />
+		<!-- The trigger already names them: the menu adds only what it doesn't say. -->
+		{#if admin}
+			<p class="truncate px-2 py-1.5 text-small text-muted-foreground">Platform administrator</p>
+			<DropdownMenu.Separator />
+		{/if}
 		<DropdownMenu.Group>
 			<DropdownMenu.GroupHeading>Theme</DropdownMenu.GroupHeading>
 			<DropdownMenu.RadioGroup

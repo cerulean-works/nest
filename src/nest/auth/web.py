@@ -328,13 +328,15 @@ _SECURITY_HEADERS = {
 _FORM_PAGE_HEADERS = {"Referrer-Policy": "same-origin", "Content-Security-Policy": PAGE_CSP}
 
 
-def _frame(title: str, body: str, *, root: str = "") -> str:
+def _frame(title: str, body: str, *, root: str = "", sign_in: bool = False) -> str:
     """
     A `str.format` template of one of the listener's own pages: the Console's
     sign-in card, with its mark, around `title` (a `{title}` field or text without
     braces) and `body`. It links the Console's own stylesheet, whose
     `listener.css` styles these classes, and `scheme-auto` follows the operating
     system's light or dark appearance. No script and no inline style, for `PAGE_CSP`.
+    `sign_in` adds the reminder that Nest never asks for an HPC password: the
+    CLI sign-in pages only, not every page the listener draws.
     """
     return (
         f'<!doctype html><html lang="en" class="scheme-auto"{root}><head><meta charset="utf-8">'
@@ -347,8 +349,12 @@ def _frame(title: str, body: str, *, root: str = "") -> str:
         f'<a class="page-brand" href="{CONSOLE_PATH}" aria-label="Nest Console">'
         f'<img src="{CONSOLE_PATH}/cerulean-mark.png" alt="" width="32" height="32"></a>'
         f"<h1>{title}</h1>{body}"
-        '<p class="page-foot">Nest never asks for your HPC password or one-time code.</p>'
-        "</div></main></body></html>"
+        + (
+            '<p class="page-foot">Nest never asks for your HPC password or one-time code.</p>'
+            if sign_in
+            else ""
+        )
+        + "</div></main></body></html>"
     )
 
 
@@ -370,6 +376,7 @@ _APPROVE_PAGE = _frame(
     '<button class="btn primary" type="submit" name="decision" value="approve">Approve</button> '
     '<button class="btn secondary" type="submit" name="decision" value="deny">Deny</button>'
     "</form>",
+    sign_in=True,
 )
 
 _CODE_PAGE = _frame(
@@ -381,6 +388,7 @@ _CODE_PAGE = _frame(
     'autocapitalize="characters" maxlength="16" required></div>'
     '<div class="actions-row"><button class="btn primary" type="submit">Continue</button></div>'
     "</form>",
+    sign_in=True,
 )
 
 

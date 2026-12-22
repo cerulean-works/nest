@@ -13,6 +13,13 @@
 	let { open = $bindable(), user, action }: Props = $props();
 
 	const name = $derived(nameOf(user));
+
+	/** What a service-wide role leaves alone, a plain row each. */
+	const UNCHANGED = [
+		'Their projects and their role in each: unchanged',
+		'Compute access (platforms, Slurm accounts, provider approvals): unchanged',
+		'Sessions, CLI sign-ins and service principals: unchanged'
+	];
 	const grant = $derived(action === 'grant');
 </script>
 
@@ -21,8 +28,9 @@
 	bind:open
 	title={grant ? 'Make platform administrator?' : 'Remove platform administrator?'}
 	description={grant
-		? `${name} will be able to administer this whole Nest from their next request, without signing in again.`
-		: `${name} will lose administration of this Nest from their next request. They stay signed in.`}
+		? `${name} will administer this whole Nest from their next request: the user directory, projects for others, platform grants, Slurm account links, provider approvals, the audit log and other administrators’ roles.`
+		: `${name} will lose administration of this Nest from their next request: platform pages and routes refuse them. They stay signed in.`}
+	consequences={UNCHANGED}
 	confirmLabel={grant ? 'Make administrator' : 'Remove administrator'}
 	danger={!grant}
 	reason=""
@@ -39,29 +47,4 @@
 						? `${name} was already a platform administrator.`
 						: `${name} wasn’t a platform administrator.`
 		)}
->
-	<div class="grid gap-2 rounded-md border border-divider p-3 text-body" data-testid="role-scope">
-		<p class="font-medium">What this changes</p>
-		{#if grant}
-			<p>
-				A platform administrator manages Nest itself: the user directory, creating projects for
-				others, platform grants, Slurm account links, Provider approvals, the audit log and other
-				administrators’ roles.
-			</p>
-		{:else}
-			<p>
-				They can no longer use platform pages or administration routes. Requests already open in
-				their browser are refused at the next one.
-			</p>
-		{/if}
-		<p class="font-medium">What it doesn’t change</p>
-		<ul class="list-disc space-y-0.5 pl-5 text-muted-foreground">
-			<li>Their projects and their role in each (Owner, Admin, Member or Viewer).</li>
-			<li>
-				Compute access: no HPC platform, Slurm account, Provider approval or HPC identity is granted
-				or taken away.
-			</li>
-			<li>Their sessions, CLI sign-ins and any service principals.</li>
-		</ul>
-	</div>
-</ConfirmDialog>
+/>

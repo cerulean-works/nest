@@ -101,7 +101,7 @@
 {#if data.signedOut}
 	<SignedOutGate />
 {:else}
-	<Page title="Projects" toolbar={list.length ? filters : undefined}>
+	<Page title="Projects" toolbar={list.length ? filters : undefined} flush={!!list.length}>
 		{#snippet actions()}
 			<!-- Platform administrators only, as the server allows. -->
 			{#if shell.admin}

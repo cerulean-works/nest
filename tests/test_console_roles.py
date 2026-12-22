@@ -63,7 +63,9 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
         self.page.get_by_role("button", name="Make administrator").click()
         text = self.dismiss()
         self.assertIn("Make platform administrator?", text)
-        self.assertIn("What it doesn’t change", text)
+        self.assertIn(
+            "Compute access (platforms, Slurm accounts, provider approvals): unchanged", text
+        )
         self.assertIn("Compute access", text)
         self.assertIn("Their projects and their role in each", text)
         self.assertEqual(self.roles(self.bob), [])
@@ -211,7 +213,7 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
         self.page.evaluate(
             "Promise.all(document.getAnimations().map((a) => a.finished.catch(() => null)))"
         )
-        dialog.get_by_text("What it doesn’t change").wait_for()
+        dialog.get_by_text("Compute access", exact=False).wait_for()
         self.page.screenshot(path=os.path.join(_evidence(), "console-roles-mobile-dialog.png"))
         self.assertLessEqual(
             self.page.evaluate("document.documentElement.scrollWidth"), 390, "no sideways scroll"

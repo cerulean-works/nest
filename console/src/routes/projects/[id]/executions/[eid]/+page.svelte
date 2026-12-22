@@ -21,6 +21,7 @@
 	import { ApiError, get, post, q, SHELL, SignedOut, type Shell } from '#lib/api.ts';
 	import { change } from '#lib/change.ts';
 	import Page from '#lib/components/Page.svelte';
+	import { pageActions } from '#lib/page-actions.svelte.ts';
 	import ComputeNetworkNotice from '#lib/components/platform/ComputeNetworkNotice.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import {
@@ -153,6 +154,35 @@
 			buildLogLoading = false;
 		}
 	}
+
+	// The page reads the run again as it changes (and on focus): reading it by hand is a ⌘K row,
+	// not a button in the header.
+	pageActions(
+		() => (run ? `Run ${run.execution_id.slice(0, 12)}` : 'Run'),
+		() =>
+			run
+				? [
+						{
+							id: 'refresh-run',
+							label: 'Refresh run',
+							icon: 'refresh-cw',
+							keywords: ['reload', 'read again'],
+							run: () => void (refreshing || refresh())
+						},
+						...(detail?.permissions.cancel
+							? [
+									{
+										id: 'cancel-run',
+										label: 'Cancel run…',
+										icon: 'octagon-x' as const,
+										keywords: ['stop'],
+										run: () => (cancelOpen = true)
+									}
+								]
+							: [])
+					]
+				: []
+	);
 
 	async function refresh() {
 		refreshing = true;
@@ -289,14 +319,6 @@
 			<StateMark state={toneOf(run.state)} label={stateLabel(run.state, run.cancel_requested)} />
 		{/snippet}
 		{#snippet actions()}
-			<Button
-				size="icon-sm"
-				variant="ghost"
-				icon="refresh-cw"
-				aria-label="Refresh"
-				pending={refreshing}
-				onclick={refresh}
-			/>
 			{#if detail.permissions.cancel}
 				<Button
 					size="bar"

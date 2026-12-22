@@ -120,7 +120,7 @@
 	</span>
 {/snippet}
 
-<Page title="All projects" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
+<Page title="All projects" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]} flush>
 	{#snippet actions()}
 		<Button variant="primary" size="bar" icon="plus" href={resolve('/projects/new')}>
 			New project

@@ -135,7 +135,11 @@
 {/snippet}
 
 {#if list}
-	<Page title="CI access" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
+	<Page
+		title="CI access"
+		breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}
+		flush={list.enabled}
+	>
 		<!-- Off and empty, the views and the count say nothing: the notice is the page. -->
 		{#snippet toolbar()}
 			{#if list && (list.enabled || list.requests.length || data.status !== 'pending')}

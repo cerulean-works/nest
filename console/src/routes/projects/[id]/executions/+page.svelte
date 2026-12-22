@@ -304,7 +304,7 @@
 		/>
 	</Page>
 {:else}
-	<Page title="Runs" {breadcrumbs} wide>
+	<Page title="Runs" {breadcrumbs} wide flush>
 		{#snippet toolbar()}
 			<ViewBar
 				filters={chips}
@@ -320,7 +320,7 @@
 		{/snippet}
 
 		{#if failure}
-			<Notice tone="bad" class="mb-4">{failure}</Notice>
+			<Notice tone="bad" class="my-4">{failure}</Notice>
 		{/if}
 
 		{#if shown.length === 0 && !filtered && !loading && !failure}

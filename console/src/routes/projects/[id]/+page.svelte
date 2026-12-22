@@ -144,6 +144,7 @@
 		title="Members"
 		breadcrumbs={[{ label, href: resolve('/projects/[id]', { id: data.id }) }]}
 		toolbar={members.some((m) => m.email !== undefined) ? search : undefined}
+		flush={members.some((m) => m.email !== undefined)}
 	>
 		{#snippet badges()}
 			<span class="text-muted-foreground tabular-nums">

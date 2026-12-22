@@ -27,7 +27,7 @@
 				: 'Only the project’s Owner and Admins can see this.'}
 		>
 			{#snippet actions()}
-				<Button variant="link" href={resolve('/projects')}>Back to your projects</Button>
+				<Button variant="link" href={resolve('/projects')}>Back to Projects</Button>
 			{/snippet}
 		</EmptyState>
 	</Page>

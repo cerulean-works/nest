@@ -118,7 +118,7 @@
 	const columns: Column<DirectoryUser>[] = [
 		{ id: 'name', label: 'Name', minWidth: 160, cell: nameCell },
 		{ id: 'email', label: 'Email', from: 480, format: (u) => u.email ?? '' },
-		{ id: 'status', label: 'Status', width: 110, cell: statusCell },
+		{ id: 'status', label: 'Status', width: 110, value: (u) => u.status, hideSame: true, cell: statusCell },
 		{ id: 'roles', label: 'Service role', from: 480, width: 140, cell: rolesCell },
 		{
 			id: 'signed-in',
@@ -150,7 +150,7 @@
 	{/if}
 {/snippet}
 
-<Page title="Users" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
+<Page title="Users" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]} flush>
 	{#snippet toolbar()}
 		<ViewBar
 			views={VIEWS}
