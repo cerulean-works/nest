@@ -22,7 +22,7 @@
 				: 'Nest';
 
 	const columns: Column<AuditEvent>[] = [
-		{ id: 'when', label: 'When', width: 150, cell: whenCell },
+		{ id: 'when', label: 'When', value: (e) => new Date(e.occurred_at), cell: whenCell },
 		{ id: 'event', label: 'Change', cell: eventCell },
 		{ id: 'by', label: 'By', from: 'sm', width: 180, format: who },
 		{ id: 'reason', label: 'Reason', from: 'md', cell: reasonCell }

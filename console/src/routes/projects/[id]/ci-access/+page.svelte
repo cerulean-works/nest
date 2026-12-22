@@ -325,7 +325,7 @@
 {#if !data.ci.ok || !view}
 	<Unavailable why={data.ci.ok ? 'missing' : data.ci.why} title="CI access" {breadcrumbs} />
 {:else}
-	<Page title="CI access" {breadcrumbs} width="narrow">
+	<Page title="CI access" {breadcrumbs}>
 		{#snippet actions()}
 			{#if view.enabled}
 				<Button variant="primary" size="bar" icon="plus" onclick={() => (requestOpen = true)}>

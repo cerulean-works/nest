@@ -204,7 +204,7 @@
 		{/if}
 
 		<div class="mt-6">
-			<Section id="ready-h" title="Ready to run">
+			<Section id="ready-h" title={ready ? 'Ready to run' : 'Not ready to run'}>
 				<!-- The section's state in words, not a caption: it changes with the checklist. -->
 				<p class="mb-3 text-muted-foreground">
 					{ready

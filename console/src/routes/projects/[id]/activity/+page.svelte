@@ -54,7 +54,12 @@
 		id ? names.get(id) || `Former member (${id.slice(0, 8)})` : '';
 
 	const COLUMNS: Column<ProjectEvent>[] = [
-		{ id: 'when', label: 'When', width: 150, format: (e) => when(e.occurred_at) },
+		{
+			id: 'when',
+			label: 'When',
+			value: (e) => new Date(e.occurred_at),
+			format: (e) => when(e.occurred_at)
+		},
 		{ id: 'event', label: 'Event', width: 180, format: eventLabel },
 		{ id: 'member', label: 'Member', format: (e) => who(e.target_user_id) },
 		{

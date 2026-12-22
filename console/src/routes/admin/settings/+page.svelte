@@ -127,6 +127,13 @@
 				The database could not be read just now; these are the values last loaded.
 			</Notice>
 		{/if}
+		{#if !view.sections.length && !view.database}
+			<!-- A listener run without its controller (a test, a preview) has none to show. -->
+			<EmptyState
+				title="No settings to show"
+				description="The controller reports them; this listener runs without one."
+			/>
+		{/if}
 		{#each view.sections as section (section.section)}
 			{@const state = storedState(section)}
 			<Section title={section.title || section.section} id={`settings-${section.section}`}>
