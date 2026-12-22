@@ -1,0 +1,55 @@
+# Nest self-hosted CI runner settings (docs/source/ci-self-hosted-runner.md).
+# Installed as /etc/nest-ci-runner/runner.conf, root-owned, mode 0644. Holds no secret:
+# the token lives in /etc/nest-ci-runner/credential, root-only.
+
+# The repository the runners serve, by name and by its numeric ID
+# (gh api repos/cerulean-works/nest --jq .id). The job check refuses any other.
+REPOSITORY=cerulean-works/nest
+REPOSITORY_ID=1417295245
+
+# The organization runner group the runners register in. An organization owner
+# creates it limited to REPOSITORY alone, with public repositories allowed;
+# setup-runners.sh refuses any other group. The token is an organization token with
+# only Self-hosted runners: Read and write. See "The registration token" in the docs.
+RUNNER_GROUP=nest-ci
+
+# How many runners, and the CPUs and memory each one's container gets: the runner,
+# the job's own processes, and the container's Docker daemon and service containers.
+# Runner N uses CPUs (N-1)*CPUS_PER_RUNNER .. N*CPUS_PER_RUNNER-1; pytest starts one
+# worker per CPU. setup-runners.sh refuses settings where
+# RUNNER_COUNT x MEMORY_GB_PER_RUNNER + HOST_RESERVE_GB exceeds the host's memory:
+# 4 x 12 + 12 = 60 fits a 64 GB host.
+RUNNER_COUNT=4
+CPUS_PER_RUNNER=8
+MEMORY_GB_PER_RUNNER=12
+HOST_RESERVE_GB=12
+PIDS_PER_RUNNER=16384
+
+# The actions/runner release baked into the runner image, and the SHA-256 of
+# actions-runner-linux-x64-<version>.tar.gz from that release's notes. Copy both from
+# https://github.com/actions/runner/releases.
+RUNNER_VERSION=
+RUNNER_SHA256=
+
+# The sysbox-ce release provision-host.sh installs, and the SHA-256 of
+# sysbox-ce_<version>.linux_amd64.deb from that release's notes
+# (https://github.com/nestybox/sysbox/releases).
+SYSBOX_VERSION=0.7.2
+SYSBOX_SHA256=50cde0e1124c2f028792ca66ab6b3949730ec38768dca1ef93d669802275ddd9
+
+# The Docker Hub mirror each job's Docker daemon pulls through, so jobs don't spend
+# the host's anonymous Docker Hub pull budget. Google's public mirror needs no
+# private network access and holds no secret; images the workflows pin by digest are
+# verified against that digest whatever serves them. Empty pulls from Docker Hub.
+REGISTRY_MIRROR=https://mirror.gcr.io
+
+# Root holds a job's worker (stopped) from the job's start until GitHub records the
+# job's event as trusted, then waits for the job gate's ACCEPT before resuming it.
+# Each wait has this bound, in seconds: GitHub's record from the job's start, and the
+# ACCEPT from the release. Past either, root destroys the container.
+ACCEPT_SECONDS=20
+
+# Optional: where sysbox keeps each container's inner Docker storage (the images and
+# containers a job pulls and starts), removed with the container. Empty keeps
+# sysbox's default under /var/lib. Point it at the data disk when /var/lib is small.
+SYSBOX_DATA_ROOT=

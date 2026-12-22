@@ -1,0 +1,6 @@
+# The runner image's one sudo rule: the job's user starts the root-owned job gate,
+# with no arguments and only the runner's GITHUB_* variables for the job's event.
+# Installed as /etc/sudoers.d/nest-ci (docs/source/ci-self-hosted-runner.md).
+Defaults!/opt/nest-ci/job-gate.sh env_reset
+Defaults!/opt/nest-ci/job-gate.sh env_keep = "GITHUB_EVENT_NAME GITHUB_EVENT_PATH GITHUB_REF GITHUB_REPOSITORY GITHUB_REPOSITORY_ID"
+runner ALL=(root) NOPASSWD: /opt/nest-ci/job-gate.sh ""

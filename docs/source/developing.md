@@ -71,7 +71,7 @@ suite serially; `--numprocesses` (`-n`) spreads tests over worker processes:
 
 ```bash
 uv run pytest                          # serial
-uv run pytest --numprocesses 4         # 4 workers, as each CI shard
+uv run pytest --numprocesses 4         # 4 workers, as each GitHub-hosted CI shard
 uv run pytest --numprocesses 8 --cov=src/nest --durations 20
 ```
 
@@ -97,8 +97,9 @@ set (852 tests) with coverage:
 | 12      | 84 s      |
 
 More workers than cores also leave timing-sensitive tests short of CPU, so CI runs one
-worker per vCPU and buys its speed with shards instead: it splits the suite into four
-disjoint shards that run on separate 4-vCPU runners. `NEST_TEST_SHARD` selects one
+worker per vCPU (`--numprocesses "$(nproc)"`) and buys its speed with shards instead:
+it splits the suite into four disjoint shards that run on separate runners, 4-vCPU
+GitHub-hosted ones or [self-hosted ones](ci-self-hosted-runner). `NEST_TEST_SHARD` selects one
 shard locally the same way (`tests/sharding.py`): tests are grouped by unittest class,
 or by module for plain test functions, and the groups are balanced by the durations
 recorded in `tests/test_durations.json`. A group the file does not list yet counts as
@@ -119,12 +120,14 @@ run. A stale file only unbalances the shards; it never changes which tests run.
 
 Each pull request runs four workflows concurrently. A new commit cancels the pull
 request's superseded runs; runs for pushes to `main`, tags and manual dispatches are
-never cancelled.
+never cancelled. In each workflow a `route` job first decides whether its jobs run on
+GitHub-hosted runners or, for trusted events with `NEST_CI_SELF_HOSTED` set, on the
+self-hosted pool; see [Run CI on a self-hosted runner](ci-self-hosted-runner).
 
 - **Tests** (`test (3.14, shard N/4)` and `coverage`): four parallel shard jobs,
   each with PostgreSQL 17, a TLS PostgreSQL, the PostgreSQL 17 client tools, Envoy,
-  promtool and Chromium, running its quarter of the suite with coverage on four
-  workers. Every shard provisions every fixture, since any test can land in any
+  promtool and Chromium, running its quarter of the suite with coverage on one
+  worker per vCPU. Every shard provisions every fixture, since any test can land in any
   shard. The `coverage` job combines the shards' coverage data and reports it, and
   merges their measured durations into the `test-durations` artifact.
 - **Code Quality**: ruff lint, ruff format and ty.

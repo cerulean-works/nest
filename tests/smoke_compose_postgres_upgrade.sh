@@ -8,7 +8,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 fixture=$(mktemp -d)
-export COMPOSE_PROJECT_NAME=nest-postgres-upgrade-smoke
+. tests/smoke_isolation.sh
+export COMPOSE_PROJECT_NAME=$(smoke_name nest-postgres-upgrade-smoke)
 export NEST_CONTROLLER_IMAGE=${NEST_CONTROLLER_IMAGE:-nest-controller:test}
 export NEST_EXECUTOR=local
 export NEST_CONTROLLER_HOST_IP=127.0.0.1

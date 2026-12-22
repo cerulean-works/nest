@@ -1,0 +1,659 @@
+# Shared by the Nest self-hosted CI runner scripts; sourced, never run.
+# Never enable tracing (set -x) in these scripts: some of them handle a credential.
+#
+# Every job runs in a new runner container on the sysbox-runc runtime, started by
+# root's nest-ci-runner@N.service and removed after the job. The container has its
+# own Docker daemon inside; it gets no host socket and is not --privileged. Root on
+# the host writes only root-owned paths (CONF_DIR, INSTALL_DIR, RUN_DIR); nothing a
+# job can write is on the host.
+# shellcheck shell=bash
+# shellcheck disable=SC2034 # the settings below are for the scripts that source this
+
+CONF_DIR=/etc/nest-ci-runner
+CONF=$CONF_DIR/runner.conf
+# Root-only. A curl config holding the fine-grained token's header.
+credential_path=$CONF_DIR/credential
+# Root-owned. The runner image every job's container starts from, by image ID.
+image_path=$CONF_DIR/image
+# Root-owned: the kit's scripts (bin/), and what each container mounts read-only
+# (container/: its entrypoint, the job-started hook, the job gate and check).
+INSTALL_DIR=/opt/nest-ci-runner
+# Root-only: each runner's single-use registration and runner ID.
+RUN_DIR=/run/nest-ci-runner
+LABELS=self-hosted,linux,x64,nest-ci
+IMAGE_REPOSITORY=nest-ci-runner
+
+die() {
+    echo "nest-ci-runner: $*" >&2
+    exit 1
+}
+
+info() {
+    echo "nest-ci-runner: $*"
+}
+
+load_config() {
+    [ -r "$CONF" ] || die "missing $CONF (copy scripts/ci-runner/runner.conf.example)"
+    # shellcheck source=runner.conf.example
+    . "$CONF"
+    [[ ${REPOSITORY:-} =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || die "REPOSITORY must be owner/name"
+    [[ ${REPOSITORY_ID:-} =~ ^[1-9][0-9]*$ ]] || die "REPOSITORY_ID must be the repository's numeric ID"
+    [[ ${RUNNER_GROUP:-} =~ ^[A-Za-z0-9._-]+$ ]] || die "set RUNNER_GROUP in $CONF"
+    [[ ${RUNNER_COUNT:-} =~ ^[1-9]$ ]] || die "RUNNER_COUNT must be 1-9"
+    [[ ${CPUS_PER_RUNNER:-} =~ ^[1-9][0-9]*$ ]] || die "CPUS_PER_RUNNER must be a positive number"
+    [[ ${MEMORY_GB_PER_RUNNER:-} =~ ^[1-9][0-9]*$ ]] || die "MEMORY_GB_PER_RUNNER must be a positive number"
+    [[ ${HOST_RESERVE_GB:-} =~ ^[1-9][0-9]*$ ]] || die "HOST_RESERVE_GB must be a positive number"
+    [[ ${PIDS_PER_RUNNER:-} =~ ^[1-9][0-9]*$ ]] || die "PIDS_PER_RUNNER must be a positive number"
+    [[ ${RUNNER_VERSION:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "set RUNNER_VERSION in $CONF"
+    [[ ${REGISTRY_MIRROR-} =~ ^(https://[A-Za-z0-9.-]+(:[0-9]+)?/?)?$ ]] \
+        || die "REGISTRY_MIRROR must be empty or an https:// URL"
+    ACCEPT_SECONDS=${ACCEPT_SECONDS:-20}
+    [[ $ACCEPT_SECONDS =~ ^[1-9][0-9]{0,2}$ ]] || die "ACCEPT_SECONDS must be 1-999"
+}
+
+# check_capacity: the configured runners fit the host's CPUs and memory with
+# HOST_RESERVE_GB to spare. Runners above RUNNER_COUNT never start (check_instance).
+check_capacity() {
+    local total_gb need_gb
+    total_gb=$(($(awk '/^MemTotal:/ {print $2}' "${MEMINFO:-/proc/meminfo}") / 1024 / 1024))
+    need_gb=$((RUNNER_COUNT * MEMORY_GB_PER_RUNNER + HOST_RESERVE_GB))
+    [ "$need_gb" -le "$total_gb" ] \
+        || die "RUNNER_COUNT x MEMORY_GB_PER_RUNNER + HOST_RESERVE_GB = ${need_gb}G exceeds this host's ${total_gb}G"
+    [ "$((RUNNER_COUNT * CPUS_PER_RUNNER))" -le "$(nproc --all)" ] \
+        || die "RUNNER_COUNT x CPUS_PER_RUNNER exceeds this host's $(nproc --all) CPUs"
+}
+
+valid_instance() {
+    [[ ${1:-} =~ ^[1-9]$ ]] || die "runner number must be 1-9, got '${1:-}'"
+}
+
+# check_instance N: N is one of the configured runners, 1..RUNNER_COUNT. A unit left
+# over from a larger pool refuses to start.
+check_instance() {
+    valid_instance "${1:-}"
+    [ "$1" -le "$RUNNER_COUNT" ] || die "runner $1 is not configured (RUNNER_COUNT=$RUNNER_COUNT)"
+}
+
+# The names of runner N's container and of its Docker network.
+container_name() {
+    printf 'nest-ci-runner-%s\n' "$1"
+}
+
+network_name() {
+    printf 'nest-ci-%s\n' "$1"
+}
+
+# runners_api: the organization the runners register in.
+runners_api() {
+    printf '/orgs/%s\n' "${REPOSITORY%%/*}"
+}
+
+# runner_group_id (root): the ID of RUNNER_GROUP, after checking that it is still
+# limited to selected repositories. setup-runners.sh checks that the selection is
+# REPOSITORY alone.
+runner_group_id() {
+    local group
+    group=$(github_api GET "$(runners_api)/actions/runner-groups?per_page=100" \
+        | jq -c --arg name "$RUNNER_GROUP" '[.runner_groups[] | select(.name == $name)] | first // empty') \
+        || die "cannot read the organization's runner groups"
+    [ -n "$group" ] || die "no runner group named $RUNNER_GROUP"
+    jq -e '.visibility == "selected"' <<< "$group" >/dev/null \
+        || die "runner group $RUNNER_GROUP must be limited to selected repositories"
+    jq -r '.id' <<< "$group"
+}
+
+# root_dir DIR: DIR exists as a directory (not a link) owned by root that only root
+# can write, or is created so.
+root_dir() {
+    local dir=$1 mode=${2:-0755}
+    [ -L "$dir" ] && die "$dir is a symbolic link"
+    if [ ! -d "$dir" ]; then
+        install -d -o root -g root -m "$mode" "$dir"
+    fi
+    [ "$(stat -c %u "$dir")" = 0 ] || die "$dir is not owned by root"
+    [ $((8#$(stat -c %a "$dir") & 8#022)) = 0 ] || die "$dir is writable by others than root"
+}
+
+# root_file PATH: a new root-only PATH, never an existing file or link that something
+# else left there. Reads what to write from stdin.
+root_file() {
+    rm -f -- "$1"
+    (
+        umask 077
+        set -o noclobber
+        cat > "$1"
+    )
+}
+
+# runner_image (root): the image ID every job's container starts from.
+runner_image() {
+    local image
+    [ -f "$image_path" ] || die "no runner image yet (setup-runners.sh)"
+    image=$(cat "$image_path")
+    [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || die "$image_path holds no image ID"
+    printf '%s\n' "$image"
+}
+
+# bounded SECONDS COMMAND [ARG...]: COMMAND, in a process group of its own, killed
+# with every process in it after SECONDS. Returns its status, or 124 when it took too
+# long. Every Docker and pgrep call on a job's path goes through this, with
+# COMMAND_SECONDS (10): a hung check is a failed check.
+bounded() (
+    local limit=$1 pid watchdog status=0 fired=0
+    shift
+    # The shell's own job notices go nowhere; the command keeps its stderr.
+    exec 3>&2 2>/dev/null
+    set -m
+    "$@" 2>&3 3>&- &
+    pid=$!
+    { sleep "$limit"; kill -KILL -- "-$pid"; } >/dev/null 3>&- &
+    watchdog=$!
+    wait "$pid" || status=$?
+    kill -KILL -- "-$watchdog"
+    wait "$watchdog" || fired=$?
+    [ "$fired" != 0 ] || exit 124
+    exit "$status"
+)
+
+# retire_runner N REASON (root): takes runner N out of service when Docker no longer
+# answers for its container: marks it unusable, so it never registers again until an
+# operator removes the mark, and deletes its registration.
+retire_runner() {
+    local n=$1 id=
+    : >"$RUN_DIR/$n/unusable"
+    info "runner $n: $2; marked unusable until $RUN_DIR/$n/unusable is removed"
+    [ ! -f "$RUN_DIR/$n/runner-id" ] || id=$(cat "$RUN_DIR/$n/runner-id")
+    [[ $id =~ ^[0-9]+$ ]] || return 0
+    github_api DELETE "$(runners_api)/actions/runners/$id" >/dev/null 2>&1 \
+        || info "runner $n: GitHub did not delete runner $id (removed already, or the call failed)"
+}
+
+# kill_outside_docker N (root): kills runner N's container without asking dockerd:
+# through its cgroup v2 (cgroup.kill), found from the container ID docker run wrote
+# to its cidfile, or else with SIGKILL to the container's init process recorded at
+# its start, if that process is still in the container's cgroup. Returns 0 when it
+# killed it, 1 when it could not, and 2 when it found neither to kill it with.
+kill_outside_docker() {
+    local n=$1 id='' pid='' cgroup found=''
+    [ ! -f "$RUN_DIR/$n/cid" ] || id=$(cat "$RUN_DIR/$n/cid")
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || return 2
+    for cgroup in "${CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/docker-$id.scope" \
+        "${CGROUP_ROOT:-/sys/fs/cgroup}/docker/$id"; do
+        [ -e "$cgroup/cgroup.kill" ] || continue
+        found=yes
+        { echo 1 >"$cgroup/cgroup.kill"; } 2>/dev/null && return 0
+    done
+    [ ! -f "$RUN_DIR/$n/init-pid" ] || pid=$(cat "$RUN_DIR/$n/init-pid")
+    if [[ $pid =~ ^[1-9][0-9]*$ ]] && grep -qF "$id" "/proc/$pid/cgroup" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null && return 0
+        return 1
+    fi
+    [ -n "$found" ] || return 2
+    return 1
+}
+
+# destroy_container N (root): kills runner N's container. A Docker that doesn't
+# answer in time is asked once more. If Docker hangs or fails, root kills it outside
+# Docker (kill_outside_docker) and retires the runner; if that fails too, or finds
+# nothing to kill it with, it raises an alert. Returns 1 when it retired it.
+destroy_container() {
+    local n=$1 status outside=0
+    for _ in 1 2; do
+        status=0
+        bounded "${COMMAND_SECONDS:-10}" docker kill --signal KILL "$(container_name "$n")" \
+            >/dev/null 2>&1 || status=$?
+        [ "$status" = 124 ] || break
+    done
+    [ "$status" != 0 ] || return 0
+    kill_outside_docker "$n" || outside=$?
+    if [ "$outside" = 0 ]; then
+        retire_runner "$n" "Docker did not kill its container; root killed it outside Docker"
+    else
+        echo "nest-ci-runner: ALERT: runner $n: neither Docker, its cgroup nor its init" \
+            "process killed its container, which may still run" | tee /dev/stderr
+        retire_runner "$n" "Docker did not kill its container"
+    fi
+    return 1
+}
+
+# remove_container N (root): runner N's container, if any, with the Docker daemon
+# inside it and everything that daemon stored. As destroy_container, a Docker that
+# doesn't answer in time retires the runner, and this returns 1.
+remove_container() {
+    local status
+    for _ in 1 2; do
+        status=0
+        bounded "${COMMAND_SECONDS:-10}" docker rm --force --volumes "$(container_name "$1")" \
+            >/dev/null 2>&1 || status=$?
+        [ "$status" = 124 ] || return 0
+    done
+    retire_runner "$1" "Docker did not remove its container"
+    return 1
+}
+
+# prepare_runner N (root): what runner N's next container needs: no leftover
+# container, and a new single-use registration for one job.
+prepare_runner() {
+    local n=$1 dir group name request response
+    dir=$RUN_DIR/$n
+    check_capacity
+    root_dir "$RUN_DIR" 0700
+    root_dir "$dir" 0700
+    [ ! -e "$dir/unusable" ] \
+        || die "runner $n: marked unusable (see its journal); remove $dir/unusable to use it again"
+    remove_container "$n" || die "runner $n: Docker did not remove its last container"
+    rm -f -- "$dir/env" "$dir/runner-id" "$dir/runner-name" "$dir/verdict" "$dir/accepted" \
+        "$dir/cid" "$dir/init-pid"
+    # The job check's signal to root (run_runner): the one host file a container
+    # gets to write. Root-owned, writable but not readable by others; nobody else on
+    # the host can reach it through the root-only directory, and a write only gets
+    # the writer's own container killed.
+    mkfifo -m 0602 "$dir/verdict"
+    docker network inspect "$(network_name "$n")" >/dev/null 2>&1 \
+        || die "runner $n: no Docker network $(network_name "$n") (setup-runners.sh)"
+    runner_image >/dev/null
+
+    group=$(runner_group_id) || exit 1
+    name="nest-ci-$n-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+    request=$(jq -cn --arg name "$name" --argjson group "$group" --arg labels "$LABELS" \
+        '{name: $name, runner_group_id: $group, labels: ($labels | split(",")), work_folder: "_work"}')
+    response=$(mktemp "$dir/.response.XXXXXX")
+    if ! github_api POST "$(runners_api)/actions/runners/generate-jitconfig" "$request" \
+        | root_file "$response"; then
+        rm -f -- "$response"
+        # Wait before systemd starts the runner again, instead of asking GitHub
+        # every few seconds with a token it refuses.
+        sleep "${REFUSED_RETRY_SECONDS:-60}"
+        die "runner $n: GitHub refused the registration (see the token's permissions and expiry)"
+    fi
+    jq -r '.runner.id' "$response" | root_file "$dir/runner-id"
+    printf '%s\n' "$name" | root_file "$dir/runner-name"
+    # Read by docker run (--env-file), never put on a command line. The ACCEPT token
+    # is new for every job: only this container's root learns it (entrypoint.sh), and
+    # run_runner takes no ACCEPT without it.
+    {
+        jq -r '"ACTIONS_RUNNER_INPUT_JITCONFIG=" + .encoded_jit_config' "$response"
+        printf 'NEST_CI_ACCEPT_TOKEN=%s\n' "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+    } | root_file "$dir/env"
+    rm -f -- "$response"
+    info "runner $n: registered as $name"
+}
+
+# container_args N (root): into the array `args`, the docker run arguments of runner
+# N's container. sysbox-runc gives it its own user namespace, so its root is an
+# unprivileged user on the host, and lets it run a Docker daemon without
+# --privileged or the host's socket.
+container_args() {
+    local n=$1 first last
+    first=$(((n - 1) * CPUS_PER_RUNNER))
+    last=$((n * CPUS_PER_RUNNER - 1))
+    args=(
+        --rm --init
+        --name "$(container_name "$n")"
+        --cidfile "$RUN_DIR/$n/cid"
+        --hostname "$(container_name "$n")"
+        --runtime sysbox-runc
+        --network "$(network_name "$n")"
+        --cpuset-cpus "$first-$last"
+        --memory "${MEMORY_GB_PER_RUNNER}g" --memory-swap "${MEMORY_GB_PER_RUNNER}g"
+        --pids-limit "$PIDS_PER_RUNNER"
+        --label "org.cerulean-works.nest-ci.runner=$n"
+        --mount "type=bind,source=$INSTALL_DIR/container,target=/opt/nest-ci,readonly"
+        --mount "type=bind,source=$RUN_DIR/$n/verdict,target=/opt/nest-ci-verdict"
+        --env-file "$RUN_DIR/$n/env"
+        --env "NEST_CI_REGISTRY_MIRROR=${REGISTRY_MIRROR-}"
+        --stop-signal SIGINT --stop-timeout 30
+        --entrypoint /opt/nest-ci/entrypoint.sh
+        "$(runner_image)"
+    )
+}
+
+# find_worker NAME (root): the host PIDs of the Runner.Worker process, which the
+# runner starts for a job, in container NAME, into `worker`. Found by root from the
+# host's view of the container's processes, not from anything the job says. Returns
+# 0 when found, 1 while there is none (Docker lists no container NAME yet, or reports
+# it not running yet), and 2 when root cannot tell (any failed or unparsable lookup),
+# which run_runner treats as a reason to kill. The container's
+# first process is looked up once (container_pid), then only its PID namespace is
+# searched.
+find_worker() {
+    local status=0
+    worker=
+    if ! [[ ${container_pid:-} =~ ^[1-9][0-9]*$ ]]; then
+        container_pid=$(bounded "${COMMAND_SECONDS:-10}" \
+            docker container ls --all --quiet --filter "name=^$1\$") || return 2
+        [ -n "$container_pid" ] || return 1
+        container_pid=$(bounded "${COMMAND_SECONDS:-10}" \
+            docker inspect --format '{{.State.Pid}}' "$1") || return 2
+        [[ $container_pid =~ ^[0-9]+$ ]] || return 2
+        if [ "$container_pid" = 0 ]; then
+            container_pid=
+            return 1
+        fi
+    fi
+    # pgrep finds nothing, rather than failing, in a namespace that is gone. (A
+    # procfs link: the kernel answers it, nothing that can hang.)
+    readlink "/proc/$container_pid/ns/pid" >/dev/null 2>&1 || return 2
+    # With its diagnostics: only a clean no-match (1, with no output at all) is none.
+    worker=$(bounded "${COMMAND_SECONDS:-10}" \
+        pgrep --ns "$container_pid" --nslist pid -x Runner.Worker 2>&1) || status=$?
+    [ "$status" -le 1 ] || return 2
+    if [ "$status" = 1 ]; then
+        [ -z "$worker" ] || return 2
+        return 1
+    fi
+    worker=${worker//$'\n'/ }
+    [[ $worker =~ ^[1-9][0-9]*(\ [1-9][0-9]*)*$ ]] || return 2
+}
+
+# github_job RUNNER_ID RUNNER_NAME (root): root's own decision on the job the runner
+# runs, from GitHub's record alone, independent of anything in the container. It
+# finds the one in-progress job of REPOSITORY's in-progress runs that runs on this
+# runner (by ID and name), and accepts it only if its run is all of:
+#   - in REPOSITORY, by ID and name;
+#   - from REPOSITORY itself, by ID and name, and not from a fork. A fork's run
+#     (or one waiting for an approval) is never accepted;
+#   - a push to dev, main or release, a pull request or a manual run. With the head
+#     in REPOSITORY, the pull request's branch and the push or run come from someone
+#     with write access to it;
+#   - for a push, of a commit on that branch: the run's record names a push to a tag
+#     the same way as one to the branch, so the run's head must be the branch's tip
+#     at GitHub, or behind it (the compare API).
+# Returns 0 for a trusted job, 1 for any other, 2 while GitHub lists no job on the
+# runner, 3 when the lookup failed or is ambiguous (more than one job on the runner).
+# Every call ends by api_deadline, if set (see github_api).
+github_job() {
+    local id=$1 name=$2 runs run jobs count found='' push=''
+    runs=$(github_api GET "/repos/$REPOSITORY/actions/runs?status=in_progress&per_page=100") \
+        || return 3
+    jq -e '.workflow_runs | type == "array"' <<<"$runs" >/dev/null 2>&1 || return 3
+    for run in $(jq -r '.workflow_runs[].id' <<<"$runs"); do
+        [[ $run =~ ^[0-9]+$ ]] || return 3
+        jobs=$(github_api GET "/repos/$REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100") \
+            || return 3
+        count=$(jq --argjson id "$id" '[.jobs[] | select(.runner_id == $id)] | length' \
+            <<<"$jobs" 2>/dev/null) || return 3
+        [ "$count" = 0 ] && continue
+        [ "$count" = 1 ] && [ -z "$found" ] || return 3
+        found=$run
+        jq -e --argjson id "$id" --arg name "$name" --argjson run "$run" '
+            .jobs[] | select(.runner_id == $id)
+            | .runner_name == $name and .run_id == $run and .status == "in_progress"' \
+            <<<"$jobs" >/dev/null 2>&1 || return 1
+        jq -e --argjson repo "$REPOSITORY_ID" --arg full "$REPOSITORY" --argjson run "$run" '
+            .workflow_runs[] | select(.id == $run)
+            | .status == "in_progress"
+              and .repository.id == $repo and .repository.full_name == $full
+              and .head_repository.id == $repo and .head_repository.full_name == $full
+              and .head_repository.fork == false
+              and ((.event == "push" and (.head_branch | IN("dev", "main", "release")))
+                   or .event == "pull_request" or .event == "workflow_dispatch")' \
+            <<<"$runs" >/dev/null 2>&1 || return 1
+        push=$(jq -r --argjson run "$run" '.workflow_runs[] | select(.id == $run)
+            | if .event == "push" then .head_branch + " " + .head_sha else "" end' <<<"$runs") \
+            || return 3
+    done
+    [ -n "$found" ] || return 2
+    # shellcheck disable=SC2086 # the branch and the commit
+    [ -z "$push" ] || github_on_branch $push
+}
+
+# github_on_branch BRANCH SHA (root): whether the commit SHA is BRANCH's tip at GitHub
+# or behind it. Returns 0 if so, 1 if not, 3 when the lookup failed.
+github_on_branch() {
+    local branch=$1 sha=$2 tip status
+    [[ $branch =~ ^(dev|main|release)$ ]] && [[ $sha =~ ^[0-9a-f]{40}$ ]] || return 1
+    tip=$(github_api GET "/repos/$REPOSITORY/branches/$branch" | jq -er '.commit.sha') \
+        || return 3
+    [[ $tip =~ ^[0-9a-f]{40}$ ]] || return 3
+    status=$(github_api GET "/repos/$REPOSITORY/compare/$tip...$sha" | jq -er '.status') \
+        || return 3
+    case $status in
+    identical | behind) return 0 ;;
+    ahead | diverged) return 1 ;;
+    *) return 3 ;;
+    esac
+}
+
+# run_runner N (root): runs runner N's container for one job, and destroys it unless
+# the job is accepted. Root decides on its own, from the job's start, which it sees
+# itself (find_worker):
+#   1. It holds the runner's worker (SIGSTOP) the moment it sees it, while the
+#      runner is still setting up the job: before the job-started hook, so before
+#      any step.
+#   2. It releases the worker (SIGCONT) only on its own complete decision from
+#      GitHub's record of the job (github_job), within ACCEPT_SECONDS. A job GitHub
+#      doesn't record as trusted, or a lookup that fails or is ambiguous, kills the
+#      container at once, whatever the container says. So no job root hasn't vetted
+#      runs a step, even if its hook dies after the release.
+#   3. The worker then runs the job-started hook, whose gate (job-gate.sh) stops it
+#      again and sends ACCEPT with this job's token. Root resumes the worker, so the
+#      job's steps start, only for that ACCEPT as the first message from the
+#      container, within ACCEPT_SECONDS of the release. Anything else, before or
+#      after it (a refusal, a wrong or replayed token, a second message), kills the
+#      container; without it the container is killed at the bound.
+# Not seeing the worker is no reason to wait for ever: when root cannot tell, or
+# cannot see the container's processes at all, it kills the container. Messages come
+# through the container's FIFO; root holds it open for reading and writing, so a
+# writer that closes it without writing is no end of file, and the reader failing
+# kills the container too. When an accepted job's worker ends, the container is
+# destroyed within JOB_END_SECONDS (10) if the runner hasn't left by then. Returns the
+# container's status, 0 for that, and non-zero after any other kill.
+run_runner() {
+    local n=$1 name fifo token runner_id runner_name pid watcher finished status stopping=
+    name=$(container_name "$n")
+    fifo=$RUN_DIR/$n/verdict
+    [ -p "$fifo" ] && [ ! -L "$fifo" ] || die "runner $n: $fifo is not a FIFO"
+    token=$(sed -n 's/^NEST_CI_ACCEPT_TOKEN=//p' "$RUN_DIR/$n/env")
+    [[ $token =~ ^[0-9a-f]{32}$ ]] || die "runner $n: no ACCEPT token"
+    runner_id=$(cat "$RUN_DIR/$n/runner-id")
+    [[ $runner_id =~ ^[0-9]+$ ]] || die "runner $n: no runner ID"
+    runner_name=$(cat "$RUN_DIR/$n/runner-name")
+    [[ $runner_name =~ ^nest-ci-[0-9]+-[0-9a-f]{8}$ ]] || die "runner $n: no runner name"
+    container_args "$n"
+    # Stopping the unit (SIGINT, the runner's graceful stop, which docker run passes
+    # to the container) is not a lost signal.
+    trap 'stopping=yes' INT TERM
+    exec 3<> "$fifo"
+    docker run "${args[@]}" 3<&- &
+    pid=$!
+    (
+        trap 'exit 2' INT TERM
+        local started='' trusted='' accepted='' released=0 asked=-9 since=$SECONDS
+        local worker='' container_pid='' message reason bound=${ACCEPT_SECONDS:-20}
+        local ended='' code=1
+        while :; do
+            if read -r -t 0.1 -u 3 message; then
+                # The gate stopped the worker again before it sent this; root alone
+                # resumes it, once, for the first ACCEPT of this job's token.
+                if [ -n "$trusted" ] && [ -z "$accepted" ] && [ "$message" = "accept $token" ]; then
+                    # shellcheck disable=SC2086 # one or more PIDs
+                    if ! kill -CONT $worker; then
+                        reason="could not resume the runner's worker"
+                        break
+                    fi
+                    accepted=yes
+                    : >"$RUN_DIR/$n/accepted"
+                    info "runner $n: the job gate accepted the job; its steps start"
+                    continue
+                fi
+                case $message in
+                refuse) reason="the job gate refused the job" ;;
+                *) reason="an unexpected message from the container" ;;
+                esac
+                break
+            elif [ $? -le 128 ]; then
+                reason="lost the job gate's channel"
+                break
+            fi
+            if [ -z "$started" ]; then
+                status=0
+                find_worker "$name" || status=$?
+                # docker run read the registration when it created the container;
+                # it stays in no file once the container exists.
+                [ -z "$container_pid" ] || rm -f -- "$RUN_DIR/$n/env"
+                # Its init process, for a kill without Docker (kill_outside_docker).
+                [ -z "$container_pid" ] || [ -e "$RUN_DIR/$n/init-pid" ] \
+                    || printf '%s\n' "$container_pid" >"$RUN_DIR/$n/init-pid"
+                if [ "$status" = 1 ]; then
+                    [ -z "$container_pid" ] && [ $((SECONDS - since)) -ge 120 ] || continue
+                    reason="cannot see the container's processes"
+                    break
+                elif [ "$status" != 0 ]; then
+                    reason="cannot tell whether the job started"
+                    break
+                fi
+                # shellcheck disable=SC2086 # one or more PIDs
+                if ! kill -STOP $worker; then
+                    reason="could not hold the runner's worker"
+                    break
+                fi
+                started=$SECONDS
+                info "runner $n: the job started; holding its worker until GitHub's record"
+            fi
+            if [ -z "$trusted" ]; then
+                if [ $((SECONDS - asked)) -ge 2 ]; then
+                    asked=$SECONDS
+                    status=0
+                    api_deadline=$((started + bound)) github_job "$runner_id" "$runner_name" \
+                        || status=$?
+                    # A record that came after the deadline releases nothing.
+                    if [ $((SECONDS - started)) -ge "$bound" ]; then
+                        reason="GitHub records no trusted event for the job within $bound s"
+                        break
+                    elif [ "$status" = 0 ]; then
+                        # shellcheck disable=SC2086 # one or more PIDs
+                        if ! kill -CONT $worker; then
+                            reason="could not release the runner's worker"
+                            break
+                        fi
+                        trusted=yes
+                        released=$SECONDS
+                        info "runner $n: GitHub records a trusted event; releasing the worker"
+                        continue
+                    elif [ "$status" = 1 ]; then
+                        reason="GitHub records a job the pool does not run"
+                        break
+                    elif [ "$status" != 2 ]; then
+                        reason="GitHub's record of the job could not be read, or is ambiguous"
+                        break
+                    fi
+                fi
+                [ $((SECONDS - started)) -ge "$bound" ] || continue
+                reason="GitHub records no trusted event for the job within $bound s"
+                break
+            fi
+            if [ -n "$accepted" ]; then
+                # The job ends with its worker. The runner then has only to leave,
+                # which it gets JOB_END_SECONDS for, success or failure.
+                if [ -z "$ended" ] && [ $((SECONDS - asked)) -ge 1 ]; then
+                    asked=$SECONDS
+                    status=0
+                    find_worker "$name" || status=$?
+                    # A namespace that is gone: the container's processes ended.
+                    if [ "$status" = 0 ]; then
+                        :
+                    elif [ "$status" = 1 ] \
+                        || ! readlink "/proc/$container_pid/ns/pid" >/dev/null 2>&1; then
+                        ended=$SECONDS
+                    else
+                        reason="cannot tell whether the job still runs"
+                        break
+                    fi
+                fi
+                [ -n "$ended" ] && [ $((SECONDS - ended)) -ge "${JOB_END_SECONDS:-10}" ] || continue
+                reason="the job ended" code=0
+                break
+            fi
+            [ $((SECONDS - released)) -ge "$bound" ] || continue
+            reason="no ACCEPT within $bound s of releasing the worker"
+            break
+        done
+        info "runner $n: $reason; killing the container"
+        # For the job's end, the orchestrator kills it, so it knows why.
+        [ "$code" = 0 ] || destroy_container "$n" || code=3
+        exit "$code"
+    ) &
+    watcher=$!
+    exec 3<&-
+    while :; do
+        finished='' status=0
+        wait -n -p finished "$pid" "$watcher" || status=$?
+        # Without a PID, a stop signal interrupted the wait.
+        [ -z "${finished:-}" ] || break
+    done
+    # Docker kept the container of a job root killed: stop waiting on the client.
+    if [ "$finished" = "$watcher" ] && [ "$status" = 3 ]; then
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        return 1
+    fi
+    if [ "$finished" = "$pid" ]; then
+        kill "$watcher" 2>/dev/null || true
+        wait "$watcher" 2>/dev/null || true
+        # A container that ended before root accepted its job is no success.
+        [ -n "$stopping" ] || [ -e "$RUN_DIR/$n/accepted" ] || [ "$status" != 0 ] || status=1
+        return "$status"
+    fi
+    # The job ended and the runner did not leave in time.
+    if [ "$status" = 0 ] && [ -z "$stopping" ]; then
+        if ! destroy_container "$n"; then
+            kill -KILL "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            return 1
+        fi
+        wait "$pid" 2>/dev/null || true
+        return 0
+    fi
+    # The watcher ended first: it killed the container of a job it did not accept, or
+    # its channel is lost, which kills it here too, unless the unit is stopping.
+    if [ -z "$stopping" ] && ! destroy_container "$n"; then
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        return 1
+    fi
+    status=0
+    wait "$pid" 2>/dev/null || status=$?
+    if [ -n "$stopping" ]; then return "$status"; fi
+    return 1
+}
+
+# stop_runner N (root): removes runner N's container and this run's registration,
+# if GitHub still lists it, which it does when the runner stopped before taking a
+# job.
+stop_runner() {
+    local n=$1 dir id=
+    dir=$RUN_DIR/$n
+    # A Docker that doesn't answer retires the runner, which deletes its registration.
+    remove_container "$n" || true
+    rm -f -- "$dir/env" "$dir/verdict" "$dir/accepted" "$dir/cid" "$dir/init-pid"
+    [ ! -f "$dir/runner-id" ] || id=$(cat "$dir/runner-id")
+    rm -f -- "$dir/runner-id" "$dir/runner-name"
+    [[ $id =~ ^[0-9]+$ ]] || return 0
+    # 404 when GitHub already removed it.
+    github_api DELETE "$(runners_api)/actions/runners/$id" >/dev/null 2>&1 \
+        || info "runner $n: GitHub did not delete runner $id (removed already, or the call failed)"
+}
+
+# github_api METHOD PATH [JSON]: the GitHub REST API, authenticated by the root-only
+# curl config, so the token is never on a command line or in the environment. With
+# api_deadline set (a value of $SECONDS), the call, retries included, ends by then,
+# and fails if it is already past.
+github_api() {
+    local method=$1 path=$2 body=${3:-} time=30
+    if [ -n "${api_deadline:-}" ]; then
+        time=$((api_deadline - SECONDS))
+        [ "$time" -gt 0 ] || return 28
+        [ "$time" -le 30 ] || time=30
+    fi
+    [ "$(id -u)" = 0 ] || die "only root reads the credential"
+    [ -f "$credential_path" ] || die "missing $credential_path (setup-runners.sh --credential)"
+    local args=(--config "$credential_path" --silent --show-error --fail-with-body
+        --max-time "$time" --retry 3 --retry-max-time "$time" --retry-all-errors
+        -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28"
+        -X "$method")
+    if [ -n "$body" ]; then
+        args+=(-H "Content-Type: application/json" --data-binary "$body")
+    fi
+    timeout --kill-after=1 "$time" curl "${args[@]}" "https://api.github.com$path"
+}

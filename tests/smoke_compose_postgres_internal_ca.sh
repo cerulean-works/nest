@@ -26,7 +26,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 fixture=$(mktemp -d)
-export COMPOSE_PROJECT_NAME=nest-postgres-internal-ca-smoke
+. tests/smoke_isolation.sh
+export COMPOSE_PROJECT_NAME=$(smoke_name nest-postgres-internal-ca-smoke)
 export NEST_CONTROLLER_IMAGE=${NEST_CONTROLLER_IMAGE:-nest-controller:test}
 compose=(docker compose -f compose.dokploy.yaml -f compose.build.yaml --env-file "$fixture/.env" --profile local-db --profile migrate)
 lifetime=120 # seconds: reissued after 80, looked at every 10

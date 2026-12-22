@@ -6,6 +6,8 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main, dev]
+  # Manual runs, on GitHub-hosted runners or the self-hosted pool (ci-route.yml).
+  workflow_dispatch:
 
 permissions: {}
 
@@ -16,40 +18,54 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # GitHub-hosted, or the self-hosted pool for trusted events (#463).
+  route:
+    uses: ./.github/workflows/ci-route.yml
+    with:
+      hosted: ubuntu-latest
+
   test:
-    name: test (${{ matrix.python-version }}, shard ${{ matrix.shard }}/4)
-    runs-on: ubuntu-latest
+    needs: route
+    name: test (${{ matrix.python-version }}, shard ${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
     timeout-minutes: 20
     # The suite is split into disjoint shards, balanced by measured duration, that run
     # in parallel (tests/sharding.py); coverage is combined by the coverage job. Each
     # shard provisions every fixture, because a test of any kind can land in any shard
-    # and the *_REQUIRED flags turn a skip into a failure.
+    # and the *_REQUIRED flags turn a skip into a failure. The shard list is the one
+    # shard-count setting: the count is strategy.job-total, so python-version keeps a
+    # single entry (tests/test_ci_routing.py).
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.14"]
         shard: [1, 2, 3, 4]
-    # A real PostgreSQL for the persistence, migration, and restart tests.
+    # A real PostgreSQL for the persistence, migration, and restart tests, on a host
+    # port Docker picks, so runners sharing a host never collide.
     services:
       postgres:
-        image: postgres:17
+        # Images are pinned by digest: a registry mirror or cache can't substitute them.
+        image: postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
           POSTGRES_INITDB_ARGS: --encoding=UTF8
         ports:
-          - 5432:5432
+          - 127.0.0.1::5432
         options: >-
           --health-cmd "pg_isready --username=postgres"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
     env:
-      NEST_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+      # Names the containers this job starts, so jobs sharing a Docker daemon never meet.
+      NEST_CI_JOB_ID: nest-ci-${{ github.run_id }}-${{ github.run_attempt }}-shard-${{ matrix.shard }}
       # Fail, rather than skip, if the PostgreSQL tests cannot run.
       NEST_TEST_DATABASE_REQUIRED: "1"
       # Fail, rather than skip, if the real-browser tests cannot run.
       NEST_TEST_BROWSER_REQUIRED: "1"
+      # Fail, rather than skip, if the runner pool's in-container kill cannot be tested.
+      NEST_TEST_DOCKER_REQUIRED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the latest version of uv and set the python version
@@ -59,32 +75,48 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
-      # outside Azure sometimes get 403 from; see the script for what it removes.
+      # outside Azure sometimes get 403 from; see the script for what it removes. The
+      # self-hosted pool has no sudo; its runner image has these packages instead
+      # (scripts/ci-runner/image/Dockerfile).
       - name: Drop the unused Microsoft apt source
+        if: needs.route.outputs.self-hosted != 'true'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
       - name: Install PostgreSQL 17 client tools for the backup and restore test
+        if: needs.route.outputs.self-hosted != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y postgresql-client-17
-          echo "NEST_TEST_PG_BIN=/usr/lib/postgresql/17/bin" >> "$GITHUB_ENV"
+      - name: Use the PostgreSQL service and the PostgreSQL 17 client tools
+        env:
+          PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: |
+          /usr/lib/postgresql/17/bin/pg_dump --version
+          {
+            echo "NEST_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:$PORT/postgres"
+            echo "NEST_TEST_PG_BIN=/usr/lib/postgresql/17/bin"
+          } >> "$GITHUB_ENV"
       # The Slurm submission command is tested under dash, bash and zsh login shells.
+      # The self-hosted runner image has zsh already.
       - name: Install zsh for the submission shell tests
+        if: needs.route.outputs.self-hosted != 'true'
         run: sudo apt-get install -y zsh
       - name: Start a TLS-enabled PostgreSQL for the TLS verification tests
         run: |
           certs="$RUNNER_TEMP/postgres-tls"
           bash tests/make_postgres_tls_certs.sh "$certs"
-          docker run -d --name postgres-tls -p 127.0.0.1:5433:5432 \
-            -e POSTGRES_PASSWORD=postgres -v "$certs:/certs:ro" postgres:17 \
+          docker run -d --name "$NEST_CI_JOB_ID-postgres-tls" -p 127.0.0.1::5432 \
+            -e POSTGRES_PASSWORD=postgres -v "$certs:/certs:ro" postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a \
             bash -c 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres /tmp/server.* && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key'
           for _ in $(seq 60); do
-            docker exec postgres-tls pg_isready -U postgres -h 127.0.0.1 && break
+            docker exec "$NEST_CI_JOB_ID-postgres-tls" pg_isready -U postgres -h 127.0.0.1 && break
             sleep 1
           done
+          port=$(docker port "$NEST_CI_JOB_ID-postgres-tls" 5432/tcp | head -n 1)
+          port=${port##*:}
           {
-            echo "NEST_TEST_TLS_DATABASE_URL=postgresql://postgres:postgres@localhost:5433/postgres"
+            echo "NEST_TEST_TLS_DATABASE_URL=postgresql://postgres:postgres@localhost:$port/postgres"
             echo "NEST_TEST_TLS_CA_FILE=$certs/ca.crt"
             echo "NEST_TEST_TLS_OTHER_CA_FILE=$certs/other-ca.crt"
           } >> "$GITHUB_ENV"
@@ -93,9 +125,9 @@ jobs:
       # copied out of the same pinned image, which is never started.
       - name: Extract Envoy for the public gateway tests
         run: |
-          docker create --name envoy-binary envoyproxy/envoy:v1.36.2
-          docker cp envoy-binary:/usr/local/bin/envoy "$RUNNER_TEMP/envoy"
-          docker rm envoy-binary
+          docker create --name "$NEST_CI_JOB_ID-envoy-binary" envoyproxy/envoy:v1.36.2@sha256:4972515dd9a069b44beb43cebba7851596e72a8c61cd7a7c33d8f48efc5280ba
+          docker cp "$NEST_CI_JOB_ID-envoy-binary:/usr/local/bin/envoy" "$RUNNER_TEMP/envoy"
+          docker rm "$NEST_CI_JOB_ID-envoy-binary"
           "$RUNNER_TEMP/envoy" --version
           {
             echo "NEST_TEST_ENVOY=$RUNNER_TEMP/envoy"
@@ -106,18 +138,22 @@ jobs:
       # stack runs; the image is never started.
       - name: Extract promtool for the monitoring rule tests
         run: |
-          docker create --name prometheus-binary prom/prometheus:v3.13.2
-          docker cp prometheus-binary:/bin/promtool "$RUNNER_TEMP/promtool"
-          docker rm prometheus-binary
+          docker create --name "$NEST_CI_JOB_ID-prometheus-binary" prom/prometheus:v3.13.2@sha256:508729e0e2d18e11fd742a5a5ca70e557b940a93948c3c95fd0123a6fd538b69
+          docker cp "$NEST_CI_JOB_ID-prometheus-binary:/bin/promtool" "$RUNNER_TEMP/promtool"
+          docker rm "$NEST_CI_JOB_ID-prometheus-binary"
           "$RUNNER_TEMP/promtool" --version
           {
             echo "NEST_TEST_PROMTOOL=$RUNNER_TEMP/promtool"
             echo "NEST_TEST_PROMTOOL_REQUIRED=1"
           } >> "$GITHUB_ENV"
-      # The tests launch headless Chromium, which runs the headless shell only.
+      # The tests launch headless Chromium, which runs the headless shell only. The
+      # self-hosted runner image has Chromium's system libraries already and no sudo.
       - name: Install Chromium for the real-browser tests
-        run: uv run --frozen playwright install --with-deps --only-shell chromium
-      # One pytest-xdist worker per vCPU of the 4-vCPU runner: more workers than cores
+        env:
+          WITH_DEPS: ${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}
+        run: uv run --frozen playwright install $WITH_DEPS --only-shell chromium
+      # One pytest-xdist worker per vCPU of the runner (4 on GitHub-hosted runners, as
+      # many as the self-hosted runner's CPU set allows): more workers than cores
       # finish a little sooner but leave timing-sensitive tests short of CPU (#184), so
       # CI buys its speed with more shards instead (see docs/source/developing.md).
       # Idle workers take queued tests from busy ones (worksteal), so a shard does not
@@ -125,10 +161,10 @@ jobs:
       # coverage data and its tests' durations in files of its own for the coverage job.
       - name: Test with python ${{ matrix.python-version }}
         env:
-          NEST_TEST_SHARD: ${{ matrix.shard }}/4
+          NEST_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           COVERAGE_FILE: .coverage.shard-${{ matrix.shard }}
           NEST_TEST_DURATIONS_OUT: durations-shard-${{ matrix.shard }}.json
-        run: uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses 4 --dist worksteal --durations 20
+        run: uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "$(nproc)" --dist worksteal --durations 20
       - name: Upload the coverage data
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -139,6 +175,11 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
+      - name: Remove this job's containers
+        if: always()
+        run: |
+          docker rm -f "$NEST_CI_JOB_ID-postgres-tls" "$NEST_CI_JOB_ID-envoy-binary" \
+            "$NEST_CI_JOB_ID-prometheus-binary" >/dev/null 2>&1 || true
 
   coverage:
     needs: test
