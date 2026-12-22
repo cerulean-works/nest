@@ -1819,10 +1819,17 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         self.assertIsNone(self.role(pid, me))  # An admin who names an Owner joins nothing.
         self.assertEqual(
             self.checklist(),
-            {"Provider approval": False, "Platform granted": False, "Default Slurm account": False},
+            {"Provider approval": False, "Platform grant": False, "Default Slurm account": False},
         )
         authority = DatabaseProviderApprovals(self.db)
         self.assertFalse(authority.permits(WHO, pid, Action.RUN_SUBMIT, "nano"))
+
+        # A missing item goes to its section on this page, never to a route of its own.
+        url = self.page.url
+        self.page.get_by_role("link", name="Platform grant").click()
+        self.page.wait_for_function("document.activeElement?.id === 'platforms-h'")
+        self.assertEqual(self.page.url, url)
+        self.page.get_by_role("heading", name="Not ready to run").wait_for()
 
         # Every change asks for its reason, prefilled and editable; an empty one is refused.
         self.section("Platforms").get_by_role("button", name="Grant", exact=True).click()

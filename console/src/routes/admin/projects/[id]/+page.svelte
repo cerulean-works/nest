@@ -230,12 +230,16 @@
 									<a
 										class="inline-flex items-center gap-1 text-link underline-offset-4 hover:underline"
 										href="#{SECTION[k]}"
-										{@attach hint(REQUIREMENTS[k].gloss)}
 										onclick={(e) => jump(e, SECTION[k])}
 										>{REQUIREMENTS[k].label}<Icon name="arrow-down" size="sm" /></a
 									>
 								{/if}
 								<span class="sr-only">{ok ? '(in place)' : '(missing)'}</span>
+								{#if !ok}
+									<span class="block text-small font-normal text-muted-foreground"
+										>{REQUIREMENTS[k].gloss}</span
+									>
+								{/if}
 							</p>
 						</li>
 					{/each}

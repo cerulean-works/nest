@@ -80,7 +80,7 @@
 				{/if}
 			</div>
 		{/snippet}
-		<div class="grid gap-6 [&>section]:mt-0">
+		<div class="grid gap-6 [&>section]:mt-0!">
 			<UsageFacts
 				stat="{hours(usage.total.gpu_hours)} GPU-hours{usage.own.gpu_seconds
 					? `, ${hours(usage.own.gpu_hours)} yours`

@@ -69,19 +69,21 @@
 			format: (r) =>
 				v.deployment[r.name] === null ? 'None' : formatLimit(r.name, v.deployment[r.name])
 		},
-		{
-			id: 'changed',
-			label: 'Last changed',
-			from: 896,
-			width: 170,
-			// Shown once a ceiling here has been set: until then it is empty on every row.
-			hideSame: true,
-			value: (r) => ceilingOf(v.ceilings, platform.id, r.name)?.updated_at ?? '',
-			format: (r) => {
-				const c = ceilingOf(v.ceilings, platform.id, r.name);
-				return c ? when(c.updated_at) : '';
-			}
-		},
+		// Shown once a ceiling here has been set: until then it is empty on every row.
+		...(v.ceilings.some((c) => c.platform_id === platform.id)
+			? [
+					{
+						id: 'changed',
+						label: 'Last changed',
+						from: 896,
+						width: 170,
+						format: (r: Row) => {
+							const c = ceilingOf(v.ceilings, platform.id, r.name);
+							return c ? when(c.updated_at) : '';
+						}
+					}
+				]
+			: []),
 		{ id: 'actions', label: '', align: 'end', minWidth: 110, cell: actionsCell }
 	];
 

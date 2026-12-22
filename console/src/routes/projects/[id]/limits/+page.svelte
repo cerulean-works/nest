@@ -67,6 +67,7 @@
 			minWidth: 210,
 			// Shown once any limit applies here: a column of None says nothing.
 			hideSame: true,
+			sortable: false,
 			value: (r) => effective(v, scope.id, r.name)?.value ?? -1,
 			cell: cells.applies
 		},
@@ -80,6 +81,7 @@
 						width: 110,
 						// Shown while any row has one: a column of None says nothing.
 						hideSame: true,
+						sortable: false,
 						value: (r: Row) => ceilingOf(v.ceilings, scope.id!, r.name)?.value ?? -1,
 						format: (r: Row) => {
 							const c = ceilingOf(v.ceilings, scope.id!, r.name);
@@ -96,6 +98,7 @@
 			minWidth: 190,
 			// Shown once a value has been set here: until then it is empty on every row.
 			hideSame: true,
+			sortable: false,
 			value: (r) => projectLimit(v, scope.id, r.name)?.updated_at ?? '',
 			cell: cells.changed
 		},

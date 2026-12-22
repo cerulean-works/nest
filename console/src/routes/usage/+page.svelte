@@ -65,7 +65,7 @@
 			<RangePicker bind:range={view.range} />
 		</div>
 	{/snippet}
-	<div class="grid gap-6 [&>section]:mt-0">
+	<div class="grid gap-6 [&>section]:mt-0!">
 		<UsageFacts
 			stat="{hours(usage.own.gpu_hours)} GPU-hours"
 			uncounted={usage.own.uncounted}

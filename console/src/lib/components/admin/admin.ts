@@ -55,7 +55,7 @@ export const REQUIREMENTS: Record<Requirement, { label: string; need: string; gl
 		gloss: 'The operator’s sign-off that this project may use this Controller’s HPC provider.'
 	},
 	platform: {
-		label: 'Platform granted',
+		label: 'Platform grant',
 		need: 'a platform grant',
 		gloss: 'The HPC system (cluster) the project may run work on.'
 	},
