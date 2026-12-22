@@ -53,5 +53,5 @@
 {/snippet}
 
 <Table {columns} rows={events} key={(e) => String(e.id)} {label}>
-	{#snippet empty()}<EmptyState title="No changes recorded yet" class="py-4" />{/snippet}
+	{#snippet empty()}<EmptyState title="No changes recorded yet" compact />{/snippet}
 </Table>

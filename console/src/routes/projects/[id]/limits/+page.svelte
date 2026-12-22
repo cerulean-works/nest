@@ -1,10 +1,9 @@
 <script lang="ts">
-	import { Button, hint, Input, Label, Section } from '@cerulean-works/ui';
+	import { Button, hint, Input, Label, Section, ConfirmDialog } from '@cerulean-works/ui';
 	import type { Snippet } from 'svelte';
 	import { invalidateAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { ApiError, post, q, type Shell } from '#lib/api.ts';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
@@ -299,12 +298,12 @@
 	</Page>
 
 	{#if editing}
-		<ActionDialog
+		<ConfirmDialog
 			bind:open={editOpen}
 			title={`${editingLabel} on ${editing.scope}`}
 			description="New work over the limit is refused. Work already queued or running keeps going."
-			submit="Save limit"
-			run={save}
+			confirmLabel="Save limit"
+			onconfirm={save}
 			ready={!!typedCheck && !('error' in typedCheck)}
 		>
 			<div class="grid gap-1.5">
@@ -327,13 +326,13 @@
 					{/if}
 				</p>
 			</div>
-		</ActionDialog>
-		<ActionDialog
+		</ConfirmDialog>
+		<ConfirmDialog
 			bind:open={clearOpen}
 			title={`Clear ${editingLabel.toLowerCase()} on ${editing.scope}?`}
 			description="The project sets no value of its own here any more. A platform ceiling or this Nest’s own limit may still apply."
-			submit="Clear limit"
-			run={clear}
+			confirmLabel="Clear limit"
+			onconfirm={clear}
 			danger
 		/>
 	{/if}

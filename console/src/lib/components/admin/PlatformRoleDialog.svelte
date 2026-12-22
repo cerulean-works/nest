@@ -1,5 +1,5 @@
 <script lang="ts">
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
+	import { ConfirmDialog } from '@cerulean-works/ui';
 	import type { DirectoryUser } from '#lib/types.ts';
 	import { adminChange, nameOf } from './admin.ts';
 
@@ -17,16 +17,16 @@
 </script>
 
 <!-- No suggested reason: a service-wide role change says why in the admin's own words. -->
-<ActionDialog
+<ConfirmDialog
 	bind:open
 	title={grant ? 'Make platform administrator?' : 'Remove platform administrator?'}
 	description={grant
 		? `${name} will be able to administer this whole Nest from their next request, without signing in again.`
 		: `${name} will lose administration of this Nest from their next request. They stay signed in.`}
-	submit={grant ? 'Make administrator' : 'Remove administrator'}
+	confirmLabel={grant ? 'Make administrator' : 'Remove administrator'}
 	danger={!grant}
 	reason=""
-	run={(reason) =>
+	onconfirm={(reason) =>
 		adminChange<{ changed: boolean }>(
 			`/api/admin/users/${user.id}/platform-admin/${action}`,
 			{ reason },
@@ -64,4 +64,4 @@
 			<li>Their sessions, CLI sign-ins and any service principals.</li>
 		</ul>
 	</div>
-</ActionDialog>
+</ConfirmDialog>

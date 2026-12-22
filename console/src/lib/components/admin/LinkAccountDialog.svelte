@@ -1,7 +1,6 @@
 <script lang="ts">
-	import { Checkbox, FormError, Input, Label, Select } from '@cerulean-works/ui';
+	import { Checkbox, FormError, Input, Label, Select, ConfirmDialog } from '@cerulean-works/ui';
 	import { get } from '#lib/api.ts';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import type { AccountLink, Platform, SlurmAccount } from '#lib/types.ts';
 	import { adminChange } from './admin.ts';
 
@@ -78,14 +77,14 @@
 	const again = $derived(!!account.trim() && isLinked(chosen?.id, account.trim()));
 </script>
 
-<ActionDialog
+<ConfirmDialog
 	bind:open
 	title="Link a Slurm account"
 	description="The account on the platform that {projectName}’s work is charged to. Work that names no account uses the default."
-	submit="Link account"
+	confirmLabel="Link account"
 	ready={!!platform && !!account.trim() && !again}
 	reason="Link {account.trim() || 'a Slurm account'} on {where} to {projectName}"
-	run={(reason) =>
+	onconfirm={(reason) =>
 		adminChange(
 			`/api/admin/projects/${projectId}/accounts/link`,
 			{ platform, account: account.trim(), modes: ['A'], default: makeDefault, reason },
@@ -153,4 +152,4 @@
 			</span>
 		</Label>
 	{/if}
-</ActionDialog>
+</ConfirmDialog>

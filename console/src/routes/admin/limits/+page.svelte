@@ -1,11 +1,18 @@
 <script lang="ts">
-	import { Button, EmptyState, hint, Input, Label, Section } from '@cerulean-works/ui';
+	import {
+		Button,
+		EmptyState,
+		hint,
+		Input,
+		Label,
+		Section,
+		ConfirmDialog
+	} from '@cerulean-works/ui';
 	import type { Snippet } from 'svelte';
 	import { invalidateAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { ApiError, q } from '#lib/api.ts';
 	import { adminChange } from '#lib/components/admin/admin.ts';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
@@ -217,7 +224,7 @@
 				rowLabel={(p) => p.name}
 			>
 				{#snippet empty()}
-					<EmptyState title="No project has set limits of its own" class="py-4" />
+					<EmptyState title="No project has set limits of its own" compact />
 				{/snippet}
 			</Table>
 		</Section>
@@ -225,12 +232,12 @@
 </Page>
 
 {#if editing}
-	<ActionDialog
+	<ConfirmDialog
 		bind:open={editOpen}
 		title={`${editingLabel}: ceiling on ${editing.platform.display_name}`}
 		description="Projects can’t set more than this on this platform. Work already queued or running keeps going."
-		submit="Save ceiling"
-		run={save}
+		confirmLabel="Save ceiling"
+		onconfirm={save}
 		reason=""
 		ready={!!typedCheck && !('error' in typedCheck)}
 	>
@@ -249,13 +256,13 @@
 					: 'A whole number, 1 or more.'}
 			</p>
 		</div>
-	</ActionDialog>
-	<ActionDialog
+	</ConfirmDialog>
+	<ConfirmDialog
 		bind:open={clearOpen}
 		title={`Clear the ceiling of ${editingLabel.toLowerCase()} on ${editing.platform.display_name}?`}
 		description="Projects may then set any value up to this Nest’s own limit on this platform."
-		submit="Clear ceiling"
-		run={clear}
+		confirmLabel="Clear ceiling"
+		onconfirm={clear}
 		reason=""
 		danger
 	/>

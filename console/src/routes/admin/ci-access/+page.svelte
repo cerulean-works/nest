@@ -1,10 +1,17 @@
 <script lang="ts">
-	import { Button, EmptyState, Properties, Property, StateMark, ViewBar } from '@cerulean-works/ui';
+	import {
+		Button,
+		EmptyState,
+		Properties,
+		Property,
+		StateMark,
+		ViewBar,
+		ConfirmDialog
+	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { ApiError, q } from '#lib/api.ts';
 	import { CAPABILITIES, EVENTS, MISSING, statusOf, type CIRequest } from '#lib/ci.ts';
 	import { adminChange } from '#lib/components/admin/admin.ts';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
@@ -146,20 +153,21 @@
 					title={data.status === 'pending'
 						? 'No requests are waiting'
 						: 'No CI access requests yet'}
-					class="py-4"
+					compact
 				/>
 			{/snippet}
 		</Table>
 	</Page>
 
 	{#if acting}
-		<ActionDialog
+		<ConfirmDialog
 			bind:open={approveOpen}
 			title="Approve CI access for {acting.repository}?"
 			description="This creates a service principal that GitHub Actions runs matching every line below can sign in as, with these capabilities in this project only."
-			submit="Approve"
+			confirmLabel="Approve"
 			reason="Approved CI access request"
-			run={(reason) => decide('approve', reason, `CI access approved for ${acting!.repository}.`)}
+			onconfirm={(reason) =>
+				decide('approve', reason, `CI access approved for ${acting!.repository}.`)}
 		>
 			<Properties label="Request">
 				<Property label="Project" value={acting.project_name} />
@@ -182,24 +190,24 @@
 				<Property label="Platform" value={acting.platform_name ?? 'None (Project only)'} />
 				{#if acting.note}<Property label="Note" value={`“${acting.note}”`} />{/if}
 			</Properties>
-		</ActionDialog>
-		<ActionDialog
+		</ConfirmDialog>
+		<ConfirmDialog
 			bind:open={rejectOpen}
 			title="Reject CI access for {acting.repository}?"
 			description="Nothing is created. The project can make a new request."
-			submit="Reject"
+			confirmLabel="Reject"
 			danger
 			reason=""
-			run={(reason) => decide('reject', reason, 'Request rejected.')}
+			onconfirm={(reason) => decide('reject', reason, 'Request rejected.')}
 		/>
-		<ActionDialog
+		<ConfirmDialog
 			bind:open={revokeOpen}
 			title="Revoke CI access for {acting.repository}?"
 			description="Its service principal, trust policy and grant end now, with its open sessions: the next request it makes is refused. This can’t be undone."
-			submit="Revoke access"
+			confirmLabel="Revoke access"
 			danger
 			reason=""
-			run={(reason) => decide('revoke', reason, 'CI access revoked.')}
+			onconfirm={(reason) => decide('revoke', reason, 'CI access revoked.')}
 		/>
 	{/if}
 {/if}

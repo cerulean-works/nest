@@ -6,12 +6,12 @@
 		EmptyState,
 		Icon,
 		Section,
-		StateMark
+		StateMark,
+		ConfirmDialog
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import type { Shell } from '#lib/api.ts';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import ActivityList from '#lib/components/admin/ActivityList.svelte';
 	import {
 		adminChange,
@@ -255,7 +255,7 @@
 						href={(m) => resolve('/admin/users/[id]', { id: m.user_id })}
 						rowLabel={nameOf}
 					>
-						{#snippet empty()}<EmptyState title="No members" class="py-4" />{/snippet}
+						{#snippet empty()}<EmptyState title="No members" compact />{/snippet}
 					</Table>
 				{:else}
 					<p class="text-body text-muted-foreground">This Nest doesn’t list members here yet.</p>
@@ -331,7 +331,7 @@
 					key={(a) => a.provider}
 					label="Provider approvals"
 				>
-					{#snippet empty()}<EmptyState title="No approval recorded yet" class="py-4" />{/snippet}
+					{#snippet empty()}<EmptyState title="No approval recorded yet" compact />{/snippet}
 				</Table>
 			</Section>
 
@@ -368,14 +368,14 @@
 	/>
 	{#if revokingPlatform}
 		{@const p = revokingPlatform}
-		<ActionDialog
+		<ConfirmDialog
 			bind:open={revokePlatformOpen}
 			danger
 			title="Revoke {p.display_name}?"
 			description="New work of {project.name} can no longer run on {p.display_name}. Work already running isn’t stopped."
-			submit="Revoke"
+			confirmLabel="Revoke"
 			reason="Revoke {p.display_name} from {project.name}"
-			run={(reason) =>
+			onconfirm={(reason) =>
 				adminChange(
 					`/api/admin/projects/${project.id}/platforms/revoke`,
 					{ platform: p.slug, reason },
@@ -385,16 +385,16 @@
 	{/if}
 	{#if unlinking}
 		{@const l = unlinking}
-		<ActionDialog
+		<ConfirmDialog
 			bind:open={unlinkOpen}
 			danger
 			title="Unlink {l.account.account_name}?"
 			description="{project.name} can no longer charge this account.{l.is_default
 				? ' It is the default, so work that names no account is refused until another is made the default.'
 				: ''}"
-			submit="Unlink"
+			confirmLabel="Unlink"
 			reason="Unlink {l.account.account_name} from {project.name}"
-			run={(reason) =>
+			onconfirm={(reason) =>
 				adminChange(
 					`/api/admin/projects/${project.id}/accounts/unlink`,
 					{ platform: l.platform_id, account: l.account.account_name, reason },
@@ -404,14 +404,14 @@
 	{/if}
 	{#if revokingApproval}
 		{@const a = revokingApproval}
-		<ActionDialog
+		<ConfirmDialog
 			bind:open={revokeApprovalOpen}
 			danger
 			title="Revoke the {a.provider} approval?"
 			description="New work of {project.name} is refused on Controllers that check {a.provider}."
-			submit="Revoke approval"
+			confirmLabel="Revoke approval"
 			reason="Revoke {project.name}’s {a.provider} approval"
-			run={(reason) =>
+			onconfirm={(reason) =>
 				adminChange(
 					'/api/admin/provider-approvals/revoke',
 					{ provider: a.provider, project_id: project.id, reason },

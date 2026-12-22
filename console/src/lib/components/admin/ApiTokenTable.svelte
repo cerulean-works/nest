@@ -1,9 +1,8 @@
 <script lang="ts">
-	import { Button, EmptyState, hint, StateMark } from '@cerulean-works/ui';
+	import { Button, EmptyState, hint, StateMark, ConfirmDialog } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { q } from '#lib/api.ts';
 	import { byState, reach, stateOf, tail, type AdminApiToken } from '#lib/api-tokens.ts';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import { adminChange, nameOf } from '#lib/components/admin/admin.ts';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { day, short } from '#lib/messages.ts';
@@ -89,16 +88,16 @@
 {/snippet}
 
 <Table {label} {columns} {rows} key={(t) => t.id}>
-	{#snippet empty()}<EmptyState title="No API tokens" class="py-4" />{/snippet}
+	{#snippet empty()}<EmptyState title="No API tokens" compact />{/snippet}
 </Table>
 
-<ActionDialog
+<ConfirmDialog
 	bind:open
 	title="Revoke {acting ? `${nameOf(acting.owner)}’s ${acting.name}` : 'this token'}?"
 	description="Services using it are refused from their next request. Its owner can make a new one."
-	submit="Revoke token"
+	confirmLabel="Revoke token"
 	danger
 	reason=""
-	run={(reason) =>
+	onconfirm={(reason) =>
 		adminChange(`/api/admin/api-tokens/${q(acting!.id)}/revoke`, { reason }, 'Token revoked.')}
 />

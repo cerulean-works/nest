@@ -11,7 +11,8 @@
 		Label,
 		Section,
 		Select,
-		StateMark
+		StateMark,
+		ConfirmDialog
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { ApiError, post, q, type Shell } from '#lib/api.ts';
@@ -31,7 +32,6 @@
 		type CIPrincipal,
 		type CIRequest
 	} from '#lib/ci.ts';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
@@ -39,7 +39,6 @@
 	import { change } from '#lib/change.ts';
 	import { day } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
-	import type { Snippet } from 'svelte';
 	import { pageActions } from '#lib/page-actions.svelte.ts';
 	import type { PageProps } from './$types';
 
@@ -200,8 +199,7 @@
 			align: 'end',
 			from: 'sm',
 			format: (r) => day(r.created_at)
-		},
-		{ id: 'actions', label: '', align: 'end', width: 48, cell: requestActions }
+		}
 	];
 
 	let acting = $state<CIRequest | null>(null);
@@ -217,8 +215,7 @@
 			label: 'Sessions at once',
 			align: 'end',
 			format: (p) => String(p.max_active_sessions)
-		},
-		{ id: 'actions', label: '', align: 'end', width: 48, cell: principalActions }
+		}
 	];
 
 	let limiting = $state<CIPrincipal | null>(null);
@@ -253,43 +250,25 @@
 	<StateMark state={s.tone} label={s.text} />
 {/snippet}
 
-{#snippet rowMenu(name: string, items: Snippet)}
-	<DropdownMenu.Root>
-		<DropdownMenu.Trigger
-			variant="ghost"
-			size="icon-xs"
-			icon="ellipsis"
-			class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100"
-			aria-label="Actions for {name}"
-		/>
-		<DropdownMenu.Content align="end" class="min-w-44">{@render items()}</DropdownMenu.Content>
-	</DropdownMenu.Root>
-{/snippet}
-
-{#snippet requestActions(r: CIRequest)}
+<!-- A row's ⋯: a pending request can be withdrawn, an approved one revoked. -->
+{#snippet requestMenu(r: CIRequest)}
 	{#if r.status === 'pending'}
-		{#snippet items()}
-			<DropdownMenu.Item
-				icon="x"
-				onSelect={() => {
-					acting = r;
-					withdrawOpen = true;
-				}}>Withdraw…</DropdownMenu.Item
-			>
-		{/snippet}
-		{@render rowMenu(r.repository, items)}
-	{:else if r.status === 'approved'}
-		{#snippet items()}
-			<DropdownMenu.Item
-				icon="x"
-				variant="destructive"
-				onSelect={() => {
-					acting = r;
-					revokeOpen = true;
-				}}>Revoke…</DropdownMenu.Item
-			>
-		{/snippet}
-		{@render rowMenu(r.repository, items)}
+		<DropdownMenu.Item
+			icon="x"
+			onSelect={() => {
+				acting = r;
+				withdrawOpen = true;
+			}}>Withdraw…</DropdownMenu.Item
+		>
+	{:else}
+		<DropdownMenu.Item
+			icon="x"
+			variant="destructive"
+			onSelect={() => {
+				acting = r;
+				revokeOpen = true;
+			}}>Revoke…</DropdownMenu.Item
+		>
 	{/if}
 {/snippet}
 
@@ -306,20 +285,16 @@
 	</span>
 {/snippet}
 
-{#snippet principalActions(p: CIPrincipal)}
-	{#if !p.shared}
-		{#snippet items()}
-			<DropdownMenu.Item
-				icon="pencil"
-				onSelect={() => {
-					limiting = p;
-					limit = String(p.max_active_sessions);
-					limitOpen = true;
-				}}>Change session limit…</DropdownMenu.Item
-			>
-		{/snippet}
-		{@render rowMenu(p.repository ?? p.name, items)}
-	{/if}
+<!-- A principal shared with another project has its limit set by the operator: no ⋯. -->
+{#snippet principalMenu(p: CIPrincipal)}
+	<DropdownMenu.Item
+		icon="pencil"
+		onSelect={() => {
+			limiting = p;
+			limit = String(p.max_active_sessions);
+			limitOpen = true;
+		}}>Change session limit…</DropdownMenu.Item
+	>
 {/snippet}
 
 {#if !data.ci.ok || !view}
@@ -350,12 +325,13 @@
 				key={(r) => r.id}
 				href={(r) => resolve('/projects/[id]/ci-access/[rid]', { id: data.id, rid: r.id })}
 				rowLabel={(r) => r.repository}
+				menu={requestMenu}
+				hasMenu={(r) => r.status === 'pending' || r.status === 'approved'}
 			>
 				{#snippet empty()}
 					<EmptyState
 						title="No CI access requests yet"
 						description="A GitHub Actions workflow signs in as its own service principal once a platform administrator approves its request."
-						class="py-4"
 					/>
 				{/snippet}
 			</Table>
@@ -367,9 +343,12 @@
 				columns={PRINCIPALS}
 				rows={view.service_principals}
 				key={(p) => p.id}
+				rowLabel={(p) => p.repository ?? p.name}
+				menu={principalMenu}
+				hasMenu={(p) => !p.shared}
 			>
 				{#snippet empty()}
-					<EmptyState title="No service principal can act in this project yet" class="py-4" />
+					<EmptyState title="No service principal can act in this project yet" compact />
 				{/snippet}
 			</Table>
 		</Section>
@@ -550,38 +529,39 @@
 		</Dialog.Content>
 	</Dialog.Root>
 
-	<ActionDialog
+	<ConfirmDialog
 		bind:open={withdrawOpen}
 		title="Withdraw this request?"
 		description="It won’t be approved. You can make a new request at any time."
-		submit="Withdraw request"
-		run={() => change(() => post(`${path}/requests/${acting!.id}/withdraw`), 'Request withdrawn.')}
+		confirmLabel="Withdraw request"
+		onconfirm={() =>
+			change(() => post(`${path}/requests/${acting!.id}/withdraw`), 'Request withdrawn.')}
 	/>
-	<ActionDialog
+	<ConfirmDialog
 		bind:open={revokeOpen}
 		title="Revoke CI access for {acting?.repository ?? 'this repository'}?"
 		description="Its access to this project ends at the workflow’s next request. This can’t be undone: make a new request to allow it again."
-		submit="Revoke access"
+		confirmLabel="Revoke access"
 		danger
 		reason=""
-		run={(reason) =>
+		onconfirm={(reason) =>
 			change(() => post(`${path}/requests/${acting!.id}/revoke`, { reason }), 'CI access revoked.')}
 	/>
-	<ActionDialog
+	<ConfirmDialog
 		bind:open={limitOpen}
 		title="Change the session limit of {limiting?.repository ??
 			limiting?.name ??
 			'this principal'}?"
 		description="Each workflow run holds a session until it expires; a sign-in while all are held is refused. A change applies from the next sign-in."
-		submit="Save limit"
+		confirmLabel="Save limit"
 		reason="Concurrent workflow runs"
 		ready={limitValid}
-		run={saveLimit}
+		onconfirm={saveLimit}
 	>
 		<div class="grid gap-1.5">
 			<Label for="ci-limit">Sessions at once</Label>
 			<Input id="ci-limit" inputmode="numeric" autocomplete="off" bind:value={limit} />
 			<p class="text-small text-muted-foreground">1 to {limitTop}.</p>
 		</div>
-	</ActionDialog>
+	</ConfirmDialog>
 {/if}

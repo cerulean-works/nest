@@ -1,8 +1,7 @@
 <script lang="ts">
-	import { Button, EmptyState, hint, StateMark } from '@cerulean-works/ui';
+	import { Button, EmptyState, hint, StateMark, ConfirmDialog } from '@cerulean-works/ui';
 	import { post, q, type Shell } from '#lib/api.ts';
 	import { byState, reach, stateOf, tail, type ApiToken } from '#lib/api-tokens.ts';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import CreateTokenDialog from '#lib/components/account/CreateTokenDialog.svelte';
 	import RotateTokenDialog from '#lib/components/account/RotateTokenDialog.svelte';
 	import Page from '#lib/components/Page.svelte';
@@ -128,13 +127,13 @@
 <CreateTokenDialog bind:open={creating} projects={shell.projects} admin={shell.admin} />
 {#if acting}
 	<RotateTokenDialog bind:open={rotateOpen} token={acting} />
-	<ActionDialog
+	<ConfirmDialog
 		bind:open={revokeOpen}
 		title="Revoke {acting.name}?"
 		description="Services using it are refused from their next request. This can’t be undone."
-		submit="Revoke token"
+		confirmLabel="Revoke token"
 		danger
-		run={() =>
+		onconfirm={() =>
 			change(() => post(`/api/account/api-tokens/${q(acting!.id)}/revoke`), 'Token revoked.')}
 	/>
 {/if}

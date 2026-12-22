@@ -129,7 +129,7 @@
 				href={(p) => resolve('/projects/[id]', { id: p.id })}
 				rowLabel={(p) => labelOf(p, list)}
 			>
-				{#snippet empty()}<EmptyState title="No project matches" class="py-4" />{/snippet}
+				{#snippet empty()}<EmptyState title="No project matches" compact />{/snippet}
 			</Table>
 		{/if}
 	</Page>

@@ -102,7 +102,7 @@
 			rows={events}
 			key={(e: ProjectEvent & { id?: number }) => String(e.id ?? e.occurred_at + e.event)}
 		>
-			{#snippet empty()}<EmptyState title="No changes recorded yet" class="py-4" />{/snippet}
+			{#snippet empty()}<EmptyState title="No changes recorded yet" compact />{/snippet}
 		</Table>
 	</Page>
 {/if}

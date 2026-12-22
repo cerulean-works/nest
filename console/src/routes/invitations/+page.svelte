@@ -148,10 +148,7 @@
 					key={(i) => String(i.id)}
 				>
 					{#snippet empty()}
-						<EmptyState
-							title="No pending invitations for your verified email address"
-							class="py-4"
-						/>
+						<EmptyState title="No pending invitations for your verified email address" compact />
 					{/snippet}
 				</Table>
 				<div class="mt-2"><FormError {error} /></div>

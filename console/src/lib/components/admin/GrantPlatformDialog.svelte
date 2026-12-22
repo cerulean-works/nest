@@ -1,6 +1,5 @@
 <script lang="ts">
-	import { Input, Label, Select } from '@cerulean-works/ui';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
+	import { Input, Label, Select, ConfirmDialog } from '@cerulean-works/ui';
 	import { platformName } from '#lib/messages.ts';
 	import type { Platform } from '#lib/types.ts';
 	import { adminChange } from './admin.ts';
@@ -25,14 +24,14 @@
 	);
 </script>
 
-<ActionDialog
+<ConfirmDialog
 	bind:open
 	title="Grant a platform"
 	description="Lets {projectName}’s members run work on this HPC system. They still need a Slurm account on it to be charged to."
-	submit="Grant platform"
+	confirmLabel="Grant platform"
 	ready={!!platform.trim()}
 	reason="Grant {chosen?.display_name ?? (platform.trim() || 'a platform')} to {projectName}"
-	run={(reason) =>
+	onconfirm={(reason) =>
 		adminChange(
 			`/api/admin/projects/${projectId}/platforms/grant`,
 			{ platform: platform.trim(), reason },
@@ -60,4 +59,4 @@
 			</p>
 		{/if}
 	</div>
-</ActionDialog>
+</ConfirmDialog>

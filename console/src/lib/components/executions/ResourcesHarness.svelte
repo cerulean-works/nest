@@ -12,10 +12,10 @@
 		{ id: 'id', label: 'Run', minWidth: 160, format: (r) => r.id },
 		{ id: 'state', label: 'State', width: 150, format: () => 'Succeeded' },
 		{ id: 'created', label: 'Accepted', from: 'sm', width: 140, format: () => '2 h ago' },
-		{ id: 'elapsed', label: 'Duration', align: 'end', from: 'md', format: () => '12 min 03 s' },
-		{ id: 'owner', label: 'Submitter', from: 'lg', width: 140, format: () => 'someone' },
-		{ id: 'shape', label: 'Resources', from: 'lg', minWidth: 170, cell: shapeCell },
-		{ id: 'job', label: 'Slurm job', align: 'end', from: 'lg', format: () => '123456' }
+		{ id: 'elapsed', label: 'Duration', align: 'end', from: 'sm', format: () => '12 min 03 s' },
+		{ id: 'owner', label: 'Submitter', from: 'md', width: 140, format: () => 'someone' },
+		{ id: 'shape', label: 'Resources', from: 'md', minWidth: 170, cell: shapeCell },
+		{ id: 'job', label: 'Slurm job', align: 'end', from: 'md', format: () => '123456' }
 	];
 </script>
 

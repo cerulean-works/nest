@@ -174,7 +174,7 @@
 							title={view.replicas_error
 								? 'Replica heartbeats could not be read'
 								: 'No replica has reported yet'}
-							class="py-4"
+							compact
 						/>
 					{/snippet}
 				</Table>

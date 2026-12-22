@@ -1,7 +1,6 @@
 <script lang="ts">
-	import { Input, Label } from '@cerulean-works/ui';
+	import { Input, Label, ConfirmDialog } from '@cerulean-works/ui';
 	import { get } from '#lib/api.ts';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import { describe, REASONS } from '#lib/messages.ts';
 	import type { DeletionBlocker, DeletionImpact, DirectoryUser } from '#lib/types.ts';
 	import { adminChange, nameOf, revoked } from './admin.ts';
@@ -57,15 +56,15 @@
 </script>
 
 <!-- Deletion is final and names its target: no suggested reason, and the admin types who. -->
-<ActionDialog
+<ConfirmDialog
 	bind:open
 	title={`Delete ${name}?`}
 	description={`${name} will be signed out everywhere and can never sign in to this Nest again with the same account. Their history is kept.`}
-	submit="Delete user"
+	confirmLabel="Delete user"
 	danger
 	reason=""
 	ready={!!impact && !blocked && confirmed}
-	run={(reason) =>
+	onconfirm={(reason) =>
 		adminChange<{ changed: boolean }>(`/api/admin/users/${user.id}/delete`, { reason }, (r) =>
 			r.changed ? `${name} was deleted.` : `${name} was already deleted.`
 		)}
@@ -161,4 +160,4 @@
 			</div>
 		{/if}
 	{/if}
-</ActionDialog>
+</ConfirmDialog>

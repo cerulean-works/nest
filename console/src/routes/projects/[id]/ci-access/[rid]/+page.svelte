@@ -6,7 +6,8 @@
 		Properties,
 		Property,
 		Section,
-		StateMark
+		StateMark,
+		ConfirmDialog
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { post, q, type Shell } from '#lib/api.ts';
@@ -19,7 +20,6 @@
 		type CIExchange,
 		type CIExecution
 	} from '#lib/ci.ts';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
@@ -191,7 +191,7 @@
 					rows={detail.exchanges}
 					key={(e) => String(e.id)}
 				>
-					{#snippet empty()}<EmptyState title="No run has signed in yet" class="py-4" />{/snippet}
+					{#snippet empty()}<EmptyState title="No run has signed in yet" compact />{/snippet}
 				</Table>
 			</Section>
 			<Section title="Recent runs" id="ci-exec-h">
@@ -204,26 +204,26 @@
 						resolve('/projects/[id]/executions/[eid]', { id: data.id, eid: e.execution_id })}
 					rowLabel={(e) => e.execution_id}
 				>
-					{#snippet empty()}<EmptyState title="No runs yet" class="py-4" />{/snippet}
+					{#snippet empty()}<EmptyState title="No runs yet" compact />{/snippet}
 				</Table>
 			</Section>
 		{/if}
 	</Page>
 
-	<ActionDialog
+	<ConfirmDialog
 		bind:open={withdrawOpen}
 		title="Withdraw this request?"
 		description="It won’t be approved. You can make a new request at any time."
-		submit="Withdraw request"
-		run={() => change(() => post(`${path}/withdraw`), 'Request withdrawn.')}
+		confirmLabel="Withdraw request"
+		onconfirm={() => change(() => post(`${path}/withdraw`), 'Request withdrawn.')}
 	/>
-	<ActionDialog
+	<ConfirmDialog
 		bind:open={revokeOpen}
 		title="Revoke CI access for {request.repository}?"
 		description="Its access to this project ends at the workflow’s next request. This can’t be undone: make a new request to allow it again."
-		submit="Revoke access"
+		confirmLabel="Revoke access"
 		danger
 		reason=""
-		run={(reason) => change(() => post(`${path}/revoke`, { reason }), 'CI access revoked.')}
+		onconfirm={(reason) => change(() => post(`${path}/revoke`, { reason }), 'CI access revoked.')}
 	/>
 {/if}

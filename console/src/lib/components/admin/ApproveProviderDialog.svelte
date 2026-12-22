@@ -1,6 +1,5 @@
 <script lang="ts">
-	import { Input, Label, StateMark } from '@cerulean-works/ui';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
+	import { Input, Label, StateMark, ConfirmDialog } from '@cerulean-works/ui';
 	import type { ProviderPolicy } from '#lib/types.ts';
 	import { adminChange } from './admin.ts';
 	import { policyWhy } from './provider.ts';
@@ -22,14 +21,14 @@
 	const why = $derived(policyWhy(policy, provider.trim()));
 </script>
 
-<ActionDialog
+<ConfirmDialog
 	bind:open
 	title="Approve the Provider"
 	description="Records the operator’s sign-off that {projectName} may use this Controller’s HPC provider."
-	submit={why ? 'Record approval anyway' : 'Approve'}
+	confirmLabel={why ? 'Record approval anyway' : 'Approve'}
 	ready={!!provider.trim()}
 	reason="Approve {projectName} for {provider.trim() || 'the Provider'}"
-	run={(reason) =>
+	onconfirm={(reason) =>
 		adminChange(
 			'/api/admin/provider-approvals/approve',
 			{ provider: provider.trim(), project_id: projectId, reason },
@@ -63,4 +62,4 @@
 			<p class="text-muted-foreground">{why}</p>
 		</div>
 	{/if}
-</ActionDialog>
+</ConfirmDialog>

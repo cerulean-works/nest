@@ -12,7 +12,6 @@
 	import { goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { post, q, SHELL, type Shell } from '#lib/api.ts';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import { pageActions } from '#lib/page-actions.svelte.ts';
@@ -116,28 +115,12 @@
 	}
 </script>
 
-{#snippet actionsCell(m: Member)}
-	{#if m.role !== 'owner' && m.user_id !== me}
-		<!-- Shown on the row's hover or focus: one control per row, never a column of red buttons. -->
-		<DropdownMenu.Root>
-			<DropdownMenu.Trigger
-				variant="ghost"
-				size="icon-xs"
-				icon="ellipsis"
-				class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100"
-				aria-label="Actions for {nameOf(m)}"
-			/>
-			<DropdownMenu.Content align="end" class="min-w-44">
-				<DropdownMenu.Item icon="user-cog" onSelect={() => changeRole(m)}
-					>Change role…</DropdownMenu.Item
-				>
-				<DropdownMenu.Separator />
-				<DropdownMenu.Item icon="user-minus" variant="destructive" onSelect={() => remove(m)}
-					>Remove from project…</DropdownMenu.Item
-				>
-			</DropdownMenu.Content>
-		</DropdownMenu.Root>
-	{/if}
+{#snippet memberMenu(m: Member)}
+	<DropdownMenu.Item icon="user-cog" onSelect={() => changeRole(m)}>Change role…</DropdownMenu.Item>
+	<DropdownMenu.Separator />
+	<DropdownMenu.Item icon="user-minus" variant="destructive" onSelect={() => remove(m)}
+		>Remove from project…</DropdownMenu.Item
+	>
 {/snippet}
 
 {#snippet roles(id: string, value: string, set: (role: string) => void)}
@@ -210,17 +193,23 @@
 			</Notice>
 		{/if}
 
-		<MembersTable {members} {me} {query} actions={manager ? actionsCell : undefined} />
+		<MembersTable
+			{members}
+			{me}
+			{query}
+			menu={manager ? memberMenu : undefined}
+			hasMenu={(m) => m.role !== 'owner' && m.user_id !== me}
+		/>
 	</Page>
 
 	{#if manager}<AddMemberDialog bind:open={addOpen} project={data.id} />{/if}
 
-	<ActionDialog
+	<ConfirmDialog
 		bind:open={roleOpen}
 		title="Change {target ? nameOf(target) : ''}’s role"
-		submit="Change role"
+		confirmLabel="Change role"
 		ready={!!target && newRole !== target.role}
-		run={() =>
+		onconfirm={() =>
 			change(
 				() => post(`${path}/members/${q(target!.user_id)}/role`, { role: newRole }),
 				`${nameOf(target!)} is now ${title(newRole)}.`
@@ -230,7 +219,7 @@
 			<Label for="new-role"><span {@attach hint(ROLE_HINT)}>Role</span></Label>
 			{@render roles('new-role', newRole, (r) => (newRole = r))}
 		</div>
-	</ActionDialog>
+	</ConfirmDialog>
 
 	<ConfirmDialog
 		bind:open={removeOpen}

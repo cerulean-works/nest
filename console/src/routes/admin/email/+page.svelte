@@ -279,7 +279,7 @@
 				<Button size="sm" pending={refreshing} onclick={refresh}>Refresh</Button>
 			{/snippet}
 			<Table label="Recent test emails" {columns} rows={tests} key={(t) => String(t.id)}>
-				{#snippet empty()}<EmptyState title="No test emails yet" class="py-4" />{/snippet}
+				{#snippet empty()}<EmptyState title="No test emails yet" compact />{/snippet}
 			</Table>
 			<div class="flex items-center gap-3 pt-3"><FormError error={refreshError} /></div>
 		</Section>

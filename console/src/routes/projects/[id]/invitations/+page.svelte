@@ -1,5 +1,6 @@
 <script lang="ts">
 	import {
+		EmptyState,
 		Button,
 		Checkbox,
 		ConfirmDialog,
@@ -220,8 +221,7 @@
 			from: 'sm',
 			format: (i) => (i.delivery ? `Email ${i.delivery.status}` : 'Link only')
 		},
-		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (i) => day(i.expires_at) },
-		{ id: 'actions', label: '', align: 'end', width: 48, cell: inviteActions }
+		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (i) => day(i.expires_at) }
 	];
 	const RESULTS: Column<InviteOutcome>[] = [
 		{ id: 'email', label: 'Email', minWidth: 140, format: (r) => r.email },
@@ -232,33 +232,21 @@
 		{ id: 'role', label: 'Role', format: (l) => title(l.role) },
 		{ id: 'used', label: 'Used', align: 'end', format: (l) => `${l.use_count} / ${l.max_uses}` },
 		{ id: 'status', label: 'Status', from: 'sm', width: 110, format: (l) => title(l.status) },
-		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (l) => day(l.expires_at) },
-		{ id: 'actions', label: '', align: 'end', width: 48, cell: linkActions }
+		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (l) => day(l.expires_at) }
 	];
 </script>
 
 {#snippet inviteActions(i: ProjectInvitation)}
-	<DropdownMenu.Root>
-		<DropdownMenu.Trigger
-			variant="ghost"
-			size="icon-xs"
-			icon="ellipsis"
-			class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100"
-			aria-label="Actions for the invitation to {i.email}"
-		/>
-		<DropdownMenu.Content align="end" class="min-w-44">
-			<DropdownMenu.Item icon="send" onSelect={() => resend(i)}>Resend</DropdownMenu.Item>
-			<DropdownMenu.Separator />
-			<DropdownMenu.Item
-				icon="x"
-				variant="destructive"
-				onSelect={() => {
-					revoking = i;
-					revokeOpen = true;
-				}}>Revoke…</DropdownMenu.Item
-			>
-		</DropdownMenu.Content>
-	</DropdownMenu.Root>
+	<DropdownMenu.Item icon="send" onSelect={() => resend(i)}>Resend</DropdownMenu.Item>
+	<DropdownMenu.Separator />
+	<DropdownMenu.Item
+		icon="x"
+		variant="destructive"
+		onSelect={() => {
+			revoking = i;
+			revokeOpen = true;
+		}}>Revoke…</DropdownMenu.Item
+	>
 {/snippet}
 
 {#snippet outcomeCell(r: InviteOutcome)}
@@ -277,25 +265,14 @@
 {/snippet}
 
 {#snippet linkActions(l: InviteLink)}
-	<DropdownMenu.Root>
-		<DropdownMenu.Trigger
-			variant="ghost"
-			size="icon-xs"
-			icon="ellipsis"
-			class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100"
-			aria-label="Actions for the {title(l.role)} invite link, {l.use_count} of {l.max_uses} used"
-		/>
-		<DropdownMenu.Content align="end" class="min-w-44">
-			<DropdownMenu.Item
-				icon="x"
-				variant="destructive"
-				onSelect={() => {
-					closing = l;
-					closeOpen = true;
-				}}>Revoke…</DropdownMenu.Item
-			>
-		</DropdownMenu.Content>
-	</DropdownMenu.Root>
+	<DropdownMenu.Item
+		icon="x"
+		variant="destructive"
+		onSelect={() => {
+			closing = l;
+			closeOpen = true;
+		}}>Revoke…</DropdownMenu.Item
+	>
 {/snippet}
 
 {#snippet roles(id: string, value: string, set: (role: string) => void)}
@@ -333,17 +310,26 @@
 					columns={INVITES}
 					rows={invitations}
 					key={(i) => String(i.id)}
+					rowLabel={(i) => `the invitation to ${i.email}`}
+					menu={inviteActions}
 				/>
 			{:else}
-				<p class="text-body text-muted-foreground">No pending invitations</p>
+				<EmptyState compact title="No pending invitations" />
 			{/if}
 		</Section>
 
 		<Section title="Invite links" id="links-h">
 			{#if links.length}
-				<Table label="Invite links" columns={LINKS} rows={links} key={(l) => String(l.id)} />
+				<Table
+					label="Invite links"
+					columns={LINKS}
+					rows={links}
+					key={(l) => String(l.id)}
+					rowLabel={(l) => `the ${title(l.role)} invite link, ${l.use_count} of ${l.max_uses} used`}
+					menu={linkActions}
+				/>
 			{:else}
-				<p class="text-body text-muted-foreground">No active invite links</p>
+				<EmptyState compact title="No active invite links" />
 			{/if}
 		</Section>
 	</Page>

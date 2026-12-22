@@ -143,9 +143,9 @@
 		>
 			{#snippet empty()}
 				{#if applied}
-					<EmptyState title={`No project matches “${applied}”`} class="py-4" />
+					<EmptyState title={`No project matches “${applied}”`} compact />
 				{:else}
-					<EmptyState title="No projects yet" class="py-4">
+					<EmptyState title="No projects yet" compact>
 						{#snippet actions()}
 							<Button variant="link" href={resolve('/projects/new')}>Create the first one</Button>
 						{/snippet}

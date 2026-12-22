@@ -1,6 +1,5 @@
 <script lang="ts">
-	import { Checkbox, Input, Label, Select } from '@cerulean-works/ui';
-	import ActionDialog from '#lib/components/ActionDialog.svelte';
+	import { Checkbox, Input, Label, Select, ConfirmDialog } from '@cerulean-works/ui';
 	import { title } from '#lib/messages.ts';
 	import { SUPPORT_DEFAULT_HOURS, SUPPORT_MAX_HOURS, supportLabel } from '#lib/projects.ts';
 	import { adminChange } from './admin.ts';
@@ -40,14 +39,14 @@
 	const validHours = $derived(Number.isInteger(hours) && hours >= 1 && hours <= SUPPORT_MAX_HOURS);
 </script>
 
-<ActionDialog
+<ConfirmDialog
 	bind:open
 	title="Join {projectName} as support"
 	description="You become a member for a limited time, to help. The Owner and Admins are emailed, and the reason is kept in the project’s Activity and the platform audit log. They can remove you at any time."
-	submit="Join as support"
+	confirmLabel="Join as support"
 	ready={validHours && (role === 'viewer' || elevated)}
 	reason=""
-	run={(reason) =>
+	onconfirm={(reason) =>
 		adminChange<{ membership: { support_expires_at: string } }>(
 			`/api/admin/projects/${projectId}/support`,
 			{ reason, role, expires_in_hours: hours, elevated: role !== 'viewer' && elevated },
@@ -87,4 +86,4 @@
 			</p>
 		</div>
 	</div>
-</ActionDialog>
+</ConfirmDialog>

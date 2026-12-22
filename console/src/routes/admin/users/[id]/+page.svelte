@@ -227,7 +227,7 @@
 					key={(e) => String(e.id)}
 				>
 					{#snippet empty()}
-						<EmptyState title="No service role changes recorded" class="py-4" />
+						<EmptyState title="No service role changes recorded" compact />
 					{/snippet}
 				</Table>
 			{:else}
@@ -254,7 +254,7 @@
 				key={(i) => i.issuer + (i.created_at ?? '')}
 			>
 				{#snippet empty()}
-					<EmptyState title="Never signed in" class="py-4" />
+					<EmptyState title="Never signed in" compact />
 				{/snippet}
 			</Table>
 			<h3 class="mt-4 mb-2 text-body font-medium">Active sessions</h3>
@@ -265,7 +265,7 @@
 				key={(s) => `${s.kind}-${s.created_at}-${s.expires_at}`}
 			>
 				{#snippet empty()}
-					<EmptyState title="No active sessions" class="py-4" />
+					<EmptyState title="No active sessions" compact />
 				{/snippet}
 			</Table>
 		</Section>
@@ -280,7 +280,7 @@
 					rowLabel={(m) => m.project.name}
 				>
 					{#snippet empty()}
-						<EmptyState title="Not a member of any project" class="py-4" />
+						<EmptyState title="Not a member of any project" compact />
 					{/snippet}
 				</Table>
 			{:else}

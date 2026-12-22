@@ -192,7 +192,7 @@
 						: view === 'deleted'
 							? 'No user has been deleted'
 							: 'Nobody has signed in yet'}
-					class="py-4"
+					compact
 				/>
 			{/snippet}
 		</Table>

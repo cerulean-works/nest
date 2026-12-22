@@ -1,39 +1,28 @@
 <script lang="ts" module>
-	import type { DataTableColumn, DataTableProps } from '@cerulean-works/ui';
+	import type { DataTableColumn } from '@cerulean-works/ui';
 
-	export type Column<Row> = Omit<DataTableColumn<Row>, 'from'> & {
-		/**
-		 * Shown once the table's own width reaches this size, not the window's: the sidebar (open,
-		 * resized or hidden) leaves the page column narrower than the window. `sm` is past a phone,
-		 * `md` a narrow window beside the sidebar, `lg` the page column of a wide window.
-		 */
-		from?: 'sm' | 'md' | 'lg';
-	};
-
-	const FROM = { sm: 480, md: 672, lg: 896 };
+	export type Column<Row> = DataTableColumn<Row>;
 </script>
 
 <script lang="ts" generics="Row">
-	import { DataTable, listKeys } from '@cerulean-works/ui';
+	import { DataTable, getKeymap, listKeys, type DataTableProps } from '@cerulean-works/ui';
 
-	let {
-		columns,
-		class: className,
-		sort = $bindable(null),
-		...rest
-	}: Omit<DataTableProps<Row>, 'columns'> & { columns: readonly Column<Row>[] } = $props();
+	let { sort = $bindable(null), ...rest }: DataTableProps<Row> = $props();
 
-	let width = $state<number>();
-	// ui's own `from` reads the window's width; this one the table's, so ui never sees it.
-	const shown = $derived(
-		columns
-			.filter((c) => !c.from || width === undefined || width >= FROM[c.from])
-			.map((c) => ({ ...c, from: undefined }))
-	);
+	// The app's layout sets the keymap; a component test renders a table without one.
+	const keymap = (() => {
+		try {
+			return getKeymap();
+		} catch {
+			return undefined;
+		}
+	})();
 </script>
 
-<!-- The shared table with j/k keys, plus columns left out by the table's own width rather than the
-     window's (the sidebar takes part of it). One still too wide scrolls inside its own box, never the page. -->
-<div class={['@container', className]} bind:clientWidth={width}>
-	<DataTable columns={shown} bind:sort {...rest} {@attach listKeys()} />
+<!-- The shared table with the list keys (J/K, Enter, Escape, / to search), which the ? sheet lists
+     while a table is shown. -->
+<!-- In a box sized by the page, not by its content (`@container`): a table wider than the page
+     scrolls inside it, never the page. -->
+<div class="@container">
+	<DataTable bind:sort {...rest} {@attach listKeys({ keymap })} />
 </div>

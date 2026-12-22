@@ -9,13 +9,15 @@
 		members: readonly Member[];
 		/** The signed-in user, marked "(you)". */
 		me: string;
-		/** The row's actions, in a last column; none for a caller who may not change members. */
-		actions?: Snippet<[Member]>;
+		/** A row's ⋯ items; none for a caller who may not change members. */
+		menu?: Snippet<[Member]>;
+		/** Which rows have a ⋯ (not the owner's, not your own). */
+		hasMenu?: (m: Member) => boolean;
 		/** Filters by name or email, where the server sent addresses; the page owns the field. */
 		query?: string;
 	}
 
-	let { members, me, actions, query = '' }: Props = $props();
+	let { members, me, menu, hasMenu, query = '' }: Props = $props();
 
 	// Only where the server sent addresses (Owners, Admins, platform support): they alone get the
 	// column, the search and the sort by email. For everyone else the field is simply absent.
@@ -49,9 +51,6 @@
 							m.last_active_on === null ? 'Never' : calendarDay(m.last_active_on)
 					}
 				]
-			: []),
-		...(actions
-			? [{ id: 'actions', label: '', align: 'end' as const, width: 48, cell: actions }]
 			: [])
 	]);
 </script>
@@ -78,4 +77,12 @@
 	</span>
 {/snippet}
 
-<Table label="Project members" {columns} {rows} key={(m) => m.user_id} />
+<Table
+	label="Project members"
+	{columns}
+	{rows}
+	key={(m) => m.user_id}
+	rowLabel={(m) => memberName(m)}
+	{menu}
+	{hasMenu}
+/>

@@ -101,7 +101,7 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         dialog.get_by_label("Type bob@example.org to confirm").fill("BOB@example.org")
         self.assertTrue(submit.is_enabled())
         submit.click()
-        dialog.get_by_text("Say why: the reason goes into the security audit log.").wait_for()
+        dialog.get_by_text("Say why: the reason is recorded.").wait_for()
         self.assertEqual(len(self.posted), posted)
         dialog.get_by_label("Reason", exact=True).fill("left the lab")
         submit.click()
