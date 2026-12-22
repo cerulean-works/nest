@@ -151,10 +151,11 @@
 		<Properties label="User">
 			<Property label="Email" value={user.email} />
 			<Property label="Status">
-				<StateMark
-					state={active ? 'finished' : deleted ? 'idle' : 'failed'}
-					label={title(user.status)}
-				/>
+				{#if user.status === 'disabled'}
+					<StateMark state="failed" label="Disabled" />
+				{:else}
+					{title(user.status)}
+				{/if}
 				{#if deleted}
 					<span class="text-muted-foreground">since {day(user.deleted_at)}</span>
 				{:else if user.disabled_at}

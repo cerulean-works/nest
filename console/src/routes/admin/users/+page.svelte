@@ -129,10 +129,12 @@
 {/snippet}
 
 {#snippet statusCell(u: DirectoryUser)}
-	<StateMark
-		state={u.status === 'active' ? 'finished' : u.status === 'deleted' ? 'idle' : 'failed'}
-		label={title(u.status)}
-	/>
+	<!-- Only what needs a look is marked: a disabled account. -->
+	{#if u.status === 'disabled'}
+		<StateMark state="failed" label="Disabled" />
+	{:else}
+		<span class="text-muted-foreground">{title(u.status)}</span>
+	{/if}
 {/snippet}
 
 {#snippet rolesCell(u: DirectoryUser)}
