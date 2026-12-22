@@ -62,13 +62,17 @@
 		}
 	}
 
-	// Another view is another listing: the one read with the page, or the search typed so far.
+	// Another view is another listing: the one read with the page (in join order), or the search
+	// and order chosen so far, read again for it. A read still out for the last view is dropped.
 	$effect(() => {
 		void data.first;
 		untrack(() => {
+			generation += 1;
+			latest += 1;
+			pending = false;
 			shown = null;
 			applied = '';
-			if (term) void search(term);
+			if (term || sort !== 'joined') void search(term);
 		});
 	});
 

@@ -288,7 +288,9 @@
 		<EmptyState
 			icon="server"
 			title="Not set up to run here"
-			description="The operator hasn’t granted this project {served ?? 'this Nest’s platform'}"
+			description="The operator hasn’t granted this project {served
+				? `the ${served} platform`
+				: 'this Nest’s platform'}."
 		/>
 	</Page>
 {:else if data.first && !data.first.ok}

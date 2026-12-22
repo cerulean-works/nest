@@ -159,7 +159,13 @@
 	const columns: Column<TestEmail>[] = [
 		{ id: 'when', label: 'Requested', minWidth: 160, cell: whenCell },
 		{ id: 'to', label: 'To', from: 'sm', format: (t) => t.recipient_hint },
-		{ id: 'status', label: 'Status', minWidth: 120, cell: statusCell },
+		{
+			id: 'status',
+			label: 'Status',
+			minWidth: 120,
+			hint: 'Accepted by SMTP: the mail server took it, which doesn’t prove it reached the inbox. Check the spam folder and the sender domain’s SPF, DKIM and DMARC.',
+			cell: statusCell
+		},
 		{
 			id: 'attempts',
 			label: 'Attempts',
@@ -199,11 +205,6 @@
 
 <Page title="Email" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
 	{#if settings}
-		<p class="mb-6 max-w-2xl text-body text-muted-foreground">
-			Check that this Nest can send email, without creating a project or an invitation. A test
-			message goes through the same queue, sender and mail server as invitations.
-		</p>
-
 		<Section title="Delivery" id="email-delivery">
 			{#if settings.enabled}
 				<StateMark state="finished" label="Email delivery is on. Invitations can be emailed." />
@@ -277,11 +278,6 @@
 			{#snippet actions()}
 				<Button size="sm" pending={refreshing} onclick={refresh}>Refresh</Button>
 			{/snippet}
-			<p class="mb-3 max-w-2xl text-body text-muted-foreground">
-				<strong class="font-medium text-foreground">Accepted by SMTP</strong> means the mail server took
-				the message. It does not prove it reached the inbox: check the inbox and spam folder, and the
-				sender domain’s SPF, DKIM and DMARC.
-			</p>
 			<Table label="Recent test emails" {columns} rows={tests} key={(t) => String(t.id)}>
 				{#snippet empty()}<EmptyState title="No test emails yet" class="py-4" />{/snippet}
 			</Table>

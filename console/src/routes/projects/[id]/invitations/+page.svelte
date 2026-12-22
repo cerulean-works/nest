@@ -62,17 +62,21 @@
 	let linkOpen = $state(false);
 	pageActions(
 		() => `${label} invitations`,
-		() => [
-			{
-				id: 'invite',
-				label: 'Invite people',
-				icon: 'user-plus',
-				keys: 'C',
-				keywords: ['email'],
-				run: () => (inviteOpen = true)
-			},
-			{ id: 'new-link', label: 'New invite link', icon: 'link', run: () => (linkOpen = true) }
-		]
+		// Only an Owner or Admin invites: others get no key and no rows.
+		() =>
+			manager
+				? [
+						{
+							id: 'invite',
+							label: 'Invite people',
+							icon: 'user-plus',
+							keys: 'C',
+							keywords: ['email'],
+							run: () => (inviteOpen = true)
+						},
+						{ id: 'new-link', label: 'New invite link', icon: 'link', run: () => (linkOpen = true) }
+					]
+				: []
 	);
 	// Each opening starts on the form: a link shown once is never shown again.
 	$effect(() => {
@@ -119,6 +123,12 @@
 					}),
 				(r) => summarize(r.results)
 			);
+			// Links are shown once: an answer that lands after Cancel opens its dialog again rather
+			// than be lost (on the same project; another's page never shows it).
+			if (forId === data.id) {
+				linkOpen = false;
+				inviteOpen = true;
+			}
 			const [only] = r.results;
 			if (r.results.length === 1 && only.status === 'created' && only.link) {
 				// One address: its link, shown once, as a single invitation always was.
@@ -186,6 +196,10 @@
 					}),
 				'Invite link created.'
 			);
+			if (forId === data.id) {
+				inviteOpen = false;
+				linkOpen = true;
+			}
 			made = { id: forId, label: 'Invite link', link: r.link };
 		} catch (failure) {
 			linkError = (failure as Error).message;

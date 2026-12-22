@@ -682,7 +682,11 @@ class EmailTestBrowserTests(_EmailBrowserBase):
         table.get_by_text("Queued").first.wait_for()
         self.deliver()
         table.get_by_text("Accepted by SMTP").first.wait_for(timeout=15_000)
-        page.get_by_text("does not prove it reached the inbox", exact=False).first.wait_for()
+        # The Status column says what Accepted by SMTP doesn't prove (its header's hint).
+        status = table.get_by_role("columnheader", name="Status")
+        self.assertIn(
+            "doesn’t prove it reached the inbox", status.get_attribute("aria-description") or ""
+        )
         # The same address again, on purpose: a second message.
         page.get_by_role("button", name="Send test email").click()
         # The first notice can still be showing: wait for the second message itself.

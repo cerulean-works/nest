@@ -2932,7 +2932,8 @@ class ConsoleProjectCreationTests(_AdminBrowserBase):
         self.assertEqual(plus.get_attribute("aria-current"), "page")
         crumbs = self.page.get_by_role("navigation", name="Breadcrumbs")
         self.assertEqual(crumbs.get_by_role("link").all_inner_texts(), ["Projects"])
-        self.assertIn("gives nobody compute access", self.page.locator("main").inner_text())
+        # Creating grants no compute: its members run work only once its setup is done.
+        self.assertIn("once you finish its setup", self.page.locator("main").inner_text())
         # Cancel returns to Projects; nothing is created.
         self.page.get_by_role("link", name="Cancel").click()
         self.page.get_by_role("heading", name="Projects", level=1).wait_for()

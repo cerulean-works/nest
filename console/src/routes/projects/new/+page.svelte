@@ -84,10 +84,8 @@
 		width="narrow"
 	>
 		<p class="max-w-xl text-muted-foreground">
-			A project groups the people who run work together. You choose its Owner, who then invites
-			everyone else. Unless you name yourself, you don’t become a member. Creating a project gives
-			nobody compute access: its members can run work only once you finish its setup on the next
-			page.
+			Its owner invites everyone else; you join only if you name yourself. Its members can run work
+			once you finish its setup on the next page.
 		</p>
 		<form class="mt-6 grid max-w-lg gap-5" {onsubmit}>
 			<div class="grid gap-1.5">
