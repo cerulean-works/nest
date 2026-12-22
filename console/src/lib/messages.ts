@@ -3,11 +3,11 @@ import { ApiError, SignedOut } from './api.ts';
 /** The server's error codes, said plainly. The old Console's words, kept where they were clear. */
 export const ERRORS: Record<string, string> = {
 	not_found: 'This doesn’t exist, or you no longer have access to it.',
-	member_not_found: 'That person isn’t a member of this Project.',
+	member_not_found: 'That person isn’t a member of this project.',
 	user_not_found: 'No active Nest user matches.',
 	no_account_for_email:
 		'Nobody with that email has signed in to Nest yet. Send them an invitation instead.',
-	already_member: 'That person is already a member of this Project.',
+	already_member: 'That person is already a member of this project.',
 	already_invited: 'There is already a pending invitation for that email address.',
 	invitation_not_found: 'That invitation doesn’t exist or isn’t addressed to you.',
 	email_mismatch: 'This invitation was sent to a different email address.',
@@ -22,8 +22,8 @@ export const ERRORS: Record<string, string> = {
 	cross_origin: 'The request was refused because it didn’t come from this Console.',
 	unavailable: 'Nest is unavailable. Try again later.',
 	unauthenticated: 'Your session has ended. Sign in again.',
-	platform_not_granted: 'Grant the Platform to this Project before linking an account on it.',
-	account_not_found: 'That Slurm account isn’t registered on this Platform.',
+	platform_not_granted: 'Grant the platform to this project before linking an account on it.',
+	account_not_found: 'That Slurm account isn’t registered on this platform.',
 	account_rule: 'That account link isn’t allowed.',
 	email_disabled: 'Email delivery is off on this Nest, so nothing was sent.',
 	request_id_reused:
@@ -33,16 +33,16 @@ export const ERRORS: Record<string, string> = {
 	version_conflict:
 		'Someone changed this limit after you opened the page. The page now shows the current value: check it, then try again.',
 	above_platform_ceiling:
-		'That is above this Platform’s ceiling, which a platform administrator sets. Choose a lower value.',
+		'That is above this platform’s ceiling, which a platform administrator sets. Choose a lower value.',
 	invalid_limit: 'Enter a whole number, 1 or more, within the limit’s maximum.',
 	locked_by_platform_override:
 		'A platform administrator set this limit. Only a platform administrator can change or clear it.',
-	executions_unavailable: 'This Nest doesn’t keep an Execution Registry, so it has no executions.',
+	executions_unavailable: 'This Nest doesn’t keep a run history.',
 	hpc_unreachable:
 		'The HPC login node couldn’t be reached just now, so nothing was read. Try again shortly.',
 	execution_no_log:
 		'A batch job writes its output wherever its own script says; Nest doesn’t keep it.',
-	other_platform: 'This run is on another HPC Platform, so this Nest can’t read it.',
+	other_platform: 'This run is on another HPC platform, so this Nest can’t read it.',
 	user_session_required:
 		'Reading this run needs the submitter’s own HPC session, which this Nest doesn’t have.',
 	listing_timeout: 'That listing reads too much history. Choose a shorter time range.',
@@ -53,21 +53,21 @@ export const ERRORS: Record<string, string> = {
 export const REASONS: Record<string, string> = {
 	role: 'Your role doesn’t allow this.',
 	not_own_run: 'Only the member who submitted a run can cancel it.',
-	owner_only: 'Only the Project Owner can do this.',
+	owner_only: 'Only the project Owner can do this.',
 	owner_protected: 'The Owner’s membership can’t be changed or removed.',
 	owner_by_transfer_only: 'The Owner role can be given only by an ownership transfer.',
 	invalid_role: 'Choose Admin, Member or Viewer.',
 	browser_only: 'This needs a browser session.',
 	not_a_member: 'You aren’t a member.',
-	not_project_admin: 'Only the Project’s Owner and Admins can change its limits.',
+	not_project_admin: 'Only the project’s Owner and Admins can change its limits.',
 	platform_admin_required: 'Only platform administrators can do this.',
 	self_role_change:
 		'You can’t change your own platform role here. Another administrator, or the operator, can.',
 	self_deletion: 'You can’t delete yourself. Another platform administrator can.',
 	project_owner:
-		'They still own a Project. Only its current Owner can transfer it to another member, so a disabled Owner has to be re-enabled to do that first.',
+		'They still own a project. Only its current Owner can transfer it to another member, so a disabled Owner has to be re-enabled to do that first.',
 	last_project_admin:
-		'They are the only active Owner or Admin of a Project. Make another member an Admin there, or re-enable its Owner, first.',
+		'They are the only active Owner or Admin of a project. Make another member an Admin there, or re-enable its Owner, first.',
 	last_org_admin:
 		'They are the only active admin of an Organization. Add another org admin there first.'
 };
@@ -75,14 +75,14 @@ export const REASONS: Record<string, string> = {
 /** What a Project still needs to run work on this Controller, for its members. */
 export const INELIGIBLE: Record<string, string> = {
 	controller:
-		'This Controller serves no HPC Platform yet, so no Project can run here. Contact the operator.',
-	role: 'Your role can’t run work. Ask the Project’s Owner or an Admin for the Member role.',
+		'This Controller serves no HPC platform yet, so no project can run here. Contact the operator.',
+	role: 'Your role can’t run work. Ask the project’s Owner or an Admin for the Member role.',
 	provider:
-		'The Project isn’t approved for this Controller’s Provider yet. A platform administrator approves it.',
+		'The project isn’t approved for this Controller’s Provider yet. A platform administrator approves it.',
 	platform:
-		'This Controller’s HPC Platform isn’t granted to the Project. A platform administrator grants it.',
+		'This Controller’s HPC Platform isn’t granted to the project. A platform administrator grants it.',
 	account:
-		'The Project has no default Slurm account on this Platform. A platform administrator links one.'
+		'The project has no default Slurm account on this platform. A platform administrator links one.'
 };
 
 /** A failure, as one sentence. */
@@ -162,7 +162,7 @@ export function when(iso: string | null | undefined): string {
 }
 
 /** What the Console says about a Platform whose compute nodes have no network (#435). */
-export const COMPUTE_NETWORK_NOTICE = 'Compute nodes on this Platform have no internet access.';
+export const COMPUTE_NETWORK_NOTICE = 'Compute nodes on this platform have no internet access.';
 
 /** How the Console marks a Platform without GPUs (#460). */
 export const CPU_ONLY_LABEL = 'CPU only';

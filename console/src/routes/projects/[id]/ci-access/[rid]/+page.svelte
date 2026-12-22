@@ -60,7 +60,7 @@
 		{ id: 'state', label: 'Session', from: 'sm', width: 90, format: sessionState }
 	];
 	const EXECUTIONS: Column<CIExecution>[] = [
-		{ id: 'id', label: 'Execution', minWidth: 120, cell: executionCell },
+		{ id: 'id', label: 'Run', minWidth: 120, cell: executionCell },
 		{ id: 'kind', label: 'Kind', from: 'sm', width: 100, format: (e) => title(e.kind) },
 		{ id: 'status', label: 'Status', width: 110, format: (e) => title(e.status) },
 		{ id: 'created', label: 'Started', align: 'end', from: 'sm', format: (e) => when(e.created_at) }
@@ -194,9 +194,9 @@
 					{#snippet empty()}<EmptyState title="No run has signed in yet" class="py-4" />{/snippet}
 				</Table>
 			</Section>
-			<Section title="Recent Executions" id="ci-exec-h">
+			<Section title="Recent runs" id="ci-exec-h">
 				<Table
-					label="Recent Executions"
+					label="Recent runs"
 					columns={EXECUTIONS}
 					rows={detail.executions}
 					key={(e) => e.execution_id}
@@ -204,7 +204,7 @@
 						resolve('/projects/[id]/executions/[eid]', { id: data.id, eid: e.execution_id })}
 					rowLabel={(e) => e.execution_id}
 				>
-					{#snippet empty()}<EmptyState title="No Executions yet" class="py-4" />{/snippet}
+					{#snippet empty()}<EmptyState title="No runs yet" class="py-4" />{/snippet}
 				</Table>
 			</Section>
 		{/if}
@@ -220,7 +220,7 @@
 	<ActionDialog
 		bind:open={revokeOpen}
 		title="Revoke CI access for {request.repository}?"
-		description="Its access to this Project ends at the workflow’s next request. This can’t be undone: make a new request to allow it again."
+		description="Its access to this project ends at the workflow’s next request. This can’t be undone: make a new request to allow it again."
 		submit="Revoke access"
 		danger
 		reason=""

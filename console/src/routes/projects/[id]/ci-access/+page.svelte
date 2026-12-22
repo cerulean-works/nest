@@ -96,7 +96,7 @@
 		if (!WORKFLOW.test(workflow.trim())) return 'workflows must be .github/workflows/<file>.yml';
 		if (!events.length) return 'event_names must name at least one event';
 		if (!capabilities.length) return 'Choose at least one capability';
-		if (platformNeeded && !platform) return 'run capabilities need a Platform';
+		if (platformNeeded && !platform) return 'run capabilities need a platform';
 		return null;
 	});
 
@@ -261,7 +261,7 @@
 		{p.repository ?? p.name}
 		<span class="text-muted-foreground">
 			{p.shared
-				? 'Also in another Project: the operator changes its limit'
+				? 'Also in another project: the operator changes its limit'
 				: p.repository
 					? p.name
 					: (p.description ?? 'Added by the operator')}
@@ -289,7 +289,7 @@
 {:else}
 	<Page title="CI access" {breadcrumbs} width="narrow">
 		<p class="text-body text-muted-foreground">
-			Let a GitHub Actions workflow run work in this Project, signed in as its own service
+			Let a GitHub Actions workflow run work in this project, signed in as its own service
 			principal: no person’s account and no stored secret. You ask here; a platform administrator
 			approves. Until then the request grants nothing.
 		</p>
@@ -403,7 +403,7 @@
 							</Label>
 						{/each}
 						<p class="text-small text-muted-foreground">
-							Pull requests never can: code from a fork must not run with this Project’s access.
+							Pull requests never can: code from a fork must not run with this project’s access.
 						</p>
 						{#if eventRefWarning(events, ref.trim())}
 							<p class="text-small text-state-preempting">
@@ -442,7 +442,7 @@
 							<Select.Trigger
 								id="ci-platform"
 								class="w-full max-w-80"
-								placeholder="Choose a Platform"
+								placeholder="Choose a platform"
 							/>
 							<Select.Content>
 								{#each platformOptions as o (o.value)}
@@ -452,9 +452,9 @@
 						</Select.Root>
 						<p class="text-small text-muted-foreground">
 							{#if !view.platforms.length}
-								No Platform is granted to this Project yet, so it can only ask to read the Project.
+								No platform is granted to this project yet, so it can only ask to read the project.
 							{:else}
-								Runs go to this Platform only. Reading the Project needs none.
+								Runs go to this platform only. Reading the project needs none.
 							{/if}
 						</p>
 					</div>
@@ -497,7 +497,7 @@
 				key={(p) => p.id}
 			>
 				{#snippet empty()}
-					<EmptyState title="No service principal can act in this Project yet" class="py-4" />
+					<EmptyState title="No service principal can act in this project yet" class="py-4" />
 				{/snippet}
 			</Table>
 		</Section>
@@ -513,7 +513,7 @@
 	<ActionDialog
 		bind:open={revokeOpen}
 		title="Revoke CI access for {acting?.repository ?? 'this repository'}?"
-		description="Its access to this Project ends at the workflow’s next request. This can’t be undone: make a new request to allow it again."
+		description="Its access to this project ends at the workflow’s next request. This can’t be undone: make a new request to allow it again."
 		submit="Revoke access"
 		danger
 		reason=""

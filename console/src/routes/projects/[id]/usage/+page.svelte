@@ -60,9 +60,9 @@
 </script>
 
 {#if !usage}
-	<Unavailable why={data.usage.ok ? 'missing' : data.usage.why} title="GPU usage" {breadcrumbs} />
+	<Unavailable why={data.usage.ok ? 'missing' : data.usage.why} title="Usage" {breadcrumbs} />
 {:else}
-	<Page title="GPU usage" {breadcrumbs}>
+	<Page title="Usage" {breadcrumbs}>
 		{#snippet actions()}
 			<RangePicker bind:range={view.range} />
 			{#if usage.members}
@@ -82,7 +82,7 @@
 				/>
 			</div>
 			<UsageFacts uncounted={usage.total.uncounted} failed={view.failed} />
-			<Breakdown rows={usage.total.breakdown} label="Project GPU-hours by Platform and GPU type" />
+			<Breakdown rows={usage.total.breakdown} label="Project GPU-hours by platform and GPU type" />
 			{#if usage.members}
 				<Section title="Members" id="usage-members">
 					<Table

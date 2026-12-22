@@ -58,7 +58,7 @@
 	>
 {/snippet}
 
-<Page title="GPU usage">
+<Page title="Usage">
 	{#snippet actions()}
 		<RangePicker bind:range={view.range} />
 	{/snippet}
@@ -67,10 +67,10 @@
 			<StatTile title="Your GPU-hours" value={hours(usage.own.gpu_hours)} unit="GPU-hours" />
 		</div>
 		<UsageFacts uncounted={usage.own.uncounted} failed={view.failed} />
-		<Breakdown rows={usage.own.breakdown} label="Your GPU-hours by Platform and GPU type" />
-		<Section title="Your Projects" id="usage-projects">
+		<Breakdown rows={usage.own.breakdown} label="Your GPU-hours by platform and GPU type" />
+		<Section title="Your projects" id="usage-projects">
 			<Table
-				label="GPU-hours by Project"
+				label="GPU-hours by project"
 				columns={COLUMNS}
 				rows={usage.projects}
 				key={(p) => p.id}
@@ -78,7 +78,7 @@
 			/>
 			{#if projectsLeftOut}
 				<p class="mt-2 text-body text-muted-foreground">
-					In these Projects’ totals: {projectsLeftOut}
+					In these projects’ totals: {projectsLeftOut}
 				</p>
 			{/if}
 			{#if elsewhere}

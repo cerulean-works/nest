@@ -37,7 +37,7 @@
 	async function onsubmit(e: SubmitEvent) {
 		e.preventDefault();
 		error = null;
-		if (!name.trim()) return (error = 'Give the Project a name.');
+		if (!name.trim()) return (error = 'Give the project a name.');
 		if (!owner) return (error = 'Choose its Owner: search for them by name or email.');
 		if (!reason.trim()) return (error = 'Say why: the reason goes into the security audit log.');
 		pending = true;
@@ -69,11 +69,11 @@
 	<Page title="New project" breadcrumbs={[{ label: 'Projects', href: resolve('/projects') }]}>
 		<EmptyState
 			icon="lock"
-			title="Only platform administrators can create Projects"
-			description="Ask a platform administrator to create one for you, or a Project’s Owner to invite you."
+			title="Only platform administrators can create projects"
+			description="Ask a platform administrator to create one for you, or a project’s Owner to invite you."
 		>
 			{#snippet actions()}
-				<Button variant="link" href={resolve('/projects')}>Back to Projects</Button>
+				<Button variant="link" href={resolve('/projects')}>Back to projects</Button>
 			{/snippet}
 		</EmptyState>
 	</Page>
@@ -84,8 +84,8 @@
 		width="narrow"
 	>
 		<p class="max-w-xl text-muted-foreground">
-			A Project groups the people who run work together. You choose its Owner, who then invites
-			everyone else. Unless you name yourself, you don’t become a member. Creating a Project gives
+			A project groups the people who run work together. You choose its Owner, who then invites
+			everyone else. Unless you name yourself, you don’t become a member. Creating a project gives
 			nobody compute access: its members can run work only once you finish its setup on the next
 			page.
 		</p>

@@ -81,7 +81,7 @@
 <ActionDialog
 	bind:open
 	title="Link a Slurm account"
-	description="The account on the Platform that {projectName}’s work is charged to. Work that names no account uses the default."
+	description="The account on the platform that {projectName}’s work is charged to. Work that names no account uses the default."
 	submit="Link account"
 	ready={!!platform && !!account.trim() && !again}
 	reason="Link {account.trim() || 'a Slurm account'} on {where} to {projectName}"
@@ -94,7 +94,7 @@
 >
 	{#if !platforms.length}
 		<p class="text-body text-muted-foreground">
-			Grant the Project a Platform first: an account can be linked only on a Platform it may use.
+			Grant the project a platform first: an account can be linked only on a platform it may use.
 		</p>
 	{:else}
 		<div class="grid gap-1.5">
@@ -131,8 +131,8 @@
 				/>
 				<p class="text-small text-muted-foreground">
 					{loading
-						? 'Looking up the accounts registered on this Platform…'
-						: 'No unlinked accounts are registered on this Platform in Nest. Type the account name as Slurm knows it (sacctmgr).'}
+						? 'Looking up the accounts registered on this platform…'
+						: 'No unlinked accounts are registered on this platform in Nest. Type the account name as Slurm knows it (sacctmgr).'}
 				</p>
 				<FormError
 					error={again
@@ -147,7 +147,7 @@
 				Make it the default account
 				<span class="block text-small text-muted-foreground">
 					{needsDefault
-						? 'The Project has no default yet, and needs one to run work.'
+						? 'The project has no default yet, and needs one to run work.'
 						: 'Replaces the current default.'}
 				</span>
 			</span>

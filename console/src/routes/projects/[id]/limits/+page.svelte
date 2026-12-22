@@ -39,7 +39,7 @@
 	const scopes = $derived(
 		view
 			? [
-					{ id: null as string | null, name: 'All Platforms', granted: true },
+					{ id: null as string | null, name: 'All platforms', granted: true },
 					...view.platforms.map((p) => ({ id: p.id, name: p.display_name, granted: p.granted }))
 				]
 			: []
@@ -148,7 +148,7 @@
 		await send(
 			`/api/projects/${q(data.id)}/limits/clear`,
 			{ platform, limit: name, expected_version: version },
-			`The Project’s ${LIMITS.find((l) => l.name === name)?.label.toLowerCase()} limit on ${scope} was cleared.`
+			`The project’s ${LIMITS.find((l) => l.name === name)?.label.toLowerCase()} limit on ${scope} was cleared.`
 		);
 	}
 
@@ -162,21 +162,17 @@
 {/snippet}
 
 {#if !data.limits.ok || !view}
-	<Unavailable
-		why={data.limits.ok ? 'missing' : data.limits.why}
-		title="Usage limits"
-		{breadcrumbs}
-	/>
+	<Unavailable why={data.limits.ok ? 'missing' : data.limits.why} title="Limits" {breadcrumbs} />
 {:else}
-	<Page title="Usage limits" {breadcrumbs}>
+	<Page title="Limits" {breadcrumbs}>
 		<div class="grid max-w-2xl gap-2 text-body text-muted-foreground">
 			<p>
 				Nest refuses new work that would go over these limits. Each one is the smallest of the
-				Project’s own value, the Platform’s ceiling (set by a platform administrator) and this
+				Project’s own value, the platform’s ceiling (set by a platform administrator) and this
 				Nest’s own setting.
 			</p>
 			<p>
-				Slurm’s own QoS and account limits still apply on each Platform, and a shared Slurm account
+				Slurm’s own QoS and account limits still apply on each platform, and a shared Slurm account
 				may run out before any limit here is reached. Lowering a limit never stops work that is
 				already queued or running: it only refuses new work.
 			</p>
@@ -184,13 +180,13 @@
 
 		{#if view.admission_policy === 'slurm'}
 			<Notice class="mt-4 max-w-2xl">
-				This Nest leaves its own compute quotas to Slurm. The limits set here and Platform ceilings
+				This Nest leaves its own compute quotas to Slurm. The limits set here and platform ceilings
 				still apply.
 			</Notice>
 		{/if}
 		{#if !view.can_edit}
 			<Notice class="mt-4 max-w-2xl">
-				You can see these limits{view.role ? ` as ${title(view.role)}` : ''}. Only the Project’s
+				You can see these limits{view.role ? ` as ${title(view.role)}` : ''}. Only the project’s
 				Owner and Admins can change them.
 			</Notice>
 		{/if}
@@ -246,7 +242,7 @@
 					<span class="min-w-0 truncate" data-cell-hint>
 						{when(own.updated_at)}
 						<span class="text-muted-foreground">
-							by {own.updated_by?.display_name ?? 'someone outside the Project'}
+							by {own.updated_by?.display_name ?? 'someone outside the project'}
 						</span>
 					</span>
 				{/if}
@@ -284,11 +280,11 @@
 			<Section title={scope.name} id={`limits-${scope.id ?? 'all'}`}>
 				{#if !scope.granted}
 					<p class="mb-2 text-body text-muted-foreground">
-						No longer granted to this Project; its limits stay until cleared.
+						No longer granted to this project; its limits stay until cleared.
 					</p>
 				{/if}
 				<Table
-					label={`Usage limits: ${scope.name}`}
+					label={`Limits: ${scope.name}`}
 					columns={columnsFor(view, scope, { value, applies, use, changed, actions })}
 					rows={LIMITS}
 					key={(r) => r.name}
@@ -320,7 +316,7 @@
 					{#if typed && typedCheck && 'error' in typedCheck}
 						{typedCheck.error}
 					{:else if editing.ceiling !== null}
-						At most {formatLimit(editing.name, editing.ceiling)}, this Platform’s ceiling.
+						At most {formatLimit(editing.name, editing.ceiling)}, this platform’s ceiling.
 					{:else}
 						A whole number, 1 or more.
 					{/if}
@@ -330,7 +326,7 @@
 		<ActionDialog
 			bind:open={clearOpen}
 			title={`Clear ${editingLabel.toLowerCase()} on ${editing.scope}?`}
-			description="The Project sets no value of its own here any more. A Platform ceiling or this Nest’s own limit may still apply."
+			description="The project sets no value of its own here any more. A platform ceiling or this Nest’s own limit may still apply."
 			submit="Clear limit"
 			run={clear}
 			danger

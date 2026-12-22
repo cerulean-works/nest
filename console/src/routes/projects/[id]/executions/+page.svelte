@@ -98,7 +98,7 @@
 	const idOf = (r: ExecutionRow) => r.execution_id.slice(0, 12);
 
 	const COLUMNS: Column<ExecutionRow>[] = [
-		{ id: 'id', label: 'Execution', minWidth: 160, cell: runCell },
+		{ id: 'id', label: 'Run', minWidth: 160, cell: runCell },
 		{ id: 'state', label: 'State', width: 150, cell: stateCell },
 		{ id: 'created', label: 'Accepted', from: 'sm', width: 140, cell: createdCell },
 		{ id: 'elapsed', label: 'Duration', align: 'end', from: 'md', format: (r) => elapsed(r) },
@@ -122,7 +122,7 @@
 	>
 	<CopyButton
 		text={r.execution_id}
-		label="Copy execution ID {r.execution_id}"
+		label="Copy run ID {r.execution_id}"
 		size="icon-xs"
 		class="ml-0.5 flex-none"
 	/>
@@ -168,27 +168,25 @@
 {/snippet}
 
 {#if notGranted}
-	<Page title="Executions" {breadcrumbs}>
+	<Page title="Runs" {breadcrumbs}>
 		<EmptyState
 			icon="server"
 			title="Not set up to run here"
-			description="This Project isn’t granted {served
-				? `the ${served} Platform`
-				: 'the Platform'} this Nest runs on, so it has no runs here. The operator grants a Project its Platforms."
+			description="The operator hasn’t granted this project {served ?? 'this Nest’s platform'}"
 		/>
 	</Page>
 {:else if data.first && !data.first.ok}
-	<Unavailable why={data.first.why} title="Executions" {breadcrumbs} />
+	<Unavailable why={data.first.why} title="Runs" {breadcrumbs} />
 {:else if data.unavailable}
-	<Page title="Executions" {breadcrumbs}>
+	<Page title="Runs" {breadcrumbs}>
 		<EmptyState
 			icon="database"
-			title="Executions aren’t recorded here"
-			description="This Nest doesn’t keep an Execution Registry, so it has no execution history to show. The operator turns it on."
+			title="Runs aren’t recorded here"
+			description="The operator can turn on run history"
 		/>
 	</Page>
 {:else}
-	<Page title="Executions" {breadcrumbs} wide>
+	<Page title="Runs" {breadcrumbs} wide>
 		{#snippet toolbar()}
 			<Select.Root
 				type="single"
@@ -235,29 +233,21 @@
 			</FilterToggle>
 		{/snippet}
 
-		<p class="mb-4 max-w-2xl text-body text-muted-foreground">
-			Every run in this Project{#if served}&nbsp;on <span class="font-medium">{served}</span>{/if},
-			newest first. The list shows Nest’s records; open a run to ask Slurm for its current state. A
-			run’s output is visible to its submitter and the Project’s admins.
-		</p>
-
 		{#if failure}
 			<Notice tone="bad" class="mb-4">{failure}</Notice>
 		{/if}
 
 		{#if shown.length === 0 && !filtered && !loading && !failure}
-			<EmptyState icon="terminal" title="No Executions yet">
+			<EmptyState icon="terminal" title="No runs yet">
 				<p class="text-center text-body text-muted-foreground">
-					Runs appear here once someone in this Project calls
-					<code class="font-mono text-small">.remote()</code>
-					or <code class="font-mono text-small">.submit()</code> on a
-					<code class="font-mono text-small">@nest.remote</code> function.
+					Call <code class="font-mono text-small">.remote()</code> on a
+					<code class="font-mono text-small">@nest.remote</code> function
 				</p>
 			</EmptyState>
 		{:else}
 			<div aria-busy={loading}>
 				<Table
-					label="Executions"
+					label="Runs"
 					columns={COLUMNS}
 					rows={shown}
 					key={(r) => r.execution_id}
@@ -266,24 +256,15 @@
 					rowLabel={(r) => [nameOf(r), idOf(r)].filter(Boolean).join(' ')}
 				>
 					{#snippet empty()}
-						<EmptyState title="No Executions match these filters" class="py-4" />
+						<EmptyState title="No runs match these filters" class="py-4" />
 					{/snippet}
 				</Table>
-				<div class="flex items-center gap-3 pt-3">
-					{#if more}
+				{#if more}
+					<div class="pt-3">
 						<Button size="sm" pending={loading} onclick={() => read(more ?? null)}>Show more</Button
 						>
-					{/if}
-					<span class="text-small text-muted-foreground"
-						>{shown.length} shown{#if filtered}, filtered by {[
-								stateFilter !== ANY && title(stateFilter.toLowerCase()),
-								range !== '0' && RANGES.find((x) => x.value === range)?.label.toLowerCase(),
-								mine && 'your runs'
-							]
-								.filter(Boolean)
-								.join(', ')}{/if}</span
-					>
-				</div>
+					</div>
+				{/if}
 			</div>
 		{/if}
 	</Page>

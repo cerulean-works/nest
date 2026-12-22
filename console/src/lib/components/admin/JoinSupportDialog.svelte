@@ -43,7 +43,7 @@
 <ActionDialog
 	bind:open
 	title="Join {projectName} as support"
-	description="You become a member for a limited time, to help. The Owner and Admins are emailed, and the reason is kept in the Project’s Activity and the platform audit log. They can remove you at any time."
+	description="You become a member for a limited time, to help. The Owner and Admins are emailed, and the reason is kept in the project’s Activity and the platform audit log. They can remove you at any time."
 	submit="Join as support"
 	ready={validHours && (role === 'viewer' || elevated)}
 	reason=""

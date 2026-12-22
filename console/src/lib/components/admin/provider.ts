@@ -11,16 +11,16 @@ export function policyWhy(policy: ProviderPolicy, provider: string): string | nu
 	if (!policy.provider || provider !== policy.provider)
 		return `This Controller checks ${policy.provider ? `“${policy.provider}”` : 'no Provider'}, not “${provider || '…'}”.`;
 	if (policy.source === 'environment' || !policy.approvals_effective)
-		return 'This Controller takes its approved Projects from its own configuration (an allow-list the operator sets), not from approvals recorded here. Ask the operator to add the Project there.';
+		return 'This Controller takes its approved projects from its own configuration (an allow-list the operator sets), not from approvals recorded here. Ask the operator to add the project there.';
 	return null;
 }
 
 /** What this Controller makes of each source, for the policy line. */
 export function policyLine(policy: ProviderPolicy): string {
 	if (policy.source === 'database')
-		return `Approvals recorded here decide which Projects may run on ${policy.provider ? `“${policy.provider}”` : 'this Controller'}.`;
+		return `Approvals recorded here decide which projects may run on ${policy.provider ? `“${policy.provider}”` : 'this Controller'}.`;
 	if (policy.source === 'environment')
-		return 'This Controller’s own configuration decides which Projects are approved. Approvals recorded here do nothing until the operator switches to database mode; revocations recorded here still stop new work.';
+		return 'This Controller’s own configuration decides which projects are approved. Approvals recorded here do nothing until the operator switches to database mode; revocations recorded here still stop new work.';
 	return 'This Controller didn’t report how it decides approvals.';
 }
 

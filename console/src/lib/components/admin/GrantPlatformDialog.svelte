@@ -27,11 +27,11 @@
 
 <ActionDialog
 	bind:open
-	title="Grant a Platform"
+	title="Grant a platform"
 	description="Lets {projectName}’s members run work on this HPC system. They still need a Slurm account on it to be charged to."
 	submit="Grant Platform"
 	ready={!!platform.trim()}
-	reason="Grant {chosen?.display_name ?? (platform.trim() || 'a Platform')} to {projectName}"
+	reason="Grant {chosen?.display_name ?? (platform.trim() || 'a platform')} to {projectName}"
 	run={(reason) =>
 		adminChange(
 			`/api/admin/projects/${projectId}/platforms/grant`,
@@ -56,7 +56,7 @@
 				placeholder="e.g. nano4"
 			/>
 			<p class="text-small text-muted-foreground">
-				This Nest didn’t list its Platforms, so type the Platform’s short name (its slug).
+				This Nest didn’t list its platforms, so type the platform’s short name (its slug).
 			</p>
 		{/if}
 	</div>

@@ -140,7 +140,7 @@ export interface CILookup {
 
 /** What each capability lets the workflow do, for someone choosing them. */
 export const CAPABILITIES: Record<string, string> = {
-	'project.read': 'Read the Project',
+	'project.read': 'Read the project',
 	'run.submit': 'Submit runs',
 	'run.read': 'Read runs and their logs',
 	'run.cancel': 'Cancel runs'
@@ -169,7 +169,7 @@ export const INACTIVE: Record<CIInactive, string> = {
 	policy_revoked:
 		'Its trust policy was revoked outside the Console, so GitHub Actions can no longer sign in with it.',
 	grant_revoked:
-		'Its grant on this Project was revoked outside the Console, so it can no longer act in this Project.',
+		'Its grant on this project was revoked outside the Console, so it can no longer act in this project.',
 	not_enabled: 'CI access is off on this Nest now, so this access can’t be used.'
 };
 

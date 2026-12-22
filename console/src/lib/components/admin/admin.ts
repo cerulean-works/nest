@@ -52,17 +52,17 @@ export const REQUIREMENTS: Record<Requirement, { label: string; need: string; gl
 	provider: {
 		label: 'Provider approval',
 		need: 'Provider approval',
-		gloss: 'The operator’s sign-off that this Project may use this Controller’s HPC provider.'
+		gloss: 'The operator’s sign-off that this project may use this Controller’s HPC provider.'
 	},
 	platform: {
 		label: 'Platform granted',
-		need: 'a Platform grant',
-		gloss: 'The HPC system (cluster) the Project may run work on.'
+		need: 'a platform grant',
+		gloss: 'The HPC system (cluster) the project may run work on.'
 	},
 	account: {
 		label: 'Default Slurm account',
 		need: 'a Slurm account',
-		gloss: 'The account on that Platform that the Project’s work is charged to.'
+		gloss: 'The account on that platform that the project’s work is charged to.'
 	}
 };
 

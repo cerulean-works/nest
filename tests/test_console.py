@@ -820,9 +820,9 @@ class ShellBrowserTests(_BrowserBase):
             pages.get_by_role("link").all_inner_texts(),
             [
                 "Members",
-                "Executions",
-                "Usage limits",
-                "GPU usage",
+                "Runs",
+                "Limits",
+                "Usage",
                 "Invitations",
                 "Activity",
                 "CI access",
@@ -847,11 +847,11 @@ class ShellBrowserTests(_BrowserBase):
         self.service.add_member(browser(users["owner"]), pid, me, "viewer")
         self.go(f"/projects/{pid}", "Members")
         pages = self.nav.get_by_role("group", name="Project pages")
-        # Viewers see every run's metadata (#338), so Executions is offered too, and the
-        # Project's GPU usage (its total and their own, #456).
+        # Viewers see every run's metadata (#338), so Runs is offered too, and the
+        # project's Usage (its total and their own, #456).
         self.assertEqual(
             pages.get_by_role("link").all_inner_texts(),
-            ["Members", "Executions", "Usage limits", "GPU usage"],
+            ["Members", "Runs", "Limits", "Usage"],
         )
         # Not a platform administrator: no Platform section.
         self.assertEqual(self.nav.get_by_text("Platform", exact=True).count(), 0)
@@ -1818,7 +1818,7 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         dialog = self.dialog()
         self.assertEqual(dialog.get_by_label("Provider").input_value(), "nano")
         self.assertEqual(
-            dialog.get_by_text("This won’t let the Project run work here yet.").count(), 0
+            dialog.get_by_text("This won’t let the project run work here yet.").count(), 0
         )
         dialog.get_by_label("Reason", exact=True).fill("approve lab")
         dialog.get_by_role("button", name="Approve", exact=True).click()
@@ -1856,7 +1856,7 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         self.section("Provider approvals").get_by_role("button", name="Approve").click()
         dialog = self.dialog()
         dialog.get_by_label("Provider").fill("other")
-        dialog.get_by_text("This won’t let the Project run work here yet.").wait_for()
+        dialog.get_by_text("This won’t let the project run work here yet.").wait_for()
         self.assertIn("checks “nano”, not “other”", dialog.inner_text())
         dialog.get_by_label("Reason", exact=True).fill("other provider")
         dialog.get_by_role("button", name="Record approval anyway").click()
@@ -1930,7 +1930,7 @@ class ConsoleAdminEnvironmentModeTests(_AdminBrowserBase):
         # records nothing.
         self.page.get_by_role("button", name="Approve", exact=True).first.click()
         text = self.dismiss()
-        self.assertIn("This won’t let the Project run work here yet.", text)
+        self.assertIn("This won’t let the project run work here yet.", text)
         self.assertIn("allow-list", text)
         self.assertIsNone(self.approvals.get("nano", pid))
 
@@ -2332,7 +2332,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
     SETUP_ONLY: ClassVar[list[str]] = ["Install Nest", "Connection settings and sign-in"]
     RUNNABLE: ClassVar[list[str]] = [
         *SETUP_ONLY,
-        "Choose the Project",
+        "Choose the project",
         "Example main.py",
         "Run the example",
     ]
@@ -2374,7 +2374,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.assertEqual(self.offered(), self.RUNNABLE)
         self.assertEqual(self.page.locator("#connect-not-runnable").count(), 0)
         self.assertEqual(
-            self.command("Choose the Project").splitlines(),
+            self.command("Choose the project").splitlines(),
             [f"uv run nest projects use {pid}", "uv run nest projects current"],
         )
         self.assertEqual(
@@ -2410,7 +2410,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.assertIn("<img src=x onerror=alert(1)>'; rm -rf ~ · can’t run yet", labels)
         self.assertEqual(self.page.locator("#main img").count(), 0)
         self.assertEqual(
-            self.copy("Choose the Project"),
+            self.copy("Choose the project"),
             f"uv run nest projects use {ready.id}\nuv run nest projects current",
         )
         self.assertEqual(
@@ -2428,7 +2428,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.choose(hostile.id)
         self.page.get_by_text("Your role can’t run work").wait_for()
         self.page.get_by_text("isn’t approved for this Controller’s Provider").wait_for()
-        self.assertEqual(self.block("Choose the Project").count(), 0)
+        self.assertEqual(self.block("Choose the project").count(), 0)
         commands = self.page.locator("#main pre").all_inner_texts()
         self.assertFalse(any("rm -rf" in c or "onerror" in c for c in commands))
         self.page.screenshot(path=os.path.join(_evidence(), "console-connect.png"), full_page=True)
@@ -2449,7 +2449,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         notice = self.page.get_by_test_id("compute-network-notice")
         notice.wait_for()
         self.assertEqual(
-            notice.inner_text(), "Compute nodes on this Platform have no internet access."
+            notice.inner_text(), "Compute nodes on this platform have no internet access."
         )
         self.assert_clean()
 

@@ -57,7 +57,7 @@
 			<!-- Wraps on a phone: a warning about compute is never cut short. -->
 			<StateMark
 				state="preempting"
-				label="This won’t let the Project run work here yet."
+				label="This won’t let the project run work here yet."
 				class="whitespace-normal [&>span:last-child]:whitespace-normal"
 			/>
 			<p class="text-muted-foreground">{why}</p>

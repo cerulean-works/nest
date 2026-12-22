@@ -14,7 +14,7 @@
 	let { why, title = 'Project not available', breadcrumbs = [] }: Props = $props();
 </script>
 
-<!-- What a Project's pages show in place of a read that gave nothing. -->
+<!-- What a project's pages show in place of a read that gave nothing. -->
 {#if why === 'signedOut'}
 	<SignedOutGate />
 {:else}
@@ -24,10 +24,10 @@
 			icon="lock"
 			title={why === 'missing'
 				? 'It doesn’t exist, or you no longer have access to it.'
-				: 'Only the Project’s Owner and Admins can see this.'}
+				: 'Only the project’s Owner and Admins can see this.'}
 		>
 			{#snippet actions()}
-				<Button variant="link" href={resolve('/projects')}>Back to your Projects</Button>
+				<Button variant="link" href={resolve('/projects')}>Back to your projects</Button>
 			{/snippet}
 		</EmptyState>
 	</Page>

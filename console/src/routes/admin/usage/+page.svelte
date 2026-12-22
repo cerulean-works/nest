@@ -122,16 +122,16 @@
 		<div class="grid gap-6">
 			<div class="grid max-w-xs">
 				<StatTile
-					title="GPU-hours, every Project"
+					title="GPU-hours, every project"
 					value={hours(usage.total.gpu_hours)}
 					unit="GPU-hours"
 				/>
 			</div>
 			<UsageFacts uncounted={usage.total.uncounted} failed={view.failed} />
-			<Breakdown rows={usage.total.breakdown} label="GPU-hours by Platform and GPU type" />
+			<Breakdown rows={usage.total.breakdown} label="GPU-hours by platform and GPU type" />
 			<Section title="Projects" id="usage-projects">
 				<Table
-					label="GPU-hours by Project"
+					label="GPU-hours by project"
 					columns={PROJECTS}
 					rows={usage.projects}
 					key={(p) => p.id}
@@ -149,7 +149,7 @@
 			</Section>
 			<Section title="Users in Projects" id="usage-pairs">
 				<Table
-					label="GPU-hours by user and Project"
+					label="GPU-hours by user and project"
 					columns={PAIRS}
 					rows={usage.pairs}
 					key={(p) => `${p.user_id ?? p.service_principal_id}:${p.project_id}`}

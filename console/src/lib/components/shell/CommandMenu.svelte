@@ -51,7 +51,7 @@
 		},
 		{
 			id: 'usage',
-			label: 'GPU usage',
+			label: 'Usage',
 			href: resolve('/usage'),
 			icon: 'chart-line',
 			keywords: ['gpu', 'hours', 'showback', 'accounting']
@@ -109,7 +109,7 @@
 		},
 		{
 			id: 'admin-limits',
-			label: 'Usage limits',
+			label: 'Limits',
 			href: resolve('/admin/limits'),
 			key: 'G L',
 			icon: 'sliders-horizontal',
@@ -196,15 +196,15 @@
 					},
 					{
 						id: 'executions',
-						label: 'Executions',
+						label: 'Runs',
 						group: name,
-						keywords: ['run', 'job', 'slurm', 'log', 'output'],
+						keywords: ['execution', 'job', 'slurm', 'log', 'output'],
 						icon: 'terminal',
 						href: resolve('/projects/[id]/executions', { id })
 					},
 					{
 						id: 'limits',
-						label: 'Usage limits',
+						label: 'Limits',
 						group: name,
 						keywords: ['quota', 'gpu', 'cpu', 'walltime', 'limit'],
 						icon: 'sliders-horizontal',
@@ -212,7 +212,7 @@
 					},
 					{
 						id: 'usage',
-						label: 'GPU usage',
+						label: 'Usage',
 						group: name,
 						keywords: ['gpu', 'hours', 'showback', 'accounting'],
 						icon: 'chart-line',

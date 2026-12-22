@@ -5,6 +5,7 @@
 		CopyBlock,
 		CopyButton,
 		EmptyState,
+		hint,
 		Properties,
 		Property,
 		Section,
@@ -59,7 +60,7 @@
 	const label = $derived(project ? labelOf(project, shell.projects) : 'Project');
 	const breadcrumbs = $derived([
 		{ label, href: resolve('/projects/[id]', { id: data.id }) },
-		{ label: 'Executions', href: resolve('/projects/[id]/executions', { id: data.id }) }
+		{ label: 'Runs', href: resolve('/projects/[id]/executions', { id: data.id }) }
 	]);
 	// Fixed for this page: the layout gives each run its own page, so an answer that arrives
 	// after leaving it (`gone`) is dropped and never shows in, or acts on, another run.
@@ -90,9 +91,9 @@
 	// as the routes name it.
 	function platformLogsNote(reason: string): string {
 		if (reason === 'platform_admin_required')
-			return 'The Worker log and Environment build log need the Platform administrator role, with a role in this Project or support access.';
+			return 'The Worker log and Environment build log need the platform administrator role, with a role in this project or support access.';
 		if (reason === 'role')
-			return 'This run’s Worker log may hold its output or error text (its worker is older than protocol 7), so it is visible to the submitter and Project admins only.';
+			return 'This run’s Worker log may hold its output or error text (its worker is older than protocol 7), so it is visible to the submitter and project admins only.';
 		if (reason === 'scope')
 			return 'The Worker log and Environment build log need a session that may read sensitive logs; this one may not.';
 		return 'The Worker log and Environment build log aren’t available to this session.';
@@ -274,24 +275,29 @@
 </script>
 
 {#if data.detail && !data.detail.ok}
-	<Unavailable why={data.detail.why} title="Execution" breadcrumbs={breadcrumbs.slice(0, 1)} />
+	<Unavailable why={data.detail.why} title="Run" breadcrumbs={breadcrumbs.slice(0, 1)} />
 {:else if data.unavailable || !detail || !run}
-	<Page title="Execution" {breadcrumbs}>
+	<Page title="Run" {breadcrumbs}>
 		<EmptyState
 			icon="database"
-			title="Executions aren’t recorded here"
-			description="This Nest doesn’t keep an Execution Registry, so it has no execution history to show."
+			title="Runs aren’t recorded here"
+			description="The operator can turn on run history"
 		/>
 	</Page>
 {:else}
-	<Page title="Execution {run.execution_id.slice(0, 12)}" {breadcrumbs}>
+	<Page title="Run {run.execution_id.slice(0, 12)}" {breadcrumbs}>
 		{#snippet badges()}
 			<StateMark state={toneOf(run.state)} label={stateLabel(run.state, run.cancel_requested)} />
 		{/snippet}
 		{#snippet actions()}
-			<Button size="bar" variant="quiet" icon="refresh-cw" pending={refreshing} onclick={refresh}
-				><span class="max-sm:sr-only">Refresh</span></Button
-			>
+			<Button
+				size="icon-sm"
+				variant="ghost"
+				icon="refresh-cw"
+				aria-label="Refresh"
+				pending={refreshing}
+				onclick={refresh}
+			/>
 			{#if detail.permissions.cancel}
 				<Button
 					size="bar"
@@ -308,15 +314,14 @@
 		<ComputeNetworkNotice computeNetwork={detail.compute_network} class="mb-4" />
 		{#if run.state === 'UNKNOWN'}
 			<Notice tone="warn" class="mb-4">
-				Nest can’t tell whether Slurm accepted this run: its answer never arrived. It is never
-				resubmitted, and its state stays unknown until an operator reconciles it.
+				Slurm never confirmed this run. It isn’t resubmitted; an operator reconciles it.
 			</Notice>
 		{/if}
 
-		<Properties label="Execution summary" class={WIDE_LABELS}>
-			<Property label="Execution ID" mono>
+		<Properties label="Run summary" class={WIDE_LABELS}>
+			<Property label="Run ID" mono>
 				<span class="min-w-0 break-all">{run.execution_id}</span>
-				<CopyButton text={run.execution_id} label="Copy execution ID" size="icon-xs" />
+				<CopyButton text={run.execution_id} label="Copy run ID" size="icon-xs" />
 			</Property>
 			<Property label="State">
 				<StateMark state={toneOf(run.state)} label={stateLabel(run.state, run.cancel_requested)} />
@@ -476,19 +481,13 @@
 			{@const acct = detail.attempts[detail.attempts.length - 1].accounting}
 			<Section title="Slurm accounting" id="accounting-h">
 				{#if !acct}
-					<p class="text-body text-muted-foreground">
-						Not collected: this run ended before Nest stored Slurm accounting.
-					</p>
+					<p class="text-body text-muted-foreground">Not collected for this run</p>
 				{:else if acct.status === 'pending'}
 					<p class="text-body text-muted-foreground" aria-live="polite">
-						Waiting for Slurm’s accounting record. It usually appears within a few minutes of the
-						job ending; Nest keeps asking for up to a day.
+						Waiting for Slurm’s accounting record
 					</p>
 				{:else if acct.status === 'unavailable'}
-					<Notice tone="warn">
-						Slurm reported no final accounting record before Nest stopped asking. Nothing is assumed
-						in its place.
-					</Notice>
+					<Notice tone="warn">Slurm sent no accounting record</Notice>
 				{:else}
 					<Properties label="Slurm accounting" class={WIDE_LABELS}>
 						<Property label="Queue wait">
@@ -551,7 +550,7 @@
 
 		<Section title="Output" id="output-h">
 			{#if !detail.permissions.read_output && !readsWorker && !detail.permissions.build_log}
-				<Notice>Output is visible to the submitter and Project admins.</Notice>
+				<Notice>Output is visible to the submitter and project admins.</Notice>
 			{:else}
 				{#if detail.permissions.read_output}
 					<h3 class="mb-2 text-body font-medium">Result</h3>
@@ -559,24 +558,23 @@
 						{#if detail.output.result === 'available'}
 							<p class="mb-2">
 								{run.outcome === 'raised' || run.state === 'FAILED'
-									? 'The function raised an exception; the SDK re-raises it, with its remote traceback.'
+									? 'The function raised an exception.'
 									: 'The function returned a value.'}
-								<span class="text-muted-foreground">
-									The Console never opens it: a result is a pickled Python object, and opening one
-									can run code. Read it with the SDK:
-								</span>
+								<span
+									class="text-muted-foreground"
+									{@attach hint('A pickled object can run code, so the Console never opens it')}
+									>Read it with the SDK:</span
+								>
 							</p>
 							<CopyBlock
 								label="Copy: Read the result"
 								text={`import nest\nvalue = nest.Execution.attach("${run.execution_id}").result()`}
 							/>
 						{:else if detail.output.result === 'pending'}
-							<p class="text-muted-foreground">No result yet: the run hasn’t finished.</p>
+							<p class="text-muted-foreground">No result yet</p>
 						{:else}
 							<p class="text-muted-foreground">
-								This run ended without a result{run.kind === 'batch'
-									? ' (a batch job has none)'
-									: ''}.
+								No result{run.kind === 'batch' ? ': a batch job has none' : ''}
 							</p>
 						{/if}
 					</div>
@@ -630,10 +628,10 @@
 				{#if logTab === 'build'}
 					{@render envLog()}
 				{:else if shown === 'output' && !detail.permissions.read_output}
-					<Notice>Output is visible to the submitter and Project admins.</Notice>
+					<Notice>Output is visible to the submitter and project admins.</Notice>
 				{:else if detail.output.log === 'batch'}
 					<p class="text-body text-muted-foreground">
-						A batch job writes its output wherever its own script says; Nest doesn’t keep it.
+						A batch job writes output where its script says
 					</p>
 				{:else if logError}
 					<Notice tone="bad">{logError}</Notice>
@@ -646,18 +644,15 @@
 				{:else}
 					{#if shown === 'output' && log.rank !== null}
 						<p class="mb-2 text-small text-muted-foreground">
-							Rank {log.rank} of this distributed run. Read another rank with
-							<code class="font-mono">nest execution logs --rank N</code>.
+							Rank {log.rank}. Others: <code class="font-mono">nest execution logs --rank N</code>
 						</p>
 					{/if}
 					{#if log.truncated}
 						<p class="mb-2 text-small text-muted-foreground">
-							Showing the last {bytes(log.size - log.offset)} of {bytes(log.size)}, from the first
-							whole line. The download has up to 1 MiB;
+							Showing the last {bytes(log.size - log.offset)} of {bytes(log.size)}. All of it:
 							<code class="font-mono"
 								>nest execution logs{shown === 'worker' ? ' --worker' : ''}</code
 							>
-							reads all of it.
 						</p>
 					{/if}
 					{#if log.text}
@@ -673,10 +668,7 @@
 						</p>
 					{/if}
 					<p class="mt-2 text-small text-muted-foreground">
-						{shown === 'worker'
-							? 'The worker job’s own lines and, for runs before separate output, the function’s. Shown to Platform administrators only, whatever their Project role.'
-							: 'What the function wrote to stdout and stderr.'}
-						Secrets this Nest knows of are shown as ***. Anything else is shown as printed.
+						{shown === 'worker' ? 'Platform administrators only. ' : ''}Known secrets show as ***
 					</p>
 				{/if}
 			{/if}
@@ -691,8 +683,7 @@
 	<ConfirmDialog
 		bind:open={cancelOpen}
 		title="Cancel this run?"
-		description="Nest asks Slurm to cancel job {run.slurm_job_id ??
-			'(none yet)'}. Work it has done so far is lost, and it can’t be resumed."
+		description="Its work so far is lost."
 		confirmLabel="Cancel run"
 		cancelLabel="Keep running"
 		danger
@@ -726,8 +717,7 @@
 
 {#snippet envLog()}
 	<p class="mb-2 text-small text-muted-foreground">
-		The latest attempt’s environment build job, for platform administrators. Members see only its
-		state and failure reason. Every read is audited.
+		Latest attempt’s build job. Reads are audited.
 	</p>
 	{#if !readsBuildLog}
 		<p class="text-body text-muted-foreground">
@@ -744,8 +734,7 @@
 	{:else}
 		{#if buildLog.truncated}
 			<p class="mb-2 text-small text-muted-foreground">
-				Showing the last {bytes(buildLog.size - buildLog.offset)} of {bytes(buildLog.size)}, from
-				the first whole line. The download has up to 1 MiB.
+				Showing the last {bytes(buildLog.size - buildLog.offset)} of {bytes(buildLog.size)}
 			</p>
 		{/if}
 		{#if buildLog.text}
@@ -753,8 +742,6 @@
 		{:else}
 			<p class="text-body text-muted-foreground">The log is empty.</p>
 		{/if}
-		<p class="mt-2 text-small text-muted-foreground">
-			Secrets this Nest knows of are shown as ***.
-		</p>
+		<p class="mt-2 text-small text-muted-foreground">Known secrets show as ***</p>
 	{/if}
 {/snippet}

@@ -1323,12 +1323,12 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
         return page
 
     def listing(self, page=None):
-        return self.go(f"/projects/{self.project}/executions", "Executions", page)
+        return self.go(f"/projects/{self.project}/executions", "Runs", page)
 
     def detail(self, execution_id, page=None):
         return self.go(
             f"/projects/{self.project}/executions/{execution_id}",
-            f"Execution {execution_id[:12]}",
+            f"Run {execution_id[:12]}",
             page,
         )
 
@@ -1366,7 +1366,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         notice = self.page.get_by_test_id("compute-network-notice")
         notice.wait_for()
         self.assertEqual(
-            notice.inner_text(), "Compute nodes on this Platform have no internet access."
+            notice.inner_text(), "Compute nodes on this platform have no internet access."
         )
         hint = self.page.get_by_test_id("failure-hint")
         self.assertIn("builtins.ConnectionRefusedError, a network error", hint.inner_text())
@@ -1379,7 +1379,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         # The Owner lists both runs and narrows them to their own.
         owner = self.open_as(self.owner)
         self.listing(owner)
-        listed = owner.get_by_role("table", name="Executions")
+        listed = owner.get_by_role("table", name="Runs")
         listed.get_by_role("link", name=mine[:12]).wait_for()
         self.assertEqual(listed.get_by_role("row").count(), 3)  # the header and two runs
         toggle = owner.get_by_role("button", name="Only mine")
@@ -1390,7 +1390,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         listed.get_by_role("link", name=theirs[:12]).wait_for()
         # The member lists every run too (#338), and narrows them to their own.
         self.listing()
-        table = self.page.get_by_role("table", name="Executions")
+        table = self.page.get_by_role("table", name="Runs")
         table.get_by_role("link", name=theirs[:12]).wait_for()
         self.assertEqual(table.get_by_role("row").count(), 3)
         mine_only = self.page.get_by_role("button", name="Only mine")
@@ -1405,19 +1405,19 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.assertEqual(table.get_by_role("row").count(), 3)
         pages = self.page.get_by_role("group", name="Project pages")
         self.assertEqual(
-            pages.get_by_role("link", name="Executions").get_attribute("aria-current"), "page"
+            pages.get_by_role("link", name="Runs").get_attribute("aria-current"), "page"
         )
         self.pick("State", "Failed")
-        table.get_by_text("No Executions match these filters").wait_for()
+        table.get_by_text("No runs match these filters").wait_for()
         self.pick("State", "All states")
         table.get_by_role("link", name=mine[:12]).click()
-        self.page.get_by_role("heading", name=f"Execution {mine[:12]}", level=1).wait_for()
+        self.page.get_by_role("heading", name=f"Run {mine[:12]}", level=1).wait_for()
         log = self.page.get_by_label("Function output")
         log.wait_for()
         # The markup is shown as text and never runs.
         self.assertIn(f"hello {xss}", log.inner_text())
         self.assertEqual(self.page.locator("pre img, pre script").count(), 0)
-        summary = self.page.get_by_label("Execution summary").inner_text()
+        summary = self.page.get_by_label("Run summary").inner_text()
         self.assertIn("Succeeded", summary)
         self.assertIn("Detached call (.submit())", summary)
         self.page.get_by_text(f'nest.Execution.attach("{mine}").result()').wait_for()
@@ -1458,7 +1458,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
             {"state": "UNKNOWN", "slurm_job_id": None, "resources": {}},
         )
         self.listing()
-        table = self.page.get_by_role("table", name="Executions")
+        table = self.page.get_by_role("table", name="Runs")
         failed, unknown = (
             table.get_by_role("row").filter(has=self.page.get_by_role("link", name=i[:12]))
             for i in ids
@@ -1498,7 +1498,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         page = self.page
         page.context.grant_permissions(["clipboard-read", "clipboard-write"])
         self.listing()
-        table = page.get_by_role("table", name="Executions")
+        table = page.get_by_role("table", name="Runs")
         rows = table.get_by_role("row")
         for width in (1280, 1440, 1920):
             page.set_viewport_size({"width": width, "height": 900})
@@ -1540,7 +1540,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
     def test_a_late_answer_for_the_last_filter_never_replaces_the_newest(self):
         execution_id = self.submit_as(self.member)
         self.listing()
-        table = self.page.get_by_role("table", name="Executions")
+        table = self.page.get_by_role("table", name="Runs")
         held = []
         self.page.route("**/executions?*state=FAILED*", lambda route: held.append(route))
         self.pick("State", "Failed")
@@ -1558,8 +1558,8 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
                 json={"platform": "nano", "executions": [], "next_page_token": None, "reason": None}
             )
         self.page.wait_for_timeout(500)  # the page has had time to act on it
-        self.page.get_by_text("1 shown, filtered by succeeded").wait_for()
         table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertEqual(table.locator("[data-keyrow]").count(), 1)
         self.assertEqual(self.problems, [])
 
     def test_a_run_shows_what_it_ran_and_an_older_run_says_not_recorded(self):
@@ -1578,7 +1578,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
                 "ALTER TABLE execution_attempts ENABLE TRIGGER execution_attempts_runtime_digest"
             )
         self.detail(named)
-        summary = self.page.get_by_label("Execution summary").inner_text()
+        summary = self.page.get_by_label("Run summary").inner_text()
         self.assertIn("Model.fit", summary)
         self.assertIn("train", summary)
         self.assertIn("3.14", summary)
@@ -1586,12 +1586,12 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         identity.get_by_text(FAKE_IMAGE_DIGEST).wait_for()
         self.shoot("executions-detail-identity")
         self.detail(older)
-        summary = self.page.get_by_label("Execution summary").inner_text()
+        summary = self.page.get_by_label("Run summary").inner_text()
         self.assertEqual(summary.count("Not recorded"), 2)  # function and Python
         identity = self.page.get_by_role("region", name="Environment and runtime")
         self.assertIn("Not recorded", identity.inner_text())
         self.listing()
-        table = self.page.get_by_role("table", name="Executions")
+        table = self.page.get_by_role("table", name="Runs")
         table.get_by_text("Model.fit").wait_for()
         self.assertEqual(self.problems, [])
 
@@ -1627,14 +1627,12 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
                 page = self.open_as(user)
                 self.go(f"/projects/{self.project}", "Members", page)
                 pages = page.get_by_role("group", name="Project pages")
-                pages.get_by_role("link", name="Executions").click()
-                page.get_by_role("heading", name="Executions", level=1).wait_for()
-                table = page.get_by_role("table", name="Executions")
+                pages.get_by_role("link", name="Runs").click()
+                page.get_by_role("heading", name="Runs", level=1).wait_for()
+                table = page.get_by_role("table", name="Runs")
                 table.get_by_role("link", name=execution_id[:12]).click()
-                page.get_by_role(
-                    "heading", name=f"Execution {execution_id[:12]}", level=1
-                ).wait_for()
-                self.assertIn("Succeeded", page.get_by_label("Execution summary").inner_text())
+                page.get_by_role("heading", name=f"Run {execution_id[:12]}", level=1).wait_for()
+                self.assertIn("Succeeded", page.get_by_label("Run summary").inner_text())
                 page.get_by_text(
                     "Output is visible to the submitter and Project admins."
                 ).wait_for()
@@ -1649,13 +1647,13 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.platforms.revoke_project(self.platform_id, self.other, **OPS)
         page = self.open_as(self.outsider)
         page.goto(f"{self.base}/console#/projects/{self.other}/executions")
-        page.get_by_role("heading", name="Executions", level=1).wait_for()
+        page.get_by_role("heading", name="Runs", level=1).wait_for()
         page.get_by_role("heading", name="Not set up to run here").wait_for()
-        self.assertIn("nano", page.get_by_text("isn’t granted").inner_text())
+        self.assertIn("nano", page.get_by_text("hasn’t granted").inner_text())
         self.shoot("executions-not-granted", page)
         # Revoked while the list is open: the next filter read says so too.
         self.listing()
-        self.page.get_by_role("heading", name="No Executions yet").wait_for()
+        self.page.get_by_role("heading", name="No runs yet").wait_for()
         self.platforms.revoke_project(self.platform_id, self.project, **OPS)
         self.pick("State", "Failed")
         self.page.get_by_role("heading", name="Not set up to run here").wait_for()
@@ -1745,7 +1743,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
 
     def test_an_empty_project_says_how_runs_appear(self):
         self.listing()
-        self.page.get_by_role("heading", name="No Executions yet").wait_for()
+        self.page.get_by_role("heading", name="No runs yet").wait_for()
         self.shoot("executions-empty")
         self.assertEqual(self.problems, [])
 
@@ -1774,7 +1772,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.page.get_by_role("button", name="Refresh").click()
         self.page.get_by_text("Too many requests for now").wait_for()
         # The run last read stays, with its actions.
-        self.assertIn("Running", self.page.get_by_label("Execution summary").inner_text())
+        self.assertIn("Running", self.page.get_by_label("Run summary").inner_text())
         self.page.get_by_role("button", name="Cancel run").wait_for()
         self.page.unroute(route)
         self.page.get_by_role("button", name="Refresh").click()
@@ -1793,7 +1791,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         )
         self.page.get_by_role("button", name="Refresh").click()
         self.page.get_by_role("heading", name="Project not available", level=1).wait_for()
-        self.assertEqual(self.page.get_by_label("Execution summary").count(), 0)
+        self.assertEqual(self.page.get_by_label("Run summary").count(), 0)
         self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
         self.assertEqual(self.problems, [])
 
@@ -1804,8 +1802,8 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.page.get_by_role("button", name="Refresh").click()  # a run read in place
         self.page.get_by_role("button", name="Cancel run").wait_for()
         self.page.evaluate(f"location.hash = '#/projects/{self.project}/executions/{second}'")
-        self.page.get_by_role("heading", name=f"Execution {second[:12]}", level=1).wait_for()
-        summary = self.page.get_by_label("Execution summary")
+        self.page.get_by_role("heading", name=f"Run {second[:12]}", level=1).wait_for()
+        summary = self.page.get_by_label("Run summary")
         summary.get_by_text(second).wait_for()
         self.assertIn("Succeeded", summary.inner_text())
         self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
@@ -1826,11 +1824,11 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
             self.page.wait_for_timeout(100)
         self.assertEqual(len(held), 1)
         self.page.evaluate(f"location.hash = '#/projects/{self.project}/executions/{second}'")
-        self.page.get_by_role("heading", name=f"Execution {second[:12]}", level=1).wait_for()
+        self.page.get_by_role("heading", name=f"Run {second[:12]}", level=1).wait_for()
         # The first run's answer arrives now, after the second run is shown.
         held[0].continue_()
         self.page.wait_for_timeout(500)
-        summary = self.page.get_by_label("Execution summary")
+        summary = self.page.get_by_label("Run summary")
         self.assertIn(second, summary.inner_text())
         self.assertNotIn(first, summary.inner_text())
         self.assertIn("Succeeded", summary.inner_text())
@@ -1844,7 +1842,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.page.get_by_role("button", name="Cancel run").click()
         self.page.get_by_role("alertdialog").get_by_text("Cancel this run?").wait_for()
         self.page.evaluate(f"location.hash = '#/projects/{self.project}/executions/{second}'")
-        self.page.get_by_role("heading", name=f"Execution {second[:12]}", level=1).wait_for()
+        self.page.get_by_role("heading", name=f"Run {second[:12]}", level=1).wait_for()
         self.assertEqual(self.page.get_by_role("alertdialog").count(), 0)
         self.assertEqual(self.hpc.calls("scancel"), [])
         self.assertEqual(self.posted_cancels(), [])
@@ -1853,7 +1851,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
     def test_the_submitter_cancels_a_running_run(self):
         execution_id, _ = self.held_job()
         self.detail(execution_id)
-        self.assertIn("Running", self.page.get_by_label("Execution summary").inner_text())
+        self.assertIn("Running", self.page.get_by_label("Run summary").inner_text())
         self.page.get_by_text("The job hasn’t written any output yet.").wait_for()
         self.page.get_by_role("button", name="Cancel run").click()
         dialog = self.page.get_by_role("alertdialog")
@@ -1864,7 +1862,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.page.locator("[data-sonner-toast]").get_by_text("Cancellation requested.").wait_for()
         self.assertEqual(len(self.hpc.calls("scancel")), 1)
         # FakeHpc's scancel ends the job at once: the page shows the state Slurm reports.
-        self.page.get_by_label("Execution summary").get_by_text("Cancelled", exact=True).wait_for()
+        self.page.get_by_label("Run summary").get_by_text("Cancelled", exact=True).wait_for()
         self.assertEqual(self.problems, [])
 
 
@@ -2170,7 +2168,7 @@ class CISubmitterBrowserTests(_ServiceBase, _ExecutionsBrowserBase):
         label = f"CI · {REPOSITORY} (nest.yml)"
         page = self.open_as(self.owner)
         self.listing(page)
-        table = page.get_by_role("table", name="Executions")
+        table = page.get_by_role("table", name="Runs")
         link = table.get_by_role("link", name=label)
         link.wait_for()
         self.assertTrue(

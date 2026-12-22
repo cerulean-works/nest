@@ -44,13 +44,13 @@
 		<p class="font-medium">What this changes</p>
 		{#if grant}
 			<p>
-				A platform administrator manages Nest itself: the user directory, creating Projects for
+				A platform administrator manages Nest itself: the user directory, creating projects for
 				others, Platform grants, Slurm account links, Provider approvals, the audit log and other
 				administrators’ roles.
 			</p>
 		{:else}
 			<p>
-				They can no longer use Platform pages or administration routes. Requests already open in
+				They can no longer use platform pages or administration routes. Requests already open in
 				their browser are refused at the next one.
 			</p>
 		{/if}
@@ -58,7 +58,7 @@
 		<ul class="list-disc space-y-0.5 pl-5 text-muted-foreground">
 			<li>Their Projects and their role in each (Owner, Admin, Member or Viewer).</li>
 			<li>
-				Compute access: no HPC Platform, Slurm account, Provider approval or HPC identity is granted
+				Compute access: no HPC platform, Slurm account, Provider approval or HPC identity is granted
 				or taken away.
 			</li>
 			<li>Their sessions, CLI sign-ins and any service principals.</li>

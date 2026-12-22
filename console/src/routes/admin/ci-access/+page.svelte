@@ -137,7 +137,7 @@
 		{/snippet}
 
 		<p class="mb-4 max-w-2xl text-body text-muted-foreground">
-			Project Owners and Admins ask to let a GitHub Actions workflow run work in their Project.
+			Project Owners and Admins ask to let a GitHub Actions workflow run work in their project.
 			Approving creates its service principal, trust policy and grant in one step, exactly as
 			<code class="font-mono text-small">nest-db service-principal</code> would. Revoking ends it at its
 			next request.
@@ -166,7 +166,7 @@
 		<ActionDialog
 			bind:open={approveOpen}
 			title="Approve CI access for {acting.repository}?"
-			description="This creates a service principal that GitHub Actions runs matching every line below can sign in as, with these capabilities in this Project only."
+			description="This creates a service principal that GitHub Actions runs matching every line below can sign in as, with these capabilities in this project only."
 			submit="Approve"
 			reason="Approved CI access request"
 			run={(reason) => decide('approve', reason, `CI access approved for ${acting!.repository}.`)}
@@ -196,7 +196,7 @@
 		<ActionDialog
 			bind:open={rejectOpen}
 			title="Reject CI access for {acting.repository}?"
-			description="Nothing is created. The Project can make a new request."
+			description="Nothing is created. The project can make a new request."
 			submit="Reject"
 			danger
 			reason=""

@@ -11,8 +11,8 @@
 	let { computeNetwork, class: className }: Props = $props();
 </script>
 
-<!-- The guide is named, not linked: the Console reaches no other origin. Said before and during a run on a Platform whose compute nodes reach nothing outside the
-     cluster (#435). A Platform that reports `full`, or a server that says nothing, shows nothing. -->
+<!-- The guide is named, not linked: the Console reaches no other origin. Said before and during a run on a platform whose compute nodes reach nothing outside the
+     cluster (#435). A platform that reports `full`, or a server that says nothing, shows nothing. -->
 {#if computeNetwork === 'none'}
 	<Notice tone="warn" class={className}>
 		<span data-testid="compute-network-notice">{COMPUTE_NETWORK_NOTICE}</span>

@@ -70,7 +70,7 @@
 
 	const problem = $derived.by(() => {
 		if (!name.trim()) return 'Name the token, so you can tell it apart later.';
-		if (reach === 'some' && !chosen.length) return 'Choose the Projects it may read.';
+		if (reach === 'some' && !chosen.length) return 'Choose the projects it may read.';
 		return null;
 	});
 
@@ -134,7 +134,7 @@
 						bind:value={reach}
 						options={[
 							{ value: 'some', label: 'Chosen Projects' },
-							{ value: 'all', label: admin && platform ? 'Every Project' : 'All your Projects' }
+							{ value: 'all', label: admin && platform ? 'Every project' : 'All your projects' }
 						]}
 					/>
 					{#if reach === 'some'}
@@ -150,7 +150,7 @@
 									{labelOf(p, projects)}
 								</Label>
 							{:else}
-								<p class="text-body text-muted-foreground">You aren’t in any Project yet.</p>
+								<p class="text-body text-muted-foreground">You aren’t in any project yet.</p>
 							{/each}
 						</div>
 					{:else}
@@ -169,7 +169,7 @@
 					{#if admin}
 						<Label class="font-normal">
 							<Checkbox bind:checked={platform} />
-							Platform-wide: every Project’s usage
+							Platform-wide: every project’s usage
 						</Label>
 					{/if}
 				</fieldset>

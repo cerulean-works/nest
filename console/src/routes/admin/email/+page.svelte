@@ -200,7 +200,7 @@
 <Page title="Email" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
 	{#if settings}
 		<p class="mb-6 max-w-2xl text-body text-muted-foreground">
-			Check that this Nest can send email, without creating a Project or an invitation. A test
+			Check that this Nest can send email, without creating a project or an invitation. A test
 			message goes through the same queue, sender and mail server as invitations.
 		</p>
 

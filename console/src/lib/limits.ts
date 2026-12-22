@@ -11,8 +11,8 @@ export const LIMITS: { name: LimitName; label: string; gloss: string; perJob: bo
 	{ name: 'cpu_per_request', label: 'CPUs per job', gloss: 'The most CPU cores one job may ask for.', perJob: true },
 	{ name: 'nodes_per_request', label: 'Nodes per job', gloss: 'The most nodes one job may span.', perJob: true },
 	{ name: 'walltime_seconds', label: 'Wall time per job', gloss: 'The longest a job may ask to run.', perJob: true },
-	{ name: 'gpu_per_project', label: 'GPUs in use', gloss: 'GPUs held at once by all of the Project’s jobs.', perJob: false },
-	{ name: 'cpu_per_project', label: 'CPUs in use', gloss: 'CPU cores held at once by all of the Project’s jobs.', perJob: false },
+	{ name: 'gpu_per_project', label: 'GPUs in use', gloss: 'GPUs held at once by all of the project’s jobs.', perJob: false },
+	{ name: 'cpu_per_project', label: 'CPUs in use', gloss: 'CPU cores held at once by all of the project’s jobs.', perJob: false },
 	{ name: 'active_per_project', label: 'Jobs in flight', gloss: 'Jobs submitted or running at once.', perJob: false }
 ]; // prettier-ignore
 
@@ -45,7 +45,7 @@ export function formatLimit(name: LimitName, value: number | null | undefined): 
 /** Where a value comes from, in words. */
 export type Source = 'project' | 'platform_ceiling' | 'deployment';
 export const SOURCES: Record<Source, string> = {
-	project: 'This Project',
+	project: 'This project',
 	platform_ceiling: 'Platform ceiling',
 	deployment: 'This Nest'
 };
@@ -124,7 +124,7 @@ export function parseLimit(
 		};
 	if (ceiling !== null && value > ceiling)
 		return {
-			error: `This Platform’s ceiling is ${formatLimit(name, ceiling)}. A platform administrator sets it.`
+			error: `This platform’s ceiling is ${formatLimit(name, ceiling)}. A platform administrator sets it.`
 		};
 	return { value };
 }

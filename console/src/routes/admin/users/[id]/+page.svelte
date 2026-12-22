@@ -82,7 +82,7 @@
 			: e.event === 'platform_role_revoked'
 				? 'Platform administrator role removed'
 				: e.event === 'support_access_granted'
-					? 'Joined a Project as support'
+					? 'Joined a project as support'
 					: e.event === 'support_access_role_changed'
 						? 'Support access role changed'
 						: e.event === 'support_access_ended'
@@ -283,7 +283,7 @@
 					rowLabel={(m) => m.project.name}
 				>
 					{#snippet empty()}
-						<EmptyState title="Not a member of any Project" class="py-4" />
+						<EmptyState title="Not a member of any project" class="py-4" />
 					{/snippet}
 				</Table>
 			{:else}
@@ -317,7 +317,7 @@
 					{#if self}
 						This is you. Another platform administrator can delete your account.
 					{:else}
-						You’ll see what it affects before anything changes. Someone who still owns a Project
+						You’ll see what it affects before anything changes. Someone who still owns a project
 						can’t be deleted until its ownership is transferred.
 					{/if}
 				</p>

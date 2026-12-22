@@ -146,7 +146,7 @@
 					Their Projects, memberships, past invitations, HPC bindings ({impact.hpc_bindings}),
 					accounting and the audit log, for history.
 				</li>
-				<li>No Project is deleted or given a new Owner.</li>
+				<li>No project is deleted or given a new Owner.</li>
 			</ul>
 			<p class="text-muted-foreground">
 				Deletion is final: it can’t be undone, by you or anyone else.

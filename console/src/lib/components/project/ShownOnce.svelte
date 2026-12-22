@@ -2,7 +2,7 @@
 	import { CopyButton, Input } from '@cerulean-works/ui';
 
 	interface Props {
-		/** What the link is: "Invitation link", "Invite Link". */
+		/** What the link is: "Invitation link", "Invite link". */
 		label: string;
 		link: string;
 		/** A line before the warning, e.g. "Invitation sent to ada@example.org." */

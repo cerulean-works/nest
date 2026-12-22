@@ -10,7 +10,7 @@
 <Page {title}>
 	<EmptyState {title} tone={page.status === 404 ? 'muted' : 'error'}>
 		{#snippet actions()}
-			<Button variant="link" href={resolve('/')}>Back to Home</Button>
+			<Button variant="link" href={resolve('/')}>Back to home</Button>
 		{/snippet}
 	</EmptyState>
 </Page>

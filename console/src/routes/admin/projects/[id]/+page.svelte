@@ -80,7 +80,7 @@
 
 	const ACTION: Record<Requirement, { label: string; open: () => void }> = {
 		provider: { label: 'Approve', open: () => (approving = true) },
-		platform: { label: 'Grant a Platform', open: () => (granting = true) },
+		platform: { label: 'Grant a platform', open: () => (granting = true) },
 		account: { label: 'Link an account', open: () => (linking = true) }
 	};
 
@@ -176,10 +176,10 @@
 				You’re its {title(membership.role)}.
 				<a
 					href={resolve('/projects/[id]', { id: project.id })}
-					class="text-link underline-offset-4 hover:underline">Open it in your Projects</a
+					class="text-link underline-offset-4 hover:underline">Open it in your projects</a
 				>
 			{:else}
-				You aren’t a member, so it isn’t in your Projects. Administering it here gives you no
+				You aren’t a member, so it isn’t in your projects. Administering it here gives you no
 				compute access in it.
 			{/if}
 		</p>
@@ -226,7 +226,7 @@
 				</ul>
 				{#if !readiness.evaluated}
 					<p class="mt-2 text-small text-muted-foreground">
-						This Nest doesn’t report whether the Project can run here, so these show what is
+						This Nest doesn’t report whether the project can run here, so these show what is
 						recorded. The Controller still checks on every call.
 					</p>
 				{/if}
@@ -234,7 +234,7 @@
 
 			<Section id="members-h" title="Members" count={members.length}>
 				<p class="mb-3 max-w-2xl text-body text-muted-foreground">
-					The Owner and Admins invite and manage members from the Project’s own page. Being a
+					The Owner and Admins invite and manage members from the project’s own page. Being a
 					platform administrator doesn’t make you one.
 				</p>
 				{#if access.members}
@@ -277,7 +277,7 @@
 						>
 					</div>
 				{:else}
-					<p class="text-body text-muted-foreground">No Platform granted yet.</p>
+					<p class="text-body text-muted-foreground">No platform granted yet.</p>
 				{/each}
 			</Section>
 

@@ -141,16 +141,16 @@
 	<span class="min-w-0 truncate" {@attach hint(r.gloss)}>{r.label}</span>
 {/snippet}
 
-<Page title="Usage limits" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
+<Page title="Limits" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
 	{#if view}
 		<div class="grid max-w-2xl gap-2 text-body text-muted-foreground">
 			<p>
-				A ceiling is the most any Project may use on a Platform. Project Owners and Admins set their
-				own limits up to it; admission applies the smallest of the Project’s value, the ceiling and
+				A ceiling is the most any project may use on a platform. Project Owners and Admins set their
+				own limits up to it; admission applies the smallest of the project’s value, the ceiling and
 				this Nest’s own setting (<code class="font-mono text-small">NEST_LIMIT_*</code>).
 			</p>
 			<p>
-				Lowering a ceiling keeps Projects’ stored values and stops no running work: it only refuses
+				Lowering a ceiling keeps projects’ stored values and stops no running work: it only refuses
 				new work above it. Every change is recorded in the security audit log with your reason.
 			</p>
 		</div>
@@ -158,7 +158,7 @@
 			<Notice class="mt-4 max-w-2xl">
 				This Nest leaves its own compute quotas to Slurm (<code class="font-mono text-small"
 					>NEST_ADMISSION_POLICY=slurm</code
-				>). Ceilings and Projects’ own limits still apply.
+				>). Ceilings and projects’ own limits still apply.
 			</Notice>
 		{/if}
 
@@ -199,7 +199,7 @@
 				/>
 			</Section>
 		{:else}
-			<EmptyState title="No HPC Platform is registered yet" />
+			<EmptyState title="No HPC platform is registered yet" />
 		{/each}
 
 		<Section title="Projects with their own limits" id="limits-projects">
@@ -212,7 +212,7 @@
 				rowLabel={(p) => p.name}
 			>
 				{#snippet empty()}
-					<EmptyState title="No Project has set limits of its own" class="py-4" />
+					<EmptyState title="No project has set limits of its own" class="py-4" />
 				{/snippet}
 			</Table>
 		</Section>
@@ -223,7 +223,7 @@
 	<ActionDialog
 		bind:open={editOpen}
 		title={`${editingLabel}: ceiling on ${editing.platform.display_name}`}
-		description="Projects can’t set more than this on this Platform. Work already queued or running keeps going."
+		description="Projects can’t set more than this on this platform. Work already queued or running keeps going."
 		submit="Save ceiling"
 		run={save}
 		reason=""
@@ -248,7 +248,7 @@
 	<ActionDialog
 		bind:open={clearOpen}
 		title={`Clear the ceiling of ${editingLabel.toLowerCase()} on ${editing.platform.display_name}?`}
-		description="Projects may then set any value up to this Nest’s own limit on this Platform."
+		description="Projects may then set any value up to this Nest’s own limit on this platform."
 		submit="Clear ceiling"
 		run={clear}
 		reason=""

@@ -91,7 +91,7 @@
 				/>
 			</div>
 		{:else}
-			<Section title="Your Project" id="connect-project-h">
+			<Section title="Your project" id="connect-project-h">
 				<div class="grid gap-4">
 					{#if list.length}
 						<div class="grid gap-1.5">
@@ -112,7 +112,7 @@
 					{:else}
 						<div class="grid gap-2 text-body" role="status">
 							<p>
-								You aren’t in any Project yet.
+								You aren’t in any project yet.
 								<span class="text-muted-foreground">
 									You can still install Nest and sign in;
 									<a
@@ -181,10 +181,10 @@
 								{:else if missing.reason === 'pilot_not_approved'}
 									This Nest offers its hosted gateway as a pilot, and your account isn’t in it yet.
 									You can install Nest and sign in below; ask the operator to add you to the pilot
-									to choose a Project and run work.
+									to choose a project and run work.
 								{:else}
 									This Nest doesn’t offer its connection settings in the Console yet, so commands to
-									choose a Project and run aren’t shown. You can install Nest and sign in below.
+									choose a project and run aren’t shown. You can install Nest and sign in below.
 									{#if !shell.admin}Ask your operator to publish them to run work.{/if}
 								{/if}
 							</span>
@@ -260,32 +260,32 @@
 					</li>
 					{#if !profile}
 						<li class="grid gap-2" id="connect-needs-controller">
-							<h3 class="text-body font-medium">3. Choose the Project and run</h3>
+							<h3 class="text-body font-medium">3. Choose the project and run</h3>
 							<Notice tone="warn">
 								{#if missing.reason === 'pilot_unavailable'}
-									The commands to choose a Project and run appear here once Nest can check your
+									The commands to choose a project and run appear here once Nest can check your
 									access; reload this page to try again.
 								{:else if missing.reason === 'pilot_not_approved'}
-									The commands to choose a Project and run appear here once the operator adds you to
+									The commands to choose a project and run appear here once the operator adds you to
 									the hosted pilot.
 								{:else if shell.admin}
-									The commands to choose a Project and run appear here once this Nest offers its
+									The commands to choose a project and run appear here once this Nest offers its
 									connection settings in the Console (see above).
 								{:else}
-									The commands to choose a Project and run appear here once your operator publishes
+									The commands to choose a project and run appear here once your operator publishes
 									this Nest’s connection settings.
 								{/if}
 							</Notice>
 						</li>
 					{:else if !runnable}
 						<li class="grid gap-2" id="connect-not-runnable">
-							<h3 class="text-body font-medium">3. Choose the Project and run</h3>
+							<h3 class="text-body font-medium">3. Choose the project and run</h3>
 							<Notice tone="warn">
 								{#if !project}
-									Join a Project to run work: accept an invitation, then come back to this page for
+									Join a project to run work: accept an invitation, then come back to this page for
 									the commands.
 								{:else if !pid}
-									{name} has no valid Project ID, so no commands are offered for it.
+									{name} has no valid project ID, so no commands are offered for it.
 								{:else if !e?.known}
 									Nest couldn’t confirm that {name} can run on this Controller, so no commands that would
 									run work are offered.
@@ -294,21 +294,21 @@
 									The commands to choose and run appear here once {name} can run on this Controller (see
 									what’s missing above).
 									<span class="text-muted-foreground">
-										Running now could use another of your Projects instead.
+										Running now could use another of your projects instead.
 									</span>
 								{/if}
 							</Notice>
 						</li>
 					{:else}
 						<li class="grid gap-2">
-							<h3 class="text-body font-medium">3. Choose the Project</h3>
+							<h3 class="text-body font-medium">3. Choose the project</h3>
 							<p class="text-body text-muted-foreground">
 								{several
-									? 'Saves this Project for this Controller and account. To pick from a list instead, run: uv run nest projects select'
-									: 'Optional: with exactly one Project that can run here, the SDK uses it automatically. Saving it keeps that choice if you join more Projects.'}
+									? 'Saves this project for this Controller and account. To pick from a list instead, run: uv run nest projects select'
+									: 'Optional: with exactly one project that can run here, the SDK uses it automatically. Saving it keeps that choice if you join more projects.'}
 							</p>
 							<CopyBlock
-								label="Copy: Choose the Project"
+								label="Copy: Choose the project"
 								text={`uv run nest projects use ${pid}\nuv run nest projects current`}
 							/>
 							<p class="text-small text-muted-foreground">

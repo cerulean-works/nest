@@ -334,7 +334,7 @@ export const EVIDENCE: Record<string, string> = {
 	recorded: 'From Nest’s records',
 	unavailable: 'Slurm couldn’t be asked just now; showing Nest’s records',
 	user_session_required: 'Needs the submitter’s own HPC session; showing Nest’s records',
-	other_platform: 'Ran on another Platform; showing Nest’s records'
+	other_platform: 'Ran on another platform; showing Nest’s records'
 };
 
 /** A span of time, as "3 s", "4 min 05 s" or "2 h 03 min". */

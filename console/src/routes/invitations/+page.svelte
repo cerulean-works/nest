@@ -129,7 +129,7 @@
 {:else}
 	<Page title="Invitations" width="narrow">
 		<p class="text-body text-muted-foreground">
-			Joining a Project gives you a role in it. It grants no HPC, Slurm or Provider account.
+			Joining a project gives you a role in it. It grants no HPC, Slurm or Provider account.
 		</p>
 
 		<Section title="Pending" id="pending-h">
@@ -172,7 +172,7 @@
 						bind:value={link}
 					/>
 					<p class="text-small text-muted-foreground">
-						Paste the link from your invitation email or the Invite Link you were given.
+						Paste the link from your invitation email or the invite link you were given.
 					</p>
 				</div>
 				<FormError error={joinError} />
@@ -207,7 +207,7 @@
 		bind:open={declineOpen}
 		title="Decline this invitation?"
 		description="You won’t join {declining?.project_name ??
-			'the Project'}. Its admins can invite you again."
+			'the project'}. Its admins can invite you again."
 		confirmLabel="Decline"
 		onconfirm={() =>
 			change(() => post(`/api/invitations/${declining!.id}/decline`), 'Invitation declined.')}

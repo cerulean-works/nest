@@ -38,7 +38,7 @@ export interface AdminApiToken extends ApiToken {
 
 /** The scopes a token can carry, said plainly; `usage.read` is always one. */
 export const SCOPES: Record<string, string> = {
-	[USAGE_SCOPE]: 'GPU usage',
+	[USAGE_SCOPE]: 'Usage',
 	[IDENTITY_SCOPE]: 'Names and emails',
 	[ADMIN_SCOPE]: 'Platform-wide'
 };
@@ -75,9 +75,9 @@ export function reach(t: ApiToken, names?: (id: string) => string | undefined): 
 	const extra = t.scopes.filter((s) => s !== USAGE_SCOPE).map((s) => SCOPES[s] ?? s);
 	const n = t.project_ids.length;
 	const projects = t.all_projects
-		? 'All Projects'
+		? 'All projects'
 		: n === 1 && names
-			? (names(t.project_ids[0]) ?? 'A Project you left')
+			? (names(t.project_ids[0]) ?? 'A project you left')
 			: `${n} Project${n === 1 ? '' : 's'}`;
 	return [projects, ...extra].join(' · ');
 }
