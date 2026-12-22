@@ -88,15 +88,15 @@ Platform the Project is granted (and any it was granted and still has limits on)
 For each limit (GPUs, CPUs and nodes per job, wall time per job, GPUs and CPUs in
 use, jobs in flight) it shows:
 
-- **Project's limit**: the value the Project's Owners and Admins set, or *Not set*;
+- **Project's limit**: the value the Project's Owners and Admins set, or *None*;
 - **Applies**: the limit admission uses, the smallest of the Project's value, the
   Platform's ceiling and this Nest's own `NEST_LIMIT_*` setting, with where it
-  comes from; *No Nest limit — Slurm decides* where none applies;
+  comes from; *None* where none applies (Slurm decides, as its hint says);
 - **Platform ceiling**: on a Platform's table, the ceiling a platform
-  administrator set there (*None* if none), whichever value applies;
+  administrator set there (*None* if none), shown once any limit there has one;
 - **In use**: for GPUs, CPUs and jobs in flight, what the Project's live
   attempts hold now (their reservations), against the limit;
-- **Last changed**: when and by whom.
+- **Last changed**: when and by whom, shown once any limit there has been set.
 
 Owners and Admins get *Set*, *Change* and *Clear*. A Platform's value can't go
 above its ceiling (the dialog says so before sending, and the server refuses it
@@ -309,12 +309,14 @@ page, where its Platform, Slurm account and Provider approval are granted.
 **A Project's setup page** starts with a *Ready to run* checklist: a Provider
 approval that is effective on this Controller, a Platform grant, and a default
 Slurm account. Each row comes from the server's `readiness`, decided by the
-Controller's own checks. Each missing item has its own button, which opens a small
-dialog: grant a Platform picked from the catalog, link a Slurm account picked from
-the granted Platform's registered accounts (made the default when there is none
-yet), or approve the Provider this Controller checks. Below are the members, the
-Platform grants, account links and Provider approvals, each with its revoke or
-unlink, and the Project's recent changes from the security audit log.
+Controller's own checks. Each missing item links to its section below, whose
+button opens a small dialog: grant a Platform picked from the catalog (*Grant*),
+link a Slurm account picked from the granted Platform's registered accounts, made
+the default when there is none yet (*Link*), or approve the Provider this
+Controller checks (*Approve*). Below are the members, the Platform grants, account
+links and Provider approvals, each with its revoke or unlink (a Provider
+approval's in its row menu), and the Project's recent changes from the security
+audit log.
 
 **Every change asks for its own reason** in its dialog, prefilled with a short
 description you can edit, and the reason goes to the security audit log with your
