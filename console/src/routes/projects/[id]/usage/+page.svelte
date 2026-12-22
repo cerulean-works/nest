@@ -69,13 +69,18 @@
 				<RangePicker bind:range={view.range} />
 				<span class="flex-1"></span>
 				{#if usage.members}
-					<Button variant="quiet" size="bar" icon="download" href={exportHref} download
-						>Export CSV</Button
+					<Button
+						variant="quiet"
+						size="bar"
+						icon="download"
+						href={usage.members.length ? exportHref : undefined}
+						disabled={!usage.members.length}
+						download>Export CSV</Button
 					>
 				{/if}
 			</div>
 		{/snippet}
-		<div class="grid gap-6">
+		<div class="grid gap-6 [&>section]:mt-0">
 			<UsageFacts
 				stat="{hours(usage.total.gpu_hours)} GPU-hours{usage.own.gpu_seconds
 					? `, ${hours(usage.own.gpu_hours)} yours`

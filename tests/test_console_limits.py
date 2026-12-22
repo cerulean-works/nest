@@ -48,7 +48,9 @@ class UsageLimitsBrowserTests(_BrowserBase):
         )
         self.page.get_by_text("Nest refuses new work that would go over these limits.").wait_for()
         everywhere = self.table("Limits: All platforms")
-        self.assertIn("None", everywhere.inner_text())
+        # Nothing is set and no Nest limit applies: no Applies column, every value None.
+        self.assertEqual(everywhere.get_by_role("columnheader", name="Applies").count(), 0)
+        self.assertEqual(self.row("Limits: All platforms", "GPUs in use")[1], "None")
 
         self.page.get_by_role("button", name="Set gpus in use on All Platforms").click()
         dialog = self.dialog()

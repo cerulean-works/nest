@@ -175,7 +175,7 @@
 							>Platform administrator, inactive while disabled</span
 						>
 					{:else}
-						None (a regular user)
+						None
 					{/if}
 				</span>
 			</Property>
@@ -308,7 +308,12 @@
 			<Section id="delete-h" title="Delete user">
 				{#snippet actions()}
 					{#if !self}
-						<Button size="sm" variant="destructive" onclick={() => (deleting = true)}>
+						<Button
+							size="sm"
+							variant="ghost"
+							class="text-destructive hover:text-destructive"
+							onclick={() => (deleting = true)}
+						>
 							Delete user…
 						</Button>
 					{/if}

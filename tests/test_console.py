@@ -1858,7 +1858,7 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         dialog.get_by_label("Reason", exact=True).fill("approve lab")
         dialog.get_by_role("button", name="Approve", exact=True).click()
         self.note("Provider approved.")
-        self.page.get_by_text("Everything is in place.").wait_for()
+        self.page.get_by_role("heading", name="Ready to run", exact=True).wait_for()
         self.assertEqual(set(self.checklist().values()), {True})
         self.assertEqual(self.effect("nano"), "In effect")
         self.assertTrue(authority.permits(WHO, pid, Action.RUN_SUBMIT, "nano"))
@@ -1871,9 +1871,9 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         self.nav.get_by_role("link", name="All projects").click()
         self.page.get_by_label("Search projects").fill("la")
         listed = self.page.get_by_role("table", name="Projects matching la")
-        listed.get_by_role("row").filter(has=self.page.get_by_role("link", name="lab")).get_by_text(
-            "Ready to run"
-        ).wait_for()
+        row = listed.get_by_role("row").filter(has=self.page.get_by_role("link", name="lab"))
+        row.get_by_text("Ready to run", exact=True).wait_for()
+        self.assertEqual(row.get_by_text("Not ready to run", exact=True).count(), 0)
         listed.get_by_role("link", name="lab").click()
         self.page.get_by_role("heading", name="lab", level=1).wait_for()
 

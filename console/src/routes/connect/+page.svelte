@@ -104,9 +104,6 @@
 										/>{/each}
 								</Select.Content>
 							</Select.Root>
-							<p class="text-small text-muted-foreground">
-								Projects that can’t run on this Controller yet say what’s missing.
-							</p>
 						</div>
 					{:else}
 						<div class="grid gap-2 text-body" role="status">

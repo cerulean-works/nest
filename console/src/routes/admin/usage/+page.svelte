@@ -118,12 +118,17 @@
 			<div class="flex min-w-0 flex-1 items-center gap-1">
 				<RangePicker bind:range={view.range} />
 				<span class="flex-1"></span>
-				<Button variant="quiet" size="bar" icon="download" href={exportHref} download
-					>Export CSV</Button
+				<Button
+					variant="quiet"
+					size="bar"
+					icon="download"
+					href={usage.projects.length ? exportHref : undefined}
+					disabled={!usage.projects.length}
+					download>Export CSV</Button
 				>
 			</div>
 		{/snippet}
-		<div class="grid gap-6">
+		<div class="grid gap-6 [&>section]:mt-0">
 			<UsageFacts
 				stat="{hours(usage.total.gpu_hours)} GPU-hours across every project"
 				uncounted={usage.total.uncounted}

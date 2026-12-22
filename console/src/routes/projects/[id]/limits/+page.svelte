@@ -60,7 +60,16 @@
 	const columnsFor = (v: ProjectLimits, scope: Scope, cells: Cells): Column<Row>[] => [
 		{ id: 'limit', label: 'Limit', minWidth: 130, cell: limitCell },
 		{ id: 'value', label: 'Project’s limit', minWidth: 100, cell: cells.value },
-		{ id: 'applies', label: 'Applies', from: 480, minWidth: 210, cell: cells.applies },
+		{
+			id: 'applies',
+			label: 'Applies',
+			from: 480,
+			minWidth: 210,
+			// Shown once any limit applies here: a column of None says nothing.
+			hideSame: true,
+			value: (r) => effective(v, scope.id, r.name)?.value ?? -1,
+			cell: cells.applies
+		},
 		// All platforms have no one ceiling: the column is a platform's only.
 		...(scope.id
 			? [

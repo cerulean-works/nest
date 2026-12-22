@@ -90,6 +90,15 @@
 	let unlinkOpen = $state(false);
 	let revokeApprovalOpen = $state(false);
 
+	/** To a section of this page: a bare `#id` would be a route in the hash router. */
+	function jump(e: MouseEvent, id: string) {
+		e.preventDefault();
+		const heading = document.getElementById(id);
+		heading?.scrollIntoView({ block: 'start' });
+		heading?.setAttribute('tabindex', '-1');
+		heading?.focus({ preventScroll: true });
+	}
+
 	/** Where each requirement is acted on: its section, the one place with its button. */
 	const SECTION: Record<Requirement, string> = {
 		provider: 'provider-h',
@@ -203,13 +212,9 @@
 
 		<div class="mt-6">
 			<Section id="ready-h" title={ready ? 'Ready to run' : 'Not ready to run'}>
-				<!-- The section's state in words, not a caption: it changes with the checklist. -->
-				<p class="mb-3 text-muted-foreground">
-					{ready
-						? 'Everything is in place.'
-						: 'Its members can run work once all three are in place.'}
-				</p>
-				<ul class="rounded-md border border-divider px-3">
+				<!-- The heading says the state; each missing item names what it is on its hover and
+				     goes to the section that acts on it. -->
+				<ul>
 					{#each ORDER as k (k)}
 						{@const ok = done(k)}
 						<li class={BUTTON_ROW}>
@@ -218,21 +223,20 @@
 							{:else}
 								<Icon name="circle-dashed" class="text-faint" />
 							{/if}
-							<div class="min-w-0 flex-1">
-								<p class="font-medium">
-									{#if ok}
-										{REQUIREMENTS[k].label}
-									{:else}
-										<a class="underline-offset-4 hover:underline" href="#{SECTION[k]}"
-											>{REQUIREMENTS[k].label}</a
-										>
-									{/if}
-									<span class="sr-only">{ok ? '(in place)' : '(missing)'}</span>
-								</p>
-								{#if !ok}
-									<p class="text-small text-muted-foreground">{REQUIREMENTS[k].gloss}</p>
+							<p class="min-w-0 flex-1 font-medium">
+								{#if ok}
+									<span {@attach hint(REQUIREMENTS[k].gloss)}>{REQUIREMENTS[k].label}</span>
+								{:else}
+									<a
+										class="inline-flex items-center gap-1 text-link underline-offset-4 hover:underline"
+										href="#{SECTION[k]}"
+										{@attach hint(REQUIREMENTS[k].gloss)}
+										onclick={(e) => jump(e, SECTION[k])}
+										>{REQUIREMENTS[k].label}<Icon name="arrow-down" size="sm" /></a
+									>
 								{/if}
-							</div>
+								<span class="sr-only">{ok ? '(in place)' : '(missing)'}</span>
+							</p>
 						</li>
 					{/each}
 				</ul>

@@ -74,6 +74,9 @@
 			label: 'Last changed',
 			from: 896,
 			width: 170,
+			// Shown once a ceiling here has been set: until then it is empty on every row.
+			hideSame: true,
+			value: (r) => ceilingOf(v.ceilings, platform.id, r.name)?.updated_at ?? '',
 			format: (r) => {
 				const c = ceilingOf(v.ceilings, platform.id, r.name);
 				return c ? when(c.updated_at) : '';

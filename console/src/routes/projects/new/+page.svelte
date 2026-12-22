@@ -9,6 +9,7 @@
 		Label,
 		Picker,
 		toast,
+		type PickerFilter,
 		type PickerItem
 	} from '@cerulean-works/ui';
 	import { afterNavigate, goto, invalidate } from '$app/navigation';
@@ -40,6 +41,15 @@
 	/** The address to send someone who hasn't signed in yet: this Console's own. */
 	const signIn = `${location.origin}/console`;
 
+	/**
+	 * While the next answer is on its way the Picker narrows the last one: strictly by what is
+	 * typed, never typo-tolerant, so Enter can't pick a near name the new text no longer matches.
+	 */
+	const strict: PickerFilter = (text, label, keywords) =>
+		[label, ...keywords].some((s) => s.toLowerCase().includes(text.trim().toLowerCase())) ? 1 : 0;
+	/** The text the server last answered, and whether it found nobody: only then is "nobody" said. */
+	let answered = $state<{ text: string; none: boolean } | null>(null);
+
 	/** Active people matching the text (disabled ones can't own a project), a few pages at most. */
 	async function findPeople(text: string, signal: AbortSignal): Promise<PickerItem[]> {
 		const eligible: DirectoryUser[] = [];
@@ -55,6 +65,7 @@
 			if (!after) break;
 		}
 		people = { ...people, ...Object.fromEntries(eligible.map((u) => [u.id, u])) };
+		answered = { text: text.trim(), none: !eligible.length };
 		const rows: PickerItem[] = eligible.map((u) => ({
 			value: u.id,
 			label: nameOf(u),
@@ -147,16 +158,19 @@
 						? [{ value: owner.id, label: nameOf(owner), avatar: { name: nameOf(owner) } }]
 						: []}
 					search={findPeople}
+					filter={strict}
 					minSearch={2}
 				>
 					{#snippet empty(typed)}
-						<div class="grid gap-1.5 text-body" role="status">
-							<p>
-								Nobody matching “{typed}” has signed in to Nest yet. Send them this link, then
-								search again:
-							</p>
-							<CopyBlock text={signIn} label="Copy sign-in link" />
-						</div>
+						{#if answered?.none && answered.text === typed}
+							<div class="grid gap-1.5 text-body" role="status">
+								<p>
+									Nobody matching “{typed}” has signed in to Nest yet. Send them this link, then
+									search again:
+								</p>
+								<CopyBlock text={signIn} label="Copy sign-in link" />
+							</div>
+						{/if}
 					{/snippet}
 				</Picker>
 			</div>

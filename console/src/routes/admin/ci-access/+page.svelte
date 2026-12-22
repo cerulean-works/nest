@@ -140,9 +140,8 @@
 		breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}
 		flush={list.enabled}
 	>
-		<!-- Off and empty, the views and the count say nothing: the notice is the page. -->
 		{#snippet toolbar()}
-			{#if list && (list.enabled || list.requests.length || data.status !== 'pending')}
+			{#if list}
 				<ViewBar
 					views={[
 						{ id: 'pending', label: 'Pending', href: resolve('/admin/ci-access') },
@@ -155,7 +154,7 @@
 		{/snippet}
 
 		{#if !list.enabled}
-			<Notice tone="warn" class="mb-4 max-w-2xl">
+			<Notice tone="warn" class="my-4">
 				<span {@attach hint(settingsHint(list.missing))}>
 					{list.missing.map((m) => MISSING[m]).join(' and ')}
 					{list.missing.length > 1 ? 'are' : 'is'} off</span
@@ -163,16 +162,14 @@
 			</Notice>
 		{/if}
 
-		{#if list.enabled || list.requests.length || data.status !== 'pending'}
-			<Table label="CI access requests" {columns} rows={list.requests} key={(r) => r.id}>
-				{#snippet empty()}
-					<EmptyState
-						title={data.status === 'pending' ? 'No requests waiting' : 'No CI access requests'}
-						compact
-					/>
-				{/snippet}
-			</Table>
-		{/if}
+		<Table label="CI access requests" {columns} rows={list.requests} key={(r) => r.id}>
+			{#snippet empty()}
+				<EmptyState
+					title={data.status === 'pending' ? 'No requests waiting' : 'No CI access requests'}
+					compact
+				/>
+			{/snippet}
+		</Table>
 	</Page>
 
 	{#if acting}

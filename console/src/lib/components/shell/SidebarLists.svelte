@@ -69,7 +69,9 @@
 			<Icon
 				name={open ? 'chevron-down' : 'chevron-right'}
 				size="xs"
-				class="opacity-0 group-focus-within/section:opacity-100 group-hover/section:opacity-100 pointer-coarse:opacity-100"
+				class={open
+					? 'opacity-0 group-focus-within/section:opacity-100 group-hover/section:opacity-100 pointer-coarse:opacity-100'
+					: undefined}
 			/>
 		</button>
 	</h2>

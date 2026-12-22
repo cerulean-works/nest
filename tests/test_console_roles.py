@@ -56,7 +56,7 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
     def test_admin_grants_and_removes_another_admin_with_confirmation(self):
         me = self.admin_signs_in()
         self.open_person("builder", "Bob Builder")
-        self.assertEqual(self.service_role(), "None (a regular user)")
+        self.assertEqual(self.service_role(), "None")
         self.page.get_by_text("No service role changes recorded").wait_for()
 
         # Cancelling changes nothing.
@@ -121,7 +121,7 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
         dialog.get_by_role("button", name="Remove administrator", exact=True).click()
         dialog.wait_for(state="detached")
         self.note("Bob Builder is no longer a platform administrator.")
-        self.page.get_by_test_id("service-role").get_by_text("None (a regular user)").wait_for()
+        self.page.get_by_test_id("service-role").get_by_text("None", exact=True).wait_for()
         self.assertEqual(self.roles(self.bob), [])
         self.assertEqual(
             [e[0] for e in self.role_events(self.bob)],
