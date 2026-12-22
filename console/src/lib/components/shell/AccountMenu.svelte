@@ -2,7 +2,8 @@
 	import { Avatar, DropdownMenu, Icon, type IconName } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import type { Session } from '#lib/api.ts';
-	import { parseTheme, setTheme, type Theme } from '#lib/theme.ts';
+	import { parseTheme, type Theme } from '@cerulean-works/ui';
+	import { appearance } from '#lib/appearance.ts';
 
 	interface Props {
 		session: Session;
@@ -14,9 +15,6 @@
 	let { session, admin, onsignout }: Props = $props();
 
 	const name = $derived(session.display_name || session.email || 'Signed in');
-
-	// app.html's script set it before the first paint; the menu only reads and changes it.
-	let theme = $state<Theme>(parseTheme(document.documentElement.dataset.theme));
 
 	const THEMES: readonly { value: Theme; label: string; icon: IconName }[] = [
 		{ value: 'light', label: 'Light', icon: 'sun' },
@@ -59,8 +57,8 @@
 		<DropdownMenu.Group>
 			<DropdownMenu.GroupHeading>Theme</DropdownMenu.GroupHeading>
 			<DropdownMenu.RadioGroup
-				bind:value={theme}
-				onValueChange={(value: string) => setTheme(parseTheme(value))}
+				value={appearance.theme}
+				onValueChange={(value: string) => appearance.set(parseTheme(value))}
 			>
 				{#each THEMES as t (t.value)}
 					<DropdownMenu.RadioItem value={t.value}>

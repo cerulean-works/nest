@@ -4,7 +4,6 @@
 		getKeymap,
 		getPalette,
 		type CommandItem,
-		type IconName,
 		type Level,
 		type Place
 	} from '@cerulean-works/ui';
@@ -13,7 +12,7 @@
 	import { get, q, type Shell } from '#lib/api.ts';
 	import { labelOf, MANAGERS } from '#lib/projects.ts';
 	import { recent } from '#lib/recent.ts';
-	import { parseTheme, setTheme, type Theme } from '#lib/theme.ts';
+	import { appearance } from '#lib/appearance.ts';
 	import type { AdminProject, DirectoryUser } from '#lib/types.ts';
 
 	interface Props {
@@ -334,48 +333,13 @@
 
 	// ---- Actions: the appearance, and signing out -------------------------------------------
 
-	// app.html's script set it before the first paint; the account menu changes it too, so each
-	// opening reads it again.
-	let theme = $state<Theme>(parseTheme(document.documentElement.dataset.theme));
-	$effect(() => {
-		if (palette.open) theme = parseTheme(document.documentElement.dataset.theme);
-	});
-	const THEMES: readonly [Theme, string, IconName][] = [
-		['light', 'Light', 'sun'],
-		['dark', 'Dark', 'moon'],
-		['system', 'System', 'monitor']
-	];
-	const themeLevel = (): Level => ({
-		id: 'theme',
-		label: 'Theme',
-		items: () =>
-			THEMES.map(([value, label, icon]) => ({
-				id: value,
-				label,
-				group: 'Theme',
-				icon,
-				checked: theme === value,
-				// Stays open: the page behind shows the choice, and another may follow.
-				stay: true,
-				run: () => {
-					theme = value;
-					setTheme(value);
-				}
-			}))
-	});
+	$effect(() => palette.source(appearance.source()));
+
 	$effect(() =>
 		palette.source({
 			id: 'actions',
 			order: 3,
 			items: () => [
-				{
-					id: 'theme',
-					label: 'Theme',
-					group: 'Actions',
-					keywords: ['appearance', 'dark', 'light'],
-					icon: 'palette',
-					level: themeLevel
-				},
 				{
 					id: 'sign-out',
 					label: 'Sign out',
