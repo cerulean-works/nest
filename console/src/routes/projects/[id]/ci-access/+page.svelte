@@ -3,6 +3,8 @@
 		Button,
 		Checkbox,
 		CopyBlock,
+		Dialog,
+		DropdownMenu,
 		EmptyState,
 		FormError,
 		Input,
@@ -37,6 +39,7 @@
 	import { change } from '#lib/change.ts';
 	import { day } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
+	import type { Snippet } from 'svelte';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -60,6 +63,7 @@
 	let platform = $state('');
 	let note = $state('');
 	let sending = $state(false);
+	let requestOpen = $state(false);
 	let formError = $state<string | null>(null);
 	/** GitHub's answer, or the command to run when the server couldn't ask. */
 	let looked = $state<{ repository: string; found: boolean; command: string } | null>(null);
@@ -160,6 +164,7 @@
 				'CI access requested. A platform administrator approves it.'
 			);
 			note = '';
+			requestOpen = false;
 		} catch (failure) {
 			formError = refusal(failure);
 		} finally {
@@ -179,7 +184,7 @@
 			from: 'sm',
 			format: (r) => day(r.created_at)
 		},
-		{ id: 'actions', label: '', align: 'end', minWidth: 80, cell: requestActions }
+		{ id: 'actions', label: '', align: 'end', width: 48, cell: requestActions }
 	];
 
 	let acting = $state<CIRequest | null>(null);
@@ -196,7 +201,7 @@
 			align: 'end',
 			format: (p) => String(p.max_active_sessions)
 		},
-		{ id: 'actions', label: '', align: 'end', minWidth: 80, cell: principalActions }
+		{ id: 'actions', label: '', align: 'end', width: 48, cell: principalActions }
 	];
 
 	let limiting = $state<CIPrincipal | null>(null);
@@ -231,28 +236,43 @@
 	<StateMark state={s.tone} label={s.text} />
 {/snippet}
 
+{#snippet rowMenu(name: string, items: Snippet)}
+	<DropdownMenu.Root>
+		<DropdownMenu.Trigger
+			variant="ghost"
+			size="icon-xs"
+			icon="ellipsis"
+			class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100"
+			aria-label="Actions for {name}"
+		/>
+		<DropdownMenu.Content align="end" class="min-w-44">{@render items()}</DropdownMenu.Content>
+	</DropdownMenu.Root>
+{/snippet}
+
 {#snippet requestActions(r: CIRequest)}
 	{#if r.status === 'pending'}
-		<Button
-			size="xs"
-			variant="ghost"
-			aria-label="Withdraw the request for {r.repository}"
-			onclick={() => {
-				acting = r;
-				withdrawOpen = true;
-			}}>Withdraw</Button
-		>
+		{#snippet items()}
+			<DropdownMenu.Item
+				icon="x"
+				onSelect={() => {
+					acting = r;
+					withdrawOpen = true;
+				}}>Withdraw…</DropdownMenu.Item
+			>
+		{/snippet}
+		{@render rowMenu(r.repository, items)}
 	{:else if r.status === 'approved'}
-		<Button
-			size="xs"
-			variant="ghost"
-			class="text-destructive"
-			aria-label="Revoke CI access for {r.repository}"
-			onclick={() => {
-				acting = r;
-				revokeOpen = true;
-			}}>Revoke</Button
-		>
+		{#snippet items()}
+			<DropdownMenu.Item
+				icon="x"
+				variant="destructive"
+				onSelect={() => {
+					acting = r;
+					revokeOpen = true;
+				}}>Revoke…</DropdownMenu.Item
+			>
+		{/snippet}
+		{@render rowMenu(r.repository, items)}
 	{/if}
 {/snippet}
 
@@ -271,16 +291,17 @@
 
 {#snippet principalActions(p: CIPrincipal)}
 	{#if !p.shared}
-		<Button
-			size="xs"
-			variant="ghost"
-			aria-label="Change the session limit of {p.repository ?? p.name}"
-			onclick={() => {
-				limiting = p;
-				limit = String(p.max_active_sessions);
-				limitOpen = true;
-			}}>Change</Button
-		>
+		{#snippet items()}
+			<DropdownMenu.Item
+				icon="pencil"
+				onSelect={() => {
+					limiting = p;
+					limit = String(p.max_active_sessions);
+					limitOpen = true;
+				}}>Change session limit…</DropdownMenu.Item
+			>
+		{/snippet}
+		{@render rowMenu(p.repository ?? p.name, items)}
 	{/if}
 {/snippet}
 
@@ -288,188 +309,20 @@
 	<Unavailable why={data.ci.ok ? 'missing' : data.ci.why} title="CI access" {breadcrumbs} />
 {:else}
 	<Page title="CI access" {breadcrumbs} width="narrow">
-		<p class="text-body text-muted-foreground">
-			Let a GitHub Actions workflow run work in this project, signed in as its own service
-			principal: no person’s account and no stored secret. You ask here; a platform administrator
-			approves. Until then the request grants nothing.
-		</p>
+		{#snippet actions()}
+			{#if view.enabled}
+				<Button variant="primary" size="bar" icon="plus" onclick={() => (requestOpen = true)}>
+					Request access
+				</Button>
+			{/if}
+		{/snippet}
 
 		{#if !view.enabled}
-			<Notice tone="warn" class="mt-4">
+			<Notice tone="warn" class="mb-4">
 				CI access isn’t enabled on this Nest: {view.missing.map((m) => MISSING[m]).join(' and ')}
 				{view.missing.length > 1 ? 'are' : 'is'} off. Requests can’t be made or approved until the operator
 				turns {view.missing.length > 1 ? 'them' : 'it'} on.
 			</Notice>
-		{:else}
-			<Section title="Request CI access" id="ci-new-h">
-				<p class="mb-4 text-body text-muted-foreground">
-					One repository, branch or tag, and workflow file. A request waits {view.request_ttl_days} days
-					for approval, then expires.
-				</p>
-				<form class="grid gap-4" onsubmit={submit} novalidate>
-					<div class="grid gap-1.5">
-						<Label for="ci-repo">Repository</Label>
-						<div class="flex gap-2">
-							<Input
-								id="ci-repo"
-								required
-								autocomplete="off"
-								spellcheck="false"
-								placeholder="owner/name"
-								bind:value={repository}
-								oninput={() => {
-									looked = null;
-									repositoryId = '';
-									ownerId = '';
-								}}
-							/>
-							{#if view.lookup_available}
-								<Button pending={looking} disabled={!repoValid} onclick={lookup}>Look up IDs</Button
-								>
-							{/if}
-						</div>
-						<p class="text-small text-muted-foreground">
-							{#if looked?.found}
-								GitHub’s numeric IDs for {looked.repository} are filled in below.
-							{:else}
-								Nest trusts GitHub’s numeric repository and owner IDs, which don’t change when a
-								repository is renamed or moved.
-							{/if}
-						</p>
-					</div>
-
-					{#if askIds || !view.lookup_available || (looked && !looked.found)}
-						<div class="grid gap-2">
-							<p class="text-body">
-								Run this with the GitHub CLI and paste the two numbers it prints:
-							</p>
-							<CopyBlock label="Copy: GitHub CLI command" text={command} />
-						</div>
-					{/if}
-					<div class="grid gap-3 sm:grid-cols-2">
-						<div class="grid gap-1.5">
-							<Label for="ci-repo-id">Repository ID</Label>
-							<Input
-								id="ci-repo-id"
-								inputmode="numeric"
-								autocomplete="off"
-								placeholder={view.lookup_available ? 'From GitHub' : 'e.g. 123456789'}
-								bind:value={repositoryId}
-							/>
-						</div>
-						<div class="grid gap-1.5">
-							<Label for="ci-owner-id">Owner ID</Label>
-							<Input
-								id="ci-owner-id"
-								inputmode="numeric"
-								autocomplete="off"
-								placeholder={view.lookup_available ? 'From GitHub' : 'e.g. 987654321'}
-								bind:value={ownerId}
-							/>
-						</div>
-					</div>
-
-					<div class="grid gap-3 sm:grid-cols-2">
-						<div class="grid gap-1.5">
-							<Label for="ci-ref">Branch or tag</Label>
-							<Input id="ci-ref" required autocomplete="off" spellcheck="false" bind:value={ref} />
-							<p class="text-small text-muted-foreground">
-								refs/heads/&lt;branch&gt; or refs/tags/&lt;tag&gt;
-							</p>
-						</div>
-						<div class="grid gap-1.5">
-							<Label for="ci-workflow">Workflow file</Label>
-							<Input
-								id="ci-workflow"
-								required
-								autocomplete="off"
-								spellcheck="false"
-								bind:value={workflow}
-							/>
-							<p class="text-small text-muted-foreground">Its path in the repository.</p>
-						</div>
-					</div>
-
-					<fieldset class="grid justify-items-start gap-2">
-						<legend class="mb-2 text-body font-medium">Runs when</legend>
-						{#each view.events as e (e)}
-							<Label class="font-normal">
-								<Checkbox
-									bind:checked={
-										() => events.includes(e), (on) => (events = toggled(view.events, events, e, on))
-									}
-								/>
-								{EVENTS[e] ?? e}
-							</Label>
-						{/each}
-						<p class="text-small text-muted-foreground">
-							Pull requests never can: code from a fork must not run with this project’s access.
-						</p>
-						{#if eventRefWarning(events, ref.trim())}
-							<p class="text-small text-state-preempting">
-								{eventRefWarning(events, ref.trim())}
-							</p>
-						{/if}
-					</fieldset>
-
-					<fieldset class="grid justify-items-start gap-2">
-						<legend class="mb-2 text-body font-medium">The workflow can</legend>
-						{#each view.capabilities as c (c)}
-							<Label class="font-normal">
-								<Checkbox
-									bind:checked={
-										() => capabilities.includes(c),
-										(on) => (capabilities = toggled(view.capabilities, capabilities, c, on))
-									}
-								/>
-								<span>
-									{CAPABILITIES[c] ?? c} <span class="text-muted-foreground">({c})</span>
-								</span>
-							</Label>
-						{/each}
-					</fieldset>
-
-					<div class="grid gap-1.5">
-						<Label for="ci-platform">Platform</Label>
-						<Select.Root
-							type="single"
-							bind:value={
-								() => platform || (platformNeeded ? '' : NONE),
-								(v) => (platform = v === NONE ? '' : v)
-							}
-							items={platformOptions}
-						>
-							<Select.Trigger
-								id="ci-platform"
-								class="w-full max-w-80"
-								placeholder="Choose a platform"
-							/>
-							<Select.Content>
-								{#each platformOptions as o (o.value)}
-									<Select.Item value={o.value} label={o.label} />
-								{/each}
-							</Select.Content>
-						</Select.Root>
-						<p class="text-small text-muted-foreground">
-							{#if !view.platforms.length}
-								No platform is granted to this project yet, so it can only ask to read the project.
-							{:else}
-								Runs go to this platform only. Reading the project needs none.
-							{/if}
-						</p>
-					</div>
-
-					<div class="grid gap-1.5">
-						<Label for="ci-note">Note for the approver</Label>
-						<Input id="ci-note" autocomplete="off" maxlength={1000} bind:value={note} />
-					</div>
-
-					<FormError error={formError} />
-					<div>
-						<Button type="submit" variant="primary" pending={sending}>Request CI access</Button>
-					</div>
-				</form>
-			</Section>
 		{/if}
 
 		<Section title="Requests" id="ci-list-h">
@@ -481,15 +334,17 @@
 				href={(r) => resolve('/projects/[id]/ci-access/[rid]', { id: data.id, rid: r.id })}
 				rowLabel={(r) => r.repository}
 			>
-				{#snippet empty()}<EmptyState title="No CI access requests yet" class="py-4" />{/snippet}
+				{#snippet empty()}
+					<EmptyState
+						title="No CI access requests yet"
+						description="A GitHub Actions workflow signs in as its own service principal once a platform administrator approves its request."
+						class="py-4"
+					/>
+				{/snippet}
 			</Table>
 		</Section>
 
 		<Section title="Service principals" id="ci-principals-h">
-			<p class="mb-2 text-body text-muted-foreground">
-				Each workflow run holds a session until it expires, ten minutes unless the operator changed
-				it. A run that signs in while all are held is refused.
-			</p>
 			<Table
 				label="Service principals"
 				columns={PRINCIPALS}
@@ -502,6 +357,181 @@
 			</Table>
 		</Section>
 	</Page>
+
+	<Dialog.Root bind:open={requestOpen}>
+		<Dialog.Content class="max-h-[calc(100dvh-2rem)] max-w-lg overflow-y-auto">
+			<Dialog.Header>
+				<Dialog.Title>Request CI access</Dialog.Title>
+				<Dialog.Description>
+					A platform administrator approves it. Until then it grants nothing, and after {view.request_ttl_days}
+					days it expires.
+				</Dialog.Description>
+			</Dialog.Header>
+			<form class="grid gap-4" onsubmit={submit} novalidate>
+				<div class="grid gap-1.5">
+					<Label for="ci-repo">Repository</Label>
+					<div class="flex gap-2">
+						<Input
+							id="ci-repo"
+							required
+							autocomplete="off"
+							spellcheck="false"
+							placeholder="owner/name"
+							bind:value={repository}
+							oninput={() => {
+								looked = null;
+								repositoryId = '';
+								ownerId = '';
+							}}
+						/>
+						{#if view.lookup_available}
+							<Button pending={looking} disabled={!repoValid} onclick={lookup}>Look up IDs</Button>
+						{/if}
+					</div>
+					<p class="text-small text-muted-foreground">
+						{#if looked?.found}
+							GitHub’s numeric IDs for {looked.repository} are filled in below.
+						{:else}
+							Nest trusts GitHub’s numeric repository and owner IDs, which don’t change when a
+							repository is renamed or moved.
+						{/if}
+					</p>
+				</div>
+
+				{#if askIds || !view.lookup_available || (looked && !looked.found)}
+					<div class="grid gap-2">
+						<p class="text-body">
+							Run this with the GitHub CLI and paste the two numbers it prints:
+						</p>
+						<CopyBlock label="Copy: GitHub CLI command" text={command} />
+					</div>
+				{/if}
+				<div class="grid gap-3 sm:grid-cols-2">
+					<div class="grid gap-1.5">
+						<Label for="ci-repo-id">Repository ID</Label>
+						<Input
+							id="ci-repo-id"
+							inputmode="numeric"
+							autocomplete="off"
+							placeholder={view.lookup_available ? 'From GitHub' : 'e.g. 123456789'}
+							bind:value={repositoryId}
+						/>
+					</div>
+					<div class="grid gap-1.5">
+						<Label for="ci-owner-id">Owner ID</Label>
+						<Input
+							id="ci-owner-id"
+							inputmode="numeric"
+							autocomplete="off"
+							placeholder={view.lookup_available ? 'From GitHub' : 'e.g. 987654321'}
+							bind:value={ownerId}
+						/>
+					</div>
+				</div>
+
+				<div class="grid gap-3 sm:grid-cols-2">
+					<div class="grid gap-1.5">
+						<Label for="ci-ref">Branch or tag</Label>
+						<Input id="ci-ref" required autocomplete="off" spellcheck="false" bind:value={ref} />
+						<p class="text-small text-muted-foreground">
+							refs/heads/&lt;branch&gt; or refs/tags/&lt;tag&gt;
+						</p>
+					</div>
+					<div class="grid gap-1.5">
+						<Label for="ci-workflow">Workflow file</Label>
+						<Input
+							id="ci-workflow"
+							required
+							autocomplete="off"
+							spellcheck="false"
+							bind:value={workflow}
+						/>
+						<p class="text-small text-muted-foreground">Its path in the repository.</p>
+					</div>
+				</div>
+
+				<fieldset class="grid justify-items-start gap-2">
+					<legend class="mb-2 text-body font-medium">Runs when</legend>
+					{#each view.events as e (e)}
+						<Label class="font-normal">
+							<Checkbox
+								bind:checked={
+									() => events.includes(e), (on) => (events = toggled(view.events, events, e, on))
+								}
+							/>
+							{EVENTS[e] ?? e}
+						</Label>
+					{/each}
+					<p class="text-small text-muted-foreground">
+						Pull requests never can: code from a fork must not run with this project’s access.
+					</p>
+					{#if eventRefWarning(events, ref.trim())}
+						<p class="text-small text-state-preempting">
+							{eventRefWarning(events, ref.trim())}
+						</p>
+					{/if}
+				</fieldset>
+
+				<fieldset class="grid justify-items-start gap-2">
+					<legend class="mb-2 text-body font-medium">The workflow can</legend>
+					{#each view.capabilities as c (c)}
+						<Label class="font-normal">
+							<Checkbox
+								bind:checked={
+									() => capabilities.includes(c),
+									(on) => (capabilities = toggled(view.capabilities, capabilities, c, on))
+								}
+							/>
+							<span>
+								{CAPABILITIES[c] ?? c} <span class="text-muted-foreground">({c})</span>
+							</span>
+						</Label>
+					{/each}
+				</fieldset>
+
+				<div class="grid gap-1.5">
+					<Label for="ci-platform">Platform</Label>
+					<Select.Root
+						type="single"
+						bind:value={
+							() => platform || (platformNeeded ? '' : NONE),
+							(v) => (platform = v === NONE ? '' : v)
+						}
+						items={platformOptions}
+					>
+						<Select.Trigger
+							id="ci-platform"
+							class="w-full max-w-80"
+							placeholder="Choose a platform"
+						/>
+						<Select.Content>
+							{#each platformOptions as o (o.value)}
+								<Select.Item value={o.value} label={o.label} />
+							{/each}
+						</Select.Content>
+					</Select.Root>
+					<p class="text-small text-muted-foreground">
+						{#if !view.platforms.length}
+							No platform is granted to this project yet, so it can only ask to read the project.
+						{:else}
+							Runs go to this platform only. Reading the project needs none.
+						{/if}
+					</p>
+				</div>
+
+				<div class="grid gap-1.5">
+					<Label for="ci-note">Note for the approver</Label>
+					<Input id="ci-note" autocomplete="off" maxlength={1000} bind:value={note} />
+				</div>
+
+				<FormError error={formError} />
+				<Dialog.Footer>
+					<Dialog.Close>Cancel</Dialog.Close>
+					<Button type="submit" variant="primary" pending={sending}>Request CI access</Button>
+				</Dialog.Footer>
+			</form>
+		</Dialog.Content>
+	</Dialog.Root>
 
 	<ActionDialog
 		bind:open={withdrawOpen}
@@ -525,7 +555,7 @@
 		title="Change the session limit of {limiting?.repository ??
 			limiting?.name ??
 			'this principal'}?"
-		description="It applies from the next sign-in. Sessions already open are not ended."
+		description="Each workflow run holds a session until it expires; a sign-in while all are held is refused. A change applies from the next sign-in."
 		submit="Save limit"
 		reason="Concurrent workflow runs"
 		ready={limitValid}

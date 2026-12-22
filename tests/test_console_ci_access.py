@@ -457,12 +457,14 @@ class CIAccessBrowserTests(_BrowserBase, _CIBase):
         self.assertEqual(
             pages.get_by_role("link", name="CI access").get_attribute("aria-current"), "page"
         )
-        self.page.get_by_label("Repository", exact=True).fill("example-org/pipeline")
-        self.page.get_by_role("button", name="Look up IDs").click()
-        self.page.get_by_text("GitHub’s numeric IDs for example-org/pipeline").wait_for()
-        self.assertEqual(self.page.get_by_label("Repository ID").input_value(), "100000001")
-        self.assertEqual(self.page.get_by_label("Owner ID").input_value(), "200000001")
-        self.page.get_by_role("button", name="Request CI access").click()
+        self.page.get_by_role("button", name="Request access").click()
+        dialog = self.dialog()
+        dialog.get_by_label("Repository", exact=True).fill("example-org/pipeline")
+        dialog.get_by_role("button", name="Look up IDs").click()
+        dialog.get_by_text("GitHub’s numeric IDs for example-org/pipeline").wait_for()
+        self.assertEqual(dialog.get_by_label("Repository ID").input_value(), "100000001")
+        self.assertEqual(dialog.get_by_label("Owner ID").input_value(), "200000001")
+        dialog.get_by_role("button", name="Request CI access").click()
         self.note("CI access requested.")
 
     def as_platform_admin(self, me):
@@ -539,7 +541,8 @@ class CIAccessBrowserTests(_BrowserBase, _CIBase):
         principal = self.principals.create_principal("nest-ci", **OPS)
         self.principals.grant(principal.id, pid, ["project.read"], **OPS)
         self.go(f"/projects/{pid}/ci-access", "CI access")
-        self.page.get_by_role("button", name="Change the session limit of nest-ci").click()
+        self.page.get_by_role("button", name="Actions for nest-ci").click()
+        self.page.get_by_role("menuitem", name="Change session limit").click()
         dialog = self.dialog()
         field = dialog.get_by_label("Sessions at once")
         save = dialog.get_by_role("button", name="Save limit")
@@ -608,9 +611,10 @@ class CIAccessBrowserTests(_BrowserBase, _CIBase):
     def test_an_ended_session_returns_to_sign_in(self):
         me, pid, _ = self.manager("admin")
         self.go(f"/projects/{pid}/ci-access", "CI access")
-        self.page.get_by_label("Repository", exact=True).fill("example-org/pipeline")
+        self.page.get_by_role("button", name="Request access").click()
+        self.dialog().get_by_label("Repository", exact=True).fill("example-org/pipeline")
         self.identities.revoke_user_sessions(me)
-        self.page.get_by_role("button", name="Request CI access").click()
+        self.dialog().get_by_role("button", name="Request CI access").click()
         self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
         self.assertEqual(
             self.conn.execute("SELECT count(*) FROM ci_access_requests").fetchone(), (0,)
