@@ -8,7 +8,6 @@
 		Keymap,
 		NavigationProgress,
 		PaletteController,
-		placeAt,
 		setKeymap,
 		setPalette,
 		setSidebar,
@@ -52,19 +51,9 @@
 	const keymap = setKeymap(new Keymap({ navigate: (href) => void goto(href) }));
 	const palette = setPalette(new PaletteController({ keymap }));
 
-	// The page's place for the sidebar. ui's placeAt reads a root place as a prefix of every path
-	// (mailed to 032): on a page no other place covers, none is current, not Home.
-	// The route is in the address's hash, as the places' hrefs are (`#/invitations`).
-	const here = $derived(page.url.hash.split('?')[0] || resolve('/'));
-	const sidebarPath = $derived(
-		here === resolve('/') ||
-			placeAt(
-				keymap.places.filter((p) => p.nav !== false && p.href !== resolve('/')),
-				here
-			)
-			? here
-			: ''
-	);
+	// The page's place for the sidebar: the route is in the address's hash, as the places' hrefs
+	// are (`#/invitations`).
+	const sidebarPath = $derived(page.url.hash.split('?')[0] || resolve('/'));
 
 	// The page shows at once; the sidebar's Projects and counts are read again behind it, so it
 	// never shows access the server has since taken away. Read outside the navigation, so the
