@@ -250,31 +250,36 @@
 
 			{#snippet actions(r: Row)}
 				{@const own = projectLimit(view, scope.id, r.name)}
-				{#if view.can_edit && own?.locked}
-					<!-- A platform administrator's override: only they may change or clear it. -->
-					<span class="sr-only">Read-only: set by a platform administrator</span>
-				{:else if view.can_edit}
-					<Button
-						variant="ghost"
-						size="xs"
-						aria-label={`Set ${r.label.toLowerCase()} on ${scope.name}`}
-						onclick={() => {
-							open(view, scope.id, scope.name, r.name);
-							editOpen = true;
-						}}>{own ? 'Change' : 'Set'}</Button
-					>
-					{#if own}
+				<!-- Shown on the row's hover or focus, always on touch, as every row's actions. -->
+				<span
+					class="flex items-center gap-1 opacity-0 group-hover/row:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100"
+				>
+					{#if view.can_edit && own?.locked}
+						<!-- A platform administrator's override: only they may change or clear it. -->
+						<span class="sr-only">Read-only: set by a platform administrator</span>
+					{:else if view.can_edit}
 						<Button
 							variant="ghost"
 							size="xs"
-							aria-label={`Clear ${r.label.toLowerCase()} on ${scope.name}`}
+							aria-label={`Set ${r.label.toLowerCase()} on ${scope.name}`}
 							onclick={() => {
 								open(view, scope.id, scope.name, r.name);
-								clearOpen = true;
-							}}>Clear</Button
+								editOpen = true;
+							}}>{own ? 'Change' : 'Set'}</Button
 						>
+						{#if own}
+							<Button
+								variant="ghost"
+								size="xs"
+								aria-label={`Clear ${r.label.toLowerCase()} on ${scope.name}`}
+								onclick={() => {
+									open(view, scope.id, scope.name, r.name);
+									clearOpen = true;
+								}}>Clear</Button
+							>
+						{/if}
 					{/if}
-				{/if}
+				</span>
 			{/snippet}
 
 			<Section title={scope.name} id={`limits-${scope.id ?? 'all'}`}>

@@ -165,26 +165,31 @@
 		{#each view.platforms as platform (platform.id)}
 			{#snippet actionsCell(r: Row)}
 				{@const c = ceilingOf(view.ceilings, platform.id, r.name)}
-				<Button
-					variant="ghost"
-					size="xs"
-					aria-label={`Set the ceiling of ${r.label.toLowerCase()} on ${platform.display_name}`}
-					onclick={() => {
-						open(view, platform, r.name);
-						editOpen = true;
-					}}>{c ? 'Change' : 'Set'}</Button
+				<!-- Shown on the row's hover or focus, always on touch, as every row's actions. -->
+				<span
+					class="flex items-center gap-1 opacity-0 group-hover/row:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100"
 				>
-				{#if c}
 					<Button
 						variant="ghost"
 						size="xs"
-						aria-label={`Clear the ceiling of ${r.label.toLowerCase()} on ${platform.display_name}`}
+						aria-label={`Set the ceiling of ${r.label.toLowerCase()} on ${platform.display_name}`}
 						onclick={() => {
 							open(view, platform, r.name);
-							clearOpen = true;
-						}}>Clear</Button
+							editOpen = true;
+						}}>{c ? 'Change' : 'Set'}</Button
 					>
-				{/if}
+					{#if c}
+						<Button
+							variant="ghost"
+							size="xs"
+							aria-label={`Clear the ceiling of ${r.label.toLowerCase()} on ${platform.display_name}`}
+							onclick={() => {
+								open(view, platform, r.name);
+								clearOpen = true;
+							}}>Clear</Button
+						>
+					{/if}
+				</span>
 			{/snippet}
 			<Section
 				title={platformName(platform)}
