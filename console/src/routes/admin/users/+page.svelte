@@ -149,7 +149,7 @@
 			count={listing && !listing.next_after
 				? `${listing.users.length} ${listing.users.length === 1 ? 'person' : 'people'}`
 				: undefined}
-			searchLabel="Find a person…"
+			searchLabel="Search people…"
 			bind:search={query}
 		>
 			{#snippet display()}

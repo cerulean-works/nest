@@ -150,7 +150,7 @@
 {/snippet}
 
 {#snippet search()}
-	<ViewBar searchLabel="Find a member…" bind:search={query} />
+	<ViewBar searchLabel="Search members…" bind:search={query} />
 {/snippet}
 
 {#if !read.ok}

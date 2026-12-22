@@ -41,7 +41,7 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
         """Finds a person in Users by searching, as an admin would: no ID is typed."""
         self.nav.get_by_role("link", name="Users").click()
         self.page.get_by_role("heading", name="Users", level=1).wait_for()
-        self.page.get_by_label("Find a person").fill(search)
+        self.page.get_by_label("Search people").fill(search)
         found = self.page.get_by_role("table", name=f"Users matching {search}")
         found.get_by_role("link", name=name).click()
         self.page.get_by_role("heading", name=name, level=1).wait_for()
@@ -101,7 +101,7 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
 
         # The directory shows it too.
         self.nav.get_by_role("link", name="Users").click()
-        self.page.get_by_label("Find a person").fill("builder")
+        self.page.get_by_label("Search people").fill("builder")
         row = (
             self.page.get_by_role("table", name="Users matching builder")
             .get_by_role("row")

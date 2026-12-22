@@ -53,7 +53,7 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         """Finds a person in Users by searching, as an admin would: no ID is typed."""
         self.nav.get_by_role("link", name="Users").click()
         self.page.get_by_role("heading", name="Users", level=1).wait_for()
-        self.page.get_by_label("Find a person").fill(search)
+        self.page.get_by_label("Search people").fill(search)
         found = self.page.get_by_role("table", name=f"Users matching {search}")
         found.get_by_role("link", name=name).click()
         self.page.get_by_role("heading", name=name, level=1).wait_for()
@@ -133,7 +133,7 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
 
         # Gone from the directory and the people picker; listed in the Deleted view.
         self.nav.get_by_role("link", name="Users").click()
-        self.page.get_by_label("Find a person").fill("builder")
+        self.page.get_by_label("Search people").fill("builder")
         self.page.get_by_text("Nobody matches “builder”").wait_for()
         self.page.get_by_role("navigation", name="Views").get_by_role(
             "link", name="Deleted"

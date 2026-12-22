@@ -1855,7 +1855,7 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
 
         # The list says the same: ready to run, found by part of its name.
         self.nav.get_by_role("link", name="All projects").click()
-        self.page.get_by_label("Find a project").fill("la")
+        self.page.get_by_label("Search projects").fill("la")
         listed = self.page.get_by_role("table", name="Projects matching la")
         listed.get_by_role("row").filter(has=self.page.get_by_role("link", name="lab")).get_by_text(
             "Ready to run"
@@ -1904,7 +1904,7 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         self.admin_signs_in()
         self.nav.get_by_role("link", name="Users").click()
         self.page.get_by_role("heading", name="Users", level=1).wait_for()
-        self.page.get_by_label("Find a person").fill("lovel")
+        self.page.get_by_label("Search people").fill("lovel")
         found = self.page.get_by_role("table", name="Users matching lovel")
         found.get_by_role("link", name="Ada Lovelace").wait_for()
         self.assertEqual(found.get_by_text("Alan Turing").count(), 0)

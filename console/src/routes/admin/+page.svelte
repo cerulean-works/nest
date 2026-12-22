@@ -1,9 +1,8 @@
 <script lang="ts">
-	import { Button, EmptyState, FormError, StateMark } from '@cerulean-works/ui';
+	import { Button, EmptyState, FormError, StateMark, ViewBar } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { get, q } from '#lib/api.ts';
 	import { revoked, statusOf, nameOf } from '#lib/components/admin/admin.ts';
-	import SearchBox from '#lib/components/admin/SearchBox.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { day, describe } from '#lib/messages.ts';
@@ -69,6 +68,17 @@
 		};
 	}
 
+	// The bar's search reads as typed, a moment after typing stops.
+	let query = $state('');
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	$effect(() => {
+		const text = query.trim();
+		clearTimeout(timer);
+		if (text === term) return;
+		timer = setTimeout(() => void search(text), 250);
+		return () => clearTimeout(timer);
+	});
+
 	/** Names (ignoring case) that more than one listed Project has. */
 	const twins = $derived(
 		(() => {
@@ -113,15 +123,16 @@
 			New project
 		</Button>
 	{/snippet}
+	{#snippet toolbar()}
+		<ViewBar
+			count={listing && !listing.next_after
+				? `${listing.projects.length} ${listing.projects.length === 1 ? 'project' : 'projects'}`
+				: undefined}
+			searchLabel="Search projects…"
+			bind:search={query}
+		/>
+	{/snippet}
 	{#if listing}
-		<div class="mb-2">
-			<SearchBox
-				id="project-search"
-				label="Find a project"
-				placeholder="Name, e.g. protein-folding"
-				onsearch={search}
-			/>
-		</div>
 		<Table
 			label={applied ? `Projects matching ${applied}` : 'All projects'}
 			{columns}
