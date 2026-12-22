@@ -11,6 +11,7 @@ with no ID leaking across Projects and no registered secret in a log answer.
 
 import json
 import os
+import re
 import secrets
 import urllib.error
 import urllib.parse
@@ -1332,10 +1333,25 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
             page,
         )
 
-    def pick(self, label: str, option: str):
-        """Chooses an option in one of the listing's filter menus."""
-        self.page.get_by_label(label).click()
-        self.page.get_by_role("option", name=option, exact=True).click()
+    def pick(self, field: str, option: str, page=None):
+        """Chooses a value of one of the listing's filters: Filter, then the field and the value
+        in the command palette, which closes on the choice."""
+        page = page or self.page
+        page.locator("[data-slot=view-bar]").get_by_role("button", name="Filter", exact=True).click()
+        menu = page.get_by_role("dialog")
+        menu.get_by_role("option", name=re.compile(f"^{field}")).click()
+        menu.get_by_role("option", name=re.compile(f"^{option}")).click()
+        menu.wait_for(state="hidden")
+
+    def only_mine(self, page=None):
+        """Turns on Only my runs from the Filter level, then closes the palette."""
+        page = page or self.page
+        page.locator("[data-slot=view-bar]").get_by_role("button", name="Filter", exact=True).click()
+        menu = page.get_by_role("dialog")
+        menu.get_by_role("option", name=re.compile("^Only my runs")).click()
+        page.keyboard.press("Escape")
+        page.keyboard.press("Escape")
+        menu.wait_for(state="hidden")
 
     def shoot(self, name: str, page=None):
         page = page or self.page
@@ -1382,10 +1398,8 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         listed = owner.get_by_role("table", name="Runs")
         listed.get_by_role("link", name=mine[:12]).wait_for()
         self.assertEqual(listed.get_by_role("row").count(), 3)  # the header and two runs
-        toggle = owner.get_by_role("button", name="Only mine")
-        self.assertEqual(toggle.get_attribute("aria-pressed"), "false")
-        toggle.click()
-        self.assertEqual(toggle.get_attribute("aria-pressed"), "true")
+        self.only_mine(owner)
+        owner.get_by_role("button", name="Remove the Submitter filter").wait_for()
         listed.get_by_role("link", name=mine[:12]).wait_for(state="detached")
         listed.get_by_role("link", name=theirs[:12]).wait_for()
         # The member lists every run too (#338), and narrows them to their own.
@@ -1393,14 +1407,12 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         table = self.page.get_by_role("table", name="Runs")
         table.get_by_role("link", name=theirs[:12]).wait_for()
         self.assertEqual(table.get_by_role("row").count(), 3)
-        mine_only = self.page.get_by_role("button", name="Only mine")
-        mine_only.focus()
-        self.page.keyboard.press("Space")
-        self.assertEqual(mine_only.get_attribute("aria-pressed"), "true")
+        self.only_mine()
         table.get_by_role("link", name=theirs[:12]).wait_for(state="detached")
         self.assertEqual(table.get_by_role("row").count(), 2)
+        # The chip's remove button takes it away again, from the keyboard too.
+        self.page.get_by_role("button", name="Remove the Submitter filter").focus()
         self.page.keyboard.press("Enter")
-        self.assertEqual(mine_only.get_attribute("aria-pressed"), "false")
         table.get_by_role("link", name=theirs[:12]).wait_for()
         self.assertEqual(table.get_by_role("row").count(), 3)
         pages = self.page.get_by_role("group", name="Project pages")

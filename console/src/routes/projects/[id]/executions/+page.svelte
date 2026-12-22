@@ -1,8 +1,17 @@
 <script lang="ts">
-	import { Button, CopyButton, EmptyState, hint, Select, StateMark } from '@cerulean-works/ui';
+	import {
+		Button,
+		CopyButton,
+		EmptyState,
+		getPalette,
+		hint,
+		StateMark,
+		ViewBar,
+		type Level,
+		type ViewFilter
+	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { get, q, type Shell } from '#lib/api.ts';
-	import FilterToggle from '#lib/components/executions/FilterToggle.svelte';
 	import ResourcesCell from '#lib/components/executions/ResourcesCell.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
@@ -55,6 +64,104 @@
 		(reason === undefined ? first?.reason : reason) === 'platform_not_granted'
 	);
 	const filtered = $derived(stateFilter !== ANY || range !== '0' || mine);
+
+	const STATE_OPTIONS = [
+		{ value: ANY, label: 'All states' },
+		...STATES.map((s) => ({ value: s, label: stateLabel(s) }))
+	];
+
+	// ---- Filters: chips in the view bar, chosen in the palette's Filter level ----------------
+
+	const palette = getPalette();
+	function filter(change: () => void) {
+		change();
+		void read(null);
+	}
+	const choices =
+		(
+			id: string,
+			label: string,
+			options: readonly { value: string; label: string }[],
+			chosen: () => string,
+			choose: (value: string) => void
+		): (() => Level) =>
+		() => ({
+			id: `runs-filter-${id}`,
+			label,
+			items: () =>
+				options.map((o) => ({
+					id: o.value,
+					label: o.label,
+					group: label,
+					checked: chosen() === o.value,
+					run: () => filter(() => choose(o.value))
+				}))
+		});
+	const stateLevel = choices(
+		'state',
+		'State',
+		STATE_OPTIONS,
+		() => stateFilter,
+		(v) => (stateFilter = v)
+	);
+	const rangeLevel = choices(
+		'accepted',
+		'Accepted',
+		RANGES,
+		() => range,
+		(v) => (range = v)
+	);
+	const filterLevel = (): Level => ({
+		id: 'runs-filter',
+		label: 'Filter',
+		items: () => [
+			{ id: 'state', label: 'State', group: 'Filter', icon: 'activity', level: stateLevel },
+			{ id: 'accepted', label: 'Accepted', group: 'Filter', icon: 'calendar', level: rangeLevel },
+			{
+				id: 'mine',
+				label: 'Only my runs',
+				group: 'Filter',
+				icon: 'user',
+				checked: mine,
+				toggle: () => filter(() => (mine = !mine))
+			}
+		]
+	});
+	const chips = $derived<ViewFilter[]>([
+		...(stateFilter === ANY
+			? []
+			: [
+					{
+						id: 'state',
+						field: 'State',
+						value: stateLabel(stateFilter),
+						onedit: () => palette.show(stateLevel()),
+						onremove: () => filter(() => (stateFilter = ANY))
+					}
+				]),
+		...(range === '0'
+			? []
+			: [
+					{
+						id: 'accepted',
+						field: 'Accepted',
+						op: 'in',
+						value: (RANGES.find((r) => r.value === range)?.label ?? '').toLowerCase(),
+						onedit: () => palette.show(rangeLevel()),
+						onremove: () => filter(() => (range = '0'))
+					}
+				]),
+		...(mine
+			? [
+					{
+						id: 'mine',
+						field: 'Submitter',
+						value: 'Me',
+						onremove: () => filter(() => (mine = false))
+					}
+				]
+			: [])
+	]);
 	pageActions(
 		() => `${label} runs`,
 		() => [
@@ -64,10 +171,7 @@
 				icon: 'user',
 				keywords: ['filter', 'mine'],
 				checked: mine,
-				run: () => {
-					mine = !mine;
-					void read(null);
-				}
+				run: () => filter(() => (mine = !mine))
 			}
 		]
 	);
@@ -101,11 +205,6 @@
 			if (id === latest) loading = false;
 		}
 	}
-
-	const STATE_OPTIONS = [
-		{ value: ANY, label: 'All states' },
-		...STATES.map((s) => ({ value: s, label: stateLabel(s) }))
-	];
 
 	/** What names a run: its function, else its job's name. */
 	const nameOf = (r: ExecutionRow) => {
@@ -205,49 +304,17 @@
 {:else}
 	<Page title="Runs" {breadcrumbs} wide>
 		{#snippet toolbar()}
-			<Select.Root
-				type="single"
-				bind:value={
-					() => stateFilter,
-					(v) => {
-						stateFilter = v;
-						void read(null);
-					}
-				}
-				items={STATE_OPTIONS}
-			>
-				<Select.Trigger variant="quiet" size="bar" aria-label="State" />
-				<Select.Content>
-					{#each STATE_OPTIONS as o (o.value)}<Select.Item value={o.value} label={o.label} />{/each}
-				</Select.Content>
-			</Select.Root>
-			<Select.Root
-				type="single"
-				bind:value={
-					() => range,
-					(v) => {
-						range = v;
-						void read(null);
-					}
-				}
-				items={[...RANGES]}
-			>
-				<Select.Trigger variant="quiet" size="bar" aria-label="Accepted" />
-				<Select.Content>
-					{#each RANGES as o (o.value)}<Select.Item value={o.value} label={o.label} />{/each}
-				</Select.Content>
-			</Select.Root>
-			<FilterToggle
-				bind:pressed={
-					() => mine,
-					(on) => {
-						mine = on;
-						void read(null);
-					}
-				}
-			>
-				Only mine
-			</FilterToggle>
+			<ViewBar
+				filters={chips}
+				onfilter={() => palette.show(filterLevel())}
+				onclear={() =>
+					filter(() => {
+						stateFilter = ANY;
+						range = '0';
+						mine = false;
+					})}
+				count={more ? undefined : `${shown.length} ${shown.length === 1 ? 'run' : 'runs'}`}
+			/>
 		{/snippet}
 
 		{#if failure}
