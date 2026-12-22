@@ -15,6 +15,7 @@
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import ToolbarSearch from '#lib/components/ToolbarSearch.svelte';
+	import { pageActions } from '#lib/page-actions.svelte.ts';
 	import AddMemberDialog from '#lib/components/project/AddMemberDialog.svelte';
 	import { eligibility, status } from '#lib/components/project/eligibility.ts';
 	import { rememberProject } from '#lib/components/project/load.ts';
@@ -69,6 +70,34 @@
 
 	let addOpen = $state(false);
 	let query = $state('');
+
+	pageActions(
+		() => label,
+		() => [
+			...(manager
+				? [
+						{
+							id: 'add-member',
+							label: 'Add member',
+							icon: 'user-plus' as const,
+							keys: 'C',
+							run: () => (addOpen = true)
+						}
+					]
+				: []),
+			{ id: 'copy-id', label: 'Copy project ID', icon: 'copy', run: copyId },
+			...(project?.role && project.role !== 'owner'
+				? [
+						{
+							id: 'leave',
+							label: 'Leave project…',
+							icon: 'log-out' as const,
+							run: () => (leaveOpen = true)
+						}
+					]
+				: [])
+		]
+	);
 
 	async function copyId() {
 		await navigator.clipboard.writeText(data.id);

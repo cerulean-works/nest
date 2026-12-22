@@ -1524,7 +1524,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
                             cell.evaluate("c => c.scrollWidth - c.clientWidth"), 0, column
                         )
                     # The copy button sits over the row's link: it copies and opens nothing.
-                    page.get_by_role("button", name=f"Copy execution ID {ids[0]}").click()
+                    page.get_by_role("button", name=f"Copy run ID {ids[0]}").click()
                     self.assertEqual(page.evaluate("navigator.clipboard.readText()"), ids[0])
                     self.assertTrue(page.url.endswith("/executions"), page.url)
                     # The rest of the row opens the run.

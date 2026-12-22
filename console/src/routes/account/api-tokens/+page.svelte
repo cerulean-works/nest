@@ -10,6 +10,7 @@
 	import { change } from '#lib/change.ts';
 	import { day, short } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
+	import { pageActions } from '#lib/page-actions.svelte.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -52,6 +53,12 @@
 	let creating = $state(false);
 	let acting = $state<ApiToken | null>(null);
 	let rotateOpen = $state(false);
+	pageActions(
+		() => 'API tokens',
+		() => [
+			{ id: 'new-token', label: 'New token', icon: 'plus', keys: 'C', run: () => (creating = true) }
+		]
+	);
 	let revokeOpen = $state(false);
 </script>
 

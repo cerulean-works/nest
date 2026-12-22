@@ -23,6 +23,7 @@
 	} from '#lib/executions.ts';
 	import { describe, short, when } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
+	import { pageActions } from '#lib/page-actions.svelte.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -54,6 +55,22 @@
 		(reason === undefined ? first?.reason : reason) === 'platform_not_granted'
 	);
 	const filtered = $derived(stateFilter !== ANY || range !== '0' || mine);
+	pageActions(
+		() => `${label} runs`,
+		() => [
+			{
+				id: 'only-mine',
+				label: 'Only my runs',
+				icon: 'user',
+				keywords: ['filter', 'mine'],
+				checked: mine,
+				run: () => {
+					mine = !mine;
+					void read(null);
+				}
+			}
+		]
+	);
 
 	/** The newest read: an earlier one that lands after it is for filters no longer chosen. */
 	let latest = 0;

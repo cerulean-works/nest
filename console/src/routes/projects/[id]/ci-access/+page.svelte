@@ -40,6 +40,7 @@
 	import { day } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
 	import type { Snippet } from 'svelte';
+	import { pageActions } from '#lib/page-actions.svelte.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -64,6 +65,22 @@
 	let note = $state('');
 	let sending = $state(false);
 	let requestOpen = $state(false);
+	pageActions(
+		() => `${label} CI access`,
+		() =>
+			view?.enabled
+				? [
+						{
+							id: 'request',
+							label: 'Request CI access',
+							icon: 'plus',
+							keys: 'C',
+							keywords: ['github', 'workflow'],
+							run: () => (requestOpen = true)
+						}
+					]
+				: []
+	);
 	let formError = $state<string | null>(null);
 	/** GitHub's answer, or the command to run when the server couldn't ask. */
 	let looked = $state<{ repository: string; found: boolean; command: string } | null>(null);

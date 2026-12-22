@@ -1270,6 +1270,19 @@ class ConsoleBrowserTests(_BrowserBase):
         newcomer = self.identities.create_user(
             display_name="newcomer", email="newcomer@example.org"
         ).id
+        # The page's actions are keys and ⌘K rows too: C opens Add member.
+        self.page.keyboard.press("c")
+        self.dialog().get_by_role("heading", name="Add a member").wait_for()
+        self.page.keyboard.press("Escape")
+        self.page.get_by_role("dialog").wait_for(state="detached")
+        self.page.keyboard.press("ControlOrMeta+k")
+        menu = self.page.get_by_role("dialog")
+        menu.get_by_role("combobox").fill("project id")
+        menu.get_by_role("option", name=re.compile("^Copy project ID")).wait_for()
+        # Escape clears what's typed, then closes.
+        self.page.keyboard.press("Escape")
+        self.page.keyboard.press("Escape")
+        menu.wait_for(state="hidden")
         header = self.page.locator("[data-slot=page-header]")
         header.get_by_role("button", name="Add member").click()
         dialog = self.dialog()
@@ -1475,6 +1488,9 @@ class ConsoleBrowserTests(_BrowserBase):
         self.assertEqual(
             self.page.get_by_role("button", name=re.compile("^Actions for")).count(), 0
         )
+        # Nor by its key.
+        self.page.keyboard.press("c")
+        self.assertEqual(self.page.get_by_role("dialog").count(), 0)
         # A direct link to a manager's page says it isn't theirs.
         self.go(f"/projects/{pid}/invitations", "Invitations")
         self.page.get_by_text("Only the Project’s Owner and Admins can see this.").wait_for()

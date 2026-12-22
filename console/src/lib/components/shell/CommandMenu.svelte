@@ -53,6 +53,7 @@
 			id: 'usage',
 			label: 'Usage',
 			href: resolve('/usage'),
+			key: 'G G',
 			icon: 'chart-line',
 			keywords: ['gpu', 'hours', 'showback', 'accounting']
 		},
@@ -60,6 +61,7 @@
 			id: 'api-tokens',
 			label: 'API tokens',
 			href: resolve('/account/api-tokens'),
+			key: 'G T',
 			icon: 'key-round',
 			keywords: ['token', 'key', 'bearer', 'service', 'integration', 'account']
 		},

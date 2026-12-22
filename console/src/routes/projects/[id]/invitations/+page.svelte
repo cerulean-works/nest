@@ -34,6 +34,7 @@
 	import { day, title } from '#lib/messages.ts';
 	import { labelOf, MANAGERS } from '#lib/projects.ts';
 	import type { InviteLink, InviteOutcome, ProjectInvitation } from '#lib/types.ts';
+	import { pageActions } from '#lib/page-actions.svelte.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -59,6 +60,20 @@
 
 	let inviteOpen = $state(false);
 	let linkOpen = $state(false);
+	pageActions(
+		() => `${label} invitations`,
+		() => [
+			{
+				id: 'invite',
+				label: 'Invite people',
+				icon: 'user-plus',
+				keys: 'C',
+				keywords: ['email'],
+				run: () => (inviteOpen = true)
+			},
+			{ id: 'new-link', label: 'New invite link', icon: 'link', run: () => (linkOpen = true) }
+		]
+	);
 	// Each opening starts on the form: a link shown once is never shown again.
 	$effect(() => {
 		if (inviteOpen || linkOpen) return;
