@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, getSidebar, hint, Icon } from '@cerulean-works/ui';
+	import { Button, hint, Icon } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import type { Shell } from '#lib/api.ts';
@@ -11,7 +11,6 @@
 
 	let { shell }: Props = $props();
 
-	const sidebar = getSidebar();
 	const route = $derived(page.route.id);
 	/** The Project in view: it opens in place in the list, its pages one step in (Flock's D169). */
 	const open = $derived(route?.startsWith('/projects/[id]') ? page.params.id : null);
@@ -33,7 +32,47 @@
 	const SECTION = 'group/section mt-5 flex h-7 items-center gap-0.5 pr-0.5 pl-2';
 
 	const current = (match: boolean) => (match ? ('page' as const) : undefined);
+
+	// A section folds under its caret, as Linear's do, so a short window reaches the last rows.
+	// Remembered in this browser; folding hides the rows, never removes them.
+	const FOLDED = 'nest-sidebar-folded';
+	const read = (): string[] => {
+		try {
+			const saved = JSON.parse(localStorage.getItem(FOLDED) ?? '[]');
+			return Array.isArray(saved) ? saved.filter((s) => typeof s === 'string') : [];
+		} catch {
+			return [];
+		}
+	};
+	let folded = $state(read());
+	function fold(section: string) {
+		folded = folded.includes(section) ? folded.filter((s) => s !== section) : [...folded, section];
+		try {
+			localStorage.setItem(FOLDED, JSON.stringify(folded));
+		} catch {
+			// Private browsing: it folds for this page only.
+		}
+	}
 </script>
+
+{#snippet heading(section: string, label: string)}
+	{@const open = !folded.includes(section)}
+	<h2 class="flex-1">
+		<button
+			type="button"
+			class="flex h-7 items-center gap-1 rounded-md pr-1 text-small font-medium text-muted-foreground hover:text-foreground"
+			aria-expanded={open}
+			onclick={() => fold(section)}
+		>
+			{label}
+			<Icon
+				name={open ? 'chevron-down' : 'chevron-right'}
+				size="xs"
+				class="opacity-0 group-focus-within/section:opacity-100 group-hover/section:opacity-100 pointer-coarse:opacity-100"
+			/>
+		</button>
+	</h2>
+{/snippet}
 
 <!-- The project open in the list: its pages, one step in. Every role reads Limits, Usage
      (its total and their own) and Runs (every run's metadata; output stays with its submitter and managers);
@@ -96,7 +135,7 @@
 
 <!-- The sidebar's own lists, under the places: the Projects, then the Platform pages. -->
 <div class={SECTION}>
-	<h2 class="flex-1 text-small font-medium text-muted-foreground">Projects</h2>
+	{@render heading('projects', 'Projects')}
 	{#if shell.admin}
 		<!-- Platform administrators only, as the server allows. It shows while the section is
 		     hovered or focused, as Linear's do, and always where nothing can hover. -->
@@ -106,7 +145,7 @@
 			icon="plus"
 			class={[
 				'text-muted-foreground group-focus-within/section:opacity-100 group-hover/section:opacity-100 hover:bg-sidebar-accent',
-				!sidebar.drawer && 'opacity-0 pointer-coarse:opacity-100',
+				'opacity-0 pointer-coarse:opacity-100',
 				route === '/projects/new' && 'bg-sidebar-accent opacity-100'
 			]}
 			href={resolve('/projects/new')}
@@ -116,46 +155,48 @@
 		/>
 	{/if}
 </div>
-<!-- One column no wider than the sidebar, so a long name truncates instead of widening every row. -->
-<ul class="grid grid-cols-1 gap-px">
-	{#each shown as p (p.id)}
-		{@const here = open === p.id}
-		<li>
-			<a class={[ITEM, here && 'font-medium']} href={resolve('/projects/[id]', { id: p.id })}>
-				<Icon name={here ? 'folder-open' : 'folder'} />
-				<span class="min-w-0 flex-1 truncate">{labelOf(p, shell.projects)}</span>
+{#if !folded.includes('projects')}
+	<!-- One column no wider than the sidebar, so a long name truncates instead of widening every row. -->
+	<ul class="grid grid-cols-1 gap-px">
+		{#each shown as p (p.id)}
+			{@const here = open === p.id}
+			<li>
+				<a class={[ITEM, here && 'font-medium']} href={resolve('/projects/[id]', { id: p.id })}>
+					<Icon name={here ? 'folder-open' : 'folder'} />
+					<span class="min-w-0 flex-1 truncate">{labelOf(p, shell.projects)}</span>
+				</a>
+				{#if here}{@render children(p.id, p.role)}{/if}
+			</li>
+		{:else}
+			<li class="px-2 py-1 text-body text-muted-foreground">No projects yet</li>
+		{/each}
+	</ul>
+	{#if shell.projects.length > shown.length}
+		<Button
+			variant="ghost"
+			size="xs"
+			class="mt-1 font-normal text-muted-foreground"
+			onclick={() => (showAll = true)}
+		>
+			Show {shell.projects.length - shown.length} more
+		</Button>
+	{/if}
+	{#if hidden}
+		<div class="mt-1 grid grid-cols-1 gap-px">
+			<a class={[ITEM, 'font-medium']} href={resolve('/projects/[id]', { id: hidden.id })}>
+				<Icon name="folder-open" />
+				<span class="min-w-0 flex-1 truncate">{labelOf(hidden, shell.projects)}</span>
 			</a>
-			{#if here}{@render children(p.id, p.role)}{/if}
-		</li>
-	{:else}
-		<li class="px-2 py-1 text-body text-muted-foreground">No projects yet</li>
-	{/each}
-</ul>
-{#if shell.projects.length > shown.length}
-	<Button
-		variant="ghost"
-		size="xs"
-		class="mt-1 font-normal text-muted-foreground"
-		onclick={() => (showAll = true)}
-	>
-		Show {shell.projects.length - shown.length} more
-	</Button>
-{/if}
-{#if hidden}
-	<div class="mt-1 grid grid-cols-1 gap-px">
-		<a class={[ITEM, 'font-medium']} href={resolve('/projects/[id]', { id: hidden.id })}>
-			<Icon name="folder-open" />
-			<span class="min-w-0 flex-1 truncate">{labelOf(hidden, shell.projects)}</span>
-		</a>
-		{@render children(hidden.id, hidden.role)}
-	</div>
+			{@render children(hidden.id, hidden.role)}
+		</div>
+	{/if}
 {/if}
 
 {#if shell.admin}
 	<div class={SECTION}>
-		<h2 class="flex-1 text-small font-medium text-muted-foreground">Platform</h2>
+		{@render heading('platform', 'Platform')}
 	</div>
-	<div class="grid gap-px">
+	<div class="grid gap-px" hidden={folded.includes('platform')}>
 		<a
 			class={ITEM}
 			href={resolve('/admin')}

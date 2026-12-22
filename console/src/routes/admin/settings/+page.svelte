@@ -130,7 +130,7 @@
 			<!-- A listener run without its controller (a test, a preview) has none to show. -->
 			<EmptyState
 				title="No settings to show"
-				description="The controller reports them; this listener runs without one."
+				description="The Controller reports them, and this Nest runs without one."
 			/>
 		{/if}
 		{#each view.sections as section (section.section)}

@@ -118,7 +118,6 @@
 
 {#snippet memberMenu(m: Member)}
 	<DropdownMenu.Item icon="user-cog" onSelect={() => changeRole(m)}>Change role…</DropdownMenu.Item>
-	<DropdownMenu.Separator />
 	<DropdownMenu.Item icon="user-minus" variant="destructive" onSelect={() => remove(m)}
 		>Remove from project…</DropdownMenu.Item
 	>
@@ -134,7 +133,14 @@
 {/snippet}
 
 {#snippet search()}
-	<ViewBar searchLabel="Search members…" bind:search={query} />
+	<!-- While searching, how many match of how many there are, as every list's count. -->
+	<ViewBar
+		count={query.trim() && shownCount !== members.length
+			? `${shownCount} of ${members.length}`
+			: `${members.length} ${members.length === 1 ? 'member' : 'members'}`}
+		searchLabel="Search members…"
+		bind:search={query}
+	/>
 {/snippet}
 
 {#if !read.ok}
@@ -147,12 +153,12 @@
 		flush={members.some((m) => m.email !== undefined)}
 	>
 		{#snippet badges()}
-			<span class="text-muted-foreground tabular-nums">
-				<!-- While searching, how many match of how many there are. -->
-				{#if query.trim() && shownCount !== members.length}{shownCount} of {members.length}{:else}{members.length}{/if}<span
-					class="sr-only">&nbsp;members</span
+			<!-- Without a view bar (no emails to search), the count sits by the title. -->
+			{#if !members.some((m) => m.email !== undefined)}
+				<span class="text-muted-foreground tabular-nums"
+					>{members.length}<span class="sr-only">&nbsp;members</span></span
 				>
-			</span>
+			{/if}
 		{/snippet}
 		{#snippet actions()}
 			{#if manager}

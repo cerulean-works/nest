@@ -199,7 +199,7 @@
 			</Property>
 		</Properties>
 
-		<Section id="service-role-h" title="Service role">
+		<Section id="service-role-h" title="Role history">
 			{#snippet actions()}
 				{#if !self && !deleted}
 					{#if isAdmin}

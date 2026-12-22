@@ -261,7 +261,6 @@
 
 {#snippet inviteActions(i: ProjectInvitation)}
 	<DropdownMenu.Item icon="send" onSelect={() => resend(i)}>Resend</DropdownMenu.Item>
-	<DropdownMenu.Separator />
 	<DropdownMenu.Item
 		icon="x"
 		variant="destructive"
