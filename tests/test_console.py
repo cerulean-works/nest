@@ -202,15 +202,17 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertNotIn("unsafe-inline", CONSOLE_CSP)
         self.assertNotIn("unsafe-eval", CONSOLE_CSP)
         # The fixed style attributes in the app's templates, each allowed by its hash:
-        # SvelteKit's visually hidden route announcer. The app's other styles use the CSSOM.
+        # SvelteKit's visually hidden route announcer and the picker's item wrapper (bits-ui's
+        # `display: contents`). The app's other styles use the CSSOM.
         script = "".join(
             f.read_text()
             for f in ASSETS.joinpath("app", "_app", "immutable").iterdir()
             if f.name.endswith(".js")
         )
         styles = sorted(set(re.findall(r'style="([^"]*)"', script)))
-        self.assertEqual(len(styles), 1, styles)
-        self.assertTrue(styles[0].startswith("position: absolute;"), styles)
+        self.assertEqual(len(styles), 2, styles)
+        self.assertEqual(styles[0], "display: contents;", styles)
+        self.assertTrue(styles[1].startswith("position: absolute;"), styles)
         for style in styles:
             attr = base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()
             self.assertIn(f"'sha256-{attr}'", CONSOLE_CSP)
@@ -405,14 +407,19 @@ class ConsoleHTTPTests(_ConsoleBase):
         )
         # In localStorage, two things per User: the ID of the Project last opened, which Connect
         # offers first, and the command menu's Recent (addresses and names, never a token); and
-        # whether the sidebar shows, and its width. A Recent kept before sign-in is moved under
+        # whether the sidebar shows, and its width, and which of its sections are folded. A Recent kept before sign-in is moved under
         # the User and removed, so none stays outside one.
         self.assertEqual(
             set(re.findall(r"localStorage\.(\w+)\(", bundle)), {"getItem", "setItem", "removeItem"}
         )
         self.assertEqual(
             set(re.findall(r"['\"`](nest\.[a-z.]+)['\"`]", bundle)),
-            {"nest.console.project.", "nest.console.recent", "nest.console.sidebar"},
+            {
+                "nest.console.project.",
+                "nest.console.recent",
+                "nest.console.sidebar",
+                "nest.console.folded",
+            },
         )
         # Its tabs' session refreshes take turns through one lock: two tabs refreshing at once
         # would replay the rotated secret and end the session.
@@ -2435,9 +2442,9 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         labels = self.page.get_by_role("option").all_inner_texts()
         self.page.keyboard.press("Escape")
         self.assertIn(f"Shared lab ({str(ready.id)[:8]}) · ready to run", labels)
-        self.assertIn(f"Shared lab ({str(twin.id)[:8]}) · can’t run yet", labels)
+        self.assertIn(f"Shared lab ({str(twin.id)[:8]}) · not ready to run", labels)
         # Names are text, never markup.
-        self.assertIn("<img src=x onerror=alert(1)>'; rm -rf ~ · can’t run yet", labels)
+        self.assertIn("<img src=x onerror=alert(1)>'; rm -rf ~ · not ready to run", labels)
         self.assertEqual(self.page.locator("#main img").count(), 0)
         self.assertEqual(
             self.copy("Choose the project"),
@@ -2918,7 +2925,8 @@ class ConsoleProjectCreationTests(_AdminBrowserBase):
 
     def fill(self, name: str, owner: str, reason: str):
         self.page.get_by_label("Project name").fill(name)
-        self.page.get_by_role("combobox", name="Owner").fill(owner)
+        self.page.get_by_role("button", name="Owner").click()
+        self.page.get_by_placeholder("Search by name or email…").fill(owner)
         self.page.get_by_role("option", name=re.compile(owner)).click()
         self.page.get_by_label("Reason", exact=True).fill(reason)
 
@@ -2941,8 +2949,7 @@ class ConsoleProjectCreationTests(_AdminBrowserBase):
         self.assertEqual(plus.get_attribute("aria-current"), "page")
         crumbs = self.page.get_by_role("navigation", name="Breadcrumbs")
         self.assertEqual(crumbs.get_by_role("link").all_inner_texts(), ["Projects"])
-        # Creating grants no compute: its members run work only once its setup is done.
-        self.assertIn("once you finish its setup", self.page.locator("main").inner_text())
+        # Creating grants no compute: the Owner's hint says who joins, the toast what comes next.
         # Cancel returns to Projects; nothing is created.
         self.page.get_by_role("link", name="Cancel").click()
         self.page.get_by_role("heading", name="Projects", level=1).wait_for()

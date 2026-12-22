@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, hint, Icon } from '@cerulean-works/ui';
+	import { Button, getSidebar, hint, Icon } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import type { Shell } from '#lib/api.ts';
@@ -11,6 +11,7 @@
 
 	let { shell }: Props = $props();
 
+	const sidebar = getSidebar();
 	const route = $derived(page.route.id);
 	/** The Project in view: it opens in place in the list, its pages one step in (Flock's D169). */
 	const open = $derived(route?.startsWith('/projects/[id]') ? page.params.id : null);
@@ -35,7 +36,7 @@
 
 	// A section folds under its caret, as Linear's do, so a short window reaches the last rows.
 	// Remembered in this browser; folding hides the rows, never removes them.
-	const FOLDED = 'nest-sidebar-folded';
+	const FOLDED = 'nest.console.folded';
 	const read = (): string[] => {
 		try {
 			const saved = JSON.parse(localStorage.getItem(FOLDED) ?? '[]');
@@ -145,7 +146,8 @@
 			icon="plus"
 			class={[
 				'text-muted-foreground group-focus-within/section:opacity-100 group-hover/section:opacity-100 hover:bg-sidebar-accent',
-				'opacity-0 pointer-coarse:opacity-100',
+				// Nothing hovers in the drawer: it is always shown there.
+				!sidebar.drawer && 'opacity-0 pointer-coarse:opacity-100',
 				route === '/projects/new' && 'bg-sidebar-accent opacity-100'
 			]}
 			href={resolve('/projects/new')}

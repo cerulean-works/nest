@@ -1329,9 +1329,9 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
     def refresh_run(self):
         """Reads the run again by hand: the run page's ⌘K row."""
         self.page.keyboard.press("ControlOrMeta+k")
-        self.page.keyboard.type("Refresh run")
-        self.page.get_by_role("option", name=re.compile("^Refresh run")).wait_for()
-        self.page.keyboard.press("Enter")
+        self.page.get_by_role("combobox").fill("Refresh run")
+        self.page.get_by_role("option", name=re.compile("^Refresh run")).click()
+        self.page.get_by_role("dialog").wait_for(state="detached")
 
     def detail(self, execution_id, page=None):
         return self.go(

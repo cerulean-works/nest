@@ -148,7 +148,8 @@ _STYLE_ATTRIBUTES = sorted(
     }
 )
 """The fixed `style` attributes in the app's templates: SvelteKit's visually hidden route
-announcer. Styles the app sets while it runs go through the CSSOM, which the CSP allows."""
+announcer and bits-ui's `display: contents` item wrapper. Styles the app sets while it runs go
+through the CSSOM, which the CSP allows."""
 
 CONSOLE_CSP = (
     "default-src 'none'; script-src 'self' "
