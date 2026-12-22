@@ -158,9 +158,19 @@ export const needsPlatform = (capabilities: readonly string[]) =>
 	capabilities.some((c) => c.startsWith('run.'));
 
 export const MISSING: Record<CIMissing, string> = {
-	workload_exchange: 'GitHub Actions sign-in (NEST_WORKLOAD_OIDC_AUDIENCE)',
-	service_execution: 'service executions (NEST_SERVICE_EXECUTION)'
+	workload_exchange: 'GitHub Actions sign-in',
+	service_execution: 'service executions'
 };
+
+/** The operator's setting behind each, for a hint: the page's words stay plain. */
+export const SETTING: Record<CIMissing, string> = {
+	workload_exchange: 'NEST_WORKLOAD_OIDC_AUDIENCE',
+	service_execution: 'NEST_SERVICE_EXECUTION'
+};
+
+/** "Set X and Y", the hint over what is off, for the operator. */
+export const settingsHint = (missing: readonly CIMissing[]) =>
+	`The operator sets ${missing.map((m) => SETTING[m]).join(' and ')}`;
 
 /** Why an approved request isn't working, for its page. */
 export const INACTIVE: Record<CIInactive, string> = {

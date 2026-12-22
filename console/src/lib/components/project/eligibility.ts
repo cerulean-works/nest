@@ -26,13 +26,21 @@ export const NEED: Record<string, string> = {
 	account: 'a Slurm account'
 };
 
-/** The status line of a Project: its state (a StateMark's) and words. */
+/**
+ * The status of a Project: its state (a StateMark's, marked only when it needs a look), a short
+ * text that fits a cell, and what it needs in a sentence (a cell's hint).
+ */
 export function status(e: Eligibility): {
-	state: 'finished' | 'preempting' | 'idle';
+	state: 'preempting' | 'idle';
 	text: string;
+	needs?: string;
 } {
 	if (!e.known) return { state: 'idle', text: 'Not reported' };
-	if (e.eligible) return { state: 'finished', text: 'Can run here' };
+	if (e.eligible) return { state: 'idle', text: 'Ready to run' };
 	const needs = e.reasons.map((r) => NEED[r] ?? 'a requirement');
-	return { state: 'preempting', text: needs.length ? `Needs ${list(needs)}` : 'Can’t run yet' };
+	return {
+		state: 'preempting',
+		text: 'Not ready to run',
+		needs: needs.length ? `Needs ${list(needs)}` : undefined
+	};
 }

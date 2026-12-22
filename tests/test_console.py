@@ -628,7 +628,7 @@ class ConsoleHTTPTests(_ConsoleBase):
 
 OPS: dict[str, Any] = {"operator": "console-tests", "reason": "Console admin tests"}
 
-HOME = re.compile("^Welcome")
+HOME = re.compile("^Home$")
 """Home's title: its greeting (the sidebar already says which page this is)."""
 WHO = Principal(uuid.uuid4(), "browser")
 """Any caller: the Provider authority decides per Project, not per User."""
@@ -962,13 +962,13 @@ class ShellBrowserTests(_BrowserBase):
         self.page.get_by_role("button", name=re.compile("^Account: ")).click()
         self.page.get_by_role("menuitem", name="Sign out").click()
         self.page.get_by_text("You have signed out.").wait_for()
-        self.assertEqual(self.page.get_by_text("Welcome", exact=False).count(), 0)
+        self.assertEqual(self.page.get_by_role("heading", name=HOME, level=1).count(), 0)
         self.assertEqual(self.page.get_by_role("button", name=re.compile("^Account: ")).count(), 0)
         # A refocus check answered by the same stale "still signed in" doesn't bring it back.
         self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
         self.page.wait_for_timeout(300)
         self.page.get_by_text("You have signed out.").wait_for()
-        self.assertEqual(self.page.get_by_text("Welcome", exact=False).count(), 0)
+        self.assertEqual(self.page.get_by_role("heading", name=HOME, level=1).count(), 0)
         for path in stale:
             self.page.unroute(path)
         self.assertEqual(self.browser_session(), 401)
@@ -989,11 +989,11 @@ class ShellBrowserTests(_BrowserBase):
         self.page.get_by_text("You have signed out.").wait_for()
         self.assertEqual(self.posted.count("/auth/session/logout"), 1)
         self.assertEqual(self.browser_session(), 401)
-        self.assertEqual(self.page.get_by_text("Welcome").count(), 0)
+        self.assertEqual(self.page.get_by_role("heading", name=HOME, level=1).count(), 0)
         # The other tab drops to the sign-in view too, without a reload.
         other.get_by_role("heading", name="Sign in to Nest").wait_for()
         other.get_by_text("You have signed out.").wait_for()
-        self.assertEqual(other.get_by_text("Welcome").count(), 0)
+        self.assertEqual(other.get_by_role("heading", name=HOME, level=1).count(), 0)
         other.close()
         # The command menu's Sign out does the same.
         self.page.set_viewport_size({"width": 1280, "height": 800})
@@ -2428,7 +2428,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.picker.click()
         labels = self.page.get_by_role("option").all_inner_texts()
         self.page.keyboard.press("Escape")
-        self.assertIn(f"Shared lab ({str(ready.id)[:8]}) · can run here", labels)
+        self.assertIn(f"Shared lab ({str(ready.id)[:8]}) · ready to run", labels)
         self.assertIn(f"Shared lab ({str(twin.id)[:8]}) · can’t run yet", labels)
         # Names are text, never markup.
         self.assertIn("<img src=x onerror=alert(1)>'; rm -rf ~ · can’t run yet", labels)

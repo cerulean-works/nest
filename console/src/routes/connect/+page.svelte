@@ -68,7 +68,7 @@
 	const options = $derived(
 		list.map((p) => {
 			const pe = eligibility(info, p.id);
-			const suffix = pe.known ? (pe.eligible ? 'can run here' : 'can’t run yet') : p.role;
+			const suffix = pe.known ? (pe.eligible ? 'ready to run' : 'not ready to run') : p.role;
 			return { value: p.id, label: `${labelOf(p, list)} · ${suffix}` };
 		})
 	);

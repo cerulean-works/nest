@@ -1,5 +1,6 @@
 <script lang="ts">
 	import {
+		hint,
 		Button,
 		EmptyState,
 		getPalette,
@@ -69,7 +70,10 @@
 
 {#snippet statusCell(p: Project)}
 	{@const s = status(eligibility(data.connect, p.id))}
-	<StateMark state={s.state} label={s.text} />
+	<!-- What it still needs is a sentence: it is the hint, so the cell stays short. -->
+	<span {@attach s.needs ? hint(s.needs) : undefined}>
+		<StateMark state={s.state} label={s.text} />
+	</span>
 {/snippet}
 
 {#snippet filters()}

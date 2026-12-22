@@ -128,7 +128,10 @@
 
 {#snippet statusCell(m: Membership)}
 	{@const s = statusOf(m.project)}
-	<StateMark state={s.state} label={s.text} />
+	<!-- What it still needs is a sentence: it is the hint, so the cell stays short. -->
+	<span {@attach s.needs ? hint(s.needs) : undefined}>
+		<StateMark state={s.state} label={s.text} />
+	</span>
 {/snippet}
 
 {#if user}

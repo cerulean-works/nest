@@ -7,11 +7,19 @@
 		StateMark,
 		ViewBar,
 		ConfirmDialog,
+		hint,
 		Notice
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { ApiError, q } from '#lib/api.ts';
-	import { CAPABILITIES, EVENTS, MISSING, statusOf, type CIRequest } from '#lib/ci.ts';
+	import {
+		CAPABILITIES,
+		EVENTS,
+		MISSING,
+		settingsHint,
+		statusOf,
+		type CIRequest
+	} from '#lib/ci.ts';
 	import { adminChange } from '#lib/components/admin/admin.ts';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
@@ -128,35 +136,39 @@
 
 {#if list}
 	<Page title="CI access" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
+		<!-- Off and empty, the views and the count say nothing: the notice is the page. -->
 		{#snippet toolbar()}
-			<ViewBar
-				views={[
-					{ id: 'pending', label: 'Pending', href: resolve('/admin/ci-access') },
-					{ id: 'all', label: 'All', href: `${resolve('/admin/ci-access')}?status=all` }
-				]}
-				view={data.status}
-				count={`${list.requests.length} ${list.requests.length === 1 ? 'request' : 'requests'}`}
-			/>
+			{#if list && (list.enabled || list.requests.length || data.status !== 'pending')}
+				<ViewBar
+					views={[
+						{ id: 'pending', label: 'Pending', href: resolve('/admin/ci-access') },
+						{ id: 'all', label: 'All', href: `${resolve('/admin/ci-access')}?status=all` }
+					]}
+					view={data.status}
+					count={`${list.requests.length} ${list.requests.length === 1 ? 'request' : 'requests'}`}
+				/>
+			{/if}
 		{/snippet}
 
 		{#if !list.enabled}
 			<Notice tone="warn" class="mb-4 max-w-2xl">
-				CI access isn’t enabled on this Nest: {list.missing.map((m) => MISSING[m]).join(' and ')}
-				{list.missing.length > 1 ? 'are' : 'is'} off, so nothing can be approved. Rejecting and revoking
-				still work.
+				<span {@attach hint(settingsHint(list.missing))}>
+					{list.missing.map((m) => MISSING[m]).join(' and ')}
+					{list.missing.length > 1 ? 'are' : 'is'} off</span
+				>, so nothing can be approved. Rejecting and revoking still work.
 			</Notice>
 		{/if}
 
-		<Table label="CI access requests" {columns} rows={list.requests} key={(r) => r.id}>
-			{#snippet empty()}
-				<EmptyState
-					title={data.status === 'pending'
-						? 'No requests are waiting'
-						: 'No CI access requests yet'}
-					compact
-				/>
-			{/snippet}
-		</Table>
+		{#if list.enabled || list.requests.length || data.status !== 'pending'}
+			<Table label="CI access requests" {columns} rows={list.requests} key={(r) => r.id}>
+				{#snippet empty()}
+					<EmptyState
+						title={data.status === 'pending' ? 'No requests waiting' : 'No CI access requests'}
+						compact
+					/>
+				{/snippet}
+			</Table>
+		{/if}
 	</Page>
 
 	{#if acting}

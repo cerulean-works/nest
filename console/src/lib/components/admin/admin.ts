@@ -51,7 +51,7 @@ export const nameOf = (p: Pick<Person, 'display_name' | 'email'> | null | undefi
 export const REQUIREMENTS: Record<Requirement, { label: string; need: string; gloss: string }> = {
 	provider: {
 		label: 'Provider approval',
-		need: 'Provider approval',
+		need: 'provider approval',
 		gloss: 'The operator’s sign-off that this project may use this Controller’s HPC provider.'
 	},
 	platform: {
@@ -89,17 +89,20 @@ export function readinessOf(access: ProjectAccess): Readiness {
 	return { evaluated: true, missing };
 }
 
-/** A Project's state in a list, in words. */
+/**
+ * A Project's state in a list: a StateMark's state (marked only when it needs a look), a short
+ * text that fits a cell, and what it needs in a sentence (the cell's hint).
+ */
 export function statusOf(project: AdminProject): {
-	/** A StateMark's state. */
-	state: 'finished' | 'preempting' | 'idle';
+	state: 'preempting' | 'idle';
 	text: string;
+	needs?: string;
 } {
 	const r = project.readiness;
-	if (!r || !r.evaluated) return { state: 'idle', text: 'Unknown' };
-	if (!r.missing.length) return { state: 'finished', text: 'Ready to run' };
+	if (!r || !r.evaluated) return { state: 'idle', text: 'Not reported' };
+	if (!r.missing.length) return { state: 'idle', text: 'Ready to run' };
 	const needs = ORDER.filter((k) => r.missing.includes(k)).map((k) => REQUIREMENTS[k].need);
-	return { state: 'preempting', text: `Needs ${list(needs)}` };
+	return { state: 'preempting', text: 'Not ready to run', needs: `Needs ${list(needs)}` };
 }
 
 /** "a, b and c". */

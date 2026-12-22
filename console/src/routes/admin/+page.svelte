@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, EmptyState, FormError, StateMark, ViewBar } from '@cerulean-works/ui';
+	import { hint, Button, EmptyState, FormError, StateMark, ViewBar } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { get, q } from '#lib/api.ts';
 	import { revoked, statusOf, nameOf } from '#lib/components/admin/admin.ts';
@@ -114,7 +114,10 @@
 
 {#snippet statusCell(p: AdminProject)}
 	{@const s = statusOf(p)}
-	<StateMark state={s.state} label={s.text} />
+	<!-- What it still needs is a sentence: it is the hint, so the cell stays short. -->
+	<span {@attach s.needs ? hint(s.needs) : undefined}>
+		<StateMark state={s.state} label={s.text} />
+	</span>
 {/snippet}
 
 <Page title="All projects" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>

@@ -13,6 +13,7 @@
 		Select,
 		StateMark,
 		ConfirmDialog,
+		hint,
 		Notice
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
@@ -21,7 +22,7 @@
 		CAPABILITIES,
 		EVENTS,
 		ghCommand,
-		MISSING,
+		settingsHint,
 		needsPlatform,
 		NUMERIC_ID,
 		REF,
@@ -311,9 +312,8 @@
 
 		{#if !view.enabled}
 			<Notice tone="warn" class="mb-4">
-				CI access isn’t enabled on this Nest: {view.missing.map((m) => MISSING[m]).join(' and ')}
-				{view.missing.length > 1 ? 'are' : 'is'} off. Requests can’t be made or approved until the operator
-				turns {view.missing.length > 1 ? 'them' : 'it'} on.
+				<span {@attach hint(settingsHint(view.missing))}>CI access is off on this Nest</span>.
+				Requests can’t be made or approved until the operator turns it on.
 			</Notice>
 		{/if}
 

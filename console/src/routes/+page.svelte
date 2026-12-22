@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, Icon, Section, StateMark } from '@cerulean-works/ui';
+	import { hint, Button, Icon, Section, StateMark } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import type { Project, Shell } from '#lib/api.ts';
 	import Page from '#lib/components/Page.svelte';
@@ -15,8 +15,6 @@
 	const shell = $derived(data.shell as Shell);
 	const projects = $derived(shell.projects);
 	const pending = $derived(shell.invitations ?? 0);
-	const who = $derived(shell.session);
-	const greeting = $derived(who.display_name ? `Welcome, ${who.display_name}` : 'Welcome to Nest');
 
 	interface Step {
 		head: string;
@@ -74,14 +72,16 @@
 
 {#snippet statusCell(p: Project)}
 	{@const s = status(eligibility(data.connect, p.id))}
-	<StateMark state={s.state} label={s.text} />
+	<!-- What it still needs is a sentence: it is the hint, so the cell stays short. -->
+	<span {@attach s.needs ? hint(s.needs) : undefined}>
+		<StateMark state={s.state} label={s.text} />
+	</span>
 {/snippet}
 
 {#if data.signedOut}
 	<SignedOutGate />
 {:else}
-	<!-- The greeting is the page's name: the sidebar already says this is Home. -->
-	<Page title={greeting} width="narrow">
+	<Page title="Home" width="narrow">
 		<Section title="Next steps" id="next-h">
 			<ul class="grid">
 				{#each steps as step (step.head)}

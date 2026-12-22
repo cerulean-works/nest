@@ -570,7 +570,7 @@ class CIAccessBrowserTests(_BrowserBase, _CIBase):
         dialog.get_by_label("Reason", exact=True).fill("wrong repository")
         dialog.get_by_role("button", name="Reject", exact=True).click()
         self.note("Request rejected.")
-        self.page.get_by_text("No requests are waiting").wait_for()
+        self.page.get_by_text("No requests waiting").wait_for()
         self.assertEqual(
             self.conn.execute("SELECT status, decision_reason FROM ci_access_requests").fetchall(),
             [("rejected", "wrong repository")],

@@ -185,7 +185,7 @@
 
 		{#if e.known && !e.eligible}
 			<Notice tone="warn" class="mb-4">
-				Can’t run here yet: {status(e).text.replace(/^Needs/, 'needs')}.
+				Not ready to run{status(e).needs ? `: ${status(e).needs?.replace(/^Needs/, 'needs')}` : ''}.
 				{#if shell.admin}
 					<a
 						class="text-link underline-offset-4 hover:underline"
