@@ -287,10 +287,14 @@
 		const term = query.trim();
 		if (term.length < 2) return [];
 		const [people, projects] = await Promise.all([
-			get<{ users: DirectoryUser[] }>(`/api/admin/users?limit=5&q=${q(term)}`).catch(() => null),
-			get<{ projects: AdminProject[] }>(`/api/admin/projects?limit=5&q=${q(term)}`).catch(
+			get<{ users: DirectoryUser[] }>(`/api/admin/users?limit=5&q=${q(term)}`, fetch, signal).catch(
 				() => null
-			)
+			),
+			get<{ projects: AdminProject[] }>(
+				`/api/admin/projects?limit=5&q=${q(term)}`,
+				fetch,
+				signal
+			).catch(() => null)
 		]);
 		// What's typed has changed since: this answer is for nobody.
 		if (signal.aborted) return [];

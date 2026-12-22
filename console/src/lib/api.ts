@@ -69,10 +69,12 @@ const send = (
 	fetch: typeof globalThis.fetch,
 	method: 'GET' | 'POST',
 	path: string,
-	body: Record<string, unknown> = {}
+	body: Record<string, unknown> = {},
+	signal?: AbortSignal
 ) =>
 	fetch(path, {
 		method,
+		signal,
 		credentials: 'same-origin',
 		cache: 'no-store',
 		redirect: 'error',
@@ -177,16 +179,21 @@ export async function read<T>(fetch: typeof globalThis.fetch, path: string): Pro
  * A page's read or a change: `read`, but a 401 that refreshing can't fix throws `SignedOut`, so
  * callers never mistake an ended session for an answer. Pages catch it in `change` or let their
  * load fail; the layout then reads the shell again and shows the sign-in page.
+ *
+ * `signal` cancels the request itself, never a session refresh it waits on: an aborted refresh
+ * could lose the rotated refresh cookie and end the session.
  */
 export async function call<T>(
 	method: 'GET' | 'POST',
 	path: string,
 	body: Record<string, unknown> = {},
-	f: typeof globalThis.fetch = fetch
+	f: typeof globalThis.fetch = fetch,
+	signal?: AbortSignal
 ): Promise<T> {
 	await renewAhead(f);
-	let response = await send(f, method, path, body);
-	if (response.status === 401 && (await refresh(f))) response = await send(f, method, path, body);
+	let response = await send(f, method, path, body, signal);
+	if (response.status === 401 && (await refresh(f)))
+		response = await send(f, method, path, body, signal);
 	if (response.status === 401) throw new SignedOut();
 	const answer = await response.json().catch(() => ({}));
 	if (!response.ok)
@@ -194,8 +201,8 @@ export async function call<T>(
 	return answer as T;
 }
 
-export const get = <T>(path: string, f: typeof globalThis.fetch = fetch) =>
-	call<T>('GET', path, {}, f);
+export const get = <T>(path: string, f: typeof globalThis.fetch = fetch, signal?: AbortSignal) =>
+	call<T>('GET', path, {}, f, signal);
 export const post = <T>(path: string, body: Record<string, unknown> = {}) =>
 	call<T>('POST', path, body);
 
