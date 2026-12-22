@@ -10,6 +10,7 @@
 		Property,
 		Section,
 		StateMark,
+		Swap,
 		Tabs,
 		type StateTone,
 		Notice,
@@ -316,7 +317,10 @@
 {:else}
 	<Page title="Run {run.execution_id.slice(0, 12)}" {breadcrumbs}>
 		{#snippet badges()}
-			<StateMark state={toneOf(run.state)} label={stateLabel(run.state, run.cancel_requested)} />
+			<!-- A poll that finds a new state confirms it with a short crossfade, nothing else moves. -->
+			<Swap key={stateLabel(run.state, run.cancel_requested)} duration={160} delay={0} out={120}>
+				<StateMark state={toneOf(run.state)} label={stateLabel(run.state, run.cancel_requested)} />
+			</Swap>
 		{/snippet}
 		{#snippet actions()}
 			{#if detail.permissions.cancel}
