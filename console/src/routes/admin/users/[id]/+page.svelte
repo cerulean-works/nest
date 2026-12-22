@@ -3,6 +3,7 @@
 		Button,
 		CopyButton,
 		EmptyState,
+		hint,
 		Properties,
 		Property,
 		Section,
@@ -181,8 +182,11 @@
 				>
 			</Property>
 			<Property label="Last active">
-				<span data-testid="last-active"
-					>{user.last_active_at ? when(user.last_active_at) : 'Never'}</span
+				<span
+					data-testid="last-active"
+					{@attach hint(
+						'The latest sign-in or session refresh, so it can lag by one refresh interval'
+					)}>{user.last_active_at ? when(user.last_active_at) : 'Never'}</span
 				>
 			</Property>
 			<Property label="User ID" mono>
@@ -201,25 +205,19 @@
 					{/if}
 				{/if}
 			{/snippet}
-			<p class="mb-3 max-w-2xl text-body text-muted-foreground">
-				Platform administrators manage this whole Nest. This is separate from Project roles and
-				grants no compute access.
-			</p>
-			<p class="mb-3 text-body text-muted-foreground" data-testid="service-role-note">
-				{#if deleted}
-					Deleted users have no service role.
-				{:else if self}
-					This is you. You can’t change your own service role here; another platform administrator
-					can, or the operator with <code class="font-mono text-small">nest-db admin</code>.
-				{:else if !active && !isAdmin}
-					Disabled users can’t be made platform administrators.
-				{:else if isAdmin}
-					{nameOf(user)} is a platform administrator. Their projects and compute access are listed separately
-					below.
-				{:else}
-					{nameOf(user)} is a regular user.
-				{/if}
-			</p>
+			<!-- Only what the button can't say: why there is none. What the role means is in its dialog. -->
+			{#if deleted || self || (!active && !isAdmin)}
+				<p class="mb-3 text-body text-muted-foreground" data-testid="service-role-note">
+					{#if deleted}
+						Deleted users have no service role.
+					{:else if self}
+						This is you. You can’t change your own service role here; another platform administrator
+						can, or the operator with <code class="font-mono text-small">nest-db admin</code>.
+					{:else}
+						Disabled users can’t be made platform administrators.
+					{/if}
+				</p>
+			{/if}
 			{#if data.roleEvents}
 				<Table
 					label="Service role history"
@@ -248,10 +246,6 @@
 				>
 				<!-- eslint-enable svelte/no-navigation-without-resolve -->
 			{/snippet}
-			<p class="mb-3 max-w-2xl text-body text-muted-foreground">
-				Last active is the latest sign-in or session refresh, not each request, so it can lag by up
-				to a session’s refresh interval.
-			</p>
 			<Table
 				label="Sign-in identities"
 				columns={identityColumns}

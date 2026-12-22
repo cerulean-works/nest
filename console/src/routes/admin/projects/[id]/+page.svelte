@@ -106,6 +106,9 @@
 		{ id: 'actions', label: '', align: 'end', minWidth: 80, cell: approvalActionsCell }
 	];
 	const BUTTON_ROW = 'flex items-center gap-3 border-b border-divider py-2 last:border-b-0';
+	/** A row's own action: quiet until the row is hovered or focused; the dialog carries the red. */
+	const ROW_ACTION =
+		'opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100';
 </script>
 
 {#snippet memberCell(m: AdminMember)}
@@ -205,8 +208,8 @@
 				<!-- The section's state in words, not a caption: it changes with the checklist. -->
 				<p class="mb-3 text-muted-foreground">
 					{ready
-						? 'Everything is in place. Members with the Member role or above can run work.'
-						: 'Its members can run work once all three are in place. Each is granted on its own.'}
+						? 'Everything is in place.'
+						: 'Its members can run work once all three are in place.'}
 				</p>
 				<ul class="rounded-md border border-divider px-3">
 					{#each ORDER as k (k)}
@@ -222,7 +225,9 @@
 									{REQUIREMENTS[k].label}
 									<span class="sr-only">{ok ? '(in place)' : '(missing)'}</span>
 								</p>
-								<p class="text-small text-muted-foreground">{REQUIREMENTS[k].gloss}</p>
+								{#if !ok}
+									<p class="text-small text-muted-foreground">{REQUIREMENTS[k].gloss}</p>
+								{/if}
 							</div>
 							{#if !ok}
 								<Button size="sm" variant="primary" onclick={ACTION[k].open}
@@ -241,10 +246,6 @@
 			</Section>
 
 			<Section id="members-h" title="Members" count={members.length}>
-				<p class="mb-3 max-w-2xl text-body text-muted-foreground">
-					The Owner and Admins invite and manage members from the project’s own page. Being a
-					platform administrator doesn’t make you one.
-				</p>
 				{#if access.members}
 					<Table
 						columns={MEMBER_COLUMNS}
@@ -266,7 +267,7 @@
 					<Button size="sm" onclick={() => (granting = true)}>Grant</Button>
 				{/snippet}
 				{#each access.platforms as p (p.id)}
-					<div class={BUTTON_ROW}>
+					<div class="group/row {BUTTON_ROW}">
 						<span class="min-w-0 flex-1"
 							><span class="font-medium">{p.display_name}</span>
 							<span class="text-muted-foreground">({p.slug})</span>
@@ -276,7 +277,7 @@
 						<Button
 							size="sm"
 							variant="ghost"
-							class="text-destructive"
+							class={ROW_ACTION}
 							aria-label="Revoke {p.display_name}"
 							onclick={() => {
 								revokingPlatform = p;
@@ -294,7 +295,7 @@
 					<Button size="sm" onclick={() => (linking = true)}>Link</Button>
 				{/snippet}
 				{#each access.accounts as l (`${l.platform_id}:${l.account.account_name}`)}
-					<div class={BUTTON_ROW}>
+					<div class="group/row {BUTTON_ROW}">
 						<span class="min-w-0 flex-1">
 							<span class="font-mono font-medium">{l.account.account_name}</span>
 							<span class="text-muted-foreground">on {platformName(l.platform_id)}</span>
@@ -305,7 +306,7 @@
 						<Button
 							size="sm"
 							variant="ghost"
-							class="text-destructive"
+							class={ROW_ACTION}
 							aria-label="Unlink {l.account.account_name}"
 							onclick={() => {
 								unlinking = l;

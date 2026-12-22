@@ -214,7 +214,7 @@
 			variant="ghost"
 			size="icon-xs"
 			icon="ellipsis"
-			class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100"
+			class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100"
 			aria-label="Actions for the invitation to {i.email}"
 		/>
 		<DropdownMenu.Content align="end" class="min-w-44">
@@ -253,7 +253,7 @@
 			variant="ghost"
 			size="icon-xs"
 			icon="ellipsis"
-			class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100"
+			class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100"
 			aria-label="Actions for the {title(l.role)} invite link, {l.use_count} of {l.max_uses} used"
 		/>
 		<DropdownMenu.Content align="end" class="min-w-44">

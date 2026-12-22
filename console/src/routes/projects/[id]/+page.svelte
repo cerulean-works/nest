@@ -95,7 +95,7 @@
 				variant="ghost"
 				size="icon-xs"
 				icon="ellipsis"
-				class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100"
+				class="opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100"
 				aria-label="Actions for {nameOf(m)}"
 			/>
 			<DropdownMenu.Content align="end" class="min-w-44">
