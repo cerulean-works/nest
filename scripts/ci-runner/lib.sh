@@ -47,7 +47,7 @@ load_config() {
     [[ ${RUNNER_VERSION:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "set RUNNER_VERSION in $CONF"
     [[ ${REGISTRY_MIRROR-} =~ ^(https://[A-Za-z0-9.-]+(:[0-9]+)?/?)?$ ]] \
         || die "REGISTRY_MIRROR must be empty or an https:// URL"
-    ACCEPT_SECONDS=${ACCEPT_SECONDS:-20}
+    ACCEPT_SECONDS=${ACCEPT_SECONDS:-60}
     [[ $ACCEPT_SECONDS =~ ^[1-9][0-9]{0,2}$ ]] || die "ACCEPT_SECONDS must be 1-999"
 }
 
@@ -192,25 +192,47 @@ kill_outside_docker() {
     return 1
 }
 
+# container_gone N (root): Docker's positive answer that runner N's container, by
+# the ID docker run recorded, is gone or no longer runs: Docker lists no container
+# with that ID, or lists it exited or dead. No recorded ID, a failed or hung call, or
+# any other answer is no answer, and returns 1.
+container_gone() {
+    local id='' state
+    [ ! -f "$RUN_DIR/$1/cid" ] || id=$(cat "$RUN_DIR/$1/cid")
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || return 1
+    state=$(bounded "${COMMAND_SECONDS:-10}" docker container ls --all --no-trunc \
+        --filter "id=$id" --format '{{.ID}} {{.State}}' 2>/dev/null) || return 1
+    [ -z "$state" ] || [ "$state" = "$id exited" ] || [ "$state" = "$id dead" ]
+}
+
 # destroy_container N (root): kills runner N's container. A Docker that doesn't
-# answer in time is asked once more. If Docker hangs or fails, root kills it outside
-# Docker (kill_outside_docker) and retires the runner; if that fails too, or finds
-# nothing to kill it with, it raises an alert. Returns 1 when it retired it.
+# answer in time is asked once more. When docker kill fails, its error is logged, and
+# a container Docker then reports gone or stopped (container_gone; with --rm, the
+# container may end while it is killed) counts as killed. Otherwise, or if Docker
+# hangs, root kills it outside Docker (kill_outside_docker) and retires the runner;
+# if that fails too, or finds nothing to kill it with, it raises an alert. Returns 1
+# when it retired it.
 destroy_container() {
-    local n=$1 status outside=0
+    local n=$1 status outside=0 error
     for _ in 1 2; do
         status=0
-        bounded "${COMMAND_SECONDS:-10}" docker kill --signal KILL "$(container_name "$n")" \
-            >/dev/null 2>&1 || status=$?
+        error=$(bounded "${COMMAND_SECONDS:-10}" docker kill --signal KILL "$(container_name "$n")" \
+            2>&1 >/dev/null) || status=$?
         [ "$status" = 124 ] || break
     done
     [ "$status" != 0 ] || return 0
+    error=${error//[$'\n\r\t']/ }
+    info "runner $n: docker kill failed with status $status: ${error:0:400}"
+    if [ "$status" != 124 ] && container_gone "$n"; then
+        info "runner $n: Docker reports its container gone or stopped"
+        return 0
+    fi
     kill_outside_docker "$n" || outside=$?
     if [ "$outside" = 0 ]; then
         retire_runner "$n" "Docker did not kill its container; root killed it outside Docker"
     else
         echo "nest-ci-runner: ALERT: runner $n: neither Docker, its cgroup nor its init" \
-            "process killed its container, which may still run" | tee /dev/stderr
+            "process killed its container, which may still run" >&2
         retire_runner "$n" "Docker did not kill its container"
     fi
     return 1
@@ -346,6 +368,9 @@ find_worker() {
     [[ $worker =~ ^[1-9][0-9]*(\ [1-9][0-9]*)*$ ]] || return 2
 }
 
+# How many of one lookup's calls to GitHub run at once (github_job).
+LOOKUP_CONCURRENCY=8
+
 # github_job RUNNER_ID RUNNER_NAME (root): root's own decision on the job the runner
 # runs, from GitHub's record alone, independent of anything in the container. It
 # finds the one in-progress job of REPOSITORY's in-progress runs that runs on this
@@ -359,18 +384,48 @@ find_worker() {
 #   - for a push, of a commit on that branch: the run's record names a push to a tag
 #     the same way as one to the branch, so the run's head must be the branch's tip
 #     at GitHub, or behind it (the compare API).
+# The runs' jobs are read concurrently, LOOKUP_CONCURRENCY at a time, so a lookup
+# takes a few round trips however many runs are in progress. Nothing is kept from
+# one lookup to the next: GitHub may list a run's new job after its other jobs.
 # Returns 0 for a trusted job, 1 for any other, 2 while GitHub lists no job on the
 # runner, 3 when the lookup failed or is ambiguous (more than one job on the runner).
 # Every call ends by api_deadline, if set (see github_api).
 github_job() {
-    local id=$1 name=$2 runs run jobs count found='' push=''
+    local dir status=0
+    dir=$(mktemp -d) || return 3
+    github_job_in "$dir" "$@" || status=$?
+    rm -rf -- "$dir"
+    return "$status"
+}
+
+# github_job_in DIR RUNNER_ID RUNNER_NAME: github_job, with the runs' jobs read into
+# DIR.
+github_job_in() {
+    local dir=$1 id=$2 name=$3 runs list run jobs count found='' push='' pids=() pid
     runs=$(github_api GET "/repos/$REPOSITORY/actions/runs?status=in_progress&per_page=100") \
         || return 3
     jq -e '.workflow_runs | type == "array"' <<<"$runs" >/dev/null 2>&1 || return 3
-    for run in $(jq -r '.workflow_runs[].id' <<<"$runs"); do
+    list=$(jq -r '.workflow_runs[].id' <<<"$runs") || return 3
+    for run in $list; do
         [[ $run =~ ^[0-9]+$ ]] || return 3
-        jobs=$(github_api GET "/repos/$REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100") \
-            || return 3
+    done
+    for run in $list; do
+        if [ "${#pids[@]}" -ge "$LOOKUP_CONCURRENCY" ]; then
+            wait "${pids[${#pids[@]} - LOOKUP_CONCURRENCY]}" || true
+        fi
+        # A file of the run's jobs, and an .ok beside it once GitHub answered in full.
+        (
+            github_api GET "/repos/$REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100" \
+                >"$dir/$run" && : >"$dir/$run.ok"
+        ) </dev/null &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do
+        wait "$pid" || true
+    done
+    for run in $list; do
+        [ -e "$dir/$run.ok" ] || return 3
+        jobs=$(cat "$dir/$run")
         count=$(jq --argjson id "$id" '[.jobs[] | select(.runner_id == $id)] | length' \
             <<<"$jobs" 2>/dev/null) || return 3
         [ "$count" = 0 ] && continue
@@ -443,7 +498,7 @@ run_runner() {
     local n=$1 name fifo token runner_id runner_name pid watcher finished status stopping=
     name=$(container_name "$n")
     fifo=$RUN_DIR/$n/verdict
-    [ -p "$fifo" ] && [ ! -L "$fifo" ] || die "runner $n: $fifo is not a FIFO"
+    if [ ! -p "$fifo" ] || [ -L "$fifo" ]; then die "runner $n: $fifo is not a FIFO"; fi
     token=$(sed -n 's/^NEST_CI_ACCEPT_TOKEN=//p' "$RUN_DIR/$n/env")
     [[ $token =~ ^[0-9a-f]{32}$ ]] || die "runner $n: no ACCEPT token"
     runner_id=$(cat "$RUN_DIR/$n/runner-id")
@@ -460,7 +515,7 @@ run_runner() {
     (
         trap 'exit 2' INT TERM
         local started='' trusted='' accepted='' released=0 asked=-9 since=$SECONDS
-        local worker='' container_pid='' message reason bound=${ACCEPT_SECONDS:-20}
+        local worker='' container_pid='' message reason bound=${ACCEPT_SECONDS:-60}
         local ended='' code=1
         while :; do
             if read -r -t 0.1 -u 3 message; then
@@ -496,7 +551,9 @@ run_runner() {
                 [ -z "$container_pid" ] || [ -e "$RUN_DIR/$n/init-pid" ] \
                     || printf '%s\n' "$container_pid" >"$RUN_DIR/$n/init-pid"
                 if [ "$status" = 1 ]; then
-                    [ -z "$container_pid" ] && [ $((SECONDS - since)) -ge 120 ] || continue
+                    if [ -n "$container_pid" ] || [ $((SECONDS - since)) -lt 120 ]; then
+                        continue
+                    fi
                     reason="cannot see the container's processes"
                     break
                 elif [ "$status" != 0 ]; then
@@ -561,7 +618,9 @@ run_runner() {
                         break
                     fi
                 fi
-                [ -n "$ended" ] && [ $((SECONDS - ended)) -ge "${JOB_END_SECONDS:-10}" ] || continue
+                if [ -z "$ended" ] || [ $((SECONDS - ended)) -lt "${JOB_END_SECONDS:-10}" ]; then
+                    continue
+                fi
                 reason="the job ended" code=0
                 break
             fi

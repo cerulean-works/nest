@@ -36,9 +36,10 @@ usage() {
 read_secret() {
     local file=${2:-} value
     if [ -n "$file" ]; then
-        [ -f "$file" ] && [ ! -L "$file" ] && [ "$(stat -c %u "$file")" = 0 ] \
-            && [[ $(stat -c %a "$file") =~ ^[46]00$ ]] \
-            || die "$file must be a root-owned file with mode 0600 or 0400"
+        if [ ! -f "$file" ] || [ -L "$file" ] || [ "$(stat -c %u "$file")" != 0 ] \
+            || ! [[ $(stat -c %a "$file") =~ ^[46]00$ ]]; then
+            die "$file must be a root-owned file with mode 0600 or 0400"
+        fi
         value=$(head -n 1 "$file" | tr -d '\r\n')
     else
         [ -t 0 ] || die "no terminal: give a root-only file instead"

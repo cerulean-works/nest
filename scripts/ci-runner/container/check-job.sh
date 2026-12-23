@@ -29,8 +29,9 @@ refuse() {
 }
 
 { read -r allowed && read -r allowed_id; } < "$here/repository" 2>/dev/null || allowed=
-[[ $allowed =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] && [[ ${allowed_id:-} =~ ^[1-9][0-9]*$ ]] \
-    || refuse "the runner has no repository setting"
+if ! [[ $allowed =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ && ${allowed_id:-} =~ ^[1-9][0-9]*$ ]]; then
+    refuse "the runner has no repository setting"
+fi
 [ "${GITHUB_REPOSITORY:-}" = "$allowed" ] || refuse "repository ${GITHUB_REPOSITORY:-unknown}"
 [ "${GITHUB_REPOSITORY_ID:-}" = "$allowed_id" ] || refuse "repository ID ${GITHUB_REPOSITORY_ID:-unknown}"
 payload=${GITHUB_EVENT_PATH:-}
@@ -43,8 +44,10 @@ field() {
         "$payload" 2>/dev/null || echo "<unreadable>"
 }
 
-[ "$(field '.repository.id')" = "$allowed_id" ] && [ "$(field '.repository.full_name')" = "$allowed" ] \
-    || refuse "an unreadable event payload, or one of another repository"
+if [ "$(field '.repository.id')" != "$allowed_id" ] \
+    || [ "$(field '.repository.full_name')" != "$allowed" ]; then
+    refuse "an unreadable event payload, or one of another repository"
+fi
 event=${GITHUB_EVENT_NAME:-}
 ref=${GITHUB_REF:-}
 case $event in

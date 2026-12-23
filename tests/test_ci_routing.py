@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import tempfile
@@ -500,6 +501,25 @@ def jobs_fixture(*jobs: dict) -> str:
     return json.dumps({"jobs": [base | job for job in (jobs or ({},))]})
 
 
+def many_runs(count: int, first: int = 100) -> str:
+    """`count` in-progress pull request runs of this repository, ids first.."""
+    one = json.loads(runs_fixture("pull_request", "feature", REPOSITORY_ID))["workflow_runs"][0]
+    runs = [one | {"id": first + i} for i in range(count)]
+    return json.dumps({"workflow_runs": runs})
+
+
+def run_jobs(run: int, *runners: int | None, total: int | None = None) -> str:
+    """Run `run`'s jobs, one in progress on each of `runners` (None: queued, on no
+    runner yet), as GitHub lists them with filter=latest."""
+    jobs = [
+        {"id": run * 100 + i, "run_id": run, "runner_id": runner,
+         "runner_name": RUNNER_NAME if runner == 4242 else f"other-{runner}",
+         "status": "queued" if runner is None else "in_progress"}
+        for i, runner in enumerate(runners)
+    ]  # fmt: skip
+    return json.dumps({"total_count": len(jobs) if total is None else total, "jobs": jobs})
+
+
 TRUSTED_RUNS = runs_fixture("push", "dev", REPOSITORY_ID)
 OTHER_RUNNER = jobs_fixture({"runner_id": 7})
 FORK_RUNS = runs_fixture("pull_request", "main", REPOSITORY_ID + 1)
@@ -509,8 +529,10 @@ FORK_RUNS = runs_fixture("pull_request", "main", REPOSITORY_ID + 1)
 # that session; root finds the worker once the container says the job started (or
 # cannot tell, STUB_FIND=2) until it says the worker ended; holding and resuming the
 # worker is logged; GitHub lists STUB_RUNS (after STUB_DELAY seconds) and their jobs
-# STUB_JOBS, or fails (STUB_API=fail), and compares a push's head with its branch's
-# tip as STUB_COMPARE says.
+# (after STUB_JOBS_DELAY seconds): run R's from $STUB_JOBS_DIR/R if there is such a
+# file, else STUB_JOBS; or fails (STUB_API=fail), and compares a push's head with its
+# branch's tip as STUB_COMPARE says. Docker lists the container as STUB_STATE says
+# (by default as running while its session runs, and not at all after).
 HOST_GATE_STUBS = r"""
 docker() {
     printf '%s\n' "docker $1" >> "$LOG"
@@ -530,15 +552,37 @@ docker() {
         setsid --wait bash "$WORK/container.sh" >/dev/null 2>&1
         ;;
     # A hung Docker (STUB_KILL=hang, STUB_LS=hang, STUB_INSPECT=hang) never answers;
-    # a failing one (STUB_KILL=fail) fails at once.
+    # a failing one (STUB_KILL=fail) fails at once, and one that lost a race with
+    # --rm (STUB_KILL=fail-gone) fails after the container ended.
     kill)
         [ "${STUB_KILL:-}" != hang ] || exec sleep 600
-        [ "${STUB_KILL:-}" != fail ] || return 1
-        pkill -KILL -s "$(cat "$WORK/session")"
+        if [ "${STUB_KILL:-}" = fail ]; then
+            echo "Error response from daemon: cannot kill container: stub failure" >&2
+            return 1
+        fi
+        pkill -KILL -s "$(cat "$WORK/session")" || true
+        if [ "${STUB_KILL:-}" = fail-gone ]; then
+            echo "Error response from daemon: No such container: nest-ci-runner-2" >&2
+            return 1
+        fi
         ;;
     # For the real find_worker (REAL_FIND=yes): Docker lists the container, and
-    # inspecting it fails or answers STUB_INSPECT.
+    # inspecting it fails or answers STUB_INSPECT. For container_gone, Docker lists
+    # it by ID with its state.
     container)
+        if [[ $* == *"{{.State}}"* ]]; then
+            case ${STUB_STATE:-} in
+            hang) exec sleep 600 ;;
+            fail) return 1 ;;
+            "")
+                if pgrep -s "$(cat "$WORK/session")" >/dev/null; then
+                    echo "$CID running"
+                fi
+                ;;
+            *) echo "$CID $STUB_STATE" ;;
+            esac
+            return 0
+        fi
         [ "${STUB_LS:-}" != hang ] || exec sleep 600
         echo 0123456789ab
         ;;
@@ -564,7 +608,17 @@ kill() {
 github_api() {
     [ "${STUB_API:-}" != fail ] || return 22
     case $2 in
-    */jobs*) printf '%s\n' "$STUB_JOBS" ;;
+    */jobs*)
+        printf '%s\n' "github_api $2" >> "${LOG:-/dev/null}"
+        sleep "${STUB_JOBS_DELAY:-0}"
+        run=${2#*/runs/}
+        run=${run%%/*}
+        if [ -f "${STUB_JOBS_DIR:-/nonexistent}/$run" ]; then
+            cat "$STUB_JOBS_DIR/$run"
+        else
+            printf '%s\n' "$STUB_JOBS"
+        fi
+        ;;
     */branches/*) printf '{"commit": {"sha": "%s"}}\n' "${STUB_TIP:-$(printf 'b%.0s' {1..40})}" ;;
     */compare/*)
         [ "${STUB_COMPARE:-identical}" != fail ] || return 22
@@ -635,9 +689,13 @@ class HostGateTest(unittest.TestCase):
         pgrep: str = "",
         hang: str = "",
         cgroup: bool = False,
+        state: str = "",
+        accept_seconds: int = 2,
+        jobs_dir: dict[int, str] | None = None,
+        jobs_delay: str = "",
     ) -> tuple[int, str, str, bool]:
-        """Returns run_runner's status, the stubs' log, its output, and whether the
-        registration file is gone."""
+        """Returns run_runner's status, the stubs' log, its output (stdout, then
+        stderr), and whether the registration file is gone."""
         with tempfile.TemporaryDirectory() as tmp_name:
             tmp = Path(tmp_name)
             run = gate_dir(tmp)
@@ -661,11 +719,14 @@ class HostGateTest(unittest.TestCase):
                 f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n{real_find}"
                 f"CONF_DIR={tmp}/conf image_path={tmp}/conf/image RUN_DIR={tmp}/run\n"
                 f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID} CPUS_PER_RUNNER=1 "
-                "MEMORY_GB_PER_RUNNER=1 PIDS_PER_RUNNER=100 REGISTRY_MIRROR= ACCEPT_SECONDS=2 "
-                "JOB_END_SECONDS=1 COMMAND_SECONDS=1\n"
+                "MEMORY_GB_PER_RUNNER=1 PIDS_PER_RUNNER=100 REGISTRY_MIRROR= "
+                f"ACCEPT_SECONDS={accept_seconds} JOB_END_SECONDS=1 COMMAND_SECONDS=1\n"
                 'status=0; run_runner 2 || status=$?; echo "status=$status"\n'
             )
             jobs = jobs or jobs_fixture()
+            (tmp / "jobs").mkdir()
+            for run_id, run_jobs in (jobs_dir or {}).items():
+                (tmp / "jobs" / str(run_id)).write_text(run_jobs)
             if cgroup:
                 scope = tmp / "cgroup" / "system.slice" / f"docker-{CID}.scope"
                 scope.mkdir(parents=True)
@@ -686,7 +747,14 @@ class HostGateTest(unittest.TestCase):
                     "STUB_COMPARE": compare,
                     "STUB_INSPECT": inspect,
                     "STUB_LS": "hang" if hang == "ls" else "",
-                    "STUB_KILL": {"kill": "hang", "kill-fail": "fail"}.get(hang, ""),
+                    "STUB_KILL": {
+                        "kill": "hang",
+                        "kill-fail": "fail",
+                        "kill-fail-gone": "fail-gone",
+                    }.get(hang, ""),
+                    "STUB_STATE": state,
+                    "STUB_JOBS_DIR": str(tmp / "jobs"),
+                    "STUB_JOBS_DELAY": jobs_delay,
                     # Never the host's: a fake hierarchy, which exists only if a test
                     # makes one.
                     "CGROUP_ROOT": str(tmp / "cgroup"),
@@ -710,7 +778,7 @@ class HostGateTest(unittest.TestCase):
             return (
                 int(found.group(1)),
                 (tmp / "log").read_text(),
-                result.stdout,
+                result.stdout + result.stderr,
                 not (run / "env").exists(),
             )
 
@@ -918,6 +986,35 @@ class HostGateTest(unittest.TestCase):
         self.assertTrue(self.last_unusable, out)
         self.assertEqual(log.count("kill -CONT"), 0, log)
 
+    def test_a_failed_docker_kill_of_a_container_that_is_gone_keeps_the_runner(self) -> None:
+        # docker kill fails because the container already ended (a race with --rm):
+        # Docker then lists no container with its ID. The job was still refused,
+        # Docker's error is logged, and the runner stays in service: no ALERT.
+        # (docker run may return, and run_runner end, before the watcher logs it; see
+        # DestroyContainerTest for what it logs.)
+        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, FORK_RUNS, hang="kill-fail-gone")
+        self.assertNotEqual(status, 0, out)
+        self.assertIn("GitHub records a job the pool does not run", out)
+        self.assertIn("docker kill", log)
+        self.assertNotIn("ALERT", out)
+        self.assertFalse(self.last_unusable, out)
+        self.assertEqual(log.count("kill -CONT"), 0, log)
+
+    def test_a_failed_docker_kill_without_a_positive_answer_retires_the_runner(self) -> None:
+        # docker kill fails and the container still runs, or Docker can't say: ALERT,
+        # and the runner is retired.
+        for state in ("", "running", "fail", "hang", "paused", "restarting", "removing"):
+            with self.subTest(state=state or "still running"):
+                status, log, out, _ = self.run_job(
+                    JOB_STARTS + HOLDS, FORK_RUNS, hang="kill-fail", state=state
+                )
+                self.assertNotEqual(status, 0, out)
+                self.assertIn("docker kill failed with status 1: Error response from daemon", out)
+                self.assertIn("ALERT: runner 2: neither Docker", out)
+                self.assertNotIn("gone or stopped", out)
+                self.assertTrue(self.last_unusable, out)
+                self.assertEqual(log.count("kill -CONT"), 0, log)
+
     def test_a_tag_named_like_a_branch_is_killed(self) -> None:
         # A push of a tag named dev: GitHub's run reads head_branch "dev", but its
         # head is not on the dev branch. Never released, whatever the hook does.
@@ -936,6 +1033,76 @@ class HostGateTest(unittest.TestCase):
         self.assertIn("docker kill", log)
         self.assertEqual(log.count("kill -CONT"), 0, out)
         self.assertIn("GitHub records no trusted event for the job within 2 s", out)
+
+    def test_many_runs_in_progress_and_slow_answers_still_release_in_time(self) -> None:
+        # Twelve runs in progress, each of whose job lists GitHub answers after 1 s:
+        # read one after another they would take 12 s, past the 6 s bound. Root reads
+        # them concurrently and releases the worker in time.
+        status, _, out, _ = self.run_job(
+            JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS,
+            runs=many_runs(12),
+            jobs=run_jobs(0, 7),
+            jobs_dir={107: run_jobs(107, 4242, 8)},
+            jobs_delay="1",
+            accept_seconds=6,
+        )
+        self.assertEqual(status, 0, out)
+        self.assertIn("releasing the worker", out)
+        self.assertEqual(self.last_marker, "step\n", out)
+
+    def test_many_runs_in_progress_still_kill_a_late_or_ambiguous_record(self) -> None:
+        for name, jobs_dir, delay, reason in (
+            ("late", {107: run_jobs(107, 4242)}, "4",
+             "GitHub records no trusted event for the job within 3 s"),
+            ("two runs list a job on the runner",
+             {103: run_jobs(103, 4242), 107: run_jobs(107, 4242)}, "0",
+             "could not be read, or is ambiguous"),
+        ):  # fmt: skip
+            with self.subTest(name):
+                status, log, out, _ = self.run_job(
+                    JOB_STARTS + HOLDS,
+                    runs=many_runs(12),
+                    jobs=run_jobs(0, 7),
+                    jobs_dir=jobs_dir,
+                    jobs_delay=delay,
+                    accept_seconds=3,
+                )
+                self.assertNotEqual(status, 0, out)
+                self.assertIn(reason, out)
+                self.assertIn("docker kill", log)
+                self.assertEqual(log.count("kill -CONT"), 0, out)
+
+    def test_a_lookup_reads_the_runs_jobs_concurrently(self) -> None:
+        # github_job alone: twelve runs, 1 s per job list, 6 s to the deadline.
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            (tmp / "107").write_text(run_jobs(107, 4242))
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+                f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n"
+                "start=$SECONDS; status=0\n"
+                f"api_deadline=$((SECONDS + 6)) github_job 4242 {RUNNER_NAME} || status=$?\n"
+                'echo "status=$status took=$((SECONDS - start))"\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + script],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "STUB_RUNS": many_runs(12),
+                    "STUB_JOBS": run_jobs(0, 7),
+                    "STUB_JOBS_DIR": str(tmp),
+                    "STUB_JOBS_DELAY": "1",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            found = re.search(r"status=(\d+) took=(\d+)", result.stdout)
+            assert found is not None, result.stdout + result.stderr
+            self.assertEqual(found.group(1), "0", result.stderr)
+            # Two rounds of eight concurrent calls, not twelve in a row.
+            self.assertLessEqual(int(found.group(2)), 4, result.stdout)
 
     def test_every_github_call_ends_by_the_deadline(self) -> None:
         # github_api with a curl that answers after 10 s: the call, retries included,
@@ -1061,6 +1228,140 @@ class HostGateTest(unittest.TestCase):
             out, err = process.communicate(timeout=30)
             self.assertIn("status=0", out, err)
             self.assertNotIn("docker kill", (tmp / "log").read_text())
+
+
+# destroy_container's view of Docker: `docker kill` succeeds or fails with an error
+# (KILL), and Docker lists the container by ID as STATE says: "-" not at all, "fail"
+# a failed call, "hang" never answers; anything else is printed as is.
+DESTROY_STUBS = r"""
+docker() {
+    case $1 in
+    kill)
+        echo "docker kill" >> "$LOG"
+        [ "$KILL" != hang ] || exec sleep 600
+        [ "$KILL" != ok ] || return 0
+        echo "Error response from daemon: $KILL" >&2
+        printf 'second line\n' >&2
+        return 1
+        ;;
+    container)
+        echo "docker container $*" >> "$LOG"
+        case $STATE in
+        -) ;;
+        fail) return 1 ;;
+        hang) exec sleep 600 ;;
+        *) printf '%s\n' "$STATE" ;;
+        esac
+        ;;
+    esac
+}
+github_api() { echo "github_api $1 $2" >> "$LOG"; }
+"""
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class DestroyContainerTest(unittest.TestCase):
+    """After a failed `docker kill`, root counts runner 2's container as killed only
+    on Docker's positive answer that the container, by its recorded ID, is gone or
+    stopped. Anything else raises the ALERT and retires the runner. The ALERT goes to
+    stderr, which under systemd is a socket to the journal."""
+
+    def destroy(self, kill: str, state: str, cid: bool = True) -> tuple[int, str, str, bool]:
+        """destroy_container's status, stdout, stderr, and whether runner 2 is retired."""
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            run = tmp / "run" / "2"
+            run.mkdir(parents=True)
+            if cid:
+                (run / "cid").write_text(CID + "\n")
+            (run / "runner-id").write_text("4242\n")
+            (tmp / "log").touch()
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\n{DESTROY_STUBS}\n"
+                f"RUN_DIR={tmp}/run CGROUP_ROOT={tmp}/cgroup COMMAND_SECONDS=1 "
+                f"REPOSITORY={REPOSITORY}\n"
+                'status=0; destroy_container 2 || status=$?; echo "status=$status"\n'
+            )
+            ours, theirs = socket.socketpair()
+            with ours:
+                with theirs:
+                    result = subprocess.run(
+                        ["bash", "-c", "set -euo pipefail\n" + script],
+                        env={
+                            "PATH": os.environ["PATH"],
+                            "LOG": str(tmp / "log"),
+                            "KILL": kill,
+                            "STATE": state,
+                        },
+                        stdout=subprocess.PIPE,
+                        stderr=theirs.fileno(),
+                        text=True,
+                        check=False,
+                        timeout=60,
+                    )
+                ours.settimeout(5)
+                stderr = b""
+                while chunk := ours.recv(65536):
+                    stderr += chunk
+            self.assertEqual(result.returncode, 0, stderr)
+            found = re.search(r"status=(\d+)", result.stdout)
+            assert found is not None, result.stdout
+            return (
+                int(found.group(1)),
+                result.stdout,
+                stderr.decode(),
+                (run / "unusable").exists(),
+            )
+
+    def test_a_killed_container_needs_no_answer(self) -> None:
+        status, out, err, retired = self.destroy("ok", "fail")
+        self.assertEqual((status, retired), (0, False), out + err)
+        self.assertNotIn("docker kill failed", out)
+
+    def test_a_container_docker_reports_gone_or_stopped_counts_as_killed(self) -> None:
+        for state in ("-", f"{CID} exited", f"{CID} dead"):
+            with self.subTest(state=state):
+                status, out, err, retired = self.destroy("No such container: x", state)
+                self.assertEqual((status, retired), (0, False), out + err)
+                # Docker's error, on one line.
+                self.assertIn(
+                    "runner 2: docker kill failed with status 1: Error response from daemon: "
+                    "No such container: x second line",
+                    out,
+                )
+                self.assertIn("Docker reports its container gone or stopped", out)
+                self.assertNotIn("ALERT", out + err)
+
+    def test_anything_but_a_positive_answer_raises_the_alert(self) -> None:
+        for name, kill, state, cid in (
+            ("still running", "cannot kill", f"{CID} running", True),
+            ("paused", "cannot kill", f"{CID} paused", True),
+            ("restarting", "cannot kill", f"{CID} restarting", True),
+            ("being removed", "cannot kill", f"{CID} removing", True),
+            ("created", "cannot kill", f"{CID} created", True),
+            ("another container", "cannot kill", f"{'d' * 64} exited", True),
+            ("two answers", "cannot kill", f"{CID} exited\n{CID} running", True),
+            ("garbage", "cannot kill", "nonsense", True),
+            ("Docker fails to list", "cannot kill", "fail", True),
+            ("Docker hangs listing", "cannot kill", "hang", True),
+            ("no recorded ID", "cannot kill", "-", False),
+            # A docker kill that never answers: Docker isn't asked again.
+            ("docker kill hangs", "hang", "-", True),
+        ):  # fmt: skip
+            with self.subTest(name):
+                start = time.monotonic()
+                status, out, err, retired = self.destroy(kill, state, cid)
+                self.assertLess(time.monotonic() - start, 10, out)
+                self.assertEqual((status, retired), (1, True), out + err)
+                self.assertIn("docker kill failed with status", out)
+                # The ALERT reaches stderr even when it is a socket, as under systemd.
+                self.assertIn(
+                    "nest-ci-runner: ALERT: runner 2: neither Docker, its cgroup nor its init "
+                    "process killed its container",
+                    err,
+                )
+                self.assertNotIn("gone or stopped", out)
+                self.assertIn("marked unusable", out)
 
 
 DOCKER_REQUIRED = os.environ.get("NEST_TEST_DOCKER_REQUIRED", "").strip() == "1"
@@ -1856,7 +2157,9 @@ class RunnerKitSecretsTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("shellcheck"), "needs shellcheck")
     def test_shellcheck(self) -> None:
         subprocess.run(
-            ["shellcheck", "-x", "--source-path=SCRIPTDIR", *map(str, self.scripts())], check=True
+            # --norc: the same checks wherever it runs, whatever .shellcheckrc is around.
+            ["shellcheck", "--norc", "-x", "--source-path=SCRIPTDIR", *map(str, self.scripts())],
+            check=True,
         )
 
 

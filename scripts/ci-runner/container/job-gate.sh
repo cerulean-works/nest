@@ -61,8 +61,9 @@ for _ in 1 2 3 4; do
     bash)
         # The runner starts the hook as `bash [options] SCRIPT`.
         mapfile -d '' -t args < "/proc/$worker/cmdline"
-        [ -z "$hook" ] && [ "${#args[@]}" -ge 2 ] && [ "${args[-1]}" = "$here/job-started.sh" ] \
-            || break
+        if [ -n "$hook" ] || [ "${#args[@]}" -lt 2 ] || [ "${args[-1]}" != "$here/job-started.sh" ]; then
+            break
+        fi
         hook=$worker
         ;;
     *) break ;;
