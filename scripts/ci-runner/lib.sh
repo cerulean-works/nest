@@ -139,19 +139,26 @@ runner_image() {
 # long. Every Docker and pgrep call on a job's path goes through this, with
 # COMMAND_SECONDS (10): a hung check is a failed check.
 bounded() (
-    local limit=$1 pid watchdog status=0 fired=0
+    local limit=$1 pid watchdog status=0 fired
     shift
+    # The watchdog writes to this pipe before it kills, so a timeout is known from that
+    # mark alone, never from how the watchdog ended (#478): stopping it while it is
+    # still exiting after its kill must not turn a timeout into the command's 137.
+    # The pipe belongs to this call alone and leaves nothing on disk.
+    exec {fired}<> <(:)
     # The shell's own job notices go nowhere; the command keeps its stderr.
     exec 3>&2 2>/dev/null
     set -m
-    "$@" 2>&3 3>&- &
+    "$@" 2>&3 3>&- {fired}>&- &
     pid=$!
-    { sleep "$limit"; kill -KILL -- "-$pid"; } >/dev/null 3>&- &
+    { sleep "$limit"; echo fired >&"$fired"; kill -KILL -- "-$pid"; } >/dev/null 3>&- &
     watchdog=$!
     wait "$pid" || status=$?
-    kill -KILL -- "-$watchdog"
-    wait "$watchdog" || fired=$?
-    [ "$fired" != 0 ] || exit 124
+    # The watchdog may have fired and exited already: under set -e that is no failure.
+    kill -KILL -- "-$watchdog" || :
+    wait "$watchdog" || :
+    # A command that ended on its own keeps its status, 137 included.
+    if [ "$status" = 137 ] && read -r -t 0 -u "$fired"; then exit 124; fi
     exit "$status"
 )
 
