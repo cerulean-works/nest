@@ -317,6 +317,7 @@ SETTINGS: tuple[FileKey, ...] = (
         ("controller_tls", "NEST_CONSOLE_CONTROLLER_TLS", "boolean"),
         ("hosted_profile", "NEST_CONSOLE_HOSTED_PROFILE"),
         ("install_ref", "NEST_CONSOLE_INSTALL_REF"),
+        ("languages", "NEST_CONSOLE_LANGUAGES", "list"),
     ),
     *_keys(
         "workload",

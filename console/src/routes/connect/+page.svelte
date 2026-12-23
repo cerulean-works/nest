@@ -8,7 +8,7 @@
 	import { eligibility } from '#lib/components/project/eligibility.ts';
 	import { lastProject, rememberProject } from '#lib/components/project/load.ts';
 	import SignedOutGate from '#lib/components/project/SignedOutGate.svelte';
-	import { INELIGIBLE } from '#lib/messages.ts';
+	import { ineligible } from '#lib/messages.ts';
 	import { labelOf, UUID } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
@@ -129,7 +129,7 @@
 							{name} can’t run on this Controller yet.
 							<ul class="mt-1 list-disc pl-5 text-muted-foreground">
 								{#each e.reasons as r (r)}<li>
-										{INELIGIBLE[r] ?? 'A requirement is missing.'}
+										{ineligible(r)}
 									</li>{/each}
 							</ul>
 						</Notice>

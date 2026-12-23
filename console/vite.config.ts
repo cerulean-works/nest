@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url';
+import { paraglideVitePlugin } from '@inlang/paraglide-js';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vitest/config';
 import { playwright } from '@vitest/browser-playwright';
@@ -10,10 +11,21 @@ import { svelte } from '@sveltejs/vite-plugin-svelte';
 // Node at run time. CI rebuilds it and fails if the committed files differ.
 const OUT = '../src/nest/auth/console_assets/app';
 
+// The messages in messages/{locale}.json, compiled to one function per message (#466). The page's
+// language is chosen by the listener (`console_locale` in console.py) and read from <html lang>
+// (#lib/i18n.ts), so the strategy is that one, then English. Keep in step with `pnpm run i18n`.
+const messages = () =>
+	paraglideVitePlugin({
+		project: './project.inlang',
+		outdir: './src/lib/paraglide',
+		strategy: ['custom-nest', 'baseLocale']
+	});
+
 export default defineConfig({
 	// Every asset as a file: the CSP admits images from 'self' only, never a data: URL.
 	build: { assetsInlineLimit: 0 },
 	plugins: [
+		messages(),
 		tailwindcss(),
 		sveltekit({
 			compilerOptions: {
@@ -42,6 +54,7 @@ export default defineConfig({
 			{
 				// Components in a real browser, without SvelteKit: its plugin has no test page to serve.
 				plugins: [
+					messages(),
 					tailwindcss(),
 					svelte({
 						compilerOptions: {

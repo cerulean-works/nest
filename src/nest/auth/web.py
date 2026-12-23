@@ -134,6 +134,7 @@ from ..authz.workload import (
 )
 from ..config import (
     ACCOUNT_API_PATH,
+    ACCOUNT_LOCALE_PATH,
     ADMIN_API_PATH,
     API_V1_PATH,
     AUTH_CLI_PREFIX,
@@ -210,9 +211,11 @@ from .console import (
     CONSOLE_INDEX_PATHS,
     CONSOLE_STYLESHEET,
     IMMUTABLE,
+    LOCALE_COOKIE,
     PAGE_CSP,
     connect_payload,
     console_asset,
+    console_locale,
     console_page,
     console_route,
 )
@@ -987,6 +990,8 @@ class _Handler(BaseHTTPRequestHandler):
                 # The signed-in User's own name and address, for the account menu.
                 "display_name": user.display_name if user else None,
                 "email": user.email if user else None,
+                # The language they chose in the Console, which it applies when offered.
+                "locale": self.app.sign_in.identities.get_locale(grant.session.user_id),
                 # Whether the Console offers its administration pages: the API checks again.
                 "platform_admin": self._platform_admin(Principal.from_session(grant.session)),
                 "access_expires_at": grant.access_expires_at.isoformat(),
@@ -1057,7 +1062,16 @@ class _Handler(BaseHTTPRequestHandler):
         # The privileged UI is shown only where the G03 management API is served.
         available = getattr(self.app, "admin", None) is not None
         if path in CONSOLE_INDEX_PATHS:
-            self._send(HTTPStatus.OK, console_page(privileged_api=available), CONSOLE_HEADERS)
+            offered = self.app.connect.languages
+            locale = console_locale(
+                offered,
+                cookie=self._read_cookie(LOCALE_COOKIE),
+                accept_language=self.headers.get("Accept-Language"),
+            )
+            page = console_page(privileged_api=available, locale=locale, locales=offered)
+            # The page differs by the language cookie and header: never one cached for another.
+            headers = {**CONSOLE_HEADERS, "Vary": "Cookie, Accept-Language"}
+            self._send(HTTPStatus.OK, page, headers)
             return
         if path in ("/console/legacy", "/console/legacy/"):
             # The previous Console's address while stage 2 ported its pages: now the Console.
@@ -1891,6 +1905,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path == ADMIN_API_PATH or path.startswith(ADMIN_API_PATH + "/"):
             admin_api(self, method, path, who, body)
             return
+        if path.rstrip("/") == ACCOUNT_LOCALE_PATH:
+            self._account_locale(method, who, body)
+            return
         if path == ACCOUNT_API_PATH or path.startswith(ACCOUNT_API_PATH + "/"):
             account_api(self, method, path, who, body)
             return
@@ -2231,6 +2248,30 @@ class _Handler(BaseHTTPRequestHandler):
             else:
                 service.remove_member(who, oid, uid)
                 self._json(HTTPStatus.OK, {"removed": True})
+
+    def _account_locale(self, method: str, who: Principal, body: dict):
+        """`/api/account/locale`: the caller's own Console language, `{"locale": ...}`. Only
+        a language this Console offers, or `null` to follow the browser again. Only the
+        Console's own (browser) sessions use it."""
+        if not self._route(method, ("GET", "POST")):
+            return
+        if who.session_kind != "browser":
+            self._json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "reason": "browser_only"})
+            return
+        identities = self.app.sign_in.identities
+        if method == "GET":
+            self._json(HTTPStatus.OK, {"locale": identities.get_locale(who.user_id)})
+            return
+        locale = body.get("locale")
+        if set(body) != {"locale"} or not (
+            locale is None or (isinstance(locale, str) and locale in self.app.connect.languages)
+        ):
+            self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request"})
+            return
+        if not identities.set_locale(who.user_id, locale):
+            self._json(HTTPStatus.NOT_FOUND, {"error": "user_not_found"})
+            return
+        self._json(HTTPStatus.OK, {"locale": locale})
 
     def _route(self, method: str, allowed: tuple[str, ...] | None) -> bool:
         """Whether a route exists and takes `method`, answering when not."""

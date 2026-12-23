@@ -25,7 +25,7 @@
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import MembersTable from '#lib/components/project/MembersTable.svelte';
 	import { change } from '#lib/change.ts';
-	import { describe, INELIGIBLE, title, when } from '#lib/messages.ts';
+	import { describe, ineligible, title, when } from '#lib/messages.ts';
 	import { labelOf, MANAGERS, memberName } from '#lib/projects.ts';
 	import type { Member } from '#lib/types.ts';
 	import type { PageProps } from './$types';
@@ -193,7 +193,7 @@
 			<div class="mt-4 grid gap-1 text-body">
 				<StateMark state="preempting" label="Running work here still needs:" />
 				<ul class="list-disc pl-8 text-muted-foreground">
-					{#each e.reasons as r (r)}<li>{INELIGIBLE[r] ?? 'A requirement is missing.'}</li>{/each}
+					{#each e.reasons as r (r)}<li>{ineligible(r)}</li>{/each}
 				</ul>
 			</div>
 		{/if}

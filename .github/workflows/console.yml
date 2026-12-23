@@ -51,6 +51,10 @@ jobs:
       - name: Lint and format check
         run: pnpm run lint
 
+      # Every language has every message, and translated files show no English of their own (#466).
+      - name: Message keys and hard-coded strings
+        run: pnpm run check:messages
+
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
       # outside Azure sometimes get 403 from; see the script for what it removes. The
       # self-hosted pool has no sudo; its runner image has Chromium's system libraries.

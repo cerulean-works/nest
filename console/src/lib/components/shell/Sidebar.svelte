@@ -6,6 +6,7 @@
 	import Mark from '#lib/components/Mark.svelte';
 	import AccountMenu from '#lib/components/shell/AccountMenu.svelte';
 	import SidebarToggleIcon from '#lib/components/shell/SidebarToggleIcon.svelte';
+	import { m } from '#lib/paraglide/messages.js';
 	import { labelOf, MANAGERS } from '#lib/projects.ts';
 
 	interface Props {
@@ -51,34 +52,38 @@
      usage (its total and their own) and Executions (every run's metadata; output stays with its submitter and managers);
      Invitations, Activity and CI access are its managers' only, as the server allows. -->
 {#snippet children(id: string, role: string)}
-	<div class="ml-6 grid gap-px py-px" role="group" aria-label="Project pages">
+	<div class="ml-6 grid gap-px py-px" role="group" aria-label={m.nav_project_pages()}>
 		<a
 			class={ITEM}
 			href={resolve('/projects/[id]', { id })}
 			aria-current={current(route === '/projects/[id]')}
 		>
-			<Icon name="users" /> Members
+			<Icon name="users" />
+			{m.nav_members()}
 		</a>
 		<a
 			class={ITEM}
 			href={resolve('/projects/[id]/executions', { id })}
 			aria-current={current(!!route?.startsWith('/projects/[id]/executions'))}
 		>
-			<Icon name="terminal" /> Executions
+			<Icon name="terminal" />
+			{m.nav_executions()}
 		</a>
 		<a
 			class={ITEM}
 			href={resolve('/projects/[id]/limits', { id })}
 			aria-current={current(route === '/projects/[id]/limits')}
 		>
-			<Icon name="sliders-horizontal" /> Usage limits
+			<Icon name="sliders-horizontal" />
+			{m.nav_usage_limits()}
 		</a>
 		<a
 			class={ITEM}
 			href={resolve('/projects/[id]/usage', { id })}
 			aria-current={current(route === '/projects/[id]/usage')}
 		>
-			<Icon name="chart-line" /> GPU usage
+			<Icon name="chart-line" />
+			{m.nav_gpu_usage()}
 		</a>
 		{#if MANAGERS.includes(role)}
 			<a
@@ -86,21 +91,24 @@
 				href={resolve('/projects/[id]/invitations', { id })}
 				aria-current={current(route === '/projects/[id]/invitations')}
 			>
-				<Icon name="user-plus" /> Invitations
+				<Icon name="user-plus" />
+				{m.nav_invitations()}
 			</a>
 			<a
 				class={ITEM}
 				href={resolve('/projects/[id]/activity', { id })}
 				aria-current={current(route === '/projects/[id]/activity')}
 			>
-				<Icon name="activity" /> Activity
+				<Icon name="activity" />
+				{m.nav_activity()}
 			</a>
 			<a
 				class={ITEM}
 				href={resolve('/projects/[id]/ci-access', { id })}
 				aria-current={current(!!route?.startsWith('/projects/[id]/ci-access'))}
 			>
-				<Icon name="git-fork" /> CI access
+				<Icon name="git-fork" />
+				{m.nav_ci_access()}
 			</a>
 		{/if}
 	</div>
@@ -112,7 +120,7 @@
 	<div class="flex h-11 flex-none items-center gap-1 px-2">
 		<a href={resolve('/')} class="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-1">
 			<Mark class="mx-1 size-4" />
-			<span class="text-large font-semibold">Nest</span>
+			<span class="text-large font-semibold">{m.app_name()}</span>
 		</a>
 		{#if oncollapse}
 			<Button
@@ -120,8 +128,8 @@
 				size="icon-sm"
 				icon={drawer ? 'x' : undefined}
 				class="flex-none text-muted-foreground hover:bg-sidebar-accent"
-				aria-label={drawer ? 'Close menu' : 'Hide sidebar'}
-				{@attach hint(drawer ? 'Close menu' : 'Hide sidebar  [')}
+				aria-label={drawer ? m.shell_close_menu() : m.shell_hide_sidebar()}
+				{@attach hint(drawer ? m.shell_close_menu() : m.shell_hide_sidebar_hint())}
 				onclick={oncollapse}
 			>
 				{#if !drawer}<SidebarToggleIcon open />{/if}
@@ -129,7 +137,10 @@
 		{/if}
 	</div>
 
-	<nav class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-2 pt-1 pb-3" aria-label="Main">
+	<nav
+		class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-2 pt-1 pb-3"
+		aria-label={m.nav_main()}
+	>
 		<div class="grid gap-px">
 			{#if onsearch}
 				<Button
@@ -138,12 +149,13 @@
 					class={[ITEM, 'w-full justify-start border-0 font-normal']}
 					onclick={onsearch}
 				>
-					<span class="min-w-0 flex-1 truncate text-left">Search</span>
+					<span class="min-w-0 flex-1 truncate text-left">{m.nav_search()}</span>
 					<Keys keys="⌘ K" class="mr-1 max-md:hidden" />
 				</Button>
 			{/if}
 			<a class={ITEM} href={resolve('/')} aria-current={current(route === '/')}>
-				<Icon name="house" /> Home
+				<Icon name="house" />
+				{m.nav_home()}
 			</a>
 			<a
 				class={ITEM}
@@ -151,22 +163,26 @@
 				aria-current={current(route === '/invitations')}
 			>
 				<Icon name="inbox" />
-				<span class="min-w-0 flex-1 truncate">Invitations</span>
+				<span class="min-w-0 flex-1 truncate">{m.nav_invitations()}</span>
 				{#if shell.invitations}
 					<span class={END}>{shell.invitations}</span>
-					<span class="sr-only">, {shell.invitations} pending</span>
+					<span class="sr-only"
+						>{m.nav_invitations_pending({ count: String(shell.invitations) })}</span
+					>
 				{/if}
 			</a>
 			<a class={ITEM} href={resolve('/connect')} aria-current={current(route === '/connect')}>
-				<Icon name="plug" /> Connect
+				<Icon name="plug" />
+				{m.nav_connect()}
 			</a>
 			<a class={ITEM} href={resolve('/usage')} aria-current={current(route === '/usage')}>
-				<Icon name="chart-line" /> GPU usage
+				<Icon name="chart-line" />
+				{m.nav_gpu_usage()}
 			</a>
 		</div>
 
 		<div class={SECTION}>
-			<h2 class="flex-1 text-small font-medium text-muted-foreground">Projects</h2>
+			<h2 class="flex-1 text-small font-medium text-muted-foreground">{m.nav_projects()}</h2>
 			{#if shell.admin}
 				<!-- Platform administrators only, as the server allows. It shows while the section is
 				     hovered or focused, as Linear's do, and always where nothing can hover. -->
@@ -180,9 +196,9 @@
 						route === '/projects/new' && 'bg-selection opacity-100'
 					]}
 					href={resolve('/projects/new')}
-					aria-label="New project"
+					aria-label={m.nav_new_project()}
 					aria-current={current(route === '/projects/new')}
-					{@attach hint('New project')}
+					{@attach hint(m.nav_new_project())}
 				/>
 			{/if}
 		</div>
@@ -198,7 +214,7 @@
 					{#if here}{@render children(p.id, p.role)}{/if}
 				</li>
 			{:else}
-				<li class="px-2 py-1 text-body text-muted-foreground">No projects yet</li>
+				<li class="px-2 py-1 text-body text-muted-foreground">{m.nav_no_projects()}</li>
 			{/each}
 		</ul>
 		{#if shell.projects.length > shown.length}
@@ -208,7 +224,7 @@
 				class="mt-1 font-normal text-muted-foreground"
 				onclick={() => (showAll = true)}
 			>
-				Show {shell.projects.length - shown.length} more
+				{m.nav_show_more_projects({ count: String(shell.projects.length - shown.length) })}
 			</Button>
 		{/if}
 		{#if hidden}
@@ -223,7 +239,7 @@
 
 		{#if shell.admin}
 			<div class={SECTION}>
-				<h2 class="flex-1 text-small font-medium text-muted-foreground">Platform</h2>
+				<h2 class="flex-1 text-small font-medium text-muted-foreground">{m.nav_platform()}</h2>
 			</div>
 			<div class="grid gap-px">
 				<a
@@ -231,56 +247,64 @@
 					href={resolve('/admin')}
 					aria-current={current(route === '/admin' || route === '/admin/projects/[id]')}
 				>
-					<Icon name="layers" /> All projects
+					<Icon name="layers" />
+					{m.nav_all_projects()}
 				</a>
 				<a
 					class={ITEM}
 					href={resolve('/admin/users')}
 					aria-current={current(!!route?.startsWith('/admin/users'))}
 				>
-					<Icon name="users" /> Users
+					<Icon name="users" />
+					{m.nav_users()}
 				</a>
 				<a
 					class={ITEM}
 					href={resolve('/admin/email')}
 					aria-current={current(route === '/admin/email')}
 				>
-					<Icon name="mail" /> Email
+					<Icon name="mail" />
+					{m.nav_email()}
 				</a>
 				<a
 					class={ITEM}
 					href={resolve('/admin/limits')}
 					aria-current={current(route === '/admin/limits')}
 				>
-					<Icon name="sliders-horizontal" /> Usage limits
+					<Icon name="sliders-horizontal" />
+					{m.nav_usage_limits()}
 				</a>
 				<a
 					class={ITEM}
 					href={resolve('/admin/usage')}
 					aria-current={current(route === '/admin/usage')}
 				>
-					<Icon name="chart-line" /> Usage
+					<Icon name="chart-line" />
+					{m.nav_usage()}
 				</a>
 				<a
 					class={ITEM}
 					href={resolve('/admin/settings')}
 					aria-current={current(route === '/admin/settings')}
 				>
-					<Icon name="settings" /> Runtime settings
+					<Icon name="settings" />
+					{m.nav_runtime_settings()}
 				</a>
 				<a
 					class={ITEM}
 					href={resolve('/admin/ci-access')}
 					aria-current={current(route === '/admin/ci-access')}
 				>
-					<Icon name="git-fork" /> CI access
+					<Icon name="git-fork" />
+					{m.nav_ci_access()}
 				</a>
 				<a
 					class={ITEM}
 					href={resolve('/admin/api-tokens')}
 					aria-current={current(route === '/admin/api-tokens')}
 				>
-					<Icon name="key-round" /> All API tokens
+					<Icon name="key-round" />
+					{m.nav_all_api_tokens()}
 				</a>
 			</div>
 		{/if}

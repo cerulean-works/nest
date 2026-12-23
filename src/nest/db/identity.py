@@ -212,6 +212,26 @@ class IdentityStore:
             ).fetchone()
         return User(**row) if row else None
 
+    def get_locale(self, user_id: UUID | str) -> str | None:
+        """The User's chosen Console language, or `None` when they have not chosen one."""
+        uid = as_uuid(user_id, "user_id")
+        with transaction(self.database, None, "read a User's language") as cursor:
+            row = cursor.execute("SELECT locale FROM users WHERE id = %s", (uid,)).fetchone()
+        return row["locale"] if row else None
+
+    def set_locale(self, user_id: UUID | str, locale: str | None) -> bool:
+        """
+        Stores the User's Console language (`None` clears it). The caller checks that
+        the language is one the Console offers. `False` when no active User matches.
+        """
+        uid = as_uuid(user_id, "user_id")
+        with transaction(self.database, None, "store a User's language") as cursor:
+            row = cursor.execute(
+                "UPDATE users SET locale = %s WHERE id = %s AND status = 'active' RETURNING id",
+                (locale, uid),
+            ).fetchone()
+        return row is not None
+
     def display_names(self, user_ids: list[UUID]) -> dict[UUID, str | None]:
         """
         The display names of `user_ids`, in one query, for showing members by name.

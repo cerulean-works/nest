@@ -1,100 +1,111 @@
 import { ApiError, SignedOut } from './api.ts';
+import { formatLocale } from './i18n.ts';
+import { m } from './paraglide/messages.js';
 
-/** The server's error codes, said plainly. The old Console's words, kept where they were clear. */
-export const ERRORS: Record<string, string> = {
-	not_found: 'This doesn’t exist, or you no longer have access to it.',
-	member_not_found: 'That person isn’t a member of this Project.',
-	user_not_found: 'No active Nest user matches.',
-	no_account_for_email:
-		'Nobody with that email has signed in to Nest yet. Send them an invitation instead.',
-	already_member: 'That person is already a member of this Project.',
-	already_invited: 'There is already a pending invitation for that email address.',
-	invitation_not_found: 'That invitation doesn’t exist or isn’t addressed to you.',
-	email_mismatch: 'This invitation was sent to a different email address.',
-	invitation_unavailable: 'This invitation is no longer available.',
-	owner_rule: 'The Owner’s membership can’t be changed this way.',
-	last_platform_admin:
-		'Nest needs at least one active platform administrator, so this one can’t be removed.',
-	user_not_active:
-		'This person is disabled or deleted. Only active users can become platform administrators.',
-	deletion_blocked: 'This person can’t be deleted yet.',
-	invalid_request: 'A value is missing or not valid. Check the form and try again.',
-	cross_origin: 'The request was refused because it didn’t come from this Console.',
-	unavailable: 'Nest is unavailable. Try again later.',
-	unauthenticated: 'Your session has ended. Sign in again.',
-	platform_not_granted: 'Grant the Platform to this Project before linking an account on it.',
-	account_not_found: 'That Slurm account isn’t registered on this Platform.',
-	account_rule: 'That account link isn’t allowed.',
-	email_disabled: 'Email delivery is off on this Nest, so nothing was sent.',
-	request_id_reused:
-		'That send was already used, so nothing was sent. Send again for a new message.',
-	rate_limited: 'Too many requests for now. Try again later.',
-	batch_too_large: 'Invite at most 50 addresses at a time.',
-	version_conflict:
-		'Someone changed this limit after you opened the page. The page now shows the current value: check it, then try again.',
-	above_platform_ceiling:
-		'That is above this Platform’s ceiling, which a platform administrator sets. Choose a lower value.',
-	invalid_limit: 'Enter a whole number, 1 or more, within the limit’s maximum.',
-	locked_by_platform_override:
-		'A platform administrator set this limit. Only a platform administrator can change or clear it.',
-	executions_unavailable: 'This Nest doesn’t keep an Execution Registry, so it has no executions.',
-	hpc_unreachable:
-		'The HPC login node couldn’t be reached just now, so nothing was read. Try again shortly.',
-	execution_no_log:
-		'A batch job writes its output wherever its own script says; Nest doesn’t keep it.',
-	other_platform: 'This run is on another HPC Platform, so this Nest can’t read it.',
-	user_session_required:
-		'Reading this run needs the submitter’s own HPC session, which this Nest doesn’t have.',
-	listing_timeout: 'That listing reads too much history. Choose a shorter time range.',
-	log_unavailable: 'There is no log to download.'
+/** A message with no inputs. */
+type Text = () => string;
+
+/**
+ * The server's error codes, said plainly in the page's language (#466). The server's own words
+ * stay English and are never translated: an unknown code falls back to its `message`.
+ */
+export const ERRORS: Record<string, Text> = {
+	not_found: m.error_not_found,
+	member_not_found: m.error_member_not_found,
+	user_not_found: m.error_user_not_found,
+	no_account_for_email: m.error_no_account_for_email,
+	already_member: m.error_already_member,
+	already_invited: m.error_already_invited,
+	invitation_not_found: m.error_invitation_not_found,
+	email_mismatch: m.error_email_mismatch,
+	invitation_unavailable: m.error_invitation_unavailable,
+	owner_rule: m.error_owner_rule,
+	last_platform_admin: m.error_last_platform_admin,
+	user_not_active: m.error_user_not_active,
+	deletion_blocked: m.error_deletion_blocked,
+	invalid_request: m.error_invalid_request,
+	cross_origin: m.error_cross_origin,
+	unavailable: m.error_unavailable,
+	unauthenticated: m.error_unauthenticated,
+	platform_not_granted: m.error_platform_not_granted,
+	account_not_found: m.error_account_not_found,
+	account_rule: m.error_account_rule,
+	email_disabled: m.error_email_disabled,
+	request_id_reused: m.error_request_id_reused,
+	rate_limited: m.error_rate_limited,
+	batch_too_large: m.error_batch_too_large,
+	version_conflict: m.error_version_conflict,
+	above_platform_ceiling: m.error_above_platform_ceiling,
+	invalid_limit: m.error_invalid_limit,
+	locked_by_platform_override: m.error_locked_by_platform_override,
+	executions_unavailable: m.error_executions_unavailable,
+	hpc_unreachable: m.error_hpc_unreachable,
+	execution_no_log: m.error_execution_no_log,
+	other_platform: m.error_other_platform,
+	user_session_required: m.error_user_session_required,
+	listing_timeout: m.error_listing_timeout,
+	log_unavailable: m.error_log_unavailable,
+	archive_unavailable: m.error_archive_unavailable
 };
 
 /** Why a 403 refused. */
-export const REASONS: Record<string, string> = {
-	role: 'Your role doesn’t allow this.',
-	not_own_run: 'Only the member who submitted a run can cancel it.',
-	owner_only: 'Only the Project Owner can do this.',
-	owner_protected: 'The Owner’s membership can’t be changed or removed.',
-	owner_by_transfer_only: 'The Owner role can be given only by an ownership transfer.',
-	invalid_role: 'Choose Admin, Member or Viewer.',
-	browser_only: 'This needs a browser session.',
-	not_a_member: 'You aren’t a member.',
-	not_project_admin: 'Only the Project’s Owner and Admins can change its limits.',
-	platform_admin_required: 'Only platform administrators can do this.',
-	self_role_change:
-		'You can’t change your own platform role here. Another administrator, or the operator, can.',
-	self_deletion: 'You can’t delete yourself. Another platform administrator can.',
-	project_owner:
-		'They still own a Project. Only its current Owner can transfer it to another member, so a disabled Owner has to be re-enabled to do that first.',
-	last_project_admin:
-		'They are the only active Owner or Admin of a Project. Make another member an Admin there, or re-enable its Owner, first.',
-	last_org_admin:
-		'They are the only active admin of an Organization. Add another org admin there first.'
+export const REASONS: Record<string, Text> = {
+	role: m.reason_role,
+	not_own_run: m.reason_not_own_run,
+	owner_only: m.reason_owner_only,
+	owner_protected: m.reason_owner_protected,
+	owner_by_transfer_only: m.reason_owner_by_transfer_only,
+	invalid_role: m.reason_invalid_role,
+	browser_only: m.reason_browser_only,
+	not_a_member: m.reason_not_a_member,
+	not_project_admin: m.reason_not_project_admin,
+	platform_admin_required: m.reason_platform_admin_required,
+	self_role_change: m.reason_self_role_change,
+	self_deletion: m.reason_self_deletion,
+	project_owner: m.reason_project_owner,
+	last_project_admin: m.reason_last_project_admin,
+	last_org_admin: m.reason_last_org_admin
 };
 
 /** What a Project still needs to run work on this Controller, for its members. */
-export const INELIGIBLE: Record<string, string> = {
-	controller:
-		'This Controller serves no HPC Platform yet, so no Project can run here. Contact the operator.',
-	role: 'Your role can’t run work. Ask the Project’s Owner or an Admin for the Member role.',
-	provider:
-		'The Project isn’t approved for this Controller’s Provider yet. A platform administrator approves it.',
-	platform:
-		'This Controller’s HPC Platform isn’t granted to the Project. A platform administrator grants it.',
-	account:
-		'The Project has no default Slurm account on this Platform. A platform administrator links one.'
+export const INELIGIBLE: Record<string, Text> = {
+	controller: m.ineligible_controller,
+	role: m.ineligible_role,
+	provider: m.ineligible_provider,
+	platform: m.ineligible_platform,
+	account: m.ineligible_account
 };
 
-/** A failure, as one sentence. */
+/** A missing requirement, said plainly; one this Console doesn't know is named generically. */
+export const ineligible = (reason: string): string =>
+	(Object.hasOwn(INELIGIBLE, reason) ? INELIGIBLE[reason] : m.ineligible_other)();
+
+const known = (table: Record<string, Text>, code: string | null): Text | null =>
+	code && Object.hasOwn(table, code) ? table[code] : null;
+
+/**
+ * A failure, as one sentence, most specific first (#466):
+ * 1. a `reason` this Console knows, in the page's language;
+ * 2. a `reason` it doesn't know: the server's own (English) `message`, which says more than the
+ *    code's generic sentence, else the known `code`'s translation;
+ * 3. no `reason`: the known `code`'s translation;
+ * 4. otherwise the server's `message`, else a sentence naming the code.
+ */
 export function describe(error: unknown): string {
-	if (error instanceof SignedOut) return ERRORS.unauthenticated;
+	if (error instanceof SignedOut) return m.error_unauthenticated();
 	if (error instanceof ApiError) {
-		if (error.reason && REASONS[error.reason]) return REASONS[error.reason];
-		if (error.code && ERRORS[error.code]) return ERRORS[error.code];
-		if (error.status >= 500) return 'Nest couldn’t finish this. Try again.';
-		return `Nest refused this (${error.code ?? error.status}).`;
+		const reason = known(REASONS, error.reason);
+		if (reason) return reason();
+		const raw = error.body?.message;
+		const message = typeof raw === 'string' && raw.trim() ? raw : null;
+		if (error.reason && message) return message;
+		const code = known(ERRORS, error.code);
+		if (code) return code();
+		if (message) return message;
+		if (error.status >= 500) return m.error_server();
+		return m.error_refused({ code: error.code ?? String(error.status) });
 	}
-	return 'Nest couldn’t be reached. Check your connection and try again.';
+	return m.error_unreachable();
 }
 
 export const title = (s: string) =>
@@ -106,7 +117,7 @@ export function day(iso: string | null | undefined): string {
 	const d = new Date(iso);
 	return Number.isNaN(d.getTime())
 		? '—'
-		: d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+		: d.toLocaleDateString(formatLocale(), { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
 /** A calendar date the server sends as `YYYY-MM-DD` (UTC), as `day` shows dates. */
@@ -115,7 +126,7 @@ export function calendarDay(date: string | null | undefined): string {
 	const d = new Date(`${date}T00:00:00Z`);
 	return Number.isNaN(d.getTime())
 		? '—'
-		: d.toLocaleDateString(undefined, {
+		: d.toLocaleDateString(formatLocale(), {
 				day: 'numeric',
 				month: 'short',
 				year: 'numeric',
@@ -129,7 +140,7 @@ export function clock(iso: string | null | undefined): string {
 	const d = new Date(iso);
 	return Number.isNaN(d.getTime())
 		? ''
-		: d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+		: d.toLocaleTimeString(formatLocale(), { hour: '2-digit', minute: '2-digit' });
 }
 
 /** A moment in one short line, as "11 Dec, 06:04": the full `when` goes in a tooltip. */
@@ -138,7 +149,7 @@ export function short(iso: string | null | undefined): string {
 	const d = new Date(iso);
 	return Number.isNaN(d.getTime())
 		? '—'
-		: d.toLocaleString(undefined, {
+		: d.toLocaleString(formatLocale(), {
 				day: 'numeric',
 				month: 'short',
 				hour: '2-digit',
@@ -152,7 +163,7 @@ export function when(iso: string | null | undefined): string {
 	const d = new Date(iso);
 	return Number.isNaN(d.getTime())
 		? '—'
-		: d.toLocaleString(undefined, {
+		: d.toLocaleString(formatLocale(), {
 				day: 'numeric',
 				month: 'short',
 				year: 'numeric',
@@ -162,10 +173,10 @@ export function when(iso: string | null | undefined): string {
 }
 
 /** What the Console says about a Platform whose compute nodes have no network (#435). */
-export const COMPUTE_NETWORK_NOTICE = 'Compute nodes on this Platform have no internet access.';
+export const computeNetworkNotice = (): string => m.platform_no_network();
 
 /** How the Console marks a Platform without GPUs (#460). */
-export const CPU_ONLY_LABEL = 'CPU only';
+export const cpuOnlyLabel = (): string => m.platform_cpu_only();
 
 /**
  * A Platform's name with `CPU only` after it when the server reports it has no GPUs (`gpu`
@@ -173,6 +184,6 @@ export const CPU_ONLY_LABEL = 'CPU only';
  */
 export function platformName(platform: { display_name: string; gpu?: string | null }): string {
 	return platform.gpu === 'none'
-		? `${platform.display_name} · ${CPU_ONLY_LABEL}`
+		? `${platform.display_name} · ${cpuOnlyLabel()}`
 		: platform.display_name;
 }

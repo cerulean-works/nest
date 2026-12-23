@@ -115,6 +115,13 @@
   logical GPU type, so a job with H100s and A100s counts under the inventory's
   names, not Slurm's. Reads retry a serialization failure up to three times, and
   attempts not counted yet can be grouped by day or month.
+- **Traditional Chinese in the Console, off by default (#466, part 1).**
+  `NEST_CONSOLE_LANGUAGES=en,zh-TW` (`languages` under `[console]`) offers 繁體中文
+  next to English in the account menu, the command palette and on sign-in; a
+  choice is kept in the User's profile. The shell, sign-in and the Executions
+  pages are translated; the other pages follow. Unset (`en`), the Console is in
+  English whatever the browser asks for and shows no choice. See *Console
+  languages* in the Console docs.
 
 ## Database
 
@@ -138,6 +145,9 @@
   `execution_attempt_accounting.observed_gpu_types` and three partial indexes for
   the GPU-hour reads. Additive; building the indexes reads the accounting table
   once. See *0051: Personal API tokens* in the database docs.
+- **Console language (#466).** Database migration `0052_user_locale` adds the
+  nullable `users.locale`, the Console language a User chose. Additive. See
+  *0052: Console language* in the database docs.
 
 ## Run archive
 

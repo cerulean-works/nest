@@ -339,7 +339,9 @@ class ConsoleHTTPTests(_ConsoleBase):
             self.assertNotIn(secret, bundle)
         # No other origin: the only absolute URLs are XML namespaces, which fetch nothing.
         # Comments name the libraries' docs, and SvelteKit parses redirects against a
-        # placeholder origin; nothing loads from either.
+        # placeholder origin; nothing loads from either. Paraglide's runtime (#466) parses
+        # URLs against `example.com`, has `fallback.com` as the origin outside a browser and
+        # names its docs in an error; it fetches none of them.
         origins = {u for u in re.findall(r"https?://[\w.-]+", bundle)}
         self.assertLessEqual(
             origins,
@@ -348,6 +350,9 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "https://svelte.dev",
                 "https://tailwindcss.com",
                 "https://sveltekit-redirect.invalid",
+                "http://example.com",
+                "http://fallback.com",
+                "https://paraglidejs.com",
             },
             origins,
         )
@@ -376,6 +381,7 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "/api/admin/ci-access/",
                 "/api/account/api-tokens",
                 "/api/account/api-tokens/",
+                "/api/account/locale",
                 "/api/admin/api-tokens",
                 "/api/admin/api-tokens/",
                 "/api/admin/limits",
@@ -396,6 +402,8 @@ class ConsoleHTTPTests(_ConsoleBase):
             # Cookies: the appearance and the sidebar. Session storage: the page sign-in was
             # started from. The name of the lock that keeps tabs' refreshes apart, and of the
             # channel a sign-out is announced on to the other tabs (no payload but the event).
+            # The language: a cookie with the one chosen, and in session storage the profile's
+            # language this tab already switched to (#466).
             {
                 "nest-theme",
                 "nest-sidebar",
@@ -403,6 +411,8 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "nest-console-return",
                 "nest-session-refresh",
                 "nest-console-sign-out",
+                "nest-locale",
+                "nest-locale-adopted",
             },
         )
         # In localStorage, two things per User: the ID of the Project last opened, which Connect

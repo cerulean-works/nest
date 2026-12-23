@@ -486,6 +486,34 @@ When adding a page, build it from the library's components, use its type scale
 (`text-micro|small|body|large|title|display`) and never insert markup from data.
 A component the library lacks is proposed there, not copied here.
 
+## Console languages
+
+The Console speaks English and Traditional Chinese (Taiwan). Chinese is off until an
+operator offers it with one setting:
+
+```bash
+NEST_CONSOLE_LANGUAGES=en,zh-TW   # or languages = ["en", "zh-TW"] under [console] in nest.toml
+```
+
+- **Off (the default, `en`).** No language switcher, the browser's `Accept-Language` is
+  ignored and every page is in English.
+- **On.** The account menu, the command palette (*Language*) and the sign-in page
+  offer the languages. A choice is saved in the person's profile, so it follows them to
+  another browser, and in a `nest-locale` cookie; without one, the listener picks the
+  first offered language in `Accept-Language`, else English. Dates and numbers follow
+  the page's language.
+- **What is translated.** The shell (sidebar, account menu, command palette), sign-in, and
+  the Executions list and detail pages. The other pages are still in English and are
+  translated in a follow-up (#466); `console/messages/i18n-files.json` lists them.
+- **Errors.** The server's stable codes are shown in the page's language. A code the Console
+  doesn't know yet shows the server's English message. Commands, paths, IDs and logs are
+  never translated.
+
+Turning it off again needs nothing else: a saved choice that is no longer offered is
+ignored. Messages, the glossary and how to add a language are in
+`console/messages/README.md`; `pnpm run check:messages` (run by CI) fails on a key
+missing from a language and on English written straight into a translated file.
+
 ## Develop the Console
 
 The Console builds with Node.js 24, the version CI uses. pnpm comes from Node's

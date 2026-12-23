@@ -2,3 +2,9 @@ node_modules
 /.svelte-kit
 .DS_Store
 vite.config.ts.timestamp-*
+
+# Paraglide's compiled messages: generated from messages/ by `pnpm run i18n` and the build.
+/src/lib/paraglide/
+# The inlang SDK's cache next to its settings.
+/project.inlang/cache/
+/project.inlang/.gitignore

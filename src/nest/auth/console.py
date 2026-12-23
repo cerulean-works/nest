@@ -50,6 +50,7 @@ from typing import NamedTuple
 
 from .. import config as _config
 from ..config import (
+    CONSOLE_LOCALES,
     CONSOLE_PATH,
     HOSTED_AUTH_URL,
     HOSTED_SESSION_ORIGINS,
@@ -67,11 +68,13 @@ __all__ = [
     "CONSOLE_INDEX_PATHS",
     "CONSOLE_STYLESHEET",
     "INSTALL_COMMAND",
+    "LOCALE_COOKIE",
     "PAGE_CSP",
     "ConsoleAsset",
     "connect_payload",
     "connection_profiles",
     "console_asset",
+    "console_locale",
     "console_page",
     "console_route",
     "install_command",
@@ -228,7 +231,9 @@ class ConsoleAsset(NamedTuple):
     """Named by its content's hash, so a browser may keep it for good."""
 
 
-def console_page(*, privileged_api: bool) -> str:
+def console_page(
+    *, privileged_api: bool, locale: str = "en", locales: tuple[str, ...] = ("en",)
+) -> str:
     """
     The Console page.
 
@@ -237,8 +242,68 @@ def console_page(*, privileged_api: bool) -> str:
             API (`/api/admin`, G03). Without it the Console shows no platform-admin
             feature at all; with it, the Console still asks the server whether the
             caller is a platform admin before showing one.
+        locale (`str`): The page's language ([`console_locale`]), its `<html lang>`.
+        locales (`tuple[str, ...]`): The languages offered
+            ([`config.ConsoleConnectConfig.languages`]); with one, the Console shows no
+            language choice.
     """
-    return _INDEX.replace("{privileged_api}", _privileged(privileged_api), 1)
+    if locale not in locales or not set(locales) <= set(CONSOLE_LOCALES):
+        raise ValueError("the Console's locale must be one it offers")
+    return (
+        _INDEX.replace('lang="en"', f'lang="{locale}"', 1)
+        .replace("{privileged_api}", _privileged(privileged_api), 1)
+        .replace("{locales}", " ".join(locales), 1)
+    )
+
+
+LOCALE_COOKIE = "nest-locale"
+"""The language chosen in the Console, kept for the page's next render: the account menu's
+choice (also stored in the User's profile) or the sign-in page's."""
+
+_LANGUAGE_RANGE = re.compile(r"([A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*|\*)(?:;q=([0-9.]{1,5}))?")
+
+_ZH_TW = ("zh-tw", "zh-hant", "zh-hk", "zh-mo")
+"""Tags Traditional Chinese is chosen for: Taiwan's and the other Traditional script ones."""
+
+
+def _match(tag: str, offered: tuple[str, ...]) -> str | None:
+    tag = tag.lower()
+    for locale in offered:
+        if tag == locale.lower() or tag.startswith(locale.lower() + "-"):
+            return locale
+    if "zh-TW" in offered and any(tag == t or tag.startswith(t + "-") for t in _ZH_TW):
+        return "zh-TW"
+    return None
+
+
+def console_locale(
+    offered: tuple[str, ...], *, cookie: str | None, accept_language: str | None
+) -> str:
+    """
+    The Console page's language: the one chosen before (`cookie`), else the browser's
+    first acceptable one (`Accept-Language`), else English. With English alone offered
+    (`NEST_CONSOLE_LANGUAGES` unset) it is always English, whatever either says.
+    """
+    if len(offered) <= 1:
+        return "en"
+    if cookie in offered:
+        return cookie
+    ranges: list[tuple[float, int, str]] = []
+    for index, item in enumerate((accept_language or "")[:512].split(",")[:16]):
+        found = _LANGUAGE_RANGE.fullmatch(item.strip().replace(" ", ""))
+        if found is None or found.group(1) == "*":
+            continue
+        try:
+            weight = float(found.group(2)) if found.group(2) else 1.0
+        except ValueError:
+            continue
+        if 0 < weight <= 1:
+            ranges.append((-weight, index, found.group(1)))
+    for _, _, tag in sorted(ranges):
+        locale = _match(tag, offered)
+        if locale is not None:
+            return locale
+    return "en"
 
 
 def _privileged(available: bool) -> str:
