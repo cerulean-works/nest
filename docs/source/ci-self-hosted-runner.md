@@ -162,16 +162,25 @@ refuses one on purpose.
    jobs eight at a time, so it takes a few round trips however many runs are in
    progress. Nothing is kept from one lookup to the next: GitHub may list a run's new
    job after the run's other jobs. The list of runs and each run's list of jobs
-   must be whole and in the form GitHub documents: as many entries as their count,
-   every run an object with a numeric ID and the fields root reads, of their types,
-   and every job an object with numeric job and run IDs, a status, and a runner ID
-   and name that are set or null. One entry that isn't makes the lookup
-   inconclusive, never "no job in this run": root asks again until the deadline
+   must be whole and in the form GitHub documents: as many entries as their count;
+   every run an object with a numeric ID and every field root reads, present and of
+   its type, its repository and head repository each an object with a numeric ID, a
+   name and a fork flag, null only where GitHub documents it (`head_branch`, and
+   `head_repository` for a fork since deleted, whose run is never trusted); and
+   every job an object with numeric job and run IDs, a status, and a runner ID and
+   name that are present, set or null. A job in progress must have both its runner's
+   ID and name: one without them may be the runner's own job. Every entry is
+   checked, whichever run is the runner's: one that isn't so makes the lookup
+   inconclusive, never "no job in this run", and root asks again until the deadline
    below, and kills the container there. Everything `check-job.sh` checks is
    checked here first, so a hook that dies after the release can't let a job root
    hasn't vetted run. Every call to GitHub ends by the deadline below, and root checks
    the deadline again right before it releases the worker: a record that comes late
-   releases nothing.
+   releases nothing. Nor does root release the worker before it has recorded,
+   whole, what it needs to confirm the container's end later: the container init
+   process's PID, start time and cgroup (see below). It records them while it holds
+   the worker, completing or replacing a partial record on each try, and at the
+   deadline refuses a job it still lacks them for.
 4. **The gate stops the worker again and sends `accept`** with this job's token (see
    below). Root resumes the worker, and the job's steps start, only for that
    `accept`, as the first message from the container. A refusal, a wrong, missing or
@@ -286,9 +295,21 @@ in advance.
     lookup reads them concurrently and releases a trusted job within a 6 s bound;
     answers 4 s late, or a job on the runner in two runs, still kill it.
   - A list of runs or of a run's jobs with one entry not in the form expected
-    (`null`, `{}`, a field missing or of another type, beside the runner's own job
-    or in another run), or not whole, is inconclusive: root asks again, releases the
-    job if GitHub then answers in full, and otherwise kills it at the bound.
+    (`null`, `{}`, a field missing or of another type, a repository `{}` or without
+    its name or fork flag, a job in progress without its whole runner assignment,
+    beside the runner's own job or in another run), or not whole, is inconclusive:
+    root asks again, releases the job if GitHub then answers in full, and otherwise
+    kills it at the bound.
+  - GitHub's real answers, captured for this repository mid-CI and sanitized
+    (`tests/fixtures/github-actions/`): seven active pull request runs, jobs on
+    GitHub-hosted runners in progress and done, reusable-workflow jobs, plus jobs on
+    no runner yet (queued, waiting, requested, pending) and runs from a fork or a
+    deleted fork. Nothing in them makes the lookup inconclusive, and the runner's job
+    among them is trusted; a malformed entry put beside it makes it inconclusive.
+  - The init PID, start time or cgroup that root can't record (a write or a read
+    that fails): the worker is never released, and the job is refused at the bound.
+    A record that fails once, or a partial record of an earlier try, is completed on
+    a later try and the job runs.
   - After `docker kill` or `docker rm`, whatever Docker returned (success, "No
     such container", a removal in progress, an error, no answer), the runner stays
     in service only when the host's evidence shows the container gone: the recorded
@@ -645,6 +666,11 @@ their own. If a runner keeps failing to start, read its journal:
 - *GitHub's runs or jobs came back malformed or incomplete; asking again*: an
   answer from GitHub not in its documented form, or cut short. Root asks again; if
   it never comes whole, the job is killed at the bound like a late record.
+- *GitHub records a trusted event, but the host's record of its container is
+  incomplete; holding the worker*, then *… still incomplete after … s*: root
+  couldn't read or write the container's init PID, start time or cgroup under
+  `/run/nest-ci-runner/N/` (check `/proc` and `/sys/fs/cgroup` on the host). The
+  job is refused.
 - *GitHub's record of the job could not be read, or is ambiguous*: the API call
   failed (check the token and the host's egress to GitHub), or GitHub listed more
   than one job on the runner. Root never releases a job it can't read.

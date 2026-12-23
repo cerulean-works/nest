@@ -2,6 +2,7 @@
 untrusted events and publishing jobs never get the self-hosted labels, and the jobs
 that do run there cannot collide with another run on the same host."""
 
+import copy
 import itertools
 import json
 import os
@@ -1444,6 +1445,165 @@ class HostGateTest(unittest.TestCase):
             out, err = process.communicate(timeout=30)
             self.assertIn("status=0", out, err)
             self.assertNotIn("docker kill", (tmp / "log").read_text())
+
+
+# Real answers GitHub gave for this repository: its in-progress runs (seven pull
+# request runs of one push, GitHub-hosted, including reusable-workflow jobs such as
+# "route / route" and "build / build") and each run's jobs with filter=latest, captured mid-CI. Sanitized:
+# actors, commit authors and titles replaced, and the jobs' steps left out.
+GITHUB_FIXTURE = json.loads(
+    (
+        Path(__file__).parent / "fixtures" / "github-actions" / "in-progress-pull-request-runs.json"
+    ).read_text()
+)
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+class GitHubRecordFixtureTest(unittest.TestCase):
+    """Root's lookup (github_job) on GitHub's real answers: other active runs and
+    their jobs, in progress, queued, waiting or done, never make a normal answer
+    inconclusive, so the pool doesn't refuse valid jobs; a malformed entry beside a
+    valid match still does."""
+
+    tests_run = 51458054603  # "Tests", a pull request run of this repository
+
+    def lookup(self, runs: dict, jobs: dict[str, dict]) -> str:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            for run, listed in jobs.items():
+                (tmp / run).write_text(json.dumps(listed))
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+                f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n"
+                f'status=0; github_job 4242 {RUNNER_NAME} || status=$?; echo "status=$status"\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + script],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "STUB_RUNS": json.dumps(runs),
+                    "STUB_JOBS": '{"total_count": 0, "jobs": []}',
+                    "STUB_JOBS_DIR": str(tmp),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            found = re.search(r"status=(\d+)", result.stdout)
+            assert found is not None, result.stdout + result.stderr
+            return found.group(1)
+
+    def fixture(self) -> tuple[dict, dict[str, dict]]:
+        return copy.deepcopy(GITHUB_FIXTURE["workflow_runs"]), copy.deepcopy(GITHUB_FIXTURE["jobs"])
+
+    def take(self, jobs: dict[str, dict], run: int, name: str = "") -> None:
+        """The runner (4242) takes run `run`'s first job in progress, or job `name`."""
+        for job in jobs[str(run)]["jobs"]:
+            if (name and job["name"] == name) or (not name and job["status"] == "in_progress"):
+                job |= {"runner_id": 4242, "runner_name": RUNNER_NAME, "status": "in_progress"}
+                return
+        raise AssertionError(f"no such job in run {run}")
+
+    def add_unassigned(self, jobs: dict[str, dict], run: str, status: str) -> None:
+        """A job of run `run` on no runner yet, as GitHub documents a queued, waiting,
+        requested or pending one (runner_id and runner_name null): none was caught
+        mid-CI, GitHub-hosted runners took every job too soon, so it is made from
+        that run's real job."""
+        listed = jobs[run]
+        job = copy.deepcopy(listed["jobs"][0]) | {
+            "id": listed["jobs"][0]["id"] + 1000, "status": status, "conclusion": None,
+            "started_at": None, "completed_at": None, "runner_id": None,
+            "runner_name": None, "runner_group_id": None, "runner_group_name": None,
+        }  # fmt: skip
+        listed["jobs"].append(job)
+        listed["total_count"] += 1
+
+    def test_real_answers_with_other_runs_active_are_conclusive(self) -> None:
+        runs, jobs = self.fixture()
+        # Nothing on the runner yet: no job (2), not inconclusive.
+        self.assertEqual(self.lookup(runs, jobs), "2")
+        # The runner's job, beside six other active runs and their jobs on
+        # GitHub-hosted runners: trusted.
+        self.take(jobs, self.tests_run)
+        self.assertEqual(self.lookup(runs, jobs), "0")
+        # And beside jobs on no runner yet, in its run and others.
+        for status in ("queued", "waiting", "requested", "pending"):
+            for run in (str(self.tests_run), "51458054754"):
+                self.add_unassigned(jobs, run, status)
+        self.assertEqual(self.lookup(runs, jobs), "0")
+
+    def test_a_reusable_workflows_job_on_the_runner(self) -> None:
+        # "build / build", a job of a called workflow, in progress and listed in the
+        # caller's run (Docs).
+        runs, jobs = self.fixture()
+        self.take(jobs, 51458055710, "build / build")
+        self.assertEqual(self.lookup(runs, jobs), "0")
+
+    def test_other_runs_of_any_origin_beside_the_match(self) -> None:
+        # Another run from a fork, or from a fork since deleted (head_repository
+        # null, as GitHub documents): neither is the runner's, so the lookup is
+        # conclusive, and the runner's trusted job stays trusted.
+        for name, change in (
+            ("a fork's run", lambda run: run | {"head_repository": run["head_repository"] | {
+                "id": 1, "full_name": "someone/nest", "fork": True}}),
+            ("a deleted fork's run", lambda run: run | {"head_repository": None}),
+        ):  # fmt: skip
+            with self.subTest(name):
+                runs, jobs = self.fixture()
+                self.take(jobs, self.tests_run)
+                docs = runs["workflow_runs"][0]
+                runs["workflow_runs"][0] = change(docs)
+                self.assertEqual(self.lookup(runs, jobs), "0")
+
+    def test_the_runners_own_run_from_a_deleted_fork_is_never_trusted(self) -> None:
+        runs, jobs = self.fixture()
+        self.take(jobs, self.tests_run)
+        for run in runs["workflow_runs"]:
+            if run["id"] == self.tests_run:
+                run["head_repository"] = None
+        self.assertEqual(self.lookup(runs, jobs), "1")
+
+    def test_a_malformed_entry_beside_the_match_is_inconclusive(self) -> None:
+        def run_change(change):
+            def apply(runs: dict, jobs: dict) -> None:
+                runs["workflow_runs"][0] = change(runs["workflow_runs"][0])
+
+            return apply
+
+        def job_change(run: str, change):
+            def apply(runs: dict, jobs: dict) -> None:
+                listed = jobs[run]["jobs"]
+                index = next(i for i, j in enumerate(listed) if j["status"] == "in_progress")
+                listed[index] = change(listed[index])
+
+            return apply
+
+        controller = "51458054754"
+        for name, apply in (
+            ("a run's repository {}", run_change(lambda run: run | {"repository": {}})),
+            ("a run's head repository {}", run_change(lambda run: run | {"head_repository": {}})),
+            ("a run without head_repository",
+             run_change(lambda run: {k: v for k, v in run.items() if k != "head_repository"})),
+            ("a run without head_branch",
+             run_change(lambda run: {k: v for k, v in run.items() if k != "head_branch"})),
+            ("a job in progress on no runner",
+             job_change(controller, lambda job: job | {"runner_id": None, "runner_name": None})),
+            ("a job in progress without its runner's name",
+             job_change(controller, lambda job: job | {"runner_name": None})),
+            ("a job in progress in the runner's run on no runner",
+             job_change(str(self.tests_run),
+                        lambda job: job | {"runner_id": None, "runner_name": None})),
+        ):  # fmt: skip
+            with self.subTest(name):
+                runs, jobs = self.fixture()
+                # The runner's job is the Tests run's last one in progress; the bad
+                # entry is the first one, or in another run.
+                listed = jobs[str(self.tests_run)]["jobs"]
+                last = max(i for i, j in enumerate(listed) if j["status"] == "in_progress")
+                listed[last] |= {"runner_id": 4242, "runner_name": RUNNER_NAME}
+                apply(runs, jobs)
+                self.assertEqual(self.lookup(runs, jobs), "4")
 
 
 # What destroy_container and remove_container get from Docker, logged and never
