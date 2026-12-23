@@ -2,11 +2,14 @@
 untrusted events and publishing jobs never get the self-hosted labels, and the jobs
 that do run there cannot collide with another run on the same host."""
 
+import copy
+import itertools
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import tempfile
@@ -207,7 +210,8 @@ class WorkflowRoutingTest(unittest.TestCase):
         self.assertEqual(len(matrix["python-version"]), 1, "job-total counts shards only")
         self.assertEqual(matrix["shard"], list(range(1, len(matrix["shard"]) + 1)))
         self.assertIn("/${{ strategy.job-total }})", job["name"])
-        [test] = [s for s in job["steps"] if "pytest" in s.get("run", "")]
+        # The suite's step; the root step after it runs one test, in shard 1 only.
+        [test] = [s for s in job["steps"] if "--numprocesses" in s.get("run", "")]
         self.assertEqual(
             test["env"]["NEST_TEST_SHARD"], "${{ matrix.shard }}/${{ strategy.job-total }}"
         )
@@ -487,17 +491,37 @@ def runs_fixture(
         "event": event,
         "head_branch": head_branch,
         "head_sha": head_sha,
-        "repository": {"id": repository[0], "full_name": repository[1]},
+        "repository": {"id": repository[0], "full_name": repository[1], "fork": False},
         "head_repository": head,
     }
-    return json.dumps({"workflow_runs": [run]})
+    return json.dumps({"total_count": 1, "workflow_runs": [run]})
 
 
 def jobs_fixture(*jobs: dict) -> str:
     """Run 99's jobs; by default its one in-progress job on runner 4242."""
     base = {"id": 1, "run_id": 99, "runner_id": 4242, "runner_name": RUNNER_NAME,
             "status": "in_progress"}  # fmt: skip
-    return json.dumps({"jobs": [base | job for job in (jobs or ({},))]})
+    listed = [base | job for job in (jobs or ({},))]
+    return json.dumps({"total_count": len(listed), "jobs": listed})
+
+
+def many_runs(count: int, first: int = 100) -> str:
+    """`count` in-progress pull request runs of this repository, ids first.."""
+    one = json.loads(runs_fixture("pull_request", "feature", REPOSITORY_ID))["workflow_runs"][0]
+    runs = [one | {"id": first + i} for i in range(count)]
+    return json.dumps({"total_count": len(runs), "workflow_runs": runs})
+
+
+def run_jobs(run: int, *runners: int | None, total: int | None = None) -> str:
+    """Run `run`'s jobs, one in progress on each of `runners` (None: queued, on no
+    runner yet), as GitHub lists them with filter=latest."""
+    jobs = [
+        {"id": run * 100 + i, "run_id": run, "runner_id": runner,
+         "runner_name": RUNNER_NAME if runner == 4242 else f"other-{runner}",
+         "status": "queued" if runner is None else "in_progress"}
+        for i, runner in enumerate(runners)
+    ]  # fmt: skip
+    return json.dumps({"total_count": len(jobs) if total is None else total, "jobs": jobs})
 
 
 TRUSTED_RUNS = runs_fixture("push", "dev", REPOSITORY_ID)
@@ -509,8 +533,10 @@ FORK_RUNS = runs_fixture("pull_request", "main", REPOSITORY_ID + 1)
 # that session; root finds the worker once the container says the job started (or
 # cannot tell, STUB_FIND=2) until it says the worker ended; holding and resuming the
 # worker is logged; GitHub lists STUB_RUNS (after STUB_DELAY seconds) and their jobs
-# STUB_JOBS, or fails (STUB_API=fail), and compares a push's head with its branch's
-# tip as STUB_COMPARE says.
+# (after STUB_JOBS_DELAY seconds): run R's from $STUB_JOBS_DIR/R if there is such a
+# file, else STUB_JOBS; or fails (STUB_API=fail), and compares a push's head with its
+# branch's tip as STUB_COMPARE says. The container's init process is its session's leader, recorded with its
+# real PID and start time, and a cgroup that never exists in the fake hierarchy.
 HOST_GATE_STUBS = r"""
 docker() {
     printf '%s\n' "docker $1" >> "$LOG"
@@ -530,11 +556,19 @@ docker() {
         setsid --wait bash "$WORK/container.sh" >/dev/null 2>&1
         ;;
     # A hung Docker (STUB_KILL=hang, STUB_LS=hang, STUB_INSPECT=hang) never answers;
-    # a failing one (STUB_KILL=fail) fails at once.
+    # a failing one (STUB_KILL=fail) fails at once, and one that lost a race with
+    # --rm (STUB_KILL=fail-gone) fails after the container ended.
     kill)
         [ "${STUB_KILL:-}" != hang ] || exec sleep 600
-        [ "${STUB_KILL:-}" != fail ] || return 1
-        pkill -KILL -s "$(cat "$WORK/session")"
+        if [ "${STUB_KILL:-}" = fail ]; then
+            echo "Error response from daemon: cannot kill container: stub failure" >&2
+            return 1
+        fi
+        pkill -KILL -s "$(cat "$WORK/session")" || true
+        if [ "${STUB_KILL:-}" = fail-gone ]; then
+            echo "Error response from daemon: No such container: nest-ci-runner-2" >&2
+            return 1
+        fi
         ;;
     # For the real find_worker (REAL_FIND=yes): Docker lists the container, and
     # inspecting it fails or answers STUB_INSPECT.
@@ -551,10 +585,40 @@ docker() {
     esac
 }
 find_worker() {
-    container_pid=1 worker=4711
+    worker=4711
     [ "${STUB_FIND:-}" != 2 ] || return 2
+    if [ -z "${container_pid:-}" ]; then
+        container_pid=$(cat "$WORK/session" 2>/dev/null) || return 1
+    fi
     [ -e "$WORK/started" ]
 }
+init_cgroup() { echo /nest-ci-test/runner-2; }
+# A record that can't be read or written (STUB_RECORD): init-pid, init-start or
+# init-cgroup can't be written, ever or (NAME-once) the first time; or the init
+# process's start time can't be read (unreadable-start).
+eval "real_$(declare -f record_file)"
+record_file() {
+    case ${STUB_RECORD:-} in
+    "$2") return 1 ;;
+    "$2-once")
+        if [ ! -e "$WORK/record-failed" ]; then
+            : >"$WORK/record-failed"
+            return 1
+        fi
+        ;;
+    esac
+    real_record_file "$@"
+}
+eval "real_$(declare -f process_start)"
+process_start() {
+    [ "${STUB_RECORD:-}" != unreadable-start ] || return 1
+    # A host slow to answer once the job started (slow-N: N seconds a read).
+    if [[ ${STUB_RECORD:-} == slow-* ]] && [ -e "$WORK/started" ]; then
+        sleep "${STUB_RECORD#slow-}"
+    fi
+    real_process_start "$@"
+}
+cgroup_root_mounted() { :; }
 kill() {
     case $1 in
     -STOP | -CONT) printf '%s\n' "kill $1 $2" >> "$LOG" ;;
@@ -564,7 +628,17 @@ kill() {
 github_api() {
     [ "${STUB_API:-}" != fail ] || return 22
     case $2 in
-    */jobs*) printf '%s\n' "$STUB_JOBS" ;;
+    */jobs*)
+        printf '%s\n' "github_api $2" >> "${LOG:-/dev/null}"
+        sleep "${STUB_JOBS_DELAY:-0}"
+        run=${2#*/runs/}
+        run=${run%%/*}
+        if [ -f "${STUB_JOBS_DIR:-/nonexistent}/$run" ]; then
+            cat "$STUB_JOBS_DIR/$run"
+        else
+            printf '%s\n' "$STUB_JOBS"
+        fi
+        ;;
     */branches/*) printf '{"commit": {"sha": "%s"}}\n' "${STUB_TIP:-$(printf 'b%.0s' {1..40})}" ;;
     */compare/*)
         [ "${STUB_COMPARE:-identical}" != fail ] || return 22
@@ -635,12 +709,21 @@ class HostGateTest(unittest.TestCase):
         pgrep: str = "",
         hang: str = "",
         cgroup: bool = False,
+        accept_seconds: int = 2,
+        # Run ID (or any other name) to the file of that name in STUB_JOBS_DIR.
+        jobs_dir: dict | None = None,
+        jobs_delay: str = "",
+        record: str = "",
+        recorded: dict[str, str] | None = None,
     ) -> tuple[int, str, str, bool]:
-        """Returns run_runner's status, the stubs' log, its output, and whether the
-        registration file is gone."""
+        """Returns run_runner's status, the stubs' log, its output (stdout, then
+        stderr), and whether the registration file is gone."""
         with tempfile.TemporaryDirectory() as tmp_name:
             tmp = Path(tmp_name)
             run = gate_dir(tmp)
+            # What an earlier, partial record left.
+            for name, value in (recorded or {}).items():
+                (run / name).write_text(value)
             (tmp / "container.sh").write_text(SESSION + container)
             real_find = (
                 f'eval "$(. {RUNNER_KIT / "lib.sh"}; declare -f find_worker)"\n' if inspect else ""
@@ -661,11 +744,15 @@ class HostGateTest(unittest.TestCase):
                 f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n{real_find}"
                 f"CONF_DIR={tmp}/conf image_path={tmp}/conf/image RUN_DIR={tmp}/run\n"
                 f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID} CPUS_PER_RUNNER=1 "
-                "MEMORY_GB_PER_RUNNER=1 PIDS_PER_RUNNER=100 REGISTRY_MIRROR= ACCEPT_SECONDS=2 "
-                "JOB_END_SECONDS=1 COMMAND_SECONDS=1\n"
+                "MEMORY_GB_PER_RUNNER=1 PIDS_PER_RUNNER=100 REGISTRY_MIRROR= "
+                f"ACCEPT_SECONDS={accept_seconds} JOB_END_SECONDS=1 COMMAND_SECONDS=1 "
+                "CONFIRM_SECONDS=1\n"
                 'status=0; run_runner 2 || status=$?; echo "status=$status"\n'
             )
             jobs = jobs or jobs_fixture()
+            (tmp / "jobs").mkdir()
+            for run_id, run_jobs in (jobs_dir or {}).items():
+                (tmp / "jobs" / str(run_id)).write_text(run_jobs)
             if cgroup:
                 scope = tmp / "cgroup" / "system.slice" / f"docker-{CID}.scope"
                 scope.mkdir(parents=True)
@@ -686,7 +773,14 @@ class HostGateTest(unittest.TestCase):
                     "STUB_COMPARE": compare,
                     "STUB_INSPECT": inspect,
                     "STUB_LS": "hang" if hang == "ls" else "",
-                    "STUB_KILL": {"kill": "hang", "kill-fail": "fail"}.get(hang, ""),
+                    "STUB_KILL": {
+                        "kill": "hang",
+                        "kill-fail": "fail",
+                        "kill-fail-gone": "fail-gone",
+                    }.get(hang, ""),
+                    "STUB_JOBS_DIR": str(tmp / "jobs"),
+                    "STUB_JOBS_DELAY": jobs_delay,
+                    "STUB_RECORD": record,
                     # Never the host's: a fake hierarchy, which exists only if a test
                     # makes one.
                     "CGROUP_ROOT": str(tmp / "cgroup"),
@@ -710,7 +804,7 @@ class HostGateTest(unittest.TestCase):
             return (
                 int(found.group(1)),
                 (tmp / "log").read_text(),
-                result.stdout,
+                result.stdout + result.stderr,
                 not (run / "env").exists(),
             )
 
@@ -878,9 +972,12 @@ class HostGateTest(unittest.TestCase):
         self.assertIn("docker kill", log)
 
     def test_a_hung_docker_kill_falls_back_to_the_cgroup(self) -> None:
-        # Root kills a fork's job, and docker kill never answers, twice: root kills
-        # the container through its cgroup (cgroup.kill), so the step it would run
-        # after 5 s never runs, and retires the runner.
+        # Root kills a fork's job, and docker kill never answers, twice: the host's
+        # evidence shows the container still running, so root kills it through its
+        # cgroup (cgroup.kill). The step it would run after 5 s never runs, and once
+        # the host shows it gone the runner stays in service. (Once the container
+        # ends, docker run returns and the watcher may be stopped before it logs the
+        # confirmation; DestroyContainerTest checks that line.)
         status, log, out, _ = self.run_job(
             JOB_STARTS + 'sleep 5\necho step >> "$WORK/marker"\n' + HOLDS,
             FORK_RUNS,
@@ -889,33 +986,107 @@ class HostGateTest(unittest.TestCase):
         )
         self.assertNotEqual(status, 0, out)
         self.assertEqual(log.count("docker kill"), 2, log)
-        self.assertIn("root killed it outside Docker; marked unusable", out)
-        self.assertTrue(self.last_unusable, out)
+        self.assertIn("docker kill returned status 124", out)
+        self.assertIn("its container still runs after docker kill; killing it outside Docker", out)
+        self.assertFalse(self.last_unusable, out)
+        self.assertNotIn("ALERT", out)
         self.assertEqual(self.last_marker, "", out)
         self.assertEqual(log.count("kill -CONT"), 0, log)
 
-    def test_a_container_nothing_can_kill_raises_an_alert(self) -> None:
-        # docker kill hangs, and there is no cgroup to write to and no init process
-        # of the container's to kill: root alerts, retires the runner and stops
-        # waiting, with a non-zero status.
-        start = time.monotonic()
-        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, FORK_RUNS, hang="kill")
-        self.assertLess(time.monotonic() - start, 20, out)
-        self.assertNotEqual(status, 0, out)
-        self.assertEqual(log.count("docker kill"), 2, log)
-        self.assertIn("ALERT: runner 2: neither Docker, its cgroup nor its init process", out)
-        self.assertTrue(self.last_unusable, out)
-        self.assertEqual(log.count("kill -CONT"), 0, log)
+    def test_no_job_is_released_without_the_hosts_complete_record(self) -> None:
+        # GitHub records a trusted event, but root never got the container's init
+        # PID, its start time or its cgroup recorded, whether a write or a read failed:
+        # it holds the worker, records again each time it asks GitHub, and at the bound
+        # refuses the job and kills the container. No step ever runs.
+        for record in ("init-pid", "init-start", "init-cgroup", "unreadable-start"):
+            with self.subTest(record):
+                status, log, out, _ = self.run_job(
+                    JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + HOLDS, record=record
+                )
+                self.assertNotEqual(status, 0, out)
+                self.assertNotIn("kill -CONT", log)
+                self.assertEqual(self.last_marker, "", out)
+                self.assertIn(
+                    "GitHub records a trusted event, but the host's record of its container "
+                    "is incomplete; holding the worker",
+                    out,
+                )
+                self.assertIn(
+                    "the host's record of its container is still incomplete after 2 s; "
+                    "killing the container",
+                    out,
+                )
+                self.assertIn("docker kill", log)
 
-    def test_a_failing_docker_kill_with_nothing_to_kill_raises_an_alert(self) -> None:
-        # docker kill fails at once, and there is no cgroup to write to and no init
-        # process of the container's to kill: that proves nothing gone, so root
-        # alerts, retires the runner and stops waiting, with a non-zero status.
-        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, FORK_RUNS, hang="kill-fail")
+    def test_a_record_completed_after_the_deadline_releases_nothing(self) -> None:
+        # GitHub records a trusted event in time, and the host's record completes,
+        # but only after the deadline: root checks it again right before the release
+        # and refuses the job.
+        status, log, out, _ = self.run_job(
+            JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + HOLDS, record="slow-3"
+        )
         self.assertNotEqual(status, 0, out)
-        self.assertEqual(log.count("docker kill"), 1, log)
-        self.assertIn("ALERT: runner 2: neither Docker, its cgroup nor its init process", out)
-        self.assertTrue(self.last_unusable, out)
+        self.assertNotIn("kill -CONT", log)
+        self.assertEqual(self.last_marker, "", out)
+        self.assertIn(
+            "the host's record of its container was complete only after 2 s; killing the container",
+            out,
+        )
+        self.assertIn("docker kill", log)
+
+    def test_a_record_completed_on_a_later_try_releases_the_job(self) -> None:
+        # One write fails the first time, or an earlier record was partial or of
+        # another process: a later try completes or replaces it, and the trusted job
+        # runs as usual.
+        partial = {"init-pid": "1\n", "init-start": "", "init-cgroup": "/a/../b\n",
+                   "init-start.new": "12"}  # fmt: skip
+        # (name, STUB_RECORD, what an earlier record left)
+        for name, record, recorded in (
+            ("init-pid failed once", "init-pid-once", None),
+            ("init-start failed once", "init-start-once", None),
+            ("init-cgroup failed once", "init-cgroup-once", None),
+            ("a partial record", "", partial),
+        ):
+            with self.subTest(name):
+                status, log, out, _ = self.run_job(
+                    JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS,
+                    record=record,
+                    recorded=recorded,
+                )
+                self.assertEqual(status, 0, out)
+                self.assertEqual(self.last_marker, "step\n", out)
+                self.assertNotIn("docker kill", log)
+                self.assertNotIn("ALERT", out)
+
+    def test_a_container_nothing_can_kill_raises_an_alert(self) -> None:
+        # docker kill hangs or fails at once without killing, and there is no cgroup
+        # to write to and no init process of the container's to kill: the host shows
+        # the container still running, so root alerts, retires the runner and stops
+        # waiting, with a non-zero status.
+        for hang, kills in (("kill", 2), ("kill-fail", 1)):
+            with self.subTest(hang):
+                start = time.monotonic()
+                status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, FORK_RUNS, hang=hang)
+                self.assertLess(time.monotonic() - start, 20, out)
+                self.assertNotEqual(status, 0, out)
+                self.assertEqual(log.count("docker kill"), kills, log)
+                self.assertIn("its container still runs after docker kill", out)
+                self.assertIn("ALERT: runner 2: the host does not confirm its container gone", out)
+                self.assertTrue(self.last_unusable, out)
+                self.assertEqual(log.count("kill -CONT"), 0, log)
+
+    def test_a_failed_docker_kill_of_a_container_that_is_gone_keeps_the_runner(self) -> None:
+        # docker kill fails because the container already ended (a race with --rm).
+        # The job was still refused, and the host's evidence (the recorded init
+        # process gone) keeps the runner in service: no ALERT. (docker run may
+        # return, and run_runner end, before the watcher logs it; see
+        # DestroyContainerTest for what it logs.)
+        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, FORK_RUNS, hang="kill-fail-gone")
+        self.assertNotEqual(status, 0, out)
+        self.assertIn("GitHub records a job the pool does not run", out)
+        self.assertIn("docker kill", log)
+        self.assertNotIn("ALERT", out)
+        self.assertFalse(self.last_unusable, out)
         self.assertEqual(log.count("kill -CONT"), 0, log)
 
     def test_a_tag_named_like_a_branch_is_killed(self) -> None:
@@ -936,6 +1107,225 @@ class HostGateTest(unittest.TestCase):
         self.assertIn("docker kill", log)
         self.assertEqual(log.count("kill -CONT"), 0, out)
         self.assertIn("GitHub records no trusted event for the job within 2 s", out)
+
+    def test_many_runs_in_progress_and_slow_answers_still_release_in_time(self) -> None:
+        # Twelve runs in progress, each of whose job lists GitHub answers after 1 s:
+        # read one after another they would take 12 s, past the 6 s bound. Root reads
+        # them concurrently and releases the worker in time.
+        status, _, out, _ = self.run_job(
+            JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS,
+            runs=many_runs(12),
+            jobs=run_jobs(0, 7),
+            jobs_dir={107: run_jobs(107, 4242, 8)},
+            jobs_delay="1",
+            accept_seconds=6,
+        )
+        self.assertEqual(status, 0, out)
+        self.assertIn("releasing the worker", out)
+        self.assertEqual(self.last_marker, "step\n", out)
+
+    def test_many_runs_in_progress_still_kill_a_late_or_ambiguous_record(self) -> None:
+        for name, jobs_dir, delay, reason in (
+            ("late", {107: run_jobs(107, 4242)}, "4",
+             "GitHub records no trusted event for the job within 3 s"),
+            ("two runs list a job on the runner",
+             {103: run_jobs(103, 4242), 107: run_jobs(107, 4242)}, "0",
+             "could not be read, or is ambiguous"),
+        ):  # fmt: skip
+            with self.subTest(name):
+                status, log, out, _ = self.run_job(
+                    JOB_STARTS + HOLDS,
+                    runs=many_runs(12),
+                    jobs=run_jobs(0, 7),
+                    jobs_dir=jobs_dir,
+                    jobs_delay=delay,
+                    accept_seconds=3,
+                )
+                self.assertNotEqual(status, 0, out)
+                self.assertIn(reason, out)
+                self.assertIn("docker kill", log)
+                self.assertEqual(log.count("kill -CONT"), 0, out)
+
+    def test_one_malformed_job_list_among_many_runs_is_inconclusive(self) -> None:
+        # The runner's job is in run 100; run 111's job list is not one GitHub's API
+        # gives. It never counts as "no job on the runner in that run": the whole
+        # lookup is inconclusive (4).
+        ours = json.loads(run_jobs(100, 4242))["jobs"][0]
+
+        def in_progress(runner_id: int | None, runner_name: str | None) -> str:
+            job = {"id": 11100, "run_id": 111, "status": "in_progress",
+                   "runner_id": runner_id, "runner_name": runner_name}  # fmt: skip
+            return json.dumps({"total_count": 1, "jobs": [job]})
+
+        for name, bad, *rest in (
+            ("jobs not a list", '{"total_count": 0, "jobs": {}}'),
+            (
+                "runner ID a string",
+                run_jobs(111, 7).replace('"runner_id": 7', '"runner_id": "4242"'),
+            ),
+            ("a page cut short", run_jobs(111, 7, total=150)),
+            ("a null job", '{"total_count": 1, "jobs": [null]}'),
+            ("a job without a runner ID", '{"total_count": 1, "jobs": [{}]}'),
+            ("a runner name not a string", json.dumps({"total_count": 1, "jobs": [
+                json.loads(run_jobs(111, 7))["jobs"][0] | {"runner_name": 7}]})),
+            ("a job without its run", json.dumps({"total_count": 1, "jobs": [
+                {k: v for k, v in json.loads(run_jobs(111, 7))["jobs"][0].items()
+                 if k != "run_id"}]})),
+            # A job in progress, on no runner or only partly assigned one: it may be
+            # this runner's job.
+            ("a job in progress on no runner", in_progress(None, None)),
+            ("a job in progress with no runner name", in_progress(7, None)),
+            ("a job in progress with no runner ID", in_progress(None, "other-7")),
+            ("a job in progress on runner 0", in_progress(0, "other-0")),
+            ("a job in progress with an empty runner name", in_progress(7, "")),
+            # In the runner's own run, beside its valid job.
+            ("a bad entry beside the match", "same run", None),
+            ("a job in progress on no runner beside the match", "same run",
+             json.loads(in_progress(None, None))["jobs"][0]),
+        ):  # fmt: skip
+            beside = rest[0] if rest else None
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp_name:
+                tmp = Path(tmp_name)
+                if bad == "same run":
+                    (tmp / "100").write_text(json.dumps({"total_count": 2, "jobs": [ours, beside]}))
+                else:
+                    (tmp / "100").write_text(run_jobs(100, 4242))
+                    (tmp / "111").write_text(bad)
+                script = (
+                    f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+                    f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n"
+                    f"status=0; github_job 4242 {RUNNER_NAME} || status=$?\n"
+                    'echo "status=$status"\n'
+                )
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + script],
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "STUB_RUNS": many_runs(12),
+                        "STUB_JOBS": run_jobs(0, 7),
+                        "STUB_JOBS_DIR": str(tmp),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+                self.assertIn("status=4", result.stdout, result.stderr)
+
+    def test_a_malformed_list_of_runs_is_inconclusive(self) -> None:
+        # The runner's job is in run 100, but one entry of GitHub's list of runs is
+        # not in the form expected, or the list is not whole.
+        runs = json.loads(many_runs(3))
+        for name, bad in (
+            ("a null run", runs | {"workflow_runs": [*runs["workflow_runs"], None],
+                                    "total_count": 4}),
+            ("a run ID a string", runs | {"workflow_runs": [
+                *runs["workflow_runs"][:2], runs["workflow_runs"][2] | {"id": "102"}]}),
+            ("a run without its event", runs | {"workflow_runs": [
+                *runs["workflow_runs"][:2],
+                {k: v for k, v in runs["workflow_runs"][2].items() if k != "event"}]}),
+            ("a head repository not an object", runs | {"workflow_runs": [
+                *runs["workflow_runs"][:2], runs["workflow_runs"][2] | {"head_repository": 1}]}),
+            *(
+                (f"another run's {what}", runs | {"workflow_runs": [
+                    *runs["workflow_runs"][:2], change(runs["workflow_runs"][2])]})
+                for what, change in (
+                    ("repository {}", lambda run: run | {"repository": {}}),
+                    ("repository null", lambda run: run | {"repository": None}),
+                    ("head repository {}", lambda run: run | {"head_repository": {}}),
+                    ("repository without fork", lambda run: run | {"repository": {
+                        k: v for k, v in run["repository"].items() if k != "fork"}}),
+                    ("head repository without its name", lambda run: run | {
+                        "head_repository": {k: v for k, v in run["head_repository"].items()
+                                            if k != "full_name"}}),
+                    ("head repository ID a string", lambda run: run | {
+                        "head_repository": run["head_repository"] | {"id": "1"}}),
+                    ("missing head branch", lambda run: {
+                        k: v for k, v in run.items() if k != "head_branch"}),
+                    ("missing head repository", lambda run: {
+                        k: v for k, v in run.items() if k != "head_repository"}),
+                )
+            ),
+            ("runs not a list", {"total_count": 0, "workflow_runs": {}}),
+            ("more runs than listed", runs | {"total_count": 150}),
+            ("no count", {"workflow_runs": runs["workflow_runs"]}),
+        ):  # fmt: skip
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp_name:
+                tmp = Path(tmp_name)
+                (tmp / "100").write_text(run_jobs(100, 4242))
+                script = (
+                    f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+                    f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n"
+                    f"status=0; github_job 4242 {RUNNER_NAME} || status=$?\n"
+                    'echo "status=$status"\n'
+                )
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + script],
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "STUB_RUNS": json.dumps(bad),
+                        "STUB_JOBS": run_jobs(0, 7),
+                        "STUB_JOBS_DIR": str(tmp),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+                self.assertIn("status=4", result.stdout, result.stderr)
+
+    def test_an_inconclusive_record_is_asked_again_within_the_bound(self) -> None:
+        # GitHub's job list comes back malformed at first, then whole: root asks
+        # again and releases the job. Malformed until the bound: never released.
+        good, bad = run_jobs(99, 4242), '{"total_count": 1, "jobs": [null]}'
+        fixed = 'sleep 1\ncp "$WORK/jobs/good" "$WORK/jobs/99"\n'
+        status, log, out, _ = self.run_job(
+            JOB_STARTS + fixed + RELEASED + ACCEPT + RESUMED + STEPS,
+            jobs_dir={99: bad, "good": good},
+            accept_seconds=6,
+        )
+        self.assertEqual(status, 0, out)
+        self.assertIn("came back malformed or incomplete; asking again", out)
+        self.assertIn("releasing the worker", out)
+        self.assertEqual(self.last_marker, "step\n", out)
+        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, jobs_dir={99: bad}, accept_seconds=3)
+        self.assertNotEqual(status, 0, out)
+        self.assertIn("asking again", out)
+        self.assertIn("GitHub records no trusted event for the job within 3 s", out)
+        self.assertIn("docker kill", log)
+        self.assertEqual(log.count("kill -CONT"), 0, log)
+
+    def test_a_lookup_reads_the_runs_jobs_concurrently(self) -> None:
+        # github_job alone: twelve runs, 1 s per job list, 6 s to the deadline.
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            (tmp / "107").write_text(run_jobs(107, 4242))
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+                f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n"
+                "start=$SECONDS; status=0\n"
+                f"api_deadline=$((SECONDS + 6)) github_job 4242 {RUNNER_NAME} || status=$?\n"
+                'echo "status=$status took=$((SECONDS - start))"\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + script],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "STUB_RUNS": many_runs(12),
+                    "STUB_JOBS": run_jobs(0, 7),
+                    "STUB_JOBS_DIR": str(tmp),
+                    "STUB_JOBS_DELAY": "1",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            found = re.search(r"status=(\d+) took=(\d+)", result.stdout)
+            assert found is not None, result.stdout + result.stderr
+            self.assertEqual(found.group(1), "0", result.stderr)
+            # Two rounds of eight concurrent calls, not twelve in a row.
+            self.assertLessEqual(int(found.group(2)), 4, result.stdout)
 
     def test_every_github_call_ends_by_the_deadline(self) -> None:
         # github_api with a curl that answers after 10 s: the call, retries included,
@@ -999,11 +1389,13 @@ class HostGateTest(unittest.TestCase):
             (TRUSTED_RUNS, jobs_fixture({"runner_name": "nest-ci-3-0123abcd"}), "", "1"),
             (TRUSTED_RUNS, jobs_fixture({"status": "completed"}), "", "1"),
             (TRUSTED_RUNS, jobs_fixture({"run_id": 98}), "", "1"),
-            ('{"workflow_runs": []}', "", "", "2"),
+            ('{"total_count": 0, "workflow_runs": []}', "", "", "2"),
             (TRUSTED_RUNS, OTHER_RUNNER, "", "2"),
             (TRUSTED_RUNS, jobs_fixture({}, {"id": 2}), "", "3"),
             (TRUSTED_RUNS, "", "fail", "3"),
-            ("not json", "", "", "3"),
+            # Answers GitHub gave, not in the form expected: inconclusive (4), asked
+            # again within the deadline.
+            ("not json", "", "", "4"),
             # A push whose head reads "dev" but isn't on the branch: a tag named dev.
             (TRUSTED_RUNS, "", "ahead", "1"),
             (TRUSTED_RUNS, "", "diverged", "1"),
@@ -1013,7 +1405,19 @@ class HostGateTest(unittest.TestCase):
             (runs_fixture("push", "dev", same, head_sha="nope"), "", "", "1"),
             # Not a push: no branch to compare.
             (runs_fixture("pull_request", "feature", same), "", "ahead", "0"),
-            (TRUSTED_RUNS, "not json", "", "3"),
+            (TRUSTED_RUNS, "not json", "", "4"),
+            # A job list GitHub answered, but not in the form expected, or not whole.
+            (TRUSTED_RUNS, '{"total_count": 0, "jobs": {}}', "", "4"),
+            (TRUSTED_RUNS, '{"jobs": []}', "", "4"),
+            (
+                TRUSTED_RUNS,
+                json.dumps({"total_count": 150, "jobs": json.loads(jobs_fixture())["jobs"]}),
+                "",
+                "4",
+            ),
+            (TRUSTED_RUNS, jobs_fixture({"runner_id": "4242"}), "", "4"),
+            (TRUSTED_RUNS, '{"total_count": 1, "jobs": [null]}', "", "4"),
+            (TRUSTED_RUNS, '{"total_count": 1, "jobs": [{}]}', "", "4"),
         ):
             with self.subTest(runs=runs, jobs=jobs, api=api):
                 result = subprocess.run(
@@ -1063,6 +1467,499 @@ class HostGateTest(unittest.TestCase):
             self.assertNotIn("docker kill", (tmp / "log").read_text())
 
 
+# Real answers GitHub gave for this repository: its in-progress runs (seven pull
+# request runs of one push, GitHub-hosted, including reusable-workflow jobs such as
+# "route / route" and "build / build") and each run's jobs with filter=latest, captured mid-CI. Sanitized:
+# actors, commit authors and titles replaced, and the jobs' steps left out.
+GITHUB_FIXTURE = json.loads(
+    (
+        Path(__file__).parent / "fixtures" / "github-actions" / "in-progress-pull-request-runs.json"
+    ).read_text()
+)
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+class GitHubRecordFixtureTest(unittest.TestCase):
+    """Root's lookup (github_job) on GitHub's real answers: other active runs and
+    their jobs, in progress, queued, waiting or done, never make a normal answer
+    inconclusive, so the pool doesn't refuse valid jobs; a malformed entry beside a
+    valid match still does."""
+
+    tests_run = 51458054603  # "Tests", a pull request run of this repository
+
+    def lookup(self, runs: dict, jobs: dict[str, dict]) -> str:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            for run, listed in jobs.items():
+                (tmp / run).write_text(json.dumps(listed))
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+                f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n"
+                f'status=0; github_job 4242 {RUNNER_NAME} || status=$?; echo "status=$status"\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + script],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "STUB_RUNS": json.dumps(runs),
+                    "STUB_JOBS": '{"total_count": 0, "jobs": []}',
+                    "STUB_JOBS_DIR": str(tmp),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            found = re.search(r"status=(\d+)", result.stdout)
+            assert found is not None, result.stdout + result.stderr
+            return found.group(1)
+
+    def fixture(self) -> tuple[dict, dict[str, dict]]:
+        return copy.deepcopy(GITHUB_FIXTURE["workflow_runs"]), copy.deepcopy(GITHUB_FIXTURE["jobs"])
+
+    def take(self, jobs: dict[str, dict], run: int, name: str = "") -> None:
+        """The runner (4242) takes run `run`'s first job in progress, or job `name`."""
+        for job in jobs[str(run)]["jobs"]:
+            if (name and job["name"] == name) or (not name and job["status"] == "in_progress"):
+                job |= {"runner_id": 4242, "runner_name": RUNNER_NAME, "status": "in_progress"}
+                return
+        raise AssertionError(f"no such job in run {run}")
+
+    def add_unassigned(self, jobs: dict[str, dict], run: str, status: str) -> None:
+        """A job of run `run` on no runner yet, as GitHub documents a queued, waiting,
+        requested or pending one (runner_id and runner_name null): none was caught
+        mid-CI, GitHub-hosted runners took every job too soon, so it is made from
+        that run's real job."""
+        listed = jobs[run]
+        job = copy.deepcopy(listed["jobs"][0]) | {
+            "id": listed["jobs"][0]["id"] + 1000, "status": status, "conclusion": None,
+            "started_at": None, "completed_at": None, "runner_id": None,
+            "runner_name": None, "runner_group_id": None, "runner_group_name": None,
+        }  # fmt: skip
+        listed["jobs"].append(job)
+        listed["total_count"] += 1
+
+    def test_real_answers_with_other_runs_active_are_conclusive(self) -> None:
+        runs, jobs = self.fixture()
+        # Nothing on the runner yet: no job (2), not inconclusive.
+        self.assertEqual(self.lookup(runs, jobs), "2")
+        # The runner's job, beside six other active runs and their jobs on
+        # GitHub-hosted runners: trusted.
+        self.take(jobs, self.tests_run)
+        self.assertEqual(self.lookup(runs, jobs), "0")
+        # And beside jobs on no runner yet, in its run and others.
+        for status in ("queued", "waiting", "requested", "pending"):
+            for run in (str(self.tests_run), "51458054754"):
+                self.add_unassigned(jobs, run, status)
+        self.assertEqual(self.lookup(runs, jobs), "0")
+
+    def test_a_reusable_workflows_job_on_the_runner(self) -> None:
+        # "build / build", a job of a called workflow, in progress and listed in the
+        # caller's run (Docs).
+        runs, jobs = self.fixture()
+        self.take(jobs, 51458055710, "build / build")
+        self.assertEqual(self.lookup(runs, jobs), "0")
+
+    def test_other_runs_of_any_origin_beside_the_match(self) -> None:
+        # Another run from a fork, or from a fork since deleted (head_repository
+        # null, as GitHub documents): neither is the runner's, so the lookup is
+        # conclusive, and the runner's trusted job stays trusted.
+        for name, change in (
+            ("a fork's run", lambda run: run | {"head_repository": run["head_repository"] | {
+                "id": 1, "full_name": "someone/nest", "fork": True}}),
+            ("a deleted fork's run", lambda run: run | {"head_repository": None}),
+        ):  # fmt: skip
+            with self.subTest(name):
+                runs, jobs = self.fixture()
+                self.take(jobs, self.tests_run)
+                docs = runs["workflow_runs"][0]
+                runs["workflow_runs"][0] = change(docs)
+                self.assertEqual(self.lookup(runs, jobs), "0")
+
+    def test_the_runners_own_run_from_a_deleted_fork_is_never_trusted(self) -> None:
+        runs, jobs = self.fixture()
+        self.take(jobs, self.tests_run)
+        for run in runs["workflow_runs"]:
+            if run["id"] == self.tests_run:
+                run["head_repository"] = None
+        self.assertEqual(self.lookup(runs, jobs), "1")
+
+    def test_a_malformed_entry_beside_the_match_is_inconclusive(self) -> None:
+        def run_change(change):
+            def apply(runs: dict, jobs: dict) -> None:
+                runs["workflow_runs"][0] = change(runs["workflow_runs"][0])
+
+            return apply
+
+        def job_change(run: str, change):
+            def apply(runs: dict, jobs: dict) -> None:
+                listed = jobs[run]["jobs"]
+                index = next(i for i, j in enumerate(listed) if j["status"] == "in_progress")
+                listed[index] = change(listed[index])
+
+            return apply
+
+        controller = "51458054754"
+        for name, apply in (
+            ("a run's repository {}", run_change(lambda run: run | {"repository": {}})),
+            ("a run's head repository {}", run_change(lambda run: run | {"head_repository": {}})),
+            ("a run without head_repository",
+             run_change(lambda run: {k: v for k, v in run.items() if k != "head_repository"})),
+            ("a run without head_branch",
+             run_change(lambda run: {k: v for k, v in run.items() if k != "head_branch"})),
+            ("a job in progress on no runner",
+             job_change(controller, lambda job: job | {"runner_id": None, "runner_name": None})),
+            ("a job in progress without its runner's name",
+             job_change(controller, lambda job: job | {"runner_name": None})),
+            ("a job in progress in the runner's run on no runner",
+             job_change(str(self.tests_run),
+                        lambda job: job | {"runner_id": None, "runner_name": None})),
+        ):  # fmt: skip
+            with self.subTest(name):
+                runs, jobs = self.fixture()
+                # The runner's job is the Tests run's last one in progress; the bad
+                # entry is the first one, or in another run.
+                listed = jobs[str(self.tests_run)]["jobs"]
+                last = max(i for i, j in enumerate(listed) if j["status"] == "in_progress")
+                listed[last] |= {"runner_id": 4242, "runner_name": RUNNER_NAME}
+                apply(runs, jobs)
+                self.assertEqual(self.lookup(runs, jobs), "4")
+
+
+# What destroy_container and remove_container get from Docker, logged and never
+# trusted: `docker kill` (KILL) and `docker rm` (RM) succeed (ok), never answer
+# (hang), or fail with that error. Like the real CLI, `docker rm --force` of a name
+# with no container exits 0. The cgroup v2 hierarchy at CGROUP_ROOT (a directory
+# the test makes) counts as mounted unless UNMOUNTED is set.
+DESTROY_STUBS = r"""
+docker() {
+    local answer
+    case $1 in
+    kill) answer=$KILL ;;
+    rm) answer=$RM ;;
+    *) return 1 ;;
+    esac
+    echo "docker $1" >> "$LOG"
+    [ "$answer" != hang ] || exec sleep 600
+    [ "$answer" != ok ] || return 0
+    echo "Error response from daemon: $answer" >&2
+    printf 'second line\n' >&2
+    return 1
+}
+github_api() { echo "github_api $1 $2" >> "$LOG"; }
+cgroup_root_mounted() { [ -z "${UNMOUNTED:-}" ]; }
+"""
+
+ALERT = "nest-ci-runner: ALERT: runner 2: the host does not confirm its container gone"
+
+# Where the tests' containers' init processes were: outside the cgroup layouts
+# kill_outside_docker expects of Docker.
+RECORDED_CGROUP = "/custom.slice/ci-runner-2/init"
+
+
+def reaped_pid() -> int:
+    """The PID of a process that has ended and been reaped."""
+    ended = subprocess.Popen(["true"])
+    ended.wait()
+    return ended.pid
+
+
+def start_time(pid: int) -> str:
+    """When process PID started, as /proc/PID/stat's field 22."""
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+
+
+@unittest.skipUnless(
+    shutil.which("bash") and Path("/proc/self/stat").exists(), "needs bash and /proc"
+)
+class DestroyContainerTest(unittest.TestCase):
+    """After `docker kill` or `docker rm`, whatever Docker returned, root decides
+    from the host's evidence alone, recorded while the container ran: the init
+    process's cgroup gone or empty in a hierarchy still mounted, and that process
+    gone (by PID and start time). It checks again for CONFIRM_SECONDS, then kills
+    outside Docker and checks once more. Confirmed: the runner stays in service.
+    Not confirmed, or evidence missing or unreadable: ALERT (to stderr, which under
+    systemd is a socket to the journal) and retire. A container never started needs
+    no evidence."""
+
+    last_cgroup_kill = ""
+
+    def settle(
+        self,
+        call: str = "destroy_container 2",
+        kill: str = "ok",
+        rm: str = "ok",
+        cid: bool = True,
+        recorded: dict[str, str] | None = None,
+        populated: str | None = None,
+        unmounted: bool = False,
+    ) -> tuple[int, str, str, bool]:
+        """`call`'s status, stdout, stderr, and whether runner 2 is retired.
+        `recorded`: what record_init left (init-pid, init-start, init-cgroup); by
+        default a reaped process, a made-up start time and RECORDED_CGROUP. With
+        `populated`, that cgroup exists, its cgroup.events reading `populated
+        <populated>`; "killable" reads 1 until root writes its cgroup.kill. What root
+        writes to cgroup.kill is kept in last_cgroup_kill."""
+        if recorded is None:
+            recorded = {
+                "init-pid": str(reaped_pid()),
+                "init-start": "12345",
+                "init-cgroup": RECORDED_CGROUP,
+            }
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            run = tmp / "run" / "2"
+            run.mkdir(parents=True)
+            if cid:
+                (run / "cid").write_text(CID + "\n")
+            for name, value in recorded.items():
+                (run / name).write_text(value + "\n")
+            (run / "runner-id").write_text("4242\n")
+            (tmp / "log").touch()
+            root = tmp / "cgroup"
+            root.mkdir()
+            scope = root / RECORDED_CGROUP.lstrip("/")
+            killed = tmp / "killed"
+            prelude = ""
+            if populated is not None:
+                scope.mkdir(parents=True)
+                state = "1" if populated == "killable" else populated
+                (scope / "cgroup.events").write_text(f"populated {state}\nfrozen 0\n")
+                if populated == "killable":
+                    # A fake cgroup.kill (a FIFO) stands in for the kernel: a write
+                    # empties the cgroup.
+                    os.mkfifo(scope / "cgroup.kill")
+                    prelude = (
+                        f'(read -r line <"{scope}/cgroup.kill" && echo "$line" >"{killed}" '
+                        f'&& printf "populated 0\\n" >"{scope}/cgroup.events") &\n'
+                    )
+                else:
+                    (scope / "cgroup.kill").touch()
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\n{DESTROY_STUBS}\n"
+                f"RUN_DIR={tmp}/run CGROUP_ROOT={root} COMMAND_SECONDS=1 CONFIRM_SECONDS=1 "
+                f"REPOSITORY={REPOSITORY}\n{prelude}"
+                f'status=0; {call} || status=$?; echo "status=$status"\n'
+            )
+            ours, theirs = socket.socketpair()
+            with ours:
+                with theirs:
+                    result = subprocess.run(
+                        ["bash", "-c", "set -euo pipefail\n" + script],
+                        env={
+                            "PATH": os.environ["PATH"],
+                            "LOG": str(tmp / "log"),
+                            "KILL": kill,
+                            "RM": rm,
+                            "UNMOUNTED": "yes" if unmounted else "",
+                        },
+                        stdout=subprocess.PIPE,
+                        stderr=theirs.fileno(),
+                        text=True,
+                        check=False,
+                        timeout=60,
+                    )
+                ours.settimeout(5)
+                stderr = b""
+                while chunk := ours.recv(65536):
+                    stderr += chunk
+            self.assertEqual(result.returncode, 0, stderr)
+            kill_file = scope / "cgroup.kill"
+            if killed.exists():
+                self.last_cgroup_kill = killed.read_text()
+            elif kill_file.is_file():
+                self.last_cgroup_kill = kill_file.read_text()
+            else:
+                self.last_cgroup_kill = ""
+            found = re.search(r"status=(\d+)", result.stdout)
+            assert found is not None, result.stdout
+            return (
+                int(found.group(1)),
+                result.stdout,
+                stderr.decode(),
+                (run / "unusable").exists(),
+            )
+
+    def assert_kept(self, result: tuple[int, str, str, bool]) -> None:
+        status, out, err, retired = result
+        self.assertEqual((status, retired), (0, False), out + err)
+        self.assertNotIn("ALERT", out + err)
+
+    def assert_retired(self, result: tuple[int, str, str, bool]) -> None:
+        status, out, err, retired = result
+        self.assertEqual((status, retired), (1, True), out + err)
+        self.assertIn("its container is not confirmed gone; marked unusable", out)
+        # The ALERT reaches stderr even when it is a socket, as under systemd.
+        self.assertIn(ALERT, err)
+
+    def live_recorded(self, pid: int | None = None) -> dict[str, str]:
+        """Evidence recorded for a container whose init process still runs."""
+        pid = pid or os.getpid()
+        return {"init-pid": str(pid), "init-start": start_time(pid),
+                "init-cgroup": RECORDED_CGROUP}  # fmt: skip
+
+    def test_a_container_the_host_shows_gone_counts_whatever_docker_returned(self) -> None:
+        # Docker's success, an error ("No such container", "removal ... in
+        # progress"), or no answer: none decides. The host does: the recorded cgroup
+        # gone or empty, and the recorded process ended (reaped) or its PID reused
+        # by a process that started at another time.
+        answers = ("ok", "No such container: nest-ci-runner-2",
+                   "removal of container nest-ci-runner-2 is already in progress", "hang")  # fmt: skip
+        for verb, answer, populated, pid in itertools.product(
+            ("kill", "rm"), answers, (None, "0"), ("reaped", "reused")
+        ):
+            with self.subTest(verb=verb, answer=answer, populated=populated, pid=pid):
+                recorded = {
+                    "init-pid": str(reaped_pid() if pid == "reaped" else os.getpid()),
+                    # Our own PID with another start time: a later process.
+                    "init-start": "1" if pid == "reused" else "12345",
+                    "init-cgroup": RECORDED_CGROUP,
+                }
+                call = "destroy_container 2" if verb == "kill" else "remove_container 2"
+                result = self.settle(
+                    call, kill=answer, rm=answer, recorded=recorded, populated=populated
+                )
+                self.assert_kept(result)
+                self.assertEqual(self.last_cgroup_kill, "", result)
+                if answer != "ok":
+                    # Docker's output, logged on one line for diagnosis.
+                    status = "124" if answer == "hang" else "1"
+                    self.assertIn(f"runner 2: docker {verb} returned status {status}", result[1])
+                if answer not in ("ok", "hang"):
+                    self.assertIn(f"{answer} second line", result[1])
+
+    def test_a_container_that_ends_within_the_window_counts_as_gone(self) -> None:
+        # An orphan, reaped by the host's init as Docker's shim reaps a container's
+        # init process, not left a zombie by this test.
+        pid = int(
+            subprocess.run(
+                ["bash", "-c", "sleep 0.4 >/dev/null 2>&1 & echo $!"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+        )  # fmt: skip
+        result = self.settle(recorded=self.live_recorded(pid))
+        self.assert_kept(result)
+        self.assertEqual(self.last_cgroup_kill, "", result)
+
+    def test_a_container_still_running_is_killed_outside_docker_then_confirmed(self) -> None:
+        # docker kill or rm "succeeded", but the recorded cgroup, outside the layouts
+        # Docker is expected to use, still holds processes: root kills it there, the
+        # host then shows it empty, and the runner stays in service.
+        for call in ("destroy_container 2", "remove_container 2", "stop_runner 2"):
+            with self.subTest(call):
+                result = self.settle(call, populated="killable")
+                self.assert_kept(result)
+                self.assertEqual(self.last_cgroup_kill.strip(), "1", result)
+                self.assertIn("its container still runs after docker", result[1])
+                self.assertIn(
+                    "root killed its container outside Docker; the host confirms it gone",
+                    result[1],
+                )
+
+    def test_a_container_nothing_kills_raises_the_alert(self) -> None:
+        # Still running after the window, the kill outside Docker and the second
+        # check: a cgroup whose cgroup.kill changes nothing, or a live recorded
+        # process (same PID, same start time) that root can't kill.
+        for call in ("destroy_container 2", "remove_container 2"):
+            with self.subTest("cgroup still populated", call=call):
+                self.assert_retired(self.settle(call, populated="1"))
+            with self.subTest("process still there", call=call):
+                self.assert_retired(self.settle(call, recorded=self.live_recorded()))
+
+    def test_a_unit_stop_during_a_job_with_the_container_still_running(self) -> None:
+        # systemd stops the unit mid-job, and stop_runner's docker rm leaves the job
+        # running: ALERT and retire, but the stop itself ends (status 0).
+        status, out, err, retired = self.settle(
+            "stop_runner 2", rm="cannot remove", recorded=self.live_recorded()
+        )
+        self.assertEqual((status, retired), (0, True), out + err)
+        self.assertIn(ALERT, err)
+
+    def test_evidence_missing_or_unreadable_is_unknown(self) -> None:
+        # Whatever Docker returned, even success: ALERT and retire.
+        full = {"init-pid": str(reaped_pid()), "init-start": "12345",
+                "init-cgroup": RECORDED_CGROUP}  # fmt: skip
+
+        def without(name: str) -> dict[str, str]:
+            return {k: v for k, v in full.items() if k != name}
+
+        # (name, recorded, hierarchy unmounted, cgroup populated)
+        for name, recorded, unmounted, populated in (
+            ("nothing recorded", {}, False, None),
+            ("no init PID", without("init-pid"), False, None),
+            ("no start time", without("init-start"), False, None),
+            ("no cgroup", without("init-cgroup"), False, None),
+            ("a garbage start time", full | {"init-start": "soon"}, False, None),
+            ("a cgroup path outside the hierarchy", full | {"init-cgroup": "/a/../b"}, False,
+             None),
+            ("the hierarchy no longer mounted", full, True, None),
+            ("a cgroup whose state can't be read", full, False, ""),
+        ):  # fmt: skip
+            for call in ("destroy_container 2", "remove_container 2"):
+                with self.subTest(name, call=call):
+                    result = self.settle(
+                        call, recorded=recorded, unmounted=unmounted, populated=populated
+                    )
+                    self.assert_retired(result)
+                    self.assertIn("no readable evidence that its container is gone", result[1])
+
+    def test_a_container_never_started_needs_no_evidence(self) -> None:
+        # No container ID recorded since the last stop_runner: whatever docker kill
+        # or rm returned, nothing was started to prove gone. Only a Docker that never
+        # answers docker rm retires the runner (no ALERT: nothing runs).
+        for call, kill, rm in (
+            ("destroy_container 2", "ok", "ok"),
+            ("destroy_container 2", "No such container: nest-ci-runner-2", "ok"),
+            ("destroy_container 2", "hang", "ok"),
+            ("remove_container 2", "ok", "ok"),
+            ("remove_container 2", "ok", "cannot remove"),
+        ):
+            with self.subTest(call=call, kill=kill, rm=rm):
+                self.assert_kept(self.settle(call, kill=kill, rm=rm, cid=False, recorded={}))
+        status, out, err, retired = self.settle(
+            "remove_container 2", rm="hang", cid=False, recorded={}
+        )
+        self.assertEqual((status, retired), (1, True), out + err)
+        self.assertIn("Docker did not remove its container; marked unusable", out)
+        self.assertNotIn("ALERT", err)
+
+    def test_root_records_the_init_process_as_the_host_sees_it(self) -> None:
+        # record_init on a real process: its PID, its start time from /proc, and its
+        # cgroup v2 path when /proc gives exactly one (0::PATH below the root). A
+        # directory that isn't a mounted cgroup v2 hierarchy doesn't count as one.
+        with (
+            tempfile.TemporaryDirectory() as tmp_name,
+            subprocess.Popen(["sleep", "60"]) as child,
+        ):
+            try:
+                tmp = Path(tmp_name)
+                (tmp / "run" / "2").mkdir(parents=True)
+                script = (
+                    f". {RUNNER_KIT / 'lib.sh'}\nRUN_DIR={tmp}/run\n"
+                    f"record_init 2 {child.pid}\n"
+                    f"CGROUP_ROOT={tmp} cgroup_root_mounted && echo mounted || echo unmounted\n"
+                )
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + script],
+                    env={"PATH": os.environ["PATH"]},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=60,
+                )
+                run = tmp / "run" / "2"
+                self.assertEqual((run / "init-pid").read_text(), f"{child.pid}\n")
+                self.assertEqual((run / "init-start").read_text(), start_time(child.pid) + "\n")
+                cgroup = Path(f"/proc/{child.pid}/cgroup").read_text().strip()
+                if re.fullmatch(r"0::/[A-Za-z0-9._@:/-]+", cgroup):
+                    self.assertEqual((run / "init-cgroup").read_text(), cgroup[3:] + "\n")
+                else:
+                    self.assertFalse((run / "init-cgroup").exists(), cgroup)
+                self.assertEqual(result.stdout.strip(), "unmounted")
+            finally:
+                child.kill()
+
+
 DOCKER_REQUIRED = os.environ.get("NEST_TEST_DOCKER_REQUIRED", "").strip() == "1"
 
 
@@ -1071,6 +1968,211 @@ def docker_works() -> bool:
         return False
     result = subprocess.run(["docker", "info"], capture_output=True, check=False, timeout=60)
     return result.returncode == 0
+
+
+# How many times RealDockerKillTest runs the --rm race (kill, then remove, as the
+# unit does when a job is refused or ends).
+DOCKER_REPEAT = int(os.environ.get("NEST_TEST_DOCKER_REPEAT", "3"))
+
+# destroy_container and remove_container against a real Docker daemon, on containers
+# started as the pool starts its runners' (--rm --init, with a cidfile), and
+# record_init given the init process's PID as Docker reports it. With FAIL set, the
+# Docker CLI's kill and rm fail without reaching the daemon, so the container
+# survives the failed command.
+REAL_DOCKER_SCRIPT = r"""
+github_api() { :; }
+container_name() { printf '%s-%s\n' "$PREFIX" "$1"; }
+if [ -n "${FAIL:-}" ]; then
+    docker() {
+        case $1 in
+        kill | rm) echo "Error response from daemon: injected failure" >&2; return 1 ;;
+        esac
+        command docker "$@"
+    }
+fi
+start() {
+    mkdir -p "$RUN_DIR/$1"
+    command docker run --detach --rm --init --cidfile "$RUN_DIR/$1/cid" \
+        --name "$(container_name "$1")" "$IMAGE" sleep 600 >/dev/null
+    record_init "$1" "$(command docker inspect --format '{{.State.Pid}}' "$(container_name "$1")")"
+}
+"""
+
+
+class RealDockerKillTest(unittest.TestCase):
+    """destroy_container and remove_container against a real Docker daemon, which
+    the stubs in DestroyContainerTest must match: a normal kill, the race between a
+    kill and --rm's own removal (NEST_TEST_DOCKER_REPEAT times), removing a
+    container that is gone, and a container that survives a failed command. Run as a
+    user who can't write the container's cgroup.kill, root can't kill it outside
+    Docker either, so that last one raises the ALERT and retires the runner."""
+
+    image = ""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not docker_works():
+            if DOCKER_REQUIRED:
+                raise AssertionError("NEST_TEST_DOCKER_REQUIRED=1 but Docker is not usable")
+            raise unittest.SkipTest("needs a usable Docker daemon")
+        dockerfile = (RUNNER_KIT / "image" / "Dockerfile").read_text()
+        found = re.search(r"^ARG BASE_IMAGE=(\S+@sha256:[0-9a-f]{64})$", dockerfile, re.MULTILINE)
+        assert found is not None
+        cls.image = found.group(1)
+        subprocess.run(
+            ["docker", "pull", "--quiet", cls.image], capture_output=True, check=True, timeout=600
+        )
+
+    def setUp(self) -> None:
+        job = os.environ.get("NEST_CI_JOB_ID", "local")
+        self.prefix = f"nest-ci-kill-test-{job}-{os.getpid()}-{time.monotonic_ns()}"
+        self.addCleanup(self.remove_left_over)
+
+    def remove_left_over(self) -> None:
+        listed = subprocess.run(
+            ["docker", "ps", "--all", "--quiet", "--filter", f"name={self.prefix}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        if ids := listed.stdout.split():
+            subprocess.run(
+                ["docker", "rm", "--force", *ids], capture_output=True, check=False, timeout=60
+            )
+
+    def lib(self, body: str, fail: bool = False) -> tuple[str, str, Path]:
+        """Runs `body` after lib.sh and REAL_DOCKER_SCRIPT; its stdout and stderr, and
+        its RUN_DIR, which outlives the call only until the test ends."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        script = (
+            f". {RUNNER_KIT / 'lib.sh'}\n{REAL_DOCKER_SCRIPT}\n"
+            f"RUN_DIR={tmp}/run REPOSITORY={REPOSITORY}\n{body}"
+        )
+        result = subprocess.run(
+            ["bash", "-c", "set -euo pipefail\n" + script],
+            env={
+                "PATH": os.environ["PATH"],
+                "PREFIX": self.prefix,
+                "IMAGE": self.image,
+                "FAIL": "yes" if fail else "",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=180,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout, result.stderr, tmp / "run"
+
+    def running(self, n: int) -> bool:
+        listed = subprocess.run(
+            ["docker", "ps", "--quiet", "--filter", f"name=^{self.prefix}-{n}$"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+        return bool(listed.stdout.strip())
+
+    def stops_running(self, n: int) -> bool:
+        """Whether Docker stops listing container N as running within 10 s: it may
+        still list it for a moment after the host shows its processes gone."""
+        deadline = time.monotonic() + 10
+        while self.running(n):
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.2)
+        return True
+
+    def test_a_normal_kill_keeps_the_runner(self) -> None:
+        out, err, run = self.lib(
+            "start 1\n"
+            'for f in init-pid init-start init-cgroup; do [ -s "$RUN_DIR/1/$f" ]; done\n'
+            'status=0; destroy_container 1 || status=$?; echo "status=$status"\n'
+        )
+        self.assertIn("status=0", out, out + err)
+        self.assertNotIn("ALERT", out + err)
+        self.assertFalse((run / "1" / "unusable").exists(), out + err)
+        self.assertTrue(self.stops_running(1), out)
+
+    def test_the_rm_race_never_raises_an_alert(self) -> None:
+        # The unit kills the container and at once removes it, while --rm is removing
+        # it too: docker rm succeeds, finds no such container, or finds its removal
+        # in progress. Whatever it returns, the host shows the container gone.
+        body = "".join(
+            f"start {n}\n"
+            f'k=0; destroy_container {n} || k=$?; r=0; remove_container {n} || r=$?\n'
+            f'echo "run {n}: kill=$k rm=$r"\n'
+            for n in range(1, DOCKER_REPEAT + 1)
+        )  # fmt: skip
+        out, err, run = self.lib(body)
+        for n in range(1, DOCKER_REPEAT + 1):
+            self.assertIn(f"run {n}: kill=0 rm=0", out, out + err)
+            self.assertFalse((run / str(n) / "unusable").exists(), out + err)
+        self.assertNotIn("ALERT", out + err)
+
+    def test_removing_a_container_that_is_gone(self) -> None:
+        # docker rm --force of a name with no container exits 0, saying nothing or,
+        # with some CLI versions, "No such container": logged, never trusted.
+        # With no container started (no cid) nothing needs proving; with one started
+        # and since gone, the host's evidence shows it gone.
+        out, err, run = self.lib(
+            'mkdir -p "$RUN_DIR/1"\n'
+            'a=0; remove_container 1 || a=$?; echo "none: $a"\n'
+            "start 2\n"
+            'command docker kill "$(container_name 2)" >/dev/null\n'
+            'until ! command docker inspect "$(container_name 2)" >/dev/null 2>&1; do sleep 0.2; done\n'
+            'b=0; remove_container 2 || b=$?; echo "gone: $b"\n'
+        )  # fmt: skip
+        self.assertIn("none: 0", out, out + err)
+        self.assertIn("gone: 0", out, out + err)
+        self.assertNotIn("ALERT", out + err)
+        for n in ("1", "2"):
+            self.assertFalse((run / n / "unusable").exists(), out + err)
+
+    def test_a_container_that_survives_the_failed_command(self) -> None:
+        # docker kill or rm fails and the container still runs. Root on the host
+        # (the pool's user) kills it through its cgroup, the host confirms it gone and
+        # the runner stays; anyone else can't write its cgroup.kill, so the host never
+        # shows it gone: ALERT and retire. Which one is decided while the container
+        # runs, before the call: after a kill outside Docker its cgroup is gone.
+        # Each on a runner of its own: the first one's record may still be being removed.
+        for n, verb, call in ((1, "kill", "destroy_container"), (2, "rm", "remove_container")):
+            with self.subTest(verb):
+                try:
+                    out, err, run = self.lib(
+                        f"start {n}\nCONFIRM_SECONDS=1\n"
+                        f'kill_file=/sys/fs/cgroup$(cat "$RUN_DIR/{n}/init-cgroup")/cgroup.kill\n'
+                        '[ -e "$kill_file" ]\n'
+                        'if [ -w "$kill_file" ]; then echo "can kill"; else echo "cannot kill"; fi\n'
+                        f'status=0; {call} {n} || status=$?; echo "status=$status"\n',
+                        fail=True,
+                    )  # fmt: skip
+                    self.assertIn(f"docker {verb} returned status 1", out)
+                    self.assertIn(f"its container still runs after docker {verb}", out)
+                    if os.geteuid() == 0:
+                        self.assertIn("can kill", out, out + err)
+                    if "cannot kill" in out:
+                        self.assertIn("status=1", out, out + err)
+                        self.assertIn(
+                            f"ALERT: runner {n}: the host does not confirm its container gone", err
+                        )
+                        self.assertTrue((run / str(n) / "unusable").exists(), out)
+                        self.assertTrue(self.running(n), out)
+                    else:
+                        self.assertIn("can kill", out, out + err)
+                        self.assertIn("status=0", out, out + err)
+                        self.assertIn(
+                            "root killed its container outside Docker; the host confirms it gone",
+                            out,
+                        )
+                        self.assertNotIn("ALERT", out + err)
+                        self.assertFalse((run / str(n) / "unusable").exists(), out)
+                        self.assertTrue(self.stops_running(n), out)
+                finally:
+                    self.remove_left_over()
 
 
 # A runner container's insides, as far as the gate sees them: the runner image's
@@ -1931,7 +3033,9 @@ class RunnerKitSecretsTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("shellcheck"), "needs shellcheck")
     def test_shellcheck(self) -> None:
         subprocess.run(
-            ["shellcheck", "-x", "--source-path=SCRIPTDIR", *map(str, self.scripts())], check=True
+            # --norc: the same checks wherever it runs, whatever .shellcheckrc is around.
+            ["shellcheck", "--norc", "-x", "--source-path=SCRIPTDIR", *map(str, self.scripts())],
+            check=True,
         )
 
 

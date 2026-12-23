@@ -61,8 +61,9 @@ for _ in 1 2 3 4; do
     bash)
         # The runner starts the hook as `bash [options] SCRIPT`.
         mapfile -d '' -t args < "/proc/$worker/cmdline"
-        [ -z "$hook" ] && [ "${#args[@]}" -ge 2 ] && [ "${args[-1]}" = "$here/job-started.sh" ] \
-            || break
+        if [ -n "$hook" ] || [ "${#args[@]}" -lt 2 ] || [ "${args[-1]}" != "$here/job-started.sh" ]; then
+            break
+        fi
         hook=$worker
         ;;
     *) break ;;
@@ -83,7 +84,12 @@ mkdir /run/nest-ci-gate/started 2>/dev/null || {
     exit 1
 }
 # No step has run: the job's user runs only the runner itself and the hook (sudo's
-# processes run as root).
+# processes run as root). A ps that fails, or lists none (the worker is one), tells
+# nothing, and refuses.
+if ! user_processes=$(ps -u "$job_user" -o pid=,comm=) || [ -z "$user_processes" ]; then
+    echo "::error::nest-ci gate: cannot list the job's user's processes" >&2
+    exit 1
+fi
 while read -r pid comm; do
     [ "$pid" != "$hook" ] || continue
     case $comm in
@@ -93,7 +99,7 @@ while read -r pid comm; do
         exit 1
         ;;
     esac
-done < <(ps -u "$job_user" -o pid=,comm=)
+done <<<"$user_processes"
 
 token=$(< /run/nest-ci-gate/token)
 [[ $token =~ ^[0-9a-f]{32}$ ]] || {
