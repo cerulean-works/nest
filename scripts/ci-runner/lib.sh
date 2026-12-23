@@ -753,6 +753,11 @@ run_runner() {
                         # release, and GitHub is asked again within the deadline.
                         unrecorded=yes
                         info "runner $n: GitHub records a trusted event, but the host's record of its container is incomplete; holding the worker"
+                    elif [ "$status" = 0 ] && [ $((SECONDS - started)) -ge "$bound" ]; then
+                        # Recording took it past the deadline: right before the
+                        # release, a late job is refused all the same.
+                        reason="the host's record of its container was complete only after $bound s"
+                        break
                     elif [ "$status" = 0 ]; then
                         # shellcheck disable=SC2086 # one or more PIDs
                         if ! kill -CONT $worker; then

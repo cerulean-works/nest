@@ -612,6 +612,10 @@ record_file() {
 eval "real_$(declare -f process_start)"
 process_start() {
     [ "${STUB_RECORD:-}" != unreadable-start ] || return 1
+    # A host slow to answer once the job started (slow-N: N seconds a read).
+    if [[ ${STUB_RECORD:-} == slow-* ]] && [ -e "$WORK/started" ]; then
+        sleep "${STUB_RECORD#slow-}"
+    fi
     real_process_start "$@"
 }
 cgroup_root_mounted() { :; }
@@ -1013,6 +1017,22 @@ class HostGateTest(unittest.TestCase):
                     out,
                 )
                 self.assertIn("docker kill", log)
+
+    def test_a_record_completed_after_the_deadline_releases_nothing(self) -> None:
+        # GitHub records a trusted event in time, and the host's record completes,
+        # but only after the deadline: root checks it again right before the release
+        # and refuses the job.
+        status, log, out, _ = self.run_job(
+            JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + HOLDS, record="slow-3"
+        )
+        self.assertNotEqual(status, 0, out)
+        self.assertNotIn("kill -CONT", log)
+        self.assertEqual(self.last_marker, "", out)
+        self.assertIn(
+            "the host's record of its container was complete only after 2 s; killing the container",
+            out,
+        )
+        self.assertIn("docker kill", log)
 
     def test_a_record_completed_on_a_later_try_releases_the_job(self) -> None:
         # One write fails the first time, or an earlier record was partial or of
