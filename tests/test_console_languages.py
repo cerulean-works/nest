@@ -72,6 +72,7 @@ class ConsoleLocaleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             console_page(privileged_api=False, locale="fr", locales=("en", "fr"))
 
+    @unittest.skipUnless((ROOT / "console").is_dir(), "needs the Console's sources")
     def test_the_console_has_messages_for_exactly_these_languages(self):
         settings = json.loads((ROOT / "console/project.inlang/settings.json").read_text())
         self.assertEqual(settings["baseLocale"], "en")
