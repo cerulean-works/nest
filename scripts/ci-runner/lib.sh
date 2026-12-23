@@ -216,22 +216,61 @@ process_start() {
     printf '%s\n' "${fields[19]}"
 }
 
-# record_init N PID (root): runner N's container's init process PID, as the host
-# sees it while the container runs, before root releases any job: its PID
+# init_cgroup PID: process PID's cgroup v2 path, when /proc gives exactly one (a
+# single line, 0::PATH, below the root).
+init_cgroup() {
+    local cgroup
+    cgroup=$(cat "/proc/$1/cgroup" 2>/dev/null) || return 1
+    [[ $cgroup =~ ^0::(/[A-Za-z0-9._@:/-]+)$ ]] || return 1
+    [[ ${BASH_REMATCH[1]} != *..* ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+# record_file N NAME VALUE (root): VALUE in runner N's file NAME, written whole or
+# not at all.
+record_file() {
+    printf '%s\n' "$3" >"$RUN_DIR/$1/$2.new" && mv -f -- "$RUN_DIR/$1/$2.new" "$RUN_DIR/$1/$2"
+}
+
+# init_recorded N: what record_init records for runner N, all of it, and valid.
+init_recorded() {
+    local pid='' start='' cgroup=''
+    [ ! -f "$RUN_DIR/$1/init-pid" ] || pid=$(cat "$RUN_DIR/$1/init-pid" 2>/dev/null) || pid=
+    [ ! -f "$RUN_DIR/$1/init-start" ] || start=$(cat "$RUN_DIR/$1/init-start" 2>/dev/null) || start=
+    [ ! -f "$RUN_DIR/$1/init-cgroup" ] || cgroup=$(cat "$RUN_DIR/$1/init-cgroup" 2>/dev/null) \
+        || cgroup=
+    [[ $pid =~ ^[1-9][0-9]*$ && $start =~ ^[0-9]+$ ]] || return 1
+    [[ $cgroup =~ ^/[A-Za-z0-9._@:/-]+$ && $cgroup != *..* ]]
+}
+
+# record_init N PID (root): records runner N's container's init process PID as the
+# host sees it while the container runs, before root releases any job: its PID
 # (init-pid), start time (init-start) and cgroup v2 path (init-cgroup), each written
-# only if read whole. container_gone confirms no kill or removal without all three.
+# whole. Called again, it completes or corrects what an earlier call couldn't read or
+# write; a record of another PID is replaced. Returns 0 once all three are recorded
+# and valid (init_recorded), and 1 otherwise: root releases no job until then.
 record_init() {
-    local n=$1 pid=$2 start cgroup
-    [ ! -e "$RUN_DIR/$n/init-pid" ] || return 0
-    printf '%s\n' "$pid" >"$RUN_DIR/$n/init-pid"
-    if start=$(process_start "$pid"); then
-        printf '%s\n' "$start" >"$RUN_DIR/$n/init-start"
+    local n=$1 pid=$2 recorded='' value
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    [ ! -f "$RUN_DIR/$n/init-pid" ] || recorded=$(cat "$RUN_DIR/$n/init-pid" 2>/dev/null) \
+        || recorded=
+    if [ "$recorded" != "$pid" ]; then
+        rm -f -- "$RUN_DIR/$n/init-start" "$RUN_DIR/$n/init-cgroup"
+        record_file "$n" init-pid "$pid" || return 1
     fi
-    cgroup=$(cat "/proc/$pid/cgroup" 2>/dev/null) || return 0
-    # cgroup v2 alone: a single line, 0::PATH.
-    [[ $cgroup =~ ^0::(/[A-Za-z0-9._@:/-]+)$ ]] || return 0
-    [[ ${BASH_REMATCH[1]} != *..* ]] || return 0
-    printf '%s\n' "${BASH_REMATCH[1]}" >"$RUN_DIR/$n/init-cgroup"
+    recorded=
+    [ ! -f "$RUN_DIR/$n/init-start" ] || recorded=$(cat "$RUN_DIR/$n/init-start" 2>/dev/null) \
+        || recorded=
+    if value=$(process_start "$pid") && [ "$value" != "$recorded" ]; then
+        record_file "$n" init-start "$value" || return 1
+    fi
+    recorded=
+    [ ! -f "$RUN_DIR/$n/init-cgroup" ] || recorded=$(cat "$RUN_DIR/$n/init-cgroup" 2>/dev/null) \
+        || recorded=
+    if value=$(init_cgroup "$pid") && [ "$value" != "$recorded" ]; then
+        record_file "$n" init-cgroup "$value" || return 1
+    fi
+    init_recorded "$n"
 }
 
 # container_gone N (root): whether runner N's container is gone, decided from the
@@ -243,11 +282,9 @@ record_init() {
 # there, and 2 when the evidence is missing or unreadable: unknown.
 container_gone() {
     local pid='' start='' cgroup='' dir events now
-    [ ! -f "$RUN_DIR/$1/init-pid" ] || pid=$(cat "$RUN_DIR/$1/init-pid")
-    [ ! -f "$RUN_DIR/$1/init-start" ] || start=$(cat "$RUN_DIR/$1/init-start")
-    [ ! -f "$RUN_DIR/$1/init-cgroup" ] || cgroup=$(cat "$RUN_DIR/$1/init-cgroup")
-    [[ $pid =~ ^[1-9][0-9]*$ && $start =~ ^[0-9]+$ ]] || return 2
-    [[ $cgroup =~ ^/[A-Za-z0-9._@:/-]+$ && $cgroup != *..* ]] || return 2
+    init_recorded "$1" || return 2
+    pid=$(cat "$RUN_DIR/$1/init-pid") && start=$(cat "$RUN_DIR/$1/init-start") \
+        && cgroup=$(cat "$RUN_DIR/$1/init-cgroup") || return 2
     cgroup_root_mounted || return 2
     dir=${CGROUP_ROOT:-/sys/fs/cgroup}$cgroup
     if [ -e "$dir" ]; then
@@ -365,7 +402,7 @@ prepare_runner() {
         || die "runner $n: marked unusable (see its journal); remove $dir/unusable to use it again"
     remove_container "$n" || die "runner $n: Docker did not remove its last container"
     rm -f -- "$dir/env" "$dir/runner-id" "$dir/runner-name" "$dir/verdict" "$dir/accepted" \
-        "$dir/cid" "$dir/init-pid" "$dir/init-start" "$dir/init-cgroup"
+        "$dir/cid" "$dir"/init-pid* "$dir"/init-start* "$dir"/init-cgroup*
     # The job check's signal to root (run_runner): the one host file a container
     # gets to write. Root-owned, writable but not readable by others; nobody else on
     # the host can reach it through the root-only directory, and a write only gets
@@ -506,14 +543,20 @@ github_job_in() {
     local dir=$1 id=$2 name=$3 runs list run jobs count found='' push='' pids=() pid
     runs=$(github_api GET "/repos/$REPOSITORY/actions/runs?status=in_progress&per_page=100") \
         || return 3
-    # Every run, in the form expected, and all of them: anything else is no answer.
-    jq -e '(.workflow_runs | type) == "array" and .total_count == (.workflow_runs | length)
+    # Every run, in the form expected, and all of them, whichever run is the
+    # runner's: anything else is no answer. Each field the check reads is there, of
+    # its type; null only where GitHub documents it (head_branch, as for a detached
+    # head; head_repository, for a fork since deleted), and a run without its head
+    # repository is never trusted.
+    jq -e 'def repo: type == "object" and (.id | type) == "number"
+            and (.full_name | type) == "string" and (.fork | type) == "boolean";
+        (.workflow_runs | type) == "array" and .total_count == (.workflow_runs | length)
         and all(.workflow_runs[]; type == "object"
             and (.id | type) == "number" and (.status | type) == "string"
             and (.event | type) == "string" and (.head_sha | type) == "string"
-            and ((.head_branch | type) | IN("string", "null"))
-            and (.repository | type) == "object"
-            and ((.head_repository | type) | IN("object", "null")))' \
+            and has("head_branch") and ((.head_branch | type) | IN("string", "null"))
+            and (.repository | repo)
+            and has("head_repository") and (.head_repository == null or (.head_repository | repo)))' \
         <<<"$runs" >/dev/null 2>&1 || return 4
     list=$(jq -r '.workflow_runs[].id' <<<"$runs") || return 3
     for run in $list; do
@@ -537,13 +580,18 @@ github_job_in() {
         [ -e "$dir/$run.ok" ] || return 3
         jobs=$(cat "$dir/$run")
         # The run's whole job list, in the form expected: anything else is no answer,
-        # never "no job in this run".
+        # never "no job in this run". A job in progress has its runner, ID and name: one
+        # without, or with only one of them, may be the runner's own job, so the
+        # lookup is no answer yet either.
         jq -e '(.jobs | type) == "array" and .total_count == (.jobs | length)
             and all(.jobs[]; type == "object"
                 and (.id | type) == "number" and (.run_id | type) == "number"
                 and (.status | type) == "string"
                 and has("runner_id") and ((.runner_id | type) | IN("number", "null"))
-                and has("runner_name") and ((.runner_name | type) | IN("string", "null")))' \
+                and has("runner_name") and ((.runner_name | type) | IN("string", "null"))
+                and (.status != "in_progress"
+                    or ((.runner_id | type) == "number" and .runner_id > 0
+                        and (.runner_name | type) == "string" and .runner_name != "")))' \
             <<<"$jobs" >/dev/null 2>&1 || return 4
         count=$(jq --argjson id "$id" '[.jobs[] | select(.runner_id == $id)] | length' \
             <<<"$jobs" 2>/dev/null) || return 3
@@ -635,7 +683,7 @@ run_runner() {
         trap 'exit 2' INT TERM
         local started='' trusted='' accepted='' released=0 asked=-9 since=$SECONDS
         local worker='' container_pid='' message reason bound=${ACCEPT_SECONDS:-60}
-        local ended='' code=1
+        local ended='' code=1 unrecorded=''
         while :; do
             if read -r -t 0.1 -u 3 message; then
                 # The gate stopped the worker again before it sent this; root alone
@@ -668,7 +716,8 @@ run_runner() {
                 [ -z "$container_pid" ] || rm -f -- "$RUN_DIR/$n/env"
                 # Its init process, for a kill without Docker (kill_outside_docker)
                 # and to confirm one Docker failed (container_gone).
-                [ -z "$container_pid" ] || record_init "$n" "$container_pid"
+                # Recorded again before the release if anything is missing.
+                [ -z "$container_pid" ] || record_init "$n" "$container_pid" || true
                 if [ "$status" = 1 ]; then
                     if [ -n "$container_pid" ] || [ $((SECONDS - since)) -lt 120 ]; then
                         continue
@@ -696,7 +745,14 @@ run_runner() {
                     # A record that came after the deadline releases nothing.
                     if [ $((SECONDS - started)) -ge "$bound" ]; then
                         reason="GitHub records no trusted event for the job within $bound s"
+                        [ -z "$unrecorded" ] \
+                            || reason="the host's record of its container is still incomplete after $bound s"
                         break
+                    elif [ "$status" = 0 ] && ! record_init "$n" "$container_pid"; then
+                        # Without it, root could not tell the container's end: no
+                        # release, and GitHub is asked again within the deadline.
+                        unrecorded=yes
+                        info "runner $n: GitHub records a trusted event, but the host's record of its container is incomplete; holding the worker"
                     elif [ "$status" = 0 ]; then
                         # shellcheck disable=SC2086 # one or more PIDs
                         if ! kill -CONT $worker; then
@@ -719,6 +775,8 @@ run_runner() {
                 fi
                 [ $((SECONDS - started)) -ge "$bound" ] || continue
                 reason="GitHub records no trusted event for the job within $bound s"
+                [ -z "$unrecorded" ] \
+                    || reason="the host's record of its container is still incomplete after $bound s"
                 break
             fi
             if [ -n "$accepted" ]; then
@@ -806,8 +864,8 @@ stop_runner() {
     dir=$RUN_DIR/$n
     # A Docker that doesn't answer retires the runner, which deletes its registration.
     remove_container "$n" || true
-    rm -f -- "$dir/env" "$dir/verdict" "$dir/accepted" "$dir/cid" "$dir/init-pid" \
-        "$dir/init-start" "$dir/init-cgroup"
+    rm -f -- "$dir/env" "$dir/verdict" "$dir/accepted" "$dir/cid" "$dir"/init-pid* \
+        "$dir"/init-start* "$dir"/init-cgroup*
     [ ! -f "$dir/runner-id" ] || id=$(cat "$dir/runner-id")
     rm -f -- "$dir/runner-id" "$dir/runner-name"
     [[ $id =~ ^[0-9]+$ ]] || return 0

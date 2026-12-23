@@ -490,7 +490,7 @@ def runs_fixture(
         "event": event,
         "head_branch": head_branch,
         "head_sha": head_sha,
-        "repository": {"id": repository[0], "full_name": repository[1]},
+        "repository": {"id": repository[0], "full_name": repository[1], "fork": False},
         "head_repository": head,
     }
     return json.dumps({"total_count": 1, "workflow_runs": [run]})
@@ -591,10 +591,27 @@ find_worker() {
     fi
     [ -e "$WORK/started" ]
 }
-eval "real_$(declare -f record_init)"
-record_init() {
-    real_record_init "$@"
-    printf '%s\n' /nest-ci-test/runner-2 >"$RUN_DIR/$1/init-cgroup"
+init_cgroup() { echo /nest-ci-test/runner-2; }
+# A record that can't be read or written (STUB_RECORD): init-pid, init-start or
+# init-cgroup can't be written, ever or (NAME-once) the first time; or the init
+# process's start time can't be read (unreadable-start).
+eval "real_$(declare -f record_file)"
+record_file() {
+    case ${STUB_RECORD:-} in
+    "$2") return 1 ;;
+    "$2-once")
+        if [ ! -e "$WORK/record-failed" ]; then
+            : >"$WORK/record-failed"
+            return 1
+        fi
+        ;;
+    esac
+    real_record_file "$@"
+}
+eval "real_$(declare -f process_start)"
+process_start() {
+    [ "${STUB_RECORD:-}" != unreadable-start ] || return 1
+    real_process_start "$@"
 }
 cgroup_root_mounted() { :; }
 kill() {
@@ -691,12 +708,17 @@ class HostGateTest(unittest.TestCase):
         # Run ID (or any other name) to the file of that name in STUB_JOBS_DIR.
         jobs_dir: dict | None = None,
         jobs_delay: str = "",
+        record: str = "",
+        recorded: dict[str, str] | None = None,
     ) -> tuple[int, str, str, bool]:
         """Returns run_runner's status, the stubs' log, its output (stdout, then
         stderr), and whether the registration file is gone."""
         with tempfile.TemporaryDirectory() as tmp_name:
             tmp = Path(tmp_name)
             run = gate_dir(tmp)
+            # What an earlier, partial record left.
+            for name, value in (recorded or {}).items():
+                (run / name).write_text(value)
             (tmp / "container.sh").write_text(SESSION + container)
             real_find = (
                 f'eval "$(. {RUNNER_KIT / "lib.sh"}; declare -f find_worker)"\n' if inspect else ""
@@ -753,6 +775,7 @@ class HostGateTest(unittest.TestCase):
                     }.get(hang, ""),
                     "STUB_JOBS_DIR": str(tmp / "jobs"),
                     "STUB_JOBS_DELAY": jobs_delay,
+                    "STUB_RECORD": record,
                     # Never the host's: a fake hierarchy, which exists only if a test
                     # makes one.
                     "CGROUP_ROOT": str(tmp / "cgroup"),
@@ -965,6 +988,55 @@ class HostGateTest(unittest.TestCase):
         self.assertEqual(self.last_marker, "", out)
         self.assertEqual(log.count("kill -CONT"), 0, log)
 
+    def test_no_job_is_released_without_the_hosts_complete_record(self) -> None:
+        # GitHub records a trusted event, but root never got the container's init
+        # PID, its start time or its cgroup recorded, whether a write or a read failed:
+        # it holds the worker, records again each time it asks GitHub, and at the bound
+        # refuses the job and kills the container. No step ever runs.
+        for record in ("init-pid", "init-start", "init-cgroup", "unreadable-start"):
+            with self.subTest(record):
+                status, log, out, _ = self.run_job(
+                    JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + HOLDS, record=record
+                )
+                self.assertNotEqual(status, 0, out)
+                self.assertNotIn("kill -CONT", log)
+                self.assertEqual(self.last_marker, "", out)
+                self.assertIn(
+                    "GitHub records a trusted event, but the host's record of its container "
+                    "is incomplete; holding the worker",
+                    out,
+                )
+                self.assertIn(
+                    "the host's record of its container is still incomplete after 2 s; "
+                    "killing the container",
+                    out,
+                )
+                self.assertIn("docker kill", log)
+
+    def test_a_record_completed_on_a_later_try_releases_the_job(self) -> None:
+        # One write fails the first time, or an earlier record was partial or of
+        # another process: a later try completes or replaces it, and the trusted job
+        # runs as usual.
+        partial = {"init-pid": "1\n", "init-start": "", "init-cgroup": "/a/../b\n",
+                   "init-start.new": "12"}  # fmt: skip
+        # (name, STUB_RECORD, what an earlier record left)
+        for name, record, recorded in (
+            ("init-pid failed once", "init-pid-once", None),
+            ("init-start failed once", "init-start-once", None),
+            ("init-cgroup failed once", "init-cgroup-once", None),
+            ("a partial record", "", partial),
+        ):
+            with self.subTest(name):
+                status, log, out, _ = self.run_job(
+                    JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS,
+                    record=record,
+                    recorded=recorded,
+                )
+                self.assertEqual(status, 0, out)
+                self.assertEqual(self.last_marker, "step\n", out)
+                self.assertNotIn("docker kill", log)
+                self.assertNotIn("ALERT", out)
+
     def test_a_container_nothing_can_kill_raises_an_alert(self) -> None:
         # docker kill hangs or fails at once without killing, and there is no cgroup
         # to write to and no init process of the container's to kill: the host shows
@@ -1058,7 +1130,13 @@ class HostGateTest(unittest.TestCase):
         # gives. It never counts as "no job on the runner in that run": the whole
         # lookup is inconclusive (4).
         ours = json.loads(run_jobs(100, 4242))["jobs"][0]
-        for name, bad in (
+
+        def in_progress(runner_id: int | None, runner_name: str | None) -> str:
+            job = {"id": 11100, "run_id": 111, "status": "in_progress",
+                   "runner_id": runner_id, "runner_name": runner_name}  # fmt: skip
+            return json.dumps({"total_count": 1, "jobs": [job]})
+
+        for name, bad, *rest in (
             ("jobs not a list", '{"total_count": 0, "jobs": {}}'),
             (
                 "runner ID a string",
@@ -1072,13 +1150,23 @@ class HostGateTest(unittest.TestCase):
             ("a job without its run", json.dumps({"total_count": 1, "jobs": [
                 {k: v for k, v in json.loads(run_jobs(111, 7))["jobs"][0].items()
                  if k != "run_id"}]})),
+            # A job in progress, on no runner or only partly assigned one: it may be
+            # this runner's job.
+            ("a job in progress on no runner", in_progress(None, None)),
+            ("a job in progress with no runner name", in_progress(7, None)),
+            ("a job in progress with no runner ID", in_progress(None, "other-7")),
+            ("a job in progress on runner 0", in_progress(0, "other-0")),
+            ("a job in progress with an empty runner name", in_progress(7, "")),
             # In the runner's own run, beside its valid job.
-            ("a bad entry beside the match", "same run"),
+            ("a bad entry beside the match", "same run", None),
+            ("a job in progress on no runner beside the match", "same run",
+             json.loads(in_progress(None, None))["jobs"][0]),
         ):  # fmt: skip
+            beside = rest[0] if rest else None
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp_name:
                 tmp = Path(tmp_name)
                 if bad == "same run":
-                    (tmp / "100").write_text(json.dumps({"total_count": 2, "jobs": [ours, None]}))
+                    (tmp / "100").write_text(json.dumps({"total_count": 2, "jobs": [ours, beside]}))
                 else:
                     (tmp / "100").write_text(run_jobs(100, 4242))
                     (tmp / "111").write_text(bad)
@@ -1117,6 +1205,26 @@ class HostGateTest(unittest.TestCase):
                 {k: v for k, v in runs["workflow_runs"][2].items() if k != "event"}]}),
             ("a head repository not an object", runs | {"workflow_runs": [
                 *runs["workflow_runs"][:2], runs["workflow_runs"][2] | {"head_repository": 1}]}),
+            *(
+                (f"another run's {what}", runs | {"workflow_runs": [
+                    *runs["workflow_runs"][:2], change(runs["workflow_runs"][2])]})
+                for what, change in (
+                    ("repository {}", lambda run: run | {"repository": {}}),
+                    ("repository null", lambda run: run | {"repository": None}),
+                    ("head repository {}", lambda run: run | {"head_repository": {}}),
+                    ("repository without fork", lambda run: run | {"repository": {
+                        k: v for k, v in run["repository"].items() if k != "fork"}}),
+                    ("head repository without its name", lambda run: run | {
+                        "head_repository": {k: v for k, v in run["head_repository"].items()
+                                            if k != "full_name"}}),
+                    ("head repository ID a string", lambda run: run | {
+                        "head_repository": run["head_repository"] | {"id": "1"}}),
+                    ("missing head branch", lambda run: {
+                        k: v for k, v in run.items() if k != "head_branch"}),
+                    ("missing head repository", lambda run: {
+                        k: v for k, v in run.items() if k != "head_repository"}),
+                )
+            ),
             ("runs not a list", {"total_count": 0, "workflow_runs": {}}),
             ("more runs than listed", runs | {"total_count": 150}),
             ("no count", {"workflow_runs": runs["workflow_runs"]}),
