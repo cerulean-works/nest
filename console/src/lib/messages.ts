@@ -84,16 +84,24 @@ const known = (table: Record<string, Text>, code: string | null): Text | null =>
 	code && Object.hasOwn(table, code) ? table[code] : null;
 
 /**
- * A failure, as one sentence: the reason or error code in the page's language; for a code this
- * Console doesn't know, the server's own (English) `message`, else a sentence naming the code.
+ * A failure, as one sentence, most specific first (#466):
+ * 1. a `reason` this Console knows, in the page's language;
+ * 2. a `reason` it doesn't know: the server's own (English) `message`, which says more than the
+ *    code's generic sentence, else the known `code`'s translation;
+ * 3. no `reason`: the known `code`'s translation;
+ * 4. otherwise the server's `message`, else a sentence naming the code.
  */
 export function describe(error: unknown): string {
 	if (error instanceof SignedOut) return m.error_unauthenticated();
 	if (error instanceof ApiError) {
-		const text = known(REASONS, error.reason) ?? known(ERRORS, error.code);
-		if (text) return text();
-		const message = error.body?.message;
-		if (typeof message === 'string' && message.trim()) return message;
+		const reason = known(REASONS, error.reason);
+		if (reason) return reason();
+		const raw = error.body?.message;
+		const message = typeof raw === 'string' && raw.trim() ? raw : null;
+		if (error.reason && message) return message;
+		const code = known(ERRORS, error.code);
+		if (code) return code();
+		if (message) return message;
 		if (error.status >= 500) return m.error_server();
 		return m.error_refused({ code: error.code ?? String(error.status) });
 	}

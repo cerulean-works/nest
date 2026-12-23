@@ -56,6 +56,29 @@ describe('refusals in the page language', () => {
 		expect(explain(refused)).toBe('目前無法讀取執行封存，請稍後再試。');
 	});
 
+	it("prefers the server's message to a known code when the reason is unknown", () => {
+		page('zh-TW', 'en zh-TW');
+		const refused = new ApiError(503, 'archive_unavailable', 'future_reason', {
+			message: 'Server explanation'
+		});
+		expect(explain(refused)).toBe('Server explanation');
+	});
+
+	it('uses the known code when the reason is unknown and the server says nothing', () => {
+		page('zh-TW', 'en zh-TW');
+		const refused = new ApiError(503, 'archive_unavailable', 'future_reason');
+		expect(explain(refused)).toBe('目前無法讀取執行封存，請稍後再試。');
+		expect(
+			explain(new ApiError(503, 'archive_unavailable', 'future_reason', { message: ' ' }))
+		).toBe('目前無法讀取執行封存，請稍後再試。');
+	});
+
+	it('keeps a known reason first, whatever the server says', () => {
+		const refused = new ApiError(403, 'forbidden', 'role', { message: 'Server explanation' });
+		expect(explain(refused)).not.toBe('Server explanation');
+		expect(explain(refused)).toBe(explain(new ApiError(403, 'forbidden', 'role')));
+	});
+
 	it("falls back to the server's own message for a code it doesn't know", () => {
 		page('zh-TW', 'en zh-TW');
 		const refused = new ApiError(409, 'brand_new_code', null, {
