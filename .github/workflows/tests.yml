@@ -97,18 +97,40 @@ jobs:
             echo "NEST_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:$PORT/postgres"
             echo "NEST_TEST_PG_BIN=/usr/lib/postgresql/17/bin"
           } >> "$GITHUB_ENV"
+      # The service is a throwaway test database, removed with the job: it skips the
+      # flushes that make a commit durable, which the tests never rely on (a crash of
+      # the job's machine discards the database anyway). A service container takes no
+      # server options, so the settings are made with ALTER SYSTEM and a reload.
+      - name: Run the PostgreSQL service without durable commits
+        env:
+          PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: |
+          url="postgresql://postgres:postgres@127.0.0.1:$PORT/postgres"
+          psql=/usr/lib/postgresql/17/bin/psql
+          "$psql" "$url" -v ON_ERROR_STOP=1 -q \
+            -c "ALTER SYSTEM SET fsync = off" \
+            -c "ALTER SYSTEM SET synchronous_commit = off" \
+            -c "ALTER SYSTEM SET full_page_writes = off" \
+            -c "SELECT pg_reload_conf()"
+          for _ in $(seq 50); do
+            [ "$("$psql" "$url" -Atc "SELECT current_setting('fsync') || current_setting('synchronous_commit') || current_setting('full_page_writes')")" = offoffoff ] && exit 0
+            sleep 0.2
+          done
+          echo "::error::the PostgreSQL service did not take fsync, synchronous_commit and full_page_writes off"
+          exit 1
       # The Slurm submission command is tested under dash, bash and zsh login shells.
       # The self-hosted runner image has zsh already.
       - name: Install zsh for the submission shell tests
         if: needs.route.outputs.self-hosted != 'true'
         run: sudo apt-get install -y zsh
+      # Throwaway too: no durable commits, as for the service above.
       - name: Start a TLS-enabled PostgreSQL for the TLS verification tests
         run: |
           certs="$RUNNER_TEMP/postgres-tls"
           bash tests/make_postgres_tls_certs.sh "$certs"
           docker run -d --name "$NEST_CI_JOB_ID-postgres-tls" -p 127.0.0.1::5432 \
             -e POSTGRES_PASSWORD=postgres -v "$certs:/certs:ro" postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a \
-            bash -c 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres /tmp/server.* && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key'
+            bash -c 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres /tmp/server.* && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key -c fsync=off -c synchronous_commit=off -c full_page_writes=off'
           for _ in $(seq 60); do
             docker exec "$NEST_CI_JOB_ID-postgres-tls" pg_isready -U postgres -h 127.0.0.1 && break
             sleep 1

@@ -21,10 +21,15 @@ uv run python -m unittest discover -s tests -v
 
 The PostgreSQL tests (migrations, `nest-db`, Controller restart persistence) need a
 real server and are skipped without one. Point them at any PostgreSQL 14 or newer
-whose user may create databases; each test creates and drops its own database:
+whose user may create databases; each test creates and drops its own database. A
+throwaway server can skip the flushes that make commits durable (`fsync`,
+`synchronous_commit`, `full_page_writes` off), as CI's do: no test relies on them,
+and the database tests run several times faster on a slow disk. Never use these
+settings for a server whose data you keep:
 
 ```bash
-docker run -d --name nest-test-postgres -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:5432:5432 postgres:17
+docker run -d --name nest-test-postgres -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:5432:5432 postgres:17 \
+    -c fsync=off -c synchronous_commit=off -c full_page_writes=off
 export NEST_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres
 uv run pytest tests/test_database.py
 ```
@@ -38,7 +43,7 @@ Two groups need more than one server:
   ```bash
   bash tests/make_postgres_tls_certs.sh /tmp/nest-tls
   docker run -d --name nest-test-postgres-tls -p 127.0.0.1:5433:5432 -e POSTGRES_PASSWORD=postgres \
-      -v /tmp/nest-tls:/certs:ro postgres:17 bash -c 'cp /certs/server.* /tmp/ && chown postgres /tmp/server.* && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key'
+      -v /tmp/nest-tls:/certs:ro postgres:17 bash -c 'cp /certs/server.* /tmp/ && chown postgres /tmp/server.* && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key -c fsync=off -c synchronous_commit=off -c full_page_writes=off'
   export NEST_TEST_TLS_DATABASE_URL=postgresql://postgres:postgres@localhost:5433/postgres
   export NEST_TEST_TLS_CA_FILE=/tmp/nest-tls/ca.crt NEST_TEST_TLS_OTHER_CA_FILE=/tmp/nest-tls/other-ca.crt
   ```
@@ -125,8 +130,9 @@ GitHub-hosted runners or, for trusted events with `NEST_CI_SELF_HOSTED` set, on 
 self-hosted pool; see [Run CI on a self-hosted runner](ci-self-hosted-runner).
 
 - **Tests** (`test (3.14, shard N/4)` and `coverage`): four parallel shard jobs,
-  each with PostgreSQL 17, a TLS PostgreSQL, the PostgreSQL 17 client tools, Envoy,
-  promtool and Chromium, running its quarter of the suite with coverage on one
+  each with PostgreSQL 17, a TLS PostgreSQL (both throwaway, with `fsync`,
+  `synchronous_commit` and `full_page_writes` off), the PostgreSQL 17 client tools,
+  Envoy, promtool and Chromium, running its quarter of the suite with coverage on one
   worker per vCPU. Every shard provisions every fixture, since any test can land in any
   shard. The `coverage` job combines the shards' coverage data and reports it, and
   merges their measured durations into the `test-durations` artifact.
@@ -136,7 +142,8 @@ self-hosted pool; see [Run CI on a self-hosted runner](ci-self-hosted-runner).
   the in-image unittest suite, `smoke_compose.sh`), `postgres`, `env-only`,
   `postgres-upgrade`, `postgres-tls`, `tailnet-ssh`, `public-grpc-networks` and
   `two-environments`. The `test` job keeps the workflow's single check and fails
-  unless every smoke job succeeded.
+  unless every smoke job succeeded. Their PostgreSQL keeps the deployment's own
+  Compose settings, durable commits included: these jobs test that deployment.
 - **HPC runtime image**: builds the `hpc-runtime` target once as an OCI archive,
   runs `smoke_hpc_runtime.sh` against that exact image and records its manifest.
   Only pushes to `main` and release tags publish to GHCR, from separate jobs; see
