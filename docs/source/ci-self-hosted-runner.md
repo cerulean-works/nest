@@ -235,34 +235,29 @@ that times out kills the job. Two cases remain, both accepted:
 
 - With Docker that slow and a hook that dies before its gate, an unheld job has up
   to 10 s before root's check times out and kills it.
-- When `docker kill` fails, root logs its error and counts the container as killed
-  only on two answers that agree, so the runner stays in service (a container
-  started with `--rm` can end while it is killed):
-  - Docker's, explicit, for the ID `docker run` recorded: inspecting it reports it
-    exited or dead, or fails with "No such container" naming that ID. An empty,
-    failed or unclear answer, or none within 10 s, is none.
-  - The host's, from what root recorded itself while the container ran, before it
-    released any job: the container init process's PID, its start time, and its
-    actual cgroup v2 path, read from `/proc/<pid>/cgroup` rather than from where
-    Docker's cgroups are expected to be. All three must have been recorded, the
-    cgroup v2 hierarchy must still be mounted and readable, that cgroup must be gone
-    or hold no process in it or below it (`populated 0`), and that process must be
-    gone: no process with its PID, or one that started at another time (a reused
-    PID).
-
-  Anything missing, unreadable or unclear counts as not killed.
-- A failed `docker rm` (the unit's stop, and the start of the next job, remove the
-  container) is settled the same way. The one other case that counts as removed is
-  Docker having no container of the runner's name when none was started since the
-  last start (no recorded container ID).
-- When `docker kill` hangs, or fails without those answers, root kills the
-  container without Docker: it writes to the container's `cgroup.kill` (cgroup v2),
-  found from the container ID `docker run` recorded or at the cgroup root recorded
-  for its init process, or else sends `SIGKILL` to the container's
-  init process, recorded at its start. Either way it retires the runner. Only if all
-  three fail (`docker kill` hung or failed, and neither a cgroup nor an init process
-  was found and killed) can the container go on running. Root then logs an `ALERT`
-  to the unit's journal (stderr), exits non-zero and keeps the runner retired.
+- After `docker kill` or `docker rm` (the unit's stop, and the start of the next
+  job, remove the container), root never takes Docker's word: whatever Docker
+  returns (success, "No such container", a removal already in progress, an error,
+  or nothing within 10 s, twice) is logged for diagnosis only. The host's evidence
+  decides, recorded by root itself while the container ran, before it released any
+  job: the container init process's PID, its start time, and its actual cgroup v2
+  path, read from `/proc/<pid>/cgroup` rather than from where Docker's cgroups are
+  expected to be. The container is gone when all three were recorded, the cgroup v2
+  hierarchy is still mounted and readable, that cgroup is gone or holds no process
+  in it or below it (`populated 0`), and that process is gone: no process with its
+  PID, or one that started at another time (a reused PID). Root checks for up to
+  `CONFIRM_SECONDS` (10 s), since a container started with `--rm` can still be
+  ending.
+- Confirmed gone, the runner stays in service. Otherwise root kills the container
+  without Docker: it writes to the container's `cgroup.kill` (cgroup v2), found
+  from the container ID `docker run` recorded or at the cgroup recorded for its init
+  process, or else sends `SIGKILL` to that init process, and checks again for up to
+  `CONFIRM_SECONDS`. Confirmed then, the runner stays in service. If not, or if the
+  evidence is missing or unreadable, the container may go on running: root logs an
+  `ALERT` to the unit's journal (stderr), retires the runner and, for a job, exits
+  non-zero.
+- A container never started since the last start (no recorded container ID) needs
+  no evidence; only a `docker rm` that never answers then retires the runner.
 
 The check can't run before the runner starts: with JIT registration, GitHub gives a
 runner its job only after the runner connects, so nothing on the host knows the job
@@ -294,14 +289,16 @@ in advance.
     (`null`, `{}`, a field missing or of another type, beside the runner's own job
     or in another run), or not whole, is inconclusive: root asks again, releases the
     job if GitHub then answers in full, and otherwise kills it at the bound.
-  - When `docker kill` fails, the runner stays in service only if Docker says the
-    container is gone or stopped and the host's evidence agrees: the recorded
+  - After `docker kill` or `docker rm`, whatever Docker returned (success, "No
+    such container", a removal in progress, an error, no answer), the runner stays
+    in service only when the host's evidence shows the container gone: the recorded
     cgroup gone or unpopulated, and the recorded process ended, or its PID reused by
-    a process that started later. A cgroup outside the layouts Docker is expected to
-    use that still holds processes is killed there, and the runner retired. A live
-    recorded process, evidence never recorded, a hierarchy no longer mounted, an
-    unreadable cgroup, or an empty, failed or hung answer from Docker raises the
-    `ALERT` (on stderr, a socket as under systemd) or retires the runner.
+    a process that started later, within the window or after root kills it through
+    its recorded cgroup (also one outside the layouts Docker is expected to use). A
+    live recorded process, evidence never recorded or only in part, a hierarchy no
+    longer mounted, or an unreadable cgroup raises the `ALERT` (on stderr, a socket
+    as under systemd) and retires the runner, also at the unit's stop during a job.
+    A container never started needs no evidence.
   - Every call to GitHub gets only the time left before the deadline, retries
     included, and none once it is past.
   - Root's GitHub check against every field it reads: the repository's and head's
@@ -311,13 +308,15 @@ in advance.
     message (the hook or gate was killed, crashed, hung or never started), an
     `accept` after the bound, a refusal, and a forged or token-less `accept`.
   - A replayed `accept` after the acceptance kills the container too.
-  - A `docker rm` that fails with the container still running (also at the unit's
-    stop during a job) retires the runner, through its recorded cgroup or with an
-    `ALERT`; one whose container Docker and the host confirm gone, or that finds no
-    container when none was started, keeps it.
   - An accepted, trusted job runs to its end, and root deletes the registration file
     once the container exists. When the job's worker ends and the runner stays,
     root destroys the container.
+- `docker kill` and `docker rm` against a real Docker daemon, on containers started
+  as the pool starts its runners' (`--rm --init`, with a cidfile): a normal kill, the
+  race between a kill and `--rm`'s own removal (`NEST_TEST_DOCKER_REPEAT` times), a
+  removal of a container that is gone, and a container that survives a failed
+  command (an `ALERT` and a retired runner when the test can't write its
+  `cgroup.kill`, as a non-root user can't).
 - Root's detection and signals on a real process named `Runner.Worker`, in a
   container's own PID namespace, including a namespace that is gone, which counts as
   "can't tell".
@@ -649,19 +648,24 @@ their own. If a runner keeps failing to start, read its journal:
 - *GitHub's record of the job could not be read, or is ambiguous*: the API call
   failed (check the token and the host's egress to GitHub), or GitHub listed more
   than one job on the runner. Root never releases a job it can't read.
-- *ALERT: … neither Docker, its cgroup nor its init process killed its container*:
-  the container may still run. Stop it by hand, from the host
+- *ALERT: … the host does not confirm its container gone after docker … and a kill
+  outside Docker*: the container may still run. Stop it by hand, from the host
   (`/run/nest-ci-runner/N/cid` has its ID), before anything else below.
-- *docker kill failed with status …*: Docker's own error follows. If the next line
-  is *Docker reports its container gone or stopped*, the container is gone and the
-  runner stays in service; otherwise an `ALERT` or *marked unusable* follows.
-- *docker rm failed with status …*: as for `docker kill` above.
-- *marked unusable*: Docker failed to kill or remove the runner's container, without
-  answering that it is gone, or didn't kill or remove it within 10 s, twice. Every Docker and `pgrep` call root makes for a job has that bound, and
-  a check that times out kills the job. The runner's registration is deleted and it
-  doesn't start again. Check `systemctl status docker sysbox`, make sure the
-  container is gone (`docker ps -a`), then remove `/run/nest-ci-runner/N/unusable`
-  and restart the unit.
+- *docker kill returned status …* or *docker rm returned status …*: Docker's own
+  answer, for diagnosis only; the host's evidence decides what follows.
+- *its container still runs after docker …; killing it outside Docker*, then *root
+  killed its container outside Docker; the host confirms it gone*: Docker left the
+  container running, root killed it through its cgroup, and the runner stays in
+  service. Check `systemctl status docker sysbox`.
+- *no readable evidence that its container is gone*: what root recorded at the
+  container's start is missing, or the cgroup v2 hierarchy can't be read. An
+  `ALERT` follows.
+- *marked unusable*: the host does not confirm the runner's container gone, or
+  Docker didn't remove a container never started within 10 s, twice. Every Docker
+  and `pgrep` call root makes for a job has that bound, and a check that times out
+  kills the job. The runner's registration is deleted and it doesn't start again.
+  Check `systemctl status docker sysbox`, make sure the container is gone (`docker
+  ps -a`), then remove `/run/nest-ci-runner/N/unusable` and restart the unit.
 - *the job ended; killing the container*: normal. The job's worker ended and the
   runner didn't leave within 10 s.
 - *cannot tell whether the job started* or *cannot see the container's

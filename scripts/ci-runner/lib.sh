@@ -219,7 +219,7 @@ process_start() {
 # record_init N PID (root): runner N's container's init process PID, as the host
 # sees it while the container runs, before root releases any job: its PID
 # (init-pid), start time (init-start) and cgroup v2 path (init-cgroup), each written
-# only if read whole. container_gone confirms no kill without all three.
+# only if read whole. container_gone confirms no kill or removal without all three.
 record_init() {
     local n=$1 pid=$2 start cgroup
     [ ! -e "$RUN_DIR/$n/init-pid" ] || return 0
@@ -234,111 +234,123 @@ record_init() {
     printf '%s\n' "${BASH_REMATCH[1]}" >"$RUN_DIR/$n/init-cgroup"
 }
 
-# container_gone N (root): a positive answer, from Docker and from the host alike,
-# that runner N's container, by the ID docker run recorded, no longer runs.
-#   - Docker answers for that ID explicitly: inspecting it reports it exited or
-#     dead, or fails with "No such container" (or "object") naming that ID. An
-#     empty, failed, hung or other answer is none.
-#   - The host shows it from what record_init recorded while the container ran, not
-#     from where its cgroup is expected to be: all three were recorded; the cgroup v2
-#     hierarchy they were read from is still mounted and readable; the recorded
-#     cgroup is gone or holds no process, in it or below it; and the recorded process
-#     is gone (no process with that PID, or one that started at another time).
-# Anything missing, unreadable or unclear is no answer, and returns 1.
+# container_gone N (root): whether runner N's container is gone, decided from the
+# host's evidence alone, as record_init recorded it while the container ran; never
+# from what the Docker CLI says. Returns 0 when it is: the cgroup v2 hierarchy is
+# still mounted and readable, the recorded cgroup is gone or holds no process (in it
+# or below it), and the recorded init process is gone (no process with its PID, or
+# one that started at another time). Returns 1 while the evidence shows it still
+# there, and 2 when the evidence is missing or unreadable: unknown.
 container_gone() {
-    local id='' state status=0 pid='' start='' cgroup='' dir events now
-    [ ! -f "$RUN_DIR/$1/cid" ] || id=$(cat "$RUN_DIR/$1/cid")
-    [[ $id =~ ^[0-9a-f]{64}$ ]] || return 1
-    state=$(bounded "${COMMAND_SECONDS:-10}" docker container inspect \
-        --format '{{.Id}} {{.State.Status}}' "$id" 2>&1) || status=$?
-    case $status in
-    0) [ "$state" = "$id exited" ] || [ "$state" = "$id dead" ] || return 1 ;;
-    1) [[ $state =~ ^Error(\ response\ from\ daemon)?:\ No\ such\ (container|object):\ $id$ ]] \
-        || return 1 ;;
-    *) return 1 ;;
-    esac
+    local pid='' start='' cgroup='' dir events now
     [ ! -f "$RUN_DIR/$1/init-pid" ] || pid=$(cat "$RUN_DIR/$1/init-pid")
     [ ! -f "$RUN_DIR/$1/init-start" ] || start=$(cat "$RUN_DIR/$1/init-start")
     [ ! -f "$RUN_DIR/$1/init-cgroup" ] || cgroup=$(cat "$RUN_DIR/$1/init-cgroup")
-    [[ $pid =~ ^[1-9][0-9]*$ && $start =~ ^[0-9]+$ ]] || return 1
-    [[ $cgroup =~ ^/[A-Za-z0-9._@:/-]+$ && $cgroup != *..* ]] || return 1
-    cgroup_root_mounted || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ && $start =~ ^[0-9]+$ ]] || return 2
+    [[ $cgroup =~ ^/[A-Za-z0-9._@:/-]+$ && $cgroup != *..* ]] || return 2
+    cgroup_root_mounted || return 2
     dir=${CGROUP_ROOT:-/sys/fs/cgroup}$cgroup
     if [ -e "$dir" ]; then
         # "populated 0": no process in the cgroup or any cgroup below it.
-        events=$(cat "$dir/cgroup.events" 2>/dev/null) || return 1
+        events=$(cat "$dir/cgroup.events" 2>/dev/null) || return 2
+        grep -qx 'populated [01]' <<<"$events" || return 2
         grep -qx 'populated 0' <<<"$events" || return 1
     fi
     if [ -e "/proc/$pid" ]; then
-        now=$(process_start "$pid") || return 1
+        now=$(process_start "$pid") || {
+            # Ended between the two reads, or unreadable.
+            [ -e "/proc/$pid" ] || return 0
+            return 2
+        }
         [ "$now" != "$start" ] || return 1
     fi
 }
 
-# docker_failed N VERB STATUS ERROR (root): after docker VERB (kill or rm) of runner
-# N's container failed with STATUS and ERROR: logs Docker's error, and returns 0 if
-# the container counts as gone anyway (container_gone: Docker's explicit answer and
-# the host's recorded evidence; with --rm, the container may end while it is killed
-# or removed). Otherwise, or if Docker hung (124), root kills the container outside
-# Docker (kill_outside_docker) and retires the runner; if that fails too, or finds
-# nothing to kill it with, it raises an alert. Then returns 1.
-docker_failed() {
-    local n=$1 verb=$2 status=$3 error=$4 outside=0 what=$2
-    [ "$verb" != rm ] || what=remove
-    error=${error//[$'\n\r\t']/ }
-    info "runner $n: docker $verb failed with status $status: ${error:0:400}"
-    if [ "$status" != 124 ] && container_gone "$n"; then
-        info "runner $n: Docker reports its container gone or stopped"
-        return 0
+# confirm_gone N (root): container_gone, asked again every 0.2 s while it answers
+# "still there", for CONFIRM_SECONDS (10) at most. Returns as container_gone.
+confirm_gone() {
+    local until=$((SECONDS + ${CONFIRM_SECONDS:-10})) status
+    while :; do
+        status=0
+        container_gone "$1" || status=$?
+        if [ "$status" != 1 ] || [ "$SECONDS" -ge "$until" ]; then
+            return "$status"
+        fi
+        sleep 0.2
+    done
+}
+
+# settle_container N VERB STATUS OUTPUT (root): after docker VERB (kill or rm) of
+# runner N's container, whatever Docker returned (STATUS, OUTPUT: logged, for
+# diagnosis only), whether the container is gone. A container that was never
+# started (no container ID recorded since the last stop_runner) needs no evidence.
+# Otherwise the host's evidence decides (confirm_gone); if it doesn't confirm it,
+# root kills the container outside Docker (kill_outside_docker) and checks again.
+# Confirmed: returns 0, and the runner stays in service (a Docker record left with
+# no process in it is removed by a later docker rm). Not confirmed, or evidence
+# missing or unreadable: raises an ALERT, retires the runner and returns 1.
+settle_container() {
+    local n=$1 verb=$2 status=$3 output=$4 gone=0
+    output=${output//[$'\n\r\t']/ }
+    if [ "$status" != 0 ] || [ -n "$output" ]; then
+        info "runner $n: docker $verb returned status $status: ${output:0:400}"
     fi
-    kill_outside_docker "$n" || outside=$?
-    if [ "$outside" = 0 ]; then
-        retire_runner "$n" "Docker did not $what its container; root killed it outside Docker"
+    [ -e "$RUN_DIR/$n/cid" ] || return 0
+    confirm_gone "$n" || gone=$?
+    [ "$gone" != 0 ] || return 0
+    if [ "$gone" = 1 ]; then
+        info "runner $n: its container still runs after docker $verb; killing it outside Docker"
     else
-        echo "nest-ci-runner: ALERT: runner $n: neither Docker, its cgroup nor its init" \
-            "process killed its container, which may still run" >&2
-        retire_runner "$n" "Docker did not $what its container"
+        info "runner $n: no readable evidence that its container is gone; killing it outside Docker"
     fi
+    kill_outside_docker "$n" || true
+    if [ "$gone" = 1 ]; then
+        gone=0
+        confirm_gone "$n" || gone=$?
+        if [ "$gone" = 0 ]; then
+            info "runner $n: root killed its container outside Docker; the host confirms it gone"
+            return 0
+        fi
+    fi
+    echo "nest-ci-runner: ALERT: runner $n: the host does not confirm its container gone" \
+        "after docker $verb and a kill outside Docker; it may still run" >&2
+    retire_runner "$n" "its container is not confirmed gone"
     return 1
 }
 
 # destroy_container N (root): kills runner N's container. A Docker that doesn't
-# answer in time is asked once more; a failure is settled by docker_failed. Returns 1
-# when it retired the runner.
+# answer in time is asked once more; settle_container then decides from the host's
+# evidence. Returns 1 when it retired the runner.
 destroy_container() {
-    local n=$1 status error
+    local n=$1 status output
     for _ in 1 2; do
         status=0
-        error=$(bounded "${COMMAND_SECONDS:-10}" docker kill --signal KILL "$(container_name "$n")" \
+        output=$(bounded "${COMMAND_SECONDS:-10}" docker kill --signal KILL "$(container_name "$n")" \
             2>&1 >/dev/null) || status=$?
         [ "$status" = 124 ] || break
     done
-    [ "$status" != 0 ] || return 0
-    docker_failed "$n" kill "$status" "$error"
+    settle_container "$n" kill "$status" "$output"
 }
 
 # remove_container N (root): runner N's container, if any, with the Docker daemon
-# inside it and everything that daemon stored. A failed docker rm counts as removed
-# only as a failed docker kill does (docker_failed), or when Docker has no container
-# of that name and none was started since the last prepare_runner. Otherwise the
-# runner is retired, and this returns 1.
+# inside it and everything that daemon stored. A Docker that doesn't answer in time
+# is asked once more; settle_container then decides from the host's evidence, so
+# a container started since the last stop_runner counts as removed only once the
+# host shows it gone. With none started, a Docker that never answers still retires
+# the runner. Returns 1 when it retired it.
 remove_container() {
-    local n=$1 status error name
-    name=$(container_name "$n")
+    local n=$1 status output
     for _ in 1 2; do
         status=0
-        error=$(bounded "${COMMAND_SECONDS:-10}" docker rm --force --volumes "$name" \
+        output=$(bounded "${COMMAND_SECONDS:-10}" docker rm --force --volumes "$(container_name "$n")" \
             2>&1 >/dev/null) || status=$?
         [ "$status" = 124 ] || break
     done
-    [ "$status" != 0 ] || return 0
-    # No container of that name, and none started since the last prepare_runner
-    # (which removes the record of the last one): nothing to remove.
-    if [ "$status" = 1 ] && [ ! -e "$RUN_DIR/$n/cid" ] \
-        && [[ $error =~ ^Error(\ response\ from\ daemon)?:\ No\ such\ container:\ $name$ ]]; then
-        return 0
+    if [ ! -e "$RUN_DIR/$n/cid" ] && [ "$status" = 124 ]; then
+        retire_runner "$n" "Docker did not remove its container"
+        return 1
     fi
-    docker_failed "$n" rm "$status" "$error"
+    settle_container "$n" rm "$status" "$output"
 }
 
 # prepare_runner N (root): what runner N's next container needs: no leftover
