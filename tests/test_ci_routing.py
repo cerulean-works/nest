@@ -1304,8 +1304,14 @@ class ContainerGateTest(unittest.TestCase):
             's=0; find_worker x || s=$?; echo "none=$s"\n'
             "/usr/local/bin/Runner.Worker -c 'sleep 30; :' & w=$!\n"
             's=0; find_worker x || s=$?; echo "found=$s same=$([ "$worker" = "$w" ] && echo yes)"\n'
-            'kill -STOP $worker; echo "held=$(state "$w")"\n'
-            'kill -CONT $worker; echo "released=$(state "$w")"\n'
+            # SIGSTOP and SIGCONT take effect asynchronously: /proc can show the old
+            # state for a moment after kill returns. Wait (at most 5 s) for each.
+            "kill -STOP $worker\n"
+            'for _ in $(seq 100); do [ "$(state "$w")" = T ] && break; sleep 0.05; done\n'
+            'echo "held=$(state "$w")"\n'
+            "kill -CONT $worker\n"
+            'for _ in $(seq 100); do [ "$(state "$w")" != T ] && break; sleep 0.05; done\n'
+            'echo "released=$(state "$w")"\n'
             "kill $w\n"
             's=0; container_pid=999999999; find_worker x || s=$?; echo "gone=$s"\n'
         )
