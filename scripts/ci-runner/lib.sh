@@ -170,15 +170,21 @@ retire_runner() {
 
 # kill_outside_docker N (root): kills runner N's container without asking dockerd:
 # through its cgroup v2 (cgroup.kill), found from the container ID docker run wrote
-# to its cidfile, or else with SIGKILL to the container's init process recorded at
+# to its cidfile or as record_init recorded it, or else with SIGKILL to the container's init process recorded at
 # its start, if that process is still in the container's cgroup. Returns 0 when it
 # killed it, 1 when it could not, and 2 when it found neither to kill it with.
 kill_outside_docker() {
-    local n=$1 id='' pid='' cgroup found=''
+    local n=$1 id='' pid='' cgroup found='' recorded='' cgroups
     [ ! -f "$RUN_DIR/$n/cid" ] || id=$(cat "$RUN_DIR/$n/cid")
     [[ $id =~ ^[0-9a-f]{64}$ ]] || return 2
-    for cgroup in "${CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/docker-$id.scope" \
-        "${CGROUP_ROOT:-/sys/fs/cgroup}/docker/$id"; do
+    cgroups=("${CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/docker-$id.scope"
+        "${CGROUP_ROOT:-/sys/fs/cgroup}/docker/$id")
+    # And the cgroup its init process was in (record_init), wherever that is.
+    [ ! -f "$RUN_DIR/$n/init-cgroup" ] || recorded=$(cat "$RUN_DIR/$n/init-cgroup")
+    if [[ $recorded =~ ^/[A-Za-z0-9._@:/-]+$ && $recorded != *..* ]]; then
+        cgroups+=("${CGROUP_ROOT:-/sys/fs/cgroup}$recorded")
+    fi
+    for cgroup in "${cgroups[@]}"; do
         [ -e "$cgroup/cgroup.kill" ] || continue
         found=yes
         { echo 1 >"$cgroup/cgroup.kill"; } 2>/dev/null && return 0
@@ -192,30 +198,80 @@ kill_outside_docker() {
     return 1
 }
 
+# cgroup_root_mounted (root): the cgroup v2 hierarchy at CGROUP_ROOT, which
+# record_init's cgroup path is relative to, is mounted and readable.
+cgroup_root_mounted() {
+    local root=${CGROUP_ROOT:-/sys/fs/cgroup}
+    [ "$(stat -f -c %T "$root" 2>/dev/null)" = cgroup2fs ] && [ -r "$root/cgroup.controllers" ]
+}
+
+# process_start PID: when process PID started (field 22 of /proc/PID/stat, in clock
+# ticks since boot), which tells it from a later process given the same PID.
+process_start() {
+    local stat fields
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    # The fields after the command name, which may hold spaces and parentheses.
+    read -r -a fields <<<"${stat##*) }"
+    [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "${fields[19]}"
+}
+
+# record_init N PID (root): runner N's container's init process PID, as the host
+# sees it while the container runs, before root releases any job: its PID
+# (init-pid), start time (init-start) and cgroup v2 path (init-cgroup), each written
+# only if read whole. container_gone confirms no kill without all three.
+record_init() {
+    local n=$1 pid=$2 start cgroup
+    [ ! -e "$RUN_DIR/$n/init-pid" ] || return 0
+    printf '%s\n' "$pid" >"$RUN_DIR/$n/init-pid"
+    if start=$(process_start "$pid"); then
+        printf '%s\n' "$start" >"$RUN_DIR/$n/init-start"
+    fi
+    cgroup=$(cat "/proc/$pid/cgroup" 2>/dev/null) || return 0
+    # cgroup v2 alone: a single line, 0::PATH.
+    [[ $cgroup =~ ^0::(/[A-Za-z0-9._@:/-]+)$ ]] || return 0
+    [[ ${BASH_REMATCH[1]} != *..* ]] || return 0
+    printf '%s\n' "${BASH_REMATCH[1]}" >"$RUN_DIR/$n/init-cgroup"
+}
+
 # container_gone N (root): a positive answer, from Docker and from the host alike,
-# that runner N's container, by the ID docker run recorded, is gone or no longer
-# runs. Docker must list no container with that ID, or list it exited or dead; and
-# on the host, the container's cgroup (as kill_outside_docker finds it) must be gone
-# or hold no process, and its recorded init process must no longer be in it. No
-# recorded ID, a failed or hung call, an unreadable cgroup, or any other answer is
-# no answer, and returns 1.
+# that runner N's container, by the ID docker run recorded, no longer runs.
+#   - Docker answers for that ID explicitly: inspecting it reports it exited or
+#     dead, or fails with "No such container" (or "object") naming that ID. An
+#     empty, failed, hung or other answer is none.
+#   - The host shows it from what record_init recorded while the container ran, not
+#     from where its cgroup is expected to be: all three were recorded; the cgroup v2
+#     hierarchy they were read from is still mounted and readable; the recorded
+#     cgroup is gone or holds no process, in it or below it; and the recorded process
+#     is gone (no process with that PID, or one that started at another time).
+# Anything missing, unreadable or unclear is no answer, and returns 1.
 container_gone() {
-    local id='' state cgroup events pid=''
+    local id='' state status=0 pid='' start='' cgroup='' dir events now
     [ ! -f "$RUN_DIR/$1/cid" ] || id=$(cat "$RUN_DIR/$1/cid")
     [[ $id =~ ^[0-9a-f]{64}$ ]] || return 1
-    state=$(bounded "${COMMAND_SECONDS:-10}" docker container ls --all --no-trunc \
-        --filter "id=$id" --format '{{.ID}} {{.State}}' 2>/dev/null) || return 1
-    [ -z "$state" ] || [ "$state" = "$id exited" ] || [ "$state" = "$id dead" ] || return 1
-    for cgroup in "${CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/docker-$id.scope" \
-        "${CGROUP_ROOT:-/sys/fs/cgroup}/docker/$id"; do
-        [ -e "$cgroup" ] || continue
-        # "populated 0": no process in the cgroup or any cgroup below it.
-        events=$(cat "$cgroup/cgroup.events" 2>/dev/null) || return 1
-        grep -qx 'populated 0' <<<"$events" || return 1
-    done
+    state=$(bounded "${COMMAND_SECONDS:-10}" docker container inspect \
+        --format '{{.Id}} {{.State.Status}}' "$id" 2>&1) || status=$?
+    case $status in
+    0) [ "$state" = "$id exited" ] || [ "$state" = "$id dead" ] || return 1 ;;
+    1) [[ $state =~ ^Error(\ response\ from\ daemon)?:\ No\ such\ (container|object):\ $id$ ]] \
+        || return 1 ;;
+    *) return 1 ;;
+    esac
     [ ! -f "$RUN_DIR/$1/init-pid" ] || pid=$(cat "$RUN_DIR/$1/init-pid")
-    if [[ $pid =~ ^[1-9][0-9]*$ ]] && grep -qF "$id" "/proc/$pid/cgroup" 2>/dev/null; then
-        return 1
+    [ ! -f "$RUN_DIR/$1/init-start" ] || start=$(cat "$RUN_DIR/$1/init-start")
+    [ ! -f "$RUN_DIR/$1/init-cgroup" ] || cgroup=$(cat "$RUN_DIR/$1/init-cgroup")
+    [[ $pid =~ ^[1-9][0-9]*$ && $start =~ ^[0-9]+$ ]] || return 1
+    [[ $cgroup =~ ^/[A-Za-z0-9._@:/-]+$ && $cgroup != *..* ]] || return 1
+    cgroup_root_mounted || return 1
+    dir=${CGROUP_ROOT:-/sys/fs/cgroup}$cgroup
+    if [ -e "$dir" ]; then
+        # "populated 0": no process in the cgroup or any cgroup below it.
+        events=$(cat "$dir/cgroup.events" 2>/dev/null) || return 1
+        grep -qx 'populated 0' <<<"$events" || return 1
+    fi
+    if [ -e "/proc/$pid" ]; then
+        now=$(process_start "$pid") || return 1
+        [ "$now" != "$start" ] || return 1
     fi
 }
 
@@ -279,7 +335,7 @@ prepare_runner() {
         || die "runner $n: marked unusable (see its journal); remove $dir/unusable to use it again"
     remove_container "$n" || die "runner $n: Docker did not remove its last container"
     rm -f -- "$dir/env" "$dir/runner-id" "$dir/runner-name" "$dir/verdict" "$dir/accepted" \
-        "$dir/cid" "$dir/init-pid"
+        "$dir/cid" "$dir/init-pid" "$dir/init-start" "$dir/init-cgroup"
     # The job check's signal to root (run_runner): the one host file a container
     # gets to write. Root-owned, writable but not readable by others; nobody else on
     # the host can reach it through the root-only directory, and a write only gets
@@ -402,8 +458,10 @@ LOOKUP_CONCURRENCY=8
 # takes a few round trips however many runs are in progress. Nothing is kept from
 # one lookup to the next: GitHub may list a run's new job after its other jobs.
 # Returns 0 for a trusted job, 1 for any other, 2 while GitHub lists no job on the
-# runner, 3 when the lookup failed or is ambiguous (more than one job on the runner).
-# Every call ends by api_deadline, if set (see github_api).
+# runner, 3 when the lookup failed or is ambiguous (more than one job on the runner),
+# and 4 when GitHub's list of runs, or a run's list of jobs, came back malformed or
+# cut short: inconclusive, so the caller asks again within its deadline, as for 2. Every call ends by api_deadline,
+# if set (see github_api).
 github_job() {
     local dir status=0
     dir=$(mktemp -d) || return 3
@@ -418,7 +476,15 @@ github_job_in() {
     local dir=$1 id=$2 name=$3 runs list run jobs count found='' push='' pids=() pid
     runs=$(github_api GET "/repos/$REPOSITORY/actions/runs?status=in_progress&per_page=100") \
         || return 3
-    jq -e '.workflow_runs | type == "array"' <<<"$runs" >/dev/null 2>&1 || return 3
+    # Every run, in the form expected, and all of them: anything else is no answer.
+    jq -e '(.workflow_runs | type) == "array" and .total_count == (.workflow_runs | length)
+        and all(.workflow_runs[]; type == "object"
+            and (.id | type) == "number" and (.status | type) == "string"
+            and (.event | type) == "string" and (.head_sha | type) == "string"
+            and ((.head_branch | type) | IN("string", "null"))
+            and (.repository | type) == "object"
+            and ((.head_repository | type) | IN("object", "null")))' \
+        <<<"$runs" >/dev/null 2>&1 || return 4
     list=$(jq -r '.workflow_runs[].id' <<<"$runs") || return 3
     for run in $list; do
         [[ $run =~ ^[0-9]+$ ]] || return 3
@@ -440,10 +506,15 @@ github_job_in() {
     for run in $list; do
         [ -e "$dir/$run.ok" ] || return 3
         jobs=$(cat "$dir/$run")
-        # The run's whole job list, in the form expected: anything else is no answer.
+        # The run's whole job list, in the form expected: anything else is no answer,
+        # never "no job in this run".
         jq -e '(.jobs | type) == "array" and .total_count == (.jobs | length)
-            and all(.jobs[]; (.runner_id | type) | IN("number", "null"))' \
-            <<<"$jobs" >/dev/null 2>&1 || return 3
+            and all(.jobs[]; type == "object"
+                and (.id | type) == "number" and (.run_id | type) == "number"
+                and (.status | type) == "string"
+                and has("runner_id") and ((.runner_id | type) | IN("number", "null"))
+                and has("runner_name") and ((.runner_name | type) | IN("string", "null")))' \
+            <<<"$jobs" >/dev/null 2>&1 || return 4
         count=$(jq --argjson id "$id" '[.jobs[] | select(.runner_id == $id)] | length' \
             <<<"$jobs" 2>/dev/null) || return 3
         [ "$count" = 0 ] && continue
@@ -565,9 +636,9 @@ run_runner() {
                 # docker run read the registration when it created the container;
                 # it stays in no file once the container exists.
                 [ -z "$container_pid" ] || rm -f -- "$RUN_DIR/$n/env"
-                # Its init process, for a kill without Docker (kill_outside_docker).
-                [ -z "$container_pid" ] || [ -e "$RUN_DIR/$n/init-pid" ] \
-                    || printf '%s\n' "$container_pid" >"$RUN_DIR/$n/init-pid"
+                # Its init process, for a kill without Docker (kill_outside_docker)
+                # and to confirm one Docker failed (container_gone).
+                [ -z "$container_pid" ] || record_init "$n" "$container_pid"
                 if [ "$status" = 1 ]; then
                     if [ -n "$container_pid" ] || [ $((SECONDS - since)) -lt 120 ]; then
                         continue
@@ -609,6 +680,8 @@ run_runner() {
                     elif [ "$status" = 1 ]; then
                         reason="GitHub records a job the pool does not run"
                         break
+                    elif [ "$status" = 4 ]; then
+                        info "runner $n: GitHub's runs or jobs came back malformed or incomplete; asking again"
                     elif [ "$status" != 2 ]; then
                         reason="GitHub's record of the job could not be read, or is ambiguous"
                         break
@@ -703,7 +776,8 @@ stop_runner() {
     dir=$RUN_DIR/$n
     # A Docker that doesn't answer retires the runner, which deletes its registration.
     remove_container "$n" || true
-    rm -f -- "$dir/env" "$dir/verdict" "$dir/accepted" "$dir/cid" "$dir/init-pid"
+    rm -f -- "$dir/env" "$dir/verdict" "$dir/accepted" "$dir/cid" "$dir/init-pid" \
+        "$dir/init-start" "$dir/init-cgroup"
     [ ! -f "$dir/runner-id" ] || id=$(cat "$dir/runner-id")
     rm -f -- "$dir/runner-id" "$dir/runner-name"
     [[ $id =~ ^[0-9]+$ ]] || return 0
