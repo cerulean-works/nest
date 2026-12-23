@@ -187,6 +187,17 @@ jobs:
           COVERAGE_FILE: .coverage.shard-${{ matrix.shard }}
           NEST_TEST_DURATIONS_OUT: durations-shard-${{ matrix.shard }}.json
         run: uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "$(nproc)" --dist worksteal --durations 20
+      # The pool runs as root, which kills a container that survives a failed docker
+      # kill or rm through its cgroup and keeps the runner; the step above runs as the
+      # runner's user, who can't, so its real-Docker test takes the ALERT path. This
+      # runs that test as root too. Hosted runners only: the self-hosted pool has no sudo.
+      - name: Test the runner pool's kill outside Docker as root
+        if: needs.route.outputs.self-hosted != 'true' && matrix.shard == 1
+        run: >-
+          sudo env "PATH=$PATH" PYTHONDONTWRITEBYTECODE=1 NEST_TEST_DOCKER_REQUIRED=1
+          "NEST_CI_JOB_ID=$NEST_CI_JOB_ID-root"
+          .venv/bin/python -m pytest -p no:cacheprovider tests/test_ci_routing.py
+          -k test_a_container_that_survives_the_failed_command
       - name: Upload the coverage data
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

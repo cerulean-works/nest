@@ -209,7 +209,8 @@ class WorkflowRoutingTest(unittest.TestCase):
         self.assertEqual(len(matrix["python-version"]), 1, "job-total counts shards only")
         self.assertEqual(matrix["shard"], list(range(1, len(matrix["shard"]) + 1)))
         self.assertIn("/${{ strategy.job-total }})", job["name"])
-        [test] = [s for s in job["steps"] if "pytest" in s.get("run", "")]
+        # The suite's step; the root step after it runs one test, in shard 1 only.
+        [test] = [s for s in job["steps"] if "--numprocesses" in s.get("run", "")]
         self.assertEqual(
             test["env"]["NEST_TEST_SHARD"], "${{ matrix.shard }}/${{ strategy.job-total }}"
         )
@@ -1845,32 +1846,45 @@ class RealDockerKillTest(unittest.TestCase):
 
     def test_a_container_that_survives_the_failed_command(self) -> None:
         # docker kill or rm fails and the container still runs. Root on the host
-        # kills it through its cgroup and keeps the runner; anyone else can't, so the
-        # host never shows it gone: ALERT and retire.
-        for verb, call in (("kill", "destroy_container"), ("rm", "remove_container")):
+        # (the pool's user) kills it through its cgroup, the host confirms it gone and
+        # the runner stays; anyone else can't write its cgroup.kill, so the host never
+        # shows it gone: ALERT and retire. Which one is decided while the container
+        # runs, before the call: after a kill outside Docker its cgroup is gone.
+        # Each on a runner of its own: the first one's record may still be being removed.
+        for n, verb, call in ((1, "kill", "destroy_container"), (2, "rm", "remove_container")):
             with self.subTest(verb):
-                out, err, run = self.lib(
-                    "start 1\nCONFIRM_SECONDS=1\n"
-                    f'status=0; {call} 1 || status=$?; echo "status=$status"\n'
-                    'echo "cgroup=$(cat "$RUN_DIR/1/init-cgroup")"\n',
-                    fail=True,
-                )
-                self.assertIn(f"docker {verb} returned status 1", out)
-                self.assertIn(f"its container still runs after docker {verb}", out)
-                cgroup = re.search(r"^cgroup=(\S+)$", out, re.MULTILINE)
-                assert cgroup is not None, out
-                if os.access(f"/sys/fs/cgroup{cgroup.group(1)}/cgroup.kill", os.W_OK):
-                    self.assertIn("status=0", out, out + err)
-                    self.assertNotIn("ALERT", err)
-                    self.assertTrue(self.stops_running(1), out)
-                else:
-                    self.assertIn("status=1", out, out + err)
-                    self.assertIn(
-                        "ALERT: runner 1: the host does not confirm its container gone", err
-                    )
-                    self.assertTrue((run / "1" / "unusable").exists(), out)
-                    self.assertTrue(self.running(1), out)
-                self.remove_left_over()
+                try:
+                    out, err, run = self.lib(
+                        f"start {n}\nCONFIRM_SECONDS=1\n"
+                        f'kill_file=/sys/fs/cgroup$(cat "$RUN_DIR/{n}/init-cgroup")/cgroup.kill\n'
+                        '[ -e "$kill_file" ]\n'
+                        'if [ -w "$kill_file" ]; then echo "can kill"; else echo "cannot kill"; fi\n'
+                        f'status=0; {call} {n} || status=$?; echo "status=$status"\n',
+                        fail=True,
+                    )  # fmt: skip
+                    self.assertIn(f"docker {verb} returned status 1", out)
+                    self.assertIn(f"its container still runs after docker {verb}", out)
+                    if os.geteuid() == 0:
+                        self.assertIn("can kill", out, out + err)
+                    if "cannot kill" in out:
+                        self.assertIn("status=1", out, out + err)
+                        self.assertIn(
+                            f"ALERT: runner {n}: the host does not confirm its container gone", err
+                        )
+                        self.assertTrue((run / str(n) / "unusable").exists(), out)
+                        self.assertTrue(self.running(n), out)
+                    else:
+                        self.assertIn("can kill", out, out + err)
+                        self.assertIn("status=0", out, out + err)
+                        self.assertIn(
+                            "root killed its container outside Docker; the host confirms it gone",
+                            out,
+                        )
+                        self.assertNotIn("ALERT", out + err)
+                        self.assertFalse((run / str(n) / "unusable").exists(), out)
+                        self.assertTrue(self.stops_running(n), out)
+                finally:
+                    self.remove_left_over()
 
 
 # A runner container's insides, as far as the gate sees them: the runner image's
