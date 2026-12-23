@@ -43,7 +43,7 @@ they do:
 
 | Scope | Reads |
 | --- | --- |
-| `usage.read` (always) | The GPU-hours of the token's Projects in which its owner has a role now: each Project's total; each member's figure in Projects the owner is Owner or Admin of; only the owner's own figure in Projects they are a Member or Viewer of. People who have left a Project are grouped as `former`, with no ID |
+| `usage.read` (always) | The GPU-hours of the token's Projects in which its owner has a role now: each Project's total; each member's figure in Projects the owner is Owner or Admin of; only the owner's own figure in Projects they are a Member or Viewer of. People who have left a Project are grouped as `former`, with no ID. When only one former member exists, the `former` row is that person's usage. |
 | `users.read_identity` | Also `display_name` and `email` of the people the owner may see: in Projects they are Owner or Admin of, current members (as the members listing shows them, [#447](console#last-sign-in-and-last-active)); themselves; everyone for an `admin.usage.read` token |
 | `admin.usage.read` | Every User's and Project's figures, as **Platform → Usage** shows them, within the token's Projects (or every Project with *All*), **while the owner is an active platform administrator**. Otherwise the token reads as an ordinary `usage.read` token |
 

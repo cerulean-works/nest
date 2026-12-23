@@ -87,7 +87,7 @@ type, with the columns `from`, `to`, `project_id`, `project`, `owner_kind` (`use
 counted yet also has one row without a Platform and GPU type that holds those
 counts, so a range with only unsettled work doesn't export an empty file. Names and
 addresses appear only for current members (Project export) or for every User
-(platform export), as those viewers already see them in the Console. Control
+(platform export), as those viewers already see them in the Console. When only one former member exists, the `former` row is that person's usage. Control
 characters are removed from every cell, and a cell whose first visible character
 could start a formula (`=`, `+`, `-`, `@` or their full-width forms) is prefixed
 with `'`.
