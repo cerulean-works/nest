@@ -161,7 +161,9 @@ refuses one on purpose.
    Root asks every 2 s. Each lookup lists the in-progress runs, then reads their
    jobs eight at a time, so it takes a few round trips however many runs are in
    progress. Nothing is kept from one lookup to the next: GitHub may list a run's new
-   job after the run's other jobs. Everything `check-job.sh` checks is
+   job after the run's other jobs. A run's job list must be whole and in the form
+   GitHub documents (a list of jobs, as many as its count, each runner ID a number
+   or null); any other answer fails the lookup. Everything `check-job.sh` checks is
    checked here first, so a hook that dies after the release can't let a job root
    hasn't vetted run. Every call to GitHub ends by the deadline below, and root checks
    the deadline again right before it releases the worker: a record that comes late
@@ -230,10 +232,13 @@ that times out kills the job. Two cases remain, both accepted:
   to 10 s before root's check times out and kills it.
 - When `docker kill` fails, root logs its error and asks Docker for the container
   by the ID `docker run` recorded. If Docker answers that no container has that ID,
-  or that it exited or is dead, the container is killed (a container started with
-  `--rm` can end while it is killed), and the runner stays in service. Any other
+  or that it exited or is dead, and the host agrees (the container's cgroup is gone
+  or reports no process left in it, and its recorded init process is no longer in
+  that cgroup), the container is killed (a container started with `--rm` can end
+  while it is killed), and the runner stays in service. Any other
   answer (running, paused, restarting, being removed, anything unexpected), a call
-  that fails or takes over 10 s, or no recorded ID counts as not killed.
+  that fails or takes over 10 s, a cgroup that still holds processes or can't be
+  read, or no recorded ID counts as not killed.
 - When `docker kill` hangs, or fails without that answer, root kills the container
   without Docker: it writes to the container's `cgroup.kill` (cgroup v2), found from
   the container ID `docker run` recorded, or else sends `SIGKILL` to the container's
@@ -267,11 +272,14 @@ in advance.
     that GitHub sends 6 s into a 2 s bound.
   - With twelve runs in progress and GitHub answering each job list after 1 s, the
     lookup reads them concurrently and releases a trusted job within a 6 s bound;
-    answers 4 s late, or a job on the runner in two runs, still kill it.
+    answers 4 s late, a job on the runner in two runs, or another run's job list
+    that is malformed or cut short, still kill it.
   - When `docker kill` fails and Docker then lists no container with its ID, or
-    lists it exited or dead, the runner stays in service. Any other answer, a failed
-    or hung call, or no recorded ID raises the `ALERT` (on stderr, a socket as under
-    systemd) and retires the runner.
+    lists it exited or dead, and the container's cgroup holds no process, the runner
+    stays in service. With processes left in the cgroup, root kills it there and
+    retires the runner. Any other answer, a failed or hung call, or no recorded ID
+    raises the `ALERT` (on stderr, a socket as under systemd) and retires the
+    runner.
   - Every call to GitHub gets only the time left before the deadline, retries
     included, and none once it is past.
   - Root's GitHub check against every field it reads: the repository's and head's

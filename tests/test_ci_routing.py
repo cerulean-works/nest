@@ -498,7 +498,8 @@ def jobs_fixture(*jobs: dict) -> str:
     """Run 99's jobs; by default its one in-progress job on runner 4242."""
     base = {"id": 1, "run_id": 99, "runner_id": 4242, "runner_name": RUNNER_NAME,
             "status": "in_progress"}  # fmt: skip
-    return json.dumps({"jobs": [base | job for job in (jobs or ({},))]})
+    listed = [base | job for job in (jobs or ({},))]
+    return json.dumps({"total_count": len(listed), "jobs": listed})
 
 
 def many_runs(count: int, first: int = 100) -> str:
@@ -1072,6 +1073,42 @@ class HostGateTest(unittest.TestCase):
                 self.assertIn("docker kill", log)
                 self.assertEqual(log.count("kill -CONT"), 0, out)
 
+    def test_one_malformed_job_list_among_many_runs_fails_the_lookup(self) -> None:
+        # The runner's job is in run 100; run 111's job list is not one GitHub's API
+        # gives. It never counts as "no job on the runner in that run".
+        for name, bad in (
+            ("jobs not a list", '{"total_count": 0, "jobs": {}}'),
+            (
+                "runner ID a string",
+                run_jobs(111, 7).replace('"runner_id": 7', '"runner_id": "4242"'),
+            ),
+            ("a page cut short", run_jobs(111, 7, total=150)),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp_name:
+                tmp = Path(tmp_name)
+                (tmp / "100").write_text(run_jobs(100, 4242))
+                (tmp / "111").write_text(bad)
+                script = (
+                    f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+                    f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n"
+                    f"status=0; github_job 4242 {RUNNER_NAME} || status=$?\n"
+                    'echo "status=$status"\n'
+                )
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + script],
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "STUB_RUNS": many_runs(12),
+                        "STUB_JOBS": run_jobs(0, 7),
+                        "STUB_JOBS_DIR": str(tmp),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+                self.assertIn("status=3", result.stdout, result.stderr)
+
     def test_a_lookup_reads_the_runs_jobs_concurrently(self) -> None:
         # github_job alone: twelve runs, 1 s per job list, 6 s to the deadline.
         with tempfile.TemporaryDirectory() as tmp_name:
@@ -1181,6 +1218,16 @@ class HostGateTest(unittest.TestCase):
             # Not a push: no branch to compare.
             (runs_fixture("pull_request", "feature", same), "", "ahead", "0"),
             (TRUSTED_RUNS, "not json", "", "3"),
+            # A job list GitHub answered, but not in the form expected, or not whole.
+            (TRUSTED_RUNS, '{"total_count": 0, "jobs": {}}', "", "3"),
+            (TRUSTED_RUNS, '{"jobs": []}', "", "3"),
+            (
+                TRUSTED_RUNS,
+                json.dumps({"total_count": 150, "jobs": json.loads(jobs_fixture())["jobs"]}),
+                "",
+                "3",
+            ),
+            (TRUSTED_RUNS, jobs_fixture({"runner_id": "4242"}), "", "3"),
         ):
             with self.subTest(runs=runs, jobs=jobs, api=api):
                 result = subprocess.run(
@@ -1266,8 +1313,15 @@ class DestroyContainerTest(unittest.TestCase):
     stopped. Anything else raises the ALERT and retires the runner. The ALERT goes to
     stderr, which under systemd is a socket to the journal."""
 
-    def destroy(self, kill: str, state: str, cid: bool = True) -> tuple[int, str, str, bool]:
-        """destroy_container's status, stdout, stderr, and whether runner 2 is retired."""
+    last_cgroup_kill = ""
+
+    def destroy(
+        self, kill: str, state: str, cid: bool = True, populated: str | None = None
+    ) -> tuple[int, str, str, bool]:
+        """destroy_container's status, stdout, stderr, and whether runner 2 is retired.
+        With `populated`, the container's cgroup exists on the (fake) host, its
+        cgroup.events reading `populated <populated>`; what root writes to its
+        cgroup.kill is kept in last_cgroup_kill."""
         with tempfile.TemporaryDirectory() as tmp_name:
             tmp = Path(tmp_name)
             run = tmp / "run" / "2"
@@ -1276,6 +1330,11 @@ class DestroyContainerTest(unittest.TestCase):
                 (run / "cid").write_text(CID + "\n")
             (run / "runner-id").write_text("4242\n")
             (tmp / "log").touch()
+            scope = tmp / "cgroup" / "system.slice" / f"docker-{CID}.scope"
+            if populated is not None:
+                scope.mkdir(parents=True)
+                (scope / "cgroup.events").write_text(f"populated {populated}\nfrozen 0\n")
+                (scope / "cgroup.kill").touch()
             script = (
                 f". {RUNNER_KIT / 'lib.sh'}\n{DESTROY_STUBS}\n"
                 f"RUN_DIR={tmp}/run CGROUP_ROOT={tmp}/cgroup COMMAND_SECONDS=1 "
@@ -1304,6 +1363,8 @@ class DestroyContainerTest(unittest.TestCase):
                 while chunk := ours.recv(65536):
                     stderr += chunk
             self.assertEqual(result.returncode, 0, stderr)
+            kill_file = scope / "cgroup.kill"
+            self.last_cgroup_kill = kill_file.read_text() if kill_file.exists() else ""
             found = re.search(r"status=(\d+)", result.stdout)
             assert found is not None, result.stdout
             return (
@@ -1331,6 +1392,27 @@ class DestroyContainerTest(unittest.TestCase):
                 )
                 self.assertIn("Docker reports its container gone or stopped", out)
                 self.assertNotIn("ALERT", out + err)
+
+    def test_docker_saying_gone_counts_only_if_the_host_agrees(self) -> None:
+        # Docker answers gone or exited, but the container's cgroup on the host still
+        # holds processes (another daemon answered, or a stale one): root kills it
+        # through the cgroup and retires the runner. An empty cgroup agrees.
+        for state in ("-", f"{CID} exited", f"{CID} dead"):
+            with self.subTest(state=state):
+                status, out, err, retired = self.destroy("No such container: x", state,
+                                                         populated="1")  # fmt: skip
+                self.assertEqual((status, retired), (1, True), out + err)
+                self.assertEqual(self.last_cgroup_kill.strip(), "1", out + err)
+                self.assertIn("root killed it outside Docker", out)
+                self.assertNotIn("gone or stopped", out)
+                status, out, err, retired = self.destroy("No such container: x", state,
+                                                         populated="0")  # fmt: skip
+                self.assertEqual((status, retired), (0, False), out + err)
+                self.assertEqual(self.last_cgroup_kill, "", out + err)
+                self.assertIn("gone or stopped", out)
+        # A cgroup whose state can't be read is no answer either.
+        status, out, err, retired = self.destroy("No such container: x", "-", populated="")
+        self.assertEqual((status, retired), (1, True), out + err)
 
     def test_anything_but_a_positive_answer_raises_the_alert(self) -> None:
         for name, kill, state, cid in (

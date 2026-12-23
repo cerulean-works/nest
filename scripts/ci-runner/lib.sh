@@ -192,17 +192,31 @@ kill_outside_docker() {
     return 1
 }
 
-# container_gone N (root): Docker's positive answer that runner N's container, by
-# the ID docker run recorded, is gone or no longer runs: Docker lists no container
-# with that ID, or lists it exited or dead. No recorded ID, a failed or hung call, or
-# any other answer is no answer, and returns 1.
+# container_gone N (root): a positive answer, from Docker and from the host alike,
+# that runner N's container, by the ID docker run recorded, is gone or no longer
+# runs. Docker must list no container with that ID, or list it exited or dead; and
+# on the host, the container's cgroup (as kill_outside_docker finds it) must be gone
+# or hold no process, and its recorded init process must no longer be in it. No
+# recorded ID, a failed or hung call, an unreadable cgroup, or any other answer is
+# no answer, and returns 1.
 container_gone() {
-    local id='' state
+    local id='' state cgroup events pid=''
     [ ! -f "$RUN_DIR/$1/cid" ] || id=$(cat "$RUN_DIR/$1/cid")
     [[ $id =~ ^[0-9a-f]{64}$ ]] || return 1
     state=$(bounded "${COMMAND_SECONDS:-10}" docker container ls --all --no-trunc \
         --filter "id=$id" --format '{{.ID}} {{.State}}' 2>/dev/null) || return 1
-    [ -z "$state" ] || [ "$state" = "$id exited" ] || [ "$state" = "$id dead" ]
+    [ -z "$state" ] || [ "$state" = "$id exited" ] || [ "$state" = "$id dead" ] || return 1
+    for cgroup in "${CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/docker-$id.scope" \
+        "${CGROUP_ROOT:-/sys/fs/cgroup}/docker/$id"; do
+        [ -e "$cgroup" ] || continue
+        # "populated 0": no process in the cgroup or any cgroup below it.
+        events=$(cat "$cgroup/cgroup.events" 2>/dev/null) || return 1
+        grep -qx 'populated 0' <<<"$events" || return 1
+    done
+    [ ! -f "$RUN_DIR/$1/init-pid" ] || pid=$(cat "$RUN_DIR/$1/init-pid")
+    if [[ $pid =~ ^[1-9][0-9]*$ ]] && grep -qF "$id" "/proc/$pid/cgroup" 2>/dev/null; then
+        return 1
+    fi
 }
 
 # destroy_container N (root): kills runner N's container. A Docker that doesn't
@@ -426,6 +440,10 @@ github_job_in() {
     for run in $list; do
         [ -e "$dir/$run.ok" ] || return 3
         jobs=$(cat "$dir/$run")
+        # The run's whole job list, in the form expected: anything else is no answer.
+        jq -e '(.jobs | type) == "array" and .total_count == (.jobs | length)
+            and all(.jobs[]; (.runner_id | type) | IN("number", "null"))' \
+            <<<"$jobs" >/dev/null 2>&1 || return 3
         count=$(jq --argjson id "$id" '[.jobs[] | select(.runner_id == $id)] | length' \
             <<<"$jobs" 2>/dev/null) || return 3
         [ "$count" = 0 ] && continue
