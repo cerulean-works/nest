@@ -2251,8 +2251,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _account_locale(self, method: str, who: Principal, body: dict):
         """`/api/account/locale`: the caller's own Console language, `{"locale": ...}`. Only
-        a language this Console offers, or `null` to follow the browser again."""
+        a language this Console offers, or `null` to follow the browser again. Only the
+        Console's own (browser) sessions use it."""
         if not self._route(method, ("GET", "POST")):
+            return
+        if who.session_kind != "browser":
+            self._json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "reason": "browser_only"})
             return
         identities = self.app.sign_in.identities
         if method == "GET":

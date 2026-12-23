@@ -230,6 +230,20 @@ class ChineseListenerTests(_LanguagesBase):
         self.assertEqual(status, 403)
         self.assertIsNone(self.identities.get_locale(user))
 
+    def test_only_the_consoles_own_sessions(self):
+        user = self.user("someone")
+        cli = self.token(user, kind="cli", scope="projects:read")
+        status, _, text = self.request(
+            "POST",
+            "/api/account/locale",
+            headers={"Authorization": f"Bearer {cli}"},
+            body={"locale": "zh-TW"},
+        )
+        self.assertEqual(
+            (status, json.loads(text)), (403, {"error": "forbidden", "reason": "browser_only"})
+        )
+        self.assertIsNone(self.identities.get_locale(user))
+
     def test_a_disabled_user_cannot_save(self):
         user = self.user("someone")
         cookie = self.token(user)
