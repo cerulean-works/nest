@@ -8,10 +8,12 @@ match the Console with the docs, the CLI and error codes.
 
 | English                             | 繁體中文                        | Notes                                                 |
 | ----------------------------------- | ------------------------------- | ----------------------------------------------------- |
+| Console                             | 主控台                          | Nest's web Console                                    |
 | Project                             | 專案                            | A Nest Project (tenancy), not a source project        |
 | Platform                            | 平台                            | An HPC Platform                                       |
 | Execution, run                      | 執行                            | "this run" → 這次執行; the Executions page → 執行     |
-| Execution Registry                  | 執行登錄                        |                                                       |
+| Execution Registry                  | 執行紀錄庫                      |                                                       |
+| Run archive                         | 執行封存                        | Where finished runs' logs and results are kept        |
 | Attempt                             | 嘗試                            | "Attempt 2" → 第 2 次嘗試                             |
 | GPU-hours                           | GPU 小時                        |                                                       |
 | GPU usage                           | GPU 用量                        |                                                       |

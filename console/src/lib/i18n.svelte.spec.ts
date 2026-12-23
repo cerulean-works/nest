@@ -48,6 +48,14 @@ describe('refusals in the page language', () => {
 		expect(chinese).toMatch(/[\u4e00-\u9fff]/);
 	});
 
+	it("translates the run archive being unreadable, not the server's English", () => {
+		page('zh-TW', 'en zh-TW');
+		const refused = new ApiError(503, 'archive_unavailable', null, {
+			message: 'The run archive could not be read now.'
+		});
+		expect(explain(refused)).toBe('目前無法讀取執行封存，請稍後再試。');
+	});
+
 	it("falls back to the server's own message for a code it doesn't know", () => {
 		page('zh-TW', 'en zh-TW');
 		const refused = new ApiError(409, 'brand_new_code', null, {

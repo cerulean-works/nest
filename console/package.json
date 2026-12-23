@@ -11,7 +11,7 @@
 		"prepare": "svelte-kit sync || echo ''",
 		"i18n": "paraglide-js compile --project ./project.inlang --outdir ./src/lib/paraglide --strategy custom-nest baseLocale --silent",
 		"check": "pnpm run i18n && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-		"check:messages": "node scripts/check-messages.js",
+		"check:messages": "node --test scripts/strings.test.js && node scripts/check-messages.js",
 		"lint": "prettier --check . && eslint .",
 		"format": "prettier --write .",
 		"test:unit": "vitest",

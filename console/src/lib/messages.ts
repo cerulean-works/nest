@@ -44,7 +44,8 @@ export const ERRORS: Record<string, Text> = {
 	other_platform: m.error_other_platform,
 	user_session_required: m.error_user_session_required,
 	listing_timeout: m.error_listing_timeout,
-	log_unavailable: m.error_log_unavailable
+	log_unavailable: m.error_log_unavailable,
+	archive_unavailable: m.error_archive_unavailable
 };
 
 /** Why a 403 refused. */

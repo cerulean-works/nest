@@ -130,6 +130,7 @@
 	"error_user_session_required": "Reading this run needs the submitter’s own HPC session, which this Nest doesn’t have.",
 	"error_listing_timeout": "That listing reads too much history. Choose a shorter time range.",
 	"error_log_unavailable": "There is no log to download.",
+	"error_archive_unavailable": "The run archive couldn’t be read just now. Try again shortly.",
 	"error_server": "Nest couldn’t finish this. Try again.",
 	"error_refused": "Nest refused this ({code}).",
 	"error_unreachable": "Nest couldn’t be reached. Check your connection and try again.",

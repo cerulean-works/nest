@@ -645,3 +645,17 @@ class UsageTests(_TokenBase):
         self.assertGreaterEqual(int(headers["Retry-After"]), 1)
         # A valid token from the same address is still answered.
         self.assertEqual(self.read(value)[0], 200)
+
+
+class ConsoleLanguageTests(_TokenBase):
+    def test_a_token_cannot_read_or_set_the_console_language(self):
+        # #466: `/api/account/locale` is the Console's own (browser sessions only).
+        value = self.value(self.member)
+        for method, body in (("GET", None), ("POST", {"locale": "en"})):
+            status, _, answer = self.call(method, "/api/account/locale", bearer=value, body=body)
+            self.assertEqual(
+                (status, answer), (403, {"error": "forbidden", "reason": "api_token"}), method
+            )
+        self.assertEqual(
+            self.sql("SELECT locale FROM users WHERE id = %s", self.member)[0]["locale"], None
+        )
