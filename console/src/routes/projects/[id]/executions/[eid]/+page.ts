@@ -8,6 +8,7 @@ import type { PageLoad } from './$types';
 export const load: PageLoad = async ({ fetch, params }) => {
 	const id = params.id.toLowerCase();
 	const eid = params.eid.toLowerCase();
+	// i18n-ignore: the error page shows its own words for a 404, never this message
 	if (!/^[0-9a-f]{32}$/.test(eid)) error(404, 'Not found');
 	try {
 		const detail = await attempt(

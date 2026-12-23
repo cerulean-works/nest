@@ -26,6 +26,8 @@
 	import SignIn from '#lib/components/SignIn.svelte';
 	import Sidebar from '#lib/components/shell/Sidebar.svelte';
 	import SidebarToggleIcon from '#lib/components/shell/SidebarToggleIcon.svelte';
+	import { adopt } from '#lib/i18n.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import { dropShell, privilegedApi, refreshShell } from '#lib/shell.ts';
 	import { readCookie, readWidth, saveCookie, SIDEBAR_COOKIE, SIDEBAR_W } from '#lib/widths.ts';
 	import type { LayoutProps } from './$types';
@@ -55,7 +57,9 @@
 		await tick();
 		if (!document.activeElement || document.activeElement === document.body)
 			document
-				.querySelector<HTMLElement>(`[aria-label="${value ? 'Show sidebar' : 'Hide sidebar'}"]`)
+				.querySelector<HTMLElement>(
+					`[aria-label="${value ? m.shell_show_sidebar() : m.shell_hide_sidebar()}"]`
+				)
 				?.focus();
 	}
 
@@ -65,7 +69,7 @@
 			shortcuts: [
 				{
 					id: 'sidebar',
-					label: 'Hide or show the sidebar',
+					label: m.shell_toggle_sidebar(),
 					keys: '[',
 					run: () => void setCollapsed(!collapsed)
 				}
@@ -75,15 +79,15 @@
 
 	// The hidden sidebar's rail: its top-level places, as icons.
 	const RAIL = $derived<{ label: string; href: string; icon: IconName; here: boolean }[]>([
-		{ label: 'Home', href: resolve('/'), icon: 'house', here: page.route.id === '/' },
+		{ label: m.nav_home(), href: resolve('/'), icon: 'house', here: page.route.id === '/' },
 		{
-			label: 'Invitations',
+			label: m.nav_invitations(),
 			href: resolve('/invitations'),
 			icon: 'inbox',
 			here: page.route.id === '/invitations'
 		},
 		{
-			label: 'Connect',
+			label: m.nav_connect(),
 			href: resolve('/connect'),
 			icon: 'plug',
 			here: page.route.id === '/connect'
@@ -98,6 +102,11 @@
 		drawer = false;
 		if (first) first = false;
 		else void refreshShell(fetch, privilegedApi(), invalidate);
+	});
+
+	// Signed in with a language chosen on another browser: the page reloads in it, once.
+	$effect(() => {
+		if (data.shell) adopt(data.shell.session.locale);
 	});
 
 	// Back from sign-in (always plain /console): on to the page it was started from.
@@ -137,7 +146,7 @@
 		if (ok) dropShell();
 		stuck = !ok;
 		if (ok) {
-			notice = 'You have signed out.';
+			notice = m.shell_signed_out();
 			signedOut = true;
 			tabs?.postMessage('signed-out');
 		}
@@ -189,7 +198,7 @@
 			session = await read<Session>(fetch, '/auth/session');
 		} catch {
 			// Said once until Nest answers again: the page may be out of date, nothing more.
-			if (!unreachable) toast.error('Nest couldn’t be reached. This page may be out of date.');
+			if (!unreachable) toast.error(m.shell_unreachable());
 			unreachable = true;
 			return;
 		}
@@ -212,7 +221,7 @@
 		tabs.onmessage = () => {
 			// A sidebar read in flight may have been answered before that sign-out: never shown.
 			dropShell();
-			void recheck('You have signed out.');
+			void recheck(m.shell_signed_out());
 		};
 		return () => tabs.close();
 	});
@@ -233,26 +242,26 @@
 
 {#if stuck}
 	<SignIn
-		title="Couldn’t sign out"
-		message="Nest could not end your session. Try again."
+		title={m.shell_sign_out_failed_title()}
+		message={m.shell_sign_out_failed()}
 		onretry={leave}
 	/>
 {:else if signedOut}
-	<SignIn title="Sign in to Nest" message={notice} />
+	<SignIn title={m.signin_title()} message={notice} />
 {:else if data.failed}
 	<SignIn
-		title="Nest is unavailable"
-		message="Nest could not be reached. Check your connection and try again."
+		title={m.shell_unavailable_title()}
+		message={m.shell_unavailable()}
 		onretry={() => invalidate(SHELL)}
 	/>
 {:else if !data.shell}
-	<SignIn title="Sign in to Nest" message={notice} />
+	<SignIn title={m.signin_title()} message={notice} />
 {:else}
 	<a
 		href="#main"
 		onclick={skip}
 		class="fixed top-2 left-2 z-50 -translate-y-16 rounded-md bg-background px-3 py-1.5 text-body font-medium shadow-popover focus-visible:translate-y-0"
-		>Skip to content</a
+		>{m.shell_skip()}</a
 	>
 	<div class="flex h-full">
 		{#if !collapsed}
@@ -269,7 +278,7 @@
 				<ResizeHandle
 					value={sidebarW}
 					bounds={SIDEBAR_W}
-					label="Resize sidebar"
+					label={m.shell_resize_sidebar()}
 					oncollapse={() => setCollapsed(true)}
 					onresize={(px) => (sidebarW = px)}
 					oncommit={(px) => saveCookie(SIDEBAR_W.cookie, px)}
@@ -278,7 +287,7 @@
 		{:else}
 			<aside
 				class="relative hidden w-12 flex-none flex-col items-center border-r border-divider bg-sidebar md:flex"
-				aria-label="Sidebar"
+				aria-label={m.shell_sidebar()}
 			>
 				<!-- The edge opens it again, as a click on the open sidebar's edge closes it: the same
 				     7px target and hover line. The Show sidebar button is its keyboard way. -->
@@ -287,7 +296,7 @@
 					tabindex={-1}
 					aria-hidden="true"
 					class="group/edge absolute inset-y-0 -right-1 z-10 h-auto w-[7px] cursor-e-resize rounded-none border-0 p-0 hover:bg-transparent"
-					{@attach hint('Click to open  [')}
+					{@attach hint(m.shell_open_edge_hint())}
 					onclick={() => setCollapsed(false)}
 				>
 					<span class="absolute inset-y-0 left-[3px] w-px bg-transparent group-hover/edge:bg-border"
@@ -298,8 +307,8 @@
 						variant="ghost"
 						size="icon-sm"
 						class="text-muted-foreground hover:bg-sidebar-accent"
-						aria-label="Show sidebar"
-						{@attach hint('Show sidebar  [')}
+						aria-label={m.shell_show_sidebar()}
+						{@attach hint(m.shell_show_sidebar_hint())}
 						onclick={() => setCollapsed(false)}
 					>
 						<SidebarToggleIcon open={false} />
@@ -328,13 +337,13 @@
 					size="icon-sm"
 					icon="menu"
 					class="text-muted-foreground"
-					aria-label="Show sidebar"
-					{@attach hint('Show sidebar')}
+					aria-label={m.shell_show_sidebar()}
+					{@attach hint(m.shell_show_sidebar())}
 					onclick={() => (drawer = true)}
 				/>
 				<a href={resolve('/')} class="flex items-center gap-2 rounded-md">
 					<Mark class="size-4" />
-					<span class="text-large font-semibold">Nest</span>
+					<span class="text-large font-semibold">{m.app_name()}</span>
 				</a>
 			</header>
 			<!-- The app's one landmark: each page's header and scrolling content sit inside it. -->
@@ -346,7 +355,7 @@
 
 	<Sheet.Root bind:open={drawer}>
 		<Sheet.Content side="left" class="w-72 gap-0 p-0" showCloseButton={false}>
-			<Sheet.Title class="sr-only">Navigation</Sheet.Title>
+			<Sheet.Title class="sr-only">{m.shell_navigation()}</Sheet.Title>
 			<Sidebar
 				shell={data.shell}
 				drawer

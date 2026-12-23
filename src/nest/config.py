@@ -492,6 +492,9 @@ ACCOUNT_API_PATH = "/api/account"
 """Root of the signed-in User's own account API, such as their personal API tokens
 (#457), served by the auth listener."""
 
+ACCOUNT_LOCALE_PATH = ACCOUNT_API_PATH + "/locale"
+"""The signed-in User's own Console language (#466): `GET`, and `POST {"locale": ...}`."""
+
 API_V1_PATH = "/api/v1"
 """Root of the versioned integrator API, called with a personal API token (#457)."""
 
@@ -522,8 +525,14 @@ CONSOLE_SETTINGS = (
     "NEST_CONSOLE_CONTROLLER_TLS",
     "NEST_CONSOLE_HOSTED_PROFILE",
     "NEST_CONSOLE_INSTALL_REF",
+    "NEST_CONSOLE_LANGUAGES",
 )
-"""Settings of the Console's connection profiles; see [`config.ConsoleConnectConfig`]."""
+"""Settings of the Console's connection profiles and languages; see
+[`config.ConsoleConnectConfig`]."""
+
+CONSOLE_LOCALES = ("en", "zh-TW")
+"""The languages the Console has messages for, English (the source and fallback) first.
+`console/project.inlang/settings.json` lists the same ones; a test keeps them equal."""
 
 CLI_SCOPES: dict[str, str] = {
     "jobs:run": "Run and manage jobs in your Projects",
@@ -1570,6 +1579,11 @@ class ConsoleConnectConfig:
             Controller image was built from (set by the image build, not by the
             operator), or `None` when the build did not record it. With
             `install_ref` left at `main`, the panel installs this commit instead.
+        languages (`tuple[str, ...]`): `NEST_CONSOLE_LANGUAGES`, the Console's
+            languages, from [`config.CONSOLE_LOCALES`]: `en` (the default) alone, or
+            English and others such as `en,zh-TW`. English is always offered. With
+            English alone the Console shows no language choice and ignores the
+            browser's `Accept-Language`.
     """
 
     controller_address: str | None = None
@@ -1577,6 +1591,7 @@ class ConsoleConnectConfig:
     hosted_profile: str = "off"
     install_ref: str = "main"
     build_revision: str | None = None
+    languages: tuple[str, ...] = ("en",)
 
     @property
     def install_pin(self) -> str:
@@ -1604,6 +1619,7 @@ class ConsoleConnectConfig:
             "hosted_profile": self.hosted_profile,
             "install_ref": self.install_ref,
             "build_revision": self.build_revision,
+            "languages": list(self.languages),
         }
 
 
@@ -4288,6 +4304,7 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
             "NEST_BUILD_REVISION must be the full 40-character commit the image was built "
             f"from, or empty; got {build_revision[:48]!r}"
         )
+    languages = _console_languages(reader)
     if len(reader.problems) > before:
         return ConsoleConnectConfig()
     return ConsoleConnectConfig(
@@ -4296,7 +4313,28 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
         hosted,
         install_ref=install_ref,
         build_revision=build_revision,
+        languages=languages,
     )
+
+
+def _console_languages(reader: _Reader) -> tuple[str, ...]:
+    """`NEST_CONSOLE_LANGUAGES`: a comma-separated list from [`config.CONSOLE_LOCALES`],
+    matched without regard to case, in their canonical order with English always first."""
+    raw = reader.get("NEST_CONSOLE_LANGUAGES")
+    if raw is None:
+        return ("en",)
+    known = {locale.lower(): locale for locale in CONSOLE_LOCALES}
+    chosen = {"en"}
+    for item in raw.split(","):
+        locale = known.get(item.strip().lower())
+        if locale is None:
+            reader.fail(
+                f"NEST_CONSOLE_LANGUAGES lists {item.strip()[:16]!r}; the Console's languages "
+                f"are {', '.join(CONSOLE_LOCALES)}"
+            )
+            return ("en",)
+        chosen.add(locale)
+    return tuple(locale for locale in CONSOLE_LOCALES if locale in chosen)
 
 
 def _image_install_ref(build_tag: str, channel: str) -> str:

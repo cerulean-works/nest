@@ -2,6 +2,8 @@
 	import { Button } from '@cerulean-works/ui';
 	import { LOGIN_URL, RETURN_KEY } from '#lib/api.ts';
 	import Mark from '#lib/components/Mark.svelte';
+	import { choose, getLocale, languageName, offered } from '#lib/i18n.ts';
+	import { m } from '#lib/paraglide/messages.js';
 
 	interface Props {
 		/** The page's one heading, centred under the mark. */
@@ -13,6 +15,11 @@
 	}
 
 	let { title, message = null, onretry }: Props = $props();
+
+	// Before sign-in the choice is this browser's only (a cookie); it shows where this Nest offers
+	// more than English (NEST_CONSOLE_LANGUAGES).
+	const LOCALES = offered();
+	const locale = getLocale();
 
 	/** Keeps the page asked for (`#/projects/<id>`) for when sign-in comes back. */
 	function remember() {
@@ -40,7 +47,7 @@
 		{/if}
 		<div class="mt-7">
 			{#if onretry}
-				<Button size="lg" class="w-full" onclick={onretry}>Try again</Button>
+				<Button size="lg" class="w-full" onclick={onretry}>{m.common_try_again()}</Button>
 			{:else}
 				<Button
 					size="lg"
@@ -68,12 +75,29 @@
 							d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
 						/>
 					</svg>
-					Continue with Google
+					{m.signin_google()}
 				</Button>
 				<p class="mt-4 text-center text-small text-balance text-muted-foreground">
-					Nest never asks for your HPC password or one-time code.
+					{m.signin_never_asks()}
 				</p>
 			{/if}
 		</div>
 	</div>
+	{#if LOCALES.length > 1}
+		<nav
+			class="fixed inset-x-0 bottom-4 flex justify-center gap-1 text-small"
+			aria-label={m.signin_language()}
+		>
+			{#each LOCALES as l (l)}
+				<Button
+					variant="ghost"
+					size="xs"
+					lang={l}
+					class={l === locale ? 'font-medium text-foreground' : 'text-muted-foreground'}
+					aria-current={l === locale ? 'true' : undefined}
+					onclick={() => choose(l)}>{languageName(l)}</Button
+				>
+			{/each}
+		</nav>
+	{/if}
 </main>

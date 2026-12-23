@@ -42,11 +42,11 @@
 	});
 
 	const BLOCKERS: Record<DeletionBlocker, string> = {
-		self_deletion: REASONS.self_deletion,
+		self_deletion: REASONS.self_deletion(),
 		already_deleted: 'They are already deleted.',
-		project_owner: REASONS.project_owner,
-		last_project_admin: REASONS.last_project_admin,
-		last_org_admin: REASONS.last_org_admin,
+		project_owner: REASONS.project_owner(),
+		last_project_admin: REASONS.last_project_admin(),
+		last_org_admin: REASONS.last_org_admin(),
 		last_platform_admin:
 			'Nest needs at least one active platform administrator, and they are the last one.'
 	};

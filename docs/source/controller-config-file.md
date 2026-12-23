@@ -413,6 +413,7 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `controller_tls` | `NEST_CONSOLE_CONTROLLER_TLS` | boolean |
 | `hosted_profile` | `NEST_CONSOLE_HOSTED_PROFILE` | string |
 | `install_ref` | `NEST_CONSOLE_INSTALL_REF` | string |
+| `languages` | `NEST_CONSOLE_LANGUAGES` | array of strings |
 
 ### `[workload]`
 
