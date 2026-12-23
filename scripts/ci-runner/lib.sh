@@ -275,15 +275,38 @@ container_gone() {
     fi
 }
 
+# docker_failed N VERB STATUS ERROR (root): after docker VERB (kill or rm) of runner
+# N's container failed with STATUS and ERROR: logs Docker's error, and returns 0 if
+# the container counts as gone anyway (container_gone: Docker's explicit answer and
+# the host's recorded evidence; with --rm, the container may end while it is killed
+# or removed). Otherwise, or if Docker hung (124), root kills the container outside
+# Docker (kill_outside_docker) and retires the runner; if that fails too, or finds
+# nothing to kill it with, it raises an alert. Then returns 1.
+docker_failed() {
+    local n=$1 verb=$2 status=$3 error=$4 outside=0 what=$2
+    [ "$verb" != rm ] || what=remove
+    error=${error//[$'\n\r\t']/ }
+    info "runner $n: docker $verb failed with status $status: ${error:0:400}"
+    if [ "$status" != 124 ] && container_gone "$n"; then
+        info "runner $n: Docker reports its container gone or stopped"
+        return 0
+    fi
+    kill_outside_docker "$n" || outside=$?
+    if [ "$outside" = 0 ]; then
+        retire_runner "$n" "Docker did not $what its container; root killed it outside Docker"
+    else
+        echo "nest-ci-runner: ALERT: runner $n: neither Docker, its cgroup nor its init" \
+            "process killed its container, which may still run" >&2
+        retire_runner "$n" "Docker did not $what its container"
+    fi
+    return 1
+}
+
 # destroy_container N (root): kills runner N's container. A Docker that doesn't
-# answer in time is asked once more. When docker kill fails, its error is logged, and
-# a container Docker then reports gone or stopped (container_gone; with --rm, the
-# container may end while it is killed) counts as killed. Otherwise, or if Docker
-# hangs, root kills it outside Docker (kill_outside_docker) and retires the runner;
-# if that fails too, or finds nothing to kill it with, it raises an alert. Returns 1
-# when it retired it.
+# answer in time is asked once more; a failure is settled by docker_failed. Returns 1
+# when it retired the runner.
 destroy_container() {
-    local n=$1 status outside=0 error
+    local n=$1 status error
     for _ in 1 2; do
         status=0
         error=$(bounded "${COMMAND_SECONDS:-10}" docker kill --signal KILL "$(container_name "$n")" \
@@ -291,36 +314,31 @@ destroy_container() {
         [ "$status" = 124 ] || break
     done
     [ "$status" != 0 ] || return 0
-    error=${error//[$'\n\r\t']/ }
-    info "runner $n: docker kill failed with status $status: ${error:0:400}"
-    if [ "$status" != 124 ] && container_gone "$n"; then
-        info "runner $n: Docker reports its container gone or stopped"
-        return 0
-    fi
-    kill_outside_docker "$n" || outside=$?
-    if [ "$outside" = 0 ]; then
-        retire_runner "$n" "Docker did not kill its container; root killed it outside Docker"
-    else
-        echo "nest-ci-runner: ALERT: runner $n: neither Docker, its cgroup nor its init" \
-            "process killed its container, which may still run" >&2
-        retire_runner "$n" "Docker did not kill its container"
-    fi
-    return 1
+    docker_failed "$n" kill "$status" "$error"
 }
 
 # remove_container N (root): runner N's container, if any, with the Docker daemon
-# inside it and everything that daemon stored. As destroy_container, a Docker that
-# doesn't answer in time retires the runner, and this returns 1.
+# inside it and everything that daemon stored. A failed docker rm counts as removed
+# only as a failed docker kill does (docker_failed), or when Docker has no container
+# of that name and none was started since the last prepare_runner. Otherwise the
+# runner is retired, and this returns 1.
 remove_container() {
-    local status
+    local n=$1 status error name
+    name=$(container_name "$n")
     for _ in 1 2; do
         status=0
-        bounded "${COMMAND_SECONDS:-10}" docker rm --force --volumes "$(container_name "$1")" \
-            >/dev/null 2>&1 || status=$?
-        [ "$status" = 124 ] || return 0
+        error=$(bounded "${COMMAND_SECONDS:-10}" docker rm --force --volumes "$name" \
+            2>&1 >/dev/null) || status=$?
+        [ "$status" = 124 ] || break
     done
-    retire_runner "$1" "Docker did not remove its container"
-    return 1
+    [ "$status" != 0 ] || return 0
+    # No container of that name, and none started since the last prepare_runner
+    # (which removes the record of the last one): nothing to remove.
+    if [ "$status" = 1 ] && [ ! -e "$RUN_DIR/$n/cid" ] \
+        && [[ $error =~ ^Error(\ response\ from\ daemon)?:\ No\ such\ container:\ $name$ ]]; then
+        return 0
+    fi
+    docker_failed "$n" rm "$status" "$error"
 }
 
 # prepare_runner N (root): what runner N's next container needs: no leftover

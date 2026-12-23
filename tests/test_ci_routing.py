@@ -1377,11 +1377,23 @@ class HostGateTest(unittest.TestCase):
 # destroy_container's view of Docker: `docker kill` succeeds or fails with an error
 # (KILL), and inspecting the container by ID answers as STATE says: "-" no such
 # container, "empty" nothing at all, "fail" a failed call, "hang" never; anything
-# else is printed as is. The cgroup v2 hierarchy at CGROUP_ROOT (a directory the
-# test makes) counts as mounted unless UNMOUNTED is set.
+# else is printed as is. `docker rm` succeeds (RM=ok), never answers (hang), or fails
+# with "No such container" for the runner's container name (nosuch) or with the
+# error RM. The cgroup v2 hierarchy at CGROUP_ROOT (a directory the test makes)
+# counts as mounted unless UNMOUNTED is set.
 DESTROY_STUBS = r"""
 docker() {
     case $1 in
+    rm)
+        echo "docker rm" >> "$LOG"
+        case $RM in
+        ok) return 0 ;;
+        hang) exec sleep 600 ;;
+        nosuch) echo "Error response from daemon: No such container: nest-ci-runner-2" >&2 ;;
+        *) echo "Error response from daemon: $RM" >&2 ;;
+        esac
+        return 1
+        ;;
     kill)
         echo "docker kill" >> "$LOG"
         [ "$KILL" != hang ] || exec sleep 600
@@ -1451,13 +1463,16 @@ class DestroyContainerTest(unittest.TestCase):
         recorded: dict[str, str] | None = None,
         populated: str | None = None,
         unmounted: bool = False,
+        rm: str = "ok",
+        call: str = "destroy_container 2",
     ) -> tuple[int, str, str, bool]:
         """destroy_container's status, stdout, stderr, and whether runner 2 is retired.
         `recorded`: what record_init left (init-pid, init-start, init-cgroup); by
         default a reaped process, its (made up) start time and RECORDED_CGROUP. With
         `populated`, that cgroup exists on the (fake) host, its cgroup.events reading
         `populated <populated>`; what root writes to its cgroup.kill is kept in
-        last_cgroup_kill."""
+        last_cgroup_kill. `call` runs instead of destroy_container, with `docker rm`
+        answering as `rm` says."""
         if recorded is None:
             recorded = {
                 "init-pid": str(reaped_pid()),
@@ -1485,7 +1500,7 @@ class DestroyContainerTest(unittest.TestCase):
                 f". {RUNNER_KIT / 'lib.sh'}\n{DESTROY_STUBS}\n"
                 f"RUN_DIR={tmp}/run CGROUP_ROOT={root} COMMAND_SECONDS=1 "
                 f"REPOSITORY={REPOSITORY}\n"
-                'status=0; destroy_container 2 || status=$?; echo "status=$status"\n'
+                f'status=0; {call} || status=$?; echo "status=$status"\n'
             )
             ours, theirs = socket.socketpair()
             with ours:
@@ -1499,6 +1514,7 @@ class DestroyContainerTest(unittest.TestCase):
                             "STATE": state,
                             "CID": CID,
                             "UNMOUNTED": "yes" if unmounted else "",
+                            "RM": rm,
                         },
                         stdout=subprocess.PIPE,
                         stderr=theirs.fileno(),
@@ -1522,10 +1538,12 @@ class DestroyContainerTest(unittest.TestCase):
                 (run / "unusable").exists(),
             )
 
-    def assert_retired(self, result: tuple[int, str, str, bool], alert: bool = True) -> None:
+    def assert_retired(
+        self, result: tuple[int, str, str, bool], alert: bool = True, verb: str = "kill"
+    ) -> None:
         status, out, err, retired = result
         self.assertEqual((status, retired), (1, True), out + err)
-        self.assertIn("docker kill failed with status", out)
+        self.assertIn(f"docker {verb} failed with status", out)
         self.assertNotIn("gone or stopped", out)
         self.assertIn("marked unusable", out)
         if alert:
@@ -1651,6 +1669,73 @@ class DestroyContainerTest(unittest.TestCase):
                 self.assertEqual(result.stdout.strip(), "unmounted")
             finally:
                 child.kill()
+
+    def live_recorded(self) -> dict[str, str]:
+        """Evidence recorded for a container whose init process still runs (this test)."""
+        return {"init-pid": str(os.getpid()), "init-start": start_time(os.getpid()),
+                "init-cgroup": RECORDED_CGROUP}  # fmt: skip
+
+    def test_a_failed_docker_rm_of_a_running_container_retires_the_runner(self) -> None:
+        # docker rm fails at once while the container still runs: ALERT and retire.
+        for name, state in (("Docker says running", f"{CID} running"),
+                            ("Docker says gone, the host disagrees", "-")):  # fmt: skip
+            with self.subTest(name):
+                result = self.destroy(
+                    "ok",
+                    state,
+                    recorded=self.live_recorded(),
+                    rm="Could not kill running container x, cannot remove",
+                    call="remove_container 2",
+                )
+                self.assert_retired(result, verb="rm")
+                self.assertIn("Docker did not remove its container; marked unusable", result[1])
+
+    def test_a_failed_docker_rm_of_a_removed_container_keeps_the_runner(self) -> None:
+        # The --rm race: docker rm finds no container, and Docker and the host confirm
+        # this container is gone. Or nothing was started since the last prepare (no
+        # recorded container ID) and Docker has no container of the runner's name.
+        for name, cid, rm in (
+            ("gone, confirmed", True, "nosuch"),
+            ("gone, confirmed, another error", True, "removal already in progress"),
+            ("none started", False, "nosuch"),
+        ):
+            with self.subTest(name):
+                status, out, err, retired = self.destroy(
+                    "ok", "-", cid=cid, rm=rm, call="remove_container 2"
+                )
+                self.assertEqual((status, retired), (0, False), out + err)
+                self.assertNotIn("ALERT", out + err)
+        # None recorded, and any other error: not proof that nothing is there.
+        result = self.destroy("ok", "-", cid=False, rm="cannot remove", call="remove_container 2")
+        self.assert_retired(result, verb="rm")
+
+    def test_a_unit_stop_during_a_job_whose_docker_rm_fails_retires_the_runner(self) -> None:
+        # systemd stops the unit mid-job (run_runner leaves the container to
+        # ExecStopPost), and stop_runner's docker rm fails with the job still running:
+        # root kills it through its recorded cgroup, or alerts, and retires the runner.
+        for name, populated, alert in (
+            ("cgroup to kill", "1", False),
+            ("nothing to kill", None, True),
+        ):
+            with self.subTest(name):
+                result = self.destroy(
+                    "ok",
+                    f"{CID} running",
+                    recorded=self.live_recorded(),
+                    populated=populated,
+                    rm="cannot remove",
+                    call="stop_runner 2",
+                )
+                # stop_runner itself succeeds: the unit's stop ends either way.
+                status, out, err, retired = result
+                self.assertEqual(status, 0, out + err)
+                self.assertTrue(retired, out + err)
+                self.assertIn("docker rm failed with status 1", out)
+                self.assertEqual(self.last_cgroup_kill.strip(), "1" if populated else "", result)
+                if alert:
+                    self.assertIn("ALERT: runner 2", err)
+                else:
+                    self.assertIn("root killed it outside Docker; marked unusable", out)
 
     def test_anything_but_docker_s_explicit_answer_raises_the_alert(self) -> None:
         for name, kill, state, cid in (

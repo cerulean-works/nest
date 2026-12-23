@@ -197,7 +197,8 @@ anything. It hands over at once, through the runner image's one sudo rule, to
    starts nothing, whatever then happens to the hook, the gate or the check, and the
    job's user can't signal the gate, which runs as root;
 2. refuses unless it runs for the first time in the container, was started by the
-   worker through the hook, and the job's user runs nothing but the runner itself;
+   worker through the hook, and the job's user runs nothing but the runner itself
+   (a process list that can't be read, or is empty, refuses too);
 3. runs `check-job.sh` as the job's user, for 20 s at most;
 4. if the check accepts the job, sends root on the host `accept` with the job's
    token and returns, leaving the worker for root to resume;
@@ -250,6 +251,10 @@ that times out kills the job. Two cases remain, both accepted:
     PID).
 
   Anything missing, unreadable or unclear counts as not killed.
+- A failed `docker rm` (the unit's stop, and the start of the next job, remove the
+  container) is settled the same way. The one other case that counts as removed is
+  Docker having no container of the runner's name when none was started since the
+  last start (no recorded container ID).
 - When `docker kill` hangs, or fails without those answers, root kills the
   container without Docker: it writes to the container's `cgroup.kill` (cgroup v2),
   found from the container ID `docker run` recorded or at the cgroup root recorded
@@ -306,6 +311,10 @@ in advance.
     message (the hook or gate was killed, crashed, hung or never started), an
     `accept` after the bound, a refusal, and a forged or token-less `accept`.
   - A replayed `accept` after the acceptance kills the container too.
+  - A `docker rm` that fails with the container still running (also at the unit's
+    stop during a job) retires the runner, through its recorded cgroup or with an
+    `ALERT`; one whose container Docker and the host confirm gone, or that finds no
+    container when none was started, keeps it.
   - An accepted, trusted job runs to its end, and root deletes the registration file
     once the container exists. When the job's worker ends and the runner stays,
     root destroys the container.
@@ -646,8 +655,9 @@ their own. If a runner keeps failing to start, read its journal:
 - *docker kill failed with status …*: Docker's own error follows. If the next line
   is *Docker reports its container gone or stopped*, the container is gone and the
   runner stays in service; otherwise an `ALERT` or *marked unusable* follows.
-- *marked unusable*: Docker failed to kill the runner's container, or didn't kill
-  or remove it within 10 s, twice. Every Docker and `pgrep` call root makes for a job has that bound, and
+- *docker rm failed with status …*: as for `docker kill` above.
+- *marked unusable*: Docker failed to kill or remove the runner's container, without
+  answering that it is gone, or didn't kill or remove it within 10 s, twice. Every Docker and `pgrep` call root makes for a job has that bound, and
   a check that times out kills the job. The runner's registration is deleted and it
   doesn't start again. Check `systemctl status docker sysbox`, make sure the
   container is gone (`docker ps -a`), then remove `/run/nest-ci-runner/N/unusable`
