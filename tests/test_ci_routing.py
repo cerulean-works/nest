@@ -1340,7 +1340,7 @@ class HostGateTest(unittest.TestCase):
 # What destroy_container and remove_container get from Docker, logged and never
 # trusted: `docker kill` (KILL) and `docker rm` (RM) succeed (ok), never answer
 # (hang), or fail with that error. Like the real CLI, `docker rm --force` of a name
-# with no container succeeds. The cgroup v2 hierarchy at CGROUP_ROOT (a directory
+# with no container exits 0. The cgroup v2 hierarchy at CGROUP_ROOT (a directory
 # the test makes) counts as mounted unless UNMOUNTED is set.
 DESTROY_STUBS = r"""
 docker() {
@@ -1825,7 +1825,8 @@ class RealDockerKillTest(unittest.TestCase):
         self.assertNotIn("ALERT", out + err)
 
     def test_removing_a_container_that_is_gone(self) -> None:
-        # docker rm --force of a name with no container succeeds and says nothing.
+        # docker rm --force of a name with no container exits 0, saying nothing or,
+        # with some CLI versions, "No such container": logged, never trusted.
         # With no container started (no cid) nothing needs proving; with one started
         # and since gone, the host's evidence shows it gone.
         out, err, run = self.lib(
@@ -1839,7 +1840,6 @@ class RealDockerKillTest(unittest.TestCase):
         self.assertIn("none: 0", out, out + err)
         self.assertIn("gone: 0", out, out + err)
         self.assertNotIn("ALERT", out + err)
-        self.assertNotIn("docker rm returned", out)
         for n in ("1", "2"):
             self.assertFalse((run / n / "unusable").exists(), out + err)
 
