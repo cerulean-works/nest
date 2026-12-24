@@ -6,9 +6,13 @@
 	import Page from '#lib/components/Page.svelte';
 	import ComputeNetworkNotice from '#lib/components/platform/ComputeNetworkNotice.svelte';
 	import { eligibility } from '#lib/components/project/eligibility.ts';
+	import { gap } from '#lib/i18n.ts';
 	import { lastProject, rememberProject } from '#lib/components/project/load.ts';
 	import SignedOutGate from '#lib/components/project/SignedOutGate.svelte';
+	import Rich from '#lib/components/Rich.svelte';
 	import { ineligible } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
+	import { roleLabel } from '#lib/components/project/roles.ts';
 	import { labelOf, UUID } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
@@ -66,10 +70,34 @@
 		(profile ? profile.exports : [info?.auth_export ?? null]).filter((x): x is string => !!x)
 	);
 
+	/** A Project role in lower case, as the picker's sentence reads it. */
+	const roleWord = (role: string) => roleLabel(role).toLocaleLowerCase();
+
+	// Commands and code, shown as written in every language.
+	const SELECT = 'uv run nest projects select'; // i18n-ignore: a command
+	const choose = $derived(
+		`uv run nest projects use ${pid}\nuv run nest projects current` // i18n-ignore: commands
+	);
+	const EXAMPLE = [
+		'import nest', // i18n-ignore: Python code
+		'',
+		'',
+		'@nest.remote()',
+		'def add(a, b):',
+		'    return a + b',
+		'',
+		'',
+		'print(add.remote(40, 2))  # 42'
+	].join('\n');
+
 	const options = $derived(
 		list.map((p) => {
 			const pe = eligibility(info, p.id);
-			const suffix = pe.known ? (pe.eligible ? 'can run here' : 'can’t run yet') : p.role;
+			const suffix = pe.known
+				? pe.eligible
+					? m.connect_option_can_run()
+					: m.connect_option_cannot_run()
+				: roleWord(p.role);
 			return { value: p.id, label: `${labelOf(p, list)} · ${suffix}` };
 		})
 	);
@@ -78,24 +106,24 @@
 {#if data.signedOut}
 	<SignedOutGate />
 {:else}
-	<Page title="Connect" width="narrow">
+	<Page title={m.nav_connect()} width="narrow">
 		{#if !info}
 			<div id="connect-unavailable">
 				<EmptyState
 					tone="error"
 					icon="cloud-off"
-					title="Nest couldn’t load the connection settings"
+					title={m.connect_unavailable_title()}
 					description={data.refused
-						? 'This session isn’t allowed to read the connection settings. Sign out and sign in again in the Console.'
-						: 'Reload the page to try again.'}
+						? m.connect_unavailable_refused()
+						: m.connect_unavailable_reload()}
 				/>
 			</div>
 		{:else}
-			<Section title="Your Project" id="connect-project-h">
+			<Section title={m.connect_your_project()} id="connect-project-h">
 				<div class="grid gap-4">
 					{#if list.length}
 						<div class="grid gap-1.5">
-							<Label for="connect-project">Project</Label>
+							<Label for="connect-project">{m.common_project()}</Label>
 							<Select.Root type="single" bind:value={chosen} items={options}>
 								<Select.Trigger id="connect-project" class="w-full" />
 								<Select.Content>
@@ -106,27 +134,27 @@
 								</Select.Content>
 							</Select.Root>
 							<p class="text-small text-muted-foreground">
-								Projects that can’t run on this Controller yet say what’s missing.
+								{m.connect_project_hint()}
 							</p>
 						</div>
 					{:else}
 						<div class="grid gap-2 text-body" role="status">
 							<p>
-								You aren’t in any Project yet.
-								<span class="text-muted-foreground">
-									You can still install Nest and sign in;
-									<a
+								{m.common_no_project_yet()}{gap(m.common_no_project_yet())}<span
+									class="text-muted-foreground"
+									>{m.connect_no_project_before()}<a
 										href={resolve('/invitations')}
-										class="text-link underline-offset-4 hover:underline">accept an invitation</a
-									> to run work.
-								</span>
+										class="text-link underline-offset-4 hover:underline"
+										>{m.connect_no_project_link()}</a
+									>{m.connect_no_project_after()}</span
+								>
 							</p>
 						</div>
 					{/if}
 
 					{#if project && e?.known && !e.eligible}
 						<Notice tone="warn">
-							{name} can’t run on this Controller yet.
+							{m.connect_cannot_run({ project: name })}
 							<ul class="mt-1 list-disc pl-5 text-muted-foreground">
 								{#each e.reasons as r (r)}<li>
 										{ineligible(r)}
@@ -134,14 +162,14 @@
 							</ul>
 						</Notice>
 					{:else if project && e?.eligible}
-						<Notice tone="ok">{name} can run on this Controller.</Notice>
+						<Notice tone="ok">{m.connect_can_run({ project: name })}</Notice>
 					{/if}
 					<ComputeNetworkNotice computeNetwork={info.compute_network} />
 
 					{#if profiles.length > 1}
 						<fieldset class="grid gap-2">
 							<legend class="mb-1.5 text-small font-medium text-muted-foreground"
-								>How do you connect?</legend
+								>{m.connect_how()}</legend
 							>
 							{#each profiles as p (p.id)}
 								<label
@@ -157,7 +185,7 @@
 									<span class="text-body">
 										<span class="font-medium">{p.label}</span>
 										{#if p.status === 'pilot'}<span class="ml-1 text-small text-state-preempting"
-												>Pilot</span
+												>{m.connect_pilot()}</span
 											>{/if}
 										<span class="block text-muted-foreground">{p.summary}</span>
 									</span>
@@ -166,8 +194,11 @@
 						</fieldset>
 					{:else if profiles.length === 1}
 						<p class="text-body text-muted-foreground">
-							<span class="font-medium text-foreground">{profiles[0].label}:</span>
-							{#if profiles[0].status === 'pilot'}<span class="text-state-preempting">Pilot.</span
+							<span class="font-medium text-foreground"
+								>{m.connect_profile_label({ label: profiles[0].label })}</span
+							>
+							{#if profiles[0].status === 'pilot'}<span class="text-state-preempting"
+									>{m.connect_pilot_sentence()}</span
 								>{/if}
 							{profiles[0].summary}
 						</p>
@@ -175,27 +206,28 @@
 						<Notice tone="warn">
 							<span id="connect-no-profile" data-reason={missing.reason}>
 								{#if missing.reason === 'pilot_unavailable'}
-									Nest couldn’t check your access to the hosted gateway just now. You can install
-									Nest and sign in below; reload this page in a moment to see the connection
-									settings.
+									{m.connect_missing_pilot_unavailable()}
 								{:else if missing.reason === 'pilot_not_approved'}
-									This Nest offers its hosted gateway as a pilot, and your account isn’t in it yet.
-									You can install Nest and sign in below; ask the operator to add you to the pilot
-									to choose a Project and run work.
+									{m.connect_missing_pilot_not_approved()}
 								{:else}
-									This Nest doesn’t offer its connection settings in the Console yet, so commands to
-									choose a Project and run aren’t shown. You can install Nest and sign in below.
-									{#if !shell.admin}Ask your operator to publish them to run work.{/if}
+									{m.connect_missing_unpublished()}{#if !shell.admin}{gap(
+											m.connect_missing_unpublished()
+										)}{m.connect_missing_ask_operator()}{/if}
 								{/if}
 							</span>
 							{#if operatorLines.length && !['pilot_unavailable', 'pilot_not_approved'].includes(missing.reason)}
 								<details class="mt-2" id="connect-operator">
-									<summary class="cursor-pointer font-medium">For the operator</summary>
+									<summary class="cursor-pointer font-medium">{m.connect_for_operator()}</summary>
 									<p class="mt-1 mb-2 text-muted-foreground">
 										{#if missing.reason === 'pilot_elsewhere'}
-											NEST_CONSOLE_HOSTED_PROFILE=pilot has no effect on this Nest.
+											<Rich
+												message={m.connect_pilot_elsewhere}
+												code={{ setting: 'NEST_CONSOLE_HOSTED_PROFILE=pilot' }}
+												as="span"
+												codeClass=""
+											/>
 										{/if}
-										Set these in the Controller’s environment and redeploy it:
+										{m.connect_operator_set()}
 									</p>
 									<code
 										class="block overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-small whitespace-pre"
@@ -208,141 +240,121 @@
 				</div>
 			</Section>
 
-			<Section title="Set up your computer" id="steps-h">
+			<Section title={m.connect_setup_title()} id="steps-h">
 				<ol class="grid gap-6">
 					<li class="grid gap-2">
-						<h3 class="text-body font-medium">1. Install Nest (once per uv project)</h3>
+						<h3 class="text-body font-medium">{m.connect_step_install()}</h3>
 						<p class="text-body text-muted-foreground">
-							In your uv project directory. Nest needs Python 3.14 or later.
+							{m.connect_step_install_text()}
 						</p>
-						<CopyBlock label="Copy: Install Nest" text={info.install} />
+						<CopyBlock label={m.connect_copy_install()} text={info.install} />
 						{#if info.install_ref === 'revision' && info.build_revision}
 							<p class="text-small text-muted-foreground">
-								This installs commit <code class="font-mono"
-									>{info.build_revision.slice(0, 12)}</code
-								>, the one this Nest runs.
+								<Rich
+									message={m.connect_install_revision}
+									code={{ commit: info.build_revision.slice(0, 12) }}
+									codeClass="font-mono"
+								/>
 							</p>
 						{:else if info.install_ref === 'main'}
 							<p class="text-small text-muted-foreground">
-								This Nest doesn’t report the commit it runs, so this installs the development build
-								from <code class="font-mono">main</code>, which can be newer than this Nest. If a
-								call fails with a version error, ask the operator which commit to install.
+								<Rich
+									message={m.connect_install_main}
+									code={{ branch: 'main' }}
+									codeClass="font-mono"
+								/>
 							</p>
 						{/if}
 					</li>
 					<li class="grid gap-2">
 						<h3 class="text-body font-medium">
-							2. {profile?.status === 'default'
-								? 'Sign in'
+							{profile?.status === 'default'
+								? m.connect_step_sign_in()
 								: profile
-									? 'Connect and sign in (each new terminal)'
-									: 'Sign in (each new terminal)'}
+									? m.connect_step_connect_terminal()
+									: m.connect_step_sign_in_terminal()}
 						</h3>
 						<p class="text-body text-muted-foreground">
 							{#if profile?.status === 'default'}
-								Nest connects to Cerulean-hosted Nest by default, so no setting is needed. Sign-in
-								opens a browser approval page; no password is typed in the terminal.
+								{m.connect_sign_in_default()}
 							{:else if !profile}
-								This names the Nest you sign in to. Sign-in opens a browser approval page; no
-								password is typed in the terminal.
+								{m.connect_sign_in_auth()}
 							{:else if profile.transport === 'private-network'}
-								These settings name the Controller on your private network. Connect your device to
-								that network first.
+								{m.connect_sign_in_private()}
 							{:else}
-								These settings name the Controller and the Nest you sign in to. Sign-in opens a
-								browser approval page; no password is typed in the terminal.
+								{m.connect_sign_in_profile()}
 							{/if}
 						</p>
 						<CopyBlock
-							label="Copy: Connection settings and sign-in"
+							label={m.connect_copy_sign_in()}
 							text={[...exports, ...info.setup.map((s) => s.command)].join('\n')}
 						/>
 					</li>
 					{#if !profile}
 						<li class="grid gap-2" id="connect-needs-controller">
-							<h3 class="text-body font-medium">3. Choose the Project and run</h3>
+							<h3 class="text-body font-medium">{m.connect_step_choose_run()}</h3>
 							<Notice tone="warn">
 								{#if missing.reason === 'pilot_unavailable'}
-									The commands to choose a Project and run appear here once Nest can check your
-									access; reload this page to try again.
+									{m.connect_needs_pilot_unavailable()}
 								{:else if missing.reason === 'pilot_not_approved'}
-									The commands to choose a Project and run appear here once the operator adds you to
-									the hosted pilot.
+									{m.connect_needs_pilot_not_approved()}
 								{:else if shell.admin}
-									The commands to choose a Project and run appear here once this Nest offers its
-									connection settings in the Console (see above).
+									{m.connect_needs_admin()}
 								{:else}
-									The commands to choose a Project and run appear here once your operator publishes
-									this Nest’s connection settings.
+									{m.connect_needs_member()}
 								{/if}
 							</Notice>
 						</li>
 					{:else if !runnable}
 						<li class="grid gap-2" id="connect-not-runnable">
-							<h3 class="text-body font-medium">3. Choose the Project and run</h3>
+							<h3 class="text-body font-medium">{m.connect_step_choose_run()}</h3>
 							<Notice tone="warn">
 								{#if !project}
-									Join a Project to run work: accept an invitation, then come back to this page for
-									the commands.
+									{m.connect_not_runnable_no_project()}
 								{:else if !pid}
-									{name} has no valid Project ID, so no commands are offered for it.
+									{m.connect_not_runnable_no_id({ project: name })}
 								{:else if !e?.known}
-									Nest couldn’t confirm that {name} can run on this Controller, so no commands that would
-									run work are offered.
-									<span class="text-muted-foreground">Reload this page to check again.</span>
+									{m.connect_not_runnable_unknown({ project: name })}{gap(
+										m.connect_not_runnable_unknown({ project: name })
+									)}<span class="text-muted-foreground">{m.connect_reload_check()}</span>
 								{:else}
-									The commands to choose and run appear here once {name} can run on this Controller (see
-									what’s missing above).
-									<span class="text-muted-foreground">
-										Running now could use another of your Projects instead.
-									</span>
+									{m.connect_not_runnable_ineligible({ project: name })}{gap(
+										m.connect_not_runnable_ineligible({ project: name })
+									)}<span class="text-muted-foreground">{m.connect_other_project_risk()}</span>
 								{/if}
 							</Notice>
 						</li>
 					{:else}
 						<li class="grid gap-2">
-							<h3 class="text-body font-medium">3. Choose the Project</h3>
+							<h3 class="text-body font-medium">{m.connect_step_choose()}</h3>
 							<p class="text-body text-muted-foreground">
-								{several
-									? 'Saves this Project for this Controller and account. To pick from a list instead, run: uv run nest projects select'
-									: 'Optional: with exactly one Project that can run here, the SDK uses it automatically. Saving it keeps that choice if you join more Projects.'}
+								{#if several}
+									<Rich message={m.connect_choose_several} code={{ command: SELECT }} />
+								{:else}
+									{m.connect_choose_one()}
+								{/if}
 							</p>
-							<CopyBlock
-								label="Copy: Choose the Project"
-								text={`uv run nest projects use ${pid}\nuv run nest projects current`}
-							/>
+							<CopyBlock label={m.connect_copy_choose()} text={choose} />
 							<p class="text-small text-muted-foreground">
-								An exported NEST_PROJECT_ID always takes precedence over the saved choice.
+								<Rich message={m.connect_env_precedence} code={{ env: 'NEST_PROJECT_ID' }} />
 							</p>
 						</li>
 						<li class="grid gap-2">
-							<h3 class="text-body font-medium">4. Run a remote function</h3>
+							<h3 class="text-body font-medium">{m.connect_step_run()}</h3>
 							<p class="text-body text-muted-foreground">
-								Save this as main.py, then run it. The Controller checks your access again on every
-								call.
+								<Rich message={m.connect_run_text} code={{ file: 'main.py' }} />
 							</p>
+							<CopyBlock label={m.connect_copy_example({ file: 'main.py' })} text={EXAMPLE} />
 							<CopyBlock
-								label="Copy: Example main.py"
-								text={[
-									'import nest',
-									'',
-									'',
-									'@nest.remote()',
-									'def add(a, b):',
-									'    return a + b',
-									'',
-									'',
-									'print(add.remote(40, 2))  # 42'
-								].join('\n')}
-							/>
-							<CopyBlock
-								label="Copy: Run the example"
+								label={m.connect_copy_run()}
 								text={`NEST_PROJECT_ID=${pid} uv run python main.py`}
 							/>
 							<p class="text-small text-muted-foreground">
-								NEST_PROJECT_ID on this one command runs the example in {name}, even if another
-								Project is saved or NEST_PROJECT_ID is exported. It changes no saved or shell
-								setting.
+								<Rich
+									message={m.connect_run_env}
+									code={{ env: 'NEST_PROJECT_ID' }}
+									values={{ project: name }}
+								/>
 							</p>
 						</li>
 					{/if}

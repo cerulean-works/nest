@@ -3,6 +3,7 @@
  * with each. The server splits, checks and de-duplicates again; this only lets the page count
  * and show them first.
  */
+import { m } from './paraglide/messages.js';
 import type { InviteOutcome } from './types.ts';
 
 /** Most addresses one batch takes (the server's `MAX_BATCH`). */
@@ -34,13 +35,23 @@ export function mergeAddresses(...lists: string[][]): string[] {
 /** The outcomes worth fixing and sending again: kept in the field for that. */
 export const RETRY: ReadonlySet<InviteOutcome['status']> = new Set(['invalid', 'rate_limited']);
 
-/** What each outcome means, said plainly. */
+/** What each outcome means, said plainly, in the page's language. */
 export const OUTCOME: Record<InviteOutcome['status'], string> = {
-	created: 'Invited',
-	already_invited: 'Already has a pending invitation',
-	already_member: 'Already a member',
-	invalid: 'Not a valid email address',
-	rate_limited: 'Not sent: too many invitations this hour'
+	get created() {
+		return m.invite_outcome_created();
+	},
+	get already_invited() {
+		return m.invite_outcome_already_invited();
+	},
+	get already_member() {
+		return m.invite_outcome_already_member();
+	},
+	get invalid() {
+		return m.invite_outcome_invalid();
+	},
+	get rate_limited() {
+		return m.invite_outcome_rate_limited();
+	}
 };
 
 /** One sentence for a batch's outcome, for the notice at the foot of the window. */
@@ -48,15 +59,15 @@ export function summarize(results: InviteOutcome[]): string {
 	const created = results.filter((r) => r.status === 'created');
 	const skipped = results.length - created.length;
 	const emailed = created.filter((r) => r.emailed).length;
-	const made = created.length === 1 ? '1 invitation' : `${created.length} invitations`;
+	const count = created.length;
 	let lead: string;
 	// One address, invited: said as the single invitation always was.
-	if (results.length === 1 && created.length === 1)
-		return emailed ? 'Invitation sent.' : 'Invitation created.';
-	if (!created.length) lead = 'No invitations created.';
-	else if (emailed === created.length) lead = `${made} sent.`;
-	else lead = `${made} created.`;
-	return skipped ? `${lead} ${skipped} not invited: see below.` : lead;
+	if (results.length === 1 && count === 1) return emailed ? m.invite_sent() : m.invite_created();
+	if (!count) lead = m.invite_batch_none();
+	else if (emailed === count)
+		lead = count === 1 ? m.invite_batch_sent_one() : m.invite_batch_sent_other({ count });
+	else lead = count === 1 ? m.invite_batch_created_one() : m.invite_batch_created_other({ count });
+	return skipped ? m.invite_batch_skipped({ lead, count: skipped }) : lead;
 }
 
 /** The addresses to keep in the field after a batch: the ones worth fixing or retrying. */

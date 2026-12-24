@@ -2191,9 +2191,8 @@ class CISubmitterBrowserTests(_ServiceBase, _ExecutionsBrowserBase):
 
 
 class ExecutionsLanguageBrowserTests(_ExecutionsBrowserBase):
-    """#466: the Executions pages, the shell and sign-in in Traditional Chinese when offered."""
-
-    console_env: ClassVar[dict[str, str]] = {"NEST_CONSOLE_LANGUAGES": "en,zh-TW"}
+    """#466: the Executions pages, the shell and sign-in in Traditional Chinese, offered by
+    default."""
 
     def test_a_member_switches_to_chinese_and_it_follows_them(self):
         execution_id = self.submit_named(self.member)
@@ -2213,8 +2212,8 @@ class ExecutionsLanguageBrowserTests(_ExecutionsBrowserBase):
         summary = self.page.get_by_label("執行摘要").inner_text()
         self.assertIn("成功", summary)
         self.shoot("i18n-zh-TW-executions-detail")
-        self.go(f"/projects/{self.project}/executions", "執行")
-        self.page.get_by_role("table", name="執行").get_by_role(
+        self.go(f"/projects/{self.project}/executions", "執行紀錄")
+        self.page.get_by_role("table", name="執行紀錄").get_by_role(
             "link", name=execution_id[:12]
         ).wait_for()
         self.shoot("i18n-zh-TW-executions-list")
@@ -2223,7 +2222,7 @@ class ExecutionsLanguageBrowserTests(_ExecutionsBrowserBase):
         self.page.get_by_text("這個專案不存在，或你已無權存取。").first.wait_for()
         # Another browser, signed in as the same member, follows the profile.
         other = self.open_as(self.member)
-        self.go(f"/projects/{self.project}/executions", "執行", other)
+        self.go(f"/projects/{self.project}/executions", "執行紀錄", other)
         self.assertEqual(other.evaluate("document.documentElement.lang"), "zh-TW")
         self.assertEqual(self.problems, [])
 

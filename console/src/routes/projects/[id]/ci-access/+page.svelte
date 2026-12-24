@@ -14,10 +14,10 @@
 	import { resolve } from '$app/paths';
 	import { ApiError, post, q, type Shell } from '#lib/api.ts';
 	import {
-		CAPABILITIES,
-		EVENTS,
+		capabilityLabel,
+		eventLabel,
 		ghCommand,
-		MISSING,
+		missingText,
 		needsPlatform,
 		NUMERIC_ID,
 		REF,
@@ -37,6 +37,7 @@
 	import { change } from '#lib/change.ts';
 	import { day } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -44,7 +45,7 @@
 	const shell = $derived(data.shell as Shell);
 	const view = $derived(data.ci.ok ? data.ci.value : null);
 	const project = $derived(shell.projects.find((p) => p.id === data.id));
-	const label = $derived(project ? labelOf(project, shell.projects) : 'Project');
+	const label = $derived(project ? labelOf(project, shell.projects) : m.common_project());
 	const breadcrumbs = $derived([{ label, href: resolve('/projects/[id]', { id: data.id }) }]);
 	const path = $derived(`/api/projects/${q(data.id)}/ci-access`);
 
@@ -67,13 +68,15 @@
 	/** Shown once the server says it needs the IDs pasted. */
 	let askIds = $state(false);
 
+	/** GitHub's own form of a repository name, the same in every language. */
+	const REPO_FORMAT = 'owner/name';
 	const repoValid = $derived(REPOSITORY.test(repository.trim()));
 	const command = $derived(ghCommand(view?.gh_command ?? '', repository.trim()));
 	const platformNeeded = $derived(needsPlatform(capabilities));
 	/** The menu's word for no Platform: a select can't hold an empty value. */
 	const NONE = 'none';
 	const platformOptions = $derived([
-		...(platformNeeded ? [] : [{ value: NONE, label: 'None' }]),
+		...(platformNeeded ? [] : [{ value: NONE, label: m.ci_platform_none() }]),
 		...(view?.platforms ?? []).map((p) => ({ value: p.id, label: p.display_name }))
 	]);
 	$effect(() => {
@@ -87,16 +90,22 @@
 
 	/** What's wrong before sending: a hint only, as the server checks every value again. */
 	const problem = $derived.by(() => {
-		if (!repoValid) return 'repository must be owner/name';
+		if (!repoValid) return m.ci_problem_format({ field: 'repository', format: REPO_FORMAT });
 		if (repositoryId && !NUMERIC_ID.test(repositoryId.trim()))
-			return 'repository_id must be a GitHub numeric ID';
+			return m.ci_problem_numeric_id({ field: 'repository_id' });
 		if (ownerId && !NUMERIC_ID.test(ownerId.trim()))
-			return 'repository_owner_id must be a GitHub numeric ID';
-		if (!REF.test(ref.trim())) return 'refs must be refs/heads/<branch> or refs/tags/<tag>';
-		if (!WORKFLOW.test(workflow.trim())) return 'workflows must be .github/workflows/<file>.yml';
-		if (!events.length) return 'event_names must name at least one event';
-		if (!capabilities.length) return 'Choose at least one capability';
-		if (platformNeeded && !platform) return 'run capabilities need a Platform';
+			return m.ci_problem_numeric_id({ field: 'repository_owner_id' });
+		if (!REF.test(ref.trim()))
+			return m.ci_problem_ref({
+				field: 'refs',
+				branch: 'refs/heads/<branch>',
+				tag: 'refs/tags/<tag>'
+			});
+		if (!WORKFLOW.test(workflow.trim()))
+			return m.ci_problem_format({ field: 'workflows', format: '.github/workflows/<file>.yml' });
+		if (!events.length) return m.ci_problem_events({ field: 'event_names' });
+		if (!capabilities.length) return m.ci_problem_capability();
+		if (platformNeeded && !platform) return m.ci_problem_platform();
 		return null;
 	});
 
@@ -125,10 +134,9 @@
 		if (cause instanceof ApiError) {
 			if (cause.code === 'github_ids_required') {
 				askIds = true;
-				return 'GitHub couldn’t be asked for this repository’s IDs. Run the command below and paste them.';
+				return m.ci_refusal_ids();
 			}
-			if (cause.code === 'ci_access_disabled')
-				return 'CI access isn’t enabled on this Nest, so nothing was requested.';
+			if (cause.code === 'ci_access_disabled') return m.ci_refusal_disabled();
 			const message = cause.body?.message;
 			if (typeof message === 'string') return message;
 		}
@@ -157,7 +165,7 @@
 						platform: platform || null,
 						note: note.trim() || null
 					}),
-				'CI access requested. A platform administrator approves it.'
+				m.ci_requested()
 			);
 			note = '';
 		} catch (failure) {
@@ -170,11 +178,11 @@
 	// ---- The list --------------------------------------------------------------------------
 
 	const COLUMNS: Column<CIRequest>[] = [
-		{ id: 'repository', label: 'Repository', minWidth: 150, cell: requestCell },
-		{ id: 'status', label: 'Status', width: 160, cell: statusCell },
+		{ id: 'repository', label: m.ci_repository(), minWidth: 150, cell: requestCell },
+		{ id: 'status', label: m.common_status(), width: 160, cell: statusCell },
 		{
 			id: 'created',
-			label: 'Requested',
+			label: m.ci_col_requested(),
 			align: 'end',
 			from: 'sm',
 			format: (r) => day(r.created_at)
@@ -189,10 +197,10 @@
 	// ---- Session limits --------------------------------------------------------------------
 
 	const PRINCIPALS: Column<CIPrincipal>[] = [
-		{ id: 'principal', label: 'Service principal', minWidth: 160, cell: principalCell },
+		{ id: 'principal', label: m.ci_principal(), minWidth: 160, cell: principalCell },
 		{
 			id: 'sessions',
-			label: 'Sessions at once',
+			label: m.ci_sessions_at_once(),
 			align: 'end',
 			format: (p) => String(p.max_active_sessions)
 		},
@@ -214,7 +222,7 @@
 		const target = `${path}/principals/${q(limiting!.id)}/limits`;
 		await change(
 			() => post(target, { max_active_sessions: Number(limit), reason }),
-			'Session limit changed.'
+			m.ci_limit_changed()
 		);
 	}
 </script>
@@ -236,22 +244,22 @@
 		<Button
 			size="xs"
 			variant="ghost"
-			aria-label="Withdraw the request for {r.repository}"
+			aria-label={m.ci_withdraw_aria({ repository: r.repository })}
 			onclick={() => {
 				acting = r;
 				withdrawOpen = true;
-			}}>Withdraw</Button
+			}}>{m.ci_withdraw()}</Button
 		>
 	{:else if r.status === 'approved'}
 		<Button
 			size="xs"
 			variant="ghost"
 			class="text-destructive"
-			aria-label="Revoke CI access for {r.repository}"
+			aria-label={m.ci_revoke_aria({ repository: r.repository })}
 			onclick={() => {
 				acting = r;
 				revokeOpen = true;
-			}}>Revoke</Button
+			}}>{m.common_revoke()}</Button
 		>
 	{/if}
 {/snippet}
@@ -261,10 +269,10 @@
 		{p.repository ?? p.name}
 		<span class="text-muted-foreground">
 			{p.shared
-				? 'Also in another Project: the operator changes its limit'
+				? m.ci_principal_shared()
 				: p.repository
 					? p.name
-					: (p.description ?? 'Added by the operator')}
+					: (p.description ?? m.ci_principal_by_operator())}
 		</span>
 	</span>
 {/snippet}
@@ -274,48 +282,43 @@
 		<Button
 			size="xs"
 			variant="ghost"
-			aria-label="Change the session limit of {p.repository ?? p.name}"
+			aria-label={m.ci_limit_aria({ name: p.repository ?? p.name })}
 			onclick={() => {
 				limiting = p;
 				limit = String(p.max_active_sessions);
 				limitOpen = true;
-			}}>Change</Button
+			}}>{m.ci_change()}</Button
 		>
 	{/if}
 {/snippet}
 
 {#if !data.ci.ok || !view}
-	<Unavailable why={data.ci.ok ? 'missing' : data.ci.why} title="CI access" {breadcrumbs} />
+	<Unavailable why={data.ci.ok ? 'missing' : data.ci.why} title={m.nav_ci_access()} {breadcrumbs} />
 {:else}
-	<Page title="CI access" {breadcrumbs} width="narrow">
-		<p class="text-body text-muted-foreground">
-			Let a GitHub Actions workflow run work in this Project, signed in as its own service
-			principal: no person’s account and no stored secret. You ask here; a platform administrator
-			approves. Until then the request grants nothing.
-		</p>
+	<Page title={m.nav_ci_access()} {breadcrumbs} width="narrow">
+		<p class="text-body text-muted-foreground">{m.ci_intro()}</p>
 
 		{#if !view.enabled}
 			<Notice tone="warn" class="mt-4">
-				CI access isn’t enabled on this Nest: {view.missing.map((m) => MISSING[m]).join(' and ')}
-				{view.missing.length > 1 ? 'are' : 'is'} off. Requests can’t be made or approved until the operator
-				turns {view.missing.length > 1 ? 'them' : 'it'} on.
+				{(view.missing.length > 1 ? m.ci_disabled_other : m.ci_disabled_one)({
+					missing: missingText(view.missing)
+				})}
 			</Notice>
 		{:else}
-			<Section title="Request CI access" id="ci-new-h">
+			<Section title={m.ci_request_title()} id="ci-new-h">
 				<p class="mb-4 text-body text-muted-foreground">
-					One repository, branch or tag, and workflow file. A request waits {view.request_ttl_days} days
-					for approval, then expires.
+					{m.ci_request_intro({ days: String(view.request_ttl_days) })}
 				</p>
 				<form class="grid gap-4" onsubmit={submit} novalidate>
 					<div class="grid gap-1.5">
-						<Label for="ci-repo">Repository</Label>
+						<Label for="ci-repo">{m.ci_repository()}</Label>
 						<div class="flex gap-2">
 							<Input
 								id="ci-repo"
 								required
 								autocomplete="off"
 								spellcheck="false"
-								placeholder="owner/name"
+								placeholder={REPO_FORMAT}
 								bind:value={repository}
 								oninput={() => {
 									looked = null;
@@ -324,46 +327,48 @@
 								}}
 							/>
 							{#if view.lookup_available}
-								<Button pending={looking} disabled={!repoValid} onclick={lookup}>Look up IDs</Button
+								<Button pending={looking} disabled={!repoValid} onclick={lookup}
+									>{m.ci_lookup()}</Button
 								>
 							{/if}
 						</div>
 						<p class="text-small text-muted-foreground">
 							{#if looked?.found}
-								GitHub’s numeric IDs for {looked.repository} are filled in below.
+								{m.ci_lookup_found({ repository: looked.repository })}
 							{:else}
-								Nest trusts GitHub’s numeric repository and owner IDs, which don’t change when a
-								repository is renamed or moved.
+								{m.ci_lookup_hint()}
 							{/if}
 						</p>
 					</div>
 
 					{#if askIds || !view.lookup_available || (looked && !looked.found)}
 						<div class="grid gap-2">
-							<p class="text-body">
-								Run this with the GitHub CLI and paste the two numbers it prints:
-							</p>
-							<CopyBlock label="Copy: GitHub CLI command" text={command} />
+							<p class="text-body">{m.ci_run_command()}</p>
+							<CopyBlock label={m.ci_copy_command()} text={command} />
 						</div>
 					{/if}
 					<div class="grid gap-3 sm:grid-cols-2">
 						<div class="grid gap-1.5">
-							<Label for="ci-repo-id">Repository ID</Label>
+							<Label for="ci-repo-id">{m.ci_repository_id()}</Label>
 							<Input
 								id="ci-repo-id"
 								inputmode="numeric"
 								autocomplete="off"
-								placeholder={view.lookup_available ? 'From GitHub' : 'e.g. 123456789'}
+								placeholder={view.lookup_available
+									? m.ci_from_github()
+									: m.ci_example({ example: '123456789' })}
 								bind:value={repositoryId}
 							/>
 						</div>
 						<div class="grid gap-1.5">
-							<Label for="ci-owner-id">Owner ID</Label>
+							<Label for="ci-owner-id">{m.ci_owner_id()}</Label>
 							<Input
 								id="ci-owner-id"
 								inputmode="numeric"
 								autocomplete="off"
-								placeholder={view.lookup_available ? 'From GitHub' : 'e.g. 987654321'}
+								placeholder={view.lookup_available
+									? m.ci_from_github()
+									: m.ci_example({ example: '987654321' })}
 								bind:value={ownerId}
 							/>
 						</div>
@@ -371,14 +376,14 @@
 
 					<div class="grid gap-3 sm:grid-cols-2">
 						<div class="grid gap-1.5">
-							<Label for="ci-ref">Branch or tag</Label>
+							<Label for="ci-ref">{m.ci_ref()}</Label>
 							<Input id="ci-ref" required autocomplete="off" spellcheck="false" bind:value={ref} />
 							<p class="text-small text-muted-foreground">
-								refs/heads/&lt;branch&gt; or refs/tags/&lt;tag&gt;
+								{m.ci_ref_hint({ branch: 'refs/heads/<branch>', tag: 'refs/tags/<tag>' })}
 							</p>
 						</div>
 						<div class="grid gap-1.5">
-							<Label for="ci-workflow">Workflow file</Label>
+							<Label for="ci-workflow">{m.ci_workflow_file()}</Label>
 							<Input
 								id="ci-workflow"
 								required
@@ -386,12 +391,12 @@
 								spellcheck="false"
 								bind:value={workflow}
 							/>
-							<p class="text-small text-muted-foreground">Its path in the repository.</p>
+							<p class="text-small text-muted-foreground">{m.ci_workflow_hint()}</p>
 						</div>
 					</div>
 
 					<fieldset class="grid justify-items-start gap-2">
-						<legend class="mb-2 text-body font-medium">Runs when</legend>
+						<legend class="mb-2 text-body font-medium">{m.ci_runs_when()}</legend>
 						{#each view.events as e (e)}
 							<Label class="font-normal">
 								<Checkbox
@@ -399,11 +404,11 @@
 										() => events.includes(e), (on) => (events = toggled(view.events, events, e, on))
 									}
 								/>
-								{EVENTS[e] ?? e}
+								{eventLabel(e)}
 							</Label>
 						{/each}
 						<p class="text-small text-muted-foreground">
-							Pull requests never can: code from a fork must not run with this Project’s access.
+							{m.ci_no_pull_requests()}
 						</p>
 						{#if eventRefWarning(events, ref.trim())}
 							<p class="text-small text-state-preempting">
@@ -413,7 +418,7 @@
 					</fieldset>
 
 					<fieldset class="grid justify-items-start gap-2">
-						<legend class="mb-2 text-body font-medium">The workflow can</legend>
+						<legend class="mb-2 text-body font-medium">{m.ci_workflow_can()}</legend>
 						{#each view.capabilities as c (c)}
 							<Label class="font-normal">
 								<Checkbox
@@ -423,14 +428,14 @@
 									}
 								/>
 								<span>
-									{CAPABILITIES[c] ?? c} <span class="text-muted-foreground">({c})</span>
+									{capabilityLabel(c)} <span class="text-muted-foreground">({c})</span>
 								</span>
 							</Label>
 						{/each}
 					</fieldset>
 
 					<div class="grid gap-1.5">
-						<Label for="ci-platform">Platform</Label>
+						<Label for="ci-platform">{m.nav_platform()}</Label>
 						<Select.Root
 							type="single"
 							bind:value={
@@ -442,7 +447,7 @@
 							<Select.Trigger
 								id="ci-platform"
 								class="w-full max-w-80"
-								placeholder="Choose a Platform"
+								placeholder={m.ci_choose_platform()}
 							/>
 							<Select.Content>
 								{#each platformOptions as o (o.value)}
@@ -452,52 +457,50 @@
 						</Select.Root>
 						<p class="text-small text-muted-foreground">
 							{#if !view.platforms.length}
-								No Platform is granted to this Project yet, so it can only ask to read the Project.
+								{m.ci_no_platform()}
 							{:else}
-								Runs go to this Platform only. Reading the Project needs none.
+								{m.ci_platform_hint()}
 							{/if}
 						</p>
 					</div>
 
 					<div class="grid gap-1.5">
-						<Label for="ci-note">Note for the approver</Label>
+						<Label for="ci-note">{m.ci_note()}</Label>
 						<Input id="ci-note" autocomplete="off" maxlength={1000} bind:value={note} />
 					</div>
 
 					<FormError error={formError} />
 					<div>
-						<Button type="submit" variant="primary" pending={sending}>Request CI access</Button>
+						<Button type="submit" variant="primary" pending={sending}>{m.ci_request_title()}</Button
+						>
 					</div>
 				</form>
 			</Section>
 		{/if}
 
-		<Section title="Requests" id="ci-list-h">
+		<Section title={m.ci_requests()} id="ci-list-h">
 			<Table
-				label="CI access requests"
+				label={m.ci_requests_label()}
 				columns={COLUMNS}
 				rows={view.requests}
 				key={(r) => r.id}
 				href={(r) => resolve('/projects/[id]/ci-access/[rid]', { id: data.id, rid: r.id })}
 				rowLabel={(r) => r.repository}
 			>
-				{#snippet empty()}<EmptyState title="No CI access requests yet" class="py-4" />{/snippet}
+				{#snippet empty()}<EmptyState title={m.ci_requests_empty()} class="py-4" />{/snippet}
 			</Table>
 		</Section>
 
-		<Section title="Service principals" id="ci-principals-h">
-			<p class="mb-2 text-body text-muted-foreground">
-				Each workflow run holds a session until it expires, ten minutes unless the operator changed
-				it. A run that signs in while all are held is refused.
-			</p>
+		<Section title={m.ci_principals()} id="ci-principals-h">
+			<p class="mb-2 text-body text-muted-foreground">{m.ci_principals_intro()}</p>
 			<Table
-				label="Service principals"
+				label={m.ci_principals()}
 				columns={PRINCIPALS}
 				rows={view.service_principals}
 				key={(p) => p.id}
 			>
 				{#snippet empty()}
-					<EmptyState title="No service principal can act in this Project yet" class="py-4" />
+					<EmptyState title={m.ci_principals_empty()} class="py-4" />
 				{/snippet}
 			</Table>
 		</Section>
@@ -505,36 +508,36 @@
 
 	<ActionDialog
 		bind:open={withdrawOpen}
-		title="Withdraw this request?"
-		description="It won’t be approved. You can make a new request at any time."
-		submit="Withdraw request"
-		run={() => change(() => post(`${path}/requests/${acting!.id}/withdraw`), 'Request withdrawn.')}
+		title={m.ci_withdraw_title()}
+		description={m.ci_withdraw_description()}
+		submit={m.ci_withdraw_submit()}
+		run={() => change(() => post(`${path}/requests/${acting!.id}/withdraw`), m.ci_withdrawn())}
 	/>
 	<ActionDialog
 		bind:open={revokeOpen}
-		title="Revoke CI access for {acting?.repository ?? 'this repository'}?"
-		description="Its access to this Project ends at the workflow’s next request. This can’t be undone: make a new request to allow it again."
-		submit="Revoke access"
+		title={m.ci_revoke_title({ repository: acting?.repository ?? m.ci_this_repository() })}
+		description={m.ci_revoke_description()}
+		submit={m.ci_revoke_submit()}
 		danger
 		reason=""
 		run={(reason) =>
-			change(() => post(`${path}/requests/${acting!.id}/revoke`, { reason }), 'CI access revoked.')}
+			change(() => post(`${path}/requests/${acting!.id}/revoke`, { reason }), m.ci_revoked())}
 	/>
 	<ActionDialog
 		bind:open={limitOpen}
-		title="Change the session limit of {limiting?.repository ??
-			limiting?.name ??
-			'this principal'}?"
-		description="It applies from the next sign-in. Sessions already open are not ended."
-		submit="Save limit"
-		reason="Concurrent workflow runs"
+		title={m.ci_limit_title({
+			name: limiting?.repository ?? limiting?.name ?? m.ci_this_principal()
+		})}
+		description={m.ci_limit_description()}
+		submit={m.ci_limit_submit()}
+		reason={m.ci_limit_reason()}
 		ready={limitValid}
 		run={saveLimit}
 	>
 		<div class="grid gap-1.5">
-			<Label for="ci-limit">Sessions at once</Label>
+			<Label for="ci-limit">{m.ci_sessions_at_once()}</Label>
 			<Input id="ci-limit" inputmode="numeric" autocomplete="off" bind:value={limit} />
-			<p class="text-small text-muted-foreground">1 to {limitTop}.</p>
+			<p class="text-small text-muted-foreground">{m.ci_limit_range({ max: String(limitTop) })}</p>
 		</div>
 	</ActionDialog>
 {/if}

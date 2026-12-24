@@ -1,8 +1,8 @@
-"""The Console's languages (#466): one setting, English alone by default.
+"""The Console's languages (#466): one setting, every language by default.
 
-`NEST_CONSOLE_LANGUAGES` offers Traditional Chinese next to English. While it is unset
-the listener renders every page in English whatever the browser asks for, and the
-Console shows no choice. When offered, the page's language is the one chosen before
+`NEST_CONSOLE_LANGUAGES` offers Traditional Chinese next to English unless it is set to
+`en`, which renders every page in English whatever the browser asks for, with no
+choice in the Console. When offered, the page's language is the one chosen before
 (a cookie, also kept in the User's profile through `/api/account/locale`), else the
 browser's `Accept-Language`, else English.
 """
@@ -95,10 +95,11 @@ class LanguagesSettingTests(unittest.TestCase):
         assert google is not None
         return google.console.languages
 
-    def test_english_alone_by_default(self):
-        self.assertEqual(self.languages({}), ("en",))
-        self.assertEqual(self.languages({"NEST_CONSOLE_LANGUAGES": ""}), ("en",))
+    def test_every_language_by_default_and_english_alone_on_request(self):
+        self.assertEqual(self.languages({}), BOTH)
+        self.assertEqual(self.languages({"NEST_CONSOLE_LANGUAGES": ""}), BOTH)
         self.assertEqual(self.languages({"NEST_CONSOLE_LANGUAGES": "en"}), ("en",))
+        self.assertEqual(self.languages({"NEST_CONSOLE_LANGUAGES": " EN "}), ("en",))
 
     def test_chinese_is_offered_with_english_first(self):
         for value in ("en,zh-TW", "zh-TW", " zh-tw , EN ", "zh-TW,en,zh-TW"):
@@ -150,6 +151,8 @@ class _LanguagesBase(_ConsoleBase):
 
 
 class EnglishOnlyListenerTests(_LanguagesBase):
+    console_env: ClassVar[dict[str, str]] = {"NEST_CONSOLE_LANGUAGES": "en"}
+
     def test_every_page_is_english_whatever_the_browser_says(self):
         for cookie, accept in ((None, None), ("zh-TW", None), (None, "zh-TW,zh;q=0.9")):
             html = self.page_lang(cookie=cookie, accept=accept)
@@ -169,7 +172,7 @@ class EnglishOnlyListenerTests(_LanguagesBase):
 
 
 class ChineseListenerTests(_LanguagesBase):
-    console_env: ClassVar[dict[str, str]] = {"NEST_CONSOLE_LANGUAGES": "en,zh-TW"}
+    """Nothing set: Traditional Chinese is offered by default."""
 
     def test_the_page_follows_the_choice_then_the_browser(self):
         self.assertIn('lang="en"', self.page_lang())

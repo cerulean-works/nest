@@ -46,6 +46,7 @@
 		type TimelineStep
 	} from '#lib/executions.ts';
 	import { WIDE_LABELS } from '#lib/facts.ts';
+	import { gap } from '#lib/i18n.ts';
 	import { describe, when } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
 	import Rich from '#lib/components/Rich.svelte';
@@ -98,6 +99,14 @@
 	}
 	const reads = (which: LogStream) => (which === 'worker' ? readsWorker : readsOutput);
 	const shown = $derived<LogStream>(readsWorker ? stream : 'output');
+	const logAbout = $derived(
+		shown === 'worker' ? m.exec_detail_worker_about() : m.exec_detail_output_about()
+	);
+	const resultLine = $derived(
+		run?.outcome === 'raised' || run?.state === 'FAILED'
+			? m.exec_detail_result_raised()
+			: m.exec_detail_result_returned()
+	);
 	const log = $derived(logs[shown]);
 	const logError = $derived(logErrors[shown]);
 
@@ -575,10 +584,9 @@
 					<div class="mb-6 text-body">
 						{#if detail.output.result === 'available'}
 							<p class="mb-2">
-								{run.outcome === 'raised' || run.state === 'FAILED'
-									? m.exec_detail_result_raised()
-									: m.exec_detail_result_returned()}
-								<span class="text-muted-foreground">{m.exec_detail_result_never_opened()}</span>
+								{resultLine}{gap(resultLine)}<span class="text-muted-foreground"
+									>{m.exec_detail_result_never_opened()}</span
+								>
 							</p>
 							<CopyBlock label={m.exec_detail_result_copy()} text={readResult(run.execution_id)} />
 						{:else if detail.output.result === 'pending'}
@@ -690,8 +698,7 @@
 						</p>
 					{/if}
 					<p class="mt-2 text-small text-muted-foreground">
-						{shown === 'worker' ? m.exec_detail_worker_about() : m.exec_detail_output_about()}
-						{m.exec_detail_secrets()}
+						{logAbout}{gap(logAbout)}{m.exec_detail_secrets()}
 					</p>
 				{/if}
 			{/if}

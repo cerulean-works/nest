@@ -2,7 +2,8 @@ import { error } from '@sveltejs/kit';
 import { invalidate } from '$app/navigation';
 import { ApiError, get, post, SHELL, SignedOut, type Shell } from '#lib/api.ts';
 import { change } from '#lib/change.ts';
-import { describe } from '#lib/messages.ts';
+import { describe, title } from '#lib/messages.ts';
+import { m } from '#lib/paraglide/messages.js';
 import type {
 	AdminProject,
 	AuditEvent,
@@ -45,24 +46,55 @@ export async function isAdmin(parent: () => Promise<Record<string, unknown>>) {
 
 /** A person, by name, then email. */
 export const nameOf = (p: Pick<Person, 'display_name' | 'email'> | null | undefined) =>
-	p?.display_name || p?.email || 'Unnamed user';
+	p?.display_name || p?.email || m.nav_unnamed_user();
+
+const USER_STATUSES: Record<string, () => string> = {
+	active: m.adminu_status_active,
+	disabled: m.adminu_status_disabled,
+	deleted: m.adminu_status_deleted
+};
+
+/** A user's status in words; one this Console doesn't know, as the server names it. */
+export const userStatusLabel = (status: string) =>
+	Object.hasOwn(USER_STATUSES, status) ? USER_STATUSES[status]() : title(status);
+
+export { roleLabel } from '#lib/components/project/roles.ts';
 
 /** What each requirement is called, short, and what it means, for someone new to Nest. */
 export const REQUIREMENTS: Record<Requirement, { label: string; need: string; gloss: string }> = {
+	// Getters: each read says it in the page's current language.
 	provider: {
-		label: 'Provider approval',
-		need: 'Provider approval',
-		gloss: 'The operator’s sign-off that this Project may use this Controller’s HPC provider.'
+		get label() {
+			return m.adminu_req_provider_label();
+		},
+		get need() {
+			return m.adminu_req_provider_label();
+		},
+		get gloss() {
+			return m.adminu_req_provider_gloss();
+		}
 	},
 	platform: {
-		label: 'Platform granted',
-		need: 'a Platform grant',
-		gloss: 'The HPC system (cluster) the Project may run work on.'
+		get label() {
+			return m.adminu_req_platform_label();
+		},
+		get need() {
+			return m.adminu_req_platform_need();
+		},
+		get gloss() {
+			return m.adminu_req_platform_gloss();
+		}
 	},
 	account: {
-		label: 'Default Slurm account',
-		need: 'a Slurm account',
-		gloss: 'The account on that Platform that the Project’s work is charged to.'
+		get label() {
+			return m.adminu_req_account_label();
+		},
+		get need() {
+			return m.adminu_req_account_need();
+		},
+		get gloss() {
+			return m.adminu_req_account_gloss();
+		}
 	}
 };
 
@@ -96,70 +128,78 @@ export function statusOf(project: AdminProject): {
 	text: string;
 } {
 	const r = project.readiness;
-	if (!r || !r.evaluated) return { state: 'idle', text: 'Unknown' };
-	if (!r.missing.length) return { state: 'finished', text: 'Ready to run' };
+	if (!r || !r.evaluated) return { state: 'idle', text: m.state_unknown() };
+	if (!r.missing.length) return { state: 'finished', text: m.adminu_ready_to_run() };
 	const needs = ORDER.filter((k) => r.missing.includes(k)).map((k) => REQUIREMENTS[k].need);
-	return { state: 'preempting', text: `Needs ${list(needs)}` };
+	return { state: 'preempting', text: m.adminu_needs({ list: list(needs) }) };
 }
 
-/** "a, b and c". */
+/** "a, b and c", in the page's language. */
 export function list(words: string[]): string {
 	return words.length < 2
 		? (words[0] ?? '')
-		: `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}`;
+		: m.adminu_list_and({
+				rest: words.slice(0, -1).join(m.adminu_list_separator()),
+				last: words[words.length - 1]
+			});
 }
 
 /** The security audit's events, in words. Reads (`.list`, `.read`) are left out of activity. */
-const EVENTS: Record<string, string> = {
-	'admin.account.link': 'Slurm account linked',
-	'admin.account.unlink': 'Slurm account unlinked',
-	'admin.platform.grant': 'Platform granted',
-	'admin.platform.revoke': 'Platform revoked',
-	'admin.provider.approve': 'Provider approved',
-	'admin.provider.revoke': 'Provider approval revoked',
-	'admin.platform_role.grant': 'Made platform administrator',
-	'admin.platform_role.revoke': 'Platform administrator role removed',
-	'admin.email.test': 'Test email queued',
-	'session.created': 'Signed in',
-	'session.revoked': 'Session ended',
-	'user.deleted': 'User deleted',
-	'user.disabled': 'User disabled',
-	'user.enabled': 'User enabled',
-	'project.create': 'Project created',
-	'project.delete': 'Project deleted',
-	'project.update': 'Project renamed',
-	'project.transfer': 'Ownership transferred',
-	'project.platform.default.set': 'Default Platform set',
-	'project.limits.updated': 'Usage limit set',
-	'project.limits.cleared': 'Usage limit cleared',
-	'platform.limit_ceiling.updated': 'Platform ceiling set',
-	'platform.limit_ceiling.cleared': 'Platform ceiling cleared',
-	'member.invite': 'Invitation sent',
-	'member.remove': 'Member removed',
-	'member.role.change': 'Role changed',
-	'invitation.accept': 'Invitation accepted',
-	'invitation.decline': 'Invitation declined',
-	'invitation.manage': 'Invitation changed',
-	'auth.failed': 'Sign-in failed',
-	'ci_access.requested': 'CI access requested',
-	'ci_access.approved': 'CI access approved',
-	'ci_access.rejected': 'CI access rejected',
-	'ci_access.withdrawn': 'CI access request withdrawn',
-	'ci_access.expired': 'CI access request expired',
-	'ci_access.revoked': 'CI access revoked',
-	'api_token.create': 'API token created',
-	'api_token.rotate': 'API token rotated',
-	'api_token.revoke': 'API token revoked'
+const EVENTS: Record<string, () => string> = {
+	'admin.account.link': m.adminu_event_admin_account_link,
+	'admin.account.unlink': m.adminu_event_admin_account_unlink,
+	'admin.platform.grant': m.adminu_event_admin_platform_grant,
+	'admin.platform.revoke': m.adminu_event_admin_platform_revoke,
+	'admin.provider.approve': m.adminu_event_admin_provider_approve,
+	'admin.provider.revoke': m.adminu_event_admin_provider_revoke,
+	'admin.platform_role.grant': m.adminu_event_admin_platform_role_grant,
+	'admin.platform_role.revoke': m.adminu_event_admin_platform_role_revoke,
+	'admin.email.test': m.adminu_event_admin_email_test,
+	'session.created': m.adminu_event_session_created,
+	'session.revoked': m.adminu_event_session_revoked,
+	'user.deleted': m.adminu_event_user_deleted,
+	'user.disabled': m.adminu_event_user_disabled,
+	'user.enabled': m.adminu_event_user_enabled,
+	'project.create': m.adminu_event_project_create,
+	'project.delete': m.adminu_event_project_delete,
+	'project.update': m.adminu_event_project_update,
+	'project.transfer': m.adminu_event_project_transfer,
+	'project.platform.default.set': m.adminu_event_project_platform_default_set,
+	'project.limits.updated': m.adminu_event_project_limits_updated,
+	'project.limits.cleared': m.adminu_event_project_limits_cleared,
+	'platform.limit_ceiling.updated': m.adminu_event_platform_limit_ceiling_updated,
+	'platform.limit_ceiling.cleared': m.adminu_event_platform_limit_ceiling_cleared,
+	'member.invite': m.adminu_event_member_invite,
+	'member.remove': m.adminu_event_member_remove,
+	'member.role.change': m.adminu_event_member_role_change,
+	'invitation.accept': m.adminu_event_invitation_accept,
+	'invitation.decline': m.adminu_event_invitation_decline,
+	'invitation.manage': m.adminu_event_invitation_manage,
+	'auth.failed': m.adminu_event_auth_failed,
+	'ci_access.requested': m.adminu_event_ci_access_requested,
+	'ci_access.approved': m.adminu_event_ci_access_approved,
+	'ci_access.rejected': m.adminu_event_ci_access_rejected,
+	'ci_access.withdrawn': m.adminu_event_ci_access_withdrawn,
+	'ci_access.expired': m.adminu_event_ci_access_expired,
+	'ci_access.revoked': m.adminu_event_ci_access_revoked,
+	'api_token.create': m.adminu_event_api_token_create,
+	'api_token.rotate': m.adminu_event_api_token_rotate,
+	'api_token.revoke': m.adminu_event_api_token_revoke
 };
 
-export const eventName = (e: AuditEvent) => EVENTS[e.event] ?? e.event;
+export const eventName = (e: AuditEvent) =>
+	Object.hasOwn(EVENTS, e.event) ? EVENTS[e.event]() : e.event;
 
 /** A change worth showing: not a read, which every page view records. */
 export const isChange = (e: AuditEvent) => !/\.(list|read|policy|preview)$/.test(e.event);
 
 /** "Refused" or "Failed" after a change that didn't happen. */
 export const outcomeNote = (e: AuditEvent) =>
-	e.outcome === 'denied' ? 'Refused' : e.outcome === 'failed' ? 'Failed' : null;
+	e.outcome === 'denied'
+		? m.adminu_outcome_refused()
+		: e.outcome === 'failed'
+			? m.state_failed()
+			: null;
 
 /**
  * A Platform change: posts it, reads the page again and says how it went; a failure throws its

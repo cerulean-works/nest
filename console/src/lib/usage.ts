@@ -3,6 +3,9 @@
  * `/api/admin/usage`, the range the pages ask for, and how figures read.
  */
 
+import { formatLocale } from './i18n.ts';
+import { m } from './paraglide/messages.js';
+
 export interface Uncounted {
 	running: number;
 	pending: number;
@@ -81,10 +84,10 @@ export interface Range {
 	to: string;
 }
 
-export const RANGES: { value: RangeKind; label: string }[] = [
-	{ value: 'month', label: 'This month' },
-	{ value: '30d', label: 'Last 30 days' },
-	{ value: 'custom', label: 'Custom' }
+export const ranges = (): { value: RangeKind; label: string }[] => [
+	{ value: 'month', label: m.usage_range_month() },
+	{ value: '30d', label: m.usage_range_30d() },
+	{ value: 'custom', label: m.usage_range_custom() }
 ];
 
 const DAY = 86_400_000;
@@ -114,25 +117,25 @@ export function rangeQuery(range: Range, now = new Date()): string | null {
 
 /** `1,234.5` GPU-hours: one decimal, none when whole. */
 export function hours(value: number): string {
-	return value.toLocaleString('en-US', { maximumFractionDigits: 1 });
+	return value.toLocaleString(formatLocale(), { maximumFractionDigits: 1 });
 }
 
 /** A breakdown row's name: `Platform · a100`. */
 export function breakdownLabel(row: BreakdownRow): string {
-	return `${row.platform?.name ?? 'Unknown Platform'} · ${row.gpu_type ?? 'type not reported'}`;
+	return `${row.platform?.name ?? m.usage_unknown_platform()} · ${row.gpu_type ?? m.usage_type_not_reported()}`;
 }
 
 /** What a figure leaves out, in one sentence, or null when nothing is. */
 export function uncountedText(left: Uncounted): string | null {
 	if (!left.total) return null;
+	const incomplete = left.unavailable + left.incomplete;
 	const parts = [
-		left.running && `${left.running} still running`,
-		left.pending && `${left.pending} waiting for Slurm accounting`,
-		left.unavailable + left.incomplete &&
-			`${left.unavailable + left.incomplete} without a complete Slurm record`
+		left.running && m.usage_uncounted_running({ count: String(left.running) }),
+		left.pending && m.usage_uncounted_pending({ count: String(left.pending) }),
+		incomplete && m.usage_uncounted_incomplete({ count: String(incomplete) })
 	].filter(Boolean);
-	const noun = left.total === 1 ? 'attempt isn’t' : 'attempts aren’t';
-	return `${left.total} ${noun} counted: ${parts.join(', ')}.`;
+	const inputs = { count: String(left.total), parts: parts.join(m.usage_uncounted_separator()) };
+	return left.total === 1 ? m.usage_uncounted_one(inputs) : m.usage_uncounted_other(inputs);
 }
 
 /** Several figures' left-out attempts together. */
@@ -152,13 +155,13 @@ export function sumUncounted(parts: Uncounted[]): Uncounted {
 export function elsewhereText(elsewhere: Figures): string | null {
 	const left = uncountedText(elsewhere.uncounted);
 	if (!elsewhere.gpu_seconds && !left) return null;
-	const used = `And ${hours(elsewhere.gpu_hours)} GPU-hours in Projects you no longer belong to.`;
-	return left ? `${used} There: ${left}` : used;
+	const used = m.usage_elsewhere({ hours: hours(elsewhere.gpu_hours) });
+	return left ? m.usage_elsewhere_there({ used, left }) : used;
 }
 
 /** Who a member row is. */
 export function memberName(member: MemberUsage): string {
-	if (member.kind === 'former') return 'Former members';
-	if (member.kind === 'service') return 'CI service identities';
-	return member.display_name ?? member.email ?? 'Unnamed member';
+	if (member.kind === 'former') return m.usage_former_members();
+	if (member.kind === 'service') return m.usage_service_identities();
+	return member.display_name ?? member.email ?? m.usage_unnamed_member();
 }

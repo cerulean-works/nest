@@ -20,6 +20,7 @@
 	} from '#lib/api-tokens.ts';
 	import TokenValue from '#lib/components/account/TokenValue.svelte';
 	import { change } from '#lib/change.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import { labelOf } from '#lib/projects.ts';
 
 	interface Props {
@@ -61,7 +62,7 @@
 	const lifetimes = $derived(
 		LIFETIMES.filter((d) => !platform || d <= ADMIN_MAX_DAYS).map((d) => ({
 			value: String(d),
-			label: d === 365 ? '1 year' : `${d} days`
+			label: d === 365 ? m.token_one_year() : m.token_days({ count: String(d) })
 		}))
 	);
 	$effect(() => {
@@ -69,8 +70,8 @@
 	});
 
 	const problem = $derived.by(() => {
-		if (!name.trim()) return 'Name the token, so you can tell it apart later.';
-		if (reach === 'some' && !chosen.length) return 'Choose the Projects it may read.';
+		if (!name.trim()) return m.token_problem_name();
+		if (reach === 'some' && !chosen.length) return m.token_problem_projects();
 		return null;
 	});
 
@@ -106,35 +107,38 @@
 <Dialog.Root bind:open>
 	<Dialog.Content class="max-h-[calc(100dvh-2rem)] max-w-lg overflow-y-auto">
 		<Dialog.Header>
-			<Dialog.Title>{issued ? 'Copy your new token' : 'New API token'}</Dialog.Title>
+			<Dialog.Title>{issued ? m.token_copy_new() : m.token_new_title()}</Dialog.Title>
 		</Dialog.Header>
 		{#if issued}
 			<TokenValue value={issued.value} />
 			<Dialog.Footer>
-				<Dialog.Close>Done</Dialog.Close>
+				<Dialog.Close>{m.common_done()}</Dialog.Close>
 			</Dialog.Footer>
 		{:else}
 			<form class="grid gap-4" {onsubmit} novalidate>
 				<div class="grid gap-1.5">
-					<Label for="token-name">Name</Label>
+					<Label for="token-name">{m.token_name()}</Label>
 					<Input
 						id="token-name"
 						autocomplete="off"
 						maxlength={100}
-						placeholder="e.g. Canopy showback"
+						placeholder={m.token_name_placeholder()}
 						bind:value={name}
 					/>
 				</div>
 
 				<fieldset class="grid gap-2">
-					<legend class="mb-2 text-body font-medium">Projects</legend>
+					<legend class="mb-2 text-body font-medium">{m.nav_projects()}</legend>
 					<Segmented
-						label="Projects"
+						label={m.nav_projects()}
 						size="sm"
 						bind:value={reach}
 						options={[
-							{ value: 'some', label: 'Chosen Projects' },
-							{ value: 'all', label: admin && platform ? 'Every Project' : 'All your Projects' }
+							{ value: 'some', label: m.token_chosen_projects() },
+							{
+								value: 'all',
+								label: admin && platform ? m.token_every_project() : m.token_all_your_projects()
+							}
 						]}
 					/>
 					{#if reach === 'some'}
@@ -150,32 +154,32 @@
 									{labelOf(p, projects)}
 								</Label>
 							{:else}
-								<p class="text-body text-muted-foreground">You aren’t in any Project yet.</p>
+								<p class="text-body text-muted-foreground">{m.common_no_project_yet()}</p>
 							{/each}
 						</div>
 					{:else}
 						<p class="text-small text-muted-foreground">
-							Including Projects you join later, while you’re in them.
+							{m.token_all_projects_hint()}
 						</p>
 					{/if}
 				</fieldset>
 
 				<fieldset class="grid justify-items-start gap-2">
-					<legend class="mb-2 text-body font-medium">Access</legend>
+					<legend class="mb-2 text-body font-medium">{m.token_access()}</legend>
 					<Label class="font-normal">
 						<Checkbox bind:checked={identity} />
-						Names and emails of people you can see
+						{m.token_identity_option()}
 					</Label>
 					{#if admin}
 						<Label class="font-normal">
 							<Checkbox bind:checked={platform} />
-							Platform-wide: every Project’s usage
+							{m.token_platform_option()}
 						</Label>
 					{/if}
 				</fieldset>
 
 				<div class="grid gap-1.5">
-					<Label for="token-expiry">Expires after</Label>
+					<Label for="token-expiry">{m.token_expires_after()}</Label>
 					<Select.Root type="single" bind:value={days} items={lifetimes}>
 						<Select.Trigger id="token-expiry" class="w-40" />
 						<Select.Content>
@@ -188,9 +192,9 @@
 
 				<FormError {error} />
 				<Dialog.Footer>
-					<Dialog.Close>Cancel</Dialog.Close>
+					<Dialog.Close>{m.common_cancel()}</Dialog.Close>
 					<Button type="submit" variant="primary" {pending} disabled={!!problem}
-						>Create token</Button
+						>{m.token_create()}</Button
 					>
 				</Dialog.Footer>
 			</form>

@@ -1,3 +1,4 @@
+import { m } from '#lib/paraglide/messages.js';
 import type { ProviderApproval, ProviderPolicy } from '#lib/types.ts';
 
 /**
@@ -6,22 +7,24 @@ import type { ProviderApproval, ProviderPolicy } from '#lib/types.ts';
  * only for the Provider this Controller checks.
  */
 export function policyWhy(policy: ProviderPolicy, provider: string): string | null {
-	if (policy.source === 'unknown')
-		return 'This Controller didn’t say how it decides approvals, so treat a recorded approval as not in effect.';
+	if (policy.source === 'unknown') return m.admin_policy_unknown();
 	if (!policy.provider || provider !== policy.provider)
-		return `This Controller checks ${policy.provider ? `“${policy.provider}”` : 'no Provider'}, not “${provider || '…'}”.`;
+		return policy.provider
+			? m.admin_policy_checks_other({ checked: policy.provider, provider: provider || '…' })
+			: m.admin_policy_checks_none({ provider: provider || '…' });
 	if (policy.source === 'environment' || !policy.approvals_effective)
-		return 'This Controller takes its approved Projects from its own configuration (an allow-list the operator sets), not from approvals recorded here. Ask the operator to add the Project there.';
+		return m.admin_policy_environment();
 	return null;
 }
 
 /** What this Controller makes of each source, for the policy line. */
 export function policyLine(policy: ProviderPolicy): string {
 	if (policy.source === 'database')
-		return `Approvals recorded here decide which Projects may run on ${policy.provider ? `“${policy.provider}”` : 'this Controller'}.`;
-	if (policy.source === 'environment')
-		return 'This Controller’s own configuration decides which Projects are approved. Approvals recorded here do nothing until the operator switches to database mode; revocations recorded here still stop new work.';
-	return 'This Controller didn’t report how it decides approvals.';
+		return policy.provider
+			? m.admin_policy_line_database({ provider: policy.provider })
+			: m.admin_policy_line_database_any();
+	if (policy.source === 'environment') return m.admin_policy_line_environment();
+	return m.admin_policy_line_unknown();
 }
 
 /** An approval's effect here, in words. */
@@ -29,11 +32,11 @@ export function effectOf(a: ProviderApproval, policy: ProviderPolicy): string {
 	const checked = !!policy.provider && a.provider === policy.provider;
 	if (a.status === 'approved')
 		return checked && policy.source === 'database' && policy.approvals_effective
-			? 'In effect'
-			: 'Recorded only, not in effect here';
+			? m.admin_effect_in_effect()
+			: m.admin_effect_recorded_not_here();
 	if (a.status === 'revoked')
 		return checked && policy.source !== 'unknown'
-			? 'In effect: new work is refused'
-			: 'Recorded only';
-	return 'Recorded';
+			? m.admin_effect_refusing()
+			: m.admin_effect_recorded_only();
+	return m.admin_effect_recorded();
 }

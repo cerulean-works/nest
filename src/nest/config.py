@@ -1580,10 +1580,10 @@ class ConsoleConnectConfig:
             operator), or `None` when the build did not record it. With
             `install_ref` left at `main`, the panel installs this commit instead.
         languages (`tuple[str, ...]`): `NEST_CONSOLE_LANGUAGES`, the Console's
-            languages, from [`config.CONSOLE_LOCALES`]: `en` (the default) alone, or
-            English and others such as `en,zh-TW`. English is always offered. With
-            English alone the Console shows no language choice and ignores the
-            browser's `Accept-Language`.
+            languages, from [`config.CONSOLE_LOCALES`]: all of them by default
+            (`en,zh-TW`), or `en` alone. English is always offered. With English alone
+            the Console shows no language choice and ignores the browser's
+            `Accept-Language`.
     """
 
     controller_address: str | None = None
@@ -1591,7 +1591,7 @@ class ConsoleConnectConfig:
     hosted_profile: str = "off"
     install_ref: str = "main"
     build_revision: str | None = None
-    languages: tuple[str, ...] = ("en",)
+    languages: tuple[str, ...] = CONSOLE_LOCALES
 
     @property
     def install_pin(self) -> str:
@@ -4319,10 +4319,11 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
 
 def _console_languages(reader: _Reader) -> tuple[str, ...]:
     """`NEST_CONSOLE_LANGUAGES`: a comma-separated list from [`config.CONSOLE_LOCALES`],
-    matched without regard to case, in their canonical order with English always first."""
+    matched without regard to case, in their canonical order with English always first.
+    Unset, every language the Console has (#466); `en` alone turns the others off."""
     raw = reader.get("NEST_CONSOLE_LANGUAGES")
     if raw is None:
-        return ("en",)
+        return CONSOLE_LOCALES
     known = {locale.lower(): locale for locale in CONSOLE_LOCALES}
     chosen = {"en"}
     for item in raw.split(","):

@@ -9,6 +9,7 @@
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { change } from '#lib/change.ts';
 	import { day, short } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import { labelOf } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
@@ -22,25 +23,26 @@
 	};
 
 	const COLUMNS: Column<ApiToken>[] = [
-		{ id: 'name', label: 'Token', minWidth: 110, cell: nameCell },
+		{ id: 'name', label: m.token_col_token(), minWidth: 110, cell: nameCell },
 		{
 			id: 'access',
-			label: 'Access',
+			label: m.token_col_access(),
 			from: 'md',
 			minWidth: 140,
 			cell: accessCell
 		},
-		{ id: 'state', label: 'Status', width: 90, cell: stateCell },
+		{ id: 'state', label: m.token_col_status(), width: 90, cell: stateCell },
 		{
 			id: 'used',
-			label: 'Last used',
+			label: m.token_col_last_used(),
 			from: 'sm',
 			width: 130,
-			format: (t) => (t.last_used_at ? short(t.last_used_at) : t.state === 'active' ? 'Never' : '—')
+			format: (t) =>
+				t.last_used_at ? short(t.last_used_at) : t.state === 'active' ? m.token_never() : '—'
 		},
 		{
 			id: 'expires',
-			label: 'Expires',
+			label: m.token_col_expires(),
 			from: 'md',
 			align: 'end',
 			width: 110,
@@ -80,38 +82,38 @@
 			<Button
 				size="xs"
 				variant="ghost"
-				aria-label="Rotate {t.name}"
+				aria-label={m.token_rotate_name({ name: t.name })}
 				onclick={() => {
 					acting = t;
 					rotateOpen = true;
-				}}>Rotate</Button
+				}}>{m.token_rotate()}</Button
 			>
 			<Button
 				size="xs"
 				variant="ghost"
 				class="text-destructive"
-				aria-label="Revoke {t.name}"
+				aria-label={m.token_revoke_name({ name: t.name })}
 				onclick={() => {
 					acting = t;
 					revokeOpen = true;
-				}}>Revoke</Button
+				}}>{m.token_revoke()}</Button
 			>
 		</span>
 	{/if}
 {/snippet}
 
-<Page title="API tokens" breadcrumbs={[{ label: 'Account' }]}>
+<Page title={m.nav_api_tokens()} breadcrumbs={[{ label: m.token_account() }]}>
 	{#snippet actions()}
 		<Button size="sm" variant="primary" icon="plus" onclick={() => (creating = true)}>
-			New token
+			{m.token_new()}
 		</Button>
 	{/snippet}
-	<Table label="Your API tokens" columns={COLUMNS} rows={tokens} key={(t) => t.id}>
+	<Table label={m.token_yours()} columns={COLUMNS} rows={tokens} key={(t) => t.id}>
 		{#snippet empty()}
 			<EmptyState
 				icon="key-round"
-				title="No API tokens"
-				description="A token lets a service read GPU usage you can see."
+				title={m.token_empty()}
+				description={m.token_empty_text()}
 				class="py-8"
 			/>
 		{/snippet}
@@ -123,11 +125,11 @@
 	<RotateTokenDialog bind:open={rotateOpen} token={acting} />
 	<ActionDialog
 		bind:open={revokeOpen}
-		title="Revoke {acting.name}?"
-		description="Services using it are refused from their next request. This can’t be undone."
-		submit="Revoke token"
+		title={m.token_revoke_title({ name: acting.name })}
+		description={m.token_revoke_text()}
+		submit={m.token_revoke_submit()}
 		danger
 		run={() =>
-			change(() => post(`/api/account/api-tokens/${q(acting!.id)}/revoke`), 'Token revoked.')}
+			change(() => post(`/api/account/api-tokens/${q(acting!.id)}/revoke`), m.token_revoked_done())}
 	/>
 {/if}

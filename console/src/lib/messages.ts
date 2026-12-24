@@ -134,13 +134,20 @@ export function calendarDay(date: string | null | undefined): string {
 			});
 }
 
+/**
+ * How a time of day is written: the locale's own clock, except Chinese, which reads a 24-hour
+ * clock ("14:05") rather than 「下午02:05」, so a timestamp fits the columns English does.
+ */
+const clockOptions = (): Intl.DateTimeFormatOptions =>
+	formatLocale().startsWith('zh')
+		? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
+		: { hour: '2-digit', minute: '2-digit' };
+
 /** A moment's time of day, as "14:05": shown under its `day` where a column is narrow. */
 export function clock(iso: string | null | undefined): string {
 	if (!iso) return '';
 	const d = new Date(iso);
-	return Number.isNaN(d.getTime())
-		? ''
-		: d.toLocaleTimeString(formatLocale(), { hour: '2-digit', minute: '2-digit' });
+	return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString(formatLocale(), clockOptions());
 }
 
 /** A moment in one short line, as "11 Dec, 06:04": the full `when` goes in a tooltip. */
@@ -152,8 +159,7 @@ export function short(iso: string | null | undefined): string {
 		: d.toLocaleString(formatLocale(), {
 				day: 'numeric',
 				month: 'short',
-				hour: '2-digit',
-				minute: '2-digit'
+				...clockOptions()
 			});
 }
 
@@ -167,8 +173,7 @@ export function when(iso: string | null | undefined): string {
 				day: 'numeric',
 				month: 'short',
 				year: 'numeric',
-				hour: '2-digit',
-				minute: '2-digit'
+				...clockOptions()
 			});
 }
 

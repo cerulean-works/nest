@@ -1,4 +1,5 @@
 import type { StateTone } from '@cerulean-works/ui';
+import { m } from './paraglide/messages.js';
 
 /**
  * Personal API tokens (#457), from `/api/account/api-tokens` and `/api/admin/api-tokens`. A
@@ -37,10 +38,10 @@ export interface AdminApiToken extends ApiToken {
 }
 
 /** The scopes a token can carry, said plainly; `usage.read` is always one. */
-export const SCOPES: Record<string, string> = {
-	[USAGE_SCOPE]: 'GPU usage',
-	[IDENTITY_SCOPE]: 'Names and emails',
-	[ADMIN_SCOPE]: 'Platform-wide'
+export const SCOPES: Record<string, () => string> = {
+	[USAGE_SCOPE]: m.nav_gpu_usage,
+	[IDENTITY_SCOPE]: m.token_scope_identity,
+	[ADMIN_SCOPE]: m.token_scope_admin
 };
 
 /** The lifetimes offered, in days: an administrator's usage scope lasts 90 at most. */
@@ -48,23 +49,29 @@ export const LIFETIMES = [7, 30, 90, 365] as const;
 export const ADMIN_MAX_DAYS = 90;
 
 /** Why a token was revoked, for its status's hint. */
-const REVOKED: Record<string, string> = {
-	owner: 'Revoked by its owner',
-	admin: 'Revoked by an administrator',
-	rotated: 'Replaced by a rotation',
-	user_disabled: 'Revoked when its owner was disabled',
-	user_deleted: 'Revoked when its owner was deleted',
-	sessions_revoked: 'Revoked with all its owner’s sessions'
+const REVOKED: Record<string, () => string> = {
+	owner: m.token_revoked_owner,
+	admin: m.token_revoked_admin,
+	rotated: m.token_revoked_rotated,
+	user_disabled: m.token_revoked_user_disabled,
+	user_deleted: m.token_revoked_user_deleted,
+	sessions_revoked: m.token_revoked_sessions
 };
 
 /** A short status word, and what it leaves out for its hint. */
 export function stateOf(t: ApiToken): { tone: StateTone; text: string; detail: string } {
 	if (t.state === 'revoked') {
-		const detail = REVOKED[t.revoked_reason ?? ''] ?? 'Revoked';
-		return { tone: 'idle', text: t.revoked_reason === 'rotated' ? 'Replaced' : 'Revoked', detail };
+		const reason = t.revoked_reason ?? '';
+		const detail = Object.hasOwn(REVOKED, reason) ? REVOKED[reason]() : m.token_state_revoked();
+		const text = reason === 'rotated' ? m.token_state_replaced() : m.token_state_revoked();
+		return { tone: 'idle', text, detail };
 	}
-	if (t.state === 'expired') return { tone: 'idle', text: 'Expired', detail: 'Expired' };
-	return { tone: 'finished', text: 'Active', detail: 'Active' };
+	if (t.state === 'expired') {
+		const text = m.token_state_expired();
+		return { tone: 'idle', text, detail: text };
+	}
+	const text = m.token_state_active();
+	return { tone: 'finished', text, detail: text };
 }
 
 /**
@@ -72,13 +79,15 @@ export function stateOf(t: ApiToken): { tone: StateTone; text: string; detail: s
  * which every token has.
  */
 export function reach(t: ApiToken, names?: (id: string) => string | undefined): string {
-	const extra = t.scopes.filter((s) => s !== USAGE_SCOPE).map((s) => SCOPES[s] ?? s);
+	const extra = t.scopes
+		.filter((s) => s !== USAGE_SCOPE)
+		.map((s) => (Object.hasOwn(SCOPES, s) ? SCOPES[s]() : s));
 	const n = t.project_ids.length;
 	const projects = t.all_projects
-		? 'All Projects'
+		? m.token_all_projects()
 		: n === 1 && names
-			? (names(t.project_ids[0]) ?? 'A Project you left')
-			: `${n} Project${n === 1 ? '' : 's'}`;
+			? (names(t.project_ids[0]) ?? m.token_left_project())
+			: (n === 1 ? m.token_projects_one : m.token_projects_other)({ count: String(n) });
 	return [projects, ...extra].join(' · ');
 }
 

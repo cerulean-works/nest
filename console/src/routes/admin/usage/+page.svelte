@@ -6,6 +6,7 @@
 	import Breakdown from '#lib/components/usage/Breakdown.svelte';
 	import RangePicker from '#lib/components/usage/RangePicker.svelte';
 	import UsageFacts from '#lib/components/usage/UsageFacts.svelte';
+	import { m } from '#lib/paraglide/messages.js';
 	import { UsageView } from '#lib/usage-view.svelte.ts';
 	import { hours, type AdminUsage } from '#lib/usage.ts';
 	import type { PageProps } from './$types';
@@ -30,25 +31,31 @@
 		new Map(usage?.users.map((u) => [u.id, u.display_name ?? u.email ?? u.id]) ?? [])
 	);
 	const owner = (p: PairRow) =>
-		p.user_id ? (userNames.get(p.user_id) ?? p.user_id) : 'CI service identity';
+		p.user_id ? (userNames.get(p.user_id) ?? p.user_id) : m.usage_service_identity();
 
 	const figures = <R extends { gpu_hours: number; attempts: number; uncounted: { total: number } }>(
 		hideCounts = false
 	): Column<R>[] => [
 		{
 			id: 'hours',
-			label: 'GPU-hours',
+			label: m.usage_gpu_hours(),
 			align: 'end',
 			value: (r) => r.gpu_hours,
 			format: (r) => hours(r.gpu_hours)
 		},
-		{ id: 'attempts', label: 'Attempts', align: 'end', from: 'sm', value: (r) => r.attempts },
+		{
+			id: 'attempts',
+			label: m.usage_attempts(),
+			align: 'end',
+			from: 'sm',
+			value: (r) => r.attempts
+		},
 		...(hideCounts
 			? []
 			: [
 					{
 						id: 'uncounted',
-						label: 'Not counted',
+						label: m.usage_col_not_counted(),
 						align: 'end' as const,
 						from: 'md' as const,
 						value: (r: R) => r.uncounted.total
@@ -56,39 +63,57 @@
 				])
 	];
 	const PROJECTS: Column<ProjectRow>[] = [
-		{ id: 'name', label: 'Project', minWidth: 160, value: (p) => p.name, cell: projectCell },
+		{
+			id: 'name',
+			label: m.common_project(),
+			minWidth: 160,
+			value: (p) => p.name,
+			cell: projectCell
+		},
 		...figures<ProjectRow>()
 	];
 	const USERS: Column<UserRow>[] = [
 		{
 			id: 'name',
-			label: 'User',
+			label: m.usage_col_user(),
 			minWidth: 150,
 			value: (u) => u.display_name ?? u.email ?? u.id,
 			cell: userCell
 		},
-		{ id: 'email', label: 'Email', from: 'md', minWidth: 180, value: (u) => u.email ?? '' },
+		{
+			id: 'email',
+			label: m.common_email(),
+			from: 'md',
+			minWidth: 180,
+			value: (u) => u.email ?? ''
+		},
 		...figures<UserRow>()
 	];
 	const PAIRS: Column<PairRow>[] = [
-		{ id: 'user', label: 'User', minWidth: 150, value: owner },
+		{ id: 'user', label: m.usage_col_user(), minWidth: 150, value: owner },
 		{
 			id: 'project',
-			label: 'Project',
+			label: m.common_project(),
 			minWidth: 150,
 			value: (p) => projectNames.get(p.project_id) ?? p.project_id
 		},
 		{
 			id: 'hours',
-			label: 'GPU-hours',
+			label: m.usage_gpu_hours(),
 			align: 'end',
 			value: (p) => p.gpu_hours,
 			format: (p) => hours(p.gpu_hours)
 		},
-		{ id: 'attempts', label: 'Attempts', align: 'end', from: 'sm', value: (p) => p.attempts },
+		{
+			id: 'attempts',
+			label: m.usage_attempts(),
+			align: 'end',
+			from: 'sm',
+			value: (p) => p.attempts
+		},
 		{
 			id: 'uncounted',
-			label: 'Not counted',
+			label: m.usage_col_not_counted(),
 			align: 'end',
 			from: 'md',
 			value: (p) => p.uncounted.total
@@ -101,7 +126,7 @@
 
 {#snippet projectCell(p: ProjectRow)}
 	<a class="min-w-0 truncate hover:underline" href={resolve('/admin/projects/[id]', { id: p.id })}
-		>{p.name}{#if p.deleted}<span class="text-muted-foreground"> (deleted)</span>{/if}</a
+		>{p.name}{#if p.deleted}<span class="text-muted-foreground">{m.usage_deleted()}</span>{/if}</a
 	>
 {/snippet}
 
@@ -112,44 +137,44 @@
 {/snippet}
 
 {#if usage}
-	<Page title="Usage" wide>
+	<Page title={m.nav_usage()} wide>
 		{#snippet actions()}
 			<RangePicker bind:range={view.range} />
 			<Button variant="quiet" size="bar" icon="download" href={exportHref} download
-				>Export CSV</Button
+				>{m.usage_export_csv()}</Button
 			>
 		{/snippet}
 		<div class="grid gap-6">
 			<div class="grid max-w-xs">
 				<StatTile
-					title="GPU-hours, every Project"
+					title={m.usage_every_project()}
 					value={hours(usage.total.gpu_hours)}
-					unit="GPU-hours"
+					unit={m.usage_gpu_hours()}
 				/>
 			</div>
 			<UsageFacts uncounted={usage.total.uncounted} failed={view.failed} />
-			<Breakdown rows={usage.total.breakdown} label="GPU-hours by Platform and GPU type" />
-			<Section title="Projects" id="usage-projects">
+			<Breakdown rows={usage.total.breakdown} label={m.usage_all_by_platform()} />
+			<Section title={m.nav_projects()} id="usage-projects">
 				<Table
-					label="GPU-hours by Project"
+					label={m.usage_by_project()}
 					columns={PROJECTS}
 					rows={usage.projects}
 					key={(p) => p.id}
 					bind:sort={projectSort}
 				/>
 			</Section>
-			<Section title="Users" id="usage-users">
+			<Section title={m.nav_users()} id="usage-users">
 				<Table
-					label="GPU-hours by user"
+					label={m.usage_by_user()}
 					columns={USERS}
 					rows={usage.users}
 					key={(u) => u.id}
 					bind:sort={userSort}
 				/>
 			</Section>
-			<Section title="Users in Projects" id="usage-pairs">
+			<Section title={m.usage_users_in_projects()} id="usage-pairs">
 				<Table
-					label="GPU-hours by user and Project"
+					label={m.usage_by_user_project()}
 					columns={PAIRS}
 					rows={usage.pairs}
 					key={(p) => `${p.user_id ?? p.service_principal_id}:${p.project_id}`}

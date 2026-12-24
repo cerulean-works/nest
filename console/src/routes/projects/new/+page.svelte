@@ -8,6 +8,7 @@
 	import Page from '#lib/components/Page.svelte';
 	import PersonPicker from '#lib/components/PersonPicker.svelte';
 	import { describe } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { AdminProject, DirectoryUser } from '#lib/types.ts';
 
 	// Only platform administrators may create Projects: the server enforces it on submit, and the
@@ -29,7 +30,9 @@
 	let pending = $state(false);
 	let error = $state<string | null>(null);
 
-	const suggested = $derived(owner ? `New Project for ${nameOf(owner)}` : 'New Project');
+	const suggested = $derived(
+		owner ? m.proj_new_reason_for({ owner: nameOf(owner) }) : m.proj_new_reason()
+	);
 	$effect(() => {
 		if (!edited) reason = suggested;
 	});
@@ -37,9 +40,9 @@
 	async function onsubmit(e: SubmitEvent) {
 		e.preventDefault();
 		error = null;
-		if (!name.trim()) return (error = 'Give the Project a name.');
-		if (!owner) return (error = 'Choose its Owner: search for them by name or email.');
-		if (!reason.trim()) return (error = 'Say why: the reason goes into the security audit log.');
+		if (!name.trim()) return (error = m.proj_new_name_required());
+		if (!owner) return (error = m.proj_new_owner_required());
+		if (!reason.trim()) return (error = m.common_reason_required());
 		pending = true;
 		try {
 			const project = await post<AdminProject>('/api/admin/projects', {
@@ -51,8 +54,8 @@
 			// Creating a Project grants no compute: its setup on the next page does, for its members.
 			toast.success(
 				mine
-					? `Created ${project.name}. You’re its Owner. Finish its setup below so its members can run work.`
-					: `Created ${project.name} for ${nameOf(owner)}. You aren’t a member, and nobody can run work in it until you finish its setup below.`
+					? m.proj_new_created_mine({ project: project.name })
+					: m.proj_new_created_for({ project: project.name, owner: nameOf(owner) })
 			);
 			// The sidebar's Projects list shows it only when the caller is now its Owner.
 			await invalidate(SHELL);
@@ -66,46 +69,46 @@
 </script>
 
 {#if !admin}
-	<Page title="New project" breadcrumbs={[{ label: 'Projects', href: resolve('/projects') }]}>
+	<Page
+		title={m.nav_new_project()}
+		breadcrumbs={[{ label: m.nav_projects(), href: resolve('/projects') }]}
+	>
 		<EmptyState
 			icon="lock"
-			title="Only platform administrators can create Projects"
-			description="Ask a platform administrator to create one for you, or a Project’s Owner to invite you."
+			title={m.proj_new_admins_only()}
+			description={m.proj_new_admins_only_help()}
 		>
 			{#snippet actions()}
-				<Button variant="link" href={resolve('/projects')}>Back to Projects</Button>
+				<Button variant="link" href={resolve('/projects')}>{m.proj_back_to_projects()}</Button>
 			{/snippet}
 		</EmptyState>
 	</Page>
 {:else}
 	<Page
-		title="New project"
-		breadcrumbs={[{ label: 'Projects', href: resolve('/projects') }]}
+		title={m.nav_new_project()}
+		breadcrumbs={[{ label: m.nav_projects(), href: resolve('/projects') }]}
 		width="narrow"
 	>
 		<p class="max-w-xl text-muted-foreground">
-			A Project groups the people who run work together. You choose its Owner, who then invites
-			everyone else. Unless you name yourself, you don’t become a member. Creating a Project gives
-			nobody compute access: its members can run work only once you finish its setup on the next
-			page.
+			{m.proj_new_intro()}
 		</p>
 		<form class="mt-6 grid max-w-lg gap-5" {onsubmit}>
 			<div class="grid gap-1.5">
-				<Label for="project-name">Project name</Label>
+				<Label for="project-name">{m.proj_new_name()}</Label>
 				<Input
 					id="project-name"
 					bind:value={name}
 					maxlength={200}
 					autocomplete="off"
-					placeholder="e.g. protein-folding"
+					placeholder={m.proj_new_name_placeholder()}
 				/>
 				<p class="text-small text-muted-foreground">
-					What its members will see. You can have two with the same name.
+					{m.proj_new_name_hint()}
 				</p>
 			</div>
-			<PersonPicker id="project-owner" label="Owner" bind:value={owner} />
+			<PersonPicker id="project-owner" label={m.role_owner()} bind:value={owner} />
 			<div class="grid gap-1.5">
-				<Label for="project-reason">Reason</Label>
+				<Label for="project-reason">{m.common_reason()}</Label>
 				<Input
 					id="project-reason"
 					bind:value={reason}
@@ -114,13 +117,13 @@
 					autocomplete="off"
 				/>
 				<p class="text-small text-muted-foreground">
-					Saved in the security audit log with your name. Edit it if there’s more to say.
+					{m.proj_reason_hint()}
 				</p>
 			</div>
 			<FormError {error} />
 			<div class="flex gap-2">
-				<Button type="submit" variant="primary" {pending}>Create project</Button>
-				<Button href={back}>Cancel</Button>
+				<Button type="submit" variant="primary" {pending}>{m.proj_new_create()}</Button>
+				<Button href={back}>{m.common_cancel()}</Button>
 			</div>
 		</form>
 	</Page>

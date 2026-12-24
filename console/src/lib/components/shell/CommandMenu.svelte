@@ -15,6 +15,7 @@
 	import { choose, getLocale, languageName, offered, saveLocale } from '#lib/i18n.ts';
 	import { describe } from '#lib/messages.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import { roleLabel } from '#lib/components/project/roles.ts';
 	import { recent, type Visit } from '#lib/recent.svelte.ts';
 	import { parseTheme, setTheme, type Theme } from '#lib/theme.ts';
 	import type { AdminProject, DirectoryUser } from '#lib/types.ts';
@@ -378,15 +379,6 @@
 				}
 			}))
 	});
-
-	/** A Project role in words; one this Console doesn't know, as the server names it. */
-	const ROLES: Record<string, () => string> = {
-		owner: m.role_owner,
-		admin: m.role_admin,
-		member: m.role_member,
-		viewer: m.role_viewer
-	};
-	const roleLabel = (role: string) => (Object.hasOwn(ROLES, role) ? ROLES[role]() : role);
 
 	$effect(() =>
 		palette.source({

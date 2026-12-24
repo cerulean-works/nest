@@ -10,15 +10,16 @@
 	} from '#lib/api-tokens.ts';
 	import TokenValue from '#lib/components/account/TokenValue.svelte';
 	import { change } from '#lib/change.ts';
+	import { m } from '#lib/paraglide/messages.js';
 
 	let { open = $bindable(), token }: { open: boolean; token: ApiToken } = $props();
 
 	/** When the old value stops: at once, or after the service has picked up the new one. */
 	const OVERLAPS = [
-		{ value: '0', label: 'Immediately' },
-		{ value: '1', label: 'After 1 hour' },
-		{ value: '24', label: 'After 1 day' },
-		{ value: '168', label: 'After 7 days' }
+		{ value: '0', label: m.token_overlap_now() },
+		{ value: '1', label: m.token_overlap_hour() },
+		{ value: '24', label: m.token_overlap_day() },
+		{ value: '168', label: m.token_overlap_week() }
 	];
 
 	let days = $state('90');
@@ -40,7 +41,10 @@
 
 	const lifetimes = $derived(
 		LIFETIMES.filter((d) => !token.scopes.includes(ADMIN_SCOPE) || d <= ADMIN_MAX_DAYS).map(
-			(d) => ({ value: String(d), label: d === 365 ? '1 year' : `${d} days` })
+			(d) => ({
+				value: String(d),
+				label: d === 365 ? m.token_one_year() : m.token_days({ count: String(d) })
+			})
 		)
 	);
 
@@ -66,18 +70,20 @@
 <Dialog.Root bind:open>
 	<Dialog.Content class="max-w-lg">
 		<Dialog.Header>
-			<Dialog.Title>{issued ? 'Copy the new value' : `Rotate ${token.name}`}</Dialog.Title>
+			<Dialog.Title
+				>{issued ? m.token_copy_value() : m.token_rotate_name({ name: token.name })}</Dialog.Title
+			>
 		</Dialog.Header>
 		{#if issued}
 			<TokenValue value={issued.value} />
 			<Dialog.Footer>
-				<Dialog.Close>Done</Dialog.Close>
+				<Dialog.Close>{m.common_done()}</Dialog.Close>
 			</Dialog.Footer>
 		{:else}
 			<form class="grid gap-4" {onsubmit}>
 				<div class="grid gap-3 sm:grid-cols-2">
 					<div class="grid gap-1.5">
-						<Label for="rotate-overlap">Old value stops working</Label>
+						<Label for="rotate-overlap">{m.token_old_stops()}</Label>
 						<Select.Root type="single" bind:value={overlap} items={OVERLAPS}>
 							<Select.Trigger id="rotate-overlap" class="w-full" />
 							<Select.Content>
@@ -88,7 +94,7 @@
 						</Select.Root>
 					</div>
 					<div class="grid gap-1.5">
-						<Label for="rotate-expiry">New value expires after</Label>
+						<Label for="rotate-expiry">{m.token_new_expires()}</Label>
 						<Select.Root type="single" bind:value={days} items={lifetimes}>
 							<Select.Trigger id="rotate-expiry" class="w-full" />
 							<Select.Content>
@@ -101,8 +107,8 @@
 				</div>
 				<FormError {error} />
 				<Dialog.Footer>
-					<Dialog.Close>Cancel</Dialog.Close>
-					<Button type="submit" variant="primary" {pending}>Rotate token</Button>
+					<Dialog.Close>{m.common_cancel()}</Dialog.Close>
+					<Button type="submit" variant="primary" {pending}>{m.token_rotate_submit()}</Button>
 				</Dialog.Footer>
 			</form>
 		{/if}

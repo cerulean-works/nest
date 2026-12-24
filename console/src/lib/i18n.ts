@@ -2,7 +2,7 @@
  * The Console's language (#466). The listener picks it for each page (`console_locale` in
  * console.py): the language chosen before (the `nest-locale` cookie), else the browser's
  * `Accept-Language`, else English, and only among those this Nest offers
- * (`NEST_CONSOLE_LANGUAGES`, English alone by default). It writes the choice into `<html lang>`
+ * (`NEST_CONSOLE_LANGUAGES`, every language by default). It writes the choice into `<html lang>`
  * and the offered ones into `data-locales`; the messages read it from there.
  *
  * Changing it reloads the page, so every message, date and number on it changes together.
@@ -107,3 +107,9 @@ export function formatLocale(): string {
 
 /** Stores the signed-in User's language in their profile, so it follows them to other browsers. */
 export const saveLocale = (locale: Locale) => post('/api/account/locale', { locale });
+
+/**
+ * What goes between a sentence and the next one written beside it: a space after English, none
+ * after Chinese's full-width punctuation (「。」 already ends the sentence).
+ */
+export const gap = (before: string): string => (/[。！？；：）」]\s*$/.test(before) ? '' : ' ');
