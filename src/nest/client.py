@@ -731,37 +731,21 @@ def _named(packages: list[str]) -> str:
     return f"({', '.join(packages[:3])}{', ...' if len(packages) > 3 else ''})"
 
 
-def _local_packages_hint(package: nest_source.SourcePackage, local: list[str]) -> str:
+def _local_packages_error(root: Path, local: list[str]) -> str:
     """
-    Why a call sends no environment for a lock that installs `local` packages,
-    and how those packages import on the worker: from the shipped source, through
-    the import roots [`source.package`] puts on `sys.path` (#366).
+    Why a call whose packaged `uv.lock` installs `local` packages is refused
+    before anything is sent (#483), and the ways out.
     """
-    paths = set(package.python_paths)
-    shipped = []
-    for value in local:
-        inside = nest_source.local_package_dir(value)
-        if inside is not None and (inside in paths or f"{inside}/src" in paths):
-            shipped.append(value)
-    if not shipped:
-        return (
-            f"the uv.lock of {package.root} installs local packages {_named(local)}, such as "
-            "uv workspace members, which an environment build cannot install; remote calls "
-            "run without the project environment. Its source is still sent."
-        )
-    # An in-root virtual member or wheel is sent but has no import root: not named.
-    others = nest_source.unsent_local_packages(package, local)
     return (
-        f"the uv.lock of {package.root} installs local packages (workspace members or "
-        f"path/directory dependencies) {_named(shipped)}, which an environment build cannot "
-        "install; remote calls run without the project environment. They import from the "
-        "shipped source but are not installed: no entry points, no compiled extensions, and "
-        "no dependencies beyond the worker environment."
-        + (
-            f" Local packages {_named(others)} are not sent: outside the source root or excluded."
-            if others
-            else ""
-        )
+        f"The uv.lock of {root} installs local packages ({', '.join(local)}), "
+        "which the remote environment build cannot install: it gets only pyproject.toml "
+        "and uv.lock. Nothing was sent. To run without the project environment, with "
+        "the source alone (local packages inside the source root import from it), add "
+        f'"uv.lock" to [tool.nest.source] exclude in {root / "pyproject.toml"}:\n\n'
+        '    [tool.nest.source]\n    exclude = ["uv.lock"]\n\n'
+        "To build the environment instead, make each workspace member among them "
+        "virtual ([tool.uv] package = false in its pyproject.toml, then `uv lock`), or "
+        "depend on those packages from a package index or Git rather than a local path."
     )
 
 
@@ -774,16 +758,19 @@ def _environment_files(
     With a source package they are taken from it ([`source.packaged_file`]), so
     they obey the source's exclusions, symlink and size rules and are the very
     bytes sent as source: both must be regular files at its root. A
-    `pyproject.toml` without a packaged `uv.lock`, or a lock that installs local
-    packages (uv workspace members, path dependencies; see
-    [`source.local_packages`]), sends none and prints a one-line hint, once per
-    root. Otherwise, the deprecated `project=` (`project`) reads
+    `pyproject.toml` without a packaged `uv.lock` sends none and prints a one-line
+    hint, once per root. A lock that installs local packages (uv workspace members
+    that are packages, path dependencies; see [`source.local_packages`]) cannot be
+    built, so the call is refused rather than run without its environment, unless
+    the deprecated `project=` is set; `virtual` members do not count (#483).
+    Otherwise, the deprecated `project=` (`project`) reads
     them from that directory, as before, up to [`source.MAX_FILE_BYTES`] each, and
     warns on stderr when the source left one of them out.
 
     Raises:
         `OSError`: If `project`'s files cannot be read.
-        [`source.SourcePackagingError`]: If one of `project`'s files is too long.
+        [`source.SourcePackagingError`]: If one of `project`'s files is too long,
+            or the packaged `uv.lock` installs local packages; nothing was sent.
     """
     if package is not None:
         pyproject_toml = nest_source.packaged_file(package, "pyproject.toml")
@@ -795,18 +782,17 @@ def _environment_files(
             local = nest_source.local_packages(uv_lock)
             if not local:
                 return environment
-            named = _named(local)
             if project is not None:
                 # The deprecated project= keeps sending them, as before, from the snapshot.
                 print(
                     f"nest: project= sends the uv.lock of {package.root} although it installs "
-                    f"local packages {named}, which an environment build cannot install; "
-                    "remove project= to run without the project environment.",
+                    f"local packages {_named(local)}, which an environment build cannot "
+                    "install. Without project=, this call is refused before it is sent "
+                    'unless "uv.lock" is in [tool.nest.source] exclude.',
                     file=sys.stderr,
                 )
                 return environment
-            _hint(package.root, _local_packages_hint(package, local))
-            return None
+            raise nest_source.SourcePackagingError(_local_packages_error(package.root, local))
         elif project is None:
             if pyproject_toml is not None:
                 why = (
@@ -882,7 +868,8 @@ def build_request(
             root.
         [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
             excludes this interpreter's version (see [`python_version`]).
-        [`source.SourcePackagingError`]: If the source project cannot be packaged.
+        [`source.SourcePackagingError`]: If the source project cannot be packaged,
+            or its `uv.lock` installs local packages an environment build cannot install.
     """
     if project is not None:
         project = project.expanduser().resolve()
@@ -1228,7 +1215,8 @@ def execute_remote(
         [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
             excludes this client's Python minor version. Nothing was sent.
         [`source.SourcePackagingError`]: If the source project cannot be packaged
-            safely; nothing was sent.
+            safely, or its `uv.lock` installs local packages an environment
+            build cannot install; nothing was sent.
         [`config.ConfigError`]: If a client setting is invalid. It is a `ValueError`.
         `ConnectionError`: If gRPC reports that the controller is unavailable.
         [`errors.AuthenticationRequiredError`]: If the Controller requires a Nest

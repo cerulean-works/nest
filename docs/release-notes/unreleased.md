@@ -64,6 +64,33 @@
   jitters its status polls and retries a `rate_limited` refusal with bounded
   exponential backoff (honoring `retry-after`) instead of ending progress.
 
+## SDK
+
+- **A lock whose only local sources are `virtual` workspace members builds its
+  environment (#483).** Such a member installs nothing, so the call now sends the
+  source root's `pyproject.toml` and `uv.lock` and runs in the environment built
+  from them, instead of in the standard runtime. Only the root's dependencies are
+  installed: a member's own third-party dependencies are not, unless the root
+  depends on that member. With this, the deprecated `project=` is no longer
+  needed for such workspaces.
+- **Behaviour change: a lock that installs other local packages now refuses the
+  call (#483).** When the source root's `uv.lock` would be sent and installs a
+  package from a local directory or file (a workspace member that is a package,
+  `editable = "..."`, or a `path`/`directory` dependency), `.remote()`,
+  `.submit()`, `.submit_with_key()` and distributed calls (`nodes=`) now raise
+  `nest.source.SourcePackagingError` before anything is sent, naming the packages.
+  These calls used to run without the project environment, with a hint. To keep
+  running them that way, add `exclude = ["uv.lock"]` to `[tool.nest.source]` in
+  the source root's `pyproject.toml`: the source is still sent, local packages
+  inside the root still import from it, and the hint for an unsent `uv.lock` is
+  printed as before. Alternatively make those members virtual (`[tool.uv]
+  package = false`, then `uv lock`) or depend on the packages from an index or
+  Git. Unchanged: local calls, `source=False`, a `pyproject.toml` without
+  `uv.lock` (hint only), the deprecated `project=` (it still sends such a lock,
+  with a warning), and batch jobs (`SubmitJob` sends no environment files). This
+  is an SDK change only, with no protocol change: older clients keep their
+  behaviour against any Controller.
+
 ## Console
 
 - **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*
