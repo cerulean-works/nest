@@ -456,15 +456,24 @@ destroy_container() {
     settle_container "$n" kill "$status" "$output"
 }
 
+# How long restart_idle_runner waits for the kernel to report a container frozen.
+FREEZE_SECONDS=5
+
 # restart_idle_runner N (root): after an update (setup-runners.sh), runner N's
 # container still runs root's code from before it. Ends that container if it has no
 # job, so the unit starts the runner again on the new code; never one with a job,
 # which takes the new code at its next start. A job can come at any moment, so root
-# first stops the runner's listener (SIGSTOP), which then cannot start a worker,
-# and looks for a worker only after that; with a worker, or anything it cannot tell,
-# the listener resumes and the runner is left running, as the output says.
+# freezes the whole container first (its cgroup's cgroup.freeze) and waits until the
+# kernel reports it frozen (cgroup.events), FREEZE_SECONDS at most: then no process
+# in it runs, not the listener, nor a child it forked for a job that hasn't become
+# Runner.Worker yet. Only then does root look, and it ends the container only if
+# it is still the same container (its init process's PID and start time), with no
+# worker, exactly one listener, and no child of that listener. Anything else, or
+# no confirmation, thaws the container and leaves the runner running, as the output
+# says.
 restart_idle_runner() {
-    local n=$1 name container_pid='' worker='' listener='' status=0
+    local n=$1 name container_pid='' worker='' status=0 start cgroup listener children
+    local left="left running on the previous code" waited=0
     name=$(container_name "$n")
     if [ -e "$RUN_DIR/$n/held" ] || [ -e "$RUN_DIR/$n/accepted" ]; then
         info "runner $n: has a job; left running, on the new code from its next start"
@@ -477,30 +486,55 @@ restart_idle_runner() {
     elif [ "$status" = 1 ] && [ -z "$container_pid" ]; then
         info "runner $n: no container yet; it starts on the new code"
         return 0
-    elif [ "$status" = 1 ]; then
-        listener=$(bounded "${COMMAND_SECONDS:-10}" \
-            pgrep --ns "$container_pid" --nslist pid -x Runner.Listener 2>/dev/null) || listener=''
-        listener=${listener//$'\n'/ }
     fi
-    # shellcheck disable=SC2086 # one or more PIDs
-    if ! [[ $listener =~ ^[1-9][0-9]*(\ [1-9][0-9]*)*$ ]] || ! kill -STOP $listener; then
-        info "runner $n: cannot tell whether it has a job; left running on the previous code"
+    start=$(process_start "$container_pid" 2>/dev/null) || start=''
+    cgroup=$(init_cgroup "$container_pid" 2>/dev/null) || cgroup=''
+    cgroup=${CGROUP_ROOT:-/sys/fs/cgroup}$cgroup
+    if [ "$status" != 1 ] || [ -z "$start" ] || [ "$cgroup" = "${CGROUP_ROOT:-/sys/fs/cgroup}" ] \
+        || [ ! -f "$cgroup/cgroup.freeze" ] || [ ! -f "$cgroup/cgroup.events" ]; then
+        info "runner $n: cannot tell whether it has a job; $left"
         return 0
     fi
+    if ! { echo 1 >"$cgroup/cgroup.freeze"; } 2>/dev/null; then
+        info "runner $n: cannot tell whether it has a job (it could not be frozen); $left"
+        return 0
+    fi
+    until grep -qx 'frozen 1' "$cgroup/cgroup.events" 2>/dev/null; do
+        if [ "$waited" -ge $((FREEZE_SECONDS * 10)) ]; then
+            { echo 0 >"$cgroup/cgroup.freeze"; } 2>/dev/null || true
+            info "runner $n: cannot tell whether it has a job (not frozen within $FREEZE_SECONDS s); $left"
+            return 0
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    # Frozen: what root sees now can't change until it thaws or ends the container.
     status=0
     find_worker "$name" || status=$?
-    if [ "$status" = 1 ] && destroy_container "$n"; then
+    listener=$(bounded "${COMMAND_SECONDS:-10}" \
+        pgrep --ns "$container_pid" --nslist pid -x Runner.Listener 2>/dev/null) || listener=''
+    # A child of the listener: a job's worker on its way. Only a clean no-match (1,
+    # with no output at all) is none; anything else counts as one.
+    children=x
+    if [[ $listener =~ ^[1-9][0-9]*$ ]]; then
+        local found='' code=0
+        found=$(bounded "${COMMAND_SECONDS:-10}" \
+            pgrep --ns "$container_pid" --nslist pid -P "$listener" 2>&1) || code=$?
+        [ "$code" != 1 ] || [ -n "$found" ] || children=''
+    fi
+    # And still the same container: its init process, not a later one with its PID.
+    [ "$(process_start "$container_pid" 2>/dev/null)" = "$start" ] || status=2
+    if [ "$status" = 1 ] && [ -z "$children" ] && destroy_container "$n"; then
         info "runner $n: had no job; ended its container, so it starts again on the new code"
         return 0
     fi
-    # shellcheck disable=SC2086 # one or more PIDs
-    kill -CONT $listener 2>/dev/null || true
+    { echo 0 >"$cgroup/cgroup.freeze"; } 2>/dev/null || true
     if [ "$status" = 0 ]; then
         info "runner $n: has a job; left running, on the new code from its next start"
-    elif [ "$status" = 1 ]; then
-        info "runner $n: had no job, but its container did not end; left running on the previous code"
+    elif [ "$status" = 1 ] && [ -z "$children" ]; then
+        info "runner $n: had no job, but its container did not end; $left"
     else
-        info "runner $n: cannot tell whether it has a job; left running on the previous code"
+        info "runner $n: cannot tell whether it has a job; $left"
     fi
 }
 

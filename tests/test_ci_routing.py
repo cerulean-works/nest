@@ -3832,7 +3832,8 @@ class HostSideTest(unittest.TestCase):
 
     RESTART_STUBS = r"""
 # find_worker answers STUB_FINDS in turn (0: a worker; 1: none; 2: can't tell), with
-# the container's init process unless there is no container (STUB_CONTAINER=none).
+# the container's init process unless there is no container (STUB_CONTAINER=none);
+# that process's start time is STUB_STARTS in turn.
 find_worker() {
     local i
     i=$(( $(cat "$WORK/finds" 2>/dev/null || echo 0) + 1 )); echo "$i" > "$WORK/finds"
@@ -3841,59 +3842,107 @@ find_worker() {
     worker=4711
     return "$(cut -d' ' -f"$i" <<<"$STUB_FINDS")"
 }
-pgrep() { [ -z "${STUB_LISTENER:-}" ] && return 1; echo "$STUB_LISTENER"; }
-kill() {
-    case $1 in -STOP | -CONT) printf '%s\n' "kill $*" >> "$LOG" ;; *) builtin kill "$@" ;; esac
+process_start() {
+    local i
+    i=$(( $(cat "$WORK/starts" 2>/dev/null || echo 0) + 1 )); echo "$i" > "$WORK/starts"
+    cut -d' ' -f"$i" <<<"${STUB_STARTS:-100 100 100}"
+}
+init_cgroup() { echo /system.slice/docker-x.scope; }
+# The listener (STUB_LISTENER, one PID a line) and its children (STUB_CHILDREN).
+pgrep() {
+    case " $* " in
+    *" -P "*) [ -n "${STUB_CHILDREN:-}" ] || return 1; echo "$STUB_CHILDREN" ;;
+    *) [ -n "${STUB_LISTENER:-}" ] || return 1; printf '%b\n' "$STUB_LISTENER" ;;
+    esac
 }
 destroy_container() { printf '%s\n' "destroy_container $1" >> "$LOG"; return "${STUB_DESTROY:-0}"; }
+# The kernel: once cgroup.freeze is 1, it reports the cgroup frozen after
+# STUB_FREEZE_DELAY seconds (never, with "never"); thawed at once.
+cg=$CGROUP_ROOT/system.slice/docker-x.scope
+if [ "${STUB_CGROUP:-}" != none ]; then
+    mkdir -p "$cg"; echo 0 > "$cg/cgroup.freeze"; echo 'frozen 0' > "$cg/cgroup.events"
+    (
+        while :; do
+            if [ "$(cat "$cg/cgroup.freeze")" = 1 ] && ! grep -qx 'frozen 1' "$cg/cgroup.events"; then
+                [ "$STUB_FREEZE_DELAY" != never ] || { sleep 0.05; continue; }
+                sleep "$STUB_FREEZE_DELAY"
+                echo 'frozen 1' > "$cg/cgroup.events"; echo frozen >> "$LOG"
+            elif [ "$(cat "$cg/cgroup.freeze")" = 0 ]; then
+                echo 'frozen 0' > "$cg/cgroup.events"
+            fi
+            sleep 0.02
+        done
+    ) &
+    kernel=$!
+fi
 """
 
-    def restart(self, finds: str, **env: str) -> tuple[str, str]:
-        """restart_idle_runner 2: its output and what it did, in order."""
+    def restart(self, finds: str, **env: str) -> tuple[str, str, str]:
+        """restart_idle_runner 2: its output, what it did in order, and the
+        container's cgroup.freeze at the end."""
         with tempfile.TemporaryDirectory() as tmp_name:
             tmp = Path(tmp_name)
             (tmp / "run" / "2").mkdir(parents=True)
             for name in env.pop("files", "").split():
                 (tmp / "run" / "2" / name).touch()
             result = self.run_lib(
-                tmp, self.RESTART_STUBS + "restart_idle_runner 2\n",
-                **{"WORK": str(tmp), "STUB_FINDS": finds, "STUB_LISTENER": "901", **env},
+                tmp,
+                f"CGROUP_ROOT={tmp}/cg FREEZE_SECONDS=1\n" + self.RESTART_STUBS
+                + "restart_idle_runner 2\nkill $kernel 2>/dev/null || true\n",
+                **{"WORK": str(tmp), "STUB_FINDS": finds, "STUB_LISTENER": "901",
+                   "STUB_FREEZE_DELAY": "0.3", **env},
             )  # fmt: skip
-            return result.stdout + result.stderr, (tmp / "log").read_text()
+            freeze = tmp / "cg" / "system.slice" / "docker-x.scope" / "cgroup.freeze"
+            return (
+                result.stdout + result.stderr,
+                (tmp / "log").read_text(),
+                freeze.read_text().strip() if freeze.exists() else "",
+            )
 
     def test_after_an_update_only_runners_without_a_job_restart(self) -> None:
         # setup-runners.sh: a runner without a job ends its container, so its unit
-        # starts it again on the new code; the listener is stopped before root looks
-        # for a worker, so no job can start between the look and the end.
-        out, log = self.restart("1 1")
+        # starts it again on the new code. Root looks only once the kernel reports
+        # the whole container frozen, so no job can start between the look and the
+        # end, however late the freeze takes effect (review of #490).
+        out, log, _ = self.restart("1 1")
         self.assertIn("had no job; ended its container", out)
-        self.assertEqual(log.split("\n"), ["find_worker", "kill -STOP 901", "find_worker",
+        self.assertEqual(log.split("\n"), ["find_worker", "frozen", "find_worker",
                                            "destroy_container 2", ""])  # fmt: skip
-        # A job taken between the first look and the listener's stop: found on the
-        # second look, the listener resumes, the job runs.
-        out, log = self.restart("1 0")
+        # The freeze takes effect late, and the listener starts a worker meanwhile:
+        # seen once frozen, the container thaws and the job runs.
+        out, log, freeze = self.restart("1 0", STUB_FREEZE_DELAY="0.8")
         self.assertIn("has a job; left running", out)
-        self.assertNotIn("destroy_container", log)
-        self.assertEqual(log.split("\n")[-2], "kill -CONT 901")
+        self.assertEqual(log.split("\n"), ["find_worker", "frozen", "find_worker", ""])
+        self.assertEqual(freeze, "0")
         for name, finds, env, said in (
             ("a job", "0", {}, "has a job; left running"),
             ("a job held by root", "1 1", {"files": "held"}, "has a job; left running"),
             ("an accepted job", "1 1", {"files": "accepted"}, "has a job; left running"),
             ("no container yet", "1", {"STUB_CONTAINER": "none"}, "no container yet"),
             ("no way to tell", "2", {}, "cannot tell whether it has a job; left running"),
+            ("no freezer", "1 1", {"STUB_CGROUP": "none"}, "cannot tell whether it has a job"),
+            ("never frozen", "1 1", {"STUB_FREEZE_DELAY": "never"},
+             "(not frozen within 1 s); left running"),
+            ("a worker on its way, forked but not yet Runner.Worker", "1 1",
+             {"STUB_CHILDREN": "902"}, "cannot tell whether it has a job; left running"),
             ("no listener seen", "1 1", {"STUB_LISTENER": ""},
              "cannot tell whether it has a job; left running"),
-            ("no way to tell after the stop", "1 2", {},
+            ("two listeners", "1 1", {"STUB_LISTENER": "901\\n903"},
+             "cannot tell whether it has a job; left running"),
+            ("another container by then", "1 1", {"STUB_STARTS": "100 200"},
+             "cannot tell whether it has a job; left running"),
+            ("no way to tell once frozen", "1 2", {},
              "cannot tell whether it has a job; left running"),
             ("a container that does not end", "1 1", {"STUB_DESTROY": "1"},
              "did not end; left running"),
         ):  # fmt: skip
             with self.subTest(name):
-                out, log = self.restart(finds, **env)
+                out, log, freeze = self.restart(finds, **env)
                 self.assertIn(said, out)
-                # Nothing ended; a stopped listener always resumes.
-                self.assertTrue("destroy_container" not in log or "STUB_DESTROY" in env, log)
-                self.assertEqual(log.count("kill -STOP"), log.count("kill -CONT"), log)
+                # Nothing ended, and a frozen container always thaws.
+                if "STUB_DESTROY" not in env:
+                    self.assertNotIn("destroy_container", log)
+                self.assertIn(freeze, ("0", ""), log)
 
         # setup-runners.sh, on install and upgrade alike: runners that were running
         # before restart if they have no job, once the new code is in place.
