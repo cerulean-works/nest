@@ -17,8 +17,9 @@ ENV_ID="${1:?Missing environment ID}"
 BASE="${2:?Missing Nest work directory}"
 # The Controller's ENV_LINK_MODE for this Platform.
 LINK_MODE="${3:-copy}"
-# The Controller's ENV_BUILD_APPTAINER for this Platform: an absolute path, or a
-# command name looked up on this node's PATH.
+# The container program builds run on this Platform: its ENV_BUILD_APPTAINER, or
+# without one its CONTAINER_EXECUTABLE. An absolute path, or a command name looked up
+# on this node's PATH.
 APPTAINER="${4:-apptainer}"
 # The Controller's COMPUTE_NETWORK for this Platform: full, or none when compute nodes
 # have no network. On none, uv sync runs offline, from the deployment's uv cache only,
@@ -32,6 +33,18 @@ fi
 
 if [[ "$NETWORK" != full && "$NETWORK" != none ]]; then
     echo "Compute network must be full or none: $NETWORK"
+    exit 1
+fi
+
+# The Controller's own rule for ENV_BUILD_APPTAINER (config._APPTAINER_COMMAND):
+# characters no shell interprets, and no '..' component. The check runs in the C
+# locale: under another locale a bracket range such as A-Z can match letters that are
+# not ASCII.
+if ! (
+    LC_ALL=C
+    [[ "$APPTAINER" =~ ^(/[A-Za-z0-9._+/-]+|[A-Za-z0-9_][A-Za-z0-9._+-]*)$ && "/$APPTAINER/" != *"/../"* ]]
+); then
+    printf 'Invalid container executable: %q\n' "$APPTAINER"
     exit 1
 fi
 
@@ -52,14 +65,35 @@ fi
 
 # A batch job gets no login shell, so a PATH entry or module that puts apptainer on
 # the login node's PATH may be missing here. Fail before anything else runs (#376).
+# The line names `singularity` when that is the program looked for, `apptainer` otherwise.
 if ! APPTAINER_PATH=$(command -v -- "$APPTAINER"); then
-    echo "error: apptainer not found on $(hostname) (looked for '$APPTAINER')." >&2
+    if [[ "${APPTAINER##*/}" == singularity ]]; then PROGRAM=singularity; else PROGRAM=apptainer; fi
+    echo "error: $PROGRAM not found on $(hostname) (looked for '$APPTAINER')." >&2
     echo "hint: set the Platform's ENV_BUILD_APPTAINER (NEST_SLURM_ENV_BUILD_APPTAINER or" >&2
     echo "hint: NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER) to its absolute path on the compute" >&2
     echo "hint: nodes, or ENV_BUILD_PARTITION to a partition whose nodes have it, or" >&2
-    echo "hint: ENV_BUILD_EXCLUDE to keep builds off nodes that lack it." >&2
+    echo "hint: ENV_BUILD_EXCLUDE to keep builds off nodes that lack it. Without" >&2
+    echo "hint: ENV_BUILD_APPTAINER, builds run the Platform's CONTAINER_EXECUTABLE" >&2
+    echo "hint: (NEST_SLURM_CONTAINER_EXECUTABLE or NEST_PLATFORM_<ID>_CONTAINER_EXECUTABLE)." >&2
     echo "Environment build failed; the runtime was not marked ready." >&2
     exit 4
+fi
+
+# Every container starts with CONTAINER_RUN: Apptainer exactly as before, SingularityCE
+# with --no-oci, so its native runtime runs whatever the host sets (SINGULARITY_OCI or
+# `oci mode` in singularity.conf) and the options below mean what they mean for
+# Apptainer (see scripts/worker.sbatch). Only a program named `singularity` is asked
+# its version: Apptainer installs a `singularity` link to itself.
+CONTAINER_RUN=("$APPTAINER_PATH" exec)
+if [[ "${APPTAINER##*/}" == singularity ]]; then
+    CONTAINER_VERSION=$("$APPTAINER_PATH" --version 2>/dev/null) || CONTAINER_VERSION=""
+    if [[ "$CONTAINER_VERSION" =~ ^singularity-ce\ version\ ([4-9]|[1-9][0-9]+)\. ]]; then
+        CONTAINER_RUN=("$APPTAINER_PATH" exec --no-oci)
+    elif [[ ! "$CONTAINER_VERSION" =~ ^apptainer\ version\  ]]; then
+        echo "error: $APPTAINER on $(hostname) is neither Apptainer nor SingularityCE 4 or later (it reports '${CONTAINER_VERSION:0:80}')." >&2
+        echo "Environment build failed; the runtime was not marked ready." >&2
+        exit 1
+    fi
 fi
 
 # Exit status 4 means only the check above: the Controller attributes it to the operator
@@ -76,12 +110,12 @@ ENV_DIR="$BASE/environments/$ENV_ID"
 
 # Every container runs through container_exec: a clean environment, the work directory
 # at /workspace, and none of the host home directory. HOME, the uv cache and the XDG
-# cache are this deployment's own, under its work directory. Apptainer does not let
-# --env set HOME, so --home names it; the job's host working directory is not in the
-# container, so --pwd starts it in /workspace.
+# cache are this deployment's own, under its work directory. Neither Apptainer nor
+# SingularityCE lets --env set HOME, so --home names it; the job's host working
+# directory is not in the container, so --pwd starts it in /workspace.
 mkdir -p "$BASE/home" "$BASE/cache/uv"
 container_exec() {
-    "$APPTAINER_PATH" exec \
+    "${CONTAINER_RUN[@]}" \
         --cleanenv \
         --home "$BASE/home" \
         --pwd /workspace \

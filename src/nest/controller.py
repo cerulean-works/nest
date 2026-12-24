@@ -91,6 +91,7 @@ from .backends.slurm import (
 from .compute_network import COMPUTE_NETWORK_METADATA, NO_NETWORK
 from .config import (
     AUTO_PARTITION,
+    DEFAULT_CONTAINER_EXECUTABLE,
     ConfigError,
     ControllerConfig,
     JobShapePolicy,
@@ -285,6 +286,17 @@ def _network_metadata(backend) -> tuple[tuple[str, str], ...]:
     if getattr(config, "compute_network", None) == NO_NETWORK:
         return ((COMPUTE_NETWORK_METADATA, NO_NETWORK),)
     return ()
+
+
+def _custom_container(backend) -> bool:
+    """
+    Whether a call's Platform runs another container program than `apptainer`
+    (`CONTAINER_EXECUTABLE`, #485): its worker script must declare it, which is
+    checked before an environment build is spent.
+    """
+    config = getattr(backend, "config", None)
+    container = getattr(config, "container_executable", DEFAULT_CONTAINER_EXECUTABLE)
+    return container != DEFAULT_CONTAINER_EXECUTABLE
 
 
 def _abort_infrastructure(
@@ -950,7 +962,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             env = request.environment
             check("the environment build")
             # A worker that cannot run this call refuses it before the build, not after.
-            if request.nodes > 0 or request.HasField("source") or step_options:
+            if (
+                request.nodes > 0
+                or request.HasField("source")
+                or step_options
+                or _custom_container(backend)
+            ):
                 backend.require_worker_features(
                     distributed=request.nodes > 0,
                     source=request.HasField("source"),
@@ -1895,7 +1912,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 if request.HasField("environment"):
                     env = request.environment
                     # Refused before the build when the worker cannot run the call.
-                    if request.nodes > 0 or request.HasField("source"):
+                    if (
+                        request.nodes > 0
+                        or request.HasField("source")
+                        or _custom_container(backend)
+                    ):
                         backend.require_worker_features(
                             distributed=request.nodes > 0, source=request.HasField("source")
                         )
@@ -3534,6 +3555,7 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             shape=profile.shape,
             platform_id=profile.id,
             compute_network=profile.compute_network,
+            container_executable=profile.container_executable,
             work_root=f"{workdir.rstrip('/')}/jobs" if workdir else None,
             worker_workdir=workdir,
             ssh_timeout=config.ssh_timeout,

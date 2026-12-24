@@ -22,7 +22,9 @@ the unauthenticated mode; restrict it to trusted networks.
 - Python 3.14+
 - Access to the target HPC Login Node via SSH
 - A configured Slurm backend
-- Apptainer on the HPC nodes and the Nest runtime image (see
+- Apptainer, or SingularityCE 4 or later (see
+  [Container program](configuration#container-program-apptainer-or-singularityce)),
+  on the HPC nodes, and the Nest runtime image (see
   [One-time Platform setup](#one-time-platform-setup))
 
 ## Configuration
@@ -221,7 +223,8 @@ Controller ignores it, and this one removes it at the next call.
 removing a hardlinked file from the cache leaves it in each environment. It frees
 only what no environment holds, which in `copy` mode is the whole cache. The next
 build that needs a removed package downloads it again. While no environment build is
-queued or running, on a node with Apptainer:
+queued or running, on a node with Apptainer (or SingularityCE: `singularity exec
+--no-oci` with the same options):
 
 ```bash
 apptainer exec --cleanenv --home "$NEST_SLURM_WORKDIR/home" \
@@ -241,11 +244,13 @@ Clear the cache afterwards to free what only the deleted environments held.
 ### Container isolation
 
 Nest's containers do not see the host home directory of the account that submits
-the jobs. Every `apptainer exec` in the Slurm scripts passes `--home` with the
+the jobs. Every container the Slurm scripts start (with `apptainer exec`, or
+`singularity exec --no-oci` on a Platform whose `CONTAINER_EXECUTABLE` is
+SingularityCE) passes `--home` with the
 deployment's `home/` directory, and sets `UV_CACHE_DIR` to `/workspace/cache/uv` and
 `XDG_CACHE_HOME` to `/workspace/cache`. Code in a worker can therefore reach only
-its own deployment's work directory, plus whatever the site's Apptainer
-configuration binds by default.
+its own deployment's work directory, plus whatever the site's Apptainer (or
+SingularityCE) configuration binds by default.
 
 - Each deployment keeps its own uv cache under its work directory. The first jobs
   after this change, and after a new work directory is set up, start with a cold
@@ -294,6 +299,11 @@ dependencies as before.
 
 ### Apptainer on the build nodes
 
+This section says `apptainer`; on a Platform whose `CONTAINER_EXECUTABLE` is
+`singularity` (see
+[Container program](configuration#container-program-apptainer-or-singularityce))
+read `singularity`, and the messages name it.
+
 The environment build is a batch job: it runs without a login shell, so it sees
 neither the login node's shell profile nor a `module load` done there. On a site
 where `apptainer` is on `PATH` only after one of those, or where some nodes of
@@ -312,9 +322,12 @@ setting. A failing `uv sync`, or a lockfile with Git dependencies on an image wi
 Fix it with one of these Platform settings (see
 [Environment build](configuration#environment-build)):
 
-- `ENV_BUILD_APPTAINER` (`NEST_SLURM_ENV_BUILD_APPTAINER` or
-  `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER`): the absolute path of `apptainer` on
-  the compute nodes. Find it on a compute node, for example
+- `CONTAINER_EXECUTABLE` (`NEST_SLURM_CONTAINER_EXECUTABLE` or
+  `NEST_PLATFORM_<ID>_CONTAINER_EXECUTABLE`): the absolute path of the container
+  program on the compute nodes, for every job of the Platform. Or
+  `ENV_BUILD_APPTAINER` (`NEST_SLURM_ENV_BUILD_APPTAINER` or
+  `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER`) for environment builds only; it
+  overrides `CONTAINER_EXECUTABLE` there. Find it on a compute node, for example
   `srun --partition=<partition> --pty bash -lc 'command -v apptainer'` (with the
   site's `module load` first where needed), and check that it is the same on every
   node of the partition.
@@ -329,10 +342,11 @@ Fix it with one of these Platform settings (see
   the good nodes share.
 
 `ENV_BUILD_APPTAINER`, `ENV_BUILD_EXCLUDE` and `ENV_BUILD_CONSTRAINT` apply to the
-environment build only. The worker job (`scripts/worker.sbatch`) still runs `apptainer`
-from the batch job's `PATH`, so every node a call's worker may land on also needs
-`apptainer` on that `PATH`; a node without it fails the call with
-`apptainer: command not found` (exit 127) in the job log.
+environment build only. The worker job (`scripts/worker.sbatch`) runs the Platform's
+`CONTAINER_EXECUTABLE` (`apptainer` from the batch job's `PATH` by default), so every
+node a call's worker may land on also needs it; a node without it fails the call with
+`apptainer not found on <node> (looked for '<CONTAINER_EXECUTABLE>')` and a hint naming
+the setting (exit 127) in the job log.
 
 `WORKER_EXCLUDE` (`NEST_SLURM_WORKER_EXCLUDE` or `NEST_PLATFORM_<ID>_WORKER_EXCLUDE`)
 keeps worker jobs off such nodes: a Slurm node list passed to every worker `sbatch` as
@@ -347,6 +361,8 @@ not found, not necessarily `apptainer`, so check the job log before excluding a 
 | `ENV_BUILD_EXCLUDE` | `--exclude` | not applied |
 | `ENV_BUILD_CONSTRAINT` | `--constraint` | not applied |
 | `WORKER_EXCLUDE` | not applied | `--exclude` |
+| `CONTAINER_EXECUTABLE` | when `ENV_BUILD_APPTAINER` is unset | the program it runs |
+| `ENV_BUILD_APPTAINER` | the program it runs | not applied |
 
 ### Worker bundle
 
@@ -354,7 +370,9 @@ The Controller image carries a *worker bundle* for its own version, at
 `/opt/nest/worker-bundle` (`NEST_WORKER_BUNDLE`): the Slurm scripts the Controller
 submits, and `nest` with its locked runtime dependencies, installed for the
 compute nodes' machine and the runtime image's Python. `SHA256SUMS` lists every
-file; the bundle ID is the sha256 of `SHA256SUMS`.
+file; the bundle ID is the sha256 of `SHA256SUMS`. It holds nothing specific to a
+Platform: Platforms with different settings, such as `CONTAINER_EXECUTABLE`, run the
+same bundle, and a new Controller version stages its new bundle once per Platform.
 
 - **Staging.** At startup, and before its first submission if that did not
   succeed, the Controller checks `releases/<bundle ID>/` over its SSH connection.

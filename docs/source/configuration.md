@@ -366,7 +366,8 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_ENV_LINK_MODE` | `copy` | `copy` or `hardlink`; see [Environment build](#environment-build). |
 | `NEST_PLATFORM_<ID>_WORKER_EXCLUDE` | unset | Nodes every worker job avoids (`--exclude`); worker jobs only, see `NEST_SLURM_WORKER_EXCLUDE`. |
 | `NEST_PLATFORM_<ID>_ENV_BUILD_EXCLUDE`, `_ENV_BUILD_CONSTRAINT` | unset | Nodes the environment build job avoids and the features it requires; see [Environment build](#environment-build). |
-| `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER` | `apptainer` | The Apptainer executable the build runs; see [Environment build](#environment-build). |
+| `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER` | Unset | The container executable environment builds run, overriding `CONTAINER_EXECUTABLE` for builds only; see [Environment build](#environment-build). |
+| `NEST_PLATFORM_<ID>_CONTAINER_EXECUTABLE` | `apptainer` | The container program every job on the Platform runs: `apptainer`, `singularity` (SingularityCE 4 or later), or an absolute path to either. See [Container program](#container-program-apptainer-or-singularityce). |
 | `NEST_PLATFORM_<ID>_OPERATOR` | Unset | Operator label: lowercase letters, digits, `.`, `-` and `_`, at most 64. Input is lowercased. |
 | `NEST_PLATFORM_<ID>_NAME` | Unset | Display name, 1 to 100 printable characters. |
 | `NEST_PLATFORM_<ID>_COMPUTE_NETWORK` | `full` | Whether the compute nodes reach the network: `full` or `none` (input is lowercased; anything else is refused at startup). See [Compute nodes without a network](#compute-nodes-without-a-network). |
@@ -705,7 +706,7 @@ other job; a call's `gpu` and `cpu` never change them.
 | `NEST_SLURM_ENV_BUILD_CPUS` | `4` | CPUs per task, passed as `--cpus-per-task`. At least `1`; an explicit value above `CPUS_PER_NODE` is refused at startup. Unset on a Platform whose `CPUS_PER_NODE` is below 4, the default is `CPUS_PER_NODE`. |
 | `NEST_SLURM_ENV_BUILD_PARTITION` | Unset | Partition for the build, such as a CPU partition. Unset, the build runs on the call's partition (the one it selected with `partition=`, or the Platform's `PARTITION`). Set, it replaces that partition for the build only; the account stays the one admission authorized, and the worker keeps the call's partition. Its nodes must have the same CPU architecture (`uname -m`) as the login and worker nodes and see the same work directory and image: the runtime cache is keyed on the architecture, so a mismatch fails every cache miss with `Environment build completed but cache is not ready`. Same characters as `PARTITION`. |
 | `NEST_SLURM_ENV_LINK_MODE` | `copy` | How the build puts packages from the uv cache into the environment. `copy` gives each environment its own copy, so each package is stored about twice. `hardlink` stores it once; where the filesystem cannot hardlink, uv warns in the build log and copies. Verify it on the Platform's filesystem before relying on it. See [Environment disk use](deploy#environment-disk-use). |
-| `NEST_SLURM_ENV_BUILD_APPTAINER` | `apptainer` | The Apptainer executable the build runs: an absolute path on the build nodes (such as `/usr/bin/apptainer`), or a command name looked up on the build job's `PATH`. A batch job gets no login shell, so a `module load` or a `PATH` entry from the login node's shell profile may be missing on a compute node. The build checks it before anything else and, when it is not found, fails with `apptainer not found on <node>` (exit status 4) instead of running `uv sync`. Letters, digits, `.`, `_`, `+`, `-` and, in a path, `/`; no `..`. Build only: the worker job still runs `apptainer` from its `PATH`. See [Apptainer on the build nodes](deploy#apptainer-on-the-build-nodes). |
+| `NEST_SLURM_ENV_BUILD_APPTAINER` | Unset | The container executable the build runs, which overrides `NEST_SLURM_CONTAINER_EXECUTABLE` for environment builds only; unset, builds run `CONTAINER_EXECUTABLE` (`apptainer` by default), as before. An absolute path on the build nodes (such as `/usr/bin/apptainer`), or a command name looked up on the build job's `PATH`. A batch job gets no login shell, so a `module load` or a `PATH` entry from the login node's shell profile may be missing on a compute node. The build checks it before anything else and, when it is not found, fails with `apptainer not found on <node>` (`singularity not found on <node>` when that is the program it looked for; exit status 4) instead of running `uv sync`. Letters, digits, `.`, `_`, `+`, `-` and, in a path, `/`; no `..`. Build only: worker jobs run `CONTAINER_EXECUTABLE`. See [Apptainer on the build nodes](deploy#apptainer-on-the-build-nodes). |
 | `NEST_SLURM_ENV_BUILD_EXCLUDE` | Unset | A Slurm node list (such as `gpu[01-04,07],cpu12`) passed to the build job as `--exclude`, for nodes where the build cannot run, for example because `apptainer` is not installed there. Build only: a user's own jobs never get it. Refused at startup unless every comma-separated item starts with a letter or digit and holds letters, digits, `.`, `_`, `-` and `[n-m,k]` numeric ranges with `n` not above `m` (at most 1024 characters). When a build fails with `apptainer not found on <node>`, the Controller logs the node and the error suggests adding that node to this setting (only the build script's own line counts). |
 | `NEST_SLURM_WORKER_EXCLUDE` | Unset | A Slurm node list (same grammar and 1024-character limit as `NEST_SLURM_ENV_BUILD_EXCLUDE`) passed to every worker job as `--exclude`, for nodes where a worker cannot run, for example because `apptainer` is not installed there. Worker jobs only; environment builds use `NEST_SLURM_ENV_BUILD_EXCLUDE`, so set both when the same nodes are bad for both. Users cannot add to, change or override it: a user's `slurm=` options never carry an exclude or node list. Refused at startup when invalid. When a worker job ends with exit code 127 on a single, plain node name that is not already listed here, the Controller logs that node and suggests adding it; 127 alone does not prove `apptainer` is missing (any command not found exits 127), so check the job log first. |
 | `NEST_SLURM_ENV_BUILD_CONSTRAINT` | Unset | A Slurm feature expression (such as `a100&ib` or `(a100\|h100)&ib`) passed to the build job as `--constraint`, to require a feature that the nodes with the tooling share. Build only. Refused at startup unless it parses as Slurm feature names joined with `&`, `\|` and `^`, with parentheses, `*count` (a positive number) after a name or group, and an optional outer `[...]`; no other characters (not `?`). |
@@ -735,6 +736,56 @@ Controller's strict name check, so remove it before rolling back. The script and
 the Controller change together: deploy the `scripts/` of the same commit (see
 [Deploy a Slurm Controller](deploy)). The script's runtime-image requirements
 are unchanged, so the published image stays compatible.
+
+#### Container program: Apptainer or SingularityCE
+
+Every Slurm job Nest submits starts its containers with one program: the worker
+(single-process and distributed ranks, and the interconnect probe) and the
+environment build. By default it is `apptainer`. A site that installs only
+SingularityCE, with no `apptainer` command, sets the Platform's program instead:
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `NEST_SLURM_CONTAINER_EXECUTABLE` | `apptainer` | `apptainer`, `singularity`, or an absolute path whose last component is one of them (such as `/usr/bin/singularity`). Each path component holds only letters, digits, `.`, `_`, `+` and `-` (no `.` or `..` component, at most 1024 characters), so the batch scripts never quote it. Anything else is refused at startup. Only the operator sets it: no call, Console page or runtime setting can. |
+
+- **The jobs behave the same with either program.** The scripts pass the same
+  options (`--cleanenv`, `--home <WORKDIR>/home`, `--pwd /workspace`, `--bind
+  <WORKDIR>:/workspace`, `--env`, and `--nv` only for a call that asks for GPUs),
+  which mean the same in SingularityCE 4 as in Apptainer. SingularityCE also gets
+  `--no-oci`, so its native runtime runs even where the host turns on its OCI mode
+  (`oci mode = yes` in `singularity.conf`, or `SINGULARITY_OCI` in the job's
+  environment); with `SINGULARITY_OCI` set, SingularityCE refuses `--no-oci` and
+  the job fails before any container starts rather than running in OCI mode. A
+  program named `singularity` that reports neither `singularity-ce version 4` or
+  later nor `apptainer version` (Apptainer installs a `singularity` link to
+  itself) stops the job before any container starts.
+- **No isolation is lost.** With `--cleanenv`, only the host variables each
+  program documents reach the container: a few always-passed ones (`TERM` and the
+  proxy variables) and `<PREFIX>ENV_*` variables. Apptainer reads `APPTAINERENV_*`
+  and the legacy `SINGULARITYENV_*`; SingularityCE reads only `SINGULARITYENV_*`,
+  so it lets in a subset of what Apptainer does. Neither lets `--env` or a prefixed
+  variable set `HOME`. Keep `APPTAINER*` and `SINGULARITY*` variables out of the
+  Controller's SSH account environment unless you mean every job to see them.
+- **A missing program fails with its name.** A worker on a node without it fails
+  with `<program> not found on <node> (looked for '<value>')` and exit status 127,
+  naming `CONTAINER_EXECUTABLE`; an environment build fails with exit status 4, as
+  described under [Environment build](#environment-build). The Controller's
+  `WORKER_EXCLUDE` suggestion names the configured program.
+- **Environment builds** run `ENV_BUILD_APPTAINER` when it is set (it keeps
+  working as before and overrides this setting for builds only), and this program
+  otherwise.
+- **GPU-less Platforms** (`GPU=none`) never get `--nv` with either program.
+- **Unchanged Platforms are unchanged.** With the setting unset, every
+  submission, script argument and container command is what it was before, and
+  environments are not rebuilt (their IDs depend only on `pyproject.toml`,
+  `uv.lock`, the image and the CPU architecture). Any other value is passed to
+  `worker.sbatch` as its fourteenth argument; a Platform still on a legacy
+  checkout whose script does not declare it
+  (`# nest-worker-container-executable: 1`) refuses every call before anything is
+  built or submitted.
+
+Run `scripts/apptainer-smoke.sbatch <WORKDIR> <image> <program>` on a compute node
+to check a program with the runtime image before switching a Platform to it.
 
 #### Compute nodes without a network
 

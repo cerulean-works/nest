@@ -24,6 +24,9 @@
 # The next line says this script applies the thirteenth argument: the structured srun
 # step options of a distributed call's ranks (see nest.slurm_options).
 # nest-worker-srun-options: 1
+# The next line says this script runs the container program named by the fourteenth
+# argument, the Platform's CONTAINER_EXECUTABLE. Unset or empty runs apptainer.
+# nest-worker-container-executable: 1
 
 set -euo pipefail
 
@@ -117,6 +120,21 @@ else
     echo "Environment ID: none"
 fi
 
+# The container program: apptainer, singularity (SingularityCE 4 or later), or an
+# absolute path to either, of characters no shell interprets. Checked before anything
+# runs, like every other argument, by the Controller's own rule
+# (config.container_executable). The check runs in the C locale: under another locale
+# a bracket range such as A-Z can match letters that are not ASCII.
+CONTAINER="${14:-apptainer}"
+if ! (
+    LC_ALL=C
+    [[ "$CONTAINER" =~ ^(apptainer|singularity|(/[A-Za-z0-9_.+-]{1,255}){0,63}/(apptainer|singularity))$ &&
+        "/$CONTAINER/" != *"/./"* && "/$CONTAINER/" != *"/../"* && ${#CONTAINER} -le 1024 ]]
+); then
+    printf 'Invalid container executable: %q\n' "$CONTAINER"
+    exit 1
+fi
+
 # Receive work directory from Controller
 BASE="${3:?Missing Nest work directory}"
 
@@ -133,12 +151,48 @@ fi
 
 # Every container runs through container_exec: a clean environment, the work directory
 # at /workspace, and none of the host home directory. HOME, the uv cache and the XDG
-# cache are this deployment's own, under its work directory. Apptainer does not let
-# --env set HOME, so --home names it; the job's host working directory is not in the
-# container, so --pwd starts it in /workspace. srun tasks get it with `declare -f`.
+# cache are this deployment's own, under its work directory. Neither Apptainer nor
+# SingularityCE lets --env set HOME, so --home names it; the job's host working
+# directory is not in the container, so --pwd starts it in /workspace. srun tasks get
+# it, and container_program, with `declare -f`.
+#
+# container_program sets CONTAINER_RUN to the program and options every container
+# starts with, on the node it runs on: `apptainer` exactly as before; for SingularityCE,
+# `--no-oci`, so its native runtime runs whatever the host sets (SINGULARITY_OCI or
+# `oci mode` in singularity.conf), where the options above mean what they mean for
+# Apptainer. A missing program stops the job before any container starts with 127,
+# as a missing command does; a `singularity` that is neither SingularityCE 4 or later
+# nor Apptainer stops it with 1.
+container_program() {
+    local path version
+    if ! path=$(command -v -- "$CONTAINER"); then
+        container_missing
+    fi
+    # The default runs as before: `apptainer exec`, looked up on PATH.
+    [[ "$CONTAINER" == apptainer ]] && path=apptainer
+    CONTAINER_RUN=("$path" exec)
+    # Only a program named `singularity` is asked its version: Apptainer installs a
+    # `singularity` link to itself.
+    [[ "${CONTAINER##*/}" == singularity ]] || return 0
+    version=$("$path" --version 2>/dev/null) || version=""
+    if [[ "$version" =~ ^singularity-ce\ version\ ([4-9]|[1-9][0-9]+)\. ]]; then
+        CONTAINER_RUN=("$path" exec --no-oci)
+    elif [[ ! "$version" =~ ^apptainer\ version\  ]]; then
+        echo "error: $CONTAINER on $(hostname) is neither Apptainer nor SingularityCE 4 or later (it reports '${version:0:80}')." >&2
+        echo "hint: set the Platform's CONTAINER_EXECUTABLE (NEST_SLURM_CONTAINER_EXECUTABLE or NEST_PLATFORM_<ID>_CONTAINER_EXECUTABLE) to one that is." >&2
+        exit 1
+    fi
+}
+container_missing() {
+    echo "error: ${CONTAINER##*/} not found on $(hostname) (looked for '$CONTAINER')." >&2
+    echo "hint: set the Platform's CONTAINER_EXECUTABLE (NEST_SLURM_CONTAINER_EXECUTABLE or NEST_PLATFORM_<ID>_CONTAINER_EXECUTABLE) to the container program's absolute path on the compute nodes, or WORKER_EXCLUDE to keep jobs off nodes without it." >&2
+    exit 127
+}
 mkdir -p "$BASE/home" "$BASE/cache/uv"
 container_exec() {
-    apptainer exec \
+    local -a CONTAINER_RUN
+    container_program
+    "${CONTAINER_RUN[@]}" \
         --cleanenv \
         --home "$BASE/home" \
         --pwd /workspace \
@@ -211,7 +265,7 @@ if [[ -n "$ENV_ID" ]]; then
         exit 1
     fi
 
-    # Python may be a symlink into the Apptainer image
+    # Python may be a symlink into the container image
     if [[ ! -L "$USER_PYTHON" && ! -f "$USER_PYTHON" ]]; then
         echo "Environment Python not found: $USER_PYTHON"
         exit 1
@@ -222,7 +276,7 @@ if [[ -n "$ENV_ID" ]]; then
     echo "Environment verified"
 fi
 
-# Resolve Python path inside Apptainer
+# Resolve Python path inside the container
 USER_PYTHON_CONTAINER=""
 
 if [[ -n "$ENV_ID" ]]; then
@@ -325,7 +379,7 @@ gpu_setup() {
     echo "GPU mode: enabled requested=$GPU_REQUEST allocated=$allocated CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
 }
 
-# Runs Nest's own Python in the container: `nest_python SYNC [apptainer options] --
+# Runs Nest's own Python in the container: `nest_python SYNC [container options] --
 # [python arguments]`. A bundle job runs the image's interpreter on the bundle's
 # site directory, writing nothing into the bundle. A legacy job runs `uv run` in the
 # project/ checkout; SYNC `no-sync` adds --no-sync there.
@@ -457,7 +511,7 @@ else
         nest_python sync "${GPU_ARGS[@]}" -- -c ""
     fi
 
-    export BASE IMAGE BUNDLE BUNDLE_PY JOB_PATH USER_PYTHON_CONTAINER GPU_REQUEST REQUEST_ID LOG_LEVEL \
+    export CONTAINER BASE IMAGE BUNDLE BUNDLE_PY JOB_PATH USER_PYTHON_CONTAINER GPU_REQUEST REQUEST_ID LOG_LEVEL \
         NEST_NNODES NEST_WORLD_SIZE NEST_TASKS_PER_NODE NEST_MASTER_ADDR NEST_MASTER_PORT
 
     # Interconnect preflight, before any rank starts. In fail mode, a result other
@@ -482,7 +536,7 @@ else
         PROBE_STATUS=0
         timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
             srun --ntasks="$NEST_NNODES" --ntasks-per-node=1 --cpus-per-task=1 \
-            bash -c "set -euo pipefail; $(declare -f container_exec nest_python probe_node); probe_node" ||
+            bash -c "set -euo pipefail; $(declare -f container_program container_missing container_exec nest_python probe_node); probe_node" ||
             PROBE_STATUS=$?
         # The image's identity: reuse the hash computed for the environment, if any.
         IMAGE_SHA256="${IMAGE_HASH:-$(sha256sum "$IMAGE" | cut -d' ' -f1 || true)}"
@@ -529,7 +583,7 @@ else
         --ntasks-per-node="$NEST_TASKS_PER_NODE" \
         --cpus-per-task="${SLURM_CPUS_PER_TASK:-1}" \
         ${STEP_OPTIONS[@]+"${STEP_OPTIONS[@]}"} \
-        bash -c "set -euo pipefail; $(declare -f container_exec gpu_error gpu_setup nest_python run_worker run_rank); run_rank" ||
+        bash -c "set -euo pipefail; $(declare -f container_program container_missing container_exec gpu_error gpu_setup nest_python run_worker run_rank); run_rank" ||
         SRUN_STATUS=$?
     echo "Ranks finished srun_status=$SRUN_STATUS"
 

@@ -24,10 +24,12 @@ from ..compute_network import (
     check_compute_network,
 )
 from ..config import (
+    DEFAULT_CONTAINER_EXECUTABLE,
     DEFAULT_PARTITION,
     JobShapePolicy,
     _feature_expression,
     _hostlist,
+    container_executable,
     hostlist_contains,
     load_log_level,
     slurm_job_name,
@@ -746,6 +748,11 @@ class SlurmConfig:
             environment's use mark on every cache hit, under the shared lock
             environment GC takes exclusively. Set only with `NEST_ENV_GC_DAYS`; off,
             a cache hit only reads, as before.
+        container_executable (`str`, *optional*, defaults to `"apptainer"`): The
+            Platform's `CONTAINER_EXECUTABLE` (see [`config.PlatformProfile`]): the
+            container program its jobs run. Any other value than the default is
+            passed to the worker script as its fourteenth argument, so a Platform
+            that leaves it unset submits exactly what it did before.
     """
 
     ssh_host: str
@@ -773,9 +780,12 @@ class SlurmConfig:
     worker_bundle: WorkerBundle | None = None
     compute_network: str = DEFAULT_COMPUTE_NETWORK
     environment_marks: bool = False
+    container_executable: str = DEFAULT_CONTAINER_EXECUTABLE
 
     def __post_init__(self):
         check_compute_network(self.compute_network)
+        if not container_executable(self.container_executable):
+            raise ValueError(f"Invalid container executable {self.container_executable!r}")
         if not re.fullmatch(r"[a-z0-9_-]{0,64}", self.platform_id):
             raise ValueError(f"Invalid Platform ID {self.platform_id!r}")
         if self.max_result_bytes is not None and self.max_result_bytes < 1:
@@ -818,7 +828,8 @@ def environment_id(pyproject_toml: bytes, uv_lock: bytes) -> str:
 
 
 _APPTAINER_MISSING = re.compile(
-    r"^error: apptainer not found on ([A-Za-z0-9][A-Za-z0-9._-]{0,252}) \(looked for ", re.MULTILINE
+    r"^error: (?:apptainer|singularity) not found on ([A-Za-z0-9][A-Za-z0-9._-]{0,252}) \(looked for ",
+    re.MULTILINE,
 )
 
 _USER_SIDE_BUILD_FAILURE = re.compile(r"^error: uv sync failed with exit status ", re.MULTILINE)
@@ -834,11 +845,12 @@ operator (#427), and so its recorded failure reason and error message. Written o
 [`backends.slurm.SlurmBackend`] from Slurm's exit code, never read from the build log."""
 
 _OPERATOR_ONLY_LINE = re.compile(
-    r"^(?:error: apptainer not found on .*"
+    r"^(?:error: (?:apptainer|singularity) not found on .*"
     r"|.*(?:\bNEST_SLURM_|\bNEST_PLATFORM_|\bENV_BUILD_\w|\bWORKER_EXCLUDE\b).*)(?:\n|$)",
     re.MULTILINE,
 )
-"""A build log line meant for operators: the script's `apptainer not found on <node>` and the
+"""A build log line meant for operators: the script's `apptainer not found on <node>` (or
+`singularity`, when that is the program it looked for) and the
 hints naming Platform settings, or the Controller's exclude suggestion."""
 
 
@@ -1847,6 +1859,16 @@ class SlurmBackend:
             interactive_required=capabilities.interactive_required,
             operation=str(operation),
         )
+
+    @property
+    def build_container_executable(self) -> str:
+        """
+        The container executable environment builds run: the Platform's
+        `ENV_BUILD_APPTAINER` when the operator set it, which overrides for builds only,
+        otherwise its `CONTAINER_EXECUTABLE`. With neither set it is `apptainer`, the
+        build script's argument as before.
+        """
+        return self.config.shape.env_build_apptainer or self.config.container_executable
 
     def worker_script(self, name: str = "worker.sbatch") -> str:
         """
@@ -3625,9 +3647,12 @@ class SlurmBackend:
     ) -> int | None:
         """
         Refuses a call the deployed worker script cannot run: a distributed call
-        before [`outcome.DISTRIBUTED_PROTOCOL`], or a call with source before
-        [`outcome.SOURCE_PROTOCOL`]. The Controller calls it before an environment
-        build too, so such a call never spends a build first.
+        before [`outcome.DISTRIBUTED_PROTOCOL`], a call with source before
+        [`outcome.SOURCE_PROTOCOL`], or any call on a Platform whose
+        `CONTAINER_EXECUTABLE` is not `apptainer` when the script does not declare it
+        (see [`backends.slurm.SlurmBackend.worker_container_executable`]). The
+        Controller calls it before an environment build too, so such a call never
+        spends a build first.
 
         Args:
             distributed (`bool`): The call runs ranks on several nodes.
@@ -3649,6 +3674,13 @@ class SlurmBackend:
                 call needs; nothing was staged or submitted.
             [`errors.InfrastructureError`]: If the script cannot be read.
         """
+        container = self.config.container_executable
+        if container != DEFAULT_CONTAINER_EXECUTABLE and not self.worker_container_executable():
+            raise WorkerProtocolError(
+                f"The Platform runs containers with {container!r} (CONTAINER_EXECUTABLE), but "
+                "the deployed worker script always runs apptainer; update the Platform's Nest "
+                "checkout. Nothing was staged or submitted"
+            )
         if step_options and not self.worker_step_options():
             raise WorkerProtocolError(
                 "The call sets structured Slurm step options (slurm={'srun': ...}), but the "
@@ -3695,6 +3727,18 @@ class SlurmBackend:
             Like [`backends.slurm.SlurmBackend.worker_protocol`].
         """
         return self._worker_declares("nest-worker-srun-options")
+
+    def worker_container_executable(self) -> bool:
+        """
+        Whether the deployed worker script runs the container program it is given
+        (`# nest-worker-container-executable: 1`, its fourteenth argument), read before
+        a submission on a Platform whose `CONTAINER_EXECUTABLE` is not `apptainer`. A
+        script without the line would run `apptainer` regardless.
+
+        Raises:
+            Like [`backends.slurm.SlurmBackend.worker_protocol`].
+        """
+        return self._worker_declares("nest-worker-container-executable")
 
     def _worker_declares(self, marker: str) -> bool:
         """Whether the deployed worker script has the line `# <marker>: 1`."""
@@ -3995,6 +4039,8 @@ class SlurmBackend:
                     "Nothing was staged or submitted"
                 )
 
+        container = self.config.container_executable
+
         # The worker bundle the job runs, before anything of the call is staged.
         self.ensure_worker_bundle()
         bundle = self.config.worker_bundle
@@ -4039,6 +4085,10 @@ class SlurmBackend:
             # The thirteenth: the ranks' srun flags, one word each, which the script
             # checks against the same closed vocabulary before using them.
             script_args += (" ".join(step_options),)
+        if container != DEFAULT_CONTAINER_EXECUTABLE:
+            # The fourteenth: the Platform's container program. Only passed when it is
+            # not the script's own default, so an unchanged Platform submits as before.
+            script_args += ("",) * (13 - len(script_args)) + (container,)
 
         if before_submit is not None:
             before_submit()
@@ -4609,9 +4659,10 @@ class SlurmBackend:
         The build asks for the Platform's environment-build allocation
         ([`config.JobShapePolicy`] `env_build_*`): by default no GPU flag and
         `--cpus-per-task=4`, on the call's partition. The script is also told the
-        Platform's `ENV_LINK_MODE`, `ENV_BUILD_APPTAINER` and `COMPUTE_NETWORK` (on `none`,
-        `uv sync` runs offline). The time limit stays the one in
-        `scripts/environment-smoke.sbatch`.
+        Platform's `ENV_LINK_MODE`, its container executable
+        ([`backends.slurm.SlurmBackend.build_container_executable`]) and
+        `COMPUTE_NETWORK` (on `none`, `uv sync` runs offline). The time limit stays the
+        one in `scripts/environment-smoke.sbatch`.
 
         Args:
             env_dir (`str`): Directory under `worker_workdir/environments` whose name
@@ -4679,7 +4730,7 @@ class SlurmBackend:
                 env_id,
                 self.config.worker_workdir,
                 self.config.shape.env_link_mode,
-                self.config.shape.env_build_apptainer,
+                self.build_container_executable,
                 self.config.compute_network,
             ),
             **output,
@@ -4814,9 +4865,9 @@ class SlurmBackend:
     def suggest_worker_exclude(self, record: SlurmJobAccounting) -> str | None:
         """
         The operator hint for a worker that exited 127 (command not found, such as a
-        missing `apptainer`): the node it ran on and the `WORKER_EXCLUDE` to set or
-        extend. `None` when the exit was not 127, the node is unknown, or the
-        Platform's `WORKER_EXCLUDE` already names it. Only a single, plain node name
+        missing container program, the Platform's `CONTAINER_EXECUTABLE`): the node it
+        ran on and the `WORKER_EXCLUDE` to set or extend. `None` when the exit was not
+        127, the node is unknown, or the Platform's `WORKER_EXCLUDE` already names it. Only a single, plain node name
         is suggested; a node list is left to the operator.
         """
         if parse_exit_code(record.exit_code) != (127, 0):
@@ -4830,8 +4881,9 @@ class SlurmBackend:
         verb = "add" if exclude is not None else "set"
         return (
             f"worker job {record.job_id} exited 127 on node {node}; if the command not found "
-            f"is apptainer, {verb} {node} in the Platform's WORKER_EXCLUDE "
-            "(NEST_SLURM_WORKER_EXCLUDE or NEST_PLATFORM_<ID>_WORKER_EXCLUDE)."
+            f"is {self.config.container_executable}, {verb} {node} in the Platform's "
+            "WORKER_EXCLUDE (NEST_SLURM_WORKER_EXCLUDE or NEST_PLATFORM_<ID>_WORKER_EXCLUDE), "
+            "or set its CONTAINER_EXECUTABLE to the program's absolute path on that node."
         )
 
     @operation(logger, "Slurm wait_environment")

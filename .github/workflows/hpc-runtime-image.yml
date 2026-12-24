@@ -31,7 +31,7 @@ jobs:
     name: Build and smoke-test the HPC runtime image
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
     outputs:
@@ -87,6 +87,45 @@ jobs:
           NEST_HPC_RUNTIME_IMAGE: nest-hpc-runtime:ci
           NEST_HPC_RUNTIME_PREBUILT: "1"
         run: bash tests/smoke_hpc_runtime.sh
+
+      # The same image under a real SingularityCE 4 (#485): a Platform whose
+      # CONTAINER_EXECUTABLE is `singularity` builds an environment and runs a call
+      # with the real program, and refuses OCI mode turned on from the host. The
+      # release asset is pinned by version and by GitHub's upload-time sha256 (the
+      # release publishes no separate checksum file).
+      - name: Drop the unused Microsoft apt source
+        run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
+
+      - name: Install SingularityCE 4.6.0
+        env:
+          DEB: singularity-ce_4.6.0-noble_amd64.deb
+          SHA256: 94971e1f2979d77927cc9a098362ee38aad8dc338cb6da51413d545b1bed15aa
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$DEB" \
+            "https://github.com/sylabs/singularity/releases/download/v4.6.0/$DEB"
+          echo "$SHA256  $RUNNER_TEMP/$DEB" | sha256sum --check --strict
+          sudo apt-get update
+          sudo apt-get install -y "$RUNNER_TEMP/$DEB"
+          singularity --version
+
+      - name: Convert the tested image to a SIF
+        run: singularity build "$RUNNER_TEMP/runtime/uv-python314.sif" docker-daemon://nest-hpc-runtime:ci
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Run the worker and the environment build under SingularityCE
+        env:
+          NEST_TEST_SINGULARITY_REQUIRED: "1"
+          NEST_TEST_SINGULARITY_IMAGE: ${{ runner.temp }}/runtime/uv-python314.sif
+          NEST_TEST_WORKER_BUNDLE: ${{ runner.temp }}/runtime/worker-bundle
+        run: |
+          uv sync --locked
+          bash scripts/build-worker-bundle.sh "$NEST_TEST_WORKER_BUNDLE"
+          uv run pytest tests/test_container_executable.py -k real_singularity -v -rs
 
       - name: Record the digest and build manifest
         id: manifest
