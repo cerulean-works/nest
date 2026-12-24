@@ -2565,6 +2565,36 @@ class BoundedTest(unittest.TestCase):
             self.assertEqual(result.stdout, "status=124\n", result.stderr)
             self.assertEqual(os.listdir(tmp), [])
 
+    def test_nothing_in_the_group_outlives_the_limit_when_the_watchdog_is_stopped(self):
+        # The watchdog marks the limit as passed, then lingers before its KILL, and the
+        # command exits with 137 in that moment, leaving a child in its group. bounded
+        # stops the watchdog before its KILL, so it must kill the group itself.
+        delay = (
+            'kill() { [ "$1" = -KILL ] && [ "$BASH_SUBSHELL" -ge 2 ] && sleep 2\n'
+            '  builtin kill "$@"; }\n'
+        )
+        command = "sleep 30 >/dev/null 2>&1 & echo $! >child; sleep 1.3; exit 137"
+        with tempfile.TemporaryDirectory() as tmp:
+            child = Path(tmp) / "child"
+            result = self.bounded(
+                delay + f"bounded 1 sh -c '{command}' || echo status=$?", Path(tmp)
+            )
+            pid = int(child.read_text())
+            try:
+                self.assertEqual(result.stdout, "status=124\n", result.stderr)
+                stat = Path(f"/proc/{pid}/stat")
+                for _ in range(100):  # killed; its new parent may not have reaped it yet
+                    if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail(f"the command's child {pid} outlived the limit")
+            finally:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
     def test_a_command_that_ends_on_its_own_keeps_its_status(self):
         script = (
             "for c in 'exit 0' 'exit 7' 'sleep 1; kill -KILL $$'; do\n"
