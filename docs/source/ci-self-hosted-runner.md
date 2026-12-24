@@ -168,7 +168,8 @@ refuses one on purpose.
    live, GitHub's lists by status leave a run out of all five for up to 17 s while it
    moves between `queued` and `in_progress`, and the newest runs kept it every time.
    It merges them by run ID, keeping those not completed (a run can move on between
-   the calls; its copies must agree on everything root reads), then reads their jobs
+   the calls; all its copies, completed ones included, must agree on everything
+   root reads), then reads their jobs
    eight at a time, so it
    takes a few round trips however many runs are active. Nothing is kept from one
    lookup to the next: GitHub may list a run's new job after the run's other jobs.
@@ -203,7 +204,7 @@ refuses one on purpose.
    replayed token, an `accept` before the release, or any second message kills the
    container.
 5. **Bounds.** GitHub's trusted event must come within `HOLD_SECONDS` (20 s by
-   default, 25 s at most) of the job's start, and the `accept` within
+   default, 23 s at most) of the job's start, and the `accept` within
    `ACCEPT_SECONDS` (60 s by default) of the release. Otherwise root kills the
    container. The hold stays below 30 s because of the runner's listener (see
    below).
@@ -245,7 +246,9 @@ over a pipe, and gives up if the send doesn't finish within 30 s
 since the job never ran, reports no result. A worker stopped before it read its job
 can't finish that send; one that read it first can be held longer, which would
 explain the jobs that weren't affected. Either way, `HOLD_SECONDS` ends the hold
-first, and a lookup takes a few seconds.
+first, and a lookup takes a few seconds. It is at most 23: a call that hangs ends up
+to a second past the hold's bound (`timeout --kill-after=1`), so the hold lasts
+about 24 s at most, below 25 s and well below the listener's 30 s.
 
 Killing the container destroys it. The unit then deletes the runner's registration
 and starts a fresh runner. If GitHub doesn't delete a registration (any answer but
@@ -368,7 +371,8 @@ in advance.
     progress, and a run that had just moved on and was in no list by status.
   - The runner's job in a run listed under any of the five statuses is trusted; a
     run listed twice is read once, and two copies that differ in event, head or
-    head repository make the lookup inconclusive. A short page whose
+    head repository make the lookup inconclusive, even when one of them is
+    completed. A short page whose
     `total_count` lags is whole; a full page reads the next, and full pages past
     the limit, or a failing next page, are no answer. Each inconclusive lookup
     names its list and check, and never the data.
@@ -761,7 +765,7 @@ their own. If a runner keeps failing to start, read its journal:
 - *the container ended … while root held its worker*: the runner left during the
   hold. If it is about 30 s after the hold began, see
   [why the hold stays below 30 s](#the-job-check); check that `HOLD_SECONDS` is
-  below 30.
+  at most 23.
 - *GitHub did not delete its registration … (HTTP status …)*: a later start of the
   runner tries again. After five tries it gives up and says so; remove the
   offline runner in the organization's runner settings.

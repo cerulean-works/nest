@@ -1917,6 +1917,36 @@ class GitHubLookupTest(unittest.TestCase):
                 self.assertEqual(status, "4")
                 self.assertEqual(why, "the runs: a run listed twice, unlike itself")
 
+    def test_a_completed_copy_of_a_run_must_be_the_same_run(self) -> None:
+        # The newest page has the runner's run completed: a real status move is one
+        # run, but a completed copy with another identity makes the lookup
+        # inconclusive, as an active one would (review of #484).
+        queued = {"queued-1": runs_page(one_run(7, "queued"))}
+        jobs = {"7": run_jobs(7, 4242)}
+        status, _, _, _ = self.lookup(
+            {**queued, "newest-1": runs_page(one_run(7, "completed"))}, jobs
+        )
+        self.assertEqual(status, "0")
+        for name, other in (
+            ("a fork's head", one_run(7, "completed", head_repository={
+                "id": 1, "full_name": "someone/nest", "fork": True})),
+            ("another head", one_run(7, "completed", head_sha="b" * 40)),
+            ("another event", one_run(7, "completed", event="push", head_branch="dev")),
+        ):  # fmt: skip
+            with self.subTest(name):
+                status, why, _, _ = self.lookup({**queued, "newest-1": runs_page(other)}, jobs)
+                self.assertEqual(status, "4")
+                self.assertEqual(why, "the runs: a run listed twice, unlike itself")
+        # Completed in every copy, but not the same run in each: inconclusive too.
+        status, why, _, _ = self.lookup(
+            {"queued-1": runs_page(one_run(7, "queued")),
+             "in_progress-1": runs_page(one_run(8, "completed")),
+             "newest-1": runs_page(one_run(8, "completed", head_sha="b" * 40))},
+            jobs,
+        )  # fmt: skip
+        self.assertEqual(status, "4")
+        self.assertEqual(why, "the runs: a run listed twice, unlike itself")
+
     def test_a_short_page_is_the_whole_list_whatever_its_count(self) -> None:
         # Live samples: total_count 2 with one run listed, and 1 with none.
         for name, runs in (
@@ -3594,10 +3624,12 @@ class HostSideTest(unittest.TestCase):
             ("RUNNER_GROUP=", False),
             ("REPOSITORY_ID=abc", False),
             ("RUNNER_SCOPE=repo", True),  # ignored: there is no repository mode
-            # The hold ends before the runner's listener gives up on the worker (30 s).
-            ("HOLD_SECONDS=25", True),
+            # The hold ends before the runner's listener gives up on the worker (30 s),
+            # with a second to spare for a hung call: at most 23 s.
+            ("HOLD_SECONDS=23", True),
             ("HOLD_SECONDS=1", True),
-            ("HOLD_SECONDS=26", False),
+            ("HOLD_SECONDS=24", False),
+            ("HOLD_SECONDS=25", False),
             ("HOLD_SECONDS=30", False),
             ("HOLD_SECONDS=0", False),
             ("HOLD_SECONDS=x", False),

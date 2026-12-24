@@ -52,7 +52,9 @@ load_config() {
     # The runner's listener gives up on a worker that hasn't read its job within 30 s
     # (see run_runner): the hold ends well before that.
     HOLD_SECONDS=${HOLD_SECONDS:-20}
-    [[ $HOLD_SECONDS =~ ^([1-9]|1[0-9]|2[0-5])$ ]] || die "HOLD_SECONDS must be 1-25"
+    # At most 23: a hung call can end a second past the bound (timeout --kill-after),
+    # so the hold stays at about 24 s, below 25 s and the listener's 30 s.
+    [[ $HOLD_SECONDS =~ ^([1-9]|1[0-9]|2[0-3])$ ]] || die "HOLD_SECONDS must be 1-23"
 }
 
 # check_capacity: the configured runners fit the host's CPUs and memory with
@@ -827,17 +829,22 @@ github_job_in() {
         [ -e "$dir/$state-runs.ok" ] || lookup_failed "$dir" "$state-runs" || return
     done
     # One entry a run not completed. The same run listed twice, as it moved on, must
-    # be the same run in all the decision reads; every status it was listed with must
-    # be one of RUN_STATUSES.
+    # be the same run in all the decision reads, in every copy, completed ones
+    # included (a completed copy unlike the others keeps the run, so the check
+    # below fails); every status it was listed with, completed aside, must be one of
+    # RUN_STATUSES.
     # shellcheck disable=SC2046,SC2086 # one file a list
     runs=$(cd "$dir" && jq -cs --arg statuses "$RUN_STATUSES" '
         def repo: if . == null then null else {id, full_name, fork} end;
         def identity: {event, head_branch, head_sha, repository: (.repository | repo),
             head_repository: (.head_repository | repo)};
         ($statuses | split(" ")) as $active
-        | add | map(select(.status != "completed")) | group_by(.id)
-        | map(. as $copies | .[0]
-            | .nest_agrees = all($copies[]; identity == ($copies[0] | identity))
+        | add | group_by(.id)
+        | map(. as $all | ($all | map(select(.status != "completed"))) as $copies
+            | all($all[]; identity == ($all[0] | identity)) as $agrees
+            | select(($copies | length) > 0 or ($agrees | not))
+            | ($copies[0] // $all[0])
+            | .nest_agrees = $agrees
             | .nest_active = all($copies[]; .status | IN($active[])))' \
         $(printf '%s-runs ' $RUN_STATUSES newest)) || {
         lookup_why="the runs: could not merge the lists"
