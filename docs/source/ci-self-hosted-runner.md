@@ -141,10 +141,14 @@ refuses one on purpose.
    setting up the job then. The job-started hook comes after that, and the steps
    after the hook.
 3. **It decides on the job from GitHub's record alone**, which doesn't come from the
-   container, so no step can change it. Among the repository's in-progress runs, it
-   finds the one in-progress job on this runner, by the registration's ID and name.
-   It releases the worker (`SIGCONT`), so the hook can run, only if that job's run is
-   all of:
+   container, so no step can change it. Among the repository's runs not yet
+   completed, it finds the one in-progress job on this runner, by the registration's
+   ID and name. It releases the worker (`SIGCONT`), so the hook can run, only if that
+   job's run is all of:
+   - not completed: `in_progress`, `queued`, `waiting`, `pending` or `requested`.
+     While any job of a run still waits for a runner, GitHub lists the whole run as
+     `queued`, even with the runner's job in progress, so the run's status alone
+     says nothing; the job's does;
    - in `cerulean-works/nest`, by ID and name;
    - from `cerulean-works/nest` itself, by ID and name, and not from a fork. A
      fork's run, or one waiting for an approval, is never accepted. With the head in
@@ -158,12 +162,16 @@ refuses one on purpose.
    Any other job kills the container at once, and so does a lookup that fails or is
    ambiguous (more than one job on the runner, in one run or across runs).
 
-   Root asks every 2 s. Each lookup lists the in-progress runs, then reads their
-   jobs eight at a time, so it takes a few round trips however many runs are in
-   progress. Nothing is kept from one lookup to the next: GitHub may list a run's new
-   job after the run's other jobs. The list of runs and each run's list of jobs
-   must be whole and in the form GitHub documents: as many entries as their count;
-   every run an object with a numeric ID and every field root reads, present and of
+   Root asks every 2 s. Each lookup lists the runs of each of those five statuses at
+   once, merges them by run ID (a run can move on between the calls; its copies must
+   agree on everything root reads), then reads their jobs eight at a time, so it
+   takes a few round trips however many runs are active. Nothing is kept from one
+   lookup to the next: GitHub may list a run's new job after the run's other jobs.
+   Each list of runs and each run's list of jobs must be whole and in the form
+   GitHub documents. A page with fewer than 100 entries is the whole list, even
+   if its `total_count` says otherwise: GitHub's count can lag behind its list. A
+   full page needs the next one, five pages at most; past that, or if a page fails,
+   the lookup has no answer. Every run must be an object with a numeric ID and every field root reads, present and of
    its type, its repository and head repository each an object with a numeric ID, a
    name and a fork flag, null only where GitHub documents it (`head_branch`, and
    `head_repository` for a fork since deleted, whose run is never trusted); and
@@ -172,7 +180,9 @@ refuses one on purpose.
    ID and name: one without them may be the runner's own job. Every entry is
    checked, whichever run is the runner's: one that isn't so makes the lookup
    inconclusive, never "no job in this run", and root asks again until the deadline
-   below, and kills the container there. Everything `check-job.sh` checks is
+   below, and kills the container there. The journal names the list and the check
+   that made a lookup inconclusive or failed (say, *the queued runs, page 1: a run
+   without an event*), never the data. Everything `check-job.sh` checks is
    checked here first, so a hook that dies after the release can't let a job root
    hasn't vetted run. Every call to GitHub ends by the deadline below, and root checks
    the deadline again right before it releases the worker: a record that comes late
@@ -186,12 +196,33 @@ refuses one on purpose.
    `accept`, as the first message from the container. A refusal, a wrong, missing or
    replayed token, an `accept` before the release, or any second message kills the
    container.
-5. **Bounds.** GitHub's trusted event must come within `ACCEPT_SECONDS` (60 s by
-   default) of the job's start, and the `accept` within `ACCEPT_SECONDS` of the
-   release. Otherwise root kills the container.
+5. **Bounds.** GitHub's trusted event must come within `HOLD_SECONDS` (20 s by
+   default, 25 s at most) of the job's start, and the `accept` within
+   `ACCEPT_SECONDS` (60 s by default) of the release. Otherwise root kills the
+   container. The hold stays below 30 s because of the runner's listener (see
+   below).
+
+**Why the hold stays below 30 s.** In the live acceptance, three held jobs ended
+30.5 s after root stopped their workers: the listener removed its registration and
+exited 0, and GitHub kept each job in progress with no runner; four other jobs were
+held for 60 s without it. The runner's logs were lost with the containers, so the
+cause is not confirmed. The likely one, from the runner's source (`JobDispatcher`
+in actions/runner 2.339.1): the listener starts the worker, then sends it the job
+over a pipe, and gives up if the send doesn't finish within 30 s
+(`GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT`, 30 to 300 s). It then kills the worker and,
+since the job never ran, reports no result. A worker stopped before it read its job
+can't finish that send; one that read it first can be held longer, which would
+explain the jobs that weren't affected. Either way, `HOLD_SECONDS` ends the hold
+first, and a lookup takes a few seconds.
 
 Killing the container destroys it. The unit then deletes the runner's registration
-and starts a fresh runner. An accepted job's container goes the same way when the
+and starts a fresh runner. If GitHub doesn't delete a registration (any answer but
+204, or 404 for one already gone), the journal gives the HTTP status, and the
+runner's later starts try again, at most once a minute and five times in all. They
+only ever delete the registrations that runner made itself, recorded under
+`/run/nest-ci-runner/N/stale/`, never another runner. If the container ends while
+root still holds its worker, the journal says so (*the container ended … while root
+held its worker*). An accepted job's container goes the same way when the
 job ends, success or failure: once its worker has ended, root destroys the container
 if the runner hasn't left within 10 s. If the unit's own process dies, systemd's stop removes the
 container too.
@@ -293,7 +324,22 @@ in advance.
     that GitHub sends 6 s into a 2 s bound.
   - With twelve runs in progress and GitHub answering each job list after 1 s, the
     lookup reads them concurrently and releases a trusted job within a 6 s bound;
-    answers 4 s late, or a job on the runner in two runs, still kill it.
+    answers 4 s late (with the runs listed as in progress or as queued), or a job on
+    the runner in two runs, still kill it.
+  - Four runners looking up at once, with ten runs active across statuses (some
+    listed under two of them) and every answer 1 s late: each decides within 6 s,
+    and reads each list once.
+  - The runner's job in a run listed under any of the five statuses is trusted; a
+    run listed twice is read once, and two copies that differ in event, head or
+    head repository make the lookup inconclusive. A short page whose
+    `total_count` lags is whole; a full page reads the next, and full pages past
+    the limit, or a failing next page, are no answer. Each inconclusive lookup
+    names its list and check, and never the data.
+  - A hold past `HOLD_SECONDS` is refused even with a longer `ACCEPT_SECONDS`, and
+    a container that ends during the hold is logged as such.
+  - A registration GitHub doesn't delete is logged with its HTTP status and
+    retried later, a limited number of times; only that runner's own recorded
+    registrations are ever deleted.
   - A list of runs or of a run's jobs with one entry not in the form expected
     (`null`, `{}`, a field missing or of another type, a repository `{}` or without
     its name or fork flag, a job in progress without its whole runner assignment,
@@ -591,8 +637,9 @@ setting `NEST_CI_SELF_HOSTED=true`, with `dispatch`:
 
 1. Run one real job on the pool, and one job the check deliberately rejects (step 4
    below). The real job's journal must show root holding its worker, then
-   releasing it on GitHub's trusted event, and the gate's `accept`, each well within
-   `ACCEPT_SECONDS` (raise it if the runner's "Set up job" comes close). The rejected job's later steps, including
+   releasing it on GitHub's trusted event well within `HOLD_SECONDS`, and the gate's
+   `accept` well within `ACCEPT_SECONDS` (raise it if the runner's "Set up job"
+   comes close). The rejected job's later steps, including
    `if: always()`, must not run, and the unit's journal must show the container
    killed, removed and replaced.
 2. Run each routed workflow by hand twice at the same time, and compare with the last
@@ -663,17 +710,25 @@ their own. If a runner keeps failing to start, read its journal:
 - *GitHub records a job the pool does not run*: root's check refused the job, as for
   a fork. If the job should have run, compare its run with the rules under
   [The job check](#the-job-check).
-- *GitHub's runs or jobs came back malformed or incomplete; asking again*: an
-  answer from GitHub not in its documented form, or cut short. Root asks again; if
-  it never comes whole, the job is killed at the bound like a late record.
+- *GitHub's runs or jobs came back malformed or incomplete (…); asking again*: an
+  answer from GitHub not in its documented form, or more full pages than root
+  reads. The parentheses name the list and the check. Root asks again; if it never
+  comes whole, the job is killed at the bound like a late record.
+- *the container ended … while root held its worker*: the runner left during the
+  hold. If it is about 30 s after the hold began, see
+  [why the hold stays below 30 s](#the-job-check); check that `HOLD_SECONDS` is
+  below 30.
+- *GitHub did not delete its registration … (HTTP status …)*: a later start of the
+  runner tries again. After five tries it gives up and says so; remove the
+  offline runner in the organization's runner settings.
 - *GitHub records a trusted event, but the host's record of its container is
   incomplete; holding the worker*, then *… still incomplete after … s*: root
   couldn't read or write the container's init PID, start time or cgroup under
   `/run/nest-ci-runner/N/` (check `/proc` and `/sys/fs/cgroup` on the host). The
   job is refused.
-- *GitHub's record of the job could not be read, or is ambiguous*: the API call
-  failed (check the token and the host's egress to GitHub), or GitHub listed more
-  than one job on the runner. Root never releases a job it can't read.
+- *GitHub's record of the job could not be read, or is ambiguous (…)*: the API
+  call failed (check the token and the host's egress to GitHub), or GitHub listed
+  more than one job on the runner; the parentheses say which. Root never releases a job it can't read.
 - *ALERT: … the host does not confirm its container gone after docker … and a kill
   outside Docker*: the container may still run. Stop it by hand, from the host
   (`/run/nest-ci-runner/N/cid` has its ID), before anything else below.

@@ -44,11 +44,13 @@ SYSBOX_SHA256=50cde0e1124c2f028792ca66ab6b3949730ec38768dca1ef93d669802275ddd9
 REGISTRY_MIRROR=https://mirror.gcr.io
 
 # Root holds a job's worker (stopped) from the job's start until GitHub records the
-# job's event as trusted, then waits for the job gate's ACCEPT before resuming it.
-# Each wait has this bound, in seconds: GitHub's record from the job's start, and the
-# ACCEPT from the release. Past either, root destroys the container. A single job's
-# record takes a few seconds; with many runs in progress, and every runner asking at
-# once, it can take far longer.
+# job's event as trusted: HOLD_SECONDS at most (1-25), past which root destroys the
+# container. It stays below 30 s: the runner's listener gives up on a worker that
+# hasn't read its job by then, leaving the job in progress with no runner. A lookup
+# takes a few seconds, even with many runs active and every runner asking at once.
+HOLD_SECONDS=20
+# Once released, root waits for the job gate's ACCEPT before resuming the worker,
+# ACCEPT_SECONDS at most from the release. Past it, root destroys the container.
 ACCEPT_SECONDS=60
 
 # Optional: where sysbox keeps each container's inner Docker storage (the images and

@@ -12,6 +12,7 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -505,9 +506,12 @@ def jobs_fixture(*jobs: dict) -> str:
     return json.dumps({"total_count": len(listed), "jobs": listed})
 
 
-def many_runs(count: int, first: int = 100) -> str:
-    """`count` in-progress pull request runs of this repository, ids first.."""
-    one = json.loads(runs_fixture("pull_request", "feature", REPOSITORY_ID))["workflow_runs"][0]
+def many_runs(count: int, first: int = 100, status: str = "in_progress") -> str:
+    """`count` active pull request runs of this repository, ids first.., as GitHub
+    lists them under `status`."""
+    one = json.loads(runs_fixture("pull_request", "feature", REPOSITORY_ID, status=status))[
+        "workflow_runs"
+    ][0]
     runs = [one | {"id": first + i} for i in range(count)]
     return json.dumps({"total_count": len(runs), "workflow_runs": runs})
 
@@ -625,18 +629,45 @@ kill() {
     *) builtin kill "$@" ;;
     esac
 }
+github_status() { echo 204; }
 github_api() {
     [ "${STUB_API:-}" != fail ] || return 22
+    local page=1
+    [[ $2 != *"&page="* ]] || page=${2##*&page=}
     case $2 in
     */jobs*)
         printf '%s\n' "github_api $2" >> "${LOG:-/dev/null}"
         sleep "${STUB_JOBS_DELAY:-0}"
         run=${2#*/runs/}
         run=${run%%/*}
-        if [ -f "${STUB_JOBS_DIR:-/nonexistent}/$run" ]; then
+        # Page N > 1 of run R's jobs: $STUB_JOBS_DIR/R-N, or none.
+        if [ -f "${STUB_JOBS_DIR:-/nonexistent}/$run-$page" ]; then
+            cat "$STUB_JOBS_DIR/$run-$page"
+        elif [ "$page" != 1 ]; then
+            echo '{"total_count": 0, "jobs": []}'
+        elif [ -f "${STUB_JOBS_DIR:-/nonexistent}/$run" ]; then
             cat "$STUB_JOBS_DIR/$run"
         else
             printf '%s\n' "$STUB_JOBS"
+        fi
+        ;;
+    */actions/runs\?status=*)
+        printf '%s\n' "github_api $2" >> "${LOG:-/dev/null}"
+        sleep "${STUB_DELAY:-0}"
+        local state=${2#*status=}
+        state=${state%%&*}
+        # With STUB_RUNS_DIR, the runs of each status and page: STATUS-PAGE there, or
+        # none; without it, STUB_RUNS for every status, on page 1.
+        if [ -n "${STUB_RUNS_DIR:-}" ]; then
+            if [ -f "$STUB_RUNS_DIR/$state-$page" ]; then
+                cat "$STUB_RUNS_DIR/$state-$page"
+            else
+                echo '{"total_count": 0, "workflow_runs": []}'
+            fi
+        elif [ "$page" = 1 ]; then
+            printf '%s\n' "$STUB_RUNS"
+        else
+            echo '{"total_count": 0, "workflow_runs": []}'
         fi
         ;;
     */branches/*) printf '{"commit": {"sha": "%s"}}\n' "${STUB_TIP:-$(printf 'b%.0s' {1..40})}" ;;
@@ -710,6 +741,8 @@ class HostGateTest(unittest.TestCase):
         hang: str = "",
         cgroup: bool = False,
         accept_seconds: int = 2,
+        # The hold's bound: accept_seconds unless given.
+        hold_seconds: int | None = None,
         # Run ID (or any other name) to the file of that name in STUB_JOBS_DIR.
         jobs_dir: dict | None = None,
         jobs_delay: str = "",
@@ -745,8 +778,8 @@ class HostGateTest(unittest.TestCase):
                 f"CONF_DIR={tmp}/conf image_path={tmp}/conf/image RUN_DIR={tmp}/run\n"
                 f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID} CPUS_PER_RUNNER=1 "
                 "MEMORY_GB_PER_RUNNER=1 PIDS_PER_RUNNER=100 REGISTRY_MIRROR= "
-                f"ACCEPT_SECONDS={accept_seconds} JOB_END_SECONDS=1 COMMAND_SECONDS=1 "
-                "CONFIRM_SECONDS=1\n"
+                f"ACCEPT_SECONDS={accept_seconds} HOLD_SECONDS={hold_seconds or accept_seconds} "
+                "JOB_END_SECONDS=1 COMMAND_SECONDS=1 CONFIRM_SECONDS=1\n"
                 'status=0; run_runner 2 || status=$?; echo "status=$status"\n'
             )
             jobs = jobs or jobs_fixture()
@@ -1108,6 +1141,42 @@ class HostGateTest(unittest.TestCase):
         self.assertEqual(log.count("kill -CONT"), 0, out)
         self.assertIn("GitHub records no trusted event for the job within 2 s", out)
 
+    def test_the_hold_has_its_own_bound_below_the_listeners_30_s(self) -> None:
+        # GitHub answers 3 s into a 2 s hold: refused at the hold's bound, whatever
+        # ACCEPT_SECONDS (the gate's) allows.
+        status, log, out, _ = self.run_job(
+            JOB_STARTS + HOLDS, delay="3", accept_seconds=8, hold_seconds=2
+        )
+        self.assertNotEqual(status, 0, out)
+        self.assertEqual(log.count("kill -CONT"), 0, out)
+        self.assertIn("GitHub records no trusted event for the job within 2 s", out)
+        # Released in time, the gate gets ACCEPT_SECONDS, not the hold's bound.
+        status, _, out, _ = self.run_job(
+            JOB_STARTS + RELEASED + "sleep 3\n" + ACCEPT + RESUMED + STEPS,
+            accept_seconds=6, hold_seconds=2,
+        )  # fmt: skip
+        self.assertEqual(status, 0, out)
+        self.assertEqual(self.last_marker, "step\n", out)
+
+    def test_a_container_that_ends_during_the_hold_says_so(self) -> None:
+        # The listener exits while root holds the worker (no job on the runner at
+        # GitHub yet): the unit's log says why it ended.
+        status, log, out, _ = self.run_job(
+            JOB_STARTS + "sleep 1\nexit 0\n", jobs=OTHER_RUNNER, accept_seconds=6
+        )
+        self.assertNotEqual(status, 0, out)
+        self.assertIn(
+            "the container ended (docker run returned 0) while root held its worker; "
+            "the job was not released",
+            out,
+        )
+        self.assertEqual(log.count("kill -CONT"), 0, out)
+        # Before any job started: no hold to speak of.
+        status, _, out, _ = self.run_job("exit 0\n", accept_seconds=6)
+        self.assertNotEqual(status, 0, out)
+        self.assertIn("the container ended (docker run returned 0) before root accepted a job",
+                      out)  # fmt: skip
+
     def test_many_runs_in_progress_and_slow_answers_still_release_in_time(self) -> None:
         # Twelve runs in progress, each of whose job lists GitHub answers after 1 s:
         # read one after another they would take 12 s, past the 6 s bound. Root reads
@@ -1125,17 +1194,20 @@ class HostGateTest(unittest.TestCase):
         self.assertEqual(self.last_marker, "step\n", out)
 
     def test_many_runs_in_progress_still_kill_a_late_or_ambiguous_record(self) -> None:
-        for name, jobs_dir, delay, reason in (
+        for name, jobs_dir, delay, reason, state in (
             ("late", {107: run_jobs(107, 4242)}, "4",
-             "GitHub records no trusted event for the job within 3 s"),
+             "GitHub records no trusted event for the job within 3 s", "in_progress"),
+            ("late, runs queued", {107: run_jobs(107, 4242)}, "4",
+             "GitHub records no trusted event for the job within 3 s", "queued"),
             ("two runs list a job on the runner",
              {103: run_jobs(103, 4242), 107: run_jobs(107, 4242)}, "0",
-             "could not be read, or is ambiguous"),
+             "could not be read, or is ambiguous (more than one job on the runner)",
+             "in_progress"),
         ):  # fmt: skip
             with self.subTest(name):
                 status, log, out, _ = self.run_job(
                     JOB_STARTS + HOLDS,
-                    runs=many_runs(12),
+                    runs=many_runs(12, status=state),
                     jobs=run_jobs(0, 7),
                     jobs_dir=jobs_dir,
                     jobs_delay=delay,
@@ -1163,7 +1235,6 @@ class HostGateTest(unittest.TestCase):
                 "runner ID a string",
                 run_jobs(111, 7).replace('"runner_id": 7', '"runner_id": "4242"'),
             ),
-            ("a page cut short", run_jobs(111, 7, total=150)),
             ("a null job", '{"total_count": 1, "jobs": [null]}'),
             ("a job without a runner ID", '{"total_count": 1, "jobs": [{}]}'),
             ("a runner name not a string", json.dumps({"total_count": 1, "jobs": [
@@ -1247,7 +1318,6 @@ class HostGateTest(unittest.TestCase):
                 )
             ),
             ("runs not a list", {"total_count": 0, "workflow_runs": {}}),
-            ("more runs than listed", runs | {"total_count": 150}),
             ("no count", {"workflow_runs": runs["workflow_runs"]}),
         ):  # fmt: skip
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp_name:
@@ -1285,7 +1355,12 @@ class HostGateTest(unittest.TestCase):
             accept_seconds=6,
         )
         self.assertEqual(status, 0, out)
-        self.assertIn("came back malformed or incomplete; asking again", out)
+        # Which list and which check, never the data.
+        self.assertIn(
+            "came back malformed or incomplete (run 99's jobs, page 1: a job that is not an "
+            "object); asking again",
+            out,
+        )
         self.assertIn("releasing the worker", out)
         self.assertEqual(self.last_marker, "step\n", out)
         status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, jobs_dir={99: bad}, accept_seconds=3)
@@ -1382,7 +1457,12 @@ class HostGateTest(unittest.TestCase):
             (runs_fixture("pull_request", "main", same, head_name="someone/nest"), "", "", "1"),
             (runs_fixture("push", "dev", same, repository=(same, "someone/nest")), "", "", "1"),
             (runs_fixture("push", "dev", same, repository=(1, REPOSITORY)), "", "", "1"),
-            (runs_fixture("push", "dev", same, status="queued"), "", "", "1"),
+            # Listed as queued while another of its jobs waits for a runner: the
+            # runner's job is in progress all the same (#478).
+            (runs_fixture("push", "dev", same, status="queued"), "", "", "0"),
+            (runs_fixture("pull_request", "feature", same, status="waiting"), "", "", "0"),
+            (runs_fixture("push", "dev", same, status="completed"), "", "", "1"),
+            (runs_fixture("pull_request", "feature", same, status="action_required"), "", "", "1"),
             (runs_fixture("pull_request_target", "main", same), "", "", "1"),
             (runs_fixture("schedule", "dev", same), "", "", "1"),
             (runs_fixture("workflow_run", "dev", same), "", "", "1"),
@@ -1409,12 +1489,14 @@ class HostGateTest(unittest.TestCase):
             # A job list GitHub answered, but not in the form expected, or not whole.
             (TRUSTED_RUNS, '{"total_count": 0, "jobs": {}}', "", "4"),
             (TRUSTED_RUNS, '{"jobs": []}', "", "4"),
+            # A count that lags behind a short page: the page is the whole list.
             (
                 TRUSTED_RUNS,
                 json.dumps({"total_count": 150, "jobs": json.loads(jobs_fixture())["jobs"]}),
                 "",
-                "4",
+                "0",
             ),
+            (TRUSTED_RUNS, '{"total_count": "1", "jobs": []}', "", "4"),
             (TRUSTED_RUNS, jobs_fixture({"runner_id": "4242"}), "", "4"),
             (TRUSTED_RUNS, '{"total_count": 1, "jobs": [null]}', "", "4"),
             (TRUSTED_RUNS, '{"total_count": 1, "jobs": [{}]}', "", "4"),
@@ -1626,6 +1708,347 @@ class GitHubRecordFixtureTest(unittest.TestCase):
                 self.assertEqual(self.lookup(runs, jobs), "4")
 
 
+def one_run(run: int, status: str = "in_progress", **change: object) -> dict:
+    """A pull request run of this repository, as GitHub lists it under `status`."""
+    one = json.loads(runs_fixture("pull_request", "feature", REPOSITORY_ID, status=status))
+    return one["workflow_runs"][0] | {"id": run} | change
+
+
+def runs_page(*runs: dict, total: int | None = None) -> str:
+    return json.dumps({"total_count": len(runs) if total is None else total,
+                       "workflow_runs": list(runs)})  # fmt: skip
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+class GitHubLookupTest(unittest.TestCase):
+    """github_job's lists (#478): runs of every status not yet completed, merged by
+    run ID; a short page is a whole list, whatever its count; a full page needs the
+    next one; an inconclusive lookup says which list and check, without the data."""
+
+    def lookup(
+        self,
+        runs: dict[str, str],
+        jobs: dict[str, str] | None = None,
+        settings: str = "",
+        deadline: int = 20,
+        **env: str,
+    ) -> tuple[str, str, int, str]:
+        """github_job for runner 4242, with `runs` (STATUS-PAGE: answer) and `jobs`
+        (RUN or RUN-PAGE: answer). Returns its status, lookup_why, seconds taken and
+        the calls made."""
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            (tmp / "runs").mkdir()
+            (tmp / "jobs").mkdir()
+            for name, answer in runs.items():
+                (tmp / "runs" / name).write_text(answer)
+            for name, answer in (jobs or {}).items():
+                (tmp / "jobs" / name).write_text(answer)
+            (tmp / "log").touch()
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+                f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n{settings}\n"
+                "start=$SECONDS; status=0\n"
+                f"api_deadline=$((SECONDS + {deadline})) github_job 4242 {RUNNER_NAME} "
+                "|| status=$?\n"
+                'echo "status=$status took=$((SECONDS - start))"\n'
+                'echo "why=$lookup_why"\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + script],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "LOG": str(tmp / "log"),
+                    "STUB_RUNS_DIR": str(tmp / "runs"),
+                    "STUB_JOBS": '{"total_count": 0, "jobs": []}',
+                    "STUB_JOBS_DIR": str(tmp / "jobs"),
+                    **env,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            found = re.search(r"status=(\d+) took=(\d+)\nwhy=(.*)", result.stdout)
+            assert found is not None, result.stdout + result.stderr
+            return (found.group(1), found.group(3), int(found.group(2)),
+                    (tmp / "log").read_text())  # fmt: skip
+
+    def test_every_active_status_is_listed(self) -> None:
+        status, _, _, calls = self.lookup({"queued-1": runs_page(one_run(7))},
+                                          {"7": run_jobs(7, None, 4242)})  # fmt: skip
+        self.assertEqual(status, "0")
+        listed = sorted(re.findall(r"runs\?status=(\w+)&", calls))
+        self.assertEqual(listed, sorted(["in_progress", "queued", "waiting", "pending",
+                                         "requested"]))  # fmt: skip
+
+    def test_the_runners_job_in_a_run_of_any_active_status(self) -> None:
+        # GitHub lists a run as queued while any of its jobs waits, even with the
+        # runner's job in progress: the job decides, the run being not completed.
+        for state in ("in_progress", "queued", "waiting", "pending", "requested"):
+            with self.subTest(state):
+                status, _, _, _ = self.lookup(
+                    {f"{state}-1": runs_page(one_run(7, state))},
+                    {"7": run_jobs(7, None, 4242)},
+                )
+                self.assertEqual(status, "0")
+        # A job that is not in progress on the runner is never trusted.
+        job = json.loads(run_jobs(7, 4242))
+        job["jobs"][0]["status"] = "queued"
+        status, _, _, _ = self.lookup({"queued-1": runs_page(one_run(7, "queued"))},
+                                      {"7": json.dumps(job)})  # fmt: skip
+        self.assertEqual(status, "1")
+
+    def test_a_run_listed_under_two_statuses_is_one_run(self) -> None:
+        # It moved from queued to in progress between the two calls.
+        status, _, _, calls = self.lookup(
+            {"queued-1": runs_page(one_run(7, "queued")),
+             "in_progress-1": runs_page(one_run(7, "in_progress"))},
+            {"7": run_jobs(7, 4242)},
+        )  # fmt: skip
+        self.assertEqual(status, "0")
+        self.assertEqual(calls.count("/runs/7/jobs"), 1, calls)
+        # Its job is listed once, so there is no second job on the runner either.
+        # Two copies that differ in what the decision reads: no answer.
+        for name, other in (
+            ("another event", one_run(7, "queued", event="push", head_branch="dev")),
+            ("another head", one_run(7, "queued", head_sha="b" * 40)),
+            ("a fork's head", one_run(7, "queued", head_repository={
+                "id": 1, "full_name": "someone/nest", "fork": True})),
+        ):  # fmt: skip
+            with self.subTest(name):
+                status, why, _, _ = self.lookup(
+                    {"in_progress-1": runs_page(one_run(7)), "queued-1": runs_page(other)},
+                    {"7": run_jobs(7, 4242)},
+                )
+                self.assertEqual(status, "4")
+                self.assertEqual(why, "the runs: a run listed twice, unlike itself")
+
+    def test_a_short_page_is_the_whole_list_whatever_its_count(self) -> None:
+        # Live samples: total_count 2 with one run listed, and 1 with none.
+        for name, runs in (
+            ("count 2, one run", {"in_progress-1": runs_page(one_run(7), total=2)}),
+            ("count 1, none", {"in_progress-1": runs_page(total=1),
+                               "queued-1": runs_page(one_run(7, "queued"))}),
+        ):  # fmt: skip
+            with self.subTest(name):
+                status, _, _, _ = self.lookup(runs, {"7": run_jobs(7, 4242)})
+                self.assertEqual(status, "0")
+        job_list = json.loads(run_jobs(7, 7, 4242))
+        job_list["total_count"] = 1
+        status, _, _, _ = self.lookup({"queued-1": runs_page(one_run(7, "queued"))},
+                                      {"7": json.dumps(job_list)})  # fmt: skip
+        self.assertEqual(status, "0")
+
+    def test_a_full_page_needs_the_next_one(self) -> None:
+        two = "LOOKUP_PER_PAGE=2"
+        page1 = runs_page(one_run(5), one_run(6))
+        # The runner's run is on page 2 of the runs, or its job on page 2 of the jobs.
+        status, _, _, calls = self.lookup(
+            {"in_progress-1": page1, "in_progress-2": runs_page(one_run(7))},
+            {"7": run_jobs(7, 4242)}, settings=two)  # fmt: skip
+        self.assertEqual(status, "0")
+        self.assertIn("status=in_progress&per_page=2&page=2", calls)
+        status, _, _, _ = self.lookup(
+            {"queued-1": runs_page(one_run(7, "queued"))},
+            {"7": run_jobs(7, 1, 2), "7-2": run_jobs(7, 4242).replace('"id": 700', '"id": 702')},
+            settings=two)  # fmt: skip
+        self.assertEqual(status, "0")
+        # A full last page, then an empty one: whole.
+        status, _, _, _ = self.lookup(
+            {"in_progress-1": runs_page(one_run(6), one_run(7)), "in_progress-2": runs_page()},
+            {"7": run_jobs(7, 4242)}, settings=two)  # fmt: skip
+        self.assertEqual(status, "0")
+        # A job given on both pages, as the list moved on: once if the same, and no
+        # answer if not.
+        job7 = run_jobs(7, 1, 4242)
+        status, _, _, _ = self.lookup(
+            {"queued-1": runs_page(one_run(7, "queued"))},
+            {
+                "7": job7,
+                "7-2": json.dumps({"total_count": 2, "jobs": json.loads(job7)["jobs"][1:]}),
+            },
+            settings=two,
+        )
+        self.assertEqual(status, "0")
+        moved = json.loads(job7)["jobs"][1] | {"runner_id": 9, "runner_name": "other-9"}
+        status, why, _, _ = self.lookup(
+            {"queued-1": runs_page(one_run(7, "queued"))},
+            {"7": job7, "7-2": json.dumps({"total_count": 2, "jobs": [moved]})},
+            settings=two,
+        )
+        self.assertEqual(status, "4")
+        self.assertEqual(why, "run 7's jobs: a job listed twice, unlike itself")
+        # Full pages beyond LOOKUP_PAGES: no answer, never "no job".
+        status, why, _, _ = self.lookup(
+            {f"in_progress-{p}": runs_page(one_run(p * 10), one_run(p * 10 + 1))
+             for p in (1, 2, 3)},
+            settings=two + " LOOKUP_PAGES=3")  # fmt: skip
+        self.assertEqual(status, "4")
+        self.assertEqual(why, "the in_progress runs: more than 3 full pages")
+        # The next page fails: the lookup failed.
+        status, why, _, _ = self.lookup(
+            {"in_progress-1": page1},
+            settings=two + "\n" + 'eval "real_$(declare -f github_api)"\n'
+            'github_api() { [[ $2 != *"&page=2" ]] || return 22; real_github_api "$@"; }',
+        )
+        self.assertEqual(status, "3")
+        self.assertEqual(why, "the in_progress runs, page 2: the call failed or ran out of time")
+
+    def test_an_inconclusive_lookup_says_which_list_and_check(self) -> None:
+        canary = "SECRET-CANARY"
+        bad_run = one_run(8, "queued", event=None, head_sha=canary)
+        bad_job = {"id": 1, "run_id": 7, "status": "in_progress", "runner_id": None,
+                   "runner_name": canary}  # fmt: skip
+        for name, runs, jobs, expected in (
+            ("a run's field", {"queued-1": runs_page(one_run(7, "queued"), bad_run)}, {},
+             "the queued runs, page 1: a run without an event"),
+            ("a job's runner", {"waiting-1": runs_page(one_run(7, "waiting"))},
+             {"7": json.dumps({"total_count": 1, "jobs": [bad_job]})},
+             "run 7's jobs, page 1: a job in progress without its runner"),
+            ("not JSON", {"pending-1": canary}, {}, "the pending runs, page 1: not JSON"),
+            ("no count", {"requested-1": json.dumps({"workflow_runs": []})}, {},
+             "the requested runs, page 1: no total_count"),
+            ("more than a page", {"in_progress-1": runs_page(one_run(1), one_run(2),
+                                                             one_run(3))}, {},
+             "the in_progress runs, page 1: more entries than a page holds"),
+        ):  # fmt: skip
+            with self.subTest(name):
+                status, why, _, _ = self.lookup(runs, jobs, settings="LOOKUP_PER_PAGE=2")
+                self.assertEqual(status, "4")
+                self.assertEqual(why, expected)
+                self.assertNotIn(canary, why)
+
+    def test_four_runners_polling_with_many_active_runs_stay_inside_the_deadline(
+        self,
+    ) -> None:
+        # Ten active runs across statuses (some listed twice, as they moved on), each
+        # answer 1 s late, and four runners looking up at once, each its own job: each
+        # lookup decides within 6 s, inside the default 20 s hold with margin.
+        runs = {
+            "in_progress-1": runs_page(*(one_run(r) for r in range(100, 104))),
+            "queued-1": runs_page(*(one_run(r, "queued") for r in range(103, 108))),
+            "waiting-1": runs_page(one_run(108, "waiting")),
+            "pending-1": runs_page(one_run(109, "pending")),
+        }
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            for name, answer in runs.items():
+                (tmp / name).write_text(answer)
+            jobs = {}
+            for runner, run in ((4241, 101), (4242, 104), (4243, 106), (4244, 109)):
+                jobs[run] = tmp / "jobs" / str(run)
+            (tmp / "jobs").mkdir()
+            for run in range(100, 110):
+                runners = [7, None]
+                for runner, own in ((4241, 101), (4242, 104), (4243, 106), (4244, 109)):
+                    if run == own:
+                        runners.append(runner)
+                listed = json.loads(run_jobs(run, *runners))
+                for job in listed["jobs"]:
+                    if job["runner_id"] in (4241, 4242, 4243, 4244):
+                        job["runner_name"] = f"nest-ci-{job['runner_id'] - 4240}-0123abcd"
+                (tmp / "jobs" / str(run)).write_text(json.dumps(listed))
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+                f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n"
+                "for r in 1 2 3 4; do\n"
+                "  (start=$SECONDS; status=0\n"
+                "   api_deadline=$((SECONDS + 20)) github_job $((4240 + r)) "
+                "nest-ci-$r-0123abcd || status=$?\n"
+                '   echo "runner=$r status=$status took=$((SECONDS - start))") &\n'
+                "done\nwait\n"
+            )
+            result = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + script],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "LOG": str(tmp / "log"),
+                    "STUB_RUNS_DIR": str(tmp),
+                    "STUB_JOBS": '{"total_count": 0, "jobs": []}',
+                    "STUB_JOBS_DIR": str(tmp / "jobs"),
+                    "STUB_DELAY": "1",
+                    "STUB_JOBS_DELAY": "1",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            found = re.findall(r"runner=(\d) status=(\d+) took=(\d+)", result.stdout)
+            self.assertEqual(len(found), 4, result.stdout + result.stderr)
+            for runner, status, took in found:
+                self.assertEqual(status, "0", f"runner {runner}: {result.stderr}")
+                self.assertLessEqual(int(took), 6, f"runner {runner}")
+            # Each lookup: five lists of runs, then each of the ten runs' jobs once.
+            calls = (tmp / "log").read_text()
+            self.assertEqual(calls.count("runs?status="), 4 * 5, calls)
+            self.assertEqual(calls.count("/jobs?"), 4 * 10, calls)
+
+
+class CoveragePathsTest(unittest.TestCase):
+    """The coverage job combines data from shards that ran in checkouts at other
+    paths (#478): the project's coverage settings record paths that don't depend on
+    where the checkout is."""
+
+    PROBE = "def probe(x):\n    if x:\n        return 1\n    return 2\n"
+
+    def measure(self, root: Path, shard: int, arg: int, pyproject: str) -> Path:
+        (root / "src" / "nest").mkdir(parents=True)
+        (root / "src" / "nest" / "probe.py").write_text(self.PROBE)
+        (root / "pyproject.toml").write_text(pyproject)
+        (root / "run.py").write_text(
+            f"import sys\nsys.path.insert(0, 'src/nest')\nimport probe\nprobe.probe({arg})\n"
+        )
+        data = root / f".coverage.shard-{shard}"
+        subprocess.run(
+            [sys.executable, "-m", "coverage", "run", "--source=src/nest", "run.py"],
+            cwd=root, env={**os.environ, "COVERAGE_FILE": str(data)}, check=True,
+            capture_output=True,
+        )  # fmt: skip
+        return data
+
+    def combine(self, pyproject: str) -> subprocess.CompletedProcess:
+        """Two shards, in checkouts at two different paths since removed, combined
+        and reported in a third, as the coverage job does."""
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            combined = tmp / "combine"
+            combined.mkdir()
+            for shard, arg in ((1, 1), (2, 0)):
+                root = tmp / f"_work-{shard}" / "nest" / "nest"
+                data = self.measure(root, shard, arg, pyproject)
+                shutil.copy(data, combined / data.name)
+                shutil.rmtree(tmp / f"_work-{shard}")
+            (combined / "src" / "nest").mkdir(parents=True)
+            (combined / "src" / "nest" / "probe.py").write_text(self.PROBE)
+            (combined / "pyproject.toml").write_text(pyproject)
+            env = {**os.environ}
+            env.pop("COVERAGE_FILE", None)
+            subprocess.run(
+                [sys.executable, "-m", "coverage", "combine", ".coverage.shard-1",
+                 ".coverage.shard-2"], cwd=combined, env=env, check=True, capture_output=True,
+            )  # fmt: skip
+            return subprocess.run(
+                [sys.executable, "-m", "coverage", "report", "--show-missing"],
+                cwd=combined, env=env, capture_output=True, text=True, check=False,
+            )  # fmt: skip
+
+    def test_data_from_two_checkouts_combines_in_a_third(self) -> None:
+        project = (Path(__file__).parent.parent / "pyproject.toml").read_text()
+        result = self.combine(project)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # Both shards' lines, merged into one file: every line ran in one or the other.
+        self.assertRegex(result.stdout, r"src/nest/probe\.py\s+4\s+0\s+100%")
+
+    def test_without_the_setting_the_combined_data_has_no_source(self) -> None:
+        # The failure the coverage job had: the check above would catch its return.
+        project = (Path(__file__).parent.parent / "pyproject.toml").read_text()
+        result = self.combine(project.replace("relative_files = true", "relative_files = false"))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("No source for code", result.stdout + result.stderr)
+
+
 # What destroy_container and remove_container get from Docker, logged and never
 # trusted: `docker kill` (KILL) and `docker rm` (RM) succeed (ok), never answer
 # (hang), or fail with that error. Like the real CLI, `docker rm --force` of a name
@@ -1647,6 +2070,7 @@ docker() {
     return 1
 }
 github_api() { echo "github_api $1 $2" >> "$LOG"; }
+github_status() { echo "github_status $1 $2" >> "$LOG"; echo 204; }
 cgroup_root_mounted() { [ -z "${UNMOUNTED:-}" ]; }
 """
 
@@ -1981,6 +2405,7 @@ DOCKER_REPEAT = int(os.environ.get("NEST_TEST_DOCKER_REPEAT", "3"))
 # survives the failed command.
 REAL_DOCKER_SCRIPT = r"""
 github_api() { :; }
+github_status() { echo 204; }
 container_name() { printf '%s-%s\n' "$PREFIX" "$1"; }
 if [ -n "${FAIL:-}" ]; then
     docker() {
@@ -2531,6 +2956,11 @@ github_api() {
         printf '{"runner": {"id": 4242}, "encoded_jit_config": "%s"}\n' "$STUB_JIT" ;;
     esac
 }
+# GitHub's HTTP status for a call (STUB_STATUS, 204 by default).
+github_status() {
+    printf '%s\n' "github_status $1 $2" >> "$LOG"
+    echo "${STUB_STATUS:-204}"
+}
 # The test runs unprivileged; what root_dir checks is the mode and the link.
 stat() { if [ "$2" = %u ]; then echo 0; else command stat "$@"; fi; }
 nproc() { echo 64; }
@@ -2792,6 +3222,13 @@ class HostSideTest(unittest.TestCase):
             ("RUNNER_GROUP=", False),
             ("REPOSITORY_ID=abc", False),
             ("RUNNER_SCOPE=repo", True),  # ignored: there is no repository mode
+            # The hold ends before the runner's listener gives up on the worker (30 s).
+            ("HOLD_SECONDS=25", True),
+            ("HOLD_SECONDS=1", True),
+            ("HOLD_SECONDS=26", False),
+            ("HOLD_SECONDS=30", False),
+            ("HOLD_SECONDS=0", False),
+            ("HOLD_SECONDS=x", False),
         ):
             with self.subTest(line=line), tempfile.TemporaryDirectory() as tmp_name:
                 tmp = Path(tmp_name)
@@ -2802,6 +3239,13 @@ class HostSideTest(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, ok, result.stderr)
                 if ok:
                     self.assertEqual(result.stdout.strip(), "/orgs/cerulean-works")
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            (tmp / "runner.conf").write_text(
+                conf.replace("RUNNER_VERSION=\n", "RUNNER_VERSION=2.339.1\n")
+            )
+            result = self.run_lib(tmp, f"CONF={tmp}/runner.conf\nload_config\necho $HOLD_SECONDS")
+            self.assertEqual(result.stdout.strip(), "20", result.stderr)
 
     def test_capacity_and_instances_follow_the_configuration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
@@ -2925,7 +3369,7 @@ class HostSideTest(unittest.TestCase):
                 (tmp / "log").read_text().splitlines(),
                 [
                     "docker rm --force --volumes nest-ci-runner-2",
-                    "github_api DELETE /orgs/cerulean-works/actions/runners/4242",
+                    "github_status DELETE /orgs/cerulean-works/actions/runners/4242",
                 ],
             )
 
@@ -2950,11 +3394,112 @@ class HostSideTest(unittest.TestCase):
             self.assertIn("stopped", result.stdout, result.stderr)
             self.assertIn("Docker did not remove its container; marked unusable", result.stdout)
             self.assertTrue((run / "unusable").exists())
-            self.assertIn("github_api DELETE /orgs/cerulean-works/actions/runners/4242",
+            self.assertIn("github_status DELETE /orgs/cerulean-works/actions/runners/4242",
                           (tmp / "log").read_text())  # fmt: skip
             self.assertRegex(result.stdout, r"prepare=[1-9]")
             self.assertIn("marked unusable", result.stderr)
             self.assertNotIn("github_api POST", (tmp / "log").read_text())
+
+    def test_a_failed_registration_delete_is_logged_and_tried_again_later(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            run = tmp / "run" / "2"
+            run.mkdir(parents=True)
+            (run / "runner-id").write_text("4242\n")
+            result = self.run_lib(tmp, "stop_runner 2", STUB_STATUS="500")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(
+                "GitHub did not delete its registration 4242 (HTTP status 500); trying again later",
+                result.stdout,
+            )
+            stale = run / "stale" / "4242"
+            self.assertEqual(stale.read_text(), "1\n")
+            # Gone already, or deleted: nothing kept.
+            for code in ("204", "404"):
+                (run / "runner-id").write_text("4343\n")
+                result = self.run_lib(tmp, "stop_runner 2", STUB_STATUS=code)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((run / "stale" / "4343").exists(), code)
+
+    def test_stale_registrations_are_retried_a_limited_number_of_times(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            stale = tmp / "run" / "2" / "stale"
+            stale.mkdir(parents=True)
+            (stale / "4242").write_text("1\n")
+            old = time.time() - 3600
+            os.utime(stale / "4242", (old, old))
+            # Tried again, and failing: one more try counted.
+            result = self.run_lib(tmp, "retry_stale_registrations 2", STUB_STATUS="502")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((stale / "4242").read_text(), "2\n")
+            self.assertIn("(HTTP status 502); trying again later", result.stdout)
+            # Within STALE_RETRY_SECONDS of that try: not asked again.
+            (tmp / "log").write_text("")
+            self.run_lib(tmp, "retry_stale_registrations 2", STUB_STATUS="502")
+            self.assertEqual((tmp / "log").read_text(), "")
+            # Past STALE_ATTEMPTS: given up, and said so.
+            (stale / "4242").write_text("5\n")
+            os.utime(stale / "4242", (old, old))
+            result = self.run_lib(tmp, "retry_stale_registrations 2", STUB_STATUS="502")
+            self.assertIn("after 5 tries; giving up", result.stdout)
+            self.assertFalse((stale / "4242").exists())
+            # Deleted on a later try.
+            (stale / "4242").write_text("2\n")
+            os.utime(stale / "4242", (old, old))
+            result = self.run_lib(tmp, "retry_stale_registrations 2", STUB_STATUS="204")
+            self.assertIn("GitHub no longer has its registration 4242", result.stdout)
+            self.assertFalse((stale / "4242").exists())
+
+    def test_only_the_runners_own_registrations_are_ever_deleted(self) -> None:
+        # Only the IDs this host recorded, for this runner; anything else in the
+        # directory is dropped unasked.
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            for n, ids in ((2, ("4242", "x7", "0", "../1")), (3, ("5353",))):
+                stale = tmp / "run" / str(n) / "stale"
+                stale.mkdir(parents=True)
+                for runner_id in ids:
+                    if "/" not in runner_id:
+                        (stale / runner_id).write_text("1\n")
+                old = time.time() - 3600
+                for file in stale.iterdir():
+                    os.utime(file, (old, old))
+            (tmp / "run" / "2" / "stale" / "bad-count").write_text("1\n")
+            (tmp / "run" / "2" / "stale" / "4444").write_text("many\n")
+            result = self.run_lib(tmp, "retry_stale_registrations 2", STUB_STATUS="204")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                (tmp / "log").read_text().splitlines(),
+                ["github_status DELETE /orgs/cerulean-works/actions/runners/4242"],
+            )
+            self.assertEqual(list((tmp / "run" / "2" / "stale").iterdir()), [])
+            self.assertTrue((tmp / "run" / "3" / "stale" / "5353").exists())
+
+    def test_github_status_reports_the_http_status_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            (tmp / "bin").mkdir()
+            fake = tmp / "bin" / "curl"
+            fake.write_text(
+                '#!/bin/sh\necho "$@" >> "$LOG"\n'
+                'case "$*" in *--write-out*) printf "%s" "$CODE" ;; esac\n'
+            )
+            fake.chmod(0o755)
+            (tmp / "credential").write_text("")
+            for code, expected in (("422", "422"), ("", "000"), ("abc", "000")):
+                script = (
+                    f". {RUNNER_KIT / 'lib.sh'}\nid() {{ echo 0; }}\n"
+                    f"credential_path={tmp}/credential\ngithub_status DELETE /x\n"
+                )
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env={"PATH": f"{tmp}/bin:{os.environ['PATH']}", "LOG": str(tmp / "log"),
+                         "CODE": code},
+                    capture_output=True, text=True, check=False,
+                )  # fmt: skip
+                self.assertEqual(result.stdout.strip(), expected, result.stderr)
+            self.assertNotIn("--fail-with-body", (tmp / "log").read_text())
 
     def test_the_unit_runs_root_owned_scripts_and_the_entrypoint_drops_root(self) -> None:
         unit = (RUNNER_KIT / "nest-ci-runner@.service").read_text()
