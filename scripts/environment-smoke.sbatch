@@ -37,8 +37,13 @@ if [[ "$NETWORK" != full && "$NETWORK" != none ]]; then
 fi
 
 # The Controller's own rule for ENV_BUILD_APPTAINER (config._APPTAINER_COMMAND):
-# characters no shell interprets, and no '..' component.
-if [[ ! "$APPTAINER" =~ ^(/[A-Za-z0-9._+/-]+|[A-Za-z0-9_][A-Za-z0-9._+-]*)$ || "/$APPTAINER/" == *"/../"* ]]; then
+# characters no shell interprets, and no '..' component. The check runs in the C
+# locale: under another locale a bracket range such as A-Z can match letters that are
+# not ASCII.
+if ! (
+    LC_ALL=C
+    [[ "$APPTAINER" =~ ^(/[A-Za-z0-9._+/-]+|[A-Za-z0-9_][A-Za-z0-9._+-]*)$ && "/$APPTAINER/" != *"/../"* ]]
+); then
     printf 'Invalid container executable: %q\n' "$APPTAINER"
     exit 1
 fi

@@ -17,8 +17,13 @@ IMAGE="${2:-$BASE/images/uv-python314.sif}"
 # default, singularity, or an absolute path to either).
 CONTAINER="${3:-apptainer}"
 
-if [[ ! "$CONTAINER" =~ ^(apptainer|singularity|(/[A-Za-z0-9_.+-]{1,255}){0,63}/(apptainer|singularity))$ ||
-    "/$CONTAINER/" == *"/./"* || "/$CONTAINER/" == *"/../"* ]]; then
+# The rule worker.sbatch applies (config.container_executable), in the C locale for the
+# same reason.
+if ! (
+    LC_ALL=C
+    [[ "$CONTAINER" =~ ^(apptainer|singularity|(/[A-Za-z0-9_.+-]{1,255}){0,63}/(apptainer|singularity))$ &&
+        "/$CONTAINER/" != *"/./"* && "/$CONTAINER/" != *"/../"* && ${#CONTAINER} -le 1024 ]]
+); then
     printf 'Invalid container executable: %q\n' "$CONTAINER"
     exit 1
 fi

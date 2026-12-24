@@ -45,6 +45,7 @@ from nest.backends.slurm import (
 from nest.config import (
     ConfigError,
     JobShapePolicy,
+    _apptainer_command,
     container_executable,
     load_controller_config,
 )
@@ -99,7 +100,13 @@ HOSTILE = [
     "/opt/é/singularity",
     "/" + "a/" * 64 + "singularity",
     "/" + "a" * 1100 + "/singularity",
+    # Every component is short enough; only the 1024-character cap refuses it.
+    "/" + ("a" * 250 + "/") * 5 + "singularity",
 ]
+
+NON_ASCII = ["/xé/apptainer", "/aİ/apptainer", "/a\u212a/singularity", "/opt/é/singularity"]
+"""Paths whose only fault is a letter outside ASCII: under a UTF-8 locale other than
+C.UTF-8, a bash bracket range such as A-Z matches them."""
 
 
 def _legacy(**extra):
@@ -481,6 +488,47 @@ def test_the_worker_refuses_a_hostile_program_before_anything_runs(hpc, value):
 
 
 @pytest.mark.parametrize("container", ["singularity", "/nonexistent/sc/bin/singularity"])
+def _wide_locale():
+    """A UTF-8 locale other than C.UTF-8 in which bash's `[A-Za-z]` matches a letter
+    outside ASCII, as on a login node whose LANG sbatch passes on to the job."""
+    names = subprocess.run(["locale", "-a"], capture_output=True, text=True, check=True)
+    for name in names.stdout.split():
+        if name.lower().replace("-", "").endswith(".utf8") and not name.startswith("C"):
+            probe = subprocess.run(
+                ["bash", "-c", '[[ "xé" =~ ^[A-Za-z]+$ ]]'],
+                env={**os.environ, "LC_ALL": name},
+                check=False,
+            )
+            if probe.returncode == 0:
+                return name
+    pytest.fail("needs a UTF-8 locale such as en_US.UTF-8, in which bash's [A-Za-z] matches é")
+
+
+@pytest.mark.parametrize("value", NON_ASCII)
+def test_the_worker_refuses_a_non_ascii_program_under_any_locale(hpc, value):
+    assert not container_executable(value)
+    state, output, _, _ = _run_worker(hpc, container=value, extra_env={"LC_ALL": _wide_locale()})
+    assert state == "FAILED"
+    assert "Invalid container executable" in output
+    assert _launches(hpc) == []
+
+
+@pytest.mark.parametrize("value", [*NON_ASCII, "/" + ("a" * 250 + "/") * 5 + "singularity"])
+def test_the_runtime_smoke_script_applies_the_controller_rule(tmp_path, value):
+    assert not container_executable(value)
+    script = REPOSITORY / "scripts" / "apptainer-smoke.sbatch"
+    result = subprocess.run(
+        ["bash", str(script), "relative", str(tmp_path / "image.sif"), value],
+        env={**os.environ, "LC_ALL": _wide_locale()},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "Invalid container executable" in result.stdout
+
+
+@pytest.mark.parametrize("container", ["singularity", "/nonexistent/sc/bin/singularity"])
 def test_a_missing_program_names_itself_and_the_setting(hpc, container):
     if container == "singularity":
         (hpc.bin / "singularity").unlink()
@@ -603,13 +651,21 @@ def test_a_build_on_a_node_without_singularity_names_it_and_both_settings(tmp_pa
     )
 
 
-@pytest.mark.parametrize("value", ["apptainer;id", "$(id)", "/opt/../singularity", "-x"])
-def test_the_build_refuses_a_hostile_program_before_anything_runs(tmp_path, value):
+@pytest.mark.parametrize(
+    ("value", "wide"),
+    [
+        *((v, False) for v in ["apptainer;id", "$(id)", "/opt/../singularity", "-x"]),
+        *((v, True) for v in [*NON_ASCII, "é", "apptainé"]),
+    ],
+)
+def test_the_build_refuses_a_hostile_program_before_anything_runs(tmp_path, value, wide):
+    assert not _apptainer_command(value)
     workdir = tmp_path / "nest"
     workdir.mkdir()
     script = REPOSITORY / "scripts" / "environment-smoke.sbatch"
     result = subprocess.run(
         ["bash", str(script), ENV_ID, str(workdir), "copy", value],
+        env={**os.environ, "LC_ALL": _wide_locale()} if wide else None,
         capture_output=True,
         text=True,
         check=False,

@@ -122,10 +122,15 @@ fi
 
 # The container program: apptainer, singularity (SingularityCE 4 or later), or an
 # absolute path to either, of characters no shell interprets. Checked before anything
-# runs, like every other argument.
+# runs, like every other argument, by the Controller's own rule
+# (config.container_executable). The check runs in the C locale: under another locale
+# a bracket range such as A-Z can match letters that are not ASCII.
 CONTAINER="${14:-apptainer}"
-if [[ ! "$CONTAINER" =~ ^(apptainer|singularity|(/[A-Za-z0-9_.+-]{1,255}){0,63}/(apptainer|singularity))$ ||
-    "/$CONTAINER/" == *"/./"* || "/$CONTAINER/" == *"/../"* || ${#CONTAINER} -gt 1024 ]]; then
+if ! (
+    LC_ALL=C
+    [[ "$CONTAINER" =~ ^(apptainer|singularity|(/[A-Za-z0-9_.+-]{1,255}){0,63}/(apptainer|singularity))$ &&
+        "/$CONTAINER/" != *"/./"* && "/$CONTAINER/" != *"/../"* && ${#CONTAINER} -le 1024 ]]
+); then
     printf 'Invalid container executable: %q\n' "$CONTAINER"
     exit 1
 fi
