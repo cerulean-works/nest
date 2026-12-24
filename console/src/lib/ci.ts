@@ -173,7 +173,7 @@ export const MISSING: Record<CIMissing, () => string> = {
 
 /** What is off, as "A and B". */
 export const missingText = (missing: readonly CIMissing[]): string => {
-	const words = missing.map((x) => MISSING[x]());
+	const words = missing.map((x) => (Object.hasOwn(MISSING, x) ? MISSING[x]() : x));
 	return words.length ? words.reduce((first, second) => m.ci_and({ first, second })) : '';
 };
 
@@ -184,6 +184,10 @@ export const INACTIVE: Record<CIInactive, () => string> = {
 	grant_revoked: m.ci_inactive_grant_revoked,
 	not_enabled: m.ci_inactive_not_enabled
 };
+
+/** Why an approved request isn't working, in words; a reason this Console doesn't know, as the server names it. */
+export const inactiveText = (reason: string): string =>
+	Object.hasOwn(INACTIVE, reason) ? INACTIVE[reason as CIInactive]() : reason;
 
 /**
  * A request GitHub would never sign: `schedule` runs only on the default branch and `release`

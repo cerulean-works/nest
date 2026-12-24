@@ -16,7 +16,7 @@
 		eventLabel,
 		executionKind,
 		executionStatus,
-		INACTIVE,
+		inactiveText,
 		missingText,
 		statusOf,
 		type CIExchange,
@@ -201,7 +201,7 @@
 				})}
 			</Notice>
 		{:else if request.status === 'approved' && request.inactive_reason}
-			<Notice tone="warn" class="mt-4">{INACTIVE[request.inactive_reason]()}</Notice>
+			<Notice tone="warn" class="mt-4">{inactiveText(request.inactive_reason)}</Notice>
 		{/if}
 
 		{#if detail.workflow}

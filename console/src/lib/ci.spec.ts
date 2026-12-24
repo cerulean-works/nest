@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
 	eventRefWarning,
 	ghCommand,
+	inactiveText,
+	missingText,
 	needsPlatform,
 	NUMERIC_ID,
 	REF,
@@ -66,5 +68,13 @@ describe('statusOf', () => {
 		expect(statusOf({ status: 'approved', effective: true }).text).toBe('Active');
 		expect(statusOf({ status: 'approved', effective: false }).tone).toBe('preempting');
 		expect(statusOf({ status: 'pending', effective: false }).text).toBe('Waiting for approval');
+	});
+});
+
+describe('reasons the server may add later', () => {
+	it('names an unknown one as the server does, instead of failing the page', () => {
+		expect(inactiveText('grant_revoked')).not.toBe('grant_revoked');
+		expect(inactiveText('quota_revoked')).toBe('quota_revoked');
+		expect(missingText(['future_setting' as never])).toBe('future_setting');
 	});
 });
