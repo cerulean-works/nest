@@ -2,7 +2,8 @@
 # Installs or updates the Nest CI runners of this host, as root, from a checkout of
 # the Nest repository, after provision-host.sh (docs/source/ci-self-hosted-runner.md):
 #
-#   setup-runners.sh                     install or update everything in runner.conf
+#   setup-runners.sh                     install or update everything in runner.conf;
+#                                        runners without a job restart on the new code
 #   setup-runners.sh --credential [FILE] store or rotate the registration token
 #   setup-runners.sh --upgrade           rebuild the runner image (new RUNNER_VERSION,
 #                                        base image or Playwright); jobs that start
@@ -262,6 +263,22 @@ preflight() {
     check_egress
 }
 
+# active_runners: the numbers of the configured runners whose units run now.
+active_runners() {
+    local n
+    for n in $(seq "$RUNNER_COUNT"); do
+        if systemctl -q is-active "nest-ci-runner@$n.service" 2>/dev/null; then echo "$n"; fi
+    done
+}
+
+# restart_idle N...: runners that were running before this update run root's code
+# from before it until their container ends: those without a job restart now, the
+# others after their job (restart_idle_runner).
+restart_idle() {
+    local n
+    for n in "$@"; do restart_idle_runner "$n"; done
+}
+
 action=${1:-install}
 load_config
 case $action in
@@ -276,6 +293,8 @@ case $action in
     systemctl daemon-reload
     build_image
     preflight
+    # shellcheck disable=SC2046 # runner numbers
+    restart_idle $(active_runners)
     exit 0
     ;;
 --preflight)
@@ -301,5 +320,8 @@ done
 systemctl daemon-reload
 [ -f "$credential_path" ] || store_credential ""
 preflight
+running=$(active_runners)
 systemctl enable --now "${units[@]}"
+# shellcheck disable=SC2086 # runner numbers
+restart_idle $running
 info "started $RUNNER_COUNT runner(s); check them with: systemctl status 'nest-ci-runner@*'"

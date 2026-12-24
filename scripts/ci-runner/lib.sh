@@ -456,6 +456,54 @@ destroy_container() {
     settle_container "$n" kill "$status" "$output"
 }
 
+# restart_idle_runner N (root): after an update (setup-runners.sh), runner N's
+# container still runs root's code from before it. Ends that container if it has no
+# job, so the unit starts the runner again on the new code; never one with a job,
+# which takes the new code at its next start. A job can come at any moment, so root
+# first stops the runner's listener (SIGSTOP), which then cannot start a worker,
+# and looks for a worker only after that; with a worker, or anything it cannot tell,
+# the listener resumes and the runner is left running, as the output says.
+restart_idle_runner() {
+    local n=$1 name container_pid='' worker='' listener='' status=0
+    name=$(container_name "$n")
+    if [ -e "$RUN_DIR/$n/held" ] || [ -e "$RUN_DIR/$n/accepted" ]; then
+        info "runner $n: has a job; left running, on the new code from its next start"
+        return 0
+    fi
+    find_worker "$name" || status=$?
+    if [ "$status" = 0 ]; then
+        info "runner $n: has a job; left running, on the new code from its next start"
+        return 0
+    elif [ "$status" = 1 ] && [ -z "$container_pid" ]; then
+        info "runner $n: no container yet; it starts on the new code"
+        return 0
+    elif [ "$status" = 1 ]; then
+        listener=$(bounded "${COMMAND_SECONDS:-10}" \
+            pgrep --ns "$container_pid" --nslist pid -x Runner.Listener 2>/dev/null) || listener=''
+        listener=${listener//$'\n'/ }
+    fi
+    # shellcheck disable=SC2086 # one or more PIDs
+    if ! [[ $listener =~ ^[1-9][0-9]*(\ [1-9][0-9]*)*$ ]] || ! kill -STOP $listener; then
+        info "runner $n: cannot tell whether it has a job; left running on the previous code"
+        return 0
+    fi
+    status=0
+    find_worker "$name" || status=$?
+    if [ "$status" = 1 ] && destroy_container "$n"; then
+        info "runner $n: had no job; ended its container, so it starts again on the new code"
+        return 0
+    fi
+    # shellcheck disable=SC2086 # one or more PIDs
+    kill -CONT $listener 2>/dev/null || true
+    if [ "$status" = 0 ]; then
+        info "runner $n: has a job; left running, on the new code from its next start"
+    elif [ "$status" = 1 ]; then
+        info "runner $n: had no job, but its container did not end; left running on the previous code"
+    else
+        info "runner $n: cannot tell whether it has a job; left running on the previous code"
+    fi
+}
+
 # remove_container N (root): runner N's container, if any, with the Docker daemon
 # inside it and everything that daemon stored. A Docker that doesn't answer in time
 # is asked once more; settle_container then decides from the host's evidence, so
@@ -624,6 +672,10 @@ ASK_DELAYS="2 4 8"
 # A page of GitHub's lists, and how many pages of one list a lookup reads at most.
 LOOKUP_PER_PAGE=100
 LOOKUP_PAGES=5
+# The page of the newest runs (github_job_in): it only covers runs that have just
+# moved between statuses, and a page of 100 is about 1.5 MB, the slowest call of a
+# lookup (#478). It is read alone, so a full page is no reason to read on.
+NEWEST_PER_PAGE=30
 # Every status GitHub lists a run under before it completes. While any job of a run
 # is still queued, GitHub lists the whole run as queued, even with other jobs in
 # progress (#478).
@@ -666,32 +718,40 @@ def job_problem:
     else null end;
 '
 
-# github_list DIR NAME PATH KEY KIND LABEL [PAGES] (root): every entry of GitHub's
-# list at PATH (KEY: its array; KIND: run or job, whose checks each entry passes;
-# LABEL: the list's name in the log; PAGES: 1 to read the first page alone, as a
-# list that need not be whole), read page by
+# github_list DIR NAME PATH KEY KIND LABEL [PAGES [PER_PAGE]] (root): every entry of
+# GitHub's list at PATH (KEY: its array; KIND: run or job, whose checks each entry
+# passes; LABEL: the list's name in the log; PAGES: 1 to read the first page alone, as
+# a list that need not be whole; PER_PAGE: its page size, LOOKUP_PER_PAGE by
+# default), read page by
 # page, into DIR/NAME as one array, with DIR/NAME.ok beside it once complete. A page
 # with fewer entries than LOOKUP_PER_PAGE ends the list, whatever its total_count
 # says: GitHub's count can lag behind its list (#478). A full page needs the next
 # one, up to LOOKUP_PAGES of them. Otherwise DIR/NAME.why holds the status for
 # github_job (3 for a failed call, 4 for an answer not in the form expected or not
 # complete, 5 for a rate-limited one) and which list and check it was, never the
-# data.
+# data. DIR/NAME.calls gets each call's outcomes (github_call's api_log), a line a
+# page.
 github_list() {
     local dir=$1 name=$2 path=$3 key=$4 kind=$5 label=$6 pages=${7:-$LOOKUP_PAGES} page=1
-    local answer check status
+    local per=${8:-$LOOKUP_PER_PAGE} answer check status
     : >"$dir/$name.pages"
+    : >"$dir/$name.calls"
     while :; do
         status=0
-        answer=$(github_api GET "$path&per_page=$LOOKUP_PER_PAGE&page=$page") || status=$?
+        answer=$(api_log=$dir/$name.calls github_api GET "$path&per_page=$per&page=$page") \
+            || status=$?
+        echo >>"$dir/$name.calls"
         if [ "$status" = 75 ]; then
             echo "5 $label, page $page: GitHub rate-limits the credential" >"$dir/$name.why"
             return
+        elif [ "$status" = 28 ]; then
+            echo "3 $label, page $page: no answer in time" >"$dir/$name.why"
+            return
         elif [ "$status" != 0 ]; then
-            echo "3 $label, page $page: the call failed or ran out of time" >"$dir/$name.why"
+            echo "3 $label, page $page: the call failed" >"$dir/$name.why"
             return
         fi
-        check=$(jq -r --arg key "$key" --argjson per "$LOOKUP_PER_PAGE" --arg kind "$kind" \
+        check=$(jq -r --arg key "$key" --argjson per "$per" --arg kind "$kind" \
             "$LOOKUP_CHECKS"'
             if type != "object" then "not an object"
             elif (.[$key] | type) != "array" then "no list of \($key)"
@@ -784,10 +844,11 @@ rate_limit_why() {
 # deadline, as for 2; and 5 while GitHub rate-limits the host's credential, without
 # a call (rate_limited_until), lookup_until saying until when. For 3, 4 and 5,
 # lookup_why says which list and which check, never the data. Every call ends by
-# api_deadline, if set (see github_api).
+# api_deadline, if set (see github_api). lookup_calls says, for each list, how each of
+# its calls went (lookup_calls_in).
 github_job() {
     local dir status=0
-    lookup_why='' lookup_until=0
+    lookup_why='' lookup_until=0 lookup_calls=''
     if rate_limited_until >/dev/null; then
         lookup_why="GitHub rate-limits the credential"
         rate_limit_why
@@ -798,8 +859,28 @@ github_job() {
         return 3
     }
     github_job_in "$dir" "$@" || status=$?
+    lookup_calls=$(lookup_calls_in "$dir") || lookup_calls=''
     rm -rf -- "$dir"
     return "$status"
+}
+
+# lookup_calls_in DIR: one line for the log, for each list a lookup asked for in DIR,
+# its tries: the HTTP status (200, or 304 for an answer GitHub says is unchanged),
+# "timeout" or "dropped", joined by "+" when it was asked again, and "/" between its
+# pages. The run IDs and the data stay out.
+lookup_calls_in() {
+    local dir=$1 state file line='' jobs=''
+    tries() { sed -e 's/ *$//' -e 's/ /+/g' -e 's/^$/none/' "$1" | paste -sd/ -; }
+    for state in $RUN_STATUSES newest; do
+        file=$dir/$state-runs.calls
+        [ -s "$file" ] && line+="${line:+, }$state $(tries "$file")"
+    done
+    for file in "$dir"/jobs-*.calls; do
+        [ -s "$file" ] && jobs+=" $(tries "$file")"
+    done
+    [ -z "$jobs" ] || line+="${line:+, }jobs$jobs"
+    [ ! -s "$dir/branch.calls" ] || line+="${line:+, }branch $(tries "$dir/branch.calls")"
+    printf '%s\n' "${line:-no call}"
 }
 
 # github_job_in DIR RUNNER_ID RUNNER_NAME: github_job, with GitHub's lists read into
@@ -811,12 +892,12 @@ github_job_in() {
             workflow_runs run "the $state runs" </dev/null &
         pids+=("$!")
     done
-    # And the newest runs of any status, one page: GitHub's lists by status leave a
-    # run out for seconds while it moves between queued and in progress (up to 17 s
-    # seen live, #478), and this one kept it. Not a whole list; the lists by status
-    # are, for older runs.
+    # And the newest runs of any status, one page of NEWEST_PER_PAGE: GitHub's lists
+    # by status leave a run out for seconds while it moves between queued and in
+    # progress (up to 17 s seen live, #478), and this one kept it. Not a whole list;
+    # the lists by status are, for older runs.
     github_list "$dir" newest-runs "/repos/$REPOSITORY/actions/runs?exclude_pull_requests=true" \
-        workflow_runs run "the newest runs" 1 </dev/null &
+        workflow_runs run "the newest runs" 1 "$NEWEST_PER_PAGE" </dev/null &
     pids+=("$!")
     for pid in "${pids[@]}"; do
         wait "$pid" || true
@@ -909,7 +990,7 @@ github_job_in() {
     done
     [ -n "$found" ] || return 2
     # shellcheck disable=SC2086 # the branch and the commit
-    [ -z "$push" ] || github_on_branch $push || {
+    [ -z "$push" ] || api_log=$dir/branch.calls github_on_branch $push || {
         local status=$?
         if [ "$status" = 3 ] && rate_limited_until >/dev/null; then
             lookup_why="the push's branch: GitHub rate-limits the credential"
@@ -928,9 +1009,11 @@ github_on_branch() {
     [[ $branch =~ ^(dev|main|release)$ ]] && [[ $sha =~ ^[0-9a-f]{40}$ ]] || return 1
     tip=$(github_api GET "/repos/$REPOSITORY/branches/$branch" | jq -er '.commit.sha') \
         || return 3
+    [ -z "${api_log:-}" ] || echo >>"$api_log"
     [[ $tip =~ ^[0-9a-f]{40}$ ]] || return 3
     status=$(github_api GET "/repos/$REPOSITORY/compare/$tip...$sha" | jq -er '.status') \
         || return 3
+    [ -z "${api_log:-}" ] || echo >>"$api_log"
     case $status in
     identical | behind) return 0 ;;
     ahead | diverged) return 1 ;;
@@ -987,7 +1070,7 @@ run_runner() {
     (
         trap 'exit 2' INT TERM
         local started='' trusted='' accepted='' released=0 asked=-9 since=$SECONDS
-        local next_ask=0 asks=0 delays held_at
+        local next_ask=0 asks=0 delays held_at took result
         local worker='' container_pid='' message reason bound=${HOLD_SECONDS:-20}
         local ended='' code=1 unrecorded='' partial=''
         while :; do
@@ -1059,8 +1142,21 @@ run_runner() {
                     next_ask=$((SECONDS + ${delays[asks]:-${delays[-1]}}))
                     asks=$((asks + 1))
                     status=0
+                    took=$(date +%s%N)
                     api_cache=$RUN_DIR/api-cache api_deadline=$((started + bound)) \
                         github_job "$runner_id" "$runner_name" || status=$?
+                    took=$((($(date +%s%N) - took) / 100000000))
+                    # Every lookup in one line: its result, how long it took, and how
+                    # each list's calls went (lookup_calls), never the data.
+                    case $status in
+                    0) result="a trusted event" ;;
+                    1) result="a job the pool does not run" ;;
+                    2) result="no job on the runner yet" ;;
+                    4) result="GitHub's runs or jobs came back malformed or incomplete ($lookup_why)" ;;
+                    5) result=$lookup_why ;;
+                    *) result="GitHub's record could not be read, or is ambiguous ($lookup_why)" ;;
+                    esac
+                    info "runner $n: lookup $asks, $((took / 10)).$((took % 10)) s: $result; calls: ${lookup_calls:-none}"
                     # A record that came after the deadline releases nothing.
                     if [ $((SECONDS - started)) -ge "$bound" ]; then
                         reason="GitHub records no trusted event for the job within $bound s"
@@ -1094,7 +1190,7 @@ run_runner() {
                         reason="GitHub records a job the pool does not run"
                         break
                     elif [ "$status" = 4 ]; then
-                        info "runner $n: GitHub's runs or jobs came back malformed or incomplete ($lookup_why); asking again"
+                        :
                     elif [ "$status" = 5 ]; then
                         # No call until the limit ends; past the bound, refused now.
                         if [ "$lookup_until" -le 0 ] \
@@ -1103,7 +1199,6 @@ run_runner() {
                             break
                         fi
                         next_ask=$((SECONDS + lookup_until - $(date +%s)))
-                        info "runner $n: $lookup_why; asking again then"
                     elif [ "$status" != 2 ]; then
                         reason="GitHub's record of the job could not be read, or is ambiguous ($lookup_why)"
                         break
@@ -1243,8 +1338,12 @@ github_status() {
 }
 
 # The most tries of one call to GitHub when it doesn't answer, or answers 408 or 5xx
-# (github_call), all within the call's deadline.
+# (github_call), all within the call's deadline. During a hold (api_deadline set),
+# such a call is asked again until the deadline instead, each try on a new
+# connection (a new curl) and limited to HOLD_CALL_SECONDS: one stalled call must not
+# use up the hold (#478). Enough for the slowest list seen live (3.5 s).
 API_ATTEMPTS=3
+HOLD_CALL_SECONDS=4
 
 # rate_limited_until (root): the time (epoch seconds) until which GitHub rate-limits
 # this host's credential, as github_call recorded it for every runner, in the
@@ -1320,11 +1419,14 @@ keep_answer() {
 # kept for the host's runners in api_cache (if set); GitHub answers 304 if that is
 # still its answer, which doesn't count against the credential's hourly limit, and
 # the kept answer is used: only GitHub's own answers are kept, and only reused on its
-# say-so. Asks again, up to API_ATTEMPTS times in all, a second
+# say-so. Asks again, up to API_ATTEMPTS times in all (during a hold, each try
+# HOLD_CALL_SECONDS at most, as often as the deadline allows), a second
 # apart and within the deadline, when there was no answer or a 408 or 5xx; never for
 # a rate-limited answer, which it records for the host's every runner (rate_limited_
 # until) and returns 75 for, as it does at once, without calling, while one is
-# recorded. Returns 28 when there was no answer by the deadline, 0 otherwise.
+# recorded. Returns 28 when there was no answer by the deadline, 0 otherwise. With
+# api_log set, appends each try's outcome to that file (the HTTP status, "timeout"
+# or "dropped"), never the data.
 github_call() {
     local method=$1 path=$2 body=$3 out=$4 time attempt=0 code status headers
     local cached='' etag=''
@@ -1340,7 +1442,7 @@ github_call() {
         time=30
         if [ -n "${api_deadline:-}" ]; then
             time=$((api_deadline - SECONDS))
-            [ "$time" -le 30 ] || time=30
+            [ "$time" -le "$HOLD_CALL_SECONDS" ] || time=$HOLD_CALL_SECONDS
         fi
         if [ "$time" -le 0 ]; then
             rm -f -- "$headers"
@@ -1361,6 +1463,13 @@ github_call() {
         : >"$headers"
         code=$(timeout --kill-after=1 "$time" curl "${args[@]}" "https://api.github.com$path") \
             || status=$?
+        if [ -n "${api_log:-}" ]; then
+            case $status in
+            0) printf '%s ' "$code" ;;
+            28 | 124 | 137) printf 'timeout ' ;;
+            *) printf 'dropped ' ;;
+            esac >>"$api_log"
+        fi
         if [ "$status" = 0 ] && rate_limited "$headers" "$out"; then
             record_rate_limit "$headers" "$out" || true
             rm -f -- "$headers"
@@ -1378,7 +1487,7 @@ github_call() {
                 return 0
             fi
             rm -f -- "$cached"
-            [ "$attempt" -lt "$API_ATTEMPTS" ] && continue
+            [ "$attempt" -lt "$API_ATTEMPTS" ] || [ -n "${api_deadline:-}" ] && continue
         fi
         if [ "$status" = 0 ] && [[ $code =~ ^[0-9]{3}$ ]] && [[ $code != 408 && $code != 5?? ]]; then
             [ "$code" != 200 ] || [ -z "$cached" ] || keep_answer "$cached" "$headers" "$out"
@@ -1386,12 +1495,14 @@ github_call() {
             printf '%s\n' "$code"
             return 0
         fi
-        if [ "$attempt" -ge "$API_ATTEMPTS" ]; then
+        if [ "$attempt" -ge "$API_ATTEMPTS" ] && [ -z "${api_deadline:-}" ]; then
             rm -f -- "$headers"
             [ "$status" = 0 ] || return 28
             printf '%s\n' "$code"
             return 0
         fi
-        sleep 1
+        # A try that ran out of time has waited already; a quick failure waits a
+        # second, within the deadline (checked at the top).
+        case $status in 28 | 124 | 137) ;; *) sleep 1 ;; esac
     done
 }

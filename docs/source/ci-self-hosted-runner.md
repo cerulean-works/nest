@@ -164,7 +164,7 @@ refuses one on purpose.
 
    Root asks at once, then 2, 6 and 14 s into the hold (`ASK_DELAYS`), so at most
    four lookups for a held job. Each lookup lists the runs of each of those five statuses at
-   once, together with the first page of the newest runs of any status: measured
+   once, together with the first 30 of the newest runs of any status: measured
    live, GitHub's lists by status leave a run out of all five for up to 17 s while it
    moves between `queued` and `in_progress`, and the newest runs kept it every time.
    It merges them by run ID, keeping those not completed (a run can move on between
@@ -177,8 +177,9 @@ refuses one on purpose.
    GitHub documents. A page with fewer than 100 entries is the whole list, even
    if its `total_count` says otherwise: GitHub's count can lag behind its list. A
    full page needs the next one, five pages at most; past that, or if a page fails,
-   the lookup has no answer. The newest runs are one page, read only to add runs
-   the other lists may have left out, and checked the same way. Every run must be an object with a numeric ID and every field root reads, present and of
+   the lookup has no answer. The newest runs are one page of 30 (`NEWEST_PER_PAGE`),
+   read only to add runs the other lists may have left out, and checked the
+   same way; that page is normally full, and a full one is no reason to read on. Every run must be an object with a numeric ID and every field root reads, present and of
    its type, its repository and head repository each an object with a numeric ID, a
    name and a fork flag, null only where GitHub documents it (`head_branch`, and
    `head_repository` for a fork since deleted, whose run is never trusted); and
@@ -193,7 +194,25 @@ refuses one on purpose.
    checked here first, so a hook that dies after the release can't let a job root
    hasn't vetted run. Every call to GitHub ends by the deadline below, and root checks
    the deadline again right before it releases the worker: a record that comes late
-   releases nothing. Nor does root release the worker before it has recorded,
+   releases nothing. During the hold, each try of a call is limited to 4 s
+   (`HOLD_CALL_SECONDS`; the slowest list seen live took 3.5 s): a try that gets no
+   answer in time, loses its connection or gets a 408 or 5xx is tried again, alone
+   and on a new connection (a new curl), until the deadline, while the lists that
+   already answered are kept. So one stalled call no longer uses up the hold (in the
+   third live acceptance, one list never answered and the job was refused at 20 s).
+   A list that never answers ends the lookup at the deadline, and the job is
+   refused there. What bounds each wait in a hold: a try, name lookup and connection
+   included, by curl's `--max-time` (4 s at most, and never past the deadline) and
+   `timeout` a second after it; a retry's pause, a second, only after a quick
+   failure and within the deadline; a rate limit by the rule below (no call, and a
+   refusal if it outlasts the hold); the host's own commands by `COMMAND_SECONDS`.
+
+   Every lookup is one line in the journal: its result (*no job on the runner yet*
+   included), how long it took, and for each list how its calls went: `200`,
+   `304` (unchanged, from the kept answer), `timeout` or `dropped`, joined by `+`
+   when it was tried again and by `/` between pages; for example *lookup 1, 4.6 s:
+   a trusted event; calls: in_progress timeout+200, queued 304, …, jobs 304*. The
+   run IDs and the data stay out. Nor does root release the worker before it has recorded,
    whole, what it needs to confirm the container's end later: the container init
    process's PID, start time and cgroup (see below). It records them while it holds
    the worker, completing or replacing a partial record on each try, and at the
@@ -224,6 +243,14 @@ the answer it kept. Only GitHub's own answers are kept, and reused only on its 3
 At most 8 of a lookup's calls run at once, 32 for four runners holding at once
 (GitHub allows 100).
 
+A try that stalls or fails adds calls. One stalled call, tried again, adds one. In
+the worst case, GitHub fails every call at once with a 5xx for the whole hold:
+each of at most 8 calls in flight is then tried about once a second, so a held job
+can take up to about 160 calls in 20 s (about 185 at 23 s), against 64 when GitHub
+answers. If GitHub counts such failures against the limit, an hour of them for 60
+jobs would be far more than the 5000 the pool shares: the pool would then be
+rate-limited and refuse jobs (the rule below), never release one.
+
 A rate-limited answer (429, or 403 with `X-RateLimit-Remaining: 0`, a
 `Retry-After`, or a message saying so) is its own case: root never retries it, and
 records until when (from `Retry-After`, else `X-RateLimit-Reset`, else a minute; an
@@ -233,7 +260,8 @@ calls GitHub. A held job whose limit ends past the hold's bound is refused at on
 within it is asked again then. A runner doesn't register while the limit lasts: it
 waits a minute at most, stops and is started again. A registration it couldn't
 delete waits too, without counting a try. No answer, 408 and 5xx are asked again,
-three tries at most, within the deadline.
+three tries at most outside a hold, within the deadline; during a hold, as often as
+the deadline allows (above).
 
 **Why the hold stays below 30 s.** In the live acceptance, three held jobs ended
 30.5 s after root stopped their workers: the listener removed its registration and
@@ -365,7 +393,18 @@ in advance.
     listed under two of them) and every answer 1 s late: each decides within 6 s,
     and reads each list once.
   - A run in none of the lists by status but among the newest runs is found; one
-    completed, waiting for an approval or from a fork there is never trusted.
+    completed, waiting for an approval or from a fork there is never trusted. A
+    full page of the newest runs is not read on from, while a full list by status
+    still is.
+  - With the real curl against a local HTTPS stand-in for GitHub: each of the six
+    lists, a run's jobs, and a push's branch and compare calls in turn get no
+    answer the first time; the call is tried again alone, on a new connection,
+    after about 4 s, the other lists are asked once, and the job is released well
+    inside the hold. A list that never answers ends the lookup at the deadline,
+    each try on a new connection, and the run's journal names the list.
+  - After an update, a runner without a job has its listener stopped before root
+    looks for a worker, then its container ends; a job taken in between, a job
+    held or accepted, or anything root can't tell leaves the runner running.
   - Lookups captured live (`tests/fixtures/github-actions/`): a `total_count` that
     differs from a short list, a run listed as `queued` with the runner's job in
     progress, and a run that had just moved on and was in no list by status.
@@ -672,7 +711,17 @@ Docker objects:
     listens on, or to the cloud metadata address, and one to GitHub does. The targets
     are found on the host at run time; the output names each category with PASS or
     FAIL, never an address;
-- starts `nest-ci-runner@1` … `nest-ci-runner@N`.
+- starts `nest-ci-runner@1` … `nest-ci-runner@N`;
+- restarts the runners that were already running, if they have no job, so they run
+  the new code: a running runner keeps root's code from before the update until
+  its container ends. Root first stops the runner's listener (SIGSTOP), so no job
+  can start, then looks for a worker; with none, it ends the container and the unit
+  starts the runner again. A runner with a job is never interrupted: it takes the
+  new code at its next start. One root can't tell about (no listener seen, or no
+  answer from the host) is left running, and the output says so for each runner.
+  A job GitHub offered the runner in the moment its listener was stopped, before it
+  started a worker, isn't run by that runner; GitHub's handling of that case was
+  not checked live. `--upgrade` does the same.
 
 Both scripts are safe to run again. `setup-runners.sh --preflight` re-runs the
 checks alone.
@@ -721,8 +770,9 @@ itself at the start of every job until you do. Put the new `RUNNER_VERSION` and
 `RUNNER_SHA256` in `runner.conf`, or pull a new revision of this repository for a
 new base image or Playwright version, and run
 `sudo scripts/ci-runner/setup-runners.sh --upgrade`. It checks capacity, rebuilds the
-image and re-runs the preflight checks. Running jobs finish on the old image; jobs
-that start afterwards use the new one. Check a manual run with
+image and re-runs the preflight checks. Running jobs finish on the old image; runners
+without a job restart on the new one (as above), and jobs that start afterwards use
+it. Check a manual run with
 `NEST_CI_SELF_HOSTED=dispatch` if the change is large.
 
 **Upgrade sysbox.** Set `NEST_CI_SELF_HOSTED` to `false`, wait for running jobs, stop
@@ -758,10 +808,14 @@ their own. If a runner keeps failing to start, read its journal:
 - *GitHub records a job the pool does not run*: root's check refused the job, as for
   a fork. If the job should have run, compare its run with the rules under
   [The job check](#the-job-check).
-- *GitHub's runs or jobs came back malformed or incomplete (…); asking again*: an
+- *lookup N, … s: GitHub's runs or jobs came back malformed or incomplete (…)*: an
   answer from GitHub not in its documented form, or more full pages than root
   reads. The parentheses name the list and the check. Root asks again; if it never
   comes whole, the job is killed at the bound like a late record.
+- *lookup N, … s: … (the … runs, page 1: no answer in time); calls: … timeout+timeout…*:
+  that list never answered within the hold, however often root asked; the job is
+  refused at the bound. One `timeout` followed by `200` is a stalled call that the
+  retry recovered.
 - *the container ended … while root held its worker*: the runner left during the
   hold. If it is about 30 s after the hold began, see
   [why the hold stays below 30 s](#the-job-check); check that `HOLD_SECONDS` is
