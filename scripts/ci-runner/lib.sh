@@ -634,9 +634,10 @@ def job_problem:
     else null end;
 '
 
-# github_list DIR NAME PATH KEY KIND LABEL (root): every entry of GitHub's list at
-# PATH (KEY: its array; KIND: run or job, whose checks each entry passes; LABEL: the
-# list's name in the log), read page by
+# github_list DIR NAME PATH KEY KIND LABEL [PAGES] (root): every entry of GitHub's
+# list at PATH (KEY: its array; KIND: run or job, whose checks each entry passes;
+# LABEL: the list's name in the log; PAGES: 1 to read the first page alone, as a
+# list that need not be whole), read page by
 # page, into DIR/NAME as one array, with DIR/NAME.ok beside it once complete. A page
 # with fewer entries than LOOKUP_PER_PAGE ends the list, whatever its total_count
 # says: GitHub's count can lag behind its list (#478). A full page needs the next
@@ -644,7 +645,8 @@ def job_problem:
 # github_job (3 for a failed call, 4 for an answer not in the form expected or not
 # complete) and which list and check it was, never the data.
 github_list() {
-    local dir=$1 name=$2 path=$3 key=$4 kind=$5 label=$6 page=1 answer check
+    local dir=$1 name=$2 path=$3 key=$4 kind=$5 label=$6 pages=${7:-$LOOKUP_PAGES} page=1
+    local answer check
     : >"$dir/$name.pages"
     while :; do
         if ! answer=$(github_api GET "$path&per_page=$LOOKUP_PER_PAGE&page=$page"); then
@@ -674,8 +676,8 @@ github_list() {
             echo "3 $label, page $page: could not keep the page" >"$dir/$name.why"
             return
         }
-        [ "$check" = full ] || break
-        if [ "$page" -ge "$LOOKUP_PAGES" ]; then
+        [ "$check" = full ] && [ "$pages" != 1 ] || break
+        if [ "$page" -ge "$pages" ]; then
             echo "4 $label: more than $LOOKUP_PAGES full pages" >"$dir/$name.why"
             return
         fi
@@ -721,8 +723,10 @@ lookup_failed() {
 #   - for a push, of a commit on that branch: the run's record names a push to a tag
 #     the same way as one to the branch, so the run's head must be the branch's tip
 #     at GitHub, or behind it (the compare API).
-# The runs of every status are listed at once, and merged by run ID, since a run can
-# change status between the calls; then the runs' jobs are read concurrently,
+# The runs of every status are listed at once, with the newest runs of any status
+# (GitHub's lists by status can leave out a run that is moving between statuses),
+# and merged by run ID, since a run can change status between the calls; then the
+# runs' jobs are read concurrently,
 # LOOKUP_CONCURRENCY at a time. So a lookup takes a few round trips however many runs
 # are active. Nothing is kept from one lookup to the next: GitHub may list a run's
 # new job after its other jobs. Returns 0 for a trusted job, 1 for any other, 2 while
@@ -752,26 +756,33 @@ github_job_in() {
             workflow_runs run "the $state runs" </dev/null &
         pids+=("$!")
     done
+    # And the newest runs of any status, one page: GitHub's lists by status leave a
+    # run out for seconds while it moves between queued and in progress (up to 17 s
+    # seen live, #478), and this one kept it. Not a whole list; the lists by status
+    # are, for older runs.
+    github_list "$dir" newest-runs "/repos/$REPOSITORY/actions/runs?exclude_pull_requests=true" \
+        workflow_runs run "the newest runs" 1 </dev/null &
+    pids+=("$!")
     for pid in "${pids[@]}"; do
         wait "$pid" || true
     done
-    for state in $RUN_STATUSES; do
+    for state in $RUN_STATUSES newest; do
         [ -e "$dir/$state-runs.ok" ] || lookup_failed "$dir" "$state-runs" || return
     done
-    # One entry a run. The same run listed under two statuses, as it moved on, must
+    # One entry a run not completed. The same run listed twice, as it moved on, must
     # be the same run in all the decision reads; every status it was listed with must
     # be one of RUN_STATUSES.
-    # shellcheck disable=SC2046,SC2086 # one file a status
+    # shellcheck disable=SC2046,SC2086 # one file a list
     runs=$(cd "$dir" && jq -cs --arg statuses "$RUN_STATUSES" '
         def repo: if . == null then null else {id, full_name, fork} end;
         def identity: {event, head_branch, head_sha, repository: (.repository | repo),
             head_repository: (.head_repository | repo)};
         ($statuses | split(" ")) as $active
-        | add | group_by(.id)
+        | add | map(select(.status != "completed")) | group_by(.id)
         | map(. as $copies | .[0]
             | .nest_agrees = all($copies[]; identity == ($copies[0] | identity))
             | .nest_active = all($copies[]; .status | IN($active[])))' \
-        $(printf '%s-runs ' $RUN_STATUSES)) || {
+        $(printf '%s-runs ' $RUN_STATUSES newest)) || {
         lookup_why="the runs: could not merge the lists"
         return 3
     }

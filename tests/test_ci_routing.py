@@ -651,13 +651,17 @@ github_api() {
             printf '%s\n' "$STUB_JOBS"
         fi
         ;;
-    */actions/runs\?status=*)
+    */actions/runs\?status=* | */actions/runs\?exclude_pull_requests=*)
         printf '%s\n' "github_api $2" >> "${LOG:-/dev/null}"
         sleep "${STUB_DELAY:-0}"
-        local state=${2#*status=}
-        state=${state%%&*}
+        # The newest runs, of any status: "newest".
+        local state=newest
+        if [[ $2 == *status=* ]]; then
+            state=${2#*status=}
+            state=${state%%&*}
+        fi
         # With STUB_RUNS_DIR, the runs of each status and page: STATUS-PAGE there, or
-        # none; without it, STUB_RUNS for every status, on page 1.
+        # none; without it, STUB_RUNS for every status and the newest, on page 1.
         if [ -n "${STUB_RUNS_DIR:-}" ]; then
             if [ -f "$STUB_RUNS_DIR/$state-$page" ]; then
                 cat "$STUB_RUNS_DIR/$state-$page"
@@ -1461,7 +1465,8 @@ class HostGateTest(unittest.TestCase):
             # runner's job is in progress all the same (#478).
             (runs_fixture("push", "dev", same, status="queued"), "", "", "0"),
             (runs_fixture("pull_request", "feature", same, status="waiting"), "", "", "0"),
-            (runs_fixture("push", "dev", same, status="completed"), "", "", "1"),
+            # A completed run is no active run: no job on the runner, never trusted.
+            (runs_fixture("push", "dev", same, status="completed"), "", "", "2"),
             (runs_fixture("pull_request", "feature", same, status="action_required"), "", "", "1"),
             (runs_fixture("pull_request_target", "main", same), "", "", "1"),
             (runs_fixture("schedule", "dev", same), "", "", "1"),
@@ -1781,6 +1786,42 @@ class GitHubLookupTest(unittest.TestCase):
         listed = sorted(re.findall(r"runs\?status=(\w+)&", calls))
         self.assertEqual(listed, sorted(["in_progress", "queued", "waiting", "pending",
                                          "requested"]))  # fmt: skip
+        self.assertEqual(calls.count("runs?exclude_pull_requests=true&"), 1)
+
+    def test_a_run_in_no_list_by_status_is_found_among_the_newest(self) -> None:
+        # Live, GitHub's lists by status left a run out for up to 17 s as it moved
+        # between queued and in progress; the newest runs, of any status, kept it.
+        status, _, _, calls = self.lookup(
+            {"queued-1": runs_page(total=1), "newest-1": runs_page(one_run(7), total=4000)},
+            {"7": run_jobs(7, 4242)},
+        )
+        self.assertEqual(status, "0")
+        # One page of the newest, full or not: never a reason to read on.
+        self.assertEqual(
+            len(re.findall(r"exclude_pull_requests=true&per_page=100&page=1", calls)), 1
+        )
+        status, _, _, calls = self.lookup(
+            {"newest-1": runs_page(one_run(5), one_run(7))},
+            {"7": run_jobs(7, 4242)},
+            settings="LOOKUP_PER_PAGE=2",
+        )
+        self.assertEqual(status, "0")
+        self.assertNotIn("exclude_pull_requests=true&per_page=2&page=2", calls)
+        # Completed there, or not trusted otherwise: never trusted from it either.
+        for name, run in (
+            ("completed", one_run(7, "completed")),
+            ("waiting for an approval", one_run(7, "action_required")),
+            ("a fork's", one_run(7, head_repository={"id": 1, "full_name": "someone/nest",
+                                                     "fork": True})),
+        ):  # fmt: skip
+            with self.subTest(name):
+                status, _, _, _ = self.lookup(
+                    {"newest-1": runs_page(run)}, {"7": run_jobs(7, 4242)}
+                )
+                self.assertNotEqual(status, "0")
+        # Malformed there: as malformed as anywhere.
+        status, why, _, _ = self.lookup({"newest-1": runs_page(one_run(7, event=None))})
+        self.assertEqual((status, why), ("4", "the newest runs, page 1: a run without an event"))
 
     def test_the_runners_job_in_a_run_of_any_active_status(self) -> None:
         # GitHub lists a run as queued while any of its jobs waits, even with the
@@ -2067,7 +2108,8 @@ class LiveLookupFixtureTest(unittest.TestCase):
     def test_a_run_that_just_moved_on_can_be_in_no_list_yet(self) -> None:
         # Captured 3 s after the runner's run went from queued to in progress: the
         # queued runs still count it (1) but list none, and the in-progress runs
-        # don't list it yet. The lookup finds no job (2): root asks again, and never
+        # don't list it yet. On these lists alone (the capture predates reading the
+        # newest runs too) the lookup finds no job (2): root asks again, and never
         # trusts or refuses on it.
         (lookup,) = self.load("run-missing-from-every-list.json")
         queued = lookup["runs"]["queued"]

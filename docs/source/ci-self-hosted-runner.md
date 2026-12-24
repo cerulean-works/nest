@@ -163,15 +163,20 @@ refuses one on purpose.
    ambiguous (more than one job on the runner, in one run or across runs).
 
    Root asks every 2 s. Each lookup lists the runs of each of those five statuses at
-   once, merges them by run ID (a run can move on between the calls; its copies must
-   agree on everything root reads), then reads their jobs eight at a time, so it
+   once, together with the first page of the newest runs of any status: measured
+   live, GitHub's lists by status leave a run out of all five for up to 17 s while it
+   moves between `queued` and `in_progress`, and the newest runs kept it every time.
+   It merges them by run ID, keeping those not completed (a run can move on between
+   the calls; its copies must agree on everything root reads), then reads their jobs
+   eight at a time, so it
    takes a few round trips however many runs are active. Nothing is kept from one
    lookup to the next: GitHub may list a run's new job after the run's other jobs.
    Each list of runs and each run's list of jobs must be whole and in the form
    GitHub documents. A page with fewer than 100 entries is the whole list, even
    if its `total_count` says otherwise: GitHub's count can lag behind its list. A
    full page needs the next one, five pages at most; past that, or if a page fails,
-   the lookup has no answer. Every run must be an object with a numeric ID and every field root reads, present and of
+   the lookup has no answer. The newest runs are one page, read only to add runs
+   the other lists may have left out, and checked the same way. Every run must be an object with a numeric ID and every field root reads, present and of
    its type, its repository and head repository each an object with a numeric ID, a
    name and a fork flag, null only where GitHub documents it (`head_branch`, and
    `head_repository` for a fork since deleted, whose run is never trusted); and
@@ -329,6 +334,11 @@ in advance.
   - Four runners looking up at once, with ten runs active across statuses (some
     listed under two of them) and every answer 1 s late: each decides within 6 s,
     and reads each list once.
+  - A run in none of the lists by status but among the newest runs is found; one
+    completed, waiting for an approval or from a fork there is never trusted.
+  - Lookups captured live (`tests/fixtures/github-actions/`): a `total_count` that
+    differs from a short list, a run listed as `queued` with the runner's job in
+    progress, and a run that had just moved on and was in no list by status.
   - The runner's job in a run listed under any of the five statuses is trusted; a
     run listed twice is read once, and two copies that differ in event, head or
     head repository make the lookup inconclusive. A short page whose
