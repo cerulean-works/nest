@@ -402,12 +402,8 @@ in advance.
     after about 4 s, the other lists are asked once, and the job is released well
     inside the hold. A list that never answers ends the lookup at the deadline,
     each try on a new connection, and the run's journal names the list.
-  - After an update, a runner without a job is ended only once the kernel reports
-    its container frozen, however late, and root has then seen no worker, one
-    listener and no child of it, in the same container. A worker started before the
-    freeze took effect, a forked child, two listeners, a replaced container, a job
-    held or accepted, no freeze in time, or anything root can't tell thaws the
-    container and leaves the runner running.
+  - After an update, `setup-runners.sh` reports each running runner as on the code
+    from before it, on the new code, or one it can't tell about, and changes none.
   - Lookups captured live (`tests/fixtures/github-actions/`): a `total_count` that
     differs from a short list, a run listed as `queued` with the runner's job in
     progress, and a run that had just moved on and was in no list by status.
@@ -715,21 +711,25 @@ Docker objects:
     are found on the host at run time; the output names each category with PASS or
     FAIL, never an address;
 - starts `nest-ci-runner@1` … `nest-ci-runner@N`;
-- restarts the runners that were already running, if they have no job, so they run
-  the new code: a running runner keeps root's code from before the update until
-  its container ends. Root first freezes the whole container (cgroup v2
-  `cgroup.freeze`) and waits, 5 s at most, until the kernel reports it frozen
-  (`cgroup.events`): no process in it runs then, neither the listener nor a child
-  it forked for a job before it became the worker. Only then does root look. It
-  ends the container only if it is still the same container (its init process's
-  PID and start time), with no worker, exactly one listener and no child of it; the
-  unit then starts the runner again. Anything else thaws the container at once,
-  and the runner runs on: a runner with a job is never interrupted, and takes the
-  new code at its next start. One root can't tell about (not frozen in time, no
-  listener seen, no answer from the host) is left running too, and the output says
-  so for each runner. A job GitHub offered the runner while it was frozen, before
-  it started a worker, isn't run by that runner; GitHub's handling of that case was
-  not checked live. `--upgrade` does the same.
+- leaves the runners that were already running alone, and prints, for each, whether
+  it still runs the code (and image) from before this update, runs the new one, or
+  can't be told (then it says so rather than call it up to date), and how to
+  replace the old ones (below). A running runner keeps the code it started with
+  until its job ends; it then comes back on the new code by itself. `--upgrade`
+  prints the same.
+
+**Replace running runners after an update.** A runner without a job keeps the old
+code until it gets one, and runs that job on it. To have every runner on the new
+code:
+
+1. Set the repository variable `NEST_CI_SELF_HOSTED` to `false`.
+2. Wait until no run is using or waiting for the pool.
+3. Restart the units: `sudo systemctl restart 'nest-ci-runner@*'`.
+4. Check that all runners are online (the organization's runner settings, or
+   `systemctl status 'nest-ci-runner@*'`).
+5. Set `NEST_CI_SELF_HOSTED` back on.
+
+A runner that finishes a job already comes back on the new code by itself.
 
 Both scripts are safe to run again. `setup-runners.sh --preflight` re-runs the
 checks alone.
@@ -779,8 +779,8 @@ itself at the start of every job until you do. Put the new `RUNNER_VERSION` and
 new base image or Playwright version, and run
 `sudo scripts/ci-runner/setup-runners.sh --upgrade`. It checks capacity, rebuilds the
 image and re-runs the preflight checks. Running jobs finish on the old image; runners
-without a job restart on the new one (as above), and jobs that start afterwards use
-it. Check a manual run with
+that were waiting for a job keep it until their next job (the output lists them;
+replace them as above), and runners that start afterwards use the new one. Check a manual run with
 `NEST_CI_SELF_HOSTED=dispatch` if the change is large.
 
 **Upgrade sysbox.** Set `NEST_CI_SELF_HOSTED` to `false`, wait for running jobs, stop

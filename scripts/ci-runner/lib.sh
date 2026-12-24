@@ -456,86 +456,41 @@ destroy_container() {
     settle_container "$n" kill "$status" "$output"
 }
 
-# How long restart_idle_runner waits for the kernel to report a container frozen.
-FREEZE_SECONDS=5
-
-# restart_idle_runner N (root): after an update (setup-runners.sh), runner N's
-# container still runs root's code from before it. Ends that container if it has no
-# job, so the unit starts the runner again on the new code; never one with a job,
-# which takes the new code at its next start. A job can come at any moment, so root
-# freezes the whole container first (its cgroup's cgroup.freeze) and waits until the
-# kernel reports it frozen (cgroup.events), FREEZE_SECONDS at most: then no process
-# in it runs, not the listener, nor a child it forked for a job that hasn't become
-# Runner.Worker yet. Only then does root look, and it ends the container only if
-# it is still the same container (its init process's PID and start time), with no
-# worker, exactly one listener, and no child of that listener. Anything else, or
-# no confirmation, thaws the container and leaves the runner running, as the output
-# says.
-restart_idle_runner() {
-    local n=$1 name container_pid='' worker='' status=0 start cgroup listener children
-    local left="left running on the previous code" waited=0
-    name=$(container_name "$n")
-    if [ -e "$RUN_DIR/$n/held" ] || [ -e "$RUN_DIR/$n/accepted" ]; then
-        info "runner $n: has a job; left running, on the new code from its next start"
-        return 0
-    fi
-    find_worker "$name" || status=$?
-    if [ "$status" = 0 ]; then
-        info "runner $n: has a job; left running, on the new code from its next start"
-        return 0
-    elif [ "$status" = 1 ] && [ -z "$container_pid" ]; then
-        info "runner $n: no container yet; it starts on the new code"
-        return 0
-    fi
-    start=$(process_start "$container_pid" 2>/dev/null) || start=''
-    cgroup=$(init_cgroup "$container_pid" 2>/dev/null) || cgroup=''
-    cgroup=${CGROUP_ROOT:-/sys/fs/cgroup}$cgroup
-    if [ "$status" != 1 ] || [ -z "$start" ] || [ "$cgroup" = "${CGROUP_ROOT:-/sys/fs/cgroup}" ] \
-        || [ ! -f "$cgroup/cgroup.freeze" ] || [ ! -f "$cgroup/cgroup.events" ]; then
-        info "runner $n: cannot tell whether it has a job; $left"
-        return 0
-    fi
-    if ! { echo 1 >"$cgroup/cgroup.freeze"; } 2>/dev/null; then
-        info "runner $n: cannot tell whether it has a job (it could not be frozen); $left"
-        return 0
-    fi
-    until grep -qx 'frozen 1' "$cgroup/cgroup.events" 2>/dev/null; do
-        if [ "$waited" -ge $((FREEZE_SECONDS * 10)) ]; then
-            { echo 0 >"$cgroup/cgroup.freeze"; } 2>/dev/null || true
-            info "runner $n: cannot tell whether it has a job (not frozen within $FREEZE_SECONDS s); $left"
-            return 0
+# report_runner_code SINCE N... (root): after an update (setup-runners.sh), which of
+# runners N... still run the code from before it. SINCE is when the update's files
+# and image were in place (CLOCK_MONOTONIC, in microseconds, as systemd records
+# ExecMainStartTimestampMonotonic): a running runner whose unit started before then
+# runs the old code until its job ends; one between two containers (activating or
+# deactivating) starts the next on the new code. Read-only: it changes no runner. A runner
+# it can't tell about is reported so, never as up to date. Returns 1 if any runner
+# is on the old code or unknown.
+report_runner_code() {
+    local since=$1 n out state started stale=0
+    shift
+    for n in "$@"; do
+        out=$(systemctl show -p ActiveState -p ExecMainStartTimestampMonotonic \
+            "nest-ci-runner@$n.service" 2>/dev/null) || out=''
+        state=$(sed -n 's/^ActiveState=//p' <<<"$out")
+        started=$(sed -n 's/^ExecMainStartTimestampMonotonic=//p' <<<"$out")
+        if [ "$state" = inactive ] || [ "$state" = failed ]; then
+            continue
+        elif [ "$state" = activating ] || [ "$state" = deactivating ]; then
+            # Between two containers: the next one starts from the new files.
+            info "runner $n: starts again on the new code"
+        elif [ "$state" != active ] || ! [[ $since =~ ^[1-9][0-9]*$ ]] \
+            || ! [[ $started =~ ^[1-9][0-9]*$ ]]; then
+            info "runner $n: cannot tell whether it runs the new code"
+            stale=1
+        elif [ "$started" -lt "$since" ]; then
+            info "runner $n: still runs the code from before this update, until its job ends"
+            stale=1
+        else
+            info "runner $n: runs the new code"
         fi
-        sleep 0.1
-        waited=$((waited + 1))
     done
-    # Frozen: what root sees now can't change until it thaws or ends the container.
-    status=0
-    find_worker "$name" || status=$?
-    listener=$(bounded "${COMMAND_SECONDS:-10}" \
-        pgrep --ns "$container_pid" --nslist pid -x Runner.Listener 2>/dev/null) || listener=''
-    # A child of the listener: a job's worker on its way. Only a clean no-match (1,
-    # with no output at all) is none; anything else counts as one.
-    children=x
-    if [[ $listener =~ ^[1-9][0-9]*$ ]]; then
-        local found='' code=0
-        found=$(bounded "${COMMAND_SECONDS:-10}" \
-            pgrep --ns "$container_pid" --nslist pid -P "$listener" 2>&1) || code=$?
-        [ "$code" != 1 ] || [ -n "$found" ] || children=''
-    fi
-    # And still the same container: its init process, not a later one with its PID.
-    [ "$(process_start "$container_pid" 2>/dev/null)" = "$start" ] || status=2
-    if [ "$status" = 1 ] && [ -z "$children" ] && destroy_container "$n"; then
-        info "runner $n: had no job; ended its container, so it starts again on the new code"
-        return 0
-    fi
-    { echo 0 >"$cgroup/cgroup.freeze"; } 2>/dev/null || true
-    if [ "$status" = 0 ]; then
-        info "runner $n: has a job; left running, on the new code from its next start"
-    elif [ "$status" = 1 ] && [ -z "$children" ]; then
-        info "runner $n: had no job, but its container did not end; $left"
-    else
-        info "runner $n: cannot tell whether it has a job; $left"
-    fi
+    [ "$stale" = 0 ] && return 0
+    info "to replace those runners: set NEST_CI_SELF_HOSTED=false, wait until no run uses or waits for the pool, run 'systemctl restart nest-ci-runner@*', check that all runners are online, then set the variable back (docs/source/ci-self-hosted-runner.md, Replace running runners after an update)"
+    return 1
 }
 
 # remove_container N (root): runner N's container, if any, with the Docker daemon

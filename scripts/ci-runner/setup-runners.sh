@@ -3,7 +3,7 @@
 # the Nest repository, after provision-host.sh (docs/source/ci-self-hosted-runner.md):
 #
 #   setup-runners.sh                     install or update everything in runner.conf;
-#                                        runners without a job restart on the new code
+#                                        reports runners still on the old code
 #   setup-runners.sh --credential [FILE] store or rotate the registration token
 #   setup-runners.sh --upgrade           rebuild the runner image (new RUNNER_VERSION,
 #                                        base image or Playwright); jobs that start
@@ -263,20 +263,27 @@ preflight() {
     check_egress
 }
 
-# active_runners: the numbers of the configured runners whose units run now.
-active_runners() {
-    local n
-    for n in $(seq "$RUNNER_COUNT"); do
-        if systemctl -q is-active "nest-ci-runner@$n.service" 2>/dev/null; then echo "$n"; fi
-    done
+# kit_digest: one digest of everything a runner's start reads from this host's
+# install: the scripts, the unit and the image ID.
+kit_digest() {
+    { find "$INSTALL_DIR/bin" "$INSTALL_DIR/container" /etc/systemd/system/nest-ci-runner@.service \
+        "$image_path" -type f -exec sha256sum {} + 2>/dev/null || true; } | sort | sha256sum | cut -c1-64
 }
 
-# restart_idle N...: runners that were running before this update run root's code
-# from before it until their container ends: those without a job restart now, the
-# others after their job (restart_idle_runner).
-restart_idle() {
-    local n
-    for n in "$@"; do restart_idle_runner "$n"; done
+# now_monotonic: CLOCK_MONOTONIC in microseconds, as systemd records a unit's start.
+now_monotonic() {
+    python3 -c 'import time; print(int(time.monotonic() * 1000000))'
+}
+
+# report_update BEFORE SINCE: after an update, which running runners still use the
+# code from before it (report_runner_code), if anything changed. Never changes them.
+report_update() {
+    if [ "$1" = "$(kit_digest)" ]; then
+        info "the runners' code and image did not change"
+        return 0
+    fi
+    # shellcheck disable=SC2046 # runner numbers
+    report_runner_code "$2" $(seq "$RUNNER_COUNT") || true
 }
 
 action=${1:-install}
@@ -289,12 +296,13 @@ case $action in
 --upgrade)
     check_capacity
     retire_surplus
+    before=$(kit_digest)
     install_files
     systemctl daemon-reload
     build_image
+    since=$(now_monotonic) || since=''
     preflight
-    # shellcheck disable=SC2046 # runner numbers
-    restart_idle $(active_runners)
+    report_update "$before" "$since"
     exit 0
     ;;
 --preflight)
@@ -310,8 +318,10 @@ docker info --format '{{json .Runtimes}}' | jq -e 'has("sysbox-runc")' >/dev/nul
 check_capacity
 retire_surplus
 root_dir "$CONF_DIR"
+before=$(kit_digest)
 install_files
 build_image
+since=$(now_monotonic) || since=''
 units=()
 for n in $(seq "$RUNNER_COUNT"); do
     create_network "$n"
@@ -320,8 +330,6 @@ done
 systemctl daemon-reload
 [ -f "$credential_path" ] || store_credential ""
 preflight
-running=$(active_runners)
 systemctl enable --now "${units[@]}"
-# shellcheck disable=SC2086 # runner numbers
-restart_idle $running
 info "started $RUNNER_COUNT runner(s); check them with: systemctl status 'nest-ci-runner@*'"
+report_update "$before" "$since"

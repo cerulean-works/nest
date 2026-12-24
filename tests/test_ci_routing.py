@@ -3830,130 +3830,79 @@ class HostSideTest(unittest.TestCase):
                 self.assertEqual(token.stat().st_mode & 0o777, 0o600)
                 self.assertEqual((tmp / "gate").stat().st_mode & 0o777, 0o700)
 
-    RESTART_STUBS = r"""
-# find_worker answers STUB_FINDS in turn (0: a worker; 1: none; 2: can't tell), with
-# the container's init process unless there is no container (STUB_CONTAINER=none);
-# that process's start time is STUB_STARTS in turn.
-find_worker() {
-    local i
-    i=$(( $(cat "$WORK/finds" 2>/dev/null || echo 0) + 1 )); echo "$i" > "$WORK/finds"
-    printf '%s\n' "find_worker" >> "$LOG"
-    [ "${STUB_CONTAINER:-}" = none ] || container_pid=555
-    worker=4711
-    return "$(cut -d' ' -f"$i" <<<"$STUB_FINDS")"
-}
-process_start() {
-    local i
-    i=$(( $(cat "$WORK/starts" 2>/dev/null || echo 0) + 1 )); echo "$i" > "$WORK/starts"
-    cut -d' ' -f"$i" <<<"${STUB_STARTS:-100 100 100}"
-}
-init_cgroup() { echo /system.slice/docker-x.scope; }
-# The listener (STUB_LISTENER, one PID a line) and its children (STUB_CHILDREN).
-pgrep() {
-    case " $* " in
-    *" -P "*) [ -n "${STUB_CHILDREN:-}" ] || return 1; echo "$STUB_CHILDREN" ;;
-    *) [ -n "${STUB_LISTENER:-}" ] || return 1; printf '%b\n' "$STUB_LISTENER" ;;
-    esac
-}
-destroy_container() { printf '%s\n' "destroy_container $1" >> "$LOG"; return "${STUB_DESTROY:-0}"; }
-# The kernel: once cgroup.freeze is 1, it reports the cgroup frozen after
-# STUB_FREEZE_DELAY seconds (never, with "never"); thawed at once.
-cg=$CGROUP_ROOT/system.slice/docker-x.scope
-if [ "${STUB_CGROUP:-}" != none ]; then
-    mkdir -p "$cg"; echo 0 > "$cg/cgroup.freeze"; echo 'frozen 0' > "$cg/cgroup.events"
-    (
-        while :; do
-            if [ "$(cat "$cg/cgroup.freeze")" = 1 ] && ! grep -qx 'frozen 1' "$cg/cgroup.events"; then
-                [ "$STUB_FREEZE_DELAY" != never ] || { sleep 0.05; continue; }
-                sleep "$STUB_FREEZE_DELAY"
-                echo 'frozen 1' > "$cg/cgroup.events"; echo frozen >> "$LOG"
-            elif [ "$(cat "$cg/cgroup.freeze")" = 0 ]; then
-                echo 'frozen 0' > "$cg/cgroup.events"
-            fi
-            sleep 0.02
-        done
-    ) &
-    kernel=$!
-fi
-"""
-
-    def restart(self, finds: str, **env: str) -> tuple[str, str, str]:
-        """restart_idle_runner 2: its output, what it did in order, and the
-        container's cgroup.freeze at the end."""
+    def report(self, since: str, units: dict[int, str]) -> tuple[int, str, str]:
+        """report_runner_code SINCE 1..4, with systemd answering `units` (N: the
+        lines `systemctl show` prints for nest-ci-runner@N, or "fail")."""
         with tempfile.TemporaryDirectory() as tmp_name:
             tmp = Path(tmp_name)
-            (tmp / "run" / "2").mkdir(parents=True)
-            for name in env.pop("files", "").split():
-                (tmp / "run" / "2" / name).touch()
-            result = self.run_lib(
-                tmp,
-                f"CGROUP_ROOT={tmp}/cg FREEZE_SECONDS=1\n" + self.RESTART_STUBS
-                + "restart_idle_runner 2\nkill $kernel 2>/dev/null || true\n",
-                **{"WORK": str(tmp), "STUB_FINDS": finds, "STUB_LISTENER": "901",
-                   "STUB_FREEZE_DELAY": "0.3", **env},
-            )  # fmt: skip
-            freeze = tmp / "cg" / "system.slice" / "docker-x.scope" / "cgroup.freeze"
-            return (
-                result.stdout + result.stderr,
-                (tmp / "log").read_text(),
-                freeze.read_text().strip() if freeze.exists() else "",
+            for n, answer in units.items():
+                (tmp / f"unit-{n}").write_text(answer)
+            stub = (
+                "systemctl() {\n"
+                '    printf \'%s\\n\' "systemctl $*" >> "$LOG"\n'
+                "    local unit=${*: -1} n; n=${unit#nest-ci-runner@}; n=${n%.service}\n"
+                f'    [ "$(cat {tmp}/unit-$n 2>/dev/null)" != fail ] || return 1\n'
+                f"    cat {tmp}/unit-$n 2>/dev/null\n"
+                "}\n"
             )
+            result = self.run_lib(
+                tmp, stub + f's=0; report_runner_code {since} 1 2 3 4 || s=$?; echo "rc=$s"\n'
+            )
+            out = result.stdout + result.stderr
+            found = re.search(r"rc=(\d+)", out)
+            assert found is not None, out
+            return int(found.group(1)), out, (tmp / "log").read_text()
 
-    def test_after_an_update_only_runners_without_a_job_restart(self) -> None:
-        # setup-runners.sh: a runner without a job ends its container, so its unit
-        # starts it again on the new code. Root looks only once the kernel reports
-        # the whole container frozen, so no job can start between the look and the
-        # end, however late the freeze takes effect (review of #490).
-        out, log, _ = self.restart("1 1")
-        self.assertIn("had no job; ended its container", out)
-        self.assertEqual(log.split("\n"), ["find_worker", "frozen", "find_worker",
-                                           "destroy_container 2", ""])  # fmt: skip
-        # The freeze takes effect late, and the listener starts a worker meanwhile:
-        # seen once frozen, the container thaws and the job runs.
-        out, log, freeze = self.restart("1 0", STUB_FREEZE_DELAY="0.8")
-        self.assertIn("has a job; left running", out)
-        self.assertEqual(log.split("\n"), ["find_worker", "frozen", "find_worker", ""])
-        self.assertEqual(freeze, "0")
-        for name, finds, env, said in (
-            ("a job", "0", {}, "has a job; left running"),
-            ("a job held by root", "1 1", {"files": "held"}, "has a job; left running"),
-            ("an accepted job", "1 1", {"files": "accepted"}, "has a job; left running"),
-            ("no container yet", "1", {"STUB_CONTAINER": "none"}, "no container yet"),
-            ("no way to tell", "2", {}, "cannot tell whether it has a job; left running"),
-            ("no freezer", "1 1", {"STUB_CGROUP": "none"}, "cannot tell whether it has a job"),
-            ("never frozen", "1 1", {"STUB_FREEZE_DELAY": "never"},
-             "(not frozen within 1 s); left running"),
-            ("a worker on its way, forked but not yet Runner.Worker", "1 1",
-             {"STUB_CHILDREN": "902"}, "cannot tell whether it has a job; left running"),
-            ("no listener seen", "1 1", {"STUB_LISTENER": ""},
-             "cannot tell whether it has a job; left running"),
-            ("two listeners", "1 1", {"STUB_LISTENER": "901\\n903"},
-             "cannot tell whether it has a job; left running"),
-            ("another container by then", "1 1", {"STUB_STARTS": "100 200"},
-             "cannot tell whether it has a job; left running"),
-            ("no way to tell once frozen", "1 2", {},
-             "cannot tell whether it has a job; left running"),
-            ("a container that does not end", "1 1", {"STUB_DESTROY": "1"},
-             "did not end; left running"),
-        ):  # fmt: skip
+    def test_after_an_update_running_runners_on_old_code_are_reported(self) -> None:
+        # setup-runners.sh changes no running runner (ruling 8020784874 on #490): it
+        # says which still run the code from before the update, and how to replace
+        # them; one it can't tell about is never called up to date.
+        def unit(state: str, started: str = "") -> str:
+            return f"ActiveState={state}\nExecMainStartTimestampMonotonic={started}\n"
+
+        rc, out, log = self.report("5000", {
+            1: unit("active", "1000"),      # started before the update: old
+            2: unit("active", "9000"),      # started after it: new
+            3: unit("activating", "1000"),  # between two containers: new
+            4: unit("inactive", "0"),       # not running: nothing to say
+        })  # fmt: skip
+        self.assertEqual(rc, 1, out)
+        self.assertIn("runner 1: still runs the code from before this update", out)
+        self.assertIn("runner 2: runs the new code", out)
+        self.assertIn("runner 3: starts again on the new code", out)
+        self.assertNotIn("runner 4", out)
+        self.assertIn("NEST_CI_SELF_HOSTED=false", out)
+        self.assertIn("systemctl restart nest-ci-runner@*", out)
+        # Read-only: systemd is only asked.
+        self.assertTrue(all(line.startswith("systemctl show ") for line in log.splitlines()), log)
+        # All on the new code: no procedure to follow.
+        rc, out, _ = self.report("5000", {n: unit("active", "9000") for n in (1, 2, 3, 4)})
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("to replace", out)
+        # Unknown, never up to date.
+        for name, since, answer in (
+            ("systemd fails", "5000", "fail"),
+            ("no start time", "5000", unit("active", "0")),
+            ("a start time that isn't one", "5000", unit("active", "soon")),
+            ("an unknown state", "5000", unit("reloading", "9000")),
+            ("no update time", "", unit("active", "9000")),
+        ):
             with self.subTest(name):
-                out, log, freeze = self.restart(finds, **env)
-                self.assertIn(said, out)
-                # Nothing ended, and a frozen container always thaws.
-                if "STUB_DESTROY" not in env:
-                    self.assertNotIn("destroy_container", log)
-                self.assertIn(freeze, ("0", ""), log)
-
-        # setup-runners.sh, on install and upgrade alike: runners that were running
-        # before restart if they have no job, once the new code is in place.
+                rc, out, _ = self.report(since or "''", {1: answer, 2: unit("inactive")})
+                self.assertEqual(rc, 1, out)
+                self.assertIn("runner 1: cannot tell whether it runs the new code", out)
+                self.assertNotIn("runner 1: runs the new code", out)
+                self.assertIn("to replace those runners", out)
+        # setup-runners.sh reports after install and --upgrade, from the time the new
+        # files and image were in place, and never stops, restarts or kills a runner.
         setup = (RUNNER_KIT / "setup-runners.sh").read_text()
-        for action, after_this in (("--upgrade)", "preflight\n"),
-                                   ("install) ;;", 'systemctl enable --now "${units[@]}"')):  # fmt: skip
+        for action, last in (("--upgrade)", "preflight\n"),
+                             ("install) ;;", 'systemctl enable --now "${units[@]}"')):  # fmt: skip
             after = setup[setup.index(action) :]
-            self.assertLess(after.index("install_files"), after.index("restart_idle "))
-            self.assertLess(after.index(after_this), after.index("restart_idle "))
-        install = setup[setup.index("install) ;;") :]
-        self.assertLess(install.index("running=$(active_runners)"), install.index("enable --now"))
+            self.assertLess(after.index("before=$(kit_digest)"), after.index("install_files"))
+            self.assertLess(after.index("build_image"), after.index("since=$(now_monotonic)"))
+            self.assertLess(after.index(last), after.index('report_update "$before" "$since"'))
+        self.assertNotRegex(setup, r"systemctl (restart|stop|kill)|cgroup\.freeze|kill -STOP")
 
     def test_the_settings_are_checked(self) -> None:
         conf = (RUNNER_KIT / "runner.conf.example").read_text()
