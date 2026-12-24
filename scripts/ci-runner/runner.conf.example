@@ -47,7 +47,8 @@ REGISTRY_MIRROR=https://mirror.gcr.io
 # job's event as trusted: HOLD_SECONDS at most (1-25), past which root destroys the
 # container. It stays below 30 s: the runner's listener gives up on a worker that
 # hasn't read its job by then, leaving the job in progress with no runner. A lookup
-# takes a few seconds, even with many runs active and every runner asking at once.
+# takes a few seconds, even with many runs active and every runner asking at once;
+# root asks at 0, 2, 6 and 14 s into the hold.
 HOLD_SECONDS=20
 # Once released, root waits for the job gate's ACCEPT before resuming the worker,
 # ACCEPT_SECONDS at most from the release. Past it, root destroys the container.

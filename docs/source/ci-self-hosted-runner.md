@@ -162,7 +162,8 @@ refuses one on purpose.
    Any other job kills the container at once, and so does a lookup that fails or is
    ambiguous (more than one job on the runner, in one run or across runs).
 
-   Root asks every 2 s. Each lookup lists the runs of each of those five statuses at
+   Root asks at once, then 2, 6 and 14 s into the hold (`ASK_DELAYS`), so at most
+   four lookups for a held job. Each lookup lists the runs of each of those five statuses at
    once, together with the first page of the newest runs of any status: measured
    live, GitHub's lists by status leave a run out of all five for up to 17 s while it
    moves between `queued` and `in_progress`, and the newest runs kept it every time.
@@ -206,6 +207,32 @@ refuses one on purpose.
    `ACCEPT_SECONDS` (60 s by default) of the release. Otherwise root kills the
    container. The hold stays below 30 s because of the runner's listener (see
    below).
+
+**GitHub's API budget.** GitHub allows 5000 calls an hour per user, across all of
+that user's tokens, and the pool's token shares its user with other automation. With
+8 active runs, a lookup makes 14 calls: the five lists by status and the newest
+runs (6), then each run's jobs (8); a push to `dev`, `main` or `release` adds 2 (the
+branch and the compare). A held job takes one lookup when GitHub already records it,
+and four at most: 56 calls (64 for such a push). Registering and removing the
+runner add 3. For 60 pool jobs an hour that is about 1000 calls an hour when each job
+is found at once, and about 3500 at worst. Each GET asks with the ETag of GitHub's
+last answer to it, kept on the host for an hour under `/run/nest-ci-runner/api-cache/`
+and shared by the runners: GitHub answers 304 when nothing changed, which doesn't
+count against the limit (checked live: `X-RateLimit-Used` unchanged), and root uses
+the answer it kept. Only GitHub's own answers are kept, and reused only on its 304.
+At most 8 of a lookup's calls run at once, 32 for four runners holding at once
+(GitHub allows 100).
+
+A rate-limited answer (429, or 403 with `X-RateLimit-Remaining: 0`, a
+`Retry-After`, or a message saying so) is its own case: root never retries it, and
+records until when (from `Retry-After`, else `X-RateLimit-Reset`, else a minute; an
+hour at most) in `/run/nest-ci-runner/rate-limited-until`. Until then no runner
+calls GitHub. A held job whose limit ends past the hold's bound is refused at once
+(*GitHub rate-limits the credential, until …, past the hold's 20 s*); one that ends
+within it is asked again then. A runner doesn't register while the limit lasts: it
+waits a minute at most, stops and is started again. A registration it couldn't
+delete waits too, without counting a try. No answer, 408 and 5xx are asked again,
+three tries at most, within the deadline.
 
 **Why the hold stays below 30 s.** In the live acceptance, three held jobs ended
 30.5 s after root stopped their workers: the listener removed its registration and
@@ -347,6 +374,13 @@ in advance.
     names its list and check, and never the data.
   - A hold past `HOLD_SECONDS` is refused even with a longer `ACCEPT_SECONDS`, and
     a container that ends during the hold is logged as such.
+  - A rate-limited answer (429; 403 with the primary limit spent, a `Retry-After`
+    or a secondary-limit message) is never retried and is recorded with its end;
+    until then no call is made, a held job is refused at once if the limit
+    outlasts the hold or waits for it otherwise, and a runner doesn't register. A
+    403 for a missing permission, 404, 408 and 5xx are not rate limits. A GET asks
+    with the kept ETag, and a 304 reuses GitHub's kept answer. A hold's lookups
+    come at 0, 2, 6 and 14 s.
   - A registration GitHub doesn't delete is logged with its HTTP status and
     retried later, a limited number of times; only that runner's own recorded
     registrations are ever deleted.
@@ -736,6 +770,10 @@ their own. If a runner keeps failing to start, read its journal:
   couldn't read or write the container's init PID, start time or cgroup under
   `/run/nest-ci-runner/N/` (check `/proc` and `/sys/fs/cgroup` on the host). The
   job is refused.
+- *GitHub rate-limits the credential, until …*: the user's hourly calls are used
+  up, or GitHub's secondary limits apply. Jobs held then are refused if the limit
+  outlasts the hold; runners register again after it. Check what else uses the
+  token's user.
 - *GitHub's record of the job could not be read, or is ambiguous (…)*: the API
   call failed (check the token and the host's egress to GitHub), or GitHub listed
   more than one job on the runner; the parentheses say which. Root never releases a job it can't read.

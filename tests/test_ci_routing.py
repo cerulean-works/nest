@@ -632,6 +632,13 @@ kill() {
 github_status() { echo 204; }
 github_api() {
     [ "${STUB_API:-}" != fail ] || return 22
+    # GitHub rate-limits the credential for STUB_RATE_LIMIT seconds from the first
+    # call, as github_call records it.
+    if [ -n "${STUB_RATE_LIMIT:-}" ] && [ ! -e "$RUN_DIR/rate-limited-until" ]; then
+        echo $(($(date +%s) + STUB_RATE_LIMIT)) >"$RUN_DIR/rate-limited-until"
+        echo "github_api rate-limited" >> "${LOG:-/dev/null}"
+        return 75
+    fi
     local page=1
     [[ $2 != *"&page="* ]] || page=${2##*&page=}
     case $2 in
@@ -752,6 +759,8 @@ class HostGateTest(unittest.TestCase):
         jobs_delay: str = "",
         record: str = "",
         recorded: dict[str, str] | None = None,
+        # GitHub rate-limits the credential for this many seconds from the first call.
+        rate_limit: int | None = None,
     ) -> tuple[int, str, str, bool]:
         """Returns run_runner's status, the stubs' log, its output (stdout, then
         stderr), and whether the registration file is gone."""
@@ -818,6 +827,8 @@ class HostGateTest(unittest.TestCase):
                     "STUB_JOBS_DIR": str(tmp / "jobs"),
                     "STUB_JOBS_DELAY": jobs_delay,
                     "STUB_RECORD": record,
+                    "STUB_RATE_LIMIT": "" if rate_limit is None else str(rate_limit),
+                    "RUN_DIR": str(tmp / "run"),
                     # Never the host's: a fake hierarchy, which exists only if a test
                     # makes one.
                     "CGROUP_ROOT": str(tmp / "cgroup"),
@@ -1145,6 +1156,36 @@ class HostGateTest(unittest.TestCase):
         self.assertEqual(log.count("kill -CONT"), 0, out)
         self.assertIn("GitHub records no trusted event for the job within 2 s", out)
 
+    def test_a_rate_limited_lookup_past_the_bound_refuses_at_once(self) -> None:
+        start = time.monotonic()
+        status, log, out, _ = self.run_job(
+            JOB_STARTS + HOLDS, accept_seconds=20, hold_seconds=20, rate_limit=600
+        )
+        self.assertNotEqual(status, 0, out)
+        self.assertLess(time.monotonic() - start, 10, out)
+        self.assertRegex(out, r"GitHub rate-limits the credential, until \d\d:\d\d:\d\dZ, past the "
+                              r"hold's 20 s; killing the container")  # fmt: skip
+        self.assertEqual(log.count("kill -CONT"), 0, out)
+        # One lookup, the rate-limited one: none after it.
+        self.assertIn("github_api rate-limited", log)
+        self.assertLessEqual(log.count("runs?status=in_progress&"), 1, log)
+
+    def test_a_rate_limit_that_ends_within_the_bound_is_waited_out(self) -> None:
+        status, _, out, _ = self.run_job(
+            JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS, accept_seconds=12, rate_limit=3
+        )
+        self.assertEqual(status, 0, out)
+        self.assertRegex(out, r"GitHub rate-limits the credential, until \d\d:\d\d:\d\dZ; "
+                              r"asking again then")  # fmt: skip
+        self.assertEqual(self.last_marker, "step\n", out)
+
+    def test_the_lookups_of_a_hold_back_off(self) -> None:
+        # GitHub never lists the job on the runner: lookups at 0, 2, 6 and 14 s of a
+        # 16 s hold (ASK_DELAYS "2 4 8"), not every 2 s.
+        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, jobs=OTHER_RUNNER, accept_seconds=16)
+        self.assertNotEqual(status, 0, out)
+        self.assertEqual(log.count("runs?status=in_progress&"), 4, log)
+
     def test_the_hold_has_its_own_bound_below_the_listeners_30_s(self) -> None:
         # GitHub answers 3 s into a 2 s hold: refused at the hold's bound, whatever
         # ACCEPT_SECONDS (the gate's) allows.
@@ -1438,7 +1479,8 @@ class HostGateTest(unittest.TestCase):
             self.assertIn("past=28", result.stdout)
             calls = (tmp / "log").read_text().splitlines()
             self.assertEqual(len(calls), 1, calls)
-            self.assertRegex(calls[0], r"--max-time [12] .*--retry-max-time [12] ")
+            self.assertRegex(calls[0], r"--max-time [12] ")
+            self.assertNotIn("--retry", calls[0])
 
     def test_github_names_only_the_trusted_events(self) -> None:
         script = (
@@ -2115,6 +2157,149 @@ class LiveLookupFixtureTest(unittest.TestCase):
         queued = lookup["runs"]["queued"]
         self.assertEqual((queued["total_count"], queued["workflow_runs"]), (1, []))
         self.assertEqual(replay_lookup(lookup)[0], "2")
+
+
+# A curl that answers each call with the next line of $WORK/spec: STATUS|HEADER;...|BODY
+# (STATUS "hang": no answer), writing the headers and body where github_call asks.
+FAKE_CURL = r"""#!/usr/bin/env bash
+n=$(( $(cat "$WORK/n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$WORK/n"
+echo "$*" >> "$WORK/calls"
+while [ $# -gt 0 ]; do
+    case $1 in --dump-header) h=$2; shift ;; --output) o=$2; shift ;; esac
+    shift
+done
+spec=$(sed -n "${n}p" "$WORK/spec")
+code=${spec%%|*}; rest=${spec#*|}; headers=${rest%%|*}; body=${rest#*|}
+[ "$code" != hang ] || exec sleep 600
+{ echo "HTTP/2 $code"; tr ';' '\n' <<<"$headers"; } > "$h"
+[ "$code" = 304 ] || printf '%s' "$body" > "$o"
+printf '%s' "$code"
+"""
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class GitHubCallTest(unittest.TestCase):
+    last_calls = ""
+
+    """github_call (#478): a rate-limited answer is its own case, never retried and
+    recorded for every runner of the host, which then makes no call until it ends;
+    no answer, 408 or 5xx is asked again within the deadline."""
+
+    def call(
+        self, spec: list[str], script: str = "", deadline: int = 20, cache: bool = False
+    ) -> tuple[str, int, str]:
+        """Returns the script's output, the calls curl got and the recorded limit."""
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            (tmp / "bin").mkdir()
+            (tmp / "bin" / "curl").write_text(FAKE_CURL)
+            (tmp / "bin" / "curl").chmod(0o755)
+            (tmp / "spec").write_text("\n".join(spec) + "\n")
+            (tmp / "credential").write_text("")
+            (tmp / "run").mkdir()
+            prelude = (
+                f". {RUNNER_KIT / 'lib.sh'}\nid() {{ echo 0; }}\n"
+                f"credential_path={tmp}/credential RUN_DIR={tmp}/run\n"
+                f"api_deadline=$((SECONDS + {deadline}))\n"
+                + (f"mkdir {tmp}/cache; api_cache={tmp}/cache\n" if cache else "")
+            )
+            result = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    prelude + (script or 's=0; github_api GET /x || s=$?; echo "rc=$s"'),
+                ],
+                env={"PATH": f"{tmp}/bin:{os.environ['PATH']}", "WORK": str(tmp)},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            calls = (tmp / "calls").read_text().count("\n") if (tmp / "calls").exists() else 0
+            self.last_calls = (tmp / "calls").read_text() if (tmp / "calls").exists() else ""
+            until = tmp / "run" / "rate-limited-until"
+            return (result.stdout + result.stderr, calls,
+                    until.read_text().strip() if until.exists() else "")  # fmt: skip
+
+    def test_a_rate_limited_answer_is_recorded_and_never_retried(self) -> None:
+        now = int(time.time())
+        for name, spec, low, high in (
+            ("429 with Retry-After", "429|retry-after: 30|{}", 25, 35),
+            ("403, primary limit", f"403|x-ratelimit-remaining: 0;x-ratelimit-reset: {now + 900}|{{}}",
+             899, 901),
+            ("403, secondary limit with Retry-After", "403|Retry-After: 120|{}", 115, 125),
+            ("403, secondary limit, message only",
+             '403|x-ratelimit-remaining: 4000|{"message": "You have exceeded a secondary rate limit"}',
+             55, 65),
+            ("a limit past an hour", f"403|x-ratelimit-remaining: 0;x-ratelimit-reset: {now + 9000}|{{}}",
+             3595, 3605),
+        ):  # fmt: skip
+            with self.subTest(name):
+                out, calls, until = self.call([spec, "200||{}"])
+                self.assertIn("rc=75", out)
+                self.assertEqual(calls, 1)
+                self.assertTrue(low <= int(until) - now <= high, until)
+
+    def test_while_limited_no_call_is_made(self) -> None:
+        out, calls, _ = self.call(
+            ["429|retry-after: 60|{}", "200||{}"],
+            's=0; github_api GET /x || s=$?; echo "first=$s"\n'
+            's=0; github_api GET /y || s=$?; echo "second=$s"\n'
+            'echo "status=$(github_status DELETE /z)"\n',
+        )
+        self.assertIn("first=75", out)
+        self.assertIn("second=75", out)
+        self.assertIn("status=rate-limited", out)
+        self.assertEqual(calls, 1)
+
+    def test_other_failures_are_not_rate_limits(self) -> None:
+        for name, spec, rc, calls_made in (
+            ("a missing permission", ['403||{"message": "Resource not accessible"}'], "22", 1),
+            ("not found", ["404||{}"], "22", 1),
+            ("a 502, then the answer", ["502||", "200||{}"], "0", 2),
+            ("408 every time", ["408||", "408||", "408||", "200||{}"], "22", 3),
+        ):
+            with self.subTest(name):
+                out, calls, until = self.call(spec)
+                self.assertIn(f"rc={rc}", out)
+                self.assertEqual(calls, calls_made)
+                self.assertEqual(until, "")
+
+    def test_an_unchanged_answer_is_reused_on_githubs_304(self) -> None:
+        out, calls, _ = self.call(
+            ['200|ETag: "abc"|{"n": 1}', "304||", '200|ETag: "def"|{"n": 2}', "304||"],
+            "for p in /x /x /x /x; do github_api GET $p; echo; done\n",
+            cache=True,
+        )
+        self.assertEqual(out.split(), ['{"n":', "1}", '{"n":', "1}", '{"n":', "2}", '{"n":', "2}"])
+        self.assertEqual(calls, 4)
+        asked = self.last_calls.splitlines()
+        self.assertNotIn("If-None-Match", asked[0])
+        self.assertIn('If-None-Match: "abc"', asked[1])
+        self.assertIn('If-None-Match: "abc"', asked[2])
+        self.assertIn('If-None-Match: "def"', asked[3])
+
+    def test_no_etag_is_sent_without_a_kept_answer_or_for_other_methods(self) -> None:
+        _, calls, _ = self.call(
+            ['200|ETag: "abc"|{}', '200|ETag: "abc"|{}', '200|ETag: "abc"|{}'],
+            "github_api GET /x; github_api GET /y; github_api POST /x '{}'\n",
+            cache=True,
+        )
+        self.assertEqual(calls, 3)
+        self.assertNotIn("If-None-Match", self.last_calls.splitlines()[1])
+        self.assertNotIn("If-None-Match", self.last_calls.splitlines()[2])
+        # Without a cache directory, nothing is kept or asked with.
+        self.call(
+            ['200|ETag: "abc"|{}', '200|ETag: "abc"|{}'], "github_api GET /x; github_api GET /x\n"
+        )
+        self.assertNotIn("If-None-Match", self.last_calls)
+
+    def test_no_answer_is_asked_again_only_within_the_deadline(self) -> None:
+        start = time.monotonic()
+        out, calls, _ = self.call(["hang||", "hang||", "hang||"], deadline=3)
+        self.assertIn("rc=28", out)
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(calls, 1)
 
 
 class CoveragePathsTest(unittest.TestCase):
@@ -3631,6 +3816,34 @@ class HostSideTest(unittest.TestCase):
                 )  # fmt: skip
                 self.assertEqual(result.stdout.strip(), expected, result.stderr)
             self.assertNotIn("--fail-with-body", (tmp / "log").read_text())
+
+    def test_a_rate_limited_host_waits_for_the_reset_before_registering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            run = tmp / "run" / "2"
+            run.mkdir(parents=True, mode=0o700)
+            (tmp / "run").chmod(0o700)
+            (tmp / "run" / "rate-limited-until").write_text(f"{int(time.time()) + 600}\n")
+            # A stale registration waiting for a retry is not tried either.
+            (run / "stale").mkdir()
+            (run / "stale" / "4242").write_text("1\n")
+            old = time.time() - 3600
+            os.utime(run / "stale" / "4242", (old, old))
+            start = time.monotonic()
+            result = self.run_lib(tmp, "RATE_LIMIT_WAIT_SECONDS=1\nprepare_runner 2")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertLess(time.monotonic() - start, 10)
+            self.assertRegex(result.stderr, r"GitHub rate-limits the credential until "
+                                            r"\d\d:\d\d:\d\dZ; registering after that")  # fmt: skip
+            log = (tmp / "log").read_text()
+            self.assertNotIn("github_api", log)
+            self.assertNotIn("github_status", log)
+            self.assertEqual((run / "stale" / "4242").read_text(), "1\n")
+            # Once it is over, the runner registers.
+            (tmp / "run" / "rate-limited-until").write_text(f"{int(time.time()) - 1}\n")
+            result = self.run_lib(tmp, "RATE_LIMIT_WAIT_SECONDS=1\nprepare_runner 2")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("github_api POST", (tmp / "log").read_text())
 
     def test_the_unit_runs_root_owned_scripts_and_the_entrypoint_drops_root(self) -> None:
         unit = (RUNNER_KIT / "nest-ci-runner@.service").read_text()

@@ -202,8 +202,9 @@ delete_registration() {
     code=$(github_status DELETE "$(runners_api)/actions/runners/$id")
     case $code in
     204 | 404) return 0 ;;
+    rate-limited) info "runner $n: GitHub rate-limits the credential; deleting its registration $id later" ;;
+    *) info "runner $n: GitHub did not delete its registration $id (HTTP status $code); trying again later" ;;
     esac
-    info "runner $n: GitHub did not delete its registration $id (HTTP status $code); trying again later"
     [ -d "$RUN_DIR/$n/stale" ] || mkdir -m 0700 -- "$RUN_DIR/$n/stale" || true
     if [ ! -e "$RUN_DIR/$n/stale/$id" ] && ! printf '1\n' >"$RUN_DIR/$n/stale/$id"; then
         info "runner $n: could not keep registration $id to try again"
@@ -229,7 +230,10 @@ retry_stale_registrations() {
         # Not again within STALE_RETRY_SECONDS of the last try.
         tried=$(stat -c %Y -- "$file") || continue
         [ $(($(date +%s) - tried)) -ge "$STALE_RETRY_SECONDS" ] || continue
+        # No try while GitHub rate-limits the credential, and none counted.
+        rate_limited_until >/dev/null && return 0
         code=$(github_status DELETE "$(runners_api)/actions/runners/$id")
+        [ "$code" != rate-limited ] || return 0
         attempts=$((attempts + 1))
         case $code in
         204 | 404)
@@ -479,6 +483,10 @@ prepare_runner() {
     check_capacity
     root_dir "$RUN_DIR" 0700
     root_dir "$dir" 0700
+    # GitHub's answers the lookups keep for its ETags (github_call), for an hour; in
+    # the root-only RUN_DIR, which nothing else can plant a link in.
+    [ -d "$RUN_DIR/api-cache" ] || mkdir -m 0700 -- "$RUN_DIR/api-cache" || true
+    find "$RUN_DIR/api-cache" -maxdepth 1 -type f -mmin +60 -delete 2>/dev/null || true
     retry_stale_registrations "$n"
     [ ! -e "$dir/unusable" ] \
         || die "runner $n: marked unusable (see its journal); remove $dir/unusable to use it again"
@@ -494,7 +502,11 @@ prepare_runner() {
         || die "runner $n: no Docker network $(network_name "$n") (setup-runners.sh)"
     runner_image >/dev/null
 
-    group=$(runner_group_id) || exit 1
+    wait_for_rate_limit "$n"
+    group=$(runner_group_id) || {
+        wait_for_rate_limit "$n"
+        exit 1
+    }
     name="nest-ci-$n-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
     request=$(jq -cn --arg name "$name" --argjson group "$group" --arg labels "$LABELS" \
         '{name: $name, runner_group_id: $group, labels: ($labels | split(",")), work_folder: "_work"}')
@@ -502,6 +514,7 @@ prepare_runner() {
     if ! github_api POST "$(runners_api)/actions/runners/generate-jitconfig" "$request" \
         | root_file "$response"; then
         rm -f -- "$response"
+        wait_for_rate_limit "$n"
         # Wait before systemd starts the runner again, instead of asking GitHub
         # every few seconds with a token it refuses.
         sleep "${REFUSED_RETRY_SECONDS:-60}"
@@ -518,6 +531,19 @@ prepare_runner() {
     } | root_file "$dir/env"
     rm -f -- "$response"
     info "runner $n: registered as $name"
+}
+
+# wait_for_rate_limit N (root): while GitHub rate-limits the host's credential
+# (rate_limited_until), runner N doesn't register: it waits, RATE_LIMIT_WAIT_SECONDS
+# (60) at most, within systemd's start timeout, and stops, to be started again; no
+# call to GitHub until the limit ends. Returns at once when there is no limit.
+wait_for_rate_limit() {
+    local until left
+    until=$(rate_limited_until) || return 0
+    left=$((until - $(date +%s)))
+    [ "$left" -le "${RATE_LIMIT_WAIT_SECONDS:-60}" ] || left=${RATE_LIMIT_WAIT_SECONDS:-60}
+    [ "$left" -le 0 ] || sleep "$left"
+    die "runner $1: GitHub rate-limits the credential until $(date -u -d "@$until" +%H:%M:%SZ); registering after that"
 }
 
 # container_args N (root): into the array `args`, the docker run arguments of runner
@@ -589,6 +615,10 @@ find_worker() {
 
 # How many of one lookup's calls to GitHub run at once (github_job).
 LOOKUP_CONCURRENCY=8
+# Seconds between one lookup's start and the next while root holds a job's worker:
+# the first, the second, ..., then the last again (run_runner): at 0, 2, 6 and 14 s,
+# so at most 4 lookups for a job held HOLD_SECONDS (20).
+ASK_DELAYS="2 4 8"
 # A page of GitHub's lists, and how many pages of one list a lookup reads at most.
 LOOKUP_PER_PAGE=100
 LOOKUP_PAGES=5
@@ -643,13 +673,19 @@ def job_problem:
 # says: GitHub's count can lag behind its list (#478). A full page needs the next
 # one, up to LOOKUP_PAGES of them. Otherwise DIR/NAME.why holds the status for
 # github_job (3 for a failed call, 4 for an answer not in the form expected or not
-# complete) and which list and check it was, never the data.
+# complete, 5 for a rate-limited one) and which list and check it was, never the
+# data.
 github_list() {
     local dir=$1 name=$2 path=$3 key=$4 kind=$5 label=$6 pages=${7:-$LOOKUP_PAGES} page=1
-    local answer check
+    local answer check status
     : >"$dir/$name.pages"
     while :; do
-        if ! answer=$(github_api GET "$path&per_page=$LOOKUP_PER_PAGE&page=$page"); then
+        status=0
+        answer=$(github_api GET "$path&per_page=$LOOKUP_PER_PAGE&page=$page") || status=$?
+        if [ "$status" = 75 ]; then
+            echo "5 $label, page $page: GitHub rate-limits the credential" >"$dir/$name.why"
+            return
+        elif [ "$status" != 0 ]; then
             echo "3 $label, page $page: the call failed or ran out of time" >"$dir/$name.why"
             return
         fi
@@ -703,9 +739,19 @@ github_list() {
 lookup_failed() {
     local why=''
     [ ! -f "$1/$2.why" ] || why=$(cat "$1/$2.why")
-    [[ $why =~ ^[34]\  ]] || why="3 $2: no answer"
+    [[ $why =~ ^[345]\  ]] || why="3 $2: no answer"
     lookup_why=${why#? }
+    [ "${why%% *}" != 5 ] || rate_limit_why
     return "${why%% *}"
+}
+
+# rate_limit_why: into lookup_until, when GitHub's rate limit on the host ends (0 if
+# unknown), and that time into lookup_why.
+rate_limit_why() {
+    lookup_until=$(rate_limited_until) || lookup_until=0
+    if [ "$lookup_until" != 0 ]; then
+        lookup_why="${lookup_why:-GitHub rate-limits the credential}, until $(date -u -d "@$lookup_until" +%H:%M:%SZ)"
+    fi
 }
 
 # github_job RUNNER_ID RUNNER_NAME (root): root's own decision on the job the runner
@@ -733,11 +779,18 @@ lookup_failed() {
 # GitHub lists no job on the runner, 3 when the lookup failed or is ambiguous (more
 # than one job on the runner), and 4 when one of GitHub's lists came back malformed
 # or not complete (github_list): inconclusive, so the caller asks again within its
-# deadline, as for 2. For 3 and 4, lookup_why says which list and which check, never
-# the data. Every call ends by api_deadline, if set (see github_api).
+# deadline, as for 2; and 5 while GitHub rate-limits the host's credential, without
+# a call (rate_limited_until), lookup_until saying until when. For 3, 4 and 5,
+# lookup_why says which list and which check, never the data. Every call ends by
+# api_deadline, if set (see github_api).
 github_job() {
     local dir status=0
-    lookup_why=
+    lookup_why='' lookup_until=0
+    if rate_limited_until >/dev/null; then
+        lookup_why="GitHub rate-limits the credential"
+        rate_limit_why
+        return 5
+    fi
     dir=$(mktemp -d) || {
         lookup_why="no temporary directory"
         return 3
@@ -765,6 +818,10 @@ github_job_in() {
     pids+=("$!")
     for pid in "${pids[@]}"; do
         wait "$pid" || true
+    done
+    # A rate-limited list first: it says the most about what to do next.
+    for state in $RUN_STATUSES newest; do
+        grep -qs '^5 ' "$dir/$state-runs.why" && { lookup_failed "$dir" "$state-runs" || return; }
     done
     for state in $RUN_STATUSES newest; do
         [ -e "$dir/$state-runs.ok" ] || lookup_failed "$dir" "$state-runs" || return
@@ -812,6 +869,9 @@ github_job_in() {
     # Every run's whole job list, in the form expected: anything else is no answer,
     # never "no job in this run".
     for run in $list; do
+        grep -qs '^5 ' "$dir/jobs-$run.why" && { lookup_failed "$dir" "jobs-$run" || return; }
+    done
+    for run in $list; do
         [ -e "$dir/jobs-$run.ok" ] || lookup_failed "$dir" "jobs-$run" || return
     done
     for run in $list; do
@@ -844,6 +904,11 @@ github_job_in() {
     # shellcheck disable=SC2086 # the branch and the commit
     [ -z "$push" ] || github_on_branch $push || {
         local status=$?
+        if [ "$status" = 3 ] && rate_limited_until >/dev/null; then
+            lookup_why="the push's branch: GitHub rate-limits the credential"
+            rate_limit_why
+            return 5
+        fi
         [ "$status" != 3 ] || lookup_why="the push's branch: the call failed"
         return "$status"
     }
@@ -915,6 +980,7 @@ run_runner() {
     (
         trap 'exit 2' INT TERM
         local started='' trusted='' accepted='' released=0 asked=-9 since=$SECONDS
+        local next_ask=0 asks=0 delays held_at
         local worker='' container_pid='' message reason bound=${HOLD_SECONDS:-20}
         local ended='' code=1 unrecorded=''
         while :; do
@@ -967,16 +1033,22 @@ run_runner() {
                     break
                 fi
                 started=$SECONDS
+                held_at=$(date +%s)
+                next_ask=$SECONDS
                 # So the orchestrator can tell a container that ended during the hold.
                 : >"$RUN_DIR/$n/held" || true
                 info "runner $n: the job started; holding its worker until GitHub's record"
             fi
             if [ -z "$trusted" ]; then
-                if [ $((SECONDS - asked)) -ge 2 ]; then
+                if [ "$SECONDS" -ge "$next_ask" ]; then
                     asked=$SECONDS
+                    # Quickly at first, then less often (ASK_DELAYS), within the bound.
+                    read -r -a delays <<<"$ASK_DELAYS"
+                    next_ask=$((SECONDS + ${delays[asks]:-${delays[-1]}}))
+                    asks=$((asks + 1))
                     status=0
-                    api_deadline=$((started + bound)) github_job "$runner_id" "$runner_name" \
-                        || status=$?
+                    api_cache=$RUN_DIR/api-cache api_deadline=$((started + bound)) \
+                        github_job "$runner_id" "$runner_name" || status=$?
                     # A record that came after the deadline releases nothing.
                     if [ $((SECONDS - started)) -ge "$bound" ]; then
                         reason="GitHub records no trusted event for the job within $bound s"
@@ -1011,6 +1083,15 @@ run_runner() {
                         break
                     elif [ "$status" = 4 ]; then
                         info "runner $n: GitHub's runs or jobs came back malformed or incomplete ($lookup_why); asking again"
+                    elif [ "$status" = 5 ]; then
+                        # No call until the limit ends; past the bound, refused now.
+                        if [ "$lookup_until" -le 0 ] \
+                            || [ "$lookup_until" -ge $((held_at + bound)) ]; then
+                            reason="$lookup_why, past the hold's $bound s"
+                            break
+                        fi
+                        next_ask=$((SECONDS + lookup_until - $(date +%s)))
+                        info "runner $n: $lookup_why; asking again then"
                     elif [ "$status" != 2 ]; then
                         reason="GitHub's record of the job could not be read, or is ambiguous ($lookup_why)"
                         break
@@ -1121,39 +1202,172 @@ stop_runner() {
 }
 
 # github_api METHOD PATH [JSON]: the GitHub REST API, authenticated by the root-only
-# curl config, so the token is never on a command line or in the environment. With
-# api_deadline set (a value of $SECONDS), the call, retries included, ends by then,
-# and fails if it is already past.
+# curl config, so the token is never on a command line or in the environment. Prints
+# GitHub's answer and returns 0 for a 2xx status; returns 22 for any other status, 75
+# while GitHub rate-limits the host (rate_limited_until), and 28 when there was no
+# answer by the deadline. With api_deadline set (a value of $SECONDS), the call,
+# retries included, ends by then, and fails if it is already past.
 github_api() {
-    github_curl "$1" "$2" "${3:-}" --fail-with-body
+    local answer code status=0
+    answer=$(mktemp) || return 28
+    code=$(github_call "$1" "$2" "${3:-}" "$answer") || status=$?
+    [ "$status" != 0 ] || [[ $code == 2?? ]] || status=22
+    [ "$status" != 0 ] || cat -- "$answer"
+    rm -f -- "$answer"
+    return "$status"
 }
 
-# github_status METHOD PATH: github_api's call, but prints only GitHub's HTTP status
-# (000 when there was no answer), for a caller that tells the statuses apart.
+# github_status METHOD PATH: github_api's call, but prints only GitHub's HTTP status:
+# 000 when there was no answer, and "rate-limited" while GitHub rate-limits the host.
 github_status() {
-    local code
-    code=$(github_curl "$1" "$2" "" --output /dev/null --write-out '%{http_code}') || true
-    [[ $code =~ ^[0-9]{3}$ ]] || code=000
+    local code status=0
+    code=$(github_call "$1" "$2" "" /dev/null) || status=$?
+    if [ "$status" = 75 ]; then
+        code=rate-limited
+    elif [ "$status" != 0 ] || ! [[ $code =~ ^[0-9]{3}$ ]]; then
+        code=000
+    fi
     printf '%s\n' "$code"
 }
 
-# github_curl METHOD PATH JSON [CURL-ARG...]: github_api and github_status.
-github_curl() {
-    local method=$1 path=$2 body=$3 time=30
-    shift 3
-    if [ -n "${api_deadline:-}" ]; then
-        time=$((api_deadline - SECONDS))
-        [ "$time" -gt 0 ] || return 28
-        [ "$time" -le 30 ] || time=30
+# The most tries of one call to GitHub when it doesn't answer, or answers 408 or 5xx
+# (github_call), all within the call's deadline.
+API_ATTEMPTS=3
+
+# rate_limited_until (root): the time (epoch seconds) until which GitHub rate-limits
+# this host's credential, as github_call recorded it for every runner; fails once that
+# is past, or when none is recorded.
+rate_limited_until() {
+    local until
+    until=$(cat "$RUN_DIR/rate-limited-until" 2>/dev/null) || return 1
+    [[ $until =~ ^[0-9]{1,12}$ ]] && [ "$until" -gt "$(date +%s)" ] || return 1
+    printf '%s\n' "$until"
+}
+
+# record_rate_limit HEADERS BODY (root): records, from a rate-limited answer, when
+# the limit ends: Retry-After (a secondary limit), else X-RateLimit-Reset when
+# X-RateLimit-Remaining is 0 (the primary limit), else a minute (a secondary limit
+# without either), an hour at most. Never shortens one already recorded.
+record_rate_limit() {
+    local now until value recorded
+    now=$(date +%s)
+    until=$((now + 60))
+    value=$(sed -n 's/^[Rr][Ee][Tt][Rr][Yy]-[Aa][Ff][Tt][Ee][Rr]: *\([0-9]\{1,6\}\).*/\1/p' "$1" | tail -n 1)
+    if [ -n "$value" ]; then
+        until=$((now + value))
+    elif grep -qi '^x-ratelimit-remaining: *0[[:space:]]*$' "$1"; then
+        value=$(sed -n 's/^[Xx]-[Rr][Aa][Tt][Ee][Ll][Ii][Mm][Ii][Tt]-[Rr][Ee][Ss][Ee][Tt]: *\([0-9]\{1,12\}\).*/\1/p' "$1" \
+            | tail -n 1)
+        [ -z "$value" ] || until=$value
+    fi
+    [ "$until" -le $((now + 3600)) ] || until=$((now + 3600))
+    [ "$until" -gt "$now" ] || until=$((now + 1))
+    recorded=$(rate_limited_until) || recorded=0
+    [ "$until" -gt "$recorded" ] || return 0
+    printf '%s\n' "$until" >"$RUN_DIR/rate-limited-until.new" \
+        && mv -f -- "$RUN_DIR/rate-limited-until.new" "$RUN_DIR/rate-limited-until"
+}
+
+# rate_limited HEADERS BODY: whether GitHub's answer says the credential is
+# rate-limited: 429, or 403 with X-RateLimit-Remaining 0, a Retry-After, or a message
+# saying so. (A 403 for a missing permission is none of these.)
+rate_limited() {
+    local code
+    code=$(sed -n 's/^HTTP\/[0-9.]* \([0-9]\{3\}\).*/\1/p' "$1" | tail -n 1)
+    [ "$code" = 429 ] && return 0
+    [ "$code" = 403 ] || return 1
+    grep -qiE '^(x-ratelimit-remaining: *0[[:space:]]*|retry-after:)' "$1" \
+        || grep -qi 'rate limit' "$2" 2>/dev/null
+}
+
+# keep_answer FILE HEADERS ANSWER (root): GitHub's answer and its ETag, if it has
+# one, into FILE (the ETag on the first line), whole or not at all.
+keep_answer() {
+    local etag new
+    etag=$(sed -n 's/^[Ee][Tt][Aa][Gg]: *\(.*[^[:space:]]\)[[:space:]]*$/\1/p' "$2" | tail -n 1)
+    [[ $etag =~ ^(W/)?\"[!#-~]{1,200}\"$ ]] || return 0
+    new=$(mktemp "$1.XXXXXX") || return 0
+    if { printf '%s\n' "$etag" && cat -- "$3"; } >"$new"; then
+        mv -f -- "$new" "$1"
+    else
+        rm -f -- "$new"
+    fi
+}
+
+# github_call METHOD PATH JSON OUT (root): one call to GitHub, its answer in OUT and
+# its HTTP status printed. A GET asks with the ETag of GitHub's last answer to it,
+# kept for the host's runners in api_cache (if set); GitHub answers 304 if that is
+# still its answer, which doesn't count against the credential's hourly limit, and
+# the kept answer is used: only GitHub's own answers are kept, and only reused on its
+# say-so. Asks again, up to API_ATTEMPTS times in all, a second
+# apart and within the deadline, when there was no answer or a 408 or 5xx; never for
+# a rate-limited answer, which it records for the host's every runner (rate_limited_
+# until) and returns 75 for, as it does at once, without calling, while one is
+# recorded. Returns 28 when there was no answer by the deadline, 0 otherwise.
+github_call() {
+    local method=$1 path=$2 body=$3 out=$4 time attempt=0 code status headers
+    local cached='' etag=''
+    rate_limited_until >/dev/null && return 75
+    if [ "$method" = GET ] && [ -n "${api_cache:-}" ] && [ -d "$api_cache" ]; then
+        cached=$api_cache/$(printf '%s' "$path" | sha256sum | cut -c1-64)
     fi
     [ "$(id -u)" = 0 ] || die "only root reads the credential"
     [ -f "$credential_path" ] || die "missing $credential_path (setup-runners.sh --credential)"
-    local args=(--config "$credential_path" --silent --show-error "$@"
-        --max-time "$time" --retry 3 --retry-max-time "$time" --retry-all-errors
-        -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28"
-        -X "$method")
-    if [ -n "$body" ]; then
-        args+=(-H "Content-Type: application/json" --data-binary "$body")
-    fi
-    timeout --kill-after=1 "$time" curl "${args[@]}" "https://api.github.com$path"
+    headers=$(mktemp) || return 28
+    while :; do
+        attempt=$((attempt + 1))
+        time=30
+        if [ -n "${api_deadline:-}" ]; then
+            time=$((api_deadline - SECONDS))
+            [ "$time" -le 30 ] || time=30
+        fi
+        if [ "$time" -le 0 ]; then
+            rm -f -- "$headers"
+            return 28
+        fi
+        local args=(--config "$credential_path" --silent --show-error
+            --max-time "$time" --dump-header "$headers" --output "$out" --write-out '%{http_code}'
+            -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28"
+            -X "$method")
+        etag=''
+        [ -z "$cached" ] || etag=$(head -n 1 -- "$cached" 2>/dev/null) || etag=''
+        [[ $etag =~ ^(W/)?\"[!#-~]{1,200}\"$ ]] || etag=''
+        [ -z "$etag" ] || args+=(-H "If-None-Match: $etag")
+        if [ -n "$body" ]; then
+            args+=(-H "Content-Type: application/json" --data-binary "$body")
+        fi
+        status=0
+        : >"$headers"
+        code=$(timeout --kill-after=1 "$time" curl "${args[@]}" "https://api.github.com$path") \
+            || status=$?
+        if [ "$status" = 0 ] && rate_limited "$headers" "$out"; then
+            record_rate_limit "$headers" "$out" || true
+            rm -f -- "$headers"
+            return 75
+        fi
+        if [ "$status" = 0 ] && [ "$code" = 304 ] && [ -n "$etag" ]; then
+            # GitHub's answer is still the one kept. (Without it, ask afresh.)
+            if tail -n +2 -- "$cached" >"$out" 2>/dev/null \
+                && [ "$(head -n 1 -- "$cached" 2>/dev/null)" = "$etag" ]; then
+                rm -f -- "$headers"
+                printf '200\n'
+                return 0
+            fi
+            rm -f -- "$cached"
+            [ "$attempt" -lt "$API_ATTEMPTS" ] && continue
+        fi
+        if [ "$status" = 0 ] && [[ $code =~ ^[0-9]{3}$ ]] && [[ $code != 408 && $code != 5?? ]]; then
+            [ "$code" != 200 ] || [ -z "$cached" ] || keep_answer "$cached" "$headers" "$out"
+            rm -f -- "$headers"
+            printf '%s\n' "$code"
+            return 0
+        fi
+        if [ "$attempt" -ge "$API_ATTEMPTS" ]; then
+            rm -f -- "$headers"
+            [ "$status" = 0 ] || return 28
+            printf '%s\n' "$code"
+            return 0
+        fi
+        sleep 1
+    done
 }
