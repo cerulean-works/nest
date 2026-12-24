@@ -233,6 +233,21 @@
 
 ## Platforms
 
+- **SingularityCE (#485).** A new per-Platform setting,
+  `NEST_PLATFORM_<ID>_CONTAINER_EXECUTABLE` (`NEST_SLURM_CONTAINER_EXECUTABLE`),
+  names the container program every job runs: `apptainer` (the default),
+  `singularity` (SingularityCE 4 or later), or an absolute path to either; anything
+  else is refused at startup, and no caller can set it. SingularityCE runs with
+  `--no-oci` and the same options as Apptainer, and reads only the
+  `SINGULARITY*` host variables, a subset of what Apptainer reads.
+  `ENV_BUILD_APPTAINER` keeps working and overrides it for environment builds only
+  (it is now unset by default, which means "run `CONTAINER_EXECUTABLE`"). A missing
+  program fails the job naming itself and the setting. With the setting unset,
+  submissions, script arguments and container commands are unchanged and no
+  environment is rebuilt; the new Controller version stages its new worker bundle
+  once, as every version does. A legacy checkout whose `worker.sbatch` predates the
+  setting refuses calls on a Platform that sets it, before anything is built.
+
 - **CPU-only Platforms (#460).** A new per-Platform setting,
   `NEST_PLATFORM_<ID>_GPU=available|none` (`NEST_SLURM_GPU` in the single-Platform
   form), defaults to `available`, so existing Platforms are unchanged. On `none`,

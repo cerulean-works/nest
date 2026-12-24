@@ -359,6 +359,7 @@ PLATFORM_FIELDS = (
     "OPERATOR",
     "NAME",
     "COMPUTE_NETWORK",
+    "CONTAINER_EXECUTABLE",
     "GPU",
     "PARTITIONS",
     "GPU_TYPES",
@@ -776,8 +777,34 @@ DEFAULT_ENV_LINK_MODE = "copy"
 """`ENV_LINK_MODE` when the Platform sets none. `hardlink` is the operator's opt-in
 until it is verified on the Platform's filesystem."""
 DEFAULT_ENV_BUILD_APPTAINER = "apptainer"
-"""`ENV_BUILD_APPTAINER` when the Platform sets none: `apptainer` found on the build
-node's `PATH`."""
+"""The executable an environment build runs when neither `ENV_BUILD_APPTAINER` nor
+`CONTAINER_EXECUTABLE` is set: `apptainer` found on the build node's `PATH`."""
+CONTAINER_PROGRAMS = ("apptainer", "singularity")
+"""The container programs a Platform's `CONTAINER_EXECUTABLE` may name: Apptainer, or
+SingularityCE (#485)."""
+DEFAULT_CONTAINER_EXECUTABLE = "apptainer"
+"""`CONTAINER_EXECUTABLE` when the Platform sets none: `apptainer` found on each
+node's `PATH`, as before the setting existed."""
+_CONTAINER_PATH = re.compile(r"(?:/[A-Za-z0-9_.+-]{1,255}){1,64}")
+"""An absolute `CONTAINER_EXECUTABLE`: `/`-separated components of characters a shell
+never interprets, so the batch scripts can pass it on without quoting tricks."""
+
+
+def container_executable(value: str) -> bool:
+    """
+    Whether `value` is a valid `CONTAINER_EXECUTABLE`: `apptainer`, `singularity`, or
+    an absolute path to one of them (its last component is `apptainer` or
+    `singularity`), without `.` or `..` components and at most 1024 characters.
+    `scripts/worker.sbatch` checks the same rule before it runs anything.
+    """
+    if value in CONTAINER_PROGRAMS:
+        return True
+    if len(value) > 1024 or not _CONTAINER_PATH.fullmatch(value):
+        return False
+    parts = value.split("/")[1:]
+    return parts[-1] in CONTAINER_PROGRAMS and not {".", ".."} & set(parts)
+
+
 _APPTAINER_COMMAND = re.compile(r"/[A-Za-z0-9._+/-]+|[A-Za-z0-9_][A-Za-z0-9._+-]*")
 """An `ENV_BUILD_APPTAINER`: an absolute path, or a bare command name looked up on
 `PATH`, of characters safe to pass to the build script."""
@@ -988,10 +1015,12 @@ class JobShapePolicy:
             venv its own copy, about twice the disk of one; `hardlink` stores each
             package once, shared by the uv cache and the venvs, and uv copies where
             the filesystem cannot hardlink.
-        env_build_apptainer (`str`): `<prefix>ENV_BUILD_APPTAINER`: the Apptainer
-            executable the environment build runs, an absolute path or a command name
-            looked up on the build node's `PATH`. Defaults to `apptainer`. The build
-            fails before `uv sync`, naming the node, when it is not found there.
+        env_build_apptainer (`str | None`): `<prefix>ENV_BUILD_APPTAINER`: the
+            container executable environment builds run, an absolute path or a command
+            name looked up on the build node's `PATH`. It overrides the Platform's
+            `CONTAINER_EXECUTABLE` for environment builds only; unset (the default),
+            builds run `CONTAINER_EXECUTABLE` like every other job. The build fails
+            before `uv sync`, naming the node, when it is not found there.
         env_build_exclude (`str | None`): `<prefix>ENV_BUILD_EXCLUDE`: a Slurm
             hostlist passed to the environment build job only, as `--exclude`.
         env_build_constraint (`str | None`): `<prefix>ENV_BUILD_CONSTRAINT`: a Slurm
@@ -1014,7 +1043,7 @@ class JobShapePolicy:
     env_build_cpus: int = DEFAULT_ENV_BUILD_CPUS
     env_build_partition: str | None = None
     env_link_mode: str = DEFAULT_ENV_LINK_MODE
-    env_build_apptainer: str = DEFAULT_ENV_BUILD_APPTAINER
+    env_build_apptainer: str | None = None
     env_build_exclude: str | None = None
     env_build_constraint: str | None = None
     worker_exclude: str | None = None
@@ -1029,7 +1058,9 @@ class JobShapePolicy:
             raise ValueError("Environment build needs no negative GPUs and at least one CPU")
         if self.env_link_mode not in ENV_LINK_MODES:
             raise ValueError(f"env_link_mode must be one of {', '.join(ENV_LINK_MODES)}")
-        if not _apptainer_command(self.env_build_apptainer):
+        if self.env_build_apptainer is not None and not _apptainer_command(
+            self.env_build_apptainer
+        ):
             raise ValueError(
                 "env_build_apptainer must be an absolute path or a command name, got "
                 f"{self.env_build_apptainer!r}"
@@ -1213,6 +1244,12 @@ class PlatformProfile:
             default) when the compute nodes reach the network, `none` when they do not
             (see [`compute_network`]). On `none`, environment builds run `uv sync`
             offline and fail fast when that fails, and users are told.
+        container_executable (`str`): `<prefix>CONTAINER_EXECUTABLE`: the container
+            program every job on the Platform runs (worker, distributed ranks and
+            environment builds): `apptainer` (the default), `singularity`
+            (SingularityCE), or an absolute path whose last component is one of them.
+            Only the operator sets it; `ENV_BUILD_APPTAINER` still overrides it for
+            environment builds.
         gpu (`str`): `<prefix>GPU`: `available` (the default) or `none` for a
             CPU-only Platform, whose nodes have no GPUs; see
             [`config.PlatformProfile.cpu_only`].
@@ -1245,6 +1282,7 @@ class PlatformProfile:
     operator: str | None = None
     display_name: str | None = None
     compute_network: str = DEFAULT_COMPUTE_NETWORK
+    container_executable: str = DEFAULT_CONTAINER_EXECUTABLE
     gpu: str = DEFAULT_PLATFORM_GPU
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
     partitions: tuple[PartitionPolicy, ...] = ()
@@ -2478,6 +2516,7 @@ class ControllerConfig:
                     "partition": p.partition,
                     "time": p.time,
                     "gpu": p.gpu,
+                    "container_executable": p.container_executable,
                     "workdir": p.workdir,
                     "ssh_user": p.ssh_user,
                     "shape": p.shape.summary(),
@@ -2979,6 +3018,13 @@ def _profile(
     compute_network = reader.choice(
         prefix + "COMPUTE_NETWORK", COMPUTE_NETWORK_MODES, DEFAULT_COMPUTE_NETWORK, lower=True
     )
+    container = reader.get(prefix + "CONTAINER_EXECUTABLE") or DEFAULT_CONTAINER_EXECUTABLE
+    if not container_executable(container):
+        reader.fail(
+            f"{prefix}CONTAINER_EXECUTABLE must be apptainer, singularity, or an absolute "
+            "path whose last component is one of them (such as /usr/bin/singularity), "
+            f"got {container[:120]!r}"
+        )
     operator = display_name = None
     if platform:
         operator = reader.get(prefix + "OPERATOR")
@@ -3006,6 +3052,7 @@ def _profile(
         operator=operator,
         display_name=display_name,
         compute_network=compute_network,
+        container_executable=container,
         gpu=gpu,
         shape=shape,
         partitions=partitions,
@@ -3236,14 +3283,14 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
     link_mode = reader.choice(
         prefix + "ENV_LINK_MODE", ENV_LINK_MODES, DEFAULT_ENV_LINK_MODE, lower=True
     )
-    apptainer = reader.get(prefix + "ENV_BUILD_APPTAINER") or DEFAULT_ENV_BUILD_APPTAINER
-    if not _apptainer_command(apptainer):
+    apptainer = reader.get(prefix + "ENV_BUILD_APPTAINER") or None
+    if apptainer is not None and not _apptainer_command(apptainer):
         reader.fail(
             f"{prefix}ENV_BUILD_APPTAINER must be an absolute path (such as "
             f"/usr/bin/apptainer) or a command name on the build node's PATH, got "
             f"{apptainer[:120]!r}"
         )
-        apptainer = DEFAULT_ENV_BUILD_APPTAINER
+        apptainer = None
     build_exclude = reader.get(prefix + "ENV_BUILD_EXCLUDE")
     if build_exclude is not None and not _hostlist(build_exclude):
         reader.fail(

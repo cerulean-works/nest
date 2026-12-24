@@ -18,4 +18,5 @@ else
     echo "Shared filesystem: not accessible"
 fi
 
-echo "Apptainer: $(apptainer --version)"
+echo "Apptainer: $(apptainer --version 2>/dev/null || echo 'not found')"
+echo "SingularityCE: $(singularity --version 2>/dev/null || echo 'not found')"

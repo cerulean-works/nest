@@ -13,6 +13,15 @@ BASE="${1:?Missing Nest work directory}"
 # Optional candidate image, so a new SIF can be checked before it replaces the
 # deployed one. Defaults to the deployed image.
 IMAGE="${2:-$BASE/images/uv-python314.sif}"
+# Optional container program: the Platform's CONTAINER_EXECUTABLE (apptainer, the
+# default, singularity, or an absolute path to either).
+CONTAINER="${3:-apptainer}"
+
+if [[ ! "$CONTAINER" =~ ^(apptainer|singularity|(/[A-Za-z0-9_.+-]{1,255}){0,63}/(apptainer|singularity))$ ||
+    "/$CONTAINER/" == *"/./"* || "/$CONTAINER/" == *"/../"* ]]; then
+    printf 'Invalid container executable: %q\n' "$CONTAINER"
+    exit 1
+fi
 
 if [[ "$BASE" != /* ]]; then
     echo "Nest work directory must be an absolute path: $BASE"
@@ -32,11 +41,27 @@ fi
 # Every probe runs through container_exec, as Nest's jobs do: a clean environment,
 # the work directory at /workspace, and none of the host home directory. HOME, the
 # uv cache and the XDG cache are this deployment's own, under its work directory.
-# Apptainer does not let --env set HOME, so --home names it; --pwd starts the
-# container in /workspace.
+# Neither Apptainer nor SingularityCE lets --env set HOME, so --home names it; --pwd
+# starts the container in /workspace. SingularityCE runs with --no-oci, as in
+# worker.sbatch.
+if ! CONTAINER_PATH=$(command -v -- "$CONTAINER"); then
+    echo "error: ${CONTAINER##*/} not found on $(hostname) (looked for '$CONTAINER')." >&2
+    exit 127
+fi
+[[ "$CONTAINER" == apptainer ]] && CONTAINER_PATH=apptainer
+CONTAINER_RUN=("$CONTAINER_PATH" exec)
+if [[ "${CONTAINER##*/}" == singularity ]]; then
+    CONTAINER_VERSION=$("$CONTAINER_PATH" --version 2>/dev/null) || CONTAINER_VERSION=""
+    if [[ "$CONTAINER_VERSION" =~ ^singularity-ce\ version\ ([4-9]|[1-9][0-9]+)\. ]]; then
+        CONTAINER_RUN=("$CONTAINER_PATH" exec --no-oci)
+    elif [[ ! "$CONTAINER_VERSION" =~ ^apptainer\ version\  ]]; then
+        echo "error: $CONTAINER is neither Apptainer nor SingularityCE 4 or later (it reports '${CONTAINER_VERSION:0:80}')." >&2
+        exit 1
+    fi
+fi
 mkdir -p "$BASE/home" "$BASE/cache/uv"
 container_exec() {
-    apptainer exec \
+    "${CONTAINER_RUN[@]}" \
         --cleanenv \
         --home "$BASE/home" \
         --pwd /workspace \
@@ -54,7 +79,8 @@ echo "=== Host ==="
 hostname
 python3 --version
 
-echo "=== Apptainer ==="
+echo "=== Container ==="
+echo "Program: $CONTAINER ($("$CONTAINER_PATH" --version))"
 container_exec "$IMAGE" python --version
 container_exec "$IMAGE" uv --version
 # Git, the CA bundle and the SSH client are required for uv Git dependencies.
