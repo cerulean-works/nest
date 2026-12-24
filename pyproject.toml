@@ -74,3 +74,9 @@ known-first-party = ["nest"]
 
 [tool.ty.src]
 exclude = ["src/nest/proto/*_pb2*"]
+
+[tool.coverage.run]
+# File paths relative to the checkout: the test shards run in checkouts at different
+# paths (GitHub-hosted and self-hosted runners), and the coverage job combines their
+# data in another (#478).
+relative_files = true
