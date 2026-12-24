@@ -50,8 +50,12 @@ doctor=(python3 scripts/nest-deploy-doctor.py)
 
 cleanup() {
     status=$?
+    # The watchdog and its sleep, which would otherwise outlive the script.
+    [ -z "${watchdog:-}" ] || kill $(pgrep -P "$watchdog") "$watchdog" 2>/dev/null || true
     if [ "$status" -ne 0 ]; then
-        "${compose[@]}" logs --no-color --tail 80 controller grpc-gateway edge-proxy || true
+        # Bounded: after a stall Docker itself may be what does not answer.
+        timeout 60 "${compose[@]}" ps --all || true
+        timeout 60 "${compose[@]}" logs --no-color --tail 80 controller grpc-gateway edge-proxy || true
     fi
     docker ps --all --quiet --filter "label=nest-smoke=$project" | xargs -r docker rm -f >/dev/null 2>&1 || true
     "${compose[@]}" down --timeout 10 --volumes --remove-orphans >/dev/null 2>&1 || true
@@ -64,6 +68,25 @@ fail() {
     echo "FAIL: $*" >&2
     exit 1
 }
+
+# The job's own limit ends a stalled run with no trace (#490): no log, no cleanup.
+# A run takes about 3 minutes; past this limit the smoke prints the commands still in
+# flight, stops them and fails through cleanup, which prints the services' state and
+# logs, well inside the job's limit.
+smoke_limit=${NEST_SMOKE_LIMIT_SECONDS:-600}
+trap 'echo "FAIL: stopped after $smoke_limit s in: $BASH_COMMAND" >&2; exit 124' TERM
+main=$$
+(
+    trap - TERM
+    sleep "$smoke_limit"
+    echo "FAIL: still running after $smoke_limit s; the commands in flight:" >&2
+    pstree -alp "$main" >&2 || true
+    # The shell first, so it fails once its command ends; then everything under it.
+    kill -TERM "$main" 2>/dev/null || true
+    pids=$(pstree -p "$main" | grep -o '([0-9]*)' | tr -d '()' | grep -vx "$main\|$BASHPID") || true
+    [ -z "$pids" ] || kill -TERM $pids 2>/dev/null || true
+) &
+watchdog=$!
 
 # --- Fixture: an external edge network, a staging CA, the Dokploy .env -----------
 docker network create --subnet "$edge_subnet" "$edge_network" >/dev/null
