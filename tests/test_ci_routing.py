@@ -1203,6 +1203,16 @@ class HostGateTest(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertEqual(self.last_marker, "step\n", out)
 
+    def test_an_accept_split_across_read_timeouts_is_read_whole(self) -> None:
+        # The FIFO read times out every 0.1 s; a line that arrives in pieces across
+        # one still reads as one ACCEPT (its first byte once went missing, #478).
+        split = '{ printf a; sleep 0.35; printf "ccept %s\\n" "$TOKEN"; } > "$FIFO"\n'
+        status, _, out, _ = self.run_job(
+            JOB_STARTS + RELEASED + split + RESUMED + STEPS, accept_seconds=6
+        )
+        self.assertEqual(status, 0, out)
+        self.assertEqual(self.last_marker, "step\n", out)
+
     def test_a_container_that_ends_during_the_hold_says_so(self) -> None:
         # The listener exits while root holds the worker (no job on the runner at
         # GitHub yet): the unit's log says why it ended.
@@ -2293,6 +2303,52 @@ class GitHubCallTest(unittest.TestCase):
             ['200|ETag: "abc"|{}', '200|ETag: "abc"|{}'], "github_api GET /x; github_api GET /x\n"
         )
         self.assertNotIn("If-None-Match", self.last_calls)
+
+    def test_a_bad_kept_answer_means_a_full_fetch(self) -> None:
+        # The kept answer was cut short: GitHub's 304 is not taken for it; the answer
+        # is fetched afresh, without an ETag.
+        for name, tamper in (
+            ("not JSON", """printf '%s\\n%s' '"abc"' '{"n": ' > "$f" """),
+            ("no body", """printf '%s\\n' '"abc"' > "$f" """),
+        ):
+            with self.subTest(name):
+                out, _, _ = self.call(
+                    ['200|ETag: "abc"|{"n": 1}', "304||", '200|ETag: "def"|{"n": 2}'],
+                    "github_api GET /x >/dev/null\n"
+                    'f=$(ls "$api_cache"/*)\n' + tamper + "\n"
+                    'echo "got=$(github_api GET /x)"\n',
+                    cache=True,
+                )
+                self.assertIn('got={"n": 2}', out)
+                asked = self.last_calls.splitlines()
+                self.assertIn('If-None-Match: "abc"', asked[1])
+                self.assertNotIn("If-None-Match", asked[-1])
+
+    def test_an_answer_that_is_not_json_is_not_kept(self) -> None:
+        _, calls, _ = self.call(
+            ['200|ETag: "abc"|not json', '200|ETag: "abc"|{}'],
+            "github_api GET /x; github_api GET /x\n",
+            cache=True,
+        )
+        self.assertEqual(calls, 2)
+        self.assertNotIn("If-None-Match", self.last_calls)
+
+    def test_a_bad_rate_limit_record_never_stops_the_pool(self) -> None:
+        for name, record in (
+            ("not a time", "soon"),
+            ("days ahead", "$(( $(date +%s) + 86400 ))"),
+            ("empty", ""),
+        ):
+            with self.subTest(name):
+                out, calls, _ = self.call(
+                    ["200||{}"],
+                    f'echo "{record}" > "$RUN_DIR/rate-limited-until"\n'
+                    's=0; github_api GET /x >/dev/null || s=$?; echo "rc=$s"\n'
+                    '[ -e "$RUN_DIR/rate-limited-until" ] && echo kept || echo removed\n',
+                )
+                self.assertIn("rc=0", out)
+                self.assertEqual(calls, 1)
+                self.assertIn("removed", out)
 
     def test_no_answer_is_asked_again_only_within_the_deadline(self) -> None:
         start = time.monotonic()

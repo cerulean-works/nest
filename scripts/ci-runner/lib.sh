@@ -982,9 +982,12 @@ run_runner() {
         local started='' trusted='' accepted='' released=0 asked=-9 since=$SECONDS
         local next_ask=0 asks=0 delays held_at
         local worker='' container_pid='' message reason bound=${HOLD_SECONDS:-20}
-        local ended='' code=1 unrecorded=''
+        local ended='' code=1 unrecorded='' partial=''
         while :; do
+            # A timeout can fall inside a line: read has then taken its first bytes
+            # from the FIFO and saved them in message; they start the next read.
             if read -r -t 0.1 -u 3 message; then
+                message=$partial$message partial=''
                 # The gate stopped the worker again before it sent this; root alone
                 # resumes it, once, for the first ACCEPT of this job's token.
                 if [ -n "$trusted" ] && [ -z "$accepted" ] && [ "$message" = "accept $token" ]; then
@@ -1006,6 +1009,8 @@ run_runner() {
             elif [ $? -le 128 ]; then
                 reason="lost the job gate's channel"
                 break
+            else
+                partial+=$message
             fi
             if [ -z "$started" ]; then
                 status=0
@@ -1235,12 +1240,19 @@ github_status() {
 API_ATTEMPTS=3
 
 # rate_limited_until (root): the time (epoch seconds) until which GitHub rate-limits
-# this host's credential, as github_call recorded it for every runner; fails once that
-# is past, or when none is recorded.
+# this host's credential, as github_call recorded it for every runner, in the
+# root-only RUN_DIR; fails once that is past, or when none is recorded. A record that
+# isn't a time, or is more than an hour ahead (record_rate_limit never writes one),
+# counts as none and is removed: it never stops the pool for good.
 rate_limited_until() {
-    local until
+    local until now
     until=$(cat "$RUN_DIR/rate-limited-until" 2>/dev/null) || return 1
-    [[ $until =~ ^[0-9]{1,12}$ ]] && [ "$until" -gt "$(date +%s)" ] || return 1
+    now=$(date +%s)
+    if ! [[ $until =~ ^[0-9]{1,12}$ ]] || [ "$until" -gt $((now + 3600)) ]; then
+        rm -f -- "$RUN_DIR/rate-limited-until"
+        return 1
+    fi
+    [ "$until" -gt "$now" ] || return 1
     printf '%s\n' "$until"
 }
 
@@ -1286,6 +1298,8 @@ keep_answer() {
     local etag new
     etag=$(sed -n 's/^[Ee][Tt][Aa][Gg]: *\(.*[^[:space:]]\)[[:space:]]*$/\1/p' "$2" | tail -n 1)
     [[ $etag =~ ^(W/)?\"[!#-~]{1,200}\"$ ]] || return 0
+    # Only an answer that is JSON at all: anything else is fetched afresh next time.
+    jq -e . "$3" >/dev/null 2>&1 || return 0
     new=$(mktemp "$1.XXXXXX") || return 0
     if { printf '%s\n' "$etag" && cat -- "$3"; } >"$new"; then
         mv -f -- "$new" "$1"
@@ -1346,9 +1360,12 @@ github_call() {
             return 75
         fi
         if [ "$status" = 0 ] && [ "$code" = 304 ] && [ -n "$etag" ]; then
-            # GitHub's answer is still the one kept. (Without it, ask afresh.)
+            # GitHub's answer is still the one kept, which the caller checks as it
+            # would a fresh one. A kept answer that is gone, changed or not JSON is
+            # dropped and asked for afresh, without an ETag.
             if tail -n +2 -- "$cached" >"$out" 2>/dev/null \
-                && [ "$(head -n 1 -- "$cached" 2>/dev/null)" = "$etag" ]; then
+                && [ "$(head -n 1 -- "$cached" 2>/dev/null)" = "$etag" ] \
+                && jq -e . "$out" >/dev/null 2>&1; then
                 rm -f -- "$headers"
                 printf '200\n'
                 return 0
