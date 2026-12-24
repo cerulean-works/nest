@@ -176,12 +176,28 @@ container_program() {
     [[ "${CONTAINER##*/}" == singularity ]] || return 0
     version=$("$path" --version 2>/dev/null) || version=""
     if [[ "$version" =~ ^singularity-ce\ version\ ([4-9]|[1-9][0-9]+)\. ]]; then
+        container_apptainer_variables
         CONTAINER_RUN=("$path" exec --no-oci)
     elif [[ ! "$version" =~ ^apptainer\ version\  ]]; then
         echo "error: $CONTAINER on $(hostname) is neither Apptainer nor SingularityCE 4 or later (it reports '${version:0:80}')." >&2
         echo "hint: set the Platform's CONTAINER_EXECUTABLE (NEST_SLURM_CONTAINER_EXECUTABLE or NEST_PLATFORM_<ID>_CONTAINER_EXECUTABLE) to one that is." >&2
         exit 1
     fi
+}
+# SingularityCE reads no APPTAINER variable, where Apptainer reads them first, before
+# the SINGULARITY ones it also honors. So with any APPTAINER variable set, SingularityCE
+# could run with a different bind, home or container variable, or without a
+# restriction such as APPTAINER_CONTAINALL: it is refused. With none set, both read the
+# same SINGULARITY variables, with the same values.
+container_apptainer_variables() {
+    local name names=()
+    for name in $(compgen -e); do
+        [[ "$name" == APPTAINER* ]] && names+=("$name")
+    done
+    ((${#names[@]} == 0)) && return 0
+    echo "error: $CONTAINER on $(hostname) would ignore the APPTAINER variables set for this job: ${names[*]:0:20}." >&2
+    echo "hint: unset them where jobs start, or set the SINGULARITY ones, which Apptainer also reads, instead." >&2
+    exit 1
 }
 container_missing() {
     echo "error: ${CONTAINER##*/} not found on $(hostname) (looked for '$CONTAINER')." >&2
@@ -536,7 +552,7 @@ else
         PROBE_STATUS=0
         timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
             srun --ntasks="$NEST_NNODES" --ntasks-per-node=1 --cpus-per-task=1 \
-            bash -c "set -euo pipefail; $(declare -f container_program container_missing container_exec nest_python probe_node); probe_node" ||
+            bash -c "set -euo pipefail; $(declare -f container_program container_apptainer_variables container_missing container_exec nest_python probe_node); probe_node" ||
             PROBE_STATUS=$?
         # The image's identity: reuse the hash computed for the environment, if any.
         IMAGE_SHA256="${IMAGE_HASH:-$(sha256sum "$IMAGE" | cut -d' ' -f1 || true)}"
@@ -583,7 +599,7 @@ else
         --ntasks-per-node="$NEST_TASKS_PER_NODE" \
         --cpus-per-task="${SLURM_CPUS_PER_TASK:-1}" \
         ${STEP_OPTIONS[@]+"${STEP_OPTIONS[@]}"} \
-        bash -c "set -euo pipefail; $(declare -f container_program container_missing container_exec gpu_error gpu_setup nest_python run_worker run_rank); run_rank" ||
+        bash -c "set -euo pipefail; $(declare -f container_program container_apptainer_variables container_missing container_exec gpu_error gpu_setup nest_python run_worker run_rank); run_rank" ||
         SRUN_STATUS=$?
     echo "Ranks finished srun_status=$SRUN_STATUS"
 

@@ -49,7 +49,7 @@ from nest.config import (
     container_executable,
     load_controller_config,
 )
-from nest.errors import RemoteExecutionError, WorkerProtocolError
+from nest.errors import RemoteExecutionError, SlurmJobError, WorkerProtocolError
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 
@@ -583,22 +583,94 @@ HOST_CANARIES = {
     "SINGULARITYENV_HOME": "/host-home",
 }
 
+APPTAINER_ONLY = [
+    # A value SingularityCE would replace with the SINGULARITYENV_ one.
+    {"APPTAINERENV_CANARY_BOTH": "apptainer-value", "SINGULARITYENV_CANARY_BOTH": "other"},
+    # Variables SingularityCE would drop: a container variable, a bind, a restriction.
+    {"APPTAINERENV_CANARY_A": "apptainer-prefix"},
+    {"APPTAINER_BIND": "/srv/data:/data"},
+    {"APPTAINER_BIND": "/srv/a:/a", "SINGULARITY_BIND": "/srv/b:/b"},
+    {"APPTAINER_CONTAINALL": "true"},
+    {"APPTAINER_NO_HOME": "true"},
+]
+"""Host settings Apptainer reads and SingularityCE does not: with any of them, the
+SingularityCE container would differ from the Apptainer one."""
 
-def test_host_prefixed_variables_reach_singularity_only_where_they_reach_apptainer(hpc):
-    _, _, apptainer, _ = _run_worker(hpc, func=_seen, extra_env=HOST_CANARIES)
-    _, _, singularity, _ = _run_worker(
-        hpc, container="singularity", func=_seen, extra_env=HOST_CANARIES
-    )
-    # Today, under Apptainer: both prefixes, APPTAINERENV_ first; never an unprefixed one.
-    assert apptainer == {
+
+def test_apptainer_reads_both_prefixes_as_before(hpc):
+    _, _, seen, _ = _run_worker(hpc, func=_seen, extra_env=HOST_CANARIES)
+    # Under Apptainer: both prefixes, APPTAINERENV_ first; never an unprefixed one.
+    assert seen == {
         "CANARY_A": "apptainer-prefix",
         "CANARY_S": "singularity-prefix",
         "CANARY_BOTH": "apptainer-value",
     }
-    # SingularityCE reads no APPTAINER variable: its names are a subset of Apptainer's.
-    # (Where a host sets both prefixes for one name, it gets the SINGULARITYENV_ value.)
-    assert singularity == {"CANARY_S": "singularity-prefix", "CANARY_BOTH": "singularity-value"}
-    assert set(singularity) <= set(apptainer)
+
+
+@pytest.mark.parametrize("host", APPTAINER_ONLY)
+def test_singularity_starts_no_container_while_an_apptainer_variable_is_set(hpc, host):
+    state, output, value, exit_code = _run_worker(
+        hpc, container="singularity", func=_seen, extra_env=host
+    )
+    assert (state, value, exit_code) == ("FAILED", None, "1:0")
+    names = " ".join(sorted(k for k in host if k.startswith("APPTAINER")))
+    assert f"would ignore the APPTAINER variables set for this job: {names}." in output
+    # Names only: no value reaches the log.
+    assert not any(v in output for v in host.values() if v != "true")
+    assert _execs(hpc, "singularity") == []
+
+
+@pytest.mark.parametrize("host", APPTAINER_ONLY)
+def test_apptainer_through_a_singularity_link_still_reads_apptainer_variables(hpc, host):
+    (hpc.state / "singularity-version.txt").write_text("apptainer version 1.4.5")
+    state, _, _, _ = _run_worker(hpc, container="singularity", func=_seen, extra_env=host)
+    assert state == "COMPLETED"
+
+
+def test_without_apptainer_variables_both_programs_get_the_same_host_settings(hpc):
+    host = {
+        "CANARY_PLAIN": "host",
+        "SINGULARITYENV_CANARY_S": "singularity-prefix",
+        "SINGULARITYENV_HOME": "/host-home",
+        "SINGULARITY_BIND": f"{hpc.base}/home:/data",
+    }
+    runs = {}
+    for container in ("apptainer", "singularity"):
+        state, _, seen, _ = _run_worker(hpc, container=container, func=_seen, extra_env=host)
+        execs = _execs(hpc, container)
+        assert state == "COMPLETED" and execs
+        runs[container] = (seen, [(c["home"], c.get("host_binds")) for c in execs])
+    assert runs["singularity"] == runs["apptainer"]
+    seen, launches = runs["apptainer"]
+    assert seen == {"CANARY_S": "singularity-prefix"}
+    assert all(binds == [[f"{hpc.base}/home", "/data"]] for _, binds in launches)
+
+
+def test_distributed_ranks_check_the_same_variables():
+    script = (REPOSITORY / "scripts" / "worker.sbatch").read_text()
+    shipped = [line for line in script.splitlines() if "$(declare -f container_program" in line]
+    assert len(shipped) == 2
+    assert all(" container_apptainer_variables " in line for line in shipped)
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_a_distributed_call_under_singularity_with_an_apptainer_variable_runs_nothing(start, hpc):
+    start(
+        NEST_SLURM_CONTAINER_EXECUTABLE="singularity",
+        NEST_SLURM_MEMORY_PER_GPU="1G",
+        APPTAINER_BIND="/srv/data:/data",
+    )
+
+    @nest.remote(gpu=2, nodes=2)
+    def rank():
+        return 1
+
+    with pytest.raises(SlurmJobError):
+        rank.remote()
+    assert _execs(hpc, "singularity") == []
+    [worker] = _sbatch(hpc, "worker.sbatch")
+    output = hpc.job_output(int(worker["job_id"]))
+    assert "would ignore the APPTAINER variables set for this job: APPTAINER_BIND." in output
 
 
 def test_host_variables_cannot_turn_singularity_into_oci_mode(hpc):
@@ -673,6 +745,66 @@ def test_the_build_refuses_a_hostile_program_before_anything_runs(tmp_path, valu
     assert result.returncode == 1
     assert "Invalid container executable" in result.stdout
     assert list(workdir.iterdir()) == []
+
+
+@pytest.mark.parametrize("host", APPTAINER_ONLY)
+def test_the_build_under_singularity_refuses_apptainer_variables(tmp_path, hpc, host):
+    workdir = tmp_path / "nest"
+    workdir.mkdir()
+    script = REPOSITORY / "scripts" / "environment-smoke.sbatch"
+    result = subprocess.run(
+        ["bash", str(script), ENV_ID, str(workdir), "copy", "singularity"],
+        env={**os.environ, **hpc.controller_settings(), **host},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "would ignore the APPTAINER variables set for this job" in result.stderr
+    assert not any(v in result.stderr for v in host.values() if v != "true")
+    assert list(workdir.iterdir()) == [] and _execs(hpc, "singularity") == []
+    # The line names the node: it is the operator's, and a Project member sees none of it.
+    assert member_build_log(result.stderr) == (
+        "Environment build failed; the runtime was not marked ready."
+    )
+
+
+def test_the_build_refusal_of_an_unknown_singularity_is_the_operators(tmp_path, hpc):
+    (hpc.state / "singularity-version.txt").write_text("singularity version 3.8.7")
+    workdir = tmp_path / "nest"
+    workdir.mkdir()
+    script = REPOSITORY / "scripts" / "environment-smoke.sbatch"
+    result = subprocess.run(
+        ["bash", str(script), ENV_ID, str(workdir), "copy", "singularity"],
+        env={**os.environ, **hpc.controller_settings()},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "is neither Apptainer nor SingularityCE 4 or later" in result.stderr
+    assert member_build_log(result.stderr) == (
+        "Environment build failed; the runtime was not marked ready."
+    )
+
+
+@pytest.mark.parametrize("host", APPTAINER_ONLY)
+def test_the_runtime_smoke_script_refuses_apptainer_variables_under_singularity(
+    tmp_path, hpc, host
+):
+    image = tmp_path / "image.sif"
+    image.write_bytes(b"")
+    script = REPOSITORY / "scripts" / "apptainer-smoke.sbatch"
+    result = subprocess.run(
+        ["bash", str(script), str(tmp_path), str(image), "singularity"],
+        env={**os.environ, **hpc.controller_settings(), **host},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "would ignore the APPTAINER variables set here" in result.stderr
+    assert _execs(hpc, "singularity") == []
 
 
 def test_a_remote_error_still_reports_under_singularity(start, hpc):
@@ -779,7 +911,6 @@ def test_real_singularity_runs_the_worker_and_the_build(request, monkeypatch, re
         "NEST_SLURM_CONTAINER_EXECUTABLE": "singularity",
         "HOME": str(host_home),
         "CANARY_PLAIN": "1",
-        "APPTAINERENV_CANARY_A": "1",
         "SINGULARITYENV_CANARY_S": "1",
     }
     with controller_at_free_port(**settings) as (_, _, address):
@@ -792,15 +923,16 @@ def test_real_singularity_runs_the_worker_and_the_build(request, monkeypatch, re
     assert view["python"].startswith("3.14.")
     # It ran in the environment the real build made, under the real program.
     assert "/workspace/environments/" in view["prefix"]
-    # --cleanenv: only SINGULARITYENV_ variables pass, as they (and APPTAINERENV_ ones)
-    # do under Apptainer; the host home is not mounted.
+    # --cleanenv: only SINGULARITYENV_ variables pass, as they do under Apptainer
+    # without APPTAINERENV_ ones; the host home is not mounted.
     assert view["canaries"] == ["CANARY_S"]
     assert not view["host_home_marker"]
     assert real_hpc.calls("apptainer") == []
 
 
-def test_real_singularity_refuses_oci_mode_from_the_host(real_hpc):
-    # The legacy checkout's worker script (this checkout's), run directly.
+def _real_worker(real_hpc, host):
+    """Runs this checkout's worker script directly under the real SingularityCE, with
+    `host` in the job's environment. Returns the job's state, output and directory."""
     execution_id = new_execution_id()
     job_dir = real_hpc.base / "jobs" / execution_id
     job_dir.mkdir(parents=True)
@@ -809,17 +941,25 @@ def test_real_singularity_refuses_oci_mode_from_the_host(real_hpc):
     result = subprocess.run(
         ["sbatch", "--parsable", "project/scripts/worker.sbatch", *args],
         cwd=real_hpc.base,
-        env={
-            **os.environ,
-            **real_hpc.controller_settings(),
-            "SINGULARITY_OCI": "1",
-            "SINGULARITY_NO_COMPAT": "1",
-        },
+        env={**os.environ, **real_hpc.controller_settings(), **host},
         capture_output=True,
         text=True,
         check=True,
     )
     job_id = int(result.stdout.split(";")[0])
-    assert real_hpc.job_state(job_id) == "FAILED"
-    assert "--oci and --no-oci" in real_hpc.job_output(job_id)
+    return real_hpc.job_state(job_id), real_hpc.job_output(job_id), job_dir
+
+
+def test_real_singularity_refuses_oci_mode_from_the_host(real_hpc):
+    host = {"SINGULARITY_OCI": "1", "SINGULARITY_NO_COMPAT": "1"}
+    state, output, job_dir = _real_worker(real_hpc, host)
+    assert state == "FAILED"
+    assert "--oci and --no-oci" in output
+    assert not (job_dir / "output.pkl").exists()
+
+
+def test_real_singularity_starts_nothing_while_an_apptainer_variable_is_set(real_hpc):
+    state, output, job_dir = _real_worker(real_hpc, {"APPTAINER_BIND": "/srv:/srv"})
+    assert state == "FAILED"
+    assert "would ignore the APPTAINER variables set for this job: APPTAINER_BIND." in output
     assert not (job_dir / "output.pkl").exists()

@@ -44,7 +44,8 @@ then run unmodified:
   (or `<state>/singularity-version.txt`). Each reads the host variables its program
   documents: `APPTAINER_*`/`APPTAINERENV_*` then the legacy `SINGULARITY_*`/
   `SINGULARITYENV_*` for Apptainer, only the `SINGULARITY` ones for SingularityCE
-  (`<PREFIX>ENV_<NAME>` sets `<NAME>` in the container, `<PREFIX>_NV` turns on `--nv`).
+  (`<PREFIX>ENV_<NAME>` sets `<NAME>` in the container, `<PREFIX>_NV` turns on `--nv`,
+  `<PREFIX>_BIND` adds binds, logged as `host_binds`).
   A host `SINGULARITY_OCI` with `--no-oci` fails as SingularityCE does; without it,
   and with `SINGULARITY_NO_COMPAT`, a one-path `--home` fails, since OCI mode would
   mount the host home there.
@@ -767,6 +768,10 @@ host_flag = lambda name: next(  # noqa: E731
 )
 if host_flag("NV").lower() in ("1", "true", "yes"):
     nv = True
+# <PREFIX>_BIND adds binds, comma-separated, like --bind.
+host_binds = [spec.split(":", 1) if ":" in spec else [spec, spec]
+              for spec in host_flag("BIND").split(",") if spec]
+binds += host_binds
 if singularity:
     oci = host_flag("OCI").lower() in ("1", "true", "yes")
     if oci and no_oci:
@@ -788,7 +793,8 @@ def outside(value):
 
 
 command = [outside(part) for part in command]
-log(tool, argv=sys.argv[1:], image=image, env=extra_env, clean=clean, nv=nv, home=home, pwd=pwd)
+log(tool, argv=sys.argv[1:], image=image, env=extra_env, clean=clean, nv=nv, home=home, pwd=pwd,
+    **({"host_binds": host_binds} if host_binds else {}))
 extra_env = {key: outside(value) for key, value in extra_env.items()}
 keep = ("PATH", "HOME", "TMPDIR") + tuple(k for k in os.environ if k.startswith("FAKE_HPC_"))
 env = {k: v for k, v in os.environ.items() if k in keep} if clean else dict(os.environ)

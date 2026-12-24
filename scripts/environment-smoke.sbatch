@@ -88,6 +88,20 @@ CONTAINER_RUN=("$APPTAINER_PATH" exec)
 if [[ "${APPTAINER##*/}" == singularity ]]; then
     CONTAINER_VERSION=$("$APPTAINER_PATH" --version 2>/dev/null) || CONTAINER_VERSION=""
     if [[ "$CONTAINER_VERSION" =~ ^singularity-ce\ version\ ([4-9]|[1-9][0-9]+)\. ]]; then
+    # SingularityCE reads no APPTAINER variable, where Apptainer reads them first, before
+    # the SINGULARITY ones it also honors. So with any APPTAINER variable set, SingularityCE
+    # could run with a different bind, home or container variable, or without a
+    # restriction such as APPTAINER_CONTAINALL: it is refused. With none set, both read the
+    # same SINGULARITY variables, with the same values.
+        APPTAINER_VARIABLES=()
+        for NAME in $(compgen -e); do
+            [[ "$NAME" == APPTAINER* ]] && APPTAINER_VARIABLES+=("$NAME")
+        done
+        if ((${#APPTAINER_VARIABLES[@]} > 0)); then
+            echo "error: $APPTAINER on $(hostname) would ignore the APPTAINER variables set for this job: ${APPTAINER_VARIABLES[*]:0:20}." >&2
+            echo "Environment build failed; the runtime was not marked ready." >&2
+            exit 1
+        fi
         CONTAINER_RUN=("$APPTAINER_PATH" exec --no-oci)
     elif [[ ! "$CONTAINER_VERSION" =~ ^apptainer\ version\  ]]; then
         echo "error: $APPTAINER on $(hostname) is neither Apptainer nor SingularityCE 4 or later (it reports '${CONTAINER_VERSION:0:80}')." >&2

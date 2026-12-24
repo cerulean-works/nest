@@ -846,11 +846,13 @@ operator (#427), and so its recorded failure reason and error message. Written o
 
 _OPERATOR_ONLY_LINE = re.compile(
     r"^(?:error: (?:apptainer|singularity) not found on .*"
+    r"|error: \S+ on \S+ (?:is neither Apptainer nor SingularityCE|would ignore the APPTAINER) .*"
     r"|.*(?:\bNEST_SLURM_|\bNEST_PLATFORM_|\bENV_BUILD_\w|\bWORKER_EXCLUDE\b).*)(?:\n|$)",
     re.MULTILINE,
 )
 """A build log line meant for operators: the script's `apptainer not found on <node>` (or
-`singularity`, when that is the program it looked for) and the
+`singularity`, when that is the program it looked for), its refusals of a `singularity`
+on a node that is not SingularityCE 4 or later or that has APPTAINER variables set, the
 hints naming Platform settings, or the Controller's exclude suggestion."""
 
 

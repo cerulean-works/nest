@@ -761,10 +761,16 @@ SingularityCE, with no `apptainer` command, sets the Platform's program instead:
   itself) stops the job before any container starts.
 - **No isolation is lost.** With `--cleanenv`, only the host variables each
   program documents reach the container: a few always-passed ones (`TERM` and the
-  proxy variables) and `<PREFIX>ENV_*` variables. Apptainer reads `APPTAINERENV_*`
-  and the legacy `SINGULARITYENV_*`; SingularityCE reads only `SINGULARITYENV_*`,
-  so it lets in a subset of what Apptainer does. Neither lets `--env` or a prefixed
-  variable set `HOME`. Keep `APPTAINER*` and `SINGULARITY*` variables out of the
+  proxy variables) and `<PREFIX>ENV_*` variables. Neither lets `--env` or a prefixed
+  variable set `HOME`. Apptainer reads its `APPTAINER*` variables first and the
+  legacy `SINGULARITY*` ones where those are unset; SingularityCE reads only
+  `SINGULARITY*`. So under SingularityCE, a job whose environment sets any
+  variable named `APPTAINER*` fails before any container starts, naming those
+  variables (not their values): SingularityCE would ignore them, and run with a
+  different bind, home or container variable, or without a restriction such as
+  `APPTAINER_CONTAINALL`. With none set, both programs read the same
+  `SINGULARITY*` variables with the same values. Set `SINGULARITY*` rather than
+  `APPTAINER*` variables on such a Platform, and keep both out of the
   Controller's SSH account environment unless you mean every job to see them.
 - **A missing program fails with its name.** A worker on a node without it fails
   with `<program> not found on <node> (looked for '<value>')` and exit status 127,

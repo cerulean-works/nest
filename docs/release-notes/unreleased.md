@@ -265,8 +265,10 @@
   names the container program every job runs: `apptainer` (the default),
   `singularity` (SingularityCE 4 or later), or an absolute path to either; anything
   else is refused at startup, and no caller can set it. SingularityCE runs with
-  `--no-oci` and the same options as Apptainer, and reads only the
-  `SINGULARITY*` host variables, a subset of what Apptainer reads.
+  `--no-oci` and the same options as Apptainer. It reads only the `SINGULARITY*`
+  host variables, which Apptainer also reads where its own `APPTAINER*` ones are
+  unset, so a job under SingularityCE whose environment sets any `APPTAINER*`
+  variable fails before any container starts.
   `ENV_BUILD_APPTAINER` keeps working and overrides it for environment builds only
   (it is now unset by default, which means "run `CONTAINER_EXECUTABLE`"). A missing
   program fails the job naming itself and the setting. With the setting unset,

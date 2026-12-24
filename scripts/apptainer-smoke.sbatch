@@ -58,6 +58,15 @@ CONTAINER_RUN=("$CONTAINER_PATH" exec)
 if [[ "${CONTAINER##*/}" == singularity ]]; then
     CONTAINER_VERSION=$("$CONTAINER_PATH" --version 2>/dev/null) || CONTAINER_VERSION=""
     if [[ "$CONTAINER_VERSION" =~ ^singularity-ce\ version\ ([4-9]|[1-9][0-9]+)\. ]]; then
+        # As in worker.sbatch: no APPTAINER variable, which SingularityCE would ignore.
+        APPTAINER_VARIABLES=()
+        for NAME in $(compgen -e); do
+            [[ "$NAME" == APPTAINER* ]] && APPTAINER_VARIABLES+=("$NAME")
+        done
+        if ((${#APPTAINER_VARIABLES[@]} > 0)); then
+            echo "error: $CONTAINER would ignore the APPTAINER variables set here: ${APPTAINER_VARIABLES[*]:0:20}." >&2
+            exit 1
+        fi
         CONTAINER_RUN=("$CONTAINER_PATH" exec --no-oci)
     elif [[ ! "$CONTAINER_VERSION" =~ ^apptainer\ version\  ]]; then
         echo "error: $CONTAINER is neither Apptainer nor SingularityCE 4 or later (it reports '${CONTAINER_VERSION:0:80}')." >&2
