@@ -418,7 +418,9 @@ def submit_call(
         `OSError`: If project environment files cannot be read.
         [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
             excludes this client's Python minor version. Nothing was sent.
-        [`source.SourcePackagingError`]: If the source project cannot be packaged.
+        [`source.SourcePackagingError`]: If the source project cannot be packaged,
+            or its `uv.lock` installs local packages an environment build cannot
+            install. Nothing was sent.
         `ConnectionError`: If the Controller stays unreachable.
         [`errors.AuthenticationRequiredError`], [`errors.RemoteAccessDeniedError`],
             [`errors.ProjectSelectionError`]: As for `.remote()`.

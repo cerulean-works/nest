@@ -76,18 +76,48 @@ dependencies. A source root without a `pyproject.toml` builds no environment.
 ### uv workspaces and local path dependencies
 
 The environment is built from `pyproject.toml` and `uv.lock` alone, without the
-rest of your project, so it cannot install a package from a local directory. When
-the source root's `uv.lock` installs one (a uv workspace member, which uv locks as
-`editable = "packages/a"`, or a `path`/`directory` dependency), no environment is
-built: the call runs in the standard Nest runtime and Nest prints a one-line hint
-naming those directories. The whole workspace is still sent as source, and each
-local package inside the source root imports on the worker from that source, ahead
-of the root (see [Send your local source code](source-packaging)). They are not
-installed: no entry points, no compiled extensions, and no third-party
-dependencies beyond the standard runtime. Path dependencies are not refused. What is restricted is building an
-environment: only the project itself (`.`) may be the local source of a build, and
-building workspaces is not supported yet. The deprecated `project=` still sends such a lock,
-as before, with a warning.
+rest of your project, so it cannot install a package from a local directory.
+
+**Virtual workspace members build.** A workspace member that uv does not
+install as a package (`[tool.uv] package = false`, or no `[build-system]` and not
+a dependency of the root) is locked as `virtual = "packages/a"`. uv installs nothing for it, so a
+`uv.lock` whose only local sources are virtual members and the root itself (`.`)
+builds an environment like any other: the remote function runs with the root's
+dependencies. Only the root's dependencies are installed, with the project
+itself left out. A member's own third-party dependencies are **not** installed,
+unless the root depends on that member, in which case uv installs them as part
+of the root's dependencies. Members import from the sent source, like the rest
+of your project.
+
+**Other local packages refuse the call.** When the source root's `uv.lock`
+installs a package from a local directory or file (a workspace member that is a
+package, which uv locks as `editable = "packages/a"`, or a `path`/`directory`
+dependency), the environment cannot be built. A remote call then fails before
+anything is sent, with `nest.source.SourcePackagingError` naming those packages,
+rather than running without the environment it asked for. A local call is never
+affected. There are three ways out:
+
+- **Run with the source alone, as before.** Leave `uv.lock` out of the source in
+  the source root's `pyproject.toml`:
+
+  ```toml
+  [tool.nest.source]
+  exclude = ["uv.lock"]
+  ```
+
+  The call runs in the standard Nest runtime, Nest prints the one-line hint for a
+  `uv.lock` that is not sent, and the whole workspace is still sent as source:
+  each local package inside the source root imports on the worker from that
+  source, ahead of the root (see [Send your local source code](source-packaging)).
+  They are not installed: no entry points, no compiled extensions, and no
+  third-party dependencies beyond the standard runtime.
+- **Make the members virtual.** Set `[tool.uv] package = false` in each listed
+  member's `pyproject.toml` and run `uv lock`, if the root does not need them
+  installed. The environment then builds as above.
+- **Depend on the package from an index or Git** instead of a local path.
+
+The deprecated `project=` still sends such a lock, as before, with a warning; the
+build then fails on the HPC.
 
 ## Run without the project environment
 
