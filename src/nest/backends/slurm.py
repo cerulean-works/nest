@@ -3650,8 +3650,9 @@ class SlurmBackend:
         before [`outcome.DISTRIBUTED_PROTOCOL`], a call with source before
         [`outcome.SOURCE_PROTOCOL`], or any call on a Platform whose
         `CONTAINER_EXECUTABLE` is not `apptainer` when the script does not declare it
-        (see [`backends.slurm.SlurmBackend.worker_container_executable`]). The Controller calls it before an environment
-        build too, so such a call never spends a build first.
+        (see [`backends.slurm.SlurmBackend.worker_container_executable`]). The
+        Controller calls it before an environment build too, so such a call never
+        spends a build first.
 
         Args:
             distributed (`bool`): The call runs ranks on several nodes.
@@ -4660,8 +4661,8 @@ class SlurmBackend:
         `--cpus-per-task=4`, on the call's partition. The script is also told the
         Platform's `ENV_LINK_MODE`, its container executable
         ([`backends.slurm.SlurmBackend.build_container_executable`]) and
-        `COMPUTE_NETWORK` (on `none`, `uv sync` runs offline). The time limit stays the one in
-        `scripts/environment-smoke.sbatch`.
+        `COMPUTE_NETWORK` (on `none`, `uv sync` runs offline). The time limit stays the
+        one in `scripts/environment-smoke.sbatch`.
 
         Args:
             env_dir (`str`): Directory under `worker_workdir/environments` whose name
@@ -4865,8 +4866,8 @@ class SlurmBackend:
         """
         The operator hint for a worker that exited 127 (command not found, such as a
         missing container program, the Platform's `CONTAINER_EXECUTABLE`): the node it
-        ran on and the `WORKER_EXCLUDE` to set or extend. `None` when the exit was not 127, the node is unknown, or the
-        Platform's `WORKER_EXCLUDE` already names it. Only a single, plain node name
+        ran on and the `WORKER_EXCLUDE` to set or extend. `None` when the exit was not
+        127, the node is unknown, or the Platform's `WORKER_EXCLUDE` already names it. Only a single, plain node name
         is suggested; a node list is left to the operator.
         """
         if parse_exit_code(record.exit_code) != (127, 0):
