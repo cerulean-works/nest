@@ -2,7 +2,7 @@
  * The Console's language (#466). The listener picks it for each page (`console_locale` in
  * console.py): the language chosen before (the `nest-locale` cookie), else the browser's
  * `Accept-Language`, else English, and only among those this Nest offers
- * (`NEST_CONSOLE_LANGUAGES`, English alone by default). It writes the choice into `<html lang>`
+ * (`NEST_CONSOLE_LANGUAGES`, every language by default). It writes the choice into `<html lang>`
  * and the offered ones into `data-locales`; the messages read it from there.
  *
  * Changing it reloads the page, so every message, date and number on it changes together.
