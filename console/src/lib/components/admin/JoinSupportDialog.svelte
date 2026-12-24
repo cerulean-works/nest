@@ -1,8 +1,8 @@
 <script lang="ts">
 	import { Checkbox, Input, Label, Select } from '@cerulean-works/ui';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
-	import { title } from '#lib/messages.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import { roleLabel } from '#lib/components/project/roles.ts';
 	import { SUPPORT_DEFAULT_HOURS, SUPPORT_MAX_HOURS, supportLabel } from '#lib/projects.ts';
 	import { adminChange } from './admin.ts';
 
@@ -19,13 +19,6 @@
 		{ value: 'member', label: m.admin_support_role_member() },
 		{ value: 'admin', label: m.admin_support_role_admin() }
 	];
-	const ROLE_NAMES: Record<string, () => string> = {
-		viewer: m.role_viewer,
-		member: m.role_member,
-		admin: m.role_admin
-	};
-	/** A role's name, in the page's language. */
-	const roleName = (r: string) => (Object.hasOwn(ROLE_NAMES, r) ? ROLE_NAMES[r]() : title(r));
 
 	let role = $state('viewer');
 	let hours = $state(SUPPORT_DEFAULT_HOURS);
@@ -61,7 +54,7 @@
 			`/api/admin/projects/${projectId}/support`,
 			{ reason, role, expires_in_hours: hours, elevated: role !== 'viewer' && elevated },
 			(r) =>
-				`${m.admin_support_joined({ role: roleName(role) })} ${supportLabel(r.membership.support_expires_at) ?? ''}`.trim()
+				`${m.admin_support_joined({ role: roleLabel(role) })} ${supportLabel(r.membership.support_expires_at) ?? ''}`.trim()
 		)}
 >
 	<div class="grid gap-3">

@@ -7,15 +7,9 @@
 	import RangePicker from '#lib/components/usage/RangePicker.svelte';
 	import UsageFacts from '#lib/components/usage/UsageFacts.svelte';
 	import { m } from '#lib/paraglide/messages.js';
+	import { roleLabel } from '#lib/components/project/roles.ts';
 	import { UsageView } from '#lib/usage-view.svelte.ts';
-	import {
-		elsewhereText,
-		hours,
-		roleName,
-		sumUncounted,
-		uncountedText,
-		type OwnUsage
-	} from '#lib/usage.ts';
+	import { elsewhereText, hours, sumUncounted, uncountedText, type OwnUsage } from '#lib/usage.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -34,7 +28,7 @@
 			value: (p) => p.name,
 			cell: projectCell
 		},
-		{ id: 'role', label: m.common_role(), from: 'sm', width: 100, value: (p) => roleName(p.role) },
+		{ id: 'role', label: m.common_role(), from: 'sm', width: 100, value: (p) => roleLabel(p.role) },
 		{
 			id: 'own',
 			label: m.usage_col_yours(),

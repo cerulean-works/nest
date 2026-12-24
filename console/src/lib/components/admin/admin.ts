@@ -58,16 +58,7 @@ const USER_STATUSES: Record<string, () => string> = {
 export const userStatusLabel = (status: string) =>
 	Object.hasOwn(USER_STATUSES, status) ? USER_STATUSES[status]() : title(status);
 
-const ROLES: Record<string, () => string> = {
-	owner: m.role_owner,
-	admin: m.role_admin,
-	member: m.role_member,
-	viewer: m.role_viewer
-};
-
-/** A Project role in words; one this Console doesn't know, as the server names it. */
-export const roleLabel = (role: string) =>
-	Object.hasOwn(ROLES, role) ? ROLES[role]() : title(role);
+export { roleLabel } from '#lib/components/project/roles.ts';
 
 /** What each requirement is called, short, and what it means, for someone new to Nest. */
 export const REQUIREMENTS: Record<Requirement, { label: string; need: string; gloss: string }> = {

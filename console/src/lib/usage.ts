@@ -165,14 +165,3 @@ export function memberName(member: MemberUsage): string {
 	if (member.kind === 'service') return m.usage_service_identities();
 	return member.display_name ?? member.email ?? m.usage_unnamed_member();
 }
-
-const ROLES: Record<string, () => string> = {
-	owner: m.role_owner,
-	admin: m.role_admin,
-	member: m.role_member,
-	viewer: m.role_viewer
-};
-
-/** A Project role's name, in the page's language; a role this Console doesn't know, as sent. */
-export const roleName = (role: string): string =>
-	Object.hasOwn(ROLES, role) ? ROLES[role]() : role;

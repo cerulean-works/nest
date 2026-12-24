@@ -27,7 +27,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { labelOf } from '#lib/projects.ts';
 	import type { LimitName, ProjectLimits } from '#lib/types.ts';
-	import { roleName } from '#lib/usage.ts';
+	import { roleLabel } from '#lib/components/project/roles.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -201,7 +201,7 @@
 		{/if}
 		{#if !view.can_edit}
 			<Notice class="mt-4 max-w-2xl">
-				{view.role ? m.limits_read_only_as({ role: roleName(view.role) }) : m.limits_read_only()}
+				{view.role ? m.limits_read_only_as({ role: roleLabel(view.role) }) : m.limits_read_only()}
 			</Notice>
 		{/if}
 

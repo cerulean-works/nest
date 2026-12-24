@@ -8,6 +8,7 @@
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { day } from '#lib/messages.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import { roleLabel } from '#lib/components/project/roles.ts';
 	import { labelOf, MANAGERS } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
@@ -20,15 +21,6 @@
 	const greeting = $derived(
 		who.display_name ? m.home_welcome_name({ name: who.display_name }) : m.home_welcome()
 	);
-
-	/** A Project role in words; one this Console doesn't know, as the server names it. */
-	const ROLES: Record<string, () => string> = {
-		owner: m.role_owner,
-		admin: m.role_admin,
-		member: m.role_member,
-		viewer: m.role_viewer
-	};
-	const roleLabel = (role: string) => (Object.hasOwn(ROLES, role) ? ROLES[role]() : role);
 
 	interface Step {
 		head: string;

@@ -11,7 +11,8 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { labelOf } from '#lib/projects.ts';
 	import { UsageView } from '#lib/usage-view.svelte.ts';
-	import { hours, memberName, roleName, type MemberUsage, type ProjectUsage } from '#lib/usage.ts';
+	import { hours, memberName, type MemberUsage, type ProjectUsage } from '#lib/usage.ts';
+	import { roleLabel } from '#lib/components/project/roles.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -44,7 +45,7 @@
 			label: m.common_role(),
 			from: 'lg',
 			width: 90,
-			value: (r) => (r.role ? roleName(r.role) : '')
+			value: (r) => (r.role ? roleLabel(r.role) : '')
 		},
 		{
 			id: 'hours',

@@ -12,6 +12,7 @@
 	import Rich from '#lib/components/Rich.svelte';
 	import { ineligible } from '#lib/messages.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import { roleLabel } from '#lib/components/project/roles.ts';
 	import { labelOf, UUID } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
@@ -69,18 +70,8 @@
 		(profile ? profile.exports : [info?.auth_export ?? null]).filter((x): x is string => !!x)
 	);
 
-	/**
-	 * A Project role, as the option's lower-case suffix ("owner"); one this Console doesn't know,
-	 * as the server names it.
-	 */
-	const ROLES: Record<string, () => string> = {
-		owner: m.role_owner,
-		admin: m.role_admin,
-		member: m.role_member,
-		viewer: m.role_viewer
-	};
-	const roleWord = (role: string) =>
-		Object.hasOwn(ROLES, role) ? ROLES[role]().toLocaleLowerCase() : role;
+	/** A Project role in lower case, as the picker's sentence reads it. */
+	const roleWord = (role: string) => roleLabel(role).toLocaleLowerCase();
 
 	// Commands and code, shown as written in every language.
 	const SELECT = 'uv run nest projects select'; // i18n-ignore: a command

@@ -20,6 +20,7 @@
 	import Page from '#lib/components/Page.svelte';
 	import Rich from '#lib/components/Rich.svelte';
 	import { m } from '#lib/paraglide/messages.js';
+	import { roleLabel } from '#lib/components/project/roles.ts';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { cpuOnlyLabel, day, title } from '#lib/messages.ts';
 	import { supportLabel } from '#lib/projects.ts';
@@ -86,14 +87,6 @@
 		account: { label: m.admin_action_link_account(), open: () => (linking = true) }
 	};
 
-	const ROLE_NAMES: Record<string, () => string> = {
-		owner: m.role_owner,
-		admin: m.role_admin,
-		member: m.role_member,
-		viewer: m.role_viewer
-	};
-	/** A role's name, in the page's language; a role this Console doesn't know, as the server says it. */
-	const roleName = (r: string) => (Object.hasOwn(ROLE_NAMES, r) ? ROLE_NAMES[r]() : title(r));
 	const APPROVAL_STATUSES: Record<string, () => string> = {
 		approved: m.admin_approval_approved,
 		revoked: m.admin_approval_revoked
@@ -139,7 +132,7 @@
 
 {#snippet roleCell(member: AdminMember)}
 	<span class="min-w-0 truncate" data-cell-hint>
-		{roleName(member.role)}
+		{roleLabel(member.role)}
 		{#if supportLabel(member.support_expires_at)}
 			<span class="text-muted-foreground">· {supportLabel(member.support_expires_at)}</span>
 		{/if}
@@ -207,7 +200,7 @@
 		</p>
 		<p class="mt-1 text-body text-muted-foreground">
 			{#if membership}
-				{m.admin_project_your_role({ role: roleName(membership.role) })}
+				{m.admin_project_your_role({ role: roleLabel(membership.role) })}
 				<a
 					href={resolve('/projects/[id]', { id: project.id })}
 					class="text-link underline-offset-4 hover:underline">{m.admin_project_open_yours()}</a
