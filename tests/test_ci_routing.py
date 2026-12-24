@@ -1986,6 +1986,71 @@ class GitHubLookupTest(unittest.TestCase):
             self.assertEqual(calls.count("/jobs?"), 4 * 10, calls)
 
 
+def replay_lookup(lookup: dict) -> str:
+    """github_job on one lookup's captured answers (the five lists of runs, and
+    each listed run's jobs), for the runner the lookup was made for."""
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        (tmp / "runs").mkdir()
+        (tmp / "jobs").mkdir()
+        for state, answer in lookup["runs"].items():
+            (tmp / "runs" / f"{state}-1").write_text(json.dumps(answer))
+        for run, answer in lookup["jobs"].items():
+            (tmp / "jobs" / run).write_text(json.dumps(answer))
+        runner = lookup["runner"]
+        script = (
+            f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+            f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n"
+            f'status=0; github_job {runner["id"]} "$NAME" || status=$?\n'
+            'echo "status=$status why=$lookup_why"\n'
+        )
+        result = subprocess.run(
+            ["bash", "-c", "set -euo pipefail\n" + script],
+            env={
+                "PATH": os.environ["PATH"],
+                "NAME": runner["name"],
+                "STUB_RUNS_DIR": str(tmp / "runs"),
+                # A run captured in no job list: never one of these lookups'.
+                "STUB_JOBS": "not captured",
+                "STUB_JOBS_DIR": str(tmp / "jobs"),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        found = re.search(r"status=(\d+)", result.stdout)
+        assert found is not None, result.stdout + result.stderr
+        return found.group(1) + ("" if found.group(1) == "0" else " " + result.stdout)
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+class LiveLookupFixtureTest(unittest.TestCase):
+    """Lookups made against live GitHub (read-only) while this repository's CI ran
+    on GitHub-hosted runners, for the runner of a job then in progress, replayed:
+    each list of runs and each run's jobs as GitHub answered, sanitized like
+    GITHUB_FIXTURE. Every one found that job and trusted it live."""
+
+    def load(self, name: str) -> list[dict]:
+        path = Path(__file__).parent / "fixtures" / "github-actions" / name
+        return json.loads(path.read_text())["lookups"]
+
+    def test_a_total_count_that_lags_behind_the_list(self) -> None:
+        # Captured: the in-progress runs counted 2 with 1 listed, and the queued runs
+        # counted 1 with none listed.
+        lookups = self.load("lagging-total-count.json")
+        lags = {
+            (state, answer["total_count"], len(answer["workflow_runs"]))
+            for lookup in lookups
+            for state, answer in lookup["runs"].items()
+            if answer["total_count"] != len(answer["workflow_runs"])
+        }
+        self.assertEqual(lags, {("in_progress", 2, 1), ("queued", 1, 0)})
+        for lookup in lookups:
+            with self.subTest(runner=lookup["runner"]["name"]):
+                self.assertEqual(replay_lookup(lookup), str(lookup["decision"]))
+
+
 class CoveragePathsTest(unittest.TestCase):
     """The coverage job combines data from shards that ran in checkouts at other
     paths (#478): the project's coverage settings record paths that don't depend on
