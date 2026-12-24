@@ -2537,6 +2537,105 @@ nproc() { echo 64; }
 """
 
 
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class BoundedTest(unittest.TestCase):
+    """bounded() (lib.sh) tells a timeout (124) from the command's own status by a mark
+    the watchdog leaves before it kills, never by how the watchdog ended (#478)."""
+
+    def bounded(self, script: str, cwd: Path) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", "-c", f"set -euo pipefail\n. {RUNNER_KIT / 'lib.sh'}\n{script}"],
+            env={"PATH": os.environ["PATH"], "TMPDIR": str(cwd)},
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+
+    def test_a_timeout_stays_124_when_the_watchdog_is_stopped_after_its_kill(self):
+        # The watchdog (a subshell of bounded's) lingers after its KILL, so bounded
+        # stops it before it exits on its own: the race in #479's CI, made certain.
+        linger = (
+            'kill() { builtin kill "$@"; local s=$?\n'
+            '  [ "$1" = -KILL ] && [ "$BASH_SUBSHELL" -ge 2 ] && sleep 1; return $s; }\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.bounded(linger + "bounded 1 sleep 30 || echo status=$?", Path(tmp))
+            self.assertEqual(result.stdout, "status=124\n", result.stderr)
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_nothing_in_the_group_outlives_the_limit_when_the_watchdog_is_stopped(self):
+        # The watchdog marks the limit as passed, then lingers before its KILL, and the
+        # command exits with 137 in that moment, leaving a child in its group. bounded
+        # stops the watchdog before its KILL, so it must kill the group itself.
+        delay = (
+            'kill() { [ "$1" = -KILL ] && [ "$BASH_SUBSHELL" -ge 2 ] && sleep 2\n'
+            '  builtin kill "$@"; }\n'
+        )
+        command = "sleep 30 >/dev/null 2>&1 & echo $! >child; sleep 1.3; exit 137"
+        with tempfile.TemporaryDirectory() as tmp:
+            child = Path(tmp) / "child"
+            result = self.bounded(
+                delay + f"bounded 1 sh -c '{command}' || echo status=$?", Path(tmp)
+            )
+            pid = int(child.read_text())
+            try:
+                self.assertEqual(result.stdout, "status=124\n", result.stderr)
+                stat = Path(f"/proc/{pid}/stat")
+                for _ in range(100):  # killed; its new parent may not have reaped it yet
+                    if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail(f"the command's child {pid} outlived the limit")
+            finally:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_a_command_that_ends_on_its_own_keeps_its_status(self):
+        script = (
+            "for c in 'exit 0' 'exit 7' 'sleep 1; kill -KILL $$'; do\n"
+            '  s=0; bounded 3 sh -c "$c" || s=$?; echo "$s"\n'
+            "done\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.bounded(script, Path(tmp))
+            self.assertEqual(result.stdout.split(), ["0", "7", "137"], result.stderr)
+
+    def test_a_timeout_under_set_e_is_124(self):
+        # Errexit is live inside bounded here, and the watchdog is gone after it fires.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.bounded("bounded 1 sleep 30", Path(tmp))
+            self.assertEqual(result.returncode, 124, result.stderr)
+
+    def test_calls_at_once_under_cpu_load(self):
+        burners = [
+            subprocess.Popen(["sh", "-c", "while :; do :; done"])
+            for _ in range(os.cpu_count() or 2)
+        ]
+        script = (
+            "for i in $(seq 20); do\n"
+            "  for k in 1 2 3 4; do ( s=0; bounded 0.2 sleep 30 || s=$?; echo t$s ) & done\n"
+            "  ( s=0; bounded 5 sh -c 'exit 3' || s=$?; echo o$s ) &\n"
+            "  wait\n"
+            "done\n"
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                result = self.bounded(script, Path(tmp))
+                self.assertEqual(os.listdir(tmp), [])
+        finally:
+            for burner in burners:
+                burner.kill()
+                burner.wait()
+        lines = result.stdout.split()
+        self.assertEqual(sorted(set(lines)), ["o3", "t124"], result.stderr)
+        self.assertEqual((lines.count("t124"), lines.count("o3")), (80, 20))
+
+
 @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
 class HostSideTest(unittest.TestCase):
     """What root does on the host for each job (lib.sh): one disposable runner
