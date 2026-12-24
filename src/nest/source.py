@@ -313,9 +313,10 @@ class SourcePackage:
         archive (`bytes`): gzip-compressed deterministic tar.
         digest (`str`): `sha256:` of the uncompressed tar.
         python_paths (`tuple[str, ...]`): Archive directories for `sys.path`, in
-            order: the import roots of the local packages the packaged `uv.lock`
+            order: the import roots of the local packages the root's `uv.lock`
             installs from inside the root (see [`source.local_import_roots`]),
-            then the discovered ones that the archive holds.
+            whether the lock is packaged or left out of the source, then the
+            discovered ones that the archive holds.
         files (`int`): Members in the archive.
         size (`int`): Bytes of file content, before compression.
         python_sources (`Mapping[str, bytes]`): The archive's regular `.py` files
@@ -535,11 +536,12 @@ def discover(func: Callable, root: Path | None = None) -> SourceRoot | None:
     return SourceRoot(project, tuple(_python_paths(project)))
 
 
-LOCAL_SOURCES = ("editable", "path", "directory", "virtual")
-"""`uv.lock` package source kinds that name a local directory."""
-
-_IMPORTABLE_SOURCES = ("editable", "path", "directory")
-"""Local source kinds whose package uv installs (a `virtual` one it does not)."""
+LOCAL_SOURCES = ("editable", "path", "directory")
+"""
+`uv.lock` package source kinds whose package uv installs from a local directory or
+file. A `virtual` one (a workspace member that is not a package) installs nothing,
+so it is not among them (#483).
+"""
 
 
 def _lock_sources(uv_lock: bytes, kinds: Iterable[str]) -> set[str]:
@@ -565,11 +567,13 @@ def _lock_sources(uv_lock: bytes, kinds: Iterable[str]) -> set[str]:
 
 def local_packages(uv_lock: bytes) -> list[str]:
     """
-    The directories other than the root (`.`) that `uv.lock` installs packages
-    from, as the lock names them: workspace members and path dependencies. The
-    Controller builds an environment from `pyproject.toml` and `uv.lock` alone,
-    without them, so such a lock cannot be built there. An unreadable lock names
-    none.
+    The local sources other than the root (`.`) that `uv.lock` installs packages
+    from, as the lock names them: workspace members that are packages
+    (`editable`) and path or directory dependencies. The Controller builds an
+    environment from `pyproject.toml` and `uv.lock` alone, without them, so such a
+    lock cannot be built there. A `virtual` member installs nothing and is not
+    named: a lock whose only local sources are `virtual` members builds (#483). An
+    unreadable lock names none.
     """
     return sorted(v for v in _lock_sources(uv_lock, LOCAL_SOURCES) if v != ".")
 
@@ -597,13 +601,14 @@ def local_import_roots(uv_lock: bytes, directories: set[str], files: set[str]) -
     wheel), adds none. The paths are relative to the root, like every Python path.
 
     Args:
-        uv_lock (`bytes`): The root's `uv.lock` as packaged.
+        uv_lock (`bytes`): The root's `uv.lock`, as packaged or, when the source
+            leaves it out, as on disk.
         directories (`set[str]`): The archive's directories (`"."` and every parent
             of a member).
         files (`set[str]`): The archive's regular files.
     """
     found = []
-    for value in sorted(_lock_sources(uv_lock, _IMPORTABLE_SOURCES)):
+    for value in sorted(_lock_sources(uv_lock, LOCAL_SOURCES)):
         package = local_package_dir(value)
         if package is None:
             continue
@@ -850,6 +855,11 @@ def package(source: SourceRoot) -> SourcePackage:
         )
     directories = _directories(name for name, *_ in entries)
     lock = next((d for n, d, _, _ in entries if n == "uv.lock" and d is not None), None)
+    if lock is None:
+        # Left out of the source, as `[tool.nest.source] exclude` does to run a
+        # workspace without an environment (#483): its local packages still import
+        # from the source. Only directories the archive holds are named.
+        lock = _unsent_lock(root)
     regular = {name for name, data, _, _ in entries if data is not None}
     local = local_import_roots(lock or b"", directories, regular)
     # Discovered paths keep priority for the cap; a local root is never among them,
@@ -879,6 +889,22 @@ def package(source: SourceRoot) -> SourcePackage:
             name: data for name, data, _, _ in entries if data is not None and name.endswith(".py")
         },
     )
+
+
+def _unsent_lock(root: Path) -> bytes | None:
+    """
+    The root's `uv.lock` when the source leaves it out, read only to find the
+    import roots of its local packages, never sent: a regular file (not a symlink)
+    of at most [`source.MAX_FILE_BYTES`], else `None`.
+    """
+    try:
+        # A FIFO or device is never opened, so never waited on.
+        if not stat.S_ISREG((root / "uv.lock").lstat().st_mode):
+            return None
+        data, _ = _read_regular(root / "uv.lock", MAX_FILE_BYTES)
+    except OSError, SourcePackagingError:
+        return None
+    return data if len(data) <= MAX_FILE_BYTES else None
 
 
 def _directories(names: Iterable[str]) -> set[str]:

@@ -670,6 +670,12 @@ def test_the_request_carries_the_source_unless_disabled(tmp_path, load):
 _LOCK = 'version = 1\nrequires-python = ">=3.14"\n'
 
 
+def _exclude_lock(root: Path, *more: str) -> None:
+    """Leaves the root's `uv.lock` (and `more`) out of the source, the way out of #483."""
+    with (root / "pyproject.toml").open("a") as handle:
+        handle.write(f"\n[tool.nest.source]\nexclude = {json.dumps(['uv.lock', *more])}\n")
+
+
 @pytest.fixture
 def hints(monkeypatch):
     """Forgets which roots were already hinted about, so each test sees its own hint."""
@@ -715,29 +721,106 @@ dependencies = [{ name = "a" }]
         ),
     ],
 )
-def test_a_lock_with_local_packages_builds_no_environment(
+def test_a_lock_with_local_packages_is_refused_before_anything_is_sent(
     tmp_path, load, hints, capsys, lock, local
 ):
+    # #483: an environment the Controller could not build from the two files
+    # alone is refused, rather than running the call without it.
     workspace = _project(tmp_path / "ws", {"uv.lock": lock})
     (workspace / "pyproject.toml").write_text(
         '[project]\nname = "ws"\nversion = "0"\n\n[tool.uv.workspace]\nmembers = ["packages/*"]\n'
     )
     member = _project(workspace / "packages" / "a")
     module = load(_write(member / "job.py", "def f():\n    return 1\n"))
+    with pytest.raises(SourcePackagingError) as caught:
+        client.build_request(module.f, Resources(), None, (), {})
+    message = str(caught.value)
+    assert f"The uv.lock of {workspace} installs local packages ({local})" in message
+    assert "Nothing was sent" in message
+    # The ways out, as a user can follow them.
+    assert (
+        f'add "uv.lock" to [tool.nest.source] exclude in {workspace / "pyproject.toml"}' in message
+    )
+    assert '[tool.nest.source]\n    exclude = ["uv.lock"]' in message
+    assert "[tool.uv] package = false" in message and "package index or Git" in message
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    "lock",
+    [
+        _WORKSPACE_LOCK,
+        _WORKSPACE_LOCK.replace('editable = "packages/a"', 'directory = "../libs/a"'),
+    ],
+)
+def test_excluding_the_lock_still_runs_with_the_source_alone(tmp_path, load, hints, capsys, lock):
+    # The way out the refusal names: the call runs as before #483, with today's hint.
+    workspace = _project(tmp_path / "ws", {"uv.lock": lock})
+    (workspace / "pyproject.toml").write_text(
+        '[project]\nname = "ws"\nversion = "0"\n\n[tool.uv.workspace]\nmembers = ["packages/*"]\n'
+    )
+    _exclude_lock(workspace)
+    member = _project(workspace / "packages" / "a")
+    module = load(_write(member / "job.py", "def f():\n    return 1\n"))
     request = client.build_request(module.f, Resources(), None, (), {})
-    # The whole workspace is sent as source, but no environment the Controller
-    # could not build from the two files alone.
     assert request.HasField("source") and not request.HasField("environment")
-    assert "packages/a/job.py" in _members(request.source.archive)
+    members = _members(request.source.archive)
+    assert "packages/a/job.py" in members and "uv.lock" not in members
     err = capsys.readouterr().err
-    assert err.count("\n") == 1 and f"({local})" in err
-    if local.startswith(".."):
-        # Outside the source root: not sent, and the hint is as before.
-        assert f"installs local packages ({local}), such as uv workspace members" in err
-        assert "Its source is still sent." in err
-    else:
-        assert "workspace members or path/directory dependencies" in err
-        assert "import from the shipped source but are not installed" in err
+    assert err == (
+        f"nest: the uv.lock of {workspace} is not sent: it is excluded from the source or not "
+        "a regular file; remote calls run without the project environment. Run `uv lock` "
+        "there to use its dependencies.\n"
+    )
+
+
+_VIRTUAL_LOCK = """\
+version = 1
+requires-python = ">=3.14"
+
+[manifest]
+members = ["a", "b", "ws"]
+
+[[package]]
+name = "a"
+version = "0"
+source = { virtual = "packages/a" }
+
+[[package]]
+name = "b"
+version = "0"
+source = { virtual = "../b" }
+
+[[package]]
+name = "ws"
+version = "0"
+source = { virtual = "." }
+"""
+
+
+@pytest.mark.parametrize("members", ["present", "absent"])
+def test_a_lock_whose_only_local_sources_are_virtual_builds(tmp_path, load, hints, capsys, members):
+    # #483: a virtual member installs nothing, so the two files build alone.
+    workspace = _project(tmp_path / "ws", {"uv.lock": _VIRTUAL_LOCK})
+    if members == "present":
+        _project(workspace / "packages" / "a")
+    module = load(_write(workspace / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.environment.uv_lock == _VIRTUAL_LOCK.encode()
+    assert request.environment.pyproject_toml == (workspace / "pyproject.toml").read_bytes()
+    assert source.local_packages(_VIRTUAL_LOCK.encode()) == []
+    assert capsys.readouterr().err == ""
+
+
+def test_a_virtual_member_does_not_hide_another_local_package(tmp_path, load, hints):
+    lock = (
+        _VIRTUAL_LOCK
+        + '\n[[package]]\nname = "c"\nversion = "0"\nsource = { editable = "packages/c" }\n'
+    )
+    workspace = _project(tmp_path / "ws", {"uv.lock": lock})
+    module = load(_write(workspace / "job.py", "def f():\n    return 1\n"))
+    with pytest.raises(SourcePackagingError, match=r"installs local packages \(packages/c\),"):
+        client.build_request(module.f, Resources(), None, (), {})
 
 
 def test_project_with_local_packages_sends_the_snapshot_and_says_why(
@@ -769,6 +852,7 @@ def test_project_with_local_packages_sends_the_snapshot_and_says_why(
             assert handle is not None and handle.read() == sent
     err = capsys.readouterr().err
     assert "installs local packages (packages/a)" in err and "leaves one out" not in err
+    assert 'unless "uv.lock" is in [tool.nest.source] exclude' in err
 
 
 @pytest.mark.parametrize("lock", ["package = 1\n", "[[package]]\nsource = 1\n", "\\xff"])
@@ -829,14 +913,14 @@ def test_local_packages_import_roots_come_before_the_root(
     tmp_path, load, hints, capsys, shape, layout
 ):
     root, expected = _local_package_project(tmp_path / "proj", shape, layout)
+    # The lock is left out of the source (#483), yet still names the import roots.
+    _exclude_lock(root)
     module = load(_write(root / "job.py", JOB))
     request = client.build_request(module.f, Resources(), None, (), {})
     assert list(request.source.python_paths) == [expected, "."]
     assert not request.HasField("environment")
-    err = capsys.readouterr().err
-    assert "local packages (workspace members or path/directory dependencies)" in err
-    assert "import from the shipped source but are not installed" in err
-    assert "no entry points, no compiled extensions" in err
+    assert "uv.lock" not in _members(request.source.archive)
+    assert "is not sent: it is excluded from the source" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("layout", ["src", "flat"])
@@ -848,7 +932,7 @@ def test_a_locally_imported_package_still_comes_first(tmp_path, layout):
     assert package(SourceRoot(root, (".",))).python_paths == packaged.python_paths
 
 
-def test_an_in_root_virtual_member_is_not_called_unsent(tmp_path, load, hints, capsys):
+def test_the_refusal_names_every_local_package_but_no_virtual_member(tmp_path, load, hints):
     root, _ = _local_package_project(tmp_path / "proj", "workspace", "src")
     with (root / "uv.lock").open("a") as handle:
         handle.write(
@@ -857,15 +941,15 @@ def test_an_in_root_virtual_member_is_not_called_unsent(tmp_path, load, hints, c
         )
     _write(root / "libs/tools/pyproject.toml", '[project]\nname = "tools"\nversion = "0"\n')
     module = load(_write(root / "job.py", JOB))
-    client.build_request(module.f, Resources(), None, (), {})
-    err = capsys.readouterr().err
-    assert "dependencies) (libs/mylib), which" in err
-    assert "Local packages (../far) are not sent" in err
-    assert "libs/tools" not in err
+    with pytest.raises(SourcePackagingError) as caught:
+        client.build_request(module.f, Resources(), None, (), {})
+    assert "installs local packages (../far, libs/mylib)," in str(caught.value)
+    assert "libs/tools" not in str(caught.value)
 
 
 def test_the_request_names_no_absolute_path(tmp_path, load, hints):
     root, _ = _local_package_project(tmp_path / "proj", "path", "src")
+    _exclude_lock(root)
     module = load(_write(root / "job.py", JOB))
     request = client.build_request(module.f, Resources(), None, (), {})
     assert all(not p.startswith("/") and ".." not in p for p in request.source.python_paths)
@@ -919,6 +1003,8 @@ def test_a_local_package_outside_the_root_adds_no_path(tmp_path, load, hints, ca
         + f'\n[[package]]\nname = "mylib"\nversion = "0"\nsource = {{ directory = {json.dumps(value)} }}\n'
     )
     root = _project(tmp_path / "proj", {"uv.lock": lock, "mylib/src/mylib/__init__.py": GREET})
+    if value != ".":
+        _exclude_lock(root)
     module = load(_write(root / "job.py", JOB))
     request = client.build_request(module.f, Resources(), None, (), {})
     assert list(request.source.python_paths) == ["."]
@@ -926,17 +1012,16 @@ def test_a_local_package_outside_the_root_adds_no_path(tmp_path, load, hints, ca
     if value == ".":
         assert request.HasField("environment") and not err
     else:
-        assert f"installs local packages ({value}), such as uv workspace members" in err
+        assert "is not sent: it is excluded from the source" in err
 
 
 def test_an_excluded_local_package_adds_no_path(tmp_path, load, hints, capsys):
     root, _ = _local_package_project(tmp_path / "proj", "workspace", "src")
-    with (root / "pyproject.toml").open("a") as handle:
-        handle.write('\n[tool.nest.source]\nexclude = ["libs/**"]\n')
+    _exclude_lock(root, "libs/**")
     module = load(_write(root / "job.py", JOB))
     request = client.build_request(module.f, Resources(), None, (), {})
     assert list(request.source.python_paths) == ["."]
-    assert "such as uv workspace members" in capsys.readouterr().err
+    assert "is not sent: it is excluded from the source" in capsys.readouterr().err
 
 
 def test_a_src_package_is_not_an_import_root(tmp_path):
@@ -1022,6 +1107,17 @@ def test_an_excluded_lock_symlink_leaving_the_root_is_neither_read_nor_sent(
     assert not request.HasField("environment")
     assert _LOCK.encode() not in request.SerializeToString()
     assert "excluded from the source" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs on this platform")
+def test_an_excluded_lock_that_is_not_a_regular_file_is_never_opened(tmp_path, load, hints):
+    # Read only for import roots (#483): a FIFO would block a plain open.
+    root = _project(tmp_path / "proj")
+    _exclude_lock(root)
+    os.mkfifo(root / "uv.lock")
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert list(request.source.python_paths) == ["."]
 
 
 def test_project_sending_files_the_source_excludes_warns(tmp_path, load, capsys):
@@ -1166,6 +1262,40 @@ def test_a_packaging_error_sends_nothing(tmp_path, load, monkeypatch):
         remote.remote()
 
 
+@pytest.mark.parametrize("path", ["remote", "submit", "submit_with_key", "distributed"])
+def test_an_unbuildable_lock_is_refused_before_any_submission(
+    tmp_path, load, hints, monkeypatch, path
+):
+    # #483, on every path that submits work: nothing connects, packages or not.
+    from nest import execution
+
+    def boom(*args, **kwargs):
+        raise AssertionError("connected")
+
+    for target, name in (
+        (client, "_channel"),
+        (execution, "_channel"),
+        (grpc, "insecure_channel"),
+        (grpc, "secure_channel"),
+    ):
+        monkeypatch.setattr(target, name, boom)
+    workspace = _project(tmp_path / "ws", {"uv.lock": _WORKSPACE_LOCK})
+    module = load(_write(workspace / "job.py", "def f(x):\n    return 2 * x\n"))
+    fn = nest.remote(nodes=2)(module.f) if path == "distributed" else nest.remote()(module.f)
+    call = {
+        "remote": lambda: fn.remote(21),
+        "distributed": lambda: fn.remote(21),
+        "submit": lambda: fn.submit(21),
+        "submit_with_key": lambda: fn.submit_with_key("nest-test-483", 21),
+    }[path]
+    with pytest.raises(
+        SourcePackagingError, match=r"local packages \(packages/a\).*Nothing was sent"
+    ):
+        call()
+    # A local call is never refused: it packages nothing.
+    assert fn(21) == 42 and fn.local(21) == 42
+
+
 # End to end through the Controller and worker script
 
 
@@ -1258,6 +1388,7 @@ def test_a_local_package_imports_remotely_without_a_local_import(
     # The client never imported mylib, and the function imports it in its body (#366).
     start()
     root, _ = _local_package_project(tmp_path / "proj", shape, "src")
+    _exclude_lock(root)
     monkeypatch.delitem(sys.modules, "mylib", raising=False)
     module = load(_write(root / "job.py", JOB))
     assert "mylib" not in sys.modules

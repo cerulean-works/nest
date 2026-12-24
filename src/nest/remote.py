@@ -275,7 +275,9 @@ class RemoteFunction:
             [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
                 excludes this client's Python minor version. Nothing was sent.
             [`source.SourcePackagingError`]: If the source project cannot be
-                packaged safely; nothing was sent.
+                packaged safely, or its `uv.lock` installs local packages that an
+                environment build cannot install (workspace members that are
+                packages, path dependencies); nothing was sent.
             `ConnectionError`: If the controller is unavailable.
             [`errors.RpcTimeoutError`]: If the 900-second request deadline expires.
             [`errors.InfrastructureError`]: If the Controller reports a classified
@@ -314,6 +316,7 @@ class RemoteFunction:
                 the discovered source root. Nothing was sent.
             [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
                 excludes this client's Python minor version. Nothing was sent.
+            [`source.SourcePackagingError`]: As for `.remote()`; nothing was sent.
             `ConnectionError`: If the Controller stays unreachable.
             `grpc.RpcError`: If the Controller refused the submission, such as an
                 admission limit or a Controller without the Execution Registry.
