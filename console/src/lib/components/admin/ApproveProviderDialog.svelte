@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Input, Label, StateMark } from '@cerulean-works/ui';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { ProviderPolicy } from '#lib/types.ts';
 	import { adminChange } from './admin.ts';
 	import { policyWhy } from './provider.ts';
@@ -24,32 +25,35 @@
 
 <ActionDialog
 	bind:open
-	title="Approve the Provider"
-	description="Records the operator’s sign-off that {projectName} may use this Controller’s HPC provider."
-	submit={why ? 'Record approval anyway' : 'Approve'}
+	title={m.admin_approve_title()}
+	description={m.admin_approve_description({ project: projectName })}
+	submit={why ? m.admin_approve_anyway() : m.common_approve()}
 	ready={!!provider.trim()}
-	reason="Approve {projectName} for {provider.trim() || 'the Provider'}"
+	reason={m.admin_approve_reason({
+		project: projectName,
+		provider: provider.trim() || m.admin_approve_the_provider()
+	})}
 	run={(reason) =>
 		adminChange(
 			'/api/admin/provider-approvals/approve',
 			{ provider: provider.trim(), project_id: projectId, reason },
-			why ? 'Approval recorded. It doesn’t change what can run here yet.' : 'Provider approved.'
+			why ? m.admin_approve_done_recorded() : m.admin_approve_done()
 		)}
 >
 	<div class="grid gap-1.5">
-		<Label for="approve-provider">Provider</Label>
+		<Label for="approve-provider">{m.common_provider()}</Label>
 		<Input
 			id="approve-provider"
 			bind:value={provider}
 			class="font-mono"
 			autocomplete="off"
 			spellcheck="false"
-			placeholder="e.g. nchc"
+			placeholder={m.admin_approve_placeholder()}
 		/>
 		<p class="text-small text-muted-foreground">
 			{policy.provider
-				? `This Controller checks “${policy.provider}”.`
-				: 'This Controller didn’t say which Provider it checks.'}
+				? m.admin_approve_checks({ provider: policy.provider })
+				: m.admin_approve_checks_unknown()}
 		</p>
 	</div>
 	{#if why}
@@ -57,7 +61,7 @@
 			<!-- Wraps on a phone: a warning about compute is never cut short. -->
 			<StateMark
 				state="preempting"
-				label="This won’t let the Project run work here yet."
+				label={m.admin_approve_not_yet()}
 				class="whitespace-normal [&>span:last-child]:whitespace-normal"
 			/>
 			<p class="text-muted-foreground">{why}</p>

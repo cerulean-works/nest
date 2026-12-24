@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { ApiError } from '#lib/api.ts';
-import { formatLocale, getLocale, languageName, offered } from '#lib/i18n.ts';
-import { describe as explain, day } from '#lib/messages.ts';
+import { formatLocale, gap, getLocale, languageName, offered } from '#lib/i18n.ts';
+import { describe as explain, day, when } from '#lib/messages.ts';
 
 // In the browser: the listener's choice is the page's `<html lang>` and `data-locales`.
 function page(lang: string, locales: string) {
@@ -100,5 +100,22 @@ describe('dates', () => {
 		expect(day(at)).toBe(
 			new Date(at).toLocaleDateString('zh-TW', { day: 'numeric', month: 'short', year: 'numeric' })
 		);
+	});
+});
+
+describe('sentences side by side', () => {
+	it('get a space after English and none after a full-width stop', () => {
+		expect(gap('Nobody has signed in yet.')).toBe(' ');
+		expect(gap('還沒有人登入過 Nest。')).toBe('');
+		expect(gap('要取消這次執行嗎？')).toBe('');
+	});
+});
+
+describe('times in Chinese', () => {
+	it('use a 24-hour clock, so a timestamp stays as short as in English', () => {
+		page('zh-TW', 'en zh-TW');
+		const text = when('2026-12-02T14:05:00Z');
+		expect(text).not.toMatch(/[上下]午/);
+		expect(text).toMatch(/\d{2}:\d{2}$/);
 	});
 });

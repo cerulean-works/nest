@@ -2,6 +2,7 @@
 	import { Input, Label, Select } from '@cerulean-works/ui';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import { platformName } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { Platform } from '#lib/types.ts';
 	import { adminChange } from './admin.ts';
 
@@ -27,20 +28,23 @@
 
 <ActionDialog
 	bind:open
-	title="Grant a Platform"
-	description="Lets {projectName}’s members run work on this HPC system. They still need a Slurm account on it to be charged to."
-	submit="Grant Platform"
+	title={m.admin_grant_title()}
+	description={m.admin_grant_description({ project: projectName })}
+	submit={m.admin_grant_submit()}
 	ready={!!platform.trim()}
-	reason="Grant {chosen?.display_name ?? (platform.trim() || 'a Platform')} to {projectName}"
+	reason={m.admin_grant_reason({
+		platform: chosen?.display_name ?? (platform.trim() || m.admin_grant_a_platform()),
+		project: projectName
+	})}
 	run={(reason) =>
 		adminChange(
 			`/api/admin/projects/${projectId}/platforms/grant`,
 			{ platform: platform.trim(), reason },
-			`Granted ${chosen?.display_name ?? platform.trim()}.`
+			m.admin_grant_done({ platform: chosen?.display_name ?? platform.trim() })
 		)}
 >
 	<div class="grid gap-1.5">
-		<Label for="grant-platform">Platform</Label>
+		<Label for="grant-platform">{m.nav_platform()}</Label>
 		{#if choices.length}
 			<Select.Root type="single" bind:value={platform} items={options}>
 				<Select.Trigger id="grant-platform" class="w-full" />
@@ -53,10 +57,10 @@
 				id="grant-platform"
 				bind:value={platform}
 				autocomplete="off"
-				placeholder="e.g. nano4"
+				placeholder={m.admin_grant_placeholder()}
 			/>
 			<p class="text-small text-muted-foreground">
-				This Nest didn’t list its Platforms, so type the Platform’s short name (its slug).
+				{m.admin_grant_no_list()}
 			</p>
 		{/if}
 	</div>

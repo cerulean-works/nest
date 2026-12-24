@@ -2,6 +2,7 @@
 	import { Checkbox, Input, Label, Select } from '@cerulean-works/ui';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import { title } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import { SUPPORT_DEFAULT_HOURS, SUPPORT_MAX_HOURS, supportLabel } from '#lib/projects.ts';
 	import { adminChange } from './admin.ts';
 
@@ -14,10 +15,17 @@
 	let { open = $bindable(), projectId, projectName }: Props = $props();
 
 	const ROLES = [
-		{ value: 'viewer', label: 'Viewer (look only)' },
-		{ value: 'member', label: 'Member (can run work)' },
-		{ value: 'admin', label: 'Admin (can run work and manage members)' }
+		{ value: 'viewer', label: m.admin_support_role_viewer() },
+		{ value: 'member', label: m.admin_support_role_member() },
+		{ value: 'admin', label: m.admin_support_role_admin() }
 	];
+	const ROLE_NAMES: Record<string, () => string> = {
+		viewer: m.role_viewer,
+		member: m.role_member,
+		admin: m.role_admin
+	};
+	/** A role's name, in the page's language. */
+	const roleName = (r: string) => (Object.hasOwn(ROLE_NAMES, r) ? ROLE_NAMES[r]() : title(r));
 
 	let role = $state('viewer');
 	let hours = $state(SUPPORT_DEFAULT_HOURS);
@@ -34,17 +42,18 @@
 		if (role === 'viewer') elevated = false;
 	});
 	const elevatedText = $derived(
-		`I need the ${title(role)} role: it can run work charged to ${projectName}’s HPC allocation` +
-			`${role === 'admin' ? ' and manage its members' : ''}. This choice is audited.`
+		role === 'admin'
+			? m.admin_support_elevated_admin({ project: projectName })
+			: m.admin_support_elevated_member({ project: projectName })
 	);
 	const validHours = $derived(Number.isInteger(hours) && hours >= 1 && hours <= SUPPORT_MAX_HOURS);
 </script>
 
 <ActionDialog
 	bind:open
-	title="Join {projectName} as support"
-	description="You become a member for a limited time, to help. The Owner and Admins are emailed, and the reason is kept in the Project’s Activity and the platform audit log. They can remove you at any time."
-	submit="Join as support"
+	title={m.admin_support_title({ project: projectName })}
+	description={m.admin_support_description()}
+	submit={m.admin_project_join_support()}
 	ready={validHours && (role === 'viewer' || elevated)}
 	reason=""
 	run={(reason) =>
@@ -52,12 +61,12 @@
 			`/api/admin/projects/${projectId}/support`,
 			{ reason, role, expires_in_hours: hours, elevated: role !== 'viewer' && elevated },
 			(r) =>
-				`Joined as ${title(role)}. ${supportLabel(r.membership.support_expires_at) ?? ''}`.trim()
+				`${m.admin_support_joined({ role: roleName(role) })} ${supportLabel(r.membership.support_expires_at) ?? ''}`.trim()
 		)}
 >
 	<div class="grid gap-3">
 		<div class="grid gap-1.5">
-			<Label for="support-role">Role</Label>
+			<Label for="support-role">{m.common_role()}</Label>
 			<Select.Root type="single" bind:value={role} items={ROLES}>
 				<Select.Trigger id="support-role" class="w-full" />
 				<Select.Content>
@@ -72,7 +81,7 @@
 			</Label>
 		{/if}
 		<div class="grid gap-1.5">
-			<Label for="support-hours">Expires after (hours)</Label>
+			<Label for="support-hours">{m.admin_support_hours()}</Label>
 			<Input
 				id="support-hours"
 				type="number"
@@ -82,8 +91,10 @@
 				bind:value={hours}
 			/>
 			<p class="text-small text-muted-foreground">
-				{SUPPORT_DEFAULT_HOURS} hours by default, at most {SUPPORT_MAX_HOURS} (seven days). It is removed
-				automatically when it expires, and you can leave sooner.
+				{m.admin_support_hours_hint({
+					default: String(SUPPORT_DEFAULT_HOURS),
+					max: String(SUPPORT_MAX_HOURS)
+				})}
 			</p>
 		</div>
 	</div>

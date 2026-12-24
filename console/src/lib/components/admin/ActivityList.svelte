@@ -2,6 +2,7 @@
 	import { EmptyState } from '@cerulean-works/ui';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { when } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { AuditEvent } from '#lib/types.ts';
 	import { eventName, outcomeNote } from './admin.ts';
 
@@ -16,16 +17,16 @@
 
 	const who = (e: AuditEvent) =>
 		e.actor_user_id
-			? (names[e.actor_user_id] ?? 'Unknown user')
+			? (names[e.actor_user_id] ?? m.adminu_unknown_user())
 			: e.actor_operator
-				? `${e.actor_operator} (operator)`
+				? m.adminu_by_operator({ name: e.actor_operator })
 				: 'Nest';
 
 	const columns: Column<AuditEvent>[] = [
-		{ id: 'when', label: 'When', width: 150, cell: whenCell },
-		{ id: 'event', label: 'Change', cell: eventCell },
-		{ id: 'by', label: 'By', from: 'sm', width: 180, format: who },
-		{ id: 'reason', label: 'Reason', from: 'md', cell: reasonCell }
+		{ id: 'when', label: m.adminu_col_when(), width: 150, cell: whenCell },
+		{ id: 'event', label: m.adminu_col_change(), cell: eventCell },
+		{ id: 'by', label: m.adminu_col_by(), from: 'sm', width: 180, format: who },
+		{ id: 'reason', label: m.adminu_col_reason(), from: 'md', cell: reasonCell }
 	];
 </script>
 
@@ -53,5 +54,5 @@
 {/snippet}
 
 <Table {columns} rows={events} key={(e) => String(e.id)} {label}>
-	{#snippet empty()}<EmptyState title="No changes recorded yet" class="py-4" />{/snippet}
+	{#snippet empty()}<EmptyState title={m.adminu_no_changes_yet()} class="py-4" />{/snippet}
 </Table>

@@ -17,6 +17,9 @@
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { describe, when } from '#lib/messages.ts';
+	import Rich from '#lib/components/Rich.svelte';
+	import { gap } from '#lib/i18n.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { TestEmail } from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
@@ -58,11 +61,13 @@
 	let pending = $state(false);
 	let error = $state<string | null>(null);
 
+	/** An example address, the same in every language. */
+	const EXAMPLE_ADDRESS = 'ada@example.org'; // i18n-ignore: an e-mail address
 	const ADDRESS = /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/;
 
 	function minutes(seconds: unknown): string {
 		const n = Math.max(1, Math.ceil(Number(seconds) / 60) || 1);
-		return n === 1 ? '1 minute' : `${n} minutes`;
+		return n === 1 ? m.admin_email_minute_one() : m.admin_email_minutes({ n: String(n) });
 	}
 
 	function limitSentence(failure: ApiError): string {
@@ -70,11 +75,14 @@
 		const wait = minutes(failure.body.retry_after);
 		switch (failure.body.limit) {
 			case 'admin':
-				return `You have sent the most test emails allowed in an hour (${limits?.per_admin_per_hour}). Try again in ${wait}.`;
+				return m.admin_email_limit_admin({ limit: String(limits?.per_admin_per_hour), wait });
 			case 'deployment':
-				return `This Nest has sent its hourly allowance of test emails (${limits?.per_deployment_per_hour}). Try again in ${wait}.`;
+				return m.admin_email_limit_deployment({
+					limit: String(limits?.per_deployment_per_hour),
+					wait
+				});
 			case 'unsent':
-				return 'Earlier test emails are still waiting to be sent. Wait for them to finish, then try again.';
+				return m.admin_email_limit_unsent();
 			default:
 				return describe(failure);
 		}
@@ -84,8 +92,7 @@
 		e.preventDefault();
 		error = null;
 		const address = recipient.trim();
-		if (!ADDRESS.test(address))
-			return (error = 'Enter one email address, such as ada@example.org.');
+		if (!ADDRESS.test(address)) return (error = m.admin_email_invalid());
 		pending = true;
 		if (requestFor !== address) requestId = null;
 		requestId ??= crypto.randomUUID();
@@ -98,7 +105,7 @@
 			requestId = null;
 			fresh = [queued, ...tests.filter((t) => t.id !== queued.id)];
 			watchUntil = Date.now() + WATCH_MS;
-			toast.success(`Test email queued for ${address}.`);
+			toast.success(m.admin_email_queued({ address }));
 		} catch (failure) {
 			if (failure instanceof ApiError) requestId = null;
 			if (revoked(failure)) return;
@@ -138,41 +145,45 @@
 	});
 
 	function stateOf(t: TestEmail): { state: StateTone; text: string } {
-		if (t.status === 'sent') return { state: 'finished', text: 'Accepted by SMTP' };
-		if (t.status === 'failed') return { state: 'failed', text: 'Failed' };
-		if (t.status === 'sending') return { state: 'running', text: 'Sending' };
+		if (t.status === 'sent') return { state: 'finished', text: m.admin_email_accepted_smtp() };
+		if (t.status === 'failed') return { state: 'failed', text: m.state_failed() };
+		if (t.status === 'sending') return { state: 'running', text: m.admin_email_sending() };
 		return t.attempts > 0
-			? { state: 'preempting', text: 'Retrying' }
-			: { state: 'idle', text: 'Queued' };
+			? { state: 'preempting', text: m.admin_email_retrying() }
+			: { state: 'idle', text: m.state_queued() };
 	}
 
 	function detailOf(t: TestEmail): string {
-		if (t.status === 'sent') return `Accepted ${when(t.sent_at)}`;
+		if (t.status === 'sent') return m.admin_email_accepted_at({ when: when(t.sent_at) });
 		if (t.status === 'failed')
 			return t.last_error_kind === 'permanent'
-				? 'Rejected by the mail server; not retried.'
-				: 'Out of attempts.';
-		if (t.attempts > 0) return `Next attempt ${when(t.next_attempt_at)}`;
-		return 'Waiting for the delivery worker.';
+				? m.admin_email_rejected()
+				: m.admin_email_out_of_attempts();
+		if (t.attempts > 0) return m.admin_email_next_attempt({ when: when(t.next_attempt_at) });
+		return m.admin_email_waiting();
 	}
 
 	const columns: Column<TestEmail>[] = [
-		{ id: 'when', label: 'Requested', minWidth: 160, cell: whenCell },
-		{ id: 'to', label: 'To', from: 'sm', format: (t) => t.recipient_hint },
-		{ id: 'status', label: 'Status', minWidth: 120, cell: statusCell },
+		{ id: 'when', label: m.admin_email_requested(), minWidth: 160, cell: whenCell },
+		{ id: 'to', label: m.admin_email_to_column(), from: 'sm', format: (t) => t.recipient_hint },
+		{ id: 'status', label: m.common_status(), minWidth: 120, cell: statusCell },
 		{
 			id: 'attempts',
-			label: 'Attempts',
+			label: m.admin_email_attempts(),
 			from: 'md',
 			width: 90,
-			format: (t) => `${t.attempts} of ${t.max_attempts}`
+			format: (t) =>
+				m.admin_email_attempts_of({ n: String(t.attempts), max: String(t.max_attempts) })
 		},
-		{ id: 'detail', label: 'Details', from: 'lg', format: detailOf }
+		{ id: 'detail', label: m.admin_email_details(), from: 'lg', format: detailOf }
 	];
 
+	/** The section of the (English) Nest documentation, named as it is there. */
+	const DOC_SECTION = 'Email delivery'; // i18n-ignore: a heading in the English documentation
+
 	const TLS: Record<string, string> = {
-		starttls: 'STARTTLS, certificate verified',
-		implicit: 'Implicit TLS, certificate verified'
+		starttls: m.admin_email_tls_starttls(),
+		implicit: m.admin_email_tls_implicit()
 	};
 </script>
 
@@ -180,9 +191,11 @@
 	<span class="min-w-0 truncate" data-cell-hint>
 		{when(t.created_at)}
 		<!-- The To column shows from sm up; narrower, the recipient is told here. -->
-		<span class="text-muted-foreground @min-[30rem]:hidden">to {t.recipient_hint}</span>
+		<span class="text-muted-foreground @min-[30rem]:hidden"
+			>{m.admin_email_to({ recipient: t.recipient_hint })}</span
+		>
 		<span class="hidden text-muted-foreground @min-[30rem]:inline">
-			· by {t.requested_by.name ?? 'an administrator'}
+			{m.admin_email_by({ name: t.requested_by.name ?? m.admin_email_an_administrator() })}
 		</span>
 	</span>
 {/snippet}
@@ -197,55 +210,64 @@
 	{/if}
 {/snippet}
 
-<Page title="Email" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
+<Page title={m.nav_email()} breadcrumbs={[{ label: m.nav_platform(), href: resolve('/admin') }]}>
 	{#if settings}
 		<p class="mb-6 max-w-2xl text-body text-muted-foreground">
-			Check that this Nest can send email, without creating a Project or an invitation. A test
-			message goes through the same queue, sender and mail server as invitations.
+			{m.admin_email_intro()}
 		</p>
 
-		<Section title="Delivery" id="email-delivery">
+		<Section title={m.admin_email_delivery()} id="email-delivery">
 			{#if settings.enabled}
-				<StateMark state="finished" label="Email delivery is on. Invitations can be emailed." />
+				<StateMark state="finished" label={m.admin_email_on()} />
 				<dl class="mt-4 grid max-w-xl grid-cols-[auto_1fr] gap-x-6 gap-y-2 text-body">
-					<dt class="text-muted-foreground">Sender</dt>
+					<dt class="text-muted-foreground">{m.admin_email_sender()}</dt>
 					<dd>{settings.sender}</dd>
-					<dt class="text-muted-foreground">Provider</dt>
+					<dt class="text-muted-foreground">{m.common_provider()}</dt>
 					<dd>{settings.provider?.toUpperCase()}</dd>
-					<dt class="text-muted-foreground">Encryption</dt>
+					<dt class="text-muted-foreground">{m.admin_email_encryption()}</dt>
 					<dd>{TLS[settings.tls_mode ?? ''] ?? settings.tls_mode}</dd>
-					<dt class="text-muted-foreground">Sign-in</dt>
-					<dd>{settings.authenticated ? 'With credentials' : 'None (relay)'}</dd>
-					<dt class="text-muted-foreground">Certificate authority</dt>
-					<dd>{settings.custom_ca ? 'Private CA' : 'System roots'}</dd>
-					<dt class="text-muted-foreground">Attempts per message</dt>
+					<dt class="text-muted-foreground">{m.admin_email_sign_in()}</dt>
+					<dd>
+						{settings.authenticated ? m.admin_email_with_credentials() : m.admin_email_relay()}
+					</dd>
+					<dt class="text-muted-foreground">{m.admin_email_ca()}</dt>
+					<dd>{settings.custom_ca ? m.admin_email_private_ca() : m.admin_email_system_roots()}</dd>
+					<dt class="text-muted-foreground">{m.admin_email_attempts_per_message()}</dt>
 					<dd>{settings.max_attempts}</dd>
-					<dt class="text-muted-foreground">Deployment</dt>
+					<dt class="text-muted-foreground">{m.admin_email_deployment()}</dt>
 					<dd class="break-all">{settings.public_url}</dd>
 				</dl>
 			{:else}
 				<div class="grid max-w-2xl gap-1 text-body">
-					<StateMark state="preempting" label="Email delivery is off." />
+					<StateMark state="preempting" label={m.admin_email_off()} />
 					<p class="text-muted-foreground">
-						Nest sends no email; invitation links are shared by hand.
+						{m.admin_email_off_note()}
 					</p>
 					<p class="text-muted-foreground">
-						To turn it on, the operator sets
-						<code class="font-mono text-small">NEST_EMAIL_ENABLED=true</code>
-						with the sender (<code class="font-mono text-small">NEST_EMAIL_FROM</code>),
-						<code class="font-mono text-small">NEST_PUBLIC_URL</code>
-						and the SMTP settings (<code class="font-mono text-small">NEST_SMTP_*</code>), then
-						recreates the Controller. See <em>Email delivery</em> in the Nest documentation.
+						<Rich
+							message={m.admin_email_turn_on}
+							code={{
+								enabled: 'NEST_EMAIL_ENABLED=true',
+								from: 'NEST_EMAIL_FROM',
+								url: 'NEST_PUBLIC_URL',
+								smtp: 'NEST_SMTP_*'
+							}}
+						/>{gap(m.admin_email_turn_on({ enabled: '', from: '', url: '', smtp: '' }))}<Rich
+							message={m.admin_email_see_docs}
+							as="span"
+							codeClass="italic"
+							code={{ section: DOC_SECTION }}
+						/>
 					</p>
 				</div>
 			{/if}
 		</Section>
 
 		{#if settings.enabled}
-			<Section title="Send a test email" id="email-send">
+			<Section title={m.admin_email_send_title()} id="email-send">
 				<form class="grid max-w-lg gap-3" {onsubmit} novalidate>
 					<div class="grid gap-1.5">
-						<Label for="email-recipient">Recipient</Label>
+						<Label for="email-recipient">{m.admin_email_recipient()}</Label>
 						<Input
 							id="email-recipient"
 							type="email"
@@ -259,31 +281,37 @@
 							onblur={() => (selected = false)}
 							maxlength={320}
 							autocomplete="email"
-							placeholder="ada@example.org"
+							placeholder={EXAMPLE_ADDRESS}
 						/>
 						<p class="text-small text-muted-foreground">
-							One address. Each click sends one more message. Up to {settings.limits
-								.per_admin_per_hour} an hour each, {settings.limits.per_deployment_per_hour} for the whole
-							Nest.
+							{m.admin_email_hint({
+								admin: String(settings.limits.per_admin_per_hour),
+								deployment: String(settings.limits.per_deployment_per_hour)
+							})}
 						</p>
 					</div>
 					<FormError {error} />
-					<div><Button type="submit" variant="primary" {pending}>Send test email</Button></div>
+					<div>
+						<Button type="submit" variant="primary" {pending}>{m.admin_email_send()}</Button>
+					</div>
 				</form>
 			</Section>
 		{/if}
 
-		<Section title="Recent test emails" id="email-history">
+		<Section title={m.admin_email_recent()} id="email-history">
 			{#snippet actions()}
-				<Button size="sm" pending={refreshing} onclick={refresh}>Refresh</Button>
+				<Button size="sm" pending={refreshing} onclick={refresh}>{m.common_refresh()}</Button>
 			{/snippet}
 			<p class="mb-3 max-w-2xl text-body text-muted-foreground">
-				<strong class="font-medium text-foreground">Accepted by SMTP</strong> means the mail server took
-				the message. It does not prove it reached the inbox: check the inbox and spam folder, and the
-				sender domain’s SPF, DKIM and DMARC.
+				<Rich
+					message={m.admin_email_accepted_note}
+					as="span"
+					codeClass="font-medium text-foreground"
+					code={{ accepted: m.admin_email_accepted_smtp() }}
+				/>
 			</p>
-			<Table label="Recent test emails" {columns} rows={tests} key={(t) => String(t.id)}>
-				{#snippet empty()}<EmptyState title="No test emails yet" class="py-4" />{/snippet}
+			<Table label={m.admin_email_recent()} {columns} rows={tests} key={(t) => String(t.id)}>
+				{#snippet empty()}<EmptyState title={m.admin_email_none()} class="py-4" />{/snippet}
 			</Table>
 			<div class="flex items-center gap-3 pt-3"><FormError error={refreshError} /></div>
 		</Section>

@@ -2,6 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
+	import { m } from '#lib/paraglide/messages.js';
 	import { recent } from '#lib/recent.svelte.ts';
 	import type { LayoutProps } from './$types';
 
@@ -18,7 +19,7 @@
 			untrack(() =>
 				recent.record({
 					href: resolve('/admin/users/[id]', { id: u.id }),
-					label: u.display_name || u.email || 'Unnamed user',
+					label: u.display_name || u.email || m.nav_unnamed_user(),
 					kind: 'user'
 				})
 			);

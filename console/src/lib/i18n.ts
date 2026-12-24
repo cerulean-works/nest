@@ -107,3 +107,9 @@ export function formatLocale(): string {
 
 /** Stores the signed-in User's language in their profile, so it follows them to other browsers. */
 export const saveLocale = (locale: Locale) => post('/api/account/locale', { locale });
+
+/**
+ * What goes between a sentence and the next one written beside it: a space after English, none
+ * after Chinese's full-width punctuation (「。」 already ends the sentence).
+ */
+export const gap = (before: string): string => (/[。！？；：）」]\s*$/.test(before) ? '' : ' ');

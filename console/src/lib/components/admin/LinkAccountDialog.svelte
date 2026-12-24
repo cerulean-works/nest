@@ -2,6 +2,7 @@
 	import { Checkbox, FormError, Input, Label, Select } from '@cerulean-works/ui';
 	import { get } from '#lib/api.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { AccountLink, Platform, SlurmAccount } from '#lib/types.ts';
 	import { adminChange } from './admin.ts';
 
@@ -80,25 +81,31 @@
 
 <ActionDialog
 	bind:open
-	title="Link a Slurm account"
-	description="The account on the Platform that {projectName}’s work is charged to. Work that names no account uses the default."
-	submit="Link account"
+	title={m.admin_link_title()}
+	description={m.admin_link_description({ project: projectName })}
+	submit={m.admin_link_submit()}
 	ready={!!platform && !!account.trim() && !again}
-	reason="Link {account.trim() || 'a Slurm account'} on {where} to {projectName}"
+	reason={m.admin_link_reason({
+		account: account.trim() || m.admin_link_a_slurm_account(),
+		platform: where,
+		project: projectName
+	})}
 	run={(reason) =>
 		adminChange(
 			`/api/admin/projects/${projectId}/accounts/link`,
 			{ platform, account: account.trim(), modes: ['A'], default: makeDefault, reason },
-			`Linked ${account.trim()}${makeDefault ? ' as the default' : ''}.`
+			makeDefault
+				? m.admin_link_done_default({ account: account.trim() })
+				: m.admin_link_done({ account: account.trim() })
 		)}
 >
 	{#if !platforms.length}
 		<p class="text-body text-muted-foreground">
-			Grant the Project a Platform first: an account can be linked only on a Platform it may use.
+			{m.admin_link_no_platform()}
 		</p>
 	{:else}
 		<div class="grid gap-1.5">
-			<Label for="link-platform">Platform</Label>
+			<Label for="link-platform">{m.nav_platform()}</Label>
 			<Select.Root type="single" bind:value={platform} items={platformOptions}>
 				<Select.Trigger id="link-platform" class="w-full" />
 				<Select.Content>
@@ -109,7 +116,7 @@
 			</Select.Root>
 		</div>
 		<div class="grid gap-1.5">
-			<Label for="link-account">Slurm account</Label>
+			<Label for="link-account">{m.admin_slurm_account()}</Label>
 			{#if accountOptions.length}
 				<Select.Root type="single" bind:value={account} items={accountOptions}>
 					<Select.Trigger id="link-account" class="w-full" />
@@ -126,29 +133,23 @@
 					class="font-mono"
 					autocomplete="off"
 					spellcheck="false"
-					placeholder="e.g. ABC123456"
+					placeholder={m.admin_link_placeholder()}
 					disabled={loading}
 				/>
 				<p class="text-small text-muted-foreground">
-					{loading
-						? 'Looking up the accounts registered on this Platform…'
-						: 'No unlinked accounts are registered on this Platform in Nest. Type the account name as Slurm knows it (sacctmgr).'}
+					{loading ? m.admin_link_loading() : m.admin_link_none()}
 				</p>
 				<FormError
-					error={again
-						? `The account ${account.trim()} is already linked on ${where}. To change it, unlink it first.`
-						: null}
+					error={again ? m.admin_link_again({ account: account.trim(), platform: where }) : null}
 				/>
 			{/if}
 		</div>
 		<Label class="items-start">
 			<Checkbox bind:checked={makeDefault} class="mt-0.5" />
 			<span>
-				Make it the default account
+				{m.admin_link_make_default()}
 				<span class="block text-small text-muted-foreground">
-					{needsDefault
-						? 'The Project has no default yet, and needs one to run work.'
-						: 'Replaces the current default.'}
+					{needsDefault ? m.admin_link_needs_default() : m.admin_link_replaces()}
 				</span>
 			</span>
 		</Label>

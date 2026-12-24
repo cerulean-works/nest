@@ -13,7 +13,10 @@
 	import SignedOutGate from '#lib/components/project/SignedOutGate.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { change } from '#lib/change.ts';
-	import { day, describe, title } from '#lib/messages.ts';
+	import Rich from '#lib/components/Rich.svelte';
+	import { roleLabel } from '#lib/components/project/roles.ts';
+	import { day, describe } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { MyInvitation } from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
@@ -28,7 +31,10 @@
 		busy = String(i.id);
 		error = null;
 		try {
-			await change(() => post(`/api/invitations/${i.id}/accept`), `You joined ${i.project_name}.`);
+			await change(
+				() => post(`/api/invitations/${i.id}/accept`),
+				m.invite_joined({ project: i.project_name })
+			);
 		} catch (failure) {
 			error = (failure as Error).message;
 		} finally {
@@ -81,7 +87,7 @@
 		try {
 			await change(
 				() => post('/api/invitations/redeem', { token: p.token, decision }),
-				decision === 'accept' ? `You joined ${p.project_name}.` : 'Invitation declined.'
+				decision === 'accept' ? m.invite_joined({ project: p.project_name }) : m.invite_declined()
 			);
 			preview = null;
 			link = '';
@@ -93,10 +99,21 @@
 	}
 
 	const COLUMNS: Column<MyInvitation>[] = [
-		{ id: 'project', label: 'Project', minWidth: 160, cell: projectCell },
-		{ id: 'role', label: 'Role', width: 110, format: (i) => title(i.role) },
-		{ id: 'by', label: 'Invited by', from: 'sm', format: (i) => i.invited_by_name || '' },
-		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (i) => day(i.expires_at) },
+		{ id: 'project', label: m.common_project(), minWidth: 160, cell: projectCell },
+		{ id: 'role', label: m.common_role(), width: 110, format: (i) => roleLabel(i.role) },
+		{
+			id: 'by',
+			label: m.invite_col_invited_by(),
+			from: 'sm',
+			format: (i) => i.invited_by_name || ''
+		},
+		{
+			id: 'expires',
+			label: m.invite_col_expires(),
+			from: 'md',
+			align: 'end',
+			format: (i) => day(i.expires_at)
+		},
 		{ id: 'actions', label: '', align: 'end', minWidth: 150, cell: actionsCell }
 	];
 </script>
@@ -109,79 +126,80 @@
 	<Button
 		size="xs"
 		variant="primary"
-		aria-label="Accept invitation to {i.project_name}"
+		aria-label={m.invite_accept_to({ project: i.project_name })}
 		pending={busy === String(i.id)}
-		onclick={() => accept(i)}>Accept</Button
+		onclick={() => accept(i)}>{m.invite_accept()}</Button
 	>
 	<Button
 		size="xs"
 		variant="ghost"
-		aria-label="Decline invitation to {i.project_name}"
+		aria-label={m.invite_decline_to({ project: i.project_name })}
 		onclick={() => {
 			declining = i;
 			declineOpen = true;
-		}}>Decline</Button
+		}}>{m.invite_decline()}</Button
 	>
 {/snippet}
 
 {#if !data.read.ok && data.read.why === 'signedOut'}
 	<SignedOutGate />
 {:else}
-	<Page title="Invitations" width="narrow">
+	<Page title={m.nav_invitations()} width="narrow">
 		<p class="text-body text-muted-foreground">
-			Joining a Project gives you a role in it. It grants no HPC, Slurm or Provider account.
+			{m.invite_intro()}
 		</p>
 
-		<Section title="Pending" id="pending-h">
+		<Section title={m.invite_pending()} id="pending-h">
 			{#if !data.read.ok}
 				<EmptyState
 					tone="error"
 					icon="cloud-off"
-					title="Your invitations couldn’t be loaded"
-					description="Reload the page to try again."
+					title={m.invite_load_failed()}
+					description={m.invite_load_failed_help()}
 				/>
 			{:else}
 				<Table
-					label="Your pending invitations"
+					label={m.invite_yours_table()}
 					columns={COLUMNS}
 					rows={invitations}
 					key={(i) => String(i.id)}
 				>
 					{#snippet empty()}
-						<EmptyState
-							title="No pending invitations for your verified email address"
-							class="py-4"
-						/>
+						<EmptyState title={m.invite_none_yours()} class="py-4" />
 					{/snippet}
 				</Table>
 				<div class="mt-2"><FormError {error} /></div>
 			{/if}
 		</Section>
 
-		<Section title="Join with a link" id="join-h">
+		<Section title={m.invite_join_section()} id="join-h">
 			<form class="grid gap-3" onsubmit={review}>
 				<div class="grid gap-1.5">
-					<Label for="join-link">Invitation link</Label>
+					<Label for="join-link">{m.invite_link_label()}</Label>
 					<Input
 						id="join-link"
 						required
 						autocomplete="off"
 						spellcheck="false"
 						class="font-mono"
-						placeholder="https://…/invite#token=…"
+						placeholder={m.invite_join_placeholder()}
 						bind:value={link}
 					/>
 					<p class="text-small text-muted-foreground">
-						Paste the link from your invitation email or the Invite Link you were given.
+						{m.invite_join_hint()}
 					</p>
 				</div>
 				<FormError error={joinError} />
 				{#if preview}
 					<div class="grid gap-2 text-body" role="status">
 						<p>
-							Join <strong class="font-medium">{preview.project_name}</strong> as {title(
-								preview.role
-							)}?
+							<Rich
+								message={m.invite_join_question}
+								code={{ project: preview.project_name }}
+								values={{ role: roleLabel(preview.role) }}
+								as="span"
+								codeClass="font-medium"
+							/>
 						</p>
 						<div class="flex gap-2">
 							<Button
@@ -189,14 +207,16 @@
 								type="button"
 								variant="primary"
 								pending={checking}
-								onclick={() => decide('accept')}>Accept</Button
+								onclick={() => decide('accept')}>{m.invite_accept()}</Button
 							>
-							<Button size="sm" type="button" onclick={() => decide('decline')}>Decline</Button>
+							<Button size="sm" type="button" onclick={() => decide('decline')}
+								>{m.invite_decline()}</Button
+							>
 						</div>
 					</div>
 				{:else}
 					<div>
-						<Button type="submit" pending={checking}>Review invitation</Button>
+						<Button type="submit" pending={checking}>{m.invite_review()}</Button>
 					</div>
 				{/if}
 			</form>
@@ -205,11 +225,13 @@
 
 	<ConfirmDialog
 		bind:open={declineOpen}
-		title="Decline this invitation?"
-		description="You won’t join {declining?.project_name ??
-			'the Project'}. Its admins can invite you again."
-		confirmLabel="Decline"
+		title={m.invite_decline_title()}
+		description={m.invite_decline_description({
+			project: declining?.project_name ?? m.invite_the_project()
+		})}
+		confirmLabel={m.invite_decline()}
+		cancelLabel={m.common_cancel()}
 		onconfirm={() =>
-			change(() => post(`/api/invitations/${declining!.id}/decline`), 'Invitation declined.')}
+			change(() => post(`/api/invitations/${declining!.id}/decline`), m.invite_declined())}
 	/>
 {/if}

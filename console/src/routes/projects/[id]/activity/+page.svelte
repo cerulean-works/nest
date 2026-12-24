@@ -5,7 +5,9 @@
 	import Page from '#lib/components/Page.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
+	import { roleLabel } from '#lib/components/project/roles.ts';
 	import { title, when } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import { labelOf, MANAGERS } from '#lib/projects.ts';
 	import type { ProjectEvent } from '#lib/types.ts';
 	import type { PageProps } from './$types';
@@ -24,58 +26,62 @@
 	const events = $derived(data.history?.ok ? data.history.value[0].events : []);
 	const names = $derived(
 		new Map(
-			(data.history?.ok ? data.history.value[1].members : []).map((m) => [
-				m.user_id,
-				m.display_name
+			(data.history?.ok ? data.history.value[1].members : []).map((member) => [
+				member.user_id,
+				member.display_name
 			])
 		)
 	);
 
-	const EVENTS: Record<string, string> = {
-		project_created: 'Project created',
-		member_added: 'Member added',
-		member_removed: 'Member removed',
-		member_left: 'Member left',
-		role_changed: 'Role changed',
-		member_role_changed: 'Role changed',
-		ownership_transferred: 'Ownership transferred',
-		project_renamed: 'Project renamed'
+	const EVENTS: Record<string, () => string> = {
+		project_created: m.activity_project_created,
+		member_added: m.activity_member_added,
+		member_removed: m.activity_member_removed,
+		member_left: m.activity_member_left,
+		role_changed: m.activity_role_changed,
+		member_role_changed: m.activity_role_changed,
+		ownership_transferred: m.activity_ownership_transferred,
+		project_renamed: m.activity_project_renamed
 	};
 	/** A support access event (#335) says so: who joined, and that it ended. */
-	const SUPPORT: Record<string, string> = {
-		member_added: 'Support access granted',
-		member_removed: 'Support access ended',
-		member_role_changed: 'Support access role changed'
+	const SUPPORT: Record<string, () => string> = {
+		member_added: m.activity_support_granted,
+		member_removed: m.activity_support_ended,
+		member_role_changed: m.activity_support_role_changed
 	};
 	const eventLabel = (e: ProjectEvent) =>
-		(e.support_expires_at ? SUPPORT[e.event] : undefined) ?? EVENTS[e.event] ?? title(e.event);
+		(e.support_expires_at && Object.hasOwn(SUPPORT, e.event)
+			? SUPPORT[e.event]
+			: Object.hasOwn(EVENTS, e.event)
+				? EVENTS[e.event]
+				: null)?.() ?? title(e.event);
 	// Someone no longer a member: the start of their ID tells former members apart.
 	const who = (id: string | null) =>
-		id ? names.get(id) || `Former member (${id.slice(0, 8)})` : '';
+		id ? names.get(id) || m.activity_former_member({ id: id.slice(0, 8) }) : '';
 
 	const COLUMNS: Column<ProjectEvent>[] = [
-		{ id: 'when', label: 'When', width: 150, format: (e) => when(e.occurred_at) },
-		{ id: 'event', label: 'Event', width: 180, format: eventLabel },
-		{ id: 'member', label: 'Member', format: (e) => who(e.target_user_id) },
+		{ id: 'when', label: m.activity_col_when(), width: 150, format: (e) => when(e.occurred_at) },
+		{ id: 'event', label: m.activity_col_event(), width: 180, format: eventLabel },
+		{ id: 'member', label: m.proj_col_member(), format: (e) => who(e.target_user_id) },
 		{
 			id: 'role',
-			label: 'Role',
+			label: m.common_role(),
 			from: 'sm',
 			width: 160,
 			format: (e) =>
 				[e.old_role, e.new_role]
 					.filter(Boolean)
-					.map((r) => title(r!))
+					.map((r) => roleLabel(r!))
 					.join(' → ')
 		},
 		{
 			id: 'by',
-			label: 'By',
+			label: m.activity_col_by(),
 			from: 'md',
 			width: 180,
 			format: (e) => (e.actor_user_id ? who(e.actor_user_id) : (e.actor_operator ?? ''))
 		},
-		{ id: 'reason', label: 'Reason', from: 'lg', format: (e) => e.reason ?? '' }
+		{ id: 'reason', label: m.common_reason(), from: 'lg', format: (e) => e.reason ?? '' }
 	];
 </script>
 
@@ -86,18 +92,18 @@
 		why={data.history && !data.history.ok && data.history.why !== 'refused'
 			? data.history.why
 			: 'refused'}
-		title="Activity"
+		title={m.nav_activity()}
 		{breadcrumbs}
 	/>
 {:else}
-	<Page title="Activity" {breadcrumbs}>
+	<Page title={m.nav_activity()} {breadcrumbs}>
 		<Table
-			label="Recent membership changes"
+			label={m.activity_table_label()}
 			columns={COLUMNS}
 			rows={events}
 			key={(e: ProjectEvent & { id?: number }) => String(e.id ?? e.occurred_at + e.event)}
 		>
-			{#snippet empty()}<EmptyState title="No changes recorded yet" class="py-4" />{/snippet}
+			{#snippet empty()}<EmptyState title={m.activity_empty()} class="py-4" />{/snippet}
 		</Table>
 	</Page>
 {/if}

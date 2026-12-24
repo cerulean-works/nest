@@ -7,6 +7,7 @@
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { day, describe } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { AdminProject } from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
@@ -78,17 +79,28 @@
 	);
 
 	const columns: Column<AdminProject>[] = [
-		{ id: 'name', label: 'Project', minWidth: 160, cell: nameCell },
-		{ id: 'owner', label: 'Owner', from: 'sm', format: (p) => (p.owner ? nameOf(p.owner) : '') },
+		{ id: 'name', label: m.common_project(), minWidth: 160, cell: nameCell },
+		{
+			id: 'owner',
+			label: m.role_owner(),
+			from: 'sm',
+			format: (p) => (p.owner ? nameOf(p.owner) : '')
+		},
 		{
 			id: 'members',
-			label: 'Members',
+			label: m.nav_members(),
 			from: 'md',
 			align: 'end',
 			format: (p) => String(p.member_count ?? '')
 		},
-		{ id: 'status', label: 'Status', cell: statusCell },
-		{ id: 'created', label: 'Created', from: 'lg', align: 'end', format: (p) => day(p.created_at) }
+		{ id: 'status', label: m.common_status(), cell: statusCell },
+		{
+			id: 'created',
+			label: m.common_created(),
+			from: 'lg',
+			align: 'end',
+			format: (p) => day(p.created_at)
+		}
 	];
 </script>
 
@@ -107,23 +119,26 @@
 	<StateMark state={s.state} label={s.text} />
 {/snippet}
 
-<Page title="All projects" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
+<Page
+	title={m.nav_all_projects()}
+	breadcrumbs={[{ label: m.nav_platform(), href: resolve('/admin') }]}
+>
 	{#snippet actions()}
 		<Button variant="primary" size="bar" icon="plus" href={resolve('/projects/new')}>
-			New project
+			{m.nav_new_project()}
 		</Button>
 	{/snippet}
 	{#if listing}
 		<div class="mb-2">
 			<SearchBox
 				id="project-search"
-				label="Find a project"
-				placeholder="Name, e.g. protein-folding"
+				label={m.admin_projects_find()}
+				placeholder={m.admin_projects_placeholder()}
 				onsearch={search}
 			/>
 		</div>
 		<Table
-			label={applied ? `Projects matching ${applied}` : 'All projects'}
+			label={applied ? m.admin_projects_matching({ term: applied }) : m.nav_all_projects()}
 			{columns}
 			rows={listing.projects}
 			key={(p) => p.id}
@@ -132,11 +147,13 @@
 		>
 			{#snippet empty()}
 				{#if applied}
-					<EmptyState title={`No project matches “${applied}”`} class="py-4" />
+					<EmptyState title={m.admin_projects_no_match({ term: applied })} class="py-4" />
 				{:else}
-					<EmptyState title="No projects yet" class="py-4">
+					<EmptyState title={m.nav_no_projects()} class="py-4">
 						{#snippet actions()}
-							<Button variant="link" href={resolve('/projects/new')}>Create the first one</Button>
+							<Button variant="link" href={resolve('/projects/new')}
+								>{m.admin_projects_create_first()}</Button
+							>
 						{/snippet}
 					</EmptyState>
 				{/if}
@@ -144,7 +161,7 @@
 		</Table>
 		<div class="flex items-center gap-3 pt-3">
 			{#if listing.next_after}
-				<Button size="sm" {pending} onclick={more}>Load more</Button>
+				<Button size="sm" {pending} onclick={more}>{m.common_load_more()}</Button>
 			{/if}
 			<FormError {error} />
 		</div>

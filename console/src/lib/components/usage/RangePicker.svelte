@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Input, Segmented } from '@cerulean-works/ui';
-	import { RANGES, rangeQuery, type Range } from '#lib/usage.ts';
+	import { m } from '#lib/paraglide/messages.js';
+	import { ranges, rangeQuery, type Range } from '#lib/usage.ts';
 
 	let { range = $bindable() }: { range: Range } = $props();
 	const reversed = $derived(range.kind === 'custom' && rangeQuery(range) === null);
@@ -12,7 +13,7 @@
 		<Input
 			type="date"
 			class="h-7 w-36"
-			aria-label="From"
+			aria-label={m.usage_range_from()}
 			bind:value={range.from}
 			aria-invalid={reversed}
 		/>
@@ -20,10 +21,10 @@
 		<Input
 			type="date"
 			class="h-7 w-36"
-			aria-label="To (included)"
+			aria-label={m.usage_range_to()}
 			bind:value={range.to}
 			aria-invalid={reversed}
 		/>
 	{/if}
-	<Segmented label="Range" size="bar" options={RANGES} bind:value={range.kind} />
+	<Segmented label={m.usage_range()} size="bar" options={ranges()} bind:value={range.kind} />
 </div>

@@ -75,6 +75,49 @@ the table doesn't list follows this glossary.
 | Tag                  | 標記            | A Git tag: 標記 {tag}                                   |
 | Token                | 權杖            | API token → API 權杖                                    |
 
+## More Console terms
+
+| English                              | 繁體中文                  | Notes                                      |
+| ------------------------------------ | ------------------------- | ------------------------------------------ |
+| Approve / approver                   | 核准 / 核准者             |                                            |
+| Reject / Decline (an invitation)     | 拒絕 / 婉拒               |                                            |
+| Withdraw (a request)                 | 撤回                      |                                            |
+| Request (CI access)                  | 申請                      |                                            |
+| Grant (verb) / a grant               | 授予 / 授權               | 授予平台; 平台授權                         |
+| Ceiling (a Platform's)               | 最高上限                  | Kept apart from a limit, 上限              |
+| Audit log                            | 稽核紀錄                  | 安全稽核紀錄 for the security audit log    |
+| Support access / join as support     | 支援存取 / 以支援身分加入 |                                            |
+| Service role                         | 服務角色                  |                                            |
+| Active / Disabled / Deleted (a user) | 啟用中 / 已停用 / 已刪除  |                                            |
+| Organization                         | 組織                      |                                            |
+| Transfer (ownership)                 | 移轉                      | 移轉擁有權                                 |
+| Expired / Expires                    | 已過期 / 到期時間         |                                            |
+| Last active / Last used              | 上次活動 / 上次使用       |                                            |
+| Pending                              | 待處理                    |                                            |
+| Resend                               | 重新寄送                  |                                            |
+| Rotate (a token)                     | 輪替                      |                                            |
+| Repository                           | 儲存庫                    |                                            |
+| Workflow                             | 工作流程                  | GitHub Actions workflows                   |
+| Service principal / trust policy     | 服務主體 / 信任原則       |                                            |
+| Capability                           | 權限                      |                                            |
+| Branch / fork                        | 分支 / 分叉儲存庫         |                                            |
+| Release (GitHub event)               | 發行版本                  | From the table                             |
+| Commit (Git)                         | 提交                      | From the table; the build it names is 版本 |
+| Pull request                         | pull request              | Kept as written: GitHub's event name       |
+| Hosted / pilot                       | 代管 / 試辦               |                                            |
+| Gateway                              | 閘道器                    | From the table                             |
+| Replica / heartbeat                  | 副本 / 活動訊號           | Controller replicas                        |
+| Register (an account)                | 註冊                      | From the table                             |
+| Data                                 | 資料                      | From the table                             |
+| Export                               | 匯出                      | From the table                             |
+| Hash                                 | 雜湊值                    | From the table (雜湊)                      |
+| GPU type                             | GPU 型號                  |                                            |
+| Attempts / Not counted               | 嘗試次數 / 未計入         | GPU usage columns                          |
+| Jobs in flight                       | 進行中的作業              |                                            |
+| Range / Custom                       | 期間 / 自訂               |                                            |
+| Terminal                             | 終端機                    |                                            |
+| Optional                             | 選用                      |                                            |
+
 ## States
 
 | English          | 繁體中文   |

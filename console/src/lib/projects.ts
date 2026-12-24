@@ -1,5 +1,6 @@
 import type { Project } from './api.ts';
 import { when } from './messages.ts';
+import { m } from './paraglide/messages.js';
 
 /** Roles that manage a Project's members and invitations. */
 export const MANAGERS: readonly string[] = ['owner', 'admin'];
@@ -27,7 +28,7 @@ export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
  * "Support access (expires 12 Dec 2026, 14:05)"; `null` for an ordinary membership.
  */
 export function supportLabel(expires: string | null | undefined): string | null {
-	return expires ? `Support access (expires ${when(expires)})` : null;
+	return expires ? m.proj_support_access({ when: when(expires) }) : null;
 }
 
 /** Longest support access, in hours: seven days, as the server enforces. */
@@ -36,16 +37,18 @@ export const SUPPORT_MAX_HOURS = 168;
 export const SUPPORT_DEFAULT_HOURS = 24;
 
 /** How a member is named in lists: the display name, else a placeholder. */
-export function memberName(m: { display_name: string | null }): string {
-	return m.display_name || 'Unnamed user';
+export function memberName(member: { display_name: string | null }): string {
+	return member.display_name || m.nav_unnamed_user();
 }
 
 /** Whether a member matches what was typed in the members search: name or email, any case. */
 export function matchesMember(
-	m: { display_name: string | null; email?: string | null },
+	member: { display_name: string | null; email?: string | null },
 	query: string
 ): boolean {
 	const needle = query.trim().toLowerCase();
 	if (!needle) return true;
-	return [m.display_name ?? '', m.email ?? ''].some((v) => v.toLowerCase().includes(needle));
+	return [member.display_name ?? '', member.email ?? ''].some((v) =>
+		v.toLowerCase().includes(needle)
+	);
 }

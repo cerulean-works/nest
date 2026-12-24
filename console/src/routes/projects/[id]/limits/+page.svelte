@@ -12,6 +12,7 @@
 	import { change } from '#lib/change.ts';
 	import {
 		ceilingOf,
+		count,
 		effective,
 		formatLimit,
 		isWalltime,
@@ -22,9 +23,11 @@
 		typedOf,
 		usageOf
 	} from '#lib/limits.ts';
-	import { title, when } from '#lib/messages.ts';
+	import { when } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import { labelOf } from '#lib/projects.ts';
 	import type { LimitName, ProjectLimits } from '#lib/types.ts';
+	import { roleName } from '#lib/usage.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -32,14 +35,14 @@
 	const shell = $derived(data.shell as Shell);
 	const view = $derived(data.limits.ok ? data.limits.value : null);
 	const project = $derived(shell.projects.find((p) => p.id === data.id));
-	const label = $derived(project ? labelOf(project, shell.projects) : 'Project');
+	const label = $derived(project ? labelOf(project, shell.projects) : m.common_project());
 	const breadcrumbs = $derived([{ label, href: resolve('/projects/[id]', { id: data.id }) }]);
 
 	/** "All Platforms", then each Platform the Project may use (or has limits on). */
 	const scopes = $derived(
 		view
 			? [
-					{ id: null as string | null, name: 'All Platforms', granted: true },
+					{ id: null as string | null, name: m.limits_all_platforms(), granted: true },
 					...view.platforms.map((p) => ({ id: p.id, name: p.display_name, granted: p.granted }))
 				]
 			: []
@@ -60,22 +63,34 @@
 	}
 	/** One scope's table; its cells are snippets that know the scope. */
 	const columnsFor = (v: ProjectLimits, scope: Scope, cells: Cells): Column<Row>[] => [
-		{ id: 'limit', label: 'Limit', minWidth: 130, cell: limitCell },
-		{ id: 'value', label: 'Project’s limit', minWidth: 100, cell: cells.value },
-		{ id: 'applies', label: 'Applies', from: 'sm', minWidth: 210, cell: cells.applies },
+		{ id: 'limit', label: m.limits_col_limit(), minWidth: 130, cell: limitCell },
+		{ id: 'value', label: m.limits_col_project_limit(), minWidth: 100, cell: cells.value },
+		{
+			id: 'applies',
+			label: m.limits_col_applies(),
+			from: 'sm',
+			minWidth: 210,
+			cell: cells.applies
+		},
 		{
 			id: 'ceiling',
-			label: 'Platform ceiling',
+			label: m.limits_source_ceiling(),
 			from: 'md',
 			width: 110,
 			format: (r) => {
 				if (!scope.id) return '';
 				const c = ceilingOf(v.ceilings, scope.id, r.name);
-				return c ? formatLimit(r.name, c.value) : 'None';
+				return c ? formatLimit(r.name, c.value) : m.common_none();
 			}
 		},
-		{ id: 'use', label: 'In use', align: 'end', from: 'sm', cell: cells.use },
-		{ id: 'changed', label: 'Last changed', from: 'lg', minWidth: 190, cell: cells.changed },
+		{ id: 'use', label: m.limits_col_in_use(), align: 'end', from: 'sm', cell: cells.use },
+		{
+			id: 'changed',
+			label: m.limits_col_last_changed(),
+			from: 'lg',
+			minWidth: 190,
+			cell: cells.changed
+		},
 		{ id: 'actions', label: '', align: 'end', minWidth: 110, cell: cells.actions }
 	];
 
@@ -138,7 +153,11 @@
 		await send(
 			`/api/projects/${q(data.id)}/limits`,
 			{ platform, limit: name, value: typedCheck.value, expected_version: version },
-			`${LIMITS.find((l) => l.name === name)?.label} on ${scope} set to ${formatLimit(name, typedCheck.value)}.`
+			m.limits_set_done({
+				limit: LIMITS.find((l) => l.name === name)?.label ?? name,
+				scope,
+				value: formatLimit(name, typedCheck.value)
+			})
 		);
 	}
 
@@ -148,7 +167,10 @@
 		await send(
 			`/api/projects/${q(data.id)}/limits/clear`,
 			{ platform, limit: name, expected_version: version },
-			`The Project’s ${LIMITS.find((l) => l.name === name)?.label.toLowerCase()} limit on ${scope} was cleared.`
+			m.limits_cleared_done({
+				limit: (LIMITS.find((l) => l.name === name)?.label ?? name).toLowerCase(),
+				scope
+			})
 		);
 	}
 
@@ -164,34 +186,22 @@
 {#if !data.limits.ok || !view}
 	<Unavailable
 		why={data.limits.ok ? 'missing' : data.limits.why}
-		title="Usage limits"
+		title={m.nav_usage_limits()}
 		{breadcrumbs}
 	/>
 {:else}
-	<Page title="Usage limits" {breadcrumbs}>
+	<Page title={m.nav_usage_limits()} {breadcrumbs}>
 		<div class="grid max-w-2xl gap-2 text-body text-muted-foreground">
-			<p>
-				Nest refuses new work that would go over these limits. Each one is the smallest of the
-				Project’s own value, the Platform’s ceiling (set by a platform administrator) and this
-				Nest’s own setting.
-			</p>
-			<p>
-				Slurm’s own QoS and account limits still apply on each Platform, and a shared Slurm account
-				may run out before any limit here is reached. Lowering a limit never stops work that is
-				already queued or running: it only refuses new work.
-			</p>
+			<p>{m.limits_intro_project()}</p>
+			<p>{m.limits_intro_slurm()}</p>
 		</div>
 
 		{#if view.admission_policy === 'slurm'}
-			<Notice class="mt-4 max-w-2xl">
-				This Nest leaves its own compute quotas to Slurm. The limits set here and Platform ceilings
-				still apply.
-			</Notice>
+			<Notice class="mt-4 max-w-2xl">{m.limits_slurm_policy()}</Notice>
 		{/if}
 		{#if !view.can_edit}
 			<Notice class="mt-4 max-w-2xl">
-				You can see these limits{view.role ? ` as ${title(view.role)}` : ''}. Only the Project’s
-				Owner and Admins can change them.
+				{view.role ? m.limits_read_only_as({ role: roleName(view.role) }) : m.limits_read_only()}
 			</Notice>
 		{/if}
 
@@ -205,12 +215,12 @@
 						<span>{formatLimit(r.name, own.value)}</span>
 						{#if own.locked}
 							<span class="min-w-0 truncate text-muted-foreground" data-cell-hint
-								>Set by a platform administrator</span
+								>{m.limits_set_by_admin()}</span
 							>
 						{/if}
 					</span>
 				{:else}
-					<span class="text-muted-foreground">Not set</span>
+					<span class="text-muted-foreground">{m.limits_not_set()}</span>
 				{/if}
 			{/snippet}
 
@@ -220,12 +230,12 @@
 					<span class="flex min-w-0 gap-1.5">
 						<span>{formatLimit(r.name, applied.value)}</span>
 						<span class="min-w-0 truncate text-muted-foreground" data-cell-hint
-							>{SOURCES[applied.source]}</span
+							>{SOURCES[applied.source]()}</span
 						>
 					</span>
 				{:else}
 					<span class="min-w-0 truncate text-muted-foreground" data-cell-hint
-						>No Nest limit — Slurm decides</span
+						>{m.limits_slurm_decides()}</span
 					>
 				{/if}
 			{/snippet}
@@ -234,8 +244,8 @@
 				{@const used = usageOf(r.name, usage)}
 				{@const applied = effective(view, scope.id, r.name)}
 				{#if used !== null}
-					{used.toLocaleString()}{#if applied}<span class="whitespace-pre text-muted-foreground"
-							>{` / ${applied.value.toLocaleString()}`}</span
+					{count(used)}{#if applied}<span class="whitespace-pre text-muted-foreground"
+							>{` / ${count(applied.value)}`}</span
 						>{/if}
 				{/if}
 			{/snippet}
@@ -246,7 +256,9 @@
 					<span class="min-w-0 truncate" data-cell-hint>
 						{when(own.updated_at)}
 						<span class="text-muted-foreground">
-							by {own.updated_by?.display_name ?? 'someone outside the Project'}
+							{m.limits_changed_by({
+								name: own.updated_by?.display_name ?? m.limits_someone_outside()
+							})}
 						</span>
 					</span>
 				{/if}
@@ -256,26 +268,26 @@
 				{@const own = projectLimit(view, scope.id, r.name)}
 				{#if view.can_edit && own?.locked}
 					<!-- A platform administrator's override: only they may change or clear it. -->
-					<span class="sr-only">Read-only: set by a platform administrator</span>
+					<span class="sr-only">{m.limits_read_only_locked()}</span>
 				{:else if view.can_edit}
 					<Button
 						variant="ghost"
 						size="xs"
-						aria-label={`Set ${r.label.toLowerCase()} on ${scope.name}`}
+						aria-label={m.limits_set_aria({ limit: r.label.toLowerCase(), scope: scope.name })}
 						onclick={() => {
 							open(view, scope.id, scope.name, r.name);
 							editOpen = true;
-						}}>{own ? 'Change' : 'Set'}</Button
+						}}>{own ? m.limits_change() : m.limits_set()}</Button
 					>
 					{#if own}
 						<Button
 							variant="ghost"
 							size="xs"
-							aria-label={`Clear ${r.label.toLowerCase()} on ${scope.name}`}
+							aria-label={m.limits_clear_aria({ limit: r.label.toLowerCase(), scope: scope.name })}
 							onclick={() => {
 								open(view, scope.id, scope.name, r.name);
 								clearOpen = true;
-							}}>Clear</Button
+							}}>{m.common_clear()}</Button
 						>
 					{/if}
 				{/if}
@@ -283,12 +295,10 @@
 
 			<Section title={scope.name} id={`limits-${scope.id ?? 'all'}`}>
 				{#if !scope.granted}
-					<p class="mb-2 text-body text-muted-foreground">
-						No longer granted to this Project; its limits stay until cleared.
-					</p>
+					<p class="mb-2 text-body text-muted-foreground">{m.limits_not_granted()}</p>
 				{/if}
 				<Table
-					label={`Usage limits: ${scope.name}`}
+					label={m.limits_table_label({ scope: scope.name })}
 					columns={columnsFor(view, scope, { value, applies, use, changed, actions })}
 					rows={LIMITS}
 					key={(r) => r.name}
@@ -300,14 +310,17 @@
 	{#if editing}
 		<ActionDialog
 			bind:open={editOpen}
-			title={`${editingLabel} on ${editing.scope}`}
-			description="New work over the limit is refused. Work already queued or running keeps going."
-			submit="Save limit"
+			title={m.limits_edit_title({ limit: editingLabel, scope: editing.scope })}
+			description={m.limits_edit_description()}
+			submit={m.limits_save()}
 			run={save}
 			ready={!!typedCheck && !('error' in typedCheck)}
 		>
 			<div class="grid gap-1.5">
-				<Label for="limit-value">{editingLabel}{isWalltime(editing.name) ? ' (minutes)' : ''}</Label
+				<Label for="limit-value"
+					>{isWalltime(editing.name)
+						? m.limits_label_minutes({ label: editingLabel })
+						: editingLabel}</Label
 				>
 				<Input
 					id="limit-value"
@@ -320,18 +333,18 @@
 					{#if typed && typedCheck && 'error' in typedCheck}
 						{typedCheck.error}
 					{:else if editing.ceiling !== null}
-						At most {formatLimit(editing.name, editing.ceiling)}, this Platform’s ceiling.
+						{m.limits_at_most_ceiling({ value: formatLimit(editing.name, editing.ceiling) })}
 					{:else}
-						A whole number, 1 or more.
+						{m.limits_whole_hint()}
 					{/if}
 				</p>
 			</div>
 		</ActionDialog>
 		<ActionDialog
 			bind:open={clearOpen}
-			title={`Clear ${editingLabel.toLowerCase()} on ${editing.scope}?`}
-			description="The Project sets no value of its own here any more. A Platform ceiling or this Nest’s own limit may still apply."
-			submit="Clear limit"
+			title={m.limits_clear_title({ limit: editingLabel.toLowerCase(), scope: editing.scope })}
+			description={m.limits_clear_description()}
+			submit={m.limits_clear()}
 			run={clear}
 			danger
 		/>
