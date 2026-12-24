@@ -488,31 +488,35 @@ A component the library lacks is proposed there, not copied here.
 
 ## Console languages
 
-The Console speaks English and Traditional Chinese (Taiwan). Chinese is off until an
-operator offers it with one setting:
+The Console speaks English and Traditional Chinese (Taiwan), and offers both by default.
+An operator who wants English only sets one setting:
 
 ```bash
-NEST_CONSOLE_LANGUAGES=en,zh-TW   # or languages = ["en", "zh-TW"] under [console] in nest.toml
+NEST_CONSOLE_LANGUAGES=en   # or languages = ["en"] under [console] in nest.toml
 ```
 
-- **Off (the default, `en`).** No language switcher, the browser's `Accept-Language` is
-  ignored and every page is in English.
-- **On.** The account menu, the command palette (*Language*) and the sign-in page
-  offer the languages. A choice is saved in the person's profile, so it follows them to
-  another browser, and in a `nest-locale` cookie; without one, the listener picks the
-  first offered language in `Accept-Language`, else English. Dates and numbers follow
-  the page's language.
-- **What is translated.** The shell (sidebar, account menu, command palette), sign-in, and
-  the Executions list and detail pages. The other pages are still in English and are
-  translated in a follow-up (#466); `console/messages/i18n-files.json` lists them.
+- **On (the default, `en,zh-TW`).** The account menu, the command palette (*Language*)
+  and the sign-in page offer the languages. A choice is saved in the person's profile,
+  so it follows them to another browser, and in a `nest-locale` cookie; without one, the
+  listener picks the first offered language in `Accept-Language` (`zh-TW`, `zh-Hant`,
+  `zh-HK` and `zh-MO` choose Traditional Chinese; `zh-CN` stays English), else English.
+  Dates, times and numbers follow the page's language.
+- **Off (`en`).** No language switcher, the browser's `Accept-Language` and any saved
+  choice are ignored, and every page is in English.
+- **What is translated.** Every Console page. Commands, paths, IDs, codes and logs stay as
+  written. A few labels inside the shared `@cerulean-works/ui` components stay English for
+  now: the copy button's *Copied* and its copy-failure message, the dialog close button
+  (*Close*), the breadcrumbs' and command palette's accessible names and empty states
+  (*Search or jump to*, *Nothing matches*, *Loading*, *Levels*), the keyboard-shortcut
+  sheet (*Keyboard shortcuts*, *Go to*, *General*) and *Ctrl*.
 - **Errors.** The server's stable codes are shown in the page's language. A code the Console
-  doesn't know yet shows the server's English message. Commands, paths, IDs and logs are
-  never translated.
+  doesn't know yet shows the server's English message.
 
-Turning it off again needs nothing else: a saved choice that is no longer offered is
-ignored. Messages, the glossary and how to add a language are in
-`console/messages/README.md`; `pnpm run check:messages` (run by CI) fails on a key
-missing from a language and on English written straight into a translated file.
+Turning Chinese off again needs nothing else: a saved choice that is no longer offered is
+ignored, and nothing is lost if it is turned back on. Messages, the glossary and how to add
+a language are in `console/messages/README.md`; `pnpm run check:messages` (run by CI) fails
+on a key missing from a language, an unused key, and English written straight into a
+Console source file.
 
 ## Develop the Console
 

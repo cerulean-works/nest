@@ -2191,9 +2191,8 @@ class CISubmitterBrowserTests(_ServiceBase, _ExecutionsBrowserBase):
 
 
 class ExecutionsLanguageBrowserTests(_ExecutionsBrowserBase):
-    """#466: the Executions pages, the shell and sign-in in Traditional Chinese when offered."""
-
-    console_env: ClassVar[dict[str, str]] = {"NEST_CONSOLE_LANGUAGES": "en,zh-TW"}
+    """#466: the Executions pages, the shell and sign-in in Traditional Chinese, offered by
+    default."""
 
     def test_a_member_switches_to_chinese_and_it_follows_them(self):
         execution_id = self.submit_named(self.member)

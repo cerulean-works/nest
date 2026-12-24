@@ -282,7 +282,7 @@ def console_locale(
     """
     The Console page's language: the one chosen before (`cookie`), else the browser's
     first acceptable one (`Accept-Language`), else English. With English alone offered
-    (`NEST_CONSOLE_LANGUAGES` unset) it is always English, whatever either says.
+    (`NEST_CONSOLE_LANGUAGES=en`) it is always English, whatever either says.
     """
     if len(offered) <= 1:
         return "en"
