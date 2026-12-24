@@ -723,13 +723,28 @@ code until it gets one, and runs that job on it. To have every runner on the new
 code:
 
 1. Set the repository variable `NEST_CI_SELF_HOSTED` to `false`.
-2. Wait until no run is using or waiting for the pool.
-3. Restart the units: `sudo systemctl restart 'nest-ci-runner@*'`.
-4. Check that all runners are online (the organization's runner settings, or
-   `systemctl status 'nest-ci-runner@*'`).
-5. Set `NEST_CI_SELF_HOSTED` back on.
+2. Wait until no run is using or waiting for the pool, then confirm that the pool
+   is idle. Both must hold:
+   - every pool runner shows as idle, not busy, in the organization's runner list;
+   - no `held` or `accepted` file exists under `/run/nest-ci-runner/` on the host.
+     That directory is root-only, so check it as root; this prints `IDLE` only
+     when the directory and every runner's directory could be read and none has
+     either file:
 
-A runner that finishes a job already comes back on the new code by itself.
+     ```bash
+     sudo sh -c 'out=$(find /run/nest-ci-runner -mindepth 2 -maxdepth 2 \( -name held -o -name accepted \) -print) && [ -z "$out" ] && echo IDLE || echo "NOT IDLE, OR CANNOT TELL"'
+     ```
+
+   If either check fails or can't be read, wait and check again; don't restart.
+3. Right before restarting, repeat both checks of step 2, with the same rule.
+4. Restart the units: `sudo systemctl restart 'nest-ci-runner@*'`.
+5. Check that all runners are online (the organization's runner settings, or
+   `systemctl status 'nest-ci-runner@*'`).
+6. Set `NEST_CI_SELF_HOSTED` back on.
+
+A runner that finishes a job already comes back on the new code by itself. A
+change to `runner.conf` alone isn't detected as old code, so it needs the same
+restart.
 
 Both scripts are safe to run again. `setup-runners.sh --preflight` re-runs the
 checks alone.
