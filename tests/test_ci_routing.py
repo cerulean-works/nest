@@ -2050,6 +2050,30 @@ class LiveLookupFixtureTest(unittest.TestCase):
             with self.subTest(runner=lookup["runner"]["name"]):
                 self.assertEqual(replay_lookup(lookup), str(lookup["decision"]))
 
+    def test_a_queued_run_with_the_runners_job_in_progress(self) -> None:
+        # Captured: another pull request's Tests run, listed as queued (some of its
+        # jobs still waiting for a runner) and the runner's job in progress in it.
+        for lookup in self.load("queued-run-with-job-in-progress.json"):
+            with self.subTest(runner=lookup["runner"]["name"]):
+                queued = lookup["runs"]["queued"]["workflow_runs"]
+                self.assertEqual([run["status"] for run in queued], ["queued"])
+                jobs = lookup["jobs"][str(queued[0]["id"])]["jobs"]
+                self.assertIn(
+                    ("in_progress", lookup["runner"]["id"]),
+                    {(job["status"], job["runner_id"]) for job in jobs},
+                )
+                self.assertEqual(replay_lookup(lookup), "0")
+
+    def test_a_run_that_just_moved_on_can_be_in_no_list_yet(self) -> None:
+        # Captured 3 s after the runner's run went from queued to in progress: the
+        # queued runs still count it (1) but list none, and the in-progress runs
+        # don't list it yet. The lookup finds no job (2): root asks again, and never
+        # trusts or refuses on it.
+        (lookup,) = self.load("run-missing-from-every-list.json")
+        queued = lookup["runs"]["queued"]
+        self.assertEqual((queued["total_count"], queued["workflow_runs"]), (1, []))
+        self.assertEqual(replay_lookup(lookup)[0], "2")
+
 
 class CoveragePathsTest(unittest.TestCase):
     """The coverage job combines data from shards that ran in checkouts at other
