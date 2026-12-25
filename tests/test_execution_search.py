@@ -21,7 +21,6 @@ from nest.execution_search import (
     QueryTerms,
     Search,
     filters_digest,
-    id_prefix_bounds,
     like_pattern,
     page_position,
     page_token,
@@ -197,76 +196,6 @@ class ParseQueryTests(_Case):
         self.assertTrue(QueryTerms(None, "deadbeef", "%deadbeef%").exact)
         self.assertTrue(QueryTerms(1, None, None).exact)
         self.assertFalse(QueryTerms(None, None, "%abc%").exact)
-
-
-class IdPrefixBoundsTests(unittest.TestCase):
-    def test_normal_case(self):
-        self.assertEqual(id_prefix_bounds("abc"), ("abc", "abd"))
-        self.assertEqual(id_prefix_bounds("0"), ("0", "1"))
-        self.assertEqual(id_prefix_bounds("9"), ("9", "a"))
-        self.assertEqual(id_prefix_bounds("12f"), ("12f", "13"))
-
-    def test_trailing_fs(self):
-        self.assertEqual(id_prefix_bounds("abcff"), ("abcff", "abd"))
-        self.assertEqual(id_prefix_bounds("1f"), ("1f", "2"))
-        self.assertEqual(id_prefix_bounds("0ffff"), ("0ffff", "1"))
-
-    def test_all_fs(self):
-        for prefix in ("f", "ff", "fff", "f" * 32):
-            with self.subTest(prefix=prefix):
-                self.assertEqual(id_prefix_bounds(prefix), (prefix, None))
-
-    def test_bounds_partition_hex_strings_exactly(self):
-        alphabet = "0123456789abcdef"
-        prefixes = list(alphabet)
-        prefixes += [a + b for a in alphabet for b in alphabet]
-        prefixes += [
-            "000",
-            "12f",
-            "abc",
-            "abcff",
-            "deadbeef",
-            "deadbeefdeadbeef",
-            "0" * 31 + "f",
-            "f" * 16,
-            "e" * 31 + "f",
-            "0123456789abcdef" * 2,
-        ]
-
-        def neighbors(prefix: str) -> set[str]:
-            if not prefix:
-                return set()
-            index = alphabet.index(prefix[-1])
-            variants = set()
-            if index > 0:
-                variants.add(prefix[:-1] + alphabet[index - 1])
-            if index + 1 < len(alphabet):
-                variants.add(prefix[:-1] + alphabet[index + 1])
-            return variants
-
-        for prefix in prefixes:
-            low, high = id_prefix_bounds(prefix)
-            bases = {prefix, low} | neighbors(prefix)
-            if high is not None:
-                bases.add(high)
-            candidates: set[str] = set()
-            for base in bases:
-                if not base:
-                    continue
-                for fill in ("0", "9", "a", "f"):
-                    for length in (1, 2, 4, 8, 16, 31, 32):
-                        candidates.add((base + fill * 32)[:length])
-            for candidate in candidates:
-                self.assertTrue(
-                    all(c in alphabet for c in candidate),
-                    msg=f"candidate is not lowercase hex: {candidate!r}",
-                )
-                in_bounds = candidate >= low and (high is None or candidate < high)
-                self.assertEqual(
-                    in_bounds,
-                    candidate.startswith(prefix),
-                    msg=(f"prefix={prefix!r} low={low!r} high={high!r} candidate={candidate!r}"),
-                )
 
 
 class SearchTests(_Case):

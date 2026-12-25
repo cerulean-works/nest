@@ -106,20 +106,6 @@ def parse_query(text: str, *, names: bool = True) -> QueryTerms | None:
     return QueryTerms(job, prefix, name)
 
 
-def id_prefix_bounds(prefix: str) -> tuple[str, str | None]:
-    """
-    The `[low, high)` range of lowercase hex Execution IDs that start with
-    `prefix`, so the primary key can find them; `high` is `None` for a prefix of
-    only `f`. The registry also checks the prefix itself, so a collation that
-    orders these characters differently can only cost speed, never a wrong row.
-    """
-    stem = prefix.rstrip("f")
-    if not stem:
-        return prefix, None
-    following = "0123456789abcdef"["0123456789abcdef".index(stem[-1]) + 1]
-    return prefix, stem[:-1] + following
-
-
 @dataclass(frozen=True)
 class Search:
     """
