@@ -1022,14 +1022,17 @@ class ControllerFeatures:
         self._ask(stub, metadata)
         return self._platform
 
-    def require(self, stub: Any, features: tuple[str, ...], *, metadata: Any) -> None:
+    def require(
+        self, stub: Any, features: tuple[str, ...], *, metadata: Any, listed: bool = False
+    ) -> None:
         """
         Returns when the Controller honors every one of `features`.
 
         Raises:
             [`errors.UnsupportedFeatureError`]: If it does not list one, or answers
                 `GetCapabilities` with `UNIMPLEMENTED` (it predates them). Nothing
-                was submitted. A [`errors.DistributedUnsupportedError`] when
+                was submitted, or nothing was listed by a listing that passes
+                `listed=True`. A [`errors.DistributedUnsupportedError`] when
                 `distributed` is missing.
             `grpc.RpcError`: If `GetCapabilities` fails otherwise.
         """
@@ -1042,11 +1045,15 @@ class ControllerFeatures:
                 self.address,
                 features,
                 "it answered GetCapabilities with UNIMPLEMENTED, so it predates them",
+                listed=listed,
             ) from self._unimplemented
         missing = tuple(f for f in features if f not in self._honored)
         if missing:
             raise unsupported_features(
-                self.address, missing, f"its GetCapabilities does not list {', '.join(missing)}"
+                self.address,
+                missing,
+                f"its GetCapabilities does not list {', '.join(missing)}",
+                listed=listed,
             )
 
 

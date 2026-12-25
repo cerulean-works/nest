@@ -684,8 +684,10 @@ class UnsupportedFeatureError(RuntimeError):
     """
     The Controller does not honor a request feature the call uses, such as `time=`
     or `nodes=`: it does not list it in `GetCapabilities`, or predates that RPC.
-    Nothing was submitted. The SDK never sends the call without the argument, which
-    an older Controller would drop silently (a five-minute job, or one process).
+    Nothing was submitted (nothing was listed, for [`execution.list_executions`]
+    with a run search filter). The SDK never sends the call without the argument,
+    which an older Controller would drop silently (a five-minute job, or one
+    process).
 
     Attributes:
         features (`tuple[str, ...]`): The missing features, such as `walltime`.
@@ -704,11 +706,13 @@ class DistributedUnsupportedError(UnsupportedFeatureError):
 
 
 def unsupported_features(
-    address: str, features: tuple[str, ...], reason: str
+    address: str, features: tuple[str, ...], reason: str, *, listed: bool = False
 ) -> UnsupportedFeatureError:
     """
     The error for a Controller at `address` that does not honor `features`
-    (names in [`errors.REQUEST_FEATURES`]), for `reason`.
+    (names in [`errors.REQUEST_FEATURES`]), for `reason`. A listing (such as
+    [`execution.list_executions`]) passes `listed=True`: its error then says nothing
+    was listed, as nothing is ever submitted by one.
     """
     known = {**REQUEST_FEATURES, **RESERVED_FEATURES}
     arguments = " and ".join(known[f][0] for f in features)
@@ -720,7 +724,8 @@ def unsupported_features(
     )
     message = (
         f"Nest Controller at {address} does not support {arguments}: {reason}. {needs}. "
-        f"Nothing was submitted; ask the Controller's operator to upgrade it, or run "
+        f"{'Nothing was listed' if listed else 'Nothing was submitted'}; ask the "
+        f"Controller's operator to upgrade it, or {'list' if listed else 'run'} "
         f"without {without}."
     )
     if "source" in features:

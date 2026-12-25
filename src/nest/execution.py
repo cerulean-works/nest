@@ -37,8 +37,9 @@ import re
 import sys
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -671,31 +672,147 @@ def _send_submission(
     return Execution(status.execution_id, _last=status)
 
 
-def list_executions(limit: int = 0, page_token: str = "") -> execution_pb2.ListExecutionsResponse:
+def _listing_time(value: datetime | str, argument: str) -> str:
+    """A `list_executions` time bound, as the request carries it: RFC 3339."""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, datetime):
+        raise TypeError(f"{argument} must be a datetime or an RFC 3339 string")
+    # A datetime without a time zone is local time; the Controller needs the offset.
+    aware = value if value.tzinfo is not None else value.astimezone()
+    return aware.isoformat()
+
+
+def _search_text(value: str, argument: str) -> str:
+    """
+    `value` as a `list_executions` search filter takes it: empty is no filter, and
+    one that is only blanks is refused, as the Controller would read it as none.
+    """
+    if not isinstance(value, str):
+        raise TypeError(f"{argument} must be a string")
+    if value and not value.strip():
+        raise ValueError(f"{argument} must not be only blanks: pass an empty string for no filter")
+    return value
+
+
+def list_executions(
+    limit: int = 0,
+    page_token: str = "",
+    *,
+    states: Collection[str] = (),
+    created_after: datetime | str | None = None,
+    created_before: datetime | str | None = None,
+    query: str = "",
+    slurm_job_id: int | None = None,
+    name: str = "",
+    partition: str = "",
+    submitter: str = "",
+) -> execution_pb2.ListExecutionsResponse:
     """
     The newest executions of the selected Project on the Controller's Platform, as
     the registry records them (`ListExecutions`): how to find a call whose
-    execution ID never arrived.
+    execution ID never arrived, or the runs that match what is known about them.
 
     Args:
         limit (`int`): Most executions to return; `0` is the Controller's default.
-        page_token (`str`): An earlier response's `next_page_token`.
+        page_token (`str`): An earlier response's `next_page_token`, read with the
+            same filters as that listing.
+        states (`Collection[str]`): Only executions in these states, as
+            [`detached.STATES`][nest.detached.STATES] names them (`PREPARING`,
+            `QUEUED`, `RUNNING`, `SUCCEEDED`, `FAILED`, `CANCELLED`, `UNKNOWN`);
+            empty lists every state.
+        created_after, created_before (`datetime | str | None`): Only executions
+            created after, or before, this time, which is when Nest accepted the
+            run. A `str` is sent as written, so it must be RFC 3339 with an
+            offset, such as `"2026-03-01T00:00:00+01:00"`; the Controller refuses
+            one without an offset. A `datetime` that carries a time zone is sent
+            with its offset; one that does not is local time.
+        query (`str`): Only runs matching this free text: all digits, a Slurm job
+            ID; 8 or more hexadecimal characters, the start of an Execution ID;
+            otherwise part of the function's or the Slurm job's name. Matches by
+            job ID or Execution ID come first. Empty is no filter.
+        slurm_job_id (`int | None`): Only runs with an attempt that had this
+            Slurm job ID on this Platform.
+        name (`str`): Only runs whose latest attempt's function or Slurm job
+            name contains this text, ignoring case.
+        partition (`str`): Only runs whose latest attempt is on this Slurm
+            partition.
+        submitter (`str`): Only runs submitted by the User with this ID, which
+            `GetExecution` or an `ExecutionSummary` gives as `owner_user_id`;
+            `"me"` is the signed-in User. It needs a User session: there is no
+            "me" to a Controller used without signing in.
+
+    A search filter (`query`, `slurm_job_id`, `name`, `partition`, `submitter`) is
+    sent only to a Controller that lists `execution_search` in `GetCapabilities`,
+    on the connection of the listing: an older one would ignore the filter and
+    answer with every run. A listing that uses none makes no `GetCapabilities` call.
+
+    Raises:
+        ValueError: A filter is only blanks, `slurm_job_id` is not between 1 and
+            2**63 - 1, or `submitter="me"` without a User session. Nothing is sent.
+        TypeError: A filter or time bound is of another type than documented.
+        UnsupportedFeatureError: A search filter was given and the Controller does
+            not list `execution_search`. Nothing was listed.
     """
+    # Refused before anything is sent: the Controller would read each as no filter.
+    filters = {
+        argument: _search_text(value, argument)
+        for argument, value in (
+            ("query", query),
+            ("name", name),
+            ("partition", partition),
+            ("submitter", submitter),
+        )
+    }
+    if slurm_job_id is not None and not 1 <= slurm_job_id <= 2**63 - 1:
+        raise ValueError(f"slurm_job_id must be between 1 and {2**63 - 1}, or None")
+    bounds = {
+        bound: None if value is None else _listing_time(value, bound)
+        for bound, value in (("created_after", created_after), ("created_before", created_before))
+    }
     config = load_client_config()
     choice: ProjectChoice | None = None
+    features = ControllerFeatures(config.address)  # this listing's one channel
 
     def listing(stub, session):
         nonlocal choice
         token = session.access_token if session is not None else None
         user_id = session.user_id if session is not None else None
+        who = filters["submitter"]
+        if who == "me":
+            # Resolved before anything is sent; an empty ID would be no filter.
+            if not user_id:
+                raise ValueError(
+                    'submitter="me" needs a signed-in Nest User, and this listing has none; '
+                    "name a User by its ID instead. Nothing was listed."
+                )
+            who = user_id
+        searched = bool(
+            filters["query"] or filters["name"] or filters["partition"] or who or slurm_job_id
+        )
         with _channel(config) as channel:
             choice = select_project(config, channel, token, user_id, submits=False)
         project = choice.project_id if choice is not None else None
+        metadata = call_metadata(config, token, project)
+        if searched:
+            # Never send a filter an older Controller would drop: check it honors them.
+            features.require(stub, ("execution_search",), metadata=metadata, listed=True)
         with rpc_context("the execution listing (ListExecutions)", STATUS_TIMEOUT):
             return stub.ListExecutions(
-                execution_pb2.ListExecutionsRequest(limit=limit, page_token=page_token),
+                execution_pb2.ListExecutionsRequest(
+                    limit=limit,
+                    page_token=page_token,
+                    states=states,
+                    created_after=bounds["created_after"] or "",
+                    created_before=bounds["created_before"] or "",
+                    slurm_job_id=slurm_job_id or 0,
+                    query=filters["query"],
+                    name=filters["name"],
+                    partition=filters["partition"],
+                    submitter=who,
+                ),
                 timeout=STATUS_TIMEOUT,
-                metadata=call_metadata(config, token, project),
+                metadata=metadata,
             )
 
     with request_context():

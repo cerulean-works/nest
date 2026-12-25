@@ -23,6 +23,9 @@ Usage:
     nest gpu-types use TYPE [--platform SLUG]         # save the GPU type calls require
     nest gpu-types forget [--platform SLUG]           # back to untyped GPUs
     nest limits [--json]                     # your Project's usage limits and current use
+    nest execution list [--limit N] [--search TEXT] [--job-id N] [--name TEXT] [--state STATE]
+                         [--since TIME] [--until TIME] [--partition NAME] [--submitter ID|me]
+                         [--page CURSOR] [--json]
     nest execution status ID [--wait [--timeout S]] [--json]
     nest execution logs ID [--worker | --rank N] [--tail BYTES] [--offset N] [--follow [--timeout S]] [--json]
 
@@ -93,6 +96,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime
 from uuid import UUID
 
 import grpc
@@ -306,6 +310,54 @@ def _parser() -> argparse.ArgumentParser:
     )
     list_runs.add_argument(
         "--page", default="", metavar="CURSOR", help="continue after an earlier listing"
+    )
+    list_runs.add_argument(
+        "--search",
+        default="",
+        metavar="TEXT",
+        help=(
+            "only runs matching TEXT: a Slurm job ID, an Execution ID or its first "
+            "characters, or part of a function or Slurm job name"
+        ),
+    )
+    list_runs.add_argument(
+        "--job-id", type=int, metavar="N", help="only runs that had Slurm job N on this Platform"
+    )
+    list_runs.add_argument(
+        "--name",
+        default="",
+        metavar="TEXT",
+        help="only runs whose function or job name contains TEXT",
+    )
+    list_runs.add_argument(
+        "--state",
+        dest="states",
+        action="append",
+        default=[],
+        metavar="STATE",
+        help=(
+            "only runs in this state (PREPARING, QUEUED, RUNNING, SUCCEEDED, FAILED, "
+            "CANCELLED or UNKNOWN); repeat to list several"
+        ),
+    )
+    list_runs.add_argument(
+        "--since",
+        metavar="TIME",
+        help="only runs Nest accepted after TIME (ISO 8601: a date or date-time)",
+    )
+    list_runs.add_argument(
+        "--until",
+        metavar="TIME",
+        help="only runs Nest accepted before TIME (ISO 8601: a date or date-time)",
+    )
+    list_runs.add_argument(
+        "--partition", default="", metavar="NAME", help="only runs whose latest attempt is on NAME"
+    )
+    list_runs.add_argument(
+        "--submitter",
+        default="",
+        metavar="ID|me",
+        help="only runs this Nest User submitted; me is the signed-in User",
     )
     list_runs.add_argument("--json", action="store_true", help="print JSON")
     show_execution = execution_actions.add_parser(
@@ -1313,30 +1365,87 @@ def _limits(args) -> int:
     return 0
 
 
+def _listing_time(option: str, text: str) -> datetime | None:
+    """
+    `--since` or `--until`: an ISO 8601 date (`2026-03-01`, that day's local
+    midnight) or date-time, with an offset or in local time, as an aware datetime.
+    A wall time without an offset has the local offset in force on that date.
+    """
+    if not text:
+        return None
+    text = text.strip()
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(
+            f"{option} must be an ISO 8601 date or date-time, such as 2026-03-01 or "
+            f"2026-03-01T09:30:00+02:00; not {text!r}"
+        ) from None
+    # A time without an offset is local time; the Controller needs the offset.
+    return moment if moment.tzinfo is not None else moment.astimezone()
+
+
 def _list_executions(args) -> int:
     """`nest execution list`: the Project's newest executions and their IDs."""
     from .execution import ExecutionStatus, list_executions
 
     if not 1 <= args.limit <= 200:
         raise ValueError("--limit must be between 1 and 200")
-    response = list_executions(args.limit, args.page)
+    if args.states:
+        # Imported here: `detached` is the Controller's, and too heavy for every command.
+        from .detached import STATES
+
+        if unknown := [state for state in args.states if state not in STATES]:
+            raise ValueError(f"--state must be one of {', '.join(STATES)}; not {unknown[0]!r}")
+    if args.job_id is not None and not 1 <= args.job_id <= 2**63 - 1:
+        raise ValueError(f"--job-id must be between 1 and {2**63 - 1}")
+    filters = {
+        # As given: `list_executions` refuses a blank one rather than listing everything.
+        "query": args.search,
+        "name": args.name,
+        "partition": args.partition,
+        "submitter": args.submitter,
+    }
+    since = _listing_time("--since", args.since)
+    until = _listing_time("--until", args.until)
+    response = list_executions(
+        args.limit,
+        args.page,
+        states=args.states,
+        created_after=since,
+        created_before=until,
+        slurm_job_id=args.job_id,
+        **filters,
+    )
     rows = [(row, ExecutionStatus.from_proto(row.status)) for row in response.executions]
     if response.next_page_token:
         print(
-            f"More executions matched; next page: --page {response.next_page_token}",
+            f"More executions matched; next page: --page {response.next_page_token}, in a "
+            "repeat of this command with every other option unchanged",
             file=sys.stderr,
         )
     if args.json:
-        listed = [{**state.as_dict(), "kind": row.kind, "stage": row.stage} for row, state in rows]
+        listed = []
+        for row, state in rows:
+            entry = {**state.as_dict(), "kind": row.kind, "stage": row.stage}
+            if row.matched_attempt:
+                entry["matched_attempt"] = row.matched_attempt
+            listed.append(entry)
         print(json.dumps(listed, indent=2))
         return 0
     if not rows:
-        print("No executions.")
+        filtered = any(filters.values()) or args.states or args.job_id or since or until
+        print("No executions match." if filtered else "No executions.")
         return 0
     for row, state in rows:
         job = f"  job {state.slurm_job_id}" if state.slurm_job_id is not None else ""
         stage = f" ({row.stage})" if row.stage else ""
-        print(f"{state.execution_id}  {state.state}{stage}{job}")
+        matched = (
+            f"  (matched earlier attempt {row.matched_attempt})"
+            if 0 < row.matched_attempt < state.attempt
+            else ""
+        )
+        print(f"{state.execution_id}  {state.state}{stage}{job}{matched}")
     return 0
 
 
