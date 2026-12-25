@@ -90,6 +90,8 @@ def parse_query(text: str, *, names: bool = True) -> QueryTerms | None:
         ValueError: It is longer than [`execution_search.MAX_QUERY_LENGTH`].
     """
     term = text.strip()
+    if "\x00" in term:
+        raise ValueError("query must not contain a NUL character")
     if len(term) > MAX_QUERY_LENGTH:
         raise ValueError(f"query must be at most {MAX_QUERY_LENGTH} characters")
     if not term:
@@ -171,6 +173,8 @@ class Search:
         if slurm_job_id is not None and not 1 <= slurm_job_id <= MAX_SLURM_JOB_ID:
             raise ValueError(f"job ID must be between 1 and {MAX_SLURM_JOB_ID}")
         name = name.strip()
+        if "\x00" in name:
+            raise ValueError("name must not contain a NUL character")
         if len(name) > MAX_QUERY_LENGTH:
             raise ValueError(f"name must be at most {MAX_QUERY_LENGTH} characters")
         if partition and not _PARTITION.fullmatch(partition):
@@ -223,7 +227,7 @@ def filters_digest(
     """
     search = search or Search()
     canonical = {
-        "states": sorted(states),
+        "states": sorted(set(states)),
         "after": created_after.isoformat() if created_after else None,
         "before": created_before.isoformat() if created_before else None,
         "query": (
