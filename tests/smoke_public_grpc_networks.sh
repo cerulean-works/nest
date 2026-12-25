@@ -33,7 +33,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-fixture=$(mktemp -d)
+fixture=${NEST_SMOKE_FIXTURE:-$(mktemp -d)}
 . tests/smoke_isolation.sh
 export COMPOSE_PROJECT_NAME=$(smoke_name nest-grpc-smoke)
 export NEST_CONTROLLER_IMAGE=${NEST_CONTROLLER_IMAGE:-nest-controller:test}
@@ -48,13 +48,29 @@ base=(docker compose -f compose.dokploy.yaml -f compose.build.yaml -f tests/comp
 compose=("${base[@]}")
 doctor=(python3 scripts/nest-deploy-doctor.py)
 
-cleanup() {
-    status=$?
-    # The watchdog and its sleep, which would otherwise outlive the script.
-    [ -z "${watchdog:-}" ] || kill $(pgrep -P "$watchdog") "$watchdog" 2>/dev/null || true
-    # Every Docker call is bounded, KILL included: after a stall Docker itself may be
-    # what does not answer.
-    local bounded=(timeout -k 10 60)
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+# The job's own limit ends a stalled run with no trace (#490): no log, no cleanup. So
+# this script runs its body as a child under `timeout`, in a process group of its own:
+# past the limit (a run takes about 3 minutes) TERM, then KILL 15 s later, reach every
+# process in the group, a re-parented one included. Then, whatever the result, the
+# outer part names the command that was running, prints the services' state and logs
+# and cleans up, every Docker call bounded: Docker itself may be what stalled.
+if [ -z "${NEST_SMOKE_FIXTURE:-}" ]; then
+    limit=${NEST_SMOKE_LIMIT_SECONDS:-600}
+    status=0
+    NEST_SMOKE_FIXTURE=$fixture timeout --signal=TERM --kill-after=15 "$limit" bash "tests/${0##*/}" &
+    group=$! # timeout leads the group of its own it creates
+    wait "$group" || status=$?
+    kill -KILL -- "-$group" 2>/dev/null || true # whatever outlived the body
+    if [ "$status" = 124 ] || { [ "$status" = 137 ] && [ "$SECONDS" -ge "$limit" ]; }; then
+        echo "FAIL: stopped after $limit s in: $(cat "$fixture/step" 2>/dev/null)" >&2
+        status=124
+    fi
+    bounded=(timeout -k 10 60)
     if [ "$status" -ne 0 ]; then
         "${bounded[@]}" "${compose[@]}" ps --all || true
         "${bounded[@]}" "${compose[@]}" logs --no-color --tail 80 controller grpc-gateway edge-proxy || true
@@ -64,48 +80,11 @@ cleanup() {
     "${bounded[@]}" "${compose[@]}" down --timeout 10 --volumes --remove-orphans >/dev/null 2>&1 || true
     "${bounded[@]}" docker network rm "$edge_network" >/dev/null 2>&1 || true
     rm -rf "$fixture"
-}
-trap cleanup EXIT
-
-fail() {
-    echo "FAIL: $*" >&2
-    exit 1
-}
-
-# The job's own limit ends a stalled run with no trace (#490): no log, no cleanup.
-# A run takes about 3 minutes; past this limit the smoke prints the commands still in
-# flight, stops them (KILL for whatever ignores TERM, such as a container's PID 1
-# behind docker run's signal proxy) and fails through cleanup, which prints the
-# services' state and logs, well inside the job's limit. procps only: the self-hosted
-# runner image has no pstree.
-smoke_limit=${NEST_SMOKE_LIMIT_SECONDS:-600}
-command -v pgrep >/dev/null && command -v ps >/dev/null || fail "the stall limit needs ps and pgrep (procps)"
-trap 'echo "FAIL: stopped after $smoke_limit s in: $BASH_COMMAND" >&2; exit 124' TERM
-main=$$
-# descendants PID SKIP: every process under PID, but not SKIP or anything under it.
-descendants() {
-    local child
-    for child in $(pgrep -P "$1"); do
-        [ "$child" != "$2" ] || continue
-        echo "$child"
-        descendants "$child" "$2"
-    done
-}
-(
-    trap - TERM
-    self=$BASHPID # not inside $(...), where BASHPID is the substitution's own
-    sleep "$smoke_limit"
-    echo "FAIL: still running after $smoke_limit s; the commands in flight:" >&2
-    pids=$(descendants "$main" "$self" | paste -sd " ")
-    [ -z "$pids" ] || ps -o pid,ppid,etimes,args -p "${pids// /,}" >&2 || true
-    # The shell first, so it fails once its command ends; then everything under it.
-    kill -TERM "$main" 2>/dev/null || true
-    [ -z "$pids" ] || kill -TERM $pids 2>/dev/null || true
-    sleep 15
-    pids=$(descendants "$main" "$self" | paste -sd " ")
-    [ -z "$pids" ] || kill -KILL $pids 2>/dev/null || true
-) &
-watchdog=$!
+    exit "$status"
+fi
+# The body records each command before it runs, for the outer part to name a stall.
+set -o functrace
+trap 'printf "%s\n" "$BASH_COMMAND" > "$fixture/step"' DEBUG
 
 # --- Fixture: an external edge network, a staging CA, the Dokploy .env -----------
 docker network create --subnet "$edge_subnet" "$edge_network" >/dev/null
