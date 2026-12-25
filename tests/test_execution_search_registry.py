@@ -255,6 +255,7 @@ class SearchTests(_Base):
         self.assertEqual(self.ids(Search(partition="cpu")), [cpu])
 
     def test_a_submitter_narrows_the_listing(self):
+        self.projects.add_member(self.project, self.other_user, "viewer")
         mine = self.make_run()
         theirs = self.make_run(user=self.other_user)
         more = self.make_run()
@@ -267,6 +268,14 @@ class SearchTests(_Base):
             self.ids(owner_user_id=self.other_user, search=Search(owner_user_id=self.other_user)),
             [theirs],
         )
+
+    def test_a_former_member_finds_no_run_as_a_submitter(self):
+        self.projects.add_member(self.project, self.other_user, "viewer")
+        theirs = self.make_run(user=self.other_user)
+        self.projects.remove_member(self.project, self.other_user)
+        self.assertIn(theirs, self.ids())
+        self.assertEqual(self.ids(Search(owner_user_id=self.other_user)), [])
+        self.assertEqual(self.ids(Search(owner_user_id=uuid.uuid4())), [])
 
     def test_a_search_is_combined_with_the_states_time_bounds_and_owner_by_and(self):
         at = CREATED + timedelta(minutes=30)
@@ -554,6 +563,16 @@ class SearchTests(_Base):
                     (own.execution_id, 1 if search.slurm_job_id or search.query else 0),
                 )
         self.assertEqual(self.ids(**principal_only), [own.execution_id])
+        for job, expected in ((9202, [own.execution_id]), (9201, [])):
+            with self.subTest(find_runs=job):
+                rows = self.registry.find_runs(
+                    [self.project],
+                    platform_id=self.alpha.id,
+                    search=Search(query=parse_query(str(job), **ID_ONLY)),
+                    limit=LIMIT,
+                    **principal_only,
+                )
+                self.assertEqual([row.execution.execution_id for row in rows], expected)
 
     # find_runs ------------------------------------------------------------------
 

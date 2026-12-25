@@ -249,7 +249,8 @@ def _search_sql(search: Search | None, params: dict[str, Any]) -> _SearchSql:
         )
     if search.owner_user_id is not None:
         params["search_user"] = search.owner_user_id
-        conditions.append("owner_user_id = %(search_user)s")
+        # A former member's runs name no owner in a listing, so none is found by one.
+        conditions.append("owner_user_id = %(search_user)s AND owner.member")
     found = _SearchSql()
     if search.job_ids:
         params["job_ids"] = list(search.job_ids)
@@ -3629,6 +3630,7 @@ class ExecutionRegistry:
         platform_id: UUID | str,
         search: Search,
         limit: int,
+        owner_service_principal_id: UUID | str | None = None,
     ) -> list[ListedExecution]:
         """
         The runs of `project_ids` whose latest attempt is on `platform_id` and
@@ -3648,6 +3650,8 @@ class ExecutionRegistry:
             search ([`execution_search.Search`]): A query by job ID or Execution ID
                 (`names=False`), with no other filter.
             limit (`int`): Most executions to return.
+            owner_service_principal_id (`UUID`, *optional*): Only those this service
+                principal owns; a caller that is one must be passed here.
 
         Raises:
             ValueError: `search` is not such a query.
@@ -3678,7 +3682,11 @@ class ExecutionRegistry:
                 "older_at": None,
                 "older_id": None,
                 "older_rank": 0,
-                "service": None,
+                "service": (
+                    as_uuid(owner_service_principal_id, "owner_service_principal_id")
+                    if owner_service_principal_id is not None
+                    else None
+                ),
                 "user": None,
                 "limit": limit,
             },
