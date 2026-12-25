@@ -33,7 +33,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-fixture=$(mktemp -d)
+fixture=${NEST_SMOKE_FIXTURE:-$(mktemp -d)}
 . tests/smoke_isolation.sh
 export COMPOSE_PROJECT_NAME=$(smoke_name nest-grpc-smoke)
 export NEST_CONTROLLER_IMAGE=${NEST_CONTROLLER_IMAGE:-nest-controller:test}
@@ -48,22 +48,43 @@ base=(docker compose -f compose.dokploy.yaml -f compose.build.yaml -f tests/comp
 compose=("${base[@]}")
 doctor=(python3 scripts/nest-deploy-doctor.py)
 
-cleanup() {
-    status=$?
-    if [ "$status" -ne 0 ]; then
-        "${compose[@]}" logs --no-color --tail 80 controller grpc-gateway edge-proxy || true
-    fi
-    docker ps --all --quiet --filter "label=nest-smoke=$project" | xargs -r docker rm -f >/dev/null 2>&1 || true
-    "${compose[@]}" down --timeout 10 --volumes --remove-orphans >/dev/null 2>&1 || true
-    docker network rm "$edge_network" >/dev/null 2>&1 || true
-    rm -rf "$fixture"
-}
-trap cleanup EXIT
-
 fail() {
     echo "FAIL: $*" >&2
     exit 1
 }
+
+# The job's own limit ends a stalled run with no trace (#490): no log, no cleanup. So
+# this script runs its body as a child under `timeout`, in a process group of its own:
+# past the limit (a run takes about 3 minutes) TERM, then KILL 15 s later, reach every
+# process in the group, a re-parented one included. Then, whatever the result, the
+# outer part names the command that was running, prints the services' state and logs
+# and cleans up, every Docker call bounded: Docker itself may be what stalled.
+if [ -z "${NEST_SMOKE_FIXTURE:-}" ]; then
+    limit=${NEST_SMOKE_LIMIT_SECONDS:-600}
+    status=0
+    NEST_SMOKE_FIXTURE=$fixture timeout --signal=TERM --kill-after=15 "$limit" bash "tests/${0##*/}" &
+    group=$! # timeout leads the group of its own it creates
+    wait "$group" || status=$?
+    kill -KILL -- "-$group" 2>/dev/null || true # whatever outlived the body
+    if [ "$status" = 124 ] || { [ "$status" = 137 ] && [ "$SECONDS" -ge "$limit" ]; }; then
+        echo "FAIL: stopped after $limit s in: $(cat "$fixture/step" 2>/dev/null)" >&2
+        status=124
+    fi
+    bounded=(timeout -k 10 60)
+    if [ "$status" -ne 0 ]; then
+        "${bounded[@]}" "${compose[@]}" ps --all || true
+        "${bounded[@]}" "${compose[@]}" logs --no-color --tail 80 controller grpc-gateway edge-proxy || true
+    fi
+    "${bounded[@]}" docker ps --all --quiet --filter "label=nest-smoke=$project" \
+        | xargs -r "${bounded[@]}" docker rm -f >/dev/null 2>&1 || true
+    "${bounded[@]}" "${compose[@]}" down --timeout 10 --volumes --remove-orphans >/dev/null 2>&1 || true
+    "${bounded[@]}" docker network rm "$edge_network" >/dev/null 2>&1 || true
+    rm -rf "$fixture"
+    exit "$status"
+fi
+# The body records each command before it runs, for the outer part to name a stall.
+set -o functrace
+trap 'printf "%s\n" "$BASH_COMMAND" > "$fixture/step"' DEBUG
 
 # --- Fixture: an external edge network, a staging CA, the Dokploy .env -----------
 docker network create --subnet "$edge_subnet" "$edge_network" >/dev/null

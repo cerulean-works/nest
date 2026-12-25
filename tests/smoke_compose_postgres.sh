@@ -72,7 +72,7 @@ docker compose config --quiet
 # database credential: the profile's password file does not exist yet.
 test ! -e "$fixture/nest-postgres-password"
 docker compose up -d --no-build --pull never --wait --wait-timeout 60
-test "$(running)" = "controller "
+await_running "controller "
 test -z "$("${local_db[@]}" ps --all --format '{{.Service}}' | grep -x postgres || true)"
 if docker volume inspect "$volume" >/dev/null 2>&1; then
     echo "FAIL: the default deployment created $volume"
@@ -99,7 +99,7 @@ password=$(cat "$fixture/nest-postgres-password")
 
 # 2. The profile starts the database on its own; the Controller stays stopped.
 "${local_db[@]}" up -d --pull missing --wait --wait-timeout 120 postgres
-test "$(running)" = "postgres "
+await_running "postgres "
 docker volume inspect "$volume" >/dev/null
 # The password file is the only credential: a wrong one is rejected over TCP.
 "${local_db[@]}" exec -T -e PGPASSWORD="$password" postgres \
@@ -116,7 +116,7 @@ fi
 output=$(with_database docker compose run --rm --no-deps controller nest-db upgrade)
 grep -q 'applied 0001_providers_and_jobs' <<<"$output"
 with_database docker compose up -d --no-build --pull never --wait --wait-timeout 60 controller
-test "$(running)" = "controller postgres "
+await_running "controller postgres "
 grep -q 'Database connected' <<<"$(docker compose logs --no-color controller)"
 grep -q 'Schema is current' <<<"$(docker compose exec -T controller nest-db verify)"
 # Every packaged migration is applied, however many the chain holds.
@@ -127,9 +127,9 @@ test "$(psql 'SELECT count(*) FROM schema_migrations')" = "${#migrations[@]}"
 controller_id=$(docker compose ps --quiet controller)
 "${local_db[@]}" up -d --force-recreate --wait --wait-timeout 120 postgres
 test "$(docker compose ps --quiet controller)" = "$controller_id"
-test "$(running)" = "controller postgres "
+await_running "controller postgres "
 docker compose stop controller
-test "$(running)" = "postgres "
+await_running "postgres "
 with_database docker compose up -d --no-build --pull never --wait --wait-timeout 60 controller
 
 # 5. Data survives `down` / `up` without --volumes. The Controller has no
@@ -137,7 +137,7 @@ with_database docker compose up -d --no-build --pull never --wait --wait-timeout
 psql "INSERT INTO provider_profiles (id, ssh_mode, login_nodes, account, partition, time_limit)
       VALUES ('smoke', 'A', ARRAY['login'], 'acct', 'dev', '00:05:00')"
 "${local_db[@]}" down --timeout 20
-test -z "$(running)"
+await_running ""
 docker volume inspect "$volume" >/dev/null
 with_database "${local_db[@]}" up -d --no-build --pull never --wait --wait-timeout 120
 test "$(psql "SELECT active FROM provider_profiles WHERE id = 'smoke'")" = f
