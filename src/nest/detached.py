@@ -42,8 +42,6 @@ is guessed:
 
 from __future__ import annotations
 
-import base64
-import re
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from concurrent import futures
@@ -248,26 +246,6 @@ def execution_summary(
         nodes=options.get("nodes", 0),
         matched_attempt=listed.matched_attempt,
     )
-
-
-def page_token(execution: Execution) -> str:
-    """The `next_page_token` that resumes a listing after `execution`: opaque to callers."""
-    position = f"{execution.created_at.isoformat()} {execution.execution_id}"
-    return base64.urlsafe_b64encode(position.encode()).decode()
-
-
-def page_position(token: str) -> tuple[datetime, str]:
-    """
-    The creation time and execution ID a `page_token` holds.
-
-    Raises:
-        ValueError: `token` is not one `page_token` made.
-    """
-    created_at, _, execution_id = base64.urlsafe_b64decode(token).decode().partition(" ")
-    position = datetime.fromisoformat(created_at)
-    if position.tzinfo is None or not re.fullmatch(r"[0-9a-f]{32}", execution_id):
-        raise ValueError("not a ListExecutions page token")
-    return position, execution_id
 
 
 def _timestamp(value: datetime | None) -> str:

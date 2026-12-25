@@ -8,6 +8,7 @@ The Console's Executions routes (G01/G02b), served by the auth listener.
 | `GET` | `/api/projects/<id>/executions/<eid>/logs` | The end of its function's output (`?stream=output`, the default) or, for a Platform administrator, its whole worker job log (`?stream=worker`), redacted (`?download=1`: as a text file) |
 | `GET` | `/api/projects/<id>/executions/<eid>/build-log` | The end of its latest attempt's environment build log, redacted, for platform administrators only (`?download=1` too) |
 | `POST` | `/api/projects/<id>/executions/<eid>/cancel` | Cancels it, as `CancelExecution` does |
+| `GET` | `/api/executions/lookup?q=...` | At most 10 runs, newest first, that the query finds by Slurm job ID or Execution ID in every Project the caller may list (#491) |
 
 They use the Controller's own execution checks on the same records (see
 [`authz.ExecutionAccess`]), never a second rule set, with one rule for reading
@@ -24,6 +25,26 @@ reads its output, its result, or its free-form text: the run's and its attempts'
   a Project the served Platform is not granted to gets an empty page with
   `reason` `platform_not_granted`. Rows come from the registry only; nothing is
   asked of Slurm.
+- The listing takes the run search of `ListExecutions` (#491, see
+  [`execution_search`]): `q` (a free-text query), `job_id`, `name`, `partition`
+  and `submitter` (a User ID), each combined with the others, with `state`, with
+  the time bounds and with `mine=1` by AND. Each row also says which attempt's
+  job ID matched (`matched_attempt`, 0 when none) beside the latest one
+  (`attempt`). An invalid filter is `400 invalid_request` with a fixed message:
+  a searched value is never echoed back or logged, and reaches the database only
+  as a bound parameter. A session that may not list the members may name only
+  itself in `submitter` (`403 forbidden`), once the Project is authorized.
+  Page tokens follow `ListExecutions` too: one made with a search filter is
+  honored only by a listing with the same filters (and the same `mine`), one
+  made without by any listing without them.
+- The lookup searches, by Slurm job ID or Execution ID only, the Projects the
+  caller could list runs in: decided by the server from the caller's current
+  memberships, role, session and the served Platform's grants
+  ([`authz.ExecutionAccess.listable_projects`]), never by the request. A run of
+  any other Project is as absent as one that does not exist, and a Project left
+  out is not recorded in the audit log. A match names its Project, its ID, its
+  state, its function, when it was created and which attempts matched and is
+  latest: no owner, error text, account, options or resources.
 - One execution needs `run.read` on it, as `GetExecution`; `permissions` says
   what the caller may do with it. Its state is refreshed
   from Slurm as `GetExecution` does ([`detached.observed_status`]). An execution
@@ -90,6 +111,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from http import HTTPStatus
@@ -118,7 +140,13 @@ from ..backends.slurm import (
 from ..compute_network import failure_hint
 from ..db._transaction import transaction
 from ..db.accounting import AccountingQueue, AttemptAccounting
-from ..db.executions import Attempt, EnvironmentBuild, Execution, ListingTimeoutError
+from ..db.executions import (
+    Attempt,
+    EnvironmentBuild,
+    Execution,
+    ListedExecution,
+    ListingTimeoutError,
+)
 from ..db.platforms import PlatformStore
 from ..detached import (
     STATES,
@@ -127,12 +155,19 @@ from ..detached import (
     execution_status,
     latest_attempt,
     observed_status,
-    page_position,
-    page_token,
     preparation_stage,
     withhold_operator_detail,
 )
 from ..errors import DatabaseUnavailableError, InfrastructureError
+from ..execution_search import (
+    PageTokenFiltersError,
+    Position,
+    Search,
+    filters_digest,
+    page_position,
+    parse_query,
+)
+from ..execution_search import page_token as search_page_token
 from ..outcome import MAX_RANK, safe_worker_log, separates_output
 
 if TYPE_CHECKING:
@@ -153,6 +188,12 @@ MAX_LIST_LIMIT = 200
 
 LOG_VIEW_BYTES = 256 * 1024
 """Most bytes of a log's end the Console shows; the download gives up to 1 MiB."""
+
+LOOKUP_LIMIT = 10
+"""Most runs one lookup (`/api/executions/lookup`) answers."""
+
+LOOKUP_PATH = "/api/executions/lookup"
+"""The route that finds a run by Slurm job ID or Execution ID in every Project the caller may list."""
 
 LOG_STREAMS = ("output", "worker")
 """The logs of an execution: the function's own output, and the whole worker job log (#287)."""
@@ -289,6 +330,7 @@ class ExecutionConsole:
         created_before: datetime | None = None,
         page: str | None = None,
         mine: bool = False,
+        search: Search | None = None,
     ) -> dict[str, object]:
         """
         A page of the Project's executions on the served Platform, newest first.
@@ -297,20 +339,57 @@ class ExecutionConsole:
         the Project, and `mine=1` narrows it to the caller's own. Rows are run
         metadata only; opening a run's output still needs `artifact.read_sensitive`.
 
+        The run search (#491, see [`execution_search`]) narrows the page by
+        `search`, combined with the states, the time bounds and `mine` by AND. A
+        row whose job ID was searched reports the attempt that matched in
+        `matched_attempt`. A session that may not list the members may name only
+        the caller in `search.owner_user_id` (`submitter`), decided once the
+        Project is authorized. A page token made with a search filter is honored
+        only with the very same filters and the same `mine`; one made without is
+        honored by a listing without any, whatever the states or time bounds.
+
         A Project the served Platform is not granted to (or no longer active for)
         has nothing here to list: a member gets an empty page with `reason`
         `platform_not_granted`, not a refusal. A non-member is refused as not
         found before the Platform is looked at.
 
+        Args:
+            search ([`execution_search.Search`], *optional*): The validated
+                search filters; `None` or an empty one lists everything.
+
         Raises:
-            [`authz.AccessDeniedError`]: Without `run.read`.
+            [`authz.AccessDeniedError`]: Without `run.read`, or for a `submitter`
+                the session may not name.
             `ValueError`: For an invalid filter or page token.
         """
         admission = self._admission()
         if not 1 <= limit <= MAX_LIST_LIMIT:
             raise ValueError(f"limit must be between 1 and {MAX_LIST_LIMIT}")
         statuses = attempt_statuses(states)
-        older_than = page_position(page) if page else None
+        search = search or Search()
+        searched = bool(search)
+        # As ListExecutions: only a listing with a search filter binds its page
+        # tokens to its filters (and here to `mine`, which it also narrows by).
+        digest = (
+            filters_digest(
+                states=statuses,
+                created_after=created_after,
+                created_before=created_before,
+                search=search,
+                owner=who.user_id if mine else None,
+            )
+            if searched
+            else filters_digest()
+        )
+        try:
+            position = page_position(page, digest, legacy=not searched) if page else None
+        except PageTokenFiltersError:
+            raise ValueError(
+                "page_token must be one a listing returned for the same filters"
+            ) from None
+        except ValueError:
+            raise ValueError("page_token must be one a listing returned") from None
+        older_than = (position.created_at, position.execution_id) if position is not None else None
         try:
             self.access.authorize_list(who, project_id)
         except AccessDeniedError as exc:
@@ -323,6 +402,14 @@ class ExecutionConsole:
                 "next_page_token": None,
                 "reason": "platform_not_granted",
             }
+        # The Project is authorized, so the caller is a member. As the owner
+        # fields are, who a submitter is may be searched only by a session that
+        # may list the members; others may search their own runs alone.
+        submitter = search.owner_user_id
+        if submitter is not None and submitter != who.user_id:
+            members = session_allows(who, Action.MEMBER_LIST)
+            if not members:
+                raise AccessDeniedError(Action.MEMBER_LIST, members)
         role = self._role(who, project_id)
         platform_id = self.access.platform_id
         assert platform_id is not None
@@ -334,7 +421,9 @@ class ExecutionConsole:
             created_after=created_after,
             created_before=created_before,
             older_than=older_than,
+            older_rank=position.rank if position is not None else 0,
             owner_user_id=who.user_id if mine else None,
+            search=search,
         )
         truncated = len(listed) > limit
         owners = bool(session_allows(who, Action.MEMBER_LIST))
@@ -356,14 +445,68 @@ class ExecutionConsole:
                     services.get(row.execution.owner_service_principal_id),
                 ),
                 mine=row.execution.owner_user_id == who.user_id,
+                matched_attempt=row.matched_attempt,
             )
             for row in listed[:limit]
         ]
+        last = listed[limit - 1] if truncated else None
         return {
             "platform": admission.profile.id,
             "executions": rows,
-            "next_page_token": page_token(listed[limit - 1].execution) if truncated else None,
+            "next_page_token": (
+                search_page_token(
+                    Position(last.rank, last.execution.created_at, last.execution.execution_id),
+                    digest,
+                )
+                if last is not None
+                else None
+            ),
             "reason": None,
+        }
+
+    def lookup(self, who: Principal, query: str = "") -> dict[str, object]:
+        """
+        The runs of at most [`LOOKUP_LIMIT`] of the caller's Projects, newest first,
+        that `query` finds by Slurm job ID or Execution ID (#491, the Console's
+        lookup across Projects).
+
+        Which Projects are searched is decided here, never by the request: exactly
+        those the caller could list with [`auth.executions_api.ExecutionConsole.list`]
+        ([`authz.ExecutionAccess.listable_projects`]), read now and recorded
+        nowhere, so a Project left out leaves no audit record. A run of any other
+        Project is never returned, so it looks exactly like a run that does not
+        exist. Each match shows only where a run is and what it is (see
+        [`auth.executions_api._match`]), never who owns it or anything it wrote.
+
+        A query with nothing ID-shaped finds nothing; nothing is asked of the
+        database for it.
+
+        Raises:
+            `ValueError`: The query is too long or holds a NUL character.
+            [`db.executions.ListingTimeoutError`]: The search read past its limit.
+        """
+        admission = self._admission()
+        terms = parse_query(query, names=False)
+        if terms is None:
+            return {"matches": []}
+        projects = self.access.listable_projects(who)
+        if not projects:
+            return {"matches": []}
+        platform_id = self.access.platform_id
+        assert platform_id is not None
+        found = admission.registry.find_runs(
+            [project.id for project in projects],
+            platform_id=platform_id,
+            search=Search(query=terms),
+            limit=LOOKUP_LIMIT,
+        )
+        names = {project.id: project.name for project in projects}
+        return {
+            "matches": [
+                _match(row, names[row.execution.project_id])
+                for row in found[:LOOKUP_LIMIT]
+                if row.execution.project_id in names
+            ]
         }
 
     def _record(self, who: Principal, project_id: UUID, execution_id: str, action: Action, **kw):
@@ -1080,7 +1223,12 @@ def _resources(execution: Execution, attempt: Attempt | None) -> dict[str, objec
 
 
 def _row(
-    execution: Execution, attempt: Attempt | None, *, owner: dict | None, mine: bool
+    execution: Execution,
+    attempt: Attempt | None,
+    *,
+    owner: dict | None,
+    mine: bool,
+    matched_attempt: int = 0,
 ) -> dict[str, Any]:
     status = execution_status(execution, attempt, "recorded")
     finished = attempt.finished_at if attempt is not None else execution.finished_at
@@ -1103,6 +1251,25 @@ def _row(
         "python_version": attempt.call.python_version if attempt is not None else None,
         "owner": owner,
         "mine": mine,
+        # The attempt whose job ID was searched (0: none); `attempt` is the latest.
+        "matched_attempt": matched_attempt,
+    }
+
+
+def _match(row: ListedExecution, project_name: str) -> dict[str, object]:
+    """
+    A run a lookup found: where it is and what it is, as a listing shows it, and
+    nothing else. No owner, error text, Slurm account, options or resources.
+    """
+    return {
+        "project_id": str(row.execution.project_id),
+        "project_name": project_name,
+        "execution_id": row.execution.execution_id,
+        "state": execution_status(row.execution, row.attempt, "recorded").state,
+        "function": _function(row.attempt),
+        "created_at": _iso(row.execution.created_at),
+        "attempt": row.attempt.attempt_number,
+        "matched_attempt": row.matched_attempt,
     }
 
 
@@ -1255,7 +1422,7 @@ def project_executions_api(handler: _Handler, method: str, parts: list[str], who
     if not handler._route(method, _ROUTES.get(shape)):
         return
     service = handler.app.executions
-    try:
+    with _refusals(handler, eid):
         if service is None:
             raise ExecutionsUnavailableError
         if shape == ("executions",):
@@ -1272,6 +1439,42 @@ def project_executions_api(handler: _Handler, method: str, parts: list[str], who
         else:
             assert eid is not None
             handler._json(HTTPStatus.OK, service.cancel(who, pid, eid))
+
+
+def execution_lookup_api(handler: _Handler, method: str, path: str, who: Principal):
+    """Routes `GET /api/executions/lookup?q=...`: a run by job ID or Execution ID."""
+    if not handler._route(method, ("GET",) if path == LOOKUP_PATH else None):
+        return
+    service = handler.app.executions
+    if service is None:
+        handler._json(HTTPStatus.CONFLICT, {"error": "executions_unavailable"})
+        return
+    try:
+        answer = service.lookup(who, handler._query_value("q") or "")
+    except ValueError as exc:
+        # Fixed messages: the query is never echoed back or logged.
+        handler._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "message": str(exc)})
+        return
+    except ListingTimeoutError:
+        handler._json(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            {
+                "error": "listing_timeout",
+                "message": "The search read too much history to answer now.",
+            },
+        )
+        return
+    except DatabaseUnavailableError:
+        handler._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "unavailable"})
+        return
+    handler._json(HTTPStatus.OK, answer)
+
+
+@contextmanager
+def _refusals(handler: _Handler, eid: str | None):
+    """Answers the refusals of the Executions routes in their JSON error format."""
+    try:
+        yield
     except RateLimitedError as exc:
         retry = max(1, round(exc.retry_after))
         handler._json(
@@ -1315,27 +1518,49 @@ def _list(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUI
         after = _bound(handler._query_value("created_after"), "created_after")
         before = _bound(handler._query_value("created_before"), "created_before")
         page = handler._query_value("page_token") or None
-        if page is not None:
-            try:
-                page_position(page)
-            except ValueError:
-                raise ValueError("page_token must be one a listing returned") from None
         if not 1 <= limit <= MAX_LIST_LIMIT:
             raise ValueError(f"limit must be between 1 and {MAX_LIST_LIMIT}")
+        search = _search(handler)
+    except ValueError as exc:
+        # Fixed messages: a caller's value is never echoed back or logged.
+        handler._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "message": str(exc)})
+        return
+    try:
+        answer = service.list(
+            who,
+            pid,
+            limit=limit,
+            states=states,
+            created_after=after,
+            created_before=before,
+            page=page,
+            mine=handler._query_value("mine") in ("1", "true"),
+            search=search,
+        )
     except ValueError as exc:
         handler._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "message": str(exc)})
         return
-    answer = service.list(
-        who,
-        pid,
-        limit=limit,
-        states=states,
-        created_after=after,
-        created_before=before,
-        page=page,
-        mine=handler._query_value("mine") in ("1", "true"),
-    )
     handler._json(HTTPStatus.OK, answer)
+
+
+def _search(handler: _Handler) -> Search:
+    """
+    The search filters of a listing request (`q`, `job_id`, `name`, `partition`,
+    `submitter`), validated. A `job_id` must be an integer in decimal.
+
+    Raises:
+        ValueError: For an invalid filter, with a fixed message.
+    """
+    raw_job = handler._query_value("job_id")
+    if raw_job is not None and not (raw_job.isascii() and raw_job.isdigit()):
+        raise ValueError("job_id must be a positive integer")
+    return Search.build(
+        query=handler._query_value("q") or "",
+        slurm_job_id=int(raw_job) if raw_job else None,
+        name=handler._query_value("name") or "",
+        partition=handler._query_value("partition") or "",
+        owner_user_id=handler._query_value("submitter") or None,
+    )
 
 
 def _log(
