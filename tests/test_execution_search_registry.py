@@ -472,6 +472,18 @@ class SearchTests(_Base):
             self.ids(owner_user_id=self.other_user, search=Search(slurm_job_id=9001)), []
         )
 
+    def test_a_query_of_several_readings_stays_inside_the_project(self):
+        theirs = self.make_run((5201,), project=self.other_project, function=("lab", "eval_777777"))
+        mine = self.make_run((5202,), function=("lab", "eval_777777"))
+        ranked = Search(query=parse_query("777777"))
+        self.assertTrue(ranked.ranked)
+        self.assertEqual(self.ids(ranked), [mine])
+        # A job ID or an Execution ID prefix, with no name: the palette's query.
+        either = Search(query=QueryTerms(999999999, theirs[:8], None))
+        self.assertEqual(self.ids(either), [])
+        self.assertEqual(self.found([self.project], either), [])
+        self.assertEqual(self.found([self.other_project], either), [theirs])
+
     def test_a_service_principal_is_listed_only_its_own_runs(self):
         principals = ServicePrincipalStore(self.db)
         ci = principals.create_principal("nest-ci", **OPS)
