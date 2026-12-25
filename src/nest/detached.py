@@ -225,6 +225,9 @@ def execution_summary(
             deleted ([`db.ListedExecution`]).
         output (`bool`): Whether the caller may read this run's output;
             otherwise its status is shown without it ([`detached.withhold_output`]).
+
+    `matched_attempt` ([`db.ListedExecution`]) is the attempt that matched a
+    searched job ID; 0 in a listing that searched none.
     """
     execution, attempt = listed.execution, listed.attempt
     options = execution.requested_options
@@ -243,6 +246,7 @@ def execution_summary(
         kind=execution.kind,
         gpu=options.get("gpu", 0),
         nodes=options.get("nodes", 0),
+        matched_attempt=listed.matched_attempt,
     )
 
 

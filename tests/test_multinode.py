@@ -837,6 +837,7 @@ def test_the_controller_lists_the_features_it_honors(start):
         list(reply.features)
         == [
             "distributed",
+            "execution_search",
             "job_name",
             "memory",
             "partition",

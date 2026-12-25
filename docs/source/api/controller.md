@@ -20,7 +20,7 @@ are set, bounded and guarded as described in
 | `CancelExecution` | `ExecutionRef` | `outcome`, `signalled` (bool), `execution` (`ExecutionStatus`) |
 | `ExecuteDistributed` | As `Execute`, with `nodes` of at least 1 | `result` (bytes) |
 | `SubmitDistributed` | As `SubmitExecution`, with `nodes` of at least 1 | `ExecutionStatus` |
-| `GetCapabilities` | Empty | `features` (repeated string): the request features honored, `distributed`, `job_name`, `memory`, `partition`, `source` and `walltime`; `platform` (field 2): the slug of the Platform calls run on through the Execution Registry, empty otherwise |
+| `GetCapabilities` | Empty | `features` (repeated string): the request features honored, `distributed`, `execution_search`, `job_name`, `memory`, `partition`, `source` and `walltime`; `platform` (field 2): the slug of the Platform calls run on through the Execution Registry, empty otherwise |
 | `ListPartitions` | Empty, in the `x-nest-project-id` Project | `platform`, `partitions` (repeated `PartitionInfo`: `name`, `is_default`, `entitled`, `cpus_per_node`, `max_gpus`, `max_nodes` (int32, 0 when unset), `max_time` (empty when unset)) |
 | `GetProjectLimits` | Empty, in the `x-nest-project-id` Project | `platform`, `admission_policy`, `limits` (repeated `ProjectLimit`: `name`, `limit` (int64), `scope`, `source`, optional `in_use` (int64)), `usage` and `platform_usage` (`ResourceUsage`: `active_runs`, `cpus`, `gpus`) |
 | `GetJobStatus` | `job_id` (int64) | `state` (string) |
@@ -29,7 +29,7 @@ are set, bounded and guarded as described in
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
 | `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17), `outcome` (18), and what the latest attempt recorded: `python_version` (19), `function` (20, `module` and `qualname`) and `runtime_digest` (21), each empty when not recorded |
 | `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
-| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` and `created_before` (RFC 3339 strings), `page_token`, in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`), `next_page_token` |
+| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` and `created_before` (RFC 3339 strings), `page_token`, and the run search `query`, `name`, `partition` and `submitter` (strings) and `slurm_job_id` (int64), in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`, `matched_attempt`), `next_page_token` |
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.
@@ -154,9 +154,27 @@ also bounds how much history is read, so a dashboard should pass it: a listing w
 query runs past 10 seconds is `DEADLINE_EXCEEDED`. An execution whose admission
 was refused, and so has no attempt, is not listed. An unknown state, a `limit`
 outside 0 to 200, a `created_after` or `created_before` that is not RFC 3339 with a
-UTC offset, or a `page_token` this call did not return is
+UTC offset, or a `page_token` this call did not return, or did not return for the
+request's filters once a run search filter is set, is
 `INVALID_ARGUMENT`.
 See [List executions](../detached-executions#list-executions).
+
+The run search narrows the listing to runs that match every filter it sets, each
+combined with the others, with `states` and with the time bounds: `slurm_job_id`
+is a job ID of any of a run's attempts on the served Platform, `name` is text in
+the latest attempt's function or Slurm job name, `partition` is a Slurm partition
+of the latest attempt, and `query` is read as a job ID (all digits), as the first
+characters of an Execution ID (8 to 32 hexadecimal characters) and as such a
+name, so that a run matching any of them is listed, the job ID and Execution ID
+matches first. `matched_attempt` is the number of the attempt that had the
+searched job ID, 0 when none was searched. `submitter` is a User ID; a session
+that may not list the
+Project's members (`member.list`) may name only its own, and is refused with
+`PERMISSION_DENIED` for any other. A listing that uses a search filter honors a
+`page_token` only with the same search filters, states and time bounds; a listing
+without one still honors a token from before the run search, whatever the states
+and time bounds. A Controller that predates the search ignores its fields, so a
+client sends them only after `GetCapabilities` lists `execution_search`.
 
 `ListEligibleProjects` answers which of the caller's Projects this Controller would
 accept a submission from now (role, Provider approval and the served Platform's
