@@ -667,6 +667,12 @@ github_api() {
             state=${2#*status=}
             state=${state%%&*}
         fi
+        # A list that never answers (STUB_API=hang-STATE): github_call asks again
+        # until the deadline, then gives up (28).
+        if [ "${STUB_API:-}" = "hang-$state" ]; then
+            sleep $((api_deadline - SECONDS))
+            return 28
+        fi
         # With STUB_RUNS_DIR, the runs of each status and page: STATUS-PAGE there, or
         # none; without it, STUB_RUNS for every status and the newest, on page 1.
         if [ -n "${STUB_RUNS_DIR:-}" ]; then
@@ -1175,8 +1181,8 @@ class HostGateTest(unittest.TestCase):
             JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS, accept_seconds=12, rate_limit=3
         )
         self.assertEqual(status, 0, out)
-        self.assertRegex(out, r"GitHub rate-limits the credential, until \d\d:\d\d:\d\dZ; "
-                              r"asking again then")  # fmt: skip
+        self.assertRegex(out, r"lookup 1, \d+\.\d s: the in_progress runs, page 1: GitHub "
+                              r"rate-limits the credential, until \d\d:\d\d:\d\dZ; calls: ")  # fmt: skip
         self.assertEqual(self.last_marker, "step\n", out)
 
     def test_the_lookups_of_a_hold_back_off(self) -> None:
@@ -1212,6 +1218,21 @@ class HostGateTest(unittest.TestCase):
         )
         self.assertEqual(status, 0, out)
         self.assertEqual(self.last_marker, "step\n", out)
+
+    def test_a_list_that_never_answers_is_refused_at_the_bound_with_the_reason(self) -> None:
+        # The in_progress list never answers, however often it is asked: the job is
+        # refused at the hold's bound, and the lookup's line says which list (#478).
+        status, log, out, _ = self.run_job(
+            JOB_STARTS + HOLDS, api="hang-in_progress", accept_seconds=6, hold_seconds=3
+        )
+        self.assertNotEqual(status, 0, out)
+        self.assertEqual(log.count("kill -CONT"), 0, out)
+        self.assertRegex(
+            out,
+            r"lookup 1, \d+\.\d s: GitHub's record could not be read, or is ambiguous "
+            r"\(the in_progress runs, page 1: no answer in time\); calls: in_progress none",
+        )
+        self.assertIn("GitHub records no trusted event for the job within 3 s", out)
 
     def test_a_container_that_ends_during_the_hold_says_so(self) -> None:
         # The listener exits while root holds the worker (no job on the runner at
@@ -1413,14 +1434,14 @@ class HostGateTest(unittest.TestCase):
         # Which list and which check, never the data.
         self.assertIn(
             "came back malformed or incomplete (run 99's jobs, page 1: a job that is not an "
-            "object); asking again",
+            "object); calls: ",
             out,
         )
         self.assertIn("releasing the worker", out)
         self.assertEqual(self.last_marker, "step\n", out)
         status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, jobs_dir={99: bad}, accept_seconds=3)
         self.assertNotEqual(status, 0, out)
-        self.assertIn("asking again", out)
+        self.assertIn("lookup 2, ", out)
         self.assertIn("GitHub records no trusted event for the job within 3 s", out)
         self.assertIn("docker kill", log)
         self.assertEqual(log.count("kill -CONT"), 0, log)
@@ -1850,15 +1871,26 @@ class GitHubLookupTest(unittest.TestCase):
         self.assertEqual(status, "0")
         # One page of the newest, full or not: never a reason to read on.
         self.assertEqual(
-            len(re.findall(r"exclude_pull_requests=true&per_page=100&page=1", calls)), 1
+            len(re.findall(r"exclude_pull_requests=true&per_page=30&page=1", calls)), 1
         )
+        # A full page of the newest (normally so, with 30) is no reason to read on, nor
+        # inconclusive; the lists by status still read on from a full page.
         status, _, _, calls = self.lookup(
-            {"newest-1": runs_page(one_run(5), one_run(7))},
+            {"newest-1": runs_page(*(one_run(100 + i, "completed") for i in range(29)),
+                                   one_run(7))},
             {"7": run_jobs(7, 4242)},
-            settings="LOOKUP_PER_PAGE=2",
-        )
+        )  # fmt: skip
+        self.assertEqual(status, "0")
+        self.assertNotIn("exclude_pull_requests=true&per_page=30&page=2", calls)
+        status, _, _, calls = self.lookup(
+            {"newest-1": runs_page(one_run(5), one_run(7)),
+             "in_progress-1": runs_page(one_run(5), one_run(7))},
+            {"7": run_jobs(7, 4242)},
+            settings="LOOKUP_PER_PAGE=2 NEWEST_PER_PAGE=2",
+        )  # fmt: skip
         self.assertEqual(status, "0")
         self.assertNotIn("exclude_pull_requests=true&per_page=2&page=2", calls)
+        self.assertIn("status=in_progress&per_page=2&page=2", calls)
         # Completed there, or not trusted otherwise: never trusted from it either.
         for name, run in (
             ("completed", one_run(7, "completed")),
@@ -2016,7 +2048,7 @@ class GitHubLookupTest(unittest.TestCase):
             'github_api() { [[ $2 != *"&page=2" ]] || return 22; real_github_api "$@"; }',
         )
         self.assertEqual(status, "3")
-        self.assertEqual(why, "the in_progress runs, page 2: the call failed or ran out of time")
+        self.assertEqual(why, "the in_progress runs, page 2: the call failed")
 
     def test_an_inconclusive_lookup_says_which_list_and_check(self) -> None:
         canary = "SECRET-CANARY"
@@ -2226,7 +2258,7 @@ class GitHubCallTest(unittest.TestCase):
     no answer, 408 or 5xx is asked again within the deadline."""
 
     def call(
-        self, spec: list[str], script: str = "", deadline: int = 20, cache: bool = False
+        self, spec: list[str], script: str = "", deadline: int | None = 20, cache: bool = False
     ) -> tuple[str, int, str]:
         """Returns the script's output, the calls curl got and the recorded limit."""
         with tempfile.TemporaryDirectory() as tmp_name:
@@ -2240,7 +2272,7 @@ class GitHubCallTest(unittest.TestCase):
             prelude = (
                 f". {RUNNER_KIT / 'lib.sh'}\nid() {{ echo 0; }}\n"
                 f"credential_path={tmp}/credential RUN_DIR={tmp}/run\n"
-                f"api_deadline=$((SECONDS + {deadline}))\n"
+                + (f"api_deadline=$((SECONDS + {deadline}))\n" if deadline else "")
                 + (f"mkdir {tmp}/cache; api_cache={tmp}/cache\n" if cache else "")
             )
             result = subprocess.run(
@@ -2300,7 +2332,8 @@ class GitHubCallTest(unittest.TestCase):
             ("408 every time", ["408||", "408||", "408||", "200||{}"], "22", 3),
         ):
             with self.subTest(name):
-                out, calls, until = self.call(spec)
+                # Outside a hold (no api_deadline): API_ATTEMPTS tries at most.
+                out, calls, until = self.call(spec, deadline=None)
                 self.assertIn(f"rc={rc}", out)
                 self.assertEqual(calls, calls_made)
                 self.assertEqual(until, "")
@@ -2386,6 +2419,191 @@ class GitHubCallTest(unittest.TestCase):
         self.assertIn("rc=28", out)
         self.assertLess(time.monotonic() - start, 8)
         self.assertEqual(calls, 1)
+
+
+class StubGitHub:
+    """A local HTTPS stand-in for api.github.com, reached by the real curl through
+    the credential's curl config (connect-to, cacert), so connection handling is
+    exercised. It lists run 7, a push to dev, in progress on the runner. Every
+    request is logged with its list, the client's port and the time; a request for a
+    list in `hang` gets no answer at all, the first time (or every time, with
+    `always`)."""
+
+    def __init__(self, cert: Path, key: Path, hang: str = "", always: bool = False) -> None:
+        import http.server
+        import ssl
+        import threading
+        import urllib.parse
+
+        self.requests: list[tuple[str, int, float]] = []
+        self.stop = threading.Event()
+        stub = self
+        head = "a" * 40
+        run = one_run(7, event="push", head_branch="dev", head_sha=head)
+
+        def answer(name: str) -> dict:
+            if name in ("in_progress", "newest"):
+                return {"total_count": 1, "workflow_runs": [run]}
+            if name == "jobs":
+                return json.loads(run_jobs(7, 4242))
+            if name == "branch":
+                return {"commit": {"sha": head}}
+            if name == "compare":
+                return {"status": "identical"}
+            return {"total_count": 0, "workflow_runs": []}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                url = urllib.parse.urlsplit(self.path)
+                query = urllib.parse.parse_qs(url.query)
+                if "/jobs" in url.path:
+                    name = "jobs"
+                elif "/branches/" in url.path:
+                    name = "branch"
+                elif "/compare/" in url.path:
+                    name = "compare"
+                elif "status" in query:
+                    name = query["status"][0]
+                else:
+                    name = "newest"
+                asked = sum(1 for r in stub.requests if r[0] == name)
+                stub.requests.append((name, self.client_address[1], time.monotonic()))
+                if name == hang and (always or asked == 0):
+                    stub.stop.wait(120)
+                    return
+                body = answer(name)
+                if query.get("page", ["1"])[0] != "1":
+                    body = {"total_count": 0, "workflow_runs": [], "jobs": []}
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.stop.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+    def asked(self, name: str) -> list[tuple[str, int, float]]:
+        return [r for r in self.requests if r[0] == name]
+
+
+@unittest.skipUnless(
+    shutil.which("bash") and shutil.which("jq") and shutil.which("curl")
+    and shutil.which("openssl"),
+    "needs bash, jq, curl and openssl",
+)  # fmt: skip
+class StalledCallTest(unittest.TestCase):
+    """A call that stalls during a hold (#478): each call is limited to
+    HOLD_CALL_SECONDS and asked again, alone, on a new connection, until the bound;
+    the lists that answered are kept. With the real curl against a local HTTPS stub.
+    The margins are generous: a lookup with one stalled call takes about 4 s of a
+    20 s hold."""
+
+    certs: tempfile.TemporaryDirectory
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.certs = tempfile.TemporaryDirectory()
+        tmp = Path(cls.certs.name)
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+             "-subj", "/CN=api.github.com", "-addext", "subjectAltName=DNS:api.github.com",
+             "-keyout", str(tmp / "key.pem"), "-out", str(tmp / "cert.pem")],
+            check=True, capture_output=True,
+        )  # fmt: skip
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.certs.cleanup()
+
+    def lookup(self, hang: str, always: bool = False, bound: int = 20) -> tuple[dict, StubGitHub]:
+        certs = Path(self.certs.name)
+        stub = StubGitHub(certs / "cert.pem", certs / "key.pem", hang, always)
+        self.addCleanup(stub.close)
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            (tmp / "run").mkdir()
+            (tmp / "curlrc").write_text(
+                f'connect-to = "api.github.com:443:127.0.0.1:{stub.port}"\n'
+                f'cacert = "{certs / "cert.pem"}"\n'
+            )
+            script = (
+                f". {RUNNER_KIT / 'lib.sh'}\nid() {{ echo 0; }}\n"
+                f"credential_path={tmp}/curlrc RUN_DIR={tmp}/run\n"
+                f"REPOSITORY={REPOSITORY} REPOSITORY_ID={REPOSITORY_ID}\n"
+                "start=$(date +%s%N); s=0\n"
+                f"api_deadline=$((SECONDS + {bound})) github_job 4242 {RUNNER_NAME} || s=$?\n"
+                'echo "status=$s"; echo "ms=$((($(date +%s%N) - start) / 1000000))"\n'
+                'echo "why=$lookup_why"; echo "calls=$lookup_calls"\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\n" + script],
+                env={"PATH": os.environ["PATH"]},
+                capture_output=True, text=True, check=False, timeout=bound + 30,
+            )  # fmt: skip
+        out = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        self.assertIn("status", out, result.stdout + result.stderr)
+        return out, stub
+
+    def check_stalled_once(self, hang: str, label: str) -> None:
+        out, stub = self.lookup(hang)
+        # Released well inside the hold: the stalled try's 4 s and a retry.
+        self.assertEqual(out["status"], "0", out)
+        self.assertLess(int(out["ms"]), 12000, out)
+        asked = stub.asked(hang)
+        self.assertEqual(len(asked), 2, stub.requests)
+        # Asked again on a new connection, not the stalled one.
+        self.assertNotEqual(asked[0][1], asked[1][1], asked)
+        # After about HOLD_CALL_SECONDS, not the whole hold.
+        self.assertTrue(3 <= asked[1][2] - asked[0][2] <= 9, asked)
+        self.assertIn(label, out["calls"])
+        # The other lists answered once: kept, not asked again.
+        for name in ("in_progress", "queued", "waiting", "pending", "requested", "newest",
+                     "jobs", "branch", "compare"):  # fmt: skip
+            if name != hang:
+                self.assertEqual(len(stub.asked(name)), 1, (name, stub.requests))
+
+    def test_a_stalled_list_by_status_is_asked_again(self) -> None:
+        for state in ("in_progress", "queued", "waiting", "pending", "requested"):
+            with self.subTest(state):
+                self.check_stalled_once(state, f"{state} timeout+200")
+
+    def test_a_stalled_newest_page_or_job_list_is_asked_again(self) -> None:
+        for name, label in (("newest", "newest timeout+200"), ("jobs", "jobs timeout+200")):
+            with self.subTest(name):
+                self.check_stalled_once(name, label)
+
+    def test_a_stalled_branch_check_is_asked_again(self) -> None:
+        # A push's branch and compare calls: the same limit as the lists.
+        for name, label in (("branch", "branch timeout+200/200"),
+                            ("compare", "branch 200/timeout+200")):  # fmt: skip
+            with self.subTest(name):
+                self.check_stalled_once(name, label)
+
+    def test_a_list_that_never_answers_ends_at_the_bound(self) -> None:
+        out, stub = self.lookup("in_progress", always=True, bound=10)
+        self.assertEqual(out["status"], "3", out)
+        self.assertEqual(out["why"], "the in_progress runs, page 1: no answer in time")
+        # At the bound, not before: asked again each time, about every 4 s.
+        self.assertTrue(8000 <= int(out["ms"]) <= 14000, out)
+        asked = stub.asked("in_progress")
+        self.assertTrue(2 <= len(asked) <= 4, asked)
+        self.assertEqual(len({port for _, port, _ in asked}), len(asked), asked)
+        self.assertRegex(out["calls"], r"in_progress timeout(\+timeout)+(,|$)")
 
 
 class CoveragePathsTest(unittest.TestCase):
@@ -3611,6 +3829,80 @@ class HostSideTest(unittest.TestCase):
                 self.assertEqual(token.read_text(), TOKEN + "\n")
                 self.assertEqual(token.stat().st_mode & 0o777, 0o600)
                 self.assertEqual((tmp / "gate").stat().st_mode & 0o777, 0o700)
+
+    def report(self, since: str, units: dict[int, str]) -> tuple[int, str, str]:
+        """report_runner_code SINCE 1..4, with systemd answering `units` (N: the
+        lines `systemctl show` prints for nest-ci-runner@N, or "fail")."""
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            for n, answer in units.items():
+                (tmp / f"unit-{n}").write_text(answer)
+            stub = (
+                "systemctl() {\n"
+                '    printf \'%s\\n\' "systemctl $*" >> "$LOG"\n'
+                "    local unit=${*: -1} n; n=${unit#nest-ci-runner@}; n=${n%.service}\n"
+                f'    [ "$(cat {tmp}/unit-$n 2>/dev/null)" != fail ] || return 1\n'
+                f"    cat {tmp}/unit-$n 2>/dev/null\n"
+                "}\n"
+            )
+            result = self.run_lib(
+                tmp, stub + f's=0; report_runner_code {since} 1 2 3 4 || s=$?; echo "rc=$s"\n'
+            )
+            out = result.stdout + result.stderr
+            found = re.search(r"rc=(\d+)", out)
+            assert found is not None, out
+            return int(found.group(1)), out, (tmp / "log").read_text()
+
+    def test_after_an_update_running_runners_on_old_code_are_reported(self) -> None:
+        # setup-runners.sh changes no running runner (ruling 8020784874 on #490): it
+        # says which still run the code from before the update, and how to replace
+        # them; one it can't tell about is never called up to date.
+        def unit(state: str, started: str = "") -> str:
+            return f"ActiveState={state}\nExecMainStartTimestampMonotonic={started}\n"
+
+        rc, out, log = self.report("5000", {
+            1: unit("active", "1000"),      # started before the update: old
+            2: unit("active", "9000"),      # started after it: new
+            3: unit("activating", "1000"),  # between two containers: new
+            4: unit("inactive", "0"),       # not running: nothing to say
+        })  # fmt: skip
+        self.assertEqual(rc, 1, out)
+        self.assertIn("runner 1: still runs the code from before this update", out)
+        self.assertIn("runner 2: runs the new code", out)
+        self.assertIn("runner 3: starts again on the new code", out)
+        self.assertNotIn("runner 4", out)
+        self.assertIn("NEST_CI_SELF_HOSTED=false", out)
+        self.assertIn("systemctl restart nest-ci-runner@*", out)
+        # Read-only: systemd is only asked.
+        self.assertTrue(all(line.startswith("systemctl show ") for line in log.splitlines()), log)
+        # All on the new code: no procedure to follow.
+        rc, out, _ = self.report("5000", {n: unit("active", "9000") for n in (1, 2, 3, 4)})
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("to replace", out)
+        # Unknown, never up to date.
+        for name, since, answer in (
+            ("systemd fails", "5000", "fail"),
+            ("no start time", "5000", unit("active", "0")),
+            ("a start time that isn't one", "5000", unit("active", "soon")),
+            ("an unknown state", "5000", unit("reloading", "9000")),
+            ("no update time", "", unit("active", "9000")),
+        ):
+            with self.subTest(name):
+                rc, out, _ = self.report(since or "''", {1: answer, 2: unit("inactive")})
+                self.assertEqual(rc, 1, out)
+                self.assertIn("runner 1: cannot tell whether it runs the new code", out)
+                self.assertNotIn("runner 1: runs the new code", out)
+                self.assertIn("to replace those runners", out)
+        # setup-runners.sh reports after install and --upgrade, from the time the new
+        # files and image were in place, and never stops, restarts or kills a runner.
+        setup = (RUNNER_KIT / "setup-runners.sh").read_text()
+        for action, last in (("--upgrade)", "preflight\n"),
+                             ("install) ;;", 'systemctl enable --now "${units[@]}"')):  # fmt: skip
+            after = setup[setup.index(action) :]
+            self.assertLess(after.index("before=$(kit_digest)"), after.index("install_files"))
+            self.assertLess(after.index("build_image"), after.index("since=$(now_monotonic)"))
+            self.assertLess(after.index(last), after.index('report_update "$before" "$since"'))
+        self.assertNotRegex(setup, r"systemctl (restart|stop|kill)|cgroup\.freeze|kill -STOP")
 
     def test_the_settings_are_checked(self) -> None:
         conf = (RUNNER_KIT / "runner.conf.example").read_text()
