@@ -100,9 +100,15 @@ On narrow screens the table drops columns as the width shrinks, until only
   To ask Slurm for the current state, open the run.
 - **Duration** runs from the time Nest accepted the run to the end, so it
   includes time in the queue. The list doesn't use Slurm's start time; the run page shows the **Queue wait**.
-- Filter by state, by the time Nest accepted the run, and by **Only mine**, a toggle button that
-  shows a check while it's on. The
-  list shows 50 runs at a time, newest first; **Show more** loads the next 50.
+- The search box finds a run by its Slurm job ID, its Execution ID or the first 8
+  characters of one, or by part of a function's or a job's name. It searches once
+  you stop typing, or at once on Enter. A run found by the job ID of an earlier
+  attempt than its latest one says which attempt matched.
+- Filter by state (several at once), by the time Nest accepted the run, and by
+  **Only mine**, a toggle button that shows a check while it's on. The filters
+  are kept in the page's address, so a link can be shared and Back steps through
+  earlier choices; **Clear all** removes them all.
+- The list shows 50 runs at a time, newest first; **Show more** loads the next 50.
 - The function's name and the Python version are what the SDK sent with the
   call (`__module__`, `__qualname__` and the interpreter's major.minor). The
   Controller records them without opening the call's payload. Runs from SDKs or

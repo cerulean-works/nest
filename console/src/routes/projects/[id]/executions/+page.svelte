@@ -1,7 +1,19 @@
 <script lang="ts">
-	import { Button, CopyButton, EmptyState, hint, Select, StateMark } from '@cerulean-works/ui';
+	import {
+		Button,
+		CopyButton,
+		EmptyState,
+		hint,
+		Icon,
+		Input,
+		Label,
+		Select,
+		StateMark
+	} from '@cerulean-works/ui';
+	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { get, q, type Shell } from '#lib/api.ts';
+	import { untrack } from 'svelte';
+	import { ApiError, get, q, type Shell } from '#lib/api.ts';
 	import FilterToggle from '#lib/components/executions/FilterToggle.svelte';
 	import ResourcesCell from '#lib/components/executions/ResourcesCell.svelte';
 	import Notice from '#lib/components/Notice.svelte';
@@ -10,16 +22,21 @@
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import {
 		elapsed,
+		filtersToUrl,
+		isFiltered,
 		listQuery,
+		localToIso,
+		NO_FILTERS,
 		PAGE_SIZE,
 		ranges,
 		STATES,
 		stateLabel,
-		type State,
 		submitter,
 		toneOf,
 		type ExecutionList,
-		type ExecutionRow
+		type ExecutionRow,
+		type Filters,
+		type State
 	} from '#lib/executions.ts';
 	import { describe, short, when } from '#lib/messages.ts';
 	import Rich from '#lib/components/Rich.svelte';
@@ -35,63 +52,209 @@
 	const breadcrumbs = $derived([{ label, href: resolve('/projects/[id]', { id: data.id }) }]);
 	const path = $derived(`/api/projects/${q(data.id)}/executions`);
 
-	// The first page comes with the page; filters and further pages are read in place.
-	const first = $derived(data.first?.ok ? data.first.value : null);
-	const ANY = 'any';
-	let stateFilter = $state(ANY);
-	let range = $state('0');
-	let mine = $state(false);
-	let rows = $state<ExecutionRow[] | null>(null);
-	let next = $state<string | null | undefined>(undefined);
-	let platform = $state<string | null>(null);
-	// Read again with each filter or page: the grant can be revoked while the page is open.
-	let reason = $state<ExecutionList['reason'] | undefined>(undefined);
-	let loading = $state(false);
-	let failure = $state<string | null>(null);
+	/**
+	 * The filters chosen while the listing for them is still being read; null once the page
+	 * brings its own. The controls answer at once, then follow the page URL (a shared link,
+	 * Back) whenever it changes under them.
+	 */
+	let chosen = $state<Filters | null>(null);
+	const filters = $derived(chosen ?? data.filters);
+	const filtered = $derived(isFiltered(filters));
 
-	const shown = $derived(rows ?? first?.executions ?? []);
-	const more = $derived(next === undefined ? (first?.next_page_token ?? null) : next);
-	const served = $derived(platform ?? first?.platform ?? '');
-	const notGranted = $derived(
-		(reason === undefined ? first?.reason : reason) === 'platform_not_granted'
-	);
-	const filtered = $derived(stateFilter !== ANY || range !== '0' || mine);
+	/** The first page, as it came with the page; null when it couldn't be read. */
+	const base = $derived(data.first?.ok ? data.first.value : null);
+	/** What tells one listing from another: its filters and the `now` that fixed its range. */
+	const key = $derived(listQuery(data.filters, data.now));
 
-	/** The newest read: an earlier one that lands after it is for filters no longer chosen. */
-	let latest = 0;
+	/** Why a read gave no listing: the server's error code, and what it says in words. */
+	type Failure = { code: string | null; text: string };
 
-	async function read(page: string | null) {
-		const id = ++latest;
-		loading = true;
-		failure = null;
+	/** A page read in place: the further pages of `for`, the first page they continue. */
+	interface Read {
+		/** The listing's key: further pages belong to the page shown only while it is the same. */
+		for: string;
+		rows: ExecutionRow[];
+		next: string | null;
+		platform: string;
+		reason: ExecutionList['reason'];
+		failure: Failure | null;
+		loading: boolean;
+	}
+	let read = $state<Read | null>(null);
+	/** The read that belongs to the page shown; one asked for by an earlier page's filters is left alone. */
+	const mine = $derived(read && read.for === key ? read : null);
+
+	const shown = $derived(mine?.rows ?? base?.executions ?? []);
+	const more = $derived(mine ? mine.next : (base?.next_page_token ?? null));
+	const served = $derived(mine?.platform ?? base?.platform ?? '');
+	const notGranted = $derived((mine?.reason ?? base?.reason) === 'platform_not_granted');
+	/** Why nothing could be read: the first page's own reason, else a further page's. */
+	const failed = $derived(data.failure ?? mine?.failure ?? null);
+	const loading = $derived(mine?.loading ?? false);
+
+	async function showMore() {
+		const page = base;
+		if (!page || loading) return;
+		const token = more;
+		read = {
+			for: key,
+			rows: shown,
+			next: token,
+			platform: page.platform,
+			reason: page.reason,
+			failure: null,
+			loading: true
+		};
+		// The token is only for the filters, and the `now` that fixed their range, it was made for.
+		let answer: { value: ExecutionList | null; failure: Failure | null };
 		try {
-			const answer = await get<ExecutionList>(
-				path +
-					listQuery({
-						limit: PAGE_SIZE,
-						states: stateFilter === ANY ? [] : [stateFilter as State],
-						mine,
-						range,
-						page
-					})
-			);
-			if (id !== latest) return;
-			rows = page ? [...shown, ...answer.executions] : answer.executions;
-			next = answer.next_page_token;
-			platform = answer.platform;
-			reason = answer.reason;
+			answer = {
+				value: await get<ExecutionList>(
+					path + listQuery({ ...data.filters, limit: PAGE_SIZE, page: token }, data.now)
+				),
+				failure: null
+			};
 		} catch (error) {
-			if (id === latest) failure = describe(error);
-		} finally {
-			if (id === latest) loading = false;
+			answer = {
+				value: null,
+				failure: { code: error instanceof ApiError ? error.code : null, text: describe(error) }
+			};
+		}
+		// Chosen since, or the page was opened for other filters: that listing is not this one.
+		if (read?.for !== key) return;
+		read = {
+			...read,
+			rows: answer.value ? [...shown, ...answer.value.executions] : shown,
+			next: answer.value ? answer.value.next_page_token : token,
+			platform: answer.value?.platform ?? page.platform,
+			reason: answer.value?.reason ?? page.reason,
+			failure: answer.failure,
+			loading: false
+		};
+	}
+
+	/**
+	 * Opens the listing for `change` over the filters shown. A choice adds a history entry; typing,
+	 * which repeats, replaces the current one.
+	 */
+	function choose(change: Partial<Filters>, replace = false) {
+		clearTimeout(timer);
+		const next = { ...filters, q: typed, ...change };
+		const query = filtersToUrl(next).toString();
+		sent = next.q;
+		// Against what was last asked for, which may still be loading: undoing that choice has to
+		// navigate too, or its listing lands over this one.
+		if (query === filtersToUrl(filters).toString()) return;
+		chosen = next;
+		void goto(
+			// eslint-disable-next-line svelte/no-navigation-without-resolve -- the query carries the filters
+			`${resolve('/projects/[id]/executions', { id: data.id })}${query ? `?${query}` : ''}`,
+			{ replace: replace, reset: false }
+		);
+	}
+
+	/** Clears every filter, the search term too. */
+	function clearAll() {
+		typed = '';
+		choose(NO_FILTERS);
+	}
+
+	/** What is typed in the search box. It follows the page URL once the search is not typing ahead of it. */
+	let typed = $state('');
+	/** The term last asked for from the search box: the page URL's own, until it differs from this. */
+	let sent = '';
+	let timer: ReturnType<typeof setTimeout> | undefined;
+
+	// The page brings the filters of its URL: the controls follow them from now on.
+	$effect(() => {
+		const q = data.filters.q;
+		untrack(() => {
+			chosen = null;
+			if (q !== sent) {
+				sent = q;
+				typed = q;
+			}
+		});
+	});
+
+	// A search still waiting for typing to pause is dropped with the page it was typed on: it
+	// would bring the reader back to the listing they left.
+	const projectId = $derived(data.id);
+	$effect(() => {
+		void projectId;
+		return () => clearTimeout(timer);
+	});
+
+	/** Searches for a term now, in the current history entry's place. */
+	function search(term: string) {
+		choose({ q: term }, true);
+	}
+
+	/** Searches once typing pauses. */
+	function paused() {
+		clearTimeout(timer);
+		timer = setTimeout(() => search(typed), 300);
+	}
+
+	/** Whether an input method is composing in the search box: its keys and interim text are not a search. */
+	let composing = false;
+
+	/** A key in the search box: Enter searches now, Escape clears the term. */
+	function pressed(event: KeyboardEvent) {
+		// The key that ends a composition is not a search either.
+		if (composing || event.isComposing) return;
+		if (event.key === 'Enter') {
+			event.preventDefault();
+			search(typed);
+		} else if (event.key === 'Escape' && typed !== '') {
+			event.preventDefault();
+			typed = '';
+			search('');
 		}
 	}
 
-	const STATE_OPTIONS = [
-		{ value: ANY, label: m.exec_list_all_states() },
-		...STATES.map((s) => ({ value: s, label: stateLabel(s) }))
-	];
+	const STATE_OPTIONS = STATES.map((s) => ({ value: s, label: stateLabel(s) }));
 	const RANGES = ranges();
+	/** What the range control shows: the chosen range, or Custom for bounds that reached the page URL. */
+	const rangeLabel = $derived(
+		RANGES.find((r) => r.value === filters.range)?.label ?? m.usage_range_custom()
+	);
+
+	/** The time range in words: "last 7 days", or a custom one's bounds. */
+	function rangeWords(f: Filters): string {
+		if (f.range !== 'custom')
+			return RANGES.find((r) => r.value === f.range)?.label.toLocaleLowerCase() ?? '';
+		const from = f.from === '' ? '' : when(localToIso(f.from));
+		const to = f.to === '' ? '' : when(localToIso(f.to));
+		if (from && to) return m.exec_list_filter_between({ from, to });
+		if (from) return m.exec_list_filter_from({ from });
+		return to ? m.exec_list_filter_to({ to }) : m.usage_range_custom().toLocaleLowerCase();
+	}
+
+	/** The filters chosen, in words: "failed, cancelled, last 7 days, your runs". */
+	const filterWords = $derived.by(() => {
+		const states = filters.states.map((s) => stateLabel(s).toLocaleLowerCase());
+		return [
+			states.join(m.exec_list_filter_join()),
+			rangeWords(filters),
+			filters.mine && m.exec_list_filter_mine(),
+			filters.submitter && m.exec_list_filter_submitter({ submitter: filters.submitter }),
+			filters.partition && m.exec_list_filter_partition({ partition: filters.partition })
+		]
+			.filter(Boolean)
+			.join(m.exec_list_filter_join());
+	});
+
+	/** What no run matched: the term searched for and the filters chosen. */
+	const searched = $derived.by(() => {
+		const term = filters.q.trim();
+		return [
+			term && m.exec_list_searched_term({ term }),
+			filterWords && m.exec_list_searched_filters({ filters: filterWords })
+		]
+			.filter(Boolean)
+			.join(' ');
+	});
 
 	/** What names a run: its function, else its job's name. */
 	const nameOf = (r: ExecutionRow) => {
@@ -100,16 +263,6 @@
 		return name ? m.exec_list_batch_job_named({ name }) : m.exec_list_batch_job();
 	};
 	const idOf = (r: ExecutionRow) => r.execution_id.slice(0, 12);
-
-	/** The filters chosen, in words: "Failed, last 7 days, your runs". */
-	const filters = () =>
-		[
-			stateFilter !== ANY && stateLabel(stateFilter),
-			range !== '0' && RANGES.find((x) => x.value === range)?.label.toLocaleLowerCase(),
-			mine && m.exec_list_filter_mine()
-		]
-			.filter(Boolean)
-			.join(m.exec_list_filter_join());
 
 	const COLUMNS: Column<ExecutionRow>[] = [
 		{ id: 'id', label: m.exec_list_col_execution(), minWidth: 160, cell: runCell },
@@ -128,18 +281,32 @@
 	];
 </script>
 
-<!-- The function is the label; the short id follows it, where there's room for both. -->
+<!-- The function is the label; the short id follows it, where there's room for both. A search by
+     a job ID can match an earlier attempt than the latest one: the row says so. -->
 {#snippet runCell(r: ExecutionRow)}
 	{@const name = nameOf(r)}
-	{#if name}
-		<span class="min-w-0 truncate font-medium" data-cell-hint>{name}</span>
-	{/if}
-	<span
-		class={[
-			'flex-none font-mono text-small',
-			name && 'ml-2 hidden text-muted-foreground @min-[30rem]:inline'
-		]}>{idOf(r)}</span
-	>
+	{@const earlier = r.attempt !== null && r.matched_attempt > 0 && r.matched_attempt < r.attempt}
+	<span class="flex min-w-0 flex-col">
+		<span class="flex min-w-0 flex-wrap items-center">
+			{#if name}
+				<span class="min-w-0 truncate font-medium" data-cell-hint>{name}</span>
+			{/if}
+			<span
+				class={[
+					'flex-none font-mono text-small',
+					name && 'ml-2 hidden text-muted-foreground @min-[30rem]:inline'
+				]}>{idOf(r)}</span
+			>
+		</span>
+		{#if earlier}
+			<span class="min-w-0 truncate text-small text-muted-foreground" data-cell-hint
+				>{m.exec_list_matched_attempt({
+					matched: String(r.matched_attempt),
+					latest: String(r.attempt)
+				})}</span
+			>
+		{/if}
+	</span>
 	<CopyButton
 		text={r.execution_id}
 		label={m.exec_list_copy_id({ id: r.execution_id })}
@@ -199,7 +366,7 @@
 	</Page>
 {:else if data.first && !data.first.ok}
 	<Unavailable why={data.first.why} title={m.exec_title()} {breadcrumbs} />
-{:else if data.unavailable}
+{:else if data.failure?.code === 'executions_unavailable'}
 	<Page title={m.exec_title()} {breadcrumbs}>
 		<EmptyState
 			icon="database"
@@ -210,50 +377,73 @@
 {:else}
 	<Page title={m.exec_title()} {breadcrumbs} wide>
 		{#snippet toolbar()}
+			<div class="relative min-w-0 flex-1">
+				<Label for="executions-search" class="sr-only">{m.exec_list_search_label()}</Label>
+				<Icon
+					name="search"
+					size="sm"
+					class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
+				/>
+				<Input
+					id="executions-search"
+					type="search"
+					autocomplete="off"
+					spellcheck="false"
+					placeholder={m.exec_list_search_placeholder()}
+					class="h-7 max-w-sm pl-8"
+					bind:value={typed}
+					oninput={() => {
+						if (!composing) paused();
+					}}
+					oncompositionstart={() => (composing = true)}
+					oncompositionend={() => {
+						composing = false;
+						paused();
+					}}
+					onkeydown={pressed}
+				/>
+			</div>
+			{#if filtered}
+				<Button size="bar" variant="quiet" icon="x" class="ml-auto" onclick={clearAll}
+					>{m.exec_list_clear_all()}</Button
+				>
+			{/if}
+		{/snippet}
+
+		<div class="mb-4 flex flex-wrap items-center gap-1">
 			<Select.Root
-				type="single"
-				bind:value={
-					() => stateFilter,
-					(v) => {
-						stateFilter = v;
-						void read(null);
-					}
-				}
+				type="multiple"
+				bind:value={() => filters.states, (v) => choose({ states: v as State[] })}
 				items={STATE_OPTIONS}
 			>
-				<Select.Trigger variant="quiet" size="bar" aria-label={m.exec_list_col_state()} />
+				<Select.Trigger
+					variant="quiet"
+					size="bar"
+					class="max-w-48"
+					aria-label={m.exec_list_col_state()}
+					placeholder={m.exec_list_all_states()}
+				/>
 				<Select.Content>
-					{#each STATE_OPTIONS as o (o.value)}<Select.Item value={o.value} label={o.label} />{/each}
+					{#each STATE_OPTIONS as s (s.value)}<Select.Item value={s.value} label={s.label} />{/each}
 				</Select.Content>
 			</Select.Root>
 			<Select.Root
 				type="single"
-				bind:value={
-					() => range,
-					(v) => {
-						range = v;
-						void read(null);
-					}
-				}
+				bind:value={() => filters.range, (v) => choose({ range: v })}
 				items={[...RANGES]}
 			>
-				<Select.Trigger variant="quiet" size="bar" aria-label={m.exec_list_col_accepted()} />
+				<!-- The chosen range is drawn here, so one that only the page URL names is said too. -->
+				<Select.Trigger variant="quiet" size="bar" aria-label={m.exec_list_col_accepted()}
+					>{rangeLabel}</Select.Trigger
+				>
 				<Select.Content>
-					{#each RANGES as o (o.value)}<Select.Item value={o.value} label={o.label} />{/each}
+					{#each RANGES as r (r.value)}<Select.Item value={r.value} label={r.label} />{/each}
 				</Select.Content>
 			</Select.Root>
-			<FilterToggle
-				bind:pressed={
-					() => mine,
-					(on) => {
-						mine = on;
-						void read(null);
-					}
-				}
-			>
+			<FilterToggle bind:pressed={() => filters.mine, (on) => choose({ mine: on })}>
 				{m.exec_list_only_mine()}
 			</FilterToggle>
-		{/snippet}
+		</div>
 
 		<p class="mb-4 max-w-2xl text-body text-muted-foreground">
 			{#if served}
@@ -268,11 +458,25 @@
 			{/if}
 		</p>
 
-		{#if failure}
-			<Notice tone="bad" class="mb-4">{failure}</Notice>
-		{/if}
+		<!-- Said as it lands, once. A read that failed is never shown as a listing with nothing in it. -->
+		<div role="status">
+			{#if failed}
+				{#if failed.code === 'listing_timeout'}
+					<Notice tone="warn" class="mb-4">{m.exec_list_timeout()}</Notice>
+				{:else if shown.length > 0}
+					<Notice tone="bad" class="mb-4">{failed.text}</Notice>
+				{:else}
+					<EmptyState
+						icon="unplug"
+						tone="error"
+						title={m.exec_list_failed_title()}
+						description={failed.text}
+					/>
+				{/if}
+			{/if}
+		</div>
 
-		{#if shown.length === 0 && !filtered && !loading && !failure}
+		{#if !failed && shown.length === 0 && !filtered}
 			<EmptyState icon="terminal" title={m.exec_list_empty_title()}>
 				<p class="text-center text-body text-muted-foreground">
 					<Rich
@@ -281,8 +485,8 @@
 					/>
 				</p>
 			</EmptyState>
-		{:else}
-			<div aria-busy={loading}>
+		{:else if !failed || shown.length > 0}
+			<div aria-busy={loading || chosen !== null}>
 				<Table
 					label={m.exec_title()}
 					columns={COLUMNS}
@@ -293,18 +497,28 @@
 					rowLabel={(r) => [nameOf(r), idOf(r)].filter(Boolean).join(' ')}
 				>
 					{#snippet empty()}
-						<EmptyState title={m.exec_list_no_match()} class="py-4" />
+						<!-- No run matched: say what was searched for, and offer to widen it again. -->
+						<EmptyState
+							icon="search"
+							title={m.exec_list_no_match()}
+							description={searched}
+							class="py-4"
+						>
+							{#snippet actions()}
+								<Button variant="link" onclick={clearAll}>{m.exec_list_clear_filters()}</Button>
+							{/snippet}
+						</EmptyState>
 					{/snippet}
 				</Table>
 				<div class="flex items-center gap-3 pt-3">
 					{#if more}
-						<Button size="sm" pending={loading} onclick={() => read(more ?? null)}
+						<Button size="sm" pending={loading} onclick={() => void showMore()}
 							>{m.common_show_more()}</Button
 						>
 					{/if}
 					<span class="text-small text-muted-foreground"
 						>{filtered
-							? m.exec_list_shown_filtered({ count: String(shown.length), filters: filters() })
+							? m.exec_list_shown_filtered({ count: String(shown.length), filters: filterWords })
 							: m.exec_list_shown({ count: String(shown.length) })}</span
 					>
 				</div>

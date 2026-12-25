@@ -1337,9 +1337,11 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
         )
 
     def pick(self, label: str, option: str):
-        """Chooses an option in one of the listing's filter menus."""
+        """Chooses an option in one of the listing's filter menus, which is closed again."""
         self.page.get_by_label(label).click()
         self.page.get_by_role("option", name=option, exact=True).click()
+        # Several states can be chosen at once, so the menu stays open after a choice.
+        self.page.keyboard.press("Escape")
 
     def shoot(self, name: str, page=None):
         page = page or self.page
@@ -1413,7 +1415,9 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         )
         self.pick("State", "Failed")
         table.get_by_text("No Executions match these filters").wait_for()
-        self.pick("State", "All states")
+        # Chosen again, Failed is no longer a filter: every state is listed.
+        self.pick("State", "Failed")
+        table.get_by_role("link", name=mine[:12]).wait_for()
         table.get_by_role("link", name=mine[:12]).click()
         self.page.get_by_role("heading", name=f"Execution {mine[:12]}", level=1).wait_for()
         log = self.page.get_by_label("Function output")
@@ -1548,10 +1552,12 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         held = []
         self.page.route("**/executions?*state=FAILED*", lambda route: held.append(route))
         self.pick("State", "Failed")
-        # The newest filter's answer lands first; only then does the older one.
+        # The newest filter's answer lands first; only then does the older one. Several states
+        # can be chosen at once, so Failed is chosen again to leave Succeeded alone.
         with self.page.expect_event(
             "requestfinished", lambda request: "state=SUCCEEDED" in request.url
         ):
+            self.pick("State", "Failed")
             self.pick("State", "Succeeded")
         self.page.wait_for_timeout(500)
         self.assertEqual(len(held), 1)
