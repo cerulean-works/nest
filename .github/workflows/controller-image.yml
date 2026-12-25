@@ -16,13 +16,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # GitHub-hosted, or the self-hosted pool for trusted events (#463).
+  route:
+    uses: ./.github/workflows/ci-route.yml
+    with:
+      hosted: ubuntu-24.04
+
   # The smoke groups are independent, so each runs on its own runner with its own
-  # image build (about 10 seconds); separate runners also keep their Compose projects,
-  # ports, networks and volumes apart. Groups are balanced by measured duration.
+  # image build (about 10 seconds). On GitHub-hosted runners each job has a Docker
+  # daemon of its own; so does each self-hosted job (inside its disposable runner
+  # container), and NEST_SMOKE_ID still gives every Compose project, network, container
+  # and image tag a name of this run and group. Groups are balanced by measured duration.
   smoke:
+    needs: route
     name: smoke (${{ matrix.group }})
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
     timeout-minutes: 20
+    env:
+      NEST_SMOKE_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
+      NEST_CONTROLLER_IMAGE: nest-controller:ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
     strategy:
       fail-fast: false
       matrix:
@@ -36,17 +48,18 @@ jobs:
               python tests/check_shared_compose.py
               # The image records the commit it was built from, and its entrypoint
               # exports it for the Console's install command (#395).
-              test "$(docker run --rm nest-controller:test sh -c 'echo "$NEST_BUILD_REVISION"')" \
+              test "$(docker run --rm "$NEST_CONTROLLER_IMAGE" sh -c 'echo "$NEST_BUILD_REVISION"')" \
                 = "$(git rev-parse HEAD)"
               # The release channel records itself and derives the install ref from
               # the package version with no pin set (#424); the default stays `main`.
-              test "$(docker run --rm nest-controller:test cat /opt/nest/CHANNEL)" = main
-              docker build --build-arg NEST_BUILD_CHANNEL=release -t nest-controller:release .
-              test "$(docker run --rm nest-controller:release sh -c 'echo "$NEST_BUILD_CHANNEL"')" \
+              test "$(docker run --rm "$NEST_CONTROLLER_IMAGE" cat /opt/nest/CHANNEL)" = main
+              release_image="$NEST_CONTROLLER_IMAGE-release"
+              docker build --build-arg NEST_BUILD_CHANNEL=release -t "$release_image" .
+              test "$(docker run --rm "$release_image" sh -c 'echo "$NEST_BUILD_CHANNEL"')" \
                 = release
-              derived=$(docker run --rm nest-controller:release python -c \
+              derived=$(docker run --rm "$release_image" python -c \
                 'from nest.config import _image_install_ref as f; print(f("", "release"))')
-              version=$(docker run --rm nest-controller:release python -c \
+              version=$(docker run --rm "$release_image" python -c \
                 'import nest; print(nest.__version__)')
               case "$version" in
               *[!0-9.abrc]*) test "$derived" = main ;;
@@ -61,7 +74,7 @@ jobs:
                 --volume "$PWD/scripts:/scripts:ro" \
                 --volume "$PWD/poc:/poc:ro" \
                 --volume "$RUNNER_TEMP/test-requirements.txt:/test-requirements.txt:ro" \
-                --entrypoint sh nest-controller:test -c '
+                --entrypoint sh "$NEST_CONTROLLER_IMAGE" -c '
                   /usr/local/bin/python3 -m pip install --quiet --disable-pip-version-check \
                     --no-deps --require-hashes --target /tmp/test-deps -r /test-requirements.txt
                   PYTHONPATH=/tmp/test-deps exec python -m unittest discover -s /tests -v'
@@ -101,13 +114,16 @@ jobs:
         if: matrix.group == 'controller'
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - name: Build the Controller image with Compose
-        env:
-          NEST_CONTROLLER_IMAGE: nest-controller:test
         run: docker compose build --pull controller
       - name: ${{ matrix.title }}
         run: |
           set -euo pipefail
           ${{ matrix.script }}
+      # The scripts remove their own Compose projects; this removes the image tags.
+      - name: Remove this job's images
+        if: always()
+        run: |
+          docker image rm "$NEST_CONTROLLER_IMAGE" "$NEST_CONTROLLER_IMAGE-release" >/dev/null 2>&1 || true
 
   # Keeps the single `test` check this workflow always reported. It fails unless every
   # smoke group succeeded, including when a group failed, was cancelled or never ran.

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { hint } from '@cerulean-works/ui';
 	import { clampWidth, type Width } from '#lib/widths.ts';
+	import { m } from '#lib/paraglide/messages.js';
 
 	interface Props {
 		/** The width this handle resizes; it sits on that box's right edge, or its left one. */
@@ -106,9 +107,7 @@
 	aria-valuemin={bounds.min}
 	aria-valuemax={bounds.max}
 	tabindex="0"
-	{@attach hint(
-		oncollapse ? 'Drag to resize\nClick to collapse' : 'Drag to resize, or double-click to reset'
-	)}
+	{@attach hint(oncollapse ? m.shell_resize_collapse_hint() : m.shell_resize_hint())}
 	class={[
 		'group/resize absolute z-10 touch-none outline-none',
 		axis === 'y'

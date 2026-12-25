@@ -4,6 +4,7 @@
 	import { page } from '$app/state';
 	import type { Shell } from '#lib/api.ts';
 	import Page from '#lib/components/Page.svelte';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -15,14 +16,14 @@
 {#if admin}
 	{@render children()}
 {:else}
-	<Page title="Administration not available">
+	<Page title={m.admin_unavailable_title()}>
 		<EmptyState
 			icon="lock"
-			title="Administration not available"
-			description="Only platform administrators can do this."
+			title={m.admin_unavailable_title()}
+			description={m.admin_unavailable_description()}
 		>
 			{#snippet actions()}
-				<Button variant="link" href={resolve('/')}>Back to Home</Button>
+				<Button variant="link" href={resolve('/')}>{m.common_back_home()}</Button>
 			{/snippet}
 		</EmptyState>
 	</Page>

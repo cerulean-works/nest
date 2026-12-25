@@ -1,7 +1,7 @@
 """A local stand-in for an HPC login node used by end-to-end runtime tests.
 
 `FakeHpc` writes shim executables for `ssh`, `sbatch`, `srun`, `squeue`, `sacct`,
-`scancel`, `scontrol`, `sinfo`, `apptainer`, `uv`, and `flock` into a directory that is placed first
+`scancel`, `scontrol`, `sinfo`, `apptainer`, `singularity`, `uv`, and `flock` into a directory that is placed first
 on `PATH`. The real Controller, `SlurmBackend`, and `scripts/*.sbatch` files
 then run unmodified:
 
@@ -39,6 +39,15 @@ then run unmodified:
   `FakeHpc.nvidia_driver` makes it fail or removes it. Every container inspects a
   fake root for the interconnect preflight (`NEST_INTERCONNECT_ROOT`), with no RDMA
   device until `FakeHpc.fabric` adds HCAs and, optionally, a fake `libibverbs.so.1`.
+- `singularity` is the same shim as SingularityCE 4: it logs as `singularity`,
+  accepts `--no-oci`, and `--version` prints `singularity-ce version 4.6.0-noble`
+  (or `<state>/singularity-version.txt`). Each reads the host variables its program
+  documents: `APPTAINER_*`/`APPTAINERENV_*` then the legacy `SINGULARITY_*`/
+  `SINGULARITYENV_*` for Apptainer, only the `SINGULARITY` ones for SingularityCE
+  (`<PREFIX>ENV_<NAME>` sets `<NAME>` in the container, `<PREFIX>_NV` turns on `--nv`).
+  A host `SINGULARITY_OCI` with `--no-oci` fails as SingularityCE does; without it,
+  and with `SINGULARITY_NO_COMPAT`, a one-path `--home` fails, since OCI mode would
+  mount the host home there.
 - `uv run ... python` uses the test interpreter, which has Nest installed;
   `uv sync` creates a real virtual environment at `UV_PROJECT_ENVIRONMENT`. With
   `UV_OFFLINE=1` it fails, as uv does, unless the uv cache already holds the
@@ -711,13 +720,25 @@ if not path.exists():
 print(path.read_text(), end="")
 """,
     "apptainer": """
+# Also installed as `singularity` (SingularityCE 4): the tool logs under its own name.
+tool = Path(sys.argv[0]).name
+singularity = tool == "singularity"
 args = sys.argv[1:]
+if args == ["--version"]:
+    version = STATE / f"{tool}-version.txt"
+    default = "singularity-ce version 4.6.0-noble" if singularity else "apptainer version 1.4.5"
+    print(version.read_text() if version.exists() else default)
+    log(tool, argv=args)
+    sys.exit(0)
 if args.pop(0) != "exec":
-    sys.exit("fake apptainer supports only exec")
+    sys.exit(f"fake {tool} supports only exec and --version")
 clean, nv, extra_env, binds, home, pwd = False, False, {}, [], None, None
+no_oci = False
 while args[0].startswith("--"):
     flag = args.pop(0)
-    if flag == "--cleanenv":
+    if flag == "--no-oci" and singularity:
+        no_oci = True
+    elif flag == "--cleanenv":
         clean = True
     elif flag == "--nv":
         nv = True
@@ -733,10 +754,26 @@ while args[0].startswith("--"):
     elif flag == "--bind":
         binds.append(args.pop(0).split(":", 1))
     else:
-        sys.exit(f"unsupported apptainer flag {flag}")
+        sys.exit(f"unsupported {tool} flag {flag}")
 image, command = args[0], args[1:]
 if not Path(image).is_file():
     sys.exit(f"image not found: {image}")
+# Host variables each program reads, from its documentation (see test_container_executable):
+# Apptainer honors APPTAINER_* and, when unset, the legacy SINGULARITY_* and
+# SINGULARITYENV_*; SingularityCE reads only the SINGULARITY prefixes.
+prefixes = ("SINGULARITY",) if singularity else ("APPTAINER", "SINGULARITY")
+host_flag = lambda name: next(  # noqa: E731
+    (os.environ[p + "_" + name] for p in prefixes if os.environ.get(p + "_" + name)), ""
+)
+if host_flag("NV").lower() in ("1", "true", "yes"):
+    nv = True
+if singularity:
+    oci = host_flag("OCI").lower() in ("1", "true", "yes")
+    if oci and no_oci:
+        sys.exit("FATAL:   --oci and --no-oci cannot be used together")
+    if oci and host_flag("NO_COMPAT").lower() in ("1", "true", "yes") and ":" not in (home or ""):
+        # SingularityCE's OCI mode with --no-compat binds the host home for a one-path --home.
+        sys.exit("fake singularity: OCI mode would mount the host home directory")
 if home is None:
     # Apptainer's default, `mount home = yes`, would mount the host home directory.
     sys.exit("fake apptainer: refusing to mount the host home directory")
@@ -751,10 +788,16 @@ def outside(value):
 
 
 command = [outside(part) for part in command]
-log("apptainer", argv=sys.argv[1:], image=image, env=extra_env, clean=clean, nv=nv, home=home, pwd=pwd)
+log(tool, argv=sys.argv[1:], image=image, env=extra_env, clean=clean, nv=nv, home=home, pwd=pwd)
 extra_env = {key: outside(value) for key, value in extra_env.items()}
 keep = ("PATH", "HOME", "TMPDIR") + tuple(k for k in os.environ if k.startswith("FAKE_HPC_"))
 env = {k: v for k, v in os.environ.items() if k in keep} if clean else dict(os.environ)
+# <PREFIX>ENV_<NAME> reaches the container as <NAME>, --cleanenv or not; the first
+# prefix wins, and --env wins over both. HOME can never be set this way.
+for prefix in reversed(prefixes):
+    for key, value in os.environ.items():
+        if key.startswith(prefix + "ENV_") and key[len(prefix) + 4 :] not in ("", "HOME"):
+            env[key[len(prefix) + 4 :]] = value
 env.update(extra_env)
 if home:
     # Like Apptainer, which mounts the home directory and sets HOME to it.
@@ -782,7 +825,7 @@ if verbs.exists():
     if verbs.get("hang"):
         env["FAKE_IBV_HANG"] = "1"
 if (STATE / "fabric-summary-fails").exists() and "nest.interconnect summarize" in " ".join(command):
-    sys.exit("fake apptainer: interconnect summary failed")
+    sys.exit(f"fake {tool}: interconnect summary failed")
 os.execvpe(command[0], command, env)
 """,
     "uv": """
@@ -1035,7 +1078,7 @@ class FakeHpc:
         # No high-speed network until `fabric` describes one.
         (self.state / "fabric").mkdir()
 
-        for name, body in _SHIMS.items():
+        for name, body in {**_SHIMS, "singularity": _SHIMS["apptainer"]}.items():
             path = self.bin / name
             path.write_text(
                 f"#!{sys.executable}\n" + _COMMON + textwrap.dedent(body), encoding="utf-8"

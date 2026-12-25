@@ -13,6 +13,7 @@ from nest.gpu_types import (
     ResolvedGpuType,
     RuntimeArtifact,
     observed_gpu_type,
+    observed_gpu_types,
     parse_gpu_type,
     requested_digest_gpu_type,
     resolve_gpu_type,
@@ -528,6 +529,17 @@ def test_observed_type_maps_site_gres_back_to_logical_name():
 )
 def test_observed_type_is_unknown_rather_than_guessed(alloc_tres):
     assert observed_gpu_type(alloc_tres, SITE_A.partitions[1]) is None
+
+
+def test_each_type_of_a_mixed_allocation_maps_to_its_logical_name():
+    mixed = SITE_A.partitions[1]
+
+    assert observed_gpu_types(
+        "cpu=8,gres/gpu=3,gres/gpu:nvidia_h200_141gb=1,gres/gpu:l40s=2", mixed
+    ) == {"nvidia_h200_141gb": "h200", "l40s": "l40s"}
+    # A name the inventory does not map, or a type allocated no GPU, is left out.
+    assert observed_gpu_types("gres/gpu:nvidia_h200_141gb=0,gres/gpu:a100=1", mixed) == {}
+    assert observed_gpu_types("cpu=8,gres/gpu=2", mixed) == {}
 
 
 def test_naive_now_is_rejected():

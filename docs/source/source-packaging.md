@@ -66,11 +66,26 @@ Local packages that the root's `uv.lock` installs from inside the project
 `directory = "mylib"`) are importable too, whether or not your process imported
 them: their import root, `<package>/src` for a src layout or `<package>` otherwise,
 comes before the root on `sys.path`, so a project directory named like its module
-cannot hide the package. They import from the sent source and are not installed:
-they have no entry points or compiled extensions, and their own dependencies are
-only there if the worker environment has them. A local package outside the source
-root, or excluded from the source, is not sent. All these paths are relative to
-the source root.
+cannot hide the package. This holds when `uv.lock` itself is left out of the
+source, which is how such a project runs (see below): Nest still reads the root's
+`uv.lock` to find them, without sending it. They import from the sent source and
+are not installed: they have no entry points or compiled extensions, and their own
+dependencies are only there if the worker environment has them. A local package
+outside the source root, or excluded from the source, is not sent. All these paths
+are relative to the source root.
+
+A `uv.lock` that installs such packages cannot build the remote environment, so a
+remote call whose source holds it is refused before anything is sent (see
+[uv workspaces and local path dependencies](project-dependencies#uv-workspaces-and-local-path-dependencies)).
+To run with the source alone, leave the lock out:
+
+```toml
+[tool.nest.source]
+exclude = ["uv.lock"]
+```
+
+Workspace members locked as `virtual` install nothing and do not count: such a
+lock builds the environment.
 
 ## What is sent
 
@@ -191,7 +206,9 @@ the Controller's own state, so the local executor never does.
 - **Dependency files come from the same root.** When the source root has a
   `uv.lock`, its `pyproject.toml` and `uv.lock`, as packaged here, build the remote
   environment (see [Use project dependencies](project-dependencies)); an excluded
-  or symlinked `uv.lock` is not sent. `source=False` sends neither.
+  or symlinked `uv.lock` is not sent. A `uv.lock` that installs local packages
+  other than `virtual` workspace members refuses the call before anything is sent,
+  unless it is excluded. `source=False` sends neither.
   `project=` is deprecated: it must name the source root when one is found, and
   will be removed in a future release.
 

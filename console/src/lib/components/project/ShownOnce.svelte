@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { CopyButton, Input } from '@cerulean-works/ui';
+	import { m } from '#lib/paraglide/messages.js';
 
 	interface Props {
 		/** What the link is: "Invitation link", "Invite Link". */
@@ -16,8 +17,8 @@
 <div class="grid gap-2 text-body" role="status">
 	{#if lead}<p>{lead}</p>{/if}
 	<p>
-		<strong class="font-medium">{label}.</strong> It’s shown only once: copy it now and share it only
-		with the people it’s for.
+		<strong class="font-medium">{m.proj_shown_once_label({ label })}</strong>
+		{m.proj_shown_once()}
 	</p>
 	<div class="flex items-center gap-1">
 		<Input
@@ -27,6 +28,6 @@
 			class="font-mono text-small"
 			onfocus={(e) => e.currentTarget.select()}
 		/>
-		<CopyButton text={link} label="Copy {label.toLowerCase()}" />
+		<CopyButton text={link} label={m.proj_copy_link({ label: label.toLowerCase() })} />
 	</div>
 </div>

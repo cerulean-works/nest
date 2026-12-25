@@ -1,0 +1,100 @@
+<script lang="ts">
+	import { Section, StatTile } from '@cerulean-works/ui';
+	import { resolve } from '$app/paths';
+	import Page from '#lib/components/Page.svelte';
+	import Table, { type Column } from '#lib/components/Table.svelte';
+	import Breakdown from '#lib/components/usage/Breakdown.svelte';
+	import RangePicker from '#lib/components/usage/RangePicker.svelte';
+	import UsageFacts from '#lib/components/usage/UsageFacts.svelte';
+	import { m } from '#lib/paraglide/messages.js';
+	import { roleLabel } from '#lib/components/project/roles.ts';
+	import { UsageView } from '#lib/usage-view.svelte.ts';
+	import { elsewhereText, hours, sumUncounted, uncountedText, type OwnUsage } from '#lib/usage.ts';
+	import type { PageProps } from './$types';
+
+	let { data }: PageProps = $props();
+	const view = new UsageView<OwnUsage>(
+		() => '/api/usage',
+		() => data.usage
+	);
+	const usage = $derived(view.value);
+
+	type Row = OwnUsage['projects'][number];
+	const COLUMNS: Column<Row>[] = [
+		{
+			id: 'name',
+			label: m.common_project(),
+			minWidth: 160,
+			value: (p) => p.name,
+			cell: projectCell
+		},
+		{ id: 'role', label: m.common_role(), from: 'sm', width: 100, value: (p) => roleLabel(p.role) },
+		{
+			id: 'own',
+			label: m.usage_col_yours(),
+			align: 'end',
+			value: (p) => p.own.gpu_hours,
+			format: (p) => hours(p.own.gpu_hours)
+		},
+		{
+			id: 'total',
+			label: m.usage_col_project_total(),
+			align: 'end',
+			value: (p) => p.total.gpu_hours,
+			format: (p) => hours(p.total.gpu_hours)
+		},
+		{
+			id: 'uncounted',
+			label: m.usage_col_not_counted(),
+			align: 'end',
+			from: 'sm',
+			value: (p) => p.total.uncounted.total
+		}
+	];
+	let sort = $state({ id: 'own', desc: true });
+	// Attempts the Projects' totals leave out (counts only: no member is named).
+	const projectsLeftOut = $derived(
+		uncountedText(sumUncounted(usage.projects.map((p) => p.total.uncounted)))
+	);
+	const elsewhere = $derived(elsewhereText(usage.elsewhere));
+</script>
+
+{#snippet projectCell(p: Row)}
+	<a class="min-w-0 truncate hover:underline" href={resolve('/projects/[id]/usage', { id: p.id })}
+		>{p.name}</a
+	>
+{/snippet}
+
+<Page title={m.nav_gpu_usage()}>
+	{#snippet actions()}
+		<RangePicker bind:range={view.range} />
+	{/snippet}
+	<div class="grid gap-6">
+		<div class="grid max-w-xs">
+			<StatTile
+				title={m.usage_your_gpu_hours()}
+				value={hours(usage.own.gpu_hours)}
+				unit={m.usage_gpu_hours()}
+			/>
+		</div>
+		<UsageFacts uncounted={usage.own.uncounted} failed={view.failed} />
+		<Breakdown rows={usage.own.breakdown} label={m.usage_your_by_platform()} />
+		<Section title={m.usage_your_projects()} id="usage-projects">
+			<Table
+				label={m.usage_by_project()}
+				columns={COLUMNS}
+				rows={usage.projects}
+				key={(p) => p.id}
+				bind:sort
+			/>
+			{#if projectsLeftOut}
+				<p class="mt-2 text-body text-muted-foreground">
+					{m.usage_projects_left_out({ left: projectsLeftOut })}
+				</p>
+			{/if}
+			{#if elsewhere}
+				<p class="mt-2 text-body text-muted-foreground">{elsewhere}</p>
+			{/if}
+		</Section>
+	</div>
+</Page>

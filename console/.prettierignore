@@ -12,3 +12,7 @@ bun.lockb
 /mockup/
 /.cursor/
 /.github/
+
+# Generated from messages/ (`pnpm run i18n`)
+/src/lib/paraglide/
+/project.inlang/cache/

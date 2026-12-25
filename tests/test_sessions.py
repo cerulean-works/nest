@@ -526,9 +526,12 @@ class BrowserSessionHTTPTests(PostgresTestCase):
                 "refresh_expires_at",
                 "session_expires_at",
                 "platform_admin",
+                "locale",
             },
         )
         self.assertIs(body["platform_admin"], False)
+        # The Console language chosen in the profile (#466); none until one is.
+        self.assertIsNone(body["locale"])
 
     def test_describes_platform_admin_role_now(self):
         browser = self.login()

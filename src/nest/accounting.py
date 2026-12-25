@@ -26,7 +26,12 @@ from ._logging import get_logger
 from .db.connection import DatabaseError
 from .db.executions import record_slurm_observation
 from .errors import InfrastructureError
-from .gpu_types import PlatformCapabilities, observed_gpu_type
+from .gpu_types import (
+    PartitionCapability,
+    PlatformCapabilities,
+    observed_gpu_type,
+    observed_gpu_types,
+)
 
 if TYPE_CHECKING:
     from .backends.slurm import SlurmBackend, SlurmJobAccounting
@@ -240,6 +245,21 @@ class AccountingCollector:
 
     def observed(self, job: QueuedJob, record: SlurmJobAccounting) -> str | None:
         """The logical GPU type Slurm allocated to `job`, or `None` when unknown."""
+        capability = self._capability(job, record)
+        if capability is None or not record.alloc_tres:
+            return None
+        return observed_gpu_type(record.alloc_tres, capability)
+
+    def observed_types(self, job: QueuedJob, record: SlurmJobAccounting) -> dict[str, str] | None:
+        """Each typed GRES Slurm allocated to `job`, mapped to its logical GPU type
+        ([`gpu_types.observed_gpu_types`]); `None` without an inventory partition."""
+        capability = self._capability(job, record)
+        if capability is None or not record.alloc_tres:
+            return None
+        return observed_gpu_types(record.alloc_tres, capability)
+
+    def _capability(self, job: QueuedJob, record: SlurmJobAccounting) -> PartitionCapability | None:
+        """The inventory partition `job` ran on, when the inventory says."""
         if self.inventory is None or job.partition is None or not record.alloc_tres:
             return None
         # An automatic placement submitted a list: map through the partition Slurm
@@ -254,10 +274,7 @@ class AccountingCollector:
         )
         if name is None:
             return None
-        capability = self.inventory.partition(name)
-        if capability is None:
-            return None
-        return observed_gpu_type(record.alloc_tres, capability)
+        return self.inventory.partition(name)
 
     def collect(self) -> int:
         """
@@ -312,6 +329,7 @@ class AccountingCollector:
                         job.attempt_id,
                         record,
                         observed_gpu_type=self.observed(job, record),
+                        observed_gpu_types=self.observed_types(job, record),
                         observed_inventory_version=(
                             self.inventory.version if self.inventory is not None else None
                         ),

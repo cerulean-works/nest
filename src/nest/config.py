@@ -359,6 +359,8 @@ PLATFORM_FIELDS = (
     "OPERATOR",
     "NAME",
     "COMPUTE_NETWORK",
+    "CONTAINER_EXECUTABLE",
+    "GPU",
     "PARTITIONS",
     "GPU_TYPES",
     "GPU_TYPES_FILE",
@@ -369,6 +371,12 @@ PLATFORM_FIELDS = (
 """Suffixes of the `NEST_PLATFORM_<ID>_*` settings that define one HPC Platform. A
 listed partition's own `PARTITION_<KEY>_*` settings (see
 [`config.PARTITION_SHAPE_SETTINGS`]) are checked with `PARTITIONS`."""
+
+PLATFORM_GPU_MODES = ("available", "none")
+"""Values of `<prefix>GPU`: `available` (the default) when the Platform's nodes have
+GPUs, `none` for a CPU-only Platform (a Slurm cluster with no GPUs at all)."""
+DEFAULT_PLATFORM_GPU = "available"
+NO_PLATFORM_GPU = "none"
 
 EXECUTORS = ("local", "slurm")
 SSH_MODES = ("A", "B")
@@ -478,6 +486,23 @@ PLATFORMS_API_PATH = "/api/platforms"
 ORGANIZATIONS_API_PATH = "/api/organizations"
 """Root of the Organizations API served by the auth listener."""
 
+USAGE_API_PATH = "/api/usage"
+"""The signed-in User's own GPU-hours (#456), served by the auth listener."""
+
+ACCOUNT_API_PATH = "/api/account"
+"""Root of the signed-in User's own account API, such as their personal API tokens
+(#457), served by the auth listener."""
+
+ACCOUNT_LOCALE_PATH = ACCOUNT_API_PATH + "/locale"
+"""The signed-in User's own Console language (#466): `GET`, and `POST {"locale": ...}`."""
+
+API_V1_PATH = "/api/v1"
+"""Root of the versioned integrator API, called with a personal API token (#457)."""
+
+USAGE_V1_API_PATH = API_V1_PATH + "/usage"
+"""The Usage API (#457): GPU-hours for internal services, read with a personal API
+token as a Bearer token."""
+
 ADMIN_API_PATH = "/api/admin"
 """Root of the privileged management API (platform administrators only) served by
 the auth listener."""
@@ -501,8 +526,14 @@ CONSOLE_SETTINGS = (
     "NEST_CONSOLE_CONTROLLER_TLS",
     "NEST_CONSOLE_HOSTED_PROFILE",
     "NEST_CONSOLE_INSTALL_REF",
+    "NEST_CONSOLE_LANGUAGES",
 )
-"""Settings of the Console's connection profiles; see [`config.ConsoleConnectConfig`]."""
+"""Settings of the Console's connection profiles and languages; see
+[`config.ConsoleConnectConfig`]."""
+
+CONSOLE_LOCALES = ("en", "zh-TW")
+"""The languages the Console has messages for, English (the source and fallback) first.
+`console/project.inlang/settings.json` lists the same ones; a test keeps them equal."""
 
 CLI_SCOPES: dict[str, str] = {
     "jobs:run": "Run and manage jobs in your Projects",
@@ -746,8 +777,34 @@ DEFAULT_ENV_LINK_MODE = "copy"
 """`ENV_LINK_MODE` when the Platform sets none. `hardlink` is the operator's opt-in
 until it is verified on the Platform's filesystem."""
 DEFAULT_ENV_BUILD_APPTAINER = "apptainer"
-"""`ENV_BUILD_APPTAINER` when the Platform sets none: `apptainer` found on the build
-node's `PATH`."""
+"""The executable an environment build runs when neither `ENV_BUILD_APPTAINER` nor
+`CONTAINER_EXECUTABLE` is set: `apptainer` found on the build node's `PATH`."""
+CONTAINER_PROGRAMS = ("apptainer", "singularity")
+"""The container programs a Platform's `CONTAINER_EXECUTABLE` may name: Apptainer, or
+SingularityCE (#485)."""
+DEFAULT_CONTAINER_EXECUTABLE = "apptainer"
+"""`CONTAINER_EXECUTABLE` when the Platform sets none: `apptainer` found on each
+node's `PATH`, as before the setting existed."""
+_CONTAINER_PATH = re.compile(r"(?:/[A-Za-z0-9_.+-]{1,255}){1,64}")
+"""An absolute `CONTAINER_EXECUTABLE`: `/`-separated components of characters a shell
+never interprets, so the batch scripts can pass it on without quoting tricks."""
+
+
+def container_executable(value: str) -> bool:
+    """
+    Whether `value` is a valid `CONTAINER_EXECUTABLE`: `apptainer`, `singularity`, or
+    an absolute path to one of them (its last component is `apptainer` or
+    `singularity`), without `.` or `..` components and at most 1024 characters.
+    `scripts/worker.sbatch` checks the same rule before it runs anything.
+    """
+    if value in CONTAINER_PROGRAMS:
+        return True
+    if len(value) > 1024 or not _CONTAINER_PATH.fullmatch(value):
+        return False
+    parts = value.split("/")[1:]
+    return parts[-1] in CONTAINER_PROGRAMS and not {".", ".."} & set(parts)
+
+
 _APPTAINER_COMMAND = re.compile(r"/[A-Za-z0-9._+/-]+|[A-Za-z0-9_][A-Za-z0-9._+-]*")
 """An `ENV_BUILD_APPTAINER`: an absolute path, or a bare command name looked up on
 `PATH`, of characters safe to pass to the build script."""
@@ -927,6 +984,10 @@ class JobShapePolicy:
         gpu_free (`bool`): Whether this shape is the `cpu_partition`'s: a CPU-only job
             on it is submitted with `--gpus-per-node=0` and holds no GPU. Derived from
             `CPU_PARTITION`, never set directly.
+        no_gpus (`bool`): Whether the Platform has no GPUs at all
+            (`<prefix>GPU=none`): every worker job is submitted with
+            `--gpus-per-node=0` (so `gpu_free` too), and admission refuses a call
+            with GPUs (`platform_has_no_gpu`). Derived from `GPU`, never set directly.
         distributed_cpus (`int`): `<prefix>DISTRIBUTED_CPUS`: CPUs per rank of a
             distributed call that leaves `cpu` unset. Defaults to 1.
         max_gpus (`int | None`): `<prefix>MAX_GPUS`: most GPUs one job can hold, such
@@ -954,10 +1015,12 @@ class JobShapePolicy:
             venv its own copy, about twice the disk of one; `hardlink` stores each
             package once, shared by the uv cache and the venvs, and uv copies where
             the filesystem cannot hardlink.
-        env_build_apptainer (`str`): `<prefix>ENV_BUILD_APPTAINER`: the Apptainer
-            executable the environment build runs, an absolute path or a command name
-            looked up on the build node's `PATH`. Defaults to `apptainer`. The build
-            fails before `uv sync`, naming the node, when it is not found there.
+        env_build_apptainer (`str | None`): `<prefix>ENV_BUILD_APPTAINER`: the
+            container executable environment builds run, an absolute path or a command
+            name looked up on the build node's `PATH`. It overrides the Platform's
+            `CONTAINER_EXECUTABLE` for environment builds only; unset (the default),
+            builds run `CONTAINER_EXECUTABLE` like every other job. The build fails
+            before `uv sync`, naming the node, when it is not found there.
         env_build_exclude (`str | None`): `<prefix>ENV_BUILD_EXCLUDE`: a Slurm
             hostlist passed to the environment build job only, as `--exclude`.
         env_build_constraint (`str | None`): `<prefix>ENV_BUILD_CONSTRAINT`: a Slurm
@@ -980,7 +1043,7 @@ class JobShapePolicy:
     env_build_cpus: int = DEFAULT_ENV_BUILD_CPUS
     env_build_partition: str | None = None
     env_link_mode: str = DEFAULT_ENV_LINK_MODE
-    env_build_apptainer: str = DEFAULT_ENV_BUILD_APPTAINER
+    env_build_apptainer: str | None = None
     env_build_exclude: str | None = None
     env_build_constraint: str | None = None
     worker_exclude: str | None = None
@@ -988,13 +1051,16 @@ class JobShapePolicy:
     cpu_partition: str | None = None
     cpu_only_on_gpu_partition: str = DEFAULT_CPU_ONLY_POLICY
     gpu_free: bool = False
+    no_gpus: bool = False
 
     def __post_init__(self):
         if self.env_build_gpus < 0 or self.env_build_cpus < 1:
             raise ValueError("Environment build needs no negative GPUs and at least one CPU")
         if self.env_link_mode not in ENV_LINK_MODES:
             raise ValueError(f"env_link_mode must be one of {', '.join(ENV_LINK_MODES)}")
-        if not _apptainer_command(self.env_build_apptainer):
+        if self.env_build_apptainer is not None and not _apptainer_command(
+            self.env_build_apptainer
+        ):
             raise ValueError(
                 "env_build_apptainer must be an absolute path or a command name, got "
                 f"{self.env_build_apptainer!r}"
@@ -1040,6 +1106,7 @@ class JobShapePolicy:
             "cpu_partition": self.cpu_partition,
             "cpu_only_on_gpu_partition": self.cpu_only_on_gpu_partition,
             "gpu_free": self.gpu_free,
+            "no_gpus": self.no_gpus,
         }
 
 
@@ -1177,6 +1244,15 @@ class PlatformProfile:
             default) when the compute nodes reach the network, `none` when they do not
             (see [`compute_network`]). On `none`, environment builds run `uv sync`
             offline and fail fast when that fails, and users are told.
+        container_executable (`str`): `<prefix>CONTAINER_EXECUTABLE`: the container
+            program every job on the Platform runs (worker, distributed ranks and
+            environment builds): `apptainer` (the default), `singularity`
+            (SingularityCE), or an absolute path whose last component is one of them.
+            Only the operator sets it; `ENV_BUILD_APPTAINER` still overrides it for
+            environment builds.
+        gpu (`str`): `<prefix>GPU`: `available` (the default) or `none` for a
+            CPU-only Platform, whose nodes have no GPUs; see
+            [`config.PlatformProfile.cpu_only`].
         shape ([`config.JobShapePolicy`]): The site's node size and job-size ceilings
             for the default partition, from the `<prefix>CPUS_PER_NODE`,
             `MEMORY_PER_GPU`, `DISTRIBUTED_CPUS`, `MAX_GPUS` and `MAX_NODES` settings.
@@ -1206,6 +1282,8 @@ class PlatformProfile:
     operator: str | None = None
     display_name: str | None = None
     compute_network: str = DEFAULT_COMPUTE_NETWORK
+    container_executable: str = DEFAULT_CONTAINER_EXECUTABLE
+    gpu: str = DEFAULT_PLATFORM_GPU
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
     partitions: tuple[PartitionPolicy, ...] = ()
     gpu_types: PlatformCapabilities | None = None
@@ -1219,6 +1297,11 @@ class PlatformProfile:
         if name == self.partition:
             return PartitionPolicy(self.partition, self.shape)
         return next((p for p in self.partitions if p.name == name), None)
+
+    @property
+    def cpu_only(self) -> bool:
+        """Whether the Platform has no GPUs (`<prefix>GPU=none`)."""
+        return self.gpu == NO_PLATFORM_GPU
 
     @property
     def slurm_account(self) -> tuple[str, str]:
@@ -1534,6 +1617,11 @@ class ConsoleConnectConfig:
             Controller image was built from (set by the image build, not by the
             operator), or `None` when the build did not record it. With
             `install_ref` left at `main`, the panel installs this commit instead.
+        languages (`tuple[str, ...]`): `NEST_CONSOLE_LANGUAGES`, the Console's
+            languages, from [`config.CONSOLE_LOCALES`]: all of them by default
+            (`en,zh-TW`), or `en` alone. English is always offered. With English alone
+            the Console shows no language choice and ignores the browser's
+            `Accept-Language`.
     """
 
     controller_address: str | None = None
@@ -1541,6 +1629,7 @@ class ConsoleConnectConfig:
     hosted_profile: str = "off"
     install_ref: str = "main"
     build_revision: str | None = None
+    languages: tuple[str, ...] = CONSOLE_LOCALES
 
     @property
     def install_pin(self) -> str:
@@ -1568,6 +1657,7 @@ class ConsoleConnectConfig:
             "hosted_profile": self.hosted_profile,
             "install_ref": self.install_ref,
             "build_revision": self.build_revision,
+            "languages": list(self.languages),
         }
 
 
@@ -1693,6 +1783,15 @@ MAX_GRPC_MESSAGE_BYTES = 64 * 1024 * 1024
 DEFAULT_GRPC_MAX_METADATA_BYTES = 16 * 1024
 DEFAULT_GRPC_PEER_RATE = 600
 DEFAULT_GRPC_USER_RATE = 300
+
+
+def default_grpc_burst(rate: int) -> int:
+    """
+    The token-bucket burst a gRPC rate limit of `rate` calls a minute has without
+    `NEST_GRPC_RATE_BURST_PER_*`: a tenth of a minute's worth, and at least 5.
+    """
+    return max(5, rate // 10)
+
 
 MAX_LIMIT = 1_000_000
 """Upper bound of every count limit: a limit is always bounded, never unlimited."""
@@ -1992,6 +2091,11 @@ class RpcPolicy:
             client address, before authentication. `0` turns it off.
         user_rate (`int`): `NEST_GRPC_RATE_LIMIT_PER_USER`: calls per minute by one
             authenticated Nest User. `0` turns it off.
+        peer_burst (`int | None`): `NEST_GRPC_RATE_BURST_PER_PEER`: calls one client
+            address may send back to back before the rate applies. `None` is
+            [`config.default_grpc_burst`] of `peer_rate`.
+        user_burst (`int | None`): `NEST_GRPC_RATE_BURST_PER_USER`: the same for one
+            authenticated Nest User.
         allowed_peers (`tuple[Network, ...]`): `NEST_GRPC_ALLOWED_PEERS`: when set,
             only connections from these networks (the gateway's) are served.
         trusted_proxies (`tuple[Network, ...]`): `NEST_GRPC_TRUSTED_PROXIES`: the
@@ -2009,6 +2113,8 @@ class RpcPolicy:
     max_metadata_bytes: int = DEFAULT_GRPC_MAX_METADATA_BYTES
     peer_rate: int = DEFAULT_GRPC_PEER_RATE
     user_rate: int = DEFAULT_GRPC_USER_RATE
+    peer_burst: int | None = None
+    user_burst: int | None = None
     allowed_peers: tuple[Network, ...] = ()
     trusted_proxies: tuple[Network, ...] = ()
     local_execution: bool = True
@@ -2021,6 +2127,8 @@ class RpcPolicy:
             "max_metadata_bytes": self.max_metadata_bytes,
             "peer_rate": self.peer_rate,
             "user_rate": self.user_rate,
+            "peer_burst": self.peer_burst or default_grpc_burst(self.peer_rate),
+            "user_burst": self.user_burst or default_grpc_burst(self.user_rate),
             "allowed_peers": [str(n) for n in self.allowed_peers],
             "trusted_proxies": [str(n) for n in self.trusted_proxies],
             "local_execution": self.local_execution,
@@ -2407,6 +2515,8 @@ class ControllerConfig:
                     "account": p.account,
                     "partition": p.partition,
                     "time": p.time,
+                    "gpu": p.gpu,
+                    "container_executable": p.container_executable,
                     "workdir": p.workdir,
                     "ssh_user": p.ssh_user,
                     "shape": p.shape.summary(),
@@ -2861,10 +2971,15 @@ def _profile(
     shape = _shape_policy(reader, prefix)
     partitions = _partition_policies(reader, prefix, partition, shape)
     shape, partitions = _cpu_partition(reader, prefix, partition, shape, partitions)
+    gpu = reader.choice(prefix + "GPU", PLATFORM_GPU_MODES, DEFAULT_PLATFORM_GPU, lower=True)
+    if gpu == NO_PLATFORM_GPU:
+        shape, partitions = _no_gpu_platform(reader, prefix, shape, partitions)
     gpu_types = _gpu_type_inventory(
         reader, prefix, provider_id, partition, partitions, shape.env_build_partition
     )
     slurm_profiles = _slurm_profiles(reader, prefix, partition, partitions, gpu_types)
+    if gpu == NO_PLATFORM_GPU:
+        _no_gpu_slurm_profiles(reader, prefix, slurm_profiles)
 
     if legacy and executor != "slurm" and (nodes_raw is None or account is None):
         # Without both a host and an account there is no backend, as before.
@@ -2903,6 +3018,13 @@ def _profile(
     compute_network = reader.choice(
         prefix + "COMPUTE_NETWORK", COMPUTE_NETWORK_MODES, DEFAULT_COMPUTE_NETWORK, lower=True
     )
+    container = reader.get(prefix + "CONTAINER_EXECUTABLE") or DEFAULT_CONTAINER_EXECUTABLE
+    if not container_executable(container):
+        reader.fail(
+            f"{prefix}CONTAINER_EXECUTABLE must be apptainer, singularity, or an absolute "
+            "path whose last component is one of them (such as /usr/bin/singularity), "
+            f"got {container[:120]!r}"
+        )
     operator = display_name = None
     if platform:
         operator = reader.get(prefix + "OPERATOR")
@@ -2930,6 +3052,8 @@ def _profile(
         operator=operator,
         display_name=display_name,
         compute_network=compute_network,
+        container_executable=container,
+        gpu=gpu,
         shape=shape,
         partitions=partitions,
         gpu_types=gpu_types,
@@ -3159,14 +3283,14 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
     link_mode = reader.choice(
         prefix + "ENV_LINK_MODE", ENV_LINK_MODES, DEFAULT_ENV_LINK_MODE, lower=True
     )
-    apptainer = reader.get(prefix + "ENV_BUILD_APPTAINER") or DEFAULT_ENV_BUILD_APPTAINER
-    if not _apptainer_command(apptainer):
+    apptainer = reader.get(prefix + "ENV_BUILD_APPTAINER") or None
+    if apptainer is not None and not _apptainer_command(apptainer):
         reader.fail(
             f"{prefix}ENV_BUILD_APPTAINER must be an absolute path (such as "
             f"/usr/bin/apptainer) or a command name on the build node's PATH, got "
             f"{apptainer[:120]!r}"
         )
-        apptainer = DEFAULT_ENV_BUILD_APPTAINER
+        apptainer = None
     build_exclude = reader.get(prefix + "ENV_BUILD_EXCLUDE")
     if build_exclude is not None and not _hostlist(build_exclude):
         reader.fail(
@@ -3314,6 +3438,88 @@ def _cpu_partition(
         for p in partitions
     )
     return shape, partitions
+
+
+def _no_gpu_platform(
+    reader: _Reader,
+    prefix: str,
+    shape: JobShapePolicy,
+    partitions: tuple[PartitionPolicy, ...],
+) -> tuple[JobShapePolicy, tuple[PartitionPolicy, ...]]:
+    """
+    Checks a CPU-only Platform's settings (`<prefix>GPU=none`) and marks every shape
+    `no_gpus` and `gpu_free`, so each worker job is submitted with no GPU directive
+    at all. Fails closed rather than ignore a setting that only makes
+    sense with GPUs: GPU memory, GPU caps, a GPU type inventory (which per-type caps
+    and `partition="auto"` placement need), the CPU partition and its policy, and
+    GPUs for environment builds. `MEMORY_PER_CPU` is required, so CPU-only calls
+    never fall back to a per-GPU memory size, and so is `PARTITION`: such a site
+    may have no default partition, and Nest's built-in default names a GPU one.
+    `ACCOUNT` is required for every Platform, and every job passes it, the
+    partition and its time limit explicitly.
+    """
+    keys = [f"PARTITION_{partition_setting_key(p.name)}_" for p in partitions]
+    gpu_settings = [
+        prefix + name
+        for name in (
+            "MEMORY_PER_GPU",
+            "MAX_GPUS",
+            "GPU_TYPES",
+            "GPU_TYPES_FILE",
+            "CPU_PARTITION",
+            "CPU_ONLY_ON_GPU_PARTITION",
+            *(key + setting for key in keys for setting in ("MEMORY_PER_GPU", "MAX_GPUS")),
+        )
+        if reader.get(prefix + name) is not None
+    ]
+    if gpu_settings:
+        reader.fail(
+            f"{prefix}GPU=none declares a Platform without GPUs, but "
+            + ", ".join(gpu_settings)
+            + " only apply to GPUs (memory per GPU, GPU caps, the GPU type inventory "
+            'that per-type caps and partition="auto" placement need, or the CPU '
+            "partition of a GPU Platform); unset them"
+        )
+    if shape.env_build_gpus:
+        reader.fail(
+            f"{prefix}GPU=none declares a Platform without GPUs, but "
+            f"{prefix}ENV_BUILD_GPUS is {shape.env_build_gpus}; unset it or set 0"
+        )
+    if reader.get(prefix + "PARTITION") is None:
+        reader.fail(
+            f"{prefix}GPU=none needs {prefix}PARTITION: every job names its partition, "
+            "and the built-in default is a GPU partition"
+        )
+    if shape.memory_per_cpu_mb is None:
+        reader.fail(
+            f"{prefix}GPU=none needs {prefix}MEMORY_PER_CPU (a Slurm size such as 4G): "
+            "every call on a Platform without GPUs is sized by CPU, with no per-GPU "
+            "memory to fall back to"
+        )
+    marked = {"gpu_free": True, "no_gpus": True}
+    return replace(shape, **marked), tuple(
+        replace(p, shape=replace(p.shape, **marked)) for p in partitions
+    )
+
+
+def _no_gpu_slurm_profiles(reader: _Reader, prefix: str, profiles: SlurmProfiles) -> None:
+    """
+    Refuses a Slurm profile of a CPU-only Platform that declares an exclusive node
+    with GPUs, whichever source (`SLURM_PROFILES`, `SLURM_PROFILES_FILE` or
+    `nest.toml`) it came from: an exclusive call would reserve and count GPUs the
+    Platform does not have.
+    """
+    with_gpus = sorted(
+        f"profile {profile.id!r} exclusive_nodes.{partition}.gpus={size.gpus}"
+        for profile in profiles.profiles
+        for partition, size in profile.exclusive_nodes
+        if size.gpus
+    )
+    if with_gpus:
+        reader.fail(
+            f"{prefix}GPU=none declares a Platform without GPUs, but its Slurm profiles "
+            f"reserve GPUs ({', '.join(with_gpus)}); set them to 0"
+        )
 
 
 def _partition_policy(
@@ -3876,6 +4082,19 @@ def _google_redirect_url(reader: _Reader) -> str | None:
             f"use a callback path such as {_REDIRECT_EXAMPLE!r}"
         )
         return None
+    for root, what in ((ACCOUNT_API_PATH, "an account API"), (API_V1_PATH, "a Usage API")):
+        if parts.path == root or parts.path.startswith(root + "/"):
+            reader.fail(
+                f"NEST_GOOGLE_REDIRECT_URL must not use {parts.path}, {what} route; "
+                f"use a callback path such as {_REDIRECT_EXAMPLE!r}"
+            )
+            return None
+    if parts.path == USAGE_API_PATH or parts.path.startswith(USAGE_API_PATH + "/"):
+        reader.fail(
+            f"NEST_GOOGLE_REDIRECT_URL must not use {parts.path}, a usage API route; "
+            f"use a callback path such as {_REDIRECT_EXAMPLE!r}"
+        )
+        return None
     if parts.path in (INVITATIONS_API_PATH, INVITATION_PAGE_PATH) or parts.path.startswith(
         INVITATIONS_API_PATH + "/"
     ):
@@ -4132,6 +4351,7 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
             "NEST_BUILD_REVISION must be the full 40-character commit the image was built "
             f"from, or empty; got {build_revision[:48]!r}"
         )
+    languages = _console_languages(reader)
     if len(reader.problems) > before:
         return ConsoleConnectConfig()
     return ConsoleConnectConfig(
@@ -4140,7 +4360,29 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
         hosted,
         install_ref=install_ref,
         build_revision=build_revision,
+        languages=languages,
     )
+
+
+def _console_languages(reader: _Reader) -> tuple[str, ...]:
+    """`NEST_CONSOLE_LANGUAGES`: a comma-separated list from [`config.CONSOLE_LOCALES`],
+    matched without regard to case, in their canonical order with English always first.
+    Unset, every language the Console has (#466); `en` alone turns the others off."""
+    raw = reader.get("NEST_CONSOLE_LANGUAGES")
+    if raw is None:
+        return CONSOLE_LOCALES
+    known = {locale.lower(): locale for locale in CONSOLE_LOCALES}
+    chosen = {"en"}
+    for item in raw.split(","):
+        locale = known.get(item.strip().lower())
+        if locale is None:
+            reader.fail(
+                f"NEST_CONSOLE_LANGUAGES lists {item.strip()[:16]!r}; the Console's languages "
+                f"are {', '.join(CONSOLE_LOCALES)}"
+            )
+            return ("en",)
+        chosen.add(locale)
+    return tuple(locale for locale in CONSOLE_LOCALES if locale in chosen)
 
 
 def _image_install_ref(build_tag: str, channel: str) -> str:
@@ -5108,6 +5350,22 @@ def _bounded(reader: _Reader, name: str, default: int, *, minimum: int = 1) -> i
     return value
 
 
+def _burst(reader: _Reader, name: str, rate_name: str, rate: int) -> int | None:
+    """
+    `name`, the calls a rate limit allows back to back, or `None` when unset (the
+    default formula applies). A whole number from 1 up to one minute's worth of
+    the limit (`rate`): a larger burst is no rate limit at all.
+    """
+    if reader.get(name) is None:
+        return None
+    burst = _bounded(reader, name, 1)
+    if rate == 0:
+        reader.fail(f"{name} needs {rate_name} above 0 (the limit is off)")
+    elif burst > rate:
+        reader.fail(f"{name} must be at most {rate_name} ({rate}), got {burst}")
+    return burst
+
+
 def _rpc_policy(reader: _Reader, bind: str, auth: str, executor: str) -> RpcPolicy:
     """Reads the `NEST_GRPC_*` listener bounds and `NEST_CONTROLLER_LOCAL_EXECUTION`."""
     workers = _bounded(reader, "NEST_GRPC_MAX_WORKERS", DEFAULT_GRPC_MAX_WORKERS)
@@ -5135,16 +5393,26 @@ def _rpc_policy(reader: _Reader, bind: str, auth: str, executor: str) -> RpcPoli
     )
     if local_raw is not None and executor != "local":
         reader.fail("NEST_CONTROLLER_LOCAL_EXECUTION applies only to NEST_EXECUTOR=local")
+    peer_rate = _bounded(reader, "NEST_GRPC_RATE_LIMIT_PER_PEER", DEFAULT_GRPC_PEER_RATE, minimum=0)
+    user_rate = _bounded(reader, "NEST_GRPC_RATE_LIMIT_PER_USER", DEFAULT_GRPC_USER_RATE, minimum=0)
     return RpcPolicy(
         max_workers=workers,
         max_concurrent_rpcs=concurrent,
         max_message_bytes=message,
         max_metadata_bytes=metadata,
-        peer_rate=_bounded(
-            reader, "NEST_GRPC_RATE_LIMIT_PER_PEER", DEFAULT_GRPC_PEER_RATE, minimum=0
+        peer_rate=peer_rate,
+        user_rate=user_rate,
+        peer_burst=_burst(
+            reader,
+            "NEST_GRPC_RATE_BURST_PER_PEER",
+            "NEST_GRPC_RATE_LIMIT_PER_PEER",
+            peer_rate,
         ),
-        user_rate=_bounded(
-            reader, "NEST_GRPC_RATE_LIMIT_PER_USER", DEFAULT_GRPC_USER_RATE, minimum=0
+        user_burst=_burst(
+            reader,
+            "NEST_GRPC_RATE_BURST_PER_USER",
+            "NEST_GRPC_RATE_LIMIT_PER_USER",
+            user_rate,
         ),
         allowed_peers=_networks(reader, "NEST_GRPC_ALLOWED_PEERS"),
         trusted_proxies=_networks(reader, "NEST_GRPC_TRUSTED_PROXIES"),

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { DirectoryUser } from '#lib/types.ts';
 	import { adminChange, nameOf } from './admin.ts';
 
@@ -19,11 +20,11 @@
 <!-- No suggested reason: a service-wide role change says why in the admin's own words. -->
 <ActionDialog
 	bind:open
-	title={grant ? 'Make platform administrator?' : 'Remove platform administrator?'}
+	title={grant ? m.adminu_role_grant_title() : m.adminu_role_revoke_title()}
 	description={grant
-		? `${name} will be able to administer this whole Nest from their next request, without signing in again.`
-		: `${name} will lose administration of this Nest from their next request. They stay signed in.`}
-	submit={grant ? 'Make administrator' : 'Remove administrator'}
+		? m.adminu_role_grant_description({ name })
+		: m.adminu_role_revoke_description({ name })}
+	submit={grant ? m.adminu_make_administrator() : m.adminu_remove_administrator()}
 	danger={!grant}
 	reason=""
 	run={(reason) =>
@@ -33,35 +34,29 @@
 			(r) =>
 				r.changed
 					? grant
-						? `${name} is now a platform administrator.`
-						: `${name} is no longer a platform administrator.`
+						? m.adminu_role_granted({ name })
+						: m.adminu_role_revoked({ name })
 					: grant
-						? `${name} was already a platform administrator.`
-						: `${name} wasn’t a platform administrator.`
+						? m.adminu_role_already_admin({ name })
+						: m.adminu_role_not_admin({ name })
 		)}
 >
 	<div class="grid gap-2 rounded-md border border-divider p-3 text-body" data-testid="role-scope">
-		<p class="font-medium">What this changes</p>
+		<p class="font-medium">{m.adminu_role_what_changes()}</p>
 		{#if grant}
 			<p>
-				A platform administrator manages Nest itself: the user directory, creating Projects for
-				others, Platform grants, Slurm account links, Provider approvals, the audit log and other
-				administrators’ roles.
+				{m.adminu_role_grant_scope()}
 			</p>
 		{:else}
 			<p>
-				They can no longer use Platform pages or administration routes. Requests already open in
-				their browser are refused at the next one.
+				{m.adminu_role_revoke_scope()}
 			</p>
 		{/if}
-		<p class="font-medium">What it doesn’t change</p>
+		<p class="font-medium">{m.adminu_role_what_stays()}</p>
 		<ul class="list-disc space-y-0.5 pl-5 text-muted-foreground">
-			<li>Their Projects and their role in each (Owner, Admin, Member or Viewer).</li>
-			<li>
-				Compute access: no HPC Platform, Slurm account, Provider approval or HPC identity is granted
-				or taken away.
-			</li>
-			<li>Their sessions, CLI sign-ins and any service principals.</li>
+			<li>{m.adminu_role_stays_projects()}</li>
+			<li>{m.adminu_role_stays_compute()}</li>
+			<li>{m.adminu_role_stays_sessions()}</li>
 		</ul>
 	</div>
 </ActionDialog>

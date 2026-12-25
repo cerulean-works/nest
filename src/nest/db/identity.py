@@ -19,6 +19,7 @@ import psycopg
 
 from .._logging import get_logger
 from ._transaction import as_uuid, audit_context, transaction
+from .api_tokens import revoke_user_tokens
 from .connection import Database
 
 logger = get_logger("nest.db.identity")
@@ -210,6 +211,26 @@ class IdentityStore:
                 f"SELECT {_USER_COLUMNS} FROM users WHERE id = %s", (uid,)
             ).fetchone()
         return User(**row) if row else None
+
+    def get_locale(self, user_id: UUID | str) -> str | None:
+        """The User's chosen Console language, or `None` when they have not chosen one."""
+        uid = as_uuid(user_id, "user_id")
+        with transaction(self.database, None, "read a User's language") as cursor:
+            row = cursor.execute("SELECT locale FROM users WHERE id = %s", (uid,)).fetchone()
+        return row["locale"] if row else None
+
+    def set_locale(self, user_id: UUID | str, locale: str | None) -> bool:
+        """
+        Stores the User's Console language (`None` clears it). The caller checks that
+        the language is one the Console offers. `False` when no active User matches.
+        """
+        uid = as_uuid(user_id, "user_id")
+        with transaction(self.database, None, "store a User's language") as cursor:
+            row = cursor.execute(
+                "UPDATE users SET locale = %s WHERE id = %s AND status = 'active' RETURNING id",
+                (locale, uid),
+            ).fetchone()
+        return row is not None
 
     def display_names(self, user_ids: list[UUID]) -> dict[UUID, str | None]:
         """
@@ -419,6 +440,7 @@ class IdentityStore:
                     "WHERE user_id = %s AND revoked_at IS NULL",
                     (uid,),
                 )
+                revoke_user_tokens(cursor, uid, "user_disabled")
                 cursor.execute(
                     "DELETE FROM session_access_tokens WHERE session_id IN "
                     "(SELECT id FROM user_sessions WHERE user_id = %s)",
@@ -463,6 +485,7 @@ class IdentityStore:
                 "WHERE user_id = %s AND revoked_at IS NULL",
                 (uid,),
             )
+            revoke_user_tokens(cursor, uid, "user_deleted")
             cursor.execute(
                 "DELETE FROM session_access_tokens WHERE session_id IN "
                 "(SELECT id FROM user_sessions WHERE user_id = %s)",
@@ -601,7 +624,11 @@ class IdentityStore:
         reason: str = "admin_revoked",
         conn: psycopg.Connection | None = None,
     ) -> int:
-        """Revokes every active session of a User. Returns how many were revoked."""
+        """
+        Revokes every active session of a User, and every personal API token they
+        hold (an operator's "sign out everywhere"). Returns how many sessions were
+        revoked.
+        """
         uid = as_uuid(user_id, "user_id")
         with transaction(self.database, conn, "revoke sessions") as cursor:
             # Conflicts with a rotation's FOR SHARE, so this waits for one in progress;
@@ -618,7 +645,14 @@ class IdentityStore:
                 "(SELECT id FROM user_sessions WHERE user_id = %s)",
                 (uid,),
             )
-        logger.info("Sessions revoked user_id=%s count=%s reason=%s", uid, count, reason)
+            tokens = revoke_user_tokens(cursor, uid, "sessions_revoked")
+        logger.info(
+            "Sessions revoked user_id=%s count=%s api_tokens=%s reason=%s",
+            uid,
+            count,
+            tokens,
+            reason,
+        )
         return count
 
     # Platform and Organization roles -------------------------------------------

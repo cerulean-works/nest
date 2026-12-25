@@ -14,10 +14,13 @@
 	import DeleteUserDialog from '#lib/components/admin/DeleteUserDialog.svelte';
 	import PlatformRoleDialog from '#lib/components/admin/PlatformRoleDialog.svelte';
 	import ActivityList from '#lib/components/admin/ActivityList.svelte';
-	import { nameOf, statusOf } from '#lib/components/admin/admin.ts';
+	import ApiTokenTable from '#lib/components/admin/ApiTokenTable.svelte';
+	import { nameOf, roleLabel, statusOf, userStatusLabel } from '#lib/components/admin/admin.ts';
 	import Page from '#lib/components/Page.svelte';
+	import Rich from '#lib/components/Rich.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
-	import { day, title, when } from '#lib/messages.ts';
+	import { day, when } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { DirectoryUserDetail, Membership, RoleEvent } from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
@@ -44,66 +47,78 @@
 		user ? `/api/admin/audit?event=session.created&target_user_id=${user.id}&limit=200` : ''
 	);
 	const identityColumns: Column<Identity>[] = [
-		{ id: 'issuer', label: 'Signs in with', minWidth: 160, cell: issuerCell },
-		{ id: 'linked', label: 'Linked', from: 'md', align: 'end', format: (i) => day(i.created_at) },
+		{ id: 'issuer', label: m.adminu_col_signs_in_with(), minWidth: 160, cell: issuerCell },
+		{
+			id: 'linked',
+			label: m.adminu_col_linked(),
+			from: 'md',
+			align: 'end',
+			format: (i) => day(i.created_at)
+		},
 		{
 			id: 'last',
-			label: 'Last sign-in',
+			label: m.adminu_last_sign_in(),
 			align: 'end',
-			format: (i) => (i.last_login_at ? when(i.last_login_at) : 'Never')
+			format: (i) => (i.last_login_at ? when(i.last_login_at) : m.adminu_never())
 		}
 	];
 	const sessionColumns: Column<LiveSession>[] = [
 		{
 			id: 'kind',
-			label: 'Kind',
+			label: m.adminu_col_kind(),
 			width: 110,
-			format: (s) => (s.kind === 'cli' ? 'CLI' : 'Console')
+			format: (s) => (s.kind === 'cli' ? 'CLI' : m.adminu_kind_console())
 		},
-		{ id: 'created', label: 'Created', from: 'sm', format: (s) => when(s.created_at) },
+		{ id: 'created', label: m.adminu_col_created(), from: 'sm', format: (s) => when(s.created_at) },
 		{
 			id: 'used',
-			label: 'Last used',
-			format: (s) => (s.last_used_at ? when(s.last_used_at) : 'Not yet')
+			label: m.adminu_col_last_used(),
+			format: (s) => (s.last_used_at ? when(s.last_used_at) : m.adminu_not_yet())
 		},
-		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (s) => when(s.expires_at) }
+		{
+			id: 'expires',
+			label: m.adminu_col_expires(),
+			from: 'md',
+			align: 'end',
+			format: (s) => when(s.expires_at)
+		}
 	];
 
 	const roleBy = (e: RoleEvent) =>
 		e.actor_user_id
-			? (data.names?.[e.actor_user_id] ?? 'Unknown user')
+			? (data.names?.[e.actor_user_id] ?? m.adminu_unknown_user())
 			: e.actor_operator
-				? `${e.actor_operator} (operator)`
+				? m.adminu_by_operator({ name: e.actor_operator })
 				: 'Nest';
 	const roleChange = (e: RoleEvent) =>
 		e.event === 'platform_role_granted'
-			? 'Made platform administrator'
+			? m.adminu_event_admin_platform_role_grant()
 			: e.event === 'platform_role_revoked'
-				? 'Platform administrator role removed'
+				? m.adminu_event_admin_platform_role_revoke()
 				: e.event === 'support_access_granted'
-					? 'Joined a Project as support'
+					? m.adminu_role_event_support_granted()
 					: e.event === 'support_access_role_changed'
-						? 'Support access role changed'
+						? m.adminu_role_event_support_role_changed()
 						: e.event === 'support_access_ended'
-							? 'Support access ended'
+							? m.adminu_role_event_support_ended()
 							: e.event;
 	const roleColumns: Column<RoleEvent>[] = [
-		{ id: 'when', label: 'When', width: 150, cell: whenCell },
-		{ id: 'event', label: 'Change', format: roleChange },
-		{ id: 'by', label: 'By', from: 'sm', width: 180, format: roleBy },
-		{ id: 'reason', label: 'Reason', from: 'md', cell: reasonCell }
+		{ id: 'when', label: m.adminu_col_when(), width: 150, cell: whenCell },
+		{ id: 'event', label: m.adminu_col_change(), format: roleChange },
+		{ id: 'by', label: m.adminu_col_by(), from: 'sm', width: 180, format: roleBy },
+		{ id: 'reason', label: m.adminu_col_reason(), from: 'md', cell: reasonCell }
 	];
 
 	const columns: Column<Membership>[] = [
-		{ id: 'name', label: 'Project', minWidth: 160, cell: nameCell },
-		{ id: 'role', label: 'Role', width: 110, format: (m) => title(m.role) },
-		{ id: 'status', label: 'Status', from: 'sm', cell: statusCell },
+		{ id: 'name', label: m.common_project(), minWidth: 160, cell: nameCell },
+		{ id: 'role', label: m.adminu_col_role(), width: 110, format: (ms) => roleLabel(ms.role) },
+		{ id: 'status', label: m.adminu_col_status(), from: 'sm', cell: statusCell },
 		{
 			id: 'since',
-			label: 'Member since',
+			label: m.adminu_col_member_since(),
 			from: 'md',
 			align: 'end',
-			format: (m) => day(m.created_at)
+			format: (ms) => day(ms.created_at)
 		}
 	];
 </script>
@@ -120,12 +135,12 @@
 	<span class="min-w-0 truncate font-mono text-small" data-cell-hint>{i.issuer}</span>
 {/snippet}
 
-{#snippet nameCell(m: Membership)}
-	<span class="min-w-0 truncate font-medium" data-cell-hint>{m.project.name}</span>
+{#snippet nameCell(ms: Membership)}
+	<span class="min-w-0 truncate font-medium" data-cell-hint>{ms.project.name}</span>
 {/snippet}
 
-{#snippet statusCell(m: Membership)}
-	{@const s = statusOf(m.project)}
+{#snippet statusCell(ms: Membership)}
+	{@const s = statusOf(ms.project)}
 	<StateMark state={s.state} label={s.text} />
 {/snippet}
 
@@ -133,106 +148,107 @@
 	<Page
 		title={nameOf(user)}
 		breadcrumbs={[
-			{ label: 'Platform', href: resolve('/admin') },
-			{ label: 'Users', href: resolve('/admin/users') }
+			{ label: m.nav_platform(), href: resolve('/admin') },
+			{ label: m.nav_users(), href: resolve('/admin/users') }
 		]}
 	>
 		{#if deleted}
 			<div class="mb-4 grid max-w-xl gap-1 text-body" role="status" data-testid="deleted-notice">
-				<p class="font-medium">Deleted user</p>
+				<p class="font-medium">{m.adminu_deleted_user()}</p>
 				<p class="text-muted-foreground">
-					Deleted {day(user.deleted_at)}. They can’t sign in or start work, and they’re hidden from
-					the directory. Their Projects, past work and audit history below are kept as records.
+					{m.adminu_deleted_notice({ date: day(user.deleted_at) })}
 				</p>
 			</div>
 		{/if}
-		<Properties label="User">
-			<Property label="Email" value={user.email} />
-			<Property label="Status">
+		<Properties label={m.adminu_user()}>
+			<Property label={m.adminu_col_email()} value={user.email} />
+			<Property label={m.adminu_col_status()}>
 				<StateMark
 					state={active ? 'finished' : deleted ? 'idle' : 'failed'}
-					label={title(user.status)}
+					label={userStatusLabel(user.status)}
 				/>
 				{#if deleted}
-					<span class="text-muted-foreground">since {day(user.deleted_at)}</span>
+					<span class="text-muted-foreground">{m.adminu_since({ date: day(user.deleted_at) })}</span
+					>
 				{:else if user.disabled_at}
-					<span class="text-muted-foreground">since {day(user.disabled_at)}</span>
+					<span class="text-muted-foreground"
+						>{m.adminu_since({ date: day(user.disabled_at) })}</span
+					>
 				{/if}
 			</Property>
-			<Property label="Service role">
+			<Property label={m.adminu_service_role()}>
 				<!-- Property has no hook for a test ID, so the value carries it. -->
 				<span data-testid="service-role">
 					{#if isAdmin && active}
-						<StateMark state="running" label="Platform administrator" />
+						<StateMark state="running" label={m.adminu_platform_administrator()} />
 					{:else if isAdmin}
-						<StateMark state="idle" label="Platform administrator (inactive while disabled)" />
+						<StateMark state="idle" label={m.adminu_platform_administrator_inactive()} />
 					{:else}
-						None (a regular user)
+						{m.adminu_service_role_none()}
 					{/if}
 				</span>
 			</Property>
-			<Property label="Joined" value={day(user.created_at)} />
-			<Property label="Last sign-in">
+			<Property label={m.adminu_joined()} value={day(user.created_at)} />
+			<Property label={m.adminu_last_sign_in()}>
 				<span data-testid="last-sign-in"
-					>{user.last_sign_in_at ? when(user.last_sign_in_at) : 'Never'}</span
+					>{user.last_sign_in_at ? when(user.last_sign_in_at) : m.adminu_never()}</span
 				>
 			</Property>
-			<Property label="Last active">
+			<Property label={m.adminu_last_active()}>
 				<span data-testid="last-active"
-					>{user.last_active_at ? when(user.last_active_at) : 'Never'}</span
+					>{user.last_active_at ? when(user.last_active_at) : m.adminu_never()}</span
 				>
 			</Property>
-			<Property label="User ID" mono>
+			<Property label={m.adminu_user_id()} mono>
 				{user.id}
-				<CopyButton text={user.id} label="Copy user ID" size="icon-xs" />
+				<CopyButton text={user.id} label={m.adminu_copy_user_id()} size="icon-xs" />
 			</Property>
 		</Properties>
 
-		<Section id="service-role-h" title="Service role">
+		<Section id="service-role-h" title={m.adminu_service_role()}>
 			{#snippet actions()}
 				{#if !self && !deleted}
 					{#if isAdmin}
-						<Button size="sm" onclick={() => ask('revoke')}>Remove administrator</Button>
+						<Button size="sm" onclick={() => ask('revoke')}
+							>{m.adminu_remove_administrator()}</Button
+						>
 					{:else if active}
-						<Button size="sm" onclick={() => ask('grant')}>Make administrator</Button>
+						<Button size="sm" onclick={() => ask('grant')}>{m.adminu_make_administrator()}</Button>
 					{/if}
 				{/if}
 			{/snippet}
 			<p class="mb-3 max-w-2xl text-body text-muted-foreground">
-				Platform administrators manage this whole Nest. This is separate from Project roles and
-				grants no compute access.
+				{m.adminu_service_role_about()}
 			</p>
 			<p class="mb-3 text-body text-muted-foreground" data-testid="service-role-note">
 				{#if deleted}
-					Deleted users have no service role.
+					{m.adminu_note_deleted()}
 				{:else if self}
-					This is you. You can’t change your own service role here; another platform administrator
-					can, or the operator with <code class="font-mono text-small">nest-db admin</code>.
+					<Rich message={m.adminu_note_self} code={{ command: 'nest-db admin' }} />
 				{:else if !active && !isAdmin}
-					Disabled users can’t be made platform administrators.
+					{m.adminu_note_disabled()}
 				{:else if isAdmin}
-					{nameOf(user)} is a platform administrator. Their Projects and compute access are listed separately
-					below.
+					{m.adminu_note_admin({ name: nameOf(user) })}
 				{:else}
-					{nameOf(user)} is a regular user.
+					{m.adminu_note_regular({ name: nameOf(user) })}
 				{/if}
 			</p>
 			{#if data.roleEvents}
 				<Table
-					label="Service role history"
+					label={m.adminu_service_role_history()}
 					columns={roleColumns}
 					rows={data.roleEvents}
 					key={(e) => String(e.id)}
 				>
 					{#snippet empty()}
-						<EmptyState title="No service role changes recorded" class="py-4" />
+						<EmptyState title={m.adminu_no_role_changes()} class="py-4" />
 					{/snippet}
 				</Table>
 			{:else}
-				<p class="text-body text-muted-foreground">The role history couldn’t be read.</p>
+				<p class="text-body text-muted-foreground">{m.adminu_role_history_unreadable()}</p>
 			{/if}
 		</Section>
-		<Section id="sign-ins-h" title="Sign-ins and sessions">
+		<Section id="sign-ins-h" title={m.adminu_sign_ins_and_sessions()}>
 			{#snippet actions()}
 				<!-- The audit API's own filter, not a page of the Console. -->
 				<!-- eslint-disable svelte/no-navigation-without-resolve -->
@@ -241,76 +257,81 @@
 					target="_blank"
 					rel="noopener"
 					class="text-body text-link underline-offset-4 hover:underline"
-					data-testid="sign-in-audit">Sign-in audit entries</a
+					data-testid="sign-in-audit">{m.adminu_sign_in_audit_entries()}</a
 				>
 				<!-- eslint-enable svelte/no-navigation-without-resolve -->
 			{/snippet}
 			<p class="mb-3 max-w-2xl text-body text-muted-foreground">
-				Last active is the latest sign-in or session refresh, not each request, so it can lag by up
-				to a session’s refresh interval.
+				{m.adminu_last_active_about()}
 			</p>
 			<Table
-				label="Sign-in identities"
+				label={m.adminu_sign_in_identities()}
 				columns={identityColumns}
 				rows={user.identities ?? []}
 				key={(i) => i.issuer + (i.created_at ?? '')}
 			>
 				{#snippet empty()}
-					<EmptyState title="Never signed in" class="py-4" />
+					<EmptyState title={m.adminu_never_signed_in()} class="py-4" />
 				{/snippet}
 			</Table>
-			<h3 class="mt-4 mb-2 text-body font-medium">Active sessions</h3>
+			<h3 class="mt-4 mb-2 text-body font-medium">{m.adminu_active_sessions()}</h3>
 			<Table
-				label="Active sessions"
+				label={m.adminu_active_sessions()}
 				columns={sessionColumns}
 				rows={user.active_sessions ?? []}
 				key={(s) => `${s.kind}-${s.created_at}-${s.expires_at}`}
 			>
 				{#snippet empty()}
-					<EmptyState title="No active sessions" class="py-4" />
+					<EmptyState title={m.adminu_no_active_sessions()} class="py-4" />
 				{/snippet}
 			</Table>
 		</Section>
-		<Section id="projects-h" title="Projects">
+		<Section id="projects-h" title={m.nav_projects()}>
 			{#if data.memberships}
 				<Table
-					label="Their Projects"
+					label={m.adminu_their_projects()}
 					{columns}
 					rows={data.memberships}
-					key={(m) => m.project.id}
-					href={(m) => resolve('/admin/projects/[id]', { id: m.project.id })}
-					rowLabel={(m) => m.project.name}
+					key={(ms) => ms.project.id}
+					href={(ms) => resolve('/admin/projects/[id]', { id: ms.project.id })}
+					rowLabel={(ms) => ms.project.name}
 				>
 					{#snippet empty()}
-						<EmptyState title="Not a member of any Project" class="py-4" />
+						<EmptyState title={m.adminu_no_projects()} class="py-4" />
 					{/snippet}
 				</Table>
 			{:else}
-				<p class="text-body text-muted-foreground">Their Projects couldn’t be read.</p>
+				<p class="text-body text-muted-foreground">{m.adminu_projects_unreadable()}</p>
 			{/if}
 		</Section>
-		<Section id="activity-h" title="Recent activity">
-			{#if data.events}
-				<ActivityList events={data.events} names={data.names} label="Recent activity" />
+		<Section id="api-tokens-h" title={m.nav_api_tokens()}>
+			{#if data.tokens}
+				<ApiTokenTable tokens={data.tokens} label={m.adminu_their_api_tokens()} owners={false} />
 			{:else}
-				<p class="text-body text-muted-foreground">The audit log couldn’t be read.</p>
+				<p class="text-body text-muted-foreground">{m.adminu_tokens_unreadable()}</p>
+			{/if}
+		</Section>
+		<Section id="activity-h" title={m.adminu_recent_activity()}>
+			{#if data.events}
+				<ActivityList events={data.events} names={data.names} label={m.adminu_recent_activity()} />
+			{:else}
+				<p class="text-body text-muted-foreground">{m.adminu_audit_unreadable()}</p>
 			{/if}
 		</Section>
 		{#if !deleted}
-			<Section id="delete-h" title="Delete user">
+			<Section id="delete-h" title={m.adminu_delete_user()}>
 				{#snippet actions()}
 					{#if !self}
 						<Button size="sm" variant="destructive" onclick={() => (deleting = true)}>
-							Delete user…
+							{m.adminu_delete_user_ellipsis()}
 						</Button>
 					{/if}
 				{/snippet}
 				<p class="text-body text-muted-foreground" data-testid="delete-note">
 					{#if self}
-						This is you. Another platform administrator can delete your account.
+						{m.adminu_delete_note_self()}
 					{:else}
-						You’ll see what it affects before anything changes. Someone who still owns a Project
-						can’t be deleted until its ownership is transferred.
+						{m.adminu_delete_note()}
 					{/if}
 				</p>
 			</Section>

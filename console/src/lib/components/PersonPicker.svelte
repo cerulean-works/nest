@@ -11,6 +11,7 @@
 	} from '@cerulean-works/ui';
 	import { get, q } from '#lib/api.ts';
 	import { describe } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { DirectoryUser } from '#lib/types.ts';
 
 	interface Props {
@@ -96,7 +97,7 @@
 		}
 	}
 
-	const name = (u: DirectoryUser) => u.display_name || u.email || 'Unnamed user';
+	const name = (u: DirectoryUser) => u.display_name || u.email || m.nav_unnamed_user();
 </script>
 
 <!-- The shared Picker filters a list it already holds; this one asks the server as you type, so
@@ -119,8 +120,8 @@
 				size="icon-xs"
 				icon="x"
 				class="text-muted-foreground"
-				aria-label="Choose someone else"
-				{@attach hint('Choose someone else')}
+				aria-label={m.proj_picker_choose_other()}
+				{@attach hint(m.proj_picker_choose_other())}
 				onclick={() => (value = null)}
 			/>
 		</div>
@@ -141,7 +142,7 @@
 				aria-describedby="{id}-hint"
 				autocomplete="off"
 				spellcheck="false"
-				placeholder="Start typing a name or email, e.g. ada@example.org"
+				placeholder={m.proj_picker_placeholder()}
 				class="pl-8"
 				bind:value={text}
 				oninput={search}
@@ -153,7 +154,7 @@
 				<ul
 					id="{id}-list"
 					role="listbox"
-					aria-label="People matching “{searched}”"
+					aria-label={m.proj_picker_matching({ term: searched })}
 					class="absolute inset-x-0 top-full z-20 mt-1 max-h-64 overflow-y-auto rounded-lg bg-popover p-1 shadow-popover"
 				>
 					{#each found as user, i (user.id)}
@@ -184,11 +185,11 @@
 			{/if}
 		</div>
 		<p id="{id}-hint" class="text-small text-muted-foreground">
-			Search the people who have signed in to Nest. No user ID needed.
+			{m.proj_picker_hint()}
 		</p>
 		{#if more}
 			<p class="text-small text-muted-foreground" role="status">
-				More people match “{searched}” than are listed. Type more of their name or email.
+				{m.proj_picker_more({ term: searched })}
 			</p>
 		{/if}
 		{#if error}
@@ -197,10 +198,9 @@
 			<!-- Nobody yet: what to do about it, not a dead end. -->
 			<div class="grid gap-1.5 text-body" role="status">
 				<p>
-					Nobody matching “{searched}” has signed in to Nest yet. People appear here after their
-					first sign-in. Send them this link, then search again:
+					{m.proj_picker_nobody({ term: searched })}
 				</p>
-				<CopyBlock text={signIn} label="Copy sign-in link" />
+				<CopyBlock text={signIn} label={m.proj_picker_copy_sign_in()} />
 			</div>
 		{/if}
 	{/if}

@@ -23,6 +23,10 @@ It serves these routes and nothing else:
   default Platform and what a request naming none resolves to, and `POST
   /api/projects/<id>/platforms/default` lets its Owners and Admins choose or clear
   that default among the eligible Platforms (see [`authz.PlatformCatalog`]).
+- `GET /api/usage`, `GET /api/projects/<id>/usage` and `GET /api/admin/usage` show
+  GPU-hours read-only: the caller's own, a Project's (each member's to its Owners
+  and Admins) and everything to platform administrators (#456, see
+  [`auth.usage_api`] and [`authz.UsageService`]).
 - `GET /api/projects/<id>/limits` describes a Project's usage limits, its
   Platforms' ceilings and its current use to any member, and `POST
   /api/projects/<id>/limits` and `/limits/clear` let its Owners and Admins set and
@@ -117,9 +121,11 @@ from ..authz import (
     ProviderPolicy,
     UserDeletionBlockedError,
 )
+from ..authz.api_tokens import ApiTokenService
 from ..authz.ci_access import CIAccessService, CIAccessSettings
 from ..authz.email_test import EmailTestService
 from ..authz.limits import LimitService, ProjectLimitsView
+from ..authz.usage import UsageService
 from ..authz.workload import (
     ServiceAccess,
     ServiceCaller,
@@ -127,7 +133,10 @@ from ..authz.workload import (
     is_service_token,
 )
 from ..config import (
+    ACCOUNT_API_PATH,
+    ACCOUNT_LOCALE_PATH,
     ADMIN_API_PATH,
+    API_V1_PATH,
     AUTH_CLI_PREFIX,
     AUTH_SESSION_PATHS,
     CLI_SCOPES,
@@ -139,6 +148,7 @@ from ..config import (
     ORGANIZATIONS_API_PATH,
     PLATFORMS_API_PATH,
     PROJECTS_API_PATH,
+    USAGE_API_PATH,
     AdmissionLimits,
     ConsoleConnectConfig,
     GoogleAuthConfig,
@@ -177,6 +187,7 @@ from ..db import (
     UserNotFoundError,
     hash_token,
 )
+from ..db.api_tokens import is_api_token
 from ..db.limits import (
     AboveCeilingError,
     LimitError,
@@ -184,6 +195,7 @@ from ..db.limits import (
     LimitVersionConflictError,
 )
 from .admin_api import admin_api, limits_view_json
+from .api_tokens_api import FAILURE_LIMIT, RateLimiter, account_api, token_api
 from .ci_access import GitHubRepositoryLookup
 from .ci_access_api import project_ci_access_api
 from .cli import (
@@ -199,14 +211,17 @@ from .console import (
     CONSOLE_INDEX_PATHS,
     CONSOLE_STYLESHEET,
     IMMUTABLE,
+    LOCALE_COOKIE,
     PAGE_CSP,
     connect_payload,
     console_asset,
+    console_locale,
     console_page,
     console_route,
 )
 from .executions_api import ExecutionConsole, project_executions_api
 from .google import SIGN_IN_TTL, GoogleSignIn, SignInError
+from .usage_api import own_usage_api, project_usage_api
 from .workload import WorkloadExchange, WorkloadExchangeError
 
 if TYPE_CHECKING:
@@ -975,6 +990,8 @@ class _Handler(BaseHTTPRequestHandler):
                 # The signed-in User's own name and address, for the account menu.
                 "display_name": user.display_name if user else None,
                 "email": user.email if user else None,
+                # The language they chose in the Console, which it applies when offered.
+                "locale": self.app.sign_in.identities.get_locale(grant.session.user_id),
                 # Whether the Console offers its administration pages: the API checks again.
                 "platform_admin": self._platform_admin(Principal.from_session(grant.session)),
                 "access_expires_at": grant.access_expires_at.isoformat(),
@@ -1045,7 +1062,16 @@ class _Handler(BaseHTTPRequestHandler):
         # The privileged UI is shown only where the G03 management API is served.
         available = getattr(self.app, "admin", None) is not None
         if path in CONSOLE_INDEX_PATHS:
-            self._send(HTTPStatus.OK, console_page(privileged_api=available), CONSOLE_HEADERS)
+            offered = self.app.connect.languages
+            locale = console_locale(
+                offered,
+                cookie=self._read_cookie(LOCALE_COOKIE),
+                accept_language=self.headers.get("Accept-Language"),
+            )
+            page = console_page(privileged_api=available, locale=locale, locales=offered)
+            # The page differs by the language cookie and header: never one cached for another.
+            headers = {**CONSOLE_HEADERS, "Vary": "Cookie, Accept-Language"}
+            self._send(HTTPStatus.OK, page, headers)
             return
         if path in ("/console/legacy", "/console/legacy/"):
             # The previous Console's address while stage 2 ported its pages: now the Console.
@@ -1501,7 +1527,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _bearer_grant(self) -> AccessGrant | None:
         token = self._bearer_token()
-        if token is None or is_service_token(token):
+        if token is None or is_service_token(token) or is_api_token(token):
             return None
         return self.app.sessions.authenticate(hash_token(token), kind="cli")
 
@@ -1705,8 +1731,22 @@ class _Handler(BaseHTTPRequestHandler):
     def _api(self, method: str, path: str):
         """Authenticates, parses and routes a Projects API request."""
         token = self._bearer_token()
+        if token is not None and is_api_token(token):
+            token_api(self, method, path, token)
+            return
         if token is not None and is_service_token(token):
             self._service_api(method, path, token)
+            return
+        if path == API_V1_PATH or path.startswith(API_V1_PATH + "/"):
+            # Only personal API tokens call it; a session is refused as such.
+            if self._principal() is None:
+                self._json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "unauthenticated"},
+                    headers={"WWW-Authenticate": 'Bearer realm="nest"'},
+                )
+            else:
+                self._json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "reason": "token_only"})
             return
         if path == WORKLOAD_API_PATH or path.startswith(WORKLOAD_API_PATH + "/"):
             # Only service sessions call it; a User's session is refused as such.
@@ -1865,6 +1905,15 @@ class _Handler(BaseHTTPRequestHandler):
         if path == ADMIN_API_PATH or path.startswith(ADMIN_API_PATH + "/"):
             admin_api(self, method, path, who, body)
             return
+        if path.rstrip("/") == ACCOUNT_LOCALE_PATH:
+            self._account_locale(method, who, body)
+            return
+        if path == ACCOUNT_API_PATH or path.startswith(ACCOUNT_API_PATH + "/"):
+            account_api(self, method, path, who, body)
+            return
+        if path == USAGE_API_PATH or path.startswith(USAGE_API_PATH + "/"):
+            own_usage_api(self, method, path, who)
+            return
         service = self.app.projects
         rest = path[len(PROJECTS_API_PATH) :].strip("/")
         parts = rest.split("/") if rest else []
@@ -1876,6 +1925,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if len(parts) >= 2 and parts[1] == "limits":
             self._project_limits_api(method, parts, who, body)
+            return
+        if len(parts) >= 2 and parts[1] == "usage":
+            project_usage_api(self, method, parts, who)
             return
         if len(parts) >= 2 and parts[1] == "ci-access":
             project_ci_access_api(self, method, parts, who, body)
@@ -2197,6 +2249,30 @@ class _Handler(BaseHTTPRequestHandler):
                 service.remove_member(who, oid, uid)
                 self._json(HTTPStatus.OK, {"removed": True})
 
+    def _account_locale(self, method: str, who: Principal, body: dict):
+        """`/api/account/locale`: the caller's own Console language, `{"locale": ...}`. Only
+        a language this Console offers, or `null` to follow the browser again. Only the
+        Console's own (browser) sessions use it."""
+        if not self._route(method, ("GET", "POST")):
+            return
+        if who.session_kind != "browser":
+            self._json(HTTPStatus.FORBIDDEN, {"error": "forbidden", "reason": "browser_only"})
+            return
+        identities = self.app.sign_in.identities
+        if method == "GET":
+            self._json(HTTPStatus.OK, {"locale": identities.get_locale(who.user_id)})
+            return
+        locale = body.get("locale")
+        if set(body) != {"locale"} or not (
+            locale is None or (isinstance(locale, str) and locale in self.app.connect.languages)
+        ):
+            self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request"})
+            return
+        if not identities.set_locale(who.user_id, locale):
+            self._json(HTTPStatus.NOT_FOUND, {"error": "user_not_found"})
+            return
+        self._json(HTTPStatus.OK, {"locale": locale})
+
     def _route(self, method: str, allowed: tuple[str, ...] | None) -> bool:
         """Whether a route exists and takes `method`, answering when not."""
         if allowed is None:
@@ -2434,6 +2510,9 @@ def _is_api(path: str) -> bool:
             PLATFORMS_API_PATH,
             ORGANIZATIONS_API_PATH,
             ADMIN_API_PATH,
+            USAGE_API_PATH,
+            ACCOUNT_API_PATH,
+            API_V1_PATH,
         )
     )
 
@@ -2528,6 +2607,7 @@ def _platform_json(summary: PlatformSummary) -> dict[str, object]:
         "transport_modes": list(summary.transport_modes),
         "login_node_count": summary.login_node_count,
         "compute_network": platform.compute_network,
+        "gpu": platform.gpu,
     }
 
 
@@ -2735,6 +2815,8 @@ class AuthHTTPServer(ThreadingHTTPServer):
             pilot profile. Defaults to one on the sign-in's database.
         limits ([`authz.LimitService`], *optional*): Project usage limits and
             Platform ceilings (F02c). Defaults to one on the Projects service.
+        usage ([`authz.UsageService`], *optional*): GPU-hour showback (#456).
+            Defaults to one on the Projects service.
         admission_limits ([`config.AdmissionLimits`], *optional*): The deployment's
             limits the default `limits` service shows as context.
         ci_access ([`authz.CIAccessService`], *optional*): The Console's CI access
@@ -2769,6 +2851,7 @@ class AuthHTTPServer(ThreadingHTTPServer):
         workload: WorkloadExchange | None = None,
         pilot: HostedPilotStore | None = None,
         limits: LimitService | None = None,
+        usage: UsageService | None = None,
         admission_limits: AdmissionLimits | None = None,
         ci_access: CIAccessService | None = None,
         admission: RegistryAdmission | None = None,
@@ -2815,6 +2898,10 @@ class AuthHTTPServer(ThreadingHTTPServer):
         self.limits = limits or LimitService(
             sign_in.database, self.projects, deployment=admission_limits
         )
+        self.usage = usage or UsageService(sign_in.database, self.projects)
+        self.api_tokens = ApiTokenService(sign_in.database, self.projects.authorizer.audit)
+        self.api_token_limiter = RateLimiter()
+        self.api_token_failures = RateLimiter(limit=FAILURE_LIMIT)
         self.ci_access = ci_access or CIAccessService(
             sign_in.database,
             self.projects,

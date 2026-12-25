@@ -2,7 +2,9 @@
 	import { Input, Label } from '@cerulean-works/ui';
 	import { get } from '#lib/api.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
+	import Rich from '#lib/components/Rich.svelte';
 	import { describe, REASONS } from '#lib/messages.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { DeletionBlocker, DeletionImpact, DirectoryUser } from '#lib/types.ts';
 	import { adminChange, nameOf, revoked } from './admin.ts';
 
@@ -42,38 +44,41 @@
 	});
 
 	const BLOCKERS: Record<DeletionBlocker, string> = {
-		self_deletion: REASONS.self_deletion,
-		already_deleted: 'They are already deleted.',
-		project_owner: REASONS.project_owner,
-		last_project_admin: REASONS.last_project_admin,
-		last_org_admin: REASONS.last_org_admin,
-		last_platform_admin:
-			'Nest needs at least one active platform administrator, and they are the last one.'
+		self_deletion: REASONS.self_deletion(),
+		already_deleted: m.adminu_blocker_already_deleted(),
+		project_owner: REASONS.project_owner(),
+		last_project_admin: REASONS.last_project_admin(),
+		last_org_admin: REASONS.last_org_admin(),
+		last_platform_admin: m.adminu_blocker_last_platform_admin()
 	};
 
 	const blocked = $derived(!!impact && impact.blockers.length > 0);
 	const confirmed = $derived(typed.trim().toLowerCase() === confirmText.toLowerCase());
-	const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+	/** "1 session", "2 sessions": the message for one, or for any other count. */
+	const plural = (n: number, one: (i: { count: number }) => string, other: typeof one) =>
+		(n === 1 ? one : other)({ count: n });
+	const names = (items: { name: string }[]) =>
+		items.map((x) => x.name).join(m.adminu_list_separator());
 </script>
 
 <!-- Deletion is final and names its target: no suggested reason, and the admin types who. -->
 <ActionDialog
 	bind:open
-	title={`Delete ${name}?`}
-	description={`${name} will be signed out everywhere and can never sign in to this Nest again with the same account. Their history is kept.`}
-	submit="Delete user"
+	title={m.adminu_delete_title({ name })}
+	description={m.adminu_delete_description({ name })}
+	submit={m.adminu_delete_user()}
 	danger
 	reason=""
 	ready={!!impact && !blocked && confirmed}
 	run={(reason) =>
 		adminChange<{ changed: boolean }>(`/api/admin/users/${user.id}/delete`, { reason }, (r) =>
-			r.changed ? `${name} was deleted.` : `${name} was already deleted.`
+			r.changed ? m.adminu_deleted_done({ name }) : m.adminu_deleted_already({ name })
 		)}
 >
 	{#if loadError}
 		<p class="text-body text-destructive" role="alert">{loadError}</p>
 	{:else if !impact}
-		<p class="text-body text-muted-foreground" aria-live="polite">Checking what this affects…</p>
+		<p class="text-body text-muted-foreground" aria-live="polite">{m.adminu_delete_checking()}</p>
 	{:else}
 		{#if blocked}
 			<div
@@ -81,7 +86,7 @@
 				role="alert"
 				data-testid="delete-blockers"
 			>
-				<p class="font-medium">Can’t delete yet</p>
+				<p class="font-medium">{m.adminu_delete_blocked()}</p>
 				<ul class="list-disc space-y-0.5 pl-5">
 					{#each impact.blockers as b (b)}
 						<li>{BLOCKERS[b] ?? b}</li>
@@ -89,21 +94,23 @@
 				</ul>
 				{#if impact.owned_projects.length}
 					<p class="text-muted-foreground">
-						Owned: {impact.owned_projects.map((p) => p.name).join(', ')}
+						{m.adminu_delete_owned({ projects: names(impact.owned_projects) })}
 					</p>
 				{/if}
 				{#if impact.sole_admin_projects.length}
 					<p class="text-muted-foreground">
-						Only Admin of: {impact.sole_admin_projects.map((p) => p.name).join(', ')}
+						{m.adminu_delete_sole_admin({ projects: names(impact.sole_admin_projects) })}
 					</p>
 				{/if}
 				{#if impact.sole_org_admin_organizations.length}
 					<p class="text-muted-foreground">
-						Only org admin of: {impact.sole_org_admin_organizations.map((o) => o.name).join(', ')}
+						{m.adminu_delete_sole_org_admin({
+							organizations: names(impact.sole_org_admin_organizations)
+						})}
 					</p>
 				{/if}
 				{#if impact.owned_projects.length || impact.sole_admin_projects.length || impact.sole_org_admin_organizations.length}
-					<p class="text-muted-foreground">Transfer these roles first, then delete.</p>
+					<p class="text-muted-foreground">{m.adminu_delete_transfer_first()}</p>
 				{/if}
 			</div>
 		{/if}
@@ -111,51 +118,74 @@
 			class="grid gap-2 rounded-md border border-divider p-3 text-body"
 			data-testid="delete-impact"
 		>
-			<p class="font-medium">What this changes now</p>
+			<p class="font-medium">{m.adminu_delete_changes_now()}</p>
 			<ul class="list-disc space-y-0.5 pl-5">
 				<li>
-					Every browser and CLI session is ended ({plural(impact.active_sessions, 'session')}
-					to revoke).
+					{m.adminu_delete_sessions({
+						sessions: plural(
+							impact.active_sessions,
+							m.adminu_n_sessions_one,
+							m.adminu_n_sessions_other
+						)
+					})}
 				</li>
-				<li>They can’t sign in, refresh a session, or start new work.</li>
+				<li>{m.adminu_delete_no_sign_in()}</li>
 				<li>
-					Their Projects, Organizations and any platform role stop granting anything ({plural(
-						impact.project_memberships,
-						'Project'
-					)}, {plural(impact.organization_memberships, 'Organization')}).
+					{m.adminu_delete_memberships({
+						projects: plural(
+							impact.project_memberships,
+							m.adminu_n_projects_one,
+							m.adminu_n_projects_other
+						),
+						organizations: plural(
+							impact.organization_memberships,
+							m.adminu_n_organizations_one,
+							m.adminu_n_organizations_other
+						)
+					})}
 				</li>
 				<li>
-					Invitations they sent that are still pending, and their live invite links, are revoked ({plural(
-						impact.pending_invitations,
-						'invitation'
-					)}).
+					{m.adminu_delete_invitations({
+						invitations: plural(
+							impact.pending_invitations,
+							m.adminu_n_invitations_one,
+							m.adminu_n_invitations_other
+						)
+					})}
 				</li>
-				<li>They no longer appear in the user directory or people pickers.</li>
+				<li>{m.adminu_delete_hidden()}</li>
 			</ul>
-			<p class="font-medium">What is kept</p>
+			<p class="font-medium">{m.adminu_delete_kept()}</p>
 			<ul class="list-disc space-y-0.5 pl-5 text-muted-foreground">
 				<li>
 					{#if impact.active_executions}
-						Work already running: {plural(impact.active_executions, 'execution')} in flight
-						{impact.active_executions === 1 ? 'keeps' : 'keep'} running; none is cancelled.
+						{plural(
+							impact.active_executions,
+							m.adminu_delete_running_one,
+							m.adminu_delete_running_other
+						)}
 					{:else}
-						Work already running: none is in flight now, and none would be cancelled.
+						{m.adminu_delete_running_none()}
 					{/if}
 				</li>
 				<li>
-					Their Projects, memberships, past invitations, HPC bindings ({impact.hpc_bindings}),
-					accounting and the audit log, for history.
+					{m.adminu_delete_kept_records({ bindings: impact.hpc_bindings })}
 				</li>
-				<li>No Project is deleted or given a new Owner.</li>
+				<li>{m.adminu_delete_kept_projects()}</li>
 			</ul>
 			<p class="text-muted-foreground">
-				Deletion is final: it can’t be undone, by you or anyone else.
+				{m.adminu_delete_final()}
 			</p>
 		</div>
 		{#if !blocked}
 			<div class="grid gap-1.5">
 				<Label for="delete-confirm"
-					>Type <span class="font-mono">{confirmText}</span> to confirm</Label
+					><Rich
+						message={m.adminu_delete_type_to_confirm}
+						code={{ text: confirmText }}
+						as="span"
+						codeClass="font-mono"
+					/></Label
 				>
 				<Input id="delete-confirm" bind:value={typed} autocomplete="off" spellcheck={false} />
 			</div>

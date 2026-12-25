@@ -11,6 +11,8 @@ export interface Session {
 	email: string | null;
 	/** Whether the server counts the caller as an active platform administrator now. */
 	platform_admin?: boolean;
+	/** The Console language they chose (#466), applied when this Nest offers it. */
+	locale?: string | null;
 }
 
 /** One of the caller's Projects, from `GET /api/projects`. */
@@ -169,7 +171,8 @@ export async function read<T>(fetch: typeof globalThis.fetch, path: string): Pro
 	}
 	if (response.status === 401) return null;
 	body ??= await response.json().catch(() => ({}));
-	if (!response.ok) throw new ApiError(response.status, body?.error ?? null, body?.reason ?? null);
+	if (!response.ok)
+		throw new ApiError(response.status, body?.error ?? null, body?.reason ?? null, body ?? {});
 	return body as T;
 }
 

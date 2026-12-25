@@ -150,14 +150,17 @@ import datetime
 import importlib
 import ipaddress
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 DEFAULT_ORIGIN_SUBNET = "172.31.250.0/28"
 DEFAULT_GATEWAY_ADDRESS = "172.31.250.2"
@@ -179,7 +182,30 @@ DEFAULT_MIN_AGE = 300.0
 DEFAULT_SETTLE = 10.0
 
 DEFAULT_EDGE_ALIAS = "nest-grpc-gateway"
-DEFAULT_CONTROLLER_IMAGE = "nest-controller:local"
+# compose.dokploy.yaml's default for an unset or empty NEST_*_IMAGE: a registry under
+# `.invalid`, which never resolves, so such a deploy fails at its pull (#467).
+UNSET_IMAGE_REGISTRY = "nest-image-not-set.invalid"
+DEFAULT_CONTROLLER_IMAGE = f"{UNSET_IMAGE_REGISTRY}/nest-controller@sha256:{'0' * 64}"
+REVISION_LABEL = "org.opencontainers.image.revision"
+# The channels CI built an image for (#467 review): `main` or `release` for the
+# Controller, which bakes its channel in; `main release` for the other images.
+CHANNEL_LABEL = "works.cerulean.nest.channel"
+CHANNELS = ("main", "release")
+# The images compose.dokploy.yaml runs that CI builds and publishes (#467), with the
+# profile that runs each (None: always). A deployment pins each by digest.
+DEPLOY_IMAGES = (
+    ("NEST_CONTROLLER_IMAGE", None),
+    ("NEST_POSTGRES_TLS_IMAGE", "local-db"),
+    ("NEST_GRPC_GATEWAY_IMAGE", "public-grpc"),
+    ("NEST_GRPC_CERTIFICATES_IMAGE", "public-grpc-acme"),
+)
+# Upstream images compose.dokploy.yaml runs unchanged, with defaults pinned by digest
+# in the file: unset is fine, but a value set for them must be a digest reference.
+UPSTREAM_IMAGES = (
+    ("NEST_TAILSCALE_IMAGE", None),
+    ("NEST_POSTGRES_IMAGE", "local-db"),
+)
+DIGEST_REFERENCE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 DEFAULT_PUBLIC_HOST = "grpc.nest.cerulean.works"
 DEFAULT_TAILSCALE_HOSTNAME = "nest-controller"
 DEFAULT_TRAEFIK_DYNAMIC_DIR = "/etc/dokploy/traefik/dynamic"
@@ -244,6 +270,13 @@ SETTINGS = (
     "NEST_GRPC_PUBLIC_HOST",
     "NEST_TAILSCALE_HOSTNAME",
     "NEST_CONTROLLER_IMAGE",
+    # The other prebuilt images (#467), checked for a digest reference.
+    "NEST_POSTGRES_TLS_IMAGE",
+    "NEST_GRPC_GATEWAY_IMAGE",
+    "NEST_GRPC_CERTIFICATES_IMAGE",
+    "NEST_TAILSCALE_IMAGE",
+    "NEST_POSTGRES_IMAGE",
+    # The channel this deployment runs (#467 review): main or release.
     "NEST_PUBLIC_PILOT",
     # HPC targets, compared with other deployments on this host and never printed.
     *HPC_SETTINGS,
@@ -1907,25 +1940,521 @@ def normalize_image(reference: str) -> str:
     return f"{registry}/{path}" + (f":{tag}" if tag else "") + (f"@{digest}" if at else "")
 
 
+def image_pinning_check(values: dict[str, str], allow_unpinned: bool = False) -> Check:
+    """Every prebuilt image the deployment runs is pinned by digest (#467). A tag,
+    even a commit tag, can be moved in the registry, and a tag the host already has
+    (such as a former local build) is run without a pull, so either would change what
+    runs without any change to the deployment; a digest cannot. An unset variable
+    fails at the pull (the deploy file's default names an `.invalid` registry), and
+    is reported here first. FAIL, unless `--allow-unpinned-images` (a development
+    host that builds tags with compose.build.yaml) makes it a WARN.
+
+    Every image the deploy file references is checked, whatever profiles are
+    enabled (#469 review): Compose's own profile selection (`*`, unknown or future
+    selectors) is not reimplemented here, so a profile cannot hide an image."""
+    loose = []
+    for name, _profile in DEPLOY_IMAGES:
+        value = values.get(name, "").strip()
+        if not value or value.split("/", 1)[0] == UNSET_IMAGE_REGISTRY:
+            loose.append(f"{name} (unset: the deploy fails at its pull)")
+        elif not DIGEST_REFERENCE.fullmatch(value):
+            loose.append(f"{name}={value}")
+    for name, _profile in UPSTREAM_IMAGES:
+        value = values.get(name, "").strip()
+        if value and not DIGEST_REFERENCE.fullmatch(value):
+            loose.append(f"{name}={value}")
+    if loose:
+        return Check(
+            "image_pinning",
+            "WARN" if allow_unpinned else "FAIL",
+            "not pinned by digest: "
+            + ", ".join(loose)
+            + ". Deploy the image@sha256 references CI recorded for this channel "
+            "(docs/source/deploy-images.md); never build on the deployment host",
+        )
+    return Check("image_pinning", "PASS", "every prebuilt image is pinned by digest")
+
+
+def git_output(checkout: str, *args: str) -> str | None:
+    try:
+        done = subprocess.run(
+            ["git", "-C", checkout, *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def image_labels(docker: Docker, reference: str) -> dict[str, str] | None:
+    """The labels of an image: from the host's copy, else read from the registry
+    with `docker buildx imagetools` (linux/amd64). None when neither can read it."""
+    result = docker.run(
+        ["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", reference]
+    )
+    if result.returncode == 0:
+        try:
+            return json.loads(result.stdout or "null") or {}
+        except ValueError:
+            return None
+    result = docker.run(
+        ["docker", "buildx", "imagetools", "inspect", reference, "--format", "{{json .Image}}"]
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        image = json.loads(result.stdout or "null") or {}
+    except ValueError:
+        return None
+    if "config" not in image:
+        image = image.get("linux/amd64") or {}
+    return (image.get("config") or {}).get("Labels") or {}
+
+
+def deploy_images(values: dict[str, str]) -> list[tuple[str, str]]:
+    """(variable, value) of every prebuilt Nest image the deploy file references,
+    whatever profiles are enabled (#469 review): a service a profile leaves off
+    must still name the reviewed image, so that no profile selector (`*`, an
+    unknown or future one) can deploy an unchecked image."""
+    return [(name, values.get(name, "").strip()) for name, _profile in DEPLOY_IMAGES]
+
+
+# No whitespace on either side of `=` (Compose trims it before it looks for a
+# quote, so `KEY= 'a` opens a multi-line value), and a quote opened must close on
+# the same line: inside quotes, no backslash before a quote or a backslash, since
+# Compose reads `\'` and `\"` as escapes that leave the quote open.
+ENV_FILE_LINE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*="
+    r"(?:'(?:[^'\\]|\\[^'\\])*'|\"(?:[^\"\\]|\\[^\"\\])*\"|[^'\"\s].*|)"
+)
+
+
+def env_file_syntax_check(env_file: str | None) -> Check | None:
+    """Every assignment in `--env-file` is the one form this tool reads the way
+    Compose does (#469 review, Commander ruling): `KEY=VALUE`, the value unquoted
+    or in one pair of quotes on that line. Compose also accepts `KEY: VALUE`,
+    `export`, and multi-line quoted values; rather than reimplementing its parser,
+    any line in another form fails, by its number, so what the image checks read
+    is what Compose deploys."""
+    if not env_file:
+        return None
+    try:
+        with open(env_file, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except (OSError, UnicodeDecodeError) as error:
+        return Check("env_file_syntax", "FAIL", f"cannot read {env_file}: {error}")
+    bad = [
+        str(number)
+        for number, raw in enumerate(lines, 1)
+        if (line := raw.strip()) and not line.startswith("#") and not ENV_FILE_LINE.fullmatch(line)
+    ]
+    if bad:
+        return Check(
+            "env_file_syntax",
+            "FAIL",
+            f"{env_file} line {', '.join(bad)} is not KEY=VALUE (no `KEY: VALUE`, `export`, "
+            "space around `=` or multi-line value): write each setting as KEY=VALUE on one line",
+        )
+    return Check("env_file_syntax", "PASS", f"every line of {env_file} is KEY=VALUE")
+
+
+def deployed_image_settings(
+    values: dict[str, str], env_file: str | None, environ: Mapping[str, str], allow: bool = False
+) -> tuple[dict[str, str], Check]:
+    """The image settings as Dokploy deploys them: from `--env-file` alone (#469
+    review). `settings` lets the shell override the file, as `docker compose` does,
+    but Dokploy deploys the file, so the image checks must see the file's digests.
+    Returns `values` with every `NEST_*_IMAGE` taken from the file, and an
+    `image_source` check that fails when the shell sets one (empty included) that
+    the file lacks or sets differently. Without `--env-file` there is no deployed
+    file: the merged values are returned, and `image_revision` fails closed."""
+    names = [name for name, _ in (*DEPLOY_IMAGES, *UPSTREAM_IMAGES)]
+    if not env_file:
+        return values, Check(
+            "image_source", "SKIP", "no --env-file; the image settings are the shell's"
+        )
+    try:
+        from_file = read_env_file(env_file, all_nest=True)
+    except (OSError, UnicodeDecodeError) as error:
+        return values, Check("image_source", "FAIL", f"cannot read {env_file}: {error}")
+    deployed = {k: v for k, v in values.items() if k not in names}
+    differing = []
+    interpolated = []
+    for name in names:
+        value, _ = from_file.get(name, ("", False))
+        if "$" in value:
+            # Literal digests only: an interpolated image is not evidence, even
+            # for an optional upstream override, nor when the shell matches it.
+            interpolated.append(name)
+        elif name in from_file and value.strip():
+            deployed[name] = value.strip()
+        if name in environ and (name not in from_file or environ[name].strip() != value.strip()):
+            differing.append(name)
+    if interpolated:
+        return deployed, Check(
+            "image_source",
+            "FAIL",
+            f"{', '.join(interpolated)} in {env_file} contains `$`: an image setting must be a "
+            "literal image@sha256:<digest>, never interpolated",
+        )
+    if differing:
+        return deployed, Check(
+            "image_source",
+            "WARN" if allow else "FAIL",
+            f"the shell sets {', '.join(differing)} differently from {env_file}, or where it "
+            "has no line; Dokploy deploys the file, so the image checks read it: unset them",
+        )
+    return deployed, Check("image_source", "PASS", f"image settings read from {env_file}")
+
+
+SERVICE_LINE = re.compile(r"  ([A-Za-z0-9._-]+):\s*")
+SERVICE_IMAGE_LINE = re.compile(r"    image:\s*(?:\$\{(NEST_\w+_IMAGE):-([^}\s]+)\}|([^$\s]+))\s*")
+
+
+def compose_services(text: str) -> dict[str, tuple[str, str]]:
+    """Each service of compose.dokploy.yaml, every profile included, and its image:
+    the `NEST_*_IMAGE` variable and its pinned default, or `""` and the literal
+    image. Read by line, as the file is laid out (a test checks it against a YAML
+    parse), since the doctor runs on the host without third-party modules."""
+    block = re.search(r"(?ms)^services:[ \t]*\n(.*?)(?=^\S|\Z)", text)
+    services: dict[str, tuple[str, str]] = {}
+    current = None
+    for line in block.group(1).splitlines() if block else ():
+        if match := SERVICE_LINE.fullmatch(line):
+            current = match.group(1)
+            services[current] = ("", "")
+        elif current and (match := SERVICE_IMAGE_LINE.fullmatch(line)):
+            variable, default, literal = match.groups()
+            services[current] = (variable or "", default or literal)
+    return services
+
+
+def compose_config_check(
+    images: dict[str, str],
+    channel: str,
+    env_file: str | None,
+    project: str,
+    docker: Docker,
+    deploy: bool,
+    environ: Mapping[str, str] | None = None,
+) -> Check:
+    """Compose itself agrees with what the doctor read (#469, Commander ruling
+    issuecomment-7925778401). `docker compose --env-file <file> config` renders the
+    deploy file next to `--env-file`, every profile enabled, plus an override that
+    renders each image setting and `NEST_DEPLOY_CHANNEL` as Compose interpolates
+    them. Compose runs without the shell's `NEST_*` and `COMPOSE_*` variables, which
+    would win over the file, since Dokploy deploys the file alone. Any setting that
+    differs from the doctor's reading, any service missing, added or with another
+    image than the doctor expects, or output of another shape fails: a syntax
+    Compose reads differently from the doctor cannot pass. Compose missing, or
+    `config` failing, fails too, unless `--allow-unpinned-images`."""
+    bad = "FAIL" if deploy else "WARN"
+    if not env_file:
+        return Check("compose_config", "SKIP", "no --env-file to render")
+    compose = Path(env_file).resolve().parent / "compose.dokploy.yaml"
+    try:
+        expected = compose_services(compose.read_text(encoding="utf-8"))
+    except OSError as error:
+        return Check("compose_config", bad, f"cannot read {compose}: {error}")
+    names = [name for name, _ in (*DEPLOY_IMAGES, *UPSTREAM_IMAGES)]
+    shell = sorted(
+        {key for key in (*os.environ, *(environ or {})) if key.startswith(("NEST_", "COMPOSE_"))}
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        override = Path(tmp) / "nest-settings.yaml"
+        override.write_text(
+            "x-nest-settings:\n"
+            + "".join(f"  {name}: ${{{name}-}}\n" for name in (*names, "NEST_DEPLOY_CHANNEL")),
+            encoding="utf-8",
+        )
+        argv = [
+            "env", *(arg for key in shell for arg in ("-u", key)),
+            "docker", "compose", "-p", project, "-f", str(compose), "-f", str(override),
+            "--env-file", env_file, "--profile", "*", "config", "--format", "json",
+        ]  # fmt: skip
+        try:
+            result = docker.run(argv)
+        except DockerError as error:
+            return Check("compose_config", bad, f"cannot run docker compose: {error}")
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout).strip().splitlines()
+        return Check(
+            "compose_config",
+            bad,
+            f"docker compose config failed: {message[-1] if message else 'no output'}",
+        )
+    try:
+        rendered = json.loads(result.stdout)
+    except ValueError:
+        rendered = None
+    settings = rendered.get("x-nest-settings") if isinstance(rendered, dict) else None
+    services = rendered.get("services") if isinstance(rendered, dict) else None
+    if (
+        not isinstance(settings, dict)
+        or not isinstance(services, dict)
+        or not all(isinstance(spec, dict) for spec in services.values())
+    ):
+        return Check("compose_config", bad, "docker compose config gave no readable rendering")
+    # The override renders every key, an unset one as "": a key missing or not a
+    # string is not evidence (review of #469, lkw50197 6448635632).
+    malformed = [
+        name for name in (*names, "NEST_DEPLOY_CHANNEL") if not isinstance(settings.get(name), str)
+    ]
+    if malformed:
+        return Check(
+            "compose_config",
+            bad,
+            f"docker compose config rendered no string for {', '.join(malformed)}",
+        )
+    problems = [
+        f"{name} is {settings.get(name) or '(unset)'} for Compose, "
+        f"{images.get(name) or '(unset)'} for the doctor"
+        for name in names
+        if (settings.get(name) or "") != (images.get(name) or "")
+    ]
+    if channel and settings.get("NEST_DEPLOY_CHANNEL") != channel:
+        problems.append(
+            f"NEST_DEPLOY_CHANNEL is {settings.get('NEST_DEPLOY_CHANNEL') or '(unset)'} for "
+            f"Compose, {channel} for the doctor"
+        )
+    if not expected:
+        problems.append(f"{compose} lists no services")
+    for service in sorted(set(expected) | set(services)):
+        if service not in services:
+            problems.append(f"Compose renders no service {service}")
+            continue
+        if service not in expected:
+            problems.append(f"Compose renders service {service}, which {compose} does not list")
+            continue
+        variable, default = expected[service]
+        want = (images.get(variable) or default) if variable else default
+        got = services[service].get("image")
+        if got != want:
+            problems.append(f"service {service} renders image {got}, not {want or '(none)'}")
+    if problems:
+        return Check(
+            "compose_config",
+            "FAIL",
+            "Compose reads the deployment differently from the doctor: " + "; ".join(problems),
+        )
+    return Check(
+        "compose_config", "PASS", "docker compose config renders the image settings checked"
+    )
+
+
+def deployment_channel(env_file: str | None, environ: Mapping[str, str]) -> tuple[str, str]:
+    """The channel the deployment declares, read from `--env-file` alone (#469
+    review): Dokploy deploys from that file, and no container reads the value, so
+    a shell variable must not stand in for it. Returns the channel and an empty
+    string, or an empty channel and why it is not evidence: no file, an unreadable
+    file, no line, a value Compose would interpolate, an unknown value, or a shell
+    `NEST_DEPLOY_CHANNEL` that disagrees with the file."""
+    if not env_file:
+        return "", "no --env-file, so the deployment's NEST_DEPLOY_CHANNEL is not read"
+    try:
+        from_file = read_env_file(env_file, all_nest=True)
+    except (OSError, UnicodeDecodeError) as error:
+        return "", f"cannot read NEST_DEPLOY_CHANNEL from {env_file}: {error}"
+    if "NEST_DEPLOY_CHANNEL" not in from_file:
+        return "", (
+            f"{env_file} does not declare NEST_DEPLOY_CHANNEL, so the images' channels are "
+            "not verified"
+        )
+    declared, interpolated = from_file["NEST_DEPLOY_CHANNEL"]
+    declared = declared.strip()
+    if interpolated:
+        return "", (
+            f"NEST_DEPLOY_CHANNEL in {env_file} contains `$`; write main or release literally"
+        )
+    if declared not in CHANNELS:
+        return "", (
+            f"NEST_DEPLOY_CHANNEL in {env_file} is not main or release: the deployment does "
+            "not declare its channel, so the images' channels are not verified"
+        )
+    shell = environ.get("NEST_DEPLOY_CHANNEL")
+    if shell is not None and shell.strip() != declared:
+        return "", (
+            f"the shell's NEST_DEPLOY_CHANNEL={shell.strip() or '(empty)'} disagrees with "
+            f"NEST_DEPLOY_CHANNEL={declared} in {env_file}; the file is what Dokploy deploys: "
+            "unset the shell variable"
+        )
+    return declared, ""
+
+
+def image_revision_check(
+    values: dict[str, str],
+    docker: Docker,
+    env_file: str | None,
+    allow_unverified: bool = False,
+    channel: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Check:
+    """Every prebuilt image is the checkout's revision (#467 review). Dokploy runs
+    the checkout's compose.dokploy.yaml with the image digests saved in its
+    Environment; a deploy of a new commit before its digests are saved (or the
+    reverse) pairs a service definition with another commit's image. Compares the
+    revision label of every image the deploy file references with the checkout next to `--env-file`: the same
+    commit, or the same tree (Release deploys a `release` merge of the candidate).
+    Each image's channel label must also name the channel the deployment declares
+    (`NEST_DEPLOY_CHANNEL`, read from `--env-file` alone, see `deployment_channel`;
+    `--channel`, when given, must agree with it): a
+    main-channel Controller on Release, or the reverse, is refused. Fails closed:
+    evidence that cannot be read (no checkout, no labels, no channel label, no
+    declared channel, a commit the checkout lacks) is a FAIL, unless
+    `--allow-unpinned-images` (development only) makes it a WARN."""
+    bad = "WARN" if allow_unverified else "FAIL"
+    declared, problem = deployment_channel(env_file, environ or {})
+    if problem:
+        return Check("image_revision", bad, problem)
+    if channel is not None and channel != declared:
+        return Check(
+            "image_revision",
+            bad,
+            f"--channel {channel} disagrees with the deployment's NEST_DEPLOY_CHANNEL={declared}",
+        )
+    channel = declared
+    if not env_file:
+        return Check(
+            "image_revision", bad, "no --env-file, so no checkout to compare the images with"
+        )
+    checkout = os.path.dirname(os.path.abspath(env_file))
+    head = git_output(checkout, "rev-parse", "HEAD")
+    if head is None:
+        return Check(
+            "image_revision",
+            bad,
+            "the directory of --env-file is not a Git checkout; the images are not verified",
+        )
+    tree = git_output(checkout, "rev-parse", "HEAD^{tree}")
+    problems = []
+    for name, image in deploy_images(values):
+        if not DIGEST_REFERENCE.fullmatch(image) or image.startswith(UNSET_IMAGE_REGISTRY + "/"):
+            problems.append(f"{name} is not pinned by digest")
+            continue
+        found = image_labels(docker, image)
+        if found is None:
+            problems.append(
+                f"{name}: could not read its labels (not on this host, and the registry was "
+                "not readable)"
+            )
+            continue
+        built_for = str(found.get(CHANNEL_LABEL) or "").split()
+        if not built_for:
+            problems.append(f"{name} has no channel label ({CHANNEL_LABEL})")
+        elif channel not in built_for:
+            problems.append(
+                f"{name} was built for {' '.join(built_for)}, not for this {channel} deployment"
+            )
+        built = found.get(REVISION_LABEL, "")
+        if built == head:
+            continue
+        if not re.fullmatch(r"[0-9a-f]{40}", built):
+            problems.append(f"{name} has no revision label ({REVISION_LABEL})")
+            continue
+        built_tree = git_output(checkout, "rev-parse", f"{built}^{{tree}}")
+        if built_tree is None:
+            problems.append(
+                f"{name} was built from {built[:12]}, which this checkout ({head[:12]}) "
+                "does not have"
+            )
+        elif built_tree != tree:
+            problems.append(
+                f"{name} was built from {built[:12]}, but the checkout is {head[:12]} with "
+                "another tree"
+            )
+    if problems:
+        return Check(
+            "image_revision",
+            bad,
+            "; ".join(problems)
+            + ". Deploy the digests CI recorded for the checkout's commit, verified with "
+            "`scripts/deploy-images.py resolve --verify --expect` (docs/source/deploy-images.md)",
+        )
+    return Check(
+        "image_revision",
+        "PASS",
+        f"every prebuilt image is the checkout's revision ({head[:12]}, same commit or tree), "
+        f"built for {channel}",
+    )
+
+
+def image_bundle_check(
+    values: dict[str, str],
+    images_file: str | None,
+    allow_unverified: bool = False,
+) -> Check:
+    """The deployment's images are exactly the approved, recorded set (#467 review):
+    every `NEST_*_IMAGE` (whatever profiles are enabled) equals its line in `--images`, the
+    `nest-images-<channel>.env` that CI recorded for the commit (the release's for a
+    Release) and `scripts/deploy-images.py resolve --verify --expect` checked
+    against the registry. A correct Controller with another commit's or channel's
+    gateway is then refused. No record is a FAIL, unless `--allow-unpinned-images`."""
+    bad = "WARN" if allow_unverified else "FAIL"
+    if not images_file:
+        return Check(
+            "image_bundle",
+            bad,
+            "no --images record: pass the nest-images-<channel>.env CI recorded for this "
+            "commit (docs/source/deploy-images.md)",
+        )
+    try:
+        text = Path(images_file).read_text()
+    except OSError as error:
+        return Check("image_bundle", bad, f"cannot read --images {images_file}: {error.strerror}")
+    record = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, _, value = line.partition("=")
+            record[key.strip()] = value.strip()
+    problems = []
+    for name, image in deploy_images(values):
+        expected = record.get(name)
+        if expected is None:
+            problems.append(f"{name} is not in the record")
+        elif image != expected:
+            problems.append(f"{name} is not the recorded digest")
+    if problems:
+        return Check(
+            "image_bundle",
+            bad,
+            "; ".join(problems) + f" ({images_file}). Deploy the recorded lines unchanged",
+        )
+    return Check(
+        "image_bundle", "PASS", f"every prebuilt image is the recorded one ({images_file})"
+    )
+
+
 def controller_image_checks(values, project, docker, others, verdict, projects) -> list[Check]:
-    """The Controller and migrate image of this deployment is its revision. Both
-    services build `NEST_CONTROLLER_IMAGE` from the deployment's own checkout, but an
-    image tag is daemon-wide, not per Compose project: another deployment building
-    the same tag replaces it, and this deployment's next recreate or migration would
-    run the other revision (review of #119). compose.dokploy.yaml builds this image
-    (`build: .`, `pull_policy: build`), so the value must be a tag: Docker cannot tag
-    a build with a digest reference. Also reports when this deployment's Controller and its last migration ran
-    different builds."""
+    """The Controller and migrate image of this deployment is its revision. A digest
+    reference (#467, the deployed form) names immutable content, so another
+    deployment running the same digest runs the same revision and nothing can
+    replace it. A tag is daemon-wide, not per Compose project: another deployment
+    that builds (compose.build.yaml) or pulls the same tag replaces it, and this
+    deployment's next recreate or migration would run the other revision (review of
+    #119). Also reports when this deployment's Controller and its last migration ran
+    different images."""
     checks = []
-    image = values.get("NEST_CONTROLLER_IMAGE", DEFAULT_CONTROLLER_IMAGE)
-    if "@" in image:
+    image = values.get("NEST_CONTROLLER_IMAGE", "").strip() or DEFAULT_CONTROLLER_IMAGE
+    if image.split("/", 1)[0] == UNSET_IMAGE_REGISTRY:
         checks.append(
             Check(
                 "controller_image",
                 "FAIL",
-                f"NEST_CONTROLLER_IMAGE {image} is a digest reference, but compose.dokploy.yaml "
-                "builds this image and Docker cannot tag a build with a digest; use a tag of "
-                "this application's own, such as nest-controller:release",
+                "NEST_CONTROLLER_IMAGE is unset: the deploy fails at its pull. Set it to the "
+                "digest reference CI recorded (docs/source/deploy-images.md)",
+            )
+        )
+    elif DIGEST_REFERENCE.fullmatch(image):
+        checks.append(
+            Check(
+                "controller_image",
+                "PASS",
+                f"NEST_CONTROLLER_IMAGE is pinned by digest ({image.strip()}); another "
+                "deployment on the same digest runs the same revision",
             )
         )
     else:
@@ -2503,6 +3032,31 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
         )
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
     checks.append(database_tls_check(values, profiles))
+    syntax = env_file_syntax_check(args.env_file)
+    if syntax is not None:
+        checks.append(syntax)
+    images, source = deployed_image_settings(
+        values, args.env_file, environ, args.allow_unpinned_images
+    )
+    checks.append(source)
+    checks.append(image_pinning_check(images, args.allow_unpinned_images))
+    checks.append(
+        image_revision_check(
+            images, docker, args.env_file, args.allow_unpinned_images, args.channel, environ
+        )
+    )
+    checks.append(image_bundle_check(images, args.images, args.allow_unpinned_images))
+    checks.append(
+        compose_config_check(
+            images,
+            deployment_channel(args.env_file, environ)[0],
+            args.env_file,
+            args.project,
+            docker,
+            not args.allow_unpinned_images,
+            environ,
+        )
+    )
     stale = stale_internal_ca_check(values, profiles, args.project, docker)
     if stale is not None:
         checks.append(stale)
@@ -3716,6 +4270,24 @@ def parser() -> argparse.ArgumentParser:
         "--traefik-dynamic-dir",
         default=DEFAULT_TRAEFIK_DYNAMIC_DIR,
         help="Traefik's file-provider directory, read for route collisions",
+    )
+    check.add_argument(
+        "--allow-unpinned-images",
+        action="store_true",
+        help="report unpinned or unverified images (image_source, image_pinning, image_revision, "
+        "image_bundle, compose_config) as WARN, not FAIL (development builds only)",
+    )
+    check.add_argument(
+        "--channel",
+        choices=CHANNELS,
+        help="the channel you expect to deploy; it must agree with the deployment's "
+        "NEST_DEPLOY_CHANNEL, which every prebuilt image's channel label must name",
+    )
+    check.add_argument(
+        "--images",
+        metavar="FILE",
+        help="the nest-images-<channel>.env CI recorded for the deployed commit; every "
+        "enabled NEST_*_IMAGE must equal it",
     )
     check.add_argument(
         "--retire-route",

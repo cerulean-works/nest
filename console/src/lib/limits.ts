@@ -1,3 +1,5 @@
+import { formatLocale } from './i18n.ts';
+import { m } from './paraglide/messages.js';
 import type { LimitCeiling, LimitName, LimitUsage, ProjectLimit, ProjectLimits } from './types.ts';
 
 /**
@@ -5,16 +7,43 @@ import type { LimitCeiling, LimitName, LimitUsage, ProjectLimit, ProjectLimits }
  * The server decides and enforces every limit at admission; this only shows what it answered.
  */
 
+interface Limit {
+	name: LimitName;
+	label: string;
+	gloss: string;
+	perJob: boolean;
+}
+
+/** A limit whose label and gloss are read in the page's language each time they're shown. */
+const limit = (
+	name: LimitName,
+	perJob: boolean,
+	label: () => string,
+	gloss: () => string
+): Limit => ({
+	name,
+	perJob,
+	get label() {
+		return label();
+	},
+	get gloss() {
+		return gloss();
+	}
+});
+
 /** Each limit, said plainly, in the order the pages list them. */
-export const LIMITS: { name: LimitName; label: string; gloss: string; perJob: boolean }[] = [
-	{ name: 'gpu_per_request', label: 'GPUs per job', gloss: 'The most GPUs one job may ask for.', perJob: true },
-	{ name: 'cpu_per_request', label: 'CPUs per job', gloss: 'The most CPU cores one job may ask for.', perJob: true },
-	{ name: 'nodes_per_request', label: 'Nodes per job', gloss: 'The most nodes one job may span.', perJob: true },
-	{ name: 'walltime_seconds', label: 'Wall time per job', gloss: 'The longest a job may ask to run.', perJob: true },
-	{ name: 'gpu_per_project', label: 'GPUs in use', gloss: 'GPUs held at once by all of the Project’s jobs.', perJob: false },
-	{ name: 'cpu_per_project', label: 'CPUs in use', gloss: 'CPU cores held at once by all of the Project’s jobs.', perJob: false },
-	{ name: 'active_per_project', label: 'Jobs in flight', gloss: 'Jobs submitted or running at once.', perJob: false }
-]; // prettier-ignore
+export const LIMITS: Limit[] = [
+	limit('gpu_per_request', true, m.limits_gpu_per_request, m.limits_gpu_per_request_gloss),
+	limit('cpu_per_request', true, m.limits_cpu_per_request, m.limits_cpu_per_request_gloss),
+	limit('nodes_per_request', true, m.limits_nodes_per_request, m.limits_nodes_per_request_gloss),
+	limit('walltime_seconds', true, m.limits_walltime_seconds, m.limits_walltime_seconds_gloss),
+	limit('gpu_per_project', false, m.limits_gpu_per_project, m.limits_gpu_per_project_gloss),
+	limit('cpu_per_project', false, m.limits_cpu_per_project, m.limits_cpu_per_project_gloss),
+	limit('active_per_project', false, m.limits_active_per_project, m.limits_active_per_project_gloss)
+];
+
+/** A count in the page's language's digits and separators. */
+export const count = (value: number) => value.toLocaleString(formatLocale());
 
 export const labelOfLimit = (name: string) => LIMITS.find((l) => l.name === name)?.label ?? name;
 
@@ -34,20 +63,22 @@ export const isWalltime = (name: LimitName) => name === 'walltime_seconds';
 /** A limit's value in words: wall time as hours and minutes, everything else as a count. */
 export function formatLimit(name: LimitName, value: number | null | undefined): string {
 	if (value === null || value === undefined) return '—';
-	if (!isWalltime(name)) return value.toLocaleString();
+	if (!isWalltime(name)) return count(value);
 	const minutes = Math.ceil(value / 60);
 	const h = Math.floor(minutes / 60);
-	const m = minutes % 60;
-	if (!h) return `${m} min`;
-	return m ? `${h} h ${m} min` : `${h} h`;
+	const min = minutes % 60;
+	if (!h) return m.limits_minutes({ m: String(min) });
+	return min
+		? m.unit_hours_minutes({ h: String(h), m: String(min) })
+		: m.limits_hours({ h: String(h) });
 }
 
 /** Where a value comes from, in words. */
 export type Source = 'project' | 'platform_ceiling' | 'deployment';
-export const SOURCES: Record<Source, string> = {
-	project: 'This Project',
-	platform_ceiling: 'Platform ceiling',
-	deployment: 'This Nest'
+export const SOURCES: Record<Source, () => string> = {
+	project: m.limits_source_project,
+	platform_ceiling: m.limits_source_ceiling,
+	deployment: m.limits_source_deployment
 };
 
 export interface Effective {
@@ -114,18 +145,16 @@ export function parseLimit(
 	ceiling: number | null
 ): { value: number } | { error: string } {
 	const text = typed.trim();
-	if (!/^\d+$/.test(text)) return { error: 'Enter a whole number, 1 or more.' };
+	if (!/^\d+$/.test(text)) return { error: m.limits_error_whole() };
 	const n = Number(text);
 	const value = isWalltime(name) ? n * 60 : n;
-	if (value < 1) return { error: 'Enter a whole number, 1 or more.' };
+	if (value < 1) return { error: m.limits_error_whole() };
 	if (value > max)
 		return {
-			error: `Enter at most ${isWalltime(name) ? Math.floor(max / 60).toLocaleString() : max.toLocaleString()}.`
+			error: m.limits_error_max({ max: count(isWalltime(name) ? Math.floor(max / 60) : max) })
 		};
 	if (ceiling !== null && value > ceiling)
-		return {
-			error: `This Platform’s ceiling is ${formatLimit(name, ceiling)}. A platform administrator sets it.`
-		};
+		return { error: m.limits_error_ceiling({ ceiling: formatLimit(name, ceiling) }) };
 	return { value };
 }
 

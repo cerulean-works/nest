@@ -89,7 +89,9 @@ across restarts. Its display name and operator metadata follow
 `NEST_PLATFORM_<ID>_NAME` and `NEST_PLATFORM_<ID>_OPERATOR`; a profile without an
 operator label keeps the recorded one. Its `compute_network` follows
 `NEST_PLATFORM_<ID>_COMPUTE_NETWORK` (`full` when unset; see
-[Compute nodes without a network](#compute-nodes-without-a-network)). Its login nodes follow the profile's `LOGIN_NODES` in order,
+[Compute nodes without a network](#compute-nodes-without-a-network)), and its `gpu`
+follows `NEST_PLATFORM_<ID>_GPU` (`available` when unset; see
+[Platforms without GPUs](#platforms-without-gpus)). Its login nodes follow the profile's `LOGIN_NODES` in order,
 approved for the profile's SSH mode. A Mode B node's host-key pin reference is
 `env:NEST_SSH_KNOWN_HOSTS`, the operator-vetted `NEST_SSH_KNOWN_HOSTS` or
 `NEST_SSH_KNOWN_HOSTS_DATA`. When a profile is removed from the environment, its
@@ -127,6 +129,20 @@ Console's *Connect* and run pages show the notice. See
 [Compute nodes without a network](configuration#compute-nodes-without-a-network)
 for what changes at run time.
 
+### Platforms without GPUs
+
+For a CPU-only cluster, set `NEST_PLATFORM_<ID>_GPU=none` with the settings
+[CPU-only Platforms](configuration#cpu-only-platforms) requires, and restart the
+Controller. Before users may run there, complete the live check in
+[Enabling a CPU-only Platform](configuration#enabling-a-cpu-only-platform): site
+policy, not Nest, is what keeps the Platform's account off GPUs. Every other Platform, including every operator-managed one, keeps
+`available` (migration `0050_platform_gpu` adds the column with that default).
+`nest platforms list` then marks the Platform `[CPU only]`, `nest platforms show
+<slug>` prints `gpus: none (CPU only)`, and the Console shows "CPU only" next to
+its name where administrators grant it, and on its Platform ceilings. A call with
+`gpu` above 0 on it, or a `SubmitJob` script whose `#SBATCH` directives ask for
+GPUs, is refused with `platform_has_no_gpu`.
+
 ## Discover Platforms
 
 A User may use a Platform only when the operator has granted it to a live Project
@@ -158,7 +174,8 @@ the `projects:read` or `jobs:run` scope:
 
 Each Platform is returned as `id`, `slug`, `display_name`, `operator_name`,
 `scheduler`, `is_default`, `transport_modes`, `login_node_count` and
-`compute_network` (`full` or `none`; an older server omits it, which means `full`). Hosts, ports
+`compute_network` (`full` or `none`; an older server omits it, which means `full`)
+and `gpu` (`available` or `none`; an older server omits it, which means `available`). Hosts, ports
 and host keys are never returned. A Platform that does not exist, is disabled, or
 is not granted to the caller is answered `404 {"error": "not_found"}` in every
 case. There are no write routes: the catalog cannot be changed through the API.

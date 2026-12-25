@@ -1,0 +1,26 @@
+# One Nest CI runner, %i being its number (docs/source/ci-self-hosted-runner.md).
+# Every start runs one job in a new runner container on sysbox-runc, and every stop
+# removes that container. Root-owned; installed by scripts/ci-runner/setup-runners.sh.
+[Unit]
+Description=Nest CI runner %i
+Requires=docker.service sysbox.service
+After=docker.service sysbox.service network-online.target
+Wants=network-online.target
+# Keep restarting: every job ends the runner.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=/opt/nest-ci-runner/bin/runner-prepare.sh %i
+ExecStart=/opt/nest-ci-runner/bin/runner-run.sh %i
+ExecStopPost=/opt/nest-ci-runner/bin/runner-stopped.sh %i
+Restart=always
+RestartSec=2
+# docker run passes SIGINT, the runner's own graceful stop, to the container.
+KillSignal=SIGINT
+TimeoutStopSec=60
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

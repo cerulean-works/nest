@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import UTC, datetime, timedelta
-from typing import NoReturn, cast
+from typing import ClassVar, NoReturn, cast
 from unittest import mock
 
 import cloudpickle
@@ -101,6 +101,9 @@ def set_compute_network(test, value: str) -> None:
 class _ConsoleExecutionsBase(_LogBase):
     """An auth listener serving the Console's Executions API beside the gRPC service."""
 
+    console_env: ClassVar[dict[str, str]] = {}
+    """`NEST_CONSOLE_*` settings for the listener, such as its languages."""
+
     def setUp(self):
         super().setUp()
         projects = self.projects
@@ -125,6 +128,7 @@ class _ConsoleExecutionsBase(_LogBase):
                 "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
                 "NEST_GOOGLE_REDIRECT_URL": f"{self.base}/auth/google/callback",
                 "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
+                **self.console_env,
             }
         ).google
         assert config is not None
@@ -2184,3 +2188,59 @@ class CISubmitterBrowserTests(_ServiceBase, _ExecutionsBrowserBase):
         page.get_by_text("Access requested by admin; approver not shown").wait_for()
         self.shoot("execution-ci-submitter", page)
         self.assertEqual(self.problems, [])
+
+
+class ExecutionsLanguageBrowserTests(_ExecutionsBrowserBase):
+    """#466: the Executions pages, the shell and sign-in in Traditional Chinese, offered by
+    default."""
+
+    def test_a_member_switches_to_chinese_and_it_follows_them(self):
+        execution_id = self.submit_named(self.member)
+        self.listing()
+        self.assertEqual(self.page.evaluate("document.documentElement.lang"), "en")
+        self.shoot("i18n-en-executions-list")
+        self.detail(execution_id)
+        self.shoot("i18n-en-executions-detail")
+        # The account menu offers each language in its own name; choosing one reloads the
+        # page in it and keeps it in the profile.
+        self.page.get_by_role("button", name="Account: member").click()
+        self.page.get_by_role("menuitemradio", name="繁體中文").click()
+        heading = f"執行 {execution_id[:12]}"
+        self.page.get_by_role("heading", name=heading, level=1).wait_for()
+        self.assertEqual(self.page.evaluate("document.documentElement.lang"), "zh-TW")
+        self.assertEqual(self.identities.get_locale(self.member), "zh-TW")
+        summary = self.page.get_by_label("執行摘要").inner_text()
+        self.assertIn("成功", summary)
+        self.shoot("i18n-zh-TW-executions-detail")
+        self.go(f"/projects/{self.project}/executions", "執行紀錄")
+        self.page.get_by_role("table", name="執行紀錄").get_by_role(
+            "link", name=execution_id[:12]
+        ).wait_for()
+        self.shoot("i18n-zh-TW-executions-list")
+        # A run the server doesn't answer for reads in the page's language too.
+        self.page.goto(f"{self.base}/console#/projects/{self.project}/executions/{'0' * 32}")
+        self.page.get_by_text("這個專案不存在，或你已無權存取。").first.wait_for()
+        # Another browser, signed in as the same member, follows the profile.
+        other = self.open_as(self.member)
+        self.go(f"/projects/{self.project}/executions", "執行紀錄", other)
+        self.assertEqual(other.evaluate("document.documentElement.lang"), "zh-TW")
+        self.assertEqual(self.problems, [])
+
+    def test_sign_in_offers_the_languages(self):
+        context = self.chromium.new_context(locale="zh-TW")
+        self.addCleanup(context.close)
+        page = context.new_page()
+        page.set_default_timeout(10_000)
+        page.goto(f"{self.base}/console")
+        page.get_by_role("heading", name="登入 Nest").wait_for()
+        self.shoot_sign_in("i18n-zh-TW-sign-in", page)
+        page.get_by_role("button", name="English").click()
+        page.get_by_role("heading", name="Sign in to Nest").wait_for()
+        self.assertEqual(page.evaluate("document.documentElement.lang"), "en")
+        self.shoot_sign_in("i18n-en-sign-in", page)
+
+    def shoot_sign_in(self, name: str, page) -> None:
+        for label, width in (("desktop", 1440), ("mobile", 390)):
+            page.set_viewport_size({"width": width, "height": 900})
+            page.wait_for_timeout(200)
+            page.screenshot(path=os.path.join(_evidence(), f"{name}-{label}.png"))

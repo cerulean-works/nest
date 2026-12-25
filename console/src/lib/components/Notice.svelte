@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { StateMark } from '@cerulean-works/ui';
 	import type { Snippet } from 'svelte';
+	import { m } from '#lib/paraglide/messages.js';
 
 	interface Props {
 		tone?: 'ok' | 'warn' | 'bad' | 'plain';
@@ -11,10 +12,10 @@
 	let { tone = 'plain', children, class: className }: Props = $props();
 
 	const MARK = {
-		ok: { state: 'finished', label: 'Ready' },
-		warn: { state: 'preempting', label: 'Warning' },
-		bad: { state: 'failed', label: 'Error' },
-		plain: { state: 'idle', label: 'Note' }
+		ok: { state: 'finished', label: m.notice_ready },
+		warn: { state: 'preempting', label: m.notice_warning },
+		bad: { state: 'failed', label: m.notice_error },
+		plain: { state: 'idle', label: m.notice_note }
 	} as const;
 </script>
 
@@ -24,6 +25,6 @@
 	class={['flex items-start gap-1.5 text-body', className]}
 	role={tone === 'bad' ? 'alert' : undefined}
 >
-	<StateMark state={MARK[tone].state} label={MARK[tone].label} dot class="my-1" />
+	<StateMark state={MARK[tone].state} label={MARK[tone].label()} dot class="my-1" />
 	<div class="min-w-0 flex-1">{@render children()}</div>
 </div>

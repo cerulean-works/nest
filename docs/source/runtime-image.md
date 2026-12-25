@@ -1,6 +1,8 @@
 # Build and roll out the HPC runtime image
 
 This page is for hosts who operate a Nest Controller. It covers the Apptainer
+(or SingularityCE; see
+[Container program](configuration#container-program-apptainer-or-singularityce))
 image at `images/uv-python314.sif` in the [HPC work directory](deploy#hpc-work-directory):
 what it contains, where CI publishes it, how to build and verify it, and how to
 replace it safely.
@@ -260,6 +262,18 @@ and adjust its partition and account lines for your cluster:
 sbatch apptainer-smoke.sbatch "$PWD" "$PWD/images/uv-python314.sif.new"
 ```
 
+On a Platform whose `CONTAINER_EXECUTABLE` is not `apptainer`, pass it as the third
+argument, so the check starts containers the way the Platform's jobs do (for
+SingularityCE, `singularity exec --no-oci` with the same options):
+
+```bash
+sbatch apptainer-smoke.sbatch "$PWD" "$PWD/images/uv-python314.sif.new" singularity
+```
+
+The same SIF runs under either program. On a login node with only SingularityCE,
+use `singularity exec --no-oci --cleanenv ...` and `singularity build` in place of
+the `apptainer` commands on this page.
+
 The worker bundle's Python must match the image's: a bundle built for Python 3.14
 runs only on an image whose interpreter is `python3.14`.
 
@@ -320,7 +334,8 @@ Each build runs Git with no operator credentials:
   (`GIT_TERMINAL_PROMPT=0`).
 - SSH reads no `ssh_config` and offers no keys, agent, host-based or Kerberos
   authentication. `StrictHostKeyChecking=yes` and `BatchMode=yes` stay set.
-- `apptainer exec --cleanenv` already drops the job's environment, so variables
+- `apptainer exec --cleanenv` (or `singularity exec --no-oci --cleanenv`) already
+  drops the job's environment, so variables
   such as `GIT_SSL_NO_VERIFY` cannot disable TLS verification.
 
 The Controller's SSH key stays on the Controller. Managed SSH profiles always set

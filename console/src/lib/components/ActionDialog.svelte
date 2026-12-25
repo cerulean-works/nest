@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Button, Dialog, FormError, Input, Label } from '@cerulean-works/ui';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { Snippet } from 'svelte';
 
 	interface Props {
@@ -56,7 +57,7 @@
 	async function onsubmit(e: SubmitEvent) {
 		e.preventDefault();
 		if (reason !== undefined && !why.trim()) {
-			error = 'Say why: the reason goes into the security audit log.';
+			error = m.common_reason_required();
 			return;
 		}
 		pending = true;
@@ -84,7 +85,7 @@
 			{#if children}{@render children()}{/if}
 			{#if reason !== undefined}
 				<div class="grid gap-1.5">
-					<Label for="action-reason">Reason</Label>
+					<Label for="action-reason">{m.common_reason()}</Label>
 					<Input
 						id="action-reason"
 						bind:value={why}
@@ -93,13 +94,13 @@
 						autocomplete="off"
 					/>
 					<p class="text-small text-muted-foreground">
-						Saved in the security audit log with your name. Edit it if there's more to say.
+						{m.common_reason_hint_dialog()}
 					</p>
 				</div>
 			{/if}
 			<FormError {error} />
 			<Dialog.Footer>
-				<Dialog.Close>Cancel</Dialog.Close>
+				<Dialog.Close>{m.common_cancel()}</Dialog.Close>
 				<Button
 					type="submit"
 					variant={danger ? 'destructive' : 'primary'}

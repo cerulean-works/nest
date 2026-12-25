@@ -13,7 +13,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 fixture=$(mktemp -d)
-export COMPOSE_PROJECT_NAME=nest-postgres-smoke
+. tests/smoke_isolation.sh
+export COMPOSE_PROJECT_NAME=$(smoke_name nest-postgres-smoke)
 export NEST_CONTROLLER_IMAGE=${NEST_CONTROLLER_IMAGE:-nest-controller:test}
 export NEST_EXECUTOR=local
 export NEST_CONTROLLER_HOST_IP=127.0.0.1
@@ -42,6 +43,22 @@ psql() {
 
 running() {
     "${local_db[@]}" ps --status running --format '{{.Service}}' | sort | tr '\n' ' '
+}
+
+# Waits up to 30 s for exactly `$1` to be running, as `running` prints it, and
+# prints what was running instead if it never is.
+await_running() {
+    local actual
+    for _ in $(seq 30); do
+        actual=$(running)
+        if [ "$actual" = "$1" ]; then
+            return 0
+        fi
+        sleep 1
+    done
+    echo "FAIL: expected running services '$1', got '$actual'"
+    "${local_db[@]}" ps --all
+    return 1
 }
 
 with_database() {
@@ -142,8 +159,13 @@ test "$("${local_db[@]}" exec -T postgres psql -U nest -d nest_restored -tA \
     -c "SELECT count(*) FROM provider_profiles WHERE id = 'smoke'")" = 1
 
 # 7. With the database gone, a Controller start fails fast and never logs the password.
+# The running Controller survives the stop as the same container, never restarted.
+controller_id=$(docker compose ps --quiet controller)
+restarts=$(docker inspect --format '{{.RestartCount}}' "$controller_id")
 "${local_db[@]}" stop postgres
-test "$(running)" = "controller "
+await_running "controller "
+test "$(docker compose ps --quiet controller)" = "$controller_id"
+test "$(docker inspect --format '{{.RestartCount}}' "$controller_id")" = "$restarts"
 status=0
 output=$(NEST_DATABASE_URL="postgresql://nest:$password@postgres:5432/nest" \
     docker compose run --rm --no-deps -e NEST_DATABASE_CONNECT_TIMEOUT=3 \

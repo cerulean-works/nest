@@ -15,10 +15,13 @@ Every time is the database's own clock, so replicas agree on what is due.
 from __future__ import annotations
 
 import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, LiteralString
 from uuid import UUID
+
+from psycopg.types.json import Jsonb
 
 from ..backends.slurm import SlurmJobAccounting, parse_exit_code
 from ._transaction import transaction
@@ -276,22 +279,31 @@ class AccountingQueue:
         *,
         observed_gpu_type: str | None = None,
         observed_inventory_version: int | None = None,
+        observed_gpu_types: Mapping[str, str] | None = None,
     ) -> bool:
         """
         Stores Slurm's final record for a pending row; returns whether it did.
         `observed_gpu_type` is the logical type its typed GRES maps to, through
-        inventory version `observed_inventory_version` (0034).
+        inventory version `observed_inventory_version` (0034); `observed_gpu_types`
+        maps each of its typed GRES the inventory maps (0051).
         """
-        if observed_gpu_type is not None and observed_inventory_version is None:
+        if (
+            observed_gpu_type is not None or observed_gpu_types
+        ) and observed_inventory_version is None:
             raise ValueError("An observed GPU type needs the inventory version that mapped it")
-        # The 0034 columns only with a value, so a schema before it still records.
+        # The 0034 and 0051 columns only with a value, so a schema before them still records.
         observed: LiteralString = (
             "observed_inventory_version = %s, " if observed_inventory_version is not None else ""
         )
         if observed_gpu_type is not None:
             observed = observed + "observed_gpu_type = %s, "
+        types = Jsonb(dict(observed_gpu_types)) if observed_gpu_types else None
+        if types is not None:
+            observed = observed + "observed_gpu_types = %s, "
         observed_values = tuple(
-            value for value in (observed_inventory_version, observed_gpu_type) if value is not None
+            value
+            for value in (observed_inventory_version, observed_gpu_type, types)
+            if value is not None
         )
         with transaction(self.database, None, "record Slurm accounting") as cursor:
             row = cursor.execute(

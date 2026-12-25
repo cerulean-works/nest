@@ -1,0 +1,24 @@
+{
+	"$comment": "The hard-coded string check (scripts/check-messages.js) covers every file under src/ except `pending`: files not translated yet (empty since #466's second PR). `names` stay as written in every language (see GLOSSARY.md); `identifiers` are whole literals that are code, not words.",
+	"names": [
+		"Nest",
+		"Slurm",
+		"GPU",
+		"GPUs",
+		"CPU",
+		"CPUs",
+		"HPC",
+		"SDK",
+		"CI",
+		"ID",
+		"API",
+		"Python",
+		"Google",
+		"GitHub",
+		"MiB",
+		"KiB",
+		"GiB"
+	],
+	"identifiers": ["Date", "Enter", "Escape", "Arrow", "Tab"],
+	"pending": []
+}

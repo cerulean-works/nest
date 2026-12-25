@@ -12,6 +12,85 @@
   `release/v<version>`, for the release pull request into `main` (#420, #421).
   The `v0.1.0b1` notes name the old branch.
 
+## Deployment
+
+- **Deploys pull prebuilt, digest-pinned images; the host never builds (#467).**
+  `compose.dokploy.yaml` has no `build:` key: the `Deploy images` workflow builds
+  the Controller (per channel), PostgreSQL TLS, gRPC gateway and ACME client images
+  on GitHub-hosted runners, publishes them to GHCR as `<channel>-<commit>` with
+  provenance, and records the digests; a release tag promotes the release digests
+  as `v<version>`. **Operator action before the first deploy of this revision:**
+  set `NEST_CONTROLLER_IMAGE`, `NEST_POSTGRES_TLS_IMAGE` (with `local-db`),
+  `NEST_GRPC_GATEWAY_IMAGE` (with `public-grpc`) and
+  `NEST_GRPC_CERTIFICATES_IMAGE` (with `public-grpc-acme`) to those digests, and
+  give the host pull access unless the packages are public. An unset image fails
+  closed (a never-pullable `.invalid` default), and a new `image-guard` one-shot,
+  which every service waits for, refuses any image that is not a digest before
+  anything starts; the upstream `postgres` and `tailscale` defaults are pinned by
+  digest too. Development builds use `compose.build.yaml`. The deployment doctor
+  checks every image the deploy file references whatever the profiles: it fails
+  `image_pinning` on an unpinned image, the new `image_revision` unless
+  every Nest image provably is the checkout's revision and built for the
+  channel the deployment declares in the new `NEST_DEPLOY_CHANNEL`, read from
+  `--env-file` alone (missing evidence, or a shell value that disagrees, fails),
+  the new `image_bundle` unless the images equal the recorded set
+  (`--images`), the new `image_source` when the shell overrides an image
+  setting of `--env-file` (whose values the image checks read alone) or an image
+  setting is interpolated, the new `env_file_syntax` on any env-file line
+  that is not `KEY=VALUE`, and the new `compose_config` when `docker compose
+  config` renders the image settings or channel differently from the doctor (or
+  Compose is unavailable); `--allow-unpinned-images` is the explicit development escape.
+  Preflight is the mandatory dry run before every save: the guard, which runs on
+  its own literal digest, keeps unreviewed images from running, but a refused
+  value can stop replaced services, so the docs recommend a guard-first Dokploy
+  deploy command and warn never to enable "fresh volumes". `scripts/deploy-images.py resolve` refuses an image whose
+  revision or channel label does not match, binds `--verify` to the commit, and
+  compares with a recorded run with `--expect`; only `vX.Y.Z[aN|bN|rcN]` tags are
+  promoted. Turn Main's auto-deploy off and roll out a commit with one
+  Environment save of its lines; roll back the checkout and the digests together.
+  `Deploy images` joins the Release workflow's required and tag workflows. Docs:
+  treat every Environment save as a rollout; the Main and Release examples follow the edge
+  proxy by name (signed off on #469), with the pin kept as the rollback and
+  `edge_proxy_runtime` a required post-deploy check; restarting existing
+  containers in order after a host-wide Docker restart.
+
+## gRPC rate limits
+
+- **Configurable burst, and polite SDK polling (#462).**
+  `NEST_GRPC_RATE_BURST_PER_USER` and `NEST_GRPC_RATE_BURST_PER_PEER` (also
+  `grpc.rate_burst_per_user` / `_per_peer` in `nest.toml`) set the token bucket's
+  size; unset keeps `max(5, rate // 10)`, so nothing changes until an operator
+  sets one. A value outside 1 to the matching rate limit stops startup. The SDK
+  jitters its status polls and retries a `rate_limited` refusal with bounded
+  exponential backoff (honoring `retry-after`) instead of ending progress.
+
+## SDK
+
+- **A lock whose only local sources are `virtual` workspace members builds its
+  environment (#483).** Such a member installs nothing, so the call now sends the
+  source root's `pyproject.toml` and `uv.lock` and runs in the environment built
+  from them, instead of in the standard runtime. Only the root's dependencies are
+  installed: a member's own third-party dependencies are not, unless the root
+  depends on that member. With this, the deprecated `project=` is no longer
+  needed for such workspaces.
+- **Behaviour change: a lock that installs other local packages now refuses the
+  call (#483).** When the source root's `uv.lock` would be sent and installs a
+  package from a local directory or file (a workspace member that is a package,
+  `editable = "..."`, or a `path`/`directory` dependency), `.remote()`,
+  `.submit()`, `.submit_with_key()` and distributed calls (`nodes=`) now raise
+  `nest.source.SourcePackagingError` before anything is sent, naming the packages.
+  These calls used to run without the project environment, with a hint. To keep
+  running them that way, add `exclude = ["uv.lock"]` to `[tool.nest.source]` in
+  the source root's `pyproject.toml`: the source is still sent, local packages
+  inside the root still import from it, and the hint for an unsent `uv.lock` is
+  printed as before. Alternatively make those members virtual (`[tool.uv]
+  package = false`, then `uv lock`) or depend on the packages from an index or
+  Git. Unchanged: local calls, `source=False`, a `pyproject.toml` without
+  `uv.lock` (hint only), the deprecated `project=` (it still sends such a lock,
+  with a warning), and batch jobs (`SubmitJob` sends no environment files). This
+  is an SDK change only, with no protocol change: older clients keep their
+  behaviour against any Controller.
+
 ## Console
 
 - **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*
@@ -48,6 +127,29 @@
   Update a legacy `project/` checkout's `scripts/worker.sbatch` and Nest code
   together; a Controller with a worker bundle runs protocol 7 itself.
 
+- **API tokens and the Usage API (#457).** *Account → API tokens* makes
+  personal tokens a service uses to read GPU-hours from `GET /api/v1/usage`
+  (grouped by user, Project, Platform, GPU type and day or month, filtered and
+  paged). A token reads at most what its owner can at each call, within its
+  scopes (`usage.read`; `users.read_identity` for names and emails;
+  `admin.usage.read` for platform administrators, 90 days at most) and Projects;
+  every token expires within a year and is shown once. *Platform → All API tokens* and
+  a user's page list and revoke anyone's. Disabling or deleting a User, or
+  revoking all their sessions, revokes their tokens. See *Read GPU usage from a
+  service*.
+- **GPU usage: mixed-type allocations map each type through the inventory**
+  (#458 follow-up): accounting recorded from now on keeps each typed GRES's
+  logical GPU type, so a job with H100s and A100s counts under the inventory's
+  names, not Slurm's. Reads retry a serialization failure up to three times, and
+  attempts not counted yet can be grouped by day or month.
+- **Traditional Chinese in the Console, on by default (#466).** Every Console
+  page is in English and 繁體中文; the account menu, the command palette and the
+  sign-in page offer the choice, which is kept in the User's profile, and a
+  first visit follows the browser's `Accept-Language`. Operators who want English
+  only set `NEST_CONSOLE_LANGUAGES=en` (`languages = ["en"]` under `[console]`):
+  the Console is then in English whatever the browser asks for and shows no
+  choice. See *Console languages* in the Console docs.
+
 ## Database
 
 - **Controller forward guard (#431, Phase 2b).** Database migration
@@ -65,6 +167,14 @@
   `controller_replicas` and `config_drift_reports` for each Controller's lease and
   drift report, written every 30 seconds. See *Runtime
   settings* in the database docs.
+- **Personal API tokens (#457).** Database migration `0051_api_tokens` adds
+  `api_tokens` (salted HMAC-SHA256 per token, never the secret),
+  `execution_attempt_accounting.observed_gpu_types` and three partial indexes for
+  the GPU-hour reads. Additive; building the indexes reads the accounting table
+  once. See *0051: Personal API tokens* in the database docs.
+- **Console language (#466).** Database migration `0052_user_locale` adds the
+  nullable `users.locale`, the Console language a User chose. Additive. See
+  *0052: Console language* in the database docs.
 
 ## Run archive
 
@@ -149,6 +259,72 @@
   `platform_disk_reports`.
 
 ## Platforms
+
+- **SingularityCE (#485).** A new per-Platform setting,
+  `NEST_PLATFORM_<ID>_CONTAINER_EXECUTABLE` (`NEST_SLURM_CONTAINER_EXECUTABLE`),
+  names the container program every job runs: `apptainer` (the default),
+  `singularity` (SingularityCE 4 or later), or an absolute path to either; anything
+  else is refused at startup, and no caller can set it. SingularityCE runs with
+  `--no-oci` and the same options as Apptainer, and reads only the
+  `SINGULARITY*` host variables, a subset of what Apptainer reads.
+  `ENV_BUILD_APPTAINER` keeps working and overrides it for environment builds only
+  (it is now unset by default, which means "run `CONTAINER_EXECUTABLE`"). A missing
+  program fails the job naming itself and the setting. With the setting unset,
+  submissions, script arguments and container commands are unchanged and no
+  environment is rebuilt; the new Controller version stages its new worker bundle
+  once, as every version does. A legacy checkout whose `worker.sbatch` predates the
+  setting refuses calls on a Platform that sets it, before anything is built.
+
+- **CPU-only Platforms (#460).** A new per-Platform setting,
+  `NEST_PLATFORM_<ID>_GPU=available|none` (`NEST_SLURM_GPU` in the single-Platform
+  form), defaults to `available`, so existing Platforms are unchanged. On `none`,
+  startup requires `PARTITION`, `ACCOUNT` and `MEMORY_PER_CPU` and refuses every
+  GPU-only setting (`MEMORY_PER_GPU`, `MAX_GPUS`, the GPU type inventory and so
+  `partition="auto"`, `CPU_PARTITION`, `CPU_ONLY_ON_GPU_PARTITION`, `ENV_BUILD_GPUS`
+  above 0). Worker jobs, distributed or not, carry no GPU directive at all: they
+  run a copy of `worker.sbatch` without its `#SBATCH` GPU default and get no GPU
+  flag. A call with `gpu` above 0 is refused with `FAILED_PRECONDITION`
+  (`platform_has_no_gpu`) before anything is registered or submitted, and GPU
+  limits and per-type caps are not evaluated there. A `SubmitJob` script whose
+  `#SBATCH` (or legacy `#SLURM`) directives ask for GPUs (`--gres=gpu:2`, `--gres gpu:1`, `--gpus*`,
+  `-G 1`, `--gres=tmp:1,gpu:1`, and GPU shares: `--gres=shard:1`,
+  `--gres=mps:50`, `--tres-per-task=gres/gpu=1`) is refused the same way before it is
+  registered, even with `gpu=0`. A script with `#PBS` or `#BSUB` lines, which
+  `sbatch` would translate, is refused (`unsupported_batch_directive`), and every
+  job there is submitted with `--ignore-pbs`. A script with `\r` (DOS line ends),
+  `\v`, `\f` or NUL is refused (`unsupported_batch_characters`), and so is one
+  whose `#SBATCH` lines leave a strict grammar (plain `-x`, `-x value`, `--name`,
+  `--name=value` or `--name value` tokens; no quotes, escapes, `$`, `` ` `` or `#`
+  comments; `unsupported_batch_directive`, naming the line), and so is any
+  directive option outside a closed allowlist matched exactly
+  (`-J`/`--job-name`, `-N`, `-n`, `--ntasks-per-node`, `-c`, `--mem`,
+  `--mem-per-cpu`, `-t`, `-o`, `-e`, `-a`, `-d`, `--open-mode`, `--mail-type`,
+  `--mail-user`, `--comment`, `--signal`, `--requeue`, `--no-requeue`, `-D`,
+  `--export`; `unsupported_batch_option`, naming the line and option): partition,
+  account, exclusivity, node selection, reservations and every other GRES and TRES
+  option, and an `--export` item naming an `SBATCH_*`, `SLURM_*`, `SALLOC_*` or
+  `SRUN_*` variable. The allowlist is widened only through an issue. These checks are a guard, not the security boundary: a trusted script's
+  own commands can still call `sbatch` or `srun`. The definitive Nest guard,
+  a command-line GPU override after a site dry-run, is tracked in #468. Any other script is submitted as
+  exactly the bytes checked. Every `sbatch` there first unsets the login shell's
+  `SBATCH_*`, `SLURM_*` (except `SLURM_CONF`), `SALLOC_*` and `SRUN_*` variables,
+  and runs every command of the submission, `sbatch` included, through `command`
+  after removing every alias and the functions named as them; nothing is submitted
+  if any step fails. The account's rc files are
+  outside Nest's trust boundary: set its login shell to `/bin/sh`, or keep them
+  unwritable by jobs. **Before enabling a GPU-less
+  Platform**, the operator's live check must confirm that its Slurm account(s) and
+  QoS reach no GPU partition or GPU GRES, that the submission environment passes
+  no such variables, and that a `--test-only` GPU request with that account is
+  rejected by the site; otherwise the Platform stays disabled or is marked
+  GPU-capable (see
+  [Enabling a CPU-only Platform](../source/configuration.md#enabling-a-cpu-only-platform)). A Slurm profile whose exclusive nodes declare GPUs refuses
+  startup. `memory=` above CPUs times
+  `MEMORY_PER_CPU` is refused (`shape_memory_per_cpu`), and a job `sbatch` refuses
+  fails with `slurm_submission_refused` and Slurm's sanitized reason. Database
+  migration `0050_platform_gpu` adds `hpc_platforms.gpu` (`available` for every
+  existing row); the Platforms API, `nest platforms` and the Console show "CPU
+  only". GPU Platforms submit exactly as before.
 
 - **Platforms whose compute nodes have no network (#435, Phase 1).** A new
   per-Platform setting, `NEST_PLATFORM_<ID>_COMPUTE_NETWORK=full|none`

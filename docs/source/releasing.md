@@ -153,8 +153,9 @@ host's redirect configuration, outside this repository, as part of step 3.
 | --- | --- |
 | `Docs` (`.github/workflows/docs.yml`) | Builds and publishes a separate docs version for the tag |
 | `HPC runtime image` (`.github/workflows/hpc-runtime-image.yml`) | Adds the tag to the digest `main` already published for that commit; fails if the commit is not on `main` or its `sha-` image is missing (see [Published images](runtime-image#published-images)) |
+| `Deploy images` (`.github/workflows/deploy-images.yml`) | Adds the tag to each deploy image's `release-<commit>` digest `main` already published, after verifying its provenance, and records the `NEST_*_IMAGE` lines the Release deployment pins; never rebuilds (see [Deploy prebuilt images](deploy-images)) |
 | Dokploy (configured outside this repository) | Nothing. The Release application deploys the head of the `release` branch, only when the operator presses Deploy (see [Release branch docs](#release-branch-docs)). It is a separate Compose application from the Main deployment, which follows `main` |
-| `Release` (`.github/workflows/release.yml`) | Nothing: it runs only by hand. Its `publish` creates the tag itself, then starts `Docs` and `HPC runtime image` on it, since a tag created with `GITHUB_TOKEN` starts no workflow (see [The Release workflow](#the-release-workflow)) |
+| `Release` (`.github/workflows/release.yml`) | Nothing: it runs only by hand. Its `publish` creates the tag itself, then starts `Docs`, `HPC runtime image` and `Deploy images` on it, since a tag created with `GITHUB_TOKEN` starts no workflow (see [The Release workflow](#the-release-workflow)) |
 | `Tests` (`.github/workflows/tests.yml`) | Runs the test suite again on the tagged commit |
 | `Controller container`, `Code Quality` | Not triggered by tags; they run on `main` and pull requests |
 
@@ -210,7 +211,8 @@ order below follows from that.
      Release deployment must serve as the release pin (see the gates below).
 3. **Checks `main` at the commit to tag:** all `main` push workflows succeeded on
    that exact commit (Tests, Code Quality, Controller container, HPC runtime
-   image, Docs), and the HPC runtime image's `sha-<commit>` tag is published.
+   image, Deploy images, Docs), the HPC runtime image's `sha-<commit>` tag is
+   published, and so are the deploy images' `release-<commit>` tags.
    A tag must be on `main`, while Release deploys the head of `release`, a merge
    commit that is never on `main`. So check that the `release` head to deploy is
    the merge of this candidate, with the same tree, and record both SHAs:
@@ -250,6 +252,17 @@ order below follows from that.
      [Preflight and recover a Dokploy deployment](deployment-recovery), and record
      the operator's explicit approval of the rollout **naming the exact `release`
      SHA**.
+   - **Resolve the Release images** of the candidate, the `release-<candidate>`
+     digests `main` published (`scripts/deploy-images.py resolve release
+     <candidate> --verify --expect nest-images-release.env`, with the record from
+     the candidate's `deploy-images` artifact; see
+     [Deploy prebuilt images](deploy-images)), and
+     record them with the approval, next to the deployment's current
+     `NEST_*_IMAGE` lines as the image rollback target. The tag later promotes
+     exactly these digests. Saving them in Dokploy's Environment tab is part of
+     the rollout, not a preparation step: treat every save as a rollout, and run
+     the mandatory preflight (`--env-file` with these lines and
+     `NEST_DEPLOY_CHANNEL='release'`, `--images` with the record) before it.
    - **Freeze `release`:** merge no other promotion into `release` from the
      approval until the deployed commit is confirmed below.
    - **Immediately before pressing Deploy,** run `git fetch origin` and check that
@@ -425,7 +438,7 @@ verified **before** the tag, as release-specific gates.
    - `v<version>` does not exist yet, or already names that SHA;
    - every workflow in `REQUIRED_WORKFLOWS` (`scripts/release/release_checks.py`:
      `Tests`, `Code Quality`, `Console`, `Docs`, `Controller container`,
-     `HPC runtime image`) has a run for the push of that SHA to `main` that
+     `HPC runtime image`, `Deploy images`) has a run for the push of that SHA to `main` that
      concluded `success`. A missing, unfinished, skipped, neutral or failed run
      blocks publishing; the run does not wait. `tests/test_release_workflow.py`
      fails if a workflow that runs on a push to `main` is not in the list.
@@ -439,9 +452,11 @@ verified **before** the tag, as release-specific gates.
    creates the tag `v<version>` at the SHA and uploads the files to PyPI with
    trusted publishing. Next it creates the GitHub Release from
    `docs/release-notes/v<version>.md`, with the files and a table of their sha256
-   digests. Last, it runs `Docs` and `HPC runtime image` on the tag, since a tag
-   created with `GITHUB_TOKEN` starts no workflow by itself, and waits for them: the
-   run fails unless both succeed on the tag.
+   digests. Last, it runs `Docs`, `HPC runtime image` and `Deploy images` on the
+   tag, since a tag created with `GITHUB_TOKEN` starts no workflow by itself, and
+   waits for them: the run fails unless all of them succeed on the tag. `Deploy
+   images` records the digests approved for this release; the Release deployment
+   pins exactly those (see [Deploy prebuilt images](deploy-images)).
 
 **Re-running `publish`** for the same SHA and version finishes a partial release:
 
@@ -451,7 +466,7 @@ verified **before** the tag, as release-specific gates.
   run. The workflow never moves, deletes or re-creates a tag;
 - a GitHub Release that already exists gets its missing files, and fails the run
   if one of its files differs;
-- `Docs` or `HPC runtime image` is started on the tag again if its newest run there
+- `Docs`, `HPC runtime image` or `Deploy images` is started on the tag again if its newest run there
   is missing or failed. One that succeeded or is still running is not started
   twice. If only that last job failed, re-running it alone is enough.
 

@@ -689,6 +689,27 @@ def observed_gpu_type(alloc_tres: str, capability: PartitionCapability) -> str |
     return names[0] if len(names) == 1 else None
 
 
+def observed_gpu_types(alloc_tres: str, capability: PartitionCapability) -> dict[str, str]:
+    """
+    Maps each typed GRES Slurm allocated with at least one GPU to the logical GPU
+    type the inventory maps it to, for allocations of one type or several (#457).
+
+    Returns:
+        `dict[str, str]`: Slurm's GRES name to the logical type, such as
+        `{"nvidia_h100": "h100"}`. A name the inventory does not map to exactly one
+        type is left out: it stays under Slurm's own name, never guessed.
+    """
+    mapped: dict[str, str] = {}
+    for match in _ALLOCATED_GPU.finditer(alloc_tres):
+        gres_type = match.group(1)
+        if int(match.group(2)) <= 0 or gres_type in mapped:
+            continue
+        names = [name for name, rule in capability.gpu_types if rule.gres_type == gres_type]
+        if len(names) == 1:
+            mapped[gres_type] = names[0]
+    return mapped
+
+
 _INVENTORY_KEYS = frozenset(
     {
         "version",

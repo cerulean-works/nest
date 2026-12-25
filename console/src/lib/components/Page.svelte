@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { cn, Page, type PageProps } from '@cerulean-works/ui';
+	import { m } from '#lib/paraglide/messages.js';
 
 	let {
 		title,
@@ -23,7 +24,7 @@
 <!-- The shared Page, plus what only the app knows: the tab's name, which is also what the route
      announcer reads after each navigation. -->
 <svelte:head>
-	<title>{[title, ...breadcrumbs.map((s) => s.label).reverse(), 'Nest'].join(' · ')}</title>
+	<title>{[title, ...breadcrumbs.map((s) => s.label).reverse(), m.app_name()].join(' · ')}</title>
 </svelte:head>
 
 <!-- `wide`: for a table page. The library's own `wide` caps the column at 1024 px, so a table stays

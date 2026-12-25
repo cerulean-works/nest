@@ -45,6 +45,10 @@ guide:
         title: Manage Projects in the browser
       - local: console-executions
         title: See your Executions in the browser
+      - local: gpu-usage
+        title: See GPU usage
+      - local: usage-api
+        title: Read GPU usage from a service
       - local: ci-access
         title: Request CI access for a Project
       - local: hosted-connection
@@ -55,6 +59,8 @@ guide:
     sections:
       - local: dokploy
         title: Deploy on Dokploy from environment variables
+      - local: deploy-images
+        title: Deploy prebuilt, digest-pinned images
       - local: deployment-recovery
         title: Preflight and recover a Dokploy deployment
       - local: multi-environment
@@ -135,6 +141,8 @@ guide:
     sections:
       - local: developing
         title: Develop Nest and its docs
+      - local: ci-self-hosted-runner
+        title: Run CI on a self-hosted runner
       - local: releasing
         title: Release checklist
 reference:

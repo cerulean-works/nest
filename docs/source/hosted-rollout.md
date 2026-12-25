@@ -42,10 +42,10 @@ the design, see [Public gRPC transport](public-grpc-transport).
 >   results do not replace the live runs.
 > - **Rollback is always available.** Deleting the Traefik route stops public
 >   traffic at once and leaves the Tailnet path untouched
->   ([Roll back](#roll-back)). Keep `NEST_GRPC_EDGE_PROXY` pinned unless following
->   the edge proxy by name has the maintainers' recorded sign-off and the operator's
->   approval for the deployment; setting the pin
->   again is the rollback for following
+>   ([Roll back](#roll-back)). The Main and Release env examples follow the edge
+>   proxy by name rather than a pinned IP (#467); removing an existing pin needs
+>   the maintainers' recorded sign-off and the operator's approval for the
+>   deployment, and setting the pin again is the rollback for following
 >   ([Follow the edge proxy](public-grpc-gateway#follow-the-edge-proxy)).
 
 ## Current status

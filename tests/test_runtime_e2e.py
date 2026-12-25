@@ -287,22 +287,32 @@ def test_slurm_environment_runs_in_user_venv_with_traceback(slurm_controller, hp
 
 
 def test_every_script_starts_containers_through_container_exec():
-    # A raw `apptainer exec` would skip --home and could mount the submitting
-    # account's host HOME, so only the container_exec helper may call it.
+    # A raw `apptainer exec` (or `singularity exec`) would skip --home and could mount
+    # the submitting account's host HOME, so only the container_exec helper may start a
+    # container. The program and its leading options are chosen in CONTAINER_RUN
+    # assignments (#485), which only container_exec runs.
     scripts = sorted((Path(__file__).resolve().parents[1] / "scripts").glob("*.sbatch"))
     assert scripts
+    launch = re.compile(r"""(\b(apptainer|singularity)|"\$[A-Za-z_{}]+")\s+exec\b""")
     for script in scripts:
         lines = script.read_text().splitlines()
-        calls = [
-            n
-            for n, line in enumerate(lines)
-            if not line.lstrip().startswith("#") and re.search(r"\bapptainer\s+exec\b", line)
+        code = [
+            (n, line.strip()) for n, line in enumerate(lines) if not line.lstrip().startswith("#")
         ]
-        for n in calls:
-            assert lines[n - 1].strip() == "container_exec() {", (
-                f"{script.name}:{n + 1} runs apptainer exec outside container_exec"
+        raw = [
+            n for n, line in code if launch.search(line) and not line.startswith("CONTAINER_RUN=(")
+        ]
+        assert not raw, f"{script.name}:{raw[0] + 1} starts a container outside container_exec"
+        runs = [n for n, line in code if '"${CONTAINER_RUN[@]}"' in line]
+        for n in runs:
+            # container_exec may first declare and choose CONTAINER_RUN.
+            body = [line.strip() for line in lines[n - 3 : n]]
+            assert "container_exec() {" in body, (
+                f"{script.name}:{n + 1} runs CONTAINER_RUN outside container_exec"
             )
-        assert len(calls) <= 1, f"{script.name} defines container_exec more than once"
+        assert len(runs) <= 1, f"{script.name} defines container_exec more than once"
+        if any("exec" in line for _, line in code if "CONTAINER_RUN=(" in line):
+            assert runs, f"{script.name} chooses a container program but never runs it"
 
 
 def test_containers_never_mount_the_host_home(slurm_controller, hpc, project):

@@ -27,14 +27,14 @@
 		bytes,
 		cpuUse,
 		elapsed,
-		EVIDENCE,
+		evidenceLabel,
 		gpuUse,
 		memoryUse,
 		noLog,
 		refLabel,
 		shape,
 		span,
-		STAGES,
+		stageLabel,
 		stateLabel,
 		submitter,
 		toneOf,
@@ -46,8 +46,11 @@
 		type TimelineStep
 	} from '#lib/executions.ts';
 	import { WIDE_LABELS } from '#lib/facts.ts';
+	import { gap } from '#lib/i18n.ts';
 	import { describe, when } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
+	import Rich from '#lib/components/Rich.svelte';
+	import { m } from '#lib/paraglide/messages.js';
 	import LogText from '#lib/components/executions/LogText.svelte';
 	import { logHighlight } from '#lib/log-view.svelte.ts';
 	import type { PageProps } from './$types';
@@ -56,10 +59,10 @@
 
 	const shell = $derived(data.shell as Shell);
 	const project = $derived(shell.projects.find((p) => p.id === data.id));
-	const label = $derived(project ? labelOf(project, shell.projects) : 'Project');
+	const label = $derived(project ? labelOf(project, shell.projects) : m.common_project());
 	const breadcrumbs = $derived([
 		{ label, href: resolve('/projects/[id]', { id: data.id }) },
-		{ label: 'Executions', href: resolve('/projects/[id]/executions', { id: data.id }) }
+		{ label: m.exec_title(), href: resolve('/projects/[id]/executions', { id: data.id }) }
 	]);
 	// Fixed for this page: the layout gives each run its own page, so an answer that arrives
 	// after leaving it (`gone`) is dropped and never shows in, or acts on, another run.
@@ -89,16 +92,21 @@
 	// The worker and build log tabs are never left out silently: the page says what is missing,
 	// as the routes name it.
 	function platformLogsNote(reason: string): string {
-		if (reason === 'platform_admin_required')
-			return 'The Worker log and Environment build log need the Platform administrator role, with a role in this Project or support access.';
-		if (reason === 'role')
-			return 'This run’s Worker log may hold its output or error text (its worker is older than protocol 7), so it is visible to the submitter and Project admins only.';
-		if (reason === 'scope')
-			return 'The Worker log and Environment build log need a session that may read sensitive logs; this one may not.';
-		return 'The Worker log and Environment build log aren’t available to this session.';
+		if (reason === 'platform_admin_required') return m.exec_detail_logs_admin_required();
+		if (reason === 'role') return m.exec_detail_logs_role();
+		if (reason === 'scope') return m.exec_detail_logs_scope();
+		return m.exec_detail_logs_unavailable();
 	}
 	const reads = (which: LogStream) => (which === 'worker' ? readsWorker : readsOutput);
 	const shown = $derived<LogStream>(readsWorker ? stream : 'output');
+	const logAbout = $derived(
+		shown === 'worker' ? m.exec_detail_worker_about() : m.exec_detail_output_about()
+	);
+	const resultLine = $derived(
+		run?.outcome === 'raised' || run?.state === 'FAILED'
+			? m.exec_detail_result_raised()
+			: m.exec_detail_result_returned()
+	);
 	const log = $derived(logs[shown]);
 	const logError = $derived(logErrors[shown]);
 
@@ -224,17 +232,21 @@
 		clearInterval(timer);
 	});
 
-	const CANCELLED: Record<string, string> = {
-		CANCELLED: 'Cancelled before it reached Slurm.',
-		CANCEL_REQUESTED: 'Cancellation requested. The state changes once Slurm reports it.',
-		ALREADY_FINAL: 'It had already finished; nothing was cancelled.'
+	const CANCELLED: Record<string, () => string> = {
+		CANCELLED: m.exec_detail_cancelled,
+		CANCEL_REQUESTED: m.exec_detail_cancel_requested,
+		ALREADY_FINAL: m.exec_detail_already_final
 	};
 
 	function kindOf(): string {
 		if (!run) return '';
-		if (run.kind === 'batch') return 'Batch job';
-		return run.detached ? 'Detached call (.submit())' : 'Blocking call (.remote())';
+		if (run.kind === 'batch') return m.exec_detail_kind_batch();
+		return run.detached ? m.exec_detail_kind_detached() : m.exec_detail_kind_blocking();
 	}
+
+	/** A step's words, with Slurm's own state after them when it reported one. */
+	const withSlurm = (text: string, state: string | null) =>
+		state ? m.exec_step_slurm({ text, state }) : text;
 
 	/** An attempt's recorded evidence, in order: only what Nest wrote down, nothing inferred. */
 	function steps(a: Attempt): TimelineStep[] {
@@ -242,26 +254,31 @@
 		if (a.state === 'UNKNOWN')
 			out.push({
 				at: a.finished_at,
-				text: 'Unknown: Slurm’s answer never arrived. Nest never resubmits it; an operator reconciles it.',
+				text: m.exec_step_unknown(),
 				tone: 'preempting'
 			});
 		else if (['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(a.state))
 			out.push({
 				at: a.finished_at,
-				text: stateLabel(a.state) + (a.slurm_state ? ` (Slurm: ${a.slurm_state})` : ''),
+				text: withSlurm(stateLabel(a.state), a.slurm_state),
 				tone: toneOf(a.state)
 			});
 		else
 			out.push({
 				at: null,
-				text:
-					stateLabel(a.state) +
-					(a.stage ? ` · ${STAGES[a.stage] ?? a.stage}` : '') +
-					(a.slurm_state ? ` (Slurm: ${a.slurm_state})` : ''),
+				text: withSlurm(
+					stateLabel(a.state) + (a.stage ? ` · ${stageLabel(a.stage)}` : ''),
+					a.slurm_state
+				),
 				tone: toneOf(a.state)
 			});
 		return out;
 	}
+
+	// i18n-ignore: Python and shell, the same in every language
+	const readResult = (id: string) => `import nest\nvalue = nest.Execution.attach("${id}").result()`;
+	// i18n-ignore: a shell command
+	const logsCommand = (worker: boolean) => `nest execution logs${worker ? ' --worker' : ''}`;
 
 	const DOT: Record<StateTone, string> = {
 		finished: 'bg-state-finished',
@@ -274,61 +291,63 @@
 </script>
 
 {#if data.detail && !data.detail.ok}
-	<Unavailable why={data.detail.why} title="Execution" breadcrumbs={breadcrumbs.slice(0, 1)} />
+	<Unavailable
+		why={data.detail.why}
+		title={m.exec_execution()}
+		breadcrumbs={breadcrumbs.slice(0, 1)}
+	/>
 {:else if data.unavailable || !detail || !run}
-	<Page title="Execution" {breadcrumbs}>
+	<Page title={m.exec_execution()} {breadcrumbs}>
 		<EmptyState
 			icon="database"
-			title="Executions aren’t recorded here"
-			description="This Nest doesn’t keep an Execution Registry, so it has no execution history to show."
+			title={m.exec_no_registry_title()}
+			description={m.exec_no_registry()}
 		/>
 	</Page>
 {:else}
-	<Page title="Execution {run.execution_id.slice(0, 12)}" {breadcrumbs}>
+	<Page title={m.exec_execution_id_title({ id: run.execution_id.slice(0, 12) })} {breadcrumbs}>
 		{#snippet badges()}
 			<StateMark state={toneOf(run.state)} label={stateLabel(run.state, run.cancel_requested)} />
 		{/snippet}
 		{#snippet actions()}
 			<Button size="bar" variant="quiet" icon="refresh-cw" pending={refreshing} onclick={refresh}
-				><span class="max-sm:sr-only">Refresh</span></Button
+				><span class="max-sm:sr-only">{m.common_refresh()}</span></Button
 			>
 			{#if detail.permissions.cancel}
 				<Button
 					size="bar"
 					variant="quiet"
 					class="text-destructive hover:text-destructive"
-					onclick={() => (cancelOpen = true)}>Cancel run</Button
+					onclick={() => (cancelOpen = true)}>{m.exec_detail_cancel_run()}</Button
 				>
 			{/if}
 		{/snippet}
 
 		{#if refreshError}
-			<Notice tone="warn" class="mb-4">{refreshError} Showing the state last read.</Notice>
+			<Notice tone="warn" class="mb-4">{m.exec_detail_refresh_failed({ why: refreshError })}</Notice
+			>
 		{/if}
 		<ComputeNetworkNotice computeNetwork={detail.compute_network} class="mb-4" />
 		{#if run.state === 'UNKNOWN'}
-			<Notice tone="warn" class="mb-4">
-				Nest can’t tell whether Slurm accepted this run: its answer never arrived. It is never
-				resubmitted, and its state stays unknown until an operator reconciles it.
-			</Notice>
+			<Notice tone="warn" class="mb-4">{m.exec_detail_unknown_notice()}</Notice>
 		{/if}
 
-		<Properties label="Execution summary" class={WIDE_LABELS}>
-			<Property label="Execution ID" mono>
+		<Properties label={m.exec_detail_summary()} class={WIDE_LABELS}>
+			<Property label={m.exec_detail_id()} mono>
 				<span class="min-w-0 break-all">{run.execution_id}</span>
-				<CopyButton text={run.execution_id} label="Copy execution ID" size="icon-xs" />
+				<CopyButton text={run.execution_id} label={m.exec_detail_copy_id()} size="icon-xs" />
 			</Property>
-			<Property label="State">
+			<Property label={m.exec_detail_state()}>
 				<StateMark state={toneOf(run.state)} label={stateLabel(run.state, run.cancel_requested)} />
 				{#if run.stage}
-					<span class="text-muted-foreground">· {STAGES[run.stage] ?? run.stage}</span>
+					<span class="text-muted-foreground">· {stageLabel(run.stage)}</span>
 				{/if}
 				<span class="w-full text-small text-muted-foreground">
-					{EVIDENCE[run.evidence] ?? run.evidence}
+					{evidenceLabel(run.evidence)}
 				</span>
 			</Property>
 			{#if run.error_kind}
-				<Property label="Error">
+				<Property label={m.exec_detail_error()}>
 					<span class={CODE}>{run.error_kind}</span>
 					{#if run.error_message}
 						<span class="w-full min-w-0 break-words whitespace-pre-wrap">{run.error_message}</span>
@@ -342,29 +361,27 @@
 				</Property>
 			{/if}
 			{#if latestBuild?.state === 'failed' && latestBuild.log_tail}
-				<Property label="Build log" stack>
-					{@render output(
-						latestBuild.log_tail,
-						'Last lines of the environment build log',
-						'max-h-80'
-					)}
-					<span class="text-small text-muted-foreground">
-						The last lines of the failed environment build’s log, with the HPC system’s paths,
-						accounts and known secrets hidden.
-					</span>
+				<Property label={m.exec_detail_build_log()} stack>
+					{@render output(latestBuild.log_tail, m.exec_detail_build_tail_name(), 'max-h-80')}
+					<span class="text-small text-muted-foreground">{m.exec_detail_build_tail()}</span>
 				</Property>
 			{/if}
 			{#if run.exit_code !== null}
-				<Property label="Exit code">
-					{run.exit_code}{#if run.exit_signal}, signal {run.exit_signal}{/if}
+				<Property label={m.exec_detail_exit_code()}>
+					{run.exit_signal
+						? m.exec_detail_exit_signal({
+								code: String(run.exit_code),
+								signal: String(run.exit_signal)
+							})
+						: run.exit_code}
 					{#if run.outcome}
 						<span class="text-muted-foreground">
-							· the function {run.outcome === 'raised' ? 'raised an exception' : 'returned'}
+							{run.outcome === 'raised' ? m.exec_detail_raised() : m.exec_detail_returned()}
 						</span>
 					{/if}
 				</Property>
 			{/if}
-			<Property label="Submitter">
+			<Property label={m.exec_detail_submitter()}>
 				{#if !run.mine && run.owner?.ci}
 					{@const ci = run.owner.ci}
 					{#if ci.request_id}
@@ -379,8 +396,8 @@
 					<span class="w-full text-small break-words text-muted-foreground"
 						>{[
 							refLabel(ci.ref),
-							ci.run_id ? `GitHub run ${ci.run_id}` : '',
-							ci.sha ? `commit ${ci.sha.slice(0, 12)}` : ''
+							ci.run_id ? m.exec_ci_run({ id: ci.run_id }) : '',
+							ci.sha ? m.exec_ci_commit({ sha: ci.sha.slice(0, 12) }) : ''
 						]
 							.filter(Boolean)
 							.join(' · ')}</span
@@ -392,10 +409,10 @@
 					{submitter(run)}
 				{/if}
 			</Property>
-			<Property label="Kind" value={kindOf()} />
+			<Property label={m.exec_detail_kind()} value={kindOf()} />
 			{#if run.kind === 'execution'}
 				{#if run.function}
-					<Property label="Function" mono>
+					<Property label={m.exec_detail_function()} mono>
 						<span class="min-w-0 break-all"
 							>{run.function.qualname}<span class="text-muted-foreground"
 								>{` · ${run.function.module}`}</span
@@ -403,48 +420,61 @@
 						>
 					</Property>
 				{:else}
-					<Property label="Function">{@render missing('Not recorded')}</Property>
+					<Property label={m.exec_detail_function()}
+						>{@render missing(m.exec_detail_not_recorded())}</Property
+					>
 				{/if}
-				<Property label="Python">
-					{#if run.python_version}{run.python_version}{:else}{@render missing('Not recorded')}{/if}
+				<Property label={m.exec_detail_python()}>
+					{#if run.python_version}{run.python_version}{:else}{@render missing(
+							m.exec_detail_not_recorded()
+						)}{/if}
 				</Property>
 			{/if}
 			{#if run.resources.job_name}
-				<Property label="Job name" mono>
+				<Property label={m.exec_detail_job_name()} mono>
 					<span class="min-w-0 break-all">{run.resources.job_name}</span>
 				</Property>
 			{/if}
-			<Property label="Resources">
+			<Property label={m.exec_detail_resources()}>
 				{shape(run.resources)}
 				{#if run.resources.time}
-					<span class="text-muted-foreground">· walltime {run.resources.time}</span>
+					<span class="text-muted-foreground"
+						>{m.exec_detail_walltime({ time: run.resources.time })}</span
+					>
 				{/if}
 				{#if run.resources.memory}
-					<span class="text-muted-foreground">· memory {run.resources.memory}</span>
+					<span class="text-muted-foreground"
+						>{m.exec_detail_memory_req({ memory: run.resources.memory })}</span
+					>
 				{/if}
 			</Property>
-			<Property label="Accepted" value={when(run.created_at)} />
-			<Property label="Slurm job recorded" value={when(run.submitted_at)} />
-			<Property label="Finished" value={when(run.finished_at)} />
-			<Property label="Duration">
+			<Property label={m.exec_detail_accepted()} value={when(run.created_at)} />
+			<Property label={m.exec_detail_job_recorded()} value={when(run.submitted_at)} />
+			<Property label={m.exec_detail_finished()} value={when(run.finished_at)} />
+			<Property label={m.exec_detail_duration()}>
 				{elapsed(run)}
-				<span class="text-muted-foreground">(since accepted, including time queued)</span>
+				<span class="text-muted-foreground">{m.exec_detail_duration_note()}</span>
 			</Property>
-			<Property label="Slurm job">
+			<Property label={m.exec_detail_slurm_job()}>
 				{#if run.slurm_job_id}<span class={CODE}>{run.slurm_job_id}</span>{:else}{@render missing(
-						'None yet'
+						m.exec_detail_none_yet()
 					)}{/if}
 				{#if run.slurm_state}<span class="text-muted-foreground">· {run.slurm_state}</span>{/if}
 			</Property>
 		</Properties>
 
-		<Section title="Timeline" id="timeline-h">
+		<Section title={m.exec_detail_timeline()} id="timeline-h">
 			{#each detail.attempts as a (a.attempt)}
 				<div class="mb-4 last:mb-0">
 					{#if detail.attempts.length > 1}
-						<h3 class="mb-2 text-body font-medium">Attempt {a.attempt}</h3>
+						<h3 class="mb-2 text-body font-medium">
+							{m.exec_detail_attempt({ n: String(a.attempt) })}
+						</h3>
 					{/if}
-					<ol class="grid gap-1.5 text-body" aria-label="Attempt {a.attempt} timeline">
+					<ol
+						class="grid gap-1.5 text-body"
+						aria-label={m.exec_detail_attempt_timeline({ n: String(a.attempt) })}
+					>
 						{#each steps(a) as s, i (i)}
 							<li
 								class="grid grid-cols-[0.75rem_1fr] items-baseline gap-2 sm:grid-cols-[0.75rem_11rem_1fr]"
@@ -468,53 +498,47 @@
 					{/if}
 				</div>
 			{:else}
-				<p class="text-body text-muted-foreground">No attempt recorded yet.</p>
+				<p class="text-body text-muted-foreground">{m.exec_detail_no_attempt()}</p>
 			{/each}
 		</Section>
 
 		{#if detail.attempts.length && run.terminal && run.slurm_job_id !== null}
 			{@const acct = detail.attempts[detail.attempts.length - 1].accounting}
-			<Section title="Slurm accounting" id="accounting-h">
+			<Section title={m.exec_detail_accounting()} id="accounting-h">
 				{#if !acct}
-					<p class="text-body text-muted-foreground">
-						Not collected: this run ended before Nest stored Slurm accounting.
-					</p>
+					<p class="text-body text-muted-foreground">{m.exec_detail_accounting_none()}</p>
 				{:else if acct.status === 'pending'}
 					<p class="text-body text-muted-foreground" aria-live="polite">
-						Waiting for Slurm’s accounting record. It usually appears within a few minutes of the
-						job ending; Nest keeps asking for up to a day.
+						{m.exec_detail_accounting_pending()}
 					</p>
 				{:else if acct.status === 'unavailable'}
-					<Notice tone="warn">
-						Slurm reported no final accounting record before Nest stopped asking. Nothing is assumed
-						in its place.
-					</Notice>
+					<Notice tone="warn">{m.exec_detail_accounting_unavailable()}</Notice>
 				{:else}
-					<Properties label="Slurm accounting" class={WIDE_LABELS}>
-						<Property label="Queue wait">
-							{#if acct.queue_wait_seconds === null}{@render missing('Not reported')}{:else}{span(
-									acct.queue_wait_seconds * 1000
-								)}{/if}
+					<Properties label={m.exec_detail_accounting()} class={WIDE_LABELS}>
+						<Property label={m.exec_detail_queue_wait()}>
+							{#if acct.queue_wait_seconds === null}{@render missing(
+									m.exec_detail_not_reported()
+								)}{:else}{span(acct.queue_wait_seconds * 1000)}{/if}
 						</Property>
-						<Property label="Run time">
-							{#if acct.elapsed_seconds === null}{@render missing('Not reported')}{:else}{span(
-									acct.elapsed_seconds * 1000
-								)}{/if}
+						<Property label={m.exec_detail_run_time()}>
+							{#if acct.elapsed_seconds === null}{@render missing(
+									m.exec_detail_not_reported()
+								)}{:else}{span(acct.elapsed_seconds * 1000)}{/if}
 						</Property>
-						<Property label="Exit code">
+						<Property label={m.exec_detail_exit_code()}>
 							{#if acct.exit_code}<span class={CODE}>{acct.exit_code}</span>{:else}{@render missing(
-									'Not reported'
+									m.exec_detail_not_reported()
 								)}{/if}
 							{#if acct.slurm_state}<span class="text-muted-foreground">· {acct.slurm_state}</span
 								>{/if}
 						</Property>
-						<Property label="CPUs" value={cpuUse(acct)} />
-						<Property label="GPUs" value={gpuUse(acct)} />
-						<Property label="Memory" value={memoryUse(acct)} />
-						<Property label="Nodes">
+						<Property label={m.exec_detail_cpus()} value={cpuUse(acct)} />
+						<Property label={m.exec_detail_gpus()} value={gpuUse(acct)} />
+						<Property label={m.exec_detail_memory()} value={memoryUse(acct)} />
+						<Property label={m.exec_detail_nodes()}>
 							{#if acct.node_list}<span class="min-w-0 font-mono text-small break-all"
 									>{acct.node_list}</span
-								>{:else}{@render missing('Not reported')}{/if}
+								>{:else}{@render missing(m.exec_detail_not_reported())}{/if}
 						</Property>
 					</Properties>
 				{/if}
@@ -523,25 +547,27 @@
 
 		{#if detail.attempts.length}
 			{@const a = detail.attempts[detail.attempts.length - 1]}
-			<Section title="Environment and runtime" id="identity-h">
+			<Section title={m.exec_detail_environment_runtime()} id="identity-h">
 				<Properties class={WIDE_LABELS}>
-					<Property label="Environment" mono={!!a.environment_digest}>
+					<Property label={m.exec_detail_environment()} mono={!!a.environment_digest}>
 						{#if a.environment_digest}<span class="min-w-0 break-all">{a.environment_digest}</span
-							>{:else}{@render missing('None sent (the worker’s own environment)')}{/if}
+							>{:else}{@render missing(m.exec_detail_environment_none())}{/if}
 					</Property>
-					<Property label="Source" mono={!!a.source_digest}>
+					<Property label={m.exec_detail_source()} mono={!!a.source_digest}>
 						{#if a.source_digest}<span class="min-w-0 break-all">{a.source_digest}</span
-							>{:else}{@render missing('None sent')}{/if}
+							>{:else}{@render missing(m.exec_detail_none_sent())}{/if}
 					</Property>
-					<Property label="Runtime image" mono={!!a.runtime_digest}>
+					<Property label={m.exec_detail_runtime_image()} mono={!!a.runtime_digest}>
 						{#if a.runtime_digest}<span class="min-w-0 break-all">{a.runtime_digest}</span
-							>{:else}{@render missing('Not recorded')}{/if}
+							>{:else}{@render missing(m.exec_detail_not_recorded())}{/if}
 					</Property>
-					<Property label="Worker protocol">
-						{#if a.worker_protocol}{a.worker_protocol}{:else}{@render missing('Not recorded')}{/if}
+					<Property label={m.exec_detail_worker_protocol()}>
+						{#if a.worker_protocol}{a.worker_protocol}{:else}{@render missing(
+								m.exec_detail_not_recorded()
+							)}{/if}
 					</Property>
 					{#if a.nodes.length}
-						<Property label="Nodes" mono>
+						<Property label={m.exec_detail_nodes()} mono>
 							<span class="min-w-0 break-all">{a.nodes.join(', ')}</span>
 						</Property>
 					{/if}
@@ -549,34 +575,27 @@
 			</Section>
 		{/if}
 
-		<Section title="Output" id="output-h">
+		<Section title={m.exec_detail_output()} id="output-h">
 			{#if !detail.permissions.read_output && !readsWorker && !detail.permissions.build_log}
-				<Notice>Output is visible to the submitter and Project admins.</Notice>
+				<Notice>{m.exec_detail_output_restricted()}</Notice>
 			{:else}
 				{#if detail.permissions.read_output}
-					<h3 class="mb-2 text-body font-medium">Result</h3>
+					<h3 class="mb-2 text-body font-medium">{m.exec_detail_result()}</h3>
 					<div class="mb-6 text-body">
 						{#if detail.output.result === 'available'}
 							<p class="mb-2">
-								{run.outcome === 'raised' || run.state === 'FAILED'
-									? 'The function raised an exception; the SDK re-raises it, with its remote traceback.'
-									: 'The function returned a value.'}
-								<span class="text-muted-foreground">
-									The Console never opens it: a result is a pickled Python object, and opening one
-									can run code. Read it with the SDK:
-								</span>
+								{resultLine}{gap(resultLine)}<span class="text-muted-foreground"
+									>{m.exec_detail_result_never_opened()}</span
+								>
 							</p>
-							<CopyBlock
-								label="Copy: Read the result"
-								text={`import nest\nvalue = nest.Execution.attach("${run.execution_id}").result()`}
-							/>
+							<CopyBlock label={m.exec_detail_result_copy()} text={readResult(run.execution_id)} />
 						{:else if detail.output.result === 'pending'}
-							<p class="text-muted-foreground">No result yet: the run hasn’t finished.</p>
+							<p class="text-muted-foreground">{m.exec_detail_result_pending()}</p>
 						{:else}
 							<p class="text-muted-foreground">
-								This run ended without a result{run.kind === 'batch'
-									? ' (a batch job has none)'
-									: ''}.
+								{run.kind === 'batch'
+									? m.exec_detail_result_none_batch()
+									: m.exec_detail_result_none()}
 							</p>
 						{/if}
 					</div>
@@ -589,18 +608,20 @@
 							bind:value={() => logTab, pickLog}
 							class="min-w-0 flex-1 overflow-x-auto overflow-y-hidden"
 						>
-							<Tabs.List aria-label="Logs">
-								<Tabs.Trigger value="output">Output</Tabs.Trigger>
+							<Tabs.List aria-label={m.exec_detail_logs()}>
+								<Tabs.Trigger value="output">{m.exec_detail_tab_output()}</Tabs.Trigger>
 								{#if readsWorker}
-									<Tabs.Trigger value="worker">Worker log</Tabs.Trigger>
+									<Tabs.Trigger value="worker">{m.exec_detail_tab_worker()}</Tabs.Trigger>
 								{/if}
 								{#if detail.permissions.build_log}
-									<Tabs.Trigger value="build">Environment build log</Tabs.Trigger>
+									<Tabs.Trigger value="build">{m.exec_detail_tab_build()}</Tabs.Trigger>
 								{/if}
 							</Tabs.List>
 						</Tabs.Root>
 					{:else}
-						<h3 class="flex h-9 flex-1 items-center text-body font-medium">Output</h3>
+						<h3 class="flex h-9 flex-1 items-center text-body font-medium">
+							{m.exec_detail_tab_output()}
+						</h3>
 					{/if}
 					{#if logText}
 						<label class="flex items-center gap-1.5 text-small text-muted-foreground">
@@ -609,74 +630,75 @@
 								checked={logHighlight.on}
 								onchange={(e) => logHighlight.set(e.currentTarget.checked)}
 							/>
-							<span class="max-sm:sr-only">Highlight</span>
+							<span class="max-sm:sr-only">{m.exec_detail_highlight()}</span>
 						</label>
-						<CopyButton text={logText} label="Copy log" size="icon-xs" />
+						<CopyButton text={logText} label={m.exec_detail_copy_log()} size="icon-xs" />
 					{/if}
 					{#if logTab !== 'build' && log?.status === 'available'}
 						{@render download(
 							`${path}/logs?stream=${shown}&download=1`,
 							`execution-${run.execution_id}-${shown}.log`,
-							shown === 'worker' ? 'Download worker log' : 'Download output'
+							shown === 'worker' ? m.exec_detail_download_worker() : m.exec_detail_download_output()
 						)}
 					{:else if logTab === 'build' && buildLog?.status === 'available'}
 						{@render download(
 							`${path}/build-log?download=1`,
 							`execution-${run.execution_id}-build.log`,
-							'Download build log'
+							m.exec_detail_download_build()
 						)}
 					{/if}
 				</div>
 				{#if logTab === 'build'}
 					{@render envLog()}
 				{:else if shown === 'output' && !detail.permissions.read_output}
-					<Notice>Output is visible to the submitter and Project admins.</Notice>
+					<Notice>{m.exec_detail_output_restricted()}</Notice>
 				{:else if detail.output.log === 'batch'}
-					<p class="text-body text-muted-foreground">
-						A batch job writes its output wherever its own script says; Nest doesn’t keep it.
-					</p>
+					<p class="text-body text-muted-foreground">{m.error_execution_no_log()}</p>
 				{:else if logError}
 					<Notice tone="bad">{logError}</Notice>
 				{:else if !log}
 					<p class="text-body text-muted-foreground" aria-live="polite">
-						{shown === 'worker' ? 'Reading the worker log…' : 'Reading the output…'}
+						{shown === 'worker' ? m.exec_detail_reading_worker() : m.exec_detail_reading_output()}
 					</p>
 				{:else if log.status !== 'available'}
 					<p class="text-body text-muted-foreground">{noLog(log, readsWorker)}</p>
 				{:else}
 					{#if shown === 'output' && log.rank !== null}
 						<p class="mb-2 text-small text-muted-foreground">
-							Rank {log.rank} of this distributed run. Read another rank with
-							<code class="font-mono">nest execution logs --rank N</code>.
+							<Rich
+								message={m.exec_detail_rank}
+								values={{ rank: String(log.rank) }}
+								code={{ command: 'nest execution logs --rank N' }}
+								codeClass="font-mono"
+							/>
 						</p>
 					{/if}
 					{#if log.truncated}
 						<p class="mb-2 text-small text-muted-foreground">
-							Showing the last {bytes(log.size - log.offset)} of {bytes(log.size)}, from the first
-							whole line. The download has up to 1 MiB;
-							<code class="font-mono"
-								>nest execution logs{shown === 'worker' ? ' --worker' : ''}</code
-							>
-							reads all of it.
+							<Rich
+								message={m.exec_detail_truncated}
+								values={{ shown: bytes(log.size - log.offset), size: bytes(log.size) }}
+								code={{
+									command: logsCommand(shown === 'worker')
+								}}
+								codeClass="font-mono"
+							/>
 						</p>
 					{/if}
 					{#if log.text}
 						{@render output(
 							log.text,
-							shown === 'worker' ? 'Worker log' : 'Function output',
+							shown === 'worker' ? m.exec_detail_worker_log() : m.exec_detail_function_output(),
 							'max-h-128',
 							shown === 'worker'
 						)}
 					{:else}
 						<p class="text-body text-muted-foreground">
-							{shown === 'worker' ? 'The worker log is empty.' : 'The function printed nothing.'}
+							{shown === 'worker' ? m.exec_detail_worker_empty() : m.exec_detail_output_empty()}
 						</p>
 					{/if}
 					<p class="mt-2 text-small text-muted-foreground">
-						{shown === 'worker'
-							? 'The worker job’s own lines and, for runs before separate output, the function’s. Shown to Platform administrators only, whatever their Project role.'
-							: 'What the function wrote to stdout and stderr.'}
-						Secrets this Nest knows of are shown as ***. Anything else is shown as printed.
+						{logAbout}{gap(logAbout)}{m.exec_detail_secrets()}
 					</p>
 				{/if}
 			{/if}
@@ -690,11 +712,12 @@
 
 	<ConfirmDialog
 		bind:open={cancelOpen}
-		title="Cancel this run?"
-		description="Nest asks Slurm to cancel job {run.slurm_job_id ??
-			'(none yet)'}. Work it has done so far is lost, and it can’t be resumed."
-		confirmLabel="Cancel run"
-		cancelLabel="Keep running"
+		title={m.exec_detail_cancel_title()}
+		description={m.exec_detail_cancel_description({
+			job: run.slurm_job_id === null ? m.exec_detail_cancel_no_job() : String(run.slurm_job_id)
+		})}
+		confirmLabel={m.exec_detail_cancel_run()}
+		cancelLabel={m.exec_detail_keep_running()}
 		danger
 		onconfirm={() =>
 			change(
@@ -703,7 +726,8 @@
 					fresh = null; // The page is read again with the run's new state.
 					return outcome;
 				},
-				(r) => CANCELLED[r.outcome] ?? 'Cancellation requested.'
+				(r) =>
+					(Object.hasOwn(CANCELLED, r.outcome) ? CANCELLED[r.outcome] : m.exec_detail_cancel_sent)()
 			)}
 	/>
 {/if}
@@ -725,36 +749,35 @@
 {/snippet}
 
 {#snippet envLog()}
-	<p class="mb-2 text-small text-muted-foreground">
-		The latest attempt’s environment build job, for platform administrators. Members see only its
-		state and failure reason. Every read is audited.
-	</p>
+	<p class="mb-2 text-small text-muted-foreground">{m.exec_detail_build_about()}</p>
 	{#if !readsBuildLog}
 		<p class="text-body text-muted-foreground">
 			{latestBuild?.source === 'cache_hit'
-				? 'The environment was ready already (cache hit), so no build job ran.'
-				: 'No environment build recorded for the latest attempt.'}
+				? m.exec_detail_build_cache_hit()
+				: m.exec_detail_build_none()}
 		</p>
 	{:else if buildLogError}
 		<Notice tone="bad">{buildLogError}</Notice>
 	{:else if !buildLog}
-		<p class="text-body text-muted-foreground" aria-live="polite">Reading the build log…</p>
+		<p class="text-body text-muted-foreground" aria-live="polite">
+			{m.exec_detail_reading_build()}
+		</p>
 	{:else if buildLog.status !== 'available'}
 		<p class="text-body text-muted-foreground">{noLog(buildLog)}</p>
 	{:else}
 		{#if buildLog.truncated}
 			<p class="mb-2 text-small text-muted-foreground">
-				Showing the last {bytes(buildLog.size - buildLog.offset)} of {bytes(buildLog.size)}, from
-				the first whole line. The download has up to 1 MiB.
+				{m.exec_detail_truncated_build({
+					shown: bytes(buildLog.size - buildLog.offset),
+					size: bytes(buildLog.size)
+				})}
 			</p>
 		{/if}
 		{#if buildLog.text}
-			{@render output(buildLog.text, 'Environment build log')}
+			{@render output(buildLog.text, m.exec_detail_tab_build())}
 		{:else}
-			<p class="text-body text-muted-foreground">The log is empty.</p>
+			<p class="text-body text-muted-foreground">{m.exec_detail_log_empty()}</p>
 		{/if}
-		<p class="mt-2 text-small text-muted-foreground">
-			Secrets this Nest knows of are shown as ***.
-		</p>
+		<p class="mt-2 text-small text-muted-foreground">{m.exec_detail_secrets_build()}</p>
 	{/if}
 {/snippet}

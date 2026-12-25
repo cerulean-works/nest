@@ -37,6 +37,7 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `GET` | `/api/admin/email/tests` | Recent test messages, newest first |
 | `POST` | `/api/admin/email/tests` | Queue the fixed test message: `{"recipient", "request_id"}` |
 | `GET` | `/api/admin/email/tests/<id>` | One test message's delivery state |
+| `GET` | `/api/admin/usage?from&to&format` | GPU-hours of every Project, User and User x Project pair; `format=csv` exports them (see [`auth.usage_api`]) |
 | `GET` | `/api/admin/ci-access?status&limit` | CI access requests (G02e), pending by default |
 | `GET` | `/api/admin/ci-access/<id>` | One CI access request |
 | `POST` | `/api/admin/ci-access/<id>/approve`, `/reject`, `/revoke` | Decide or revoke it (see [`auth.ci_access_api`]) |
@@ -135,7 +136,9 @@ from ..db.limits import LIMIT_NAMES, PlatformCeiling, ProjectLimit, UsageTotals,
 from ..db.platforms import Platform
 from ..db.projects import SUPPORT_MAX_DURATION, Project
 from ..db.scratch import StorageSummary
+from .api_tokens_api import ADMIN_TOKEN_ROUTES, admin_api_tokens
 from .ci_access_api import ADMIN_CI_ROUTES, admin_ci_access_api
+from .usage_api import admin_usage_api
 
 if TYPE_CHECKING:
     from .web import _Handler
@@ -143,6 +146,7 @@ if TYPE_CHECKING:
 __all__ = ["ADMIN_ROUTES", "admin_api"]
 
 ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
+    **ADMIN_TOKEN_ROUTES,
     ("users",): ("GET",),
     ("users", "{id}"): ("GET",),
     ("users", "{id}", "projects"): ("GET",),
@@ -170,6 +174,7 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("provider-policy",): ("GET",),
     ("settings",): ("GET",),
     ("audit",): ("GET",),
+    ("usage",): ("GET",),
     ("email",): ("GET",),
     ("email", "tests"): ("GET", "POST"),
     ("email", "tests", "{n}"): ("GET",),
@@ -332,6 +337,7 @@ def platform_json(platform: Platform) -> dict[str, object]:
         "source": platform.source,
         "status": platform.status,
         "is_default": platform.is_default,
+        "gpu": platform.gpu,
     }
 
 
@@ -547,7 +553,7 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
     parts = rest.split("/") if rest else []
     shape: list[str] = []
     for i, part in enumerate(parts):
-        if i == 1 and parts[0] in ("users", "projects", "ci-access"):
+        if i == 1 and parts[0] in ("users", "projects", "ci-access", "api-tokens"):
             if _uuid_or_none(part) is None:
                 handler._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
@@ -571,6 +577,12 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
         return
     if route[0] == "ci-access":
         admin_ci_access_api(handler, method, route, parts, who, body)
+        return
+    if route == ("usage",):
+        admin_usage_api(handler, who)
+        return
+    if route[0] == "api-tokens":
+        admin_api_tokens(handler, method, route, parts, who, body)
         return
     limit = int(query("limit") or 50)
     if route == ("users",):

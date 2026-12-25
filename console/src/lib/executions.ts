@@ -4,6 +4,8 @@
  */
 
 import type { StateTone } from '@cerulean-works/ui';
+import { formatLocale } from './i18n.ts';
+import { m } from './paraglide/messages.js';
 
 export const STATES = [
 	'PREPARING',
@@ -159,31 +161,38 @@ export interface Accounting {
 
 /** CPUs allocated, and how many were busy on average (TotalCPU ÷ run time) when both are known. */
 export function cpuUse(a: Accounting): string {
-	if (a.alloc_cpus === null) return 'Not reported';
-	const allocated = `${a.alloc_cpus} allocated`;
+	if (a.alloc_cpus === null) return m.exec_cpus_not_reported();
+	const allocated = m.exec_cpus_allocated({ count: number(a.alloc_cpus) });
 	if (a.total_cpu_seconds === null || !a.elapsed_seconds) return allocated;
 	const busy = a.total_cpu_seconds / a.elapsed_seconds;
-	const share = a.alloc_cpus ? ` (${Math.round((100 * busy) / a.alloc_cpus)}%)` : '';
-	return `${allocated} · ${busy.toFixed(1)} busy on average${share}`;
+	const shown = number(busy, 1);
+	if (!a.alloc_cpus) return m.exec_cpus_busy({ allocated, busy: shown });
+	const share = new Intl.NumberFormat(formatLocale(), { style: 'percent' }).format(
+		busy / a.alloc_cpus
+	);
+	return m.exec_cpus_busy_share({ allocated, busy: shown, share });
 }
 
 /** Memory allocated, and the largest resident set Slurm measured (MaxRSS) when reported. */
 export function memoryUse(a: Accounting): string {
 	const allocated =
-		a.alloc_memory_mb === null ? null : `${memory(a.alloc_memory_mb * 1024 * 1024)} allocated`;
-	const peak = a.max_rss_bytes === null ? null : `${memory(a.max_rss_bytes)} peak`;
-	return [allocated, peak].filter(Boolean).join(' · ') || 'Not reported';
+		a.alloc_memory_mb === null
+			? null
+			: m.exec_memory_allocated({ size: memory(a.alloc_memory_mb * 1024 * 1024) });
+	const peak =
+		a.max_rss_bytes === null ? null : m.exec_memory_peak({ size: memory(a.max_rss_bytes) });
+	return [allocated, peak].filter(Boolean).join(' · ') || m.exec_cpus_not_reported();
 }
 
 /** GPUs allocated, such as "2 × a100", from AllocTRES. */
 export function gpuUse(a: Accounting): string {
-	if (a.alloc_gpus === null) return 'None reported';
-	return a.gpu_type ? `${a.alloc_gpus} × ${a.gpu_type}` : `${a.alloc_gpus}`;
+	if (a.alloc_gpus === null) return m.exec_gpus_none();
+	return a.gpu_type ? `${number(a.alloc_gpus)} × ${a.gpu_type}` : number(a.alloc_gpus);
 }
 
 /** A memory size, as "512 MiB" or "1.5 GiB". */
 export function memory(n: number): string {
-	if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GiB`;
+	if (n >= 1024 ** 3) return `${number(n / 1024 ** 3, 1)} GiB`;
 	return bytes(n);
 }
 
@@ -265,14 +274,15 @@ export interface CancelOutcome {
  * approved CI access, or a service principal's operator-given name ("Service" without one).
  */
 export function submitter(row: Pick<ExecutionRow, 'mine' | 'owner'>): string {
-	if (row.mine) return 'You';
+	if (row.mine) return m.exec_submitter_you();
 	const owner = row.owner;
 	if (!owner) return '—';
 	if (owner.kind === 'service') {
-		if (owner.ci) return `CI · ${owner.ci.repository} (${owner.ci.workflow})`;
-		return owner.name || 'Service';
+		if (owner.ci)
+			return m.exec_submitter_ci({ repository: owner.ci.repository, workflow: owner.ci.workflow });
+		return owner.name || m.exec_submitter_service();
 	}
-	return owner.name || 'Former member';
+	return owner.name || m.exec_submitter_former();
 }
 
 /**
@@ -282,16 +292,16 @@ export function submitter(row: Pick<ExecutionRow, 'mine' | 'owner'>): string {
 export function accessPeople(ci: Pick<CISubmitter, 'requested_by' | 'approved_by'>): string {
 	const requested = ci.requested_by;
 	const approved = ci.approved_by;
-	if (requested && approved) return `Access requested by ${requested}, approved by ${approved}`;
-	if (requested) return `Access requested by ${requested}; approver not shown`;
-	if (approved) return `Access approved by ${approved}; requester not shown`;
+	if (requested && approved) return m.exec_access_both({ requested, approved });
+	if (requested) return m.exec_access_requested({ requested });
+	if (approved) return m.exec_access_approved({ approved });
 	return '';
 }
 
 /** The pinned branch or tag of CI access, as "main" or "tag v1.2". */
 export function refLabel(ref: string): string {
 	if (ref.startsWith('refs/heads/')) return ref.slice('refs/heads/'.length);
-	if (ref.startsWith('refs/tags/')) return `tag ${ref.slice('refs/tags/'.length)}`;
+	if (ref.startsWith('refs/tags/')) return m.exec_ref_tag({ tag: ref.slice('refs/tags/'.length) });
 	return ref;
 }
 
@@ -306,47 +316,56 @@ export function toneOf(state: string): StateTone {
 
 /** A state in words. `UNKNOWN` is said as it is: Nest never guesses an outcome. */
 export function stateLabel(state: string, cancelRequested = false): string {
-	const words: Record<string, string> = {
-		PREPARING: 'Preparing',
-		QUEUED: 'Queued',
-		RUNNING: 'Running',
-		SUCCEEDED: 'Succeeded',
-		FAILED: 'Failed',
-		CANCELLED: 'Cancelled',
-		UNKNOWN: 'Unknown'
+	const words: Record<string, () => string> = {
+		PREPARING: m.state_preparing,
+		QUEUED: m.state_queued,
+		RUNNING: m.state_running,
+		SUCCEEDED: m.state_succeeded,
+		FAILED: m.state_failed,
+		CANCELLED: m.state_cancelled,
+		UNKNOWN: m.state_unknown
 	};
-	const text = words[state] ?? state;
+	const text = Object.hasOwn(words, state) ? words[state]() : state;
 	return cancelRequested && !['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(state)
-		? `${text} · cancel requested`
+		? m.state_cancel_requested({ state: text })
 		: text;
 }
 
-export const STAGES: Record<string, string> = {
-	preparing: 'Preparing',
-	environment_build: 'Building the environment',
-	staging: 'Staging the call',
-	submitting: 'Submitting'
+const STAGES: Record<string, () => string> = {
+	preparing: m.stage_preparing,
+	environment_build: m.stage_environment_build,
+	staging: m.stage_staging,
+	submitting: m.stage_submitting
 };
 
+/** A live run's stage, said plainly; one this Console doesn't know, as the server names it. */
+export const stageLabel = (stage: string): string =>
+	Object.hasOwn(STAGES, stage) ? STAGES[stage]() : stage;
+
 /** Where a state comes from (`ExecutionStatus.evidence`). */
-export const EVIDENCE: Record<string, string> = {
-	current: 'Just asked Slurm',
-	recorded: 'From Nest’s records',
-	unavailable: 'Slurm couldn’t be asked just now; showing Nest’s records',
-	user_session_required: 'Needs the submitter’s own HPC session; showing Nest’s records',
-	other_platform: 'Ran on another Platform; showing Nest’s records'
+const EVIDENCE: Record<string, () => string> = {
+	current: m.evidence_current,
+	recorded: m.evidence_recorded,
+	unavailable: m.evidence_unavailable,
+	user_session_required: m.evidence_user_session_required,
+	other_platform: m.evidence_other_platform
 };
+
+/** Where a run's state came from, said plainly; an unknown one as the server names it. */
+export const evidenceLabel = (evidence: string): string =>
+	Object.hasOwn(EVIDENCE, evidence) ? EVIDENCE[evidence]() : evidence;
 
 /** A span of time, as "3 s", "4 min 05 s" or "2 h 03 min". */
 export function span(ms: number): string {
 	if (!Number.isFinite(ms) || ms < 0) return '—';
 	const s = Math.floor(ms / 1000);
-	if (s < 60) return `${s} s`;
-	const m = Math.floor(s / 60);
-	if (m < 60) return `${m} min ${String(s % 60).padStart(2, '0')} s`;
-	const h = Math.floor(m / 60);
-	if (h < 48) return `${h} h ${String(m % 60).padStart(2, '0')} min`;
-	return `${Math.floor(h / 24)} d ${h % 24} h`;
+	if (s < 60) return m.unit_seconds({ s: String(s) });
+	const min = Math.floor(s / 60);
+	const pad = (n: number) => String(n).padStart(2, '0');
+	if (min < 60) return m.unit_minutes_seconds({ m: String(min), s: pad(s % 60) });
+	const h = Math.floor(min / 60);
+	if (h < 48) return m.unit_hours_minutes({ h: String(h), m: pad(min % 60) });
+	return m.unit_days_hours({ d: String(Math.floor(h / 24)), h: String(h % 24) });
 }
 
 /**
@@ -366,9 +385,12 @@ export function elapsed(
 /** The shape without its partition (the one part with no bound on its length), as "4 CPU · 2 × A100". */
 export function shapeCore(r: Resources): string {
 	const parts: string[] = [];
-	if (r.cpu) parts.push(`${r.cpu} CPU`);
-	if (r.gpu) parts.push(r.gpu_type ? `${r.gpu} × ${r.gpu_type}` : `${r.gpu} GPU`);
-	if (r.nodes && r.nodes > 1) parts.push(`${r.nodes} nodes`);
+	if (r.cpu) parts.push(m.exec_shape_cpu({ count: number(r.cpu) }));
+	if (r.gpu)
+		parts.push(
+			r.gpu_type ? `${number(r.gpu)} × ${r.gpu_type}` : m.exec_shape_gpu({ count: number(r.gpu) })
+		);
+	if (r.nodes && r.nodes > 1) parts.push(m.exec_shape_nodes({ count: number(r.nodes) }));
 	return parts.join(' · ');
 }
 
@@ -379,9 +401,9 @@ export function shape(r: Resources): string {
 
 /** A byte count, as "812 B", "64.0 KiB" or "1.5 MiB". */
 export function bytes(n: number): string {
-	if (n < 1024) return `${n} B`;
-	if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
-	return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+	if (n < 1024) return `${number(n)} B`;
+	if (n < 1024 * 1024) return `${number(n / 1024, 1)} KiB`;
+	return `${number(n / (1024 * 1024), 1)} MiB`;
 }
 
 /**
@@ -390,23 +412,15 @@ export function bytes(n: number): string {
  * ended leaves no file when the job never wrote one or the file was removed since.
  */
 export function noLog(log: Pick<ExecutionLog, 'status' | 'terminal'>, workerLog = false): string {
-	if (log.status === 'cache_hit') {
-		return 'The environment was ready already (cache hit), so no build job ran and there is no build log.';
-	}
+	if (log.status === 'cache_hit') return m.exec_no_log_cache_hit();
 	if (log.status === 'not_separated') {
-		return workerLog
-			? 'This run started before Nest kept a function’s output apart from the worker’s own lines. Its output is only in the Worker log.'
-			: 'This run started before Nest kept a function’s output apart from the worker’s own lines, so its output isn’t available here.';
+		return workerLog ? m.exec_no_log_not_separated_worker() : m.exec_no_log_not_separated();
 	}
 	if (log.status === 'not_started') {
-		return log.terminal
-			? 'This run ended before a Slurm job started, so there is no log.'
-			: 'No Slurm job yet, so there is no log. It appears once the job starts writing.';
+		return log.terminal ? m.exec_no_log_not_started_ended() : m.exec_no_log_not_started();
 	}
-	if (log.status === 'not_yet_written' && !log.terminal) {
-		return 'The job hasn’t written any output yet.';
-	}
-	return 'The Slurm job left no log file on the HPC system. It wrote none, or the file was removed or purged since. Nest keeps no copy.';
+	if (log.status === 'not_yet_written' && !log.terminal) return m.exec_no_log_not_yet_written();
+	return m.exec_no_log_missing();
 }
 
 /**
@@ -419,38 +433,46 @@ export function buildStep(
 	ended: boolean,
 	now = Date.now()
 ): { at: string | null; text: string; tone: StateTone } {
-	const job = b.slurm_job_id ? ` (job ${b.slurm_job_id})` : '';
+	const job = b.slurm_job_id ? m.exec_step_job({ id: String(b.slurm_job_id) }) : '';
 	if (b.source === 'cache_hit')
-		return { at: b.queued_at, text: 'Environment ready (cache hit)', tone: 'finished' };
+		return { at: b.queued_at, text: m.exec_step_env_cache_hit(), tone: 'finished' };
 	const from = b.started_at ?? b.queued_at;
 	const took = (end: number) => (from ? span(end - new Date(from).getTime()) : '—');
 	if (b.state === 'succeeded')
 		return {
 			at: b.finished_at,
-			text: `Environment built in ${b.finished_at ? took(new Date(b.finished_at).getTime()) : '—'}${job}`,
+			text: m.exec_step_env_built({
+				took: b.finished_at ? took(new Date(b.finished_at).getTime()) : '—',
+				job
+			}),
 			tone: 'finished'
 		};
 	if (b.state === 'failed')
 		return {
 			at: b.finished_at,
-			text: `Environment build failed${job}${b.failure_reason ? `: ${b.failure_reason}` : ''}`,
+			text: b.failure_reason
+				? m.exec_step_env_failed_reason({ job, reason: b.failure_reason })
+				: m.exec_step_env_failed({ job }),
 			tone: 'failed'
 		};
 	if (ended)
 		return {
 			at: null,
-			text: `Environment build${job}: last seen ${b.state === 'running' ? 'running' : 'queued'}, outcome not recorded`,
+			text:
+				b.state === 'running'
+					? m.exec_step_env_unknown_running({ job })
+					: m.exec_step_env_unknown_queued({ job }),
 			tone: 'preempting'
 		};
 	if (b.state === 'running')
 		return {
 			at: b.started_at,
-			text: `Environment build running for ${took(now)}${job}`,
+			text: m.exec_step_env_running({ took: took(now), job }),
 			tone: 'running'
 		};
 	return {
 		at: b.queued_at,
-		text: b.slurm_job_id ? `Environment build submitted${job}` : 'Environment build pending',
+		text: b.slurm_job_id ? m.exec_step_env_submitted({ job }) : m.exec_step_env_pending(),
 		tone: 'running'
 	};
 }
@@ -474,12 +496,13 @@ export function listQuery(f: {
 }
 
 /** The time ranges offered, as hours back from now; 0 is every time. */
-export const RANGES = [
-	{ value: '0', label: 'Any time' },
-	{ value: '24', label: 'Last 24 hours' },
-	{ value: '168', label: 'Last 7 days' },
-	{ value: '720', label: 'Last 30 days' }
-] as const;
+export const ranges = () =>
+	[
+		{ value: '0', label: m.exec_range_any() },
+		{ value: '24', label: m.exec_range_24h() },
+		{ value: '168', label: m.exec_range_7d() },
+		{ value: '720', label: m.exec_range_30d() }
+	] as const;
 
 /** The start of a range, as RFC 3339 with an offset; undefined for every time. */
 export function since(hours: string, now = Date.now()): string | undefined {
@@ -504,7 +527,7 @@ export interface TimelineStep {
  * shown without a time, never with a guessed one.
  */
 export function submissionSteps(a: Attempt): TimelineStep[] {
-	const out: TimelineStep[] = [{ at: a.created_at, text: 'Accepted by Nest', tone: 'idle' }];
+	const out: TimelineStep[] = [{ at: a.created_at, text: m.exec_step_accepted(), tone: 'idle' }];
 	const env = a.environment_build;
 	const ended = ['SUCCEEDED', 'FAILED', 'CANCELLED', 'UNKNOWN'].includes(a.state);
 	const built = env?.source === 'build';
@@ -514,7 +537,7 @@ export function submissionSteps(a: Attempt): TimelineStep[] {
 		if (sent && env.slurm_job_id)
 			out.push({
 				at: sent,
-				text: `Environment build submitted (job ${env.slurm_job_id})`,
+				text: m.exec_step_env_submitted_job({ id: String(env.slurm_job_id) }),
 				tone: 'idle'
 			});
 		const b = buildStep(env, ended);
@@ -532,18 +555,33 @@ export function submissionSteps(a: Attempt): TimelineStep[] {
 	if (workerSent)
 		out.push({
 			at: workerAt,
-			text: 'Slurm submission started (sbatch)',
+			text: m.exec_step_sbatch(),
 			tone: 'idle'
 		});
 	if (a.submitted_at)
 		out.push({
 			at: a.submitted_at,
-			text: a.slurm_job_id ? `Slurm job ${a.slurm_job_id} recorded` : 'Slurm job recorded',
+			text: a.slurm_job_id
+				? m.exec_step_job_recorded_id({ id: String(a.slurm_job_id) })
+				: m.exec_step_job_recorded(),
 			tone: 'running'
 		});
 	if (a.cancel_requested_at)
-		out.push({ at: a.cancel_requested_at, text: 'Cancellation requested', tone: 'preempting' });
+		out.push({
+			at: a.cancel_requested_at,
+			text: m.exec_step_cancel_requested(),
+			tone: 'preempting'
+		});
 	if (a.cancel_signalled_at)
-		out.push({ at: a.cancel_signalled_at, text: 'scancel sent', tone: 'preempting' });
+		out.push({ at: a.cancel_signalled_at, text: m.exec_step_scancel(), tone: 'preempting' });
 	return out;
+}
+
+/** A count or measure in the page's language, with `digits` decimals when given. */
+export function number(n: number, digits?: number): string {
+	return new Intl.NumberFormat(formatLocale(), {
+		minimumFractionDigits: digits,
+		maximumFractionDigits: digits ?? 3,
+		useGrouping: false
+	}).format(n);
 }

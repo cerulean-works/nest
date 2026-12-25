@@ -269,7 +269,11 @@ def test_link_mode_is_a_platform_setting_that_reaches_the_build_script():
 
 
 def test_apptainer_is_a_platform_setting_that_reaches_the_build_script():
-    assert _legacy_shape().env_build_apptainer == "apptainer"
+    # Unset: builds run the Platform's CONTAINER_EXECUTABLE, `apptainer` by default (#485).
+    assert _legacy_shape().env_build_apptainer is None
+    assert _sbatch_args(JobShapePolicy(), account="proj", partition="h200_256gpu")[-2] == (
+        "apptainer"
+    )
     shape = _legacy_shape(NEST_SLURM_ENV_BUILD_APPTAINER="/opt/apptainer/bin/apptainer")
     args = _sbatch_args(shape, account="proj", partition="h200_256gpu")
     assert args[-2] == "/opt/apptainer/bin/apptainer"

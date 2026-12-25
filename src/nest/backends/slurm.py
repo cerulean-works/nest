@@ -4,10 +4,10 @@ import shlex
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import ClassVar
 
 from .. import outcome, user_output
@@ -24,10 +24,12 @@ from ..compute_network import (
     check_compute_network,
 )
 from ..config import (
+    DEFAULT_CONTAINER_EXECUTABLE,
     DEFAULT_PARTITION,
     JobShapePolicy,
     _feature_expression,
     _hostlist,
+    container_executable,
     hostlist_contains,
     load_log_level,
     slurm_job_name,
@@ -41,6 +43,7 @@ from ..errors import (
     RemoteCommandError,
     SessionUnavailableError,
     SlurmJobError,
+    SlurmSubmissionRefusedError,
     SSHError,
     SSHTimeoutError,
     SubmissionUnknownError,
@@ -120,6 +123,37 @@ ENVIRONMENT_SCRIPT = "project/scripts/environment-smoke.sbatch"
 _OUTPUT_PATH = re.compile(r"/(?:[A-Za-z0-9_.-]+/)+(?:worker|env)-%j\.out")
 """An `sbatch --output` Nest passes: an attempt's own directory (see
 `SlurmBackend.log_path`), then the job's log name with Slurm's `%j` for its ID."""
+
+_GPU_FREE_SCRIPT = re.compile(r"/(?:[A-Za-z0-9_.-]+/)+worker\.sbatch")
+"""Where a GPU-less job's copy of the worker script is written: an attempt's own
+directory (see `SlurmBackend.submit`'s `gpu_free_script`)."""
+
+GPU_GRES_NAMES = frozenset({"gpu", "shard", "mps"})
+"""The GPU family of Slurm GRES: GPUs, and GPU shares (`shard`, CUDA `mps`). A
+Platform without GPUs refuses every one of them."""
+
+_STRIP_GPU_DIRECTIVES = (
+    r"/^#S(BATCH|LURM)([[:space:]].*)?([Gg][Pp][Uu]|--gres|[Gg][Rr][Ee][Ss]\/|[[:space:]]-G)/d"
+)
+"""`sed -E` program that drops every directive line (`#SBATCH`, or Slurm's legacy
+`#SLURM`) naming GPUs from a batch script:
+any option mentioning `gpu` (`--gpus`, `--gpus-per-node`, `--gpus-per-task`,
+`--gpu-bind`, `--mem-per-gpu`, `--cpus-per-gpu`, ...), every `--gres` and TRES
+`gres/` request (so the whole GPU family, `gpu`, `shard` and `mps`), and `-G`, with
+`=` or a space."""
+
+_GPU_DIRECTIVE_CHECK = r"^[[:space:]]*#S(BATCH|LURM).*(gpu|gres|[[:space:]]-g)"
+"""`grep -Ei` pattern the stripped copy must not match, broader than the strip (any
+case, leading blanks): if it does, the submission is refused before `sbatch`."""
+
+_SCHEDULER_VARIABLES = ("SBATCH", "SLURM", "SALLOC", "SRUN")
+"""Prefixes (before `_`) of the input variables `sbatch` reads options from, such as
+`SBATCH_GRES`, `SBATCH_GPUS` and `SBATCH_PARTITION`, and of the `SALLOC_*`/`SRUN_*`
+variables a job's own commands would read. A Platform without GPUs submits without
+them (see [`backends.slurm.SlurmBackend.submit`]), except `SLURM_CONF`."""
+_KEPT_SCHEDULER_VARIABLE = "SLURM_CONF"
+"""Kept: it selects the login node's own Slurm configuration, not what a job asks for."""
+_SCHEDULER_NAME = "(" + "|".join(_SCHEDULER_VARIABLES) + ")_[A-Za-z0-9_]*"
 
 _SUBMIT_MARKER = "nest-sbatch-started"
 """Printed before `sbatch` so an SSH failure can show whether submission began."""
@@ -714,6 +748,11 @@ class SlurmConfig:
             environment's use mark on every cache hit, under the shared lock
             environment GC takes exclusively. Set only with `NEST_ENV_GC_DAYS`; off,
             a cache hit only reads, as before.
+        container_executable (`str`, *optional*, defaults to `"apptainer"`): The
+            Platform's `CONTAINER_EXECUTABLE` (see [`config.PlatformProfile`]): the
+            container program its jobs run. Any other value than the default is
+            passed to the worker script as its fourteenth argument, so a Platform
+            that leaves it unset submits exactly what it did before.
     """
 
     ssh_host: str
@@ -741,9 +780,12 @@ class SlurmConfig:
     worker_bundle: WorkerBundle | None = None
     compute_network: str = DEFAULT_COMPUTE_NETWORK
     environment_marks: bool = False
+    container_executable: str = DEFAULT_CONTAINER_EXECUTABLE
 
     def __post_init__(self):
         check_compute_network(self.compute_network)
+        if not container_executable(self.container_executable):
+            raise ValueError(f"Invalid container executable {self.container_executable!r}")
         if not re.fullmatch(r"[a-z0-9_-]{0,64}", self.platform_id):
             raise ValueError(f"Invalid Platform ID {self.platform_id!r}")
         if self.max_result_bytes is not None and self.max_result_bytes < 1:
@@ -786,7 +828,8 @@ def environment_id(pyproject_toml: bytes, uv_lock: bytes) -> str:
 
 
 _APPTAINER_MISSING = re.compile(
-    r"^error: apptainer not found on ([A-Za-z0-9][A-Za-z0-9._-]{0,252}) \(looked for ", re.MULTILINE
+    r"^error: (?:apptainer|singularity) not found on ([A-Za-z0-9][A-Za-z0-9._-]{0,252}) \(looked for ",
+    re.MULTILINE,
 )
 
 _USER_SIDE_BUILD_FAILURE = re.compile(r"^error: uv sync failed with exit status ", re.MULTILINE)
@@ -802,11 +845,12 @@ operator (#427), and so its recorded failure reason and error message. Written o
 [`backends.slurm.SlurmBackend`] from Slurm's exit code, never read from the build log."""
 
 _OPERATOR_ONLY_LINE = re.compile(
-    r"^(?:error: apptainer not found on .*"
+    r"^(?:error: (?:apptainer|singularity) not found on .*"
     r"|.*(?:\bNEST_SLURM_|\bNEST_PLATFORM_|\bENV_BUILD_\w|\bWORKER_EXCLUDE\b).*)(?:\n|$)",
     re.MULTILINE,
 )
-"""A build log line meant for operators: the script's `apptainer not found on <node>` and the
+"""A build log line meant for operators: the script's `apptainer not found on <node>` (or
+`singularity`, when that is the program it looked for) and the
 hints naming Platform settings, or the Controller's exclude suggestion."""
 
 
@@ -932,6 +976,370 @@ class ShapeMemoryUnsetError(InvalidShapeError):
         )
 
 
+BATCH_SCRIPT_LIMIT = 4 * 1024 * 1024
+"""The largest batch script, in bytes, a CPU-only Platform reads and checks: Slurm's
+own default `max_script_size`."""
+
+# The comment prefixes sbatch reads options from: `#SBATCH`, and the deprecated
+# `#SLURM` it still parses (with a warning).
+_DIRECTIVE_MAGIC = ("#SBATCH", "#SLURM")
+# The other script formats sbatch translates into its own options unless given
+# `--ignore-pbs` (`xlate_batch_script`): lines beginning, at their first column and
+# in this case, with `#PBS` or `#BSUB`, anywhere in the script.
+_TRANSLATED_MAGIC = ("#PBS", "#BSUB")
+# Long options whose value lists GRES/TRES (`gpu:1`, `gres/gpu:1`), matched as getopt
+# does, by any unambiguous prefix of at least `--gr`/`--tr`.
+_GRES_OPTIONS = ("--gres", "--tres-per-task", "--tres-bind")
+# The strict directive grammar of a Platform without GPUs: after the prefix, tokens
+# separated by spaces or tabs only, each `-x`, `--name` or `--name=value`, or a bare
+# value (not starting with `-`) for the option just before it.
+_DIRECTIVE_CHARACTERS = re.compile(r"[A-Za-z0-9._:,=/@%+ \t-]*")
+_SHORT_OPTION = re.compile(r"-[A-Za-z0-9]")
+_LONG_OPTION = re.compile(r"--([A-Za-z0-9][A-Za-z0-9-]*)(?:=([A-Za-z0-9._:,=/@%+-]+))?")
+_DIRECTIVE_VALUE = re.compile(r"[A-Za-z0-9._:,=/@%+][A-Za-z0-9._:,=/@%+-]*")
+
+
+def _gpu_gres(item: str) -> bool:
+    """Whether one GRES/TRES list item (`gpu:2`, `shard:1`, `gres/mps:50`, or the TRES
+    `type/name=count` form, `gres/gpu=1`, `gres/gpu:a100=1`) is of the GPU family
+    ([`backends.slurm.GPU_GRES_NAMES`]), whatever its count or type."""
+    item = item.strip().removeprefix("gres/").removeprefix("gres:")
+    return re.split(r"[:=]", item, maxsplit=1)[0] in GPU_GRES_NAMES
+
+
+# The blanks of C's `isspace`, which sbatch uses to split arguments.
+_C_SPACE = " \t\n\v\f\r"
+# Characters a batch script on a Platform without GPUs may not contain: sbatch reads
+# lines and arguments around them differently from a plain `\n` split, and NUL
+# ends a C string early.
+_UNSUPPORTED_SCRIPT_CHARACTERS = frozenset("\r\v\f\0")
+
+
+def batch_script_unsupported_character(text: str) -> tuple[str, int] | None:
+    """
+    The first character of a batch script that a Platform without GPUs refuses
+    (`\r`, including a DOS `\r\n` line end, `\v`, `\f` or NUL), escaped, with its
+    1-based line number (lines split on `\n`, as sbatch splits them); `None` when the
+    script has none, so the directive checks read it exactly as sbatch does.
+    """
+    for number, line in enumerate(text.split("\n"), start=1):
+        for character in line:
+            if character in _UNSUPPORTED_SCRIPT_CHARACTERS:
+                return repr(character)[1:-1], number
+    return None
+
+
+def batch_script_translated_directives(text: str) -> tuple[str, ...]:
+    """
+    The other schedulers' directive prefixes a batch script uses that `sbatch` would
+    translate into its own options (`#PBS`, `#BSUB`), matched as `sbatch` matches
+    them: a line beginning with the prefix, in that case, anywhere in the script.
+    A Platform without GPUs refuses them rather than check a second grammar.
+
+    Returns:
+        `tuple[str, ...]`: Each prefix found, once, in order.
+    """
+    found: list[str] = []
+    for line in text.split("\n"):
+        for magic in _TRANSLATED_MAGIC:
+            if line.startswith(magic) and magic not in found:
+                found.append(magic)
+    return tuple(found)
+
+
+def _directive_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Each `#SBATCH`/`#SLURM` line of a script, anywhere in it (lines split on `\n`
+    only, as sbatch splits them), as its 1-based number and the text after the prefix.
+    A prefix after leading blanks counts too, though sbatch ignores it."""
+    for number, line in enumerate(text.split("\n"), start=1):
+        stripped = line.lstrip(_C_SPACE)
+        magic = next((m for m in _DIRECTIVE_MAGIC if stripped.startswith(m)), None)
+        if magic is not None:
+            yield number, stripped[len(magic) :]
+
+
+def _directive_options(rest: str) -> list[tuple[str, str | None, str]] | str:
+    """
+    The options of one directive line (the text after its prefix) under the strict
+    grammar, as `(name, value, as written)`: a name is `-x` or `--name`, and a value
+    is `--name=value`'s or a bare token's. A bare value binds to the option right
+    before it when that option has no value yet (`-x value`, `--name value`); any
+    other bare token is refused. Returns why the line is refused instead, when it
+    has a character outside the grammar (`\\`, quotes, `` ` ``, `$`, `#`, ...) or a
+    token that is none of these forms.
+    """
+    if not _DIRECTIVE_CHARACTERS.fullmatch(rest):
+        bad = next(c for c in rest if not _DIRECTIVE_CHARACTERS.fullmatch(c))
+        return f"the character {repr(bad)[1:-1]!r}"
+    options: list[tuple[str, str | None, str]] = []
+    bindable = False
+    for token in re.split(r"[ \t]+", rest.strip(" \t")) if rest.strip(" \t") else ():
+        if _SHORT_OPTION.fullmatch(token):
+            options.append((token, None, token))
+            bindable = True
+        elif match := _LONG_OPTION.fullmatch(token):
+            options.append((f"--{match[1]}", match[2], token))
+            bindable = match[2] is None
+        elif bindable and _DIRECTIVE_VALUE.fullmatch(token):
+            name, _, written = options[-1]
+            options[-1] = (name, token, f"{written} {token}")
+            bindable = False
+        else:
+            return f"the token {token!r}"
+    return options
+
+
+def batch_script_unsupported_directive(text: str) -> tuple[int, str] | None:
+    """
+    The first `#SBATCH`/`#SLURM` line, anywhere in a batch script, that the strict
+    grammar of a Platform without GPUs refuses (see `_directive_options`), as its
+    1-based number and why; `None` when every directive line is in the grammar.
+    """
+    for number, rest in _directive_lines(text):
+        parsed = _directive_options(rest)
+        if isinstance(parsed, str):
+            return number, parsed
+    return None
+
+
+# The only directive options a batch script may use on a Platform without GPUs, by
+# exact spelling (no getopt abbreviations), and whether each takes a value. Closed by
+# default: partition, account, exclusivity, node selection, reservations and every
+# GRES/GPU/TRES option are refused, and the list is widened only through an issue.
+_ALLOWED_DIRECTIVE_OPTIONS: dict[str, bool] = {
+    **dict.fromkeys(("-J", "--job-name"), True),
+    **dict.fromkeys(("-N", "--nodes"), True),
+    **dict.fromkeys(("-n", "--ntasks"), True),
+    "--ntasks-per-node": True,
+    **dict.fromkeys(("-c", "--cpus-per-task"), True),
+    "--mem": True,
+    "--mem-per-cpu": True,
+    **dict.fromkeys(("-t", "--time"), True),
+    **dict.fromkeys(("-o", "--output"), True),
+    **dict.fromkeys(("-e", "--error"), True),
+    **dict.fromkeys(("-a", "--array"), True),
+    **dict.fromkeys(("-d", "--dependency"), True),
+    "--open-mode": True,
+    "--mail-type": True,
+    "--mail-user": True,
+    "--comment": True,
+    "--signal": True,
+    "--requeue": False,
+    "--no-requeue": False,
+    **dict.fromkeys(("-D", "--chdir"), True),
+    "--export": True,
+}
+
+
+def batch_script_unsupported_option(text: str) -> tuple[int, str, str] | None:
+    """
+    The first directive option, on any `#SBATCH`/`#SLURM` line in the strict grammar,
+    that a Platform without GPUs does not allow: its 1-based line number, the option
+    as written, and why (not on the allowlist, which matches names exactly; a value
+    on a flag; no value where one is needed; or an `--export` item naming a Slurm
+    input variable, `SBATCH_*`, `SLURM_*`, `SALLOC_*` or `SRUN_*`). `None` when every option is
+    allowed. Lines outside the grammar are left to
+    [`backends.slurm.batch_script_unsupported_directive`].
+    """
+    for number, rest in _directive_lines(text):
+        parsed = _directive_options(rest)
+        if isinstance(parsed, str):
+            continue
+        for name, value, written in parsed:
+            takes_value = _ALLOWED_DIRECTIVE_OPTIONS.get(name)
+            if takes_value is None:
+                return number, name, "is not allowed"
+            if takes_value and value is None:
+                return number, name, "needs a value"
+            if not takes_value and value is not None:
+                return number, written, "takes no value"
+            if name == "--export" and value is not None:
+                # Only the job's own environment, but its `sbatch`/`srun` would read
+                # them; the submission environment carries none either.
+                for item in value.split(","):
+                    variable = item.split("=", 1)[0]
+                    if re.fullmatch(_SCHEDULER_NAME, variable):
+                        return number, name, f"names the Slurm variable {variable}"
+    return None
+
+
+def batch_script_gpu_requests(text: str) -> tuple[str, ...]:
+    """
+    The directives of a batch script that ask for GPUs: every `#SBATCH` line, and
+    every line of sbatch's deprecated but still parsed `#SLURM` form, anywhere in the
+    script, read with the strict grammar (see `_directive_options`). A directive
+    asks for GPUs when it names a `--gpu*` option (or any long option with `gpu` in
+    its name, such as `--mem-per-gpu`), `-G` (`-G 1`), or a GRES/TRES list with an
+    item of the GPU family, `gpu`, `shard` or `mps` (`--gres=gpu:2`, `--gres gpu:1`,
+    `--gres=tmp:1,gpu:1`, `--gres=gpu:0,shard:1`, `--gres=mps:50`,
+    `--tres-per-task=gres/gpu:1`). A line outside the grammar counts as one, whole:
+    it cannot be read, so it is never taken to ask for none.
+
+    Returns:
+        `tuple[str, ...]`: Each GPU-requesting option, as written, in order.
+    """
+    found: list[str] = []
+    for _, rest in _directive_lines(text):
+        parsed = _directive_options(rest)
+        if isinstance(parsed, str):
+            found.append(rest.strip(_C_SPACE))
+            continue
+        for name, value, written in parsed:
+            lowered = name.lower()
+            if (
+                name == "-G"
+                or "gpu" in lowered
+                # sbatch's alias of `--ntasks-per-gpu`.
+                or lowered == "--ntasks-per-tres"
+                or (
+                    len(lowered) >= 4
+                    and any(o.startswith(lowered) for o in _GRES_OPTIONS)
+                    and any(_gpu_gres(item) for item in (value or "").lower().split(","))
+                )
+            ):
+                found.append(written)
+    return tuple(found)
+
+
+_SCRUB_NAMES = (
+    "unalias",
+    "unset",
+    "command",
+    "printf",
+    "[",
+    "test",
+    "env",
+    "sed",
+    "awk",
+    "false",
+    "grep",
+    "echo",
+    "cd",
+    "mkdir",
+    "mktemp",
+    "trap",
+    "rm",
+    "cat",
+    "sbatch",
+)
+"""The names a Platform without GPUs' submission command calls, all through
+`command`: any shell function of the same name is removed first (see
+[`backends.slurm._scheduler_unmask`])."""
+
+
+def _scheduler_unmask() -> str:
+    """
+    The first line of a Platform without GPUs' submission command, ending in a
+    newline: it removes every alias (`\\unalias -a`) and every shell function named
+    as one of `_SCRUB_NAMES` (`\\unset -f`), and sets `nest_unmasked=1` only when
+    both succeed; [`backends.slurm._scheduler_scrub`] refuses otherwise. Every
+    command after it is called through `command`, which no alias or function of the
+    same name can stand in for. That, not `unalias`, is what holds in zsh, which
+    expands aliases as it parses the whole command string, before this line runs;
+    dash and bash read the string a line at a time, so there `unalias` applies to
+    the rest. zsh is switched to its `sh` emulation first, where `unset -f` of a
+    name that is no function succeeds and `command` runs builtins, as in dash and
+    bash (which have no `emulate`, so that step is not checked). Not a boundary:
+    the account's own rc files run before any of this (see the CPU-only Platforms
+    documentation).
+    """
+    return (
+        "\\builtin emulate sh 2>/dev/null; nest_unmasked= && \\unalias -a && "
+        f"\\unset -f {shlex.join(_SCRUB_NAMES)} && nest_unmasked=1\n"
+    )
+
+
+def _scheduler_scrub() -> str:
+    """
+    The shell fragment, ending in `&& `, that unsets every exported Slurm input
+    variable (`SBATCH_*`, `SLURM_*`, `SALLOC_*`, `SRUN_*`; not `SLURM_CONF`) before a
+    Platform without GPUs runs `sbatch`, so the submission environment cannot add a
+    GPU request (`SBATCH_GRES=gpu:1`) nor pass one to the job's own commands. It
+    calls everything through `command`, after
+    [`backends.slurm._scheduler_unmask`] removed the aliases and functions of those
+    names. Fails closed, before the submission marker, so `sbatch` provably never
+    ran: if that removal failed, if the environment cannot be listed (`env` fails or
+    prints nothing, before the unset or for the final check), if any variable
+    cannot be unset (a read-only one) or is still set afterwards, or if the final
+    check does not positively report that none is left (`awk` printing `clear`):
+    a failing tool is never read as an empty result.
+    """
+    names = shlex.quote(f"s/^({_SCHEDULER_NAME})=.*/\\1/p")
+    # Prints `clear` (and exits 0) only when no variable is left: no other outcome,
+    # a failure with any status included, is read as their absence.
+    clear = shlex.quote(
+        f"/^{_SCHEDULER_NAME}=/ && !/^{_KEPT_SCHEDULER_VARIABLE}=/ {{ left = 1 }} "
+        'END { if (!left) print "clear" }'
+    )
+    refused = shlex.quote(
+        "nest: the Slurm input variables (SBATCH_*, SLURM_*, SALLOC_*, SRUN_*) could "
+        "not be cleared from the submission environment; nothing was submitted"
+    )
+    listed = 'nest_env=$(command env) && command [ -n "$nest_env" ]'
+    # The listing is fed to sed and awk as a here-document, not through a pipe, so
+    # each capture's status is that tool's own.
+    listing = "<<NEST_ENV\n$nest_env\nNEST_ENV\n)"
+    # Each step's status is checked: the unmasking, the listing, the names sed found
+    # in it, every unset, and the final listing and verdict. The names are letters,
+    # digits and `_` only, so splitting them needs no command.
+    return (
+        '{ { command [ "$nest_unmasked" = 1 ] && '
+        f"{listed} && "
+        f"nest_names=$(command sed -n -E {names} {listing} && "
+        "nest_failed= && "
+        "for nest_var in $nest_names; do "
+        f'command [ "$nest_var" = {_KEPT_SCHEDULER_VARIABLE} ] || '
+        'command unset "$nest_var" || nest_failed=1; '
+        f'done && command [ -z "$nest_failed" ] && {listed} && '
+        f"nest_verdict=$(command awk {clear} {listing} && "
+        'command [ "$nest_verdict" = clear ]; } '
+        f"|| {{ command printf '%s\\n' {refused} >&2; command false; }}; }} && "
+    )
+
+
+_REFUSAL_LINE = re.compile(r"^\s*(?:sbatch:\s*)?error:\s*(?P<reason>.+?)\s*$", re.IGNORECASE)
+_REDACTIONS = (
+    (re.compile(r"(?<![\w.-])/[^\s'\"]*"), "<path>"),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b"), "<address>"),
+    (re.compile(r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.[A-Za-z]{2,}\b"), "<host>"),
+    (
+        re.compile(r"\b(?:uid|gid|user|account|partition|qos|job ?id)[=:]\s*\S+", re.IGNORECASE),
+        "<name>",
+    ),
+)
+_REFUSAL_LINES = 3
+_REFUSAL_CHARS = 300
+
+
+def submission_refusal(stderr: str, *, names: tuple[str, ...] = ()) -> str:
+    """
+    Slurm's reason for refusing a job, safe to show a user: only its `error:` lines
+    (at most three, each at most 300 characters), with every host, address and
+    path, every `key=value` naming a user, account, partition, QoS or job ID, and
+    each of `names` (such as the call's account and partition) removed. Nothing
+    else of `stderr` (warnings, the login banner, the command) is kept.
+
+    Returns:
+        `str`: The sanitized reason, or `Slurm gave no reason` when none is left.
+    """
+    reasons: list[str] = []
+    for line in stderr.splitlines():
+        match = _REFUSAL_LINE.match(line)
+        if match is None:
+            continue
+        reason = match.group("reason")
+        for name in sorted((n for n in names if n), key=len, reverse=True):
+            reason = re.sub(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", "<name>", reason)
+        for pattern, replacement in _REDACTIONS:
+            reason = pattern.sub(replacement, reason)
+        reason = " ".join(reason.split())[:_REFUSAL_CHARS].strip(" ,;:")
+        if reason and reason not in reasons:
+            reasons.append(reason)
+        if len(reasons) == _REFUSAL_LINES:
+            break
+    return "; ".join(reasons) or "Slurm gave no reason"
+
+
 def worker_shape(
     gpu: int, cpu: int, nodes: int, policy: JobShapePolicy, memory_mb: int | None = None
 ) -> WorkerShape:
@@ -941,8 +1349,9 @@ def worker_shape(
     values.
 
     `0` GPUs or CPUs take the worker script's default (one each), except that a
-    CPU-only call (`gpu=0`) on the Platform's CPU partition (`policy.gpu_free`) holds
-    no GPU; a distributed rank with `0` CPUs takes the Platform's
+    CPU-only call (`gpu=0`) on the Platform's CPU partition, or on any partition of a
+    CPU-only Platform (`policy.gpu_free`), holds no GPU and is submitted with
+    `--gpus-per-node=0`, distributed or not; a distributed rank with `0` CPUs takes the Platform's
     `DISTRIBUTED_CPUS`. Memory per node is, in order: the call's own `memory_mb`
     (`@nest.remote(memory=...)`); for a CPU-only call, the node's CPUs times
     `MEMORY_PER_CPU`, when set; else the node's requested GPUs (the worker's default
@@ -954,6 +1363,9 @@ def worker_shape(
         raise ValueError("Resource counts cannot be negative")
     if memory_mb is not None and memory_mb < 1:
         raise ValueError("Memory must be positive")
+    if gpu and policy.no_gpus:
+        # Admission refuses it first (platform_has_no_gpu); never submitted.
+        raise ValueError("A Platform without GPUs cannot run a call with GPUs")
     distributed = nodes > 0
     gpus_per_node = gpu or (0 if policy.gpu_free else WORKER_DEFAULT_GPUS)
     if distributed:
@@ -993,7 +1405,10 @@ def check_worker_shape(shape: WorkerShape, policy: JobShapePolicy) -> None:
             get a deliberate memory request.
         [`backends.slurm.InvalidShapeError`]: If the job needs more GPUs than one job
             can hold (`MAX_GPUS`), more CPUs on a node than it has (`CPUS_PER_NODE`),
-            or more nodes than the partition has (`MAX_NODES`).
+            or more nodes than the partition has (`MAX_NODES`); or, on a CPU-only
+            Platform, more memory per node than its CPUs on the node may hold
+            (`shape_memory_per_cpu`: CPUs times `MEMORY_PER_CPU`, which such a site
+            fixes per partition and enforces by refusing the job).
     """
     if shape.distributed and shape.memory_mb is None:
         raise ShapeMemoryUnsetError()
@@ -1016,6 +1431,22 @@ def check_worker_shape(shape: WorkerShape, policy: JobShapePolicy) -> None:
         raise InvalidShapeError(
             "shape_nodes",
             f"The job asks for {shape.nodes} nodes, but the partition has {policy.max_nodes}",
+        )
+    per_cpu = policy.memory_per_cpu_mb
+    if (
+        policy.no_gpus
+        and per_cpu is not None
+        and shape.memory_mb is not None
+        and shape.memory_mb > node_cpus * per_cpu
+    ):
+        # Refused, never clamped: a smaller allocation than asked for would fail later
+        # and less clearly, out of memory.
+        raise InvalidShapeError(
+            "shape_memory_per_cpu",
+            f"memory= asks for {shape.memory_mb}M per node, but on this CPU-only Platform "
+            f"memory comes with CPUs: {per_cpu}M per CPU, so {node_cpus} CPU(s) per node "
+            f"hold at most {node_cpus * per_cpu}M. Ask for more CPUs (cpu=) or less memory, "
+            "or leave memory unset to get exactly that",
         )
 
 
@@ -1429,6 +1860,16 @@ class SlurmBackend:
             operation=str(operation),
         )
 
+    @property
+    def build_container_executable(self) -> str:
+        """
+        The container executable environment builds run: the Platform's
+        `ENV_BUILD_APPTAINER` when the operator set it, which overrides for builds only,
+        otherwise its `CONTAINER_EXECUTABLE`. With neither set it is `apptainer`, the
+        build script's argument as before.
+        """
+        return self.config.shape.env_build_apptainer or self.config.container_executable
+
     def worker_script(self, name: str = "worker.sbatch") -> str:
         """
         The path of a batch script the Controller submits. Runs no command.
@@ -1820,6 +2261,25 @@ class SlurmBackend:
         return self._ssh_bounded(command, discovery.MAX_OUTPUT_BYTES).decode(errors="replace")
 
     @operation(logger, "Slurm submit")
+    def read_batch_script(self, workdir: str, script: str) -> bytes:
+        """
+        Reads a batch script from the login node as `sbatch` would find it (`script`
+        resolved from `workdir`), at most [`backends.slurm.BATCH_SCRIPT_LIMIT`]
+        bytes, so it can be checked and then submitted as exactly those bytes
+        (`script_bytes` of [`backends.slurm.SlurmBackend.submit`]).
+
+        Raises:
+            [`errors.ResultTooLargeError`]: If the script is larger than the limit.
+            [`errors.RemoteCommandError`]: If it is not a readable regular file.
+            [`errors.SSHTimeoutError`], [`errors.SSHError`]: As the transport.
+        """
+        self._require_session(Operation.SUBMIT)
+        command = (
+            f"cd {shlex.quote(workdir)} && test -f {shlex.quote(script)} && "
+            f"head -c {BATCH_SCRIPT_LIMIT + 1} -- {shlex.quote(script)}"
+        )
+        return self.transport.run_bounded(command, BATCH_SCRIPT_LIMIT)
+
     def submit(
         self,
         workdir: str,
@@ -1845,6 +2305,8 @@ class SlurmBackend:
         exclude: str | None = None,
         constraint: str | None = None,
         output: str | None = None,
+        gpu_free_script: str | None = None,
+        script_bytes: bytes | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1912,6 +2374,18 @@ class SlurmBackend:
                 which overrides the script's `#SBATCH --output`. Its directory is
                 made before `sbatch`; if that fails, nothing is submitted. Unset
                 keeps the script's.
+            gpu_free_script (`str`, *optional*): Submit a copy of `script` written
+                to this path (an absolute path ending in `worker.sbatch`) without its
+                `#SBATCH` GPU directives, so the job requests no GPU at all and no GPU
+                flag is passed: a job on a CPU-only Platform. Written after `guard`
+                and before `sbatch`; if that fails, nothing is submitted. Needs
+                `gpu` of `0` and not `no_gpu`.
+            script_bytes (`bytes`, *optional*): Submit exactly these bytes, as read
+                and checked by [`backends.slurm.SlurmBackend.read_batch_script`],
+                instead of whatever `script` holds by then: they are written to a
+                private temporary directory under the script's own file name (so
+                Slurm's default job name is unchanged), submitted from `workdir`,
+                and removed afterwards. Not with `gpu_free_script`.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
@@ -1944,6 +2418,9 @@ class SlurmBackend:
         args = [
             "sbatch",
             "--parsable",
+            # A Platform without GPUs never lets sbatch translate `#PBS`/`#BSUB`
+            # lines into options Nest did not check; GPU Platforms keep their argv.
+            *(("--ignore-pbs",) if self.config.shape.no_gpus else ()),
             f"--account={account or self.config.account}",
             f"--partition={partition or self.config.partition}",
         ]
@@ -1966,8 +2443,15 @@ class SlurmBackend:
         elif single_task:
             args.extend(("--nodes=1", "--ntasks=1"))
 
-        if no_gpu and (gpu > 0 or gpu_enforcement is not None):
+        if (no_gpu or gpu_free_script is not None) and (gpu > 0 or gpu_enforcement is not None):
             raise ValueError("A job without GPUs cannot request GPUs or a GPU type")
+        if gpu_free_script is not None and (
+            no_gpu
+            or not _GPU_FREE_SCRIPT.fullmatch(gpu_free_script)
+            or "/../" in gpu_free_script
+            or "/./" in gpu_free_script
+        ):
+            raise ValueError("Invalid GPU-free script path")
 
         if gpu_enforcement is not None:
             if gpu < 1 or not gpu_enforcement.enforced:
@@ -2011,17 +2495,55 @@ class SlurmBackend:
                 raise ValueError("Invalid Slurm output path")
             args.append(f"--output={output}")
 
-        args.append(script)
-        args.extend(script_args)
+        if script_bytes is not None and gpu_free_script is not None:
+            raise ValueError("Submit either the checked script bytes or a GPU-free copy")
+        if script_bytes is not None and len(script_bytes) > BATCH_SCRIPT_LIMIT:
+            raise ValueError("The batch script is too large")
+        if script_bytes is None:
+            args.append(script if gpu_free_script is None else gpu_free_script)
 
         # The marker shows whether the remote shell reached sbatch if SSH later fails.
         # A guard runs before the marker: if it fails, sbatch provably never ran.
         prelude = f"{{ {guard}; }} && " if guard is not None else ""
+        # On a Platform without GPUs every command below is called through `command`,
+        # past any alias or shell function of the same name (see `_scheduler_unmask`);
+        # GPU Platforms keep their command exactly.
+        c = "command " if self.config.shape.no_gpus else ""
         if output is not None:
-            prelude += f"mkdir -p -- {shlex.quote(output.rsplit('/', 1)[0])} && "
-        command = (
-            f"cd {shlex.quote(workdir)} && {prelude}echo {_SUBMIT_MARKER} && {shlex.join(args)}"
-        )
+            prelude += f"{c}mkdir -p -- {shlex.quote(output.rsplit('/', 1)[0])} && "
+        if gpu_free_script is not None:
+            # Under the guard's lease: the copy is of the very script it checked.
+            # Fails closed: a copy that still looks like it asks for a GPU, or one
+            # grep could not check (any status but 1, "no match"), is never submitted.
+            copy = shlex.quote(gpu_free_script)
+            refused = shlex.quote(
+                "nest: the GPU-free copy of the worker script still names a GPU, or "
+                "could not be checked; nothing was submitted"
+            )
+            prelude += (
+                f"{c}sed -E {shlex.quote(_STRIP_GPU_DIRECTIVES)} -- {shlex.quote(script)} "
+                f"> {copy} && {{ {c}grep -Eiq {shlex.quote(_GPU_DIRECTIVE_CHECK)} -- {copy}; "
+                f"{c}[ $? -eq 1 ] || {{ {c}echo {refused} >&2; {c}false; }}; }} && "
+            )
+        if script_bytes is not None:
+            # The checked bytes, from standard input: what is submitted is what was
+            # checked, whatever the file holds by now. Slurm keeps its own copy, so
+            # the directory goes when the shell exits.
+            name = shlex.quote(PurePosixPath(script).name or "script")
+            prelude += (
+                f"nest_dir=$({c}mktemp -d) && {c}trap '{c}rm -rf -- \"$nest_dir\"' EXIT && "
+                f'nest_script="$nest_dir"/{name} && {c}cat > "$nest_script" && '
+            )
+        if self.config.shape.no_gpus:
+            prelude += _scheduler_scrub()
+        submit = c + shlex.join(args)
+        if script_bytes is not None:
+            submit += ' "$nest_script"'
+        if script_args:
+            submit += " " + shlex.join(script_args)
+        command = f"{c}cd {shlex.quote(workdir)} && {prelude}{c}echo {_SUBMIT_MARKER} && {submit}"
+        if self.config.shape.no_gpus:
+            command = _scheduler_unmask() + command
         unknown = (
             f"The Slurm submission status of {script} is unknown and Nest will not resubmit "
             "it. Check the queue (for example `squeue --me`) before submitting again."
@@ -2029,7 +2551,7 @@ class SlurmBackend:
 
         self._require_session(Operation.SUBMIT)
         try:
-            result = self.transport.run(command)
+            result = self.transport.run(command, script_bytes)
         except SSHTimeoutError as exc:
             raise SubmissionUnknownError(
                 f"sbatch over SSH timed out after {self.transport.timeout:g} seconds. {unknown}"
@@ -2041,6 +2563,29 @@ class SlurmBackend:
             error = self.transport.error(result)
             if isinstance(error, SSHError) and _SUBMIT_MARKER in stdout:
                 raise SubmissionUnknownError(f"SSH disconnected during sbatch: {error}. {unknown}")
+            if (
+                self.config.shape.no_gpus
+                and isinstance(error, RemoteCommandError)
+                and _SUBMIT_MARKER in stdout
+            ):
+                # sbatch itself refused the job: only Slurm's sanitized reason is
+                # shown; the Controller log keeps the full output.
+                logger.warning("sbatch refused the job: %s", error)
+                reason = submission_refusal(
+                    result.stderr.decode(errors="replace"),
+                    names=(
+                        account or self.config.account,
+                        partition or self.config.partition,
+                        self.config.platform_id,
+                        self.config.ssh_host,
+                        *self.config.allowed_hosts,
+                        *((self.config.ssh_user,) if self.config.ssh_user else ()),
+                    ),
+                )
+                raise SlurmSubmissionRefusedError(
+                    f"Slurm refused the job: {reason}. Nothing was submitted",
+                    returncode=result.returncode,
+                )
             raise error
 
         lines = [line.strip() for line in stdout.splitlines()]
@@ -3102,9 +3647,12 @@ class SlurmBackend:
     ) -> int | None:
         """
         Refuses a call the deployed worker script cannot run: a distributed call
-        before [`outcome.DISTRIBUTED_PROTOCOL`], or a call with source before
-        [`outcome.SOURCE_PROTOCOL`]. The Controller calls it before an environment
-        build too, so such a call never spends a build first.
+        before [`outcome.DISTRIBUTED_PROTOCOL`], a call with source before
+        [`outcome.SOURCE_PROTOCOL`], or any call on a Platform whose
+        `CONTAINER_EXECUTABLE` is not `apptainer` when the script does not declare it
+        (see [`backends.slurm.SlurmBackend.worker_container_executable`]). The
+        Controller calls it before an environment build too, so such a call never
+        spends a build first.
 
         Args:
             distributed (`bool`): The call runs ranks on several nodes.
@@ -3126,6 +3674,13 @@ class SlurmBackend:
                 call needs; nothing was staged or submitted.
             [`errors.InfrastructureError`]: If the script cannot be read.
         """
+        container = self.config.container_executable
+        if container != DEFAULT_CONTAINER_EXECUTABLE and not self.worker_container_executable():
+            raise WorkerProtocolError(
+                f"The Platform runs containers with {container!r} (CONTAINER_EXECUTABLE), but "
+                "the deployed worker script always runs apptainer; update the Platform's Nest "
+                "checkout. Nothing was staged or submitted"
+            )
         if step_options and not self.worker_step_options():
             raise WorkerProtocolError(
                 "The call sets structured Slurm step options (slurm={'srun': ...}), but the "
@@ -3172,6 +3727,18 @@ class SlurmBackend:
             Like [`backends.slurm.SlurmBackend.worker_protocol`].
         """
         return self._worker_declares("nest-worker-srun-options")
+
+    def worker_container_executable(self) -> bool:
+        """
+        Whether the deployed worker script runs the container program it is given
+        (`# nest-worker-container-executable: 1`, its fourteenth argument), read before
+        a submission on a Platform whose `CONTAINER_EXECUTABLE` is not `apptainer`. A
+        script without the line would run `apptainer` regardless.
+
+        Raises:
+            Like [`backends.slurm.SlurmBackend.worker_protocol`].
+        """
+        return self._worker_declares("nest-worker-container-executable")
 
     def _worker_declares(self, marker: str) -> bool:
         """Whether the deployed worker script has the line `# <marker>: 1`."""
@@ -3472,6 +4039,8 @@ class SlurmBackend:
                     "Nothing was staged or submitted"
                 )
 
+        container = self.config.container_executable
+
         # The worker bundle the job runs, before anything of the call is staged.
         self.ensure_worker_bundle()
         bundle = self.config.worker_bundle
@@ -3516,12 +4085,22 @@ class SlurmBackend:
             # The thirteenth: the ranks' srun flags, one word each, which the script
             # checks against the same closed vocabulary before using them.
             script_args += (" ".join(step_options),)
+        if container != DEFAULT_CONTAINER_EXECUTABLE:
+            # The fourteenth: the Platform's container program. Only passed when it is
+            # not the script's own default, so an unchanged Platform submits as before.
+            script_args += ("",) * (13 - len(script_args)) + (container,)
 
         if before_submit is not None:
             before_submit()
 
-        # Only passed when set: a CPU-only job on the CPU partition holds no GPU.
-        no_gpu = {"no_gpu": True} if shape.gpus_per_node == 0 else {}
+        # Only passed when set: a CPU-only job on the CPU partition holds no GPU, by
+        # overriding the script's default; on a CPU-only Platform no GPU directive is
+        # sent at all, and the job runs a copy of the script without its own.
+        no_gpu: dict[str, bool | str] = {}
+        if (partition_shape or self.config.shape).no_gpus:
+            no_gpu = {"gpu_free_script": f"{job_dir}/worker.sbatch"}
+        elif shape.gpus_per_node == 0:
+            no_gpu = {"no_gpu": True}
         # Only passed when set; the operator's exclude, which no user option can change.
         worker_exclude = self.config.shape.worker_exclude
         placement = {"exclude": worker_exclude} if worker_exclude is not None else {}
@@ -4080,9 +4659,10 @@ class SlurmBackend:
         The build asks for the Platform's environment-build allocation
         ([`config.JobShapePolicy`] `env_build_*`): by default no GPU flag and
         `--cpus-per-task=4`, on the call's partition. The script is also told the
-        Platform's `ENV_LINK_MODE`, `ENV_BUILD_APPTAINER` and `COMPUTE_NETWORK` (on `none`,
-        `uv sync` runs offline). The time limit stays the one in
-        `scripts/environment-smoke.sbatch`.
+        Platform's `ENV_LINK_MODE`, its container executable
+        ([`backends.slurm.SlurmBackend.build_container_executable`]) and
+        `COMPUTE_NETWORK` (on `none`, `uv sync` runs offline). The time limit stays the
+        one in `scripts/environment-smoke.sbatch`.
 
         Args:
             env_dir (`str`): Directory under `worker_workdir/environments` whose name
@@ -4150,7 +4730,7 @@ class SlurmBackend:
                 env_id,
                 self.config.worker_workdir,
                 self.config.shape.env_link_mode,
-                self.config.shape.env_build_apptainer,
+                self.build_container_executable,
                 self.config.compute_network,
             ),
             **output,
@@ -4285,9 +4865,9 @@ class SlurmBackend:
     def suggest_worker_exclude(self, record: SlurmJobAccounting) -> str | None:
         """
         The operator hint for a worker that exited 127 (command not found, such as a
-        missing `apptainer`): the node it ran on and the `WORKER_EXCLUDE` to set or
-        extend. `None` when the exit was not 127, the node is unknown, or the
-        Platform's `WORKER_EXCLUDE` already names it. Only a single, plain node name
+        missing container program, the Platform's `CONTAINER_EXECUTABLE`): the node it
+        ran on and the `WORKER_EXCLUDE` to set or extend. `None` when the exit was not
+        127, the node is unknown, or the Platform's `WORKER_EXCLUDE` already names it. Only a single, plain node name
         is suggested; a node list is left to the operator.
         """
         if parse_exit_code(record.exit_code) != (127, 0):
@@ -4301,8 +4881,9 @@ class SlurmBackend:
         verb = "add" if exclude is not None else "set"
         return (
             f"worker job {record.job_id} exited 127 on node {node}; if the command not found "
-            f"is apptainer, {verb} {node} in the Platform's WORKER_EXCLUDE "
-            "(NEST_SLURM_WORKER_EXCLUDE or NEST_PLATFORM_<ID>_WORKER_EXCLUDE)."
+            f"is {self.config.container_executable}, {verb} {node} in the Platform's "
+            "WORKER_EXCLUDE (NEST_SLURM_WORKER_EXCLUDE or NEST_PLATFORM_<ID>_WORKER_EXCLUDE), "
+            "or set its CONTAINER_EXECUTABLE to the program's absolute path on that node."
         )
 
     @operation(logger, "Slurm wait_environment")

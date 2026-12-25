@@ -78,6 +78,7 @@ from .errors import (
 from .gpu_type_selection import GpuTypeChoice
 from .outcome import MAX_RANK
 from .partition_selection import PartitionChoice
+from .polling import Pacer, is_rate_limited
 from .progress import run_url
 from .project_selection import ProjectChoice, forget_refused, select_project
 from .proto import execution_pb2, execution_pb2_grpc
@@ -417,7 +418,9 @@ def submit_call(
         `OSError`: If project environment files cannot be read.
         [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
             excludes this client's Python minor version. Nothing was sent.
-        [`source.SourcePackagingError`]: If the source project cannot be packaged.
+        [`source.SourcePackagingError`]: If the source project cannot be packaged,
+            or its `uv.lock` installs local packages an environment build cannot
+            install. Nothing was sent.
         `ConnectionError`: If the Controller stays unreachable.
         [`errors.AuthenticationRequiredError`], [`errors.RemoteAccessDeniedError`],
             [`errors.ProjectSelectionError`]: As for `.remote()`.
@@ -878,13 +881,31 @@ class Execution:
         """
         Polls until the execution reaches a final state, or `UNKNOWN`.
 
+        Each pause is jittered, so many executions watched together do not poll
+        back to back. A `rate_limited` refusal from the Controller is retried with
+        exponential, jittered backoff (never sooner than its `retry-after`) up to
+        8 times in a row; after that, or for any other error, it is raised.
+
         Raises:
             `TimeoutError`: If `timeout` seconds pass first. Nothing is cancelled.
         """
         deadline = None if timeout is None else time.monotonic() + timeout
         interval = max(poll_interval, 0.1)
+        pacer = Pacer()
         while True:
-            status = self.status()
+            try:
+                status = self.status()
+            except Exception as exc:
+                pause = pacer.after_refusal(exc) if is_rate_limited(exc) else None
+                if pause is None:
+                    raise
+                if deadline is not None and time.monotonic() + pause >= deadline:
+                    raise TimeoutError(
+                        f"Execution {self.id} could not be read within {timeout:g} seconds: "
+                        "the Controller kept rate limiting the polls; it was not cancelled"
+                    ) from exc
+                time.sleep(pause)
+                continue
             if status.terminal or status.state == "UNKNOWN":
                 return status
             if deadline is not None and time.monotonic() >= deadline:
@@ -892,7 +913,9 @@ class Execution:
                     f"Execution {self.id} is still {status.state} after {timeout:g} seconds; "
                     "it was not cancelled"
                 )
-            pause = interval if deadline is None else min(interval, deadline - time.monotonic())
+            pause = pacer.after_poll(interval)
+            if deadline is not None:
+                pause = min(pause, deadline - time.monotonic())
             time.sleep(max(pause, 0))
             interval = min(interval * 1.5, 30.0)
 
@@ -912,6 +935,7 @@ class Execution:
                 unknown (it is never resubmitted; an operator reconciles it).
             `TimeoutError`: If `timeout` seconds pass first. Nothing is cancelled.
         """
+        deadline = None if timeout is None else time.monotonic() + timeout
         status = self.wait(timeout, poll_interval)
         details = {
             "execution_id": self.id,
@@ -942,8 +966,19 @@ class Execution:
                     self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
                 )
 
-        with request_context():
-            response = _connected(config, fetch)
+        pacer = Pacer()
+        while True:
+            try:
+                with request_context():
+                    response = _connected(config, fetch)
+                break
+            except Exception as exc:
+                # The terminal poll may have used the last token: only a read-only
+                # rate_limited refusal is retried, as `wait` retries its polls.
+                pause = pacer.after_refusal(exc) if is_rate_limited(exc) else None
+                if pause is None or (deadline is not None and time.monotonic() + pause >= deadline):
+                    raise
+                time.sleep(pause)
         return _decode_remote_result(response.result)
 
     def cancel(self) -> CancelOutcome:

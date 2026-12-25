@@ -17,7 +17,7 @@ use, but hiding a control changes nothing on the server.
 
 | Page | Route | Who | What |
 | --- | --- | --- | --- |
-| Sign in, account menu, sign out | `/console` | Everyone | Google sign-in; the account menu shows your name and email, the theme (Light, Dark, System) and sign out |
+| Sign in, account menu, sign out | `/console` | Everyone | Google sign-in; the account menu shows your name and email, the theme (Light, Dark, System), *API tokens* and sign out |
 | Home | `/console#/` | Any signed-in User | The next steps that apply to you (invitations to answer, connecting your computer, what a Project you manage still needs), then your Projects with whether each can run here |
 | Connect | `/console#/connect` | Any signed-in User | Copyable install, connection, sign-in and `nest projects use` commands for the Project chosen on the page |
 | Your projects | `/console#/projects` | Any signed-in User | Searchable list with a role filter, your role and whether each Project can run here; platform administrators also get *New project* |
@@ -27,13 +27,18 @@ use, but hiding a control changes nothing on the server.
 | Project: invitations | `/console#/projects/<id>/invitations` | Owner, Admin | Email invitations (invite, resend, revoke) and Invite Links (create, revoke) |
 | Project: activity | `/console#/projects/<id>/activity` | Owner, Admin | Recent membership changes (Project audit) |
 | Project: usage limits | `/console#/projects/<id>/limits` | Every role reads; Owner, Admin change | The Project's own limits, on every Platform and per Platform, beside the limit that applies and where it comes from, and what the Project's live work holds now; set, change and clear (see [Usage limits](#usage-limits)) |
+| Project: GPU usage | `/console#/projects/<id>/usage` | Every role reads the Project's total and their own; Owner, Admin (and support access) also each member's, and export CSV | GPU-hours of Nest-submitted jobs from recorded Slurm accounting, by Platform and GPU type, with what isn't counted yet (see [See GPU usage](gpu-usage)) |
 | Project: CI access | `/console#/projects/<id>/ci-access`, `…/ci-access/<request>` | Owner, Admin | Request CI access for a GitHub Actions workflow, withdraw or revoke it; once approved, the workflow file to copy, the runs that signed in and their Executions (see [Request CI access for a Project](ci-access)) |
+| GPU usage | `/console#/usage` | Any signed-in User | Your own GPU-hours, in total and per Project, beside each Project's total, for a range you pick (see [See GPU usage](gpu-usage)) |
+| API tokens | `/console#/account/api-tokens` | Any signed-in User | Your personal API tokens for the Usage API: make one (name, Projects, scopes, expiry; its value shown once), rotate, revoke, and when each was last used (see [Read GPU usage from a service](usage-api)) |
 | Invitations | `/console#/invitations` | Any signed-in User | Accept or decline; join with an invitation link or Invite Link |
 | Platform: All projects | `/console#/admin` | `platform_admin` | Every Project, searched on the server by name, with its Owner, member count and whether it is ready to run |
 | Platform: a Project's setup | `/console#/admin/projects/<id>` | `platform_admin` | The *Ready to run* checklist, members, Platform grants, Slurm account links, Provider approvals and recent changes |
-| Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email, with each person's service role and last sign-in, sortable by it; a user's details, sign-ins, last activity, active sessions, Projects and recent activity, and making another active user a platform administrator or removing the role, with its history (see [Last sign-in and last active](#last-sign-in-and-last-active)) |
+| Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email, with each person's service role and last sign-in, sortable by it; a user's details, sign-ins, last activity, active sessions, API tokens, Projects and recent activity, and making another active user a platform administrator or removing the role, with its history (see [Last sign-in and last active](#last-sign-in-and-last-active)) |
 | Platform: Email | `/console#/admin/email` | `platform_admin` | Whether email delivery is on and its non-secret settings; send a test email to one address and watch its delivery state ([Send a test email from the Console](email#send-a-test-email-from-the-console)) |
 | Platform: Usage limits | `/console#/admin/limits` | `platform_admin` | Each Platform's ceilings, set, changed and cleared with a reason, beside this Nest's own limits; the Projects that set limits of their own |
+| Platform: Usage | `/console#/admin/usage` | `platform_admin` | Every Project's and User's GPU-hours and each User × Project pair, sortable, with CSV export; each read is audited (see [See GPU usage](gpu-usage)) |
+| Platform: All API tokens | `/console#/admin/api-tokens` | `platform_admin` | Everyone's API tokens, never their values, with owner, scopes, Projects, last use and expiry; revoke with a reason. A user's own are also on their page in *Users* (see [Read GPU usage from a service](usage-api)) |
 | Platform: CI access | `/console#/admin/ci-access` | `platform_admin` | Requests for CI access across Projects; approve, reject or revoke with a reason (see [Approve CI access requests](ci-access-approval)) |
 
 The sidebar lists Home, Invitations (with the number pending) and Connect, then
@@ -65,9 +70,10 @@ small, with a copy button.
 These are left out on purpose: renaming, transferring or deleting a Project (use
 the CLI or the API), disabling or re-enabling a User (operator CLI; deleting a User is in
 **Admin > Users**), changing your own
-platform role (another administrator, or `nest-db admin`), and Organizations. **Usage accounting (GPU-hours), budgets and per-user HPC
+platform role (another administrator, or `nest-db admin`), and Organizations. **Budgets, quotas on GPU-hours, costs and per-user HPC
 account binding** are not available in the Console: it has no navigation entry,
-count or placeholder data for them. A Project's runs and their results are on its
+count or placeholder data for them. GPU-hours used are shown read-only (see
+[See GPU usage](gpu-usage)). A Project's runs and their results are on its
 Executions page (see [Console executions](console-executions)).
 
 ## Usage limits
@@ -479,6 +485,38 @@ own: a resizable sidebar, a 44px breadcrumb header, Light, Dark and System theme
 When adding a page, build it from the library's components, use its type scale
 (`text-micro|small|body|large|title|display`) and never insert markup from data.
 A component the library lacks is proposed there, not copied here.
+
+## Console languages
+
+The Console speaks English and Traditional Chinese (Taiwan), and offers both by default.
+An operator who wants English only sets one setting:
+
+```bash
+NEST_CONSOLE_LANGUAGES=en   # or languages = ["en"] under [console] in nest.toml
+```
+
+- **On (the default, `en,zh-TW`).** The account menu, the command palette (*Language*)
+  and the sign-in page offer the languages. A choice is saved in the person's profile,
+  so it follows them to another browser, and in a `nest-locale` cookie; without one, the
+  listener picks the first offered language in `Accept-Language` (`zh-TW`, `zh-Hant`,
+  `zh-HK` and `zh-MO` choose Traditional Chinese; `zh-CN` stays English), else English.
+  Dates, times and numbers follow the page's language.
+- **Off (`en`).** No language switcher, the browser's `Accept-Language` and any saved
+  choice are ignored, and every page is in English.
+- **What is translated.** Every Console page. Commands, paths, IDs, codes and logs stay as
+  written. A few labels inside the shared `@cerulean-works/ui` components stay English for
+  now: the copy button's *Copied* and its copy-failure message, the dialog close button
+  (*Close*), the breadcrumbs' and command palette's accessible names and empty states
+  (*Search or jump to*, *Nothing matches*, *Loading*, *Levels*), the keyboard-shortcut
+  sheet (*Keyboard shortcuts*, *Go to*, *General*) and *Ctrl*.
+- **Errors.** The server's stable codes are shown in the page's language. A code the Console
+  doesn't know yet shows the server's English message.
+
+Turning Chinese off again needs nothing else: a saved choice that is no longer offered is
+ignored, and nothing is lost if it is turned back on. Messages, the glossary and how to add
+a language are in `console/messages/README.md`; `pnpm run check:messages` (run by CI) fails
+on a key missing from a language, an unused key, and English written straight into a
+Console source file.
 
 ## Develop the Console
 

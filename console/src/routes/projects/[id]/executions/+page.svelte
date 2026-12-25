@@ -12,7 +12,7 @@
 		elapsed,
 		listQuery,
 		PAGE_SIZE,
-		RANGES,
+		ranges,
 		since,
 		STATES,
 		stateLabel,
@@ -21,7 +21,9 @@
 		type ExecutionList,
 		type ExecutionRow
 	} from '#lib/executions.ts';
-	import { describe, short, title, when } from '#lib/messages.ts';
+	import { describe, short, when } from '#lib/messages.ts';
+	import Rich from '#lib/components/Rich.svelte';
+	import { m } from '#lib/paraglide/messages.js';
 	import { labelOf } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
@@ -29,7 +31,7 @@
 
 	const shell = $derived(data.shell as Shell);
 	const project = $derived(shell.projects.find((p) => p.id === data.id));
-	const label = $derived(project ? labelOf(project, shell.projects) : 'Project');
+	const label = $derived(project ? labelOf(project, shell.projects) : m.common_project());
 	const breadcrumbs = $derived([{ label, href: resolve('/projects/[id]', { id: data.id }) }]);
 	const path = $derived(`/api/projects/${q(data.id)}/executions`);
 
@@ -86,25 +88,43 @@
 	}
 
 	const STATE_OPTIONS = [
-		{ value: ANY, label: 'All states' },
+		{ value: ANY, label: m.exec_list_all_states() },
 		...STATES.map((s) => ({ value: s, label: stateLabel(s) }))
 	];
+	const RANGES = ranges();
 
 	/** What names a run: its function, else its job's name. */
 	const nameOf = (r: ExecutionRow) => {
 		const name = r.function?.qualname || r.resources.job_name || '';
-		return r.kind === 'batch' ? `Batch job${name && ` · ${name}`}` : name;
+		if (r.kind !== 'batch') return name;
+		return name ? m.exec_list_batch_job_named({ name }) : m.exec_list_batch_job();
 	};
 	const idOf = (r: ExecutionRow) => r.execution_id.slice(0, 12);
 
+	/** The filters chosen, in words: "Failed, last 7 days, your runs". */
+	const filters = () =>
+		[
+			stateFilter !== ANY && stateLabel(stateFilter),
+			range !== '0' && RANGES.find((x) => x.value === range)?.label.toLocaleLowerCase(),
+			mine && m.exec_list_filter_mine()
+		]
+			.filter(Boolean)
+			.join(m.exec_list_filter_join());
+
 	const COLUMNS: Column<ExecutionRow>[] = [
-		{ id: 'id', label: 'Execution', minWidth: 160, cell: runCell },
-		{ id: 'state', label: 'State', width: 150, cell: stateCell },
-		{ id: 'created', label: 'Accepted', from: 'sm', width: 140, cell: createdCell },
-		{ id: 'elapsed', label: 'Duration', align: 'end', from: 'md', format: (r) => elapsed(r) },
-		{ id: 'owner', label: 'Submitter', from: 'lg', width: 140, cell: ownerCell },
-		{ id: 'shape', label: 'Resources', from: 'lg', minWidth: 170, cell: shapeCell },
-		{ id: 'job', label: 'Slurm job', align: 'end', from: 'lg', cell: jobCell }
+		{ id: 'id', label: m.exec_list_col_execution(), minWidth: 160, cell: runCell },
+		{ id: 'state', label: m.exec_list_col_state(), width: 150, cell: stateCell },
+		{ id: 'created', label: m.exec_list_col_accepted(), from: 'sm', width: 140, cell: createdCell },
+		{
+			id: 'elapsed',
+			label: m.exec_list_col_duration(),
+			align: 'end',
+			from: 'md',
+			format: (r) => elapsed(r)
+		},
+		{ id: 'owner', label: m.exec_list_col_submitter(), from: 'lg', width: 140, cell: ownerCell },
+		{ id: 'shape', label: m.exec_list_col_resources(), from: 'lg', minWidth: 170, cell: shapeCell },
+		{ id: 'job', label: m.exec_list_col_job(), align: 'end', from: 'lg', cell: jobCell }
 	];
 </script>
 
@@ -122,7 +142,7 @@
 	>
 	<CopyButton
 		text={r.execution_id}
-		label="Copy execution ID {r.execution_id}"
+		label={m.exec_list_copy_id({ id: r.execution_id })}
 		size="icon-xs"
 		class="ml-0.5 flex-none"
 	/>
@@ -168,27 +188,27 @@
 {/snippet}
 
 {#if notGranted}
-	<Page title="Executions" {breadcrumbs}>
+	<Page title={m.exec_title()} {breadcrumbs}>
 		<EmptyState
 			icon="server"
-			title="Not set up to run here"
-			description="This Project isn’t granted {served
-				? `the ${served} Platform`
-				: 'the Platform'} this Nest runs on, so it has no runs here. The operator grants a Project its Platforms."
+			title={m.exec_list_not_granted_title()}
+			description={served
+				? m.exec_list_not_granted({ platform: served })
+				: m.exec_list_not_granted_unnamed()}
 		/>
 	</Page>
 {:else if data.first && !data.first.ok}
-	<Unavailable why={data.first.why} title="Executions" {breadcrumbs} />
+	<Unavailable why={data.first.why} title={m.exec_title()} {breadcrumbs} />
 {:else if data.unavailable}
-	<Page title="Executions" {breadcrumbs}>
+	<Page title={m.exec_title()} {breadcrumbs}>
 		<EmptyState
 			icon="database"
-			title="Executions aren’t recorded here"
-			description="This Nest doesn’t keep an Execution Registry, so it has no execution history to show. The operator turns it on."
+			title={m.exec_no_registry_title()}
+			description={m.exec_no_registry_operator()}
 		/>
 	</Page>
 {:else}
-	<Page title="Executions" {breadcrumbs} wide>
+	<Page title={m.exec_title()} {breadcrumbs} wide>
 		{#snippet toolbar()}
 			<Select.Root
 				type="single"
@@ -201,7 +221,7 @@
 				}
 				items={STATE_OPTIONS}
 			>
-				<Select.Trigger variant="quiet" size="bar" aria-label="State" />
+				<Select.Trigger variant="quiet" size="bar" aria-label={m.exec_list_col_state()} />
 				<Select.Content>
 					{#each STATE_OPTIONS as o (o.value)}<Select.Item value={o.value} label={o.label} />{/each}
 				</Select.Content>
@@ -217,7 +237,7 @@
 				}
 				items={[...RANGES]}
 			>
-				<Select.Trigger variant="quiet" size="bar" aria-label="Accepted" />
+				<Select.Trigger variant="quiet" size="bar" aria-label={m.exec_list_col_accepted()} />
 				<Select.Content>
 					{#each RANGES as o (o.value)}<Select.Item value={o.value} label={o.label} />{/each}
 				</Select.Content>
@@ -231,14 +251,21 @@
 					}
 				}
 			>
-				Only mine
+				{m.exec_list_only_mine()}
 			</FilterToggle>
 		{/snippet}
 
 		<p class="mb-4 max-w-2xl text-body text-muted-foreground">
-			Every run in this Project{#if served}&nbsp;on <span class="font-medium">{served}</span>{/if},
-			newest first. The list shows Nest’s records; open a run to ask Slurm for its current state. A
-			run’s output is visible to its submitter and the Project’s admins.
+			{#if served}
+				<Rich
+					message={m.exec_list_intro_on}
+					code={{ platform: served }}
+					codeClass="font-medium"
+					as="span"
+				/>
+			{:else}
+				{m.exec_list_intro()}
+			{/if}
 		</p>
 
 		{#if failure}
@@ -246,18 +273,18 @@
 		{/if}
 
 		{#if shown.length === 0 && !filtered && !loading && !failure}
-			<EmptyState icon="terminal" title="No Executions yet">
+			<EmptyState icon="terminal" title={m.exec_list_empty_title()}>
 				<p class="text-center text-body text-muted-foreground">
-					Runs appear here once someone in this Project calls
-					<code class="font-mono text-small">.remote()</code>
-					or <code class="font-mono text-small">.submit()</code> on a
-					<code class="font-mono text-small">@nest.remote</code> function.
+					<Rich
+						message={m.exec_list_empty}
+						code={{ remote: '.remote()', submit: '.submit()', decorator: '@nest.remote' }}
+					/>
 				</p>
 			</EmptyState>
 		{:else}
 			<div aria-busy={loading}>
 				<Table
-					label="Executions"
+					label={m.exec_title()}
 					columns={COLUMNS}
 					rows={shown}
 					key={(r) => r.execution_id}
@@ -266,22 +293,19 @@
 					rowLabel={(r) => [nameOf(r), idOf(r)].filter(Boolean).join(' ')}
 				>
 					{#snippet empty()}
-						<EmptyState title="No Executions match these filters" class="py-4" />
+						<EmptyState title={m.exec_list_no_match()} class="py-4" />
 					{/snippet}
 				</Table>
 				<div class="flex items-center gap-3 pt-3">
 					{#if more}
-						<Button size="sm" pending={loading} onclick={() => read(more ?? null)}>Show more</Button
+						<Button size="sm" pending={loading} onclick={() => read(more ?? null)}
+							>{m.common_show_more()}</Button
 						>
 					{/if}
 					<span class="text-small text-muted-foreground"
-						>{shown.length} shown{#if filtered}, filtered by {[
-								stateFilter !== ANY && title(stateFilter.toLowerCase()),
-								range !== '0' && RANGES.find((x) => x.value === range)?.label.toLowerCase(),
-								mine && 'your runs'
-							]
-								.filter(Boolean)
-								.join(', ')}{/if}</span
+						>{filtered
+							? m.exec_list_shown_filtered({ count: String(shown.length), filters: filters() })
+							: m.exec_list_shown({ count: String(shown.length) })}</span
 					>
 				</div>
 			</div>

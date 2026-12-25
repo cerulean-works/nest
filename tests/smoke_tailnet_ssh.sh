@@ -13,7 +13,8 @@ ssh_dir="$fixture/ssh"
 login_dir="$fixture/login"
 mkdir -m 700 "$ssh_dir" "$login_dir"
 
-export COMPOSE_PROJECT_NAME=nest-tailnet-ssh-smoke
+. tests/smoke_isolation.sh
+export COMPOSE_PROJECT_NAME=$(smoke_name nest-tailnet-ssh-smoke)
 export NEST_CONTROLLER_IMAGE=${NEST_CONTROLLER_IMAGE:-nest-controller:test}
 export NEST_EXECUTOR=slurm
 export NEST_SLURM_HOST=hpc

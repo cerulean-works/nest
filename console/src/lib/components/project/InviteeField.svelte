@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Label, Textarea } from '@cerulean-works/ui';
+	import { m } from '#lib/paraglide/messages.js';
 
 	interface Props {
 		id: string;
@@ -11,17 +12,17 @@
 </script>
 
 <div class="grid gap-1.5">
-	<Label for={id}>Emails</Label>
+	<Label for={id}>{m.invite_emails()}</Label>
 	<Textarea
 		{id}
 		rows={2}
 		aria-describedby="{id}-hint"
 		autocomplete="off"
 		spellcheck="false"
-		placeholder="ada@example.org, grace@example.org"
+		placeholder={m.invite_emails_placeholder()}
 		bind:value={text}
 	/>
 	<p id="{id}-hint" class="text-small text-muted-foreground">
-		Type or paste addresses, separated by commas, spaces or new lines.
+		{m.invite_emails_hint()}
 	</p>
 </div>

@@ -4,6 +4,8 @@
  */
 
 import type { StateTone } from '@cerulean-works/ui';
+import { title } from './messages.ts';
+import { m } from './paraglide/messages.js';
 
 export type CIStatus = 'pending' | 'approved' | 'rejected' | 'withdrawn' | 'expired' | 'revoked';
 
@@ -139,38 +141,48 @@ export interface CILookup {
 }
 
 /** What each capability lets the workflow do, for someone choosing them. */
-export const CAPABILITIES: Record<string, string> = {
-	'project.read': 'Read the Project',
-	'run.submit': 'Submit runs',
-	'run.read': 'Read runs and their logs',
-	'run.cancel': 'Cancel runs'
+export const CAPABILITIES: Record<string, () => string> = {
+	'project.read': m.ci_cap_project_read,
+	'run.submit': m.ci_cap_run_submit,
+	'run.read': m.ci_cap_run_read,
+	'run.cancel': m.ci_cap_run_cancel
 };
 
-export const EVENTS: Record<string, string> = {
-	push: 'Push to the ref',
-	workflow_dispatch: 'Run by hand (workflow_dispatch)',
-	schedule: 'On a schedule',
-	release: 'On a release'
+export const EVENTS: Record<string, () => string> = {
+	push: m.ci_event_push,
+	workflow_dispatch: () => m.ci_event_workflow_dispatch({ event: 'workflow_dispatch' }),
+	schedule: m.ci_event_schedule,
+	release: m.ci_event_release
 };
+
+/** A capability in words, or its code when it has none. */
+export const capabilityLabel = (c: string) =>
+	Object.hasOwn(CAPABILITIES, c) ? CAPABILITIES[c]() : c;
+
+/** An event in words, or its name when it has none. */
+export const eventLabel = (e: string) => (Object.hasOwn(EVENTS, e) ? EVENTS[e]() : e);
 
 /** Run capabilities need a Platform to run on; `project.read` doesn't. */
 export const needsPlatform = (capabilities: readonly string[]) =>
 	capabilities.some((c) => c.startsWith('run.'));
 
-export const MISSING: Record<CIMissing, string> = {
-	workload_exchange: 'GitHub Actions sign-in (NEST_WORKLOAD_OIDC_AUDIENCE)',
-	service_execution: 'service executions (NEST_SERVICE_EXECUTION)'
+export const MISSING: Record<CIMissing, () => string> = {
+	workload_exchange: () => m.ci_missing_workload_exchange({ env: 'NEST_WORKLOAD_OIDC_AUDIENCE' }),
+	service_execution: () => m.ci_missing_service_execution({ env: 'NEST_SERVICE_EXECUTION' })
+};
+
+/** What is off, as "A and B". */
+export const missingText = (missing: readonly CIMissing[]): string => {
+	const words = missing.map((x) => MISSING[x]());
+	return words.length ? words.reduce((first, second) => m.ci_and({ first, second })) : '';
 };
 
 /** Why an approved request isn't working, for its page. */
-export const INACTIVE: Record<CIInactive, string> = {
-	principal_revoked:
-		'Its service principal was revoked outside the Console, so GitHub Actions can no longer sign in with it.',
-	policy_revoked:
-		'Its trust policy was revoked outside the Console, so GitHub Actions can no longer sign in with it.',
-	grant_revoked:
-		'Its grant on this Project was revoked outside the Console, so it can no longer act in this Project.',
-	not_enabled: 'CI access is off on this Nest now, so this access can’t be used.'
+export const INACTIVE: Record<CIInactive, () => string> = {
+	principal_revoked: m.ci_inactive_principal_revoked,
+	policy_revoked: m.ci_inactive_policy_revoked,
+	grant_revoked: m.ci_inactive_grant_revoked,
+	not_enabled: m.ci_inactive_not_enabled
 };
 
 /**
@@ -180,10 +192,9 @@ export const INACTIVE: Record<CIInactive, string> = {
  */
 export function eventRefWarning(events: readonly string[], ref: string): string | null {
 	const tag = ref.startsWith('refs/tags/');
-	if (tag && events.includes('schedule'))
-		return 'Scheduled runs use the default branch, never a tag: they won’t sign in with this ref.';
+	if (tag && events.includes('schedule')) return m.ci_warn_schedule_tag();
 	if (!tag && ref.startsWith('refs/heads/') && events.includes('release'))
-		return 'Release runs use the release’s tag, never a branch: they won’t sign in with this ref.';
+		return m.ci_warn_release_branch();
 	return null;
 }
 
@@ -194,20 +205,51 @@ export function statusOf(r: Pick<CIRequest, 'status' | 'effective'>): {
 } {
 	switch (r.status) {
 		case 'pending':
-			return { tone: 'running', text: 'Waiting for approval' };
+			return { tone: 'running', text: m.ci_status_pending() };
 		case 'approved':
 			return r.effective
-				? { tone: 'finished', text: 'Active' }
-				: { tone: 'preempting', text: 'Approved, not active' };
+				? { tone: 'finished', text: m.ci_status_active() }
+				: { tone: 'preempting', text: m.ci_status_approved_inactive() };
 		case 'rejected':
-			return { tone: 'failed', text: 'Rejected' };
+			return { tone: 'failed', text: m.ci_status_rejected() };
 		case 'revoked':
-			return { tone: 'failed', text: 'Revoked' };
+			return { tone: 'failed', text: m.ci_status_revoked() };
 		case 'withdrawn':
-			return { tone: 'idle', text: 'Withdrawn' };
+			return { tone: 'idle', text: m.ci_status_withdrawn() };
 		case 'expired':
-			return { tone: 'idle', text: 'Expired' };
+			return { tone: 'idle', text: m.ci_status_expired() };
 	}
+}
+
+/** The word for a decision, as its page labels it: "Approved", "Rejected", ... */
+export function decisionLabel(status: string): string {
+	const words: Record<string, () => string> = {
+		approved: m.ci_decided_approved,
+		rejected: m.ci_status_rejected,
+		withdrawn: m.ci_status_withdrawn,
+		expired: m.ci_status_expired,
+		revoked: m.ci_status_revoked
+	};
+	return Object.hasOwn(words, status) ? words[status]() : title(status);
+}
+
+/** An Execution's kind in words, as the Execution Registry names it. */
+export function executionKind(kind: string): string {
+	if (kind === 'execution') return m.ci_exec_kind_execution();
+	if (kind === 'batch') return m.ci_exec_kind_batch();
+	return title(kind);
+}
+
+/** An Execution's status in words, as the Execution Registry names it. */
+export function executionStatus(status: string): string {
+	const words: Record<string, () => string> = {
+		pending: m.ci_exec_pending,
+		active: m.ci_exec_active,
+		succeeded: m.state_succeeded,
+		failed: m.state_failed,
+		cancelled: m.state_cancelled
+	};
+	return Object.hasOwn(words, status) ? words[status]() : title(status);
 }
 
 /**
