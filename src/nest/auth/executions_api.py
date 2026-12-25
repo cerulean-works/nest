@@ -1455,12 +1455,16 @@ def execution_lookup_api(handler: _Handler, method: str, path: str, who: Princip
         # Fixed messages: the query is never echoed back or logged.
         handler._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "message": str(exc)})
         return
+    except ExecutionsUnavailableError:
+        handler._json(HTTPStatus.CONFLICT, {"error": "executions_unavailable"})
+        return
     except ListingTimeoutError:
         handler._json(
             HTTPStatus.SERVICE_UNAVAILABLE,
             {
                 "error": "listing_timeout",
-                "message": "The search read too much history to answer now.",
+                "message": "The search read too much history. In the Project's Executions, "
+                "search again with a start time.",
             },
         )
         return
@@ -1552,7 +1556,7 @@ def _search(handler: _Handler) -> Search:
         ValueError: For an invalid filter, with a fixed message.
     """
     raw_job = handler._query_value("job_id")
-    if raw_job is not None and not (raw_job.isascii() and raw_job.isdigit()):
+    if raw_job is not None and not (len(raw_job) <= 19 and raw_job.isascii() and raw_job.isdigit()):
         raise ValueError("job_id must be a positive integer")
     return Search.build(
         query=handler._query_value("q") or "",

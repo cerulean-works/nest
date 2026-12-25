@@ -837,6 +837,7 @@ class LookupTests(_IsolationBase):
             )
             self.assertEqual((status, body(raw)["error"]), (503, "listing_timeout"))
             self.assertEqual(found.call_count, 1)
+            self.assertIn("start time", body(raw)["message"])
         # The listing says the same of its own timeout, never a partial page.
         with mock.patch.object(
             ExecutionRegistry, "list_latest", side_effect=ListingTimeoutError("too long")

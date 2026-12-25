@@ -1146,8 +1146,7 @@ class ExecutionAccess:
         [`authz.PROVIDER_ACTIONS`] member, so no Provider check applies to it.
         Nothing is recorded, as a refusal of one Project would say which Projects
         the caller asked about; like `eligible_projects`, this reads only. The
-        answer is advice for one request: every run it finds is read again
-        through its own Project's checks.
+        answer is read once for one request, like the listing's own check.
 
         Returns:
             `list[EligibleProject]`: In the order the Projects were created; empty
