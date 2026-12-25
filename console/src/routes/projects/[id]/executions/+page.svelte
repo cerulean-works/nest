@@ -13,9 +13,9 @@
 		listQuery,
 		PAGE_SIZE,
 		ranges,
-		since,
 		STATES,
 		stateLabel,
+		type State,
 		submitter,
 		toneOf,
 		type ExecutionList,
@@ -69,9 +69,9 @@
 				path +
 					listQuery({
 						limit: PAGE_SIZE,
-						state: stateFilter === ANY ? undefined : stateFilter,
+						states: stateFilter === ANY ? [] : [stateFilter as State],
 						mine,
-						since: since(range),
+						range,
 						page
 					})
 			);
