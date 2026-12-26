@@ -11,6 +11,7 @@ import {
 	gpuUse,
 	idLike,
 	isFiltered,
+	unusable,
 	listQuery,
 	localToIso,
 	memoryUse,
@@ -683,24 +684,25 @@ describe('executions', () => {
 			});
 		});
 
-		it('asks for a bound from the page URL with every digit it came with', () => {
+		it('keeps a bound that cannot be used, instead of searching without it', () => {
 			inZone('America/New_York', () => {
-				const link = new URLSearchParams(
-					'range=custom&from=2026-11-01T06:30:00.000500Z&to=2026-11-01T06:30:00.000700z'
-				);
-				const f = filtersFromUrl(link);
-				const query = new URLSearchParams(listQuery(f));
-				expect(query.get('created_after')).toBe('2026-11-01T06:30:00.000500Z');
-				// The server reads only an upper-case Z.
-				expect(query.get('created_before')).toBe('2026-11-01T06:30:00.000700Z');
-				expect(filtersToUrl(f).get('from')).toBe('2026-11-01T06:30:00.000500Z');
-				// Less than a millisecond apart, and still in order.
-				expect(reversed(f)).toBe(false);
-				expect(reversed({ ...f, exact: { from: f.exact!.to, to: f.exact!.from } })).toBe(true);
-				// A date no calendar has is left out, not carried into the next month.
-				expect(
-					filtersFromUrl(new URLSearchParams('range=custom&from=2026-02-30T00:00:00Z')).from
-				).toBe('');
+				for (const written of ['2026-02-30T00:00:00Z', 'yesterday', '2026-11-01T14:30:00 08:00']) {
+					const url = new URLSearchParams({ range: 'custom', from: written });
+					const f = filtersFromUrl(url);
+					expect([f.from, f.invalid]).toEqual(['', { from: written }]);
+					expect([unusable(f, 'from'), unusable(f, 'to'), isFiltered(f)]).toEqual([
+						true,
+						false,
+						true
+					]);
+					// A reload, Back or another filter keeps it.
+					expect(filtersFromUrl(filtersToUrl({ ...f, mine: true })).invalid).toEqual(f.invalid);
+				}
+				// Typed text that is no time is as unusable; an empty field is simply no bound.
+				const typed = { ...NO_FILTERS, range: 'custom', to: '2026-02-30T12:00' };
+				expect([unusable(typed, 'from'), unusable(typed, 'to')]).toEqual([false, true]);
+				// Under a preset the custom bounds don't apply.
+				expect(unusable({ ...typed, range: '24' }, 'to')).toBe(false);
 			});
 		});
 

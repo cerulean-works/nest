@@ -1,6 +1,12 @@
 import { ApiError, get, q } from '#lib/api.ts';
 import { attempt } from '#lib/components/project/load.ts';
-import { filtersFromUrl, listQuery, PAGE_SIZE, type ExecutionList } from '#lib/executions.ts';
+import {
+	filtersFromUrl,
+	listQuery,
+	PAGE_SIZE,
+	unusable,
+	type ExecutionList
+} from '#lib/executions.ts';
 import { describe } from '#lib/messages.ts';
 import type { Member } from '#lib/types.ts';
 import type { PageLoad } from './$types';
@@ -32,6 +38,9 @@ export const load: PageLoad = async ({ fetch, params, url }) => {
 	const reading = attempt(
 		get<{ members: Member[] }>(`/api/projects/${q(id)}/members`, fetch)
 	).catch(() => null);
+	// A bound that can't be used: reading without it would answer a wider question than was asked.
+	if (unusable(filters, 'from') || unusable(filters, 'to'))
+		return { id, filters, now, first: null, members: await reading, failure: null };
 	try {
 		const [first, members] = await Promise.all([attempt(get<ExecutionList>(path, fetch)), reading]);
 		return { id, filters, now, first, members, failure: null };

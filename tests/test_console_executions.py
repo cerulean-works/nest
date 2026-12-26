@@ -2030,6 +2030,59 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
         )
         self.assertEqual(self.problems, [])
 
+    def test_a_bound_that_cannot_be_used_is_said_and_nothing_is_listed_until_it_goes(self):
+        execution_id = self.submit_as(self.member)
+        page = self.open_as(self.member, timezone_id="America/New_York", locale="en-US")
+        route = f"/projects/{self.project}/executions?range=custom&from="
+        bad = page.get_by_text("The start isn’t a time that can be searched.")
+        start = page.get_by_label("Start", exact=True)
+        table = page.get_by_role("table", name="Executions")
+        for written in ("yesterday", "2026-02-30T00:00:00Z"):
+            with self.subTest(written=written):
+                reads = len(self.listing_reads())
+                self.go(route + written, "Executions", page)
+                bad.wait_for()
+                self.assertEqual(start.get_attribute("aria-invalid"), "true")
+                self.assertEqual(start.get_attribute("aria-describedby"), "executions-range-note")
+                self.assertIn("isn’t a time", page.locator("#executions-range-note").inner_text())
+                page.reload()
+                bad.wait_for()
+                # Neither another filter nor passing through the field reads anything.
+                start.focus()
+                page.keyboard.press("Tab")
+                page.get_by_role("button", name="Only mine").click()
+                page.wait_for_url(re.compile("mine=1"))
+                page.wait_for_timeout(600)
+                bad.wait_for()
+                self.assertEqual(len(self.listing_reads()), reads)
+                self.assertEqual(table.count(), 0)
+                page.get_by_role("button", name="Clear the invalid time").click()
+                bad.wait_for(state="detached")
+                table.get_by_role("link", name=execution_id[:12]).wait_for()
+                self.assertEqual(len(self.listing_reads()), reads + 1)
+
+        # Typed: a date no calendar has, which the field reads as empty.
+        self.pick("Accepted", "Any time", page)
+        self.pick("Accepted", "Custom", page)
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        page.wait_for_timeout(600)
+        reads = len(self.listing_reads())
+        start.focus()
+        for part in ("02", "30", "2026", "01", "00", "a"):
+            page.keyboard.type(part)
+            if part == "2026":
+                page.keyboard.press("Tab")
+        page.get_by_label("Partition").focus()
+        bad.wait_for()
+        self.assertEqual(start.get_attribute("aria-invalid"), "true")
+        self.assertEqual(table.count(), 0)
+        page.wait_for_timeout(600)
+        self.assertEqual(len(self.listing_reads()), reads)
+        page.get_by_role("button", name="Clear all", exact=True).click()
+        bad.wait_for(state="detached")
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertEqual(self.problems, [])
+
     def test_a_range_that_runs_backwards_is_said_and_is_never_asked_for(self):
         execution_id = self.submit_as(self.member)
         self.listing()

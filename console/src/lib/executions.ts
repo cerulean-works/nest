@@ -514,7 +514,11 @@ export function localToIso(value: string, side: 'from' | 'to' = 'from'): string 
 	const date = new Date(year, month - 1, day, hour, minute);
 	// The date too: a skip can carry a time into the next day.
 	const reads = (d: Date) =>
-		d.getDate() === day && d.getHours() === hour && d.getMinutes() === minute;
+		d.getFullYear() === year &&
+		d.getMonth() === month - 1 &&
+		d.getDate() === day &&
+		d.getHours() === hour &&
+		d.getMinutes() === minute;
 	const offset = date.getTimezoneOffset();
 	if (!reads(date)) {
 		// Back to where the clocks went forward.
@@ -579,6 +583,11 @@ export interface Filters {
 	to: string;
 	/** The instants of the bounds `from` and `to` can't say by themselves (see `boundIso`). */
 	exact?: { from?: string; to?: string };
+	/**
+	 * Bounds that were named or typed and can't be used, as the page URL carries them. `from` or
+	 * `to` being '' means no bound only when its side isn't here.
+	 */
+	invalid?: { from?: string; to?: string };
 	mine: boolean;
 	/** The User ID of the member whose runs are listed. */
 	submitter: string;
@@ -605,8 +614,22 @@ export function isFiltered(f: Filters): boolean {
 		(f.range === 'custom' ? f.from !== '' || f.to !== '' : f.range !== '0') ||
 		f.mine ||
 		f.submitter !== '' ||
-		f.partition !== ''
+		f.partition !== '' ||
+		unusable(f, 'from') ||
+		unusable(f, 'to')
 	);
+}
+
+/**
+ * Whether a custom range's bound is one that can't be asked for. No listing is read while either
+ * is: it would be a wider one than was asked for.
+ */
+export function unusable(
+	f: Pick<Filters, 'range' | 'from' | 'to' | 'invalid'>,
+	side: 'from' | 'to'
+): boolean {
+	if (f.range !== 'custom') return false;
+	return f.invalid?.[side] !== undefined || (f[side] !== '' && !localToIso(f[side], side));
 }
 
 /** Whether what is typed can only be a Slurm job ID or an Execution ID: the server is asked. */
@@ -621,8 +644,7 @@ const isPreset = (range: string): boolean => ranges().some((r) => r.value === ra
 /**
  * The filters as the page URL carries them, so a search can be shared, reloaded and stepped back
  * into. Only what is set appears; `from` and `to` are absolute instants, so the link means the
- * same instants wherever it is opened. Reading the result back gives the same filters, apart
- * from a `from` or `to` that isn't a time, which is left out.
+ * same instants wherever it is opened. Reading the result back gives the same filters.
  */
 export function filtersToUrl(f: Filters): URLSearchParams {
 	const p = new URLSearchParams();
@@ -634,6 +656,11 @@ export function filtersToUrl(f: Filters): URLSearchParams {
 		const to = boundIso(f, 'to');
 		if (from) p.set('from', from);
 		if (to) p.set('to', to);
+		// An unusable bound stays in the address, so a reload or Back can't quietly drop it.
+		for (const side of ['from', 'to'] as const) {
+			const named = f.invalid?.[side];
+			if (named !== undefined) p.set(side, named);
+		}
 	}
 	if (f.mine) p.set('mine', '1');
 	if (f.submitter !== '') p.set('submitter', f.submitter);
@@ -644,7 +671,7 @@ export function filtersToUrl(f: Filters): URLSearchParams {
 /**
  * The filters a page URL names. A state or range that isn't offered is ignored, as are `from`
  * and `to` unless `range` is `custom`; the instants become times in this browser's zone, and
- * stay as named for as long as those times aren't edited.
+ * stay as named for as long as those times aren't edited. One that isn't a time is `invalid`.
  */
 export function filtersFromUrl(params: URLSearchParams): Filters {
 	const range = params.get('range') ?? '0';
@@ -665,20 +692,17 @@ export function filtersFromUrl(params: URLSearchParams): Filters {
 		partition: params.get('partition') ?? ''
 	};
 	for (const side of ['from', 'to'] as const) {
+		const written = chosen === 'custom' ? (params.get(side) ?? '') : '';
+		if (written !== '' && (filters[side] === '' || !localToIso(filters[side], side))) {
+			filters[side] = '';
+			filters.invalid = { ...filters.invalid, [side]: written };
+		}
 		if (filters[side] === '') continue;
-		// Kept as written, not through a `Date`, which holds no more than milliseconds; only the
-		// `z` is raised, the one spelling here that the server doesn't read.
-		const named = params.get(side)!.replace(/z$/, 'Z');
+		const named = new Date(params.get(side)!).toISOString();
 		if (named !== localToIso(filters[side], side))
 			filters.exact = { ...filters.exact, [side]: named };
 	}
 	return filters;
-}
-
-/** An instant in microseconds, which is what the server compares: `Date` stops at milliseconds. */
-function microseconds(iso: string): number {
-	const below = /\.\d{3}(\d{1,3})/.exec(iso)?.[1] ?? '';
-	return new Date(iso).getTime() * 1000 + Number(below.padEnd(3, '0'));
 }
 
 /**
@@ -690,7 +714,7 @@ export function reversed(f: Pick<Filters, 'range' | 'from' | 'to' | 'exact'>): b
 	const from = boundIso(f, 'from');
 	const to = boundIso(f, 'to');
 	if (from === undefined || to === undefined) return false;
-	return microseconds(from) >= microseconds(to);
+	return new Date(from).getTime() >= new Date(to).getTime();
 }
 
 /**

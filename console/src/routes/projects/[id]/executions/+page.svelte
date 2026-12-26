@@ -27,6 +27,7 @@
 		isFiltered,
 		listQuery,
 		boundIso,
+		localToIso,
 		NO_FILTERS,
 		PAGE_SIZE,
 		ranges,
@@ -36,6 +37,7 @@
 		submitter,
 		timeZone,
 		toneOf,
+		unusable,
 		type ExecutionList,
 		type ExecutionRow,
 		type Filters,
@@ -163,7 +165,8 @@
 	function clearAll() {
 		typed = '';
 		typedPartition = '';
-		choose(NO_FILTERS);
+		from = to = sentFrom = sentTo = '';
+		choose({ ...NO_FILTERS, exact: undefined, invalid: undefined });
 	}
 
 	/** The fields that are typed into: the search box, and the partition's exact name. */
@@ -204,11 +207,14 @@
 			// A read still on its way from before a bound was typed was asked for other bounds
 			// (Back, a shared link and a newer choice began reading after it): it doesn't replace them.
 			if (now < typedAt) return;
-			if (f.from !== sentFrom) {
+			// A field still holding what can't be used is emptied by a page that doesn't say so.
+			const stale = (side: 'from' | 'to', held: string) =>
+				held !== '' && !f.invalid?.[side] && !localToIso(held, side);
+			if (f.from !== sentFrom || stale('from', from)) {
 				sentFrom = f.from;
 				from = f.from;
 			}
-			if (f.to !== sentTo) {
+			if (f.to !== sentTo || stale('to', to)) {
 				sentTo = f.to;
 				to = f.to;
 			}
@@ -270,20 +276,68 @@
 		typedAt = Date.now();
 	}
 
+	/** Fields the reader has deleted from since their bound was last applied. */
+	const emptied = { from: false, to: false };
+
 	/**
-	 * Applies the bounds once one is whole (the field's own `change`): a half-typed time is an
-	 * empty one, and is never a search. Typing, which repeats, replaces the history entry.
+	 * Applies the bounds once one is whole (the field's own `change`) or is left. A field that
+	 * holds part of a time, or a date no calendar has, reads as empty to a script: it is marked
+	 * invalid, never taken for no bound. Typing, which repeats, replaces the history entry.
 	 */
 	function bounded() {
-		if (backwards) return;
-		// A bound that was edited is what its field says from now on; the other stays as it was.
 		const exact = { ...filters.exact };
-		if (from !== filters.from) delete exact.from;
-		if (to !== filters.to) delete exact.to;
-		sentFrom = from;
-		sentTo = to;
-		choose({ from, to, exact }, true);
+		const invalid = { ...filters.invalid };
+		const next = { from: filters.from, to: filters.to };
+		for (const side of ['from', 'to'] as const) {
+			const value = side === 'from' ? from : to;
+			const field = document.getElementById(`executions-${side}`) as HTMLInputElement | null;
+			if (field?.validity.badInput || (value !== '' && !localToIso(value, side))) {
+				invalid[side] = value || 'invalid';
+				next[side] = '';
+				delete exact[side];
+				continue;
+			}
+			// An empty field that was never touched doesn't clear what a link named.
+			if (invalid[side] !== undefined && value === '' && !emptied[side]) continue;
+			delete invalid[side];
+			emptied[side] = false;
+			// A bound that was edited is what its field says from now on; the other stays as it was.
+			if (value !== filters[side]) delete exact[side];
+			next[side] = value;
+		}
+		const bad = invalid.from !== undefined || invalid.to !== undefined;
+		if (!bad && reversed({ range: filters.range, ...next, exact })) return;
+		sentFrom = next.from;
+		sentTo = next.to;
+		choose({ ...next, exact, invalid }, true);
 	}
+
+	/** A key in a bound's field: deleting is noted, and Enter applies what the field holds. */
+	function inBound(event: KeyboardEvent, side: 'from' | 'to') {
+		if (event.key === 'Backspace' || event.key === 'Delete') emptied[side] = true; // i18n-ignore: key names
+		if (event.key === 'Enter') bounded();
+	}
+
+	/** Drops the bounds that can't be used, at the reader's word. */
+	function clearInvalid() {
+		const next = { ...filters };
+		if (unusable(filters, 'from')) from = sentFrom = next.from = '';
+		if (unusable(filters, 'to')) to = sentTo = next.to = '';
+		for (const side of ['from', 'to']) {
+			const field = document.getElementById(`executions-${side}`) as HTMLInputElement | null;
+			if (field?.validity.badInput) field.value = '';
+		}
+		choose({ from: next.from, to: next.to, invalid: undefined }, true);
+	}
+
+	const badFrom = $derived(unusable(filters, 'from'));
+	const badTo = $derived(unusable(filters, 'to'));
+	/** Said of the bounds that can't be used; '' when both can. */
+	const badBounds = $derived(
+		[badFrom && m.exec_list_range_bad_start(), badTo && m.exec_list_range_bad_end()]
+			.filter(Boolean)
+			.join(getLocale().startsWith('zh') ? '' : ' ')
+	);
 
 	/** The members whose runs can be listed: the submitter menu's choices, or null when the page has none. */
 	const SUBMITTERS = $derived.by(() => {
@@ -553,7 +607,9 @@
 						bind:value={from}
 						oninput={typing}
 						onchange={bounded}
-						aria-invalid={backwards}
+						onblur={bounded}
+						onkeydown={(event) => inBound(event, 'from')}
+						aria-invalid={backwards || badFrom}
 						aria-describedby="executions-range-note"
 					/>
 					<span class="text-muted-foreground" aria-hidden="true">–</span>
@@ -565,7 +621,9 @@
 						bind:value={to}
 						oninput={typing}
 						onchange={bounded}
-						aria-invalid={backwards}
+						onblur={bounded}
+						onkeydown={(event) => inBound(event, 'to')}
+						aria-invalid={backwards || badTo}
 						aria-describedby="executions-range-note"
 					/>
 				</div>
@@ -625,10 +683,15 @@
 		{#if filters.range === 'custom'}
 			<!-- Below the row, so it doesn't push the filters onto further lines. -->
 			<div class="-mt-2 mb-4">
-				<p id="executions-range-note" class="text-small text-muted-foreground">
-					{m.exec_list_range_zone({ zone: timeZone() })}
-				</p>
-				<FormError error={backwards ? m.exec_list_range_reversed() : ''} />
+				<div id="executions-range-note">
+					<p class="text-small text-muted-foreground">
+						{m.exec_list_range_zone({ zone: timeZone() })}
+					</p>
+					<FormError error={badBounds || (backwards ? m.exec_list_range_reversed() : '')} />
+				</div>
+				{#if badBounds}
+					<Button variant="link" onclick={clearInvalid}>{m.exec_list_range_clear()}</Button>
+				{/if}
 			</div>
 		{/if}
 
@@ -663,7 +726,10 @@
 			{/if}
 		</div>
 
-		{#if !failed && shown.length === 0 && !filtered}
+		<!-- With a bound that can't be used nothing was read, so nothing stands in for an answer. -->
+		{#if badBounds}
+			<!-- Said above, beside the fields. -->
+		{:else if !failed && shown.length === 0 && !filtered}
 			<EmptyState icon="terminal" title={m.exec_list_empty_title()}>
 				<p class="text-center text-body text-muted-foreground">
 					<Rich
