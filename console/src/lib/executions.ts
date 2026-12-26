@@ -492,17 +492,33 @@ const ABSOLUTE_TIME =
 /**
  * A time entered in the browser's zone, as an absolute instant (ISO 8601, RFC 3339). The offset
  * is the one in force on that date, so a time either side of a daylight-saving change is kept
- * apart. A time the clocks skip over moves forward with them, as the browser treats it. `''` or
- * a value that isn't a date and time gives undefined.
+ * apart. A time the clocks show twice, as they go back, is the earlier instant as a start and
+ * the later one as an end, so the range leaves out no run; a time they skip, as they go forward,
+ * is the first one they do show. `''` or a value that isn't a date and time gives undefined.
  */
-export function localToIso(value: string): string | undefined {
+export function localToIso(value: string, side: 'from' | 'to' = 'from'): string | undefined {
 	const parts = LOCAL_TIME.exec(value);
 	if (!parts) return undefined;
 	const [year, month, day, hour, minute] = parts.slice(1).map(Number);
+	// For a time shown twice `new Date` takes the earlier instant; a skipped one it moves on by
+	// as much as was skipped.
 	const date = new Date(year, month - 1, day, hour, minute);
 	// `new Date` would carry an impossible date (31 April, 25:00) into the next month or day.
 	if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day)
 		return undefined;
+	const reads = (d: Date) => d.getHours() === hour && d.getMinutes() === minute;
+	const offset = date.getTimezoneOffset();
+	if (!reads(date)) {
+		// Back to where the clocks went forward.
+		let time = date.getTime();
+		while (new Date(time - 60_000).getTimezoneOffset() === offset) time -= 60_000;
+		return new Date(time).toISOString();
+	}
+	if (side === 'to') {
+		const back = new Date(date.getTime() + 86_400_000).getTimezoneOffset() - offset;
+		const later = new Date(date.getTime() + back * 60_000);
+		if (back > 0 && reads(later)) return later.toISOString();
+	}
 	return date.toISOString();
 }
 
@@ -521,6 +537,19 @@ function isoToLocal(iso: string | null): string {
 	);
 }
 
+/**
+ * The instant a custom bound stands for: the one its link named while the field still reads as
+ * that instant, else the time in the field. A field can't say which of the two 01:30s of a
+ * night the clocks go back it means, nor carry seconds.
+ */
+export function boundIso(
+	f: Pick<Filters, 'from' | 'to' | 'exact'>,
+	side: 'from' | 'to'
+): string | undefined {
+	const named = f.exact?.[side];
+	return named && isoToLocal(named) === f[side] ? named : localToIso(f[side], side);
+}
+
 /** The browser's time zone, as its IANA name ("Europe/Berlin"); UTC where it names none. */
 export function timeZone(): string {
 	return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -537,6 +566,8 @@ export interface Filters {
 	range: string;
 	from: string;
 	to: string;
+	/** The instants of the bounds `from` and `to` can't say by themselves (see `boundIso`). */
+	exact?: { from?: string; to?: string };
 	mine: boolean;
 	/** The User ID of the member whose runs are listed. */
 	submitter: string;
@@ -588,8 +619,8 @@ export function filtersToUrl(f: Filters): URLSearchParams {
 	if (f.states.length > 0) p.set('state', f.states.join(','));
 	if (f.range !== '0') p.set('range', f.range);
 	if (f.range === 'custom') {
-		const from = localToIso(f.from);
-		const to = localToIso(f.to);
+		const from = boundIso(f, 'from');
+		const to = boundIso(f, 'to');
 		if (from) p.set('from', from);
 		if (to) p.set('to', to);
 	}
@@ -601,7 +632,8 @@ export function filtersToUrl(f: Filters): URLSearchParams {
 
 /**
  * The filters a page URL names. A state or range that isn't offered is ignored, as are `from`
- * and `to` unless `range` is `custom`; the instants become times in this browser's zone.
+ * and `to` unless `range` is `custom`; the instants become times in this browser's zone, and
+ * stay as named for as long as those times aren't edited.
  */
 export function filtersFromUrl(params: URLSearchParams): Filters {
 	const range = params.get('range') ?? '0';
@@ -611,7 +643,7 @@ export function filtersFromUrl(params: URLSearchParams): Filters {
 		if ((STATES as readonly string[]).includes(s) && !states.includes(s as State))
 			states.push(s as State);
 	}
-	return {
+	const filters: Filters = {
 		q: params.get('q') ?? '',
 		states,
 		range: chosen,
@@ -621,16 +653,23 @@ export function filtersFromUrl(params: URLSearchParams): Filters {
 		submitter: params.get('submitter') ?? '',
 		partition: params.get('partition') ?? ''
 	};
+	for (const side of ['from', 'to'] as const) {
+		if (filters[side] === '') continue;
+		const named = new Date(params.get(side)!).toISOString();
+		if (named !== localToIso(filters[side], side))
+			filters.exact = { ...filters.exact, [side]: named };
+	}
+	return filters;
 }
 
 /**
  * A custom range with both bounds whose start is not before its end: nothing was created in
  * such a span.
  */
-export function reversed(f: Pick<Filters, 'range' | 'from' | 'to'>): boolean {
+export function reversed(f: Pick<Filters, 'range' | 'from' | 'to' | 'exact'>): boolean {
 	if (f.range !== 'custom') return false;
-	const from = localToIso(f.from);
-	const to = localToIso(f.to);
+	const from = boundIso(f, 'from');
+	const to = boundIso(f, 'to');
 	if (from === undefined || to === undefined) return false;
 	return new Date(from).getTime() >= new Date(to).getTime();
 }
@@ -650,8 +689,9 @@ export function listQuery(
 	if (f.states?.length) q.set('state', f.states.join(','));
 	const range = f.range ?? '0';
 	if (range === 'custom') {
-		const from = localToIso(f.from ?? '');
-		const to = localToIso(f.to ?? '');
+		const bounds = { from: f.from ?? '', to: f.to ?? '', exact: f.exact };
+		const from = boundIso(bounds, 'from');
+		const to = boundIso(bounds, 'to');
 		if (from) q.set('created_after', from);
 		if (to) q.set('created_before', to);
 	} else if (isPreset(range)) {

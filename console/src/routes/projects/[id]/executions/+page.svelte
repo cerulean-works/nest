@@ -26,7 +26,7 @@
 		filtersToUrl,
 		isFiltered,
 		listQuery,
-		localToIso,
+		boundIso,
 		NO_FILTERS,
 		PAGE_SIZE,
 		ranges,
@@ -263,7 +263,7 @@
 	const RANGE_OPTIONS = [...RANGES, { value: 'custom', label: m.usage_range_custom() }];
 
 	/** Whether the fields hold a start that isn't before its end. It is said beside them, and never asked for. */
-	const backwards = $derived(reversed({ range: filters.range, from, to }));
+	const backwards = $derived(reversed({ range: filters.range, from, to, exact: filters.exact }));
 
 	/** A bound being typed, whole or not: from now on, the fields are ahead of what is being read. */
 	function typing() {
@@ -276,9 +276,13 @@
 	 */
 	function bounded() {
 		if (backwards) return;
+		// A bound that was edited is what its field says from now on; the other stays as it was.
+		const exact = { ...filters.exact };
+		if (from !== filters.from) delete exact.from;
+		if (to !== filters.to) delete exact.to;
 		sentFrom = from;
 		sentTo = to;
-		choose({ from, to }, true);
+		choose({ from, to, exact }, true);
 	}
 
 	/** The members whose runs can be listed: the submitter menu's choices, or null when the page has none. */
@@ -314,8 +318,8 @@
 		if (f.range === '0') return '';
 		if (f.range !== 'custom')
 			return RANGES.find((r) => r.value === f.range)?.label.toLocaleLowerCase() ?? '';
-		const from = f.from === '' ? '' : when(localToIso(f.from));
-		const to = f.to === '' ? '' : when(localToIso(f.to));
+		const from = f.from === '' ? '' : when(boundIso(f, 'from'));
+		const to = f.to === '' ? '' : when(boundIso(f, 'to'));
 		if (from && to) return m.exec_list_filter_between({ from, to });
 		if (from) return m.exec_list_filter_from({ from });
 		return to ? m.exec_list_filter_to({ to }) : m.usage_range_custom().toLocaleLowerCase();

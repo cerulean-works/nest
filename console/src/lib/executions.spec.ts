@@ -574,10 +574,23 @@ describe('executions', () => {
 				expect(query.get('created_before')).toBe(to);
 				expect(filtersToUrl(f).get('from')).toBe(from);
 				expect(filtersToUrl(f).get('to')).toBe(to);
-				// An hour the clocks skip over moves forward with them: 02:30 doesn't happen that
-				// night, so it is read as the 03:30 the clock shows a moment later.
-				expect(localToIso('2026-03-08T02:30')).toBe('2026-03-08T07:30:00.000Z');
-				expect(localToIso('2026-11-01T01:30')).toBe('2026-11-01T05:30:00.000Z');
+				// 02:30 doesn't happen that night: it moves to the first time that does, 03:00, as
+				// either bound.
+				for (const side of ['from', 'to'] as const) {
+					expect(localToIso('2026-03-08T02:30', side)).toBe('2026-03-08T07:00:00.000Z');
+					expect(localToIso('2026-03-08T03:00', side)).toBe('2026-03-08T07:00:00.000Z');
+					expect(localToIso('2026-03-08T01:59', side)).toBe('2026-03-08T06:59:00.000Z');
+				}
+				// 01:30 happens twice that night: the range takes in both.
+				expect(localToIso('2026-11-01T01:30', 'from')).toBe('2026-11-01T05:30:00.000Z');
+				expect(localToIso('2026-11-01T01:30', 'to')).toBe('2026-11-01T06:30:00.000Z');
+				expect(localToIso('2026-11-01T02:00', 'to')).toBe('2026-11-01T07:00:00.000Z');
+				const typed = { ...NO_FILTERS, range: 'custom', from: '2026-11-01T01:30' };
+				const whole = { ...typed, to: '2026-11-01T01:30' };
+				expect(reversed(whole)).toBe(false);
+				expect(listQuery(whole)).toBe(
+					'?created_after=2026-11-01T05%3A30%3A00.000Z&created_before=2026-11-01T06%3A30%3A00.000Z'
+				);
 			});
 			// The same wall-clock bounds are other instants in a zone with no change: a link keeps
 			// its instants wherever it is opened, and never its clock times.
@@ -591,6 +604,55 @@ describe('executions', () => {
 				expect(listQuery({ ...f, limit: 50 })).toBe(
 					'?limit=50&created_after=2026-03-07T17%3A00%3A00.000Z&created_before=2026-03-08T20%3A00%3A00.000Z'
 				);
+			});
+		});
+
+		it('keeps a shared bound in the hour the clocks repeat, until that bound is edited', () => {
+			// 1 November 2026 in New York: 01:30 is at 05:30Z (EDT) and again at 06:30Z (EST).
+			const link = 'range=custom&from=2026-11-01T06%3A30%3A00.000Z&to=2026-11-01T06%3A45%3A00Z';
+			inZone('America/New_York', () => {
+				const f = filtersFromUrl(new URLSearchParams(link));
+				expect([f.from, f.to]).toEqual(['2026-11-01T01:30', '2026-11-01T01:45']);
+				const query = new URLSearchParams(listQuery({ ...f, limit: 50 }));
+				expect(query.get('created_after')).toBe('2026-11-01T06:30:00.000Z');
+				expect(query.get('created_before')).toBe('2026-11-01T06:45:00.000Z');
+				// Sharing it again, or choosing another filter, names the same instants.
+				expect(filtersToUrl({ ...f, mine: true }).get('from')).toBe('2026-11-01T06:30:00.000Z');
+				expect(filtersToUrl(f).get('to')).toBe('2026-11-01T06:45:00.000Z');
+				// A bound that is edited is the time entered; the other stays as shared.
+				const edited = filtersToUrl({ ...f, from: '2026-11-01T00:30' });
+				expect(edited.get('from')).toBe('2026-11-01T04:30:00.000Z');
+				expect(edited.get('to')).toBe('2026-11-01T06:45:00.000Z');
+				// Two instants an hour apart read the same on the clock, and are still in order.
+				const both = filtersFromUrl(
+					new URLSearchParams('range=custom&from=2026-11-01T05:30:00Z&to=2026-11-01T06:30:00Z')
+				);
+				expect(both.from).toBe(both.to);
+				// The other way round, the same two readings are a range that runs backwards.
+				const backwards = filtersFromUrl(
+					new URLSearchParams('range=custom&from=2026-11-01T06:30:00Z&to=2026-11-01T05:30:00Z')
+				);
+				expect(backwards.from).toBe(backwards.to);
+				expect(reversed(backwards)).toBe(true);
+				// The first occurrence is kept as the end, the second as the start, seconds and all.
+				const first = filtersFromUrl(
+					new URLSearchParams('range=custom&to=2026-11-01T05:30:45Z&from=2026-11-01T05:30:15Z')
+				);
+				expect(listQuery(first)).toBe(
+					'?created_after=2026-11-01T05%3A30%3A15.000Z&created_before=2026-11-01T05%3A30%3A45.000Z'
+				);
+				// Show more asks with the same filters, and a token.
+				expect(listQuery({ ...both, page: 'next' })).toBe(
+					'?created_after=2026-11-01T05%3A30%3A00.000Z&created_before=2026-11-01T06%3A30%3A00.000Z&page_token=next'
+				);
+				expect(reversed(both)).toBe(false);
+				expect(filtersToUrl(both).get('from')).toBe('2026-11-01T05:30:00.000Z');
+				expect(filtersToUrl(both).get('to')).toBe('2026-11-01T06:30:00.000Z');
+			});
+			inZone('Asia/Tokyo', () => {
+				const f = filtersFromUrl(new URLSearchParams(link));
+				expect(filtersToUrl(f).get('from')).toBe('2026-11-01T06:30:00.000Z');
+				expect(filtersToUrl(f).get('to')).toBe('2026-11-01T06:45:00.000Z');
 			});
 		});
 

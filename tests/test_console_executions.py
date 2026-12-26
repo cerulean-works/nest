@@ -17,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import UTC, datetime, timedelta, timezone
+from functools import partial
 from typing import ClassVar, NoReturn, cast
 from unittest import mock
 
@@ -1316,8 +1317,8 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
             self.fail(f"NEST_TEST_BROWSER_REQUIRED=1 but {message}")
         self.skipTest(message)
 
-    def open_as(self, user_id):
-        context = self.chromium.new_context()
+    def open_as(self, user_id, **options):
+        context = self.chromium.new_context(**options)
         self.addCleanup(context.close)
         context.add_cookies(
             [{"name": INSECURE_SESSION_COOKIE, "value": self.cookie(user_id), "url": self.base}]
@@ -1978,6 +1979,57 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
         self.shoot("executions-custom-range")
         self.assertEqual(self.problems, [])
 
+    def test_a_shared_range_in_the_repeated_hour_is_asked_for_exactly_until_edited(self):
+        # 06:30Z on 1 November 2026 is the second 01:30 in New York, and 05:30Z the first.
+        first, second = "2026-11-01T05:30:00.000Z", "2026-11-01T06:30:00.000Z"
+        link = f"/projects/{self.project}/executions?range=custom&from={second}"
+
+        def with_more(route):
+            # A further page to ask for, without the fifty runs that would make one.
+            answer = route.fetch()
+            route.fulfill(response=answer, json={**answer.json(), "next_page_token": "more"})
+
+        def asked(url: str) -> dict[str, str]:
+            return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+
+        def read(page, action) -> dict[str, str]:
+            with page.expect_request(lambda r: "/executions?" in r.url) as request:
+                action()
+            return asked(request.value.url)
+
+        for zone, field in (("America/New_York", "01:30"), ("Asia/Taipei", "14:30")):
+            with self.subTest(zone=zone):
+                page = self.open_as(self.member, timezone_id=zone)
+                page.route("**/executions?*", with_more)
+                loaded = read(page, partial(self.go, link, "Executions", page))
+                self.assertEqual(loaded["created_after"], second)
+                start = page.get_by_label("Start", exact=True)
+                self.assertEqual(start.input_value(), f"2026-11-01T{field}")
+                self.assertEqual(read(page, page.reload)["created_after"], second)
+                more = read(page, page.get_by_role("button", name="Show more").click)
+                self.assertEqual((more["created_after"], more["page_token"]), (second, "more"))
+
+        page = self.open_as(self.member, timezone_id="America/New_York")
+        self.go(
+            f"{link}&to={second}".replace(f"from={second}", f"from={first}"), "Executions", page
+        )
+        start = page.get_by_label("Start", exact=True)
+        end = page.get_by_label("End", exact=True)
+        self.assertEqual(start.input_value(), end.input_value())
+        # Editing one bound leaves the other the instant the link named.
+        changed = read(page, lambda: start.fill("2026-11-01T00:30"))
+        self.assertEqual(
+            (changed["created_after"], changed["created_before"]),
+            ("2026-11-01T04:30:00.000Z", second),
+        )
+        self.go(link + "&to=2026-11-02T00:00:00.000Z", "Executions", page)
+        changed = read(page, lambda: end.fill("2026-11-01T02:30"))
+        self.assertEqual(
+            (changed["created_after"], changed["created_before"]),
+            (second, "2026-11-01T07:30:00.000Z"),
+        )
+        self.assertEqual(self.problems, [])
+
     def test_a_range_that_runs_backwards_is_said_and_is_never_asked_for(self):
         execution_id = self.submit_as(self.member)
         self.listing()
@@ -1985,8 +2037,10 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
         table = page.get_by_role("table", name="Executions")
         start, end = page.get_by_label("Start"), page.get_by_label("End")
         self.pick("Accepted", "Custom")
-        start.fill(self.local_time(-2))
-        end.fill(self.local_time(2))
+        # Read once: asked again in another minute, the same hours are other bounds.
+        first, last = self.local_time(-2), self.local_time(2)
+        start.fill(first)
+        end.fill(last)
         page.wait_for_url(re.compile("&to="))
         url, reads = page.url, len(self.listing_reads())
         # A start that isn't before the end is marked on both fields and said beside them. It
@@ -2016,8 +2070,8 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
         # when that listing lands: it was asked for other bounds.
         self.pick("Accepted", "Any time")
         self.pick("Accepted", "Custom")
-        start.fill(self.local_time(-2))
-        end.fill(self.local_time(2))
+        start.fill(first)
+        end.fill(last)
         end.fill(backwards)
         said.wait_for()
         page.wait_for_timeout(700)

@@ -117,6 +117,7 @@ On narrow screens the table drops columns as the width shrinks, until only
   once it is whole. A start that isn't before the end is marked on both fields
   and nothing is asked for until one of them is changed; the listing stays the
   one for the bounds asked before.
+  A shared link's bounds are asked for exactly as they are until you edit them; a time you type that the clocks show twice is the earlier one as a **Start** and the later one as an **End**, and one they skip is the next one they show.
 - The submitter menu lists the Project's members by name (the first 12 characters
   of their ID for a member without a display name); its first choice, **Any
   submitter**, clears the filter. The menu is offered only when the Console could
