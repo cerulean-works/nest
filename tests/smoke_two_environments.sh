@@ -50,6 +50,7 @@ doctor=(python3 scripts/nest-deploy-doctor.py)
 declare -A project=([main]=$(smoke_name nest-main-smoke) [release]=$(smoke_name nest-release-smoke))
 declare -A subnet=([main]=10.253.250.0/28 [release]=10.253.251.0/28)
 declare -A gateway_ip=([main]=10.253.250.3 [release]=10.253.251.3)
+declare -A ip_range=([main]=10.253.250.8/29 [release]=10.253.251.8/29)
 declare -A host=([main]=grpc.main.smoke.test [release]=grpc.release.smoke.test)
 declare -A image=([main]=nest-controller:$(smoke_name multi-smoke-main) [release]=nest-controller:$(smoke_name multi-smoke-release))
 # One throwaway password per deployment, kept across every rewrite of its .env.
@@ -127,6 +128,7 @@ write_env() { # env alias(empty: the default) allowed_peers [workdir]
         printf "NEST_CONTROLLER_ALLOW_PLAINTEXT='true'\n"
         printf "NEST_ENVIRONMENT_TIMEOUT='540'\n"
         printf "NEST_GRPC_ORIGIN_SUBNET='%s'\n" "${subnet[$name]}"
+        printf "NEST_GRPC_ORIGIN_IP_RANGE='%s'\n" "${ip_range[$name]}"
         printf "NEST_GRPC_GATEWAY_ADDRESS='%s'\n" "${gateway_ip[$name]}"
         printf "NEST_GRPC_TRUSTED_PROXIES='%s/32'\n" "${gateway_ip[$name]}"
         printf "NEST_GRPC_ALLOWED_PEERS='%s'\n" "$peers"
@@ -457,7 +459,7 @@ negative() { # description expected-line sed-expression
     echo "PASS: preflight refuses $1"
 }
 negative "Main's origin subnet" "^FAIL origin_subnet_free: .*origin network of deployment ${project[main]}" \
-    "s|^NEST_GRPC_ORIGIN_SUBNET=.*|NEST_GRPC_ORIGIN_SUBNET='${subnet[main]}'|;s|^NEST_GRPC_GATEWAY_ADDRESS=.*|NEST_GRPC_GATEWAY_ADDRESS='${gateway_ip[main]}'|"
+    "s|^NEST_GRPC_ORIGIN_SUBNET=.*|NEST_GRPC_ORIGIN_SUBNET='${subnet[main]}'|;s|^NEST_GRPC_ORIGIN_IP_RANGE=.*|NEST_GRPC_ORIGIN_IP_RANGE='${ip_range[main]}'|;s|^NEST_GRPC_GATEWAY_ADDRESS=.*|NEST_GRPC_GATEWAY_ADDRESS='${gateway_ip[main]}'|"
 negative "Main's edge alias" "^FAIL edge_alias: ${alias[main]} on $edge is also the gateway alias of ${project[main]}" \
     "s|^NEST_GRPC_EDGE_ALIAS=.*|NEST_GRPC_EDGE_ALIAS='${alias[main]}'|"
 negative "Main's public name" "^FAIL public_host: " \

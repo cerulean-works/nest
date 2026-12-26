@@ -269,7 +269,7 @@ class ComposeAliasTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 return json.loads(result.stdout)
 
-        default = config({})
+        default = config({"NEST_GRPC_ORIGIN_IP_RANGE": "172.31.250.8/29"})
         gateway = default["services"]["grpc-gateway"]
         self.assertEqual(gateway["networks"]["edge"]["aliases"], ["nest-grpc-gateway"])
         self.assertEqual(gateway["environment"]["NEST_GRPC_EDGE_ALIAS"], "nest-grpc-gateway")
@@ -500,6 +500,8 @@ class FakeDocker:
             return R(0, json.dumps(found))
         if argv[:2] == ["ip", "-json"]:
             return R(0, "[]")
+        if argv == ["docker", "compose", "version", "--short"]:
+            return doctor.Result(0, "5.8.1\n")
         raise AssertionError(f"unexpected command {argv}")
 
 

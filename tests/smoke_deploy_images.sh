@@ -74,7 +74,8 @@ pinned=$(docker image inspect "$tag" --format '{{range .RepoDigests}}{{println .
 write_env "$pinned"
 
 # compose.dokploy.yaml has nothing to build; the deploy file must say so to Compose too.
-NEST_TAILSCALE_AUTHKEY= docker compose -f compose.dokploy.yaml --profile '*' config --format json |
+NEST_TAILSCALE_AUTHKEY= NEST_GRPC_ORIGIN_IP_RANGE=172.31.250.8/29 \
+    docker compose -f compose.dokploy.yaml --profile '*' config --format json |
     python3 -c 'import json, sys
 services = json.load(sys.stdin)["services"]
 built = sorted(name for name, service in services.items() if "build" in service)
@@ -192,7 +193,7 @@ grep -q 'refusing to deploy.*NEST_TAILSCALE_IMAGE=nest-smoke/evil-tailscale:late
     || { cat "$fixture/evil.log"; fail "the guard did not name the Tailscale tag"; }
 echo "PASS: the guard runs on its own pinned image and refuses a doctored Tailscale tag"
 
-# 7. A refused redeploy over a running stack. The recommended guard-first deploy
+# 7. A refused redeploy over a running stack. The required guard-first deploy
 # command (docs/source/deploy-images.md) runs the guard alone first, so a refused
 # value stops nothing: the running container is the same one, still running.
 printf "NEST_TAILSCALE_AUTHKEY=''\nNEST_CONTROLLER_IMAGE='%s'\nNEST_POSTGRES_TLS_IMAGE='%s'\n" \

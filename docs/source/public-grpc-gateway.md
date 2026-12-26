@@ -94,6 +94,7 @@ performs them.
    ```bash
    NEST_GRPC_ORIGIN_SUBNET=<free private /28>            # e.g. 10.253.250.0/28; see preflight below
    NEST_GRPC_GATEWAY_ADDRESS=<its second host>           # e.g. 10.253.250.2
+   NEST_GRPC_ORIGIN_IP_RANGE=<its half without that>     # e.g. 10.253.250.8/29; required
    NEST_PUBLIC_PILOT=true
    NEST_EXECUTOR=slurm
    NEST_CONTROLLER_AUTH=session
@@ -109,9 +110,9 @@ performs them.
    The defaults (`172.31.250.0/28`, gateway `172.31.250.2`) fall inside Docker's
    own address pools and collided on the hosted host. Choose the subnet with
    `preflight` (step 5). The Controller takes a dynamic address on the same
-   subnet, usually its first free host, and can take the gateway's. On a new
-   deployment, set `NEST_GRPC_ORIGIN_IP_RANGE` to a part of the subnet without the
-   gateway address, such as `10.253.250.8/29`
+   subnet, usually its first free host, and could take the gateway's. So
+   `NEST_GRPC_ORIGIN_IP_RANGE`, a part of the subnet without the gateway address, is
+   required: without it Compose refuses the file, and `preflight` names one
    ([Keep the gateway's address free](deployment-recovery#keep-the-gateways-address-free)).
    Nothing pins the Controller's address: the gateway reaches it by name.
 
@@ -157,6 +158,8 @@ performs them.
    # NEST_GRPC_ACME_SERVER unset: Let's Encrypt staging
    ```
 
+   After changing the token, recreate `grpc-certificates`
+   ([Change a secret](dokploy#change-a-secret)): a redeploy keeps the old one.
    lego adds and removes only the `_acme-challenge` TXT record. The token reaches
    only the `grpc-certificates` container, as a secret file. Renewal runs twice a
    day and renews 30 days before expiry; the publisher validates the renewed pair
@@ -279,6 +282,8 @@ check that cannot run fails:
 | --- | --- |
 | `grpc-gateway_container`, `controller_container` | Not exactly one running container of the service (a stale container from an earlier deploy, or a restarting one) |
 | `origin_network` | Either container is not attached to `<appName>_grpc-origin` |
+| `origin_address` | The gateway does not have its fixed address on `grpc-origin`: Compose reattached it to a recreated network. See [Change the address range or subnet](deployment-recovery#change-the-address-range-or-subnet) |
+| `origin_range` | `grpc-origin` has no address range, or another one than the deployment sets, or one that holds the gateway's address; or the Controller's address is outside it |
 | `upstream_setting` | The gateway's `NEST_GRPC_UPSTREAM` is the generic `controller` (an older checkout) or malformed |
 | `upstream_alias` | The upstream name is a DNS name of the Controller on any network other than `grpc-origin` |
 | `upstream_dns` | Inside the gateway the name does not resolve, or resolves to anything but exactly the Controller's grpc-origin address |
@@ -754,4 +759,5 @@ Tailnet `NEST_CONTROLLER_ADDRESS`).
    requires are safe for the Tailnet path), and remove the grpc-origin subnet from
    `NEST_GRPC_ALLOWED_PEERS`. No data changes. Keep `NEST_GRPC_ORIGIN_SUBNET` and
    `NEST_GRPC_GATEWAY_ADDRESS`: the Controller still joins `grpc-origin`, and
-   changing the subnet recreates the network.
+   changing the subnet recreates the network
+   ([steps](deployment-recovery#change-the-address-range-or-subnet)).

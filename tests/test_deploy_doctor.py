@@ -8,7 +8,9 @@ daemon is available, against a real never-started container of a throwaway proje
 import contextlib
 import importlib.util
 import io
+import ipaddress
 import json
+import random
 import re
 import shutil
 import subprocess
@@ -113,6 +115,7 @@ class FakeDocker:
         self.labels = labels or {}
         # The settings `docker compose config` renders, or None for no Compose.
         self.compose = compose
+        self.compose_version = "5.8.1"
         self.volumes = set(volumes)
         # Container ID -> its full log text, or None when Docker cannot read it.
         self.logs = logs or {}
@@ -169,6 +172,8 @@ class FakeDocker:
             if self.routes is None:
                 return R(1, "", "no ip")
             return R(0, json.dumps(self.routes))
+        if argv == ["docker", "compose", "version", "--short"]:
+            return R(0, f"{self.compose_version}\n")
         if "compose" in argv and "config" in argv:
             if self.compose is None:
                 return R(1, "", "docker: 'compose' is not a docker command.")
@@ -904,6 +909,7 @@ class PreflightTests(unittest.TestCase):
             "COMPOSE_PROFILES": "local-db,migrate,public-grpc",
             "NEST_PUBLIC_PILOT": "true",
             "NEST_GRPC_ORIGIN_SUBNET": "10.253.250.0/28",
+            "NEST_GRPC_ORIGIN_IP_RANGE": "10.253.250.8/29",
             "NEST_GRPC_GATEWAY_ADDRESS": "10.253.250.2",
             "NEST_GRPC_TRUSTED_PROXIES": "10.253.250.2/32",
             "NEST_GRPC_ALLOWED_PEERS": "10.253.250.0/28,172.18.0.0/16",
@@ -1020,6 +1026,7 @@ class PreflightTests(unittest.TestCase):
             "NEST_POSTGRES_IMAGE": "",
             "NEST_TAILSCALE_IMAGE": "",
             "NEST_DEPLOY_CHANNEL": "main",
+            "NEST_GRPC_ORIGIN_IP_RANGE": "10.253.250.8/29",
         }
 
         def preflight(
@@ -1171,6 +1178,8 @@ class PreflightTests(unittest.TestCase):
                 "NEST_CONTROLLER_IMAGE": stale,
             },
             "Compose renders another channel": {**rendered, "NEST_DEPLOY_CHANNEL": "release"},
+            # #494: only the shell sets the range, so the deployed file lacks it.
+            "Compose renders no range": {**rendered, "NEST_GRPC_ORIGIN_IP_RANGE": ""},
             "no Compose": None,
         }.items():
             with self.subTest(name):
@@ -1254,16 +1263,96 @@ class PreflightTests(unittest.TestCase):
             traefik=self.traefik(),
         )
 
-    def test_gateway_address_docker_can_hand_out_is_a_warning(self):
-        # #111: no range, or a range that includes the gateway, reserves nothing.
-        for ip_range in ("", "10.253.250.0/28"):
+    def test_gateway_address_docker_can_hand_out_fails_and_names_a_range(self):
+        # #111, #494: no range, or a range that includes the gateway, reserves nothing.
+        for ip_range in ("", "10.253.250.0/28", "10.253.250.0/29"):
             with self.subTest(ip_range):
                 code, checks = self.check_with_origin(
                     self.origin(ip_range=ip_range), NEST_GRPC_ORIGIN_IP_RANGE=ip_range
                 )
-                self.assertEqual(code, 0, checks)
-                self.assertTrue(checks["gateway_reserved"].startswith("WARN"), checks)
+                self.assertEqual(code, 1, checks)
+                self.assertTrue(checks["gateway_reserved"].startswith("FAIL"), checks)
+                self.assertIn(
+                    "NEST_GRPC_ORIGIN_IP_RANGE=10.253.250.8/29 works", checks["gateway_reserved"]
+                )
                 self.assertTrue(checks["origin_network"].startswith("PASS"), checks)
+
+    def test_the_range_is_required_only_with_the_public_grpc_profile(self):
+        for profiles, status in {
+            "public-grpc": "FAIL",
+            "local-db, public-grpc": "FAIL",
+            "*": "FAIL",
+            "local-db,migrate": None,
+            "public-grpc-acme": None,
+            "": None,
+        }.items():
+            with self.subTest(profiles):
+                _, checks = self.check_with_origin(
+                    self.origin(), COMPOSE_PROFILES=profiles, NEST_GRPC_ORIGIN_IP_RANGE=""
+                )
+                if status is None:
+                    self.assertNotIn("gateway_reserved", checks)
+                    self.assertTrue(checks["public_grpc"].startswith("SKIP"), checks)
+                else:
+                    self.assertTrue(checks["gateway_reserved"].startswith(status), checks)
+
+    def test_suggested_range_always_reserves_the_gateway_and_fits_two_containers(self):
+        net, address = ipaddress.IPv4Network, ipaddress.IPv4Address
+        for subnet, gateway, expected in (
+            ("10.253.250.0/28", "10.253.250.2", "10.253.250.8/29"),
+            ("10.253.250.0/28", "10.253.250.14", "10.253.250.0/29"),
+            ("10.253.250.0/28", "10.253.250.7", "10.253.250.8/29"),
+            ("10.253.250.0/28", "10.253.250.8", "10.253.250.0/29"),
+            ("10.253.250.16/29", "10.253.250.18", "10.253.250.20/30"),
+            ("10.253.250.16/29", "10.253.250.22", "10.253.250.16/30"),
+            ("10.20.0.0/16", "10.20.0.2", "10.20.128.0/17"),
+            # Nothing to suggest until the subnet or the gateway's address is fixed.
+            ("10.253.250.0/30", "10.253.250.2", None),
+            ("10.0.0.0/8", "10.0.0.2", None),
+            ("10.253.250.0/28", "10.253.251.2", None),
+            ("10.253.250.0/28", "10.253.250.0", None),
+            ("10.253.250.0/28", "10.253.250.15", None),
+        ):
+            with self.subTest(subnet=subnet, gateway=gateway):
+                found = doctor.suggested_ip_range(net(subnet), address(gateway))
+                self.assertEqual(found, expected and net(expected))
+        for prefix in (24, 28, 29):
+            subnet = net(f"10.253.250.0/{prefix}")
+            for gateway in subnet.hosts():
+                found = doctor.suggested_ip_range(subnet, gateway)
+                usable = set(found) - {subnet.network_address, subnet.broadcast_address}
+                self.assertNotIn(gateway, found)
+                self.assertTrue(found.subnet_of(subnet))
+                self.assertGreaterEqual(len(usable), 3)  # bridge, Controller, one spare
+
+    def test_broken_origin_settings_ask_to_fix_them_first(self):
+        for changes in (
+            {"NEST_GRPC_ORIGIN_SUBNET": "10.253.250.0/30"},
+            {"NEST_GRPC_GATEWAY_ADDRESS": "10.253.251.2"},
+        ):
+            with self.subTest(changes):
+                code, checks = self.preflight(
+                    self.gateway_env(NEST_GRPC_ORIGIN_IP_RANGE="", **changes),
+                    networks=self.gateway_networks(),
+                    traefik=self.traefik(),
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(
+                    "fix NEST_GRPC_ORIGIN_SUBNET and NEST_GRPC_GATEWAY_ADDRESS first",
+                    checks["gateway_reserved"],
+                )
+        for changes in (
+            {"NEST_GRPC_ORIGIN_SUBNET": "fd00::/64"},
+            {"NEST_GRPC_GATEWAY_ADDRESS": "fd00::2"},
+        ):
+            with self.subTest(changes):
+                code, checks = self.preflight(
+                    self.gateway_env(NEST_GRPC_ORIGIN_IP_RANGE="", **changes),
+                    networks=self.gateway_networks(),
+                    traefik=self.traefik(),
+                )
+                self.assertEqual(code, 1)
+                self.assertTrue(checks["gateway_settings"].startswith("FAIL"), checks)
 
     def test_range_without_the_gateway_reserves_its_address(self):
         code, checks = self.check_with_origin(
@@ -1275,7 +1364,15 @@ class PreflightTests(unittest.TestCase):
             self.assertTrue(checks[name].startswith("PASS"), checks[name])
 
     def test_invalid_allocation_range_fails(self):
-        for ip_range in ("10.253.251.0/29", "10.253.250.9/29", "10.253.250.8/31", "nonsense"):
+        for ip_range in (
+            "10.253.251.0/29",
+            "10.253.250.9/29",
+            "10.253.250.8/31",
+            "10.253.250.9/32",
+            "10.253.0.0/16",
+            "fd00::/64",
+            "nonsense",
+        ):
             with self.subTest(ip_range):
                 code, checks = self.check_with_origin(
                     self.origin(), NEST_GRPC_ORIGIN_IP_RANGE=ip_range
@@ -1296,7 +1393,8 @@ class PreflightTests(unittest.TestCase):
 
     def test_gateway_address_held_by_another_container_fails(self):
         controller = ("c" * 64, "nest-controller-1", "10.253.250.2")
-        code, checks = self.check_with_origin(self.origin(containers=[controller]))
+        origin = self.origin(ip_range="10.253.250.8/29", containers=[controller])
+        code, checks = self.check_with_origin(origin)
         self.assertEqual(code, 1)
         self.assertIn("held by nest-controller-1", checks["origin_gateway_free"])
 
@@ -2142,6 +2240,275 @@ class SettingsPrecedenceTests(unittest.TestCase):
         self.assertIn("PASS trusted_proxies", out)
 
 
+class ComposeVersionTests(unittest.TestCase):
+    """#494: compose.dokploy.yaml needs Compose v2.26."""
+
+    def check(self, output, deploy=True, code=0):
+        docker = doctor.Docker(run=lambda argv: doctor.Result(code, output, "error"))
+        return doctor.compose_version_check(docker, deploy)
+
+    def test_versions(self):
+        for output, status in {
+            "2.26.0\n": "PASS",
+            "v2.26.0": "PASS",
+            "2.40.3-desktop.1": "PASS",
+            "2.30.3+ds1-0ubuntu1~24.04.1": "PASS",
+            "5.8.1": "PASS",
+            "10.0.0": "PASS",
+            "2.25.0": "FAIL",
+            "v2.24.7": "FAIL",
+            "2.3.0": "FAIL",
+            "1.29.2": "FAIL",
+            "": "FAIL",
+            "dev": "FAIL",
+        }.items():
+            with self.subTest(output):
+                check = self.check(output)
+                self.assertEqual(check.status, status, check.detail)
+                if status == "FAIL":
+                    self.assertIn("needs v2.26", check.detail)
+        # Too old never deploys; only an unknown version is a development warning.
+        self.assertEqual(self.check("2.25.0", deploy=False).status, "FAIL")
+        self.assertEqual(self.check("", deploy=False).status, "WARN")
+        self.assertEqual(self.check("5.8.1", code=1).status, "FAIL")
+
+        def missing(argv):
+            raise doctor.DockerError("docker is not installed")
+
+        docker = doctor.Docker(run=missing)
+        self.assertEqual(doctor.compose_version_check(docker, True).status, "FAIL")
+
+
+class DokployEnvFormTests(unittest.TestCase):
+    """#494: the one extra .env line form Dokploy writes, `NAME="<escaped>"`."""
+
+    # Built at run time so the tracked file holds no key-shaped text.
+    PEM = "-----BEGIN " + "PRIVATE KEY-----\\nZmFrZQ==\\n-----END " + "PRIVATE KEY-----"
+    MULTILINE_HINT = (
+        "; a multi-line value: in Dokploy, enter it on one line with \\n between the "
+        "lines, unquoted or in single quotes"
+    )
+
+    def env_file(self, text):
+        with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False) as handle:
+            handle.write(text)
+        self.addCleanup(Path(handle.name).unlink)
+        return handle.name
+
+    def check(self, text):
+        result = doctor.env_file_syntax_check(self.env_file(text))
+        assert result is not None
+        return result
+
+    def test_dokploy_encoded_values_pass_and_read_back(self):
+        values = {
+            "one-line PEM with \\n": self.PEM,
+            "SSH config on one line with \\n": (
+                "Host hpc\\n  HostName hpc.example.invalid\\n  User demo"
+            ),
+            "a double quote": 'say "hello"',
+            "a single quote": "it's fake",
+            "a dollar and a name": "cost $HOME",
+            "a dollar at the end": "trailing$",
+            "a backslash at the end": "trailing\\",
+            "two backslashes": "two\\\\backslashes",
+            "a backslash and quote": 'a\\"b',
+            "a space and hash": "value # hash",
+            "an equals sign": "a=b=c",
+            "a plain value": "plain",
+            "an empty value": "",
+        }
+        for label, value in values.items():
+            with self.subTest(label):
+                path = self.env_file('NEST_X="' + doctor.dokploy_encode(value) + '"\n')
+                check = doctor.env_file_syntax_check(path)
+                assert check is not None
+                self.assertEqual(check.status, "PASS", check.detail)
+                self.assertEqual(doctor.read_env_file(path, all_nest=True)["NEST_X"][0], value)
+
+    def test_dokploy_panel_single_quoted_and_unquoted_keep_the_escape(self):
+        for label, panel_line in {
+            "unquoted": f"NEST_X={self.PEM}",
+            "single-quoted": f"NEST_X='{self.PEM}'",
+        }.items():
+            with self.subTest(label):
+                # Dokploy parses either panel style to the value with `\n` still
+                # two characters, so both write the same .env line.
+                stored = panel_line.split("=", 1)[1].strip("'")
+                self.assertEqual(stored, self.PEM)
+                line = 'NEST_X="' + doctor.dokploy_encode(stored) + '"\n'
+                self.assertEqual(line, 'NEST_X="' + doctor.dokploy_encode(self.PEM) + '"\n')
+                path = self.env_file(line)
+                check = doctor.env_file_syntax_check(path)
+                assert check is not None
+                self.assertEqual(check.status, "PASS", check.detail)
+                self.assertEqual(doctor.read_env_file(path, all_nest=True)["NEST_X"][0], self.PEM)
+
+    def test_dokploy_panel_double_quoted_value_is_refused_as_multiline(self):
+        value_with_breaks = self.PEM.replace("\\n", "\n")
+        text = 'NEST_X="' + doctor.dokploy_encode(value_with_breaks) + '"\n'
+        check = self.check(text)
+        self.assertEqual(check.status, "FAIL")
+        self.assertRegex(check.detail, r"line 1, 3 is not KEY=VALUE")
+        self.assertIn(self.MULTILINE_HINT, check.detail)
+        for part in ("BEGIN", "PRIVATE", "ZmFrZQ", "END"):
+            self.assertNotIn(part, check.detail)
+
+    def test_other_lines_stay_refused(self):
+        cases = {
+            "closing quote escaped": r'NEST_X="a\"',
+            "lone escape next to a doubled one": r'NEST_X="a\nb\\"c"',
+            "mixed single and doubled escapes": r'NEST_X="a\\nb\nc"',
+            "an unescaped dollar Dokploy would escape": r'NEST_X="a$HOME\\n"',
+            "single quotes": r"NEST_X='a\\n'",
+            "space after the equals sign": r'NEST_X= "a\\n"',
+            "export prefix": r'export NEST_X="a\\n"',
+            "colon syntax": r'NEST_X: "a\\n"',
+        }
+        for label, line in cases.items():
+            with self.subTest(label):
+                check = self.check(line + "\n")
+                self.assertEqual(check.status, "FAIL", check.detail)
+                self.assertRegex(check.detail, r" line 1 is not KEY=VALUE")
+                if label == "closing quote escaped":
+                    self.assertIn(self.MULTILINE_HINT, check.detail)
+                else:
+                    self.assertNotIn(self.MULTILINE_HINT, check.detail)
+
+    def test_interpolation_follows_unescaped_dollars(self):
+        path = self.env_file(r'NEST_X="${OTHER}\\n"' + "\n")
+        check = doctor.env_file_syntax_check(path)
+        assert check is not None
+        self.assertEqual(check.status, "PASS", check.detail)
+        self.assertEqual(doctor.read_env_file(path, all_nest=True)["NEST_X"], ("${OTHER}\\n", True))
+        path = self.env_file(r'NEST_X="\$OTHER"' + "\n")
+        check = doctor.env_file_syntax_check(path)
+        assert check is not None
+        self.assertEqual(check.status, "PASS", check.detail)
+        self.assertEqual(doctor.read_env_file(path, all_nest=True)["NEST_X"], ("$OTHER", False))
+
+    def test_secret_setting_stays_masked_in_dokploy_form(self):
+        path = self.env_file(
+            'NEST_DATABASE_PASSWORD="' + doctor.dokploy_encode("fake-password$") + '"\n'
+        )
+        self.assertEqual(
+            doctor.read_env_file(path, all_nest=True)["NEST_DATABASE_PASSWORD"],
+            ("set", False),
+        )
+
+    def test_escaped_closing_quote_still_hides_the_approved_image(self):
+        stale = "ghcr.io/cerulean-works/nest-stale@sha256:" + "0" * 63 + "1"
+        text = (
+            f"NEST_CONTROLLER_IMAGE='{stale}'\n"
+            'NEST_X="a\\"\n'
+            f"NEST_CONTROLLER_IMAGE='{PINNED_IMAGES['NEST_CONTROLLER_IMAGE']}'\n"
+            'Y=b"\n'
+        )
+        check = self.check(text)
+        self.assertEqual(check.status, "FAIL", check.detail)
+        self.assertRegex(check.detail, r"line 2 is not KEY=VALUE")
+        self.assertNotIn(stale, check.detail)
+
+    def test_only_the_last_literal_line_of_a_variable_is_compared(self):
+        path = self.env_file(
+            'NEST_A="x\\\\n"\n'
+            'NEST_B="${NEST_A}\\\\n"\n'
+            'NEST_C="x\\\\n"\nNEST_C=plain\n'
+            "NEST_D=plain\n"
+        )
+        self.assertEqual(doctor.dokploy_values(path), {"NEST_A": "x\\n"})
+
+    @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
+    def test_the_range_in_the_compose_error_is_the_one_the_doctor_names(self):
+        """Compose shows the config's name when the range is missing (#494): its example
+        is the doctor's answer for the file's own defaults, and the docs quote it."""
+        compose = (ROOT / "compose.dokploy.yaml").read_text()
+
+        def default(name):
+            found = set(re.findall(rf"\$\{{{name}:-([^}}]*)\}}", compose)) - {""}
+            self.assertEqual(len(found), 1, (name, found))
+            return found.pop()
+
+        suggested = doctor.suggested_ip_range(
+            ipaddress.ip_network(default("NEST_GRPC_ORIGIN_SUBNET")),
+            ipaddress.ip_address(default("NEST_GRPC_GATEWAY_ADDRESS")),
+        )
+        example = f"for-the-default-subnet-use-{str(suggested).replace('/', '-slash-')}."
+        name = doctor.RANGE_REQUIRED_CONFIG
+        self.assertIn(example, name)
+        self.assertIn(f"- source: {name}${{NEST_GRPC_ORIGIN_IP_RANGE:+.set}}\n", compose)
+        self.assertIn(f"\n  {name}.set:\n", compose)
+        docs = (ROOT / "docs/source/deployment-recovery.md").read_text()
+        self.assertIn(f'service "grpc-origin-range" refers to undefined config {name}', docs)
+        self.assertIn(f"NEST_GRPC_ORIGIN_IP_RANGE='{suggested}'", docs)
+        self.assertIn(name, (ROOT / "tests/smoke_deploy_hardening.sh").read_text())
+
+    @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
+    def test_compose_reads_the_text_the_doctor_decodes(self):
+        """The real Compose on what Dokploy writes for 400 awkward values, in one call;
+        and a value Compose reads otherwise fails by its name alone."""
+        if not shutil.which("docker"):
+            self.skipTest("needs the docker compose CLI")
+        probe = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False)
+        if probe.returncode != 0:
+            self.skipTest("needs the docker compose CLI")
+        generator = random.Random(4940)
+        alphabet = ["a", "\\", '"', "'", "$", "{", "}", "#", "=", "n", ":", " ", "\\n"]
+        values = {"NEST_T_PEM": self.PEM}
+        for number in range(400):
+            value = "".join(generator.choice(alphabet) for _ in range(generator.randint(1, 12)))
+            values[f"NEST_T_{number}"] = value
+        with tempfile.TemporaryDirectory() as directory:
+            shutil.copy(ROOT / "compose.dokploy.yaml", directory)
+            env_file = Path(directory) / ".env"
+            env_file.write_text(
+                "NEST_TAILSCALE_AUTHKEY=\n"
+                + "".join(f'{k}="{doctor.dokploy_encode(v)}"\n' for k, v in values.items())
+            )
+            decoded = doctor.dokploy_values(str(env_file))
+            self.assertGreater(len(decoded), 200)
+            self.assertEqual(decoded, {k: values[k] for k in decoded})
+
+            def config(run):
+                return doctor.compose_config_check(
+                    {}, "", str(env_file), "nest", doctor.Docker(run=run), True, {}
+                )
+
+            check = config(doctor.run_command)
+            self.assertEqual(check.status, "PASS", check.detail)
+
+            def otherwise(argv):
+                result = doctor.run_command(argv)
+                rendered = json.loads(result.stdout)
+                rendered["x-nest-decoded"]["NEST_T_PEM"] += "x"
+                return doctor.Result(0, json.dumps(rendered))
+
+            check = config(otherwise)
+            self.assertEqual(check.status, "FAIL")
+            self.assertIn("the text of NEST_T_PEM (not shown)", check.detail)
+            self.assertNotIn("BEGIN", check.detail)
+
+    def test_random_values_round_trip(self):
+        generator = random.Random(494)
+        alphabet = ["a", "\\", '"', "'", "$", "{", "}", "#", "=", "n", ":", " "]
+        with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False) as handle:
+            path = Path(handle.name)
+        self.addCleanup(path.unlink)
+        for _ in range(2000):
+            value = "".join(generator.choice(alphabet) for _ in range(generator.randint(0, 12)))
+            encoded = doctor.dokploy_encode(value)
+            line = 'NEST_X="' + encoded + '"'
+            if "\n" in line or "\r" in line:
+                continue
+            path.write_text(line + "\n", encoding="utf-8")
+            check = doctor.env_file_syntax_check(str(path))
+            assert check is not None
+            self.assertEqual(check.status, "PASS", (value, check.detail))
+            if any(escape in encoded for escape in ("\\\\", '\\"', "\\$")):
+                self.assertEqual(doctor.dokploy_decode('"' + encoded + '"'), value)
+                self.assertEqual(doctor.read_env_file(str(path), all_nest=True)["NEST_X"][0], value)
+
+
 SYNTHETIC_TOKEN = "nest-synthetic-" + "0123456789abcdef" * 2
 
 
@@ -2554,7 +2921,17 @@ class GatewayRuntimeTests(unittest.TestCase):
             {"NEST_GRPC_UPSTREAM": upstream, "NEST_GRPC_EDGE_PROXY": "10.0.1.7/32"},
             started="2026-11-26T15:00:05Z",
         )
+        gateway["NetworkSettings"]["Networks"][ORIGIN]["IPAMConfig"] = {
+            "IPv4Address": "10.253.250.3"
+        }
         return controller, gateway
+
+    def origin(self, ip_range="10.253.250.2/32"):
+        """grpc-origin as Docker reports it, with the range that leaves out the gateway."""
+        found = network(ORIGIN, "10.253.250.0/28")
+        if ip_range:
+            found["IPAM"]["Config"][0]["IPRange"] = ip_range
+        return found
 
     def dual_stack_edge(self, controller, gateway):
         """Both containers also get a native IPv6 address on the edge network."""
@@ -2569,7 +2946,7 @@ class GatewayRuntimeTests(unittest.TestCase):
         options = {
             "resolves": ["10.253.250.2"],
             "sockets": {gateway["Id"]: proc_tcp(PROBE), controller["Id"]: proc_tcp(MIRROR)},
-            "networks": [edge_network(*proxies, gateway)],
+            "networks": [edge_network(*proxies, gateway), self.origin()],
         }
         options.update(overrides)
         return RuntimeDocker([controller, gateway, *proxies], **options)
@@ -2999,6 +3376,74 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.assertIn("FAIL grpc-gateway_container", out)
         self.assertIn("FAIL origin_gateway_free: 10.253.250.2", out)
         self.assertIn("held by nest-controller-1", out)
+
+    def test_what_docker_gave_the_gateway_and_the_network_counts(self):
+        """#494: a Compose that reattaches the gateway without its address, or keeps the
+        old network, leaves two healthy containers."""
+        label = "subnet=10.253.250.0/28 range={}"
+        for name, change, expected in (
+            ("reattached", {"config": None}, "FAIL origin_address: the gateway has no fixed"),
+            (
+                "another address",
+                {"config": {"IPv4Address": "10.253.250.4"}},
+                "FAIL origin_address: the gateway has 10.253.250.3 on nest_grpc-origin, not",
+            ),
+            ("no range", {"range": None}, "FAIL origin_range: nest_grpc-origin has no address"),
+            (
+                "holds the gateway",
+                {"range": "10.253.250.0/29"},
+                "FAIL origin_range: nest_grpc-origin's range 10.253.250.0/29 holds the",
+            ),
+            (
+                "Controller outside",
+                {"range": "10.253.250.8/29"},
+                "FAIL origin_range: the Controller has 10.253.250.2, outside",
+            ),
+            (
+                "an old range kept",
+                {"label": label.format("10.253.250.8/29")},
+                (
+                    "FAIL origin_range: nest_grpc-origin has the range 10.253.250.2/32, but the "
+                    "deployment sets 10.253.250.8/29"
+                ),
+            ),
+            ("not inspectable", {"gone": True}, "FAIL origin_range: cannot inspect"),
+        ):
+            with self.subTest(name):
+                controller, gateway = self.deployment()
+                if "config" in change:
+                    gateway["NetworkSettings"]["Networks"][ORIGIN]["IPAMConfig"] = change["config"]
+                if "label" in change:
+                    gateway["Config"]["Labels"][doctor.ORIGIN_LABEL] = change["label"]
+                networks = [edge_network(edge_proxy(), gateway)]
+                if "gone" not in change:
+                    networks.append(self.origin(change.get("range", "10.253.250.2/32")))
+                fake = self.healthy(controller, gateway, networks=networks)
+                code, out = self.run_runtime(fake)
+                self.assertEqual(code, 1, out)
+                self.assertIn(expected, out)
+                self.assertIn(
+                    "(docs/source/deployment-recovery.md)" if "gone" not in change else "", out
+                )
+        controller, gateway = self.deployment()
+        gateway["Config"]["Labels"][doctor.ORIGIN_LABEL] = label.format("10.253.250.2/32")
+        code, out = self.run_runtime(self.healthy(controller, gateway))
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS origin_address", out)
+        self.assertIn("PASS origin_range", out)
+
+    @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
+    def test_the_controller_and_the_gateway_carry_the_subnet_and_range(self):
+        compose = (ROOT / "compose.dokploy.yaml").read_text()
+        value = (
+            f'      {doctor.ORIGIN_LABEL}: "subnet=${{NEST_GRPC_ORIGIN_SUBNET:-172.31.250.0/28}} '
+            'range=${NEST_GRPC_ORIGIN_IP_RANGE:-none}"\n'
+        )
+        services = re.split(r"(?m)^  (?=[a-z][a-z-]*:$)", compose)
+        self.assertEqual(
+            sorted(s.partition(":")[0] for s in services if value in s),
+            ["controller", "grpc-gateway"],
+        )
 
     def test_controller_restarted_after_the_gateway_is_reported(self):
         controller, gateway = self.deployment()

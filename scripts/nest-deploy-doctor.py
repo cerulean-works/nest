@@ -13,6 +13,7 @@ check reuses `nest.config.load_database_config`, so it reads the URL as the Cont
     python3 scripts/nest-deploy-doctor.py log-leak-check --project APP < token-file
     python3 scripts/nest-deploy-doctor.py gateway-runtime --project APP
     python3 scripts/nest-deploy-doctor.py database-tls-runtime --project APP
+    python3 scripts/nest-deploy-doctor.py secrets-runtime --project APP --env-file .env
 
 `--project` is the Compose project name: Dokploy's application name (its `appName`,
 shown by `docker compose ls`), or `nest` for a plain `docker compose` run of the
@@ -25,7 +26,9 @@ preflight
     no host route overlaps, that `NEST_GRPC_GATEWAY_ADDRESS` is a usable host address
     in it, that `NEST_GRPC_ORIGIN_IP_RANGE`, when set, lies inside the subnet, and,
     with the `public-grpc` profile, that no other container holds the gateway's
-    address, whether Docker could give it to the Controller, that `NEST_GRPC_TRUSTED_PROXIES` is
+    address, that Docker cannot give it to the Controller (`gateway_reserved` fails
+    without a `NEST_GRPC_ORIGIN_IP_RANGE` that leaves it out, and names a range that
+    works, #494), that `NEST_GRPC_TRUSTED_PROXIES` is
     exactly the gateway's /32, `NEST_GRPC_ALLOWED_PEERS` admits the gateway and the
     Tailnet bridge, `NEST_GRPC_EDGE_PROXY` is the running edge proxy's /32 or, when it
     is unset, that `NEST_GRPC_EDGE_PROXY_NAME` (default dokploy-traefik) names that
@@ -139,6 +142,17 @@ database-tls-runtime
     was reloaded (`internal_ca_served`, skipped with an operator certificate). Prints
     only modes, names, times and fingerprints, never a key. It changes nothing.
 
+secrets-runtime
+    After a secret changed and the service was recreated (#494). Compose does not
+    recreate a container when only the value of a Compose secret or config changed.
+    For every secret of `compose.dokploy.yaml` that comes from the environment, it
+    compares what the running container has (the mounted file, or the Controller's
+    environment variable) with the value Compose reads from `--env-file`, in memory,
+    and prints only yes or no. A container that is not running, or a value that
+    cannot be read, fails as `not checked`. `yes` means the container has the
+    configured value, not that PostgreSQL or a provider accepts it. No value, hash or
+    length is printed, and none is passed in an argument. It changes nothing.
+
 Exit codes: 0 ok, 1 a check failed, 2 usage or Docker error, 3 stuck, 4 migration
 failed, 5 still in progress or timed out, 6 no migrate container found.
 """
@@ -146,7 +160,9 @@ failed, 5 still in progress or timed out, 6 no migrate container found.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import hmac
 import importlib
 import ipaddress
 import json
@@ -295,6 +311,7 @@ SETTINGS = (
 )
 
 Runner = Callable[[Sequence[str]], "Result"]
+Capture = Callable[[Sequence[str]], "Captured"]
 
 
 class DockerError(RuntimeError):
@@ -449,7 +466,9 @@ class Docker:
 
 def read_env_file(path: str | None, all_nest: bool = False) -> dict[str, tuple[str, bool]]:
     """Reads the KEY=VALUE lines of the settings this tool checks, without expanding
-    anything: one pair of quotes removed. Each value comes with whether Compose would
+    anything: one pair of quotes removed. The one extra Dokploy form is decoded to the
+    text Compose reads, and is interpolated only for a `$` Dokploy left unescaped (a
+    `${NAME}` reference, not `\\$`). Each value comes with whether Compose would
     interpolate it (a `$` outside single quotes), which this tool does not evaluate.
     With `all_nest`, every `NEST_*` variable is kept, for the Controller's own validation."""
     values: dict[str, tuple[str, bool]] = {}
@@ -464,15 +483,20 @@ def read_env_file(path: str | None, all_nest: bool = False) -> dict[str, tuple[s
             key = key.strip()
             if key.startswith("export "):
                 key = key[len("export ") :].strip()
-            value = value.strip()
-            literal = False
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-                literal = value[0] == "'"
-                value = value[1:-1]
-            elif " #" in value:
-                value = value.split(" #", 1)[0].rstrip()
-            if key in SETTINGS or (all_nest and key.startswith("NEST_")):
+            decoded = dokploy_decode(value)
+            if decoded is not None:
+                interpolated = _dokploy_interpolates(value[1:-1])
+                value = decoded
+            else:
+                value = value.strip()
+                literal = False
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                    literal = value[0] == "'"
+                    value = value[1:-1]
+                elif " #" in value:
+                    value = value.split(" #", 1)[0].rstrip()
                 interpolated = "$" in value and not literal
+            if key in SETTINGS or (all_nest and key.startswith("NEST_")):
                 # Only whether a secret is set is kept, never what it is.
                 masked = "set" if key in SECRET_SETTINGS and value.strip() else value
                 values[key] = (masked, interpolated)
@@ -804,6 +828,25 @@ def _ip_range(values: dict[str, str]) -> ipaddress.IPv4Network | None:
     return ipaddress.IPv4Network(text, strict=True) if text else None
 
 
+def suggested_ip_range(subnet, gateway) -> ipaddress.IPv4Network | None:
+    """The half of the origin subnet without the gateway's address (#494): the largest
+    range that reserves it. At least a /30, so the bridge and the Controller fit even
+    beside the subnet's network or broadcast address. None when the subnet or the
+    gateway's address has to be fixed first."""
+    if not 16 <= subnet.prefixlen <= 29 or gateway not in subnet:
+        return None
+    if gateway in (subnet.network_address, subnet.broadcast_address):
+        return None
+    return next(half for half in subnet.subnets(prefixlen_diff=1) if gateway not in half)
+
+
+def range_advice(subnet, gateway) -> str:
+    suggested = suggested_ip_range(subnet, gateway)
+    if suggested is None:
+        return "fix NEST_GRPC_ORIGIN_SUBNET and NEST_GRPC_GATEWAY_ADDRESS first"
+    return f"for {subnet} and {gateway}, NEST_GRPC_ORIGIN_IP_RANGE={suggested} works"
+
+
 def _same_ipam(network: dict, subnet, ip_range) -> bool:
     """Whether an existing network was created with this subnet and allocation range."""
     for config in (network.get("IPAM") or {}).get("Config") or []:
@@ -916,7 +959,7 @@ def check_origin(
                             "origin_network",
                             "WARN",
                             f"{name} exists with another allocation range than "
-                            f"{ip_range or 'none'}; Compose will recreate it, restarting the Controller",
+                            f"{ip_range or 'none'}; {ORIGIN_RECREATED}",
                         )
                     )
                 else:
@@ -924,7 +967,7 @@ def check_origin(
                         Check(
                             "origin_network",
                             "WARN",
-                            f"{name} exists with {existing}; Compose will recreate it with {subnet}, restarting the Controller",
+                            f"{name} exists with {existing}; {subnet} is configured; {ORIGIN_RECREATED}",
                         )
                     )
             elif name.endswith("_grpc-origin"):
@@ -1005,7 +1048,15 @@ def check_gateway(
     try:
         ip_range = _ip_range(values)
     except ValueError:
-        ip_range = None  # check_origin reports it
+        ip_range = None
+        checks.append(
+            Check(
+                "gateway_reserved",
+                "FAIL",
+                "NEST_GRPC_ORIGIN_IP_RANGE is not an IPv4 network; "
+                f"{range_advice(subnet, gateway.network_address)}",
+            )
+        )
     else:
         address = gateway.network_address
         if ip_range is not None and address not in ip_range:
@@ -1016,10 +1067,10 @@ def check_gateway(
             checks.append(
                 Check(
                     "gateway_reserved",
-                    "WARN",
-                    f"Docker can give {address} to the Controller when it starts before the "
-                    "gateway; set NEST_GRPC_ORIGIN_IP_RANGE to a range inside the subnet "
-                    "without it (docs/source/deployment-recovery.md)",
+                    "FAIL",
+                    f"NEST_GRPC_ORIGIN_IP_RANGE is {ip_range or 'unset'}, so Docker can give "
+                    f"{address} to the Controller, which starts before the gateway; "
+                    f"{range_advice(subnet, address)} (docs/source/deployment-recovery.md)",
                 )
             )
     # Only while the deploy keeps the network: a recreated one hands out afresh.
@@ -2025,20 +2076,118 @@ def deploy_images(values: dict[str, str]) -> list[tuple[str, str]]:
 # No whitespace on either side of `=` (Compose trims it before it looks for a
 # quote, so `KEY= 'a` opens a multi-line value), and a quote opened must close on
 # the same line: inside quotes, no backslash before a quote or a backslash, since
-# Compose reads `\'` and `\"` as escapes that leave the quote open.
+# Compose reads `\'` and `\"` as escapes that leave the quote open. One extra form
+# is accepted: the double-quoted `NAME="<escaped>"` line Dokploy writes, when
+# `dokploy_decode` recognizes its exact `\\`, `\"` and `\$` escapes and
+# `dokploy_encode` reproduces it, so Compose and this tool read it alike.
 ENV_FILE_LINE = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*="
     r"(?:'(?:[^'\\]|\\[^'\\])*'|\"(?:[^\"\\]|\\[^\"\\])*\"|[^'\"\s].*|)"
 )
+DOKPLOY_LINE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=(.*)")
+_DOKPLOY_DOLLAR = re.compile(r"\$(?!\{[A-Za-z_][A-Za-z0-9_]*(?::?[-+?][^{}]*)?\})")
+_DOUBLE_QUOTED_START = re.compile(r"(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*[:=]\s*\"")
+
+
+def dokploy_encode(value: str) -> str:
+    """The text Dokploy v0.31.13 writes between the quotes of `NAME="..."`:
+    every backslash doubled, every `"` escaped, and every `$` escaped unless it
+    starts a `${NAME}` reference (`${NAME:-x}`, `${NAME:+x}`, `${NAME:?x}`,
+    `${NAME-x}`, `${NAME?x}`) that Dokploy leaves for Compose to interpolate."""
+    value = value.replace("\\", "\\\\").replace('"', '\\"')
+    return _DOKPLOY_DOLLAR.sub(lambda _match: "\\$", value)
+
+
+def dokploy_decode(line_value: str) -> str | None:
+    r"""The value of a Dokploy-written `NAME="<escaped>"` line, given the raw text
+    after `KEY=` with its quotes, or None for any other line. It is returned only
+    when the text is double-quoted, has at least one `\\`, `\"` or `\$` escape,
+    uses no other backslash sequence, and `dokploy_encode` reproduces the inside
+    exactly, so a value whose closing quote is itself escaped is never accepted."""
+    if len(line_value) < 2 or line_value[0] != '"' or line_value[-1] != '"':
+        return None
+    inside = line_value[1:-1]
+    if not any(escape in inside for escape in ("\\\\", '\\"', "\\$")):
+        return None
+    decoded: list[str] = []
+    index = 0
+    while index < len(inside):
+        if inside[index] != "\\":
+            decoded.append(inside[index])
+            index += 1
+            continue
+        if index + 1 >= len(inside) or inside[index + 1] not in '\\"$':
+            return None
+        decoded.append(inside[index + 1])
+        index += 2
+    value = "".join(decoded)
+    if dokploy_encode(value) != inside:
+        return None
+    return value
+
+
+def _dokploy_interpolates(inside: str) -> bool:
+    r"""Whether a Dokploy encoded value's raw inside has an unescaped `$`, a kept
+    `${NAME}` reference that Compose interpolates (`\$` is a literal dollar)."""
+    index = 0
+    while index < len(inside):
+        if inside[index] == "\\":
+            index += 2
+        elif inside[index] == "$":
+            return True
+        else:
+            index += 1
+    return False
+
+
+def dokploy_values(env_file: str) -> dict[str, str]:
+    """The variables whose last line in `env_file` only the Dokploy form explains, with
+    the text the doctor reads, for `compose_config` to compare with Compose's (#494).
+    One with a `${NAME}` reference is left out: its value is not in the line."""
+    values: dict[str, str] = {}
+    with open(env_file, encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+    for raw in lines:
+        match = DOKPLOY_LINE.fullmatch(raw.strip())
+        if match is None:
+            continue
+        name = raw.strip().partition("=")[0]
+        decoded = dokploy_decode(match.group(1))
+        if decoded is None or _dokploy_interpolates(match.group(1)[1:-1]):
+            values.pop(name, None)
+        else:
+            values[name] = decoded
+    return values
+
+
+def _opens_double_quote(line: str) -> bool:
+    """Whether a refused line opens a double-quoted value that does not close on
+    that line; Compose reads it as a multi-line value."""
+    match = _DOUBLE_QUOTED_START.match(line)
+    if match is None:
+        return False
+    rest = line[match.end() :]
+    index = 0
+    while index < len(rest):
+        if rest[index] == "\\":
+            index += 2
+        elif rest[index] == '"':
+            return False
+        else:
+            index += 1
+    return True
 
 
 def env_file_syntax_check(env_file: str | None) -> Check | None:
     """Every assignment in `--env-file` is the one form this tool reads the way
     Compose does (#469 review, Commander ruling): `KEY=VALUE`, the value unquoted
-    or in one pair of quotes on that line. Compose also accepts `KEY: VALUE`,
-    `export`, and multi-line quoted values; rather than reimplementing its parser,
-    any line in another form fails, by its number, so what the image checks read
-    is what Compose deploys."""
+    or in one pair of quotes on that line. The one extra form accepted is the
+    double-quoted `NAME="<escaped>"` line Dokploy writes, when `dokploy_decode`
+    proves its escapes are exactly Dokploy's (#494). Compose also accepts
+    `KEY: VALUE`, `export`, and multi-line quoted values; rather than
+    reimplementing its parser, any line in another form fails, by its number
+    (with a hint when it opens a double quote left open), so what the image
+    checks read is what Compose deploys."""
     if not env_file:
         return None
     try:
@@ -2046,18 +2195,30 @@ def env_file_syntax_check(env_file: str | None) -> Check | None:
             lines = handle.read().splitlines()
     except (OSError, UnicodeDecodeError) as error:
         return Check("env_file_syntax", "FAIL", f"cannot read {env_file}: {error}")
-    bad = [
-        str(number)
-        for number, raw in enumerate(lines, 1)
-        if (line := raw.strip()) and not line.startswith("#") and not ENV_FILE_LINE.fullmatch(line)
-    ]
+    bad: list[str] = []
+    multiline = False
+    for number, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ENV_FILE_LINE.fullmatch(line):
+            continue
+        match = DOKPLOY_LINE.fullmatch(line)
+        if match is not None and dokploy_decode(match.group(1)) is not None:
+            continue
+        bad.append(str(number))
+        multiline = multiline or _opens_double_quote(line)
     if bad:
-        return Check(
-            "env_file_syntax",
-            "FAIL",
+        detail = (
             f"{env_file} line {', '.join(bad)} is not KEY=VALUE (no `KEY: VALUE`, `export`, "
-            "space around `=` or multi-line value): write each setting as KEY=VALUE on one line",
+            "space around `=` or multi-line value): write each setting as KEY=VALUE on one line"
         )
+        if multiline:
+            detail += (
+                "; a multi-line value: in Dokploy, enter it on one line with \\n between the "
+                "lines, unquoted or in single quotes"
+            )
+        return Check("env_file_syntax", "FAIL", detail)
     return Check("env_file_syntax", "PASS", f"every line of {env_file} is KEY=VALUE")
 
 
@@ -2110,6 +2271,87 @@ def deployed_image_settings(
     return deployed, Check("image_source", "PASS", f"image settings read from {env_file}")
 
 
+# What a deploy does when that network has another subnet or range than configured.
+ORIGIN_RECREATED = (
+    "the deploy recreates it, the Controller and the gateway, a short outage; with Docker "
+    "Compose older than v2.31, or a revision from before #494, remove them first "
+    "(docs/source/deployment-recovery.md)"
+)
+# compose.dokploy.yaml puts the subnet and range of grpc-origin in this label on the
+# Controller and the gateway, so that a change recreates both.
+ORIGIN_LABEL = "works.cerulean.nest.grpc-origin"
+# The config name compose.dokploy.yaml's grpc-origin-range asks for without a range, so
+# that Compose refuses to load the file (#494).
+RANGE_REQUIRED_CONFIG = (
+    "NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc"
+    ".for-the-default-subnet-use-172.31.250.8-slash-29"
+    ".for-another-run-nest-deploy-doctor-preflight"
+)
+# The oldest Compose that reads compose.dokploy.yaml as written: older ones check that
+# config before they drop the services of disabled profiles, or cannot load the file.
+MINIMUM_COMPOSE = (2, 26)
+
+
+def compose_version_check(docker: Docker, deploy: bool) -> Check:
+    """Compose is new enough for the deploy file (#494). An older one always fails; one
+    whose version cannot be read fails unless `--allow-unpinned-images`."""
+    minimum = "v" + ".".join(map(str, MINIMUM_COMPOSE))
+    try:
+        result = docker.run(["docker", "compose", "version", "--short"])
+    except DockerError:
+        result = Result(1, "")
+    found = re.match(r"v?(\d+)\.(\d+)(?:[.+-][0-9A-Za-z.+~-]*)?$", result.stdout.strip())
+    if result.returncode != 0 or not found:
+        return Check(
+            "compose_version",
+            "FAIL" if deploy else "WARN",
+            f"cannot read the Docker Compose version; compose.dokploy.yaml needs {minimum}",
+        )
+    if (int(found.group(1)), int(found.group(2))) < MINIMUM_COMPOSE:
+        return Check(
+            "compose_version",
+            "FAIL",
+            f"Docker Compose {found.group(0)} cannot deploy compose.dokploy.yaml, which needs "
+            f"{minimum} or newer: it refuses the file, some versions with an error about "
+            "public-grpc even when that profile is off",
+        )
+    return Check("compose_version", "PASS", f"Docker Compose {found.group(0)}")
+
+
+def compose_argv(
+    env_file: str, project: str, override: Path, shell: Sequence[str], every_profile: bool
+) -> list[str]:
+    """`docker compose config` of the deploy file next to `env_file` plus `override`,
+    read as Dokploy deploys it: without the shell's variables named in `shell`."""
+    compose = Path(env_file).resolve().parent / "compose.dokploy.yaml"
+    return [
+        "env", *(arg for key in shell for arg in ("-u", key)),
+        "docker", "compose", "-p", project, "-f", str(compose), "-f", str(override),
+        "--env-file", env_file, *(("--profile", "*") if every_profile else ()),
+        "config", "--format", "json",
+    ]  # fmt: skip
+
+
+def shell_settings(environ: Mapping[str, str] | None) -> list[str]:
+    """The names of the shell's variables that would win over the env file."""
+    return sorted(
+        {key for key in (*os.environ, *(environ or {})) if key.startswith(("NEST_", "COMPOSE_"))}
+    )
+
+
+def compose_failure(message: str) -> str:
+    """What a failed `docker compose config` says, without its text: Compose quotes the
+    env file's content in a syntax error, and with it a secret (#494)."""
+    line = re.search(r"failed to read .*?: line (\d+):", message)
+    if line:
+        return f"docker compose cannot read the env file at line {line.group(1)}"
+    return (
+        "docker compose config failed; its message is not shown, since it can quote the env "
+        "file. Run it yourself on this host: docker compose -f compose.dokploy.yaml "
+        "--env-file <file> --profile '*' config --quiet"
+    )
+
+
 SERVICE_LINE = re.compile(r"  ([A-Za-z0-9._-]+):\s*")
 SERVICE_IMAGE_LINE = re.compile(r"    image:\s*(?:\$\{(NEST_\w+_IMAGE):-([^}\s]+)\}|([^$\s]+))\s*")
 
@@ -2140,6 +2382,7 @@ def compose_config_check(
     docker: Docker,
     deploy: bool,
     environ: Mapping[str, str] | None = None,
+    ip_range: str | None = None,
 ) -> Check:
     """Compose itself agrees with what the doctor read (#469, Commander ruling
     issuecomment-7925778401). `docker compose --env-file <file> config` renders the
@@ -2150,42 +2393,45 @@ def compose_config_check(
     differs from the doctor's reading, any service missing, added or with another
     image than the doctor expects, or output of another shape fails: a syntax
     Compose reads differently from the doctor cannot pass. Compose missing, or
-    `config` failing, fails too, unless `--allow-unpinned-images`."""
+    `config` failing, fails too, unless `--allow-unpinned-images`. The override also
+    defines the config a missing `NEST_GRPC_ORIGIN_IP_RANGE` asks for (#494), so the
+    images are still compared then: `gateway_reserved` reports the range. With
+    `ip_range`, the doctor's reading of it for a `public-grpc` deployment, Compose must
+    read the same one, so a range only the shell sets does not pass. Every variable in
+    the form Dokploy writes must have the text the doctor decoded, too; only the name of
+    one that differs is reported."""
     bad = "FAIL" if deploy else "WARN"
     if not env_file:
         return Check("compose_config", "SKIP", "no --env-file to render")
     compose = Path(env_file).resolve().parent / "compose.dokploy.yaml"
     try:
         expected = compose_services(compose.read_text(encoding="utf-8"))
-    except OSError as error:
-        return Check("compose_config", bad, f"cannot read {compose}: {error}")
+        decoded = dokploy_values(env_file)
+    except (OSError, UnicodeDecodeError) as error:
+        return Check("compose_config", bad, f"cannot read {compose} or {env_file}: {error}")
     names = [name for name, _ in (*DEPLOY_IMAGES, *UPSTREAM_IMAGES)]
-    shell = sorted(
-        {key for key in (*os.environ, *(environ or {})) if key.startswith(("NEST_", "COMPOSE_"))}
+    rendered_names = (
+        *names,
+        "NEST_DEPLOY_CHANNEL",
+        *(("NEST_GRPC_ORIGIN_IP_RANGE",) if ip_range is not None else ()),
     )
     with tempfile.TemporaryDirectory() as tmp:
         override = Path(tmp) / "nest-settings.yaml"
         override.write_text(
             "x-nest-settings:\n"
-            + "".join(f"  {name}: ${{{name}-}}\n" for name in (*names, "NEST_DEPLOY_CHANNEL")),
+            + "".join(f"  {name}: ${{{name}-}}\n" for name in rendered_names)
+            + "".join(["x-nest-decoded:\n"] if decoded else [])
+            + "".join(f"  {name}: ${{{name}-}}\n" for name in decoded)
+            + f"configs:\n  {RANGE_REQUIRED_CONFIG}:\n    content: unset\n",
             encoding="utf-8",
         )
-        argv = [
-            "env", *(arg for key in shell for arg in ("-u", key)),
-            "docker", "compose", "-p", project, "-f", str(compose), "-f", str(override),
-            "--env-file", env_file, "--profile", "*", "config", "--format", "json",
-        ]  # fmt: skip
+        argv = compose_argv(env_file, project, override, shell_settings(environ), True)
         try:
             result = docker.run(argv)
         except DockerError as error:
             return Check("compose_config", bad, f"cannot run docker compose: {error}")
     if result.returncode != 0:
-        message = (result.stderr or result.stdout).strip().splitlines()
-        return Check(
-            "compose_config",
-            bad,
-            f"docker compose config failed: {message[-1] if message else 'no output'}",
-        )
+        return Check("compose_config", bad, compose_failure(result.stderr or result.stdout))
     try:
         rendered = json.loads(result.stdout)
     except ValueError:
@@ -2200,9 +2446,7 @@ def compose_config_check(
         return Check("compose_config", bad, "docker compose config gave no readable rendering")
     # The override renders every key, an unset one as "": a key missing or not a
     # string is not evidence (review of #469, lkw50197 6448635632).
-    malformed = [
-        name for name in (*names, "NEST_DEPLOY_CHANNEL") if not isinstance(settings.get(name), str)
-    ]
+    malformed = [name for name in rendered_names if not isinstance(settings.get(name), str)]
     if malformed:
         return Check(
             "compose_config",
@@ -2219,6 +2463,21 @@ def compose_config_check(
         problems.append(
             f"NEST_DEPLOY_CHANNEL is {settings.get('NEST_DEPLOY_CHANNEL') or '(unset)'} for "
             f"Compose, {channel} for the doctor"
+        )
+    if decoded:
+        read = rendered.get("x-nest-decoded") if isinstance(rendered, dict) else None
+        # `config` writes every `$` as `$$`.
+        differing = [
+            name
+            for name, value in decoded.items()
+            if not isinstance(read, dict) or read.get(name) != value.replace("$", "$$")
+        ]
+        if differing:
+            problems.append(f"the text of {', '.join(differing)} (not shown)")
+    if ip_range is not None and settings["NEST_GRPC_ORIGIN_IP_RANGE"].strip() != ip_range:
+        problems.append(
+            f"NEST_GRPC_ORIGIN_IP_RANGE is {settings['NEST_GRPC_ORIGIN_IP_RANGE'] or '(unset)'} "
+            f"for Compose, {ip_range or '(unset)'} for the doctor"
         )
     if not expected:
         problems.append(f"{compose} lists no services")
@@ -3023,7 +3282,8 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
     profiles = {p.strip() for p in values.get("COMPOSE_PROFILES", "").split(",") if p.strip()}
     networks = docker.networks()
     checks += check_origin(values, args.project, networks, host_routes(docker.run))
-    public_grpc = "public-grpc" in profiles
+    # `*` enables every profile, this one included.
+    public_grpc = bool(profiles & {"public-grpc", "*"})
     if public_grpc:
         checks += check_gateway(values, args.project, networks, docker, args.traefik_container)
     else:
@@ -3035,6 +3295,7 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
     syntax = env_file_syntax_check(args.env_file)
     if syntax is not None:
         checks.append(syntax)
+    checks.append(compose_version_check(docker, not args.allow_unpinned_images))
     images, source = deployed_image_settings(
         values, args.env_file, environ, args.allow_unpinned_images
     )
@@ -3055,6 +3316,7 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
             docker,
             not args.allow_unpinned_images,
             environ,
+            values.get("NEST_GRPC_ORIGIN_IP_RANGE", "") if public_grpc else None,
         )
     )
     stale = stale_internal_ca_check(values, profiles, args.project, docker)
@@ -3513,6 +3775,75 @@ def _one_running(docker: Docker, project: str, service: str) -> tuple[dict | Non
             "container from an earlier deploy is still up. Remove it, then rerun"
         )
     return None, Check(f"{service}_container", "FAIL", detail)
+
+
+def origin_attachment(docker: Docker, origin_name: str, gateway: dict, controller_origin: str):
+    """What Docker really gave grpc-origin and the gateway (#494). A Compose that keeps an
+    old network leaves a new range without effect; one that reattaches the gateway to a
+    recreated network gives it any free address. Both containers stay healthy."""
+    recreate = (
+        "remove the Controller's and the gateway's containers and this network, then deploy "
+        "(docs/source/deployment-recovery.md)"
+    )
+    checks = []
+    attached = _attachments(gateway)[origin_name]
+    actual = attached["IPAddress"]
+    fixed = (attached.get("IPAMConfig") or {}).get("IPv4Address")
+    if not fixed:
+        problem = f"the gateway has no fixed address on {origin_name}, only {actual} for now"
+    elif fixed != actual:
+        problem = f"the gateway has {actual} on {origin_name}, not its fixed address {fixed}"
+    else:
+        problem = None
+    checks.append(
+        Check("origin_address", "FAIL", f"{problem}; {recreate}")
+        if problem
+        else Check("origin_address", "PASS", f"the gateway has its fixed address {fixed}")
+    )
+
+    network = docker.network(origin_name)
+    ranges = [
+        ipaddress.ip_network(config["IPRange"])
+        for config in ((network or {}).get("IPAM") or {}).get("Config") or []
+        if config.get("IPRange")
+    ]
+    label = ((gateway.get("Config") or {}).get("Labels") or {}).get(ORIGIN_LABEL, "")
+    configured = dict(part.partition("=")[::2] for part in label.split()).get("range")
+    reserved = ipaddress.ip_address(fixed) if fixed else None
+    if network is None:
+        problem = f"cannot inspect {origin_name}"
+    elif not ranges:
+        problem = (
+            f"{origin_name} has no address range, so Docker can give the gateway's "
+            f"address to another container; set NEST_GRPC_ORIGIN_IP_RANGE, {recreate}"
+        )
+    elif configured not in (None, *map(str, ranges)):
+        problem = (
+            f"{origin_name} has the range {ranges[0]}, but the deployment sets {configured}; "
+            f"{recreate}"
+        )
+    elif reserved and any(reserved in found for found in ranges):
+        problem = (
+            f"{origin_name}'s range {ranges[0]} holds the gateway's address {reserved}; set "
+            f"NEST_GRPC_ORIGIN_IP_RANGE to a range without it, {recreate}"
+        )
+    elif not any(ipaddress.ip_address(controller_origin) in found for found in ranges):
+        problem = (
+            f"the Controller has {controller_origin}, outside {origin_name}'s range "
+            f"{ranges[0]}; {recreate}"
+        )
+    else:
+        problem = None
+    checks.append(
+        Check("origin_range", "FAIL", problem)
+        if problem
+        else Check(
+            "origin_range",
+            "PASS",
+            f"{origin_name} hands out only {ranges[0]}, where the Controller is",
+        )
+    )
+    return checks
 
 
 def gateway_address_clash(docker: Docker, project: str) -> Check | None:
@@ -3977,6 +4308,7 @@ def gateway_runtime(args, docker: Docker, sleep: Callable[[float], None] | None 
             f"{origin_name}: gateway {gateway_origin}, Controller {controller_origin}",
         )
     )
+    checks += origin_attachment(docker, origin_name, gateway, controller_origin)
 
     upstream = container_env(gateway, RUNTIME_ENV).get("NEST_GRPC_UPSTREAM", "")
     host, _, port_text = upstream.rpartition(":")
@@ -4243,6 +4575,235 @@ def database_tls_runtime(args, docker: Docker) -> int:
     return 1 if any(c.status == "FAIL" for c in checks) else 0
 
 
+# --- secrets-runtime (#494) -------------------------------------------------------
+
+# Every value of compose.dokploy.yaml that comes from the environment and is mounted as
+# a file: service, variable, path, and what the file holds when the variable is unset.
+# Compose leaves these values out of its change detection. A test compares the list
+# with the Compose file.
+MOUNTED_SECRETS = (
+    ("tailscale", "NEST_TAILSCALE_AUTHKEY", "/run/secrets/tailscale_authkey", ""),
+    ("postgres", "NEST_DATABASE_PASSWORD", "/run/secrets/nest_database_password", ""),
+    (
+        "postgres",
+        "NEST_POSTGRES_TLS_CERT",
+        "/run/nest-postgres-tls-source/server.crt",
+        "none",
+    ),
+    (
+        "postgres",
+        "NEST_POSTGRES_TLS_KEY",
+        "/run/nest-postgres-tls-source/server.key",
+        "none",
+    ),
+    (
+        "grpc-certificates",
+        "NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN",
+        "/run/secrets/cloudflare_dns_api_token",
+        "",
+    ),
+)
+# The secrets the Controller gets as environment variables. A test compares them with
+# the Compose file.
+ENVIRONMENT_SECRETS = (
+    "NEST_CONFIG_TOML",
+    "NEST_DATABASE_PASSWORD",
+    "NEST_DATABASE_SSLKEY_DATA",
+    "NEST_DATABASE_URL",
+    "NEST_GOOGLE_CLIENT_SECRET",
+    "NEST_PLATFORMS_ENV",
+    "NEST_SMTP_PASSWORD",
+    "NEST_SSH_PRIVATE_KEY",
+    "NEST_TLS_KEY",
+)
+
+
+# Seconds one Docker command of secrets-runtime may take.
+SECRET_STEP_TIMEOUT = 60.0
+
+
+@dataclass
+class Captured:
+    """What a command that may print a secret wrote to stdout, or None and why it failed.
+    `failure` is one of our own texts, never the command's or an exception's."""
+
+    output: bytes | None
+    failure: str = ""
+
+
+class SecretStepError(Exception):
+    """A step of secrets-runtime failed. Its text is ours and safe to print."""
+
+
+def capture_bytes(argv: Sequence[str]) -> Captured:
+    """The exact output of a command that may print a secret. Of a failed one only the
+    exit code is kept: its output, its error text, or an exception that carries either,
+    could hold the value."""
+    try:
+        done = subprocess.run(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=SECRET_STEP_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return Captured(None, f"no answer in {SECRET_STEP_TIMEOUT:g} s")
+    except (OSError, subprocess.SubprocessError):
+        return Captured(None, "it could not be started")
+    if argv[0] == "env" and done.returncode in (126, 127):  # `env` found no program to run
+        return Captured(None, "it could not be started")
+    if done.returncode != 0:
+        return Captured(None, f"exit code {done.returncode}")
+    return Captured(done.stdout)
+
+
+@contextlib.contextmanager
+def secret_step(name: str):
+    """Turns any error but our own into one that names only the step."""
+    try:
+        yield
+    except SecretStepError:
+        raise
+    except Exception:  # noqa: BLE001 - its text could hold a value
+        raise SecretStepError(f"{name} failed: unexpected error or answer") from None
+
+
+def step_output(capture: Capture, name: str, argv: Sequence[str]) -> bytes:
+    captured = capture(argv)
+    if captured.output is None:
+        raise SecretStepError(f"{name} failed: {captured.failure}")
+    return captured.output
+
+
+COMPOSE_STEP = "docker compose config"
+
+
+def configured_secrets(
+    env_file: str, project: str, environ: Mapping[str, str], capture: Capture
+) -> tuple[set[str], dict[str, str]]:
+    """The services the deployment enables and the value of each secret, as Compose
+    reads them from `env_file` alone. Only names are written to the override file; the
+    values come back through a pipe."""
+    names = sorted({name for _, name, _, _ in MOUNTED_SECRETS} | set(ENVIRONMENT_SECRETS))
+    with tempfile.TemporaryDirectory() as tmp:
+        override = Path(tmp) / "nest-secrets.yaml"
+        override.write_text(
+            "x-nest-secrets:\n" + "".join(f"  {name}: ${{{name}-}}\n" for name in names),
+            encoding="utf-8",
+        )
+        argv = compose_argv(env_file, project, override, shell_settings(environ), False)
+        rendered = json.loads(step_output(capture, COMPOSE_STEP, argv))
+    values, services = rendered["x-nest-secrets"], rendered["services"]
+    if not isinstance(services, dict) or not all(isinstance(values[name], str) for name in names):
+        raise ValueError
+    # `config` writes every `$` as `$$`.
+    return set(services), {name: values[name].replace("$$", "$") for name in names}
+
+
+def secret_check(service: str, variable: str, configured: str, found: bytes) -> Check:
+    subject = f"{service} has the configured {variable}"
+    if not configured and not found:
+        return Check("secret_current", "SKIP", f"{subject}: not set, there or here")
+    if hmac.compare_digest(found, configured.encode("utf-8", "surrogatepass")):
+        return Check("secret_current", "PASS", f"{subject}: yes")
+    return Check(
+        "secret_current",
+        "FAIL",
+        f"{subject}: no; recreate {service} (docs/source/dokploy.md, Change a secret)",
+    )
+
+
+def secret_containers(project: str, service: str, capture: Capture) -> list[dict]:
+    """The running containers of one service, without `docker compose run` ones."""
+    with secret_step("docker ps"):
+        filters = (f"project={project}", f"service={service}")
+        argv = ["docker", "ps", "--all", "--quiet", "--no-trunc"]
+        argv += [arg for f in filters for arg in ("--filter", f"label=com.docker.compose.{f}")]
+        ids = step_output(capture, "docker ps", argv).decode().split()
+    if not ids:
+        return []
+    step = "docker container inspect"
+    with secret_step(step):
+        found = json.loads(step_output(capture, step, ["docker", "container", "inspect", *ids]))
+        return [
+            {"Id": container["Id"], "Env": [str(e) for e in container["Config"]["Env"] or ()]}
+            for container in found
+            if _running(container)
+            and (container["Config"].get("Labels") or {}).get("com.docker.compose.oneoff") != "True"
+        ]
+
+
+def mounted_secret(container: str, target: str, unset: str, capture: Capture) -> bytes:
+    """The file's content; empty when it is absent or holds the placeholder `unset`."""
+    with secret_step("docker exec"):
+        read = capture(["docker", "exec", container, "cat", target])
+        if read.failure.startswith("exit code"):
+            # Compose v5 mounts no file for an empty secret. An image without `test`,
+            # like one without `cat`, stays "not checked".
+            absent = capture(["docker", "exec", container, "test", "!", "-e", target])
+            if absent.output is not None:
+                return b""
+        if read.output is None:
+            raise SecretStepError(f"docker exec failed: {read.failure}")
+        return b"" if read.output == unset.encode() else read.output
+
+
+def secret_checks(args, environ: Mapping[str, str], capture: Capture) -> list[Check]:
+    with secret_step(COMPOSE_STEP):
+        enabled, values = configured_secrets(args.env_file, args.project, environ, capture)
+    wanted: list[tuple[str, str, str | None, str]] = [*MOUNTED_SECRETS]
+    wanted += [("controller", name, None, "") for name in ENVIRONMENT_SECRETS]
+    checks: list[Check] = []
+    running: dict[str, list[dict]] = {}
+    for service in dict.fromkeys(service for service, *_ in wanted):
+        if service not in enabled:
+            checks.append(
+                Check("secret_current", "SKIP", f"{service} is not in this deployment's profiles")
+            )
+            continue
+        running[service] = secret_containers(args.project, service, capture)
+        if not running[service]:
+            checks.append(
+                Check("secret_current", "FAIL", f"{service}: not checked, it is not running")
+            )
+    for service, name, target, unset in wanted:
+        for container in running.get(service, ()):
+            subject = f"{service} has the configured {name}: not checked"
+            if target is not None:
+                try:
+                    found = mounted_secret(container["Id"], target, unset, capture)
+                except SecretStepError as error:
+                    checks.append(Check("secret_current", "FAIL", f"{subject}, {error}"))
+                    continue
+            else:
+                prefix = f"{name}="
+                entries = [e for e in container["Env"] if e.startswith(prefix)]
+                if len(entries) != 1:
+                    text = f"{subject}, the container has {len(entries)} entries for it, not one"
+                    checks.append(Check("secret_current", "FAIL", text))
+                    continue
+                found = entries[0].removeprefix(prefix).encode("utf-8", "surrogatepass")
+            checks.append(secret_check(service, name, values[name], found))
+    return checks
+
+
+def secrets_runtime(args, environ: Mapping[str, str], capture: Capture = capture_bytes) -> int:
+    """Prints only names, fixed texts, exit codes and counts: no text of Docker or of an
+    exception, which could hold a value (#494)."""
+    try:
+        with secret_step("the comparison"):
+            checks = secret_checks(args, environ, capture)
+    except SecretStepError as error:
+        hint = ""
+        if str(error).startswith(COMPOSE_STEP):
+            hint = "; run preflight with the same --env-file, from its checkout"
+        checks = [Check("secret_current", "FAIL", f"not checked, {error}{hint}")]
+    emit(checks, args.json)
+    return 1 if any(check.status == "FAIL" for check in checks) else 0
+
+
 def emit(checks: list[Check], as_json: bool) -> None:
     for check in checks:
         print(json.dumps(check.__dict__) if as_json else check.line())
@@ -4337,6 +4898,14 @@ def parser() -> argparse.ArgumentParser:
         parents=[common],
         help="check the local-db internal CA: volume modes, certificate lifetime, names, reload",
     )
+    secrets = commands.add_parser(
+        "secrets-runtime",
+        parents=[common],
+        help="check that running containers have the configured secrets; prints only yes or no",
+    )
+    secrets.add_argument(
+        "--env-file", required=True, help="the deployment's .env, next to compose.dokploy.yaml"
+    )
     commands.add_parser(
         "gateway-runtime",
         parents=[common],
@@ -4345,7 +4914,12 @@ def parser() -> argparse.ArgumentParser:
     return top
 
 
-def main(argv: Sequence[str] | None = None, docker: Docker | None = None, environ=None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    docker: Docker | None = None,
+    environ=None,
+    capture: Capture = capture_bytes,
+) -> int:
     import os
 
     args = parser().parse_args(argv)
@@ -4361,6 +4935,8 @@ def main(argv: Sequence[str] | None = None, docker: Docker | None = None, enviro
             return log_leak_check(args, docker)
         if args.command == "gateway-runtime":
             return gateway_runtime(args, docker)
+        if args.command == "secrets-runtime":
+            return secrets_runtime(args, dict(os.environ if environ is None else environ), capture)
         if args.command == "database-tls-runtime":
             return database_tls_runtime(args, docker)
         return recover_migrate(args, docker)

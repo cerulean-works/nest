@@ -42,8 +42,9 @@
   Compose is unavailable); `--allow-unpinned-images` is the explicit development escape.
   Preflight is the mandatory dry run before every save: the guard, which runs on
   its own literal digest, keeps unreviewed images from running, but a refused
-  value can stop replaced services, so the docs recommend a guard-first Dokploy
-  deploy command and warn never to enable "fresh volumes". `scripts/deploy-images.py resolve` refuses an image whose
+  value can stop replaced services, so the docs require a guard-first Dokploy
+  deploy command for Main and Release, set before the first save with this
+  revision, and warn never to enable "fresh volumes". `scripts/deploy-images.py resolve` refuses an image whose
   revision or channel label does not match, binds `--verify` to the commit, and
   compares with a recorded run with `--expect`; only `vX.Y.Z[aN|bN|rcN]` tags are
   promoted. Turn Main's auto-deploy off and roll out a commit with one
@@ -53,6 +54,48 @@
   proxy by name (signed off on #469), with the pin kept as the rollback and
   `edge_proxy_runtime` a required post-deploy check; restarting existing
   containers in order after a host-wide Docker restart.
+- **`NEST_GRPC_ORIGIN_IP_RANGE` is required with `public-grpc`, and Docker Compose
+  v2.26 is the minimum (#494).** Without the range Docker could give the gateway's
+  address to the Controller, and the gateway did not start. **Operator action before
+  the first save of this revision, with `public-grpc`:** set the range that
+  `preflight` names (`gateway_reserved` now fails without one). Setting it recreates
+  the `grpc-origin` network, the Controller and the gateway, a short outage. A new label
+  with the subnet and range on those two makes Compose recreate them: without it
+  Compose v5.4 and newer reattached them without the gateway's address and the
+  Controller's name, and public gRPC failed while both stayed healthy. **Every
+  deployment's Controller is recreated once by that label, also without
+  `public-grpc`** (an old Compose, measured on v2.26.0 and v2.31.0, also
+  replaces or restarts PostgreSQL's container then; its data stays). Jobs already
+  submitted to Slurm continue; a run still being prepared ends as `FAILED` and has to be
+  submitted again, and one caught during `sbatch` becomes `UNKNOWN` until reconciled.
+  On a revision from before this one, and with Compose older than v2.31, do not set or change the range by a plain save alone: the docs have the steps.
+  `gateway-runtime` now checks the gateway's fixed address and the network's range
+  (`origin_address`, `origin_range`). Without the range, Compose refuses
+  `compose.dokploy.yaml` before anything stops, also for `ps`, `logs` and `stop`. The
+  guard-first command also refuses a wrong range; Dokploy's default command does not.
+  **Docker Compose older than v2.26 cannot deploy this revision**, with or without
+  `public-grpc`: check `docker compose version` on the host first. The docs said v2.23
+  and later, which was wrong already: v2.23.1 to v2.24.0 could not load the previous
+  file either. The doctor checks the version (`compose_version`).
+- **Changed secrets (#494).** A redeploy keeps a container whose mounted secret
+  changed, such as `grpc-certificates` after a new DNS token. The docs list which
+  service to recreate, and the new `nest-deploy-doctor.py secrets-runtime` says for
+  every secret from the environment whether the running container has the configured
+  value: yes, no or not set. Change the database role before `NEST_DATABASE_PASSWORD`:
+  a plain save locks the Controller out.
+- **The doctor accepts the `.env` Dokploy writes (#494).** `env_file_syntax` failed on
+  the doubled backslashes of PEM and SSH values. It now accepts exactly the form
+  Dokploy writes, and `compose_config` checks that Compose reads the same text. Neither
+  repeats a Compose error message any more, since it can quote the file.
+- **Scheduled image and volume pruning on the host.** Dokploy has a daily
+  cleanup: when enabled, it deletes every image and every volume that no
+  container uses, so it can remove images pulled ahead of a rollout, the
+  previous images needed for a rollback, and the data volumes of a stack whose
+  containers were removed. The deploy docs say to check that every rollout and
+  rollback image is present on the host before stopping anything, keep the
+  previous images in an archive outside Docker with a checksum, avoid rollouts
+  close to the cleanup time, and never remove a stack's containers while its
+  volumes are still needed (#494).
 
 ## gRPC rate limits
 

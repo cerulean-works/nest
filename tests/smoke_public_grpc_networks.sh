@@ -43,6 +43,7 @@ edge_subnet=10.231.0.0/24
 edge_proxy=10.231.0.7
 origin_subnet=10.253.250.0/28
 gateway_origin=10.253.250.3
+origin_range=10.253.250.8/29
 base=(docker compose -f compose.dokploy.yaml -f compose.build.yaml -f tests/compose.dokploy-edge-fixture.yaml
     --env-file "$fixture/.env" --profile local-db --profile migrate --profile public-grpc)
 compose=("${base[@]}")
@@ -118,6 +119,7 @@ write_env() {
         printf "NEST_CONTROLLER_ALLOW_PLAINTEXT='true'\n"
         printf "NEST_ENVIRONMENT_TIMEOUT='540'\n"
         printf "NEST_GRPC_ORIGIN_SUBNET='%s'\n" "$origin_subnet"
+        printf "NEST_GRPC_ORIGIN_IP_RANGE='%s'\n" "$origin_range"
         printf "NEST_GRPC_GATEWAY_ADDRESS='%s'\n" "$gateway_origin"
         printf "NEST_GRPC_TRUSTED_PROXIES='%s/32'\n" "$gateway_origin"
         printf "NEST_GRPC_ALLOWED_PEERS='%s'\n" "$1"

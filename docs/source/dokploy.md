@@ -37,8 +37,11 @@ A failed migration stops the deployment before the Controller starts.
 1. Create a **Compose** application from this repository with **Compose Type:
    Docker Compose** and **Compose Path: `./compose.dokploy.yaml`**. Use this file
    alone; it is self-contained because Dokploy rewrites YAML before Compose
-   resolves it. Compose must support secrets read from environment variables
-   (`secrets.<name>.environment`, Compose v2.23 and later).
+   resolves it. It needs **Docker Compose v2.26 or newer** on the host that deploys
+   (`docker compose version`; the doctor's `compose_version` check). Older versions
+   refuse the file while loading it, before anything is stopped. v2.24 and v2.25 then
+   report `refers to undefined config NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc…`
+   even when the `public-grpc` profile is off: update Compose, not the setting.
 2. Enable **Isolated Deployments**. Add no host ports. Add a Domain only for the
    Google sign-in listener (step 6).
 3. Paste the variables below into **Environment**, including the digest-pinned
@@ -49,8 +52,9 @@ A failed migration stops the deployment before the Controller starts.
    save may start a deploy, and in any case the next deploy uses what is saved.
    Run the mandatory preflight on the lines before saving
    ([Preflight before every save](deploy-images#preflight-before-every-save)),
-   set the [recommended deploy command](deploy-images#recommended-dokploy-deploy-command),
-   and never enable "fresh volumes" (`down --volumes` deletes the database).
+   set the [required deploy command](deploy-images#required-dokploy-deploy-command)
+   before the first save or deploy with this revision, and never enable
+   "fresh volumes" (`down --volumes` deletes the database).
 4. Before the first deploy of this file, and whenever you change
    `NEST_GRPC_ORIGIN_SUBNET`, run the read-only preflight on the Dokploy host. The
    Controller always joins the internal `grpc-origin` network. Its default subnet
@@ -212,6 +216,53 @@ Controller, even if it is in the panel. With durable Provider approvals
 redeploy at all. See
 [Onboard a Project](project-onboarding#1-approve-the-project-for-the-provider).
 
+## Change a secret
+
+A redeploy does not replace every container that has an old secret. Compose
+recreates a container when its configuration changed, but the value of a mounted
+secret is not part of that. Measured with Docker Compose v2.26.0, v2.31.0, v5.4.0 and v5.8.1:
+
+| Changed variable | A plain redeploy | Do this |
+| --- | --- | --- |
+| `NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN` | keeps `grpc-certificates` with the **old** token | deploy, then `dc up -d --no-deps --force-recreate grpc-certificates` |
+| `NEST_TAILSCALE_AUTHKEY` | keeps `tailscale` with the **old** key | deploy, then `dc up -d --no-deps --force-recreate tailscale` (a short outage of the Tailnet path) |
+| `NEST_DATABASE_PASSWORD` | recreates `postgres` and the Controller, but **the role keeps its old password: the Controller is locked out** | change the role first, see below |
+| `NEST_POSTGRES_TLS_KEY`, `NEST_POSTGRES_TLS_CERT` | not measured | deploy, then `dc up -d --no-deps --force-recreate postgres` (a short database outage) |
+| The Controller's other secrets, such as `NEST_SMTP_PASSWORD` | recreates the Controller | deploy |
+
+`dc` is the helper of the [rollout runbook](hosted-rollout#runbook), on the host.
+
+**The database password, in this order.** PostgreSQL reads
+`NEST_DATABASE_PASSWORD` only when it initializes an empty volume:
+
+1. Prepare the save: the new password in the Environment panel, not saved yet.
+2. Change the role in the running database: open `psql` and type `\password nest`. It
+   asks for the new password, so the password is in no command line:
+
+   ```bash
+   dc exec postgres psql -U nest -d nest
+   ```
+
+3. Save and deploy at once. Until the deploy, the Controller keeps its open
+   connections, but a new one is refused.
+
+If you saved first and the Controller is locked out, do step 2 now with the password
+that is in the panel; the Controller connects at its next start.
+
+**Check** that every running container has the configured value, before revoking the
+old one:
+
+```bash
+python3 scripts/nest-deploy-doctor.py secrets-runtime --project "$APP" --env-file "$CODE/.env"
+```
+
+It answers each secret with `yes`, `no` or `not set` (empty in both places), never a
+value or a hash. A container that is not running, or a value it cannot read, is `not
+checked` and fails, as `no` does. `yes` means that the container has the configured
+value, not that the other side accepts it: for the database password, also check that
+the Controller is healthy, and for the DNS token the next renewal in the
+`grpc-certificates` log.
+
 ## How each credential is delivered
 
 | Credential | Direct environment value | File alternative (other Compose files, native) | Delivered to | Generated file |
@@ -261,6 +312,11 @@ These rules apply to every pair of direct and file settings:
   Platform lists accept real line breaks or `\n`. Carriage returns are dropped,
   surrounding blank lines are trimmed, and one final newline is added. Inline PEM
   values must contain the matching `BEGIN CERTIFICATE` or `PRIVATE KEY` marker.
+  In Dokploy's Environment tab, enter them **on one line with `\n`** between the
+  lines, unquoted or in single quotes. Dokploy doubles the backslashes in the `.env`
+  it writes, Compose undoes that, and the doctor's `env_file_syntax` accepts exactly
+  that form. In double quotes Dokploy turns `\n` into real line breaks, which
+  `env_file_syntax` refuses.
 - **Platform lists.** `NEST_PLATFORMS_ENV` holds `NAME=value` lines. Blank lines,
   `#` comments and a leading `export` are ignored. One pair of surrounding quotes
   is removed and nothing is expanded. Only `NEST_PLATFORMS`,
@@ -286,9 +342,17 @@ a new project name selects new, empty volumes. Do not delete the application's
 volumes, or run `docker compose down --volumes`, unless you intend to erase the
 database and the node identity.
 
+> [!WARNING]
+> When enabled, Dokploy's
+> [scheduled cleanup on the host](deploy-images#scheduled-cleanup-on-the-host)
+> deletes every image and volume that no container uses. Never remove the
+> stack's containers while its volumes are still needed: with no container
+> left, the next cleanup can delete the database volume. Stopped containers
+> still count as using their volumes.
+
 PostgreSQL reads `NEST_DATABASE_PASSWORD` only when it first initializes an empty
-`postgres-data` volume. To change the password later, run `ALTER ROLE nest PASSWORD
-'...'` in the `postgres` terminal, then update the variable and redeploy.
+`postgres-data` volume. To change the password later, change the role first
+([Change a secret](#change-a-secret)).
 
 ## Verify
 
