@@ -150,9 +150,6 @@
 		clearTimeout(timer);
 		// Both typed fields go along: the timer one of them was waiting on is gone.
 		const next = { ...filters, q: typed, partition: typedPartition, ...change };
-		const query = filtersToUrl(next).toString();
-		sent = next.q;
-		sentPartition = next.partition;
 		// A filter given a new value is no longer the one that couldn't be used.
 		const invalid = { ...next.invalid };
 		if (next.q !== filters.q) delete invalid.q;
@@ -169,6 +166,9 @@
 			}
 		}
 		next.invalid = invalid;
+		const query = filtersToUrl(next).toString();
+		sent = next.q;
+		sentPartition = next.partition;
 		// Against what was last asked for, which may still be loading: undoing that choice has to
 		// navigate too, or its listing lands over this one.
 		if (query === filtersToUrl(filters).toString()) return;
@@ -360,6 +360,10 @@
 	const badFrom = $derived(unusable(filters, 'from'));
 	const badTo = $derived(unusable(filters, 'to'));
 	const bad = (key: UrlFilter) => filters.invalid?.[key] !== undefined;
+	// Unusable as a whole: a range that doesn't exist, or a preset the URL gave a bound.
+	const rangeUnread = $derived(
+		bad('range') || (filters.range !== 'custom' && (bad('from') || bad('to')))
+	);
 	/** Said of each filter that can't be used. */
 	const problems = $derived(
 		[
@@ -631,9 +635,11 @@
 					{#each STATE_OPTIONS as s (s.value)}<Select.Item value={s.value} label={s.label} />{/each}
 				</Select.Content>
 			</Select.Root>
+			<!-- A menu whose filter cannot be used has nothing selected, so that every choice is a change,
+				also the one its label shows. -->
 			<Select.Root
 				type="single"
-				bind:value={() => filters.range, (v) => choose({ range: v })}
+				bind:value={() => (rangeUnread ? '' : filters.range), (v) => choose({ range: v })}
 				items={RANGE_OPTIONS}
 			>
 				<!-- The chosen range is drawn here, so one that only the page URL names is said too. -->
@@ -697,7 +703,7 @@
 				<Select.Root
 					type="single"
 					bind:value={
-						() => filters.submitter || ANY_SUBMITTER,
+						() => (filters.invalid?.submitter ? '' : filters.submitter || ANY_SUBMITTER),
 						(v) => choose({ submitter: v === ANY_SUBMITTER ? '' : v })
 					}
 					items={SUBMITTERS}

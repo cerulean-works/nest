@@ -570,11 +570,6 @@ export function timeZone(): string {
 	return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 }
 
-/**
- * What narrows the listing (#491). `range` is one of `ranges()`'s values (hours back from now,
- * `0` every time) or `custom`, whose bounds `from` and `to` are `datetime-local` values in the
- * browser's zone, either of which may be '' (no bound on that side).
- */
 /** The page URL's parameters that carry a filter. */
 export const URL_FILTERS = [
 	'q',
@@ -588,6 +583,11 @@ export const URL_FILTERS = [
 ] as const;
 export type UrlFilter = (typeof URL_FILTERS)[number];
 
+/**
+ * What narrows the listing (#491). `range` is one of `ranges()`'s values (hours back from now,
+ * `0` every time) or `custom`, whose bounds `from` and `to` are `datetime-local` values in the
+ * browser's zone, either of which may be '' (no bound on that side).
+ */
 export interface Filters {
 	q: string;
 	states: State[];

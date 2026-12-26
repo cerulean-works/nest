@@ -2057,6 +2057,136 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
         bad.wait_for(state="detached")
         self.assertEqual(self.problems, [])
 
+    def corrected(self, link: str, said: str, action, expected: dict[str, str], run: str):
+        """Opens `link`, then makes `action` put its unusable filter right."""
+        page = self.page
+        self.go(f"/projects/{self.project}/executions?{link}", "Executions")
+        bad = page.get_by_text(said)
+        bad.wait_for()
+        page.wait_for_timeout(600)
+        reads = len(self.listing_reads())
+        action()
+        bad.wait_for(state="detached")
+        page.get_by_role("link", name=run[:12]).wait_for()
+        page.wait_for_timeout(600)
+        [asked] = self.listing_reads()[reads:]
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(asked).query))
+        query.pop("limit")
+        query.pop("created_after", None)
+        self.assertEqual(query, expected)
+
+    def test_choosing_or_typing_a_usable_value_replaces_the_one_a_link_named(self):
+        run = self.submit_as(self.member)
+        page = self.page
+        member = str(self.member)
+
+        def toggle_mine():
+            page.get_by_role("button", name="Only mine").click()
+
+        def typed(label: str, value: str):
+            return lambda: page.get_by_label(label, exact=True).fill(value)
+
+        for link, said, action, expected in (
+            (
+                "state=BOGUS",
+                "a state that doesn’t exist",
+                partial(self.pick, "State", "Succeeded"),
+                {"state": "SUCCEEDED"},
+            ),
+            (
+                "range=foo",
+                "a time range that doesn’t exist",
+                partial(self.pick, "Accepted", "Last 24 hours"),
+                {},
+            ),
+            (
+                "range=foo",
+                "a time range that doesn’t exist",
+                partial(self.pick, "Accepted", "Custom"),
+                {},
+            ),
+            # The menu already reads "Any time": choosing that very option puts it right too.
+            (
+                "range=foo",
+                "a time range that doesn’t exist",
+                partial(self.pick, "Accepted", "Any time"),
+                {},
+            ),
+            # A bound under a preset, put right by choosing the preset the menu already shows.
+            (
+                "range=24h&from=2026-01-01T00%3A00%3A00.000Z",
+                "a start time that this range can’t use",
+                partial(self.pick, "Accepted", "Last 24 hours"),
+                {},
+            ),
+            (
+                "submitter=ann",
+                "The submitter isn’t a user ID",
+                partial(self.pick, "Submitter", "Any submitter"),
+                {},
+            ),
+            ("mine=yes", "for “Only mine”", toggle_mine, {"mine": "1"}),
+            (
+                "submitter=ann",
+                "The submitter isn’t a user ID.",
+                partial(self.pick, "Submitter", "member"),
+                {"submitter": member},
+            ),
+            (
+                "partition=a%20b",
+                "The partition isn’t a partition name.",
+                typed("Partition", "dev"),
+                {"partition": "dev"},
+            ),
+            (
+                "q=" + "a" * 201,
+                "The search term is too long",
+                typed("Search executions", run[:12]),
+                {"q": run[:12]},
+            ),
+        ):
+            with self.subTest(link=link[:40], expected=expected):
+                self.corrected(link, said, action, expected, run)
+        self.assertEqual(self.problems, [])
+
+    def test_a_bad_value_typed_in_the_page_is_put_right_by_typing_again(self):
+        run = self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        table = page.get_by_role("table", name="Executions")
+        for label, wrong, said, right in (
+            ("Partition", "a b", "The partition isn’t a partition name.", "dev"),
+            ("Search executions", "a" * 201, "The search term is too long", run[:12]),
+        ):
+            with self.subTest(field=label):
+                field = page.get_by_label(label, exact=True)
+                field.fill(wrong)
+                bad = page.get_by_text(said)
+                bad.wait_for()
+                reads = len(self.listing_reads())
+                field.fill(right)
+                bad.wait_for(state="detached")
+                table.get_by_role("link", name=run[:12]).wait_for()
+                self.assertEqual(len(self.listing_reads()), reads + 1)
+        self.assertEqual(self.problems, [])
+
+    def test_putting_one_of_two_bad_filters_right_keeps_the_other_and_reads_nothing(self):
+        self.submit_as(self.member)
+        page = self.page
+        self.go(f"/projects/{self.project}/executions?state=BOGUS&mine=yes", "Executions")
+        state = page.get_by_text("a state that doesn’t exist")
+        mine = page.get_by_text("for “Only mine”")
+        state.wait_for()
+        page.wait_for_timeout(600)
+        reads = len(self.listing_reads())
+        self.pick("State", "Succeeded")
+        state.wait_for(state="detached")
+        mine.wait_for()
+        page.wait_for_timeout(600)
+        self.assertEqual(len(self.listing_reads()), reads)
+        self.assertIn("mine=yes", page.url)
+        self.assertEqual(self.problems, [])
+
     def test_a_link_with_a_state_that_does_not_exist_reads_nothing_until_it_goes(self):
         execution_id = self.submit_as(self.member)
         route = f"/projects/{self.project}/executions?state=BOGUS"
