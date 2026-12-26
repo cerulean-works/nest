@@ -17,6 +17,8 @@
 #   rollout   the range and new images in one deploy, then rollbacks to the earlier file.
 #   release   the same from RELEASE_COMPOSE, a revision that builds its images on the
 #             host: preflight names every setting the jump needs, and nothing is left behind.
+#   clash     without a range the Controller takes the gateway's address, and the
+#             documented recovery (stop it, start the gateway, start it) works.
 #   broken    gateway-runtime fails a gateway without its fixed address and alias, and
 #             a network without a range.
 #   secrets   after a changed secret and a redeploy, secrets-runtime says yes exactly for
@@ -401,6 +403,23 @@ section_release() {
     done
 }
 
+section_clash() {
+    local runtime=$fixture/clash.log
+    built=$image
+    write_env old "$every" "$subnet" 10.253.248.2 "" # the Controller's usual address
+    if dc old up -d > "$fixture/clash-up.log" 2>&1; then stop "the gateway got its address: nothing to recover"; fi
+    grep -i 'address already in use' "$fixture/clash-up.log" || miss "another failure than the taken address"
+    [ "$(docker inspect "$project-grpc-gateway-1" --format '{{.State.Status}}')" = created ] ||
+        miss "the gateway is not in created"
+    if doctor gateway-runtime --project "$project" > "$runtime" 2>&1; then miss "gateway-runtime passed"; fi
+    grep '^FAIL origin_gateway_free' "$runtime" || { cat "$runtime"; miss "the holder is not named"; }
+    remember
+    quiet clash-stop docker stop "$project-controller-1"
+    quiet clash-gateway docker start "$project-grpc-gateway-1"
+    quiet clash-controller docker start "$project-controller-1"
+    works "recovered" 10.253.248.2 -
+}
+
 section_broken() {
     local runtime=$fixture/broken.log
     start_old 10.253.248.3 ""
@@ -502,7 +521,7 @@ replaces=no
 [ "$recreates" = yes ] || replaces=yes
 docker network create "$edge" >/dev/null && docker pull -q "$image" >/dev/null && docker pull -q "$lego" >/dev/null || exit 1
 other=$(docker image inspect "$lego" --format '{{index .RepoDigests 0}}')
-for name in refusal removed saved rollout release broken secrets private; do
+for name in refusal removed saved rollout release clash broken secrets private; do
     if [ "$name $recreates" = "saved no" ]; then
         sections+=("SKIP saved: Compose $version keeps the old network, see removed")
         continue
