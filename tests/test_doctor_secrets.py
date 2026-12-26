@@ -42,9 +42,10 @@ def compose_available() -> bool:
 class Deployment:
     """A deployment whose containers have `mounted` while `.env` says `configured`."""
 
-    def __init__(self, configured, mounted, stopped=(), disabled=(), unreadable=()):
+    def __init__(self, configured, mounted, stopped=(), disabled=(), unreadable=(), absent=()):
         self.configured, self.mounted = configured, mounted
-        self.stopped, self.disabled, self.unreadable = stopped, disabled, unreadable
+        self.stopped, self.disabled = stopped, disabled
+        self.unreadable, self.absent = unreadable, absent
         self.argv = []
         self.overrides = []
         self.rendering: bytes | None = json.dumps(
@@ -86,10 +87,17 @@ class Deployment:
             files = [argv[i + 1] for i, a in enumerate(argv) if a == "-f"]
             self.overrides.append(Path(files[-1]).read_text())
             return self.rendering
+        if argv[:2] == ["docker", "exec"] and argv[3:6] == ["test", "!", "-e"]:
+            absent = {MOUNTED[name] for name in self.absent}
+            return b"" if (argv[2].removeprefix("id-"), argv[6]) in absent else None
         assert argv[:2] == ["docker", "exec"] and argv[3] == "cat", argv
         for name, (service, target) in MOUNTED.items():
             if (argv[2], argv[4]) == (f"id-{service}", target):
-                return None if name in self.unreadable else self.mounted[name].encode()
+                return (
+                    None
+                    if name in (*self.unreadable, *self.absent)
+                    else self.mounted[name].encode()
+                )
         raise AssertionError(argv)
 
     def check(self, *extra, run=None, capture=None):
@@ -172,6 +180,31 @@ class SecretsRuntimeTests(unittest.TestCase):
         self.assertEqual(
             Deployment(values, {**values, **dict.fromkeys(unset, "old")}).check()[0], 1
         )
+
+    def test_a_secret_that_is_not_set_is_neither_yes_nor_a_failure(self):
+        """Compose v2 mounts an empty file for an empty secret, v5 mounts none."""
+        values = fakes("a")
+        empty = {**values, **dict.fromkeys(NAMES, "")}
+        placeholder = {"NEST_POSTGRES_TLS_CERT": "none", "NEST_POSTGRES_TLS_KEY": "none"}
+        name = "NEST_TAILSCALE_AUTHKEY"
+        for label, options in {"empty files": {}, "no files": {"absent": tuple(MOUNTED)}}.items():
+            with self.subTest(label):
+                code, out, _ = Deployment(empty, {**empty, **placeholder}, **options).check()
+                self.assertEqual(code, 0, out)
+                self.assertIn(
+                    f"SKIP secret_current: tailscale has the configured {name}: not set", out
+                )
+                self.assertNotIn(": yes", out)
+                self.assertEqual(out.count(": not set"), len(out.splitlines()))
+        # Set on one side only is a "no", with or without a file.
+        for configured, mounted, options in (
+            (values, {**values, name: ""}, {}),
+            (values, values, {"absent": (name,)}),
+            ({**values, name: ""}, values, {}),
+        ):
+            code, out, _ = Deployment(configured, mounted, **options).check()
+            self.assertEqual(code, 1, out)
+            self.assertIn(f"FAIL secret_current: tailscale has the configured {name}: no;", out)
 
     def test_what_cannot_be_checked_is_never_yes(self):
         values = fakes("a")

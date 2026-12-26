@@ -958,7 +958,7 @@ def check_origin(
                             "origin_network",
                             "WARN",
                             f"{name} exists with another allocation range than "
-                            f"{ip_range or 'none'}; Compose will recreate it, restarting the Controller",
+                            f"{ip_range or 'none'}; {ORIGIN_RECREATED}",
                         )
                     )
                 else:
@@ -966,7 +966,7 @@ def check_origin(
                         Check(
                             "origin_network",
                             "WARN",
-                            f"{name} exists with {existing}; Compose will recreate it with {subnet}, restarting the Controller",
+                            f"{name} exists with {existing}; {subnet} is configured; {ORIGIN_RECREATED}",
                         )
                     )
             elif name.endswith("_grpc-origin"):
@@ -2270,6 +2270,12 @@ def deployed_image_settings(
     return deployed, Check("image_source", "PASS", f"image settings read from {env_file}")
 
 
+# What a deploy does when that network has another subnet or range than configured.
+ORIGIN_RECREATED = (
+    "the deploy recreates it, the Controller and the gateway, a short outage; with Docker "
+    "Compose older than v2.31, or a revision from before #494, remove them first "
+    "(docs/source/deployment-recovery.md)"
+)
 # compose.dokploy.yaml puts the subnet and range of grpc-origin in this label on the
 # Controller and the gateway, so that a change recreates both.
 ORIGIN_LABEL = "works.cerulean.nest.grpc-origin"
@@ -3802,20 +3808,20 @@ def origin_attachment(docker: Docker, origin_name: str, gateway: dict, controlle
     ]
     label = ((gateway.get("Config") or {}).get("Labels") or {}).get(ORIGIN_LABEL, "")
     configured = dict(part.partition("=")[::2] for part in label.split()).get("range")
-    reserved = ipaddress.ip_address(fixed or actual)
+    reserved = ipaddress.ip_address(fixed) if fixed else None
     if network is None:
         problem = f"cannot inspect {origin_name}"
     elif not ranges:
         problem = (
-            f"{origin_name} has no address range, so Docker can give {reserved} to another "
-            f"container; set NEST_GRPC_ORIGIN_IP_RANGE, {recreate}"
+            f"{origin_name} has no address range, so Docker can give the gateway's "
+            f"address to another container; set NEST_GRPC_ORIGIN_IP_RANGE, {recreate}"
         )
     elif configured not in (None, *map(str, ranges)):
         problem = (
             f"{origin_name} has the range {ranges[0]}, but the deployment sets {configured}; "
             f"{recreate}"
         )
-    elif any(reserved in found for found in ranges):
+    elif reserved and any(reserved in found for found in ranges):
         problem = (
             f"{origin_name}'s range {ranges[0]} holds the gateway's address {reserved}; set "
             f"NEST_GRPC_ORIGIN_IP_RANGE to a range without it, {recreate}"
@@ -3833,7 +3839,7 @@ def origin_attachment(docker: Docker, origin_name: str, gateway: dict, controlle
         else Check(
             "origin_range",
             "PASS",
-            f"{origin_name} hands out {ranges[0]}, without the gateway's address",
+            f"{origin_name} hands out only {ranges[0]}, where the Controller is",
         )
     )
     return checks
@@ -4662,6 +4668,8 @@ def configured_secrets(
 
 def secret_check(service: str, variable: str, configured: str, found: bytes | None) -> Check:
     subject = f"{service} has the configured {variable}"
+    if not configured and not found and found is not None:
+        return Check("secret_current", "SKIP", f"{subject}: not set, there or here")
     if found is None:
         return Check(
             "secret_current", "FAIL", f"{subject}: not checked, its value could not be read"
@@ -4721,6 +4729,13 @@ def secrets_runtime(
             found: bytes | None
             if target is not None:
                 found = capture(["docker", "exec", container["Id"], "cat", target])
+                # Compose v5 mounts no file for an empty secret. An image without
+                # `test`, like one without `cat`, stays "not checked".
+                absent = ["docker", "exec", container["Id"], "test", "!", "-e", target]
+                if found is None and capture(absent) is not None:
+                    found = b""
+                if found == unset.encode():
+                    found = b""
             else:
                 prefix = f"{name}="
                 entries = [
@@ -4729,7 +4744,7 @@ def secrets_runtime(
                     if entry.startswith(prefix)
                 ]
                 found = entries[0].encode("utf-8", "surrogatepass") if len(entries) == 1 else None
-            checks.append(secret_check(service, name, values[name] or unset, found))
+            checks.append(secret_check(service, name, values[name], found))
     emit(checks, args.json)
     return 1 if any(check.status == "FAIL" for check in checks) else 0
 

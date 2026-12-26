@@ -15,6 +15,8 @@
 #             keep the network): a range added, changed, and with another subnet and
 #             gateway address. The same deploy again replaces nothing.
 #   rollout   the range and new images in one deploy, then rollbacks to the earlier file.
+#   release   the same from RELEASE_COMPOSE, a revision that builds its images on the
+#             host: preflight names every setting the jump needs, and nothing is left behind.
 #   broken    gateway-runtime fails a gateway without its fixed address and alias, and
 #             a network without a range.
 #   secrets   after a changed secret and a redeploy, secrets-runtime says yes exactly for
@@ -23,30 +25,38 @@
 #
 # "Works" means: the gateway has its address, the Controller one from the range and its
 # alias, and a client on the edge network reaches the Controller through the gateway,
-# which the Controller sees under the gateway's fixed address. PostgreSQL's container
-# and volumes stay the same ones.
+# which the Controller sees under the gateway's fixed address. It is a TCP relay, not
+# Envoy or gRPC: tests/smoke_public_grpc_networks.sh runs the real ones. The volumes stay
+# the same ones and a file written to PostgreSQL's is still there; so does its container,
+# except from RELEASE_COMPOSE and with a Compose that recreates every dependent service.
 #
 # Needs Docker with Compose (DOCKER_CONFIG may name another Compose plugin) and pulls
 # four images. Contacts no real host, registry account, authority or Tailnet.
 set -uo pipefail
+export LC_ALL=C
 
 cd "$(dirname "$0")/.." || exit 1
 . tests/smoke_isolation.sh
 : "${PREVIOUS_COMPOSE:?the compose.dokploy.yaml of the revision deployed first}"
+: "${RELEASE_COMPOSE:?the compose.dokploy.yaml of the revision that builds on the host}"
 fixture=$(mktemp -d)
 project=$(smoke_name nest-hardening-smoke)
 edge=$project-edge
 new=$fixture/new
 old=$fixture/old
-mkdir "$new" "$old"
+mkdir "$new" "$old" "$fixture/release"
 cp compose.dokploy.yaml "$new/"
 cp "$PREVIOUS_COMPOSE" "$old/compose.dokploy.yaml"
+cp "$RELEASE_COMPOSE" "$fixture/release/compose.dokploy.yaml"
+stand_ins=tests/compose.deploy-hardening-fixture.yaml
+cp "$stand_ins" "$new/stand-ins.yaml"
+cp "$stand_ins" "$old/stand-ins.yaml"
 
-dc() { # new|old args...
+dc() { # new|old|release args...
     local which=$1
     shift
     docker compose -p "$project" -f "$fixture/$which/compose.dokploy.yaml" \
-        -f tests/compose.deploy-hardening-fixture.yaml --env-file "$fixture/$which/.env" "$@"
+        -f "$fixture/$which/stand-ins.yaml" --env-file "$fixture/$which/.env" "$@"
 }
 default_command() { dc "$1" up -d --build --remove-orphans; }
 guard_first() { dc "$1" run --rm --no-deps image-guard && dc "$1" up -d --remove-orphans; }
@@ -109,14 +119,16 @@ new_secrets() {
 new_secrets
 
 built=$image # the image CI builds per revision, and the unchanged upstream one
-write_env() { # new|old profiles subnet gateway range(empty: no line)
+write_env() { # new|old|release profiles subnet gateway range(empty: no line)
     local name
     {
         printf "COMPOSE_PROFILES='%s'\n" "$2"
-        for name in CONTROLLER POSTGRES_TLS GRPC_GATEWAY GRPC_CERTIFICATES; do
-            printf "NEST_%s_IMAGE='%s'\n" "$name" "$built"
-        done
-        printf "NEST_POSTGRES_IMAGE='%s'\n" "$image"
+        if [ "$built" != host ]; then # the host builds: no image lines
+            for name in CONTROLLER POSTGRES_TLS GRPC_GATEWAY GRPC_CERTIFICATES; do
+                printf "NEST_%s_IMAGE='%s'\n" "$name" "$built"
+            done
+            printf "NEST_POSTGRES_IMAGE='%s'\n" "$image"
+        fi
         printf "NEST_PUBLIC_PILOT='true'\n"
         printf "NEST_GRPC_EDGE_NETWORK='%s'\n" "$edge"
         printf "NEST_GRPC_ORIGIN_SUBNET='%s'\n" "$3"
@@ -146,10 +158,25 @@ networks() {
 snapshot() { containers; networks; }
 lasting() { snapshot | grep -v '^migrate '; } # without the one-shot every deploy runs
 running() { containers | grep -c ' true$'; }
-database() { # PostgreSQL's container and the stack's volumes
-    containers | awk '$1 == "postgres" {print $2}'
+postgres() { containers | awk '$1 == "postgres" {print $2}'; }
+volumes() {
     docker volume ls --quiet --filter "label=com.docker.compose.project=$project" |
         xargs -r docker volume inspect --format '{{.Name}} {{.CreatedAt}}' | sort
+}
+data=/var/lib/postgresql/data/nest-smoke-marker
+remember() { # the database of the running stack
+    marker=$(fake)
+    docker exec "$project-postgres-1" /bin/sh -c "echo $marker > $data" || miss "cannot write to PostgreSQL's volume"
+    kept_postgres=$(postgres)
+    kept_volumes=$(volumes)
+}
+same_data() { # what
+    [ -z "$(comm -23 <(printf '%s\n' "$kept_volumes") <(volumes))" ] || { volumes; miss "$1: a volume changed"; }
+    [ "$(docker exec "$project-postgres-1" cat "$data" 2>&1)" = "$marker" ] ||
+        miss "$1: the data in PostgreSQL's volume is gone"
+    [ "$(postgres)" != "$kept_postgres" ] || return 0
+    if [ "$replaces" = yes ]; then echo "  $1: PostgreSQL's container was replaced"; else miss "$1: PostgreSQL's container was replaced"; fi
+    kept_postgres=$(postgres)
 }
 origin_of() { # service template
     docker inspect "$project-$1-1" --format "{{with (index .NetworkSettings.Networks \"${project}_grpc-origin\")}}$2{{end}}"
@@ -179,16 +206,26 @@ works() { # what gateway range|-(none configured)
     answer=$(traffic)
     printf '%s\n' "$answer" | grep -q "[ :]$2:[0-9]* .*ESTABLISHED" ||
         miss "$1: no traffic from $2 through the gateway to the Controller: $answer"
-    [ "$(running)" -eq 7 ] || { containers; miss "$1: seven services should run"; }
-    [ -z "$(containers | grep '^grpc-origin-range ')" ] || miss "$1: grpc-origin-range has a container"
-    [ "$(database)" = "$kept" ] || miss "$1: PostgreSQL's container or a volume changed"
+    # Every container and network is one the file defines, and only two hold an address.
+    [ "$(running)" -eq "$(wc -w <<< "$services")" ] && [ "$(containers | grep ' true$' | cut -d' ' -f1 | xargs)" = "$services" ] ||
+        { containers; miss "$1: other services run than $services"; }
+    [ -z "$(containers | grep ' false$' | grep -v '^migrate ')" ] || { containers; miss "$1: a container is left behind"; }
+    [ "$(networks | cut -d' ' -f1 | sed "s/^${project}_//" | xargs)" = "acme grpc-origin tailnet" ] ||
+        { networks; miss "$1: other networks than the file's"; }
+    [ "$(docker network inspect "${project}_grpc-origin" --format '{{len .Containers}}')" = 2 ] ||
+        miss "$1: another container than the two holds an address on grpc-origin"
+    [ -z "$(ours | xargs docker inspect --format '{{range $port, $host := .HostConfig.PortBindings}}{{$port}} {{end}}' | tr -d ' \n')" ] ||
+        miss "$1: a container publishes a port"
+    same_data "$1"
 }
+all_services="controller grpc-certificate-publisher grpc-certificates grpc-gateway postgres postgres-tls tailscale"
+services=$all_services
 start_old() { # gateway range: a running deployment of the earlier revision
     built=$image
     write_env old "$every" "$subnet" "$1" "$2"
     cp "$old/.env" "$new/.env"
     quiet old dc old up -d --wait
-    kept=$(database)
+    remember
     works "earlier revision" "$1" "${2:--}"
 }
 unchanged() { # what
@@ -303,6 +340,67 @@ section_rollout() {
     works "rolled back, range removed" 10.253.248.3 -
 }
 
+# Release's own file, with stand-ins for the images it builds on the host.
+release_stand_ins() {
+    sed '/^  postgres-tls:$/,+1d' "$stand_ins"
+    local name
+    printf '  %s:\n    image: %s\n' postgres "$image" tailscale "$image" > "$fixture/images"
+    for name in controller migrate grpc-gateway grpc-certificate-publisher grpc-certificates; do
+        printf '  %s:\n    image: %s\n    build: !reset null\n    pull_policy: missing\n' "$name" "$image"
+    done >> "$fixture/images"
+}
+section_release() {
+    local command name release=$fixture/release
+    release_stand_ins > "$release/stand-ins.yaml"
+    { echo 'services:'; cat "$fixture/images"; } > "$release/images.yaml"
+    release_dc() { dc release -f "$release/images.yaml" "$@"; }
+    replaces=yes # its new definition: a digest, the postgres-tls volume
+    for command in guard_first default_command; do
+        reset
+        built=host
+        write_env release "$every" "$subnet" 10.253.248.3 ""
+        quiet release release_dc up -d --wait --remove-orphans
+        services=${all_services/ postgres-tls/}
+        remember
+        works "release" 10.253.248.3 -
+        # Its environment as it is: nothing is touched, and preflight names what to add.
+        cp "$release/.env" "$new/.env"
+        snapshot > "$fixture/before"
+        if "$command" new > "$fixture/refused.log" 2>&1; then miss "$command deployed Release's environment"; fi
+        grep -q 'refers to undefined config NEST_GRPC_ORIGIN_IP_RANGE-is-required' "$fixture/refused.log" ||
+            { cat "$fixture/refused.log"; miss "$command did not name the range"; }
+        unchanged "$command with Release's environment"
+        range=$(suggested)
+        [ -n "$range" ] || miss "preflight names no range"
+        for name in CONTROLLER POSTGRES_TLS GRPC_GATEWAY GRPC_CERTIFICATES; do
+            grep image_pinning "$fixture/preflight.log" | grep -q "NEST_${name}_IMAGE" ||
+                { cat "$fixture/preflight.log"; miss "preflight does not name NEST_${name}_IMAGE"; }
+        done
+        # Only the range added: the guard names the images, and nothing is touched.
+        write_env new "$every" "$subnet" 10.253.248.3 "$range"
+        if guard_first new > "$fixture/unpinned.log" 2>&1; then miss "the guard accepted unset images"; fi
+        grep 'refusing to deploy' "$fixture/unpinned.log" || { cat "$fixture/unpinned.log"; miss "the guard is silent"; }
+        unchanged "the guard without images"
+        built=$other
+        write_env new "$every" "$subnet" 10.253.248.3 "$range"
+        [ "$recreates" = yes ] || documented_steps
+        quiet jump "$command" new
+        services=$all_services
+        works "from release, $command" 10.253.248.3 "$range"
+        # Back: Release's file has no guard, so only the default command deploys it.
+        built=host
+        write_env release "$every" "$subnet" 10.253.248.3 "$range"
+        lasting > "$fixture/before"
+        if release_dc run --rm --no-deps image-guard > "$fixture/no-guard.log" 2>&1; then miss "Release has a guard"; fi
+        tail -n 1 "$fixture/no-guard.log"
+        lasting > "$fixture/after"
+        diff "$fixture/before" "$fixture/after" || miss "the refused rollback changed the stack"
+        quiet back-release release_dc up -d --build --remove-orphans
+        services=${all_services/ postgres-tls/}
+        works "back to release, range kept" 10.253.248.3 "$range"
+    done
+}
+
 section_broken() {
     local runtime=$fixture/broken.log
     start_old 10.253.248.3 ""
@@ -360,10 +458,13 @@ section_secrets() {
     if check_secrets > "$fixture/secrets-stopped.log" 2>&1; then miss "a stopped service passed"; fi
     grep -q 'tailscale: not checked, it is not running' "$fixture/secrets-stopped.log" ||
         { cat "$fixture/secrets-stopped.log"; miss "stopped: no message"; }
+    grep -q 'the configured NEST_TAILSCALE_AUTHKEY: yes' "$fixture/secrets-recreated.log" || miss "the new key is not a yes"
     secret[authkey]=
     write_env new "$every" "$subnet" 10.253.248.3 10.253.248.8/29
     quiet unset dc new up -d --no-deps --force-recreate tailscale
     quiet secrets-unset check_secrets
+    grep -q '^SKIP secret_current: tailscale .*NEST_TAILSCALE_AUTHKEY: not set' "$fixture/secrets-unset.log" ||
+        { cat "$fixture/secrets-unset.log"; miss "an empty key is not reported as not set"; }
     for value in "${all_secrets[@]}"; do
         if grep -q "${value:0:8}" "$fixture"/secrets-*.log; then miss "secrets-runtime printed a value"; fi
     done
@@ -377,12 +478,15 @@ section_private() {
     built=$image
     write_env old local-db,migrate "$subnet" 10.253.248.3 ""
     quiet off-old dc old up -d --wait
+    remember
     cp "$old/.env" "$new/.env"
     lasting > "$fixture/before"
     quiet off-new default_command new
     lasting > "$fixture/after"
-    # Its new label recreates the Controller, once; nothing else changes.
-    [ "$(diff "$fixture/before" "$fixture/after" | awk '/^[<>]/ {print $2}' | sort -u)" = controller ] ||
+    same_data "without public-grpc"
+    # Its new label recreates the Controller, once; nothing else changes. An old Compose
+    # also recreates everything that depends on the changed guard.
+    [ "$replaces" = yes ] || [ "$(diff "$fixture/before" "$fixture/after" | awk '/^[<>]/ {print $2}' | sort -u)" = controller ] ||
         { diff "$fixture/before" "$fixture/after"; miss "a deployment without public-grpc changed more than its Controller"; }
     quiet off-guard guard_first new
     lasting > "$fixture/before"
@@ -393,9 +497,12 @@ version=$(docker compose version --short | sed 's/^v//')
 echo "docker $(docker version --format '{{.Server.Version}}'), Compose $version"
 # Older ones keep a network whose subnet or range changed.
 recreates=$(python3 -c 'import sys; print("yes" if tuple(map(int, sys.argv[1].split(".")[:2])) >= (2, 31) else "no")' "$version")
+# They also recreate PostgreSQL's container when the guard it depends on changed.
+replaces=no
+[ "$recreates" = yes ] || replaces=yes
 docker network create "$edge" >/dev/null && docker pull -q "$image" >/dev/null && docker pull -q "$lego" >/dev/null || exit 1
 other=$(docker image inspect "$lego" --format '{{index .RepoDigests 0}}')
-for name in refusal removed saved rollout broken secrets private; do
+for name in refusal removed saved rollout release broken secrets private; do
     if [ "$name $recreates" = "saved no" ]; then
         sections+=("SKIP saved: Compose $version keeps the old network, see removed")
         continue
