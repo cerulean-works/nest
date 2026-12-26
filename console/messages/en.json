@@ -74,6 +74,11 @@
 	"nav_everyone": "All projects and people",
 	"nav_unnamed_user": "Unnamed user",
 
+	"find_none": "No run in your Projects has this ID.",
+	"find_timeout": "The search took too long. Try again.",
+	"find_unavailable": "This Nest keeps no run records, so it can’t search runs.",
+	"find_failed": "Runs couldn’t be searched just now. Try again.",
+
 	"account_label": "Account: {name}",
 	"account_signed_in": "Signed in",
 	"account_platform_admin": "Platform administrator",

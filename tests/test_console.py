@@ -368,6 +368,7 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "/auth/session/logout",
                 "/auth/google/login",
                 "/api/connect",
+                "/api/executions/lookup",
                 "/api/projects",
                 "/api/projects/",
                 "/api/invitations",

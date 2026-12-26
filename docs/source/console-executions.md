@@ -130,6 +130,17 @@ On narrow screens the table drops columns as the width shrinks, until only
   Controller records them without opening the call's payload. Runs from SDKs or
   Controllers older than these records show **Not recorded**.
 
+**Find a run from any page.** **Cmd+K** on a Mac (Ctrl+K elsewhere) opens the
+[command menu](console), where a Slurm job ID, an Execution ID or the
+first 8 characters of one finds the run in every Project you're a member of, not
+only the one you're looking at. Nest is asked once you stop typing, and only for
+an ID: a function's name is searched in a Project's list. Each match shows its
+function (or short ID if none was recorded), its Project and its state; Enter
+opens the run in its own Project. At most 10 runs, the newest first, are listed.
+A run of a Project you're not a member of isn't listed, exactly as a run that
+doesn't exist. If no run matches, or the search times out or fails, the menu says
+which; Enter on a failed search asks again.
+
 ## A run
 
 The run's page asks Slurm for the current state through the Controller's own

@@ -74,6 +74,11 @@
 	"nav_everyone": "所有專案與使用者",
 	"nav_unnamed_user": "未命名的使用者",
 
+	"find_none": "你所屬的專案中，沒有符合這個 ID 的執行。",
+	"find_timeout": "搜尋逾時。請再試一次。",
+	"find_unavailable": "這個 Nest 沒有保存執行紀錄庫，因此無法搜尋執行。",
+	"find_failed": "剛才無法搜尋執行。請再試一次。",
+
 	"account_label": "帳號：{name}",
 	"account_signed_in": "已登入",
 	"account_platform_admin": "平台管理員",

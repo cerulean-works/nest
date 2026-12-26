@@ -2165,6 +2165,297 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
         self.assertEqual(self.problems, [])
 
 
+class ExecutionsLookupBrowserTests(_ExecutionsBrowserBase):
+    """#491: a run found from the command menu by a Slurm job ID or an Execution ID."""
+
+    LOOKUP = "/api/executions/lookup?"
+    NONE = "No run in your Projects has this ID."
+    SAID: ClassVar[dict[str, str]] = {
+        "listing_timeout": "The search took too long. Try again.",
+        "executions_unavailable": "This Nest keeps no run records, so it can’t search runs.",
+        "": "Runs couldn’t be searched just now. Try again.",
+    }
+    ROUTE = "**/api/executions/lookup?*"
+
+    def lookups(self) -> list[str]:
+        """The run lookups asked of the server since the test began, newest last."""
+        return [r for r in self.requests if r.startswith(self.LOOKUP)]
+
+    def menu(self, page=None):
+        """The command menu, opened from the keyboard, and its field."""
+        page = page or self.page
+        page.keyboard.press("ControlOrMeta+k")
+        menu = page.get_by_role("dialog")
+        menu.get_by_role("heading", name="Command palette").wait_for()
+        return menu, menu.get_by_role("combobox")
+
+    def answered(self, menu, text: str):
+        """The row of the one answer to a search: that text, and no other row."""
+        row = menu.get_by_role("option", name=text, exact=True)
+        row.wait_for()
+        self.assertEqual(
+            [" ".join(t.split()) for t in menu.get_by_role("option").all_inner_texts()], [text]
+        )
+        return row
+
+    def whole(self, row):
+        """Nothing of the row is cut short: all it says can be read, in a desktop window."""
+        self.assertEqual(
+            row.locator("span.truncate").evaluate_all(
+                "(spans) => spans.filter((s) => s.scrollWidth > s.clientWidth).map((s) => s.textContent)"
+            ),
+            [],
+        )
+
+    def refused(self, status: int, error: str):
+        """A handler answering the lookup with `status` and the error code `error`."""
+
+        def answer(route):
+            route.fulfill(status=status, json={"error": error})
+
+        return answer
+
+    def test_a_pasted_execution_id_opens_its_run_from_another_projects_page(self):
+        execution_id = self.submit_named(self.member)
+        self.projects.add_member(browser(self.outsider), self.other, self.member, "viewer")
+        page = self.page
+        page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+        self.go(f"/projects/{self.other}", "Members")
+        before = len(self.requests)
+        menu, field = self.menu()
+        field.focus()
+        page.evaluate("(id) => navigator.clipboard.writeText(id)", execution_id)
+        field.press("ControlOrMeta+v")
+        # The run's function and short ID name it; where it is and how it ended follow.
+        row = self.answered(menu, f"Model.fit · {execution_id[:12]} alpha · Succeeded")
+        self.whole(row)
+        self.assertEqual(
+            self.requests[before:],
+            [f"/api/executions/lookup?q={execution_id}"],
+            self.requests[before:],
+        )
+        self.assertEqual(row.get_attribute("aria-selected"), "true")
+        self.shoot("executions-lookup-run")
+        # Enter opens it, in the Project it belongs to.
+        page.keyboard.press("Enter")
+        page.wait_for_url(f"**/executions/{execution_id}")
+        page.get_by_role("heading", name=f"Execution {execution_id[:12]}", level=1).wait_for()
+        self.assertIn("Model.fit", page.get_by_label("Execution summary").inner_text())
+        self.assertEqual(self.problems, [])
+
+    def test_a_job_id_opens_its_run_and_names_the_attempt_that_matched(self):
+        named = self.submit_named(self.member)
+        job = self.sql(
+            "SELECT slurm_job_id FROM execution_attempts WHERE execution_id = %s", named
+        )[0]["slurm_job_id"]
+        self.listing()
+        page = self.page
+
+        # A job ID can find an attempt earlier than the latest one: the row says which. It is the
+        # most a row says, and none of it is cut short.
+        def earlier(route):
+            body = route.fetch().json()
+            body["matches"][0].update(attempt=3, matched_attempt=2)
+            route.fulfill(json=body)
+
+        page.route(self.ROUTE, earlier)
+        menu, field = self.menu()
+        field.fill(str(job))
+        self.answered(menu, f"Model.fit · {named[:12]} · Matched attempt 2 of 3 alpha · Succeeded")
+        self.whole(menu.get_by_role("option"))
+        self.assertEqual(self.lookups()[-1], f"/api/executions/lookup?q={job}")
+        page.unroute(self.ROUTE)
+        # Found by its Execution ID's first characters: no job ID was searched, so no attempt is.
+        field.fill(named[:8].upper())
+        self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
+        self.assertEqual(self.lookups()[-1], f"/api/executions/lookup?q={named[:8].upper()}")
+        page.keyboard.press("ArrowDown")
+        page.keyboard.press("Enter")
+        page.get_by_role("heading", name=f"Execution {named[:12]}", level=1).wait_for()
+        # The run's own page, in its Project.
+        self.assertTrue(
+            page.url.endswith(f"/console/#/projects/{self.project}/executions/{named}"), page.url
+        )
+        self.assertEqual(self.problems, [])
+
+    def test_a_run_without_a_recorded_function_is_named_by_its_short_id(self):
+        execution_id = self.submit_as(self.member)
+        self.listing()
+        menu, field = self.menu()
+        field.fill(execution_id.upper())
+        self.answered(menu, f"{execution_id[:12]} alpha · Succeeded")
+        self.assertEqual(self.lookups()[-1], f"/api/executions/lookup?q={execution_id.upper()}")
+        self.assertEqual(self.problems, [])
+
+    def test_nothing_but_an_id_is_looked_up(self):
+        self.submit_named(self.member)
+        self.listing()
+        page = self.page
+        for typed in ("train", "train_step", "Model.fit", "alpha", "abcdef1", "run 42"):
+            with self.subTest(typed=typed):
+                menu, field = self.menu()
+                field.fill(typed)
+                page.wait_for_timeout(700)
+                self.assertEqual(menu.get_by_role("group", name="Executions").count(), 0)
+                # Escape clears what's typed, then closes the menu.
+                page.keyboard.press("Escape")
+                page.keyboard.press("Escape")
+                menu.wait_for(state="detached")
+        self.assertEqual(self.lookups(), [])
+
+    def test_an_id_no_run_has_is_said_and_a_run_accepted_since_is_found(self):
+        self.submit_as(self.member)
+        job = self.sql("SELECT max(slurm_job_id) AS top FROM execution_attempts")[0]["top"] + 1
+        self.listing()
+        page = self.page
+        menu, field = self.menu()
+        field.fill(str(job))
+        none = self.answered(menu, self.NONE)
+        # Nothing to open: the row can't be chosen, and Enter opens nothing.
+        self.assertEqual(none.get_attribute("aria-disabled"), "true")
+        page.keyboard.press("Enter")
+        menu.wait_for()
+        # A run is accepted with that job ID: typed again, it is found without reloading the page.
+        later = self.submit_as(self.member)
+        self.assertEqual(self.get(later).slurm_job_id, job)
+        page.keyboard.press("Escape")
+        self.assertEqual(field.input_value(), "")
+        page.keyboard.press("Escape")
+        menu.wait_for(state="detached")
+        menu, field = self.menu()
+        field.fill(str(job))
+        self.answered(menu, f"{later[:12]} alpha · Succeeded")
+        self.assertEqual(self.lookups(), [f"/api/executions/lookup?q={job}"] * 2)
+        self.assertEqual(self.problems, [])
+
+    def test_a_slow_answer_to_an_older_search_never_replaces_the_newer_one(self):
+        held = self.submit_as(self.member)
+        newest = self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        older = []
+
+        def hold_first(route):
+            if older:
+                route.continue_()
+            else:
+                older.append(route)
+
+        page.route(f"**/api/executions/lookup?q={held}", hold_first)
+        menu, field = self.menu()
+        field.fill(held)
+        for _ in range(50):
+            if older:
+                break
+            page.wait_for_timeout(100)
+        self.assertEqual(len(older), 1)
+        field.fill(newest)
+        self.answered(menu, f"{newest[:12]} alpha · Succeeded")
+        # The older search's answer arrives now: a run of its own, and not the newest one's.
+        older[0].fulfill(
+            json={
+                "matches": [
+                    {
+                        "project_id": str(self.project),
+                        "project_name": "alpha",
+                        "execution_id": held,
+                        "state": "FAILED",
+                        "function": None,
+                        "created_at": None,
+                        "attempt": 1,
+                        "matched_attempt": 1,
+                    }
+                ]
+            }
+        )
+        page.wait_for_timeout(500)
+        self.answered(menu, f"{newest[:12]} alpha · Succeeded")
+        self.assertNotIn("Failed", menu.inner_text())
+        # Nor is that answer kept for the search it was meant for.
+        field.fill(held)
+        self.answered(menu, f"{held[:12]} alpha · Succeeded")
+        self.assertEqual(self.problems, [])
+
+    def test_a_failed_search_is_told_apart_and_asking_again_asks_the_server_again(self):
+        named = self.submit_named(self.member)
+        job = self.sql(
+            "SELECT slurm_job_id FROM execution_attempts WHERE execution_id = %s", named
+        )[0]["slurm_job_id"]
+        self.listing()
+        page = self.page
+        menu, field = self.menu()
+        field.fill(named)
+        self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
+        # Each failure is its own answer, unlike any other and kept from none: Enter asks again,
+        # and the server is asked each time.
+        for error, status in (("listing_timeout", 503), ("executions_unavailable", 409), ("", 500)):
+            with self.subTest(error=error):
+                page.route(self.ROUTE, self.refused(status, error))
+                if error == "listing_timeout":
+                    field.fill(str(job))
+                else:
+                    page.keyboard.press("Enter")
+                row = self.answered(menu, self.SAID[error])
+                self.assertIsNone(row.get_attribute("aria-disabled"))
+                page.unroute(self.ROUTE)
+        self.assertEqual(self.lookups()[1:], [f"/api/executions/lookup?q={job}"] * 3)
+        page.keyboard.press("Enter")
+        self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
+        self.assertEqual(len(self.lookups()), 5)
+        page.keyboard.press("Enter")
+        page.wait_for_url(f"**/executions/{named}")
+        page.get_by_role("heading", name=f"Execution {named[:12]}", level=1).wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_a_run_of_a_project_the_user_is_not_in_is_as_absent_as_one_never_run(self):
+        status = self.submit_detached(token=self.token(self.outsider), project=self.other)
+        self.idle()
+        theirs = status.execution_id
+        job = self.sql(
+            "SELECT slurm_job_id FROM execution_attempts WHERE execution_id = %s", theirs
+        )[0]["slurm_job_id"]
+        self.listing()
+        page = self.page
+        menu, field = self.menu()
+        for typed in (theirs, str(job)):
+            with self.subTest(typed=typed):
+                field.fill(typed)
+                self.answered(menu, self.NONE)
+        self.assertEqual(
+            self.lookups(),
+            [f"/api/executions/lookup?q={theirs}", f"/api/executions/lookup?q={job}"],
+        )
+        # An ID no run has, ever: the same answer, in the same words.
+        field.fill(secrets.token_hex(16))
+        self.answered(menu, self.NONE)
+        # What the server never offered can't be opened by typing its address either.
+        page.keyboard.press("Escape")
+        page.keyboard.press("Escape")
+        menu.wait_for(state="detached")
+        page.goto(f"{self.base}/console#/projects/{self.project}/executions/{theirs}")
+        page.get_by_role("heading", name="Project not available", level=1).wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_the_rows_speak_the_readers_language(self):
+        execution_id = self.submit_named(self.member)
+        self.go(f"/projects/{self.project}", "Members")
+        page = self.page
+        page.get_by_role("button", name="Account: member").click()
+        page.get_by_role("menuitemradio", name="繁體中文").click()
+        page.get_by_role("heading", name="成員", level=1).wait_for()
+        menu, field = self.menu()
+        field.fill(execution_id)
+        self.answered(menu, f"Model.fit · {execution_id[:12]} alpha · 成功")
+        self.assertEqual(menu.get_by_role("group", name="執行紀錄").count(), 1)
+        page.route(self.ROUTE, self.refused(503, "listing_timeout"))
+        field.fill(secrets.token_hex(16))
+        self.answered(menu, "搜尋逾時。請再試一次。")
+        page.unroute(self.ROUTE)
+        page.keyboard.press("Enter")
+        self.answered(menu, "你所屬的專案中，沒有符合這個 ID 的執行。")
+        self.assertEqual(self.problems, [])
+
+
 class CISubmitterTests(_ServiceBase, _ConsoleExecutionsBase):
     """A run a service principal submitted names its CI access, never the principal (#286)."""
 
