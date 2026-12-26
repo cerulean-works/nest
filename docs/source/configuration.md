@@ -830,7 +830,9 @@ On a `none` Platform:
 Nothing is tunnelled or proxied: Nest does not give the compute nodes a network.
 Users pre-stage what their functions need; see
 [Run where compute nodes have no network](offline-compute). Building environments
-on such a Platform without a pre-filled cache is planned separately.
+on such a Platform without a pre-filled cache is planned separately. Nest can't
+download packages for such a Platform yet. The Controller refuses to start while
+`WHEEL_STORE` is set.
 
 #### Interconnect preflight
 
