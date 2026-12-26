@@ -59,7 +59,16 @@
   address to the Controller, and the gateway did not start. **Operator action before
   the first save of this revision, with `public-grpc`:** set the range that
   `preflight` names (`gateway_reserved` now fails without one). Setting it recreates
-  the `grpc-origin` network, a short outage. Without it, Compose refuses
+  the `grpc-origin` network, the Controller and the gateway, a short outage. A new label
+  with the subnet and range on those two makes Compose recreate them: without it
+  Compose v5.4 and newer reattached them without the gateway's address and the
+  Controller's name, and public gRPC failed while both stayed healthy. **Every
+  deployment's Controller is recreated once by that label, also without
+  `public-grpc`** (an old Compose, measured on v2.26.0 and v2.31.0, also
+  replaces or restarts PostgreSQL's container then; its data stays). On a revision from
+  before this one, and with Compose older than v2.31, do not set or change the range by a plain save alone: the docs have the steps.
+  `gateway-runtime` now checks the gateway's fixed address and the network's range
+  (`origin_address`, `origin_range`). Without the range, Compose refuses
   `compose.dokploy.yaml` before anything stops, also for `ps`, `logs` and `stop`. The
   guard-first command also refuses a wrong range; Dokploy's default command does not.
   **Docker Compose older than v2.26 cannot deploy this revision**, with or without
@@ -70,7 +79,8 @@
   changed, such as `grpc-certificates` after a new DNS token. The docs list which
   service to recreate, and the new `nest-deploy-doctor.py secrets-runtime` says for
   every secret from the environment whether the running container has the configured
-  value, with yes or no only.
+  value: yes, no or not set. Change the database role before `NEST_DATABASE_PASSWORD`:
+  a plain save locks the Controller out.
 - **The doctor accepts the `.env` Dokploy writes (#494).** `env_file_syntax` failed on
   the doubled backslashes of PEM and SSH values. It now accepts exactly the form
   Dokploy writes, and `compose_config` checks that Compose reads the same text. Neither

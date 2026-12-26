@@ -159,6 +159,26 @@ on the application before the first save or deploy with this revision. Before th
 save, also check that `docker compose version` on the host is v2.26 or newer, and,
 with `public-grpc`, that `NEST_GRPC_ORIGIN_IP_RANGE` is in the lines you save.
 
+**From v0.1.0b1 (Release's revision, which builds on the host).** The first save must
+also add the settings that revision did not have. Without the range Compose refuses the
+file, and without the images the guard-first command refuses to deploy; both leave the
+running stack as it is. `preflight` names each of them:
+
+| Add | With | Named by |
+| --- | --- | --- |
+| `NEST_DEPLOY_CHANNEL='release'` | always | `image_revision` |
+| `NEST_CONTROLLER_IMAGE` as a digest, instead of its tag | always | `image_pinning` |
+| `NEST_POSTGRES_TLS_IMAGE` | `local-db` | `image_pinning` |
+| `NEST_GRPC_GATEWAY_IMAGE` | `public-grpc` | `image_pinning` |
+| `NEST_GRPC_CERTIFICATES_IMAGE` | `public-grpc-acme` | `image_pinning` |
+| `NEST_GRPC_ORIGIN_IP_RANGE` | `public-grpc` | `gateway_reserved` |
+
+A `NEST_POSTGRES_IMAGE` or `NEST_TAILSCALE_IMAGE` that is a tag must become a digest or
+go. `NEST_ENVOY_IMAGE` and `NEST_LEGO_IMAGE` are no longer read; remove them. No profile
+is new. The new `postgres-tls` service starts with `local-db`, and PostgreSQL's container
+is replaced while its volume and data stay. `preflight` cannot see Dokploy's deploy
+command, so check that one yourself.
+
 Expected: every preflight line `PASS` (a `SKIP` only with the reason checked by
 hand), then `completed: <appName>-migrate-1` and exit 0. That line counts only a
 migration that finished after the wait started. A timeout while `migrate-status`
@@ -522,7 +542,19 @@ the live deployment; the repository's CI tests use synthetic series only.
 
 ## Roll back
 
-Fastest first. The Tailnet path stays in place throughout.
+To go back to the previous revision, keep `NEST_GRPC_ORIGIN_IP_RANGE` set: older
+files use it too, so the network and the gateway's address stay as they are. This is the
+default way back for the deployment files; `gateway-runtime` of the newer checkout
+confirms the result.
+
+- A revision from before the image guard (v0.1.0b1) has no `image-guard` service, so
+  the guard-first command refuses to deploy it and changes nothing. Clear Dokploy's
+  deploy command for that deploy only, and set it again afterwards.
+- That revision also cannot run on the migrated database: it refuses a schema newer than
+  its own. Restore the backup from before the upgrade first
+  ([Releasing](releasing), [Database](database)).
+
+The other parts, fastest first. The Tailnet path stays in place throughout.
 
 1. **Stop public traffic:** delete the route file of the deployment that serves
    the name, and only that one. Traefik drops the route at once.

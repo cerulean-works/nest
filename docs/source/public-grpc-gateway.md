@@ -282,6 +282,8 @@ check that cannot run fails:
 | --- | --- |
 | `grpc-gateway_container`, `controller_container` | Not exactly one running container of the service (a stale container from an earlier deploy, or a restarting one) |
 | `origin_network` | Either container is not attached to `<appName>_grpc-origin` |
+| `origin_address` | The gateway does not have its fixed address on `grpc-origin`: Compose reattached it to a recreated network. See [Change the address range or subnet](deployment-recovery#change-the-address-range-or-subnet) |
+| `origin_range` | `grpc-origin` has no address range, or another one than the deployment sets, or one that holds the gateway's address; or the Controller's address is outside it |
 | `upstream_setting` | The gateway's `NEST_GRPC_UPSTREAM` is the generic `controller` (an older checkout) or malformed |
 | `upstream_alias` | The upstream name is a DNS name of the Controller on any network other than `grpc-origin` |
 | `upstream_dns` | Inside the gateway the name does not resolve, or resolves to anything but exactly the Controller's grpc-origin address |
@@ -757,4 +759,5 @@ Tailnet `NEST_CONTROLLER_ADDRESS`).
    requires are safe for the Tailnet path), and remove the grpc-origin subnet from
    `NEST_GRPC_ALLOWED_PEERS`. No data changes. Keep `NEST_GRPC_ORIGIN_SUBNET` and
    `NEST_GRPC_GATEWAY_ADDRESS`: the Controller still joins `grpc-origin`, and
-   changing the subnet recreates the network.
+   changing the subnet recreates the network
+   ([steps](deployment-recovery#change-the-address-range-or-subnet)).

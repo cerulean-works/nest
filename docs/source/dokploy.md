@@ -220,41 +220,48 @@ redeploy at all. See
 
 A redeploy does not replace every container that has an old secret. Compose
 recreates a container when its configuration changed, but the value of a mounted
-secret is not part of that. After changing one of these, recreate its service:
+secret is not part of that. Measured with Docker Compose v2.26.0, v2.31.0, v5.4.0 and v5.8.1:
 
-| Changed variable | Recreate |
-| --- | --- |
-| `NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN` | `grpc-certificates` |
-| `NEST_DATABASE_PASSWORD` | `postgres` (the Controller and `migrate` get it as a variable) |
-| `NEST_POSTGRES_TLS_KEY`, `NEST_POSTGRES_TLS_CERT` | `postgres` |
-| `NEST_TAILSCALE_AUTHKEY` | `tailscale` |
+| Changed variable | A plain redeploy | Do this |
+| --- | --- | --- |
+| `NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN` | keeps `grpc-certificates` with the **old** token | deploy, then `dc up -d --no-deps --force-recreate grpc-certificates` |
+| `NEST_TAILSCALE_AUTHKEY` | keeps `tailscale` with the **old** key | deploy, then `dc up -d --no-deps --force-recreate tailscale` (a short outage of the Tailnet path) |
+| `NEST_DATABASE_PASSWORD` | recreates `postgres` and the Controller, but **the role keeps its old password: the Controller is locked out** | change the role first, see below |
+| `NEST_POSTGRES_TLS_KEY`, `NEST_POSTGRES_TLS_CERT` | not measured | deploy, then `dc up -d --no-deps --force-recreate postgres` (a short database outage) |
+| The Controller's other secrets, such as `NEST_SMTP_PASSWORD` | recreates the Controller | deploy |
 
-The Controller's own secrets are environment variables, so a redeploy recreates it.
+`dc` is the helper of the [rollout runbook](hosted-rollout#runbook), on the host.
 
-1. Save the new value and deploy, as for any setting.
-2. On the host, recreate the services from the table (`dc` as in the
-   [rollout runbook](hosted-rollout#runbook)). Recreating `postgres` or `tailscale`
-   is a short outage of the database or the Tailnet path:
+**The database password, in this order.** PostgreSQL reads
+`NEST_DATABASE_PASSWORD` only when it initializes an empty volume:
 
-   ```bash
-   dc up -d --no-deps --force-recreate grpc-certificates
-   ```
-
-3. Check that every running container has the configured value, before revoking the
-   old one:
+1. Prepare the save: the new password in the Environment panel, not saved yet.
+2. Change the role in the running database: open `psql` and type `\password nest`. It
+   asks for the new password, so the password is in no command line:
 
    ```bash
-   python3 scripts/nest-deploy-doctor.py secrets-runtime --project "$APP" --env-file "$CODE/.env"
+   dc exec postgres psql -U nest -d nest
    ```
 
-   It prints only `yes` or `no` for each secret, never a value or a hash. A
-   container that is not running, or a value it cannot read, is `not checked` and
-   fails.
+3. Save and deploy at once. Until the deploy, the Controller keeps its open
+   connections, but a new one is refused.
 
-`yes` means that the container has the configured value, not that the other side
-accepts it. PostgreSQL in particular keeps the password its volume was created
-with: change it there first ([Persistent storage](#persistent-storage)). For the
-DNS token, also check the next renewal in the `grpc-certificates` log.
+If you saved first and the Controller is locked out, do step 2 now with the password
+that is in the panel; the Controller connects at its next start.
+
+**Check** that every running container has the configured value, before revoking the
+old one:
+
+```bash
+python3 scripts/nest-deploy-doctor.py secrets-runtime --project "$APP" --env-file "$CODE/.env"
+```
+
+It answers each secret with `yes`, `no` or `not set` (empty in both places), never a
+value or a hash. A container that is not running, or a value it cannot read, is `not
+checked` and fails, as `no` does. `yes` means that the container has the configured
+value, not that the other side accepts it: for the database password, also check that
+the Controller is healthy, and for the DNS token the next renewal in the
+`grpc-certificates` log.
 
 ## How each credential is delivered
 
@@ -344,8 +351,8 @@ database and the node identity.
 > still count as using their volumes.
 
 PostgreSQL reads `NEST_DATABASE_PASSWORD` only when it first initializes an empty
-`postgres-data` volume. To change the password later, run `ALTER ROLE nest PASSWORD
-'...'` in the `postgres` terminal, then update the variable and redeploy.
+`postgres-data` volume. To change the password later, change the role first
+([Change a secret](#change-a-secret)).
 
 ## Verify
 

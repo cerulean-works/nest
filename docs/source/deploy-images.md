@@ -388,9 +388,10 @@ from the checkout; they are not deploy files for a shared production host.
   container with the guard-first command, while a plain `up` runs nothing
   unpinned.
 - `tests/smoke_deploy_hardening.sh` (the same workflow, with Compose v2.26.0 and
-  v5.8.1): a missing or wrong range touches nothing in a running stack, the range the
-  doctor names works, a deployment without `public-grpc` is unchanged, and
-  `secrets-runtime` tells a rotated secret from a stale one.
+  v5.8.1): over a running stack of `main` before #494 and of v0.1.0b1, with stand-in
+  containers and a TCP relay for the gateway, a missing or wrong range touches nothing,
+  a range or subnet change and a rollback keep the gateway's address, the traffic and
+  PostgreSQL's data, and `secrets-runtime` tells a rotated secret from a stale one.
 
 Not checked here: a live deploy on Dokploy. Before switching an existing
 deployment, confirm on its host that the deploy log shows pulls and no build, that

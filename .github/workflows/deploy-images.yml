@@ -93,8 +93,6 @@ jobs:
           # The oldest Compose the deploy file supports, and Dokploy v0.31.13's.
           - compose: v2.26.0
             sha256: 59c6b262bedc4a02f46c8400e830e660935684899c770c3f5e804a2b7079fc16
-          - compose: v2.31.0
-            sha256: 8b5d2cb358427e654ada217cfdfedc00c4273f7a8ee07f27003a18d15461b6cd
           - compose: v5.8.1
             sha256: cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
     steps:

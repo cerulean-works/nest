@@ -51,7 +51,7 @@ is refused rather than guessed. Run it from a clean shell: Dokploy deploys from
 | `origin_gateway_free` | With `public-grpc` only. Another running container holds the gateway's address on `grpc-origin`, and the deploy would keep that network ([Keep the gateway's address free](#keep-the-gateways-address-free)) |
 | `gateway_reserved` | With `public-grpc` (or `*`) only. Docker can give the gateway's address to the Controller: `NEST_GRPC_ORIGIN_IP_RANGE` is unset, not a network, or includes it. It names a range that works for the configured subnet and gateway address ([Keep the gateway's address free](#keep-the-gateways-address-free)) |
 | `compose_version` | Docker Compose on this host is older than v2.26, which `compose.dokploy.yaml` needs, or its version cannot be read |
-| `origin_subnet_free` | Another Docker network overlaps the subnet; it is named with its subnet. This project's own `grpc-origin` with the same subnet is fine. If its subnet or allocation range differs, you get a warning: Compose will recreate the network and restart the Controller. |
+| `origin_subnet_free` | Another Docker network overlaps the subnet; it is named with its subnet. This project's own `grpc-origin` with the same subnet is fine. If its subnet or allocation range differs, you get a warning: see [Change the address range or subnet](#change-the-address-range-or-subnet). |
 | `origin_routes` | A host route overlaps the subnet (from `ip -json -4 route show table all`), for example a VPN or cloud route. Reported as SKIP, never PASS, when `ip` is missing. |
 | `public_pilot`, `trusted_proxies`, `allowed_peers`, `edge_proxy`, `traefik_version` | With `public-grpc` in `COMPOSE_PROFILES` only. `NEST_PUBLIC_PILOT` is off. `NEST_GRPC_TRUSTED_PROXIES` is not exactly the gateway's /32. `NEST_GRPC_ALLOWED_PEERS` misses the gateway or the actual `<appName>_tailnet` bridge subnet (Tailnet users would be refused), or is wider than the origin subnet. `NEST_GRPC_EDGE_PROXY` is set but is not the running Traefik's /32 on the edge network; or it is unset (the gateway then [follows the edge proxy by name](public-grpc-gateway#follow-the-edge-proxy)) and `NEST_GRPC_EDGE_PROXY_NAME` (default `dokploy-traefik`) does not name the `--traefik-container`, or also names another container there. The last check names the [Traefik route file](public-grpc-gateway#deploy-to-staging) that matches the installed Traefik version. |
 | `project_identity` | Containers of this Compose project come from more than one checkout: two deployments share one project name, and with it every network, volume and database. A WARN for the default project `nest`. |
@@ -153,14 +153,11 @@ A range that is set but wrong is refused by `preflight` and by the
 anything stops. With a plain `up` it can stop the running services first.
 
 - **New deployment**: set it before the first deploy.
-- **Existing deployment**: setting, changing or removing it makes Compose recreate
-  `grpc-origin`, which restarts the Controller and the gateway. Plan it as a short
-  outage, run `preflight` (it warns `origin_network`), deploy, then run
-  `gateway-runtime`. Check that both containers were recreated. If Compose refuses
-  because the network is in use or needs to be recreated, stop and remove only
-  this project's `controller` and `grpc-gateway` containers and redeploy. Never
-  use `down -v`.
-- **Rollback** to a revision from before the requirement: the range may stay set.
+- **Existing deployment**: adding or changing it recreates `grpc-origin`, the
+  Controller and the gateway, a short outage. PostgreSQL and every volume stay. Follow
+  [the next section](#change-the-address-range-or-subnet).
+- **Rollback** to a revision from before the requirement: leave the range set. The
+  older file uses it too, and nothing has to be recreated for it.
 
 **Recover** a gateway that stays in `created` with `Address already in use`: stop
 the Controller, start the gateway, then start the Controller, which takes another
@@ -172,6 +169,48 @@ docker stop <appName>-controller-1
 docker start <appName>-grpc-gateway-1
 docker start <appName>-controller-1
 ```
+
+### Change the address range or subnet
+
+This applies to adding or changing `NEST_GRPC_ORIGIN_IP_RANGE` or
+`NEST_GRPC_ORIGIN_SUBNET` on a running deployment. `preflight` warns
+`origin_network` when a deploy will do it.
+
+What a deploy does to the old network depends on Docker Compose:
+
+| Compose | A plain save and deploy |
+| --- | --- |
+| v2.31 and newer (measured: v2.31.0, v5.4.0, v5.8.1) | recreates the network, the Controller and the gateway. Enough by itself with this revision's `compose.dokploy.yaml` |
+| v2.26 to v2.30 (measured: v2.26.0) | keeps the old network, so the new range has no effect: use the steps below |
+
+With a `compose.dokploy.yaml` from before #494, Compose v5.4 and newer recreates the
+network but only reattaches the two containers. The gateway then has another address
+and the Controller has lost its name on the network: every public call fails while both
+containers stay healthy. Use the steps below there too, or roll out this revision and
+the range in one save.
+
+The steps work with every supported Compose:
+
+1. Run `preflight` on the new values, and check that the images are on the host.
+2. Save the new values without deploying. If a save starts a deploy in your Dokploy
+   version, turn that off first.
+3. On the host, remove the two containers and the network. Public gRPC and the
+   Controller are down from here; running executions continue on the cluster.
+
+   ```bash
+   docker stop <appName>-grpc-gateway-1 <appName>-controller-1
+   docker rm <appName>-grpc-gateway-1 <appName>-controller-1
+   docker network rm <appName>_grpc-origin
+   ```
+
+4. Deploy. An old Docker Compose also replaces (measured on v2.26.0) or restarts
+   (v2.31.0) PostgreSQL's container and the others that wait for the changed guard. The
+   volumes and the data stay.
+5. Run `gateway-runtime`. `origin_address`, `origin_range`, `upstream_alias` and
+   `upstream_dns` must pass: they read what Docker really gave the network and the two
+   containers, which their health checks do not show.
+
+Never use `down -v`, and never remove another container or network for this.
 
 ### Every public RPC fails after Dokploy recreated Traefik
 
