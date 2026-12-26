@@ -102,7 +102,8 @@ jobs:
           BASE: ${{ matrix.base }}
         run: |
           # Every external image the build names is resolved once and passed by
-          # digest, so the provenance records exactly what was built on.
+          # digest, so the provenance records exactly what was built on. A Dockerfile
+          # reference that already has a digest is used as it is.
           out="$RUNNER_TEMP/image"
           mkdir -p "$out"
           : > "$out/args"
@@ -112,7 +113,7 @@ jobs:
             echo "--build-arg=BASE_IMAGE=$BASE@$digest" >> "$out/args"
           else
             grep -oE '^FROM [^ ]+|--from=[^ ]+' "$CONTEXT/Dockerfile" |
-              sed -E 's/^FROM //; s/^--from=//' | grep -E '[:/]' | sort -u |
+              sed -E 's/^FROM //; s/^--from=//' | grep -E '[:/]' | grep -v '@sha256:' | sort -u |
               while read -r ref; do
                 digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')
                 echo "$ref -> $digest"
@@ -142,6 +143,36 @@ jobs:
             --metadata-file "$out/build-metadata.json" \
             --output "type=oci,dest=$out/image.oci.tar" \
             "$CONTEXT"
+
+      - name: Require the provenance to name every digest the Dockerfile pins
+        env:
+          CONTEXT: ${{ matrix.context }}
+        run: |
+          python3 - "$RUNNER_TEMP/image/image.oci.tar" "$CONTEXT/Dockerfile" <<'EOF'
+          import json, re, sys
+          sys.path.insert(0, "scripts")
+          from pathlib import Path
+          from runtime_image_manifest import OciArchive
+
+          archive = OciArchive(Path(sys.argv[1]))
+          pinned = set(re.findall(r"^COPY --from=\S+@sha256:([0-9a-f]{64})", Path(sys.argv[2]).read_text(), re.M))
+          root = archive.blob(json.loads(archive.read("index.json"))["manifests"][0]["digest"])
+          named = set()
+          for entry in root["manifests"]:
+              for layer in archive.blob(entry["digest"])["layers"]:
+                  kind = (layer.get("annotations") or {}).get("in-toto.io/predicate-type", "")
+                  if "slsa.dev/provenance" not in kind:
+                      continue
+                  predicate = archive.blob(layer["digest"])["predicate"]
+                  definition = predicate.get("buildDefinition", {})
+                  used = predicate.get("materials") or definition.get("resolvedDependencies") or []
+                  for material in used:
+                      print("provenance:", material["uri"], material["digest"])
+                      named.add(material["digest"].get("sha256"))
+          if missing := pinned - named:
+              sys.exit(f"::error::The provenance does not name {sorted(missing)}")
+          print(f"{len(pinned)} pinned digests are in the provenance")
+          EOF
 
       - name: Smoke-test the exact archive
         env:

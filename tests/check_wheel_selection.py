@@ -61,12 +61,20 @@ def check_target(child: ModuleType) -> None:
     assert sys.version_info[:2] == child.TARGET_PYTHON, sys.version
     glibc = ".".join(map(str, child.TARGET_GLIBC))
     assert os.confstr("CS_GNU_LIBC_VERSION") == f"glibc {glibc}"
-    assert child.target_tags(machine) == list(sys_tags()), "the wheel tags or their order differ"
+    expected_tags, actual_tags = child.target_tags(machine), list(sys_tags())
+    assert set(expected_tags) == set(actual_tags), set(expected_tags) ^ set(actual_tags)
+    # uv prefers any manylinux tag to a plain `linux_*` one. `packaging` 26.3 does the
+    # opposite, so only the other tags' order can be compared with it.
+    assert _without_plain_linux(expected_tags) == _without_plain_linux(actual_tags)
     # Kernel details, which selection refuses to guess.
     unknown = {"platform_release", "platform_version"}
     actual = {k: v for k, v in default_environment().items() if k not in unknown}
     expected = {k: v for k, v in child.target_environment(machine).items() if k not in unknown}
     assert expected == actual, (expected, actual)
+
+
+def _without_plain_linux(tags: list[Tag]) -> list[Tag]:
+    return [tag for tag in tags if not tag.platform.startswith("linux_")]
 
 
 def installed(project: Path) -> Installed:

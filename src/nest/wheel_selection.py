@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+import packaging
 from packaging.utils import (
     InvalidWheelFilename,
     canonicalize_name,
@@ -77,6 +78,11 @@ logger = get_logger(__name__)
 
 DEFAULT_ALLOWED_HOSTS = frozenset({"files.pythonhosted.org"})
 """Hosts wheels may come from when the operator lists none."""
+
+MIN_PACKAGING = "26.3"
+"""The oldest `packaging` the child works with: 26.0 lacks functions it needs, and 26.1 and
+26.2 refuse a wheel whose URL encodes a `+`, as PyTorch's do. The package itself allows
+older ones, since the bound would apply to every project that uses the SDK."""
 
 _CHILD = Path(__file__).with_name("selection_child.py")
 
@@ -301,7 +307,8 @@ class WheelSelector:
         The wheels of the project's locked dependencies, without the development group
         and `nest` itself, which the worker supplies.
 
-        Blocks its own thread only, for `wait_seconds` plus `seconds` at most.
+        Blocks its own thread only, for `wait_seconds` plus `seconds` and two more
+        seconds at most.
 
         Args:
             pyproject_toml, uv_lock (`bytes`): The submitted files.
@@ -321,6 +328,13 @@ class WheelSelector:
             raise SelectionError("pyproject_too_large")
         if self._uv is None:
             logger.error("Wheel selection needs uv, which is not on the Controller's PATH")
+            raise SelectionError("unavailable")
+        if Version(packaging.__version__) < Version(MIN_PACKAGING):
+            logger.error(
+                "Wheel selection needs packaging>=%s, and this Controller has %s",
+                MIN_PACKAGING,
+                packaging.__version__,
+            )
             raise SelectionError("unavailable")
         with self._slots.take(user, self.limits.wait_seconds, wanted):
             answer = self._run(pyproject_toml, uv_lock, machine, wanted)
@@ -498,6 +512,8 @@ def _read_output(
             if len(output) > limits.output_bytes:
                 raise SelectionError("output_limit")
     while not _has_exited(process):
+        if not wanted():
+            raise SelectionError("cancelled")
         if time.monotonic() >= deadline:
             raise SelectionError("time_limit")
         time.sleep(0.005)

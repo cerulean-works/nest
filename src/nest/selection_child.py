@@ -78,6 +78,7 @@ def _manylinux_platforms(machine: str) -> list[str]:
         alias = legacy.get(minor)
         if alias is not None:
             platforms.append(alias)
+    # Last, as in uv. `packaging` 26.3 puts it first.
     platforms.append(f"linux_{machine}")
     return platforms
 
@@ -326,7 +327,7 @@ def limit_processes(extra: int) -> None:
     `RLIMIT_NPROC` is compared with every process and thread of the user ID on the
     host. /proc doesn't show those of other containers, so the count is found by trying
     limits: a fork succeeds only when the count is below the limit. It is a snapshot,
-    not a quota: other processes can use up `extra` before uv starts its threads.
+    not a quota: other processes that start use up `extra`, and those that end add to it.
 
     Linux doesn't apply the limit to root (or CAP_SYS_RESOURCE): every fork succeeds,
     and then nothing here limits processes.
