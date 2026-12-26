@@ -72,7 +72,7 @@ jobs:
           docker build --quiet --build-arg RUNNER_VERSION=2.339.1 \
             --build-arg RUNNER_SHA256=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f \
             --build-arg "PLAYWRIGHT_VERSION=$playwright" --tag nest-ci-runner:check scripts/ci-runner/image
-          check='setpriv --reuid=runner --regid=runner --init-groups /usr/local/lib/nest-ci/check-tools.sh'
+          check='setpriv --reuid=runner --regid=runner --init-groups env HOME=/home/runner /usr/local/lib/nest-ci/check-tools.sh'
           for removal in 'apt-get remove -y openssh-client' 'apt-get remove -y python-is-python3' \
               'localedef --delete-from-archive en_US.utf8'; do
             echo "== after: $removal"
