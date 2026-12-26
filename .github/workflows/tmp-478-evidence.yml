@@ -1,0 +1,85 @@
+name: TEMPORARY 478 evidence
+
+# TEMPORARY, removed before review: the failed pool jobs' own steps, run inside the
+# runner image as its job user, on GitHub-hosted runners.
+on:
+  pull_request:
+    branches: [dev]
+
+permissions: {}
+
+jobs:
+  job:
+    name: in image (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: smoke controller, workflow: controller-image.yml, job: smoke, matrix: '{"group":"controller"}'}
+          - {name: smoke env-only, workflow: controller-image.yml, job: smoke, matrix: '{"group":"env-only"}'}
+          - {name: smoke tailnet-ssh, workflow: controller-image.yml, job: smoke, matrix: '{"group":"tailnet-ssh"}'}
+          - {name: smoke public-grpc-networks, workflow: controller-image.yml, job: smoke, matrix: '{"group":"public-grpc-networks"}'}
+          - {name: smoke two-environments, workflow: controller-image.yml, job: smoke, matrix: '{"group":"two-environments"}'}
+          - {name: test shard 1, workflow: tests.yml, job: test, matrix: '{"shard":1}'}
+          - {name: test shard 2, workflow: tests.yml, job: test, matrix: '{"shard":2}'}
+          - {name: test shard 3, workflow: tests.yml, job: test, matrix: '{"shard":3}'}
+          - {name: test shard 4, workflow: tests.yml, job: test, matrix: '{"shard":4}'}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Build the runner image
+        run: |
+          playwright=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("uv.lock", "rb"))["package"] if p["name"] == "playwright"))')
+          docker build --quiet --build-arg RUNNER_VERSION=2.339.1 \
+            --build-arg RUNNER_SHA256=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f \
+            --build-arg "PLAYWRIGHT_VERSION=$playwright" --tag nest-ci-runner:check scripts/ci-runner/image
+      - name: Run the job's steps in the image
+        env:
+          JOB_WORKFLOW: ${{ matrix.workflow }}
+          JOB_NAME: ${{ matrix.job }}
+          JOB_MATRIX: ${{ matrix.matrix }}
+        run: |
+          uv run --no-project --with pyyaml python .github/tmp-478/gen.py \
+            ".github/workflows/$JOB_WORKFLOW" "$JOB_NAME" "$JOB_MATRIX" "$RUNNER_TEMP/job"
+          mkdir "$RUNNER_TEMP/tools"
+          cp "$(command -v uv)" "$RUNNER_TEMP/tools/uv"
+          postgres=
+          if [ "$JOB_NAME" = test ]; then
+            postgres=$(sed -n 's/^ *image: \(postgres:17@sha256:[0-9a-f]*\)$/\1/p' .github/workflows/tests.yml)
+          fi
+          sudo chown -R 1001:1001 "$GITHUB_WORKSPACE"
+          docker run --rm --privileged --volume /var/lib/docker \
+            --volume "$GITHUB_WORKSPACE:/home/runner/work/nest" \
+            --volume "$RUNNER_TEMP/job:/tmp/job:ro" --volume "$RUNNER_TEMP/tools:/tools:ro" \
+            --env "POSTGRES_IMAGE=$postgres" --env "GITHUB_RUN_ID=$GITHUB_RUN_ID" \
+            --entrypoint bash nest-ci-runner:check /home/runner/work/nest/.github/tmp-478/in-container.sh
+
+  missing:
+    name: the check fails when something is missing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the runner image, then images that each lack something
+        run: |
+          playwright=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("uv.lock", "rb"))["package"] if p["name"] == "playwright"))')
+          docker build --quiet --build-arg RUNNER_VERSION=2.339.1 \
+            --build-arg RUNNER_SHA256=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f \
+            --build-arg "PLAYWRIGHT_VERSION=$playwright" --tag nest-ci-runner:check scripts/ci-runner/image
+          check='setpriv --reuid=runner --regid=runner --init-groups /usr/local/lib/nest-ci/check-tools.sh'
+          for removal in 'apt-get remove -y openssh-client' 'apt-get remove -y python-is-python3' \
+              'localedef --delete-from-archive en_US.utf8'; do
+            echo "== after: $removal"
+            if printf 'FROM nest-ci-runner:check\nRUN %s\nRUN %s\n' "$removal" "$check" \
+              | docker build --progress plain --tag nest-ci-runner:missing - > build.log 2>&1; then
+              echo "the check passed although it should fail"
+              exit 1
+            fi
+            grep 'nest-ci image: missing' build.log
+          done
