@@ -134,6 +134,14 @@ deployed, for example before you pin a new SDK commit. The rollback point is the
 previous Dokploy deployment of the same application. Its volumes (`postgres-data`,
 `tailscale-state`) are kept by every step on this page.
 
+> [!WARNING]
+> Dokploy's
+> [scheduled cleanup on the host](deploy-images#scheduled-cleanup-on-the-host)
+> can delete images pulled ahead of a rollout, the previous images a rollback
+> needs, and the data volumes of a stack whose containers were removed. Check
+> that the rollout and rollback images are present on the host before stopping
+> anything.
+
 ### R1. Deployment preflight and migration
 
 ```bash
@@ -144,6 +152,10 @@ python3 scripts/nest-deploy-doctor.py migrate-status --project "$APP"
 # With public-grpc, once the deploy is up (and after every redeploy or restart):
 python3 scripts/nest-deploy-doctor.py gateway-runtime --project "$APP"
 ```
+
+Set the
+[required Dokploy deploy command](deploy-images#required-dokploy-deploy-command)
+on the application before the first save or deploy with this revision.
 
 Expected: every preflight line `PASS` (a `SKIP` only with the reason checked by
 hand), then `completed: <appName>-migrate-1` and exit 0. That line counts only a

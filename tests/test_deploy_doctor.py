@@ -8,6 +8,7 @@ daemon is available, against a real never-started container of a throwaway proje
 import contextlib
 import importlib.util
 import io
+import ipaddress
 import json
 import re
 import shutil
@@ -904,6 +905,7 @@ class PreflightTests(unittest.TestCase):
             "COMPOSE_PROFILES": "local-db,migrate,public-grpc",
             "NEST_PUBLIC_PILOT": "true",
             "NEST_GRPC_ORIGIN_SUBNET": "10.253.250.0/28",
+            "NEST_GRPC_ORIGIN_IP_RANGE": "10.253.250.8/29",
             "NEST_GRPC_GATEWAY_ADDRESS": "10.253.250.2",
             "NEST_GRPC_TRUSTED_PROXIES": "10.253.250.2/32",
             "NEST_GRPC_ALLOWED_PEERS": "10.253.250.0/28,172.18.0.0/16",
@@ -1020,6 +1022,7 @@ class PreflightTests(unittest.TestCase):
             "NEST_POSTGRES_IMAGE": "",
             "NEST_TAILSCALE_IMAGE": "",
             "NEST_DEPLOY_CHANNEL": "main",
+            "NEST_GRPC_ORIGIN_IP_RANGE": "10.253.250.8/29",
         }
 
         def preflight(
@@ -1171,6 +1174,8 @@ class PreflightTests(unittest.TestCase):
                 "NEST_CONTROLLER_IMAGE": stale,
             },
             "Compose renders another channel": {**rendered, "NEST_DEPLOY_CHANNEL": "release"},
+            # #494: only the shell sets the range, so the deployed file lacks it.
+            "Compose renders no range": {**rendered, "NEST_GRPC_ORIGIN_IP_RANGE": ""},
             "no Compose": None,
         }.items():
             with self.subTest(name):
@@ -1254,16 +1259,96 @@ class PreflightTests(unittest.TestCase):
             traefik=self.traefik(),
         )
 
-    def test_gateway_address_docker_can_hand_out_is_a_warning(self):
-        # #111: no range, or a range that includes the gateway, reserves nothing.
-        for ip_range in ("", "10.253.250.0/28"):
+    def test_gateway_address_docker_can_hand_out_fails_and_names_a_range(self):
+        # #111, #494: no range, or a range that includes the gateway, reserves nothing.
+        for ip_range in ("", "10.253.250.0/28", "10.253.250.0/29"):
             with self.subTest(ip_range):
                 code, checks = self.check_with_origin(
                     self.origin(ip_range=ip_range), NEST_GRPC_ORIGIN_IP_RANGE=ip_range
                 )
-                self.assertEqual(code, 0, checks)
-                self.assertTrue(checks["gateway_reserved"].startswith("WARN"), checks)
+                self.assertEqual(code, 1, checks)
+                self.assertTrue(checks["gateway_reserved"].startswith("FAIL"), checks)
+                self.assertIn(
+                    "NEST_GRPC_ORIGIN_IP_RANGE=10.253.250.8/29 works", checks["gateway_reserved"]
+                )
                 self.assertTrue(checks["origin_network"].startswith("PASS"), checks)
+
+    def test_the_range_is_required_only_with_the_public_grpc_profile(self):
+        for profiles, status in {
+            "public-grpc": "FAIL",
+            "local-db, public-grpc": "FAIL",
+            "*": "FAIL",
+            "local-db,migrate": None,
+            "public-grpc-acme": None,
+            "": None,
+        }.items():
+            with self.subTest(profiles):
+                _, checks = self.check_with_origin(
+                    self.origin(), COMPOSE_PROFILES=profiles, NEST_GRPC_ORIGIN_IP_RANGE=""
+                )
+                if status is None:
+                    self.assertNotIn("gateway_reserved", checks)
+                    self.assertTrue(checks["public_grpc"].startswith("SKIP"), checks)
+                else:
+                    self.assertTrue(checks["gateway_reserved"].startswith(status), checks)
+
+    def test_suggested_range_always_reserves_the_gateway_and_fits_two_containers(self):
+        net, address = ipaddress.IPv4Network, ipaddress.IPv4Address
+        for subnet, gateway, expected in (
+            ("10.253.250.0/28", "10.253.250.2", "10.253.250.8/29"),
+            ("10.253.250.0/28", "10.253.250.14", "10.253.250.0/29"),
+            ("10.253.250.0/28", "10.253.250.7", "10.253.250.8/29"),
+            ("10.253.250.0/28", "10.253.250.8", "10.253.250.0/29"),
+            ("10.253.250.16/29", "10.253.250.18", "10.253.250.20/30"),
+            ("10.253.250.16/29", "10.253.250.22", "10.253.250.16/30"),
+            ("10.20.0.0/16", "10.20.0.2", "10.20.128.0/17"),
+            # Nothing to suggest until the subnet or the gateway's address is fixed.
+            ("10.253.250.0/30", "10.253.250.2", None),
+            ("10.0.0.0/8", "10.0.0.2", None),
+            ("10.253.250.0/28", "10.253.251.2", None),
+            ("10.253.250.0/28", "10.253.250.0", None),
+            ("10.253.250.0/28", "10.253.250.15", None),
+        ):
+            with self.subTest(subnet=subnet, gateway=gateway):
+                found = doctor.suggested_ip_range(net(subnet), address(gateway))
+                self.assertEqual(found, expected and net(expected))
+        for prefix in (24, 28, 29):
+            subnet = net(f"10.253.250.0/{prefix}")
+            for gateway in subnet.hosts():
+                found = doctor.suggested_ip_range(subnet, gateway)
+                usable = set(found) - {subnet.network_address, subnet.broadcast_address}
+                self.assertNotIn(gateway, found)
+                self.assertTrue(found.subnet_of(subnet))
+                self.assertGreaterEqual(len(usable), 3)  # bridge, Controller, one spare
+
+    def test_broken_origin_settings_ask_to_fix_them_first(self):
+        for changes in (
+            {"NEST_GRPC_ORIGIN_SUBNET": "10.253.250.0/30"},
+            {"NEST_GRPC_GATEWAY_ADDRESS": "10.253.251.2"},
+        ):
+            with self.subTest(changes):
+                code, checks = self.preflight(
+                    self.gateway_env(NEST_GRPC_ORIGIN_IP_RANGE="", **changes),
+                    networks=self.gateway_networks(),
+                    traefik=self.traefik(),
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(
+                    "fix NEST_GRPC_ORIGIN_SUBNET and NEST_GRPC_GATEWAY_ADDRESS first",
+                    checks["gateway_reserved"],
+                )
+        for changes in (
+            {"NEST_GRPC_ORIGIN_SUBNET": "fd00::/64"},
+            {"NEST_GRPC_GATEWAY_ADDRESS": "fd00::2"},
+        ):
+            with self.subTest(changes):
+                code, checks = self.preflight(
+                    self.gateway_env(NEST_GRPC_ORIGIN_IP_RANGE="", **changes),
+                    networks=self.gateway_networks(),
+                    traefik=self.traefik(),
+                )
+                self.assertEqual(code, 1)
+                self.assertTrue(checks["gateway_settings"].startswith("FAIL"), checks)
 
     def test_range_without_the_gateway_reserves_its_address(self):
         code, checks = self.check_with_origin(
@@ -1275,7 +1360,15 @@ class PreflightTests(unittest.TestCase):
             self.assertTrue(checks[name].startswith("PASS"), checks[name])
 
     def test_invalid_allocation_range_fails(self):
-        for ip_range in ("10.253.251.0/29", "10.253.250.9/29", "10.253.250.8/31", "nonsense"):
+        for ip_range in (
+            "10.253.251.0/29",
+            "10.253.250.9/29",
+            "10.253.250.8/31",
+            "10.253.250.9/32",
+            "10.253.0.0/16",
+            "fd00::/64",
+            "nonsense",
+        ):
             with self.subTest(ip_range):
                 code, checks = self.check_with_origin(
                     self.origin(), NEST_GRPC_ORIGIN_IP_RANGE=ip_range
@@ -1296,7 +1389,8 @@ class PreflightTests(unittest.TestCase):
 
     def test_gateway_address_held_by_another_container_fails(self):
         controller = ("c" * 64, "nest-controller-1", "10.253.250.2")
-        code, checks = self.check_with_origin(self.origin(containers=[controller]))
+        origin = self.origin(ip_range="10.253.250.8/29", containers=[controller])
+        code, checks = self.check_with_origin(origin)
         self.assertEqual(code, 1)
         self.assertIn("held by nest-controller-1", checks["origin_gateway_free"])
 

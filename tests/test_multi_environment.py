@@ -269,7 +269,7 @@ class ComposeAliasTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 return json.loads(result.stdout)
 
-        default = config({})
+        default = config({"NEST_GRPC_ORIGIN_IP_RANGE": "172.31.250.8/29"})
         gateway = default["services"]["grpc-gateway"]
         self.assertEqual(gateway["networks"]["edge"]["aliases"], ["nest-grpc-gateway"])
         self.assertEqual(gateway["environment"]["NEST_GRPC_EDGE_ALIAS"], "nest-grpc-gateway")

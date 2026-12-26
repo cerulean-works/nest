@@ -51,6 +51,7 @@ jobs:
         run: |
           # As a deployment renders it: every NEST_*_IMAGE set to a digest reference.
           digest="@sha256:$(printf '%064d' 0 | tr 0 a)"
+          export NEST_GRPC_ORIGIN_IP_RANGE=172.31.250.8/29 # required with public-grpc (#494)
           NEST_TAILSCALE_AUTHKEY= \
             NEST_CONTROLLER_IMAGE="$REGISTRY/nest-controller$digest" \
             NEST_POSTGRES_TLS_IMAGE="$REGISTRY/nest-postgres-tls$digest" \

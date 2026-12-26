@@ -55,7 +55,7 @@ a refused value that pulls (a tag, for example) leaves the replaced services
 stopped until a corrected deploy: it fails closed, with an outage. An unset
 image fails at its pull, before any container is touched. What keeps the running
 revision up is the [mandatory dry run](#preflight-before-every-save) before every
-save, and the [guard-first deploy command](#recommended-dokploy-deploy-command).
+save, and the [guard-first deploy command](#required-dokploy-deploy-command).
 
 ## How CI publishes them
 
@@ -89,6 +89,11 @@ existing tag to another digest. The deployment does not rely on that, though; it
 pins the digest itself.
 
 ## Pin a deployment
+
+**Set the required deploy command first.** The
+[required Dokploy deploy command](#required-dokploy-deploy-command) is required
+for Main and Release and must be set on the application before the first save
+or deploy with this revision.
 
 **Main** deploys the images of the merged `main` commit it runs: the `main` lines
 of that commit's `Deploy images` run. Compose cannot see which checkout Dokploy
@@ -218,11 +223,14 @@ the reviewed image.
 only; never use it for Main or Release. Preflight cannot see a save Dokploy has
 not made yet, so run it on exactly the lines you are about to save.
 
-### Recommended Dokploy deploy command
+### Required Dokploy deploy command
 
-Dokploy's default compose command is a single `up`. Set the application's custom
-compose command (Advanced, **Command**) so that the guard runs alone first and a
-refusal stops nothing:
+Dokploy's default compose command is a single `up`. The guard-first command is
+required for Main and Release. In a test with three images pinned and the
+Controller left on an old local tag, the default command replaced and stopped
+all seven services, PostgreSQL included. With the guard-first command nothing
+was touched. Set the application's custom compose command (Advanced, **Command**)
+so that the guard runs alone first and a refusal stops nothing:
 
 ```text
 compose -p <appName> -f compose.dokploy.yaml --env-file .env run --rm --no-deps image-guard && docker compose -p <appName> -f compose.dokploy.yaml --env-file .env up -d --remove-orphans
@@ -255,6 +263,55 @@ admits is Traefik's current address; see
 [Follow the edge proxy](public-grpc-gateway#follow-the-edge-proxy)). Main and
 Release follow the edge proxy by name by default; a pinned
 `NEST_GRPC_EDGE_PROXY` is the rollback.
+
+### Scheduled cleanup on the host
+
+> [!WARNING]
+> Dokploy has a daily cleanup. When it is enabled, it deletes every image and
+> every volume that no container uses. It can remove images pulled ahead of a
+> rollout, the previous images needed for a rollback, and the data volumes of a
+> stack whose containers were removed.
+
+- **Check every image before stopping anything.** Right before stopping
+  anything, check that every image of the rollout and of the rollback is present
+  on the host. This read-only loop prints `present` or `MISSING` for every image
+  the deploy file runs, PostgreSQL, Tailscale and the guard included. Run it with
+  the rollout's `.env`, and in the previous checkout with the previous one:
+
+  ```bash
+  for ref in $(docker compose -f compose.dokploy.yaml --env-file .env config --images | sort -u); do
+    if docker image inspect "$ref" >/dev/null 2>&1; then
+      echo "present $ref"
+    else
+      echo "MISSING $ref"
+    fi
+  done
+  ```
+
+- **Keep the previous images in an archive outside Docker, with a checksum.**
+  `docker save` them to a file, record the checksum with `sha256sum`, and check
+  it with `sha256sum --check` before `docker load`:
+
+  ```bash
+  # Before the rollout: archive the previous images and record the checksum.
+  docker save -o nest-previous-images.tar <image@sha256 reference> ...
+  sha256sum nest-previous-images.tar > nest-previous-images.tar.sha256
+  # Before a rollback: check the archive, then load it.
+  sha256sum --check nest-previous-images.tar.sha256
+  docker load -i nest-previous-images.tar
+  ```
+
+  An image loaded from an archive may not carry its registry digest reference,
+  so after loading, check that `docker image inspect <image@sha256 reference>`
+  finds it. If it does not, pull the image from the registry again.
+
+- **Stay away from the cleanup time.** Do not roll out close to the scheduled
+  cleanup time.
+
+- **Keep the stack's containers while its volumes are still needed.** Never
+  remove them (`docker compose down`, or deleting them) while its volumes are
+  still needed: with no container left, the next cleanup can delete the database
+  volume. Stopped containers still count as using their volumes.
 
 ## Registry access
 

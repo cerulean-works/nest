@@ -42,8 +42,9 @@
   Compose is unavailable); `--allow-unpinned-images` is the explicit development escape.
   Preflight is the mandatory dry run before every save: the guard, which runs on
   its own literal digest, keeps unreviewed images from running, but a refused
-  value can stop replaced services, so the docs recommend a guard-first Dokploy
-  deploy command and warn never to enable "fresh volumes". `scripts/deploy-images.py resolve` refuses an image whose
+  value can stop replaced services, so the docs require a guard-first Dokploy
+  deploy command for Main and Release, set before the first save with this
+  revision, and warn never to enable "fresh volumes". `scripts/deploy-images.py resolve` refuses an image whose
   revision or channel label does not match, binds `--verify` to the commit, and
   compares with a recorded run with `--expect`; only `vX.Y.Z[aN|bN|rcN]` tags are
   promoted. Turn Main's auto-deploy off and roll out a commit with one
@@ -53,6 +54,15 @@
   proxy by name (signed off on #469), with the pin kept as the rollback and
   `edge_proxy_runtime` a required post-deploy check; restarting existing
   containers in order after a host-wide Docker restart.
+- **Scheduled image and volume pruning on the host.** Dokploy has a daily
+  cleanup: when enabled, it deletes every image and every volume that no
+  container uses, so it can remove images pulled ahead of a rollout, the
+  previous images needed for a rollback, and the data volumes of a stack whose
+  containers were removed. The deploy docs say to check that every rollout and
+  rollback image is present on the host before stopping anything, keep the
+  previous images in an archive outside Docker with a checksum, avoid rollouts
+  close to the cleanup time, and never remove a stack's containers while its
+  volumes are still needed (#494).
 
 ## gRPC rate limits
 

@@ -49,8 +49,9 @@ A failed migration stops the deployment before the Controller starts.
    save may start a deploy, and in any case the next deploy uses what is saved.
    Run the mandatory preflight on the lines before saving
    ([Preflight before every save](deploy-images#preflight-before-every-save)),
-   set the [recommended deploy command](deploy-images#recommended-dokploy-deploy-command),
-   and never enable "fresh volumes" (`down --volumes` deletes the database).
+   set the [required deploy command](deploy-images#required-dokploy-deploy-command)
+   before the first save or deploy with this revision, and never enable
+   "fresh volumes" (`down --volumes` deletes the database).
 4. Before the first deploy of this file, and whenever you change
    `NEST_GRPC_ORIGIN_SUBNET`, run the read-only preflight on the Dokploy host. The
    Controller always joins the internal `grpc-origin` network. Its default subnet
@@ -285,6 +286,14 @@ is in PostgreSQL. Keep the Dokploy application name and volume settings unchange
 a new project name selects new, empty volumes. Do not delete the application's
 volumes, or run `docker compose down --volumes`, unless you intend to erase the
 database and the node identity.
+
+> [!WARNING]
+> When enabled, Dokploy's
+> [scheduled cleanup on the host](deploy-images#scheduled-cleanup-on-the-host)
+> deletes every image and volume that no container uses. Never remove the
+> stack's containers while its volumes are still needed: with no container
+> left, the next cleanup can delete the database volume. Stopped containers
+> still count as using their volumes.
 
 PostgreSQL reads `NEST_DATABASE_PASSWORD` only when it first initializes an empty
 `postgres-data` volume. To change the password later, run `ALTER ROLE nest PASSWORD

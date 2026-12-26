@@ -334,7 +334,19 @@ class ImageGuardTests(unittest.TestCase):
                 1,
             ),
             "gateway unset with its profile on": (
-                {"NEST_CONTROLLER_IMAGE": self.PINNED, "COMPOSE_PROFILES": "public-grpc"},
+                {
+                    "NEST_CONTROLLER_IMAGE": self.PINNED,
+                    "COMPOSE_PROFILES": "public-grpc",
+                    "NEST_GRPC_ORIGIN_IP_RANGE": "172.31.250.8/29",
+                },
+                1,
+            ),
+            "every profile on with the gateway unset": (
+                {
+                    "NEST_CONTROLLER_IMAGE": self.PINNED,
+                    "COMPOSE_PROFILES": "*",
+                    "NEST_GRPC_ORIGIN_IP_RANGE": "172.31.250.8/29",
+                },
                 1,
             ),
             "tailscale by tag": (
@@ -352,6 +364,76 @@ class ImageGuardTests(unittest.TestCase):
                 self.assertEqual(done.returncode, code, done.stdout + done.stderr)
                 if code:
                     self.assertIn("refusing to deploy", done.stderr)
+
+    def test_a_range_that_does_not_reserve_the_gateway_is_refused(self):
+        """#494: a range Docker would refuse, or that holds the gateway's address, stops
+        the guard-first command. The expected results agree with the doctor's."""
+        pinned = {
+            "NEST_CONTROLLER_IMAGE": self.PINNED,
+            "NEST_GRPC_GATEWAY_IMAGE": self.PINNED,
+            "NEST_POSTGRES_TLS_IMAGE": self.PINNED,
+            "NEST_GRPC_CERTIFICATES_IMAGE": self.PINNED,
+        }
+        origin = {
+            "NEST_GRPC_ORIGIN_SUBNET": "10.253.250.0/28",
+            "NEST_GRPC_GATEWAY_ADDRESS": "10.253.250.3",
+        }
+        cases = {
+            "10.253.250.8/29": None,
+            "10.253.250.4/30": None,
+            "": "is not an IPv4 network",
+            "10.253.250.0/28": "contains NEST_GRPC_GATEWAY_ADDRESS",
+            "10.253.250.0/30": "contains NEST_GRPC_GATEWAY_ADDRESS",
+            "10.253.251.8/29": "is not inside",
+            "10.253.0.0/16": "is not inside",
+            "0.0.0.0/0": "is not inside",
+            "10.253.250.8/31": "must be a /30 or larger",
+            "10.253.250.9/29": "is not an IPv4 network",
+            "10.253.250.8": "is not an IPv4 network",
+            "10.253.250.8/33": "is not an IPv4 network",
+            "10.253.250.8/29/1": "is not an IPv4 network",
+            "10.253.250.08/29": "is not an IPv4 network",
+            "10.253.250.256/29": "is not an IPv4 network",
+            "10.253.250/29": "is not an IPv4 network",
+            "*/29": "is not an IPv4 network",
+            "$(id)/29": "is not an IPv4 network",
+            "fd00::/64": "is not an IPv4 network",
+        }
+        for profiles in ("public-grpc", "local-db,public-grpc", "*"):
+            for ip_range, problem in cases.items():
+                with self.subTest(profiles=profiles, ip_range=ip_range):
+                    done = self.guard(
+                        **pinned,
+                        **origin,
+                        COMPOSE_PROFILES=profiles,
+                        NEST_GRPC_ORIGIN_IP_RANGE=ip_range,
+                    )
+                    self.assertEqual(done.returncode, 1 if problem else 0, done.stderr)
+                    if problem:
+                        self.assertIn(f"NEST_GRPC_ORIGIN_IP_RANGE {problem}", done.stderr)
+        for changes, problem in (
+            ({"NEST_GRPC_GATEWAY_ADDRESS": "10.253.251.3"}, "is not a host of"),
+            ({"NEST_GRPC_GATEWAY_ADDRESS": "10.253.250.15"}, "is not a host of"),
+            ({"NEST_GRPC_GATEWAY_ADDRESS": "gateway"}, "is not an IPv4 address"),
+            ({"NEST_GRPC_ORIGIN_SUBNET": "10.253.250.1/28"}, "is not an IPv4 network"),
+        ):
+            with self.subTest(changes):
+                done = self.guard(
+                    **pinned,
+                    **{**origin, **changes},
+                    COMPOSE_PROFILES="public-grpc",
+                    NEST_GRPC_ORIGIN_IP_RANGE="10.253.250.8/29",
+                )
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn(problem, done.stderr)
+        # Without the profile nothing new is required, whatever the setting says.
+        for profiles in ("", "local-db", "public-grpc-acme"):
+            for ip_range in ("", "nonsense"):
+                with self.subTest(profiles=profiles, ip_range=ip_range):
+                    done = self.guard(
+                        **pinned, COMPOSE_PROFILES=profiles, NEST_GRPC_ORIGIN_IP_RANGE=ip_range
+                    )
+                    self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_the_guard_image_is_a_literal_digest_no_setting_changes(self):
         """Review of #469 (P2): the guard never runs on an image a deployment

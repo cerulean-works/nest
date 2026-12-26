@@ -38,6 +38,55 @@ services:
       - -c
       - |
         set -eu
+        on() { case ",$${COMPOSE_PROFILES:-}," in *",$$1,"*|*",*,"*) echo required ;; *) echo optional ;; esac; }
+        # With public-grpc, a range that would let Docker give away the gateway's
+        # address, or that Docker would refuse after the old network is gone, is
+        # refused here (#494). An unset one never gets this far: see grpc-origin-range.
+        # ip A.B.C.D: its number in n. net A.B.C.D/P: its first and last in lo and hi.
+        ip() {
+          case "$$1" in ""|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+          ifs=$$IFS; IFS=.; set -- $$1; IFS=$$ifs
+          [ "$$#" -eq 4 ] || return 1
+          n=0
+          for octet in "$$@"; do
+            case "$$octet" in [0-9]|[1-9][0-9]|[12][0-9][0-9]) ;; *) return 1 ;; esac
+            [ "$$octet" -le 255 ] || return 1
+            n=$$((n * 256 + octet))
+          done
+        }
+        net() {
+          case "$$1" in */*) prefix=$${1#*/} ;; *) return 1 ;; esac
+          case "$$prefix" in [0-9]|[12][0-9]|3[0-2]) ;; *) return 1 ;; esac
+          ip "$${1%%/*}" || return 1
+          size=$$((1 << (32 - prefix)))
+          [ "$$((n % size))" -eq 0 ] || return 1
+          lo=$$n; hi=$$((n + size - 1))
+        }
+        range_problem() {
+          net "$$NEST_GRPC_ORIGIN_SUBNET" || { echo "NEST_GRPC_ORIGIN_SUBNET is not an IPv4 network"; return; }
+          first=$$lo; last=$$hi
+          ip "$$NEST_GRPC_GATEWAY_ADDRESS" || { echo "NEST_GRPC_GATEWAY_ADDRESS is not an IPv4 address"; return; }
+          gateway=$$n
+          if [ "$$gateway" -le "$$first" ] || [ "$$gateway" -ge "$$last" ]; then
+            echo "NEST_GRPC_GATEWAY_ADDRESS is not a host of NEST_GRPC_ORIGIN_SUBNET"; return
+          fi
+          net "$$NEST_GRPC_ORIGIN_IP_RANGE" || { echo "NEST_GRPC_ORIGIN_IP_RANGE is not an IPv4 network"; return; }
+          if [ "$$lo" -lt "$$first" ] || [ "$$hi" -gt "$$last" ]; then
+            echo "NEST_GRPC_ORIGIN_IP_RANGE is not inside NEST_GRPC_ORIGIN_SUBNET"
+          elif [ "$$prefix" -gt 30 ]; then
+            echo "NEST_GRPC_ORIGIN_IP_RANGE must be a /30 or larger"
+          elif [ "$$gateway" -ge "$$lo" ] && [ "$$gateway" -le "$$hi" ]; then
+            echo "NEST_GRPC_ORIGIN_IP_RANGE contains NEST_GRPC_GATEWAY_ADDRESS, so Docker can give it to the Controller"
+          fi
+        }
+        if [ "$$(on public-grpc)" = required ]; then
+          problem=$$(range_problem)
+          if [ -n "$$problem" ]; then
+            echo "image-guard: refusing to deploy; $$problem" >&2
+            echo "image-guard: 'nest-deploy-doctor.py preflight' names a range that works (docs/source/deployment-recovery.md)" >&2
+            exit 1
+          fi
+        fi
         if [ "$${NEST_IMAGE_GUARD:-}" = development ]; then
           echo "image-guard: compose.build.yaml development build; images not checked"
           exit 0
@@ -56,7 +105,6 @@ services:
             *) bad="$$bad $$1=$$2" ;;
           esac
         }
-        on() { case ",$${COMPOSE_PROFILES:-}," in *",$$1,"*) echo required ;; *) echo optional ;; esac; }
         check NEST_CONTROLLER_IMAGE "$$NEST_CONTROLLER_IMAGE" required
         check NEST_TAILSCALE_IMAGE "$$NEST_TAILSCALE_IMAGE" required
         check NEST_POSTGRES_IMAGE "$$NEST_POSTGRES_IMAGE" "$$(on local-db)"
@@ -72,6 +120,9 @@ services:
     environment:
       # The values each service's image: resolves to, defaults included.
       COMPOSE_PROFILES: ${COMPOSE_PROFILES:-}
+      NEST_GRPC_ORIGIN_SUBNET: ${NEST_GRPC_ORIGIN_SUBNET:-172.31.250.0/28}
+      NEST_GRPC_ORIGIN_IP_RANGE: ${NEST_GRPC_ORIGIN_IP_RANGE:-}
+      NEST_GRPC_GATEWAY_ADDRESS: ${NEST_GRPC_GATEWAY_ADDRESS:-172.31.250.2}
       NEST_CONTROLLER_IMAGE: ${NEST_CONTROLLER_IMAGE:-nest-image-not-set.invalid/nest-controller@sha256:0000000000000000000000000000000000000000000000000000000000000000}
       NEST_TAILSCALE_IMAGE: ${NEST_TAILSCALE_IMAGE:-tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c}
       NEST_POSTGRES_IMAGE: ${NEST_POSTGRES_IMAGE:-postgres:17.12-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8}
@@ -743,6 +794,28 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Refuses the `public-grpc` profile without NEST_GRPC_ORIGIN_IP_RANGE while Compose
+  # loads this file (#494), so no command, Dokploy's default one included, has
+  # stopped or replaced anything yet. It never runs: `scale: 0` creates no container.
+  # Compose drops the services of disabled profiles and then checks that each config
+  # a service names is defined: with a range the name below ends in `.set` and is;
+  # without one Compose stops with `refers to undefined config` and that name, which
+  # says what to do. `docker compose ps`, `logs` and `stop` need the range too.
+  grpc-origin-range:
+    profiles: [public-grpc]
+    image: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
+    scale: 0
+    restart: "no"
+    network_mode: none
+    depends_on:
+      image-guard:
+        condition: service_completed_successfully
+    configs:
+      - source: NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc.nest-deploy-doctor-preflight-names-one${NEST_GRPC_ORIGIN_IP_RANGE:+.set}
+        target: /nest-grpc-origin-range
+    labels:
+      traefik.enable: "false"
+
   # Validates the gateway's certificate/key pair and makes it live atomically (#126),
   # with the `public-grpc` profile. It takes each candidate the ACME client (or an
   # operator) hands to the volume's inbox, checks that the key matches the
@@ -845,10 +918,12 @@ networks:
     ipam:
       config:
         - subnet: ${NEST_GRPC_ORIGIN_SUBNET:-172.31.250.0/28}
-          # Optional. Where the Controller's dynamic address comes from. A range
-          # inside the subnet that leaves out NEST_GRPC_GATEWAY_ADDRESS keeps the
-          # Controller from taking the gateway's address when it starts first (#111).
-          # Empty is no restriction; changing it recreates this network.
+          # Where the Controller's dynamic address comes from: a range inside the
+          # subnet that leaves out NEST_GRPC_GATEWAY_ADDRESS, so the Controller, which
+          # starts first, cannot take the gateway's address (#111). Required with the
+          # public-grpc profile (grpc-origin-range above, #494), with no default: one
+          # could lie outside a subnet you set. Empty is no restriction; changing it
+          # recreates this network.
           ip_range: ${NEST_GRPC_ORIGIN_IP_RANGE:-}
   # Where Dokploy's Traefik reaches the gateway; used only by the public-grpc profile.
   edge:
@@ -884,6 +959,9 @@ secrets:
     environment: NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN
 
 configs:
+  # Only so that grpc-origin-range above resolves once a range is set; never mounted.
+  NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc.nest-deploy-doctor-preflight-names-one.set:
+    content: "set"
   # The local-db server's TLS certificate chain and private key (#127). Unset
   # leaves the server as it was, without TLS. Never let these be empty: Compose
   # treats an empty `content` as no source and bind-mounts the project directory
