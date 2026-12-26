@@ -2200,20 +2200,26 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
                     self.identities.set_locale(self.member, locale)
                 page = self.open_as(self.member, locale=locale)
                 page.set_viewport_size({"width": 390, "height": 844})
-                reads = len(self.listing_reads())
+                # This page's own listing reads, so that a failure names the request.
+                asked = []
+                listing = f"/api/projects/{self.project}/executions?"
+                page.on("request", lambda r, l=listing, a=asked: l in r.url and a.append(r.url))
                 page.goto(f"{self.base}/console#{route}")
                 bad = page.get_by_text(said)
                 bad.wait_for()
                 box = bad.bounding_box()
                 self.assertLessEqual(box["x"] + box["width"], 390)
                 page.wait_for_timeout(600)
-                self.assertEqual(len(self.listing_reads()), reads)
+                self.assertEqual(asked, [])
                 page.screenshot(
                     path=os.path.join(_evidence(), f"search-invalid-{locale}-mobile.png")
                 )
                 page.get_by_role("button", name=clear).click()
                 bad.wait_for(state="detached")
                 page.get_by_role("link", name=execution_id[:12]).wait_for()
+                # Gone before the account's language changes: a page still open reloads in the
+                # new one and lists again.
+                page.close()
         self.assertEqual(self.problems, [])
 
     def test_a_link_whose_state_list_has_an_empty_name_reads_nothing(self):
