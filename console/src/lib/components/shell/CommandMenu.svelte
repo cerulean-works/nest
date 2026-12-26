@@ -468,9 +468,11 @@
 						icon,
 						// Found for what's typed, so it is listed for it alone.
 						keywords: [query],
-						// A run that isn't there is nothing to choose. A search that failed is
-						// asked again by Enter, as its words say.
-						...(said.why === 'none' ? { disabled: true } : { stay: true, run: searchAgain })
+						// A run that isn't there, or a Nest that records none, is nothing to choose.
+						// A search that failed is asked again by Enter, as its words say.
+						...(said.why === 'none' || said.why === 'unavailable'
+							? { disabled: true }
+							: { stay: true, run: searchAgain })
 					}
 				];
 			},

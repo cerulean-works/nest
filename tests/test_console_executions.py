@@ -1955,7 +1955,9 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
         read = self.listing_reads()[-1]
         self.assertIn("created_after=", read)
         self.assertIn("created_before=", read)
-        self.assertIn("between", page.get_by_text("1 shown, filtered by").inner_text())
+        self.assertIn(
+            "filtered by accepted ", page.get_by_text("1 shown, filtered by").inner_text()
+        )
         # The bounds are this browser's own times: the page says which zone, and of what.
         zone = page.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone")
         self.assertEqual(
@@ -2414,7 +2416,8 @@ class ExecutionsLookupBrowserTests(_ExecutionsBrowserBase):
         self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
         # Each failure is its own answer, unlike any other and kept from none: Enter asks again,
         # and the server is asked each time.
-        for error, status in (("listing_timeout", 503), ("executions_unavailable", 409), ("", 500)):
+        # A Nest that records no runs has nothing to ask again with Enter, so its row comes last.
+        for error, status in (("listing_timeout", 503), ("", 500), ("executions_unavailable", 409)):
             with self.subTest(error=error):
                 page.route(self.ROUTE, self.refused(status, error))
                 if error == "listing_timeout":
@@ -2422,10 +2425,13 @@ class ExecutionsLookupBrowserTests(_ExecutionsBrowserBase):
                 else:
                     page.keyboard.press("Enter")
                 row = self.answered(menu, self.SAID[error])
-                self.assertIsNone(row.get_attribute("aria-disabled"))
+                disabled = "true" if error == "executions_unavailable" else None
+                self.assertEqual(row.get_attribute("aria-disabled"), disabled)
                 page.unroute(self.ROUTE)
         self.assertEqual(self.lookups()[1:], [f"/api/executions/lookup?q={job}"] * 3)
-        page.keyboard.press("Enter")
+        # Typed again, the ID is asked of the server again.
+        field.fill(named)
+        field.fill(str(job))
         self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
         self.assertEqual(len(self.lookups()), 5)
         page.keyboard.press("Enter")
@@ -2487,10 +2493,7 @@ class ExecutionsSearchBrowserTests(_ExecutionsBrowserBase):
 
     LISTING = "**/executions?*"
     NO_MATCH = "No Executions match these filters"
-    TIMEOUT = (
-        "The listing took too long to read. Choose a time range that starts later, such as the "
-        "last 24 hours."
-    )
+    TIMEOUT = "The listing took too long to read. Choose a time range that starts later."
 
     listing_reads = ExecutionsFilterBrowserTests.listing_reads
     within_phone_width = ExecutionsFilterBrowserTests.within_phone_width
@@ -3233,10 +3236,7 @@ class ExecutionsSearchScreenshots(_ExecutionsBrowserBase):
             "end": "End",
             "partition": "Partition",
             "no_match": "No Executions match these filters",
-            "timeout": (
-                "The listing took too long to read. Choose a time range that starts later, such "
-                "as the last 24 hours."
-            ),
+            "timeout": "The listing took too long to read. Choose a time range that starts later.",
             "none": "No run in your Projects has this ID.",
             "succeeded": "Succeeded",
         },
@@ -3249,7 +3249,7 @@ class ExecutionsSearchScreenshots(_ExecutionsBrowserBase):
             "end": "結束時間",
             "partition": "分割區",
             "no_match": "沒有符合這些篩選條件的執行紀錄",
-            "timeout": ("這份清單讀取太久而逾時。請改選開始時間較晚的時間範圍，例如過去 24 小時。"),
+            "timeout": "這份清單讀取太久而逾時。請改選開始時間較晚的時間範圍。",
             "none": "你所屬的專案中，沒有符合這個 ID 的執行。",
             "succeeded": "成功",
         },

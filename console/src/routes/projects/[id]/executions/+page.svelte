@@ -45,6 +45,7 @@
 	import Rich from '#lib/components/Rich.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { labelOf } from '#lib/projects.ts';
+	import { getLocale } from '#lib/i18n.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -342,7 +343,7 @@
 			filterWords && m.exec_list_searched_filters({ filters: filterWords })
 		]
 			.filter(Boolean)
-			.join(' ');
+			.join(getLocale().startsWith('zh') ? '' : ' ');
 	});
 
 	/** What names a run: its function, else its job's name. */
@@ -508,10 +509,12 @@
 				<Select.Trigger
 					variant="quiet"
 					size="bar"
-					class="max-w-48"
+					class="max-w-48 text-foreground data-placeholder:text-foreground"
 					aria-label={m.exec_list_col_state()}
-					placeholder={m.exec_list_all_states()}
-				/>
+				>
+					<!-- Drawn here: the kit's placeholder is faint, and reads as a disabled control. -->
+					{filters.states.map((s) => stateLabel(s)).join(', ') || m.exec_list_all_states()}
+				</Select.Trigger>
 				<Select.Content>
 					{#each STATE_OPTIONS as s (s.value)}<Select.Item value={s.value} label={s.label} />{/each}
 				</Select.Content>
@@ -536,7 +539,7 @@
 					<Input
 						id="executions-from"
 						type="datetime-local"
-						class="h-7 w-44"
+						class="h-7 w-56"
 						bind:value={from}
 						oninput={typing}
 						onchange={bounded}
@@ -548,17 +551,13 @@
 					<Input
 						id="executions-to"
 						type="datetime-local"
-						class="h-7 w-44"
+						class="h-7 w-56"
 						bind:value={to}
 						oninput={typing}
 						onchange={bounded}
 						aria-invalid={backwards}
 						aria-describedby="executions-range-note"
 					/>
-					<span id="executions-range-note" class="text-small text-muted-foreground">
-						{m.exec_list_range_zone({ zone: timeZone() })}
-					</span>
-					<FormError class="basis-full" error={backwards ? m.exec_list_range_reversed() : ''} />
 				</div>
 			{/if}
 			<FilterToggle bind:pressed={() => filters.mine, (on) => choose({ mine: on })}>
@@ -588,15 +587,17 @@
 					</Select.Content>
 				</Select.Root>
 			{/if}
-			<div class="relative min-w-0">
-				<Label for="executions-partition" class="sr-only">{m.exec_list_partition()}</Label>
+			<div class="flex min-w-0 items-center gap-1.5">
+				<!-- Shown: once a name is typed, nothing else says which field this is. -->
+				<Label for="executions-partition" class="text-small text-muted-foreground"
+					>{m.exec_list_partition()}</Label
+				>
 				<Input
 					id="executions-partition"
 					type="text"
 					autocomplete="off"
 					spellcheck="false"
-					placeholder={m.exec_list_partition()}
-					class="h-7 w-36"
+					class="h-7 w-32"
 					bind:value={typedPartition}
 					oninput={() => {
 						if (!composing) paused();
@@ -610,6 +611,16 @@
 				/>
 			</div>
 		</div>
+
+		{#if filters.range === 'custom'}
+			<!-- Below the row, so it doesn't push the filters onto further lines. -->
+			<div class="-mt-2 mb-4">
+				<p id="executions-range-note" class="text-small text-muted-foreground">
+					{m.exec_list_range_zone({ zone: timeZone() })}
+				</p>
+				<FormError error={backwards ? m.exec_list_range_reversed() : ''} />
+			</div>
+		{/if}
 
 		<p class="mb-4 max-w-2xl text-body text-muted-foreground">
 			{#if served}
