@@ -2419,6 +2419,31 @@ class DokployEnvFormTests(unittest.TestCase):
         self.assertEqual(doctor.dokploy_values(path), {"NEST_A": "x\\n"})
 
     @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
+    def test_the_range_in_the_compose_error_is_the_one_the_doctor_names(self):
+        """Compose shows the config's name when the range is missing (#494): its example
+        is the doctor's answer for the file's own defaults, and the docs quote it."""
+        compose = (ROOT / "compose.dokploy.yaml").read_text()
+
+        def default(name):
+            found = set(re.findall(rf"\$\{{{name}:-([^}}]*)\}}", compose)) - {""}
+            self.assertEqual(len(found), 1, (name, found))
+            return found.pop()
+
+        suggested = doctor.suggested_ip_range(
+            ipaddress.ip_network(default("NEST_GRPC_ORIGIN_SUBNET")),
+            ipaddress.ip_address(default("NEST_GRPC_GATEWAY_ADDRESS")),
+        )
+        example = f"for-the-default-subnet-use-{str(suggested).replace('/', '-slash-')}."
+        name = doctor.RANGE_REQUIRED_CONFIG
+        self.assertIn(example, name)
+        self.assertIn(f"- source: {name}${{NEST_GRPC_ORIGIN_IP_RANGE:+.set}}\n", compose)
+        self.assertIn(f"\n  {name}.set:\n", compose)
+        docs = (ROOT / "docs/source/deployment-recovery.md").read_text()
+        self.assertIn(f'service "grpc-origin-range" refers to undefined config {name}', docs)
+        self.assertIn(f"NEST_GRPC_ORIGIN_IP_RANGE='{suggested}'", docs)
+        self.assertIn(name, (ROOT / "tests/smoke_deploy_hardening.sh").read_text())
+
+    @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
     def test_compose_reads_the_text_the_doctor_decodes(self):
         """The real Compose on what Dokploy writes for 400 awkward values, in one call;
         and a value Compose reads otherwise fails by its name alone."""

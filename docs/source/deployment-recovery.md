@@ -141,8 +141,9 @@ any container is stopped, whatever the deploy command:
 service "grpc-origin-range" refers to undefined config NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc.for-the-default-subnet-use-172.31.250.8-slash-29.for-another-run-nest-deploy-doctor-preflight: invalid compose project
 ```
 
-The example in the message is right only for the default subnet and gateway
-address. Every other `docker compose` command on the file, such as `ps`, `logs` or
+A name cannot hold a `/`: `172.31.250.8-slash-29` means
+`NEST_GRPC_ORIGIN_IP_RANGE='172.31.250.8/29'`. That example is right only for the
+default subnet and gateway address; for others, `preflight` names the range. Every other `docker compose` command on the file, such as `ps`, `logs` or
 `stop`, is refused too until the range is set; set it, or use plain `docker ps`,
 `docker logs` and `docker stop` with the container's name meanwhile. Compose v2.24
 and v2.25 give this error even with the profile off: they are too old for the file.

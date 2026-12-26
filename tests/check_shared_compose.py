@@ -192,6 +192,8 @@ def render(filename, directory=ROOT, *, overrides=(), profiles=(), **settings):
         NEST_TAILSCALE_SERVE_DIR="./docker/tailscale-serve",
         NEST_CONTROLLER_HOST_IP="127.0.0.1",
         NEST_CONTROLLER_PORT="50051",
+        # compose.dokploy.yaml does not load without it when public-grpc is on (#494).
+        NEST_GRPC_ORIGIN_IP_RANGE="172.31.250.8/29",
     )
     env.update(settings)
     result = subprocess.run(
@@ -602,7 +604,9 @@ def check_no_checkout_mounts():
         "grpc-gateway",
         "grpc-certificate-publisher",
         "grpc-certificates",
+        "grpc-origin-range",  # scale 0: only there to require a setting (#494)
     }
+    assert rendered["services"]["grpc-origin-range"]["scale"] == 0
     problems = checkout_mounts(rendered)
     assert not problems, (
         "compose.dokploy.yaml must not mount files from the code checkout, which a "
@@ -630,6 +634,7 @@ def check_public_gateway():
         "grpc-gateway",
         "grpc-certificates",
         "grpc-certificate-publisher",
+        "grpc-origin-range",
     }
     # #126: only the publisher makes a pair live. It has no network, no secret and
     # only CHOWN (to give the key to the gateway's group); the gateway reads the

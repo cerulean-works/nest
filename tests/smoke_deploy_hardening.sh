@@ -30,7 +30,8 @@ new=$fixture/new
 old=$fixture/old
 mkdir "$new" "$old"
 cp compose.dokploy.yaml "$new/"
-# The previous revision: the same file without the requirement.
+# The previous revision: the same file without the requirement, in Compose and in the
+# guard. (Only these two services differ from the revision before #494.)
 python3 - "$old/compose.dokploy.yaml" <<'EOF'
 import re
 import sys
@@ -38,6 +39,8 @@ import sys
 text = open("compose.dokploy.yaml").read()
 text, found = re.subn(r"(?ms)^  grpc-origin-range:\n.*?(?=^  \S)", "", text)
 assert found == 1
+assert text.count("problem=$$(range_problem)") == 1
+text = text.replace("problem=$$(range_problem)", 'problem=""')
 open(sys.argv[1], "w").write(text)
 EOF
 
@@ -71,6 +74,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+missed=0
+miss() { # a failed measurement that does not stop the others
+    echo "FAIL: $*" >&2
+    missed=1
+}
 fail() {
     echo "FAIL: $*" >&2
     exit 1
@@ -200,10 +208,11 @@ for case in "$subnet 10.253.248.3" "$subnet 10.253.248.14" \
     write_env new "$every" "$net" "$gateway" "$range"
     quiet up guard_first new
     quiet wait dc new up -d --wait
-    test "$(address_of grpc-gateway)" = "$gateway" || fail "the gateway is not at $gateway"
+    test "$(address_of grpc-gateway)" = "$gateway" || miss "the gateway is not at $gateway"
     controller=$(address_of controller)
-    in_range "$controller" "$range" || fail "the Controller is at $controller, outside $range"
     bridge=$(docker network inspect "${project}_grpc-origin" --format '{{json .IPAM.Config}}')
+    in_range "$controller" "$range" ||
+        { cat "$fixture/up.log"; miss "the Controller is at $controller, outside $range; network $bridge"; }
     test -z "$(id_of grpc-origin-range)" || fail "grpc-origin-range has a container"
     test "$(containers | grep -c ' true$')" -eq 7 || { containers; fail "not every service runs"; }
     # Again with nothing changed: no container is replaced.
@@ -281,3 +290,4 @@ quiet off-guard guard_first new
 { containers | grep -v '^migrate '; networks; } > "$fixture/after"
 diff "$fixture/before" "$fixture/after" || fail "this revision changed a deployment without public-grpc"
 echo "PASS: without public-grpc no range is needed and no container is replaced"
+exit "$missed"
