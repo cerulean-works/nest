@@ -1574,6 +1574,140 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
                     if sidebar == "closed":
                         page.get_by_role("button", name="Show sidebar").first.click()
 
+    def test_narrow_rows_tell_same_named_runs_apart(self):
+        """#495: on a phone each row says when it ran and its job or ID, uncut, photographed as
+        `495-<language>-<theme>-<width>.png`."""
+        long = "Trainer.fit_with_a_really_long_function_name_that_has_to_wrap" * 2
+        at = "2026-12-01T10:05:00.000Z"
+        fit = {"module": "train", "qualname": "Trainer.fit"}
+
+        def change(**kw):
+            return {"created_at": at, **kw}
+
+        changes = [
+            change(function={"module": "train", "qualname": long}, slurm_job_id=123456789),
+            change(function=fit, slurm_job_id=234567890),
+            change(function=fit, slurm_job_id=None),
+            change(function=fit, slurm_job_id=345678901, attempt=2, matched_attempt=1),
+            change(function=fit, slurm_job_id=456789012, state="RUNNING", cancel_requested=True),
+            change(function=None, resources={}, slurm_job_id=None),
+        ]
+        names = [long, "Trainer.fit", "Trainer.fit", "Trainer.fit", "Trainer.fit", ""]
+        ids = self.rows(self.page, *changes)
+        labels = [f"{name} {i[:12]}".strip() for name, i in zip(names, ids, strict=True)]
+        page = self.page
+        words = {
+            "en": ("Executions", "Accepted", "Slurm job", "Matched attempt 1 of 2"),
+            "zh-TW": ("執行紀錄", "受理時間", "Slurm 作業", "符合的是第 1 次嘗試（最新為第 2 次）"),
+        }
+        overflow_js = """r => [...r.querySelectorAll('*')].filter((e) =>
+            !e.classList.contains('sr-only') && !e.hasAttribute('data-row-open') &&
+            e.scrollWidth > e.clientWidth).map((e) => e.outerHTML.slice(0, 100))"""
+
+        def check_wide(rows):
+            for i, label in zip(ids, labels, strict=True):
+                row = rows[i]
+                cell = row.get_by_role("cell").first
+                self.assertEqual(cell.locator("time").count(), 0)
+                link = row.get_by_role("link")
+                self.assertEqual(link.get_attribute("aria-label"), label)
+                box = row.bounding_box()
+                assert box is not None
+                self.assertEqual(box["height"], 32)
+            return {i: rows[i].get_by_role("cell").nth(2).inner_text().strip() for i in ids}
+
+        def check_narrow(rows, accepted, job_word, matched_word, width):
+            for i, label, name, opts in zip(ids, labels, names, changes, strict=True):
+                row = rows[i]
+                time_el = row.get_by_role("cell").first.locator("time")
+                self.assertEqual(time_el.get_attribute("datetime"), at)
+                shown = time_el.inner_text().strip()
+                self.assertEqual(shown, accepted[i])
+                job = "" if opts["slurm_job_id"] is None else f"{job_word} {opts['slurm_job_id']}"
+                second = job or (i[:12] if name else "")
+                items = time_el.evaluate(
+                    "t => [...t.parentElement.children].map((c) => c.innerText.trim())"
+                )
+                self.assertEqual(items, [shown] + ([second] if second else []))
+                if not job and name:
+                    self.assertIn(
+                        "font-mono", time_el.evaluate("t => t.nextElementSibling.className")
+                    )
+                matched = matched_word if opts.get("matched_attempt") else ""
+                expected = ", ".join(p for p in (label, shown, job, matched) if p)
+                links = row.get_by_role("link")
+                self.assertEqual(links.count(), 1)
+                self.assertEqual(links.get_attribute("aria-label"), expected)
+                self.assertEqual(page.get_by_role("link", name=expected, exact=True).count(), 1)
+                self.assertEqual(row.evaluate(overflow_js), [], f"{language} {width} {i}")
+                self.assertEqual(row.evaluate(spill_js), [], f"{language} {width} {i}")
+
+        # Nothing spills out of its row: the kit's rows are a fixed height unless overridden.
+        spill_js = """r => { const box = r.getBoundingClientRect();
+            return [...r.querySelectorAll('span, time, button')].filter((e) => {
+              const b = e.getBoundingClientRect();
+              return b.height > 0 && !e.closest('.sr-only') && (b.top < box.top || b.bottom > box.bottom);
+            }).map((e) => e.outerHTML.slice(0, 100)) }"""
+        backgrounds = {}
+        for language, (title, accepted_word, job_word, matched_word) in words.items():
+            for theme in ("light", "dark"):
+                for name, value in ((LOCALE_COOKIE, language), ("nest-theme", theme)):
+                    page.context.add_cookies([{"name": name, "value": value, "url": self.base}])
+                self.go(f"/projects/{self.project}/executions", title)
+                page.wait_for_function(
+                    "([l, t]) => document.documentElement.lang === l && document.documentElement.classList.contains('dark') === (t === 'dark')",
+                    arg=[language, theme],
+                )
+                backgrounds[language, theme] = page.evaluate(
+                    "getComputedStyle(document.body).backgroundColor"
+                )
+                table = page.get_by_role("table", name=title)
+                table.wait_for()
+                rows = {
+                    i: table.get_by_role("row").filter(has=page.locator(f'a[href$="/{i}"]'))
+                    for i in ids
+                }
+                for i in ids:
+                    rows[i].get_by_role("link").wait_for()
+                accepted = {}
+                for width in (1280, 320, 360, 390):
+                    page.set_viewport_size({"width": width, "height": 1300})
+                    header = table.get_by_role("columnheader", name=accepted_word)
+                    header.wait_for(state="visible" if width >= 480 else "detached")
+                    if theme == "light" and width >= 480:
+                        accepted = check_wide(rows)
+                    elif theme == "light":
+                        check_narrow(rows, accepted, job_word, matched_word, width)
+                        overflow = table.evaluate(
+                            "t => Math.max(t.parentElement.scrollWidth - t.parentElement.clientWidth,"
+                            " ...[document.documentElement, document.getElementById('main')]"
+                            ".map((e) => e.scrollWidth - e.clientWidth))"
+                        )
+                        self.assertLessEqual(overflow, 0, f"{language} {width}")
+                    page.wait_for_timeout(200)
+                    shot = os.path.join(_evidence(), f"495-{language}-{theme}-{width}.png")
+                    page.screenshot(path=shot, full_page=True)
+                if theme == "light":
+                    # At the switch, and just under it, each run's time shows exactly once.
+                    wrapper = page.locator("[aria-busy]")
+                    margin = 390 - wrapper.evaluate("e => e.clientWidth")
+                    for width in (479, 480):
+                        page.set_viewport_size({"width": width + margin, "height": 1300})
+                        header = table.get_by_role("columnheader", name=accepted_word)
+                        header.wait_for(state="visible" if width >= 480 else "detached")
+                        self.assertEqual(wrapper.evaluate("e => e.clientWidth"), width)
+                        for i in ids:
+                            self.assertEqual(rows[i].locator("time").count(), 1, f"{width} {i}")
+                    # The row's one link still opens the run.
+                    rows[ids[0]].get_by_role("link").focus()
+                    page.keyboard.press("Enter")
+                    page.wait_for_url(f"**/executions/{ids[0]}")
+                    page.go_back()
+                    table.wait_for()
+        for language in words:
+            self.assertNotEqual(backgrounds[language, "light"], backgrounds[language, "dark"])
+        self.assertEqual(self.problems, [])
+
     def test_a_late_answer_for_the_last_filter_never_replaces_the_newest(self):
         execution_id = self.submit_as(self.member)
         self.listing()

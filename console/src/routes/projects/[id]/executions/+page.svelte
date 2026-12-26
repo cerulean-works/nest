@@ -459,10 +459,26 @@
 		return name ? m.exec_list_batch_job_named({ name }) : m.exec_list_batch_job();
 	};
 	const idOf = (r: ExecutionRow) => r.execution_id.slice(0, 12);
+	const earlierOf = (r: ExecutionRow) =>
+		r.attempt !== null && r.matched_attempt > 0 && r.matched_attempt < r.attempt;
+	const matchedText = (r: ExecutionRow) =>
+		m.exec_list_matched_attempt({ matched: String(r.matched_attempt), latest: String(r.attempt) });
+	const jobText = (r: ExecutionRow) =>
+		r.slurm_job_id === null ? '' : `${m.exec_list_col_job()} ${r.slurm_job_id}`;
 
-	const COLUMNS: Column<ExecutionRow>[] = [
+	/** The table's own width, in px: under 480 the accepted column and inline ID are hidden. */
+	let width = $state<number>();
+	const narrow = $derived(width !== undefined && width < 480);
+	const rowLabel = (r: ExecutionRow) => {
+		const base = [nameOf(r), idOf(r)].filter(Boolean).join(' ');
+		if (!narrow) return base;
+		const at = r.created_at ? short(r.created_at) : '';
+		return [base, at, jobText(r), earlierOf(r) ? matchedText(r) : ''].filter(Boolean).join(', ');
+	};
+
+	const COLUMNS = $derived<Column<ExecutionRow>[]>([
 		{ id: 'id', label: m.exec_list_col_execution(), minWidth: 160, cell: runCell },
-		{ id: 'state', label: m.exec_list_col_state(), width: 150, cell: stateCell },
+		{ id: 'state', label: m.exec_list_col_state(), width: narrow ? 100 : 150, cell: stateCell },
 		{ id: 'created', label: m.exec_list_col_accepted(), from: 'sm', width: 140, cell: createdCell },
 		{
 			id: 'elapsed',
@@ -474,18 +490,23 @@
 		{ id: 'owner', label: m.exec_list_col_submitter(), from: 'lg', width: 140, cell: ownerCell },
 		{ id: 'shape', label: m.exec_list_col_resources(), from: 'lg', minWidth: 170, cell: shapeCell },
 		{ id: 'job', label: m.exec_list_col_job(), align: 'end', from: 'lg', cell: jobCell }
-	];
+	]);
 </script>
 
 <!-- The function is the label; the short id follows it, where there's room for both. A search by
      a job ID can match an earlier attempt than the latest one: the row says so. -->
 {#snippet runCell(r: ExecutionRow)}
 	{@const name = nameOf(r)}
-	{@const earlier = r.attempt !== null && r.matched_attempt > 0 && r.matched_attempt < r.attempt}
-	<span class="flex min-w-0 flex-col">
+	{@const earlier = earlierOf(r)}
+	{@const job = jobText(r)}
+	<!-- Takes the cell on a phone, so every row's copy button sits on one edge. -->
+	<span class={['flex min-w-0 flex-col', narrow && 'flex-1']}>
 		<span class="flex min-w-0 flex-wrap items-center">
 			{#if name}
-				<span class="min-w-0 truncate font-medium" data-cell-hint>{name}</span>
+				<span
+					class={['min-w-0 font-medium', narrow ? 'wrap-anywhere whitespace-normal' : 'truncate']}
+					data-cell-hint>{name}</span
+				>
 			{/if}
 			<span
 				class={[
@@ -494,12 +515,25 @@
 				]}>{idOf(r)}</span
 			>
 		</span>
+		{#if narrow}
+			<span class="flex flex-col text-small text-muted-foreground">
+				<time class="whitespace-nowrap" datetime={r.created_at ?? undefined}
+					>{short(r.created_at)}</time
+				>
+				{#if job}
+					<span class="whitespace-nowrap">{job}</span>
+				{:else if name}
+					<span class="font-mono whitespace-nowrap">{idOf(r)}</span>
+				{/if}
+			</span>
+		{/if}
 		{#if earlier}
-			<span class="min-w-0 truncate text-small text-muted-foreground" data-cell-hint
-				>{m.exec_list_matched_attempt({
-					matched: String(r.matched_attempt),
-					latest: String(r.attempt)
-				})}</span
+			<span
+				class={[
+					'min-w-0 text-small text-muted-foreground',
+					narrow ? 'wrap-anywhere whitespace-normal' : 'truncate'
+				]}
+				data-cell-hint>{matchedText(r)}</span
 			>
 		{/if}
 	</span>
@@ -514,7 +548,11 @@
 {#snippet stateCell(r: ExecutionRow)}
 	{@const label = stateLabel(r.state, r.cancel_requested)}
 	<span class="flex min-w-0" {@attach hint(r.error_kind ?? (r.cancel_requested ? label : null))}>
-		<StateMark state={toneOf(r.state)} {label} />
+		<StateMark
+			state={toneOf(r.state)}
+			{label}
+			class={narrow ? '[&>span:last-child]:whitespace-normal' : undefined}
+		/>
 	</span>
 	<!-- Why the run failed, as text: the hint needs a pointer, and the row's link covers it. -->
 	{#if r.error_kind}<span class="sr-only">({r.error_kind})</span>{/if}
@@ -812,7 +850,7 @@
 				</p>
 			</EmptyState>
 		{:else if !failed || shown.length > 0}
-			<div aria-busy={loading || chosen !== null}>
+			<div aria-busy={loading || chosen !== null} bind:clientWidth={width}>
 				<Table
 					label={m.exec_title()}
 					columns={COLUMNS}
@@ -820,7 +858,10 @@
 					key={(r) => r.execution_id}
 					href={(r) =>
 						resolve('/projects/[id]/executions/[eid]', { id: data.id, eid: r.execution_id })}
-					rowLabel={(r) => [nameOf(r), idOf(r)].filter(Boolean).join(' ')}
+					{rowLabel}
+					class={narrow
+						? '[&_[data-keyrow]]:h-auto [&_[data-keyrow]]:min-h-8 [&_[data-keyrow]]:py-1.5 [&_[role=cell]]:px-2 [&_[role=columnheader]]:px-2'
+						: undefined}
 				>
 					{#snippet empty()}
 						<!-- No run matched: say what was searched for, and offer to widen it again. -->
