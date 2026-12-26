@@ -1640,7 +1640,14 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
                 self.assertEqual(links.get_attribute("aria-label"), expected)
                 self.assertEqual(page.get_by_role("link", name=expected, exact=True).count(), 1)
                 self.assertEqual(row.evaluate(overflow_js), [], f"{language} {width} {i}")
+                self.assertEqual(row.evaluate(spill_js), [], f"{language} {width} {i}")
 
+        # Nothing spills out of its row: the kit's rows are a fixed height unless overridden.
+        spill_js = """r => { const box = r.getBoundingClientRect();
+            return [...r.querySelectorAll('span, time, button')].filter((e) => {
+              const b = e.getBoundingClientRect();
+              return b.height > 0 && !e.closest('.sr-only') && (b.top < box.top || b.bottom > box.bottom);
+            }).map((e) => e.outerHTML.slice(0, 100)) }"""
         backgrounds = {}
         for language, (title, accepted_word, job_word, matched_word) in words.items():
             for theme in ("light", "dark"):
@@ -1681,6 +1688,16 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
                     shot = os.path.join(_evidence(), f"495-{language}-{theme}-{width}.png")
                     page.screenshot(path=shot, full_page=True)
                 if theme == "light":
+                    # At the switch, and just under it, each run's time shows exactly once.
+                    wrapper = page.locator("[aria-busy]")
+                    margin = 390 - wrapper.evaluate("e => e.clientWidth")
+                    for width in (479, 480):
+                        page.set_viewport_size({"width": width + margin, "height": 1300})
+                        header = table.get_by_role("columnheader", name=accepted_word)
+                        header.wait_for(state="visible" if width >= 480 else "detached")
+                        self.assertEqual(wrapper.evaluate("e => e.clientWidth"), width)
+                        for i in ids:
+                            self.assertEqual(rows[i].locator("time").count(), 1, f"{width} {i}")
                     # The row's one link still opens the run.
                     rows[ids[0]].get_by_role("link").focus()
                     page.keyboard.press("Enter")

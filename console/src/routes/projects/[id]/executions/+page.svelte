@@ -499,7 +499,8 @@
 	{@const name = nameOf(r)}
 	{@const earlier = earlierOf(r)}
 	{@const job = jobText(r)}
-	<span class="flex min-w-0 flex-col">
+	<!-- Takes the cell on a phone, so every row's copy button sits on one edge. -->
+	<span class={['flex min-w-0 flex-col', narrow && 'flex-1']}>
 		<span class="flex min-w-0 flex-wrap items-center">
 			{#if name}
 				<span
@@ -515,7 +516,7 @@
 			>
 		</span>
 		{#if narrow}
-			<span class="flex flex-wrap gap-x-2 text-small text-muted-foreground">
+			<span class="flex flex-col text-small text-muted-foreground">
 				<time class="whitespace-nowrap" datetime={r.created_at ?? undefined}
 					>{short(r.created_at)}</time
 				>
