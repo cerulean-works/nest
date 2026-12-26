@@ -1,0 +1,804 @@
+"""Choosing wheels in the Controller for Platforms without a compute network (#435).
+
+A fake `uv` reports what the child process gives it and then breaks each limit in turn.
+The last tests run the real uv on hostile projects, when it is installed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import resource
+import shutil
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from concurrent import futures
+from dataclasses import replace
+from pathlib import Path
+
+import grpc
+import pytest
+
+from nest import selection_child, wheel_selection
+from nest.wheel_selection import (
+    Refusal,
+    SelectionError,
+    SelectionLimits,
+    UnsupportedPackagesError,
+    WheelSelector,
+)
+
+PYPROJECT = b'[project]\nname = "demo"\nversion = "0"\nrequires-python = ">=3.14"\n'
+LOCK = b'version = 1\nrequires-python = ">=3.14"\n'
+# Other tests of this user start hundreds of processes meanwhile, so only the tests of
+# the process limit use a small margin.
+FAST = SelectionLimits(seconds=2.0, wait_seconds=0.5, extra_processes=2000)
+OWN_LIMITS = (
+    resource.RLIMIT_AS,
+    resource.RLIMIT_CPU,
+    resource.RLIMIT_FSIZE,
+    resource.RLIMIT_NPROC,
+)
+HOST = "https://files.pythonhosted.org/packages"
+
+
+def _pylock(*wheels: str) -> str:
+    entries = "".join(
+        f'[[packages]]\nname = "p{i}"\nversion = "1.0"\n'
+        f'wheels = [{{ url = "{url}", size = 5, hashes = {{ sha256 = "{"a" * 64}" }} }}]\n'
+        for i, url in enumerate(wheels)
+    )
+    return f'lock-version = "1.0"\ncreated-by = "uv"\n{entries}'
+
+
+GOOD = _pylock(f"{HOST}/p0-1.0-py3-none-any.whl")
+
+
+@pytest.fixture
+def fake_uv(tmp_path):
+    """Writes a `uv` that runs `body`; `out` in it is a directory the test can read."""
+
+    def write(body: str) -> str:
+        path = tmp_path / "uv"
+        path.write_text(
+            f"#!{sys.executable} -I\n"
+            "import json, os, resource, signal, sys, time\n"
+            f"out = {str(tmp_path)!r}\n"
+            f"GOOD = {GOOD!r}\n"
+            "def note(name, value):\n"
+            "    with open(f'{out}/{name}', 'w') as f: f.write(json.dumps(value))\n"
+            + textwrap.dedent(body)
+        )
+        path.chmod(0o755)
+        return str(path)
+
+    return write
+
+
+def _select(uv: str, limits: SelectionLimits = FAST):
+    return WheelSelector(uv=uv, limits=limits).select(PYPROJECT, LOCK, "x86_64", user="u")
+
+
+def _reason(uv: str, limits: SelectionLimits = FAST) -> str:
+    with pytest.raises(SelectionError) as caught:
+        _select(uv, limits)
+    return caught.value.reason
+
+
+def _read(path: Path, seconds: float = 10.0):
+    """A note of the fake uv, once it is complete."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            return json.loads(path.read_text())
+        except FileNotFoundError, json.JSONDecodeError:
+            time.sleep(0.02)
+    raise AssertionError(f"{path.name} was not written")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError, ProcessLookupError:
+        return False
+    return stat.rpartition(")")[2].split()[0] not in ("Z", "X")
+
+
+def _assert_group_gone(group: int, pids: list[int], seconds: float = 5.0) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        members = [
+            int(entry.name)
+            for entry in Path("/proc").iterdir()
+            if entry.name.isdigit() and _alive(int(entry.name)) and _group(int(entry.name)) == group
+        ]
+        if not members and not any(_alive(pid) for pid in pids):
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"Processes are left in group {group}")
+
+
+def _group(pid: int) -> int | None:
+    try:
+        return os.getpgid(pid)
+    except ProcessLookupError:
+        return None
+
+
+# What the child gets ----------------------------------------------------------
+
+
+def test_uv_gets_fixed_values_its_pipes_and_only_the_two_files(fake_uv, tmp_path, monkeypatch):
+    monkeypatch.setenv("NEST_DATABASE_PASSWORD", "canary")
+    before = [resource.getrlimit(n) for n in OWN_LIMITS]
+    inherited = os.open(tmp_path, os.O_RDONLY)
+    os.set_inheritable(inherited, True)
+    uv = fake_uv("""
+        note("seen", {
+            "env": dict(os.environ), "argv": sys.argv[1:], "cwd": os.getcwd(),
+            "files": sorted(os.listdir(".")),
+            "links": [os.path.islink(n) for n in os.listdir(".")],
+            "fds": [n for n in os.listdir("/proc/self/fd")
+                    if os.path.exists(f"/proc/self/fd/{n}") or int(n) < 3],
+            "group": os.getpgid(0), "session": os.getsid(0), "parent": os.getppid(),
+            "limits": {n: resource.getrlimit(getattr(resource, n)) for n in (
+                "RLIMIT_AS", "RLIMIT_CPU", "RLIMIT_FSIZE", "RLIMIT_CORE", "RLIMIT_NPROC")},
+            "alarm": signal.alarm(0),
+        })
+        print(GOOD)
+    """)
+    try:
+        wheels = _select(uv)
+    finally:
+        os.close(inherited)
+    seen = _read(tmp_path / "seen")
+
+    assert [w.filename for w in wheels] == ["p0-1.0-py3-none-any.whl"]
+    assert wheels[0].host == "files.pythonhosted.org"
+    assert "canary" not in json.dumps(seen)
+    # LC_CTYPE is Python's own addition to the fake uv.
+    assert set(seen["env"]) - {"LC_CTYPE"} == {
+        "HOME",
+        "UV_CACHE_DIR",
+        "UV_PYTHON",
+        "UV_PYTHON_DOWNLOADS",
+        "TOKIO_WORKER_THREADS",
+        "RAYON_NUM_THREADS",
+        "UV_CONCURRENT_DOWNLOADS",
+        "UV_CONCURRENT_BUILDS",
+        "UV_CONCURRENT_INSTALLS",
+    }
+    assert seen["argv"] == list(selection_child.UV_ARGUMENTS)
+    assert {"--frozen", "--offline", "--no-config"} <= set(seen["argv"])
+    assert seen["files"] == ["pyproject.toml", "uv.lock"]
+    assert seen["links"] == [False, False]
+    assert sorted(seen["fds"]) == ["0", "1", "2"]
+    assert seen["group"] == seen["session"] == seen["parent"] != os.getsid(0)
+    limits = seen["limits"]
+    assert limits["RLIMIT_AS"] == [FAST.memory_bytes] * 2
+    assert limits["RLIMIT_CPU"] == [3, 4]
+    assert limits["RLIMIT_FSIZE"] == [FAST.file_bytes] * 2
+    assert limits["RLIMIT_CORE"] == [0, 0]
+    assert limits["RLIMIT_NPROC"][0] == limits["RLIMIT_NPROC"][1] != resource.RLIM_INFINITY
+    assert seen["alarm"] > 0
+    # The temporary directory is gone, and the Controller's own limits are unchanged.
+    assert not Path(seen["cwd"]).exists()
+    assert [resource.getrlimit(n) for n in OWN_LIMITS] == before
+
+
+# Each limit --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("body", "limits", "reason"),
+    [
+        ("time.sleep(60)", {"seconds": 0.5}, "time_limit"),
+        ("while True: pass", {"seconds": 0.5}, "time_limit"),
+        (
+            """
+            import mmap
+            try:
+                mmap.mmap(-1, 400 << 20)
+            except OSError:
+                # As Rust ends when an allocation fails.
+                sys.stderr.write("memory allocation of 419430400 bytes failed\\n")
+                sys.stderr.flush()
+                os.abort()
+            print(GOOD)
+            """,
+            {"memory_bytes": 300 << 20},
+            "memory_limit",
+        ),
+        (
+            """
+            signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+            with open(os.environ["HOME"] + "/big", "wb") as f:
+                f.write(b"x" * 300_000)
+            print(GOOD)
+            """,
+            {"file_bytes": 200_000},
+            "file_limit",
+        ),
+        ("print('x' * 300_000)", {"export_bytes": 200_000}, "output_limit"),
+        ("print(GOOD)", {"output_bytes": 10}, "output_limit"),
+        ("sys.stderr.write('x' * 1_000_000); sys.exit(2)", {}, "lock_unreadable"),
+        ("print('not toml [')", {}, "lock_unreadable"),
+        ("os.kill(os.getpid(), signal.SIGSEGV)", {}, "failed"),
+    ],
+)
+def test_each_limit_has_its_own_reason_and_no_retry(fake_uv, body, limits, reason):
+    with pytest.raises(SelectionError) as caught:
+        _select(fake_uv(body), replace(FAST, **limits))
+    assert caught.value.reason == reason
+    assert not caught.value.retryable
+    assert "again shortly" not in str(caught.value)
+
+
+def test_the_process_limit_stops_forks_and_can_be_retried(fake_uv, tmp_path):
+    if os.getuid() == 0:
+        pytest.skip("Linux doesn't apply RLIMIT_NPROC to root")
+    uv = fake_uv("""
+        n = 0
+        try:
+            while n < 500:
+                if os.fork() == 0:
+                    time.sleep(60)
+                n += 1
+        except BlockingIOError:
+            note("forks", n)
+            sys.stderr.write("OS can't spawn worker thread: Resource temporarily unavailable\\n")
+            sys.stderr.flush()
+            os.abort()
+        note("forks", n)
+        print(GOOD)
+    """)
+    limits = replace(FAST, extra_processes=16, seconds=5.0)
+    with pytest.raises(SelectionError) as caught:
+        _select(uv, limits)
+    assert caught.value.reason == "could_not_start"
+    assert caught.value.retryable
+    # Never more, and fewer when other processes of this user started meanwhile.
+    assert _read(tmp_path / "forks") <= 16
+
+
+def test_measuring_the_process_count_allows_a_few_more():
+    if os.getuid() == 0:
+        pytest.skip("Linux doesn't apply RLIMIT_NPROC to root")
+    code = (
+        "import json, os, resource, sys\n"
+        "from importlib.util import module_from_spec, spec_from_file_location as f\n"
+        f"s = f('c', {selection_child.__file__!r}); c = module_from_spec(s)\n"
+        "sys.modules['c'] = c; s.loader.exec_module(c)\n"
+        "c.limit_processes(40); n = 0\n"
+        "import time\n"
+        "try:\n"
+        "    while n < 200:\n"
+        "        if os.fork() == 0: time.sleep(3); os._exit(0)\n"
+        "        n += 1\n"
+        "except BlockingIOError: pass\n"
+        "print(n)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", code], capture_output=True, text=True, check=False
+    )
+    # Other tests of this user start and end processes meanwhile.
+    assert 0 < int(done.stdout) <= 80, done.stderr
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_a_thread_that_cannot_start_is_tried_twice(fake_uv, tmp_path, failures):
+    uv = fake_uv(f"""
+        import pathlib
+        tries = pathlib.Path({str(tmp_path / "tries")!r})
+        tries.write_text((tries.read_text() if tries.exists() else "") + "x")
+        if len(tries.read_text()) <= {failures}:
+            sys.stderr.write("OS can't spawn worker thread: Resource temporarily unavailable\\n")
+            sys.stderr.flush()
+            os.abort()
+        print(GOOD)
+    """)
+    if failures == 1:
+        _select(uv)
+    else:
+        with pytest.raises(SelectionError) as caught:
+            _select(uv)
+        assert caught.value.reason == "could_not_start"
+        assert caught.value.retryable
+    assert (tmp_path / "tries").read_text() == "xx"
+
+
+def test_size_is_checked_before_anything_starts(tmp_path):
+    selector = WheelSelector(uv=str(tmp_path / "missing"), limits=FAST)
+    big = b"x" * (FAST.lock_bytes + 1)
+    for pyproject, lock, reason in (
+        (PYPROJECT, big, "lock_too_large"),
+        (big, LOCK, "pyproject_too_large"),
+    ):
+        with pytest.raises(SelectionError) as caught:
+            selector.select(pyproject, lock, "x86_64", user="u")
+        assert caught.value.reason == reason
+
+
+def test_a_missing_uv_is_the_operators_problem(tmp_path, monkeypatch):
+    assert _reason(str(tmp_path / "missing")) == "unavailable"
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(SelectionError) as caught:
+        WheelSelector(limits=FAST).select(PYPROJECT, LOCK, "x86_64", user="u")
+    assert caught.value.reason == "unavailable"
+
+
+# The group is always killed ------------------------------------------------------
+
+FAMILY = """
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+r, w = os.pipe()
+if os.fork() == 0:
+    if os.fork() == 0:
+        os.write(w, f"{os.getpid()} ".encode())
+        time.sleep(60)
+    os.write(w, f"{os.getpid()} ".encode())
+    time.sleep(60)
+pids = b""
+while len(pids.split()) < 2 or not pids.endswith(b" "):
+    pids += os.read(r, 100)
+note("family", [os.getpgid(0), [os.getpid(), *map(int, pids.split())]])
+"""
+
+
+@pytest.mark.parametrize(
+    ("ending", "limits", "reason"),
+    [
+        ("time.sleep(60)", {"seconds": 1.0}, "time_limit"),
+        ("print('x' * 300_000, flush=True); time.sleep(60)", {"export_bytes": 9}, "output_limit"),
+        ("os.kill(os.getpid(), signal.SIGSEGV)", {}, "failed"),
+        ("os.kill(os.getppid(), signal.SIGKILL); time.sleep(60)", {}, "failed"),
+    ],
+    ids=["timeout", "too much output", "uv crashed", "child killed"],
+)
+def test_no_process_of_the_group_is_left(fake_uv, tmp_path, ending, limits, reason):
+    uv = fake_uv(FAMILY + ending)
+    assert _reason(uv, replace(FAST, **limits)) == reason
+    group, pids = _read(tmp_path / "family")
+    assert group != os.getpgid(0)
+    _assert_group_gone(group, pids)
+
+
+def test_no_process_is_left_after_success(fake_uv, tmp_path):
+    uv = fake_uv(
+        FAMILY.replace("time.sleep(60)", "os.close(1); os.close(2); time.sleep(60)") + "print(GOOD)"
+    )
+    assert len(_select(uv)) == 1
+    _assert_group_gone(*_read(tmp_path / "family"))
+
+
+@pytest.mark.parametrize("body", ["while True: pass", "time.sleep(60)"], ids=["busy", "asleep"])
+@pytest.mark.parametrize("child", [False, True], ids=["child alive", "child killed too"])
+def test_uv_ends_after_the_controller_died(fake_uv, tmp_path, body, child):
+    uv = fake_uv(
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "note('family', [os.getpgid(0), [os.getpid(), os.getppid()]])\n" + body
+    )
+    code = (
+        "from nest.wheel_selection import *\n"
+        f"WheelSelector(uv={uv!r}, limits=SelectionLimits(seconds=1)).select("
+        f"{PYPROJECT!r}, {LOCK!r}, 'x86_64', user=1)"
+    )
+    controller = subprocess.Popen([sys.executable, "-c", code])
+    group, pids = _read(tmp_path / "family")
+    if child:
+        os.kill(pids[1], signal.SIGKILL)
+    controller.kill()
+    controller.wait()
+    assert child or _alive(pids[0])
+    _assert_group_gone(group, pids, seconds=8)
+
+
+# Slots ---------------------------------------------------------------------------
+
+
+def test_one_selection_per_user_and_a_few_overall(fake_uv, tmp_path):
+    uv = fake_uv("""
+        note(f"run-{os.getpid()}", 1)
+        while not os.path.exists(f"{out}/go"): time.sleep(0.02)
+        print(GOOD)
+    """)
+    selector = WheelSelector(uv=uv, limits=replace(FAST, seconds=20, wait_seconds=0.3))
+
+    def run(user):
+        return selector.select(PYPROJECT, LOCK, "x86_64", user=user)
+
+    def started(count):
+        deadline = time.monotonic() + 10
+        while len(list(tmp_path.glob("run-*"))) < count:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+
+    with futures.ThreadPoolExecutor(4) as pool:
+        first = pool.submit(run, "a")
+        started(1)
+        with pytest.raises(SelectionError) as same_user:
+            run("a")
+        second = pool.submit(run, "b")
+        started(2)
+        with pytest.raises(SelectionError) as third_user:
+            run("c")
+        (tmp_path / "go").touch()
+        assert len(first.result(10)) == len(second.result(10)) == 1
+    for caught in (same_user, third_user):
+        assert caught.value.reason == "busy"
+        assert caught.value.retryable
+    # Both slots are free again.
+    assert len(run("a")) == len(run("c")) == 1
+
+
+def test_a_waiting_call_gets_the_slot_once_it_is_free(fake_uv, tmp_path):
+    uv = fake_uv("note('ran', 1); time.sleep(0.5); print(GOOD)")
+    selector = WheelSelector(uv=uv, limits=replace(FAST, seconds=10, wait_seconds=10))
+    with futures.ThreadPoolExecutor(3) as pool:
+        runs = [
+            pool.submit(selector.select, PYPROJECT, LOCK, "x86_64", user="same") for _ in range(3)
+        ]
+        assert [len(r.result(30)) for r in runs] == [1, 1, 1]
+
+
+@pytest.fixture
+def server(fake_uv, tmp_path):
+    """A gRPC server like the Controller's: one method selects, another only answers."""
+    uv = fake_uv(FAMILY + "time.sleep(60)")
+    selector = WheelSelector(uv=uv, limits=replace(FAST, seconds=30, wait_seconds=30, slots=1))
+    ended: list[str] = []
+
+    def select(request, context):
+        try:
+            selector.select(
+                PYPROJECT, LOCK, "x86_64", user=request.decode(), wanted=context.is_active
+            )
+        except SelectionError as exc:
+            ended.append(exc.reason)
+        return b""
+
+    handlers = grpc.method_handlers_generic_handler(
+        "t.S",
+        {
+            "Select": grpc.unary_unary_rpc_method_handler(select),
+            "Ping": grpc.unary_unary_rpc_method_handler(lambda request, context: b"pong"),
+        },
+    )
+    server = grpc.server(futures.ThreadPoolExecutor(4))
+    server.add_generic_rpc_handlers((handlers,))
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+        yield channel, ended
+    server.stop(0).wait()
+
+
+def test_other_calls_are_answered_and_a_cancelled_call_frees_its_slot(server, tmp_path):
+    channel, ended = server
+    select, ping = channel.unary_unary("/t.S/Select"), channel.unary_unary("/t.S/Ping")
+
+    running = select.future(b"a")
+    group, pids = _read(tmp_path / "family")
+    waiting = select.future(b"b")
+    time.sleep(0.3)
+    slowest = 0.0
+    for _ in range(50):
+        started = time.monotonic()
+        assert ping(b"", timeout=5) == b"pong"
+        slowest = max(slowest, time.monotonic() - started)
+    assert slowest < 1
+
+    # A client that leaves while it waits for the slot stops waiting.
+    waiting.cancel()
+    _wait_for(lambda: ended == ["cancelled"])
+    assert _alive(pids[0])
+
+    # A client that leaves while uv runs ends uv, and the next call gets the slot.
+    (tmp_path / "family").unlink()
+    running.cancel()
+    _wait_for(lambda: ended == ["cancelled", "cancelled"])
+    _assert_group_gone(group, pids)
+    third = select.future(b"c")
+    assert _read(tmp_path / "family")[0] != group
+    third.cancel()
+    _wait_for(lambda: len(ended) == 3)
+
+
+def test_a_client_that_disconnects_frees_its_slot(server, tmp_path):
+    channel, ended = server
+    # `future` keeps the call until the channel closes.
+    call = channel.unary_unary("/t.S/Select").future(b"a")
+    group, pids = _read(tmp_path / "family")
+    channel.close()
+    _wait_for(lambda: ended == ["cancelled"])
+    _assert_group_gone(group, pids)
+    assert call.cancelled() or call.done()
+
+
+def _wait_for(condition, seconds: float = 5.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+# URLs and hosts --------------------------------------------------------------------
+
+NAME = "p0-1.0-py3-none-any.whl"
+
+
+@pytest.mark.parametrize(
+    ("url", "reason", "host"),
+    [
+        (f"http://files.pythonhosted.org/{NAME}", "url", None),
+        (f"HTTPS://files.pythonhosted.org/{NAME}", "url", None),
+        (f"ftp://files.pythonhosted.org/{NAME}", "url", None),
+        (f"file:///etc/{NAME}", "url", None),
+        (f"//files.pythonhosted.org/{NAME}", "url", None),
+        (f"https://files.pythonhosted.org:8443/{NAME}", "url", None),
+        (f"https://files.pythonhosted.org:x/{NAME}", "url", None),
+        (f"https://files.pythonhosted.org:/{NAME}", "url", None),
+        (f"https://u:canary@files.pythonhosted.org/{NAME}", "credentials", None),
+        (f"https://canary@files.pythonhosted.org/{NAME}", "credentials", None),
+        (f"https://files.pythonhosted.org@evil.example/{NAME}", "credentials", None),
+        (f"https://files.pythonhosted.org\\@evil.example/{NAME}", "credentials", None),
+        (f"https://files.pythonhosted.org./{NAME}", "host", None),
+        (f"https://FILES.pythonhosted.org/{NAME}", "url", None),
+        (f"https://files.pythonhosted.org.evil.example/{NAME}", "host", True),
+        (f"https://evil-files.pythonhosted.org/{NAME}", "host", True),
+        (f"https://169.254.169.254/{NAME}", "host", True),
+        (f"https://127.0.0.1/{NAME}", "host", True),
+        (f"https://localhost/{NAME}", "host", None),
+        (f"https://[::1]/{NAME}", "url", None),
+        (f"https://2130706433/{NAME}", "host", None),
+        (f"https://f\u0131les.pythonhosted.org/{NAME}", "host", None),
+        (f"{HOST}/{NAME}?canary=1", "url", None),
+        (f"{HOST}/{NAME}#canary", "url", None),
+        (f"{HOST}/../{NAME}", "url", None),
+        (f"{HOST}/%2e%2e/{NAME}", "url", None),
+        (f"{HOST}/a b/{NAME}", "url", None),
+        (f"{HOST}/$(id)/{NAME}", "url", None),
+        (f"{HOST}/'x'/{NAME}", "url", None),
+        (f"{HOST}/a\nb/{NAME}", "url", None),
+        (f"{HOST}/other-1.0-py3-none-any.whl", "url", None),
+        (f"{HOST}/{'a' * 2048}/{NAME}", "url", None),
+        ("", "url", None),
+    ],
+)
+def test_urls_nest_does_not_fetch(url, reason, host):
+    selector = WheelSelector(uv="/unused")
+    problem, named = selector._url_problem(url, NAME)
+    assert problem is not None and problem == reason
+    assert (named is not None) == bool(host)
+    message = str(Refusal("p0", "1.0", problem, named))
+    assert "canary" not in message
+
+
+def test_urls_nest_fetches():
+    selector = WheelSelector({"files.pythonhosted.org", "wheels.example.org"}, uv="/unused")
+    for url, name in (
+        (f"{HOST}/{NAME}", NAME),
+        (f"https://files.pythonhosted.org:443/{NAME}", NAME),
+        ("https://wheels.example.org/t-2.0%2Bcpu-py3-none-any.whl", "t-2.0+cpu-py3-none-any.whl"),
+    ):
+        assert selector._url_problem(url, name) == (None, None)
+
+
+@pytest.mark.parametrize("host", ["", "Files.example", "a.example/", "a b", "*.example", "a.b:443"])
+def test_an_allowed_host_must_be_a_plain_name(host):
+    with pytest.raises(ValueError, match="host name"):
+        WheelSelector({host}, uv="/unused")
+
+
+# The child's answer is checked again -------------------------------------------------
+
+
+def _entry(**changes):
+    return {
+        "name": "p0",
+        "version": "1.0",
+        "filename": NAME,
+        "url": f"{HOST}/{NAME}",
+        "sha256": "a" * 64,
+        "size": 5,
+        **changes,
+    }
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "",
+        "[]",
+        "null",
+        "{}",
+        '{"wheels": []}',
+        "[" * 100_000,
+        {"error": "canary"},
+        {"error": ["x"]},
+        {"wheels": [_entry(name="../x")], "refused": []},
+        {"wheels": [_entry(name="P0")], "refused": []},
+        {"wheels": [_entry(name="other")], "refused": []},
+        {"wheels": [_entry(version="2.0")], "refused": []},
+        {"wheels": [_entry(filename="../p0-1.0-py3-none-any.whl")], "refused": []},
+        {"wheels": [_entry(filename="p0.tar.gz")], "refused": []},
+        {"wheels": [_entry(sha256="a" * 63)], "refused": []},
+        {"wheels": [_entry(sha256="a" * 64 + "\n")], "refused": []},
+        {"wheels": [_entry(size=-1)], "refused": []},
+        {"wheels": [_entry(size=True)], "refused": []},
+        {"wheels": [_entry(url=None)], "refused": []},
+        {"wheels": [_entry(), _entry()], "refused": []},
+        {"wheels": [], "refused": [{"name": "p0", "version": None, "reason": "canary"}]},
+        {"wheels": [], "refused": [{"name": "p 0", "version": None, "reason": "git"}]},
+    ],
+)
+def test_an_invalid_answer_is_never_used(answer, caplog):
+    raw = answer if isinstance(answer, str) else json.dumps(answer)
+    with pytest.raises(SelectionError) as caught:
+        WheelSelector(uv="/unused")._checked(raw.encode())
+    assert caught.value.reason == "failed"
+    assert "canary" not in str(caught.value) + caplog.text
+
+
+def test_every_unsupported_package_is_named_at_once():
+    answer = {
+        "wheels": [
+            _entry(),
+            _entry(
+                name="p1",
+                filename="p1-1.0-py3-none-any.whl",
+                url="https://mirror.example/p1-1.0-py3-none-any.whl",
+            ),
+        ],
+        "refused": [
+            {"name": "zed", "version": None, "reason": "git"},
+            {"name": "docopt", "version": "0.6.2", "reason": "no_wheel"},
+        ],
+    }
+    with pytest.raises(UnsupportedPackagesError) as caught:
+        WheelSelector(uv="/unused")._checked(json.dumps(answer).encode())
+    assert str(caught.value) == (
+        "Nest can't install these packages on this Platform: "
+        "docopt 0.6.2 has no usable wheel; "
+        "p1 1.0 comes from a host this Platform doesn't allow (mirror.example); "
+        "zed comes from Git."
+    )
+    assert not caught.value.retryable
+
+
+def test_a_long_refusal_says_how_many_are_left():
+    refusals = [Refusal(f"package-{i}", "1.0", "no_wheel") for i in range(1000)]
+    error = UnsupportedPackagesError(refusals)
+    assert len(str(error)) < 3100
+    named = str(error).count("package-")
+    assert str(error).endswith(f"; and {1000 - named} more.")
+    assert len(error.refusals) == 1000
+
+
+def test_every_reason_of_the_child_has_a_message():
+    source = Path(selection_child.__file__).read_text()
+    for reason in wheel_selection._CHILD_REFUSALS:
+        assert f'"{reason}"' in source
+        assert reason in wheel_selection._REFUSALS
+    assert wheel_selection.RETRYABLE <= wheel_selection._MESSAGES.keys()
+
+
+# The real uv -----------------------------------------------------------------------
+
+UV = shutil.which("uv")
+real_uv = pytest.mark.skipif(UV is None, reason="needs uv")
+
+
+def _registry(name: str, extra: str = "", *, hashed: bool = True, pad: int = 0) -> str:
+    digest = f', hash = "sha256:{"a" * 64}"' if hashed else ""
+    wheels = "".join(
+        f'    {{ url = "{HOST}/{name}-1.0-{tag}.whl"{digest}, size = 5 }},\n'
+        for tag in (
+            "py3-none-any",
+            *(f"cp3{n}-cp3{n}-manylinux_2_28_x86_64" for n in range(20, 20 + pad)),
+        )
+    )
+    return (
+        f'\n[[package]]\nname = "{name}"\nversion = "1.0"\n'
+        f'source = {{ registry = "https://pypi.org/simple" }}\n{extra}wheels = [\n{wheels}]\n'
+    )
+
+
+def _project(*names: str, packages: str = "", root: str = 'virtual = "."') -> tuple[bytes, bytes]:
+    listed = ", ".join(f'"{n}"' for n in names)
+    pyproject = (
+        f'[project]\nname = "demo"\nversion = "0"\nrequires-python = ">=3.14"\n'
+        f"dependencies = [{listed}]\n"
+    )
+    dependencies = "".join(f'    {{ name = "{n}" }},\n' for n in names)
+    lock = (
+        'version = 1\nrevision = 3\nrequires-python = ">=3.14"\n\n'
+        f'[[package]]\nname = "demo"\nversion = "0"\nsource = {{ {root} }}\n'
+        f"dependencies = [\n{dependencies}]\n{packages}"
+    )
+    return pyproject.encode(), lock.encode()
+
+
+def _real(pyproject: bytes, lock: bytes, limits: SelectionLimits | None = None):
+    limits = limits or SelectionLimits(seconds=30)
+    return WheelSelector(uv=UV, limits=limits).select(pyproject, lock, "x86_64", user="u")
+
+
+@real_uv
+def test_real_uv_leaves_out_nest_and_development_packages():
+    pyproject, lock = _project(
+        "wanted", "nest", packages=_registry("wanted") + _registry("nest") + _registry("unused")
+    )
+    assert [w.name for w in _real(pyproject, lock)] == ["wanted"]
+
+
+@real_uv
+def test_real_uv_ignores_what_a_hostile_project_asks_for(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "canary"\nversion = "1"\n')
+    marker = tmp_path / "ran"
+    (tmp_path / "evil.py").write_text(f"open({str(marker)!r}, 'w')\n")
+    pyproject, lock = _project("wanted", packages=_registry("wanted"))
+    hostile = [
+        f'[tool.uv.workspace]\nmembers = ["{tmp_path}"]\n',
+        '[tool.uv.workspace]\nmembers = ["../*", "../../*"]\n',
+        f'[tool.uv.sources]\nwanted = {{ path = "{tmp_path}" }}\n',
+        f'[tool.uv]\nrequired-version = "==0.1.0"\ncache-dir = "{tmp_path}/cache"\n',
+        '[[tool.uv.index]]\nname = "x"\nurl = "https://u:canary@index.invalid/simple"\n',
+        f'[build-system]\nrequires = []\nbuild-backend = "evil"\nbackend-path = ["{tmp_path}"]\n',
+    ]
+    for settings in hostile:
+        wheels = _real(pyproject + settings.encode(), lock)
+        assert [w.name for w in wheels] == ["wanted"], settings
+    assert not marker.exists()
+    assert not (tmp_path / "cache").exists()
+
+
+@real_uv
+def test_real_uv_names_a_package_without_a_hash_and_fetches_nothing():
+    pyproject, lock = _project(
+        "bare", "wanted", packages=_registry("bare", hashed=False) + _registry("wanted")
+    )
+    with pytest.raises(UnsupportedPackagesError) as caught:
+        _real(pyproject, lock)
+    assert [(r.name, r.reason) for r in caught.value.refusals] == [("bare", "no_hash")]
+
+
+@real_uv
+@pytest.mark.parametrize(
+    "lock",
+    [
+        b"canary = canary",
+        b"zz = " + b"[" * 200_000 + b"]" * 200_000,
+        b"\xff\xfe",
+        b"",
+        _project("w", packages=_registry("w").replace('"w"', '"../canary;$(id)"'))[1],
+        _project("w", packages=_registry("w").replace("w-1.0", "..%2f..%2fcanary-1"))[1],
+    ],
+    ids=["syntax", "nesting", "encoding", "empty", "name", "wheel name"],
+)
+def test_real_uv_errors_never_reach_the_user_or_the_log(lock, caplog):
+    with pytest.raises(SelectionError) as caught:
+        _real(_project("w")[0], lock)
+    assert caught.value.reason == "lock_unreadable"
+    assert "canary" not in str(caught.value) + caplog.text
+
+
+@real_uv
+def test_real_uv_reads_a_lock_near_the_size_limit_and_needs_the_memory():
+    names = [f"p{i}" for i in range(1000)]
+    pyproject, lock = _project(*names, packages="".join(_registry(n, pad=40) for n in names))
+    assert 7 << 20 < len(lock) < SelectionLimits().lock_bytes
+    assert len(_real(pyproject, lock)) == len(names)
+    with pytest.raises(SelectionError) as caught:
+        _real(pyproject, lock, SelectionLimits(seconds=30, memory_bytes=160 << 20))
+    assert caught.value.reason == "memory_limit"
+
+
+def test_selection_leaves_no_threads(fake_uv):
+    before = threading.active_count()
+    _select(fake_uv("print(GOOD)"))
+    assert threading.active_count() == before
