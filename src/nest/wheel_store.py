@@ -63,7 +63,11 @@ MAX_WHEEL_BYTES = 5 * 1000**3
 """Largest wheel fetched unless the operator allows more."""
 
 SLICE_SECONDS = 25
-"""How long one `fetch` downloads. SSH commands have 60 seconds by default."""
+"""How long one `fetch` downloads, or less when the transport's timeout is short."""
+
+SLICE_MARGIN = 15
+"""Seconds of the transport's timeout that `fetch` leaves for connecting, starting the
+script and its checks, so that curl has always ended before SSH is given up."""
 
 VERIFY_SECONDS = 600.0
 """Time for `verify`, which reads the whole file."""
@@ -85,7 +89,6 @@ _MAX_WHEELS = 20_000
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!-]{0,250}\.whl")
 _FIELD = re.compile(r"([a-z]+)=([A-Za-z0-9_-]+)")
-_NUMBER = re.compile(r"[0-9]{1,18}")
 _STORE_PATH = re.compile(r"(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)+")
 
 _STATUS = {
@@ -100,6 +103,7 @@ _STATUS = {
     "tls": 17,
     "store_full": 18,
     "changed": 19,
+    "wrong_size": 20,
 }
 """Every reason of `wheel_store.sh` and its exit status. Both must agree."""
 
@@ -114,6 +118,43 @@ _RULES = {
 }
 """What the operator reads in the log about a store that is refused."""
 
+_SUCCESS = {
+    "prepare": {"used", "free", "have"},
+    "fetch": {"state", "size", "gained"},
+    "verify": {"state", "size"},
+    "list": set(),
+}
+"""The fields of each step's `ok`. A `partial` fetch also has `curl`."""
+
+_REFUSAL = {
+    "busy": set(),
+    "unsafe": {"rule", "what"},
+    "tool_failed": {"tool"},
+    "missing": {"what"},
+    "damaged": {"rule"},
+    "too_large": set(),
+    "http_status": {"code"},
+    "tls": {"curl"},
+    "store_full": set(),
+    "changed": set(),
+    "wrong_size": set(),
+}
+"""The fields of every other reason."""
+
+_NUMBER = r"[0-9]{1,18}"
+_VALUES = {
+    "used": _NUMBER,
+    "free": _NUMBER,
+    "size": _NUMBER,
+    "gained": _NUMBER,
+    "have": r"-|[01]+",
+    "curl": r"[0-9]{1,3}",
+    "code": r"[0-9]{3}",
+    "what": r"[a-z]+",
+    "tool": r"[a-z0-9]+",
+}
+"""What each field may hold. `state` and `rule` depend on the step and the reason."""
+
 
 class WheelStoreError(InfrastructureError):
     """
@@ -122,8 +163,10 @@ class WheelStoreError(InfrastructureError):
     Attributes:
         reason (`str`): `busy` (another step holds the store's lock), `unsafe`,
             `tool_failed`, `missing`, `damaged`, `too_large`, `http_status`, `tls`,
-            `store_full`, `changed`, or `no_answer` when the login node's output
-            doesn't hold exactly one valid answer.
+            `store_full`, `changed`, `wrong_size` (the stored wheel is right and stays,
+            but the lock gives another size, so a new download can't help), or
+            `no_answer` when the login node's output doesn't hold exactly one valid
+            answer.
         fields (`dict[str, str]`): The answer's fixed fields, such as `code` or `rule`.
     """
 
@@ -245,19 +288,38 @@ class WheelStore:
             raise ValueError("Too many wheels")
         wanted = "\n".join(f"{_sha256(w.sha256)} {_size(w.size)}" for w in wheels)
         fields = self._step("prepare", {"WANTED": wanted})
-        have = fields.get("have", "").replace("-", "")
-        if len(have) != len(wheels) or have.strip("01"):
+        # `-` only stands for an empty request.
+        have = fields["have"] if wheels else fields["have"].removeprefix("-")
+        if len(have) != len(wheels) or "-" in have:
             raise WheelStoreError("no_answer")
-        return StoreState(
-            _number(fields, "used"), _number(fields, "free"), tuple(c == "1" for c in have)
-        )
+        return StoreState(int(fields["used"]), int(fields["free"]), tuple(c == "1" for c in have))
 
-    def fetch(self, wheel: Wheel, *, seconds: int = SLICE_SECONDS) -> FetchResult:
+    def fetch(self, wheel: Wheel, *, seconds: int | None = None) -> FetchResult:
         """
         Downloads part of one wheel. `wheel.url` must have passed
         [`wheel_selection.WheelSelector`], which allows only HTTPS, port 443 and listed
         hosts.
+
+        When the store has the wheel with another size than the lock's, the answer is
+        `complete` without a download: `verify` then finds out which of the two is wrong.
+
+        Args:
+            seconds (`int`, *optional*): How long to download, by default
+                [`wheel_store.SLICE_SECONDS`].
+
+        Raises:
+            `ValueError`: If the download could outlast the transport's timeout. It
+                would go on under the store's lock after SSH was given up.
         """
+        longest = int(self._transport.timeout - SLICE_MARGIN)
+        if longest < 1:
+            raise ValueError(
+                f"The SSH timeout must be above {SLICE_MARGIN} seconds to download wheels"
+            )
+        if seconds is None:
+            seconds = min(SLICE_SECONDS, longest)
+        if not 1 <= seconds <= longest:
+            raise ValueError(f"A download step takes 1 to {longest} seconds, not {seconds}")
         if wheel.size is not None and wheel.size > self._max_wheel_bytes:
             raise WheelStoreError("too_large")
         if not wheel.url.startswith("https://") or not wheel.url.isascii():
@@ -267,21 +329,17 @@ class WheelStore:
         fields = self._step(
             "fetch", {**self._wheel(wheel), "URL": wheel.url, "SECONDS_LIMIT": str(int(seconds))}
         )
-        state = fields.get("state")
-        if state not in ("partial", "complete", "present"):
-            raise WheelStoreError("no_answer")
-        return FetchResult(state, _number(fields, "size"), _number(fields, "gained"))
+        return FetchResult(fields["state"], int(fields["size"]), int(fields["gained"]))
 
     def verify(self, wheel: Wheel) -> int:
         """
         Checks a complete download's size and hash, gives it its final name and returns
-        its size. Without a download it checks the stored wheel instead, and removes a
-        damaged one.
+        its size. Without a download it checks the stored wheel instead, and removes one
+        with a wrong hash. A stored wheel with the right hash always stays: if the lock
+        gives another size, the step fails with `wrong_size`.
         """
         fields = self._step("verify", self._wheel(wheel), timeout=VERIFY_SECONDS)
-        if fields.get("state") != "stored":
-            raise WheelStoreError("no_answer")
-        return _number(fields, "size")
+        return int(fields["size"])
 
     def write_list(self, wheels: Sequence[Wheel]) -> str:
         """Writes the run's list of hashes and file names, and returns its SHA-256."""
@@ -299,9 +357,13 @@ class WheelStore:
         return digest
 
     def _wheel(self, wheel: Wheel) -> dict[str, str]:
+        size = _size(wheel.size)
         return {
             "SHA": _sha256(wheel.sha256),
-            "WANTED_SIZE": _size(wheel.size),
+            "WANTED_SIZE": size,
+            # In the partial file's name: only runs whose locks give the same size and
+            # URL continue each other's download.
+            "TAG": hashlib.sha256(f"{size} {wheel.url}".encode()).hexdigest()[:32],
             "MAX_BYTES": str(self._max_wheel_bytes),
         }
 
@@ -321,7 +383,7 @@ class WheelStore:
         result = self._transport.run(command, script.encode(), timeout=timeout)
         if result.returncode == 255:
             raise self._transport.error(result)
-        answer = _answer(result.stdout, nonce)
+        answer = _answer(result.stdout, nonce, op)
         if answer is None or _STATUS[answer[0]] != result.returncode:
             # Its output may be a profile's text, so it is not quoted.
             logger.error(
@@ -330,24 +392,24 @@ class WheelStore:
             raise WheelStoreError("no_answer")
         reason, fields = answer
         if reason == "unsafe":
-            rule = fields.get("rule", "")
             logger.error(
                 "Wheel store refused path=%s part=%s: %s",
                 self.path,
-                fields.get("what"),
-                _RULES.get(rule, rule),
+                fields["what"],
+                _RULES[fields["rule"]],
             )
         elif reason == "tool_failed":
-            logger.error("Wheel store step failed step=%s tool=%s", op, fields.get("tool"))
+            logger.error("Wheel store step failed step=%s tool=%s", op, fields["tool"])
         if reason != "ok":
             raise WheelStoreError(reason, fields)
         return fields
 
 
-def _answer(output: bytes, nonce: str) -> tuple[str, dict[str, str]] | None:
+def _answer(output: bytes, nonce: str, op: str) -> tuple[str, dict[str, str]] | None:
     """
-    The one line that starts with this step's marker. A login profile's own lines are
-    ignored; no such line, two of them or a malformed one is no answer.
+    The one line that starts with this step's marker, with exactly the fields that
+    `wheel_store.sh` sends for its step and reason. A login profile's own lines are
+    ignored; anything else is no answer.
     """
     if len(output) > _MAX_OUTPUT:
         return None
@@ -356,20 +418,31 @@ def _answer(output: bytes, nonce: str) -> tuple[str, dict[str, str]] | None:
     if len(lines) != 1 or not lines[0].isascii():
         return None
     reason, *parts = lines[0][len(marker) :].decode("ascii").split(" ")
-    fields = {}
+    fields: dict[str, str] = {}
     for part in parts:
         match = _FIELD.fullmatch(part)
         if match is None or match[1] in fields:
             return None
         fields[match[1]] = match[2]
-    return (reason, fields) if reason in _STATUS else None
-
-
-def _number(fields: dict[str, str], name: str) -> int:
-    value = fields.get(name, "")
-    if not _NUMBER.fullmatch(value):
-        raise WheelStoreError("no_answer")
-    return int(value)
+    if reason not in _STATUS:
+        return None
+    expected = _SUCCESS[op] if reason == "ok" else _REFUSAL[reason]
+    values = dict(_VALUES)
+    if reason == "ok" and op == "fetch":
+        values["state"] = "partial|complete|present"
+        if fields.get("state") == "partial":
+            expected = expected | {"curl"}
+    elif reason == "ok":
+        values["state"] = "stored"
+    elif reason == "unsafe":
+        values["rule"] = "|".join(_RULES)
+    else:
+        values["rule"] = "hash|size"
+    if fields.keys() != expected:
+        return None
+    if not all(re.fullmatch(values[name], value) for name, value in fields.items()):
+        return None
+    return reason, fields
 
 
 def _sha256(value: str) -> str:

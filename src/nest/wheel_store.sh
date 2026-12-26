@@ -22,6 +22,7 @@ result() {
         tls) exit 17 ;;
         store_full) exit 18 ;;
         changed) exit 19 ;;
+        wrong_size) exit 20 ;;
     esac
     exit 1
 }
@@ -158,10 +159,20 @@ prepare() {
     result ok "used=$used" "free=$free" "have=${have:--}"
 }
 
+# Sets PART to the run's partial file. Its name has TAG, made of the size and URL in the
+# run's lock: a run with another size or URL has its own file, and can neither remove
+# nor spoil this one.
+name_partial() {
+    [[ "$SHA" =~ ^[0-9a-f]{64}$ && "$TAG" =~ ^[0-9a-f]{32}$ ]] || result tool_failed tool=bash
+    PART="$STORE/partial/$SHA.$TAG.$NODE"
+}
+
 # Continues one wheel's partial file for at most SECONDS_LIMIT seconds.
 fetch() {
-    local final="$STORE/wheels/$SHA" part="$STORE/partial/$SHA.$NODE"
+    local final="$STORE/wheels/$SHA" part
     local before=0 after=0 code status=0 limit=$MAX_BYTES
+    name_partial
+    part=$PART
     [[ "$WANTED_SIZE" == - ]] || limit=$WANTED_SIZE
     check_store
     take_lock
@@ -170,6 +181,8 @@ fetch() {
         if [[ "$WANTED_SIZE" == - || "$SIZE" == "$WANTED_SIZE" ]]; then
             result ok state=present "size=$SIZE" gained=0
         fi
+        # The lock's size is wrong, or the file is damaged: `verify` finds out which.
+        result ok state=complete "size=$SIZE" gained=0
     fi
     if describe "$part"; then
         require_file partial
@@ -243,32 +256,37 @@ fetch() {
         "curl=$status"
 }
 
-# Checks a file with a wheel's final name. A damaged one is removed.
+# Checks a file with a wheel's final name. One with a wrong hash is removed. The size in
+# the run's lock never decides that: other runs use the same file. Sets REMOVED to 1 when
+# it removed the file.
 verify_final() {
+    REMOVED=0
     describe "$1" || return 1
     require_file wheel
-    if [[ "$WANTED_SIZE" == - || "$SIZE" == "$WANTED_SIZE" ]]; then
-        hash_file "$1" || return 1
-        [[ "$HASH" != "$SHA" ]] || return 0
+    hash_file "$1" || return 1
+    if [[ "$HASH" != "$SHA" ]]; then
+        remove "$1"
+        REMOVED=1
+        return 1
     fi
-    remove "$1"
-    return 1
+    [[ "$WANTED_SIZE" == - || "$SIZE" == "$WANTED_SIZE" ]] || result wrong_size
 }
 
 # Checks a complete partial file and gives it its final name. Without a partial file it
 # checks the final one, which is how a damaged wheel is found and removed.
 verify() {
-    local final="$STORE/wheels/$SHA" part="$STORE/partial/$SHA.$NODE" size before after had=0
+    local final="$STORE/wheels/$SHA" part size before after
+    name_partial
+    part=$PART
     check_store
     take_lock
-    [[ ! -e "$final" && ! -L "$final" ]] || had=1
     if verify_final "$final"; then
         size=$SIZE
         remove "$part"
         result ok state=stored "size=$size"
     fi
     if ! describe "$part"; then
-        (( ! had )) || result damaged rule=hash
+        (( ! REMOVED )) || result damaged rule=hash
         result missing what=partial
     fi
     require_file partial

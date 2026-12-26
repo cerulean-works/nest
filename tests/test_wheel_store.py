@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
 import shutil
 import signal
 import ssl
@@ -202,7 +203,10 @@ class Node:
 
     def partial(self, wheel: Wheel, node: str | None = None) -> Path:
         node = node or "".join(c if c.isalnum() or c == "-" else "_" for c in os.uname().nodename)
-        return self.path / "partial" / f"{wheel.sha256}.{node[:64]}"
+        tag = hashlib.sha256(
+            f"{'-' if wheel.size is None else wheel.size} {wheel.url}".encode()
+        ).hexdigest()[:32]
+        return self.path / "partial" / f"{wheel.sha256}.{tag}.{node[:64]}"
 
     def reason(self, step, *args) -> str:
         with pytest.raises(WheelStoreError) as caught:
@@ -297,11 +301,11 @@ def test_a_wrong_answer_leaves_nothing_wrong(node, mode, size, reason, resumed):
     asked = replace(wheel, size=changed)
     node.store.prepare([wheel])
     if resumed:
-        node.partial(wheel).write_bytes(DATA[:1000])
+        node.partial(asked).write_bytes(DATA[:1000])
     node.server.mode = mode
     assert node.reason(node.store.fetch, asked) == reason
     # Either gone, or what it was: never with bytes of another answer.
-    part = node.partial(wheel)
+    part = node.partial(asked)
     assert not part.exists() or part.read_bytes() == DATA[: part.stat().st_size]
     node.server.mode = ""
     assert node.download(wheel) == len(DATA)
@@ -322,8 +326,8 @@ def test_the_largest_size_applies_with_and_without_a_size(node):
     for mode in ("", "no length"):
         node.server.mode = mode
         assert node.reason(small.fetch, replace(wheel, size=None)) == "too_large"
-        assert not node.partial(wheel).exists()
-    node.partial(wheel).write_bytes(DATA)
+        assert not node.partial(replace(wheel, size=None)).exists()
+    node.partial(replace(wheel, size=None)).write_bytes(DATA)
     assert node.reason(small.verify, replace(wheel, size=None)) == "too_large"
 
 
@@ -856,6 +860,289 @@ def test_a_step_killed_midway_is_continued(node, step):
     assert node.final(wheel).read_bytes() == DATA
 
 
+# Two runs whose locks disagree about one wheel ----------------------------------------
+
+
+def _snapshot(path: Path) -> tuple[Any, ...]:
+    found = path.stat()
+    return path.read_bytes(), found.st_ino, found.st_mtime_ns, found.st_size
+
+
+OTHER_SIZES = {"larger": len(DATA) + 1, "smaller": 1_000, "none": 0}
+
+
+@pytest.mark.parametrize("links", [True, False])
+@pytest.mark.parametrize("size", OTHER_SIZES)
+def test_a_wrong_size_in_a_lock_never_removes_a_stored_wheel(node, size, links):
+    if not links:
+        node.tool("ln", "exit 1")
+    wheel = node.serve(_wheel())
+    other = replace(wheel, size=OTHER_SIZES[size])
+    node.download(wheel)
+    before, requests = _snapshot(node.final(wheel)), len(node.server.requests)
+    for _ in range(2):
+        assert node.store.prepare([other, wheel]).present == (False, True)
+        fetched = node.store.fetch(other)
+        assert (fetched.state, fetched.size, fetched.gained) == ("complete", len(DATA), 0)
+        with pytest.raises(WheelStoreError) as caught:
+            node.store.verify(other)
+        assert (caught.value.reason, caught.value.fields) == ("wrong_size", {})
+        assert _snapshot(node.final(wheel)) == before
+    assert len(node.server.requests) == requests  # Nothing was downloaded again.
+    assert node.store.fetch(wheel).state == "present"
+    assert node.store.verify(wheel) == len(DATA)
+
+
+@pytest.mark.parametrize("size", OTHER_SIZES)
+def test_a_damaged_wheel_is_removed_whatever_the_locks_size(node, size):
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    node.final(wheel).chmod(0o600)
+    node.final(wheel).write_bytes(b"\xff" + DATA[1:])
+    other = replace(wheel, size=OTHER_SIZES[size])
+    assert node.store.fetch(other).state == "complete"
+    assert node.reason(node.store.verify, other) == "damaged"
+    assert not node.final(wheel).exists()
+    node.download(wheel)
+
+
+def _other_lock(node: Node, wheel: Wheel, how: str) -> Wheel:
+    """The same hash with another size, or a URL that serves another file."""
+    if how in OTHER_SIZES:
+        return replace(wheel, size=OTHER_SIZES[how])
+    other = b"y" * {"shorter file": 1_000, "same length": len(DATA), "longer file": 400_000}[how]
+    node.server.files["/other.whl"] = other
+    return replace(wheel, url=f"https://{HOST}/other.whl")
+
+
+@pytest.mark.parametrize("links", [True, False])
+@pytest.mark.parametrize("done", ["part", "all"])
+@pytest.mark.parametrize("how", [*OTHER_SIZES, "shorter file", "same length", "longer file"])
+def test_another_lock_never_touches_a_running_download(node, how, done, links):
+    if not links:
+        node.tool("ln", "exit 1")
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.server.mode = "cut" if done == "part" else ""
+    first = node.store.fetch(wheel)
+    assert first.state == ("partial" if done == "part" else "complete")
+    node.server.mode = ""
+    part = node.partial(wheel)
+    before = _snapshot(part)
+    other = _other_lock(node, wheel, how)
+    for _ in range(3):
+        for step in (lambda: node.store.prepare([other]), lambda: node.store.fetch(other)):
+            try:
+                step()
+            except WheelStoreError as error:
+                assert error.reason in ("damaged", "too_large")
+        assert node.reason(node.store.verify, other) in ("damaged", "missing")
+        assert _snapshot(part) == before
+    assert not node.final(wheel).exists()
+    # The first download goes on where it was.
+    second = node.store.fetch(wheel)
+    assert (second.state, second.gained) == ("complete", len(DATA) - first.size)
+    if done == "part":
+        assert node.server.requests[-1] == (f"/{wheel.filename}", f"bytes={first.size}-")
+    assert node.store.verify(wheel) == len(DATA)
+    assert node.final(wheel).read_bytes() == DATA
+
+
+def test_verify_removes_only_its_own_partial_file(node):
+    wheel = node.serve(_wheel())
+    other = _other_lock(node, wheel, "larger")
+    node.store.prepare([wheel])
+    node.partial(other).write_bytes(DATA[:5_000])
+    node.download(wheel)
+    assert not node.partial(wheel).exists()
+    assert node.partial(other).read_bytes() == DATA[:5_000]
+    # Also once the wheel is stored.
+    node.store.verify(wheel)
+    assert node.partial(other).exists()
+
+
+def test_the_script_checks_the_names_it_builds_paths_from(node, monkeypatch):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    good = node.store._wheel(wheel)
+    assert "URL" not in good  # `verify` has no use for it.
+    for change in ({"TAG": "../x"}, {"TAG": ""}, {"TAG": "a" * 31}, {"SHA": "../" + "a" * 61}):
+        monkeypatch.setattr(node.store, "_wheel", lambda w, change=change: {**good, **change})
+        for step in (node.store.fetch, node.store.verify):
+            with pytest.raises(WheelStoreError) as caught:
+                step(wheel)
+            assert caught.value.fields == {"tool": "bash"}
+    assert node.server.requests == []
+
+
+# The answer's shape -------------------------------------------------------------------
+
+ANSWERS = {
+    ("prepare", "ok"): "used=1 free=2 have=1",
+    ("fetch", "ok"): "state=complete size=5 gained=5",
+    ("fetch", "ok "): "state=partial size=5 gained=5 curl=28",
+    ("fetch", "ok  "): "state=present size=5 gained=0",
+    ("verify", "ok"): "state=stored size=5",
+    ("list", "ok"): "",
+    **{
+        (step, reason): fields
+        for step in ("prepare", "fetch", "verify", "list")
+        for reason, fields in {
+            "busy": "",
+            "unsafe": "rule=owner what=store",
+            "tool_failed": "tool=find",
+            "missing": "what=parent",
+            "damaged": "rule=hash",
+            "too_large": "",
+            "http_status": "code=404",
+            "tls": "curl=60",
+            "store_full": "",
+            "changed": "",
+            "wrong_size": "",
+        }.items()
+    },
+}
+
+
+def _outcome(node: Node, monkeypatch, step: str, reason: str, fields: list[str]) -> str:
+    """What `step` makes of an answer: `ok`, the reason of its error, or `no_answer`."""
+
+    def run(command, input, *, timeout=None):
+        nonce = input.split(b"\nNONCE=")[1].split(b"\n")[0].decode()
+        line = " ".join(["nest-wheel-store", nonce, reason, *fields])
+        return CommandResult(wheel_store._STATUS[reason], line.encode() + b"\n")
+
+    monkeypatch.setattr(node.shell, "run", run)
+    try:
+        _step(node, step, _wheel())()
+    except WheelStoreError as error:
+        return error.reason
+    return "ok"
+
+
+@pytest.mark.parametrize(("step", "reason"), ANSWERS)
+def test_an_answer_has_exactly_its_fields(node, monkeypatch, step, reason):
+    fields = ANSWERS[step, reason].split()
+    reason = reason.strip()
+
+    def outcome(changed: list[str]) -> str:
+        return _outcome(node, monkeypatch, step, reason, changed)
+
+    assert outcome(fields) == reason
+    assert outcome([*fields, "evil=1"]) == "no_answer"
+    assert outcome([*fields, ""]) == "no_answer"
+    for known in (
+        "used=1",
+        "have=-",
+        "state=stored",
+        "what=store",
+        "tool=rm",
+        "curl=1",
+        "code=200",
+    ):
+        if known.split("=")[0] not in {f.split("=")[0] for f in fields}:
+            assert outcome([*fields, known]) == "no_answer", known
+    for i, field in enumerate(fields):
+        name = field.split("=")[0]
+        others = [*fields[:i], *fields[i + 1 :]]
+        assert outcome(others) == "no_answer", name
+        assert outcome([*fields, field]) == "no_answer", name
+        for value in ("", "-1", "x-y", "X", "1-", "9" * 19, "canary"):
+            if (
+                name in ("tool", "what")
+                and value == "canary"
+                or name == "tool"
+                and value[:1] == "9"
+            ):
+                continue  # A word like any other.
+            assert outcome([*others, f"{name}={value}"]) == "no_answer", (name, value)
+
+
+@pytest.mark.parametrize(
+    ("wheels", "have", "present"),
+    [
+        (0, "-", ()),
+        (0, "0", None),
+        (0, "--", None),
+        (1, "1", (True,)),
+        (1, "0", (False,)),
+        (1, "-", None),
+        (1, "-1", None),
+        (1, "1-", None),
+        (1, "2", None),
+        (1, "10", None),
+        (2, "01", (False, True)),
+        (2, "1-1", None),
+        (2, "1", None),
+        (2, "--", None),
+    ],
+)
+def test_have_is_one_digit_for_each_wheel(node, monkeypatch, wheels, have, present):
+    def run(command, input, *, timeout=None):
+        nonce = input.split(b"\nNONCE=")[1].split(b"\n")[0].decode()
+        return CommandResult(0, f"nest-wheel-store {nonce} ok used=1 free=1 have={have}\n".encode())
+
+    asked = [_wheel(bytes([n])) for n in range(wheels)]
+    assert node.store.prepare(asked).present == (False,) * wheels
+    monkeypatch.setattr(node.shell, "run", run)
+    if present is None:
+        assert node.reason(node.store.prepare, asked) == "no_answer"
+    else:
+        assert node.store.prepare(asked).present == present
+
+
+def test_the_script_sends_exactly_the_fields_the_controller_expects():
+    script = Path(wheel_store._SCRIPT).read_text().replace("\\\n", " ")
+    functions = {"prepare": "prepare", "fetch": "fetch", "verify": "verify", "write_list": "list"}
+    success: dict[str, set[frozenset[str]]] = {step: set() for step in functions.values()}
+    refusal: dict[str, set[frozenset[str]]] = {}
+    function = ""
+    for line in script.splitlines():
+        if named := re.match(r"(\w+)\(\) \{", line):
+            function = named[1]
+        for reason, rest in re.findall(r"(?:^|[ {])result ([a-z_]+)([^;}]*)", line.split(" #")[0]):
+            sent = frozenset(re.findall(r'[ "]([a-z]+)=', rest))
+            if reason == "ok":
+                success[functions[function]].add(sent)
+            else:
+                refusal.setdefault(reason, set()).add(sent)
+    expected = {step: {frozenset(names)} for step, names in wheel_store._SUCCESS.items()}
+    expected["fetch"].add(frozenset({*wheel_store._SUCCESS["fetch"], "curl"}))
+    assert success == expected
+    assert refusal == {reason: {frozenset(f)} for reason, f in wheel_store._REFUSAL.items()}
+
+
+# The time of a slice --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("timeout", "longest", "default"),
+    [(60.0, 45, 25), (600.0, 585, 25), (30.0, 15, 15), (16.5, 1, 1)],
+)
+def test_a_slice_ends_before_the_ssh_timeout(node, timeout, longest, default):
+    seen = []
+    curl = (node.tools / "curl").read_text().splitlines()[1]
+    node.tool("curl", f'echo "$@" >> {node.tools}/arguments\n{curl}')
+    node.shell.timeout = timeout
+    wheel = node.serve(_wheel(size=None))
+    node.store.prepare([wheel])
+    node.store.fetch(wheel)
+    node.store.fetch(wheel, seconds=longest)
+    for line in (node.tools / "arguments").read_text().splitlines():
+        words = line.split()
+        seen.append(int(words[words.index("--max-time") + 1]))
+    assert seen == [default, longest]
+    for seconds in (longest + 1, 10_000, 0, -1):
+        with pytest.raises(ValueError, match="download step"):
+            node.store.fetch(wheel, seconds=seconds)
+
+
+def test_a_timeout_too_short_for_a_slice_is_refused(node):
+    node.shell.timeout = 15.0
+    with pytest.raises(ValueError, match="SSH timeout"):
+        node.store.fetch(_wheel())
+
+
 # The environment build -------------------------------------------------------------
 
 BUILD = REPOSITORY / "scripts" / "environment-smoke.sbatch"
@@ -981,6 +1268,9 @@ def test_a_build_installs_exactly_the_listed_wheels(build, tmp_path, links):
         "alpha-1.0.dist-info",
         "beta-1.0.dist-info",
     }
+    # Wheels only and offline: no index, no dependency lookup and no build.
+    [install] = [line for line in (tmp_path / "uv").read_text().splitlines() if " install " in line]
+    assert {"--no-index", "--no-deps", "--no-build"} <= set(install.split())
     assert (tmp_path / "mounted").read_text().split() == sorted(w.filename for w in build.wheels)
     # Its own files, no shared cache, and nothing left in the store.
     assert (site / "alpha.py").stat().st_nlink == 1
