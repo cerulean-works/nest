@@ -2216,6 +2216,25 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
                 page.get_by_role("link", name=execution_id[:12]).wait_for()
         self.assertEqual(self.problems, [])
 
+    def test_a_link_whose_state_list_has_an_empty_name_reads_nothing(self):
+        run = self.submit_as(self.member)
+        page = self.page
+        # Choosing a state puts it right, and only that state is asked for.
+        self.corrected(
+            "state=%2C",
+            "a state that doesn’t exist",
+            partial(self.pick, "State", "Succeeded"),
+            {"state": "SUCCEEDED"},
+            run,
+        )
+        for named in ("%2C", "FAILED,,"):
+            with self.subTest(state=named):
+                reads = len(self.listing_reads())
+                self.go(f"/projects/{self.project}/executions?state={named}", "Executions")
+                page.get_by_text("The address names a state that doesn’t exist.").wait_for()
+                page.wait_for_timeout(600)
+                self.assertEqual(len(self.listing_reads()), reads)
+
     def test_a_bound_that_cannot_be_used_is_said_and_nothing_is_listed_until_it_goes(self):
         execution_id = self.submit_as(self.member)
         page = self.open_as(self.member, timezone_id="America/New_York", locale="en-US")

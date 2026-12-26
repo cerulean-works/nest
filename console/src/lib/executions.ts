@@ -537,6 +537,8 @@ export function localToIso(value: string, side: 'from' | 'to' = 'from'): string 
 /** An instant as a `datetime-local` value in the browser's zone; '' for what is not a time. */
 function isoToLocal(iso: string | null): string {
 	if (!iso || !ABSOLUTE_TIME.test(iso)) return '';
+	// Nor is hour 24 one to carry into the next day: it can't be typed either.
+	if (iso.slice(11, 13) === '24') return '';
 	const [year, month, day] = iso.slice(0, 10).split('-').map(Number);
 	// `new Date` would carry an impossible date into the next month.
 	if (!isDate(year, month, day)) return '';
@@ -722,8 +724,9 @@ export function filtersFromUrl(params: URLSearchParams): Filters {
 	if (chosen !== range) refuse('range');
 
 	const states: State[] = [];
-	for (const s of read('state').split(',')) {
-		if (s === '') continue;
+	// An empty parameter is no filter; an empty name inside one that says something is not.
+	const named = read('state');
+	for (const s of named === '' ? [] : named.split(',')) {
 		if (!(STATES as readonly string[]).includes(s)) refuse('state');
 		else if (!states.includes(s as State)) states.push(s as State);
 	}
