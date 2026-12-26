@@ -2074,7 +2074,7 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
         self.shoot("executions-submitter-filter")
         self.assertEqual(self.problems, [])
 
-    def refused(self, status: int):
+    def members_refused(self, status: int):
         """A handler answering `status` to a read; Playwright gives a handler its request too."""
 
         def answer(route):
@@ -2088,7 +2088,7 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
         # Refused, then failed: the listing itself is read either way.
         for status in (403, 500):
             with self.subTest(status=status):
-                self.page.route(route, self.refused(status))
+                self.page.route(route, self.members_refused(status))
                 self.listing()
                 table = self.page.get_by_role("table", name="Executions")
                 table.get_by_role("link", name=execution_id[:12]).wait_for()
@@ -2235,7 +2235,7 @@ class ExecutionsLookupBrowserTests(_ExecutionsBrowserBase):
             [],
         )
 
-    def refused(self, status: int, error: str):
+    def route_error(self, status: int, error: str):
         """A handler answering the lookup with `status` and the error code `error`."""
 
         def answer(route):
@@ -2419,7 +2419,7 @@ class ExecutionsLookupBrowserTests(_ExecutionsBrowserBase):
         # A Nest that records no runs has nothing to ask again with Enter, so its row comes last.
         for error, status in (("listing_timeout", 503), ("", 500), ("executions_unavailable", 409)):
             with self.subTest(error=error):
-                page.route(self.ROUTE, self.refused(status, error))
+                page.route(self.ROUTE, self.route_error(status, error))
                 if error == "listing_timeout":
                     field.fill(str(job))
                 else:
@@ -2479,7 +2479,7 @@ class ExecutionsLookupBrowserTests(_ExecutionsBrowserBase):
         field.fill(execution_id)
         self.answered(menu, f"Model.fit · {execution_id[:12]} alpha · 成功")
         self.assertEqual(menu.get_by_role("group", name="執行紀錄").count(), 1)
-        page.route(self.ROUTE, self.refused(503, "listing_timeout"))
+        page.route(self.ROUTE, self.route_error(503, "listing_timeout"))
         field.fill(secrets.token_hex(16))
         self.answered(menu, "搜尋逾時。請再試一次。")
         page.unroute(self.ROUTE)
@@ -2499,7 +2499,7 @@ class ExecutionsSearchBrowserTests(_ExecutionsBrowserBase):
     within_phone_width = ExecutionsFilterBrowserTests.within_phone_width
     menu = ExecutionsLookupBrowserTests.menu
     answered = ExecutionsLookupBrowserTests.answered
-    refused = ExecutionsLookupBrowserTests.refused
+    route_error = ExecutionsLookupBrowserTests.route_error
 
     def make_run(self, name: str, job_name: str = "") -> str:
         """A finished run of the member's, recorded as `searched.<name>`, whose Slurm job is
@@ -2649,7 +2649,7 @@ class ExecutionsSearchBrowserTests(_ExecutionsBrowserBase):
         self.listing()
         self.listed(fitted)
         page = self.page
-        page.route(self.LISTING, self.refused(503, "listing_timeout"))
+        page.route(self.LISTING, self.route_error(503, "listing_timeout"))
         self.page.get_by_label("Search executions").fill("fit")
         page.get_by_text(self.TIMEOUT).wait_for()
         # A read that failed is never a listing with nothing in it.
@@ -3259,7 +3259,7 @@ class ExecutionsSearchScreenshots(_ExecutionsBrowserBase):
     job_of = ExecutionsSearchBrowserTests.job_of
     local_time = ExecutionsFilterBrowserTests.local_time
     answered = ExecutionsLookupBrowserTests.answered
-    refused = ExecutionsLookupBrowserTests.refused
+    route_error = ExecutionsLookupBrowserTests.route_error
 
     def test_the_search_is_photographed_in_each_language_and_theme(self):
         runs = [self.make_run("fit_model", job_name="alpha-fit") for _ in range(3)]
@@ -3325,7 +3325,7 @@ class ExecutionsSearchScreenshots(_ExecutionsBrowserBase):
         self.assertEqual(table.get_by_role("row").count(), 2)  # the header and the empty row
         self.shoot(f"search-no-match-{name}", page)
         # A listing that read too much history: said apart from an empty result.
-        page.route("**/executions?*", self.refused(503, "listing_timeout"))
+        page.route("**/executions?*", self.route_error(503, "listing_timeout"))
         search.fill("fit")
         page.get_by_text(words["timeout"]).wait_for()
         self.assertEqual(table.count(), 0)
