@@ -15,6 +15,7 @@ import unittest
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCTOR = ROOT / "scripts" / "nest-deploy-doctor.py"
@@ -37,6 +38,9 @@ def compose_available() -> bool:
         return False
     done = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False)
     return done.returncode == 0
+
+
+STATUSES = ("PASS ", "FAIL ", "SKIP ")
 
 
 class Deployment:
@@ -71,18 +75,18 @@ class Deployment:
             },
         }
 
-    def run(self, argv):
+    def capture(self, argv):
+        output = self.output(argv)
+        return doctor.Captured(output, "" if output is not None else "exit code 1")
+
+    def output(self, argv):
         self.argv.append(list(argv))
         if argv[:2] == ["docker", "ps"]:
             service = next(a.rsplit("=", 1)[1] for a in argv if "compose.service=" in a)
-            return doctor.Result(0, f"id-{service}\n")
+            return f"id-{service}\n".encode()
         if argv[:3] == ["docker", "container", "inspect"]:
             found = [self.container(key.removeprefix("id-")) for key in argv[3:]]
-            return doctor.Result(0, json.dumps(found))
-        raise AssertionError(argv)
-
-    def capture(self, argv):
-        self.argv.append(list(argv))
+            return json.dumps(found).encode()
         if "compose" in argv:
             files = [argv[i + 1] for i, a in enumerate(argv) if a == "-f"]
             self.overrides.append(Path(files[-1]).read_text())
@@ -100,12 +104,11 @@ class Deployment:
                 )
         raise AssertionError(argv)
 
-    def check(self, *extra, run=None, capture=None):
+    def check(self, *extra, capture=None):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = doctor.main(
                 ["secrets-runtime", "--project", "nest", "--env-file", "/srv/nest/.env", *extra],
-                docker=doctor.Docker(run=run or self.run),
                 environ={"NEST_DATABASE_PASSWORD": "shell-value-that-must-not-appear"},
                 capture=capture or self.capture,
             )
@@ -215,7 +218,7 @@ class SecretsRuntimeTests(unittest.TestCase):
         self.assertNotIn(name, out)
         code, out, _ = Deployment(values, values, unreadable=(name,)).check()
         self.assertEqual(code, 1)
-        self.assertIn(f"{name}: not checked, its value could not be read", out)
+        self.assertIn(f"{name}: not checked, docker exec failed: exit code 1", out)
         # A profile that is off is not a failure, and is not a yes.
         code, out, _ = Deployment(values, values, disabled=("grpc-certificates",)).check()
         self.assertEqual(code, 0)
@@ -244,7 +247,9 @@ class SecretsRuntimeTests(unittest.TestCase):
                 deployment.rendering = rendering
                 code, out, err = deployment.check()
                 self.assertEqual(code, 1)
-                self.assertRegex(out, r"\AFAIL secret_current: not checked: .*\n\Z")
+                self.assertRegex(
+                    out, r"\AFAIL secret_current: not checked, docker compose config failed: .*\n\Z"
+                )
                 self.assert_no_leak(values.values(), out, err)
 
     def test_no_path_shows_a_value(self):
@@ -253,45 +258,156 @@ class SecretsRuntimeTests(unittest.TestCase):
         old, new = fakes("old"), fakes("new")
         everything = [*old.values(), *new.values(), "shell-value-that-must-not-appear"]
 
-        def docker_error(argv):
-            raise doctor.DockerError("docker ps failed: daemon")
+        shown = f"failed: {NAMES[0]}={old[NAMES[0]]}"
 
-        def bad_json(argv):
-            if argv[:2] == ["docker", "ps"]:
-                return doctor.Result(0, "id-x")
-            return doctor.Result(0, f'[{{"Env": "{old[NAMES[0]]}')
+        def answering(step, answer):
+            """The deployment, but `step` gives `answer` or raises it."""
+            deployment = Deployment(new, old)
+
+            def capture(argv):
+                if step not in argv:
+                    return deployment.capture(argv)
+                if isinstance(answer, Exception):
+                    raise answer
+                return doctor.Captured(answer)
+
+            return deployment, {"capture": capture}
 
         deployments = {
+            f"{step}: {label}": answering(step, answer)
+            for step in ("config", "ps", "inspect", "exec")
+            for label, answer in {
+                "unexpected error": RuntimeError(shown),
+                "Docker error": doctor.DockerError(shown),
+                "not JSON": f'[{{"Env": "{shown}'.encode(),
+                "odd shape": json.dumps([shown]).encode(),
+                "not text": b"\xff" + shown.encode(),
+            }.items()
+            # Any text of a successful `docker ps` is a list of container IDs.
+            if step != "ps" or label not in ("not JSON", "odd shape")
+        }
+        deployments |= {
             "yes": (Deployment(new, new), {}),
             "no": (Deployment(new, old), {}),
             "stopped": (Deployment(new, old, stopped=SERVICES), {}),
             "unreadable": (Deployment(new, old, unreadable=tuple(MOUNTED)), {}),
             "disabled": (Deployment(new, old, disabled=("postgres",)), {}),
-            "docker error": (Deployment(new, old), {"run": docker_error}),
-            "bad JSON": (Deployment(new, old), {"run": bad_json}),
         }
         for label, (deployment, replaced) in deployments.items():
             for extra in ((), ("--json",)):
                 with self.subTest(label, extra=extra):
                     code, out, err = deployment.check(*extra, **replaced)
                     self.assertEqual(code != 0, label != "yes")
-                    self.assertTrue(out or err)
+                    self.assertEqual(err, "")
+                    for line in out.splitlines():
+                        self.assertTrue(json.loads(line) if extra else line.startswith(STATUSES))
                     self.assert_no_leak(
                         everything, out, err, json.dumps(deployment.argv), *deployment.overrides
                     )
+
+    def test_an_interrupt_is_not_swallowed(self):
+        def interrupted(argv):
+            raise KeyboardInterrupt
+
+        values = fakes("a")
+        with self.assertRaises(KeyboardInterrupt):
+            Deployment(values, values).check(capture=interrupted)
+
+    def test_a_failing_docker_program_is_named_by_step_and_exit_code_only(self):
+        """The real command with a `docker` on PATH that writes a canary to stdout and
+        stderr and fails, or does not answer, at each step in turn."""
+        canary = uuid.uuid4().hex
+        values = {name: f"{canary}-{name}" for name in NAMES}
+        deployment = Deployment(values, values)
+        service, target = MOUNTED["NEST_TAILSCALE_AUTHKEY"]
+        steps = {
+            "compose": "docker compose config",
+            "ps": "docker ps",
+            "inspect": "docker container inspect",
+            "exec": "docker exec",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".env").write_text("")
+            answers = {
+                "compose": deployment.rendering,
+                "inspect": json.dumps([deployment.container("controller")]).encode(),
+            }
+            for name, answer in answers.items():
+                (root / name).write_bytes(answer or b"")
+            program = root / "docker"
+            program.write_text(
+                f"""#!/bin/sh
+step=$1
+[ "$1" = container ] && step=inspect
+hit=$step
+[ "$step" = exec ] && [ "$3 $4" != "cat {target}" ] && [ "$3" != test ] && hit=other
+if [ "$hit" = "$FAKE_STEP" ]; then
+    echo {canary}
+    echo {canary} >&2
+    [ "$FAKE_CODE" = hang ] && exec sleep 60
+    exit "$FAKE_CODE"
+fi
+case $step in
+compose | inspect) cat "{root}/$step" ;;
+ps) echo id-x ;;
+exec) echo {canary} ;;
+esac
+"""
+            )
+            program.chmod(0o755)
+
+            def run(step, code, extra, path):
+                out, err = io.StringIO(), io.StringIO()
+                fake = {"PATH": path, "FAKE_STEP": step, "FAKE_CODE": code}
+                with (
+                    mock.patch.dict("os.environ", fake),
+                    mock.patch.object(doctor, "SECRET_STEP_TIMEOUT", 1.0 if code == "hang" else 60),
+                    redirect_stdout(out),
+                    redirect_stderr(err),
+                ):
+                    result = doctor.main(["secrets-runtime", "--env-file", f"{root}/.env", *extra])
+                self.assertEqual((result, err.getvalue()), (1, ""))
+                self.assertNotIn(canary[:6], out.getvalue())
+                return out.getvalue()
+
+            path = f"{root}:/usr/bin:/bin"
+            for extra in ((), ("--json",)):
+                for step, name in steps.items():
+                    for code, reason in {"37": "exit code 37", "hang": "no answer in 1 s"}.items():
+                        with self.subTest(step, code=code, extra=extra):
+                            out = run(step, code, extra, path)
+                            self.assertIn(f"{name} failed: {reason}", out)
+                            if step == "exec":
+                                self.assertIn(f"{service} has the configured", out)
+                            else:
+                                self.assertEqual(len(out.splitlines()), 1, out)
+                with self.subTest("not executable", extra=extra):
+                    program.chmod(0o644)
+                    # A PATH with `env` and no other `docker`.
+                    if not (root / "env").exists():
+                        (root / "env").symlink_to(shutil.which("env") or "/usr/bin/env")
+                    out = run("none", "0", extra, str(root))
+                    self.assertIn("docker compose config failed: it could not be started", out)
+                    program.chmod(0o755)
 
     def test_capture_drops_everything_but_a_successful_output(self):
         canary = uuid.uuid4().hex
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             for script, expected in {
-                f"printf '{canary}\\r\\n'": f"{canary}\r\n".encode(),
-                f"echo {canary}; echo {canary} >&2; exit 1": None,
+                f"printf '{canary}\\r\\n'": doctor.Captured(f"{canary}\r\n".encode()),
+                f"echo {canary}; echo {canary} >&2; exit 3": doctor.Captured(None, "exit code 3"),
             }.items():
                 self.assertEqual(doctor.capture_bytes(["sh", "-c", script]), expected)
             slow = ["sh", "-c", f"echo {canary}; exec sleep 5"]
-            self.assertIsNone(doctor.capture_bytes(slow, timeout=0.3))
-            self.assertIsNone(doctor.capture_bytes(["/nonexistent/docker"]))
+            with mock.patch.object(doctor, "SECRET_STEP_TIMEOUT", 0.3):
+                self.assertEqual(
+                    doctor.capture_bytes(slow), doctor.Captured(None, "no answer in 0.3 s")
+                )
+            missing = doctor.Captured(None, "it could not be started")
+            for argv in (["/nonexistent/docker"], ["env", "/nonexistent/docker"]):
+                self.assertEqual(doctor.capture_bytes(argv), missing)
         self.assertEqual(out.getvalue() + err.getvalue(), "")
 
 
@@ -347,9 +463,9 @@ class ComposeFileTests(unittest.TestCase):
                 "COMPOSE_PROFILES=public-grpc-acme\n"
             )
             shell = {"NEST_DATABASE_PASSWORD": "from the shell"}
-            found = doctor.configured_secrets(str(env_file), "nest", shell, doctor.capture_bytes)
-            self.assertIsNotNone(found)
-            services, values = found
+            services, values = doctor.configured_secrets(
+                str(env_file), "nest", shell, doctor.capture_bytes
+            )
             self.assertIn("grpc-certificates", services)
             self.assertNotIn("postgres", services)
             self.assertTrue(

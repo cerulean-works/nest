@@ -160,6 +160,7 @@ failed, 5 still in progress or timed out, 6 no migrate container found.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hmac
 import importlib
@@ -310,7 +311,7 @@ SETTINGS = (
 )
 
 Runner = Callable[[Sequence[str]], "Result"]
-Capture = Callable[[Sequence[str]], "bytes | None"]
+Capture = Callable[[Sequence[str]], "Captured"]
 
 
 class DockerError(RuntimeError):
@@ -4617,30 +4618,74 @@ ENVIRONMENT_SECRETS = (
 )
 
 
-def capture_bytes(argv: Sequence[str], timeout: float = 60.0) -> bytes | None:
-    """The exact output of a command that may print a secret, or None if it failed.
-    Nothing else of it is kept: its error text, or an exception that carries its
-    output, could hold the value."""
+# Seconds one Docker command of secrets-runtime may take.
+SECRET_STEP_TIMEOUT = 60.0
+
+
+@dataclass
+class Captured:
+    """What a command that may print a secret wrote to stdout, or None and why it failed.
+    `failure` is one of our own texts, never the command's or an exception's."""
+
+    output: bytes | None
+    failure: str = ""
+
+
+class SecretStepError(Exception):
+    """A step of secrets-runtime failed. Its text is ours and safe to print."""
+
+
+def capture_bytes(argv: Sequence[str]) -> Captured:
+    """The exact output of a command that may print a secret. Of a failed one only the
+    exit code is kept: its output, its error text, or an exception that carries either,
+    could hold the value."""
     try:
         done = subprocess.run(
             list(argv),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=timeout,
+            timeout=SECRET_STEP_TIMEOUT,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        return Captured(None, f"no answer in {SECRET_STEP_TIMEOUT:g} s")
     except (OSError, subprocess.SubprocessError):
-        return None
-    return done.stdout if done.returncode == 0 else None
+        return Captured(None, "it could not be started")
+    if argv[0] == "env" and done.returncode in (126, 127):  # `env` found no program to run
+        return Captured(None, "it could not be started")
+    if done.returncode != 0:
+        return Captured(None, f"exit code {done.returncode}")
+    return Captured(done.stdout)
+
+
+@contextlib.contextmanager
+def secret_step(name: str):
+    """Turns any error but our own into one that names only the step."""
+    try:
+        yield
+    except SecretStepError:
+        raise
+    except Exception:  # noqa: BLE001 - its text could hold a value
+        raise SecretStepError(f"{name} failed: unexpected error or answer") from None
+
+
+def step_output(capture: Capture, name: str, argv: Sequence[str]) -> bytes:
+    captured = capture(argv)
+    if captured.output is None:
+        raise SecretStepError(f"{name} failed: {captured.failure}")
+    return captured.output
+
+
+COMPOSE_STEP = "docker compose config"
 
 
 def configured_secrets(
     env_file: str, project: str, environ: Mapping[str, str], capture: Capture
-) -> tuple[set[str], dict[str, str]] | None:
+) -> tuple[set[str], dict[str, str]]:
     """The services the deployment enables and the value of each secret, as Compose
-    reads them from `env_file` alone, or None when Compose cannot say. Only names are
-    written to the override file; the values come back through a pipe."""
+    reads them from `env_file` alone. Only names are written to the override file; the
+    values come back through a pipe."""
     names = sorted({name for _, name, _, _ in MOUNTED_SECRETS} | set(ENVIRONMENT_SECRETS))
     with tempfile.TemporaryDirectory() as tmp:
         override = Path(tmp) / "nest-secrets.yaml"
@@ -4648,32 +4693,19 @@ def configured_secrets(
             "x-nest-secrets:\n" + "".join(f"  {name}: ${{{name}-}}\n" for name in names),
             encoding="utf-8",
         )
-        out = capture(compose_argv(env_file, project, override, shell_settings(environ), False))
-    if out is None:
-        return None
-    try:
-        rendered = json.loads(out)
-    except ValueError:
-        return None
-    if not isinstance(rendered, dict):
-        return None
-    values, services = rendered.get("x-nest-secrets"), rendered.get("services")
-    if not isinstance(values, dict) or not isinstance(services, dict):
-        return None
-    if not all(isinstance(values.get(name), str) for name in names):
-        return None
+        argv = compose_argv(env_file, project, override, shell_settings(environ), False)
+        rendered = json.loads(step_output(capture, COMPOSE_STEP, argv))
+    values, services = rendered["x-nest-secrets"], rendered["services"]
+    if not isinstance(services, dict) or not all(isinstance(values[name], str) for name in names):
+        raise ValueError
     # `config` writes every `$` as `$$`.
     return set(services), {name: values[name].replace("$$", "$") for name in names}
 
 
-def secret_check(service: str, variable: str, configured: str, found: bytes | None) -> Check:
+def secret_check(service: str, variable: str, configured: str, found: bytes) -> Check:
     subject = f"{service} has the configured {variable}"
-    if not configured and not found and found is not None:
+    if not configured and not found:
         return Check("secret_current", "SKIP", f"{subject}: not set, there or here")
-    if found is None:
-        return Check(
-            "secret_current", "FAIL", f"{subject}: not checked, its value could not be read"
-        )
     if hmac.compare_digest(found, configured.encode("utf-8", "surrogatepass")):
         return Check("secret_current", "PASS", f"{subject}: yes")
     return Check(
@@ -4683,24 +4715,44 @@ def secret_check(service: str, variable: str, configured: str, found: bytes | No
     )
 
 
-def secrets_runtime(
-    args, docker: Docker, environ: Mapping[str, str], capture: Capture = capture_bytes
-) -> int:
-    configured = configured_secrets(args.env_file, args.project, environ, capture)
-    if configured is None:
-        emit(
-            [
-                Check(
-                    "secret_current",
-                    "FAIL",
-                    "not checked: docker compose cannot read the deployment; run preflight "
-                    "with the same --env-file, from its checkout",
-                )
-            ],
-            args.json,
-        )
-        return 1
-    enabled, values = configured
+def secret_containers(project: str, service: str, capture: Capture) -> list[dict]:
+    """The running containers of one service, without `docker compose run` ones."""
+    with secret_step("docker ps"):
+        filters = (f"project={project}", f"service={service}")
+        argv = ["docker", "ps", "--all", "--quiet", "--no-trunc"]
+        argv += [arg for f in filters for arg in ("--filter", f"label=com.docker.compose.{f}")]
+        ids = step_output(capture, "docker ps", argv).decode().split()
+    if not ids:
+        return []
+    step = "docker container inspect"
+    with secret_step(step):
+        found = json.loads(step_output(capture, step, ["docker", "container", "inspect", *ids]))
+        return [
+            {"Id": container["Id"], "Env": [str(e) for e in container["Config"]["Env"] or ()]}
+            for container in found
+            if _running(container)
+            and (container["Config"].get("Labels") or {}).get("com.docker.compose.oneoff") != "True"
+        ]
+
+
+def mounted_secret(container: str, target: str, unset: str, capture: Capture) -> bytes:
+    """The file's content; empty when it is absent or holds the placeholder `unset`."""
+    with secret_step("docker exec"):
+        read = capture(["docker", "exec", container, "cat", target])
+        if read.failure.startswith("exit code"):
+            # Compose v5 mounts no file for an empty secret. An image without `test`,
+            # like one without `cat`, stays "not checked".
+            absent = capture(["docker", "exec", container, "test", "!", "-e", target])
+            if absent.output is not None:
+                return b""
+        if read.output is None:
+            raise SecretStepError(f"docker exec failed: {read.failure}")
+        return b"" if read.output == unset.encode() else read.output
+
+
+def secret_checks(args, environ: Mapping[str, str], capture: Capture) -> list[Check]:
+    with secret_step(COMPOSE_STEP):
+        enabled, values = configured_secrets(args.env_file, args.project, environ, capture)
     wanted: list[tuple[str, str, str | None, str]] = [*MOUNTED_SECRETS]
     wanted += [("controller", name, None, "") for name in ENVIRONMENT_SECRETS]
     checks: list[Check] = []
@@ -4711,40 +4763,43 @@ def secrets_runtime(
                 Check("secret_current", "SKIP", f"{service} is not in this deployment's profiles")
             )
             continue
-        running[service] = [
-            container
-            for container in docker.containers(args.project, service)
-            if _running(container)
-            and ((container.get("Config") or {}).get("Labels") or {}).get(
-                "com.docker.compose.oneoff"
-            )
-            != "True"
-        ]
+        running[service] = secret_containers(args.project, service, capture)
         if not running[service]:
             checks.append(
                 Check("secret_current", "FAIL", f"{service}: not checked, it is not running")
             )
     for service, name, target, unset in wanted:
         for container in running.get(service, ()):
-            found: bytes | None
+            subject = f"{service} has the configured {name}: not checked"
             if target is not None:
-                found = capture(["docker", "exec", container["Id"], "cat", target])
-                # Compose v5 mounts no file for an empty secret. An image without
-                # `test`, like one without `cat`, stays "not checked".
-                absent = ["docker", "exec", container["Id"], "test", "!", "-e", target]
-                if found is None and capture(absent) is not None:
-                    found = b""
-                if found == unset.encode():
-                    found = b""
+                try:
+                    found = mounted_secret(container["Id"], target, unset, capture)
+                except SecretStepError as error:
+                    checks.append(Check("secret_current", "FAIL", f"{subject}, {error}"))
+                    continue
             else:
                 prefix = f"{name}="
-                entries = [
-                    entry.removeprefix(prefix)
-                    for entry in (container.get("Config") or {}).get("Env") or ()
-                    if entry.startswith(prefix)
-                ]
-                found = entries[0].encode("utf-8", "surrogatepass") if len(entries) == 1 else None
+                entries = [e for e in container["Env"] if e.startswith(prefix)]
+                if len(entries) != 1:
+                    text = f"{subject}, the container has {len(entries)} entries for it, not one"
+                    checks.append(Check("secret_current", "FAIL", text))
+                    continue
+                found = entries[0].removeprefix(prefix).encode("utf-8", "surrogatepass")
             checks.append(secret_check(service, name, values[name], found))
+    return checks
+
+
+def secrets_runtime(args, environ: Mapping[str, str], capture: Capture = capture_bytes) -> int:
+    """Prints only names, fixed texts, exit codes and counts: no text of Docker or of an
+    exception, which could hold a value (#494)."""
+    try:
+        with secret_step("the comparison"):
+            checks = secret_checks(args, environ, capture)
+    except SecretStepError as error:
+        hint = ""
+        if str(error).startswith(COMPOSE_STEP):
+            hint = "; run preflight with the same --env-file, from its checkout"
+        checks = [Check("secret_current", "FAIL", f"not checked, {error}{hint}")]
     emit(checks, args.json)
     return 1 if any(check.status == "FAIL" for check in checks) else 0
 
@@ -4881,9 +4936,7 @@ def main(
         if args.command == "gateway-runtime":
             return gateway_runtime(args, docker)
         if args.command == "secrets-runtime":
-            return secrets_runtime(
-                args, docker, dict(os.environ if environ is None else environ), capture
-            )
+            return secrets_runtime(args, dict(os.environ if environ is None else environ), capture)
         if args.command == "database-tls-runtime":
             return database_tls_runtime(args, docker)
         return recover_migrate(args, docker)
