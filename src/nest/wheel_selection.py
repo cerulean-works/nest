@@ -387,7 +387,7 @@ class WheelSelector:
             package, version, _, _ = parse_wheel_filename(filename)
         except InvalidWheelFilename:
             raise ValueError("Not a wheel's file name") from None
-        if package != name or (entry["version"] and Version(entry["version"]) != version):
+        if package != name or entry["version"] is not None and Version(entry["version"]) != version:
             raise ValueError("The wheel is another package's")
         if not _SHA256.fullmatch(sha256):
             raise ValueError("Not a SHA-256")

@@ -132,6 +132,34 @@ def _group(pid: int) -> int | None:
 # What the child gets ----------------------------------------------------------
 
 
+def test_the_child_and_uv_see_none_of_the_controllers_environment(fake_uv, tmp_path, monkeypatch):
+    for name in ("NEST_DATABASE_PASSWORD", "NEST_API_TOKEN", "HOME", "PYTHONSTARTUP"):
+        monkeypatch.setenv(name, "canary")
+    # /proc/PID/environ is what a process was started with. The selection child is uv's
+    # parent. Only names are noted: a failure must not print the test runner's values.
+    uv = fake_uv("""
+        seen = {}
+        for who, pid in (("uv", os.getpid()), ("child", os.getppid())):
+            with open(f"/proc/{pid}/environ", "rb") as f: raw = f.read()
+            with open(f"/proc/{pid}/cmdline", "rb") as f: command = f.read()
+            names = [v.partition(b"=")[0].decode() for v in raw.split(b"\\0") if v]
+            seen[who] = {"names": names, "canary": b"canary" in raw,
+                         "command": command.decode().split("\\0")}
+        note("seen", seen)
+        print(GOOD)
+    """)
+    _select(uv)
+    seen = _read(tmp_path / "seen")
+
+    assert str(wheel_selection._CHILD) in seen["child"]["command"]
+    assert seen["child"]["names"] == []
+    assert not seen["child"]["canary"]
+    assert uv in seen["uv"]["command"]
+    assert "HOME" in seen["uv"]["names"]
+    assert not any(name.startswith("NEST_") for name in seen["uv"]["names"])
+    assert not seen["uv"]["canary"]
+
+
 def test_uv_gets_fixed_values_its_pipes_and_only_the_two_files(fake_uv, tmp_path, monkeypatch):
     monkeypatch.setenv("NEST_DATABASE_PASSWORD", "canary")
     before = [resource.getrlimit(n) for n in OWN_LIMITS]
@@ -637,6 +665,7 @@ def _entry(**changes):
         {"wheels": [_entry(name="P0")], "refused": []},
         {"wheels": [_entry(name="other")], "refused": []},
         {"wheels": [_entry(version="2.0")], "refused": []},
+        *({"wheels": [_entry(version=v)], "refused": []} for v in (False, 0, [], {}, "")),
         {"wheels": [_entry(filename="../p0-1.0-py3-none-any.whl")], "refused": []},
         {"wheels": [_entry(filename="p0.tar.gz")], "refused": []},
         {"wheels": [_entry(sha256="a" * 63)], "refused": []},
