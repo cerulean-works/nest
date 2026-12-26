@@ -489,6 +489,14 @@ const LOCAL_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/;
 const ABSOLUTE_TIME =
 	/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
 
+/** Whether the calendar has this date, whatever any zone does that day. */
+function isDate(year: number, month: number, day: number): boolean {
+	const date = new Date(Date.UTC(year, month - 1, day));
+	return (
+		date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+	);
+}
+
 /**
  * A time entered in the browser's zone, as an absolute instant (ISO 8601, RFC 3339). The offset
  * is the one in force on that date, so a time either side of a daylight-saving change is kept
@@ -500,13 +508,13 @@ export function localToIso(value: string, side: 'from' | 'to' = 'from'): string 
 	const parts = LOCAL_TIME.exec(value);
 	if (!parts) return undefined;
 	const [year, month, day, hour, minute] = parts.slice(1).map(Number);
+	if (hour > 23 || minute > 59 || !isDate(year, month, day)) return undefined;
 	// For a time shown twice `new Date` takes the earlier instant; a skipped one it moves on by
 	// as much as was skipped.
 	const date = new Date(year, month - 1, day, hour, minute);
-	// `new Date` would carry an impossible date (31 April, 25:00) into the next month or day.
-	if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day)
-		return undefined;
-	const reads = (d: Date) => d.getHours() === hour && d.getMinutes() === minute;
+	// The date too: a skip can carry a time into the next day.
+	const reads = (d: Date) =>
+		d.getDate() === day && d.getHours() === hour && d.getMinutes() === minute;
 	const offset = date.getTimezoneOffset();
 	if (!reads(date)) {
 		// Back to where the clocks went forward.
@@ -525,6 +533,9 @@ export function localToIso(value: string, side: 'from' | 'to' = 'from'): string 
 /** An instant as a `datetime-local` value in the browser's zone; '' for what is not a time. */
 function isoToLocal(iso: string | null): string {
 	if (!iso || !ABSOLUTE_TIME.test(iso)) return '';
+	const [year, month, day] = iso.slice(0, 10).split('-').map(Number);
+	// `new Date` would carry an impossible date into the next month.
+	if (!isDate(year, month, day)) return '';
 	const date = new Date(iso);
 	if (Number.isNaN(date.getTime())) return '';
 	const pad = (n: number) => String(n).padStart(2, '0');
@@ -655,11 +666,19 @@ export function filtersFromUrl(params: URLSearchParams): Filters {
 	};
 	for (const side of ['from', 'to'] as const) {
 		if (filters[side] === '') continue;
-		const named = new Date(params.get(side)!).toISOString();
+		// Kept as written, not through a `Date`, which holds no more than milliseconds; only the
+		// `z` is raised, the one spelling here that the server doesn't read.
+		const named = params.get(side)!.replace(/z$/, 'Z');
 		if (named !== localToIso(filters[side], side))
 			filters.exact = { ...filters.exact, [side]: named };
 	}
 	return filters;
+}
+
+/** An instant in microseconds, which is what the server compares: `Date` stops at milliseconds. */
+function microseconds(iso: string): number {
+	const below = /\.\d{3}(\d{1,3})/.exec(iso)?.[1] ?? '';
+	return new Date(iso).getTime() * 1000 + Number(below.padEnd(3, '0'));
 }
 
 /**
@@ -671,7 +690,7 @@ export function reversed(f: Pick<Filters, 'range' | 'from' | 'to' | 'exact'>): b
 	const from = boundIso(f, 'from');
 	const to = boundIso(f, 'to');
 	if (from === undefined || to === undefined) return false;
-	return new Date(from).getTime() >= new Date(to).getTime();
+	return microseconds(from) >= microseconds(to);
 }
 
 /**

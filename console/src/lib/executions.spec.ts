@@ -436,11 +436,11 @@ describe('executions', () => {
 		const original = process.env.TZ;
 
 		/** Runs `body` in a zone, and puts the process's own back afterwards. */
-		function inZone<T>(zone: string, body: () => T): T {
+		function inZone<T>(zone: string, body: () => T, names = [zone]): T {
 			process.env.TZ = zone;
 			try {
 				// Node takes up a new zone as it is set; this says where it does not.
-				expect(timeZone(), `process.env.TZ=${zone} did not take effect`).toBe(zone);
+				expect(names, `process.env.TZ=${zone} did not take effect`).toContain(timeZone());
 				return body();
 			} finally {
 				if (original === undefined) delete process.env.TZ;
@@ -609,7 +609,7 @@ describe('executions', () => {
 
 		it('keeps a shared bound in the hour the clocks repeat, until that bound is edited', () => {
 			// 1 November 2026 in New York: 01:30 is at 05:30Z (EDT) and again at 06:30Z (EST).
-			const link = 'range=custom&from=2026-11-01T06%3A30%3A00.000Z&to=2026-11-01T06%3A45%3A00Z';
+			const link = 'range=custom&from=2026-11-01T06%3A30%3A00.000Z&to=2026-11-01T06%3A45%3A00.000Z';
 			inZone('America/New_York', () => {
 				const f = filtersFromUrl(new URLSearchParams(link));
 				expect([f.from, f.to]).toEqual(['2026-11-01T01:30', '2026-11-01T01:45']);
@@ -625,18 +625,24 @@ describe('executions', () => {
 				expect(edited.get('to')).toBe('2026-11-01T06:45:00.000Z');
 				// Two instants an hour apart read the same on the clock, and are still in order.
 				const both = filtersFromUrl(
-					new URLSearchParams('range=custom&from=2026-11-01T05:30:00Z&to=2026-11-01T06:30:00Z')
+					new URLSearchParams(
+						'range=custom&from=2026-11-01T05:30:00.000Z&to=2026-11-01T06:30:00.000Z'
+					)
 				);
 				expect(both.from).toBe(both.to);
 				// The other way round, the same two readings are a range that runs backwards.
 				const backwards = filtersFromUrl(
-					new URLSearchParams('range=custom&from=2026-11-01T06:30:00Z&to=2026-11-01T05:30:00Z')
+					new URLSearchParams(
+						'range=custom&from=2026-11-01T06:30:00.000Z&to=2026-11-01T05:30:00.000Z'
+					)
 				);
 				expect(backwards.from).toBe(backwards.to);
 				expect(reversed(backwards)).toBe(true);
 				// The first occurrence is kept as the end, the second as the start, seconds and all.
 				const first = filtersFromUrl(
-					new URLSearchParams('range=custom&to=2026-11-01T05:30:45Z&from=2026-11-01T05:30:15Z')
+					new URLSearchParams(
+						'range=custom&to=2026-11-01T05:30:45.000Z&from=2026-11-01T05:30:15.000Z'
+					)
 				);
 				expect(listQuery(first)).toBe(
 					'?created_after=2026-11-01T05%3A30%3A15.000Z&created_before=2026-11-01T05%3A30%3A45.000Z'
@@ -653,6 +659,48 @@ describe('executions', () => {
 				const f = filtersFromUrl(new URLSearchParams(link));
 				expect(filtersToUrl(f).get('from')).toBe('2026-11-01T06:30:00.000Z');
 				expect(filtersToUrl(f).get('to')).toBe('2026-11-01T06:45:00.000Z');
+			});
+		});
+
+		it('moves a skipped time to the first one there is, also across midnight', () => {
+			// Nuuk skips from 23:00 on 28 March 2026 to midnight, at 01:00 UTC on the 29th.
+			const nuuk = () => {
+				for (const side of ['from', 'to'] as const) {
+					expect(localToIso('2026-03-28T23:30', side)).toBe('2026-03-29T01:00:00.000Z');
+					expect(localToIso('2026-03-28T23:00', side)).toBe('2026-03-29T01:00:00.000Z');
+				}
+				const f = { ...NO_FILTERS, range: 'custom', from: '2026-03-28T23:30' };
+				expect(listQuery(f)).toBe('?created_after=2026-03-29T01%3A00%3A00.000Z');
+				// A date no calendar has is still no time.
+				expect(localToIso('2026-02-30T12:00')).toBeUndefined();
+				expect(localToIso('2026-04-31T23:30')).toBeUndefined();
+			};
+			// Some builds of the zone data still call it Godthab.
+			inZone('America/Nuuk', nuuk, ['America/Nuuk', 'America/Godthab']);
+			// Samoa skipped the whole of 30 December 2011, at 10:00 UTC.
+			inZone('Pacific/Apia', () => {
+				expect(localToIso('2011-12-30T12:00')).toBe('2011-12-30T10:00:00.000Z');
+			});
+		});
+
+		it('asks for a bound from the page URL with every digit it came with', () => {
+			inZone('America/New_York', () => {
+				const link = new URLSearchParams(
+					'range=custom&from=2026-11-01T06:30:00.000500Z&to=2026-11-01T06:30:00.000700z'
+				);
+				const f = filtersFromUrl(link);
+				const query = new URLSearchParams(listQuery(f));
+				expect(query.get('created_after')).toBe('2026-11-01T06:30:00.000500Z');
+				// The server reads only an upper-case Z.
+				expect(query.get('created_before')).toBe('2026-11-01T06:30:00.000700Z');
+				expect(filtersToUrl(f).get('from')).toBe('2026-11-01T06:30:00.000500Z');
+				// Less than a millisecond apart, and still in order.
+				expect(reversed(f)).toBe(false);
+				expect(reversed({ ...f, exact: { from: f.exact!.to, to: f.exact!.from } })).toBe(true);
+				// A date no calendar has is left out, not carried into the next month.
+				expect(
+					filtersFromUrl(new URLSearchParams('range=custom&from=2026-02-30T00:00:00Z')).from
+				).toBe('');
 			});
 		});
 
