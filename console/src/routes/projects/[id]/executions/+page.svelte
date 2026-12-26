@@ -309,6 +309,8 @@
 
 	/** The time range in words: "last 7 days", or a custom one's bounds. */
 	function rangeWords(f: Filters): string {
+		// Every time is no filter.
+		if (f.range === '0') return '';
 		if (f.range !== 'custom')
 			return RANGES.find((r) => r.value === f.range)?.label.toLocaleLowerCase() ?? '';
 		const from = f.from === '' ? '' : when(localToIso(f.from));
@@ -681,7 +683,7 @@
 						>
 					{/if}
 					<span class="text-small text-muted-foreground"
-						>{filtered
+						>{filterWords
 							? m.exec_list_shown_filtered({ count: String(shown.length), filters: filterWords })
 							: m.exec_list_shown({ count: String(shown.length) })}</span
 					>

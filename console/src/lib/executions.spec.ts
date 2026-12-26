@@ -551,6 +551,49 @@ describe('executions', () => {
 			});
 		});
 
+		it('asks the server for a range across a daylight-saving change at the instants entered', () => {
+			inZone('America/New_York', () => {
+				// Eastern Time: five hours behind UTC in winter, four in summer. The clocks go
+				// from 02:00 to 03:00 at 07:00 UTC on 8 March 2026, and back an hour at 06:00 UTC on
+				// 1 November 2026.
+				const f = filtersFromUrl(
+					new URLSearchParams(
+						'range=custom&from=2026-03-07T17:00:00.000Z&to=2026-03-08T20:00:00.000Z'
+					)
+				);
+				expect([f.from, f.to]).toEqual(['2026-03-07T12:00', '2026-03-08T16:00']);
+				// 27 hours apart, though noon to four the next day reads as 28 on the clock.
+				const from = localToIso(f.from)!;
+				const to = localToIso(f.to)!;
+				expect(from).toBe('2026-03-07T17:00:00.000Z');
+				expect(to).toBe('2026-03-08T20:00:00.000Z');
+				expect(Date.parse(to) - Date.parse(from)).toBe(27 * 3_600_000);
+				expect(reversed(f)).toBe(false);
+				const query = new URLSearchParams(listQuery({ ...f, limit: 50 }));
+				expect(query.get('created_after')).toBe(from);
+				expect(query.get('created_before')).toBe(to);
+				expect(filtersToUrl(f).get('from')).toBe(from);
+				expect(filtersToUrl(f).get('to')).toBe(to);
+				// An hour the clocks skip over moves forward with them: 02:30 doesn't happen that
+				// night, so it is read as the 03:30 the clock shows a moment later.
+				expect(localToIso('2026-03-08T02:30')).toBe('2026-03-08T07:30:00.000Z');
+				expect(localToIso('2026-11-01T01:30')).toBe('2026-11-01T05:30:00.000Z');
+			});
+			// The same wall-clock bounds are other instants in a zone with no change: a link keeps
+			// its instants wherever it is opened, and never its clock times.
+			inZone('Asia/Tokyo', () => {
+				const f = filtersFromUrl(
+					new URLSearchParams(
+						'range=custom&from=2026-03-07T17:00:00.000Z&to=2026-03-08T20:00:00.000Z'
+					)
+				);
+				expect([f.from, f.to]).toEqual(['2026-03-08T02:00', '2026-03-09T05:00']);
+				expect(listQuery({ ...f, limit: 50 })).toBe(
+					'?limit=50&created_after=2026-03-07T17%3A00%3A00.000Z&created_before=2026-03-08T20%3A00%3A00.000Z'
+				);
+			});
+		});
+
 		it('reads the filters from the page URL, ignoring what is not offered', () => {
 			expect(filtersFromUrl(new URLSearchParams(''))).toEqual(NO_FILTERS);
 			expect(filtersFromUrl(new URLSearchParams('state=BOGUS&range=99&from=1&mine=true'))).toEqual(
