@@ -4298,6 +4298,88 @@ class HostSideTest(unittest.TestCase):
             self.assertRegex(image, r"@sha256:[0-9a-f]{64}$", image)
 
 
+@unittest.skipUnless(
+    all(shutil.which(c) for c in ("bash", "true", "grep")), "needs bash, true and grep"
+)
+class RunnerImageToolsTest(unittest.TestCase):
+    """The image's check fails by name when a command or locale is missing (#478)."""
+
+    CHECK = RUNNER_KIT / "image" / "check-tools.sh"
+    PG_BIN = "/usr/lib/postgresql/17/bin"
+
+    def check(self, without: str = "", locales: str = "C.utf8\nen_US.utf8") -> str:
+        """Run the check against stand-ins for every listed command but `without`."""
+        script = self.CHECK.read_text()
+        [listed] = re.findall(r"^commands=\((.*?)^\)", script, re.MULTILINE | re.DOTALL)
+        names = re.sub(r"#.*", "", listed).split()
+        with tempfile.TemporaryDirectory() as directory:
+            for name in names:
+                stand_in = Path(directory, Path(name).name)
+                if name in (without, "locale") or stand_in.is_symlink():
+                    continue
+                real = shutil.which("grep" if name == "grep" else "true")
+                assert real is not None
+                stand_in.symlink_to(real)
+            Path(directory, "locale").write_text(f"#!/bin/sh\nprintf '{locales}\\n'\n")
+            Path(directory, "locale").chmod(0o755)
+            # The PostgreSQL tools are listed by path: a copy looks for them among the
+            # stand-ins, so the result doesn't depend on what this machine has.
+            self.assertIn(self.PG_BIN, script)
+            copy = Path(directory, "check-tools.sh")
+            copy.write_text(script.replace(self.PG_BIN, directory))
+            bash = shutil.which("bash")
+            assert bash is not None
+            result = subprocess.run(
+                [bash, str(copy)],
+                env={"PATH": directory},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        # The build stops on the exit status: 1 exactly when something is named.
+        expected = 1 if "nest-ci image: missing" in result.stderr else 0
+        self.assertEqual(result.returncode, expected, result.stderr)
+        return result.stderr
+
+    def test_a_complete_image_passes(self) -> None:
+        self.assertEqual(self.check(), "")
+
+    def test_a_missing_command_fails_by_name(self) -> None:
+        self.assertEqual(
+            self.check(without="ssh-keygen"), "nest-ci image: missing command: ssh-keygen\n"
+        )
+
+    def test_a_missing_locale_fails_by_name(self) -> None:
+        self.assertEqual(
+            self.check(locales="C.utf8"), "nest-ci image: missing locale: en_US.UTF-8\n"
+        )
+
+    def test_the_image_runs_the_check_and_shares_the_shellcheck(self) -> None:
+        # One instruction a line, comments dropped.
+        dockerfile = (RUNNER_KIT / "image" / "Dockerfile").read_text()
+        dockerfile = re.sub(r"(?m)^\s*#.*\n", "", dockerfile).replace("\\\n", " ")
+        self.assertRegex(dockerfile, r"(?m)^RUN /tmp/install-shellcheck\.sh /usr/local/bin ")
+        installs = re.findall(r"apt-get install ([^&\n]*)", dockerfile)
+        self.assertTrue(installs)
+        self.assertNotIn("shellcheck", " ".join(installs).split())
+        # Run, not only copied in, and as the job's user.
+        self.assertRegex(
+            dockerfile,
+            r"(?m)^RUN setpriv --reuid=runner [^&|;\n]* /usr/local/lib/nest-ci/check-tools\.sh$",
+        )
+        [step] = [
+            step
+            for step in load("tests.yml")["jobs"]["test"]["steps"]
+            if "install-shellcheck.sh" in step.get("run", "")
+        ]
+        self.assertEqual(
+            step["run"],
+            'sudo bash "$GITHUB_WORKSPACE/scripts/ci-runner/image/install-shellcheck.sh"'
+            " /usr/local/bin",
+        )
+        self.assertEqual(step["if"], "needs.route.outputs.self-hosted != 'true'")
+
+
 class RunnerKitSecretsTest(unittest.TestCase):
     """The runner kit never traces, prints or logs a credential."""
 
