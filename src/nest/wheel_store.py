@@ -109,6 +109,8 @@ _RULES = {
     "owner": "it belongs to another account",
     "mode": "its mode is not 0700",
     "realpath": "a parent directory is a symbolic link; set the path `realpath` prints",
+    "workdir": "it is, contains or lies inside the work directory, which every function "
+    "can change; choose a directory beside it",
 }
 """What the operator reads in the log about a store that is refused."""
 
@@ -206,6 +208,8 @@ class WheelStore:
         transport ([`backends.transport.SlurmTransport`]): Runs commands on the login
             node.
         path (`str`): The store's directory. Its parent must exist.
+        work_dir (`str`): The Platform's work directory. Every function's container
+            mounts it, so a store that is, contains or lies inside it is refused.
         max_wheel_bytes (`int`): Largest wheel accepted, whatever the lock says.
         tools (`str`): Where the login node's programs are. Only tests change it: it is
             no setting, and the script ignores the login node's own `PATH`.
@@ -215,17 +219,28 @@ class WheelStore:
         self,
         transport: SlurmTransport,
         path: str,
+        work_dir: str,
         *,
         max_wheel_bytes: int = MAX_WHEEL_BYTES,
         tools: str = _TOOLS,
     ):
         self.path = check_store_path(path)
+        if not work_dir.startswith("/"):
+            raise ValueError("The work directory is not an absolute path")
+        self._work_dir = work_dir
         self._transport = transport
         self._max_wheel_bytes = max_wheel_bytes
         self._tools = tools
 
     def prepare(self, wheels: Sequence[Wheel]) -> StoreState:
-        """Creates the store when needed, checks it, and says which wheels it has."""
+        """
+        Creates the store when needed, checks it, and says which wheels it has.
+
+        A wheel counts as present by its name and size; its hash is not checked. After a
+        build that ended with [`wheel_store.BUILD_WHEELS_CHANGED_EXIT`], call
+        [`wheel_store.WheelStore.verify`] for each listed wheel first: it removes a
+        damaged one. Otherwise every later build would fail the same way.
+        """
         if len(wheels) > _MAX_WHEELS:
             raise ValueError("Too many wheels")
         wanted = "\n".join(f"{_sha256(w.sha256)} {_size(w.size)}" for w in wheels)
@@ -294,7 +309,8 @@ class WheelStore:
         self, op: str, values: dict[str, str], *, timeout: float | None = None
     ) -> dict[str, str]:
         nonce = secrets.token_hex(8)
-        values = {"OP": op, "STORE": self.path, "NONCE": nonce, **values}
+        fixed = {"OP": op, "STORE": self.path, "WORK_DIR": self._work_dir, "NONCE": nonce}
+        values = {**fixed, **values}
         assignments = "".join(f"{key}={shlex.quote(value)}\n" for key, value in values.items())
         script = _SCRIPT.read_text(encoding="utf-8") + assignments + "main\n"
         # An empty environment: nothing a login profile exports reaches the script.

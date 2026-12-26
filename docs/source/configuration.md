@@ -836,16 +836,19 @@ download packages for such a Platform yet. The Controller refuses to start while
 
 The store that is being built for this has requirements to check with the site early:
 
-- It is a directory outside `WORKDIR`, given by its real path, without symbolic links.
-  It belongs to the Controller's HPC account with mode 0700. Nest creates it and refuses
-  one that is open to others or belongs to someone else; it never repairs one.
+- It is a directory outside `WORKDIR`, which every function can change. Nest refuses one
+  that is `WORKDIR`, contains it or lies inside it, also through a symbolic link. One
+  beside it, such as `/a/nest-store` and `/a/nest`, is fine.
+- It is given by its real path, without symbolic links, and belongs to the Controller's
+  HPC account with mode 0700. Nest creates it and refuses one that is open to others or
+  belongs to someone else; it never repairs one.
 - **The compute nodes that build environments must see the store and be able to write to
   it.** Each build job links its wheels into a directory of its own there, or copies them
   when the filesystem has no hard links, and checks them again. A job that can't write
   there fails; it never uses the work directory instead.
 - The login node needs `bash`, `curl`, `flock`, GNU coreutils and findutils in `/usr/bin`
-  or `/bin`, and direct HTTPS access
-  to `files.pythonhosted.org`: a proxy set in the account's environment is not used.
+  or `/bin`, and direct HTTPS access to `files.pythonhosted.org`: a proxy set in the
+  account's environment is not used.
 
 #### Interconnect preflight
 

@@ -66,8 +66,16 @@ check_directory() {
 }
 
 check_store() {
-    local real name
+    local real work name
     [[ -d "${STORE%/*}/" ]] || result missing what=parent
+    # Every function's container mounts the work directory. Checked before anything is
+    # created; either may not exist yet.
+    real=$(realpath -m -- "$STORE") || result tool_failed tool=realpath
+    work=$(realpath -m -- "$WORK_DIR") || result tool_failed tool=realpath
+    [[ "$real" == /* && "$work" == /* ]] || result tool_failed tool=realpath
+    if [[ "${real%/}/" == "${work%/}/"* || "${work%/}/" == "${real%/}/"* ]]; then
+        result unsafe rule=workdir what=store
+    fi
     check_directory store "$STORE"
     real=$(realpath -e -- "$STORE") || result tool_failed tool=realpath
     [[ "$real" == "$STORE" ]] || result unsafe rule=realpath what=store

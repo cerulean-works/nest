@@ -168,11 +168,14 @@ class Node:
         self.tools = root / "tools"
         self.tools.mkdir()
         self.path = root / "fs" / "store"
+        self.work = root / "work"
         self.path.parent.mkdir()
         self.shell = LocalShell()
         self.certificate = certificate
         self.server = server
-        self.store = WheelStore(self.shell, str(self.path), tools=f"{self.tools}:{SYSTEM}")
+        self.store = WheelStore(
+            self.shell, str(self.path), str(self.work), tools=f"{self.tools}:{SYSTEM}"
+        )
         # The only change to curl: where the test's host is, and whom to trust.
         self.tool(
             "curl",
@@ -308,7 +311,11 @@ def test_the_largest_size_applies_with_and_without_a_size(node):
     wheel = node.serve(_wheel())
     node.store.prepare([wheel])
     small = WheelStore(
-        node.shell, str(node.path), max_wheel_bytes=100_000, tools=f"{node.tools}:{SYSTEM}"
+        node.shell,
+        str(node.path),
+        str(node.work),
+        max_wheel_bytes=100_000,
+        tools=f"{node.tools}:{SYSTEM}",
     )
     assert node.reason(small.fetch, wheel) == "too_large"
     assert node.server.requests == []
@@ -452,11 +459,11 @@ def test_the_login_environment_does_not_choose_the_tools(node, monkeypatch, tmp_
         (evil / name).chmod(0o755)
     node.shell.environment = {"PATH": f"{evil}:{SYSTEM}", "BASH_ENV": f"{evil}/env"}
     monkeypatch.setenv("PATH", f"{evil}:{SYSTEM}")
-    WheelStore(node.shell, str(node.path)).prepare([])
+    WheelStore(node.shell, str(node.path), str(node.work)).prepare([])
     # The account's own shell reads BASH_ENV before Nest's command, so only that one ran.
     (evil / "ran").unlink(missing_ok=True)
     del node.shell.environment["BASH_ENV"]
-    WheelStore(node.shell, str(node.path)).prepare([])
+    WheelStore(node.shell, str(node.path), str(node.work)).prepare([])
     assert not (evil / "ran").exists()
 
 
@@ -484,6 +491,13 @@ def test_only_plain_values_are_sent(node):
 
 # Unsafe stores -------------------------------------------------------------------
 
+
+def _identity(path: Path) -> tuple[int, ...]:
+    """What a change would show. Not the access time, which following a symlink updates."""
+    found = path.lstat()
+    return (found.st_ino, found.st_mode, found.st_uid, found.st_mtime_ns, found.st_ctime_ns)
+
+
 DIRECTORIES = ["store", "wheels", "partial", "lists", "builds"]
 
 
@@ -502,20 +516,20 @@ def test_an_unsafe_directory_is_refused_and_left_alone(node, caplog, what, rule)
         aside = path.with_name("aside")
         path.rename(aside)
         path.symlink_to(aside) if rule == "symlink" else path.write_text("")
-    before = path.lstat()
+    before = _identity(path)
     for step in (lambda w: node.store.prepare([w]), node.store.fetch, node.store.verify):
         with pytest.raises(WheelStoreError) as caught:
             step(wheel)
         assert caught.value.reason == "unsafe"
         assert caught.value.fields == {"rule": rule, "what": what}
-    assert path.lstat() == before
+    assert _identity(path) == before
     assert wheel_store._RULES[rule] in caplog.text and f"part={what}" in caplog.text
     assert node.server.requests == []
 
 
 def test_a_symlinked_parent_is_refused_with_advice(node, caplog, tmp_path):
     (tmp_path / "link").symlink_to(node.path.parent)
-    store = WheelStore(node.shell, str(tmp_path / "link" / "store"))
+    store = WheelStore(node.shell, str(tmp_path / "link" / "store"), str(node.work))
     with pytest.raises(WheelStoreError) as caught:
         store.prepare([])
     assert caught.value.fields == {"rule": "realpath", "what": "store"}
@@ -555,13 +569,13 @@ def test_an_unsafe_file_is_refused_and_left_alone(node, tmp_path, what, rule):
         "lock": [lambda: node.store.fetch(wheel), lambda: node.store.write_list([])],
         "list": [lambda: node.store.write_list([wheel])],
     }[what]
-    before = path.lstat()
+    before = _identity(path)
     for step in steps:
         with pytest.raises(WheelStoreError) as caught:
             step()
         assert caught.value.reason == "unsafe"
         assert caught.value.fields == {"rule": rule, "what": what}
-    assert path.lstat() == before
+    assert _identity(path) == before
     assert outside.read_bytes() == DATA
 
 
@@ -572,6 +586,43 @@ def test_a_partial_file_with_another_link_is_not_continued(node, tmp_path):
     os.link(node.partial(wheel), tmp_path / "other")
     assert node.store.fetch(wheel).gained == len(DATA)
     assert (tmp_path / "other").read_bytes() == DATA[:1000]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize(
+    ("store", "work", "refused"),
+    [
+        ("a/nest", "a/nest", True),
+        ("a/nest/store", "a/nest", True),
+        ("a/nest/not/yet", "a/nest", True),
+        ("a/nest", "a/nest/work", True),
+        ("a/nest-store", "a/nest", False),
+        ("a/nest", "a/nest-store", False),
+    ],
+)
+def test_a_store_must_be_separate_from_the_work_directory(
+    node, tmp_path, caplog, store, work, refused, linked
+):
+    (tmp_path / work).mkdir(parents=True)
+    (tmp_path / store).parent.mkdir(parents=True, exist_ok=True)
+    before = sorted(tmp_path.rglob("*"))
+    work_dir = tmp_path / work
+    if linked:
+        work_dir = node.tools / "work-link"
+        work_dir.symlink_to(tmp_path / work)
+        before = sorted(tmp_path.rglob("*"))
+    wheels = WheelStore(node.shell, str(tmp_path / store), str(work_dir))
+    if not refused:
+        wheels.prepare([])
+        assert (tmp_path / store / "wheels").is_dir()
+        return
+    for step in (lambda: wheels.prepare([]), lambda: wheels.fetch(_wheel())):
+        with pytest.raises(WheelStoreError) as caught:
+            step()
+        assert caught.value.reason == "unsafe"
+        assert caught.value.fields == {"rule": "workdir", "what": "store"}
+    assert "choose a directory beside it" in caplog.text
+    assert sorted(tmp_path.rglob("*")) == before
 
 
 def test_a_missing_parent_and_a_missing_store_are_reported(node):
@@ -722,8 +773,6 @@ def test_a_failing_tool_is_reported_and_the_next_run_recovers(node, step, tool, 
             assert caught.value.reason == "tool_failed"
         elif tool == "curl":
             assert caught.value.fields == {"tool": "curl"}
-        elif tool == "realpath" and how.startswith("echo"):
-            assert caught.value.reason == "unsafe"
         else:
             assert caught.value.reason == "tool_failed"
             assert caught.value.fields == {"tool": tool}
@@ -1064,6 +1113,37 @@ def test_no_failing_program_shows_the_stores_path(build, tool, links):
         assert done.returncode == expected.get(tool, 7), text
         assert "the runtime was not marked ready" in text
         assert not (build.runtime / ".ready").exists()
+
+
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("where", ["inside", "same", "around", "beside"])
+def test_the_job_refuses_a_store_that_is_not_separate(build, tmp_path, where, linked):
+    moved = {
+        "inside": build.base / "store",
+        "same": tmp_path / "work",
+        "around": tmp_path / "around",
+        "beside": tmp_path / "work-store",
+    }[where]
+    if where == "same":
+        for part in build.node.path.iterdir():
+            part.rename(moved / part.name)
+        moved.chmod(0o700)
+    else:
+        build.node.path.rename(moved)
+    if where == "around":
+        build.base = build.base.rename(moved / "work")
+        build.directory = build.base / "environments" / ENV_ID
+    if linked:
+        (tmp_path / "work-link").symlink_to(build.base)
+        build.base = tmp_path / "work-link"
+    done = build.run(store=moved)
+    if where == "beside":
+        assert done.returncode == 0, done.stdout + done.stderr
+        return
+    assert done.returncode == wheel_store.BUILD_STORE_UNUSABLE_EXIT[0], done.stderr
+    assert "not separate from the work directory" in done.stderr
+    assert list((moved / "builds").iterdir()) == []
+    assert not (build.runtime / ".venv").exists()
 
 
 def test_a_requeued_job_replaces_what_its_killed_run_left(build):

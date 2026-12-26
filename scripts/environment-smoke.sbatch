@@ -212,7 +212,7 @@ store_entry() {
 # JOB_WHEELS to a directory of this job with those files, each checked there.
 collect_wheels() {
     local list line name source part
-    local copying=0 needed free
+    local copying=0 needed free work
     local -A listed=()
     for part in "" /wheels /lists /builds; do
         [[ "$(find "$STORE$part" -maxdepth 0 -printf '%y %U %m')" =~ ^"d $EUID "2?700$ ]] ||
@@ -220,6 +220,11 @@ collect_wheels() {
     done
     [[ "$(realpath -e -- "$STORE")" == "$STORE" ]] ||
         store_failed 7 "the wheel store's path has a symbolic link on $(hostname)"
+    # Every function's container mounts the work directory.
+    work=$(realpath -e -- "$BASE") || work=""
+    if [[ "$work" != /* || "$STORE/" == "${work%/}/"* || "${work%/}/" == "$STORE/"* ]]; then
+        store_failed 7 "the wheel store is not separate from the work directory"
+    fi
     store_entry "$STORE/lists/$LIST_ID" f || store_failed 6 "the list of wheels is missing"
     list=$(cat -- "$STORE/lists/$LIST_ID") || store_failed 6 "the list of wheels is unreadable"
     # An empty list is an empty file; any other ends with one newline.
