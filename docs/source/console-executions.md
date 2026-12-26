@@ -104,10 +104,26 @@ On narrow screens the table drops columns as the width shrinks, until only
   characters of one, or by part of a function's or a job's name. It searches once
   you stop typing, or at once on Enter. A run found by the job ID of an earlier
   attempt than its latest one says which attempt matched.
-- Filter by state (several at once), by the time Nest accepted the run, and by
-  **Only mine**, a toggle button that shows a check while it's on. The filters
-  are kept in the page's address, so a link can be shared and Back steps through
-  earlier choices; **Clear all** removes them all.
+- Filter by state (several at once), by the time Nest accepted the run, by
+  **Only mine**, a toggle button that shows a check while it's on, by **Submitter**
+  (one of the Project's members) and by **Partition** (the partition's exact name,
+  as Slurm reports it). The filters are kept in the page's address, so a link can
+  be shared and Back steps through earlier choices; **Clear all** removes them all.
+- **Accepted** offers the last 24 hours, 7 days or 30 days, or **Custom** for a
+  range of your own. With Custom, a **Start** and an **End** appear; either may
+  be left empty, for no bound on that side. The times are in your browser's own
+  time zone, which the page names beside them, and they are compared with the
+  time Nest accepted the run, not with when Slurm started it. A bound is applied
+  once it is whole. A start that isn't before the end is marked on both fields
+  and nothing is asked for until one of them is changed; the listing stays the
+  one for the bounds asked before.
+- The submitter menu lists the Project's members by name (the first 12 characters
+  of their ID for a member without a display name); its first choice, **Any
+  submitter**, clears the filter. The menu is offered only when the Console could
+  read the Project's members. A **Submitter** in a shared link who isn't among the
+  members any more is still shown as chosen, so it can be cleared.
+- **Partition** is applied once you stop typing, or at once on Enter; Escape clears
+  the field, as it does the search box.
 - The list shows 50 runs at a time, newest first; **Show more** loads the next 50.
 - The function's name and the Python version are what the SDK sent with the
   call (`__module__`, `__qualname__` and the interpreter's major.minor). The
@@ -601,7 +617,9 @@ controller` (see [Monitoring](monitoring#storage-signals)): archive
 are off. To stop a task, unset its setting and restart.
 
 The routes behind the page are `GET /api/projects/<id>/executions` (with
-`state`, `created_after`, `created_before`, `mine`, `limit` and `page_token`),
+`q`, `state`, `created_after`, `created_before`, `mine`, `submitter`,
+`partition`, `limit` and `page_token`), and the submitter menu's names come from
+`GET /api/projects/<id>/members`,
 `GET .../executions/<execution ID>`, `GET .../executions/<execution ID>/logs`
 (with `download=1` for the file), `GET .../executions/<execution ID>/build-log`
 (platform administrators; `download=1` too; `403 platform_admin_required`

@@ -3,6 +3,7 @@
 		Button,
 		CopyButton,
 		EmptyState,
+		FormError,
 		hint,
 		Icon,
 		Input,
@@ -29,9 +30,11 @@
 		NO_FILTERS,
 		PAGE_SIZE,
 		ranges,
+		reversed,
 		STATES,
 		stateLabel,
 		submitter,
+		timeZone,
 		toneOf,
 		type ExecutionList,
 		type ExecutionRow,
@@ -139,9 +142,11 @@
 	 */
 	function choose(change: Partial<Filters>, replace = false) {
 		clearTimeout(timer);
-		const next = { ...filters, q: typed, ...change };
+		// Both typed fields go along: the timer one of them was waiting on is gone.
+		const next = { ...filters, q: typed, partition: typedPartition, ...change };
 		const query = filtersToUrl(next).toString();
 		sent = next.q;
+		sentPartition = next.partition;
 		// Against what was last asked for, which may still be loading: undoing that choice has to
 		// navigate too, or its listing lands over this one.
 		if (query === filtersToUrl(filters).toString()) return;
@@ -153,68 +158,150 @@
 		);
 	}
 
-	/** Clears every filter, the search term too. */
+	/** Clears every filter, the search term and the partition too. */
 	function clearAll() {
 		typed = '';
+		typedPartition = '';
 		choose(NO_FILTERS);
 	}
 
+	/** The fields that are typed into: the search box, and the partition's exact name. */
+	type Field = 'q' | 'partition';
+
 	/** What is typed in the search box. It follows the page URL once the search is not typing ahead of it. */
 	let typed = $state('');
-	/** The term last asked for from the search box: the page URL's own, until it differs from this. */
+	/** What is typed in the partition field, likewise. */
+	let typedPartition = $state('');
+	/** The term and the partition last asked for from those fields: the page URL's own, until each differs from them. */
 	let sent = '';
+	let sentPartition = '';
 	let timer: ReturnType<typeof setTimeout> | undefined;
+
+	/** The bounds typed in the custom range's fields. Each follows the page URL once that bound is not typing ahead of it. */
+	let from = $state('');
+	let to = $state('');
+	/** The bounds last asked for from those fields: the page URL's own, until each differs from them. */
+	let sentFrom = '';
+	let sentTo = '';
+	/** When a bound was last typed. A listing read that began before then carries older bounds. */
+	let typedAt = 0;
 
 	// The page brings the filters of its URL: the controls follow them from now on.
 	$effect(() => {
-		const q = data.filters.q;
+		const f = data.filters;
+		const now = data.now;
 		untrack(() => {
 			chosen = null;
-			if (q !== sent) {
-				sent = q;
-				typed = q;
+			if (f.q !== sent) {
+				sent = f.q;
+				typed = f.q;
+			}
+			if (f.partition !== sentPartition) {
+				sentPartition = f.partition;
+				typedPartition = f.partition;
+			}
+			// A read still on its way from before a bound was typed was asked for other bounds
+			// (Back, a shared link and a newer choice began reading after it): it doesn't replace them.
+			if (now < typedAt) return;
+			if (f.from !== sentFrom) {
+				sentFrom = f.from;
+				from = f.from;
+			}
+			if (f.to !== sentTo) {
+				sentTo = f.to;
+				to = f.to;
 			}
 		});
 	});
 
-	// A search still waiting for typing to pause is dropped with the page it was typed on: it
-	// would bring the reader back to the listing they left.
+	// A search or a partition still waiting for typing to pause is dropped with the page it was
+	// typed on: it would bring the reader back to the listing they left.
 	const projectId = $derived(data.id);
 	$effect(() => {
 		void projectId;
 		return () => clearTimeout(timer);
 	});
 
-	/** Searches for a term now, in the current history entry's place. */
-	function search(term: string) {
-		choose({ q: term }, true);
+	/** Searches for what is typed now, in the current history entry's place. */
+	function search() {
+		choose({}, true);
 	}
 
 	/** Searches once typing pauses. */
 	function paused() {
 		clearTimeout(timer);
-		timer = setTimeout(() => search(typed), 300);
+		timer = setTimeout(search, 300);
 	}
 
-	/** Whether an input method is composing in the search box: its keys and interim text are not a search. */
+	/** Whether an input method is composing in a field: its keys and interim text are not a search. */
 	let composing = false;
 
-	/** A key in the search box: Enter searches now, Escape clears the term. */
-	function pressed(event: KeyboardEvent) {
+	/** A key in the search box or the partition field: Enter searches now, Escape clears the field. */
+	function pressed(event: KeyboardEvent, field: Field) {
 		// The key that ends a composition is not a search either.
 		if (composing || event.isComposing) return;
 		if (event.key === 'Enter') {
 			event.preventDefault();
-			search(typed);
-		} else if (event.key === 'Escape' && typed !== '') {
+			search();
+		} else if (event.key === 'Escape') {
+			if (field === 'q') {
+				if (typed === '') return;
+				typed = '';
+			} else {
+				if (typedPartition === '') return;
+				typedPartition = '';
+			}
 			event.preventDefault();
-			typed = '';
-			search('');
+			search();
 		}
 	}
 
 	const STATE_OPTIONS = STATES.map((s) => ({ value: s, label: stateLabel(s) }));
 	const RANGES = ranges();
+	/** The ranges offered, with Custom for bounds of the reader's own. */
+	const RANGE_OPTIONS = [...RANGES, { value: 'custom', label: m.usage_range_custom() }];
+
+	/** Whether the fields hold a start that isn't before its end. It is said beside them, and never asked for. */
+	const backwards = $derived(reversed({ range: filters.range, from, to }));
+
+	/** A bound being typed, whole or not: from now on, the fields are ahead of what is being read. */
+	function typing() {
+		typedAt = Date.now();
+	}
+
+	/**
+	 * Applies the bounds once one is whole (the field's own `change`): a half-typed time is an
+	 * empty one, and is never a search. Typing, which repeats, replaces the history entry.
+	 */
+	function bounded() {
+		if (backwards) return;
+		sentFrom = from;
+		sentTo = to;
+		choose({ from, to }, true);
+	}
+
+	/** The members whose runs can be listed: the submitter menu's choices, or null when the page has none. */
+	const SUBMITTERS = $derived.by(() => {
+		const read = data.members;
+		if (!read?.ok) return null;
+		const option = (user_id: string, display_name: string | null) => ({
+			value: user_id,
+			label: display_name || user_id.slice(0, 12)
+		});
+		const options = read.value.members.map((member) => option(member.user_id, member.display_name));
+		// A submitter only the page URL names (since removed from the Project) stays chosen, so it can be cleared.
+		const chosenId = filters.submitter;
+		if (chosenId !== '' && !options.some((o) => o.value === chosenId))
+			options.push(option(chosenId, null));
+		return options;
+	});
+	/** What the submitter menu shows for no submitter: an empty value is no choice there. */
+	const ANY_SUBMITTER = 'any';
+
+	/** A member's name as the listing says it: their display name, else the first 12 characters of their ID. */
+	const submitterName = $derived(
+		SUBMITTERS?.find((o) => o.value === filters.submitter)?.label ?? filters.submitter.slice(0, 12)
+	);
 	/** What the range control shows: the chosen range, or Custom for bounds that reached the page URL. */
 	const rangeLabel = $derived(
 		RANGES.find((r) => r.value === filters.range)?.label ?? m.usage_range_custom()
@@ -238,7 +325,7 @@
 			states.join(m.exec_list_filter_join()),
 			rangeWords(filters),
 			filters.mine && m.exec_list_filter_mine(),
-			filters.submitter && m.exec_list_filter_submitter({ submitter: filters.submitter }),
+			filters.submitter && m.exec_list_filter_submitter({ submitter: submitterName }),
 			filters.partition && m.exec_list_filter_partition({ partition: filters.partition })
 		]
 			.filter(Boolean)
@@ -400,7 +487,7 @@
 						composing = false;
 						paused();
 					}}
-					onkeydown={pressed}
+					onkeydown={(event) => pressed(event, 'q')}
 				/>
 			</div>
 			{#if filtered}
@@ -430,19 +517,96 @@
 			<Select.Root
 				type="single"
 				bind:value={() => filters.range, (v) => choose({ range: v })}
-				items={[...RANGES]}
+				items={RANGE_OPTIONS}
 			>
 				<!-- The chosen range is drawn here, so one that only the page URL names is said too. -->
 				<Select.Trigger variant="quiet" size="bar" aria-label={m.exec_list_col_accepted()}
 					>{rangeLabel}</Select.Trigger
 				>
 				<Select.Content>
-					{#each RANGES as r (r.value)}<Select.Item value={r.value} label={r.label} />{/each}
+					{#each RANGE_OPTIONS as r (r.value)}<Select.Item value={r.value} label={r.label} />{/each}
 				</Select.Content>
 			</Select.Root>
+			{#if filters.range === 'custom'}
+				<!-- Custom bounds join the range menu only while Custom is chosen. -->
+				<div class="flex flex-wrap items-center gap-1.5">
+					<Label for="executions-from" class="sr-only">{m.exec_list_range_start()}</Label>
+					<Input
+						id="executions-from"
+						type="datetime-local"
+						class="h-7 w-44"
+						bind:value={from}
+						oninput={typing}
+						onchange={bounded}
+						aria-invalid={backwards}
+						aria-describedby="executions-range-note"
+					/>
+					<span class="text-muted-foreground" aria-hidden="true">–</span>
+					<Label for="executions-to" class="sr-only">{m.exec_list_range_end()}</Label>
+					<Input
+						id="executions-to"
+						type="datetime-local"
+						class="h-7 w-44"
+						bind:value={to}
+						oninput={typing}
+						onchange={bounded}
+						aria-invalid={backwards}
+						aria-describedby="executions-range-note"
+					/>
+					<span id="executions-range-note" class="text-small text-muted-foreground">
+						{m.exec_list_range_zone({ zone: timeZone() })}
+					</span>
+					<FormError class="basis-full" error={backwards ? m.exec_list_range_reversed() : ''} />
+				</div>
+			{/if}
 			<FilterToggle bind:pressed={() => filters.mine, (on) => choose({ mine: on })}>
 				{m.exec_list_only_mine()}
 			</FilterToggle>
+			{#if SUBMITTERS !== null}
+				<Select.Root
+					type="single"
+					bind:value={
+						() => filters.submitter || ANY_SUBMITTER,
+						(v) => choose({ submitter: v === ANY_SUBMITTER ? '' : v })
+					}
+					items={SUBMITTERS}
+				>
+					<!-- The first choice clears the filter; the menu has no empty value, so it stands for one. -->
+					<Select.Trigger
+						variant="quiet"
+						size="bar"
+						class="max-w-48"
+						aria-label={m.exec_list_col_submitter()}
+					>
+						{filters.submitter === '' ? m.exec_list_any_submitter() : submitterName}
+					</Select.Trigger>
+					<Select.Content>
+						<Select.Item value={ANY_SUBMITTER} label={m.exec_list_any_submitter()} />
+						{#each SUBMITTERS as s (s.value)}<Select.Item value={s.value} label={s.label} />{/each}
+					</Select.Content>
+				</Select.Root>
+			{/if}
+			<div class="relative min-w-0">
+				<Label for="executions-partition" class="sr-only">{m.exec_list_partition()}</Label>
+				<Input
+					id="executions-partition"
+					type="text"
+					autocomplete="off"
+					spellcheck="false"
+					placeholder={m.exec_list_partition()}
+					class="h-7 w-36"
+					bind:value={typedPartition}
+					oninput={() => {
+						if (!composing) paused();
+					}}
+					oncompositionstart={() => (composing = true)}
+					oncompositionend={() => {
+						composing = false;
+						paused();
+					}}
+					onkeydown={(event) => pressed(event, 'partition')}
+				/>
+			</div>
 		</div>
 
 		<p class="mb-4 max-w-2xl text-body text-muted-foreground">

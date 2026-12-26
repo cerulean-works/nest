@@ -11,6 +11,7 @@ with no ID leaking across Projects and no registered secret in a log answer.
 
 import json
 import os
+import re
 import secrets
 import urllib.error
 import urllib.parse
@@ -1875,6 +1876,292 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.assertEqual(len(self.hpc.calls("scancel")), 1)
         # FakeHpc's scancel ends the job at once: the page shows the state Slurm reports.
         self.page.get_by_label("Execution summary").get_by_text("Cancelled", exact=True).wait_for()
+        self.assertEqual(self.problems, [])
+
+
+class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
+    """#491: the listing's filters for a custom time range, a submitter and a partition."""
+
+    def local_time(self, hours: float = 0) -> str:
+        """A time `hours` from now, as a `datetime-local` field takes it, in the browser's zone."""
+        return self.page.evaluate(
+            "(hours) => {"
+            "const d = new Date(Date.now() + hours * 3_600_000);"
+            "const pad = (n) => String(n).padStart(2, '0');"
+            "return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`"
+            "+ `T${pad(d.getHours())}:${pad(d.getMinutes())}`; }",
+            hours,
+        )
+
+    def listing_reads(self) -> list[str]:
+        """The listing's reads since the test began, newest last."""
+        return [
+            r for r in self.requests if r.startswith(f"/api/projects/{self.project}/executions?")
+        ]
+
+    def within_phone_width(self, *names: str) -> None:
+        """At 390 px, each named control lies whole across the width, so each can be reached."""
+        for name in names:
+            with self.subTest(control=name):
+                box = self.page.get_by_label(name, exact=True).bounding_box()
+                self.assertIsNotNone(box, name)
+                self.assertGreaterEqual(box["x"], 0)
+                self.assertLessEqual(box["x"] + box["width"], 390)
+
+    def test_a_custom_range_lists_the_runs_nest_accepted_between_its_bounds(self):
+        execution_id = self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        table = page.get_by_role("table", name="Executions")
+        start, end = page.get_by_label("Start"), page.get_by_label("End")
+        self.pick("Accepted", "Custom")
+        start.wait_for()
+        end.wait_for()
+        # Either bound may be left alone: the start alone lists what Nest accepted since it.
+        start.fill(self.local_time(-1))
+        page.wait_for_url(re.compile("range=custom&from="))
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertIn("created_after=", self.listing_reads()[-1])
+        self.assertNotIn("created_before=", self.listing_reads()[-1])
+        end.fill(self.local_time(1))
+        page.wait_for_url(re.compile("&to="))
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        read = self.listing_reads()[-1]
+        self.assertIn("created_after=", read)
+        self.assertIn("created_before=", read)
+        self.assertIn("between", page.get_by_text("1 shown, filtered by").inner_text())
+        # The bounds are this browser's own times: the page says which zone, and of what.
+        zone = page.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone")
+        self.assertEqual(
+            page.locator("#executions-range-note").inner_text(),
+            f"Times are when Nest accepted the run, in {zone}.",
+        )
+        # A run Nest accepted after the range ended is left out.
+        start.fill(self.local_time(-3))
+        end.fill(self.local_time(-2))
+        table.get_by_text("No Executions match these filters").wait_for()
+        self.assertNotIn(execution_id[:12], table.inner_text())
+        bounds = (start.input_value(), end.input_value())
+        # The range is kept in the address, so it is there again after a reload.
+        page.reload()
+        table.get_by_text("No Executions match these filters").wait_for()
+        self.assertEqual((start.input_value(), end.input_value()), bounds)
+        self.assertIn("created_before=", self.listing_reads()[-1])
+        self.shoot("executions-custom-range")
+        self.assertEqual(self.problems, [])
+
+    def test_a_range_that_runs_backwards_is_said_and_is_never_asked_for(self):
+        execution_id = self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        table = page.get_by_role("table", name="Executions")
+        start, end = page.get_by_label("Start"), page.get_by_label("End")
+        self.pick("Accepted", "Custom")
+        start.fill(self.local_time(-2))
+        end.fill(self.local_time(2))
+        page.wait_for_url(re.compile("&to="))
+        url, reads = page.url, len(self.listing_reads())
+        # A start that isn't before the end is marked on both fields and said beside them. It
+        # is not asked for: the listing stays the one for the bounds asked before.
+        backwards = self.local_time(-3)
+        end.fill(backwards)
+        said = page.get_by_text("The start must be before the end.")
+        said.wait_for()
+        self.assertEqual(said.get_attribute("role"), "alert")
+        for field in (start, end):
+            self.assertEqual(field.get_attribute("aria-invalid"), "true")
+            self.assertEqual(field.get_attribute("aria-describedby"), "executions-range-note")
+        page.wait_for_timeout(600)
+        self.assertEqual(len(self.listing_reads()), reads)
+        self.assertEqual(page.url, url)
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        # A whole bound replaces the current history entry: typing one adds none.
+        entries = page.evaluate("history.length")
+        end.fill(self.local_time(1))
+        said.wait_for(state="detached")
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertEqual(page.evaluate("history.length"), entries)
+        self.assertEqual(end.get_attribute("aria-invalid"), "false")
+        self.assertEqual(len(self.listing_reads()), reads + 1)
+        # Typed before the listing for the bounds asked before has even been read (Custom was
+        # just chosen, then three bounds one after the other), a backwards one stays typed
+        # when that listing lands: it was asked for other bounds.
+        self.pick("Accepted", "Any time")
+        self.pick("Accepted", "Custom")
+        start.fill(self.local_time(-2))
+        end.fill(self.local_time(2))
+        end.fill(backwards)
+        said.wait_for()
+        page.wait_for_timeout(700)
+        self.assertEqual(end.input_value(), backwards)
+        said.wait_for()
+        self.assertEqual(page.url, url)
+        self.assertEqual(self.problems, [])
+        self.assertEqual(self.problems, [])
+
+    def test_the_submitter_filter_lists_one_members_runs_and_a_left_member_stays_clearable(
+        self,
+    ):
+        mine = self.submit_as(self.member)
+        theirs = self.submit_as(self.owner)
+        self.listing()
+        page = self.page
+        table = page.get_by_role("table", name="Executions")
+        table.get_by_role("link", name=theirs[:12]).wait_for()
+        self.pick("Submitter", "owner")
+        page.wait_for_url(re.compile(f"submitter={self.owner}$"))
+        table.get_by_role("link", name=mine[:12]).wait_for(state="detached")
+        self.assertEqual(table.get_by_role("row").count(), 2)
+        self.assertIn("submitted by owner", page.get_by_text("1 shown, filtered by").inner_text())
+        self.assertTrue(self.listing_reads()[-1].endswith(f"limit=50&submitter={self.owner}"))
+        # The choice is kept in the address, so it is there again after a reload.
+        page.reload()
+        table.get_by_role("link", name=theirs[:12]).wait_for()
+        table.get_by_role("link", name=mine[:12]).wait_for(state="detached")
+        self.assertEqual(page.get_by_label("Submitter").inner_text().strip(), "owner")
+        # The first choice clears it.
+        self.pick("Submitter", "Any submitter")
+        page.wait_for_url(re.compile("/executions$"))
+        table.get_by_role("link", name=mine[:12]).wait_for()
+        self.assertEqual(table.get_by_role("row").count(), 3)
+        # A submitter only the address names, who isn't among the members, is still shown as
+        # chosen: the first 12 characters of their ID, so that it can be cleared.
+        gone = secrets.token_hex(16)
+        page.goto(f"{self.base}/console#/projects/{self.project}/executions?submitter={gone}")
+        table.get_by_text("No Executions match these filters").wait_for()
+        self.assertEqual(page.get_by_label("Submitter").inner_text().strip(), gone[:12])
+        self.assertIn(f"submitted by {gone[:12]}", page.content())
+        self.pick("Submitter", "Any submitter")
+        page.wait_for_url(re.compile("/executions$"))
+        table.get_by_role("link", name=mine[:12]).wait_for()
+        # At phone width the filters wrap, and each is still within reach.
+        page.set_viewport_size({"width": 390, "height": 844})
+        self.pick("Submitter", "member")
+        page.wait_for_url(re.compile(f"submitter={self.member}$"))
+        table.get_by_role("link", name=theirs[:12]).wait_for(state="detached")
+        self.assertEqual(page.get_by_label("Submitter").inner_text().strip(), "member")
+        self.within_phone_width("State", "Accepted", "Submitter", "Partition")
+        self.pick("Accepted", "Custom")
+        self.within_phone_width("Start", "End", "Submitter", "Partition")
+        self.shoot("executions-submitter-filter")
+        self.assertEqual(self.problems, [])
+
+    def refused(self, status: int):
+        """A handler answering `status` to a read; Playwright gives a handler its request too."""
+
+        def answer(route):
+            route.fulfill(status=status, json={"error": "not read"})
+
+        return answer
+
+    def test_no_submitter_filter_is_offered_when_the_members_cannot_be_read(self):
+        execution_id = self.submit_as(self.member)
+        route = f"**/api/projects/{self.project}/members"
+        # Refused, then failed: the listing itself is read either way.
+        for status in (403, 500):
+            with self.subTest(status=status):
+                self.page.route(route, self.refused(status))
+                self.listing()
+                table = self.page.get_by_role("table", name="Executions")
+                table.get_by_role("link", name=execution_id[:12]).wait_for()
+                self.assertEqual(self.page.get_by_label("Submitter").count(), 0)
+                self.page.unroute(route)
+
+    def test_the_partition_filter_lists_the_runs_of_one_partition_by_its_exact_name(self):
+        execution_id = self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        table = page.get_by_role("table", name="Executions")
+        partition = page.get_by_label("Partition")
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertEqual(table.get_by_text("dev").count(), 1)
+        # Applied once typing pauses.
+        partition.fill("dev")
+        page.wait_for_url(re.compile("partition=dev$"))
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertIn("partition dev", page.get_by_text("1 shown, filtered by").inner_text())
+        self.assertTrue(self.listing_reads()[-1].endswith("limit=50&partition=dev"))
+        # The name is exact: a part of it lists nothing.
+        partition.fill("de")
+        page.wait_for_url(re.compile("partition=de$"))
+        table.get_by_text("No Executions match these filters").wait_for()
+        # Enter applies at once.
+        partition.fill("gpu")
+        partition.press("Enter")
+        page.wait_for_url(re.compile("partition=gpu$"))
+        self.assertIn("partition gpu", page.inner_text("body"))
+        # Kept in the address, so it is there again after a reload.
+        page.reload()
+        table.get_by_text("No Executions match these filters").wait_for()
+        self.assertEqual(partition.input_value(), "gpu")
+        # Clear all clears it with every other filter.
+        page.get_by_role("button", name="Clear all", exact=True).click()
+        page.wait_for_url(re.compile("/executions$"))
+        self.assertEqual(partition.input_value(), "")
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        # Escape clears the field alone.
+        partition.fill("dev")
+        partition.press("Enter")
+        page.wait_for_url(re.compile("partition=dev$"))
+        partition.press("Escape")
+        page.wait_for_url(re.compile("/executions$"))
+        self.assertEqual(partition.input_value(), "")
+        self.assertEqual(self.problems, [])
+
+    def test_a_state_unchosen_while_its_answer_is_still_held_leaves_the_list_unfiltered(self):
+        execution_id = self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        table = page.get_by_role("table", name="Executions")
+        held = []
+        page.route("**/executions?*state=FAILED*", lambda route: held.append(route))
+        self.pick("State", "Failed")
+        for _ in range(50):
+            if held:
+                break
+            page.wait_for_timeout(100)
+        self.assertEqual(len(held), 1)
+        # Chosen again before its answer, Failed is no longer a filter. Several states can be
+        # chosen at once, so the menu stays open after a choice.
+        self.pick("State", "Failed")
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertTrue(page.url.endswith("/executions"), page.url)
+        # The held answer arrives now: the listing it was for isn't this one, so nothing changes.
+        with page.expect_event("requestfinished", lambda request: "state=FAILED" in request.url):
+            held[0].fulfill(
+                json={"platform": "nano", "executions": [], "next_page_token": None, "reason": None}
+            )
+        page.wait_for_timeout(500)
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertNotIn("filtered by", page.inner_text("body"))
+        self.assertEqual(self.problems, [])
+
+    def test_a_partition_still_waiting_is_not_dropped_by_typing_a_search(self):
+        self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        page.get_by_label("Partition").fill("dev")
+        # Within the pause before the partition applies, the reader types a search.
+        page.get_by_label("Search executions").fill("nothing-matches-this")
+        page.wait_for_url(re.compile("q=nothing-matches-this"))
+        self.assertIn("partition=dev", page.url)
+        self.assertEqual(self.problems, [])
+
+    def test_leaving_the_listing_before_a_typed_filter_applies_stays_left(self):
+        self.submit_as(self.member)
+        for label in ("Search executions", "Partition"):
+            with self.subTest(field=label):
+                self.listing()
+                page = self.page
+                page.get_by_label(label).fill("nothing-matches-this")
+                # Within the pause before the typing is applied, the reader goes elsewhere.
+                page.get_by_role("group", name="Project pages").get_by_role(
+                    "link", name="Members"
+                ).click()
+                page.get_by_role("heading", name="Members", level=1).wait_for()
+                page.wait_for_timeout(700)
+                self.assertTrue(page.url.endswith(f"/projects/{self.project}"), page.url)
+                self.assertEqual(page.get_by_role("table", name="Executions").count(), 0)
         self.assertEqual(self.problems, [])
 
 

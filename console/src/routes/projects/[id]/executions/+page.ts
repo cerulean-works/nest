@@ -2,6 +2,7 @@ import { ApiError, get, q } from '#lib/api.ts';
 import { attempt } from '#lib/components/project/load.ts';
 import { filtersFromUrl, listQuery, PAGE_SIZE, type ExecutionList } from '#lib/executions.ts';
 import { describe } from '#lib/messages.ts';
+import type { Member } from '#lib/types.ts';
 import type { PageLoad } from './$types';
 
 /**
@@ -25,13 +26,26 @@ export const load: PageLoad = async ({ fetch, params, url }) => {
 	// filters, and the range as `now` fixed it, that it was made for.
 	const now = Date.now();
 	const path = `/api/projects/${q(id)}/executions${listQuery({ ...filters, limit: PAGE_SIZE }, now)}`;
+	// The members name the submitters to filter by. That read is refused for some sessions
+	// and may fail as any read can: the listing doesn't depend on it, so the page then
+	// offers no submitter filter (`members` is null).
+	const reading = attempt(
+		get<{ members: Member[] }>(`/api/projects/${q(id)}/members`, fetch)
+	).catch(() => null);
 	try {
-		const first = await attempt(get<ExecutionList>(path, fetch));
-		return { id, filters, now, first, failure: null };
+		const [first, members] = await Promise.all([attempt(get<ExecutionList>(path, fetch)), reading]);
+		return { id, filters, now, first, members, failure: null };
 	} catch (error) {
 		// Said on the page, where the search stays usable: a read that failed is never shown as
 		// a listing with nothing in it.
 		const code = error instanceof ApiError ? error.code : null;
-		return { id, filters, now, first: null, failure: { code, text: describe(error) } };
+		return {
+			id,
+			filters,
+			now,
+			first: null,
+			members: await reading,
+			failure: { code, text: describe(error) }
+		};
 	}
 };
