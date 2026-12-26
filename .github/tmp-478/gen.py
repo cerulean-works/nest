@@ -31,6 +31,7 @@ def expand(value):
         "${{ job.services.postgres.ports['5432'] }}": "$PG_PORT",
         "${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}": "",
         "${{ matrix.script }}": matrix.get("script", ""),
+        "${{ matrix.title }}": matrix.get("title", ""),
     }
     for old, new in replacements.items():
         value = value.replace(old, new)
