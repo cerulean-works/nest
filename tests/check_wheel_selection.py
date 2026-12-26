@@ -1,0 +1,134 @@
+"""Compares the Controller's wheel selection (#435) with the HPC runtime image it is for.
+
+tests/smoke_hpc_runtime.sh runs this inside the image:
+
+1. The Python, glibc, wheel tags and markers written in `selection_child.py` are this image's.
+2. For two real locks, the selected wheels are exactly what `uv sync` installs here:
+   the same packages, versions and wheel tags.
+
+Needs `packaging` and network access to PyPI.
+
+Usage: python tests/check_wheel_selection.py REPOSITORY
+"""
+
+from __future__ import annotations
+
+import importlib
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+from email.parser import HeaderParser
+from pathlib import Path
+from types import ModuleType
+
+from packaging.markers import default_environment
+from packaging.tags import Tag, parse_tag, sys_tags
+from packaging.utils import canonicalize_name, parse_wheel_filename
+
+# Native code, the stable ABI, many tags per file, markers, and an extra.
+SAMPLE = """\
+[project]
+name = "sample"
+version = "0"
+requires-python = ">=3.14"
+dependencies = [
+    "numpy", "cryptography", "orjson", "pydantic", "charset-normalizer", "markupsafe",
+    "httpx[http2]", "psutil", "pyyaml",
+    "colorama; sys_platform == 'win32'",
+    "uvloop; platform_python_implementation == 'CPython' and sys_platform != 'win32'",
+    "tomli; python_version < '3.11'",
+]
+[dependency-groups]
+dev = ["iniconfig"]
+"""
+
+Installed = dict[str, tuple[str, frozenset[Tag]]]
+
+
+def load(repository: Path) -> tuple[ModuleType, ModuleType]:
+    """Two modules of `nest` without its `__init__`, whose dependencies this image lacks."""
+    package = ModuleType("nest")
+    package.__path__ = [str(repository / "src/nest")]
+    sys.modules["nest"] = package
+    selection = importlib.import_module("nest.wheel_selection")
+    return selection, importlib.import_module("nest.selection_child")
+
+
+def check_target(child: ModuleType) -> None:
+    machine = platform.machine()
+    assert sys.version_info[:2] == child.TARGET_PYTHON, sys.version
+    glibc = ".".join(map(str, child.TARGET_GLIBC))
+    assert os.confstr("CS_GNU_LIBC_VERSION") == f"glibc {glibc}"
+    assert child.target_tags(machine) == list(sys_tags()), "the wheel tags or their order differ"
+    # Kernel details, which selection refuses to guess.
+    unknown = {"platform_release", "platform_version"}
+    actual = {k: v for k, v in default_environment().items() if k not in unknown}
+    expected = {k: v for k, v in child.target_environment(machine).items() if k not in unknown}
+    assert expected == actual, (expected, actual)
+
+
+def installed(project: Path) -> Installed:
+    """What `uv sync` installs, with the flags of scripts/environment-smoke.sbatch."""
+    subprocess.run(
+        ["uv", "sync", "--frozen", "--no-dev", "--no-install-project"],
+        cwd=project,
+        env={k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"},
+        check=True,
+    )
+    found = {}
+    for info in project.glob(".venv/lib/python3*/site-packages/*.dist-info"):
+        metadata = HeaderParser().parsestr((info / "METADATA").read_text())
+        wheel = HeaderParser().parsestr((info / "WHEEL").read_text())
+        tags = frozenset(tag for value in wheel.get_all("Tag", []) for tag in parse_tag(value))
+        found[canonicalize_name(metadata["Name"])] = (metadata["Version"], tags)
+    return found
+
+
+def compare(name: str, project: Path, selection: ModuleType) -> None:
+    selector = selection.WheelSelector()
+    wheels = selector.select(
+        (project / "pyproject.toml").read_bytes(),
+        (project / "uv.lock").read_bytes(),
+        platform.machine(),
+        user="check",
+    )
+    selected: Installed = {}
+    for wheel in wheels:
+        tags = parse_wheel_filename(wheel.filename)[3]
+        selected[canonicalize_name(wheel.name)] = (wheel.version, tags)
+    actual = installed(project)
+    assert selected and len(selected) == len(wheels)
+    differences = [
+        f"{key}: selected {selected.get(key)}, installed {actual.get(key)}"
+        for key in sorted(selected.keys() | actual.keys())
+        if selected.get(key) != actual.get(key)
+    ]
+    assert not differences, "\n".join(differences)
+    print(f"{name}: the {len(wheels)} selected wheels are what uv sync installs")
+
+
+def compare_all(repository: Path, selection: ModuleType) -> None:
+    with tempfile.TemporaryDirectory() as work:
+        sample, own = Path(work, "sample"), Path(work, "nest")
+        sample.mkdir()
+        own.mkdir()
+        (sample / "pyproject.toml").write_text(SAMPLE)
+        subprocess.run(["uv", "lock"], cwd=sample, check=True)
+        for name in ("pyproject.toml", "uv.lock"):
+            (own / name).write_bytes((repository / name).read_bytes())
+        compare("sample project", sample, selection)
+        compare("Nest's own lock", own, selection)
+
+
+def main() -> None:
+    repository = Path(sys.argv[1]).resolve()
+    selection, child = load(repository)
+    check_target(child)
+    print("The target's Python, glibc, tags and markers are this image's")
+    compare_all(repository, selection)
+
+
+if __name__ == "__main__":
+    main()
