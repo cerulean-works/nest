@@ -2114,7 +2114,7 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
             ),
             # A bound under a preset, put right by choosing the preset the menu already shows.
             (
-                "range=24h&from=2026-01-01T00%3A00%3A00.000Z",
+                "range=24&from=2026-01-01T00%3A00%3A00.000Z",
                 "a start time that this range can’t use",
                 partial(self.pick, "Accepted", "Last 24 hours"),
                 {},
