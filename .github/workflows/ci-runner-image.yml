@@ -1,0 +1,54 @@
+name: CI runner image
+
+# Builds the self-hosted pool's runner image (scripts/ci-runner/image) on a
+# GitHub-hosted runner. The build runs check-tools.sh as the job's user and fails,
+# naming it, when a command or locale the routed jobs need is missing. Never routed
+# to the pool.
+on:
+  pull_request:
+    branches: [main, dev]
+    paths:
+      - scripts/ci-runner/image/**
+      - .github/workflows/ci-runner-image.yml
+      - uv.lock
+  # Not on main: the release gate requires every workflow that runs there, and this
+  # one runs only when the image changes.
+  push:
+    branches: [dev]
+    paths:
+      - scripts/ci-runner/image/**
+      - .github/workflows/ci-runner-image.yml
+      - uv.lock
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build the runner image and check what it holds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The runner release only has to exist and match its checksum here; the host's
+      # own is set in its runner.conf. Playwright's version is uv.lock's, as
+      # setup-runners.sh reads it.
+      - name: Build the runner image
+        env:
+          RUNNER_VERSION: "2.339.1"
+          RUNNER_SHA256: 54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
+        run: |
+          playwright=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("uv.lock", "rb"))["package"] if p["name"] == "playwright"))')
+          docker build \
+            --build-arg "RUNNER_VERSION=$RUNNER_VERSION" \
+            --build-arg "RUNNER_SHA256=$RUNNER_SHA256" \
+            --build-arg "PLAYWRIGHT_VERSION=$playwright" \
+            --tag nest-ci-runner:check scripts/ci-runner/image
+      - name: Check the commands and locales as the job's user
+        run: docker run --rm --user runner --entrypoint /usr/local/lib/nest-ci/check-tools.sh nest-ci-runner:check

@@ -694,9 +694,12 @@ Docker objects:
   accepts in `/opt/nest-ci-runner/container`;
 - builds the runner image from `scripts/ci-runner/image/Dockerfile`: Ubuntu 24.04 by
   digest; the runner release you pinned, checked against its SHA-256; Docker Engine;
-  Git, Python, shellcheck, the PostgreSQL 17 client tools and Chromium's system
+  Git, Python, the OpenSSH client, the PostgreSQL 17 client tools, an `en_US.UTF-8`
+  locale, the shellcheck version the hosted test jobs also install, Chromium's system
   libraries at `uv.lock`'s Playwright version, and the one sudo rule that starts
-  the job gate;
+  the job gate. The build ends with `image/check-tools.sh`, run as the job's user:
+  it fails, naming it, when a command or locale the routed jobs need is missing.
+  Add a tool a routed job starts to use to its list;
 - creates a Docker network per runner;
 - asks for the token if none is stored;
 - runs the **preflight checks**, and starts no runner unless all pass:

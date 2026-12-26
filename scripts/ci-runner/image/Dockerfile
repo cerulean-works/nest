@@ -4,9 +4,10 @@
 #   BASE_IMAGE          Ubuntu 24.04 by digest
 #   RUNNER_VERSION      the actions/runner release, checked against RUNNER_SHA256
 #   PLAYWRIGHT_VERSION  from uv.lock, for Chromium's system libraries
-# It holds what GitHub-hosted runners have and the routed jobs use without sudo: Git,
-# Python, the PostgreSQL 17 client tools, shellcheck, Chromium's libraries, and
-# Docker Engine with Compose and Buildx for the container's own daemon. The
+# It holds what GitHub-hosted runners have and the routed jobs use without sudo
+# (check-tools.sh lists it): Git, Python, the OpenSSH client, the PostgreSQL 17
+# client tools, shellcheck, an en_US.UTF-8 locale, Chromium's libraries, and Docker
+# Engine with Compose and Buildx for the container's own daemon. The
 # entrypoint, the job-started hook and the job gate are not in the image: the host
 # mounts them read-only (/opt/nest-ci).
 ARG BASE_IMAGE=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
@@ -24,8 +25,9 @@ RUN [[ $RUNNER_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl gcc git gnupg iproute2 \
-        iptables jq libc6-dev openssl procps python3 python3-venv shellcheck tar unzip util-linux \
-        xz-utils zsh zstd postgresql-common sudo \
+        iptables jq libc6-dev locales netcat-openbsd openssh-client openssl procps python-is-python3 \
+        python3 python3-venv tar unzip util-linux xz-utils zsh zstd postgresql-common sudo \
+    && locale-gen en_US.UTF-8 \
     && install -m 0755 -d /etc/apt/keyrings \
     && curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc \
     && . /etc/os-release \
@@ -41,6 +43,10 @@ RUN python3 -m venv /tmp/playwright \
     && /tmp/playwright/bin/playwright install-deps chromium \
     && rm -rf /tmp/playwright /root/.cache /var/lib/apt/lists/*
 
+# The shellcheck version GitHub-hosted test jobs install too.
+COPY --chmod=0755 install-shellcheck.sh /tmp/install-shellcheck.sh
+RUN /tmp/install-shellcheck.sh /usr/local/bin && rm /tmp/install-shellcheck.sh
+
 # The job's user: in the docker group of the container's own daemon. Its one sudo
 # rule starts the root-owned job gate (sudoers); it has no other root access.
 COPY --chmod=0440 sudoers /etc/sudoers.d/nest-ci
@@ -55,5 +61,9 @@ RUN useradd --create-home --uid 1001 --shell /bin/bash runner \
     && /home/runner/runner/bin/installdependencies.sh \
     && chown -R runner:runner /home/runner/runner \
     && rm -rf /tmp/runner.tar.gz /var/lib/apt/lists/*
+
+# Fails the build, naming it, if a command or locale the routed jobs need is missing.
+COPY --chmod=0755 check-tools.sh /usr/local/lib/nest-ci/check-tools.sh
+RUN setpriv --reuid=runner --regid=runner --init-groups /usr/local/lib/nest-ci/check-tools.sh
 
 LABEL org.cerulean-works.nest-ci.image=runner

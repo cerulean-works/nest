@@ -118,6 +118,11 @@ jobs:
           done
           echo "::error::the PostgreSQL service did not take fsync, synchronous_commit and full_page_writes off"
           exit 1
+      # The runner kit's test_shellcheck reports what this version does, here and on
+      # the pool, whose image installs it with the same script.
+      - name: Install the pinned shellcheck
+        if: needs.route.outputs.self-hosted != 'true'
+        run: sudo bash "$GITHUB_WORKSPACE/scripts/ci-runner/image/install-shellcheck.sh" /usr/local/bin
       # The Slurm submission command is tested under dash, bash and zsh login shells.
       # The self-hosted runner image has zsh already.
       - name: Install zsh for the submission shell tests

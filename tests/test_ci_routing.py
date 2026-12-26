@@ -4298,6 +4298,66 @@ class HostSideTest(unittest.TestCase):
             self.assertRegex(image, r"@sha256:[0-9a-f]{64}$", image)
 
 
+@unittest.skipUnless(
+    all(shutil.which(c) for c in ("bash", "true", "grep")), "needs bash, true and grep"
+)
+class RunnerImageToolsTest(unittest.TestCase):
+    """The image's check fails by name when a command or locale is missing (#478)."""
+
+    CHECK = RUNNER_KIT / "image" / "check-tools.sh"
+
+    def check(self, without: str = "", locales: str = "C.utf8\nen_US.utf8") -> str:
+        """Run the check against stand-ins for every listed command but `without`."""
+        [listed] = re.findall(
+            r"^commands=\((.*?)^\)", self.CHECK.read_text(), re.MULTILINE | re.DOTALL
+        )
+        names = re.sub(r"#.*", "", listed).split()
+        with tempfile.TemporaryDirectory() as directory:
+            for name in names:
+                if name.startswith("/") or name == without:
+                    continue
+                real = shutil.which("grep" if name == "grep" else "true")
+                assert real is not None
+                if name != "locale":
+                    Path(directory, name).symlink_to(real)
+            Path(directory, "locale").write_text(f"#!/bin/sh\nprintf '{locales}\\n'\n")
+            Path(directory, "locale").chmod(0o755)
+            bash = shutil.which("bash")
+            assert bash is not None
+            result = subprocess.run(
+                [bash, str(self.CHECK)],
+                env={"PATH": directory},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        # The PostgreSQL tools are listed by path, so a machine without them fails too.
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        return result.stderr
+
+    def test_a_missing_command_is_named(self) -> None:
+        self.assertNotIn("ssh-keygen", self.check())
+        errors = self.check(without="ssh-keygen")
+        self.assertIn("missing command: ssh-keygen\n", errors)
+        self.assertNotIn("missing command: ssh\n", errors)
+
+    def test_a_missing_locale_is_named(self) -> None:
+        self.assertNotIn("locale", self.check())
+        self.assertIn("missing locale: en_US.UTF-8\n", self.check(locales="C.utf8"))
+
+    def test_the_image_and_the_hosted_jobs_use_the_one_shellcheck(self) -> None:
+        dockerfile = (RUNNER_KIT / "image" / "Dockerfile").read_text()
+        self.assertIn("RUN /tmp/install-shellcheck.sh /usr/local/bin", dockerfile)
+        self.assertNotRegex(dockerfile, r"(?m)^ .*\bshellcheck\b.*\\$")
+        self.assertIn("/usr/local/lib/nest-ci/check-tools.sh\n", dockerfile)
+        [step] = [
+            step
+            for step in load("tests.yml")["jobs"]["test"]["steps"]
+            if "install-shellcheck.sh" in step.get("run", "")
+        ]
+        self.assertEqual(step["if"], "needs.route.outputs.self-hosted != 'true'")
+
+
 class RunnerKitSecretsTest(unittest.TestCase):
     """The runner kit never traces, prints or logs a credential."""
 
