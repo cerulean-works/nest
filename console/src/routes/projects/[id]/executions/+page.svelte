@@ -38,6 +38,9 @@
 		timeZone,
 		toneOf,
 		unusable,
+		blocked,
+		URL_FILTERS,
+		type UrlFilter,
 		type ExecutionList,
 		type ExecutionRow,
 		type Filters,
@@ -150,6 +153,22 @@
 		const query = filtersToUrl(next).toString();
 		sent = next.q;
 		sentPartition = next.partition;
+		// A filter given a new value is no longer the one that couldn't be used.
+		const invalid = { ...next.invalid };
+		if (next.q !== filters.q) delete invalid.q;
+		if (next.partition !== filters.partition) delete invalid.partition;
+		if ('states' in change) delete invalid.state;
+		if ('mine' in change) delete invalid.mine;
+		if ('submitter' in change) delete invalid.submitter;
+		if ('range' in change) {
+			delete invalid.range;
+			// A preset has its own times.
+			if (change.range !== 'custom') {
+				delete invalid.from;
+				delete invalid.to;
+			}
+		}
+		next.invalid = invalid;
 		// Against what was last asked for, which may still be loading: undoing that choice has to
 		// navigate too, or its listing lands over this one.
 		if (query === filtersToUrl(filters).toString()) return;
@@ -292,7 +311,7 @@
 			const value = side === 'from' ? from : to;
 			const field = document.getElementById(`executions-${side}`) as HTMLInputElement | null;
 			if (field?.validity.badInput || (value !== '' && !localToIso(value, side))) {
-				invalid[side] = value || 'invalid';
+				invalid[side] = [value || 'invalid'];
 				next[side] = '';
 				delete exact[side];
 				continue;
@@ -306,10 +325,12 @@
 			next[side] = value;
 		}
 		const bad = invalid.from !== undefined || invalid.to !== undefined;
-		if (!bad && reversed({ range: filters.range, ...next, exact })) return;
+		// A time entered makes the range Custom: beside a preset it would go unused.
+		const range = next.from !== '' || next.to !== '' ? 'custom' : filters.range;
+		if (!bad && reversed({ range, ...next, exact })) return;
 		sentFrom = next.from;
 		sentTo = next.to;
-		choose({ ...next, exact, invalid }, true);
+		choose({ ...next, exact, invalid, ...(range !== filters.range && { range }) }, true);
 	}
 
 	/** A key in a bound's field: deleting is noted, and Enter applies what the field holds. */
@@ -318,26 +339,49 @@
 		if (event.key === 'Enter') bounded();
 	}
 
-	/** Drops the bounds that can't be used, at the reader's word. */
+	/** Drops the filters that can't be used, at the reader's word. */
 	function clearInvalid() {
-		const next = { ...filters };
-		if (unusable(filters, 'from')) from = sentFrom = next.from = '';
-		if (unusable(filters, 'to')) to = sentTo = next.to = '';
+		const bad = URL_FILTERS.filter((key) => filters.invalid?.[key] !== undefined);
+		const next: Filters = { ...filters, invalid: undefined };
+		if (bad.includes('q')) typed = next.q = '';
+		if (bad.includes('partition')) typedPartition = next.partition = '';
+		if (bad.includes('state')) next.states = [];
+		if (bad.includes('mine')) next.mine = false;
+		if (bad.includes('submitter')) next.submitter = '';
+		if (badFrom) from = sentFrom = next.from = '';
+		if (badTo) to = sentTo = next.to = '';
 		for (const side of ['from', 'to']) {
 			const field = document.getElementById(`executions-${side}`) as HTMLInputElement | null;
 			if (field?.validity.badInput) field.value = '';
 		}
-		choose({ from: next.from, to: next.to, invalid: undefined }, true);
+		choose(next, true);
 	}
 
 	const badFrom = $derived(unusable(filters, 'from'));
 	const badTo = $derived(unusable(filters, 'to'));
-	/** Said of the bounds that can't be used; '' when both can. */
-	const badBounds = $derived(
-		[badFrom && m.exec_list_range_bad_start(), badTo && m.exec_list_range_bad_end()]
-			.filter(Boolean)
-			.join(getLocale().startsWith('zh') ? '' : ' ')
+	const bad = (key: UrlFilter) => filters.invalid?.[key] !== undefined;
+	/** Said of each filter that can't be used. */
+	const problems = $derived(
+		[
+			bad('q') && m.exec_list_bad_search(),
+			bad('state') && m.exec_list_bad_state(),
+			bad('range') && m.exec_list_bad_range(),
+			badFrom &&
+				(filters.range === 'custom'
+					? m.exec_list_range_bad_start()
+					: m.exec_list_range_unused_start()),
+			badTo &&
+				(filters.range === 'custom' ? m.exec_list_range_bad_end() : m.exec_list_range_unused_end()),
+			bad('mine') && m.exec_list_bad_mine(),
+			bad('submitter') && m.exec_list_bad_submitter(),
+			bad('partition') && m.exec_list_bad_partition()
+		].filter((p) => typeof p === 'string')
 	);
+	/** Nothing is read for these filters, so no result stands for them. */
+	const unread = $derived(blocked(filters));
+	/** What ties a control to the errors said below the row. */
+	const marked = (wrong: boolean) =>
+		wrong ? { 'aria-invalid': true, 'aria-describedby': 'executions-filter-errors' } : {};
 
 	/** The members whose runs can be listed: the submitter menu's choices, or null when the page has none. */
 	const SUBMITTERS = $derived.by(() => {
@@ -534,7 +578,10 @@
 				/>
 				<Input
 					id="executions-search"
-					aria-describedby="executions-search-hint"
+					aria-describedby={bad('q')
+						? 'executions-search-hint executions-filter-errors'
+						: 'executions-search-hint'}
+					aria-invalid={bad('q')}
 					type="search"
 					autocomplete="off"
 					spellcheck="false"
@@ -575,6 +622,7 @@
 					size="bar"
 					class="max-w-48 text-foreground data-placeholder:text-foreground"
 					aria-label={m.exec_list_col_state()}
+					{...marked(bad('state'))}
 				>
 					<!-- Drawn here: the kit's placeholder is faint, and reads as a disabled control. -->
 					{filters.states.map((s) => stateLabel(s)).join(', ') || m.exec_list_all_states()}
@@ -589,14 +637,17 @@
 				items={RANGE_OPTIONS}
 			>
 				<!-- The chosen range is drawn here, so one that only the page URL names is said too. -->
-				<Select.Trigger variant="quiet" size="bar" aria-label={m.exec_list_col_accepted()}
-					>{rangeLabel}</Select.Trigger
+				<Select.Trigger
+					variant="quiet"
+					size="bar"
+					aria-label={m.exec_list_col_accepted()}
+					{...marked(bad('range'))}>{rangeLabel}</Select.Trigger
 				>
 				<Select.Content>
 					{#each RANGE_OPTIONS as r (r.value)}<Select.Item value={r.value} label={r.label} />{/each}
 				</Select.Content>
 			</Select.Root>
-			{#if filters.range === 'custom'}
+			{#if filters.range === 'custom' || badFrom || badTo}
 				<!-- Custom bounds join the range menu only while Custom is chosen. -->
 				<div class="flex flex-wrap items-center gap-1.5">
 					<Label for="executions-from" class="sr-only">{m.exec_list_range_start()}</Label>
@@ -610,7 +661,11 @@
 						onblur={bounded}
 						onkeydown={(event) => inBound(event, 'from')}
 						aria-invalid={backwards || badFrom}
-						aria-describedby="executions-range-note"
+						aria-describedby={badFrom
+							? 'executions-filter-errors'
+							: backwards
+								? 'executions-range-note executions-filter-errors'
+								: 'executions-range-note'}
 					/>
 					<span class="text-muted-foreground" aria-hidden="true">–</span>
 					<Label for="executions-to" class="sr-only">{m.exec_list_range_end()}</Label>
@@ -624,11 +679,18 @@
 						onblur={bounded}
 						onkeydown={(event) => inBound(event, 'to')}
 						aria-invalid={backwards || badTo}
-						aria-describedby="executions-range-note"
+						aria-describedby={badTo
+							? 'executions-filter-errors'
+							: backwards
+								? 'executions-range-note executions-filter-errors'
+								: 'executions-range-note'}
 					/>
 				</div>
 			{/if}
-			<FilterToggle bind:pressed={() => filters.mine, (on) => choose({ mine: on })}>
+			<FilterToggle
+				bind:pressed={() => filters.mine, (on) => choose({ mine: on })}
+				{...marked(bad('mine'))}
+			>
 				{m.exec_list_only_mine()}
 			</FilterToggle>
 			{#if SUBMITTERS !== null}
@@ -646,6 +708,7 @@
 						size="bar"
 						class="max-w-48"
 						aria-label={m.exec_list_col_submitter()}
+						{...marked(bad('submitter'))}
 					>
 						{filters.submitter === '' ? m.exec_list_any_submitter() : submitterName}
 					</Select.Trigger>
@@ -662,6 +725,7 @@
 				>
 				<Input
 					id="executions-partition"
+					{...marked(bad('partition'))}
 					type="text"
 					autocomplete="off"
 					spellcheck="false"
@@ -680,20 +744,23 @@
 			</div>
 		</div>
 
-		{#if filters.range === 'custom'}
-			<!-- Below the row, so it doesn't push the filters onto further lines. -->
-			<div class="-mt-2 mb-4">
-				<div id="executions-range-note">
-					<p class="text-small text-muted-foreground">
-						{m.exec_list_range_zone({ zone: timeZone() })}
-					</p>
-					<FormError error={badBounds || (backwards ? m.exec_list_range_reversed() : '')} />
-				</div>
-				{#if badBounds}
-					<Button variant="link" onclick={clearInvalid}>{m.exec_list_range_clear()}</Button>
-				{/if}
+		<div class="-mt-2 mb-4 empty:hidden">
+			{#if filters.range === 'custom'}
+				<!-- Below the row, so it doesn't push the filters onto further lines. -->
+				<p id="executions-range-note" class="text-small text-muted-foreground">
+					{m.exec_list_range_zone({ zone: timeZone() })}
+				</p>
+			{/if}
+			<div id="executions-filter-errors">
+				<FormError
+					error={problems.join(getLocale().startsWith('zh') ? '' : ' ') ||
+						(backwards || reversed(filters) ? m.exec_list_range_reversed() : '')}
+				/>
 			</div>
-		{/if}
+			{#if problems.length > 0}
+				<Button variant="link" onclick={clearInvalid}>{m.exec_list_clear_invalid()}</Button>
+			{/if}
+		</div>
 
 		<p class="mb-4 max-w-2xl text-body text-muted-foreground">
 			{#if served}
@@ -726,9 +793,9 @@
 			{/if}
 		</div>
 
-		<!-- With a bound that can't be used nothing was read, so nothing stands in for an answer. -->
-		{#if badBounds}
-			<!-- Said above, beside the fields. -->
+		<!-- With a filter that can't be used nothing was read, so nothing stands in for an answer. -->
+		{#if unread}
+			<!-- Said above, beside the filters. -->
 		{:else if !failed && shown.length === 0 && !filtered}
 			<EmptyState icon="terminal" title={m.exec_list_empty_title()}>
 				<p class="text-center text-body text-muted-foreground">

@@ -575,6 +575,19 @@ export function timeZone(): string {
  * `0` every time) or `custom`, whose bounds `from` and `to` are `datetime-local` values in the
  * browser's zone, either of which may be '' (no bound on that side).
  */
+/** The page URL's parameters that carry a filter. */
+export const URL_FILTERS = [
+	'q',
+	'state',
+	'range',
+	'from',
+	'to',
+	'mine',
+	'submitter',
+	'partition'
+] as const;
+export type UrlFilter = (typeof URL_FILTERS)[number];
+
 export interface Filters {
 	q: string;
 	states: State[];
@@ -584,10 +597,10 @@ export interface Filters {
 	/** The instants of the bounds `from` and `to` can't say by themselves (see `boundIso`). */
 	exact?: { from?: string; to?: string };
 	/**
-	 * Bounds that were named or typed and can't be used, as the page URL carries them. `from` or
-	 * `to` being '' means no bound only when its side isn't here.
+	 * Filters that were named or typed and can't be used, each with what the page URL gave for
+	 * it. A filter that is '' or unset is "none" only when it isn't here.
 	 */
-	invalid?: { from?: string; to?: string };
+	invalid?: Partial<Record<UrlFilter, string[]>>;
 	mine: boolean;
 	/** The User ID of the member whose runs are listed. */
 	submitter: string;
@@ -615,21 +628,35 @@ export function isFiltered(f: Filters): boolean {
 		f.mine ||
 		f.submitter !== '' ||
 		f.partition !== '' ||
+		Object.keys(f.invalid ?? {}).length > 0 ||
 		unusable(f, 'from') ||
 		unusable(f, 'to')
 	);
 }
 
 /**
- * Whether a custom range's bound is one that can't be asked for. No listing is read while either
- * is: it would be a wider one than was asked for.
+ * Whether a bound is one that can't be asked for: a link named one that can't be used, or a
+ * custom range's field holds what is no time.
  */
 export function unusable(
 	f: Pick<Filters, 'range' | 'from' | 'to' | 'invalid'>,
 	side: 'from' | 'to'
 ): boolean {
-	if (f.range !== 'custom') return false;
-	return f.invalid?.[side] !== undefined || (f[side] !== '' && !localToIso(f[side], side));
+	if (f.invalid?.[side] !== undefined) return true;
+	return f.range === 'custom' && f[side] !== '' && !localToIso(f[side], side);
+}
+
+/**
+ * Whether no listing may be read for these filters: without the one that can't be used it would
+ * answer a wider question than was asked, and a range that runs backwards asks none.
+ */
+export function blocked(f: Filters): boolean {
+	return (
+		Object.keys(f.invalid ?? {}).length > 0 ||
+		unusable(f, 'from') ||
+		unusable(f, 'to') ||
+		reversed(f)
+	);
 }
 
 /** Whether what is typed can only be a Slurm job ID or an Execution ID: the server is asked. */
@@ -656,52 +683,83 @@ export function filtersToUrl(f: Filters): URLSearchParams {
 		const to = boundIso(f, 'to');
 		if (from) p.set('from', from);
 		if (to) p.set('to', to);
-		// An unusable bound stays in the address, so a reload or Back can't quietly drop it.
-		for (const side of ['from', 'to'] as const) {
-			const named = f.invalid?.[side];
-			if (named !== undefined) p.set(side, named);
-		}
 	}
 	if (f.mine) p.set('mine', '1');
 	if (f.submitter !== '') p.set('submitter', f.submitter);
 	if (f.partition !== '') p.set('partition', f.partition);
+	// What can't be used stays in the address as it was, so a reload or Back can't drop it.
+	for (const key of URL_FILTERS) {
+		const named = f.invalid?.[key];
+		if (named === undefined) continue;
+		p.delete(key);
+		for (const value of named) p.append(key, value);
+	}
 	return p;
 }
 
+/** The submitter as the server reads one: a User ID, with or without its hyphens. */
+const USER_ID = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
+/** A Slurm partition's name, as the server takes one. */
+const PARTITION = /^[A-Za-z0-9_.-]{1,64}$/;
+/** The most characters the server searches for. */
+const MAX_QUERY = 200;
+
 /**
- * The filters a page URL names. A state or range that isn't offered is ignored, as are `from`
- * and `to` unless `range` is `custom`; the instants become times in this browser's zone, and
- * stay as named for as long as those times aren't edited. One that isn't a time is `invalid`.
+ * The filters a page URL names; the instants of a custom range become times in this browser's
+ * zone, and stay as named for as long as those times aren't edited. A parameter that is absent
+ * or empty is no filter. One that can't be used, or is given twice, is never ignored: it is in
+ * `invalid`. Bounds with no `range` are a custom one.
  */
 export function filtersFromUrl(params: URLSearchParams): Filters {
-	const range = params.get('range') ?? '0';
-	const chosen = range === 'custom' || isPreset(range) ? range : '0';
+	const invalid: NonNullable<Filters['invalid']> = {};
+	const refuse = (key: UrlFilter) => void (invalid[key] = params.getAll(key));
+	for (const key of URL_FILTERS) if (params.getAll(key).length > 1) refuse(key);
+	const read = (key: UrlFilter) => params.get(key) ?? '';
+
+	const range =
+		read('range') || (read('from') !== '' || read('to') !== '' ? 'custom' : NO_FILTERS.range);
+	const chosen = range === 'custom' || isPreset(range) ? range : NO_FILTERS.range;
+	if (chosen !== range) refuse('range');
+
 	const states: State[] = [];
-	for (const s of (params.get('state') ?? '').split(',')) {
-		if ((STATES as readonly string[]).includes(s) && !states.includes(s as State))
-			states.push(s as State);
+	for (const s of read('state').split(',')) {
+		if (s === '') continue;
+		if (!(STATES as readonly string[]).includes(s)) refuse('state');
+		else if (!states.includes(s as State)) states.push(s as State);
 	}
+	const mine = read('mine');
+	if (!['', '1', 'true', '0', 'false'].includes(mine)) refuse('mine');
+	const q = read('q');
+	if ([...q.trim()].length > MAX_QUERY || q.includes('\0')) refuse('q');
+	const submitter = read('submitter');
+	if (submitter !== '' && !USER_ID.test(submitter)) refuse('submitter');
+	const partition = read('partition');
+	if (partition !== '' && !PARTITION.test(partition)) refuse('partition');
+
 	const filters: Filters = {
-		q: params.get('q') ?? '',
+		q,
 		states,
 		range: chosen,
-		from: chosen === 'custom' ? isoToLocal(params.get('from')) : '',
-		to: chosen === 'custom' ? isoToLocal(params.get('to')) : '',
-		mine: params.get('mine') === '1',
-		submitter: params.get('submitter') ?? '',
-		partition: params.get('partition') ?? ''
+		from: '',
+		to: '',
+		mine: mine === '1' || mine === 'true',
+		submitter,
+		partition
 	};
 	for (const side of ['from', 'to'] as const) {
-		const written = chosen === 'custom' ? (params.get(side) ?? '') : '';
-		if (written !== '' && (filters[side] === '' || !localToIso(filters[side], side))) {
-			filters[side] = '';
-			filters.invalid = { ...filters.invalid, [side]: written };
+		const written = read(side);
+		if (written === '') continue;
+		const local = isoToLocal(written);
+		// A preset range has its own times: one given beside it would go unused.
+		if (chosen !== 'custom' || local === '' || !localToIso(local, side)) {
+			refuse(side);
+			continue;
 		}
-		if (filters[side] === '') continue;
-		const named = new Date(params.get(side)!).toISOString();
-		if (named !== localToIso(filters[side], side))
-			filters.exact = { ...filters.exact, [side]: named };
+		filters[side] = local;
+		const named = new Date(written).toISOString();
+		if (named !== localToIso(local, side)) filters.exact = { ...filters.exact, [side]: named };
 	}
+	if (Object.keys(invalid).length > 0) filters.invalid = invalid;
 	return filters;
 }
 

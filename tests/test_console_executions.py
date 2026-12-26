@@ -2030,6 +2030,61 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
         )
         self.assertEqual(self.problems, [])
 
+    def test_a_link_with_a_garbage_start_reads_nothing_until_it_is_cleared(self):
+        execution_id = self.submit_as(self.member)
+        route = f"/projects/{self.project}/executions"
+        reads = len(self.listing_reads())
+        page = self.go(f"{route}?range=custom&from=garbage", "Executions")
+        bad = page.get_by_text("The start isn’t a time that can be searched.")
+        bad.wait_for()
+        page.wait_for_timeout(600)
+        self.assertEqual(len(self.listing_reads()), reads)
+        self.assertEqual(page.get_by_role("table", name="Executions").count(), 0)
+        page.get_by_role("button", name="Clear the invalid filters").click()
+        bad.wait_for(state="detached")
+        table = page.get_by_role("table", name="Executions")
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_a_time_typed_beside_a_preset_range_makes_the_range_custom(self):
+        self.submit_as(self.member)
+        route = f"/projects/{self.project}/executions?range=24&from=2026-01-01T00:00:00.000Z"
+        page = self.go(route, "Executions")
+        bad = page.get_by_text("The address gives a start time that this range can’t use.")
+        bad.wait_for()
+        page.get_by_label("Start", exact=True).fill(self.local_time(-2))
+        page.wait_for_url(re.compile("range=custom&from="))
+        bad.wait_for(state="detached")
+        self.assertEqual(self.problems, [])
+
+    def test_a_link_with_a_state_that_does_not_exist_reads_nothing_until_it_goes(self):
+        execution_id = self.submit_as(self.member)
+        route = f"/projects/{self.project}/executions?state=BOGUS"
+        for locale, said, clear in (
+            ("en-US", "The address names a state that doesn’t exist.", "Clear the invalid filters"),
+            ("zh-TW", "網址中指定的狀態不存在。", "清除無效的篩選條件"),
+        ):
+            with self.subTest(locale=locale):
+                if locale == "zh-TW":
+                    self.identities.set_locale(self.member, locale)
+                page = self.open_as(self.member, locale=locale)
+                page.set_viewport_size({"width": 390, "height": 844})
+                reads = len(self.listing_reads())
+                page.goto(f"{self.base}/console#{route}")
+                bad = page.get_by_text(said)
+                bad.wait_for()
+                box = bad.bounding_box()
+                self.assertLessEqual(box["x"] + box["width"], 390)
+                page.wait_for_timeout(600)
+                self.assertEqual(len(self.listing_reads()), reads)
+                page.screenshot(
+                    path=os.path.join(_evidence(), f"search-invalid-{locale}-mobile.png")
+                )
+                page.get_by_role("button", name=clear).click()
+                bad.wait_for(state="detached")
+                page.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertEqual(self.problems, [])
+
     def test_a_bound_that_cannot_be_used_is_said_and_nothing_is_listed_until_it_goes(self):
         execution_id = self.submit_as(self.member)
         page = self.open_as(self.member, timezone_id="America/New_York", locale="en-US")
@@ -2043,8 +2098,12 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
                 self.go(route + written, "Executions", page)
                 bad.wait_for()
                 self.assertEqual(start.get_attribute("aria-invalid"), "true")
-                self.assertEqual(start.get_attribute("aria-describedby"), "executions-range-note")
-                self.assertIn("isn’t a time", page.locator("#executions-range-note").inner_text())
+                self.assertEqual(
+                    start.get_attribute("aria-describedby"), "executions-filter-errors"
+                )
+                self.assertIn(
+                    "isn’t a time", page.locator("#executions-filter-errors").inner_text()
+                )
                 page.reload()
                 bad.wait_for()
                 # Neither another filter nor passing through the field reads anything.
@@ -2056,7 +2115,7 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
                 bad.wait_for()
                 self.assertEqual(len(self.listing_reads()), reads)
                 self.assertEqual(table.count(), 0)
-                page.get_by_role("button", name="Clear the invalid time").click()
+                page.get_by_role("button", name="Clear the invalid filters").click()
                 bad.wait_for(state="detached")
                 table.get_by_role("link", name=execution_id[:12]).wait_for()
                 self.assertEqual(len(self.listing_reads()), reads + 1)
@@ -2105,7 +2164,10 @@ class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
         self.assertEqual(said.get_attribute("role"), "alert")
         for field in (start, end):
             self.assertEqual(field.get_attribute("aria-invalid"), "true")
-            self.assertEqual(field.get_attribute("aria-describedby"), "executions-range-note")
+            self.assertEqual(
+                field.get_attribute("aria-describedby"),
+                "executions-range-note executions-filter-errors",
+            )
         page.wait_for_timeout(600)
         self.assertEqual(len(self.listing_reads()), reads)
         self.assertEqual(page.url, url)
@@ -2519,8 +2581,8 @@ class ExecutionsLookupBrowserTests(_ExecutionsBrowserBase):
         self.listing()
         page = self.page
         menu, field = self.menu()
-        field.fill(named)
-        self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
+        # The failures come before any search that finds the run: the menu goes on listing an
+        # earlier answer's rows that happen to match what is typed next, as a random ID may.
         # Each failure is its own answer, unlike any other and kept from none: Enter asks again,
         # and the server is asked each time.
         # A Nest that records no runs has nothing to ask again with Enter, so its row comes last.
@@ -2535,9 +2597,10 @@ class ExecutionsLookupBrowserTests(_ExecutionsBrowserBase):
                 disabled = "true" if error == "executions_unavailable" else None
                 self.assertEqual(row.get_attribute("aria-disabled"), disabled)
                 page.unroute(self.ROUTE)
-        self.assertEqual(self.lookups()[1:], [f"/api/executions/lookup?q={job}"] * 3)
+        self.assertEqual(self.lookups(), [f"/api/executions/lookup?q={job}"] * 3)
         # Typed again, the ID is asked of the server again.
         field.fill(named)
+        self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
         field.fill(str(job))
         self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
         self.assertEqual(len(self.lookups()), 5)

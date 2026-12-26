@@ -12,6 +12,7 @@ import {
 	idLike,
 	isFiltered,
 	unusable,
+	blocked,
 	listQuery,
 	localToIso,
 	memoryUse,
@@ -430,7 +431,7 @@ describe('executions', () => {
 			from: '2026-12-01T08:30',
 			to: '2026-12-09T18:00',
 			mine: true,
-			submitter: 'u-1',
+			submitter: '0f8fad5b-d9cb-469f-a165-70867728950e',
 			partition: 'gpu'
 		};
 		/** The zone the process started in, put back after a test that names another. */
@@ -684,50 +685,73 @@ describe('executions', () => {
 			});
 		});
 
-		it('keeps a bound that cannot be used, instead of searching without it', () => {
-			inZone('America/New_York', () => {
-				for (const written of ['2026-02-30T00:00:00Z', 'yesterday', '2026-11-01T14:30:00 08:00']) {
-					const url = new URLSearchParams({ range: 'custom', from: written });
-					const f = filtersFromUrl(url);
-					expect([f.from, f.invalid]).toEqual(['', { from: written }]);
-					expect([unusable(f, 'from'), unusable(f, 'to'), isFiltered(f)]).toEqual([
-						true,
-						false,
-						true
-					]);
-					// A reload, Back or another filter keeps it.
-					expect(filtersFromUrl(filtersToUrl({ ...f, mine: true })).invalid).toEqual(f.invalid);
-				}
-				// Typed text that is no time is as unusable; an empty field is simply no bound.
-				const typed = { ...NO_FILTERS, range: 'custom', to: '2026-02-30T12:00' };
-				expect([unusable(typed, 'from'), unusable(typed, 'to')]).toEqual([false, true]);
-				// Under a preset the custom bounds don't apply.
-				expect(unusable({ ...typed, range: '24' }, 'to')).toBe(false);
-			});
+		it('keeps every filter the URL names that cannot be used, and reads nothing for it', () => {
+			const id = '0f8fad5b-d9cb-469f-a165-70867728950e';
+			// The query, the filters it marks, and what they say otherwise.
+			const table: [string, string[], Record<string, unknown>][] = [
+				['state=BOGUS', ['state'], { states: [] }],
+				['state=FAILED,BOGUS', ['state'], { states: ['FAILED'] }],
+				['range=99', ['range'], { range: '0' }],
+				['range=foo', ['range'], { range: '0' }],
+				['from=2026-11-01T06:30:00Z', [], { range: 'custom' }],
+				['range=24&from=2026-11-01T06:30:00Z', ['from'], { range: '24', from: '' }],
+				['range=99&to=2026-11-01T06:30:00Z', ['range', 'to'], { to: '' }],
+				['from=garbage', ['from'], { range: 'custom', from: '' }],
+				['range=custom&from=garbage', ['from'], { from: '' }],
+				['range=custom&to=2026-02-30T00:00:00Z', ['to'], { to: '' }],
+				['range=custom&from=2026-11-01T14:30:00+08:00', ['from'], { from: '' }],
+				['mine=yes', ['mine'], { mine: false }],
+				['mine=1', [], { mine: true }],
+				['mine=true', [], { mine: true }],
+				['mine=0', [], { mine: false }],
+				['mine=false', [], { mine: false }],
+				['q=a&q=b', ['q'], {}],
+				['state=FAILED&state=SUCCEEDED', ['state'], {}],
+				['partition=dev&partition=gpu', ['partition'], {}],
+				['submitter=ann', ['submitter'], { submitter: 'ann' }],
+				[`submitter=${id}`, [], { submitter: id }],
+				['partition=a%20b', ['partition'], { partition: 'a b' }],
+				[`partition=${'p'.repeat(65)}`, ['partition'], {}],
+				[`q=${'a'.repeat(201)}`, ['q'], {}],
+				[`q=${'a'.repeat(200)}`, [], {}],
+				['q=a%00b', ['q'], {}],
+				['state=&range=&from=&to=&mine=&submitter=&partition=&q=', [], NO_FILTERS as never]
+			];
+			for (const [query, marked, says] of table) {
+				const params = new URLSearchParams(query);
+				const f = filtersFromUrl(params);
+				expect(Object.keys(f.invalid ?? {}).sort(), query).toEqual([...marked].sort());
+				expect(f, query).toMatchObject(says);
+				expect(blocked(f), query).toBe(marked.length > 0);
+				// A reload, Back or another filter keeps what was marked, as it was written.
+				const back = filtersToUrl(f);
+				for (const key of marked) expect(back.getAll(key), query).toEqual(params.getAll(key));
+				expect(filtersFromUrl(back), query).toEqual(f);
+				if (marked.length > 0) expect(isFiltered(f), query).toBe(true);
+			}
+			// A range that runs backwards asks for nothing either.
+			const backwards = 'range=custom&from=2026-11-02T00:00:00.000Z&to=2026-11-01T00:00:00.000Z';
+			expect(blocked(filtersFromUrl(new URLSearchParams(backwards)))).toBe(true);
+			// Typed text that is no time is as unusable; an empty field is simply no bound.
+			const typed = { ...NO_FILTERS, range: 'custom', to: '2026-02-30T12:00' };
+			expect([unusable(typed, 'from'), unusable(typed, 'to')]).toEqual([false, true]);
+			expect(unusable({ ...typed, range: '24' }, 'to')).toBe(false);
 		});
 
-		it('reads the filters from the page URL, ignoring what is not offered', () => {
+		it('reads the filters the page URL names', () => {
 			expect(filtersFromUrl(new URLSearchParams(''))).toEqual(NO_FILTERS);
-			expect(filtersFromUrl(new URLSearchParams('state=BOGUS&range=99&from=1&mine=true'))).toEqual(
-				NO_FILTERS
-			);
-			expect(
-				filtersFromUrl(new URLSearchParams('state=FAILED,BOGUS,FAILED,QUEUED')).states
-			).toEqual(['FAILED', 'QUEUED']);
+			expect(filtersFromUrl(new URLSearchParams('state=FAILED,QUEUED,FAILED')).states).toEqual([
+				'FAILED',
+				'QUEUED'
+			]);
 			for (const r of ranges())
 				expect(filtersFromUrl(new URLSearchParams(`range=${r.value}`)).range).toBe(r.value);
-			// Bounds belong to a custom range alone, wherever else they appear.
-			const strays = filtersFromUrl(
-				new URLSearchParams('range=24&from=2026-10-29T00:30:00.000Z&to=1')
-			);
-			expect(strays.range).toBe('24');
-			expect([strays.from, strays.to]).toEqual(['', '']);
 			expect(filtersToUrl({ ...NO_FILTERS, from: '2026-10-29T00:30' }).toString()).toBe('');
-			// One bound that is not a time is dropped; the other is kept.
+			// One bound that is not a time is marked; the other is kept.
 			inZone('UTC', () => {
 				expect(
 					filtersFromUrl(new URLSearchParams('range=custom&from=1&to=2026-10-29T00:30:00.000Z'))
-				).toMatchObject({ range: 'custom', from: '', to: '2026-10-29T00:30' });
+				).toMatchObject({ from: '', to: '2026-10-29T00:30', invalid: { from: ['1'] } });
 			});
 		});
 
@@ -742,7 +766,7 @@ describe('executions', () => {
 					`from=${localToIso(ALL.from)!.replace(/:/g, '%3A')}`,
 					`to=${localToIso(ALL.to)!.replace(/:/g, '%3A')}`,
 					'mine=1',
-					'submitter=u-1',
+					'submitter=0f8fad5b-d9cb-469f-a165-70867728950e',
 					'partition=gpu'
 				].join('&')
 			);
@@ -769,7 +793,9 @@ describe('executions', () => {
 			const now = new Date('2026-12-09T12:00:00Z').getTime();
 			expect(
 				listQuery({ ...ALL, states: [], range: '0', from: '', to: '', page: 'abc=' }, now)
-			).toBe('?q=train&mine=1&submitter=u-1&partition=gpu&page_token=abc%3D');
+			).toBe(
+				'?q=train&mine=1&submitter=0f8fad5b-d9cb-469f-a165-70867728950e&partition=gpu&page_token=abc%3D'
+			);
 			expect(listQuery({ states: ['FAILED', 'QUEUED'], limit: 50 }, now)).toBe(
 				'?limit=50&state=FAILED%2CQUEUED'
 			);

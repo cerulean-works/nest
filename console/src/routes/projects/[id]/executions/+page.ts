@@ -4,7 +4,7 @@ import {
 	filtersFromUrl,
 	listQuery,
 	PAGE_SIZE,
-	unusable,
+	blocked,
 	type ExecutionList
 } from '#lib/executions.ts';
 import { describe } from '#lib/messages.ts';
@@ -17,8 +17,10 @@ import type { PageLoad } from './$types';
  */
 function searchOf(url: URL): URLSearchParams {
 	// `#/route?query#fragment`: the query ends at the fragment, if there is one.
-	const query = url.hash.slice(1).split('?')[1]?.split('#')[0];
-	return new URLSearchParams(query ?? url.search);
+	const route = url.hash.slice(1).split('#')[0];
+	// From the first `?`: a second one is part of a value, which is not to be cut off.
+	const at = route.indexOf('?');
+	return new URLSearchParams(at < 0 ? url.search : route.slice(at + 1));
 }
 
 /**
@@ -38,8 +40,8 @@ export const load: PageLoad = async ({ fetch, params, url }) => {
 	const reading = attempt(
 		get<{ members: Member[] }>(`/api/projects/${q(id)}/members`, fetch)
 	).catch(() => null);
-	// A bound that can't be used: reading without it would answer a wider question than was asked.
-	if (unusable(filters, 'from') || unusable(filters, 'to'))
+	// A filter that can't be used: reading without it would answer a wider question than was asked.
+	if (blocked(filters))
 		return { id, filters, now, first: null, members: await reading, failure: null };
 	try {
 		const [first, members] = await Promise.all([attempt(get<ExecutionList>(path, fetch)), reading]);
