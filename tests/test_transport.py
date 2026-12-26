@@ -62,7 +62,7 @@ class FakeTransport(SlurmTransport):
     def session_active(self) -> bool:
         return self.active
 
-    def run(self, command, input=None):
+    def run(self, command, input=None, *, timeout=None):
         self.commands.append(command)
         return self.handler(command)
 
@@ -587,6 +587,19 @@ class LocalSessionLifecycleTests(unittest.TestCase):
         self.assertEqual(command, "squeue --me")
         self.assertTrue(kwargs["capture_output"])  # remote errors stay classifiable
         self.assertEqual(kwargs["timeout"], 7)
+
+    def test_one_command_can_have_a_longer_timeout(self):
+        transport = self.local(has_terminal=lambda: True, timeout=7, login_timeout=99)
+        expired = subprocess.TimeoutExpired("ssh", 600)
+        with (
+            mock.patch.object(transport, "connected", return_value=True),
+            mock.patch("nest.backends.transport.subprocess.run", side_effect=expired) as run,
+        ):
+            with self.assertRaisesRegex(SSHTimeoutError, "after 600 seconds"):
+                transport.run("sha256sum", timeout=600)
+            with self.assertRaisesRegex(SSHTimeoutError, "after 7 seconds"):
+                transport.run("true")
+        self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [600, 7])
 
     def test_remote_commands_never_read_the_users_terminal(self):
         _, kwargs = self.calls_with(connected=True)[0]

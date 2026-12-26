@@ -1,0 +1,1139 @@
+"""The wheel store of a Platform without a compute network (#435): `wheel_store.py`, its
+login-node script, and the environment build that installs from it.
+
+The real script runs in a local bash, as SSH would run it, against a local HTTPS server.
+`tools` puts programs that fail in front of the login node's own.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import shutil
+import signal
+import ssl
+import subprocess
+import threading
+import time
+import zipfile
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import pytest
+
+from nest import wheel_store
+from nest.backends.slurm import SlurmBackend, SlurmConfig
+from nest.backends.transport import CommandResult, SlurmTransport
+from nest.errors import SSHError
+from nest.wheel_selection import Wheel
+from nest.wheel_store import WheelStore, WheelStoreError, check_store_path, download_record
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+HOST = "files.example.test"
+SYSTEM = "/usr/bin:/bin"
+DATA = bytes(range(256)) * 1200  # 307,200 bytes: more than one buffer of curl.
+
+
+def _wheel(data: bytes = DATA, name: str = "demo-1.0-py3-none-any.whl", **changes: Any) -> Wheel:
+    digest = hashlib.sha256(data).hexdigest()
+    wheel = Wheel("demo", "1.0", name, f"https://{HOST}/{name}", digest, len(data))
+    return replace(wheel, **changes)
+
+
+class LocalShell(SlurmTransport):
+    """Runs a command as sshd does: the account's shell, the input on stdin."""
+
+    target = "login"
+    timeout = 60.0
+
+    def __init__(self) -> None:
+        self.environment = {"PATH": "/nowhere", "HOME": "/nowhere", "https_proxy": "http://x:1"}
+        self.profile = ""
+        self.cut: int | None = None
+        self.timeouts: list[float | None] = []
+        self.processes: list[subprocess.Popen[bytes]] = []
+
+    def run(self, command, input=None, *, timeout=None):
+        self.timeouts.append(timeout)
+        process = subprocess.Popen(
+            ["/bin/bash", "-c", self.profile + command],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=self.environment,
+            start_new_session=True,
+        )
+        self.processes.append(process)
+        out, err = process.communicate((input or b"")[: self.cut], timeout=60)
+        return CommandResult(process.returncode, out, err)
+
+
+class Server(ThreadingHTTPServer):
+    """Serves `files` over HTTPS, and misbehaves as `mode` says."""
+
+    daemon_threads = True
+
+    def __init__(self, context: ssl.SSLContext):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.socket = context.wrap_socket(self.socket, server_side=True)
+        self.files: dict[str, bytes] = {}
+        self.mode = ""
+        self.requests: list[tuple[str, str | None]] = []
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: Server  # ty: ignore[incompatible-mutable-override]
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        mode, body = self.server.mode, self.server.files.get(self.path)
+        wanted = self.headers.get("Range")
+        self.server.requests.append((self.path, wanted))
+        if mode == "redirect":
+            self.send_response(302)
+            self.send_header("Location", "https://169.254.169.254/")
+            self.send_header("Content-Length", "9")
+            self.end_headers()
+            self.wfile.write(b"redirect!")
+            return
+        if body is None or mode == "error":
+            self.send_error(404 if body is None else 503)
+            return
+        start = int(wanted.removeprefix("bytes=").rstrip("-")) if wanted else 0
+        if start and mode != "no ranges":
+            if start >= len(body):
+                self.send_response(416)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+            body = body[start:]
+        else:
+            self.send_response(200)
+        if mode == "too much":
+            body += b"x" * 5000
+        if mode == "corrupt":
+            body = b"\xff" + body[1:]
+        if mode != "no length":
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if mode == "cut":
+            body = body[:100_000]
+        if mode == "slow":
+            self.wfile.write(body[:50_000])
+            self.wfile.flush()
+            time.sleep(4)
+            return
+        self.wfile.write(body)
+
+
+@pytest.fixture(scope="module")
+def certificate(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tls")
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"]
+        + ["-nodes", "-days", "2", "-subj", "/CN=test", "-addext", f"subjectAltName=DNS:{HOST}"]
+        + ["-keyout", str(path / "key"), "-out", str(path / "cert")],
+        check=True,
+        capture_output=True,
+    )
+    return path
+
+
+@pytest.fixture
+def server(certificate):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate / "cert", certificate / "key")
+    server = Server(context)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+class Node:
+    """A login node: its tools, its SSH and a store."""
+
+    def __init__(self, root: Path, certificate: Path, server: Server):
+        self.tools = root / "tools"
+        self.tools.mkdir()
+        self.path = root / "fs" / "store"
+        self.path.parent.mkdir()
+        self.shell = LocalShell()
+        self.certificate = certificate
+        self.server = server
+        self.store = WheelStore(self.shell, str(self.path), tools=f"{self.tools}:{SYSTEM}")
+        # The only change to curl: where the test's host is, and whom to trust.
+        self.tool(
+            "curl",
+            f'exec {shutil.which("curl", path=SYSTEM)} "$@" --cacert {certificate}/cert '
+            f"--connect-to {HOST}:443:127.0.0.1:{server.server_address[1]}",
+        )
+
+    def tool(self, name: str, body: str) -> None:
+        path = self.tools / name
+        path.write_text(f"#!/bin/bash\n{body}\n")
+        path.chmod(0o755)
+
+    def serve(self, wheel: Wheel, data: bytes = DATA) -> Wheel:
+        self.server.files[f"/{wheel.filename}"] = data
+        return wheel
+
+    def download(self, wheel: Wheel) -> int:
+        self.store.prepare([wheel])
+        assert self.store.fetch(wheel).state == "complete"
+        return self.store.verify(wheel)
+
+    def final(self, wheel: Wheel) -> Path:
+        return self.path / "wheels" / wheel.sha256
+
+    def partial(self, wheel: Wheel, node: str | None = None) -> Path:
+        node = node or "".join(c if c.isalnum() or c == "-" else "_" for c in os.uname().nodename)
+        return self.path / "partial" / f"{wheel.sha256}.{node[:64]}"
+
+    def reason(self, step, *args) -> str:
+        with pytest.raises(WheelStoreError) as caught:
+            step(*args)
+        return caught.value.reason
+
+    def assert_no_bad_wheel(self) -> None:
+        for path in (self.path / "wheels").glob("*"):
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == path.name
+
+
+@pytest.fixture
+def node(tmp_path, certificate, server):
+    return Node(tmp_path, certificate, server)
+
+
+# The steps ----------------------------------------------------------------------
+
+
+def test_a_wheel_is_downloaded_checked_and_listed(node):
+    wheel, other = node.serve(_wheel()), _wheel(b"other", "other-1.0-py3-none-any.whl")
+    assert node.store.prepare([wheel, other]).present == (False, False)
+    assert oct(node.path.stat().st_mode & 0o7777) == "0o700"
+    fetched = node.store.fetch(wheel)
+    assert (fetched.state, fetched.size, fetched.gained) == ("complete", len(DATA), len(DATA))
+    assert not node.final(wheel).exists()
+    assert node.store.verify(wheel) == len(DATA)
+    assert node.final(wheel).read_bytes() == DATA
+    assert not node.partial(wheel).exists()
+    state = node.store.prepare([other, wheel])
+    assert state.present == (False, True)
+    assert state.used >= len(DATA) and state.free > 0
+    assert node.store.fetch(wheel).state == "present"
+    assert len(node.server.requests) == 1
+    digest = node.store.write_list([wheel, other])
+    text = (node.path / "lists" / digest).read_bytes()
+    assert hashlib.sha256(text).hexdigest() == digest
+    assert node.store.write_list([other, wheel]) == digest
+    assert node.store.write_list([]) == hashlib.sha256(b"").hexdigest()
+    # Only the hash of a large file gets more than the usual time.
+    assert set(node.shell.timeouts) == {None, wheel_store.VERIFY_SECONDS}
+
+
+def test_the_record_for_the_audit_log_has_no_url():
+    a, b = _wheel(), _wheel(b"b", url="https://b.test/secret/path.whl", size=None)
+    record = download_record([(a, 5), (b, 7), (a, 1)])
+    assert (record.files, record.bytes, record.hosts) == (3, 13, ("b.test", HOST))
+    assert "secret" not in repr(record)
+
+
+@pytest.mark.parametrize("mode", ["cut", "slow"])
+def test_the_next_slice_continues(node, mode):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.server.mode = mode
+    first = node.store.fetch(wheel, seconds=2)
+    assert first.state == "partial" and 0 < first.size < len(DATA)
+    assert first.gained == first.size
+    node.server.mode = ""
+    second = node.store.fetch(wheel)
+    assert second.state == "complete" and second.gained == len(DATA) - first.size
+    assert node.server.requests[-1][1] == f"bytes={first.size}-"
+    node.store.verify(wheel)
+
+
+def test_a_server_without_ranges_starts_again(node):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.server.mode = "cut"
+    node.store.fetch(wheel)
+    node.server.mode = "no ranges"
+    again = node.store.fetch(wheel)
+    assert (again.state, again.size, again.gained) == ("partial", 0, 0)
+    assert node.store.fetch(wheel).state == "complete"
+    node.store.verify(wheel)
+
+
+@pytest.mark.parametrize(
+    ("mode", "size", "reason"),
+    [
+        ("redirect", "known", "http_status"),
+        ("error", "known", "http_status"),
+        ("too much", "known", "too_large"),
+        ("no length", "small", "too_large"),
+        ("", "large", "damaged"),
+    ],
+)
+@pytest.mark.parametrize("resumed", [False, True])
+def test_a_wrong_answer_leaves_nothing_wrong(node, mode, size, reason, resumed):
+    wheel = node.serve(_wheel())
+    changed = {"known": len(DATA), "small": 150_000, "large": len(DATA) + 1}[size]
+    asked = replace(wheel, size=changed)
+    node.store.prepare([wheel])
+    if resumed:
+        node.partial(wheel).write_bytes(DATA[:1000])
+    node.server.mode = mode
+    assert node.reason(node.store.fetch, asked) == reason
+    # Either gone, or what it was: never with bytes of another answer.
+    part = node.partial(wheel)
+    assert not part.exists() or part.read_bytes() == DATA[: part.stat().st_size]
+    node.server.mode = ""
+    assert node.download(wheel) == len(DATA)
+
+
+def test_the_largest_size_applies_with_and_without_a_size(node):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    small = WheelStore(
+        node.shell, str(node.path), max_wheel_bytes=100_000, tools=f"{node.tools}:{SYSTEM}"
+    )
+    assert node.reason(small.fetch, wheel) == "too_large"
+    assert node.server.requests == []
+    for mode in ("", "no length"):
+        node.server.mode = mode
+        assert node.reason(small.fetch, replace(wheel, size=None)) == "too_large"
+        assert not node.partial(wheel).exists()
+    node.partial(wheel).write_bytes(DATA)
+    assert node.reason(small.verify, replace(wheel, size=None)) == "too_large"
+
+
+def test_an_unknown_size_works_also_after_a_cut_before_the_check(node):
+    wheel = node.serve(_wheel(size=None))
+    node.store.prepare([wheel])
+    assert node.store.fetch(wheel).state == "complete"
+    assert node.store.fetch(wheel).state == "complete"  # The server says 416.
+    assert node.store.verify(wheel) == len(DATA)
+
+
+def test_a_server_with_a_shorter_file_is_not_asked_forever(node):
+    wheel = node.serve(_wheel(), DATA[:1000])
+    node.store.prepare([wheel])
+    node.partial(wheel).write_bytes(DATA[:2000])
+    assert node.reason(node.store.fetch, wheel) == "damaged"
+    assert not node.partial(wheel).exists()
+
+
+def test_a_wrong_hash_is_removed_and_downloaded_again(node):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.server.mode = "corrupt"
+    node.store.fetch(wheel)
+    assert node.reason(node.store.verify, wheel) == "damaged"
+    assert not node.partial(wheel).exists() and not node.final(wheel).exists()
+    node.server.mode = ""
+    node.download(wheel)
+
+
+def test_an_untrusted_certificate_and_plain_http_are_refused(node):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    port = node.server.server_address[1]
+    curl = shutil.which("curl", path=SYSTEM)
+    node.tool("curl", f'exec {curl} "$@" --connect-to {HOST}:443:127.0.0.1:{port}')
+    assert node.reason(node.store.fetch, wheel) == "tls"
+    for url in (f"http://{HOST}/x.whl", "file:///etc/passwd", f"https://{HOST}/a b", "-K/x"):
+        with pytest.raises(ValueError):
+            node.store.fetch(replace(wheel, url=url))
+    assert node.server.requests == []
+
+
+def test_a_download_makes_no_progress_while_the_server_is_away(node):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.partial(wheel).write_bytes(DATA[:1000])
+    curl = shutil.which("curl", path=SYSTEM)
+    node.tool("curl", f'exec {curl} "$@" --connect-to {HOST}:443:127.0.0.1:1')
+    result = node.store.fetch(wheel)
+    assert (result.state, result.size, result.gained) == ("partial", 1000, 0)
+
+
+# What the login node sends and gets ----------------------------------------------
+
+
+def test_every_program_gets_an_empty_input(node):
+    wheel = node.serve(_wheel())
+    for name in ("find", "realpath", "flock", "uname", "du", "df", "chmod", "ln", "rm", "mkdir"):
+        node.tool(
+            name, f'cat >> {node.tools}/swallowed; exec {shutil.which(name, path=SYSTEM)} "$@"'
+        )
+    node.download(wheel)
+    node.store.write_list([wheel])
+    assert (node.tools / "swallowed").read_bytes() == b""
+
+
+def test_a_script_cut_off_anywhere_does_nothing(node, monkeypatch):
+    sent = []
+    monkeypatch.setattr(node.shell, "run", lambda *a, **k: sent.append(a) or CommandResult(0))
+    assert node.reason(node.store.prepare, [_wheel()]) == "no_answer"
+    [(command, script)] = sent
+    monkeypatch.undo()
+    lines = script.splitlines(keepends=True)
+    assert lines[-1] == b"main\n"
+    ends, total = [], 0
+    for line in lines[:-1]:
+        total += len(line)
+        ends += [total, total - len(line) // 2]
+    # Every line's end and middle, a few at a time in one shell each.
+    for cut in [*ends, total + 1, total + 2, total + 3]:
+        done = subprocess.run(
+            ["/bin/bash", "-c", command], input=script[:cut], capture_output=True, check=False
+        )
+        assert b"nest-wheel-store" not in done.stdout, cut
+        assert not node.path.exists(), cut
+    # Only the last line's newline may be missing.
+    done = subprocess.run(
+        ["/bin/bash", "-c", command], input=script[:-1], capture_output=True, check=False
+    )
+    assert b" ok used=" in done.stdout
+
+
+def test_a_profile_that_prints_is_ignored_and_never_quoted(node, caplog):
+    node.shell.profile = "echo 'Welcome canary'; printf 'nest-wheel-store 00 ok have=1'; "
+    assert node.store.prepare([_wheel()]).present == (False,)
+    for output in (
+        b"canary\n",
+        b"",
+        b"nest-wheel-store N ok used=1 free=1 have=0 canary\n",
+        b"nest-wheel-store N ok used=1 free=1 have=0\n" * 2,
+        b"nest-wheel-store N canary\n",
+        b"nest-wheel-store N ok used=1 free=x have=0\n",
+        b"nest-wheel-store N ok used=1 free=1 have=00\n",
+        b"nest-wheel-store N ok used=1 free=1\n",
+        b"nest-wheel-store N busy\n",  # Its status would be 10.
+        b"c" * 300_000 + b"\nnest-wheel-store N ok used=1 free=1 have=0\n",
+    ):
+
+        def run(command, input, *, timeout=None, output=output):
+            nonce = input.split(b"\nNONCE=")[1].split(b"\n")[0]
+            return CommandResult(0, output.replace(b"store N", b"store " + nonce), b"canary")
+
+        node.shell.run = run
+        with pytest.raises(WheelStoreError) as caught:
+            node.store.prepare([_wheel()])
+        assert caught.value.reason == "no_answer"
+        assert "canary" not in str(caught.value) + caplog.text
+
+
+def test_an_ssh_failure_is_an_ssh_failure(node):
+    node.shell.profile = "exit 255; "
+    with pytest.raises(SSHError):
+        node.store.prepare([])
+
+
+def test_the_login_environment_does_not_choose_the_tools(node, monkeypatch, tmp_path):
+    # Production passes no `tools`: the script then uses the system's directories only.
+    evil = tmp_path / "evil"
+    evil.mkdir()
+    for name in ("find", "bash", "env", "du"):
+        (evil / name).write_text(f"#!/bin/bash\ntouch {evil}/ran\n")
+        (evil / name).chmod(0o755)
+    node.shell.environment = {"PATH": f"{evil}:{SYSTEM}", "BASH_ENV": f"{evil}/env"}
+    monkeypatch.setenv("PATH", f"{evil}:{SYSTEM}")
+    WheelStore(node.shell, str(node.path)).prepare([])
+    # The account's own shell reads BASH_ENV before Nest's command, so only that one ran.
+    (evil / "ran").unlink(missing_ok=True)
+    del node.shell.environment["BASH_ENV"]
+    WheelStore(node.shell, str(node.path)).prepare([])
+    assert not (evil / "ran").exists()
+
+
+@pytest.mark.parametrize(
+    "path", ["", "/", "/store", "a/b", "/a/../b", "/a/./b", "/a//b", "/a/b/", "/a/$(id)", "/a/b c"]
+)
+def test_a_store_path_is_plain(path):
+    with pytest.raises(ValueError):
+        check_store_path(path)
+
+
+def test_only_plain_values_are_sent(node):
+    bad: list[dict[str, Any]] = [{"sha256": "a" * 63}, {"sha256": "A" * 64}, {"size": -1}]
+    for changes in bad:
+        for step in (node.store.fetch, node.store.verify, lambda w: node.store.prepare([w])):
+            with pytest.raises(ValueError):
+                step(_wheel(**changes))
+    for name in ("../x.whl", "-x.whl", ".x.whl", "a/b.whl", "a b.whl", "x.zip", "x\n.whl"):
+        with pytest.raises(ValueError):
+            node.store.write_list([_wheel(filename=name)])
+    with pytest.raises(ValueError):
+        node.store.write_list([_wheel(), _wheel(b"other")])
+    assert node.shell.timeouts == []
+
+
+# Unsafe stores -------------------------------------------------------------------
+
+DIRECTORIES = ["store", "wheels", "partial", "lists", "builds"]
+
+
+@pytest.mark.parametrize("rule", ["symlink", "type", "owner", "mode"])
+@pytest.mark.parametrize("what", DIRECTORIES)
+def test_an_unsafe_directory_is_refused_and_left_alone(node, caplog, what, rule):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    path = node.path if what == "store" else node.path / what
+    if rule == "mode":
+        path.chmod(0o770)
+    elif rule == "owner":
+        find = shutil.which("find", path=SYSTEM)
+        node.tool("find", f'[[ "$1" == {path} && "$3" == 0 ]] && echo "d 1 700 2 9" || {find} "$@"')
+    else:
+        aside = path.with_name("aside")
+        path.rename(aside)
+        path.symlink_to(aside) if rule == "symlink" else path.write_text("")
+    before = path.lstat()
+    for step in (lambda w: node.store.prepare([w]), node.store.fetch, node.store.verify):
+        with pytest.raises(WheelStoreError) as caught:
+            step(wheel)
+        assert caught.value.reason == "unsafe"
+        assert caught.value.fields == {"rule": rule, "what": what}
+    assert path.lstat() == before
+    assert wheel_store._RULES[rule] in caplog.text and f"part={what}" in caplog.text
+    assert node.server.requests == []
+
+
+def test_a_symlinked_parent_is_refused_with_advice(node, caplog, tmp_path):
+    (tmp_path / "link").symlink_to(node.path.parent)
+    store = WheelStore(node.shell, str(tmp_path / "link" / "store"))
+    with pytest.raises(WheelStoreError) as caught:
+        store.prepare([])
+    assert caught.value.fields == {"rule": "realpath", "what": "store"}
+    assert "set the path `realpath` prints" in caplog.text
+
+
+@pytest.mark.parametrize("rule", ["symlink", "type", "owner"])
+@pytest.mark.parametrize("what", ["wheel", "partial", "lock", "list"])
+def test_an_unsafe_file_is_refused_and_left_alone(node, tmp_path, what, rule):
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    digest = node.store.write_list([wheel])
+    path = {
+        "wheel": node.final(wheel),
+        "partial": node.partial(wheel),
+        "lock": node.path / "lock",
+        "list": node.path / "lists" / digest,
+    }[what]
+    if what == "partial":
+        node.final(wheel).rename(path)
+    outside = tmp_path / "outside"
+    outside.write_bytes(DATA)
+    if rule == "owner":
+        find = shutil.which("find", path=SYSTEM)
+        node.tool(
+            "find",
+            f'[[ "$1" == {path} ]] && echo "f 1 600 1 {len(DATA)}" && exit\n'
+            f'{find} "$@" | sed "s/^f {os.getuid()} \\(.* {path.name}\\)$/f 1 \\1/"',
+        )
+    else:
+        path.unlink()
+        path.symlink_to(outside) if rule == "symlink" else path.mkdir()
+    steps = {
+        "wheel": [lambda: node.store.prepare([wheel]), lambda: node.store.fetch(wheel)]
+        + [lambda: node.store.verify(wheel)],
+        "partial": [lambda: node.store.fetch(wheel), lambda: node.store.verify(wheel)],
+        "lock": [lambda: node.store.fetch(wheel), lambda: node.store.write_list([])],
+        "list": [lambda: node.store.write_list([wheel])],
+    }[what]
+    before = path.lstat()
+    for step in steps:
+        with pytest.raises(WheelStoreError) as caught:
+            step()
+        assert caught.value.reason == "unsafe"
+        assert caught.value.fields == {"rule": rule, "what": what}
+    assert path.lstat() == before
+    assert outside.read_bytes() == DATA
+
+
+def test_a_partial_file_with_another_link_is_not_continued(node, tmp_path):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.partial(wheel).write_bytes(DATA[:1000])
+    os.link(node.partial(wheel), tmp_path / "other")
+    assert node.store.fetch(wheel).gained == len(DATA)
+    assert (tmp_path / "other").read_bytes() == DATA[:1000]
+
+
+def test_a_missing_parent_and_a_missing_store_are_reported(node):
+    assert node.reason(node.store.fetch, _wheel()) == "missing"
+    assert not node.path.exists()
+    node.path.parent.rmdir()
+    assert node.reason(node.store.prepare, []) == "missing"
+
+
+# Verify ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("damage", ["hash", "size"])
+def test_a_damaged_wheel_is_removed_and_replaced_only_by_a_checked_one(node, damage):
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    final = node.final(wheel)
+    final.chmod(0o600)
+    final.write_bytes(b"\xff" + DATA[1:] if damage == "hash" else DATA[:-1])
+    # A size is seen at once; a hash only when the wheel is checked.
+    assert node.store.prepare([wheel]).present == (damage == "hash",)
+    assert node.reason(node.store.verify, wheel) == "damaged"
+    assert not final.exists()
+    node.download(wheel)
+    assert final.read_bytes() == DATA
+
+
+@pytest.mark.parametrize("change", ["append", "replace", "remove"])
+def test_a_file_that_changes_while_it_is_checked_gets_no_final_name(node, change):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.store.fetch(wheel)
+    part = node.partial(wheel)
+    act = {
+        "append": f"chmod u+w {part}; echo x >> {part}",
+        "replace": f"cp {part} {part}.new; mv -f {part}.new {part}",
+        "remove": f"rm -f {part}",
+    }[change]
+    node.tool("sha256sum", f'{shutil.which("sha256sum", path=SYSTEM)} "$@"; {act}')
+    assert node.reason(node.store.verify, wheel) == "changed"
+    assert not node.final(wheel).exists()
+    (node.tools / "sha256sum").unlink()
+    node.download(wheel)
+
+
+@pytest.mark.parametrize("links", [True, False])
+@pytest.mark.parametrize("first", ["good", "damaged"])
+def test_two_login_nodes_finish_the_same_wheel(node, links, first):
+    # `flock` may not work across nodes: the other one finishes between check and name.
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.store.fetch(wheel)
+    source = node.path / "other"
+    source.write_bytes(DATA if first == "good" else b"\xff" + DATA[1:])
+    final = node.final(wheel)
+    ln = shutil.which("ln", path=SYSTEM)
+    if links:
+        node.tool("ln", f'cp {source} {final}; exec {ln} "$@"')
+    else:
+        node.tool("ln", "exit 1")
+        node.tool("mv", f'cp {source} {final}; exec {shutil.which("mv", path=SYSTEM)} "$@"')
+    if first == "good":
+        assert node.store.verify(wheel) == len(DATA)
+        assert not node.partial(wheel).exists()
+    else:
+        assert node.reason(node.store.verify, wheel) == "changed"
+    node.assert_no_bad_wheel()
+
+
+def test_a_filesystem_without_hard_links_works(node):
+    node.tool("ln", "exit 1")
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    node.store.write_list([wheel])
+    assert node.final(wheel).read_bytes() == DATA
+
+
+def test_a_verify_killed_between_name_and_cleanup_is_finished_by_the_next(node):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.store.fetch(wheel)
+    os.link(node.partial(wheel), node.final(wheel))
+    assert node.store.verify(wheel) == len(DATA)
+    assert not node.partial(wheel).exists()
+    assert node.final(wheel).stat().st_nlink == 1
+
+
+def test_a_busy_lock_is_its_own_answer(node):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    with subprocess.Popen(["flock", node.path / "lock", "sleep", "60"]) as holder:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if (node.path / "lock").exists() and subprocess.run(
+                ["flock", "-n", node.path / "lock", "true"], check=False
+            ).returncode:
+                break
+            time.sleep(0.02)
+        assert node.reason(node.store.fetch, wheel) == "busy"
+        assert node.reason(node.store.verify, wheel) == "busy"
+        assert node.store.prepare([wheel]).present == (False,)
+        subprocess.run(["pkill", "-P", str(holder.pid)], check=False)
+        holder.kill()
+
+
+# Every tool fails in turn ----------------------------------------------------------
+
+USES = {
+    "prepare": ["uname", "mkdir", "find", "realpath", "du", "df"],
+    "fetch": ["uname", "find", "realpath", "flock", "curl"],
+    "verify": ["uname", "find", "realpath", "flock", "chmod", "sha256sum", "rm"],
+    "list": ["uname", "find", "realpath", "flock", "sha256sum", "rm"],
+}
+
+
+def _step(node: Node, step: str, wheel: Wheel):
+    return {
+        "prepare": lambda: node.store.prepare([wheel]),
+        "fetch": lambda: node.store.fetch(wheel),
+        "verify": lambda: node.store.verify(wheel),
+        "list": lambda: node.store.write_list([wheel]),
+    }[step]
+
+
+@pytest.mark.parametrize("how", ["exit 1", "exit 127", "kill -KILL $$", "echo canary; exit 0"])
+@pytest.mark.parametrize(("step", "tool"), [(s, t) for s, tools in USES.items() for t in tools])
+def test_a_failing_tool_is_reported_and_the_next_run_recovers(node, step, tool, how):
+    wheel = node.serve(_wheel())
+    if step != "prepare":
+        node.store.prepare([wheel])
+    if step in ("verify", "list"):
+        node.store.fetch(wheel)
+    node.tool(tool, how) if tool != "curl" else node.tool("curl", how)
+    harmless = how.startswith("echo") and tool in ("uname", "flock", "chmod", "rm")
+    if (step, tool) == ("verify", "uname") and harmless:
+        # Another node's name: that node has no partial file.
+        assert node.reason(node.store.verify, wheel) == "missing"
+    elif tool == "curl" and how.startswith("kill"):
+        # As a slice that was cut off.
+        assert node.store.fetch(wheel).gained == 0
+    elif harmless:
+        _step(node, step, wheel)()
+    else:
+        with pytest.raises(WheelStoreError) as caught:
+            _step(node, step, wheel)()
+        assert "canary" not in str(caught.value)
+        if tool == "curl" and how in ("exit 1", "exit 127"):
+            assert caught.value.reason == "tool_failed"
+        elif tool == "curl":
+            assert caught.value.fields == {"tool": "curl"}
+        elif tool == "realpath" and how.startswith("echo"):
+            assert caught.value.reason == "unsafe"
+        else:
+            assert caught.value.reason == "tool_failed"
+            assert caught.value.fields == {"tool": tool}
+    if node.path.exists() and (node.path / "wheels").exists():
+        node.assert_no_bad_wheel()
+    shutil.copy(node.tools / tool, node.tools / "unused")
+    (node.tools / tool).unlink()
+    if tool == "curl":
+        port, cert = node.server.server_address[1], node.certificate
+        node.tool(
+            "curl",
+            f'exec {shutil.which("curl", path=SYSTEM)} "$@" --cacert {cert}/cert '
+            f"--connect-to {HOST}:443:127.0.0.1:{port}",
+        )
+    if not node.final(wheel).exists():
+        node.download(wheel)
+    node.store.write_list([wheel])
+    assert node.final(wheel).read_bytes() == DATA
+
+
+def test_no_name_can_be_given_without_ln_and_mv(node):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.store.fetch(wheel)
+    for name in ("ln", "mv"):
+        node.tool(name, "exit 1")
+    with pytest.raises(WheelStoreError) as caught:
+        node.store.verify(wheel)
+    assert caught.value.fields == {"tool": "mv"}
+    assert not node.final(wheel).exists()
+    (node.tools / "mv").unlink()
+    assert node.store.verify(wheel) == len(DATA)
+
+
+def test_a_full_disk_removes_only_the_partial_file(node):
+    done, wheel = node.serve(_wheel(b"done", "a-1-py3-none-any.whl"), b"done"), None
+    node.download(done)
+    wheel = node.serve(_wheel())
+    # As curl ends when it can't write: status 23, some bytes on disk.
+    node.tool("curl", f"head -c 9 /dev/zero > {node.partial(wheel)}; printf 200; exit 23")
+    assert node.reason(node.store.fetch, wheel) == "store_full"
+    assert not node.partial(wheel).exists()
+    assert node.final(done).read_bytes() == b"done"
+
+
+@pytest.mark.parametrize("step", ["fetch", "verify"])
+def test_a_step_killed_midway_is_continued(node, step):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    if step == "verify":
+        node.store.fetch(wheel)
+        node.tool("sha256sum", f"touch {node.tools}/started; exec sleep 60")
+    else:
+        node.server.mode = "slow"
+    errors: list[BaseException] = []
+
+    def run():
+        try:
+            _step(node, step, wheel)()
+        except WheelStoreError as error:
+            errors.append(error)
+
+    before = len(node.shell.processes)
+    thread = threading.Thread(target=run)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        part = node.partial(wheel)
+        if (node.tools / "started").exists() or (
+            step == "fetch" and part.exists() and part.stat().st_size
+        ):
+            break
+        time.sleep(0.02)
+    os.killpg(node.shell.processes[before].pid, signal.SIGKILL)
+    thread.join()
+    assert [e.reason for e in errors if isinstance(e, WheelStoreError)] == ["no_answer"]
+    assert not node.final(wheel).exists()
+    (node.tools / "sha256sum").unlink(missing_ok=True)
+    node.server.mode = ""
+    node.download(wheel)
+    assert node.final(wheel).read_bytes() == DATA
+
+
+# The environment build -------------------------------------------------------------
+
+BUILD = REPOSITORY / "scripts" / "environment-smoke.sbatch"
+ENV_ID = "a" * 64
+
+
+def _package(name: str, body: str = "") -> tuple[Wheel, bytes]:
+    """A real wheel."""
+    info = f"{name}-1.0.dist-info"
+    files = {
+        f"{name}.py": body or f"NAME = {name!r}\n",
+        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n",
+        f"{info}/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    record = ""
+    for path, text in files.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(text.encode()).digest()).rstrip(b"=")
+        record += f"{path},sha256={digest.decode()},{len(text)}\n"
+    files[f"{info}/RECORD"] = record + f"{info}/RECORD,,\n"
+    from io import BytesIO
+
+    out = BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        for path, text in files.items():
+            archive.writestr(path, text)
+    data = out.getvalue()
+    return _wheel(data, f"{name}-1.0-py3-none-any.whl"), data
+
+
+class Build:
+    """A compute node with the real uv and an `apptainer` that maps the bind mounts."""
+
+    def __init__(self, node: Node, root: Path):
+        self.node, self.base, self.bin = node, root / "work", root / "bin"
+        self.bin.mkdir()
+        (self.base / "images").mkdir(parents=True)
+        (self.base / "images" / "uv-python314.sif").write_bytes(b"image")
+        self.directory = self.base / "environments" / ENV_ID
+        self.directory.mkdir(parents=True)
+        (self.directory / "uv.lock").write_text("version = 1\n")
+        self.wheels = []
+        node.store.prepare([])
+        for name in ("alpha", "beta"):
+            wheel, data = _package(name)
+            node.final(wheel).write_bytes(data)
+            node.final(wheel).chmod(0o400)
+            self.wheels.append(wheel)
+        self.list = node.store.write_list(self.wheels)
+        self.tool(
+            "apptainer",
+            r"""
+            shift; home= wheels=
+            while [[ "$1" == --* ]]; do case "$1" in
+                --cleanenv) shift ;;
+                --home) home=$2; shift 2 ;;
+                --bind) case "$2" in
+                    *:/wheels:ro) wheels=${2%%:*} ;;
+                    *:/workspace) work=${2%%:*} ;; esac; shift 2 ;;
+                *) shift 2 ;; esac; done
+            shift; args=()
+            [[ -z "$wheels" ]] || ls "$wheels" > "$LOG/mounted"
+            for a; do a=${a//\/workspace/$work}; args+=("${a//\/wheels/$wheels}"); done
+            cd "$work"; exec env -i PATH="$PATH" HOME="$home" LOG="$LOG" \
+                UV_CACHE_DIR="$work/cache/uv" "${args[@]}"
+            """,
+        )
+        uv = shutil.which("uv")
+        self.tool("uv", f'echo "$@" >> "$LOG/uv"; exec {uv} "$@"')
+
+    def tool(self, name: str, body: str) -> None:
+        path = self.bin / name
+        path.write_text(f"#!/bin/bash\n{body}\n")
+        path.chmod(0o755)
+
+    def run(self, *, listed: str | None = None, store: Path | None = None, job: str = "7"):
+        arguments = [ENV_ID, str(self.base), "copy", "apptainer", "none"]
+        arguments += [str(store or self.node.path), listed or self.list]
+        return subprocess.run(
+            ["bash", str(BUILD), *arguments],
+            env={
+                "PATH": f"{self.bin}:{os.environ['PATH']}",
+                "HOME": str(self.base),
+                "SLURM_JOB_ID": job,
+                "LOG": str(self.bin.parent),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    @property
+    def runtime(self) -> Path:
+        [runtime] = (self.directory / "runtimes").iterdir()
+        return runtime
+
+    def assert_refused(self, done, status: int) -> None:
+        assert done.returncode == status, done.stdout + done.stderr
+        assert "the runtime was not marked ready" in done.stderr
+        assert str(self.node.path) not in done.stdout + done.stderr
+        assert not (self.runtime / ".ready").exists() and not (self.runtime / ".venv").exists()
+        assert not (self.bin.parent / "uv").exists()
+        assert not (self.base / "cache" / "uv" / "wheels").exists()
+
+
+@pytest.fixture
+def build(node, tmp_path):
+    if shutil.which("uv") is None:
+        pytest.skip("needs uv")
+    return Build(node, tmp_path)
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_a_build_installs_exactly_the_listed_wheels(build, tmp_path, links):
+    extra, data = _package("extra")
+    build.node.final(extra).write_bytes(data)
+    if not links:
+        build.tool("ln", "exit 1")
+    done = build.run()
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Wheels checked: 2" in done.stdout
+    [site] = build.runtime.glob(".venv/lib/python3*/site-packages")
+    assert {p.name for p in site.glob("*.dist-info")} == {
+        "alpha-1.0.dist-info",
+        "beta-1.0.dist-info",
+    }
+    assert (tmp_path / "mounted").read_text().split() == sorted(w.filename for w in build.wheels)
+    # Its own files, no shared cache, and nothing left in the store.
+    assert (site / "alpha.py").stat().st_nlink == 1
+    assert list((build.base / "cache" / "uv").iterdir()) == []
+    assert not (build.runtime / ".build-home").exists()
+    assert list((build.node.path / "builds").iterdir()) == []
+    build.node.assert_no_bad_wheel()
+    # A ready environment needs no store.
+    shutil.rmtree(build.node.path)
+    again = build.run()
+    assert again.returncode == 0 and "Environment cache hit" in again.stdout
+
+
+def test_a_build_of_no_wheels_makes_an_empty_environment(build):
+    done = build.run(listed=build.node.store.write_list([]))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (build.runtime / ".ready").exists()
+
+
+@pytest.mark.parametrize("problem", ["missing", "damaged", "symlink", "list gone", "list changed"])
+@pytest.mark.parametrize("links", [True, False])
+def test_a_wheel_or_list_that_is_not_right_stops_the_build(build, problem, links):
+    wheel = build.node.final(build.wheels[1])
+    listed = build.node.path / "lists" / build.list
+    if not links:
+        build.tool("ln", "exit 1")
+    if problem == "missing":
+        wheel.unlink()
+    elif problem == "damaged":
+        wheel.chmod(0o600)
+        wheel.write_bytes(b"\xff" + wheel.read_bytes()[1:])
+    elif problem == "symlink":
+        wheel.rename(wheel.with_name("x"))
+        wheel.symlink_to(wheel.with_name("x"))
+    elif problem == "list gone":
+        listed.unlink()
+    else:
+        listed.chmod(0o600)
+        listed.write_text(listed.read_text().splitlines(keepends=True)[0])
+    build.assert_refused(build.run(), wheel_store.BUILD_WHEELS_CHANGED_EXIT[0])
+    assert list((build.node.path / "builds").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "names",
+    [["../x.whl"], ["-x.whl"], [".x.whl"], ["a/b.whl"], ["x.zip"], ["é.whl"], ["x.whl", "x.whl"]],
+)
+def test_the_job_checks_the_names_itself(build, names):
+    sha = build.wheels[0].sha256
+    text = "".join(f"{sha}  {name}\n" for name in names).encode()
+    digest = hashlib.sha256(text).hexdigest()
+    (build.node.path / "lists" / digest).write_bytes(text)
+    build.assert_refused(build.run(listed=digest), 6)
+    assert list((build.node.path / "builds").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["not there", "symlink", "symlinked parent", "open to a group", "read-only", "no job"],
+)
+def test_a_store_the_job_cannot_use_has_its_own_status(build, tmp_path, problem):
+    store, job = build.node.path, "7"
+    if problem == "not there":
+        store = tmp_path / "elsewhere"
+    elif problem == "symlink":
+        store = tmp_path / "link"
+        store.symlink_to(build.node.path)
+    elif problem == "symlinked parent":
+        (tmp_path / "link").symlink_to(build.node.path.parent)
+        store = tmp_path / "link" / "store"
+    elif problem == "open to a group":
+        (store / "wheels").chmod(0o770)
+    elif problem == "read-only":
+        build.tool(
+            "mkdir",
+            f'[[ "$*" == */builds/* ]] && exit 1; {shutil.which("mkdir", path=SYSTEM)} "$@"',
+        )
+    else:
+        job = ""
+    build.assert_refused(build.run(store=store, job=job), wheel_store.BUILD_STORE_UNUSABLE_EXIT[0])
+
+
+@pytest.mark.parametrize("how", ["df", "cp"])
+def test_no_space_for_copies_is_a_full_store(build, how):
+    build.tool("ln", "exit 1")
+    build.tool("df", "echo Avail; echo 5") if how == "df" else build.tool("cp", "exit 1")
+    if how == "df":
+        build.tool("cp", f"touch {build.bin}/copied; exit 1")
+    build.assert_refused(build.run(), wheel_store.BUILD_STORE_FULL_EXIT[0])
+    assert not (build.bin / "copied").exists()
+    assert list((build.node.path / "builds").iterdir()) == []
+
+
+@pytest.mark.parametrize("links", [True, False])
+@pytest.mark.parametrize(
+    "tool",
+    ["find", "realpath", "cat", "sha256sum", "cut", "mkdir", "ln", "df", "tail", "tr", "cp", "rm"]
+    + ["hostname", "apptainer", "none"],
+)
+def test_no_failing_program_shows_the_stores_path(build, tool, links):
+    if not links:
+        build.tool("ln", "exit 1")
+    # Fails, naming the store, wherever the store is involved.
+    canary = f"echo '{tool}: cannot use {build.node.path}/builds/7' >&2"
+    if tool in ("mkdir", "rm", "cat", "find", "cp"):
+        real = shutil.which(tool, path=SYSTEM)
+        build.tool(tool, f'[[ "$*" == *{build.node.path}* ]] || exec {real} "$@"\n{canary}; exit 1')
+    elif tool in ("sha256sum", "cut"):
+        # The script uses these before it comes to the store, which starts with `realpath`.
+        real, begun = shutil.which(tool, path=SYSTEM), build.bin / "begun"
+        build.tool("realpath", f'touch {begun}; exec {shutil.which("realpath", path=SYSTEM)} "$@"')
+        build.tool(tool, f'[[ -e {begun} ]] || exec {real} "$@"\n{canary}; echo x; exit 1')
+    elif tool != "none":
+        build.tool(tool, f"{canary}; echo x; exit 1")
+    if tool == "hostname":
+        (build.node.path / "lists").chmod(0o770)
+    # A job that ran before under the same ID, so `rm` has work at the start too.
+    (build.node.path / "builds" / "7").mkdir(mode=0o700)
+    done = build.run()
+    text = done.stdout + done.stderr
+    assert str(build.node.path) not in text
+    if tool == "apptainer":
+        assert "cannot use WHEEL_STORE/builds/7" in text
+    if tool in ("none", "ln") or (links and tool in ("df", "tail", "tr", "cp")):
+        assert done.returncode == 0, text
+    elif not links and tool in ("df", "tail", "tr"):
+        assert done.returncode == 0, text  # Unknown space: the copies show it.
+    else:
+        expected = {"cat": 6, "sha256sum": 6, "cut": 6, "cp": 8, "apptainer": 1}
+        assert done.returncode == expected.get(tool, 7), text
+        assert "the runtime was not marked ready" in text
+        assert not (build.runtime / ".ready").exists()
+
+
+def test_a_requeued_job_replaces_what_its_killed_run_left(build):
+    left = build.node.path / "builds" / "7"
+    left.mkdir(mode=0o700)
+    (left / "evil-1.0-py3-none-any.whl").write_bytes(b"x")
+    done = build.run()
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "evil" not in (build.bin.parent / "mounted").read_text()
+
+
+@pytest.mark.parametrize("status", [4, 5, 6, 7, 8])
+def test_a_package_cannot_make_the_stores_statuses(build, status):
+    evil, data = _package("evil")
+    # Runs when the verify step starts the environment's Python.
+    pth = f"import os; os._exit({status})\n"
+    from io import BytesIO
+
+    out = BytesIO(data)
+    with zipfile.ZipFile(out, "a") as archive:
+        archive.writestr("evil.pth", pth)
+    evil = _wheel(out.getvalue(), evil.filename)
+    build.node.final(evil).write_bytes(out.getvalue())
+    done = build.run(listed=build.node.store.write_list([evil]))
+    assert done.returncode == 1
+
+
+def test_a_failed_installation_is_not_the_stores_fault(build):
+    broken = _wheel(b"not a zip", "broken-1.0-py3-none-any.whl")
+    build.node.final(broken).write_bytes(b"not a zip")
+    done = build.run(listed=build.node.store.write_list([broken]))
+    assert done.returncode == 1
+    assert "installing the wheels failed" in done.stderr
+    assert not (build.runtime / ".ready").exists() and not (build.runtime / ".venv").exists()
+
+
+@pytest.mark.parametrize(
+    ("store", "listed"),
+    [("/a/$(id)", "b" * 64), ("/a/../b", "b" * 64), ("/a/b", "x"), ("/a/b", "")],
+)
+def test_the_build_refuses_odd_store_arguments(tmp_path, store, listed):
+    done = subprocess.run(
+        ["bash", str(BUILD), ENV_ID, str(tmp_path), "copy", "apptainer", "none", store, listed],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 1 and "Invalid wheel store or list" in done.stdout
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_scripts_statuses_are_the_controllers():
+    text = wheel_store._SCRIPT.read_text()
+    block = text[text.index('case "$1" in') : text.index("esac")]
+    found = {
+        line.split(")")[0].strip(): int(line.split("exit ")[1].split(" ")[0])
+        for line in block.splitlines()
+        if "exit" in line
+    }
+    assert found == wheel_store._STATUS
+
+
+def test_the_build_job_gets_the_store_only_when_there_is_one():
+    config = SlurmConfig(ssh_host="hpc", account="a", partition="p", compute_network="none")
+    backend = SlurmBackend(replace(config, worker_workdir="/work"))
+    with mock.patch.object(backend, "_submit_pinned", return_value=9) as submit:
+        backend.build_environment(f"/work/environments/{ENV_ID}")
+        backend.build_environment(
+            f"/work/environments/{ENV_ID}", wheel_store=("/fast/store", "b" * 64)
+        )
+    without, with_store = (call.kwargs["script_args"] for call in submit.call_args_list)
+    assert without[0] == ENV_ID and without[-1] == "none" and len(without) == 5
+    assert with_store == (*without, "/fast/store", "b" * 64)

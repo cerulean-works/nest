@@ -25,6 +25,10 @@ APPTAINER="${4:-apptainer}"
 # have no network. On none, uv sync runs offline, from the deployment's uv cache only,
 # so a build that needs downloads fails at once (exit 5) instead of hanging (#435).
 NETWORK="${5:-full}"
+# The Platform's wheel store and the SHA-256 of this run's list in it, or neither. With
+# them the build installs exactly the listed wheels from the store and nothing else.
+STORE="${6:-}"
+LIST_ID="${7:-}"
 
 if [[ "$LINK_MODE" != hardlink && "$LINK_MODE" != copy ]]; then
     echo "Link mode must be hardlink or copy: $LINK_MODE"
@@ -33,6 +37,14 @@ fi
 
 if [[ "$NETWORK" != full && "$NETWORK" != none ]]; then
     echo "Compute network must be full or none: $NETWORK"
+    exit 1
+fi
+
+if [[ -n "$STORE$LIST_ID" ]] && ! (
+    LC_ALL=C
+    [[ "$STORE" =~ ^(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)+$ && "$LIST_ID" =~ ^[0-9a-f]{64}$ ]]
+); then
+    echo "Invalid wheel store or list"
     exit 1
 fi
 
@@ -99,11 +111,19 @@ fi
 # Exit status 4 means only the check above: the Controller attributes it to the operator
 # (#427). From here on the build runs code from the caller's lockfile, so any exit with 4
 # (a dependency, uv, or the verify step's Python) leaves with 1 instead. Exit status 5
-# means only that `uv sync` failed with the network disabled (#435): set just before
-# that exit, so a 5 from anywhere else (a dependency's .pth in the verify step's
-# Python, a cache-hit check) also leaves with 1.
-nest_offline_sync_failed=0
-trap 'nest_exit=$?; if (( nest_exit == 4 || (nest_exit == 5 && nest_offline_sync_failed == 0) )); then exit 1; fi' EXIT
+# means only that `uv sync` failed with the network disabled, and 6 to 8 only what
+# store_failed says about the wheel store (#435): nest_own_exit is set just before
+# those exits, so the same status from anywhere else (a dependency's .pth in the verify
+# step's Python, a cache-hit check) also leaves with 1.
+nest_own_exit=0
+JOB_WHEELS=""
+nest_leave() {
+    local status=$?
+    # This job's links to the wheels. A job killed hard leaves them (#435).
+    if [[ -n "$JOB_WHEELS" ]]; then rm -rf -- "$JOB_WHEELS" 2>/dev/null || true; fi
+    if (( status >= 4 && status <= 8 && status != nest_own_exit )); then exit 1; fi
+}
+trap nest_leave EXIT
 
 IMAGE="$BASE/images/uv-python314.sif"
 ENV_DIR="$BASE/environments/$ENV_ID"
@@ -171,6 +191,136 @@ READY_MARK="nest-runtime-home: workdir"
 # Controller submits a build for such a runtime when ENV_LINK_MODE is copy.
 SHARED_MARK="nest-venv-files: shared"
 
+# The wheel store (#435). Its checks find accidents and earlier changes. Another job of
+# the same user can still change a file between a check and its use.
+#
+# 6: the list or a wheel is missing or damaged. 7: this node or job can't use the store.
+# 8: no space for copies. Never a fallback to another directory or the shared uv cache.
+store_failed() {
+    echo "error: $2." >&4
+    echo "Environment build failed; the runtime was not marked ready." >&4
+    nest_own_exit=$1
+    exit "$1"
+}
+
+# Fails unless the path is a file or directory (f or d) of this user, not a symlink.
+store_entry() {
+    [[ "$(find "$1" -maxdepth 0 -printf '%y %U' 2>/dev/null)" == "$2 $EUID" ]]
+}
+
+# Reads the list once, checks what was read, and sets WHEELS to its file names and
+# JOB_WHEELS to a directory of this job with those files, each checked there.
+collect_wheels() {
+    local list line name source part
+    local copying=0 needed free
+    local -A listed=()
+    for part in "" /wheels /lists /builds; do
+        [[ "$(find "$STORE$part" -maxdepth 0 -printf '%y %U %m')" =~ ^"d $EUID "2?700$ ]] ||
+            store_failed 7 "the wheel store is missing or unsafe on $(hostname)"
+    done
+    [[ "$(realpath -e -- "$STORE")" == "$STORE" ]] ||
+        store_failed 7 "the wheel store's path has a symbolic link on $(hostname)"
+    store_entry "$STORE/lists/$LIST_ID" f || store_failed 6 "the list of wheels is missing"
+    list=$(cat -- "$STORE/lists/$LIST_ID") || store_failed 6 "the list of wheels is unreadable"
+    # An empty list is an empty file; any other ends with one newline.
+    if [[ -n "$list" ]]; then list+=$'\n'; fi
+    [[ "$(printf '%s' "$list" | sha256sum | cut -d' ' -f1)" == "$LIST_ID" ]] ||
+        store_failed 6 "the list of wheels was changed"
+
+    # The names come from the user's uv.lock and become file names and arguments here.
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        name=${line:66}
+        if ! (LC_ALL=C; [[ "$line" =~ ^[0-9a-f]{64}\ \ [A-Za-z0-9][A-Za-z0-9._+!-]{0,250}\.whl$ ]]) ||
+            [[ -n "${listed[$name]:-}" ]]; then
+            store_failed 6 "the list of wheels has an invalid name"
+        fi
+        listed[$name]=${line:0:64}
+        WHEELS+=("$name")
+    done <<< "$list"
+
+    [[ "${SLURM_JOB_ID:-}" =~ ^[0-9]+$ ]] || store_failed 7 "the Slurm job ID is missing"
+    part="$STORE/builds/$SLURM_JOB_ID"
+    # A requeued job has the same ID and may have been killed before it cleaned up.
+    if store_entry "$part" d; then rm -rf -- "$part" || true; fi
+    mkdir -m 700 -- "$part" ||
+        store_failed 7 "this job can't write to the wheel store on $(hostname)"
+    JOB_WHEELS=$part
+
+    for name in ${WHEELS[@]+"${WHEELS[@]}"}; do
+        source="$STORE/wheels/${listed[$name]}"
+        store_entry "$source" f || store_failed 6 "a wheel is missing from the store: $name"
+        if (( ! copying )); then
+            if ln -T -- "$source" "$JOB_WHEELS/$name"; then continue; fi
+            # The filesystem has no hard links here: every wheel is copied.
+            copying=1
+            needed=0
+            for part in ${WHEELS[@]+"${WHEELS[@]}"}; do
+                [[ ! -e "$JOB_WHEELS/$part" ]] || continue
+                line=$(find "$STORE/wheels/${listed[$part]}" -maxdepth 0 -type f -printf '%s') ||
+                    line=""
+                [[ -n "$line" ]] || store_failed 6 "a wheel is missing from the store: $part"
+                needed=$((needed + line))
+            done
+            free=$(df -B1 --output=avail -- "$JOB_WHEELS" | tail -n 1 | tr -d ' ') || free=""
+            if [[ "$free" =~ ^[0-9]+$ ]] && (( free < needed )); then
+                store_failed 8 "the wheel store has no space for copies of the wheels"
+            fi
+        fi
+        if ! cp -T -- "$source" "$JOB_WHEELS/$name"; then
+            store_entry "$source" f || store_failed 6 "a wheel is missing from the store: $name"
+            store_failed 8 "a wheel could not be copied; the store may be full"
+        fi
+    done
+
+    if (( ${#WHEELS[@]} )); then
+        printf '%s' "$list" |
+            (cd "$JOB_WHEELS" && sha256sum --check --strict --status) ||
+            store_failed 6 "a wheel in the store is damaged"
+    fi
+    echo "Wheels checked: ${#WHEELS[@]}"
+# The user reads this log, and any program's error can name the store's path: only what
+# store_failed writes to 4 is shown.
+} 4>&2 2>/dev/null
+
+install_from_store() {
+    local status=0
+    # Offline, without builds, dependencies, configuration or the shared uv cache,
+    # which every job can write to. uv unpacks into its own temporary cache in
+    # BUILD_HOME, on the venv's filesystem, so the files are linked and not copied;
+    # they are the venv's alone once BUILD_HOME is gone.
+    # The container program's own errors can name the store, such as a failed mount, so
+    # its path is replaced.
+    container_exec \
+        --bind "$JOB_WHEELS:/wheels:ro" \
+        "$IMAGE" \
+        sh -c '
+            set -eu
+            runtime="/workspace/environments/$1/runtimes/$2"
+            export HOME="$runtime/.build-home"
+            export TMPDIR="$HOME"
+            unset UV_CACHE_DIR XDG_CACHE_HOME
+            export UV_NO_CACHE=1 UV_OFFLINE=1 UV_NO_CONFIG=1
+            export UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never
+            export UV_COLOR=always FORCE_COLOR=1
+            shift 2
+            uv venv "$runtime/.venv"
+            for wheel; do set -- "$@" "/wheels/$wheel"; shift; done
+            if [ "$#" -gt 0 ]; then
+                uv pip install --python "$runtime/.venv/bin/python" --link-mode hardlink \
+                    --no-index --no-deps --no-build "$@"
+            fi
+        ' sh "$ENV_ID" "$RUNTIME_ID" ${WHEELS[@]+"${WHEELS[@]}"} 2>&1 |
+        redact | sed "s#${STORE//./\\.}#WHEEL_STORE#g" || status=$?
+    rm -rf "$BUILD_HOME" 2>/dev/null
+    if (( status != 0 )); then
+        rm -rf "$RUNTIME_DIR/.venv"
+        echo "error: installing the wheels failed with exit status $status." >&2
+        echo "Environment build failed; the runtime was not marked ready." >&2
+        exit 1
+    fi
+}
+
 mkdir -p "$RUNTIME_DIR"
 
 # Prevent concurrent environment builds
@@ -229,7 +379,11 @@ else
     rm -f "$READY"
     rm -rf "$RUNTIME_DIR/.venv"
 
-    if uses_git && ! container_exec "$IMAGE" git --version >/dev/null 2>&1; then
+    # Before anything is installed.
+    WHEELS=()
+    if [[ -n "$STORE" ]]; then collect_wheels; fi
+
+    if [[ -z "$STORE" ]] && uses_git && ! container_exec "$IMAGE" git --version >/dev/null 2>&1; then
         echo "error: uv.lock pins Git dependencies, but $IMAGE has no git executable." >&2
         echo "hint: Git dependencies: $(git_packages | paste -sd, - | sed 's/,/, /g')." >&2
         echo "hint: rebuild the image from the Dockerfile's hpc-runtime target; see the" >&2
@@ -256,7 +410,8 @@ else
     mkdir -m 700 "$BUILD_HOME"
 
     status=0
-    container_exec \
+    if [[ -n "$STORE" ]]; then install_from_store; fi
+    [[ -n "$STORE" ]] || container_exec \
         "$IMAGE" \
         sh -c '
             set -eu
@@ -300,7 +455,7 @@ else
         echo "hint: See the Nest guide 'Run where compute nodes have no network'." >&2
         echo "Environment build failed; the runtime was not marked ready." >&2
         # The Controller reads this exit status from Slurm accounting, never this log.
-        nest_offline_sync_failed=1
+        nest_own_exit=5
         exit 5
     fi
 

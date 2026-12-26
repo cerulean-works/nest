@@ -179,9 +179,12 @@ class SlurmTransport:
         """
         return True
 
-    def run(self, command: str, input: bytes | None = None) -> CommandResult:
+    def run(
+        self, command: str, input: bytes | None = None, *, timeout: float | None = None
+    ) -> CommandResult:
         """
-        Runs `command` once and returns its outcome, unclassified.
+        Runs `command` once and returns its outcome, unclassified. `timeout` replaces
+        the transport's own for a command known to take longer.
 
         Raises:
             [`errors.SSHTimeoutError`]: If the command exceeds the transport's
@@ -237,10 +240,10 @@ class SlurmTransport:
             f"Remote command failed:\n{message}", returncode=result.returncode
         )
 
-    def timed_out(self) -> SSHTimeoutError:
+    def timed_out(self, timeout: float | None = None) -> SSHTimeoutError:
         """The error for a command that exceeded the timeout."""
         return SSHTimeoutError(
-            f"SSH command to {self.target} timed out after {self.timeout:g} seconds. "
+            f"SSH command to {self.target} timed out after {timeout or self.timeout:g} seconds. "
             "The remote operation status is unknown."
         )
 
@@ -275,7 +278,7 @@ class _OpenSSHTransport(SlurmTransport):
         return child_environ()
 
     def _process(
-        self, command: str, input: bytes | None = None
+        self, command: str, input: bytes | None = None, *, timeout: float | None = None
     ) -> subprocess.CompletedProcess[bytes]:
         """
         Runs one SSH command without classifying its outcome.
@@ -292,16 +295,18 @@ class _OpenSSHTransport(SlurmTransport):
             env=self._environ(),
             input=input,
             capture_output=True,
-            timeout=self.timeout,
+            timeout=timeout or self.timeout,
         )
 
-    def run(self, command: str, input: bytes | None = None) -> CommandResult:
+    def run(
+        self, command: str, input: bytes | None = None, *, timeout: float | None = None
+    ) -> CommandResult:
         started = time.monotonic()
         logger.debug("SSH command started host=%s", self.target)
         try:
-            result = self._process(command, input)
+            result = self._process(command, input, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
-            raise self.timed_out() from exc
+            raise self.timed_out(timeout) from exc
         logger.debug(
             "SSH command finished host=%s returncode=%s elapsed_ms=%.1f",
             self.target,
@@ -743,16 +748,18 @@ class LocalOpenSSHTransport(_OpenSSHTransport):
             )
         self._logged_in = True
 
-    def run(self, command: str, input: bytes | None = None) -> CommandResult:
+    def run(
+        self, command: str, input: bytes | None = None, *, timeout: float | None = None
+    ) -> CommandResult:
         self.login()
-        return super().run(command, input)
+        return super().run(command, input, timeout=timeout)
 
     def _process(
-        self, command: str, input: bytes | None = None
+        self, command: str, input: bytes | None = None, *, timeout: float | None = None
     ) -> subprocess.CompletedProcess[bytes]:
         # Never hand the user's terminal to the remote command, where it would read
         # keystrokes typed while it runs; the prompts read /dev/tty, not stdin.
-        return super()._process(command, b"" if input is None else input)
+        return super()._process(command, b"" if input is None else input, timeout=timeout)
 
     def run_bounded(self, command: str, limit: int) -> bytes:
         self.login()

@@ -8,7 +8,8 @@
 # which runs from a worker bundle (scripts/build-worker-bundle.sh) staged under
 # releases/, with no Nest checkout.
 # It also compares the Controller's wheel selection (#435) with this image and with what
-# `uv sync` installs in it (tests/check_wheel_selection.py).
+# `uv sync` installs in it, and a build from a wheel store with `uv sync`
+# (tests/check_wheel_selection.py).
 # Also confirms that an image without Git, like the original runtime, fails with
 # the build script's diagnostic. Needs Docker and access to PyPI and github.com.
 # Real Slurm and Apptainer are not exercised; see docs/source/runtime-image.md.
@@ -61,7 +62,7 @@ docker run --rm "$image" sh -c "$cc_check"
 echo "=== Frozen Git dependency flow in a fresh container ==="
 docker run --rm --volume "$PWD:/repo:ro" "$image" bash /repo/tests/hpc_runtime_flow.sh /repo
 
-echo "=== The Controller's wheel selection matches this image and uv sync ==="
+echo "=== The Controller's wheel selection and a store build match this image and uv sync ==="
 packaging=$(grep -A1 '^name = "packaging"$' uv.lock | sed -nE 's/^version = "(.*)"$/\1/p')
 docker run --rm --volume "$PWD:/repo:ro" "$image" \
     uv run --no-project --with "packaging==$packaging" python /repo/tests/check_wheel_selection.py /repo
