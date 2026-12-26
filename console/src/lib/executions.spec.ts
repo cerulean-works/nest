@@ -6,10 +6,20 @@ import {
 	bytes,
 	cpuUse,
 	elapsed,
+	filtersFromUrl,
+	filtersToUrl,
 	gpuUse,
+	idLike,
+	isFiltered,
+	unusable,
+	blocked,
 	listQuery,
+	localToIso,
 	memoryUse,
+	NO_FILTERS,
 	noLog,
+	ranges,
+	reversed,
 	refLabel,
 	shape,
 	shapeCore,
@@ -17,8 +27,10 @@ import {
 	span,
 	stateLabel,
 	submitter,
+	timeZone,
 	toneOf,
-	type Accounting
+	type Accounting,
+	type Filters
 } from './executions.ts';
 
 describe('executions', () => {
@@ -133,7 +145,7 @@ describe('executions', () => {
 
 	it('builds only the query parts that are set', () => {
 		expect(listQuery({})).toBe('');
-		expect(listQuery({ limit: 50, state: 'FAILED', mine: true, page: 'abc=' })).toBe(
+		expect(listQuery({ limit: 50, states: ['FAILED'], mine: true, page: 'abc=' })).toBe(
 			'?limit=50&state=FAILED&mine=1&page_token=abc%3D'
 		);
 		const now = new Date('2026-12-09T12:00:00Z').getTime();
@@ -409,5 +421,407 @@ describe('executions', () => {
 		expect(shape(r)).toBe('8 CPU · 8 × H100 · gpu-long-priority-queue');
 		expect(shapeCore({ partition: 'gpu' })).toBe('');
 		expect(shape({})).toBe('—');
+	});
+
+	describe('run search', () => {
+		const ALL: Filters = {
+			q: 'train',
+			states: ['FAILED', 'CANCELLED'],
+			range: 'custom',
+			from: '2026-12-01T08:30',
+			to: '2026-12-09T18:00',
+			mine: true,
+			submitter: '0f8fad5b-d9cb-469f-a165-70867728950e',
+			partition: 'gpu'
+		};
+		/** The zone the process started in, put back after a test that names another. */
+		const original = process.env.TZ;
+
+		/** Runs `body` in a zone, and puts the process's own back afterwards. */
+		function inZone<T>(zone: string, body: () => T, names = [zone]): T {
+			process.env.TZ = zone;
+			try {
+				// Node takes up a new zone as it is set; this says where it does not.
+				expect(names, `process.env.TZ=${zone} did not take effect`).toContain(timeZone());
+				return body();
+			} finally {
+				if (original === undefined) delete process.env.TZ;
+				else process.env.TZ = original;
+			}
+		}
+
+		it('sees a filter only where one narrows the listing', () => {
+			expect(isFiltered(NO_FILTERS)).toBe(false);
+			expect(isFiltered({ ...NO_FILTERS, q: '  ' })).toBe(false);
+			expect(isFiltered({ ...NO_FILTERS, states: [] })).toBe(false);
+			// A custom range with no bound set yet asks for every time, as "any time" does.
+			expect(isFiltered({ ...NO_FILTERS, range: 'custom' })).toBe(false);
+			// A bound outside a custom range is never sent, so it narrows nothing.
+			expect(isFiltered({ ...NO_FILTERS, from: '2026-12-01T08:30' })).toBe(false);
+			const narrowing: [string, Filters][] = [
+				['q', { ...NO_FILTERS, q: 'train' }],
+				['states', { ...NO_FILTERS, states: ['FAILED'] }],
+				['range', { ...NO_FILTERS, range: '24' }],
+				['from', { ...NO_FILTERS, range: 'custom', from: '2026-12-01T08:30' }],
+				['to', { ...NO_FILTERS, range: 'custom', to: '2026-12-09T18:00' }],
+				['mine', { ...NO_FILTERS, mine: true }],
+				['submitter', { ...NO_FILTERS, submitter: 'u-1' }],
+				['partition', { ...NO_FILTERS, partition: 'gpu' }]
+			];
+			for (const [field, f] of narrowing) expect(isFiltered(f), field).toBe(true);
+			expect(isFiltered(ALL)).toBe(true);
+		});
+
+		it('asks the server for a term that can only be a job ID or an Execution ID', () => {
+			for (const term of ['42', '1234567890123456789', ' 7 ', 'deadbeef', 'DEADBEEF', 'a1b2c3d4'])
+				expect(idLike(term), term).toBe(true);
+			for (const term of [
+				'',
+				' ',
+				'a1b2c3d',
+				'deadbee g',
+				'job 42',
+				'42a',
+				'a1b2c3d4-5',
+				'１２３４'
+			])
+				expect(idLike(term), term).toBe(false);
+		});
+
+		it('turns a time entered in the zone into an instant, and refuses what is not a time', () => {
+			expect(localToIso('')).toBeUndefined();
+			for (const bad of [
+				'2026-12-01',
+				'2026-12-01T08',
+				'2026-12-01 08:30',
+				'2026-13-01T08:30',
+				'2026-02-30T08:30',
+				'2026-12-01T24:00',
+				'now',
+				'1'
+			])
+				expect(localToIso(bad), bad).toBeUndefined();
+		});
+
+		it('uses the offset in force on the date, either side of a daylight-saving change', () => {
+			inZone('Europe/Berlin', () => {
+				// Central European Time: an hour ahead of UTC in winter, two in summer.
+				expect(localToIso('2026-01-15T12:00')).toBe('2026-01-15T11:00:00.000Z');
+				expect(localToIso('2026-07-01T12:00')).toBe('2026-07-01T10:00:00.000Z');
+				// 29 March 2026: the clocks go from 02:00 to 03:00 at 01:00 UTC.
+				expect(localToIso('2026-03-29T01:30')).toBe('2026-03-29T00:30:00.000Z');
+				expect(localToIso('2026-03-29T03:30')).toBe('2026-03-29T01:30:00.000Z');
+				// 25 October 2026: they go back from 03:00 to 02:00 at 01:00 UTC.
+				expect(localToIso('2026-10-25T01:30')).toBe('2026-10-24T23:30:00.000Z');
+				expect(localToIso('2026-10-25T03:30')).toBe('2026-10-25T02:30:00.000Z');
+			});
+		});
+
+		it('reads an instant back in the zone of whoever opens the page', () => {
+			// 00:30 UTC on 29 October 2026, four days after Berlin left summer time.
+			const link = 'range=custom&from=2026-10-29T00:30:00.000Z';
+			inZone('Europe/Berlin', () => {
+				expect(filtersFromUrl(new URLSearchParams(link)).from).toBe('2026-10-29T01:30');
+			});
+			inZone('Asia/Tokyo', () => {
+				expect(filtersFromUrl(new URLSearchParams(link)).from).toBe('2026-10-29T09:30');
+			});
+			// The same instant written with its offset, as another Nest client may.
+			inZone('Europe/Berlin', () => {
+				const offset = 'range=custom&from=2026-10-29T02%3A30%3A00%2B02%3A00';
+				expect(filtersFromUrl(new URLSearchParams(offset)).from).toBe('2026-10-29T01:30');
+			});
+		});
+
+		it('keeps a range that spans a daylight-saving change at the instants entered', () => {
+			inZone('Europe/Berlin', () => {
+				// Noon on 24 October is at summer time, noon on the 26th at winter time.
+				const f = filtersFromUrl(
+					new URLSearchParams(
+						'range=custom&from=2026-10-24T10:00:00.000Z&to=2026-10-26T11:00:00.000Z'
+					)
+				);
+				expect([f.from, f.to]).toEqual(['2026-10-24T12:00', '2026-10-26T12:00']);
+				expect(reversed(f)).toBe(false);
+				expect(filtersToUrl(f).toString()).toBe(
+					'range=custom&from=2026-10-24T10%3A00%3A00.000Z&to=2026-10-26T11%3A00%3A00.000Z'
+				);
+				// 49 hours apart, though both are "12:00".
+				expect(Date.parse(localToIso(f.to)!) - Date.parse(localToIso(f.from)!)).toBe(
+					49 * 3_600_000
+				);
+			});
+		});
+
+		it('asks the server for a range across a daylight-saving change at the instants entered', () => {
+			inZone('America/New_York', () => {
+				// Eastern Time: five hours behind UTC in winter, four in summer. The clocks go
+				// from 02:00 to 03:00 at 07:00 UTC on 8 March 2026, and back an hour at 06:00 UTC on
+				// 1 November 2026.
+				const f = filtersFromUrl(
+					new URLSearchParams(
+						'range=custom&from=2026-03-07T17:00:00.000Z&to=2026-03-08T20:00:00.000Z'
+					)
+				);
+				expect([f.from, f.to]).toEqual(['2026-03-07T12:00', '2026-03-08T16:00']);
+				// 27 hours apart, though noon to four the next day reads as 28 on the clock.
+				const from = localToIso(f.from)!;
+				const to = localToIso(f.to)!;
+				expect(from).toBe('2026-03-07T17:00:00.000Z');
+				expect(to).toBe('2026-03-08T20:00:00.000Z');
+				expect(Date.parse(to) - Date.parse(from)).toBe(27 * 3_600_000);
+				expect(reversed(f)).toBe(false);
+				const query = new URLSearchParams(listQuery({ ...f, limit: 50 }));
+				expect(query.get('created_after')).toBe(from);
+				expect(query.get('created_before')).toBe(to);
+				expect(filtersToUrl(f).get('from')).toBe(from);
+				expect(filtersToUrl(f).get('to')).toBe(to);
+				// 02:30 doesn't happen that night: it moves to the first time that does, 03:00, as
+				// either bound.
+				for (const side of ['from', 'to'] as const) {
+					expect(localToIso('2026-03-08T02:30', side)).toBe('2026-03-08T07:00:00.000Z');
+					expect(localToIso('2026-03-08T03:00', side)).toBe('2026-03-08T07:00:00.000Z');
+					expect(localToIso('2026-03-08T01:59', side)).toBe('2026-03-08T06:59:00.000Z');
+				}
+				// 01:30 happens twice that night: the range takes in both.
+				expect(localToIso('2026-11-01T01:30', 'from')).toBe('2026-11-01T05:30:00.000Z');
+				expect(localToIso('2026-11-01T01:30', 'to')).toBe('2026-11-01T06:30:00.000Z');
+				expect(localToIso('2026-11-01T02:00', 'to')).toBe('2026-11-01T07:00:00.000Z');
+				const typed = { ...NO_FILTERS, range: 'custom', from: '2026-11-01T01:30' };
+				const whole = { ...typed, to: '2026-11-01T01:30' };
+				expect(reversed(whole)).toBe(false);
+				expect(listQuery(whole)).toBe(
+					'?created_after=2026-11-01T05%3A30%3A00.000Z&created_before=2026-11-01T06%3A30%3A00.000Z'
+				);
+			});
+			// The same wall-clock bounds are other instants in a zone with no change: a link keeps
+			// its instants wherever it is opened, and never its clock times.
+			inZone('Asia/Tokyo', () => {
+				const f = filtersFromUrl(
+					new URLSearchParams(
+						'range=custom&from=2026-03-07T17:00:00.000Z&to=2026-03-08T20:00:00.000Z'
+					)
+				);
+				expect([f.from, f.to]).toEqual(['2026-03-08T02:00', '2026-03-09T05:00']);
+				expect(listQuery({ ...f, limit: 50 })).toBe(
+					'?limit=50&created_after=2026-03-07T17%3A00%3A00.000Z&created_before=2026-03-08T20%3A00%3A00.000Z'
+				);
+			});
+		});
+
+		it('keeps a shared bound in the hour the clocks repeat, until that bound is edited', () => {
+			// 1 November 2026 in New York: 01:30 is at 05:30Z (EDT) and again at 06:30Z (EST).
+			const link = 'range=custom&from=2026-11-01T06%3A30%3A00.000Z&to=2026-11-01T06%3A45%3A00.000Z';
+			inZone('America/New_York', () => {
+				const f = filtersFromUrl(new URLSearchParams(link));
+				expect([f.from, f.to]).toEqual(['2026-11-01T01:30', '2026-11-01T01:45']);
+				const query = new URLSearchParams(listQuery({ ...f, limit: 50 }));
+				expect(query.get('created_after')).toBe('2026-11-01T06:30:00.000Z');
+				expect(query.get('created_before')).toBe('2026-11-01T06:45:00.000Z');
+				// Sharing it again, or choosing another filter, names the same instants.
+				expect(filtersToUrl({ ...f, mine: true }).get('from')).toBe('2026-11-01T06:30:00.000Z');
+				expect(filtersToUrl(f).get('to')).toBe('2026-11-01T06:45:00.000Z');
+				// A bound that is edited is the time entered; the other stays as shared.
+				const edited = filtersToUrl({ ...f, from: '2026-11-01T00:30' });
+				expect(edited.get('from')).toBe('2026-11-01T04:30:00.000Z');
+				expect(edited.get('to')).toBe('2026-11-01T06:45:00.000Z');
+				// Two instants an hour apart read the same on the clock, and are still in order.
+				const both = filtersFromUrl(
+					new URLSearchParams(
+						'range=custom&from=2026-11-01T05:30:00.000Z&to=2026-11-01T06:30:00.000Z'
+					)
+				);
+				expect(both.from).toBe(both.to);
+				// The other way round, the same two readings are a range that runs backwards.
+				const backwards = filtersFromUrl(
+					new URLSearchParams(
+						'range=custom&from=2026-11-01T06:30:00.000Z&to=2026-11-01T05:30:00.000Z'
+					)
+				);
+				expect(backwards.from).toBe(backwards.to);
+				expect(reversed(backwards)).toBe(true);
+				// The first occurrence is kept as the end, the second as the start, seconds and all.
+				const first = filtersFromUrl(
+					new URLSearchParams(
+						'range=custom&to=2026-11-01T05:30:45.000Z&from=2026-11-01T05:30:15.000Z'
+					)
+				);
+				expect(listQuery(first)).toBe(
+					'?created_after=2026-11-01T05%3A30%3A15.000Z&created_before=2026-11-01T05%3A30%3A45.000Z'
+				);
+				// Show more asks with the same filters, and a token.
+				expect(listQuery({ ...both, page: 'next' })).toBe(
+					'?created_after=2026-11-01T05%3A30%3A00.000Z&created_before=2026-11-01T06%3A30%3A00.000Z&page_token=next'
+				);
+				expect(reversed(both)).toBe(false);
+				expect(filtersToUrl(both).get('from')).toBe('2026-11-01T05:30:00.000Z');
+				expect(filtersToUrl(both).get('to')).toBe('2026-11-01T06:30:00.000Z');
+			});
+			inZone('Asia/Tokyo', () => {
+				const f = filtersFromUrl(new URLSearchParams(link));
+				expect(filtersToUrl(f).get('from')).toBe('2026-11-01T06:30:00.000Z');
+				expect(filtersToUrl(f).get('to')).toBe('2026-11-01T06:45:00.000Z');
+			});
+		});
+
+		it('moves a skipped time to the first one there is, also across midnight', () => {
+			// Nuuk skips from 23:00 on 28 March 2026 to midnight, at 01:00 UTC on the 29th.
+			const nuuk = () => {
+				for (const side of ['from', 'to'] as const) {
+					expect(localToIso('2026-03-28T23:30', side)).toBe('2026-03-29T01:00:00.000Z');
+					expect(localToIso('2026-03-28T23:00', side)).toBe('2026-03-29T01:00:00.000Z');
+				}
+				const f = { ...NO_FILTERS, range: 'custom', from: '2026-03-28T23:30' };
+				expect(listQuery(f)).toBe('?created_after=2026-03-29T01%3A00%3A00.000Z');
+				// A date no calendar has is still no time.
+				expect(localToIso('2026-02-30T12:00')).toBeUndefined();
+				expect(localToIso('2026-04-31T23:30')).toBeUndefined();
+			};
+			// Some builds of the zone data still call it Godthab.
+			inZone('America/Nuuk', nuuk, ['America/Nuuk', 'America/Godthab']);
+			// Samoa skipped the whole of 30 December 2011, at 10:00 UTC.
+			inZone('Pacific/Apia', () => {
+				expect(localToIso('2011-12-30T12:00')).toBe('2011-12-30T10:00:00.000Z');
+			});
+		});
+
+		it('keeps every filter the URL names that cannot be used, and reads nothing for it', () => {
+			const id = '0f8fad5b-d9cb-469f-a165-70867728950e';
+			// The query, the filters it marks, and what they say otherwise.
+			const table: [string, string[], Record<string, unknown>][] = [
+				['state=BOGUS', ['state'], { states: [] }],
+				['state=FAILED,BOGUS', ['state'], { states: ['FAILED'] }],
+				['state=%2C', ['state'], { states: [] }],
+				['state=FAILED%2C%2C', ['state'], { states: ['FAILED'] }],
+				['state=%2CFAILED', ['state'], { states: ['FAILED'] }],
+				['state=%20', ['state'], { states: [] }],
+				['state=FAILED%2C', ['state'], { states: ['FAILED'] }],
+				['state=FAILED%2CFAILED', [], { states: ['FAILED'] }],
+				['range=custom&from=2026-04-30T24:00:00Z', ['from'], { from: '' }],
+				['range=custom&to=2026-04-30T24:00:00.000Z', ['to'], { to: '' }],
+				['range=99', ['range'], { range: '0' }],
+				['range=foo', ['range'], { range: '0' }],
+				['from=2026-11-01T06:30:00Z', [], { range: 'custom' }],
+				['range=24&from=2026-11-01T06:30:00Z', ['from'], { range: '24', from: '' }],
+				['range=99&to=2026-11-01T06:30:00Z', ['range', 'to'], { to: '' }],
+				['from=garbage', ['from'], { range: 'custom', from: '' }],
+				['range=custom&from=garbage', ['from'], { from: '' }],
+				['range=custom&to=2026-02-30T00:00:00Z', ['to'], { to: '' }],
+				['range=custom&from=2026-11-01T14:30:00+08:00', ['from'], { from: '' }],
+				['mine=yes', ['mine'], { mine: false }],
+				['mine=1', [], { mine: true }],
+				['mine=true', [], { mine: true }],
+				['mine=0', [], { mine: false }],
+				['mine=false', [], { mine: false }],
+				['q=a&q=b', ['q'], {}],
+				['state=FAILED&state=SUCCEEDED', ['state'], {}],
+				['partition=dev&partition=gpu', ['partition'], {}],
+				['submitter=ann', ['submitter'], { submitter: 'ann' }],
+				[`submitter=${id}`, [], { submitter: id }],
+				['partition=a%20b', ['partition'], { partition: 'a b' }],
+				[`partition=${'p'.repeat(65)}`, ['partition'], {}],
+				[`q=${'a'.repeat(201)}`, ['q'], {}],
+				[`q=${'a'.repeat(200)}`, [], {}],
+				['q=a%00b', ['q'], {}],
+				['state=&range=&from=&to=&mine=&submitter=&partition=&q=', [], NO_FILTERS as never]
+			];
+			for (const [query, marked, says] of table) {
+				const params = new URLSearchParams(query);
+				const f = filtersFromUrl(params);
+				expect(Object.keys(f.invalid ?? {}).sort(), query).toEqual([...marked].sort());
+				expect(f, query).toMatchObject(says);
+				expect(blocked(f), query).toBe(marked.length > 0);
+				// A reload, Back or another filter keeps what was marked, as it was written.
+				const back = filtersToUrl(f);
+				for (const key of marked) expect(back.getAll(key), query).toEqual(params.getAll(key));
+				expect(filtersFromUrl(back), query).toEqual(f);
+				if (marked.length > 0) expect(isFiltered(f), query).toBe(true);
+			}
+			// A range that runs backwards asks for nothing either.
+			const backwards = 'range=custom&from=2026-11-02T00:00:00.000Z&to=2026-11-01T00:00:00.000Z';
+			expect(blocked(filtersFromUrl(new URLSearchParams(backwards)))).toBe(true);
+			// Typed text that is no time is as unusable; an empty field is simply no bound.
+			const typed = { ...NO_FILTERS, range: 'custom', to: '2026-02-30T12:00' };
+			expect([unusable(typed, 'from'), unusable(typed, 'to')]).toEqual([false, true]);
+			expect(unusable({ ...typed, range: '24' }, 'to')).toBe(false);
+		});
+
+		it('reads the filters the page URL names', () => {
+			expect(filtersFromUrl(new URLSearchParams(''))).toEqual(NO_FILTERS);
+			expect(filtersFromUrl(new URLSearchParams('state=FAILED,QUEUED,FAILED')).states).toEqual([
+				'FAILED',
+				'QUEUED'
+			]);
+			for (const r of ranges())
+				expect(filtersFromUrl(new URLSearchParams(`range=${r.value}`)).range).toBe(r.value);
+			expect(filtersToUrl({ ...NO_FILTERS, from: '2026-10-29T00:30' }).toString()).toBe('');
+			// One bound that is not a time is marked; the other is kept.
+			inZone('UTC', () => {
+				expect(
+					filtersFromUrl(new URLSearchParams('range=custom&from=1&to=2026-10-29T00:30:00.000Z'))
+				).toMatchObject({ from: '', to: '2026-10-29T00:30', invalid: { from: ['1'] } });
+			});
+		});
+
+		it('carries a search in the page URL and reads it back unchanged', () => {
+			expect(filtersToUrl(NO_FILTERS).toString()).toBe('');
+			const url = filtersToUrl(ALL).toString();
+			expect(url).toBe(
+				[
+					'q=train',
+					'state=FAILED%2CCANCELLED',
+					'range=custom',
+					`from=${localToIso(ALL.from)!.replace(/:/g, '%3A')}`,
+					`to=${localToIso(ALL.to)!.replace(/:/g, '%3A')}`,
+					'mine=1',
+					'submitter=0f8fad5b-d9cb-469f-a165-70867728950e',
+					'partition=gpu'
+				].join('&')
+			);
+			expect(filtersFromUrl(new URLSearchParams(url))).toEqual(ALL);
+			expect(filtersToUrl(filtersFromUrl(new URLSearchParams(url))).toString()).toBe(url);
+			// A term is carried as typed, whatever characters it holds.
+			const typed = filtersFromUrl(new URLSearchParams('q=a%2Bb+%26+c&mine=1'));
+			expect(typed.q).toBe('a+b & c');
+			expect(filtersToUrl(typed).toString()).toBe('q=a%2Bb+%26+c&mine=1');
+		});
+
+		it('tells a custom range whose end is not after its start', () => {
+			expect(reversed(NO_FILTERS)).toBe(false);
+			expect(reversed({ ...ALL, range: '24' })).toBe(false);
+			// One bound alone cannot be reversed.
+			expect(reversed({ ...ALL, to: '' })).toBe(false);
+			expect(reversed({ ...ALL, from: 'nonsense' })).toBe(false);
+			expect(reversed(ALL)).toBe(false);
+			expect(reversed({ ...ALL, from: '2026-12-09T18:00' })).toBe(true);
+			expect(reversed({ ...ALL, from: '2026-12-10T00:00' })).toBe(true);
+		});
+
+		it('asks the server for a search, a range back from now or a custom one', () => {
+			const now = new Date('2026-12-09T12:00:00Z').getTime();
+			expect(
+				listQuery({ ...ALL, states: [], range: '0', from: '', to: '', page: 'abc=' }, now)
+			).toBe(
+				'?q=train&mine=1&submitter=0f8fad5b-d9cb-469f-a165-70867728950e&partition=gpu&page_token=abc%3D'
+			);
+			expect(listQuery({ states: ['FAILED', 'QUEUED'], limit: 50 }, now)).toBe(
+				'?limit=50&state=FAILED%2CQUEUED'
+			);
+			expect(listQuery({ range: '24' }, now)).toBe(
+				`?created_after=${encodeURIComponent('2026-12-08T12:00:00.000Z')}`
+			);
+			expect(listQuery({ range: '0' }, now)).toBe('');
+			expect(listQuery({ range: 'custom' }, now)).toBe('');
+			expect(listQuery({ range: 'custom', from: ALL.from }, now)).toBe(
+				`?created_after=${encodeURIComponent(localToIso(ALL.from)!)}`
+			);
+			expect(listQuery({ range: 'custom', from: ALL.from, to: ALL.to }, now)).toBe(
+				`?created_after=${encodeURIComponent(localToIso(ALL.from)!)}&created_before=${encodeURIComponent(
+					localToIso(ALL.to)!
+				)}`
+			);
+			// A time that isn't one sends no bound.
+			expect(listQuery({ range: 'custom', from: '1', to: '' }, now)).toBe('');
+		});
 	});
 });

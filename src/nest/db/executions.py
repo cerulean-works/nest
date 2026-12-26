@@ -18,8 +18,10 @@ until someone reconciles them.
 A Slurm job ID, a Slurm account and a node name are never global identifiers:
 every lookup by one also names the Platform. Who may read an execution is decided
 by the authorization layer; every read method takes the caller's Project, so a
-lookup can never cross a Project boundary. The only exceptions are the recovery
-methods [`db.ExecutionRegistry.live_attempts`] and
+lookup can never cross a Project boundary. [`db.ExecutionRegistry.find_runs`]
+takes several Projects instead, so it lists runs of those alone, and only the ones
+the caller is authorized to read may be passed to it. The only other exceptions
+are the recovery methods [`db.ExecutionRegistry.live_attempts`] and
 [`db.ExecutionRegistry.mark_interrupted`], which serve the Controller's own
 restart reconciliation across all Projects and must never back a User-facing API.
 
@@ -46,7 +48,7 @@ import hashlib
 import json
 import re
 from collections.abc import Collection, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Literal, LiteralString
 from uuid import UUID
@@ -58,6 +60,7 @@ from .. import signals
 from .._logging import get_logger
 from ..backends.slurm import new_execution_id
 from ..config import AdmissionLimits
+from ..execution_search import Search
 from ..gpu_types import GpuTypeLimit
 from ..outcome import WORKER_PROTOCOL
 from ._transaction import as_uuid, transaction
@@ -168,6 +171,135 @@ _ATTEMPT_COLUMNS = (
 _ATTEMPT_FROM = "execution_attempts a JOIN hpc_platforms p ON p.id = a.platform_id"
 # Restricts an attempt query to one Project; its parameter comes first.
 _IN_PROJECT = "JOIN executions e ON e.execution_id = a.execution_id AND e.project_id = %s"
+# A listing's keyset and order when every row has rank 0 (no ranked query).
+_UNRANKED_KEYSET: LiteralString = (
+    "AND (%(older_at)s::timestamptz IS NULL "
+    "OR (created_at, execution_id) < (%(older_at)s, %(older_id)s::text)) "
+)
+_UNRANKED_ORDER: LiteralString = "ORDER BY created_at DESC, execution_id DESC"
+
+
+def _job_match(param: LiteralString) -> LiteralString:
+    """
+    Whether the run has an attempt on the listing's Platform with the job ID bound
+    as `param`: any of its attempts, not only the latest, found through the
+    `(platform_id, slurm_job_id)` index.
+    """
+    return (
+        "execution_id IN (SELECT execution_id FROM execution_attempts "
+        f"WHERE platform_id = %(platform)s AND slurm_job_id = %({param})s)"
+    )
+
+
+def _name_match(param: LiteralString) -> LiteralString:
+    """
+    Whether the run's latest attempt is named like the pattern bound as `param`
+    (escaped for `ESCAPE` already): its function (`module.qualname`) or its Slurm
+    job name (its `job_name` option). A NULL one matches nothing.
+    """
+    return (
+        "EXISTS (SELECT 1 FROM execution_attempts named "
+        "WHERE named.id = latest.latest_attempt_id AND ("
+        "named.function_module || '.' || named.function_name ILIKE "
+        # One backslash reaches the statement: it escapes the next pattern character.
+        f"%({param})s ESCAPE '\\' "
+        "OR (SELECT o.value #>> '{}' FROM execution_attempt_options o "
+        f"WHERE o.attempt_id = named.id AND o.name = 'job_name') ILIKE %({param})s "
+        "ESCAPE '\\'))"
+    )
+
+
+@dataclass(frozen=True)
+class _SearchSql:
+    """
+    What a search adds to a listing's statement, as
+    [`db.executions._search_sql`] builds it. The defaults are a listing without one.
+    """
+
+    join: LiteralString = ""
+    """A join naming each run's rank `search.rank`; empty when every rank is 0."""
+    where: LiteralString = ""
+    """The search's conditions, each parenthesized and combined by AND."""
+    rank: LiteralString = "0 AS search_rank"
+    matched: LiteralString = "0 AS matched_attempt"
+    keyset: LiteralString = _UNRANKED_KEYSET
+    order: LiteralString = _UNRANKED_ORDER
+
+
+def _search_sql(search: Search | None, params: dict[str, Any]) -> _SearchSql:
+    """
+    The statement parts of `search`, binding its values into `params`. A filter is
+    named only when it is set.
+    """
+    if search is None:
+        return _SearchSql()
+    conditions: list[LiteralString] = []
+    if search.slurm_job_id is not None:
+        params["search_job"] = search.slurm_job_id
+        conditions.append(_job_match("search_job"))
+    if search.name is not None:
+        params["search_name"] = search.name
+        conditions.append(_name_match("search_name"))
+    if search.partition is not None:
+        params["search_partition"] = search.partition
+        conditions.append(
+            "EXISTS (SELECT 1 FROM execution_attempt_options o "
+            "WHERE o.attempt_id = latest.latest_attempt_id AND o.name = 'partition' "
+            "AND %(search_partition)s = ANY(string_to_array(o.value #>> '{}', ',')))"
+        )
+    if search.owner_user_id is not None:
+        params["search_user"] = search.owner_user_id
+        # A former member's runs name no owner in a listing, so none is found by one.
+        conditions.append("owner_user_id = %(search_user)s AND owner.member")
+    found = _SearchSql()
+    if search.job_ids:
+        params["job_ids"] = list(search.job_ids)
+        found = replace(
+            found,
+            matched=(
+                "(SELECT COALESCE(MAX(job.attempt_number), 0) FROM execution_attempts job "
+                "WHERE job.execution_id = executions.execution_id "
+                "AND job.platform_id = %(platform)s AND job.slurm_job_id = ANY(%(job_ids)s)) "
+                "AS matched_attempt"
+            ),
+        )
+    if search.query is not None:
+        exact: list[LiteralString] = []
+        if search.query.slurm_job_id is not None:
+            params["query_job"] = search.query.slurm_job_id
+            exact.append(_job_match("query_job"))
+        if search.query.id_prefix is not None:
+            params["query_prefix"] = search.query.id_prefix
+            exact.append("starts_with(execution_id, %(query_prefix)s)")
+        if not search.ranked:
+            # A run matches when any way of reading the query does.
+            if search.query.name is not None:
+                params["query_name"] = search.query.name
+                exact.append(_name_match("query_name"))
+            conditions.append(" OR ".join(f"({part})" for part in exact))
+        else:
+            # Rank 0 for a job ID or Execution ID match, 1 for a name match alone.
+            params["query_name"] = search.query.name
+            found = replace(
+                found,
+                join=(
+                    "JOIN LATERAL (SELECT CASE WHEN ("
+                    + " OR ".join(f"({part})" for part in exact)
+                    + ") THEN 0 ELSE 1 END AS rank) search ON true "
+                ),
+                rank="search.rank AS search_rank",
+                keyset=(
+                    "AND (%(older_at)s::timestamptz IS NULL "
+                    "OR search.rank > %(older_rank)s "
+                    "OR (search.rank = %(older_rank)s "
+                    "AND (created_at, execution_id) < (%(older_at)s, %(older_id)s::text))) "
+                ),
+                order="ORDER BY search.rank, created_at DESC, execution_id DESC",
+            )
+            conditions.append(f"(search.rank = 0 OR {_name_match('query_name')})")
+    if conditions:
+        found = replace(found, where="".join(f"AND ({condition}) " for condition in conditions))
+    return found
 
 
 class ExecutionRegistryError(Exception):
@@ -1361,12 +1493,21 @@ class ListedExecution:
             Project (and not deleted).
         owner_name (`str | None`): That member's display name; `None` when there
             is none or the owner is not a member.
+        rank (`int`): With a ranked search (a query that can match by job ID or
+            Execution ID and by name, see [`execution_search`]), 0 for a run that
+            matches the first way and 1 for one that matches by name alone; 0
+            otherwise.
+        matched_attempt (`int`): With a search by job ID, the largest attempt of
+            the run on the listed Platform that had one of the searched job IDs; 0
+            when none does or no job ID is searched.
     """
 
     execution: Execution
     attempt: Attempt
     owner_member: bool
     owner_name: str | None
+    rank: int = 0
+    matched_attempt: int = 0
 
 
 @dataclass(frozen=True)
@@ -3421,6 +3562,8 @@ class ExecutionRegistry:
         older_than: tuple[datetime, str] | None = None,
         owner_service_principal_id: UUID | str | None = None,
         owner_user_id: UUID | str | None = None,
+        search: Search | None = None,
+        older_rank: int = 0,
     ) -> list[ListedExecution]:
         """
         A Project's executions whose latest attempt is on `platform_id`, newest
@@ -3447,50 +3590,140 @@ class ExecutionRegistry:
             owner_service_principal_id (`UUID`, *optional*): Only those this service
                 principal owns.
             owner_user_id (`UUID`, *optional*): Only those this User owns.
+            search ([`execution_search.Search`], *optional*): Only the runs it
+                matches, in its order when it is ranked; combined with every other
+                filter by AND.
+            older_rank (`int`): The rank of the row `older_than` names (0 without
+                a ranked search).
 
         Raises:
             ListingTimeoutError: The query ran past its 10 seconds.
         """
-        params = {
-            "project": as_uuid(project_id, "project_id"),
-            "platform": as_uuid(platform_id, "platform_id"),
-            "statuses": list(statuses) or None,
-            "after": created_after,
-            "before": created_before,
-            "older_at": older_than[0] if older_than is not None else None,
-            "older_id": older_than[1] if older_than is not None else None,
-            "service": (
-                as_uuid(owner_service_principal_id, "owner_service_principal_id")
-                if owner_service_principal_id is not None
-                else None
-            ),
-            "user": (
-                as_uuid(owner_user_id, "owner_user_id") if owner_user_id is not None else None
-            ),
-            "limit": limit,
-        }
+        return self._list(
+            "project_id = %(project)s",
+            {
+                "project": as_uuid(project_id, "project_id"),
+                "platform": as_uuid(platform_id, "platform_id"),
+                "statuses": list(statuses) or None,
+                "after": created_after,
+                "before": created_before,
+                "older_at": older_than[0] if older_than is not None else None,
+                "older_id": older_than[1] if older_than is not None else None,
+                "older_rank": older_rank,
+                "service": (
+                    as_uuid(owner_service_principal_id, "owner_service_principal_id")
+                    if owner_service_principal_id is not None
+                    else None
+                ),
+                "user": (
+                    as_uuid(owner_user_id, "owner_user_id") if owner_user_id is not None else None
+                ),
+                "limit": limit,
+            },
+            search,
+        )
+
+    def find_runs(
+        self,
+        project_ids: Collection[UUID | str],
+        *,
+        platform_id: UUID | str,
+        search: Search,
+        limit: int,
+        owner_service_principal_id: UUID | str | None = None,
+    ) -> list[ListedExecution]:
+        """
+        The runs of `project_ids` whose latest attempt is on `platform_id` and
+        which `search` matches by Slurm job ID or Execution ID, newest first
+        (by creation time, then Execution ID), each as [`db.ExecutionRegistry.list_latest`]
+        lists it.
+
+        For looking one run up when the caller may read several Projects; a
+        caller that reads one lists it with `list_latest`. A job ID is matched on
+        `platform_id` only. The authorization layer decides which Projects a
+        caller may pass: a run of any other Project is never returned.
+
+        Args:
+            project_ids (`Collection[UUID | str]`): Exactly the Projects the caller
+                may read, whose runs alone may be returned; none names none.
+            platform_id (`UUID`): The Platform the runs are listed on.
+            search ([`execution_search.Search`]): A query by job ID or Execution ID
+                (`names=False`), with no other filter.
+            limit (`int`): Most executions to return.
+            owner_service_principal_id (`UUID`, *optional*): Only those this service
+                principal owns; a caller that is one must be passed here.
+
+        Raises:
+            ValueError: `search` is not such a query.
+            ListingTimeoutError: The query ran past its 10 seconds.
+        """
+        query = search.query
+        if (
+            query is None
+            or not query.exact
+            or query.name is not None
+            or search.slurm_job_id is not None
+            or search.name is not None
+            or search.partition is not None
+            or search.owner_user_id is not None
+        ):
+            raise ValueError("Runs are found across Projects by job ID or Execution ID only")
+        projects = [as_uuid(project, "project_id") for project in project_ids]
+        if not projects:
+            return []
+        return self._list(
+            "project_id = ANY(%(projects)s)",
+            {
+                "projects": projects,
+                "platform": as_uuid(platform_id, "platform_id"),
+                "statuses": None,
+                "after": None,
+                "before": None,
+                "older_at": None,
+                "older_id": None,
+                "older_rank": 0,
+                "service": (
+                    as_uuid(owner_service_principal_id, "owner_service_principal_id")
+                    if owner_service_principal_id is not None
+                    else None
+                ),
+                "user": None,
+                "limit": limit,
+            },
+            search,
+        )
+
+    def _list(
+        self, project_filter: LiteralString, params: dict[str, Any], search: Search | None
+    ) -> list[ListedExecution]:
+        """
+        [`db.ExecutionRegistry.list_latest`] and [`db.ExecutionRegistry.find_runs`]
+        over the runs `project_filter` names, a restriction bound to `%(project)s`
+        or `%(projects)s` that every other condition is combined with by AND.
+        """
         # Only a service principal's listing names the 0026 column, as find_by_key does.
         service_filter: LiteralString = (
-            "AND owner_service_principal_id = %(service)s "
-            if owner_service_principal_id is not None
-            else ""
+            "AND owner_service_principal_id = %(service)s " if params["service"] is not None else ""
         )
         user_filter: LiteralString = (
-            "AND owner_user_id = %(user)s " if owner_user_id is not None else ""
+            "AND owner_user_id = %(user)s " if params["user"] is not None else ""
         )
+        found = _search_sql(search, params)
         with transaction(self.database, None, "list executions") as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             cursor.execute("SET LOCAL statement_timeout = '10s'")
             try:
                 rows = cursor.execute(
                     f"SELECT {_EXECUTION_COLUMNS}, latest_attempt_id, owner.member AS owner_member, "
-                    "owner.display_name AS owner_name "
+                    "owner.display_name AS owner_name, "
+                    f"{found.rank}, {found.matched} "
                     "FROM executions JOIN LATERAL ("
                     "SELECT id AS latest_attempt_id, status AS latest_status, "
                     "platform_id AS latest_platform_id FROM execution_attempts "
                     "WHERE execution_id = executions.execution_id "
                     "ORDER BY attempt_number DESC LIMIT 1"
                     ") latest ON true "
+                    f"{found.join}"
                     # The owner while still a member of the Project and not deleted
                     # (a deleted User keeps a membership row), or no row.
                     "LEFT JOIN LATERAL (SELECT true AS member, u.display_name FROM users u "
@@ -3498,14 +3731,13 @@ class ExecutionRegistry:
                     "WHERE u.id = executions.owner_user_id AND m.project_id = executions.project_id "
                     f"AND {LIVE_MEMBERSHIP} "
                     "AND u.status <> 'deleted') owner ON true "
-                    "WHERE project_id = %(project)s AND latest_platform_id = %(platform)s "
+                    f"WHERE {project_filter} AND latest_platform_id = %(platform)s "
                     "AND (%(statuses)s::text[] IS NULL OR latest_status = ANY(%(statuses)s)) "
                     "AND (%(after)s::timestamptz IS NULL OR created_at > %(after)s) "
                     "AND (%(before)s::timestamptz IS NULL OR created_at < %(before)s) "
-                    "AND (%(older_at)s::timestamptz IS NULL "
-                    "OR (created_at, execution_id) < (%(older_at)s, %(older_id)s::text)) "
-                    f"{service_filter}{user_filter}"
-                    "ORDER BY created_at DESC, execution_id DESC LIMIT %(limit)s",
+                    f"{service_filter}{user_filter}{found.where}"
+                    f"{found.keyset}"
+                    f"{found.order} LIMIT %(limit)s",
                     params,
                 ).fetchall()
             except psycopg.errors.QueryCanceled:
@@ -3551,6 +3783,8 @@ class ExecutionRegistry:
                 ),
                 bool(row["owner_member"]),
                 row["owner_name"],
+                row["search_rank"],
+                row["matched_attempt"],
             )
             for row in rows
         ]

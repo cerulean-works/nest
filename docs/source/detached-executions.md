@@ -322,7 +322,7 @@ exit $status
 
 | Command | Prints | Exit status |
 | --- | --- | --- |
-| `nest execution list [--limit N] [--page CURSOR] [--json]` | The selected Project's newest executions on this Controller's Platform: ID, recorded state and Slurm job (default 20, at most 200). The same permission as `status`; a service principal sees only its own | `0` once listed |
+| `nest execution list [--limit N] [--page CURSOR] [--search TEXT] [--job-id N] [--name TEXT] [--state STATE] [--since TIME] [--until TIME] [--partition NAME] [--submitter ID\|me] [--json]` | The selected Project's newest executions on this Controller's Platform, or those matching the search options (see [Finding runs](#finding-runs)): ID, recorded state and Slurm job (default 20, at most 200). The same permission as `status`; a service principal sees only its own | `0` once listed; `1` when the Controller has no run search and a search option was given |
 | `nest execution status ID [--json]` | State, Slurm job, exit code and signal, outcome, error, and a failed environment build's last log lines (for who may read the output) | `0` `SUCCEEDED`; `4` `FAILED`, `CANCELLED` or `UNKNOWN`; `5` not final yet |
 | `nest execution status ID --wait [--timeout S]` | The same, once final (or `UNKNOWN`) | As above; `5` if the timeout passed first (nothing is cancelled) |
 | `nest execution logs ID [--rank N] [--tail BYTES] [--offset N] [--json]` | What the function printed, as raw bytes, or one JSON object with `text`, `data_base64`, `stream` and the offsets | `0` once read |
@@ -354,6 +354,40 @@ next rows. Pages follow creation time and then execution ID, so executions creat
 the same instant are neither skipped nor repeated. The listing asks Slurm nothing, so a job that started or ended since its last
 status read shows its earlier state until the Controller's settle sweep reaches it;
 `GetExecution` on a live row reads its current state.
+
+### Finding runs
+
+`nest execution list` takes options that narrow the listing to the runs you are
+after, and [`execution.list_executions`] the same arguments. Each combines with the
+others, with `--state` (repeatable) and with `--since` and `--until`.
+
+| Option | Only the runs that ... |
+| --- | --- |
+| `--search TEXT` | match `TEXT`. All digits: a Slurm job ID, matched by any attempt of the run. Eight or more hexadecimal characters: the start of an Execution ID. Anything else (a name, or text that could be either): part of the function's name (`module.qualname`) or of the Slurm job name, ignoring case. Matches by job ID or Execution ID come first, then those by name alone; within each, newest first. |
+| `--job-id N` | had Slurm job `N` on this Platform. |
+| `--name TEXT` | have `TEXT` in the name of the latest attempt's function or Slurm job. |
+| `--state STATE` | are in this state. |
+| `--since TIME`, `--until TIME` | Nest accepted after, or before, `TIME`. `TIME` is ISO 8601: a date (`2026-03-01`, that day's local midnight) or a date-time, with an offset (`2026-03-01T09:30:00+02:00`) or in your local time. This is when Nest accepted the run, not when Slurm started it. |
+| `--partition NAME` | run their latest attempt on partition `NAME`. |
+| `--submitter ID\|me` | were submitted by this Nest User; `me` is the signed-in User. |
+
+When `--search TEXT` or `--job-id N` finds a run by the job ID of an earlier
+attempt, the row shows the latest attempt, so the text output adds
+`(matched earlier attempt N)`; `--json` then includes `matched_attempt`.
+
+When more runs matched than `--limit` prints, the note on the next page names
+`--page`: repeat the command with that option added and every other option
+unchanged, as the next page continues the same listing. With such options set
+and nothing matching, the command prints `No executions match.`
+
+A Controller without run search ignores `--search`, `--job-id`, `--name`,
+`--partition` and `--submitter` and would answer with every run. So the SDK and
+the CLI ask `GetCapabilities` first, and refuse to list with one of them until it
+lists the `execution_search` feature. With any other Controller they fail with
+`UnsupportedFeatureError` (`Nest Controller at ... does not support run search
+filters ... Nothing was listed`), and the CLI exits 1 with that message. Ask the
+Controller's operator to upgrade it, or list without those options; a listing
+that uses none of them works with any Controller.
 
 A `PREPARING` row also tells where the preparation is, from what the Controller has
 durably recorded for the attempt; nothing is guessed:

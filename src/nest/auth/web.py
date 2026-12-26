@@ -37,7 +37,9 @@ It serves these routes and nothing else:
   and [`auth.ci_access_api`]).
 - `/api/projects/<id>/executions` and below list the Project's executions on the
   served Platform and show one, its log and its cancellation (G01/G02b, see
-  [`auth.executions_api`]), decided by the Controller's own execution checks.
+  [`auth.executions_api`]), decided by the Controller's own execution checks;
+  `GET /api/executions/lookup?q=` finds a run by Slurm job ID or Execution ID in
+  every Project the caller may list (#491).
 - `/api/organizations` and below serve Organization CRUD and membership (see
   [`authz.OrganizationService`]).
 - `GET /api/platforms` lists the HPC Platforms the signed-in User may use, with the
@@ -219,7 +221,7 @@ from .console import (
     console_page,
     console_route,
 )
-from .executions_api import ExecutionConsole, project_executions_api
+from .executions_api import ExecutionConsole, execution_lookup_api, project_executions_api
 from .google import SIGN_IN_TTL, GoogleSignIn, SignInError
 from .usage_api import own_usage_api, project_usage_api
 from .workload import WorkloadExchange, WorkloadExchangeError
@@ -293,6 +295,9 @@ WORKLOAD_LOGOUT_PATH = "/auth/workload/logout"
 
 WORKLOAD_API_PATH = "/api/workload"
 """The API service sessions may call: their granted Projects."""
+
+EXECUTIONS_API_PATH = "/api/executions"
+"""The API that finds a run across the caller's Projects (`/lookup`), see [`auth.executions_api`]."""
 
 CLI_RETURN_COOKIE = "nest_cli_approval"
 """Cookie holding the user code of a CLI approval that sent the browser to sign in
@@ -1911,6 +1916,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path == ACCOUNT_API_PATH or path.startswith(ACCOUNT_API_PATH + "/"):
             account_api(self, method, path, who, body)
             return
+        if path == EXECUTIONS_API_PATH or path.startswith(EXECUTIONS_API_PATH + "/"):
+            execution_lookup_api(self, method, path, who)
+            return
         if path == USAGE_API_PATH or path.startswith(USAGE_API_PATH + "/"):
             own_usage_api(self, method, path, who)
             return
@@ -2513,6 +2521,7 @@ def _is_api(path: str) -> bool:
             USAGE_API_PATH,
             ACCOUNT_API_PATH,
             API_V1_PATH,
+            EXECUTIONS_API_PATH,
         )
     )
 

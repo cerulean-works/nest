@@ -74,6 +74,7 @@ from ..db.approvals import ProviderApprovalStore
 from ..db.connection import Database
 from ..db.hpc_access import HPCAccessStore
 from ..db.identity import hash_token
+from ..db.projects import LIVE_MEMBERSHIP
 from ..db.sessions import SessionStore
 from ..errors import AUTHORIZATION_METADATA, PROJECT_METADATA
 from .accounts import AccountResolutionError, HPCIdentity, resolve_account
@@ -1131,6 +1132,51 @@ class ExecutionAccess:
         self._require_platform(
             principal, Action.RUN_READ, project_id, {"read": read}, self.platform_id
         )
+
+    def listable_projects(self, principal: Principal) -> list[EligibleProject]:
+        """
+        The caller's Projects whose runs [`authz.ExecutionAccess.authorize_list`]
+        would let them list on the served Platform now, for looking one run up
+        across all of them (#491).
+
+        A Project is included exactly when `authorize_list` allows `run.read` on
+        it: the caller's current role allows it and their session is one that may
+        (`decide`), and the served Platform is active and granted to the live
+        Project ([`db.PlatformStore.served_projects`]). `run.read` is not a
+        [`authz.PROVIDER_ACTIONS`] member, so no Provider check applies to it.
+        Nothing is recorded, as a refusal of one Project would say which Projects
+        the caller asked about; like `eligible_projects`, this reads only. The
+        answer is read once for one request, like the listing's own check.
+
+        Returns:
+            `list[EligibleProject]`: In the order the Projects were created; empty
+            when this Controller serves no Platform.
+
+        Raises:
+            [`db.DatabaseError`]: If the database cannot answer (fail closed).
+        """
+        if self.platform_id is None or not session_allows(principal, Action.RUN_READ):
+            return []
+        target = Target(provider=self.provider_id)
+        projects: list[EligibleProject] = []
+        with transaction(self.database, None, "list the Projects whose runs may be listed") as cur:
+            rows = cur.execute(
+                "SELECT p.id, p.name, m.role FROM project_memberships m "
+                "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
+                "JOIN users u ON u.id = m.user_id AND u.status = 'active' "
+                f"WHERE m.user_id = %s AND {LIVE_MEMBERSHIP} "
+                # The served Platform, active and granted to the Project: what
+                # authorize_platform_action requires of it.
+                "AND EXISTS (SELECT 1 FROM hpc_platform_project_grants g "
+                "JOIN hpc_platforms h ON h.id = g.platform_id AND h.status = 'active' "
+                "WHERE g.platform_id = %s AND g.project_id = p.id) "
+                "ORDER BY p.created_at, p.id",
+                (principal.user_id, self.platform_id),
+            ).fetchall()
+        for row in rows:
+            if decide(principal, row["role"], Action.RUN_READ, target):
+                projects.append(EligibleProject(row["id"], row["name"], row["role"]))
+        return projects
 
     def authorize_service_list(
         self, caller: ServiceCaller, project_id: UUID, *, read: str = "list"

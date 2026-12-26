@@ -4,13 +4,15 @@
 		toast,
 		getKeymap,
 		getPalette,
+		REST_MS,
 		type CommandItem,
 		type IconName,
 		type Level,
 		type Place
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
-	import { get, q, type Shell } from '#lib/api.ts';
+	import { ApiError, get, q, type Shell } from '#lib/api.ts';
+	import { idLike, stateLabel } from '#lib/executions.ts';
 	import { labelOf, MANAGERS } from '#lib/projects.ts';
 	import { choose, getLocale, languageName, offered, saveLocale } from '#lib/i18n.ts';
 	import { describe } from '#lib/messages.ts';
@@ -327,6 +329,156 @@
 		if (!admin) return;
 		return palette.source({ id: 'everyone', order: 2, search: searchEveryone });
 	});
+
+	// ---- Runs: a Slurm job ID or an Execution ID opens its run, in any of the user's Projects ----
+
+	/** How long typing rests before the server is asked, besides the kit's own rest: 300 ms. */
+	const LOOKUP_REST_MS = 300 - REST_MS;
+
+	/** A run the lookup found (`/api/executions/lookup`): where it is and what it is, no more. */
+	interface FoundRun {
+		project_id: string;
+		project_name: string;
+		execution_id: string;
+		state: string;
+		function: { module: string; qualname: string } | null;
+		attempt: number | null;
+		matched_attempt: number;
+	}
+
+	/** Why a search offers no run to open. */
+	type Said = 'none' | 'timeout' | 'unavailable' | 'failed';
+
+	/** Thrown to the kit in place of an answer it must not keep: only a successful one is cached. */
+	class Unkept extends Error {}
+
+	const SAID: Record<Said, { icon: IconName; label: () => string }> = {
+		none: { icon: 'search', label: m.find_none },
+		timeout: { icon: 'timer', label: m.find_timeout },
+		unavailable: { icon: 'cloud-off', label: m.find_unavailable },
+		failed: { icon: 'triangle-exclamation-point', label: m.find_failed }
+	};
+
+	/**
+	 * What the last search said for the query it was asked, when it found no run to open. Shown
+	 * by `items` below: the kit keeps only successful answers, and these must not be kept, so
+	 * that a run accepted since is found the next time the ID is typed.
+	 */
+	let said = $state.raw<{ query: string; why: Said } | null>(null);
+
+	/** Why the server answered no runs: a search that read past its limit, a Nest without an
+	 * Execution Registry, or any other failure. */
+	function whyNot(error: unknown): Said {
+		if (!(error instanceof ApiError)) return 'failed';
+		if (error.code === 'listing_timeout') return 'timeout';
+		return error.code === 'executions_unavailable' ? 'unavailable' : 'failed';
+	}
+
+	/**
+	 * One run as a row. The label has the room in a palette row and the detail is cut at its end,
+	 * so the label says which run it is (its function, else its short ID; a search by a job ID can
+	 * find an attempt earlier than the latest one, said last as the least needed) and the detail
+	 * says where it is and how it ended.
+	 */
+	function runRow(run: FoundRun): CommandItem {
+		const id = run.execution_id.slice(0, 12);
+		const name = run.function?.qualname;
+		const earlier =
+			run.attempt !== null && run.matched_attempt > 0 && run.matched_attempt < run.attempt;
+		return {
+			id: run.execution_id,
+			label: [
+				name || id,
+				...(name ? [id] : []),
+				...(earlier
+					? [
+							m.exec_list_matched_attempt({
+								matched: String(run.matched_attempt),
+								latest: String(run.attempt)
+							})
+						]
+					: [])
+			].join(' · '),
+			group: m.nav_executions(),
+			detail: [run.project_name, stateLabel(run.state)].join(' · '),
+			icon: 'terminal',
+			href: resolve('/projects/[id]/executions/[eid]', {
+				id: run.project_id,
+				eid: run.execution_id
+			})
+		};
+	}
+
+	/** Resolves when `ms` has passed, or as soon as `signal` aborts. */
+	function rest(ms: number, signal: AbortSignal): Promise<void> {
+		return new Promise((resolve) => {
+			const done = () => {
+				clearTimeout(timer);
+				signal.removeEventListener('abort', done);
+				resolve();
+			};
+			const timer = setTimeout(done, ms);
+			signal.addEventListener('abort', done);
+			if (signal.aborted) done();
+		});
+	}
+
+	async function searchRuns(query: string, signal: AbortSignal): Promise<CommandItem[]> {
+		// What was said of an earlier search is no longer this one's answer.
+		said = null;
+		// Nothing but a job ID or an Execution ID is asked of the server.
+		if (!idLike(query)) return [];
+		// Once typing rests; nothing is sent if what's typed changes meanwhile.
+		await rest(LOOKUP_REST_MS, signal);
+		if (signal.aborted) return [];
+		try {
+			const { matches } = await get<{ matches: FoundRun[] }>(
+				`/api/executions/lookup?q=${q(query)}`
+			);
+			if (signal.aborted) return [];
+			if (matches.length) return matches.map(runRow);
+			said = { query, why: 'none' };
+		} catch (error) {
+			if (signal.aborted) return [];
+			said = { query, why: whyNot(error) };
+		}
+		// Thrown, so the kit keeps none of it: asked again, the server is asked again.
+		throw new Unkept();
+	}
+
+	/** Asks the server again for the runs of the query in the field. */
+	function searchAgain() {
+		const typed = palette.query;
+		// Set through an empty query: the palette searches again what it is given anew.
+		palette.query = '';
+		palette.query = typed;
+	}
+
+	$effect(() =>
+		palette.source({
+			id: 'runs',
+			items: (query) => {
+				if (!said || said.query !== query) return [];
+				const { icon, label } = SAID[said.why];
+				return [
+					{
+						id: said.why,
+						label: label(),
+						group: m.nav_executions(),
+						icon,
+						// Found for what's typed, so it is listed for it alone.
+						keywords: [query],
+						// A run that isn't there, or a Nest that records none, is nothing to choose.
+						// A search that failed is asked again by Enter, as its words say.
+						...(said.why === 'none' || said.why === 'unavailable'
+							? { disabled: true }
+							: { stay: true, run: searchAgain })
+					}
+				];
+			},
+			search: searchRuns
+		})
+	);
 
 	// ---- Actions: the appearance, and signing out -------------------------------------------
 

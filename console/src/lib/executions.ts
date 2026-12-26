@@ -68,7 +68,6 @@ export interface ExecutionRow {
 	state: State;
 	stage: string;
 	terminal: boolean;
-	attempt: number | null;
 	slurm_job_id: number | null;
 	error_kind: string | null;
 	cancel_requested: boolean;
@@ -80,6 +79,13 @@ export interface ExecutionRow {
 	python_version: string | null;
 	owner: Owner | null;
 	mine: boolean;
+	/** The latest attempt's number; null for a run from before attempts were numbered. */
+	attempt: number | null;
+	/**
+	 * The attempt whose job ID a job ID search matched (0: none), as the run search reports it
+	 * (#491). `attempt` is the latest one.
+	 */
+	matched_attempt: number;
 }
 
 export interface ExecutionList {
@@ -477,19 +483,328 @@ export function buildStep(
 	};
 }
 
-/** Builds the listing's query: only what is set. */
-export function listQuery(f: {
-	state?: string;
-	mine?: boolean;
-	since?: string;
-	page?: string | null;
-	limit?: number;
-}): string {
+/** A `datetime-local` input's value, in the browser's zone. */
+const LOCAL_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/;
+/** An instant, as the page URL carries one: ISO 8601 with a UTC offset or `Z`. */
+const ABSOLUTE_TIME =
+	/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
+
+/** Whether the calendar has this date, whatever any zone does that day. */
+function isDate(year: number, month: number, day: number): boolean {
+	const date = new Date(Date.UTC(year, month - 1, day));
+	return (
+		date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+	);
+}
+
+/**
+ * A time entered in the browser's zone, as an absolute instant (ISO 8601, RFC 3339). The offset
+ * is the one in force on that date, so a time either side of a daylight-saving change is kept
+ * apart. A time the clocks show twice, as they go back, is the earlier instant as a start and
+ * the later one as an end, so the range leaves out no run; a time they skip, as they go forward,
+ * is the first one they do show. `''` or a value that isn't a date and time gives undefined.
+ */
+export function localToIso(value: string, side: 'from' | 'to' = 'from'): string | undefined {
+	const parts = LOCAL_TIME.exec(value);
+	if (!parts) return undefined;
+	const [year, month, day, hour, minute] = parts.slice(1).map(Number);
+	if (hour > 23 || minute > 59 || !isDate(year, month, day)) return undefined;
+	// For a time shown twice `new Date` takes the earlier instant; a skipped one it moves on by
+	// as much as was skipped.
+	const date = new Date(year, month - 1, day, hour, minute);
+	// The date too: a skip can carry a time into the next day.
+	const reads = (d: Date) =>
+		d.getFullYear() === year &&
+		d.getMonth() === month - 1 &&
+		d.getDate() === day &&
+		d.getHours() === hour &&
+		d.getMinutes() === minute;
+	const offset = date.getTimezoneOffset();
+	if (!reads(date)) {
+		// Back to where the clocks went forward.
+		let time = date.getTime();
+		while (new Date(time - 60_000).getTimezoneOffset() === offset) time -= 60_000;
+		return new Date(time).toISOString();
+	}
+	if (side === 'to') {
+		const back = new Date(date.getTime() + 86_400_000).getTimezoneOffset() - offset;
+		const later = new Date(date.getTime() + back * 60_000);
+		if (back > 0 && reads(later)) return later.toISOString();
+	}
+	return date.toISOString();
+}
+
+/** An instant as a `datetime-local` value in the browser's zone; '' for what is not a time. */
+function isoToLocal(iso: string | null): string {
+	if (!iso || !ABSOLUTE_TIME.test(iso)) return '';
+	// Nor is hour 24 one to carry into the next day: it can't be typed either.
+	if (iso.slice(11, 13) === '24') return '';
+	const [year, month, day] = iso.slice(0, 10).split('-').map(Number);
+	// `new Date` would carry an impossible date into the next month.
+	if (!isDate(year, month, day)) return '';
+	const date = new Date(iso);
+	if (Number.isNaN(date.getTime())) return '';
+	const pad = (n: number) => String(n).padStart(2, '0');
+	return (
+		[
+			String(date.getFullYear()).padStart(4, '0'),
+			pad(date.getMonth() + 1),
+			pad(date.getDate())
+		].join('-') + `T${pad(date.getHours())}:${pad(date.getMinutes())}`
+	);
+}
+
+/**
+ * The instant a custom bound stands for: the one its link named while the field still reads as
+ * that instant, else the time in the field. A field can't say which of the two 01:30s of a
+ * night the clocks go back it means, nor carry seconds.
+ */
+export function boundIso(
+	f: Pick<Filters, 'from' | 'to' | 'exact'>,
+	side: 'from' | 'to'
+): string | undefined {
+	const named = f.exact?.[side];
+	return named && isoToLocal(named) === f[side] ? named : localToIso(f[side], side);
+}
+
+/** The browser's time zone, as its IANA name ("Europe/Berlin"); UTC where it names none. */
+export function timeZone(): string {
+	return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+}
+
+/** The page URL's parameters that carry a filter. */
+export const URL_FILTERS = [
+	'q',
+	'state',
+	'range',
+	'from',
+	'to',
+	'mine',
+	'submitter',
+	'partition'
+] as const;
+export type UrlFilter = (typeof URL_FILTERS)[number];
+
+/**
+ * What narrows the listing (#491). `range` is one of `ranges()`'s values (hours back from now,
+ * `0` every time) or `custom`, whose bounds `from` and `to` are `datetime-local` values in the
+ * browser's zone, either of which may be '' (no bound on that side).
+ */
+export interface Filters {
+	q: string;
+	states: State[];
+	range: string;
+	from: string;
+	to: string;
+	/** The instants of the bounds `from` and `to` can't say by themselves (see `boundIso`). */
+	exact?: { from?: string; to?: string };
+	/**
+	 * Filters that were named or typed and can't be used, each with what the page URL gave for
+	 * it. A filter that is '' or unset is "none" only when it isn't here.
+	 */
+	invalid?: Partial<Record<UrlFilter, string[]>>;
+	mine: boolean;
+	/** The User ID of the member whose runs are listed. */
+	submitter: string;
+	partition: string;
+}
+
+/** No filter: every run of the Project. */
+export const NO_FILTERS: Filters = {
+	q: '',
+	states: [],
+	range: '0',
+	from: '',
+	to: '',
+	mine: false,
+	submitter: '',
+	partition: ''
+};
+
+/** Whether a listing with these filters shows fewer runs than one with none. */
+export function isFiltered(f: Filters): boolean {
+	return (
+		f.q.trim() !== '' ||
+		f.states.length > 0 ||
+		(f.range === 'custom' ? f.from !== '' || f.to !== '' : f.range !== '0') ||
+		f.mine ||
+		f.submitter !== '' ||
+		f.partition !== '' ||
+		Object.keys(f.invalid ?? {}).length > 0 ||
+		unusable(f, 'from') ||
+		unusable(f, 'to')
+	);
+}
+
+/**
+ * Whether a bound is one that can't be asked for: a link named one that can't be used, or a
+ * custom range's field holds what is no time.
+ */
+export function unusable(
+	f: Pick<Filters, 'range' | 'from' | 'to' | 'invalid'>,
+	side: 'from' | 'to'
+): boolean {
+	if (f.invalid?.[side] !== undefined) return true;
+	return f.range === 'custom' && f[side] !== '' && !localToIso(f[side], side);
+}
+
+/**
+ * Whether no listing may be read for these filters: without the one that can't be used it would
+ * answer a wider question than was asked, and a range that runs backwards asks none.
+ */
+export function blocked(f: Filters): boolean {
+	return (
+		Object.keys(f.invalid ?? {}).length > 0 ||
+		unusable(f, 'from') ||
+		unusable(f, 'to') ||
+		reversed(f)
+	);
+}
+
+/** Whether what is typed can only be a Slurm job ID or an Execution ID: the server is asked. */
+export function idLike(q: string): boolean {
+	const term = q.trim();
+	return /^[0-9]{1,19}$/.test(term) || /^[0-9a-fA-F]{8,32}$/.test(term);
+}
+
+/** Whether a range is one `ranges()` offers, so not `custom` and not a value nobody chose. */
+const isPreset = (range: string): boolean => ranges().some((r) => r.value === range);
+
+/**
+ * The filters as the page URL carries them, so a search can be shared, reloaded and stepped back
+ * into. Only what is set appears; `from` and `to` are absolute instants, so the link means the
+ * same instants wherever it is opened. Reading the result back gives the same filters.
+ */
+export function filtersToUrl(f: Filters): URLSearchParams {
+	const p = new URLSearchParams();
+	if (f.q !== '') p.set('q', f.q);
+	if (f.states.length > 0) p.set('state', f.states.join(','));
+	if (f.range !== '0') p.set('range', f.range);
+	if (f.range === 'custom') {
+		const from = boundIso(f, 'from');
+		const to = boundIso(f, 'to');
+		if (from) p.set('from', from);
+		if (to) p.set('to', to);
+	}
+	if (f.mine) p.set('mine', '1');
+	if (f.submitter !== '') p.set('submitter', f.submitter);
+	if (f.partition !== '') p.set('partition', f.partition);
+	// What can't be used stays in the address as it was, so a reload or Back can't drop it.
+	for (const key of URL_FILTERS) {
+		const named = f.invalid?.[key];
+		if (named === undefined) continue;
+		p.delete(key);
+		for (const value of named) p.append(key, value);
+	}
+	return p;
+}
+
+/** The submitter as the server reads one: a User ID, with or without its hyphens. */
+const USER_ID = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
+/** A Slurm partition's name, as the server takes one. */
+const PARTITION = /^[A-Za-z0-9_.-]{1,64}$/;
+/** The most characters the server searches for. */
+const MAX_QUERY = 200;
+
+/**
+ * The filters a page URL names; the instants of a custom range become times in this browser's
+ * zone, and stay as named for as long as those times aren't edited. A parameter that is absent
+ * or empty is no filter. One that can't be used, or is given twice, is never ignored: it is in
+ * `invalid`. Bounds with no `range` are a custom one.
+ */
+export function filtersFromUrl(params: URLSearchParams): Filters {
+	const invalid: NonNullable<Filters['invalid']> = {};
+	const refuse = (key: UrlFilter) => void (invalid[key] = params.getAll(key));
+	for (const key of URL_FILTERS) if (params.getAll(key).length > 1) refuse(key);
+	const read = (key: UrlFilter) => params.get(key) ?? '';
+
+	const range =
+		read('range') || (read('from') !== '' || read('to') !== '' ? 'custom' : NO_FILTERS.range);
+	const chosen = range === 'custom' || isPreset(range) ? range : NO_FILTERS.range;
+	if (chosen !== range) refuse('range');
+
+	const states: State[] = [];
+	// An empty parameter is no filter; an empty name inside one that says something is not.
+	const named = read('state');
+	for (const s of named === '' ? [] : named.split(',')) {
+		if (!(STATES as readonly string[]).includes(s)) refuse('state');
+		else if (!states.includes(s as State)) states.push(s as State);
+	}
+	const mine = read('mine');
+	if (!['', '1', 'true', '0', 'false'].includes(mine)) refuse('mine');
+	const q = read('q');
+	if ([...q.trim()].length > MAX_QUERY || q.includes('\0')) refuse('q');
+	const submitter = read('submitter');
+	if (submitter !== '' && !USER_ID.test(submitter)) refuse('submitter');
+	const partition = read('partition');
+	if (partition !== '' && !PARTITION.test(partition)) refuse('partition');
+
+	const filters: Filters = {
+		q,
+		states,
+		range: chosen,
+		from: '',
+		to: '',
+		mine: mine === '1' || mine === 'true',
+		submitter,
+		partition
+	};
+	for (const side of ['from', 'to'] as const) {
+		const written = read(side);
+		if (written === '') continue;
+		const local = isoToLocal(written);
+		// A preset range has its own times: one given beside it would go unused.
+		if (chosen !== 'custom' || local === '' || !localToIso(local, side)) {
+			refuse(side);
+			continue;
+		}
+		filters[side] = local;
+		const named = new Date(written).toISOString();
+		if (named !== localToIso(local, side)) filters.exact = { ...filters.exact, [side]: named };
+	}
+	if (Object.keys(invalid).length > 0) filters.invalid = invalid;
+	return filters;
+}
+
+/**
+ * A custom range with both bounds whose start is not before its end: nothing was created in
+ * such a span.
+ */
+export function reversed(f: Pick<Filters, 'range' | 'from' | 'to' | 'exact'>): boolean {
+	if (f.range !== 'custom') return false;
+	const from = boundIso(f, 'from');
+	const to = boundIso(f, 'to');
+	if (from === undefined || to === undefined) return false;
+	return new Date(from).getTime() >= new Date(to).getTime();
+}
+
+/**
+ * Builds the listing's query: only what is set. A preset range asks for runs created since it
+ * began (at `now`); a custom one for those created between its bounds. Give the same `now` for
+ * every page of one listing: the server gives a page token only to the filters it was made for.
+ */
+export function listQuery(
+	f: Partial<Filters> & { page?: string | null; limit?: number },
+	now = Date.now()
+): string {
 	const q = new URLSearchParams();
 	if (f.limit) q.set('limit', String(f.limit));
-	if (f.state) q.set('state', f.state);
+	if (f.q) q.set('q', f.q);
+	if (f.states?.length) q.set('state', f.states.join(','));
+	const range = f.range ?? '0';
+	if (range === 'custom') {
+		const bounds = { from: f.from ?? '', to: f.to ?? '', exact: f.exact };
+		const from = boundIso(bounds, 'from');
+		const to = boundIso(bounds, 'to');
+		if (from) q.set('created_after', from);
+		if (to) q.set('created_before', to);
+	} else if (isPreset(range)) {
+		const after = since(range, now);
+		if (after) q.set('created_after', after);
+	}
 	if (f.mine) q.set('mine', '1');
-	if (f.since) q.set('created_after', f.since);
+	if (f.submitter) q.set('submitter', f.submitter);
+	if (f.partition) q.set('partition', f.partition);
 	if (f.page) q.set('page_token', f.page);
 	const s = q.toString();
 	return s ? `?${s}` : '';

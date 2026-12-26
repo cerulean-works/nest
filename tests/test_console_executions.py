@@ -11,11 +11,13 @@ with no ID leaking across Projects and no registered secret in a log answer.
 
 import json
 import os
+import re
 import secrets
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
+from functools import partial
 from typing import ClassVar, NoReturn, cast
 from unittest import mock
 
@@ -42,6 +44,7 @@ from nest.auth import (
     executions_api,
     start_auth_service,
 )
+from nest.auth.console import LOCALE_COOKIE
 from nest.auth.executions_api import LOG_VIEW_BYTES
 from nest.authz import AccessDeniedError
 from nest.authz.ci_access import CIAccessService, CIAccessSettings
@@ -334,6 +337,30 @@ class ListingTests(_ConsoleExecutionsBase):
                 self.assertEqual(status, 400, answer)
                 self.assertEqual(answer["error"], "invalid_request")
                 self.assertIn(message, answer.get("message", "invalid"))
+
+    def test_a_time_bound_is_the_same_instant_whichever_offset_writes_it(self):
+        """A browser turns its own clock time into an instant (#491), with the offset in force on
+        that date: one in summer time, in winter time or in UTC names the same bound."""
+        execution_id = self.submit_as(self.member)
+        later = datetime.now(UTC) + timedelta(hours=1)
+        for offset in (2, 1, 0):
+            bound = urllib.parse.quote(
+                later.astimezone(timezone(timedelta(hours=offset))).isoformat()
+            )
+            with self.subTest(bound=bound):
+                path = self.path()
+                self.assertEqual(
+                    self.ok("GET", f"{path}?created_after={bound}", self.member)["executions"], []
+                )
+                self.assertEqual(
+                    [
+                        r["execution_id"]
+                        for r in self.ok("GET", f"{path}?created_before={bound}", self.member)[
+                            "executions"
+                        ]
+                    ],
+                    [execution_id],
+                )
 
     def test_without_an_execution_registry_the_routes_say_so(self):
         self.http.stop()
@@ -1290,8 +1317,8 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
             self.fail(f"NEST_TEST_BROWSER_REQUIRED=1 but {message}")
         self.skipTest(message)
 
-    def open_as(self, user_id):
-        context = self.chromium.new_context()
+    def open_as(self, user_id, **options):
+        context = self.chromium.new_context(**options)
         self.addCleanup(context.close)
         context.add_cookies(
             [{"name": INSECURE_SESSION_COOKIE, "value": self.cookie(user_id), "url": self.base}]
@@ -1336,10 +1363,13 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
             page,
         )
 
-    def pick(self, label: str, option: str):
-        """Chooses an option in one of the listing's filter menus."""
-        self.page.get_by_label(label).click()
-        self.page.get_by_role("option", name=option, exact=True).click()
+    def pick(self, label: str, option: str, page=None):
+        """Chooses an option in one of the listing's filter menus, which is closed again."""
+        page = page or self.page
+        page.get_by_label(label).click()
+        page.get_by_role("option", name=option, exact=True).click()
+        # Several states can be chosen at once, so the menu stays open after a choice.
+        page.keyboard.press("Escape")
 
     def shoot(self, name: str, page=None):
         page = page or self.page
@@ -1389,7 +1419,8 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         toggle = owner.get_by_role("button", name="Only mine")
         self.assertEqual(toggle.get_attribute("aria-pressed"), "false")
         toggle.click()
-        self.assertEqual(toggle.get_attribute("aria-pressed"), "true")
+        # Waited for: the page may not have applied a click or a key press when it returns.
+        owner.get_by_role("button", name="Only mine", pressed=True).wait_for()
         listed.get_by_role("link", name=mine[:12]).wait_for(state="detached")
         listed.get_by_role("link", name=theirs[:12]).wait_for()
         # The member lists every run too (#338), and narrows them to their own.
@@ -1400,11 +1431,11 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         mine_only = self.page.get_by_role("button", name="Only mine")
         mine_only.focus()
         self.page.keyboard.press("Space")
-        self.assertEqual(mine_only.get_attribute("aria-pressed"), "true")
+        self.page.get_by_role("button", name="Only mine", pressed=True).wait_for()
         table.get_by_role("link", name=theirs[:12]).wait_for(state="detached")
         self.assertEqual(table.get_by_role("row").count(), 2)
         self.page.keyboard.press("Enter")
-        self.assertEqual(mine_only.get_attribute("aria-pressed"), "false")
+        self.page.get_by_role("button", name="Only mine", pressed=False).wait_for()
         table.get_by_role("link", name=theirs[:12]).wait_for()
         self.assertEqual(table.get_by_role("row").count(), 3)
         pages = self.page.get_by_role("group", name="Project pages")
@@ -1413,7 +1444,9 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         )
         self.pick("State", "Failed")
         table.get_by_text("No Executions match these filters").wait_for()
-        self.pick("State", "All states")
+        # Chosen again, Failed is no longer a filter: every state is listed.
+        self.pick("State", "Failed")
+        table.get_by_role("link", name=mine[:12]).wait_for()
         table.get_by_role("link", name=mine[:12]).click()
         self.page.get_by_role("heading", name=f"Execution {mine[:12]}", level=1).wait_for()
         log = self.page.get_by_label("Function output")
@@ -1548,10 +1581,12 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         held = []
         self.page.route("**/executions?*state=FAILED*", lambda route: held.append(route))
         self.pick("State", "Failed")
-        # The newest filter's answer lands first; only then does the older one.
+        # The newest filter's answer lands first; only then does the older one. Several states
+        # can be chosen at once, so Failed is chosen again to leave Succeeded alone.
         with self.page.expect_event(
             "requestfinished", lambda request: "state=SUCCEEDED" in request.url
         ):
+            self.pick("State", "Failed")
             self.pick("State", "Succeeded")
         self.page.wait_for_timeout(500)
         self.assertEqual(len(held), 1)
@@ -1869,6 +1904,1280 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.assertEqual(len(self.hpc.calls("scancel")), 1)
         # FakeHpc's scancel ends the job at once: the page shows the state Slurm reports.
         self.page.get_by_label("Execution summary").get_by_text("Cancelled", exact=True).wait_for()
+        self.assertEqual(self.problems, [])
+
+
+class ExecutionsFilterBrowserTests(_ExecutionsBrowserBase):
+    """#491: the listing's filters for a custom time range, a submitter and a partition."""
+
+    def local_time(self, hours: float = 0, page=None) -> str:
+        """A time `hours` from now, as a `datetime-local` field takes it, in the browser's zone."""
+        return (page or self.page).evaluate(
+            "(hours) => {"
+            "const d = new Date(Date.now() + hours * 3_600_000);"
+            "const pad = (n) => String(n).padStart(2, '0');"
+            "return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`"
+            "+ `T${pad(d.getHours())}:${pad(d.getMinutes())}`; }",
+            hours,
+        )
+
+    def listing_reads(self) -> list[str]:
+        """The listing's reads since the test began, newest last."""
+        return [
+            r for r in self.requests if r.startswith(f"/api/projects/{self.project}/executions?")
+        ]
+
+    def within_phone_width(self, *names: str) -> None:
+        """At 390 px, each named control lies whole across the width, so each can be reached."""
+        for name in names:
+            with self.subTest(control=name):
+                box = self.page.get_by_label(name, exact=True).bounding_box()
+                self.assertIsNotNone(box, name)
+                self.assertGreaterEqual(box["x"], 0)
+                self.assertLessEqual(box["x"] + box["width"], 390)
+
+    def test_a_custom_range_lists_the_runs_nest_accepted_between_its_bounds(self):
+        execution_id = self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        table = page.get_by_role("table", name="Executions")
+        start, end = page.get_by_label("Start"), page.get_by_label("End")
+        self.pick("Accepted", "Custom")
+        start.wait_for()
+        end.wait_for()
+        # Either bound may be left alone: the start alone lists what Nest accepted since it.
+        start.fill(self.local_time(-1))
+        page.wait_for_url(re.compile("range=custom&from="))
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertIn("created_after=", self.listing_reads()[-1])
+        self.assertNotIn("created_before=", self.listing_reads()[-1])
+        end.fill(self.local_time(1))
+        page.wait_for_url(re.compile("&to="))
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        read = self.listing_reads()[-1]
+        self.assertIn("created_after=", read)
+        self.assertIn("created_before=", read)
+        self.assertIn(
+            "filtered by accepted ", page.get_by_text("1 shown, filtered by").inner_text()
+        )
+        # The bounds are this browser's own times: the page says which zone, and of what.
+        zone = page.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone")
+        self.assertEqual(
+            page.locator("#executions-range-note").inner_text(),
+            f"Times are when Nest accepted the run, in {zone}.",
+        )
+        # A run Nest accepted after the range ended is left out.
+        start.fill(self.local_time(-3))
+        end.fill(self.local_time(-2))
+        table.get_by_text("No Executions match these filters").wait_for()
+        self.assertNotIn(execution_id[:12], table.inner_text())
+        bounds = (start.input_value(), end.input_value())
+        # The range is kept in the address, so it is there again after a reload.
+        page.reload()
+        table.get_by_text("No Executions match these filters").wait_for()
+        self.assertEqual((start.input_value(), end.input_value()), bounds)
+        self.assertIn("created_before=", self.listing_reads()[-1])
+        self.shoot("executions-custom-range")
+        self.assertEqual(self.problems, [])
+
+    def test_a_shared_range_in_the_repeated_hour_is_asked_for_exactly_until_edited(self):
+        # 06:30Z on 1 November 2026 is the second 01:30 in New York, and 05:30Z the first.
+        first, second = "2026-11-01T05:30:00.000Z", "2026-11-01T06:30:00.000Z"
+        link = f"/projects/{self.project}/executions?range=custom&from={second}"
+
+        def with_more(route):
+            # A further page to ask for, without the fifty runs that would make one.
+            answer = route.fetch()
+            route.fulfill(response=answer, json={**answer.json(), "next_page_token": "more"})
+
+        def asked(url: str) -> dict[str, str]:
+            return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+
+        def read(page, action) -> dict[str, str]:
+            with page.expect_request(lambda r: "/executions?" in r.url) as request:
+                action()
+            return asked(request.value.url)
+
+        for zone, field in (("America/New_York", "01:30"), ("Asia/Taipei", "14:30")):
+            with self.subTest(zone=zone):
+                page = self.open_as(self.member, timezone_id=zone)
+                page.route("**/executions?*", with_more)
+                loaded = read(page, partial(self.go, link, "Executions", page))
+                self.assertEqual(loaded["created_after"], second)
+                start = page.get_by_label("Start", exact=True)
+                self.assertEqual(start.input_value(), f"2026-11-01T{field}")
+                self.assertEqual(read(page, page.reload)["created_after"], second)
+                more = read(page, page.get_by_role("button", name="Show more").click)
+                self.assertEqual((more["created_after"], more["page_token"]), (second, "more"))
+
+        page = self.open_as(self.member, timezone_id="America/New_York")
+        self.go(
+            f"{link}&to={second}".replace(f"from={second}", f"from={first}"), "Executions", page
+        )
+        start = page.get_by_label("Start", exact=True)
+        end = page.get_by_label("End", exact=True)
+        self.assertEqual(start.input_value(), end.input_value())
+        # Editing one bound leaves the other the instant the link named.
+        changed = read(page, lambda: start.fill("2026-11-01T00:30"))
+        self.assertEqual(
+            (changed["created_after"], changed["created_before"]),
+            ("2026-11-01T04:30:00.000Z", second),
+        )
+        self.go(link + "&to=2026-11-02T00:00:00.000Z", "Executions", page)
+        changed = read(page, lambda: end.fill("2026-11-01T02:30"))
+        self.assertEqual(
+            (changed["created_after"], changed["created_before"]),
+            (second, "2026-11-01T07:30:00.000Z"),
+        )
+        self.assertEqual(self.problems, [])
+
+    def test_a_link_with_a_garbage_start_reads_nothing_until_it_is_cleared(self):
+        execution_id = self.submit_as(self.member)
+        route = f"/projects/{self.project}/executions"
+        reads = len(self.listing_reads())
+        page = self.go(f"{route}?range=custom&from=garbage", "Executions")
+        bad = page.get_by_text("The start isn’t a time that can be searched.")
+        bad.wait_for()
+        page.wait_for_timeout(600)
+        self.assertEqual(len(self.listing_reads()), reads)
+        self.assertEqual(page.get_by_role("table", name="Executions").count(), 0)
+        page.get_by_role("button", name="Clear the invalid filters").click()
+        bad.wait_for(state="detached")
+        table = page.get_by_role("table", name="Executions")
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_a_time_typed_beside_a_preset_range_makes_the_range_custom(self):
+        self.submit_as(self.member)
+        route = f"/projects/{self.project}/executions?range=24&from=2026-01-01T00:00:00.000Z"
+        page = self.go(route, "Executions")
+        bad = page.get_by_text("The address gives a start time that this range can’t use.")
+        bad.wait_for()
+        page.get_by_label("Start", exact=True).fill(self.local_time(-2))
+        page.wait_for_url(re.compile("range=custom&from="))
+        bad.wait_for(state="detached")
+        self.assertEqual(self.problems, [])
+
+    def corrected(self, link: str, said: str, action, expected: dict[str, str], run: str):
+        """Opens `link`, then makes `action` put its unusable filter right."""
+        page = self.page
+        self.go(f"/projects/{self.project}/executions?{link}", "Executions")
+        bad = page.get_by_text(said)
+        bad.wait_for()
+        page.wait_for_timeout(600)
+        reads = len(self.listing_reads())
+        action()
+        bad.wait_for(state="detached")
+        page.get_by_role("link", name=run[:12]).wait_for()
+        page.wait_for_timeout(600)
+        [asked] = self.listing_reads()[reads:]
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(asked).query))
+        query.pop("limit")
+        query.pop("created_after", None)
+        self.assertEqual(query, expected)
+
+    def test_choosing_or_typing_a_usable_value_replaces_the_one_a_link_named(self):
+        run = self.submit_as(self.member)
+        page = self.page
+        member = str(self.member)
+
+        def toggle_mine():
+            page.get_by_role("button", name="Only mine").click()
+
+        def typed(label: str, value: str):
+            return lambda: page.get_by_label(label, exact=True).fill(value)
+
+        for link, said, action, expected in (
+            (
+                "state=BOGUS",
+                "a state that doesn’t exist",
+                partial(self.pick, "State", "Succeeded"),
+                {"state": "SUCCEEDED"},
+            ),
+            (
+                "range=foo",
+                "a time range that doesn’t exist",
+                partial(self.pick, "Accepted", "Last 24 hours"),
+                {},
+            ),
+            (
+                "range=foo",
+                "a time range that doesn’t exist",
+                partial(self.pick, "Accepted", "Custom"),
+                {},
+            ),
+            # The menu already reads "Any time": choosing that very option puts it right too.
+            (
+                "range=foo",
+                "a time range that doesn’t exist",
+                partial(self.pick, "Accepted", "Any time"),
+                {},
+            ),
+            # A bound under a preset, put right by choosing the preset the menu already shows.
+            (
+                "range=24&from=2026-01-01T00%3A00%3A00.000Z",
+                "a start time that this range can’t use",
+                partial(self.pick, "Accepted", "Last 24 hours"),
+                {},
+            ),
+            (
+                "submitter=ann",
+                "The submitter isn’t a user ID",
+                partial(self.pick, "Submitter", "Any submitter"),
+                {},
+            ),
+            ("mine=yes", "for “Only mine”", toggle_mine, {"mine": "1"}),
+            (
+                "submitter=ann",
+                "The submitter isn’t a user ID.",
+                partial(self.pick, "Submitter", "member"),
+                {"submitter": member},
+            ),
+            (
+                "partition=a%20b",
+                "The partition isn’t a partition name.",
+                typed("Partition", "dev"),
+                {"partition": "dev"},
+            ),
+            (
+                "q=" + "a" * 201,
+                "The search term is too long",
+                typed("Search executions", run[:12]),
+                {"q": run[:12]},
+            ),
+        ):
+            with self.subTest(link=link[:40], expected=expected):
+                self.corrected(link, said, action, expected, run)
+        self.assertEqual(self.problems, [])
+
+    def test_a_bad_value_typed_in_the_page_is_put_right_by_typing_again(self):
+        run = self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        table = page.get_by_role("table", name="Executions")
+        for label, wrong, said, right in (
+            ("Partition", "a b", "The partition isn’t a partition name.", "dev"),
+            ("Search executions", "a" * 201, "The search term is too long", run[:12]),
+        ):
+            with self.subTest(field=label):
+                field = page.get_by_label(label, exact=True)
+                field.fill(wrong)
+                bad = page.get_by_text(said)
+                bad.wait_for()
+                reads = len(self.listing_reads())
+                field.fill(right)
+                bad.wait_for(state="detached")
+                table.get_by_role("link", name=run[:12]).wait_for()
+                self.assertEqual(len(self.listing_reads()), reads + 1)
+        self.assertEqual(self.problems, [])
+
+    def test_putting_one_of_two_bad_filters_right_keeps_the_other_and_reads_nothing(self):
+        self.submit_as(self.member)
+        page = self.page
+        self.go(f"/projects/{self.project}/executions?state=BOGUS&mine=yes", "Executions")
+        state = page.get_by_text("a state that doesn’t exist")
+        mine = page.get_by_text("for “Only mine”")
+        state.wait_for()
+        page.wait_for_timeout(600)
+        reads = len(self.listing_reads())
+        self.pick("State", "Succeeded")
+        state.wait_for(state="detached")
+        mine.wait_for()
+        page.wait_for_timeout(600)
+        self.assertEqual(len(self.listing_reads()), reads)
+        self.assertIn("mine=yes", page.url)
+        self.assertEqual(self.problems, [])
+
+    def test_a_link_with_a_state_that_does_not_exist_reads_nothing_until_it_goes(self):
+        execution_id = self.submit_as(self.member)
+        route = f"/projects/{self.project}/executions?state=BOGUS"
+        for locale, said, clear in (
+            ("en-US", "The address names a state that doesn’t exist.", "Clear the invalid filters"),
+            ("zh-TW", "網址中指定的狀態不存在。", "清除無效的篩選條件"),
+        ):
+            with self.subTest(locale=locale):
+                if locale == "zh-TW":
+                    self.identities.set_locale(self.member, locale)
+                page = self.open_as(self.member, locale=locale)
+                page.set_viewport_size({"width": 390, "height": 844})
+                # This page's own listing reads, so that a failure names the request.
+                asked = []
+                listing = f"/api/projects/{self.project}/executions?"
+                page.on("request", lambda r, l=listing, a=asked: l in r.url and a.append(r.url))
+                page.goto(f"{self.base}/console#{route}")
+                bad = page.get_by_text(said)
+                bad.wait_for()
+                box = bad.bounding_box()
+                self.assertLessEqual(box["x"] + box["width"], 390)
+                page.wait_for_timeout(600)
+                self.assertEqual(asked, [])
+                page.screenshot(
+                    path=os.path.join(_evidence(), f"search-invalid-{locale}-mobile.png")
+                )
+                page.get_by_role("button", name=clear).click()
+                bad.wait_for(state="detached")
+                page.get_by_role("link", name=execution_id[:12]).wait_for()
+                # Gone before the account's language changes: a page still open reloads in the
+                # new one and lists again.
+                page.close()
+        self.assertEqual(self.problems, [])
+
+    def test_a_link_whose_state_list_has_an_empty_name_reads_nothing(self):
+        run = self.submit_as(self.member)
+        page = self.page
+        # Choosing a state puts it right, and only that state is asked for.
+        self.corrected(
+            "state=%2C",
+            "a state that doesn’t exist",
+            partial(self.pick, "State", "Succeeded"),
+            {"state": "SUCCEEDED"},
+            run,
+        )
+        for named in ("%2C", "FAILED,,"):
+            with self.subTest(state=named):
+                reads = len(self.listing_reads())
+                self.go(f"/projects/{self.project}/executions?state={named}", "Executions")
+                page.get_by_text("The address names a state that doesn’t exist.").wait_for()
+                page.wait_for_timeout(600)
+                self.assertEqual(len(self.listing_reads()), reads)
+
+    def test_a_bound_that_cannot_be_used_is_said_and_nothing_is_listed_until_it_goes(self):
+        execution_id = self.submit_as(self.member)
+        page = self.open_as(self.member, timezone_id="America/New_York", locale="en-US")
+        route = f"/projects/{self.project}/executions?range=custom&from="
+        bad = page.get_by_text("The start isn’t a time that can be searched.")
+        start = page.get_by_label("Start", exact=True)
+        table = page.get_by_role("table", name="Executions")
+        for written in ("yesterday", "2026-02-30T00:00:00Z"):
+            with self.subTest(written=written):
+                reads = len(self.listing_reads())
+                self.go(route + written, "Executions", page)
+                bad.wait_for()
+                self.assertEqual(start.get_attribute("aria-invalid"), "true")
+                self.assertEqual(
+                    start.get_attribute("aria-describedby"), "executions-filter-errors"
+                )
+                self.assertIn(
+                    "isn’t a time", page.locator("#executions-filter-errors").inner_text()
+                )
+                page.reload()
+                bad.wait_for()
+                # Neither another filter nor passing through the field reads anything.
+                start.focus()
+                page.keyboard.press("Tab")
+                page.get_by_role("button", name="Only mine").click()
+                page.wait_for_url(re.compile("mine=1"))
+                page.wait_for_timeout(600)
+                bad.wait_for()
+                self.assertEqual(len(self.listing_reads()), reads)
+                self.assertEqual(table.count(), 0)
+                page.get_by_role("button", name="Clear the invalid filters").click()
+                bad.wait_for(state="detached")
+                table.get_by_role("link", name=execution_id[:12]).wait_for()
+                self.assertEqual(len(self.listing_reads()), reads + 1)
+
+        # Typed: a date no calendar has, which the field reads as empty.
+        self.pick("Accepted", "Any time", page)
+        self.pick("Accepted", "Custom", page)
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        page.wait_for_timeout(600)
+        reads = len(self.listing_reads())
+        start.focus()
+        for part in ("02", "30", "2026", "01", "00", "a"):
+            page.keyboard.type(part)
+            if part == "2026":
+                page.keyboard.press("Tab")
+        page.get_by_label("Partition").focus()
+        bad.wait_for()
+        self.assertEqual(start.get_attribute("aria-invalid"), "true")
+        self.assertEqual(table.count(), 0)
+        page.wait_for_timeout(600)
+        self.assertEqual(len(self.listing_reads()), reads)
+        page.get_by_role("button", name="Clear all", exact=True).click()
+        bad.wait_for(state="detached")
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_a_range_that_runs_backwards_is_said_and_is_never_asked_for(self):
+        execution_id = self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        table = page.get_by_role("table", name="Executions")
+        start, end = page.get_by_label("Start"), page.get_by_label("End")
+        self.pick("Accepted", "Custom")
+        # Read once: asked again in another minute, the same hours are other bounds.
+        first, last = self.local_time(-2), self.local_time(2)
+        start.fill(first)
+        end.fill(last)
+        page.wait_for_url(re.compile("&to="))
+        url, reads = page.url, len(self.listing_reads())
+        # A start that isn't before the end is marked on both fields and said beside them. It
+        # is not asked for: the listing stays the one for the bounds asked before.
+        backwards = self.local_time(-3)
+        end.fill(backwards)
+        said = page.get_by_text("The start must be before the end.")
+        said.wait_for()
+        self.assertEqual(said.get_attribute("role"), "alert")
+        for field in (start, end):
+            self.assertEqual(field.get_attribute("aria-invalid"), "true")
+            self.assertEqual(
+                field.get_attribute("aria-describedby"),
+                "executions-range-note executions-filter-errors",
+            )
+        page.wait_for_timeout(600)
+        self.assertEqual(len(self.listing_reads()), reads)
+        self.assertEqual(page.url, url)
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        # A whole bound replaces the current history entry: typing one adds none.
+        entries = page.evaluate("history.length")
+        end.fill(self.local_time(1))
+        said.wait_for(state="detached")
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertEqual(page.evaluate("history.length"), entries)
+        self.assertEqual(end.get_attribute("aria-invalid"), "false")
+        self.assertEqual(len(self.listing_reads()), reads + 1)
+        # Typed before the listing for the bounds asked before has even been read (Custom was
+        # just chosen, then three bounds one after the other), a backwards one stays typed
+        # when that listing lands: it was asked for other bounds.
+        self.pick("Accepted", "Any time")
+        self.pick("Accepted", "Custom")
+        start.fill(first)
+        end.fill(last)
+        end.fill(backwards)
+        said.wait_for()
+        page.wait_for_timeout(700)
+        self.assertEqual(end.input_value(), backwards)
+        said.wait_for()
+        self.assertEqual(page.url, url)
+        self.assertEqual(self.problems, [])
+        self.assertEqual(self.problems, [])
+
+    def test_the_submitter_filter_lists_one_members_runs_and_a_left_member_stays_clearable(
+        self,
+    ):
+        mine = self.submit_as(self.member)
+        theirs = self.submit_as(self.owner)
+        self.listing()
+        page = self.page
+        table = page.get_by_role("table", name="Executions")
+        table.get_by_role("link", name=theirs[:12]).wait_for()
+        self.pick("Submitter", "owner")
+        page.wait_for_url(re.compile(f"submitter={self.owner}$"))
+        table.get_by_role("link", name=mine[:12]).wait_for(state="detached")
+        self.assertEqual(table.get_by_role("row").count(), 2)
+        self.assertIn("submitted by owner", page.get_by_text("1 shown, filtered by").inner_text())
+        self.assertTrue(self.listing_reads()[-1].endswith(f"limit=50&submitter={self.owner}"))
+        # The choice is kept in the address, so it is there again after a reload.
+        page.reload()
+        table.get_by_role("link", name=theirs[:12]).wait_for()
+        table.get_by_role("link", name=mine[:12]).wait_for(state="detached")
+        self.assertEqual(page.get_by_label("Submitter").inner_text().strip(), "owner")
+        # The first choice clears it.
+        self.pick("Submitter", "Any submitter")
+        page.wait_for_url(re.compile("/executions$"))
+        table.get_by_role("link", name=mine[:12]).wait_for()
+        self.assertEqual(table.get_by_role("row").count(), 3)
+        # A submitter only the address names, who isn't among the members, is still shown as
+        # chosen: the first 12 characters of their ID, so that it can be cleared.
+        gone = secrets.token_hex(16)
+        page.goto(f"{self.base}/console#/projects/{self.project}/executions?submitter={gone}")
+        table.get_by_text("No Executions match these filters").wait_for()
+        self.assertEqual(page.get_by_label("Submitter").inner_text().strip(), gone[:12])
+        self.assertIn(f"submitted by {gone[:12]}", page.content())
+        self.pick("Submitter", "Any submitter")
+        page.wait_for_url(re.compile("/executions$"))
+        table.get_by_role("link", name=mine[:12]).wait_for()
+        # At phone width the filters wrap, and each is still within reach.
+        page.set_viewport_size({"width": 390, "height": 844})
+        self.pick("Submitter", "member")
+        page.wait_for_url(re.compile(f"submitter={self.member}$"))
+        table.get_by_role("link", name=theirs[:12]).wait_for(state="detached")
+        self.assertEqual(page.get_by_label("Submitter").inner_text().strip(), "member")
+        self.within_phone_width("State", "Accepted", "Submitter", "Partition")
+        self.pick("Accepted", "Custom")
+        self.within_phone_width("Start", "End", "Submitter", "Partition")
+        self.shoot("executions-submitter-filter")
+        self.assertEqual(self.problems, [])
+
+    def members_refused(self, status: int):
+        """A handler answering `status` to a read; Playwright gives a handler its request too."""
+
+        def answer(route):
+            route.fulfill(status=status, json={"error": "not read"})
+
+        return answer
+
+    def test_no_submitter_filter_is_offered_when_the_members_cannot_be_read(self):
+        execution_id = self.submit_as(self.member)
+        route = f"**/api/projects/{self.project}/members"
+        # Refused, then failed: the listing itself is read either way.
+        for status in (403, 500):
+            with self.subTest(status=status):
+                self.page.route(route, self.members_refused(status))
+                self.listing()
+                table = self.page.get_by_role("table", name="Executions")
+                table.get_by_role("link", name=execution_id[:12]).wait_for()
+                self.assertEqual(self.page.get_by_label("Submitter").count(), 0)
+                self.page.unroute(route)
+
+    def test_the_partition_filter_lists_the_runs_of_one_partition_by_its_exact_name(self):
+        execution_id = self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        table = page.get_by_role("table", name="Executions")
+        partition = page.get_by_label("Partition")
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertEqual(table.get_by_text("dev").count(), 1)
+        # Applied once typing pauses.
+        partition.fill("dev")
+        page.wait_for_url(re.compile("partition=dev$"))
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertIn("partition dev", page.get_by_text("1 shown, filtered by").inner_text())
+        self.assertTrue(self.listing_reads()[-1].endswith("limit=50&partition=dev"))
+        # The name is exact: a part of it lists nothing.
+        partition.fill("de")
+        page.wait_for_url(re.compile("partition=de$"))
+        table.get_by_text("No Executions match these filters").wait_for()
+        # Enter applies at once.
+        partition.fill("gpu")
+        partition.press("Enter")
+        page.wait_for_url(re.compile("partition=gpu$"))
+        self.assertIn("partition gpu", page.inner_text("body"))
+        # Kept in the address, so it is there again after a reload.
+        page.reload()
+        table.get_by_text("No Executions match these filters").wait_for()
+        self.assertEqual(partition.input_value(), "gpu")
+        # Clear all clears it with every other filter.
+        page.get_by_role("button", name="Clear all", exact=True).click()
+        page.wait_for_url(re.compile("/executions$"))
+        self.assertEqual(partition.input_value(), "")
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        # Escape clears the field alone.
+        partition.fill("dev")
+        partition.press("Enter")
+        page.wait_for_url(re.compile("partition=dev$"))
+        partition.press("Escape")
+        page.wait_for_url(re.compile("/executions$"))
+        self.assertEqual(partition.input_value(), "")
+        self.assertEqual(self.problems, [])
+
+    def test_a_state_unchosen_while_its_answer_is_still_held_leaves_the_list_unfiltered(self):
+        execution_id = self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        table = page.get_by_role("table", name="Executions")
+        held = []
+        page.route("**/executions?*state=FAILED*", lambda route: held.append(route))
+        self.pick("State", "Failed")
+        for _ in range(50):
+            if held:
+                break
+            page.wait_for_timeout(100)
+        self.assertEqual(len(held), 1)
+        # Chosen again before its answer, Failed is no longer a filter. Several states can be
+        # chosen at once, so the menu stays open after a choice.
+        self.pick("State", "Failed")
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertTrue(page.url.endswith("/executions"), page.url)
+        # The held answer arrives now: the listing it was for isn't this one, so nothing changes.
+        with page.expect_event("requestfinished", lambda request: "state=FAILED" in request.url):
+            held[0].fulfill(
+                json={"platform": "nano", "executions": [], "next_page_token": None, "reason": None}
+            )
+        page.wait_for_timeout(500)
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertNotIn("filtered by", page.inner_text("body"))
+        self.assertEqual(self.problems, [])
+
+    def test_a_partition_still_waiting_is_not_dropped_by_typing_a_search(self):
+        self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        page.get_by_label("Partition").fill("dev")
+        # Within the pause before the partition applies, the reader types a search.
+        page.get_by_label("Search executions").fill("nothing-matches-this")
+        page.wait_for_url(re.compile("q=nothing-matches-this"))
+        self.assertIn("partition=dev", page.url)
+        self.assertEqual(self.problems, [])
+
+    def test_leaving_the_listing_before_a_typed_filter_applies_stays_left(self):
+        self.submit_as(self.member)
+        for label in ("Search executions", "Partition"):
+            with self.subTest(field=label):
+                self.listing()
+                page = self.page
+                page.get_by_label(label).fill("nothing-matches-this")
+                # Within the pause before the typing is applied, the reader goes elsewhere.
+                page.get_by_role("group", name="Project pages").get_by_role(
+                    "link", name="Members"
+                ).click()
+                page.get_by_role("heading", name="Members", level=1).wait_for()
+                page.wait_for_timeout(700)
+                self.assertTrue(page.url.endswith(f"/projects/{self.project}"), page.url)
+                self.assertEqual(page.get_by_role("table", name="Executions").count(), 0)
+        self.assertEqual(self.problems, [])
+
+
+class ExecutionsLookupBrowserTests(_ExecutionsBrowserBase):
+    """#491: a run found from the command menu by a Slurm job ID or an Execution ID."""
+
+    LOOKUP = "/api/executions/lookup?"
+    NONE = "No run in your Projects has this ID."
+    SAID: ClassVar[dict[str, str]] = {
+        "listing_timeout": "The search took too long. Try again.",
+        "executions_unavailable": "This Nest keeps no run records, so it can’t search runs.",
+        "": "Runs couldn’t be searched just now. Try again.",
+    }
+    ROUTE = "**/api/executions/lookup?*"
+
+    def lookups(self) -> list[str]:
+        """The run lookups asked of the server since the test began, newest last."""
+        return [r for r in self.requests if r.startswith(self.LOOKUP)]
+
+    def menu(self, page=None):
+        """The command menu, opened from the keyboard, and its field."""
+        page = page or self.page
+        page.keyboard.press("ControlOrMeta+k")
+        menu = page.get_by_role("dialog")
+        menu.get_by_role("heading", name="Command palette").wait_for()
+        return menu, menu.get_by_role("combobox")
+
+    def answered(self, menu, text: str):
+        """The row of the one answer to a search: that text, and no other row."""
+        row = menu.get_by_role("option", name=text, exact=True)
+        row.wait_for()
+        self.assertEqual(
+            [" ".join(t.split()) for t in menu.get_by_role("option").all_inner_texts()], [text]
+        )
+        return row
+
+    def whole(self, row):
+        """Nothing of the row is cut short: all it says can be read, in a desktop window."""
+        self.assertEqual(
+            row.locator("span.truncate").evaluate_all(
+                "(spans) => spans.filter((s) => s.scrollWidth > s.clientWidth).map((s) => s.textContent)"
+            ),
+            [],
+        )
+
+    def route_error(self, status: int, error: str):
+        """A handler answering the lookup with `status` and the error code `error`."""
+
+        def answer(route):
+            route.fulfill(status=status, json={"error": error})
+
+        return answer
+
+    def test_a_pasted_execution_id_opens_its_run_from_another_projects_page(self):
+        execution_id = self.submit_named(self.member)
+        self.projects.add_member(browser(self.outsider), self.other, self.member, "viewer")
+        page = self.page
+        page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+        self.go(f"/projects/{self.other}", "Members")
+        before = len(self.requests)
+        menu, field = self.menu()
+        field.focus()
+        page.evaluate("(id) => navigator.clipboard.writeText(id)", execution_id)
+        field.press("ControlOrMeta+v")
+        # The run's function and short ID name it; where it is and how it ended follow.
+        row = self.answered(menu, f"Model.fit · {execution_id[:12]} alpha · Succeeded")
+        self.whole(row)
+        self.assertEqual(
+            self.requests[before:],
+            [f"/api/executions/lookup?q={execution_id}"],
+            self.requests[before:],
+        )
+        self.assertEqual(row.get_attribute("aria-selected"), "true")
+        self.shoot("executions-lookup-run")
+        # Enter opens it, in the Project it belongs to.
+        page.keyboard.press("Enter")
+        page.wait_for_url(f"**/executions/{execution_id}")
+        page.get_by_role("heading", name=f"Execution {execution_id[:12]}", level=1).wait_for()
+        self.assertIn("Model.fit", page.get_by_label("Execution summary").inner_text())
+        self.assertEqual(self.problems, [])
+
+    def test_a_job_id_opens_its_run_and_names_the_attempt_that_matched(self):
+        named = self.submit_named(self.member)
+        job = self.sql(
+            "SELECT slurm_job_id FROM execution_attempts WHERE execution_id = %s", named
+        )[0]["slurm_job_id"]
+        self.listing()
+        page = self.page
+
+        # A job ID can find an attempt earlier than the latest one: the row says which. It is the
+        # most a row says, and none of it is cut short.
+        def earlier(route):
+            body = route.fetch().json()
+            body["matches"][0].update(attempt=3, matched_attempt=2)
+            route.fulfill(json=body)
+
+        page.route(self.ROUTE, earlier)
+        menu, field = self.menu()
+        field.fill(str(job))
+        self.answered(menu, f"Model.fit · {named[:12]} · Matched attempt 2 of 3 alpha · Succeeded")
+        self.whole(menu.get_by_role("option"))
+        self.assertEqual(self.lookups()[-1], f"/api/executions/lookup?q={job}")
+        page.unroute(self.ROUTE)
+        # Found by its Execution ID's first characters: no job ID was searched, so no attempt is.
+        field.fill(named[:8].upper())
+        self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
+        self.assertEqual(self.lookups()[-1], f"/api/executions/lookup?q={named[:8].upper()}")
+        page.keyboard.press("ArrowDown")
+        page.keyboard.press("Enter")
+        page.get_by_role("heading", name=f"Execution {named[:12]}", level=1).wait_for()
+        # The run's own page, in its Project.
+        self.assertTrue(
+            page.url.endswith(f"/console/#/projects/{self.project}/executions/{named}"), page.url
+        )
+        self.assertEqual(self.problems, [])
+
+    def test_a_run_without_a_recorded_function_is_named_by_its_short_id(self):
+        execution_id = self.submit_as(self.member)
+        self.listing()
+        menu, field = self.menu()
+        field.fill(execution_id.upper())
+        self.answered(menu, f"{execution_id[:12]} alpha · Succeeded")
+        self.assertEqual(self.lookups()[-1], f"/api/executions/lookup?q={execution_id.upper()}")
+        self.assertEqual(self.problems, [])
+
+    def test_nothing_but_an_id_is_looked_up(self):
+        self.submit_named(self.member)
+        self.listing()
+        page = self.page
+        for typed in ("train", "train_step", "Model.fit", "alpha", "abcdef1", "run 42"):
+            with self.subTest(typed=typed):
+                menu, field = self.menu()
+                field.fill(typed)
+                page.wait_for_timeout(700)
+                self.assertEqual(menu.get_by_role("group", name="Executions").count(), 0)
+                # Escape clears what's typed, then closes the menu.
+                page.keyboard.press("Escape")
+                page.keyboard.press("Escape")
+                menu.wait_for(state="detached")
+        self.assertEqual(self.lookups(), [])
+
+    def test_an_id_no_run_has_is_said_and_a_run_accepted_since_is_found(self):
+        self.submit_as(self.member)
+        job = self.sql("SELECT max(slurm_job_id) AS top FROM execution_attempts")[0]["top"] + 1
+        self.listing()
+        page = self.page
+        menu, field = self.menu()
+        field.fill(str(job))
+        none = self.answered(menu, self.NONE)
+        # Nothing to open: the row can't be chosen, and Enter opens nothing.
+        self.assertEqual(none.get_attribute("aria-disabled"), "true")
+        page.keyboard.press("Enter")
+        menu.wait_for()
+        # A run is accepted with that job ID: typed again, it is found without reloading the page.
+        later = self.submit_as(self.member)
+        self.assertEqual(self.get(later).slurm_job_id, job)
+        page.keyboard.press("Escape")
+        self.assertEqual(field.input_value(), "")
+        page.keyboard.press("Escape")
+        menu.wait_for(state="detached")
+        menu, field = self.menu()
+        field.fill(str(job))
+        self.answered(menu, f"{later[:12]} alpha · Succeeded")
+        self.assertEqual(self.lookups(), [f"/api/executions/lookup?q={job}"] * 2)
+        self.assertEqual(self.problems, [])
+
+    def test_a_slow_answer_to_an_older_search_never_replaces_the_newer_one(self):
+        held = self.submit_as(self.member)
+        newest = self.submit_as(self.member)
+        self.listing()
+        page = self.page
+        older = []
+
+        def hold_first(route):
+            if older:
+                route.continue_()
+            else:
+                older.append(route)
+
+        page.route(f"**/api/executions/lookup?q={held}", hold_first)
+        menu, field = self.menu()
+        field.fill(held)
+        for _ in range(50):
+            if older:
+                break
+            page.wait_for_timeout(100)
+        self.assertEqual(len(older), 1)
+        field.fill(newest)
+        self.answered(menu, f"{newest[:12]} alpha · Succeeded")
+        # The older search's answer arrives now: a run of its own, and not the newest one's.
+        older[0].fulfill(
+            json={
+                "matches": [
+                    {
+                        "project_id": str(self.project),
+                        "project_name": "alpha",
+                        "execution_id": held,
+                        "state": "FAILED",
+                        "function": None,
+                        "created_at": None,
+                        "attempt": 1,
+                        "matched_attempt": 1,
+                    }
+                ]
+            }
+        )
+        page.wait_for_timeout(500)
+        self.answered(menu, f"{newest[:12]} alpha · Succeeded")
+        self.assertNotIn("Failed", menu.inner_text())
+        # Nor is that answer kept for the search it was meant for.
+        field.fill(held)
+        self.answered(menu, f"{held[:12]} alpha · Succeeded")
+        self.assertEqual(self.problems, [])
+
+    def test_a_failed_search_is_told_apart_and_asking_again_asks_the_server_again(self):
+        named = self.submit_named(self.member)
+        job = self.sql(
+            "SELECT slurm_job_id FROM execution_attempts WHERE execution_id = %s", named
+        )[0]["slurm_job_id"]
+        self.listing()
+        page = self.page
+        menu, field = self.menu()
+        # The failures come before any search that finds the run: the menu goes on listing an
+        # earlier answer's rows that happen to match what is typed next, as a random ID may.
+        # Each failure is its own answer, unlike any other and kept from none: Enter asks again,
+        # and the server is asked each time.
+        # A Nest that records no runs has nothing to ask again with Enter, so its row comes last.
+        for error, status in (("listing_timeout", 503), ("", 500), ("executions_unavailable", 409)):
+            with self.subTest(error=error):
+                page.route(self.ROUTE, self.route_error(status, error))
+                if error == "listing_timeout":
+                    field.fill(str(job))
+                else:
+                    page.keyboard.press("Enter")
+                row = self.answered(menu, self.SAID[error])
+                disabled = "true" if error == "executions_unavailable" else None
+                self.assertEqual(row.get_attribute("aria-disabled"), disabled)
+                page.unroute(self.ROUTE)
+        self.assertEqual(self.lookups(), [f"/api/executions/lookup?q={job}"] * 3)
+        # Typed again, the ID is asked of the server again.
+        field.fill(named)
+        self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
+        field.fill(str(job))
+        self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
+        self.assertEqual(len(self.lookups()), 5)
+        page.keyboard.press("Enter")
+        page.wait_for_url(f"**/executions/{named}")
+        page.get_by_role("heading", name=f"Execution {named[:12]}", level=1).wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_a_run_of_a_project_the_user_is_not_in_is_as_absent_as_one_never_run(self):
+        status = self.submit_detached(token=self.token(self.outsider), project=self.other)
+        self.idle()
+        theirs = status.execution_id
+        job = self.sql(
+            "SELECT slurm_job_id FROM execution_attempts WHERE execution_id = %s", theirs
+        )[0]["slurm_job_id"]
+        self.listing()
+        page = self.page
+        menu, field = self.menu()
+        for typed in (theirs, str(job)):
+            with self.subTest(typed=typed):
+                field.fill(typed)
+                self.answered(menu, self.NONE)
+        self.assertEqual(
+            self.lookups(),
+            [f"/api/executions/lookup?q={theirs}", f"/api/executions/lookup?q={job}"],
+        )
+        # An ID no run has, ever: the same answer, in the same words.
+        field.fill(secrets.token_hex(16))
+        self.answered(menu, self.NONE)
+        # What the server never offered can't be opened by typing its address either.
+        page.keyboard.press("Escape")
+        page.keyboard.press("Escape")
+        menu.wait_for(state="detached")
+        page.goto(f"{self.base}/console#/projects/{self.project}/executions/{theirs}")
+        page.get_by_role("heading", name="Project not available", level=1).wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_the_rows_speak_the_readers_language(self):
+        execution_id = self.submit_named(self.member)
+        self.go(f"/projects/{self.project}", "Members")
+        page = self.page
+        page.get_by_role("button", name="Account: member").click()
+        page.get_by_role("menuitemradio", name="繁體中文").click()
+        page.get_by_role("heading", name="成員", level=1).wait_for()
+        menu, field = self.menu()
+        field.fill(execution_id)
+        self.answered(menu, f"Model.fit · {execution_id[:12]} alpha · 成功")
+        self.assertEqual(menu.get_by_role("group", name="執行紀錄").count(), 1)
+        page.route(self.ROUTE, self.route_error(503, "listing_timeout"))
+        field.fill(secrets.token_hex(16))
+        self.answered(menu, "搜尋逾時。請再試一次。")
+        page.unroute(self.ROUTE)
+        page.keyboard.press("Enter")
+        self.answered(menu, "你所屬的專案中，沒有符合這個 ID 的執行。")
+        self.assertEqual(self.problems, [])
+
+
+class ExecutionsSearchBrowserTests(_ExecutionsBrowserBase):
+    """#491: the search box of the Executions page, beside its filters."""
+
+    LISTING = "**/executions?*"
+    NO_MATCH = "No Executions match these filters"
+    TIMEOUT = "The listing took too long to read. Choose a time range that starts later."
+
+    listing_reads = ExecutionsFilterBrowserTests.listing_reads
+    within_phone_width = ExecutionsFilterBrowserTests.within_phone_width
+    menu = ExecutionsLookupBrowserTests.menu
+    answered = ExecutionsLookupBrowserTests.answered
+    route_error = ExecutionsLookupBrowserTests.route_error
+
+    def make_run(self, name: str, job_name: str = "") -> str:
+        """A finished run of the member's, recorded as `searched.<name>`, whose Slurm job is
+        named `job_name`."""
+        status = self.stub.SubmitExecution(
+            execution_pb2.ExecuteRequest(
+                payload=cloudpickle.dumps((lambda: 42, (), {})),
+                job_name=job_name,
+                function=execution_pb2.FunctionName(module="searched", qualname=name),
+            ),
+            timeout=30,
+            metadata=self.metadata(
+                self.token(self.member), x_nest_idempotency_key=secrets.token_hex()
+            ),
+        )
+        self.idle()
+        self.assertEqual(self.get(status.execution_id).state, "SUCCEEDED")
+        return status.execution_id
+
+    def job_of(self, execution_id) -> int:
+        """The Slurm job ID of `execution_id`'s one attempt, as the registry records it."""
+        [row] = self.sql(
+            "SELECT slurm_job_id FROM execution_attempts WHERE execution_id = %s", execution_id
+        )
+        return row["slurm_job_id"]
+
+    def asked(self) -> dict:
+        """The filters of the listing's newest read, as the server was asked them."""
+        query = urllib.parse.urlsplit(self.listing_reads()[-1]).query
+        return {k: v for k, v in urllib.parse.parse_qs(query).items() if k != "page_token"}
+
+    def settled(self, page=None):
+        """Waits until the listing for the address's filters has landed, and answers its table."""
+        page = page or self.page
+        table = page.get_by_role("table", name="Executions")
+        table.wait_for()
+        # The listing stays marked busy until the read asked for is the one shown: a filter
+        # chosen since keeps the older listing under it meanwhile.
+        page.locator("[aria-busy='true']").wait_for(state="detached")
+        return table
+
+    def listed(self, *execution_ids, page=None):
+        """The listing once it has landed: it holds exactly the runs `execution_ids`, each opened
+        by its link."""
+        page = page or self.page
+        table = self.settled(page)
+        self.assertEqual(table.get_by_role("row").count(), len(execution_ids) + 1)
+        for execution_id in execution_ids:
+            table.get_by_role("link", name=execution_id[:12]).wait_for()
+        return table
+
+    def no_match(self, page=None):
+        """Waits until the listing says that no run matched; it offers no run to open."""
+        page = page or self.page
+        table = self.settled(page)
+        table.get_by_text(self.NO_MATCH).wait_for()
+        self.assertEqual(table.get_by_role("link").count(), 0)
+        return table
+
+    def search(self, typed: str) -> dict:
+        """Types `typed` in the search box, waits for the listing it asks for, and answers what
+        the server was asked."""
+        self.page.get_by_label("Search executions").fill(typed)
+        self.page.wait_for_url(re.compile(f"q={re.escape(typed)}(&|$)"))
+        self.settled()
+        return self.asked()
+
+    def test_the_search_box_finds_a_run_by_its_job_id_its_ids_start_or_its_name(self):
+        fitted = self.make_run("fit_model", job_name="alpha-fit")
+        scored = self.make_run("score_model", job_name="beta-eval")
+        self.listing()
+        self.listed(scored, fitted)
+        # What can be searched is said under the box, and read out as the box's description.
+        hint = self.page.get_by_text("Search by Slurm job ID (any attempt)")
+        box = self.page.get_by_label("Search executions")
+        self.assertEqual(box.get_attribute("aria-describedby"), hint.get_attribute("id"))
+        self.assertIn("its first 8+ characters", hint.inner_text())
+        box.fill("score")
+        self.assertTrue(hint.is_visible())
+        box.fill("")
+        for typed, found, hidden in (
+            (str(self.job_of(fitted)), fitted, scored),
+            (fitted[:8].upper(), fitted, scored),
+            ("FIT_MODEL", fitted, scored),
+            ("alpha-fit", fitted, scored),
+            ("score", scored, fitted),
+            ("beta-eval", scored, fitted),
+        ):
+            with self.subTest(typed=typed):
+                before = len(self.listing_reads())
+                self.assertEqual(self.search(typed), {"limit": ["50"], "q": [typed]})
+                table = self.listed(found)
+                self.assertEqual(table.get_by_role("link", name=hidden[:12]).count(), 0)
+                # Typed once whole, it is asked of the server once.
+                self.assertEqual(len(self.listing_reads()), before + 1)
+        self.assertEqual(self.problems, [])
+
+    def test_a_job_id_of_an_earlier_attempt_says_which_attempt_matched(self):
+        retried = self.make_run("fit_model")
+        other = self.make_run("score_model")
+        job = self.job_of(retried)
+
+        # As the registry answers a run whose second attempt has begun: the first holds the job
+        # ID, and the second is the latest.
+        def second_attempt(route):
+            body = route.fetch().json()
+            for run in body["executions"]:
+                if run["execution_id"] == retried:
+                    run["attempt"] = 2
+            route.fulfill(json=body)
+
+        self.page.route(self.LISTING, second_attempt)
+        self.listing()
+        said = "Matched attempt 1 of 2"
+        # Found by the first attempt's job ID, the row says which attempt matched.
+        self.assertEqual(self.search(str(job)), {"limit": ["50"], "q": [str(job)]})
+        table = self.listed(retried)
+        self.assertEqual(table.get_by_text(said).count(), 1)
+        # Found by its name, no job ID is matched, so no attempt is named: nor is one on the
+        # other run beside it.
+        for typed in ("fit", "model"):
+            with self.subTest(typed=typed):
+                self.search(typed)
+                table = self.listed(other, retried) if typed == "model" else self.listed(retried)
+                self.assertEqual(table.get_by_text("Matched attempt").count(), 0)
+        self.assertEqual(self.problems, [])
+
+    def test_no_match_says_what_was_searched_and_clearing_restores_every_run(self):
+        fitted = self.make_run("fit_model")
+        scored = self.make_run("score_model", job_name="beta-eval")
+        self.listing()
+        self.listed(scored, fitted)
+        page = self.page
+        said = page.get_by_text("Searched for", exact=False)
+        self.search("alpha")
+        self.no_match()
+        # What was searched for is said in the empty listing, as its count is below it.
+        self.assertEqual(said.inner_text(), "Searched for “alpha”.")
+        page.get_by_text("0 shown", exact=True).wait_for()
+        # A filter beside the search is said with it.
+        self.pick("State", "Failed")
+        page.wait_for_url(re.compile("q=alpha&state=FAILED$"))
+        self.no_match()
+        self.assertEqual(said.inner_text(), "Searched for “alpha”. Filtered by failed.")
+        # Clearing them brings every run back.
+        page.get_by_role("button", name="Clear all filters").click()
+        page.wait_for_url(re.compile("/executions$"))
+        self.listed(scored, fitted)
+        self.assertEqual(page.get_by_label("Search executions").input_value(), "")
+        self.assertNotIn("filtered by", page.inner_text("#main"))
+        self.assertEqual(self.problems, [])
+
+    def test_a_listing_that_took_too_long_says_so_and_is_never_shown_as_no_match(self):
+        fitted = self.make_run("fit_model")
+        self.listing()
+        self.listed(fitted)
+        page = self.page
+        page.route(self.LISTING, self.route_error(503, "listing_timeout"))
+        self.page.get_by_label("Search executions").fill("fit")
+        page.get_by_text(self.TIMEOUT).wait_for()
+        # A read that failed is never a listing with nothing in it.
+        self.assertEqual(page.get_by_text(self.NO_MATCH).count(), 0)
+        self.assertEqual(page.get_by_role("table", name="Executions").count(), 0)
+        self.assertNotIn("0 shown", page.inner_text("body"))
+        # It is announced once, as a notice is.
+        self.assertEqual(page.get_by_role("status").filter(has_text=self.TIMEOUT).count(), 1)
+        # The search stays, to be narrowed by the range the notice asks for.
+        self.assertEqual(page.get_by_label("Search executions").input_value(), "fit")
+        page.unroute(self.LISTING)
+        self.pick("Accepted", "Last 24 hours")
+        page.wait_for_url(re.compile("q=fit&range=24$"))
+        self.listed(fitted)
+        # A range that starts later is what was asked for, with the search.
+        asked = self.asked()
+        self.assertEqual((asked["q"], list(asked)), (["fit"], ["limit", "q", "created_after"]))
+        page.get_by_text(self.TIMEOUT).wait_for(state="detached")
+        self.assertEqual(page.get_by_label("Search executions").input_value(), "fit")
+        self.assertEqual(self.problems, [])
+
+    def test_a_nest_without_an_execution_registry_shows_its_own_state(self):
+        self.make_run("fit_model")
+        self.http.stop()
+        self.listen(registry=False)
+        page = self.open_as(self.member)
+        self.listing(page)
+        page.get_by_role("heading", name="Executions aren’t recorded here").wait_for()
+        page.get_by_text(
+            "This Nest doesn’t keep an Execution Registry, so it has no execution history to show. "
+            "The operator turns it on."
+        ).wait_for()
+        self.assertEqual(page.get_by_text(self.NO_MATCH).count(), 0)
+        # There is nothing to search.
+        self.assertEqual(page.get_by_label("Search executions").count(), 0)
+        self.assertEqual(page.get_by_role("table", name="Executions").count(), 0)
+        # The command menu says the same.
+        menu, field = self.menu(page)
+        field.fill(secrets.token_hex(16))
+        self.answered(menu, "This Nest keeps no run records, so it can’t search runs.")
+        self.shoot("search-no-registry", page)
+        self.assertEqual(self.problems, [])
+
+    def test_a_search_survives_a_reload_and_back_returns_to_the_earlier_choice(self):
+        fitted = self.make_run("fit_model")
+        scored = self.make_run("score_model")
+        self.listing()
+        self.listed(scored, fitted)
+        page = self.page
+        search = page.get_by_label("Search executions")
+        self.search("fit")
+        self.listed(fitted)
+        # The search is kept in the address, so it is there again after a reload.
+        page.reload()
+        self.listed(fitted)
+        self.assertEqual(search.input_value(), "fit")
+        # A choice made over the search is a step of its own in history.
+        self.pick("State", "Failed")
+        page.wait_for_url(re.compile("q=fit&state=FAILED$"))
+        self.no_match()
+        self.pick("State", "Failed")
+        self.listed(fitted)
+        # A later search takes the place of the listing it was typed on. Back returns to the
+        # choice before it, over the search that was current then.
+        self.search("score")
+        self.listed(scored)
+        page.go_back()
+        page.wait_for_url(re.compile("q=fit&state=FAILED$"))
+        self.no_match()
+        self.assertEqual(search.input_value(), "fit")
+        page.go_back()
+        page.wait_for_url(re.compile("q=fit$"))
+        self.listed(fitted)
+        self.assertEqual(search.input_value(), "fit")
+        self.assertEqual(self.problems, [])
+
+    def test_enter_searches_at_once_and_escape_clears_the_search_alone(self):
+        fitted = self.make_run("fit_model")
+        scored = self.make_run("score_model")
+        self.listing()
+        self.listed(scored, fitted)
+        page = self.page
+        search = page.get_by_label("Search executions")
+        reads = len(self.listing_reads())
+        # The page's clock is held from now on, so the pause that follows typing can't end by
+        # itself: a listing asked for now was asked for by Enter.
+        page.clock.install()
+        page.clock.pause_at(datetime.now(UTC) + timedelta(seconds=2))
+        search.fill("score")
+        # Well after the pause would have ended, nothing has been asked of the server.
+        page.wait_for_timeout(700)
+        self.assertEqual(len(self.listing_reads()), reads)
+        search.press("Enter")
+        self.listed(scored)
+        self.assertEqual(self.asked(), {"limit": ["50"], "q": ["score"]})
+        # Once: no search is still waiting on the pause, and Enter on a search that is already
+        # shown asks for nothing again.
+        page.clock.run_for(1_000)
+        search.press("Enter")
+        page.clock.run_for(1_000)
+        self.assertEqual(len(self.listing_reads()), reads + 1)
+        # Escape clears the search alone; a filter beside it stays.
+        self.pick("Accepted", "Last 24 hours")
+        page.wait_for_url(re.compile("q=score&range=24$"))
+        self.listed(scored)
+        search.press("Escape")
+        page.wait_for_url(re.compile("/executions\\?range=24$"))
+        self.listed(scored, fitted)
+        self.assertEqual(search.input_value(), "")
+        self.assertEqual(self.problems, [])
+
+    def test_an_older_answer_landing_first_keeps_the_listing_marked_until_the_newest_lands(
+        self,
+    ):
+        fitted = self.make_run("fit_model")
+        scored = self.make_run("score_model")
+        self.listing()
+        self.listed(scored, fitted)
+        page = self.page
+        held = {}
+
+        # The answers to a search and to a range chosen right after it, each read from the
+        # server and kept back from the page.
+        def keep(route):
+            kind = "range" if "created_after" in route.request.url else "search"
+            held[kind] = (route, route.fetch())
+
+        page.route(self.LISTING, keep)
+        page.get_by_label("Search executions").fill("fit")
+        page.get_by_label("Search executions").press("Enter")
+        self.pick("Accepted", "Last 24 hours")
+        for _ in range(50):
+            if len(held) == 2:
+                break
+            page.wait_for_timeout(100)
+        self.assertEqual(sorted(held), ["range", "search"])
+        busy = page.locator("[aria-busy='true']")
+        busy.wait_for()
+        # The search's answer lands first, for a listing that is no longer the page's: it is
+        # shown as still being read, never as the current one.
+        route, answer = held["search"]
+        with page.expect_event("requestfinished", lambda r: r.url == route.request.url):
+            route.fulfill(response=answer)
+        page.wait_for_timeout(300)
+        busy.wait_for()
+        # The listing that was shown before either choice is the one still shown.
+        table = page.get_by_role("table", name="Executions")
+        self.assertEqual(table.get_by_role("row").count(), 3)  # the header and two runs
+        # The newest choice's answer lands: that listing is the page's.
+        route, answer = held["range"]
+        with page.expect_event("requestfinished", lambda r: r.url == route.request.url):
+            route.fulfill(response=answer)
+        self.listed(fitted)
+        asked = self.asked()
+        self.assertEqual((list(asked), asked["q"]), (["limit", "q", "created_after"], ["fit"]))
+        busy.wait_for(state="detached")
+        self.assertEqual(self.problems, [])
+
+    def test_at_phone_width_the_search_and_the_command_menu_are_within_reach(self):
+        fitted = self.make_run("fit_model")
+        scored = self.make_run("score_model")
+        page = self.page
+        page.set_viewport_size({"width": 390, "height": 844})
+        self.listing()
+        self.listed(scored, fitted)
+        self.within_phone_width("Search executions", "State", "Accepted", "Partition")
+        # Found by its job ID, as on a wider screen.
+        self.search(str(self.job_of(fitted)))
+        table = self.listed(fitted)
+        self.assertEqual(table.get_by_role("link", name=scored[:12]).count(), 0)
+        self.within_phone_width("Search executions")
+        self.pick("Accepted", "Custom")
+        self.within_phone_width("Start", "End", "Search executions")
+        self.search("alpha")
+        self.no_match()
+        clear = page.get_by_role("button", name="Clear all filters")
+        box = clear.bounding_box()
+        self.assertIsNotNone(box)
+        self.assertGreaterEqual(box["x"], 0)
+        self.assertLessEqual(box["x"] + box["width"], 390)
+        clear.click()
+        page.wait_for_url(re.compile("/executions$"))
+        self.listed(scored, fitted)
+        # The command menu fits the width, and finds a run by its job ID in it.
+        menu, field = self.menu()
+        field.fill(str(self.job_of(scored)))
+        self.answered(menu, f"score_model · {scored[:12]} alpha · Succeeded")
+        box = menu.bounding_box()
+        self.assertIsNotNone(box)
+        self.assertGreaterEqual(box["x"], 0)
+        self.assertLessEqual(box["x"] + box["width"], 390)
+        page.keyboard.press("Enter")
+        page.wait_for_url(f"**/executions/{scored}")
+        page.get_by_role("heading", name=f"Execution {scored[:12]}", level=1).wait_for()
         self.assertEqual(self.problems, [])
 
 
@@ -2244,3 +3553,128 @@ class ExecutionsLanguageBrowserTests(_ExecutionsBrowserBase):
             page.set_viewport_size({"width": width, "height": 900})
             page.wait_for_timeout(200)
             page.screenshot(path=os.path.join(_evidence(), f"{name}-{label}.png"))
+
+
+class ExecutionsSearchScreenshots(_ExecutionsBrowserBase):
+    """#491: the run search as it reads, for review: `search-*.png` in the evidence folder, each
+    state in English and in Traditional Chinese, in the light and the dark theme, at desktop,
+    laptop and mobile widths. Every run is made by the fake HPC under an invented name."""
+
+    WORDS: ClassVar[dict[str, dict[str, str]]] = {
+        "en": {
+            "title": "Executions",
+            "search": "Search executions",
+            "accepted": "Accepted",
+            "custom": "Custom",
+            "start": "Start",
+            "end": "End",
+            "partition": "Partition",
+            "no_match": "No Executions match these filters",
+            "timeout": "The listing took too long to read. Choose a time range that starts later.",
+            "none": "No run in your Projects has this ID.",
+            "succeeded": "Succeeded",
+        },
+        "zh-TW": {
+            "title": "執行紀錄",
+            "search": "搜尋執行紀錄",
+            "accepted": "受理時間",
+            "custom": "自訂",
+            "start": "開始時間",
+            "end": "結束時間",
+            "partition": "分割區",
+            "no_match": "沒有符合這些篩選條件的執行紀錄",
+            "timeout": "這份清單讀取太久而逾時。請改選開始時間較晚的時間範圍。",
+            "none": "你所屬的專案中，沒有符合這個 ID 的執行。",
+            "succeeded": "成功",
+        },
+    }
+
+    make_run = ExecutionsSearchBrowserTests.make_run
+    job_of = ExecutionsSearchBrowserTests.job_of
+    local_time = ExecutionsFilterBrowserTests.local_time
+    answered = ExecutionsLookupBrowserTests.answered
+    route_error = ExecutionsLookupBrowserTests.route_error
+
+    def test_the_search_is_photographed_in_each_language_and_theme(self):
+        runs = [self.make_run("fit_model", job_name="alpha-fit") for _ in range(3)]
+        self.make_run("score_model", job_name="beta-eval")
+        backgrounds = {}
+        for language, words in self.WORDS.items():
+            for theme in ("light", "dark"):
+                with self.subTest(language=language, theme=theme):
+                    # A browser that opens the Console in this language and with this theme.
+                    page = self.open_as(self.member)
+                    page.context.add_cookies(
+                        [
+                            {"name": LOCALE_COOKIE, "value": language, "url": self.base},
+                            {"name": "nest-theme", "value": theme, "url": self.base},
+                        ]
+                    )
+                    self.go(f"/projects/{self.project}/executions", words["title"], page)
+                    self.assertEqual(page.evaluate("document.documentElement.lang"), language)
+                    self.assertEqual(page.evaluate("document.documentElement.dataset.theme"), theme)
+                    self.assertEqual(
+                        page.evaluate("document.documentElement.classList.contains('dark')"),
+                        theme == "dark",
+                    )
+                    backgrounds[language, theme] = page.evaluate(
+                        "getComputedStyle(document.body).backgroundColor"
+                    )
+                    self.photograph(page, words, runs, f"{language}-{theme}")
+
+        # The two themes are drawn apart, in each language.
+        for language in self.WORDS:
+            self.assertNotEqual(backgrounds[language, "light"], backgrounds[language, "dark"])
+        self.assertEqual(self.problems, [])
+
+    def photograph(self, page, words: dict[str, str], runs: list[str], name: str) -> None:
+        """The five states of a search on the Executions page, each as `search-<state>-<name>`."""
+        table = page.get_by_role("table")
+        search = page.get_by_label(words["search"])
+
+        def settled():
+            table.wait_for()
+            page.locator("[aria-busy='true']").wait_for(state="detached")
+
+        def typed(typed: str, wait: str):
+            search.fill(typed)
+            page.wait_for_url(re.compile(wait))
+            settled()
+
+        # The list with a search, a custom range and a partition: three runs named alike.
+        typed("fit", "q=fit$")
+        self.pick(words["accepted"], words["custom"], page)
+        page.get_by_label(words["start"]).fill(self.local_time(-1, page))
+        page.wait_for_url(re.compile("from="))
+        page.get_by_label(words["end"]).fill(self.local_time(1, page))
+        page.wait_for_url(re.compile("&to="))
+        page.get_by_label(words["partition"]).fill("dev")
+        page.wait_for_url(re.compile("partition=dev$"))
+        settled()
+        self.assertEqual(table.get_by_role("row").count(), len(runs) + 1)
+        self.shoot(f"search-list-{name}", page)
+        # No run matches: what was searched and chosen is said, with a way back.
+        typed("zeta", "q=zeta&range=custom")
+        table.get_by_text(words["no_match"]).wait_for()
+        self.assertEqual(table.get_by_role("row").count(), 2)  # the header and the empty row
+        self.shoot(f"search-no-match-{name}", page)
+        # A listing that read too much history: said apart from an empty result.
+        page.route("**/executions?*", self.route_error(503, "listing_timeout"))
+        search.fill("fit")
+        page.get_by_text(words["timeout"]).wait_for()
+        self.assertEqual(table.count(), 0)
+        self.shoot(f"search-timeout-{name}", page)
+        page.unroute("**/executions?*")
+        # The command menu: a run found by its job ID, and an ID no run has.
+        page.keyboard.press("ControlOrMeta+k")
+        menu = page.get_by_role("dialog")
+        field = menu.get_by_role("combobox")
+        field.fill(str(self.job_of(runs[0])))
+        self.answered(menu, f"fit_model · {runs[0][:12]} alpha · {words['succeeded']}")
+        self.shoot(f"search-menu-found-{name}", page)
+        field.fill(secrets.token_hex(16))
+        self.answered(menu, words["none"])
+        self.shoot(f"search-menu-none-{name}", page)
+        page.keyboard.press("Escape")
+        page.keyboard.press("Escape")
+        menu.wait_for(state="detached")

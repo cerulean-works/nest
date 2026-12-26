@@ -590,6 +590,37 @@ message ListExecutionsRequest {
     // A next_page_token this call returned, to list the rows after that
     // answer's last, with the same filters; empty (unset) starts from the newest.
     string page_token = 5;
+
+    // The run search filters below (#491) narrow the runs that match, each
+    // combined with the others, with `states` and with the time bounds. A
+    // Controller that does not list "execution_search" in Capabilities.features
+    // ignores them and lists as if they were unset, so a client sends any of
+    // them only after GetCapabilities lists "execution_search". An invalid one
+    // is INVALID_ARGUMENT.
+    //
+    // Free text, at most 200 characters: only runs it matches, listed as
+    // follows. All digits: a Slurm job ID, matched exactly by any of the run's
+    // attempts on this Platform. 8 to 32 hexadecimal characters: the first
+    // characters of the Execution ID. Otherwise (and for a query that could be
+    // either): part of the function's name (`module.qualname`) or of the Slurm
+    // job name, ignoring case. Matches by job ID or Execution ID come first,
+    // then those by name only; within each, newest first. Empty (unset) is no
+    // filter.
+    string query = 6;
+    // Only runs with an attempt that had this Slurm job ID on this Platform;
+    // 0 (unset) is no filter.
+    int64 slurm_job_id = 7;
+    // Only runs whose latest attempt's function or Slurm job name contains this
+    // text, ignoring case (at most 200 characters). Empty (unset) is no filter.
+    string name = 8;
+    // Only runs whose latest attempt is on this Slurm partition. Empty (unset)
+    // is no filter.
+    string partition = 9;
+    // Only runs submitted by this User (the ID GetExecution or
+    // ExecutionSummary.owner_user_id gives it). A session that may not list the
+    // Project's members (member.list) may name only its own User. Empty (unset)
+    // is no filter.
+    string submitter = 10;
 }
 
 // One listed execution.
@@ -620,6 +651,12 @@ message ExecutionSummary {
     // GPUs per node and nodes as requested; nodes is 0 for a single-process call.
     int32 gpu = 7;
     int32 nodes = 8;
+    // Which attempt had the job ID the request searched for (query, when all
+    // digits, or slurm_job_id): its attempt_number, the largest among those that
+    // match. 0 when none was searched for, or when no attempt of the run
+    // matched it. status shows the latest attempt, so a value below
+    // status.attempt names an earlier one.
+    int32 matched_attempt = 9;
 }
 
 message ListExecutionsResponse {

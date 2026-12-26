@@ -129,8 +129,6 @@ from .detached import (
     execution_summary,
     observed_status,
     operator_detail_in,
-    page_position,
-    page_token,
     withhold_operator_detail,
     withhold_output,
 )
@@ -149,6 +147,14 @@ from .errors import (
     RemoteCommandError,
     SlurmJobError,
     SubmissionUnknownError,
+)
+from .execution_search import (
+    PageTokenFiltersError,
+    Position,
+    Search,
+    filters_digest,
+    page_position,
+    page_token,
 )
 from .executor import execute
 from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
@@ -3399,6 +3405,17 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         `INVALID_ARGUMENT`. A listing whose query runs past 10 seconds (a rare
         filter over a long history) is `DEADLINE_EXCEEDED`: narrow it with
         `created_after`.
+
+        The run search (#491; see [`execution_search`]) narrows the listing, by
+        `query`, `slurm_job_id`, `name`, `partition` and `submitter`, each combined
+        with the others and with every filter above. A `query` that can match by
+        job ID or Execution ID and by name lists the exact matches first. A row
+        whose job ID was searched reports the attempt that matched in
+        `matched_attempt`. A User whose session may not list the members may name
+        only themself in `submitter` (`PERMISSION_DENIED` otherwise). A token from
+        a listing without the search filters is honored by one without them, even
+        when its states or time bounds changed; with a search filter, a token is
+        honored only with the very same filters.
         """
         principal = self._authenticate(context, "ListExecutions")
         admission = self._require_registry(context, "ListExecutions")
@@ -3430,8 +3447,44 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             bound = bounds[name]
             if bound is not None and bound.tzinfo is None:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{name} must carry a UTC offset")
+        # Fixed messages: a caller's value is never echoed back or logged.
         try:
-            older_than = page_position(request.page_token) if request.page_token else None
+            search = Search.build(
+                query=request.query,
+                slurm_job_id=request.slurm_job_id or None,
+                name=request.name,
+                partition=request.partition,
+                owner_user_id=request.submitter or None,
+            )
+        except ValueError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            raise AssertionError("context.abort raises") from None
+        # A listing that uses no search filter keeps its token contract of before
+        # #491: its token carries no digest of the states or the time bounds.
+        searched = bool(search)
+        digest = (
+            filters_digest(
+                states=statuses,
+                created_after=bounds["created_after"],
+                created_before=bounds["created_before"],
+                search=search,
+            )
+            if searched
+            else filters_digest()
+        )
+        try:
+            position = (
+                page_position(request.page_token, digest, legacy=not searched)
+                if request.page_token
+                else None
+            )
+        except PageTokenFiltersError:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "page_token must be a next_page_token that ListExecutions returned "
+                "for the same filters",
+            )
+            raise AssertionError("context.abort raises") from None
         except ValueError:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
@@ -3453,6 +3506,20 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 self._guarded(context, lambda: access.authorize_list(user, project_id))
         except (AccessDeniedError, ServiceDeniedError) as exc:
             _abort_denied(context, exc, "Project")
+        # As the owner fields are: who a submitter is, is shown only by a session
+        # that may list the members. Others may search their own runs alone.
+        if (
+            search.owner_user_id is not None
+            and user is not None
+            and not session_allows(user, Action.MEMBER_LIST)
+            and search.owner_user_id != user.user_id
+        ):
+            context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                "submitter may name only your own User ID: list runs by another "
+                "submitter needs a session that may list the Project's members",
+            )
+            raise AssertionError("context.abort raises") from None
         assert access.platform_id is not None
         platform_id = access.platform_id
         try:
@@ -3466,10 +3533,16 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     statuses=statuses,
                     created_after=bounds["created_after"],
                     created_before=bounds["created_before"],
-                    older_than=older_than,
+                    older_than=(
+                        (position.created_at, position.execution_id)
+                        if position is not None
+                        else None
+                    ),
+                    older_rank=position.rank if position is not None else 0,
                     owner_service_principal_id=(
                         service.service_principal_id if service is not None else None
                     ),
+                    search=search,
                 ),
             )
         except ListingTimeoutError:
@@ -3494,6 +3567,16 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             reads = self._guarded(context, lambda: access.output_reader(user, project_id))
         else:
             reads = lambda _: True  # A service principal lists only its own runs.
+        rows = listed[:limit]
+        last = rows[-1] if truncated else None
+        next_page_token = (
+            page_token(
+                Position(last.rank, last.execution.created_at, last.execution.execution_id),
+                digest,
+            )
+            if last is not None
+            else ""
+        )
         return execution_pb2.ListExecutionsResponse(
             executions=[
                 execution_summary(
@@ -3501,9 +3584,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     owners_visible=owners_visible,
                     output=reads(row.execution.owner_user_id),
                 )
-                for row in listed[:limit]
+                for row in rows
             ],
-            next_page_token=page_token(listed[limit - 1].execution) if truncated else "",
+            next_page_token=next_page_token,
         )
 
 
