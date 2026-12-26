@@ -476,6 +476,7 @@
 				/>
 				<Input
 					id="executions-search"
+					aria-describedby="executions-search-hint"
 					type="search"
 					autocomplete="off"
 					spellcheck="false"
@@ -499,6 +500,11 @@
 				>
 			{/if}
 		{/snippet}
+
+		<!-- Below the toolbar, which is one line high, and there while the term is typed. -->
+		<p id="executions-search-hint" class="mb-3 text-small text-muted-foreground">
+			{m.exec_list_search_hint()}
+		</p>
 
 		<div class="mb-4 flex flex-wrap items-center gap-1">
 			<Select.Root

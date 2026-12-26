@@ -284,6 +284,7 @@
 	"exec_list_filter_between": "accepted {from} to {to}",
 	"exec_list_search_label": "Search executions",
 	"exec_list_search_placeholder": "Slurm job ID, Execution ID or name",
+	"exec_list_search_hint": "Search by Slurm job ID (any attempt), Execution ID or its first 8+ characters, or part of a function or job name.",
 	"exec_list_searched_term": "Searched for “{term}”.",
 	"exec_list_searched_filters": "Filtered by {filters}.",
 	"exec_list_clear_all": "Clear all",

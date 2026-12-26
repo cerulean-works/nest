@@ -2572,6 +2572,14 @@ class ExecutionsSearchBrowserTests(_ExecutionsBrowserBase):
         scored = self.make_run("score_model", job_name="beta-eval")
         self.listing()
         self.listed(scored, fitted)
+        # What can be searched is said under the box, and read out as the box's description.
+        hint = self.page.get_by_text("Search by Slurm job ID (any attempt)")
+        box = self.page.get_by_label("Search executions")
+        self.assertEqual(box.get_attribute("aria-describedby"), hint.get_attribute("id"))
+        self.assertIn("its first 8+ characters", hint.inner_text())
+        box.fill("score")
+        self.assertTrue(hint.is_visible())
+        box.fill("")
         for typed, found, hidden in (
             (str(self.job_of(fitted)), fitted, scored),
             (fitted[:8].upper(), fitted, scored),

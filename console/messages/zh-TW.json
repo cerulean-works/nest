@@ -284,6 +284,7 @@
 	"exec_list_filter_between": "受理時間 {from} 至 {to}",
 	"exec_list_search_label": "搜尋執行紀錄",
 	"exec_list_search_placeholder": "Slurm 作業 ID、執行 ID 或名稱",
+	"exec_list_search_hint": "可輸入 Slurm 作業 ID（任一次嘗試）、執行 ID 或其前 8 個以上字元，或函式、作業名稱的一部分。",
 	"exec_list_searched_term": "搜尋的是「{term}」。",
 	"exec_list_searched_filters": "篩選條件：{filters}。",
 	"exec_list_clear_all": "全部清除",
