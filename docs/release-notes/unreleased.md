@@ -65,8 +65,10 @@
   Controller's name, and public gRPC failed while both stayed healthy. **Every
   deployment's Controller is recreated once by that label, also without
   `public-grpc`** (an old Compose, measured on v2.26.0 and v2.31.0, also
-  replaces or restarts PostgreSQL's container then; its data stays). On a revision from
-  before this one, and with Compose older than v2.31, do not set or change the range by a plain save alone: the docs have the steps.
+  replaces or restarts PostgreSQL's container then; its data stays). Jobs already
+  submitted to Slurm continue; a run still being prepared ends as `FAILED` and has to be
+  submitted again, and one caught during `sbatch` becomes `UNKNOWN` until reconciled.
+  On a revision from before this one, and with Compose older than v2.31, do not set or change the range by a plain save alone: the docs have the steps.
   `gateway-runtime` now checks the gateway's fixed address and the network's range
   (`origin_address`, `origin_range`). Without the range, Compose refuses
   `compose.dokploy.yaml` before anything stops, also for `ps`, `logs` and `stop`. The

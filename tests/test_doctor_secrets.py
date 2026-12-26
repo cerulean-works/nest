@@ -305,6 +305,31 @@ class SecretsRuntimeTests(unittest.TestCase):
                         everything, out, err, json.dumps(deployment.argv), *deployment.overrides
                     )
 
+    def test_a_missing_or_repeated_variable_is_not_checked(self):
+        """Not "not set", also when the configured value is empty."""
+        name = "NEST_SMTP_PASSWORD"
+        for value in ("", "fake-value"):
+            values = {**fakes("a"), name: value}
+            for label, change in {
+                "missing": lambda entries: [e for e in entries if not e.startswith(f"{name}=")],
+                "repeated": lambda entries, value=value: [*entries, f"{name}={value}"],
+            }.items():
+                with self.subTest(label, value=value):
+                    deployment = Deployment(values, values)
+                    inspected = deployment.container
+
+                    def container(service, inspected=inspected, change=change):
+                        found = inspected(service)
+                        found["Config"]["Env"] = change(found["Config"]["Env"])
+                        return found
+
+                    with mock.patch.object(deployment, "container", container):
+                        code, out, _ = deployment.check()
+                    self.assertEqual(code, 1, out)
+                    line = f"FAIL secret_current: controller has the configured {name}: not checked"
+                    self.assertIn(line, out)
+                    self.assertEqual(out.count("FAIL"), 1, out)
+
     def test_an_interrupt_is_not_swallowed(self):
         def interrupted(argv):
             raise KeyboardInterrupt
