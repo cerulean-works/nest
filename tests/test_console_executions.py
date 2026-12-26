@@ -1419,7 +1419,8 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         toggle = owner.get_by_role("button", name="Only mine")
         self.assertEqual(toggle.get_attribute("aria-pressed"), "false")
         toggle.click()
-        self.assertEqual(toggle.get_attribute("aria-pressed"), "true")
+        # Waited for: the page may not have applied a click or a key press when it returns.
+        owner.get_by_role("button", name="Only mine", pressed=True).wait_for()
         listed.get_by_role("link", name=mine[:12]).wait_for(state="detached")
         listed.get_by_role("link", name=theirs[:12]).wait_for()
         # The member lists every run too (#338), and narrows them to their own.
@@ -1430,11 +1431,11 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         mine_only = self.page.get_by_role("button", name="Only mine")
         mine_only.focus()
         self.page.keyboard.press("Space")
-        self.assertEqual(mine_only.get_attribute("aria-pressed"), "true")
+        self.page.get_by_role("button", name="Only mine", pressed=True).wait_for()
         table.get_by_role("link", name=theirs[:12]).wait_for(state="detached")
         self.assertEqual(table.get_by_role("row").count(), 2)
         self.page.keyboard.press("Enter")
-        self.assertEqual(mine_only.get_attribute("aria-pressed"), "false")
+        self.page.get_by_role("button", name="Only mine", pressed=False).wait_for()
         table.get_by_role("link", name=theirs[:12]).wait_for()
         self.assertEqual(table.get_by_role("row").count(), 3)
         pages = self.page.get_by_role("group", name="Project pages")
