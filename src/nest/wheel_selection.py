@@ -360,8 +360,14 @@ class WheelSelector:
         """The child's answer, with every value checked as if the user had sent it."""
         try:
             document = json.loads(answer)
-            if (error := document.get("error")) is not None:
+            if document.keys() == {"error"}:
+                error = document["error"]
                 raise SelectionError(error if error in _CHILD_REASONS else "failed")
+            # An empty object or string would read as "no wheels".
+            if document.keys() != {"wheels", "refused"} or not all(
+                isinstance(entries, list) for entries in document.values()
+            ):
+                raise ValueError("Neither an error nor two lists")
             refused = [_refusal(entry) for entry in document["refused"]]
             wheels: list[Wheel] = []
             for entry in document["wheels"]:
@@ -444,10 +450,14 @@ def _name(value: str) -> str:
 def _refusal(entry: dict[str, Any]) -> Refusal:
     if entry["reason"] not in _CHILD_REFUSALS:
         raise ValueError("Unknown refusal")
-    try:
-        version = str(Version(entry["version"])) if entry["version"] else None
-    except InvalidVersion:
-        version = None
+    version = entry["version"]
+    if version is not None:
+        if not isinstance(version, str):
+            raise ValueError("Not a version")
+        try:
+            version = str(Version(version))
+        except InvalidVersion:
+            version = None
     return Refusal(_name(entry["name"]), version, entry["reason"])
 
 

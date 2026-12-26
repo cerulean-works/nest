@@ -661,11 +661,24 @@ def _entry(**changes):
         "[" * 100_000,
         {"error": "canary"},
         {"error": ["x"]},
+        # Only `error`, or only `wheels` and `refused`.
+        "[{}]",
+        {"error": None},
+        {"error": "time_limit", "wheels": [], "refused": []},
+        {"error": None, "wheels": [], "refused": []},
+        {"error": "time_limit", "wheels": []},
+        {"error": "time_limit", "refused": []},
+        {"refused": []},
+        {"wheels": [], "refused": [], "more": []},
+        # Both are lists: an empty string or object would read as "no wheels".
+        {"wheels": {}, "refused": ""},
+        *({"wheels": bad, "refused": []} for bad in ("", {}, None)),
+        *({"wheels": [], "refused": bad} for bad in ("", {}, None)),
         {"wheels": [_entry(name="../x")], "refused": []},
         {"wheels": [_entry(name="P0")], "refused": []},
         {"wheels": [_entry(name="other")], "refused": []},
         {"wheels": [_entry(version="2.0")], "refused": []},
-        *({"wheels": [_entry(version=v)], "refused": []} for v in (False, 0, [], {}, "")),
+        *({"wheels": [_entry(version=v)], "refused": []} for v in (False, 0, [], {}, "", "canary")),
         {"wheels": [_entry(filename="../p0-1.0-py3-none-any.whl")], "refused": []},
         {"wheels": [_entry(filename="p0.tar.gz")], "refused": []},
         {"wheels": [_entry(sha256="a" * 63)], "refused": []},
@@ -676,6 +689,10 @@ def _entry(**changes):
         {"wheels": [_entry(), _entry()], "refused": []},
         {"wheels": [], "refused": [{"name": "p0", "version": None, "reason": "canary"}]},
         {"wheels": [], "refused": [{"name": "p 0", "version": None, "reason": "git"}]},
+        *(
+            {"wheels": [], "refused": [{"name": "p0", "version": v, "reason": "git"}]}
+            for v in (False, 0, [], {})
+        ),
     ],
 )
 def test_an_invalid_answer_is_never_used(answer, caplog):
@@ -684,6 +701,18 @@ def test_an_invalid_answer_is_never_used(answer, caplog):
         WheelSelector(uv="/unused")._checked(raw.encode())
     assert caught.value.reason == "failed"
     assert "canary" not in str(caught.value) + caplog.text
+
+
+def test_two_empty_lists_are_an_empty_selection():
+    assert WheelSelector(uv="/unused")._checked(b'{"wheels": [], "refused": []}') == ()
+
+
+@pytest.mark.parametrize("version", [None, "", "not a version"])
+def test_a_refusal_without_a_valid_version_still_names_the_package(version):
+    answer = {"wheels": [], "refused": [{"name": "p0", "version": version, "reason": "git"}]}
+    with pytest.raises(UnsupportedPackagesError) as caught:
+        WheelSelector(uv="/unused")._checked(json.dumps(answer).encode())
+    assert [(r.name, r.version, r.reason) for r in caught.value.refusals] == [("p0", None, "git")]
 
 
 def test_every_unsupported_package_is_named_at_once():
