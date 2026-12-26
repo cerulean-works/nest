@@ -2921,7 +2921,17 @@ class GatewayRuntimeTests(unittest.TestCase):
             {"NEST_GRPC_UPSTREAM": upstream, "NEST_GRPC_EDGE_PROXY": "10.0.1.7/32"},
             started="2026-11-26T15:00:05Z",
         )
+        gateway["NetworkSettings"]["Networks"][ORIGIN]["IPAMConfig"] = {
+            "IPv4Address": "10.253.250.3"
+        }
         return controller, gateway
+
+    def origin(self, ip_range="10.253.250.2/32"):
+        """grpc-origin as Docker reports it, with the range that leaves out the gateway."""
+        found = network(ORIGIN, "10.253.250.0/28")
+        if ip_range:
+            found["IPAM"]["Config"][0]["IPRange"] = ip_range
+        return found
 
     def dual_stack_edge(self, controller, gateway):
         """Both containers also get a native IPv6 address on the edge network."""
@@ -2936,7 +2946,7 @@ class GatewayRuntimeTests(unittest.TestCase):
         options = {
             "resolves": ["10.253.250.2"],
             "sockets": {gateway["Id"]: proc_tcp(PROBE), controller["Id"]: proc_tcp(MIRROR)},
-            "networks": [edge_network(*proxies, gateway)],
+            "networks": [edge_network(*proxies, gateway), self.origin()],
         }
         options.update(overrides)
         return RuntimeDocker([controller, gateway, *proxies], **options)
@@ -3366,6 +3376,74 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.assertIn("FAIL grpc-gateway_container", out)
         self.assertIn("FAIL origin_gateway_free: 10.253.250.2", out)
         self.assertIn("held by nest-controller-1", out)
+
+    def test_what_docker_gave_the_gateway_and_the_network_counts(self):
+        """#494: a Compose that reattaches the gateway without its address, or keeps the
+        old network, leaves two healthy containers."""
+        label = "subnet=10.253.250.0/28 range={}"
+        for name, change, expected in (
+            ("reattached", {"config": None}, "FAIL origin_address: the gateway has no fixed"),
+            (
+                "another address",
+                {"config": {"IPv4Address": "10.253.250.4"}},
+                "FAIL origin_address: the gateway has 10.253.250.3 on nest_grpc-origin, not",
+            ),
+            ("no range", {"range": None}, "FAIL origin_range: nest_grpc-origin has no address"),
+            (
+                "holds the gateway",
+                {"range": "10.253.250.0/29"},
+                "FAIL origin_range: nest_grpc-origin's range 10.253.250.0/29 holds the",
+            ),
+            (
+                "Controller outside",
+                {"range": "10.253.250.8/29"},
+                "FAIL origin_range: the Controller has 10.253.250.2, outside",
+            ),
+            (
+                "an old range kept",
+                {"label": label.format("10.253.250.8/29")},
+                (
+                    "FAIL origin_range: nest_grpc-origin has the range 10.253.250.2/32, but the "
+                    "deployment sets 10.253.250.8/29"
+                ),
+            ),
+            ("not inspectable", {"gone": True}, "FAIL origin_range: cannot inspect"),
+        ):
+            with self.subTest(name):
+                controller, gateway = self.deployment()
+                if "config" in change:
+                    gateway["NetworkSettings"]["Networks"][ORIGIN]["IPAMConfig"] = change["config"]
+                if "label" in change:
+                    gateway["Config"]["Labels"][doctor.ORIGIN_LABEL] = change["label"]
+                networks = [edge_network(edge_proxy(), gateway)]
+                if "gone" not in change:
+                    networks.append(self.origin(change.get("range", "10.253.250.2/32")))
+                fake = self.healthy(controller, gateway, networks=networks)
+                code, out = self.run_runtime(fake)
+                self.assertEqual(code, 1, out)
+                self.assertIn(expected, out)
+                self.assertIn(
+                    "(docs/source/deployment-recovery.md)" if "gone" not in change else "", out
+                )
+        controller, gateway = self.deployment()
+        gateway["Config"]["Labels"][doctor.ORIGIN_LABEL] = label.format("10.253.250.2/32")
+        code, out = self.run_runtime(self.healthy(controller, gateway))
+        self.assertEqual(code, 0, out)
+        self.assertIn("PASS origin_address", out)
+        self.assertIn("PASS origin_range", out)
+
+    @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
+    def test_the_controller_and_the_gateway_carry_the_subnet_and_range(self):
+        compose = (ROOT / "compose.dokploy.yaml").read_text()
+        value = (
+            f'      {doctor.ORIGIN_LABEL}: "subnet=${{NEST_GRPC_ORIGIN_SUBNET:-172.31.250.0/28}} '
+            'range=${NEST_GRPC_ORIGIN_IP_RANGE:-none}"\n'
+        )
+        services = re.split(r"(?m)^  (?=[a-z][a-z-]*:$)", compose)
+        self.assertEqual(
+            sorted(s.partition(":")[0] for s in services if value in s),
+            ["controller", "grpc-gateway"],
+        )
 
     def test_controller_restarted_after_the_gateway_is_reported(self):
         controller, gateway = self.deployment()

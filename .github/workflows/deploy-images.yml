@@ -83,7 +83,7 @@ jobs:
     name: Redeploy over a running stack with Compose ${{ matrix.compose }}
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
     strategy:
@@ -93,12 +93,22 @@ jobs:
           # The oldest Compose the deploy file supports, and Dokploy v0.31.13's.
           - compose: v2.26.0
             sha256: 59c6b262bedc4a02f46c8400e830e660935684899c770c3f5e804a2b7079fc16
+          - compose: v5.4.0
+            sha256: 837fd1d35bf6a494f41b5b5988269a7be79de337cf1a1a6ff0e45ab51bb4e9be
           - compose: v5.8.1
             sha256: cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The revision that runs first: main when #494 was made, without its range.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: 731fd45cfc1d29fad5600c67f16c0612d21b4ee8
+          path: previous
+          sparse-checkout: compose.dokploy.yaml
+          sparse-checkout-cone-mode: false
       - name: Install this Compose as the Docker CLI's plugin
         env:
           VERSION: ${{ matrix.compose }}
@@ -111,9 +121,10 @@ jobs:
           echo "$SHA256  $plugin" | sha256sum --check
           chmod +x "$plugin"
           echo "DOCKER_CONFIG=$RUNNER_TEMP/docker" >> "$GITHUB_ENV"
-      - name: A missing range, a wrong range, the named range and rotated secrets
+      - name: Refusals, range and subnet changes, a rollout, rollbacks and rotated secrets
         env:
           VERSION: ${{ matrix.compose }}
+          PREVIOUS_COMPOSE: previous/compose.dokploy.yaml
         run: |
           test "v$(docker compose version --short | sed 's/^v//')" = "$VERSION"
           bash tests/smoke_deploy_hardening.sh

@@ -344,6 +344,11 @@ services:
       # Domain, where it gives the edge address (#109).
       grpc-origin:
         aliases: [controller-grpc-origin]
+    labels:
+      # A changed subnet or range recreates this container and the gateway (#494).
+      # Without it Docker Compose v5.4 and newer recreates grpc-origin but only
+      # reattaches them, without the alias above and the gateway's fixed address.
+      works.cerulean.nest.grpc-origin: "subnet=${NEST_GRPC_ORIGIN_SUBNET:-172.31.250.0/28} range=${NEST_GRPC_ORIGIN_IP_RANGE:-none}"
     # gRPC is reached through Tailscale Serve, or through the public-grpc gateway on
     # grpc-origin; never through Traefik directly, and no port is published. For
     # Google sign-in, add a Dokploy Domain for this service on container port 8080 (HTTPS).
@@ -788,6 +793,8 @@ services:
     labels:
       # Routed by the TCP passthrough file, never by Traefik's HTTP labels.
       traefik.enable: "false"
+      # As on the Controller: a changed subnet or range recreates the gateway.
+      works.cerulean.nest.grpc-origin: "subnet=${NEST_GRPC_ORIGIN_SUBNET:-172.31.250.0/28} range=${NEST_GRPC_ORIGIN_IP_RANGE:-none}"
     logging:
       driver: json-file
       options:

@@ -2270,6 +2270,9 @@ def deployed_image_settings(
     return deployed, Check("image_source", "PASS", f"image settings read from {env_file}")
 
 
+# compose.dokploy.yaml puts the subnet and range of grpc-origin in this label on the
+# Controller and the gateway, so that a change recreates both.
+ORIGIN_LABEL = "works.cerulean.nest.grpc-origin"
 # The config name compose.dokploy.yaml's grpc-origin-range asks for without a range, so
 # that Compose refuses to load the file (#494).
 RANGE_REQUIRED_CONFIG = (
@@ -3767,6 +3770,75 @@ def _one_running(docker: Docker, project: str, service: str) -> tuple[dict | Non
     return None, Check(f"{service}_container", "FAIL", detail)
 
 
+def origin_attachment(docker: Docker, origin_name: str, gateway: dict, controller_origin: str):
+    """What Docker really gave grpc-origin and the gateway (#494). A Compose that keeps an
+    old network leaves a new range without effect; one that reattaches the gateway to a
+    recreated network gives it any free address. Both containers stay healthy."""
+    recreate = (
+        "remove the Controller's and the gateway's containers and this network, then deploy "
+        "(docs/source/deployment-recovery.md)"
+    )
+    checks = []
+    attached = _attachments(gateway)[origin_name]
+    actual = attached["IPAddress"]
+    fixed = (attached.get("IPAMConfig") or {}).get("IPv4Address")
+    if not fixed:
+        problem = f"the gateway has no fixed address on {origin_name}, only {actual} for now"
+    elif fixed != actual:
+        problem = f"the gateway has {actual} on {origin_name}, not its fixed address {fixed}"
+    else:
+        problem = None
+    checks.append(
+        Check("origin_address", "FAIL", f"{problem}; {recreate}")
+        if problem
+        else Check("origin_address", "PASS", f"the gateway has its fixed address {fixed}")
+    )
+
+    network = docker.network(origin_name)
+    ranges = [
+        ipaddress.ip_network(config["IPRange"])
+        for config in ((network or {}).get("IPAM") or {}).get("Config") or []
+        if config.get("IPRange")
+    ]
+    label = ((gateway.get("Config") or {}).get("Labels") or {}).get(ORIGIN_LABEL, "")
+    configured = dict(part.partition("=")[::2] for part in label.split()).get("range")
+    reserved = ipaddress.ip_address(fixed or actual)
+    if network is None:
+        problem = f"cannot inspect {origin_name}"
+    elif not ranges:
+        problem = (
+            f"{origin_name} has no address range, so Docker can give {reserved} to another "
+            f"container; set NEST_GRPC_ORIGIN_IP_RANGE, {recreate}"
+        )
+    elif configured not in (None, *map(str, ranges)):
+        problem = (
+            f"{origin_name} has the range {ranges[0]}, but the deployment sets {configured}; "
+            f"{recreate}"
+        )
+    elif any(reserved in found for found in ranges):
+        problem = (
+            f"{origin_name}'s range {ranges[0]} holds the gateway's address {reserved}; set "
+            f"NEST_GRPC_ORIGIN_IP_RANGE to a range without it, {recreate}"
+        )
+    elif not any(ipaddress.ip_address(controller_origin) in found for found in ranges):
+        problem = (
+            f"the Controller has {controller_origin}, outside {origin_name}'s range "
+            f"{ranges[0]}; {recreate}"
+        )
+    else:
+        problem = None
+    checks.append(
+        Check("origin_range", "FAIL", problem)
+        if problem
+        else Check(
+            "origin_range",
+            "PASS",
+            f"{origin_name} hands out {ranges[0]}, without the gateway's address",
+        )
+    )
+    return checks
+
+
 def gateway_address_clash(docker: Docker, project: str) -> Check | None:
     """Why a gateway that is not running cannot start: another container has the
     address its configuration asks for."""
@@ -4229,6 +4301,7 @@ def gateway_runtime(args, docker: Docker, sleep: Callable[[float], None] | None 
             f"{origin_name}: gateway {gateway_origin}, Controller {controller_origin}",
         )
     )
+    checks += origin_attachment(docker, origin_name, gateway, controller_origin)
 
     upstream = container_env(gateway, RUNTIME_ENV).get("NEST_GRPC_UPSTREAM", "")
     host, _, port_text = upstream.rpartition(":")

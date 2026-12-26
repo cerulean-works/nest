@@ -1,7 +1,8 @@
 # Stand-ins for tests/smoke_deploy_hardening.sh (#494): every service of
 # compose.dokploy.yaml, its networks, secrets and dependencies unchanged, but each
-# container only sleeps. The smoke sets every NEST_*_IMAGE to the image guard's own
-# digest-pinned image, which has a shell, `sleep` and `cat`.
+# container only sleeps, and the gateway relays a line of text from the Controller. The
+# smoke sets every NEST_*_IMAGE to a digest-pinned public image that has a shell,
+# `sleep`, `cat` and `nc`.
 x-stand-in: &stand-in
   entrypoint: ["/bin/sleep", "infinity"]
   command: []
@@ -17,6 +18,8 @@ x-stand-in: &stand-in
 services:
   controller:
     <<: *stand-in
+    # Answers a connection with the peers of the gRPC port, as it sees them.
+    entrypoint: ["/usr/bin/nc", "-ll", "-p", "50051", "-e", "/bin/sh", "-c", "netstat -tn | grep :50051"]
   tailscale:
     <<: *stand-in
   postgres:
@@ -25,6 +28,8 @@ services:
     <<: *stand-in
   grpc-gateway:
     <<: *stand-in
+    # Relays to the name the real gateway dials (NEST_GRPC_UPSTREAM).
+    entrypoint: ["/usr/bin/nc", "-ll", "-p", "8443", "-e", "/usr/bin/nc", "controller-grpc-origin", "50051"]
   grpc-certificate-publisher:
     <<: *stand-in
   grpc-certificates:
