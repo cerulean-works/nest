@@ -9,6 +9,7 @@ are covered in `test_platforms`, `test_console` and `test_console_executions`.
 from __future__ import annotations
 
 import re
+import tomllib
 import warnings
 from pathlib import Path
 from typing import cast
@@ -25,7 +26,7 @@ from nest import compute_network as cn
 from nest.auth.console import connect_payload
 from nest.backends.slurm import SlurmAccounting, SlurmBackend, SlurmConfig
 from nest.config import ConfigError, ConsoleConnectConfig, load_controller_config
-from nest.config_file import PLATFORM_KEYS
+from nest.config_file import PLATFORM_KEYS, parse_file
 from nest.errors import InfrastructureError, RemoteExecutionError, SlurmJobError
 from nest.platforms import PlatformInfo
 
@@ -86,6 +87,80 @@ def test_anything_else_is_refused_at_startup(value):
 
 def test_the_config_file_has_the_key():
     assert "compute_network" in {k.key for k in PLATFORM_KEYS}
+
+
+# The planned WHEEL_STORE setting is refused in this release
+
+
+def _wheel_store_message(name: str) -> str:
+    return (
+        f"{name} is not available in this release: Nest can't download packages for a "
+        "Platform without a compute network yet; unset it"
+    )
+
+
+WHEEL_STORE_SETTINGS = ("NEST_PLATFORM_LAB_WHEEL_STORE", "NEST_SLURM_WHEEL_STORE")
+CANARY = "canary-wheel-store-7f3a91"
+
+
+@pytest.mark.parametrize("setting", WHEEL_STORE_SETTINGS)
+@pytest.mark.parametrize("network", [None, "none", "full"])
+def test_wheel_store_is_refused_whatever_compute_network(setting, network):
+    extra = {setting: CANARY}
+    if network is not None:
+        extra["NEST_PLATFORM_LAB_COMPUTE_NETWORK"] = network
+    with pytest.raises(ConfigError) as caught:
+        load_controller_config(_platform(**extra))
+    text = str(caught.value)
+    assert _wheel_store_message(setting) in text
+    assert CANARY not in text
+    assert "match no Platform" not in text
+
+
+def test_slurm_wheel_store_is_refused_in_the_single_platform_form():
+    with pytest.raises(ConfigError) as caught:
+        load_controller_config(
+            {
+                "NEST_EXECUTOR": "slurm",
+                "NEST_SLURM_HOST": "hpc",
+                "NEST_SLURM_ACCOUNT": "acct",
+                "NEST_SLURM_WORKDIR": "/nest",
+                "NEST_SLURM_WHEEL_STORE": CANARY,
+            }
+        )
+    text = str(caught.value)
+    assert _wheel_store_message("NEST_SLURM_WHEEL_STORE") in text
+    assert CANARY not in text
+
+
+@pytest.mark.parametrize("setting", WHEEL_STORE_SETTINGS)
+def test_an_empty_wheel_store_is_treated_as_unset(setting):
+    load_controller_config(_platform(**{setting: ""}))
+    load_controller_config(_platform(**{setting: "   "}))
+
+
+def test_wheel_store_for_an_unlisted_platform_keeps_the_generic_message():
+    with pytest.raises(ConfigError) as caught:
+        load_controller_config(_platform(NEST_PLATFORM_OTHER_WHEEL_STORE=CANARY))
+    text = str(caught.value)
+    assert "NEST_PLATFORM_OTHER_WHEEL_STORE match no Platform" in text
+    assert "is not available in this release" not in text
+    assert CANARY not in text
+
+
+def test_the_config_file_still_refuses_wheel_store():
+    document = tomllib.loads(
+        "[[platforms]]\n"
+        "id = 'lab'\n"
+        "login_nodes = ['lab-login']\n"
+        "account = 'lab'\n"
+        "workdir = '/nest'\n"
+        f"wheel_store = '{CANARY}'\n"
+    )
+    _, problems = parse_file(document)
+    assert any("platforms.lab.wheel_store is not a known key" in p for p in problems)
+    assert all(CANARY not in p for p in problems)
+    assert "wheel_store" not in {k.key for k in PLATFORM_KEYS}
 
 
 def test_the_backend_refuses_an_unknown_value():

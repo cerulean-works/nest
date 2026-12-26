@@ -372,6 +372,9 @@ PLATFORM_FIELDS = (
 listed partition's own `PARTITION_<KEY>_*` settings (see
 [`config.PARTITION_SHAPE_SETTINGS`]) are checked with `PARTITIONS`."""
 
+WHEEL_STORE_SUFFIX = "WHEEL_STORE"
+"""Platform setting suffix of the planned wheel store, refused in this release (#435)."""
+
 PLATFORM_GPU_MODES = ("available", "none")
 """Values of `<prefix>GPU`: `available` (the default) when the Platform's nodes have
 GPUs, `none` for a CPU-only Platform (a Slurm cluster with no GPUs at all)."""
@@ -4970,6 +4973,10 @@ def _platforms(
     """
     platforms: dict[str, PlatformProfile] = {}
     slurm = _set_names(reader, "NEST_SLURM_")
+    slurm_wheel_store = f"NEST_SLURM_{WHEEL_STORE_SUFFIX}"
+    if slurm_wheel_store in slurm:
+        slurm.remove(slurm_wheel_store)
+        _refuse_wheel_store(reader, slurm_wheel_store)
     provider_fields = _set_names(
         reader, "NEST_PROVIDER_", exclude=("NEST_PROVIDER_ALLOWED_PROJECTS",)
     )
@@ -5064,13 +5071,27 @@ def _default_platform(reader: _Reader, name: str, list_name: str, ids: list[str]
     return default
 
 
+def _refuse_wheel_store(reader: _Reader, name: str) -> None:
+    """Reports a `WHEEL_STORE` setting, which this release does not support."""
+    reader.fail(
+        f"{name} is not available in this release: Nest can't download packages for a "
+        "Platform without a compute network yet; unset it"
+    )
+
+
 def _check_platform_names(reader: _Reader, names: list[str], ids: list[str]) -> None:
     """Reports `NEST_PLATFORM_*` settings that belong to no listed Platform or field."""
     known = {f"NEST_PLATFORM_{i.upper()}_{f}" for i in ids for f in PLATFORM_FIELDS}
+    refused = {f"NEST_PLATFORM_{i.upper()}_{WHEEL_STORE_SUFFIX}" for i in ids}
+    for name in names:
+        if name in refused:
+            _refuse_wheel_store(reader, name)
     # A listed Platform's PARTITION_<KEY>_* settings are checked against its PARTITIONS.
     partition_prefixes = tuple(f"NEST_PLATFORM_{i.upper()}_PARTITION_" for i in ids)
     unknown = [
-        name for name in names if name not in known and not name.startswith(partition_prefixes)
+        name
+        for name in names
+        if name not in known and name not in refused and not name.startswith(partition_prefixes)
     ]
     if unknown:
         reader.fail(

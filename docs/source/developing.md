@@ -139,7 +139,8 @@ self-hosted pool; see [Run CI on a self-hosted runner](ci-self-hosted-runner).
 - **Code Quality**: ruff lint, ruff format and ty.
 - **Controller container**: eight parallel `smoke (...)` jobs, each on its own
   runner with its own Controller image build: `controller` (Compose file validation,
-  the in-image unittest suite, `smoke_compose.sh`), `postgres`, `env-only`,
+  the in-image unittest suite, wheel selection with the image's own uv,
+  `smoke_compose.sh`), `postgres`, `env-only`,
   `postgres-upgrade`, `postgres-tls`, `tailnet-ssh`, `public-grpc-networks` and
   `two-environments`. The `test` job keeps the workflow's single check and fails
   unless every smoke job succeeded. Their PostgreSQL keeps the deployment's own

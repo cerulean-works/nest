@@ -70,6 +70,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home --shell /usr/sbin/nologin nest
 
+# Reads a user's `uv.lock` for a Platform whose compute nodes have no network (#435,
+# src/nest/wheel_selection.py), so its digest is fixed here. Use the runtime image's
+# version: another one could read a lock differently.
+COPY --from=ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef30279f7d64048519ab901ada336 /uv /usr/local/bin/uv
+
 WORKDIR /opt/nest
 COPY --from=builder /opt/nest/.venv/ /opt/nest/.venv/
 COPY --from=worker-bundle /opt/nest-worker-bundle/ /opt/nest/worker-bundle/

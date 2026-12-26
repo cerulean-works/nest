@@ -48,12 +48,13 @@ jobs:
         run: |
           # Every external image the Dockerfile names (FROM and COPY --from) is
           # resolved once and passed as a digest-pinned build context, so the
-          # manifest records exactly what was built on.
+          # manifest records exactly what was built on. A reference that already has a
+          # digest needs none (the Controller stage's uv, which isn't in this image).
           mkdir -p "$RUNNER_TEMP/runtime"
           : > "$RUNNER_TEMP/runtime/contexts"
           : > "$RUNNER_TEMP/runtime/bases"
           grep -oE '^FROM [^ ]+|--from=[^ ]+' Dockerfile |
-            sed -E 's/^FROM //; s/^--from=//' | grep -E '[:/]' | sort -u |
+            sed -E 's/^FROM //; s/^--from=//' | grep -E '[:/]' | grep -v '@sha256:' | sort -u |
             while read -r ref; do
               digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')
               echo "$ref -> $digest"
