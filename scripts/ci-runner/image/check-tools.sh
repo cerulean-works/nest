@@ -41,7 +41,7 @@ for name in "${locales[@]}"; do
     grep -qix "${name/UTF-8/utf8}" <<< "$available" || report "locale: $name"
 done
 for plugin in compose buildx; do
-    docker "$plugin" version > /dev/null 2>&1 || report "Docker plugin: $plugin"
+    error=$(docker "$plugin" version 2>&1 > /dev/null) || report "Docker plugin: $plugin ($error)"
 done
 [ "$missing" = 0 ] || exit 1
 echo "nest-ci image: every command and locale the routed jobs need is present"

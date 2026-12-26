@@ -64,6 +64,8 @@ RUN useradd --create-home --uid 1001 --shell /bin/bash runner \
 
 # Fails the build, naming it, if a command or locale the routed jobs need is missing.
 COPY --chmod=0755 check-tools.sh /usr/local/lib/nest-ci/check-tools.sh
-RUN setpriv --reuid=runner --regid=runner --init-groups /usr/local/lib/nest-ci/check-tools.sh
+# HOME as the entrypoint sets it: Docker's CLI looks for its plugins' settings there.
+RUN setpriv --reuid=runner --regid=runner --init-groups \
+    env HOME=/home/runner /usr/local/lib/nest-ci/check-tools.sh
 
 LABEL org.cerulean-works.nest-ci.image=runner
