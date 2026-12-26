@@ -54,6 +54,27 @@
   proxy by name (signed off on #469), with the pin kept as the rollback and
   `edge_proxy_runtime` a required post-deploy check; restarting existing
   containers in order after a host-wide Docker restart.
+- **`NEST_GRPC_ORIGIN_IP_RANGE` is required with `public-grpc`, and Docker Compose
+  v2.26 is the minimum (#494).** Without the range Docker could give the gateway's
+  address to the Controller, and the gateway did not start. **Operator action before
+  the first save of this revision, with `public-grpc`:** set the range that
+  `preflight` names (`gateway_reserved` now fails without one). Setting it recreates
+  the `grpc-origin` network, a short outage. Without it, Compose refuses
+  `compose.dokploy.yaml` before anything stops, also for `ps`, `logs` and `stop`. The
+  guard-first command also refuses a wrong range; Dokploy's default command does not.
+  **Docker Compose older than v2.26 cannot deploy this revision**, with or without
+  `public-grpc`: check `docker compose version` on the host first. The docs said v2.23
+  and later, which was wrong already: v2.23.1 to v2.24.0 could not load the previous
+  file either. The doctor checks the version (`compose_version`).
+- **Changed secrets (#494).** A redeploy keeps a container whose mounted secret
+  changed, such as `grpc-certificates` after a new DNS token. The docs list which
+  service to recreate, and the new `nest-deploy-doctor.py secrets-runtime` says for
+  every secret from the environment whether the running container has the configured
+  value, with yes or no only.
+- **The doctor accepts the `.env` Dokploy writes (#494).** `env_file_syntax` failed on
+  the doubled backslashes of PEM and SSH values. It now accepts exactly the form
+  Dokploy writes, and `compose_config` checks that Compose reads the same text. Neither
+  repeats a Compose error message any more, since it can quote the file.
 - **Scheduled image and volume pruning on the host.** Dokploy has a daily
   cleanup: when enabled, it deletes every image and every volume that no
   container uses, so it can remove images pulled ahead of a rollout, the

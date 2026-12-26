@@ -500,6 +500,8 @@ class FakeDocker:
             return R(0, json.dumps(found))
         if argv[:2] == ["ip", "-json"]:
             return R(0, "[]")
+        if argv == ["docker", "compose", "version", "--short"]:
+            return doctor.Result(0, "5.8.1\n")
         raise AssertionError(f"unexpected command {argv}")
 
 

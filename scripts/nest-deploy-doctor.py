@@ -465,7 +465,9 @@ class Docker:
 
 def read_env_file(path: str | None, all_nest: bool = False) -> dict[str, tuple[str, bool]]:
     """Reads the KEY=VALUE lines of the settings this tool checks, without expanding
-    anything: one pair of quotes removed. Each value comes with whether Compose would
+    anything: one pair of quotes removed. The one extra Dokploy form is decoded to the
+    text Compose reads, and is interpolated only for a `$` Dokploy left unescaped (a
+    `${NAME}` reference, not `\\$`). Each value comes with whether Compose would
     interpolate it (a `$` outside single quotes), which this tool does not evaluate.
     With `all_nest`, every `NEST_*` variable is kept, for the Controller's own validation."""
     values: dict[str, tuple[str, bool]] = {}
@@ -480,15 +482,20 @@ def read_env_file(path: str | None, all_nest: bool = False) -> dict[str, tuple[s
             key = key.strip()
             if key.startswith("export "):
                 key = key[len("export ") :].strip()
-            value = value.strip()
-            literal = False
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-                literal = value[0] == "'"
-                value = value[1:-1]
-            elif " #" in value:
-                value = value.split(" #", 1)[0].rstrip()
-            if key in SETTINGS or (all_nest and key.startswith("NEST_")):
+            decoded = dokploy_decode(value)
+            if decoded is not None:
+                interpolated = _dokploy_interpolates(value[1:-1])
+                value = decoded
+            else:
+                value = value.strip()
+                literal = False
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                    literal = value[0] == "'"
+                    value = value[1:-1]
+                elif " #" in value:
+                    value = value.split(" #", 1)[0].rstrip()
                 interpolated = "$" in value and not literal
+            if key in SETTINGS or (all_nest and key.startswith("NEST_")):
                 # Only whether a secret is set is kept, never what it is.
                 masked = "set" if key in SECRET_SETTINGS and value.strip() else value
                 values[key] = (masked, interpolated)
@@ -2068,20 +2075,118 @@ def deploy_images(values: dict[str, str]) -> list[tuple[str, str]]:
 # No whitespace on either side of `=` (Compose trims it before it looks for a
 # quote, so `KEY= 'a` opens a multi-line value), and a quote opened must close on
 # the same line: inside quotes, no backslash before a quote or a backslash, since
-# Compose reads `\'` and `\"` as escapes that leave the quote open.
+# Compose reads `\'` and `\"` as escapes that leave the quote open. One extra form
+# is accepted: the double-quoted `NAME="<escaped>"` line Dokploy writes, when
+# `dokploy_decode` recognizes its exact `\\`, `\"` and `\$` escapes and
+# `dokploy_encode` reproduces it, so Compose and this tool read it alike.
 ENV_FILE_LINE = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*="
     r"(?:'(?:[^'\\]|\\[^'\\])*'|\"(?:[^\"\\]|\\[^\"\\])*\"|[^'\"\s].*|)"
 )
+DOKPLOY_LINE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=(.*)")
+_DOKPLOY_DOLLAR = re.compile(r"\$(?!\{[A-Za-z_][A-Za-z0-9_]*(?::?[-+?][^{}]*)?\})")
+_DOUBLE_QUOTED_START = re.compile(r"(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*[:=]\s*\"")
+
+
+def dokploy_encode(value: str) -> str:
+    """The text Dokploy v0.31.13 writes between the quotes of `NAME="..."`:
+    every backslash doubled, every `"` escaped, and every `$` escaped unless it
+    starts a `${NAME}` reference (`${NAME:-x}`, `${NAME:+x}`, `${NAME:?x}`,
+    `${NAME-x}`, `${NAME?x}`) that Dokploy leaves for Compose to interpolate."""
+    value = value.replace("\\", "\\\\").replace('"', '\\"')
+    return _DOKPLOY_DOLLAR.sub(lambda _match: "\\$", value)
+
+
+def dokploy_decode(line_value: str) -> str | None:
+    r"""The value of a Dokploy-written `NAME="<escaped>"` line, given the raw text
+    after `KEY=` with its quotes, or None for any other line. It is returned only
+    when the text is double-quoted, has at least one `\\`, `\"` or `\$` escape,
+    uses no other backslash sequence, and `dokploy_encode` reproduces the inside
+    exactly, so a value whose closing quote is itself escaped is never accepted."""
+    if len(line_value) < 2 or line_value[0] != '"' or line_value[-1] != '"':
+        return None
+    inside = line_value[1:-1]
+    if not any(escape in inside for escape in ("\\\\", '\\"', "\\$")):
+        return None
+    decoded: list[str] = []
+    index = 0
+    while index < len(inside):
+        if inside[index] != "\\":
+            decoded.append(inside[index])
+            index += 1
+            continue
+        if index + 1 >= len(inside) or inside[index + 1] not in '\\"$':
+            return None
+        decoded.append(inside[index + 1])
+        index += 2
+    value = "".join(decoded)
+    if dokploy_encode(value) != inside:
+        return None
+    return value
+
+
+def _dokploy_interpolates(inside: str) -> bool:
+    r"""Whether a Dokploy encoded value's raw inside has an unescaped `$`, a kept
+    `${NAME}` reference that Compose interpolates (`\$` is a literal dollar)."""
+    index = 0
+    while index < len(inside):
+        if inside[index] == "\\":
+            index += 2
+        elif inside[index] == "$":
+            return True
+        else:
+            index += 1
+    return False
+
+
+def dokploy_values(env_file: str) -> dict[str, str]:
+    """The variables whose last line in `env_file` only the Dokploy form explains, with
+    the text the doctor reads, for `compose_config` to compare with Compose's (#494).
+    One with a `${NAME}` reference is left out: its value is not in the line."""
+    values: dict[str, str] = {}
+    with open(env_file, encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+    for raw in lines:
+        match = DOKPLOY_LINE.fullmatch(raw.strip())
+        if match is None:
+            continue
+        name = raw.strip().partition("=")[0]
+        decoded = dokploy_decode(match.group(1))
+        if decoded is None or _dokploy_interpolates(match.group(1)[1:-1]):
+            values.pop(name, None)
+        else:
+            values[name] = decoded
+    return values
+
+
+def _opens_double_quote(line: str) -> bool:
+    """Whether a refused line opens a double-quoted value that does not close on
+    that line; Compose reads it as a multi-line value."""
+    match = _DOUBLE_QUOTED_START.match(line)
+    if match is None:
+        return False
+    rest = line[match.end() :]
+    index = 0
+    while index < len(rest):
+        if rest[index] == "\\":
+            index += 2
+        elif rest[index] == '"':
+            return False
+        else:
+            index += 1
+    return True
 
 
 def env_file_syntax_check(env_file: str | None) -> Check | None:
     """Every assignment in `--env-file` is the one form this tool reads the way
     Compose does (#469 review, Commander ruling): `KEY=VALUE`, the value unquoted
-    or in one pair of quotes on that line. Compose also accepts `KEY: VALUE`,
-    `export`, and multi-line quoted values; rather than reimplementing its parser,
-    any line in another form fails, by its number, so what the image checks read
-    is what Compose deploys."""
+    or in one pair of quotes on that line. The one extra form accepted is the
+    double-quoted `NAME="<escaped>"` line Dokploy writes, when `dokploy_decode`
+    proves its escapes are exactly Dokploy's (#494). Compose also accepts
+    `KEY: VALUE`, `export`, and multi-line quoted values; rather than
+    reimplementing its parser, any line in another form fails, by its number
+    (with a hint when it opens a double quote left open), so what the image
+    checks read is what Compose deploys."""
     if not env_file:
         return None
     try:
@@ -2089,18 +2194,30 @@ def env_file_syntax_check(env_file: str | None) -> Check | None:
             lines = handle.read().splitlines()
     except (OSError, UnicodeDecodeError) as error:
         return Check("env_file_syntax", "FAIL", f"cannot read {env_file}: {error}")
-    bad = [
-        str(number)
-        for number, raw in enumerate(lines, 1)
-        if (line := raw.strip()) and not line.startswith("#") and not ENV_FILE_LINE.fullmatch(line)
-    ]
+    bad: list[str] = []
+    multiline = False
+    for number, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ENV_FILE_LINE.fullmatch(line):
+            continue
+        match = DOKPLOY_LINE.fullmatch(line)
+        if match is not None and dokploy_decode(match.group(1)) is not None:
+            continue
+        bad.append(str(number))
+        multiline = multiline or _opens_double_quote(line)
     if bad:
-        return Check(
-            "env_file_syntax",
-            "FAIL",
+        detail = (
             f"{env_file} line {', '.join(bad)} is not KEY=VALUE (no `KEY: VALUE`, `export`, "
-            "space around `=` or multi-line value): write each setting as KEY=VALUE on one line",
+            "space around `=` or multi-line value): write each setting as KEY=VALUE on one line"
         )
+        if multiline:
+            detail += (
+                "; a multi-line value: in Dokploy, enter it on one line with \\n between the "
+                "lines, unquoted or in single quotes"
+            )
+        return Check("env_file_syntax", "FAIL", detail)
     return Check("env_file_syntax", "PASS", f"every line of {env_file} is KEY=VALUE")
 
 
@@ -2156,8 +2273,39 @@ def deployed_image_settings(
 # The config name compose.dokploy.yaml's grpc-origin-range asks for without a range, so
 # that Compose refuses to load the file (#494).
 RANGE_REQUIRED_CONFIG = (
-    "NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc.nest-deploy-doctor-preflight-names-one"
+    "NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc"
+    ".for-the-default-subnet-use-172.31.250.8-slash-29"
+    ".for-another-run-nest-deploy-doctor-preflight"
 )
+# The oldest Compose that reads compose.dokploy.yaml as written: older ones check that
+# config before they drop the services of disabled profiles, or cannot load the file.
+MINIMUM_COMPOSE = (2, 26)
+
+
+def compose_version_check(docker: Docker, deploy: bool) -> Check:
+    """Compose is new enough for the deploy file (#494). An older one always fails; one
+    whose version cannot be read fails unless `--allow-unpinned-images`."""
+    minimum = "v" + ".".join(map(str, MINIMUM_COMPOSE))
+    try:
+        result = docker.run(["docker", "compose", "version", "--short"])
+    except DockerError:
+        result = Result(1, "")
+    found = re.match(r"v?(\d+)\.(\d+)(?:[.+-][0-9A-Za-z.+~-]*)?$", result.stdout.strip())
+    if result.returncode != 0 or not found:
+        return Check(
+            "compose_version",
+            "FAIL" if deploy else "WARN",
+            f"cannot read the Docker Compose version; compose.dokploy.yaml needs {minimum}",
+        )
+    if (int(found.group(1)), int(found.group(2))) < MINIMUM_COMPOSE:
+        return Check(
+            "compose_version",
+            "FAIL",
+            f"Docker Compose {found.group(0)} cannot deploy compose.dokploy.yaml, which needs "
+            f"{minimum} or newer: it refuses the file, some versions with an error about "
+            "public-grpc even when that profile is off",
+        )
+    return Check("compose_version", "PASS", f"Docker Compose {found.group(0)}")
 
 
 def compose_argv(
@@ -2239,15 +2387,18 @@ def compose_config_check(
     defines the config a missing `NEST_GRPC_ORIGIN_IP_RANGE` asks for (#494), so the
     images are still compared then: `gateway_reserved` reports the range. With
     `ip_range`, the doctor's reading of it for a `public-grpc` deployment, Compose must
-    read the same one, so a range only the shell sets does not pass."""
+    read the same one, so a range only the shell sets does not pass. Every variable in
+    the form Dokploy writes must have the text the doctor decoded, too; only the name of
+    one that differs is reported."""
     bad = "FAIL" if deploy else "WARN"
     if not env_file:
         return Check("compose_config", "SKIP", "no --env-file to render")
     compose = Path(env_file).resolve().parent / "compose.dokploy.yaml"
     try:
         expected = compose_services(compose.read_text(encoding="utf-8"))
-    except OSError as error:
-        return Check("compose_config", bad, f"cannot read {compose}: {error}")
+        decoded = dokploy_values(env_file)
+    except (OSError, UnicodeDecodeError) as error:
+        return Check("compose_config", bad, f"cannot read {compose} or {env_file}: {error}")
     names = [name for name, _ in (*DEPLOY_IMAGES, *UPSTREAM_IMAGES)]
     rendered_names = (
         *names,
@@ -2259,6 +2410,8 @@ def compose_config_check(
         override.write_text(
             "x-nest-settings:\n"
             + "".join(f"  {name}: ${{{name}-}}\n" for name in rendered_names)
+            + "".join(["x-nest-decoded:\n"] if decoded else [])
+            + "".join(f"  {name}: ${{{name}-}}\n" for name in decoded)
             + f"configs:\n  {RANGE_REQUIRED_CONFIG}:\n    content: unset\n",
             encoding="utf-8",
         )
@@ -2301,6 +2454,16 @@ def compose_config_check(
             f"NEST_DEPLOY_CHANNEL is {settings.get('NEST_DEPLOY_CHANNEL') or '(unset)'} for "
             f"Compose, {channel} for the doctor"
         )
+    if decoded:
+        read = rendered.get("x-nest-decoded") if isinstance(rendered, dict) else None
+        # `config` writes every `$` as `$$`.
+        differing = [
+            name
+            for name, value in decoded.items()
+            if not isinstance(read, dict) or read.get(name) != value.replace("$", "$$")
+        ]
+        if differing:
+            problems.append(f"the text of {', '.join(differing)} (not shown)")
     if ip_range is not None and settings["NEST_GRPC_ORIGIN_IP_RANGE"].strip() != ip_range:
         problems.append(
             f"NEST_GRPC_ORIGIN_IP_RANGE is {settings['NEST_GRPC_ORIGIN_IP_RANGE'] or '(unset)'} "
@@ -3122,6 +3285,7 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
     syntax = env_file_syntax_check(args.env_file)
     if syntax is not None:
         checks.append(syntax)
+    checks.append(compose_version_check(docker, not args.allow_unpinned_images))
     images, source = deployed_image_settings(
         values, args.env_file, environ, args.allow_unpinned_images
     )

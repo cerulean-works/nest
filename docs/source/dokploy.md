@@ -37,8 +37,11 @@ A failed migration stops the deployment before the Controller starts.
 1. Create a **Compose** application from this repository with **Compose Type:
    Docker Compose** and **Compose Path: `./compose.dokploy.yaml`**. Use this file
    alone; it is self-contained because Dokploy rewrites YAML before Compose
-   resolves it. Compose must support secrets read from environment variables
-   (`secrets.<name>.environment`, Compose v2.23 and later).
+   resolves it. It needs **Docker Compose v2.26 or newer** on the host that deploys
+   (`docker compose version`; the doctor's `compose_version` check). Older versions
+   refuse the file while loading it, before anything is stopped. v2.24 and v2.25 then
+   report `refers to undefined config NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc…`
+   even when the `public-grpc` profile is off: update Compose, not the setting.
 2. Enable **Isolated Deployments**. Add no host ports. Add a Domain only for the
    Google sign-in listener (step 6).
 3. Paste the variables below into **Environment**, including the digest-pinned
@@ -213,6 +216,46 @@ Controller, even if it is in the panel. With durable Provider approvals
 redeploy at all. See
 [Onboard a Project](project-onboarding#1-approve-the-project-for-the-provider).
 
+## Change a secret
+
+A redeploy does not replace every container that has an old secret. Compose
+recreates a container when its configuration changed, but the value of a mounted
+secret is not part of that. After changing one of these, recreate its service:
+
+| Changed variable | Recreate |
+| --- | --- |
+| `NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN` | `grpc-certificates` |
+| `NEST_DATABASE_PASSWORD` | `postgres` (the Controller and `migrate` get it as a variable) |
+| `NEST_POSTGRES_TLS_KEY`, `NEST_POSTGRES_TLS_CERT` | `postgres` |
+| `NEST_TAILSCALE_AUTHKEY` | `tailscale` |
+
+The Controller's own secrets are environment variables, so a redeploy recreates it.
+
+1. Save the new value and deploy, as for any setting.
+2. On the host, recreate the services from the table (`dc` as in the
+   [rollout runbook](hosted-rollout#runbook)). Recreating `postgres` or `tailscale`
+   is a short outage of the database or the Tailnet path:
+
+   ```bash
+   dc up -d --no-deps --force-recreate grpc-certificates
+   ```
+
+3. Check that every running container has the configured value, before revoking the
+   old one:
+
+   ```bash
+   python3 scripts/nest-deploy-doctor.py secrets-runtime --project "$APP" --env-file "$CODE/.env"
+   ```
+
+   It prints only `yes` or `no` for each secret, never a value or a hash. A
+   container that is not running, or a value it cannot read, is `not checked` and
+   fails.
+
+`yes` means that the container has the configured value, not that the other side
+accepts it. PostgreSQL in particular keeps the password its volume was created
+with: change it there first ([Persistent storage](#persistent-storage)). For the
+DNS token, also check the next renewal in the `grpc-certificates` log.
+
 ## How each credential is delivered
 
 | Credential | Direct environment value | File alternative (other Compose files, native) | Delivered to | Generated file |
@@ -262,6 +305,11 @@ These rules apply to every pair of direct and file settings:
   Platform lists accept real line breaks or `\n`. Carriage returns are dropped,
   surrounding blank lines are trimmed, and one final newline is added. Inline PEM
   values must contain the matching `BEGIN CERTIFICATE` or `PRIVATE KEY` marker.
+  In Dokploy's Environment tab, enter them **on one line with `\n`** between the
+  lines, unquoted or in single quotes. Dokploy doubles the backslashes in the `.env`
+  it writes, Compose undoes that, and the doctor's `env_file_syntax` accepts exactly
+  that form. In double quotes Dokploy turns `\n` into real line breaks, which
+  `env_file_syntax` refuses.
 - **Platform lists.** `NEST_PLATFORMS_ENV` holds `NAME=value` lines. Blank lines,
   `#` comments and a leading `export` are ignored. One pair of surrounding quotes
   is removed and nothing is expanded. Only `NEST_PLATFORMS`,

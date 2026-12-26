@@ -800,7 +800,10 @@ services:
   # Compose drops the services of disabled profiles and then checks that each config
   # a service names is defined: with a range the name below ends in `.set` and is;
   # without one Compose stops with `refers to undefined config` and that name, which
-  # says what to do. `docker compose ps`, `logs` and `stop` need the range too.
+  # says what to do and gives the range for the default subnet and gateway address (a
+  # name cannot hold `/`). `docker compose ps`, `logs` and `stop` need the range too.
+  # Needs Compose v2.26: v2.24 and v2.25 check the config before they drop the
+  # service, and so refuse this file without a range even with the profile off.
   grpc-origin-range:
     profiles: [public-grpc]
     image: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
@@ -811,7 +814,7 @@ services:
       image-guard:
         condition: service_completed_successfully
     configs:
-      - source: NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc.nest-deploy-doctor-preflight-names-one${NEST_GRPC_ORIGIN_IP_RANGE:+.set}
+      - source: NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc.for-the-default-subnet-use-172.31.250.8-slash-29.for-another-run-nest-deploy-doctor-preflight${NEST_GRPC_ORIGIN_IP_RANGE:+.set}
         target: /nest-grpc-origin-range
     labels:
       traefik.enable: "false"
@@ -960,7 +963,7 @@ secrets:
 
 configs:
   # Only so that grpc-origin-range above resolves once a range is set; never mounted.
-  NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc.nest-deploy-doctor-preflight-names-one.set:
+  NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc.for-the-default-subnet-use-172.31.250.8-slash-29.for-another-run-nest-deploy-doctor-preflight.set:
     content: "set"
   # The local-db server's TLS certificate chain and private key (#127). Unset
   # leaves the server as it was, without TLS. Never let these be empty: Compose

@@ -49,7 +49,8 @@ is refused rather than guessed. Run it from a clean shell: Dokploy deploys from
 | `gateway_address` | `NEST_GRPC_GATEWAY_ADDRESS` is outside the subnet, or is its network, broadcast or first host (Docker gives the first host to the bridge) |
 | `origin_ip_range` | `NEST_GRPC_ORIGIN_IP_RANGE` is set but is not an IPv4 network, is not inside the subnet, or is smaller than a /30 |
 | `origin_gateway_free` | With `public-grpc` only. Another running container holds the gateway's address on `grpc-origin`, and the deploy would keep that network ([Keep the gateway's address free](#keep-the-gateways-address-free)) |
-| `gateway_reserved` | Never fails. With `public-grpc` only, a WARN when Docker may give the gateway's address to the Controller: `NEST_GRPC_ORIGIN_IP_RANGE` is unset or includes it |
+| `gateway_reserved` | With `public-grpc` (or `*`) only. Docker can give the gateway's address to the Controller: `NEST_GRPC_ORIGIN_IP_RANGE` is unset, not a network, or includes it. It names a range that works for the configured subnet and gateway address ([Keep the gateway's address free](#keep-the-gateways-address-free)) |
+| `compose_version` | Docker Compose on this host is older than v2.26, which `compose.dokploy.yaml` needs, or its version cannot be read |
 | `origin_subnet_free` | Another Docker network overlaps the subnet; it is named with its subnet. This project's own `grpc-origin` with the same subnet is fine. If its subnet or allocation range differs, you get a warning: Compose will recreate the network and restart the Controller. |
 | `origin_routes` | A host route overlaps the subnet (from `ip -json -4 route show table all`), for example a VPN or cloud route. Reported as SKIP, never PASS, when `ip` is missing. |
 | `public_pilot`, `trusted_proxies`, `allowed_peers`, `edge_proxy`, `traefik_version` | With `public-grpc` in `COMPOSE_PROFILES` only. `NEST_PUBLIC_PILOT` is off. `NEST_GRPC_TRUSTED_PROXIES` is not exactly the gateway's /32. `NEST_GRPC_ALLOWED_PEERS` misses the gateway or the actual `<appName>_tailnet` bridge subnet (Tailnet users would be refused), or is wider than the origin subnet. `NEST_GRPC_EDGE_PROXY` is set but is not the running Traefik's /32 on the edge network; or it is unset (the gateway then [follows the edge proxy by name](public-grpc-gateway#follow-the-edge-proxy)) and `NEST_GRPC_EDGE_PROXY_NAME` (default `dokploy-traefik`) does not name the `--traefik-container`, or also names another container there. The last check names the [Traefik route file](public-grpc-gateway#deploy-to-staging) that matches the installed Traefik version. |
@@ -118,9 +119,11 @@ one, usually the first free host, and starts first. If it takes the gateway's
 address, the gateway fails to start with `Address already in use`.
 `gateway-runtime` then reports `FAIL origin_gateway_free` with the holder's name.
 
-`NEST_GRPC_ORIGIN_IP_RANGE` limits dynamic addresses to part of the subnet. Pick
-a range inside `NEST_GRPC_ORIGIN_SUBNET` that leaves out
-`NEST_GRPC_GATEWAY_ADDRESS`, such as the upper half of the /28:
+`NEST_GRPC_ORIGIN_IP_RANGE` limits dynamic addresses to part of the subnet. It is
+**required with the `public-grpc` profile** (#494) and has no default. Pick a range
+inside `NEST_GRPC_ORIGIN_SUBNET` that leaves out `NEST_GRPC_GATEWAY_ADDRESS`:
+`preflight` names the half of the subnet without it, here the upper half of the
+/28:
 
 ```ini
 NEST_GRPC_ORIGIN_SUBNET='10.253.250.0/28'
@@ -129,8 +132,24 @@ NEST_GRPC_GATEWAY_ADDRESS='10.253.250.2'
 ```
 
 The gateway keeps its address, so `NEST_GRPC_TRUSTED_PROXIES` and
-`NEST_GRPC_ALLOWED_PEERS` do not change. The range is empty by default: a Compose
-file cannot derive one from your subnet.
+`NEST_GRPC_ALLOWED_PEERS` do not change.
+
+Without the range, Compose refuses `compose.dokploy.yaml` while loading it, before
+any container is stopped, whatever the deploy command:
+
+```text
+service "grpc-origin-range" refers to undefined config NEST_GRPC_ORIGIN_IP_RANGE-is-required-with-public-grpc.for-the-default-subnet-use-172.31.250.8-slash-29.for-another-run-nest-deploy-doctor-preflight: invalid compose project
+```
+
+The example in the message is right only for the default subnet and gateway
+address. Every other `docker compose` command on the file, such as `ps`, `logs` or
+`stop`, is refused too until the range is set; set it, or use plain `docker ps`,
+`docker logs` and `docker stop` with the container's name meanwhile. Compose v2.24
+and v2.25 give this error even with the profile off: they are too old for the file.
+
+A range that is set but wrong is refused by `preflight` and by the
+[guard-first deploy command](deploy-images#required-dokploy-deploy-command) before
+anything stops. With a plain `up` it can stop the running services first.
 
 - **New deployment**: set it before the first deploy.
 - **Existing deployment**: setting, changing or removing it makes Compose recreate
@@ -140,7 +159,18 @@ file cannot derive one from your subnet.
   because the network is in use or needs to be recreated, stop and remove only
   this project's `controller` and `grpc-gateway` containers and redeploy. Never
   use `down -v`.
-- **Rollback**: unset it and redeploy; the network is recreated again.
+- **Rollback** to a revision from before the requirement: the range may stay set.
+
+**Recover** a gateway that stays in `created` with `Address already in use`: stop
+the Controller, start the gateway, then start the Controller, which takes another
+free address. Use the container names from `docker ps --all`; running executions
+continue on the cluster. Then set the range, so the next deploy cannot repeat it.
+
+```bash
+docker stop <appName>-controller-1
+docker start <appName>-grpc-gateway-1
+docker start <appName>-controller-1
+```
 
 ### Every public RPC fails after Dokploy recreated Traefik
 

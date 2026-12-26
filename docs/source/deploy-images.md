@@ -194,6 +194,8 @@ the reviewed image.
   difference, a service missing or added, or unreadable output fails, so a line Compose reads
   differently from the doctor cannot pass. Run preflight where Docker Compose is
   installed (the deploy host): Compose missing, or `config` failing, fails too.
+- `compose_version`: Docker Compose on the host is v2.26 or newer, which
+  `compose.dokploy.yaml` needs.
 - `image_source`: the image checks read every `NEST_*_IMAGE` from `--env-file`
   alone, since Dokploy deploys that file, not the shell that runs preflight. A
   shell variable that sets one differently, empty, or where the file has no line
@@ -244,6 +246,13 @@ command shape). Dokploy runs the first command with a cleared environment and th
 second with its own, so keep `NEST_*` variables out of the Dokploy server's
 environment. Applying the command is an operator action; check the deploy log
 for the guard's line before the `up`.
+
+With `public-grpc`, the guard also refuses a `NEST_GRPC_ORIGIN_IP_RANGE` that is
+malformed, outside the subnet or includes the gateway's address. **Known limit:**
+with Dokploy's default command such a wrong range is noticed only after Compose has
+stopped the services to recreate the network, which is an outage. Only a missing
+range is refused before anything stops with either command
+([Keep the gateway's address free](deployment-recovery#keep-the-gateways-address-free)).
 
 **Never enable "fresh volumes"** on these applications: Dokploy then runs
 `docker compose down --volumes` before the deploy, which deletes the database,
@@ -378,6 +387,10 @@ from the checkout; they are not deploy files for a shared production host.
   not run the check; and a refused redeploy over a running stack keeps the running
   container with the guard-first command, while a plain `up` runs nothing
   unpinned.
+- `tests/smoke_deploy_hardening.sh` (the same workflow, with Compose v2.26.0 and
+  v5.8.1): a missing or wrong range touches nothing in a running stack, the range the
+  doctor names works, a deployment without `public-grpc` is unchanged, and
+  `secrets-runtime` tells a rotated secret from a stale one.
 
 Not checked here: a live deploy on Dokploy. Before switching an existing
 deployment, confirm on its host that the deploy log shows pulls and no build, that

@@ -1,0 +1,34 @@
+# Stand-ins for tests/smoke_deploy_hardening.sh (#494): every service of
+# compose.dokploy.yaml, its networks, secrets and dependencies unchanged, but each
+# container only sleeps. The smoke sets every NEST_*_IMAGE to the image guard's own
+# digest-pinned image, which has a shell, `sleep` and `cat`.
+x-stand-in: &stand-in
+  entrypoint: ["/bin/sleep", "infinity"]
+  command: []
+  init: true
+  stop_grace_period: 1s
+  user: "0:0"
+  healthcheck:
+    test: ["CMD", "true"]
+    interval: 1s
+    timeout: 5s
+    retries: 30
+
+services:
+  controller:
+    <<: *stand-in
+  tailscale:
+    <<: *stand-in
+  postgres:
+    <<: *stand-in
+  postgres-tls:
+    <<: *stand-in
+  grpc-gateway:
+    <<: *stand-in
+  grpc-certificate-publisher:
+    <<: *stand-in
+  grpc-certificates:
+    <<: *stand-in
+  migrate:
+    entrypoint: ["/bin/true"]
+    command: []

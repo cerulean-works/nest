@@ -155,7 +155,9 @@ python3 scripts/nest-deploy-doctor.py gateway-runtime --project "$APP"
 
 Set the
 [required Dokploy deploy command](deploy-images#required-dokploy-deploy-command)
-on the application before the first save or deploy with this revision.
+on the application before the first save or deploy with this revision. Before that
+save, also check that `docker compose version` on the host is v2.26 or newer, and,
+with `public-grpc`, that `NEST_GRPC_ORIGIN_IP_RANGE` is in the lines you save.
 
 Expected: every preflight line `PASS` (a `SKIP` only with the reason checked by
 hand), then `completed: <appName>-migrate-1` and exit 0. That line counts only a

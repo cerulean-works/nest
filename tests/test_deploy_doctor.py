@@ -10,6 +10,7 @@ import importlib.util
 import io
 import ipaddress
 import json
+import random
 import re
 import shutil
 import subprocess
@@ -114,6 +115,7 @@ class FakeDocker:
         self.labels = labels or {}
         # The settings `docker compose config` renders, or None for no Compose.
         self.compose = compose
+        self.compose_version = "5.8.1"
         self.volumes = set(volumes)
         # Container ID -> its full log text, or None when Docker cannot read it.
         self.logs = logs or {}
@@ -170,6 +172,8 @@ class FakeDocker:
             if self.routes is None:
                 return R(1, "", "no ip")
             return R(0, json.dumps(self.routes))
+        if argv == ["docker", "compose", "version", "--short"]:
+            return R(0, f"{self.compose_version}\n")
         if "compose" in argv and "config" in argv:
             if self.compose is None:
                 return R(1, "", "docker: 'compose' is not a docker command.")
@@ -2234,6 +2238,250 @@ class SettingsPrecedenceTests(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("FAIL edge_proxy: NEST_GRPC_EDGE_PROXY is 10.0.1.9/32", out)
         self.assertIn("PASS trusted_proxies", out)
+
+
+class ComposeVersionTests(unittest.TestCase):
+    """#494: compose.dokploy.yaml needs Compose v2.26."""
+
+    def check(self, output, deploy=True, code=0):
+        docker = doctor.Docker(run=lambda argv: doctor.Result(code, output, "error"))
+        return doctor.compose_version_check(docker, deploy)
+
+    def test_versions(self):
+        for output, status in {
+            "2.26.0\n": "PASS",
+            "v2.26.0": "PASS",
+            "2.40.3-desktop.1": "PASS",
+            "2.30.3+ds1-0ubuntu1~24.04.1": "PASS",
+            "5.8.1": "PASS",
+            "10.0.0": "PASS",
+            "2.25.0": "FAIL",
+            "v2.24.7": "FAIL",
+            "2.3.0": "FAIL",
+            "1.29.2": "FAIL",
+            "": "FAIL",
+            "dev": "FAIL",
+        }.items():
+            with self.subTest(output):
+                check = self.check(output)
+                self.assertEqual(check.status, status, check.detail)
+                if status == "FAIL":
+                    self.assertIn("needs v2.26", check.detail)
+        # Too old never deploys; only an unknown version is a development warning.
+        self.assertEqual(self.check("2.25.0", deploy=False).status, "FAIL")
+        self.assertEqual(self.check("", deploy=False).status, "WARN")
+        self.assertEqual(self.check("5.8.1", code=1).status, "FAIL")
+
+        def missing(argv):
+            raise doctor.DockerError("docker is not installed")
+
+        docker = doctor.Docker(run=missing)
+        self.assertEqual(doctor.compose_version_check(docker, True).status, "FAIL")
+
+
+class DokployEnvFormTests(unittest.TestCase):
+    """#494: the one extra .env line form Dokploy writes, `NAME="<escaped>"`."""
+
+    # Built at run time so the tracked file holds no key-shaped text.
+    PEM = "-----BEGIN " + "PRIVATE KEY-----\\nZmFrZQ==\\n-----END " + "PRIVATE KEY-----"
+    MULTILINE_HINT = (
+        "; a multi-line value: in Dokploy, enter it on one line with \\n between the "
+        "lines, unquoted or in single quotes"
+    )
+
+    def env_file(self, text):
+        with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False) as handle:
+            handle.write(text)
+        self.addCleanup(Path(handle.name).unlink)
+        return handle.name
+
+    def check(self, text):
+        result = doctor.env_file_syntax_check(self.env_file(text))
+        assert result is not None
+        return result
+
+    def test_dokploy_encoded_values_pass_and_read_back(self):
+        values = {
+            "one-line PEM with \\n": self.PEM,
+            "SSH config on one line with \\n": (
+                "Host hpc\\n  HostName hpc.example.invalid\\n  User demo"
+            ),
+            "a double quote": 'say "hello"',
+            "a single quote": "it's fake",
+            "a dollar and a name": "cost $HOME",
+            "a dollar at the end": "trailing$",
+            "a backslash at the end": "trailing\\",
+            "two backslashes": "two\\\\backslashes",
+            "a backslash and quote": 'a\\"b',
+            "a space and hash": "value # hash",
+            "an equals sign": "a=b=c",
+            "a plain value": "plain",
+            "an empty value": "",
+        }
+        for label, value in values.items():
+            with self.subTest(label):
+                path = self.env_file('NEST_X="' + doctor.dokploy_encode(value) + '"\n')
+                check = doctor.env_file_syntax_check(path)
+                assert check is not None
+                self.assertEqual(check.status, "PASS", check.detail)
+                self.assertEqual(doctor.read_env_file(path, all_nest=True)["NEST_X"][0], value)
+
+    def test_dokploy_panel_single_quoted_and_unquoted_keep_the_escape(self):
+        for label, panel_line in {
+            "unquoted": f"NEST_X={self.PEM}",
+            "single-quoted": f"NEST_X='{self.PEM}'",
+        }.items():
+            with self.subTest(label):
+                # Dokploy parses either panel style to the value with `\n` still
+                # two characters, so both write the same .env line.
+                stored = panel_line.split("=", 1)[1].strip("'")
+                self.assertEqual(stored, self.PEM)
+                line = 'NEST_X="' + doctor.dokploy_encode(stored) + '"\n'
+                self.assertEqual(line, 'NEST_X="' + doctor.dokploy_encode(self.PEM) + '"\n')
+                path = self.env_file(line)
+                check = doctor.env_file_syntax_check(path)
+                assert check is not None
+                self.assertEqual(check.status, "PASS", check.detail)
+                self.assertEqual(doctor.read_env_file(path, all_nest=True)["NEST_X"][0], self.PEM)
+
+    def test_dokploy_panel_double_quoted_value_is_refused_as_multiline(self):
+        value_with_breaks = self.PEM.replace("\\n", "\n")
+        text = 'NEST_X="' + doctor.dokploy_encode(value_with_breaks) + '"\n'
+        check = self.check(text)
+        self.assertEqual(check.status, "FAIL")
+        self.assertRegex(check.detail, r"line 1, 3 is not KEY=VALUE")
+        self.assertIn(self.MULTILINE_HINT, check.detail)
+        for part in ("BEGIN", "PRIVATE", "ZmFrZQ", "END"):
+            self.assertNotIn(part, check.detail)
+
+    def test_other_lines_stay_refused(self):
+        cases = {
+            "closing quote escaped": r'NEST_X="a\"',
+            "lone escape next to a doubled one": r'NEST_X="a\nb\\"c"',
+            "mixed single and doubled escapes": r'NEST_X="a\\nb\nc"',
+            "an unescaped dollar Dokploy would escape": r'NEST_X="a$HOME\\n"',
+            "single quotes": r"NEST_X='a\\n'",
+            "space after the equals sign": r'NEST_X= "a\\n"',
+            "export prefix": r'export NEST_X="a\\n"',
+            "colon syntax": r'NEST_X: "a\\n"',
+        }
+        for label, line in cases.items():
+            with self.subTest(label):
+                check = self.check(line + "\n")
+                self.assertEqual(check.status, "FAIL", check.detail)
+                self.assertRegex(check.detail, r" line 1 is not KEY=VALUE")
+                if label == "closing quote escaped":
+                    self.assertIn(self.MULTILINE_HINT, check.detail)
+                else:
+                    self.assertNotIn(self.MULTILINE_HINT, check.detail)
+
+    def test_interpolation_follows_unescaped_dollars(self):
+        path = self.env_file(r'NEST_X="${OTHER}\\n"' + "\n")
+        check = doctor.env_file_syntax_check(path)
+        assert check is not None
+        self.assertEqual(check.status, "PASS", check.detail)
+        self.assertEqual(doctor.read_env_file(path, all_nest=True)["NEST_X"], ("${OTHER}\\n", True))
+        path = self.env_file(r'NEST_X="\$OTHER"' + "\n")
+        check = doctor.env_file_syntax_check(path)
+        assert check is not None
+        self.assertEqual(check.status, "PASS", check.detail)
+        self.assertEqual(doctor.read_env_file(path, all_nest=True)["NEST_X"], ("$OTHER", False))
+
+    def test_secret_setting_stays_masked_in_dokploy_form(self):
+        path = self.env_file(
+            'NEST_DATABASE_PASSWORD="' + doctor.dokploy_encode("fake-password$") + '"\n'
+        )
+        self.assertEqual(
+            doctor.read_env_file(path, all_nest=True)["NEST_DATABASE_PASSWORD"],
+            ("set", False),
+        )
+
+    def test_escaped_closing_quote_still_hides_the_approved_image(self):
+        stale = "ghcr.io/cerulean-works/nest-stale@sha256:" + "0" * 63 + "1"
+        text = (
+            f"NEST_CONTROLLER_IMAGE='{stale}'\n"
+            'NEST_X="a\\"\n'
+            f"NEST_CONTROLLER_IMAGE='{PINNED_IMAGES['NEST_CONTROLLER_IMAGE']}'\n"
+            'Y=b"\n'
+        )
+        check = self.check(text)
+        self.assertEqual(check.status, "FAIL", check.detail)
+        self.assertRegex(check.detail, r"line 2 is not KEY=VALUE")
+        self.assertNotIn(stale, check.detail)
+
+    def test_only_the_last_literal_line_of_a_variable_is_compared(self):
+        path = self.env_file(
+            'NEST_A="x\\\\n"\n'
+            'NEST_B="${NEST_A}\\\\n"\n'
+            'NEST_C="x\\\\n"\nNEST_C=plain\n'
+            "NEST_D=plain\n"
+        )
+        self.assertEqual(doctor.dokploy_values(path), {"NEST_A": "x\\n"})
+
+    @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
+    def test_compose_reads_the_text_the_doctor_decodes(self):
+        """The real Compose on what Dokploy writes for 400 awkward values, in one call;
+        and a value Compose reads otherwise fails by its name alone."""
+        if not shutil.which("docker"):
+            self.skipTest("needs the docker compose CLI")
+        probe = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False)
+        if probe.returncode != 0:
+            self.skipTest("needs the docker compose CLI")
+        generator = random.Random(4940)
+        alphabet = ["a", "\\", '"', "'", "$", "{", "}", "#", "=", "n", ":", " ", "\\n"]
+        values = {"NEST_T_PEM": self.PEM}
+        for number in range(400):
+            value = "".join(generator.choice(alphabet) for _ in range(generator.randint(1, 12)))
+            values[f"NEST_T_{number}"] = value
+        with tempfile.TemporaryDirectory() as directory:
+            shutil.copy(ROOT / "compose.dokploy.yaml", directory)
+            env_file = Path(directory) / ".env"
+            env_file.write_text(
+                "NEST_TAILSCALE_AUTHKEY=\n"
+                + "".join(f'{k}="{doctor.dokploy_encode(v)}"\n' for k, v in values.items())
+            )
+            decoded = doctor.dokploy_values(str(env_file))
+            self.assertGreater(len(decoded), 200)
+            self.assertEqual(decoded, {k: values[k] for k in decoded})
+
+            def config(run):
+                return doctor.compose_config_check(
+                    {}, "", str(env_file), "nest", doctor.Docker(run=run), True, {}
+                )
+
+            check = config(doctor.run_command)
+            self.assertEqual(check.status, "PASS", check.detail)
+
+            def otherwise(argv):
+                result = doctor.run_command(argv)
+                rendered = json.loads(result.stdout)
+                rendered["x-nest-decoded"]["NEST_T_PEM"] += "x"
+                return doctor.Result(0, json.dumps(rendered))
+
+            check = config(otherwise)
+            self.assertEqual(check.status, "FAIL")
+            self.assertIn("the text of NEST_T_PEM (not shown)", check.detail)
+            self.assertNotIn("BEGIN", check.detail)
+
+    def test_random_values_round_trip(self):
+        generator = random.Random(494)
+        alphabet = ["a", "\\", '"', "'", "$", "{", "}", "#", "=", "n", ":", " "]
+        with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False) as handle:
+            path = Path(handle.name)
+        self.addCleanup(path.unlink)
+        for _ in range(2000):
+            value = "".join(generator.choice(alphabet) for _ in range(generator.randint(0, 12)))
+            encoded = doctor.dokploy_encode(value)
+            line = 'NEST_X="' + encoded + '"'
+            if "\n" in line or "\r" in line:
+                continue
+            path.write_text(line + "\n", encoding="utf-8")
+            check = doctor.env_file_syntax_check(str(path))
+            assert check is not None
+            self.assertEqual(check.status, "PASS", (value, check.detail))
+            if any(escape in encoded for escape in ("\\\\", '\\"', "\\$")):
+                self.assertEqual(doctor.dokploy_decode('"' + encoded + '"'), value)
+                self.assertEqual(doctor.read_env_file(str(path), all_nest=True)["NEST_X"][0], value)
 
 
 SYNTHETIC_TOKEN = "nest-synthetic-" + "0123456789abcdef" * 2
