@@ -463,7 +463,20 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   beside the file is a quarantine, which refuses the sweep, only when it holds
   something, because nothing says that Nest and not a process running as the
   HPC identity made an empty one. Each stop of that kind leaves one empty
-  directory behind. Each run is
+  directory behind. A directory of that shape beside a name that is gone
+  and that holds no file named `f` is also left alone: the sweep answers
+  `missing` for the run's file and removes nothing in that directory, not
+  a file named `t` nor the directory when it is empty, because it knows the
+  directory by the shape of its name only and nothing says that Nest made
+  it. An operator who finds such a directory looks at what it holds and
+  removes it by hand only when nothing there is needed. A file named `t` in
+  that directory counts as Nest's mark only when it is an empty regular file
+  that is not a link and has a link count of exactly 1, read without following
+  links: when it is there and is not, the sweep answers `mismatch quarantine-busy`
+  and touches nothing in the directory. A sweep stopped while it removes the
+  emptied file and its mark can leave that directory with the mark `t` alone
+  and empty; the next sweep then answers `missing` for that file. That leftover
+  holds no bytes and is safe to remove. Each run is
   claimed by one Controller at a time (renewed before every deletion and
   checked when the outcome is recorded), and every claim has a newer
   generation: before deleting anything the sweep records it in the attempt
@@ -564,7 +577,12 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   deleted, newest first. Only that one name is removed, and only when it is a
   regular file in the attempt's own directory, reached without a symbolic link;
   a link, a directory or a directory reached through a link is kept and
-  recorded `refused`, for good. No other file is touched, so the result, logs
+  recorded `refused`, for good. The check and the removal are two steps a
+  moment apart: another writer of the attempt's directory can put something
+  else at the name `input.pkl` between them, and what has that name when the
+  file is removed is removed. This window is an accepted limit. The removal
+  never follows a link and never leaves the attempt's own directory. No other
+  file is touched, so the result, logs
   and source archive stay where the run left them. A live attempt is never
   touched: a retry of a failed run is a new attempt with its own directory and
   its own `input.pkl`. Slurm itself can requeue a job after a node failure or
@@ -610,14 +628,30 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   first moved into `environments/.gc-trash/` under the lock and deleted after
   it, in the background. A removed environment costs a rebuild the next time a
   run asks for it. Removals are audited as `environment.collected` (counts
-  only). GC is age-only: the per-Platform size cap and LRU eviction in the
+  only), once for each login-node command as soon as its answer arrives. One
+  command removes at most 16 stale runtimes of an environment and leaves the
+  rest for a later pass, so its answer holds a line for each removal and cannot
+  overflow on runtime lines. When a command fails or times out, what its answer
+  said it removed before that is still audited and signalled; a line that
+  arrived only in part is not. **Limits of
+  the record and of the pass, to be fixed in later changes:** removals whose
+  lines never reached the Controller (a login node that stopped before it
+  printed them, or a connection that broke or timed out before the Controller
+  read them) cannot be audited; the listing of environments stops at
+  20,000 names without saying so, so environments beyond them are not
+  considered by that pass; and `environments/.gc-trash` is checked for being
+  a link once, so a writer of `environments/` can replace it afterwards and
+  have the removal run elsewhere. GC is age-only: the per-Platform size cap
+  and LRU eviction in the
   [design](nest-agent-design) are not implemented. One pass considers at most
   2,000 idle environments, 400 per login-node command, and the next pass goes
   on after the last one, so environments that are kept every time never hold
   others back. With GC on, every cache hit renews the use mark, so the
   Controller's identity needs write access to `environments/` and each
   environment's directory (`.gc.lock`, `.last-used`); with GC off, a cache hit
-  only reads, as before. GC needs `flock` with locks that exclude across login nodes, as the
+  only reads, as before. A Controller with `NEST_ENV_GC_DAYS` off does not
+  renew the use mark `.last-used` on its cache hits.
+  GC needs `flock` with locks that exclude across login nodes, as the
   sweep does. **Do not enable it on a work directory that another deployment
   also serves** (a Controller older than this release, or one with GC off,
   does not renew the use mark, and one with its own database has runs this

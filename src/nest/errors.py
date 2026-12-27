@@ -274,10 +274,14 @@ class InfrastructureError(RuntimeError, grpc.RpcError):
         kind (`str`): Stable machine-readable error kind.
         status (`grpc.StatusCode`): gRPC status the Controller reports.
         job_id (`int`, *optional*): Related Slurm job ID, when one is known.
+        partial_output (`bytes`, *optional*): What a command whose output was
+            bounded printed before it failed, was cut off or timed out. Only a
+            line that ends with a newline in it arrived whole.
     """
 
     kind: str = "infrastructure_error"
     status: grpc.StatusCode = grpc.StatusCode.INTERNAL
+    partial_output: bytes | None = None
 
     def __init__(self, message: str, *, job_id: int | None = None):
         """

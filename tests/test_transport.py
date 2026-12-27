@@ -126,6 +126,25 @@ class _FakeHpcContract(_ContractBase):
         self.assertEqual(accounting.exit_code, "0:0")
         self.assertEqual(accounting.node_list, "fake-node1")
 
+    def test_the_queue_answers_one_job_and_a_list_with_the_state_fields(self):
+        self.hpc.hold_jobs("PENDING", reason="Resources")
+        first, second = self.submit(), self.submit()
+        [first_info] = self.backend.queue_batch([first]).values()
+        [one, two] = self.backend.queue_batch([first, second]).values()
+        # The same fields the per-job query reports for it.
+        single = self.backend.job_info(second)
+        for info in (first_info, one, two):
+            self.assertEqual(
+                (info.state, info.reason, info.partition, info.qos, info.account),
+                ("PENDING", "Resources", single.partition, "normal", "acct"),
+            )
+            self.assertEqual(info.node_list, None)
+        self.assertEqual((one.job_id, two.job_id), (first, second))
+        # A job that left the queue is absent, never UNKNOWN; the other stays.
+        self.hpc.set_job_state(first, "COMPLETED")
+        self.assertEqual(list(self.backend.queue_batch([first, second])), [second])
+        self.assertEqual(self.backend.queue_batch([first, second])[second].state, "PENDING")
+
     def test_missing_log_and_accounting_are_none_not_empty(self):
         self.assertIsNone(self.backend.read_log(424242))
         self.assertIsNone(self.backend.accounting(424242))

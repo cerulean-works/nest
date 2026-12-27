@@ -2270,6 +2270,12 @@ DEFAULT_ACCOUNTING_BATCH = 100
 MAX_ACCOUNTING_BATCH = 500
 DEFAULT_ACCOUNTING_DEADLINE = 86400.0
 """Seconds after a job ends that its accounting is retried before it is `unavailable`."""
+MIN_OBSERVE_INTERVAL = 10
+"""Smallest `NEST_OBSERVE_INTERVAL`, in whole seconds: the shortest wait between two
+batched Slurm queries of a Platform's live attempts (#462)."""
+MAX_OBSERVE_INTERVAL = 86400
+"""Largest `NEST_OBSERVE_INTERVAL`, in whole seconds: a day. Past it the pass is
+slower than the recovery sweep, which asks for an idle attempt after 13 minutes."""
 DEFAULT_ADMISSION_ABANDON_AFTER = 86400.0
 """
 Seconds a `pending` execution without an attempt stays unchanged before the
@@ -2446,6 +2452,9 @@ class ControllerConfig:
         session_cleanup_interval (`float | None`): `NEST_AUTH_SESSION_CLEANUP_INTERVAL`,
             seconds between passes that delete the sessions of ended logins (see
             [`session_cleanup.SessionCleaner`]); unset is off.
+        observe_interval (`int | None`): `NEST_OBSERVE_INTERVAL`, seconds between
+            the batched Slurm queries of the served Platform's live attempts (#462);
+            unset (the default) is off. Needs the Execution Registry.
 
     `providers`, `default_provider`, and `provider` are deprecated read-only aliases
     of `platforms`, `default_platform`, and `platform`.
@@ -2487,6 +2496,7 @@ class ControllerConfig:
     accounting_interval: float = DEFAULT_ACCOUNTING_INTERVAL
     accounting_batch: int = DEFAULT_ACCOUNTING_BATCH
     accounting_deadline: float = DEFAULT_ACCOUNTING_DEADLINE
+    observe_interval: int | None = None
     submission_reconcile: bool = True
     admission_abandon_after: float = DEFAULT_ADMISSION_ABANDON_AFTER
     archive_backend: str = "none"
@@ -2578,6 +2588,7 @@ class ControllerConfig:
             "accounting_interval": self.accounting_interval,
             "accounting_batch": self.accounting_batch,
             "accounting_deadline": self.accounting_deadline,
+            "observe_interval": self.observe_interval,
             "submission_reconcile": self.submission_reconcile,
             "admission_abandon_after": self.admission_abandon_after,
             "archive_backend": self.archive_backend,
@@ -4675,6 +4686,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
     archive = _archive(reader, execution_registry, database)
     scratch = _scratch(reader, execution_registry, database)
     session_cleanup_interval = _session_cleanup(reader, database)
+    observe_interval = _observe_interval(reader, execution_registry, database)
     _reserved(reader)
 
     if reader.problems:
@@ -4710,6 +4722,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         accounting_interval=accounting_interval,
         accounting_batch=accounting_batch,
         accounting_deadline=accounting_deadline,
+        observe_interval=observe_interval,
         submission_reconcile=submission_reconcile,
         admission_abandon_after=admission_abandon_after,
         **archive,
@@ -4808,6 +4821,38 @@ def _archive(
         "archive_sweep": sweep,
         "retention_days": retention,
     }
+
+
+def _observe_interval(
+    reader: _Reader, execution_registry: str, database: DatabaseConfig | None
+) -> int | None:
+    """
+    Reads `NEST_OBSERVE_INTERVAL` (#462; see [`observation.AttemptObserver`]): the
+    seconds between the batched Slurm queries of the served Platform's live
+    attempts, as a whole number from [`config.MIN_OBSERVE_INTERVAL`] to
+    [`config.MAX_OBSERVE_INTERVAL`]. Unset or empty is off. It needs the Execution
+    Registry, whose attempts it observes.
+
+    Returns:
+        `int | None`: The interval in seconds, or `None` when the pass is off.
+    """
+    raw = reader.get("NEST_OBSERVE_INTERVAL")
+    if raw is None:
+        return None
+    if not raw.isdecimal() or not MIN_OBSERVE_INTERVAL <= int(raw) <= MAX_OBSERVE_INTERVAL:
+        reader.fail(
+            "NEST_OBSERVE_INTERVAL must be a whole number of seconds, at least "
+            f"{MIN_OBSERVE_INTERVAL} and at most {MAX_OBSERVE_INTERVAL}, or unset to leave "
+            f"the batched Slurm observation off, got {raw!r}"
+        )
+        return None
+    if execution_registry != "required" or database is None:
+        reader.fail(
+            "NEST_OBSERVE_INTERVAL needs NEST_EXECUTION_REGISTRY=required and a database: "
+            "the registry holds the attempts whose Slurm state is observed"
+        )
+        return None
+    return int(raw)
 
 
 def _scratch(

@@ -330,7 +330,7 @@
       },
       "UsageRow": {
         "type": "object",
-        "description": "A row holds the keys of the query's groups, then the figures. The `attempts_*` counts other than `attempts_counted` are attempts the figure leaves out; they have no GPU type.",
+        "description": "A row holds the keys of the query's groups, then the figures. The `attempts_*` counts other than `attempts_counted` are attempts the GPU figures leave out; they have no GPU type. The CPU figures (`cpu_*`) are on the same row; the `cpu_attempts_*` counts are attempts the CPU figures leave out.",
         "required": [
           "gpu_hours",
           "gpu_seconds",
@@ -338,7 +338,14 @@
           "attempts_running",
           "attempts_pending",
           "attempts_unavailable",
-          "attempts_incomplete"
+          "attempts_incomplete",
+          "cpu_hours",
+          "cpu_seconds",
+          "cpu_attempts",
+          "cpu_attempts_running",
+          "cpu_attempts_pending",
+          "cpu_attempts_unavailable",
+          "cpu_attempts_incomplete"
         ],
         "properties": {
           "owner_kind": {
@@ -463,6 +470,60 @@
           "attempts_incomplete": {
             "type": "integer",
             "minimum": 0
+          },
+          "cpu_hours": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "CPUs allocated times the time of the allocation, in hours. Null on every row of a query that groups or filters by `gpu_type`."
+          },
+          "cpu_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Null on every row of a query that groups or filters by `gpu_type`."
+          },
+          "cpu_attempts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Null on every row of a query that groups or filters by `gpu_type`."
+          },
+          "cpu_attempts_running": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Null on every row of a query that groups or filters by `gpu_type`."
+          },
+          "cpu_attempts_pending": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Null on every row of a query that groups or filters by `gpu_type`."
+          },
+          "cpu_attempts_unavailable": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Null on every row of a query that groups or filters by `gpu_type`."
+          },
+          "cpu_attempts_incomplete": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Null on every row of a query that groups or filters by `gpu_type`."
           }
         }
       }

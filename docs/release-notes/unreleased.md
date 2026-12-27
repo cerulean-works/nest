@@ -97,6 +97,50 @@
   close to the cleanup time, and never remove a stack's containers while its
   volumes are still needed (#494).
 
+- **The Controller observes finished runs without a client poll (#462, item 3).**
+  With `NEST_OBSERVE_INTERVAL=<seconds>` (unset, so off, by default; also
+  `controller.observe_interval` in `nest.toml`), the Controller asks Slurm for
+  every live attempt of its Platform in one batched pass per interval: one
+  `squeue`, then one `sacct` for the jobs that left the queue, each naming at
+  most 200 jobs. A run that finished while no client asked for its status is then
+  recorded within one interval, where the recovery sweep alone takes at least 13
+  minutes and up to two commands per attempt. One pass per interval is shared by
+  all replicas of a Platform through new database migration `0054_slurm_observers`
+  (additive, empty while the setting is off), and one pass runs at a time: the
+  Controller that starts one keeps the Platform's turn until it ends, and a pass
+  that lasts longer than the interval is followed at once by the next one. A
+  Controller that stops in the middle of a pass loses the turn once it has gone
+  twice `NEST_SSH_TIMEOUT` without renewing it (120 seconds with the default
+  timeout); another replica then takes the pass over. Only a state Slurm reports
+  settles an attempt; a failed query or `UNKNOWN` leaves it as it was, and Mode B attempts are
+  never asked for with the Controller's credentials. New signals
+  `nest_slurm_observes_total` and `nest_slurm_commands_total` and the alert
+  `NestSlurmObservationFailing` (see *Slurm observation* in the monitoring docs).
+  The per-job state query now also reads every run of a requeued job (`sacct -D`),
+  as the accounting collector does, and reports the state of its newest record.
+  When that record says Slurm requeued the job, nothing is applied until its next
+  run has a record. A pass counts no accounting record dated before the second in
+  which the attempt's own submission began (Slurm may give a job ID to a newer
+  job), with no margin for a clock difference: if the cluster's clock runs behind
+  the database's, the recovery sweep, not the pass, settles the job. If the
+  cluster's clock runs ahead of the database's, a record of an older job with
+  the same ID can fall into the time since the submission and cannot be told
+  apart by its date. Slurm does not give an ID out again while it still holds
+  the ended job's record, for at least `MinJobAge` (300 seconds by default), so
+  this needs a clock that is ahead by more than that, or a controller that lost
+  its state. Turn the setting on only when `MinJobAge` is not set below 60
+  seconds (`0` is fine) and the two clocks differ by much less than it:
+  `scontrol show config | grep MinJobAge` shows the first, and the time on the
+  login node (`date -u`) next to `SELECT now()` on the database shows the second.
+  A `squeue` answer that
+  failed without saying which job it no
+  longer knows fails its whole batch instead of reading every job of it as
+  finished.
+  Choosing that run relies on `sacct` printing a job's records oldest first (found
+  in the Slurm source for 22.05 and master); it was not checked on a cluster.
+  Sites may limit `squeue`/`sacct` rates, so agree on the interval with the
+  Platform's operator.
+
 ## gRPC rate limits
 
 - **Configurable burst, and polite SDK polling (#462).**
@@ -275,6 +319,14 @@
   a user's page list and revoke anyone's. Disabling or deleting a User, or
   revoking all their sessions, revokes their tokens. See *Read GPU usage from a
   service*.
+- **CPU-hours beside the GPU-hours (#460).** Every figure of the GPU usage pages,
+  their CSV exports and `GET /api/v1/usage` now also carries the CPU-hours of
+  the same attempts: CPUs allocated × the time the allocation ran, for jobs with
+  or without GPUs (`cpu_hours`, `cpu_seconds`, `cpu_attempts` and what is left
+  out of them). It measures what was allocated, not what the job used; a job
+  without `cpu=` in its record is left out as `incomplete`, never counted as
+  zero. No migration, setting or reader change. See *CPU-hours* in the GPU usage
+  docs.
 - **GPU usage: mixed-type allocations map each type through the inventory**
   (#458 follow-up): accounting recorded from now on keeps each typed GRES's
   logical GPU type, so a job with H100s and A100s counts under the inventory's
@@ -369,7 +421,19 @@
   moving the file into it no longer makes the next one refuse the run for
   good: the empty directory it leaves beside the file is not a quarantine
   and stays there, so the next goes on. A directory beside the file that
-  holds something still refuses the run. It is not yet safe to enable: a Controller with the sweep on
+  holds something still refuses the run. A sweep that finds the cluster file
+  gone and one directory of the quarantine's shape beside it answers
+  `missing` and leaves that directory as it is: it removes neither a file
+  named `t` in it nor the directory when it is empty, because nothing says
+  that Nest made them. An operator looks at what such a directory holds and
+  removes it by hand when nothing there is needed. A file `t` in
+  such a directory counts as Nest's mark only when it is an empty regular
+  file that is not a link and has a link count of exactly 1, read without
+  following links; when it is there and is not, the sweep refuses the run and
+  touches nothing in the directory. A sweep stopped while it removes an
+  emptied file and its mark can leave the directory with that mark alone,
+  empty; the next sweep answers `missing` for the file, and the leftover is
+  safe to remove. It is not yet safe to enable: a Controller with the sweep on
   refuses to start unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development
   and test only) until its enablement gates, listed in the run archive
   documentation, are resolved. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
@@ -403,6 +467,27 @@
   Database migration
   `0049_scratch_maintenance` adds `attempt_input_deletions` and
   `platform_disk_reports`.
+
+- **Scratch maintenance review findings (#454).** No setting changes; both
+  tasks stay off and behind `NEST_MAINTENANCE_ALLOW_UNSAFE`.
+  - Input deletion: the walk that decides whether an absent attempt directory
+    is `missing` stops at the work directory, so it cannot run without end
+    when the work directory has disappeared. The removal of `input.pkl` keeps
+    an accepted limit: between the check that it is a regular file and its
+    removal, another writer of the attempt's directory can change what has
+    that name. The removal never follows a link and never leaves the attempt's
+    directory.
+  - Environment GC records (signals and the audit count) what each command
+    removed as soon as its answer arrives, so a later command that fails does
+    not lose the record of what was removed before it. One command now removes
+    at most 16 stale runtimes of an environment and leaves the rest for a later
+    pass, so its answer cannot overflow on runtime lines, where it overflowed
+    before when an environment had more. When a command fails or times out,
+    the removals whose lines arrived whole are still recorded.
+  - Stated limits, to be fixed in later changes: removals whose lines never
+    reached the Controller cannot be audited; the listing of environments
+    stops at 20,000 names without saying so; and `environments/.gc-trash` can
+    be replaced after its check.
 
 ## Platforms
 
