@@ -491,4 +491,51 @@ describe('retained text formats', () => {
 			'libirdma-rdmav34.so'
 		]);
 	});
+
+	it('drops malformed SDR rates and pre-R470 MIG ids and counts them', () => {
+		const raw = rawReport();
+		setAt(
+			raw,
+			[...node, 'gpu', 'visible'],
+			[
+				'MIG-GPU-11111111-1111-2222-3333-444444444444/7/0',
+				'MIG-GPU-11111111-1111-2222-3333-444444444444/7'
+			]
+		);
+		setAt(
+			raw,
+			[...node, 'hcas'],
+			[
+				{
+					name: 'mlx5_0',
+					ports: [
+						{
+							port: '1',
+							state: 'ACTIVE',
+							link_layer: 'InfiniBand',
+							rate: '10 Gb/sec (4X)'
+						}
+					]
+				},
+				{
+					name: 'mlx5_1',
+					ports: [
+						{
+							port: '1',
+							state: 'ACTIVE',
+							link_layer: 'InfiniBand',
+							rate: '10 Gb/sec (4X /bad)'
+						}
+					]
+				}
+			]
+		);
+		const parsed = parseInterconnectReport(raw);
+		expect(parsed?.dropped_values).toBe(2);
+		expect(parsed?.nodes[0].gpu?.visible).toEqual([
+			'MIG-GPU-11111111-1111-2222-3333-444444444444/7/0'
+		]);
+		expect(parsed?.nodes[0].hcas[0].ports[0].rate).toBe('10 Gb/sec (4X)');
+		expect(parsed?.nodes[0].hcas[1].ports[0].rate).toBeNull();
+	});
 });

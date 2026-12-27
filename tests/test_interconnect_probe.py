@@ -1314,6 +1314,46 @@ def test_parse_report_accepts_real_gpu_hca_and_provider_names_without_drops():
     assert [hca["name"] for hca in stored["nodes"][0]["hcas"]] == REAL_HCA_NAMES
 
 
+def test_parse_report_drops_malformed_sdr_rates_and_pre_r470_mig_ids():
+    raw = _summary()
+    node = raw["nodes"][0]
+    node["gpu"]["visible"] = [
+        "MIG-GPU-11111111-1111-2222-3333-444444444444/7/0",
+        "MIG-GPU-11111111-1111-2222-3333-444444444444/7",
+    ]
+    node["hcas"] = [
+        {
+            "name": "mlx5_0",
+            "ports": [
+                {
+                    "port": "1",
+                    "state": "ACTIVE",
+                    "link_layer": "InfiniBand",
+                    "rate": "10 Gb/sec (4X)",
+                }
+            ],
+        },
+        {
+            "name": "mlx5_1",
+            "ports": [
+                {
+                    "port": "1",
+                    "state": "ACTIVE",
+                    "link_layer": "InfiniBand",
+                    "rate": "10 Gb/sec (4X /bad)",
+                }
+            ],
+        },
+    ]
+    normalized = interconnect.parse_report(raw)
+    assert normalized["status"] == interconnect.PASS
+    assert normalized["dropped_values"] == 2
+    [normalized_node] = normalized["nodes"]
+    assert normalized_node["gpu"]["visible"] == ["MIG-GPU-11111111-1111-2222-3333-444444444444/7/0"]
+    assert normalized_node["hcas"][0]["ports"][0]["rate"] == "10 Gb/sec (4X)"
+    assert normalized_node["hcas"][1]["ports"][0]["rate"] is None
+
+
 def test_parse_report_drops_untrusted_values_in_every_text_field_and_counts_them():
     for name, mutate, counted in _text_field_cases():
         for canary in UNTRUSTED_TEXT:
