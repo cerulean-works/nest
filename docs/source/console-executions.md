@@ -457,7 +457,11 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   file that does not match is linked back to its name (or, if something took
   that name meanwhile, left in its `.nest-sweep-` directory for an operator).
   An interrupted sweep is finished or restored by the next one; a file whose
-  destruction had begun is never restored. Each run is
+  destruction had begun is never restored. One that stopped after making its
+  private directory and before moving the file into it leaves that directory,
+  empty, beside the file; the next removes it with `rmdir`, so only while it
+  is empty, and goes on. Any other directory there is left alone and refuses
+  the sweep. Each run is
   claimed by one Controller at a time (renewed before every deletion and
   checked when the outcome is recorded), and every claim has a newer
   generation: before deleting anything the sweep records it in the attempt
@@ -471,7 +475,7 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   and quarantine guard against Nest's own Controllers acting late; they do not
   defend against processes running as the HPC identity, which in Mode A can
   already change or delete any run file.
-  replicas never sweep the same run. A mismatch anywhere keeps every
+  A mismatch anywhere keeps every
   remaining file of that run for good (`sweep_refused` in the log); an error
   reaching the store, the database or the login node deletes nothing more and
   tries again later. The source archive and `input.pkl` are never swept, and

@@ -3047,6 +3047,17 @@ class SlurmBackend:
     """The file in an attempt's directory holding the newest sweep generation that
     fenced it; `.nest-sweep.lock` beside it serializes every remote sweep step."""
 
+    _SWEEP_LEFTOVER = (
+        "[ $c -eq 0 ] || for x in ./{prefix}????????; do "
+        'test -d "$x" && ! test -L "$x" && rmdir -- "$x" && c=$((c - 1)); done; '
+    )
+    """Removes what a try of ours left when it stopped between `mktemp -d` and the
+    rename: a directory of the shape `mktemp` leaves (`{prefix}` and eight
+    characters) beside the intact file. `rmdir` succeeds only on a directory that
+    holds nothing, so whatever else is there is kept, and the sweep is refused
+    (`quarantine-busy`) while any such directory is left. It runs under the
+    attempt's lock, so no try of ours is in flight then."""
+
     def attempt_fence_path(self, execution_id: str, attempt: int) -> tuple[str, str]:
         """`work_root` and an attempt's directory below it, where its sweep is fenced."""
         if type(attempt) is not int:
@@ -3170,6 +3181,11 @@ class SlurmBackend:
         file at the old name are checked the same way; more than one is refused.
         A marked quarantine is never restored: its file is removed when it is
         empty (the destruction finished) and otherwise kept for an operator.
+        One interrupted between the `mktemp -d` of step 2 and the rename leaves
+        an empty directory of the shape `mktemp` makes beside the intact file
+        ([`backends.slurm.SlurmBackend._SWEEP_LEFTOVER`]). The next removes it
+        with `rmdir`, so only when it holds nothing, and goes on; any other
+        directory beside the file is left alone and refuses the sweep.
 
         The fence, lock and quarantine guard against Nest's own Controllers
         acting late (a paused or partitioned sweeper, an interrupted command).
@@ -3216,7 +3232,8 @@ class SlurmBackend:
             'c=0; for x in ./"$p"*; do test -d "$x" && ! test -L "$x" '
             "&& { c=$((c + 1)); qd=$x; }; done; "
             'if e "$n"; then '
-            "[ $c -eq 0 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
+            + self._SWEEP_LEFTOVER.format(prefix=prefix)
+            + "[ $c -eq 0 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
             '{ test -f "$n" && ! test -L "$n"; } '
             "|| { echo 'nest-sweep mismatch not-a-file'; exit 0; }; "
             'qd=$(mktemp -d "./${p}XXXXXXXX") || exit 1; '

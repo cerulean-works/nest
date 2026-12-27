@@ -730,6 +730,7 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.backend._ssh_bounded = lambda command, limit: subprocess.run(
             ["sh", "-c", command], capture_output=True, check=False
         ).stdout[:limit]
+        self.plain = self.backend._ssh_bounded
         self.backend._require_session = lambda operation, job_id=None: None
         os.makedirs(os.path.join(self.root, "e", "attempts", "1"))
         self.path = os.path.join(self.root, "e", "attempts", "1", "user.out")
@@ -756,8 +757,9 @@ class DeleteVerifiedFileTests(unittest.TestCase):
     def attempt(self) -> str:
         return os.path.join(self.root, "e", "attempts", "1")
 
-    def quarantines(self) -> list[str]:
-        return sorted(n for n in os.listdir(self.attempt) if n.startswith(".nest-sweep-"))
+    def quarantines(self, prefix: str = ".nest-sweep-") -> list[str]:
+        """The names below `prefix` in the attempt's directory, sorted."""
+        return sorted(n for n in os.listdir(self.attempt) if n.startswith(prefix))
 
     def test_the_archived_file_is_deleted(self):
         self.assertEqual(self.delete(), "deleted")
@@ -825,6 +827,96 @@ class DeleteVerifiedFileTests(unittest.TestCase):
             return real(command.replace(f": {marker};", f"{step};"), limit)
 
         self.backend._ssh_bounded = run
+
+    def drop(self, text: str) -> None:
+        """Stops the remote shell just before `text`, as if the connection dropped there."""
+
+        def run(command, limit):
+            assert text in command
+            return self.plain(command.replace(text, f"exit 1; {text}"), limit)
+
+        self.backend._ssh_bounded = run
+
+    def empty_leftover(self, name: str = ".nest-sweep-user.out.aBcD1234") -> str:
+        """An empty directory of the shape `mktemp -d` leaves beside the intact file."""
+        leftover = os.path.join(self.attempt, name)
+        os.mkdir(leftover, 0o700)
+        return leftover
+
+    def test_a_try_that_stopped_between_mktemp_and_the_rename_does_not_refuse_the_next(self):
+        # The try stops after `mktemp -d` and before the rename: an empty directory
+        # of the shape `mktemp` leaves beside the intact file.
+        self.drop('mv -- "$n" "$qd/f"')
+        with self.assertRaises(InfrastructureError):
+            self.delete(generation=1)
+        self.backend._ssh_bounded = self.plain
+        (leftover,) = self.quarantines(".nest-sweep-user.out.")
+        # The shape `mktemp -d "./${p}XXXXXXXX"` leaves: eight characters.
+        self.assertEqual(len(leftover), len(".nest-sweep-user.out.") + 8)
+        self.assertEqual(os.listdir(os.path.join(self.attempt, leftover)), [])
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"the output\n")
+        # The next claim (a newer generation) goes on and deletes the file.
+        self.assertEqual(self.delete(generation=2), "deleted")
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(self.quarantines(), [])
+        self.assertEqual(self.delete(generation=2), "missing")
+
+    def test_a_retry_that_stopped_the_same_way_is_also_retried(self):
+        for generation in (1, 2):
+            self.drop('mv -- "$n" "$qd/f"')
+            with self.assertRaises(InfrastructureError):
+                self.delete(generation=generation)
+            self.backend._ssh_bounded = self.plain
+            self.assertEqual(len(self.quarantines(".nest-sweep-user.out.")), 1)
+        self.assertEqual(self.delete(generation=3), "deleted")
+        self.assertEqual(self.quarantines(), [])
+
+    def test_a_stopped_try_with_a_file_that_does_not_match_still_restores_it(self):
+        self.drop('mv -- "$n" "$qd/f"')
+        with self.assertRaises(InfrastructureError):
+            self.delete()
+        self.backend._ssh_bounded = self.plain
+        self.assertEqual(self.delete(b"the OUTPUT\n"), "mismatch digest")
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"the output\n")
+        self.assertEqual(self.quarantines(), [])
+
+    def test_a_leftover_of_a_fenced_generation_is_not_removed(self):
+        self.drop('mv -- "$n" "$qd/f"')
+        with self.assertRaises(InfrastructureError):
+            self.delete(generation=1)
+        self.backend._ssh_bounded = self.plain
+        self.assertEqual(self.fence(3), "fence")
+        self.assertEqual(self.delete(generation=2), "fenced")
+        self.assertEqual(self.delete(generation=4), "deleted")
+        self.assertEqual(self.quarantines(), [])
+
+    def test_a_leftover_that_is_not_of_mktemps_shape_is_left_alone(self):
+        for name in (".nest-sweep-user.out.aBcD123", ".nest-sweep-user.out.aBcD12345"):
+            with self.subTest(name=name):
+                leftover = self.empty_leftover(name)
+                self.assertEqual(self.delete(), "mismatch quarantine-busy")
+                self.assertTrue(os.path.isdir(leftover) and os.path.isfile(self.path))
+                os.rmdir(leftover)
+
+    def test_a_leftover_of_mktemps_shape_that_holds_more_than_ours_is_left_alone(self):
+        leftover = self.empty_leftover()
+        kept = os.path.join(leftover, "keep")
+        with open(kept, "wb") as f:
+            f.write(b"not ours")
+        self.assertEqual(self.delete(), "mismatch quarantine-busy")
+        self.assertTrue(os.path.isfile(self.path))
+        with open(kept, "rb") as f:
+            self.assertEqual(f.read(), b"not ours")
+
+    def test_a_leftover_of_mktemps_shape_with_a_marker_is_left_alone(self):
+        leftover = self.empty_leftover()
+        with open(os.path.join(leftover, "t"), "wb"):
+            pass
+        self.assertEqual(self.delete(), "mismatch quarantine-busy")
+        self.assertEqual(os.listdir(leftover), ["t"])
+        self.assertTrue(os.path.isfile(self.path))
 
     def test_a_file_put_at_the_old_name_after_the_rename_is_kept(self):
         self.race("nest-sweep-quarantined", f"printf other > {self.path}")

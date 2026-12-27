@@ -301,7 +301,10 @@
   files the archive holds whole, `NEST_RETENTION_DAYS` after the run ended and
   was archived, only once the archived bytes and the cluster file both match
   the recorded size and sha256; any mismatch keeps the run's remaining files
-  for good. It is not yet safe to enable: a Controller with the sweep on
+  for good. A sweep that stops between making its private directory and
+  moving the file into it no longer makes the next one refuse the run for
+  good: the next removes that empty directory and goes on, and still refuses
+  the run when any other directory is beside the file. It is not yet safe to enable: a Controller with the sweep on
   refuses to start unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development
   and test only) until its enablement gates, listed in the run archive
   documentation, are resolved. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
