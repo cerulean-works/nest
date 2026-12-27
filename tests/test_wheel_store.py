@@ -717,82 +717,164 @@ def _contents(node: Node) -> list[tuple[Any, ...]]:
 def test_a_store_belongs_to_one_platform_of_one_deployment(node, caplog):
     wheel = node.serve(_wheel())
     node.download(wheel)
-    marker = node.path / ".nest-store"
-    assert marker.read_text() == f"{PLATFORM}\n"
+    [name] = _marks(node)
+    assert name == str(PLATFORM)
     before = _contents(node)
     _refused(_steps(_store(node, uuid4()), wheel), "platform")
     assert _contents(node) == before and len(node.server.requests) == 1
     assert wheel_store._RULES["platform"] in caplog.text
     assert str(PLATFORM) not in caplog.text
     assert node.store.prepare([wheel]).present == (True,)
-    assert [p.name for p in node.path.glob(".nest-store*")] == [".nest-store"]
+    assert _marks(node) == [name]
+
+
+def _marks(node: Node) -> list[str]:
+    """The names in the marker. Nothing else of it may be left in the store."""
+    [marker] = node.path.glob(".nest-store*")
+    assert not any(any(path.iterdir()) for path in marker.iterdir() if path.is_dir())
+    return sorted(path.name for path in marker.iterdir())
+
+
+def _refuses(node: Node, rule: str) -> None:
+    """Every step refuses the store, and changes nothing."""
+    before = _contents(node)
+    _refused(_steps(node.store, _wheel()), rule)
+    assert _contents(node) == before
 
 
 @pytest.mark.parametrize(
-    "text",
-    ["", "\n", str(PLATFORM), f"{PLATFORM}\n\n", f" {PLATFORM}", f"{PLATFORM}x"]
-    + [str(PLATFORM)[:20], "*" * 36 + "\n", f"{PLATFORM}\n{PLATFORM}\n"],
+    "name",
+    ["0" * 8 + str(PLATFORM)[8:], str(PLATFORM)[:20], f"{PLATFORM}\n", f"{PLATFORM}x"]
+    + [f".{PLATFORM}", f"{PLATFORM}\n{PLATFORM}", "a b", ".x"],
 )
-def test_a_damaged_marker_is_refused_and_not_replaced(node, text):
+@pytest.mark.parametrize("beside", [True, False])
+def test_any_other_name_in_the_marker_is_refused(node, name, beside):
+    """Also one that appears later, and beside the right one."""
     node.store.prepare([])
     marker = node.path / ".nest-store"
-    marker.write_text(text)
-    _refused(_steps(node.store, _wheel()), "platform")
-    assert marker.read_text() == text
+    (marker / name).mkdir(mode=0o700)
+    if not beside:
+        (marker / str(PLATFORM)).rmdir()
+    _refuses(node, "platform")
 
 
-@pytest.mark.parametrize("rule", ["symlink", "type", "fifo", "owner"])
-def test_an_unsafe_marker_is_refused(node, tmp_path, rule):
+def test_a_file_beside_the_name_is_refused(node):
     node.store.prepare([])
-    marker = node.path / ".nest-store"
+    (node.path / ".nest-store" / "note").touch()
+    _refuses(node, "platform")
+
+
+@pytest.mark.parametrize("which", ["marker", "name"])
+@pytest.mark.parametrize("rule", ["symlink", "dangling", "file", "fifo", "owner", "mode"])
+def test_an_unsafe_marker_is_refused(node, tmp_path, which, rule):
+    node.store.prepare([])
+    path = node.path / ".nest-store"
+    if which == "name":
+        path /= str(PLATFORM)
     if rule == "owner":
         find = shutil.which("find", path=SYSTEM)
-        node.tool("find", f'[[ "$1" == {marker} ]] && echo "f 1 600 1 37" || {find} "$@"')
+        node.tool(
+            "find",
+            f'[[ "$1 $2 $3" == "{path} -maxdepth 0" ]] && echo "d 1 700 2 40" || {find} "$@"',
+        )
+    elif rule == "mode":
+        path.chmod(0o750)
     else:
         aside = tmp_path / "aside"
-        marker.rename(aside)
-        if rule == "symlink":
-            marker.symlink_to(aside)
+        path.rename(aside)
+        if rule in ("symlink", "dangling"):
+            path.symlink_to(aside if rule == "symlink" else tmp_path / "none")
         else:
-            marker.mkdir() if rule == "type" else os.mkfifo(marker)
-    _refused(_steps(node.store, _wheel()), "type" if rule == "fifo" else rule)
+            path.touch() if rule == "file" else os.mkfifo(path)
+    rules = {"dangling": "symlink", "file": "type", "fifo": "type"}
+    _refuses(node, rules.get(rule, rule))
 
 
-def test_only_prepare_makes_a_marker(node):
+@pytest.mark.parametrize("empty", [True, False])
+def test_only_prepare_makes_a_marker(node, empty):
     wheel = node.serve(_wheel())
     node.store.prepare([wheel])
-    (node.path / ".nest-store").unlink()
+    marker = node.path / ".nest-store"
+    (marker / str(PLATFORM)).rmdir()
+    if not empty:
+        marker.rmdir()
+    before = _contents(node)
     for step in _steps(node.store, wheel)[1:]:
         with pytest.raises(WheelStoreError) as caught:
             step()
         assert (caught.value.reason, caught.value.fields) == ("missing", {"what": "marker"})
-    assert node.server.requests == []
+    assert node.server.requests == [] and _contents(node) == before
     node.download(wheel)
+    assert _marks(node) == [str(PLATFORM)]
 
 
-@pytest.mark.parametrize("how", ["ln", "mv", "not atomic"])
-def test_of_two_deployments_that_start_at_once_one_is_refused(node, how):
-    """The other one's marker comes between this one's look and its own name."""
-    theirs, marker = uuid4(), node.path / ".nest-store"
-    if how != "ln":
-        node.tool("ln", "exit 1")
-    come = f"echo {theirs} > {marker}"
-    if how == "not atomic":
-        # This one's name is given first and read, and then replaced.
+def _before_the_name(node: Node, body: str) -> None:
+    """Runs `body` when a `prepare` has seen that no name is there, before it makes its own."""
+    node.tool(
+        "mkdir",
+        f'if [[ "${{!#}}" == {node.path}/.nest-store/* ]]; then\n{body}\nfi\n'
+        f'exec {shutil.which("mkdir", path=SYSTEM)} "$@"',
+    )
+
+
+def test_two_deployments_that_start_at_once_are_both_refused(node):
+    """Each has seen an empty marker before either makes its name."""
+    their_id = uuid4()
+    theirs = _store(node, their_id)
+    here = node.tools.parent / "here"
+    here.mkdir()
+    _before_the_name(
+        node,
+        f"touch {here}/$$\nfor (( i = 0; i < 1000; i++ )); do\n"
+        f"found=({here}/*); (( ${{#found[@]}} < 2 )) || break; sleep 0.02\ndone",
+    )
+    reasons: dict[WheelStore, str] = {}
+
+    def start(store: WheelStore) -> None:
+        try:
+            store.prepare([])
+            reasons[store] = "ok"
+        except WheelStoreError as error:
+            reasons[store] = f"{error.reason} {error.fields.get('rule')}"
+
+    threads = [threading.Thread(target=start, args=(store,)) for store in (node.store, theirs)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(list(here.iterdir())) == 2
+    # The one whose name came first may not have seen the other yet. It does in every step.
+    assert sorted(reasons.values()) in (["ok", "unsafe platform"], ["unsafe platform"] * 2)
+    assert len(_marks(node)) == 2
+    (node.tools / "mkdir").unlink()
+    for store in (node.store, theirs):
+        _refused(_steps(store, _wheel()), "platform")
+    # What the docs say.
+    (node.path / ".nest-store" / str(their_id)).rmdir()
+    assert node.store.prepare([]).present == ()
+    _refused(_steps(theirs, _wheel()), "platform")
+
+
+def test_a_deployment_that_comes_second_sees_both_names(node):
+    """The other one makes its name between this one's look and its own name, and works."""
+    theirs = uuid4()
+    marker = node.path / ".nest-store"
+    _before_the_name(node, f"/bin/mkdir -m 700 {marker}/{theirs}")
+    with pytest.raises(WheelStoreError) as caught:
         node.store.prepare([])
-        subprocess.run(["bash", "-c", come], check=True)
-    else:
-        node.tool(how, f'{come}; exec {shutil.which(how, path=SYSTEM)} "$@"')
-        _refused([lambda: node.store.prepare([])], "platform")
-    _refused(_steps(node.store, _wheel()), "platform")
-    assert marker.read_text() == f"{theirs}\n"
-    assert _store(node, theirs).prepare([]).present == ()
-    assert [p.name for p in node.path.glob(".nest-store*")] == [".nest-store"]
+    assert caught.value.fields == {"rule": "platform", "what": "marker"}
+    assert _marks(node) == sorted([str(theirs), str(PLATFORM)])
 
 
-def test_a_kill_before_the_marker_has_its_name_leaves_none(node):
+def test_two_login_nodes_of_one_platform_can_start_at_once(node):
+    _before_the_name(node, f"/bin/mkdir -m 700 {node.path}/.nest-store/{PLATFORM}")
+    node.store.prepare([])
+    assert _marks(node) == [str(PLATFORM)]
+
+
+def test_a_kill_between_the_two_directories_is_completed_by_the_next_prepare(node):
     naming, go = node.tools / "naming", node.tools / "go"
-    node.tool("ln", f"touch {naming}\n{_hold(go)}\nexit 1")
+    _before_the_name(node, f"touch {naming}\n{_hold(go)}\nexit 1")
     reasons: list[str] = []
     step = threading.Thread(target=lambda: reasons.append(node.reason(node.store.prepare, [])))
     step.start()
@@ -801,24 +883,28 @@ def test_a_kill_before_the_marker_has_its_name_leaves_none(node):
         node.shell.processes[-1].kill()
         node.shell.processes[-1].wait(30)
     finally:
-        # The fake `ln` has the step's output open, so the step ends with it.
+        # The fake `mkdir` has the step's output open, so the step ends with it.
         go.touch()
         step.join()
-    assert reasons == ["no_answer"]
-    [left] = node.path.glob(".nest-store*")
-    assert left.name != ".nest-store"
-    (node.tools / "ln").unlink()
+    assert reasons == ["no_answer"] and _marks(node) == []
+    (node.tools / "mkdir").unlink()
     node.store.prepare([])
-    assert (node.path / ".nest-store").read_text() == f"{PLATFORM}\n"
+    assert _marks(node) == [str(PLATFORM)]
 
 
-def test_a_marker_that_cannot_be_written_or_named_is_reported(node):
-    for name in ("ln", "mv"):
-        node.tool(name, "exit 1")
+def test_a_marker_that_cannot_be_made_or_read_is_reported(node):
+    _before_the_name(node, "exit 1")
     with pytest.raises(WheelStoreError) as caught:
         node.store.prepare([])
-    assert caught.value.fields == {"tool": "mv"}
-    assert list(node.path.glob(".nest-store*")) == []
+    assert caught.value.fields == {"tool": "mkdir"}
+    find = shutil.which("find", path=SYSTEM)
+    node.tool(
+        "find", f'[[ "$1 $2" != "{node.path}/.nest-store -mindepth" ]] || exit 1\n{find} "$@"'
+    )
+    with pytest.raises(WheelStoreError) as caught:
+        node.store.prepare([])
+    assert caught.value.fields == {"tool": "find"}
+    assert _marks(node) == []
 
 
 # The store's size -----------------------------------------------------------------
@@ -831,17 +917,22 @@ def _du(node: Node) -> int:
     return int(done.stdout.split()[0])
 
 
-def _walks(node: Node, body: str) -> Callable[[], int]:
-    """Runs `body` instead of `find` when it walks the whole store. `$walk` counts from 1,
-    and `real` is the login node's own `find`. Returns how many walks there were."""
+def _walks(node: Node, walk: str = 'real "$@"', listing: str = 'real "$@"') -> Callable[[], str]:
+    """Runs `walk` instead of the `find` that walks the store without the flat directories,
+    and `listing` instead of the one that lists those, where `$listing` counts from 1.
+    `real` is the login node's own `find`. Returns a `w` and an `l` for each."""
     log = node.tools.parent / "walks"
+    log.touch()
     node.tool(
         "find",
         f'real() {{ {shutil.which("find", path=SYSTEM)} "$@"; }}\n'
-        f'[[ "$1" == {node.path} && "$2" != -maxdepth ]] || {{ real "$@"; exit; }}\n'
-        f"echo x >> {log}; walk=$(wc -l < {log})\n{body}",
+        f'if [[ "$1 $2" == "{node.path} -ignore_readdir_race" ]]; then\n'
+        f"printf w >> {log}\n{walk}\n"
+        f'elif [[ "$1 $2" == "{node.path}/wheels {node.path}/partial" && "$4" != -maxdepth ]]; then\n'
+        f"printf l >> {log}; listing=$(tr -d w < {log} | wc -c)\n{listing}\n"
+        'else real "$@"; fi',
     )
-    return lambda: len(log.read_text().split()) if log.exists() else 0
+    return log.read_text
 
 
 def _absent() -> Wheel:
@@ -857,7 +948,12 @@ def test_the_size_is_what_the_disk_has_and_links_count_once(node):
         os.link(node.final(wheel), node.path / "builds" / job / wheel.filename)
     (node.path / "wheels" / ".aside.x").write_bytes(b"a" * 50_000)
     (node.path / "partial" / "old.name.node").write_bytes(b"p" * 50_000)
+    (node.path / "lists" / "large").write_bytes(b"l" * 50_000)
     (node.path / "builds" / "2" / "copy").write_bytes(DATA)
+    # Only the store's own directories are left out of the walk, and nothing at all.
+    for place in ("", "builds/wheels", "builds/2/partial", "other/lists", "wheels/deep/er"):
+        (node.path / place).mkdir(parents=True, exist_ok=True)
+        (node.path / place / "file").write_bytes(b"f" * 50_000)
     with (node.path / "partial" / "sparse").open("wb") as file:
         file.truncate(GIB)
     assert node.store.prepare([_absent()]).used == _du(node)
@@ -866,12 +962,12 @@ def test_the_size_is_what_the_disk_has_and_links_count_once(node):
 def test_a_store_that_has_everything_is_not_measured(node):
     wheel = node.serve(_wheel())
     node.download(wheel)
-    walks = _walks(node, 'real "$@"')
+    walks = _walks(node)
     assert node.store.prepare([wheel]).used is None
     assert node.store.prepare([]).used is None
-    assert walks() == 0
+    assert walks() == ""
     used = node.store.prepare([wheel, _absent()]).used
-    assert used is not None and used > 0 and walks() == 1
+    assert used is not None and used > 0 and walks() == "wl"
 
 
 def test_files_that_vanish_during_the_walk_do_not_fail_it(node):
@@ -889,18 +985,37 @@ def test_files_that_vanish_during_the_walk_do_not_fail_it(node):
     )
     used = node.store.prepare([_absent()]).used
     assert used is not None and used >= _du(node)
-    assert walks() == 1 and not build.exists()
+    assert walks() == "wl" and not build.exists()
 
 
-@pytest.mark.parametrize("what", ["directory", "missing start"])
-def test_an_error_that_is_no_vanished_file_fails_the_step(node, what):
+def test_files_that_vanish_during_a_listing_do_not_fail_it(node):
     node.store.prepare([])
-    closed = node.path / "builds" / "9"
+    for number in range(8000):
+        (node.path / "partial" / f"{number}").touch()
+    walks = _walks(
+        node,
+        listing='(( listing == 1 )) || { real "$@"; exit; }\n'
+        f'set -o pipefail; real "$@" | {{ IFS= read -r line; sleep 1; real {node.path}/partial '
+        '-type f -delete; printf "%s\\n" "$line"; cat; }',
+    )
+    used = node.store.prepare([_absent()]).used
+    assert used is not None and used >= _du(node)
+    assert walks() == "wll" and list((node.path / "partial").iterdir()) == []
+
+
+@pytest.mark.parametrize("where", ["builds", "wheels"])
+@pytest.mark.parametrize("what", ["directory", "missing start"])
+def test_an_error_that_is_no_vanished_file_fails_the_step(node, where, what):
+    node.store.prepare([])
+    closed = node.path / where / "9"
     closed.mkdir()
+    fail = f'shift; real {node.path}/none "$@"'
     if what == "directory":
         closed.chmod(0)
+    elif where == "builds":
+        _walks(node, fail)
     else:
-        _walks(node, f'shift; real {node.path}/none "$@"')
+        _walks(node, listing=fail)
     try:
         with pytest.raises(WheelStoreError) as caught:
             node.store.prepare([_absent()])
@@ -909,44 +1024,73 @@ def test_an_error_that_is_no_vanished_file_fails_the_step(node, what):
         closed.chmod(0o700)
 
 
+def _missed(path: Path) -> str:
+    """A listing that doesn't see a file, because it is renamed and gets its name back."""
+    return (
+        f"mv {path} {path}.x; sleep 0.05; mv {path}.x {path}\n"
+        f'real "$@" | grep -v ":$(stat -c %i {path}) "'
+    )
+
+
 @pytest.mark.parametrize("where", ["wheels", "partial", "lists"])
-def test_a_walk_that_missed_a_renamed_file_does_not_count(node, where):
+def test_a_listing_that_missed_a_renamed_file_is_done_again(node, where):
     node.store.prepare([])
     path = node.path / where / "file"
     path.write_bytes(DATA)
-    # The first walk doesn't see the file, which is renamed and gets its name back.
-    walks = _walks(
-        node,
-        "if (( walk == 1 )); then\n"
-        f"mv {path} {path}.x; sleep 0.05; mv {path}.x {path}\n"
-        f'real "$@" | grep -v ":$(stat -c %i {path}) "; else real "$@"; fi',
-    )
+    walks = _walks(node, listing=f'if (( listing > 1 )); then real "$@"; exit; fi\n{_missed(path)}')
     assert node.store.prepare([_absent()]).used == _du(node)
-    assert walks() == 2
+    assert walks() == "wll"
+
+
+def test_names_that_change_while_the_builds_are_walked_need_no_second_listing(node):
+    """The flat directories are only looked at after that."""
+    node.store.prepare([])
+    path = node.path / "partial" / "file"
+    path.write_bytes(DATA)
+    walks = _walks(node, f'real "$@"; mv {path} {node.path}/wheels/file')
+    assert node.store.prepare([_absent()]).used == _du(node)
+    assert walks() == "wl"
 
 
 def test_names_that_never_stop_changing_count_too_much_and_not_too_little(node):
-    """Every walk misses another file."""
+    """Every listing misses another file."""
     node.store.prepare([])
     files = [node.path / "wheels" / f"file{n}" for n in range(1, 6)]
     for path in files:
         path.write_bytes(DATA)
-    walks = _walks(
-        node,
-        f"file={node.path}/wheels/file$walk; mv $file $file.x; sleep 0.05; mv $file.x $file\n"
-        'real "$@" | grep -v ":$(stat -c %i $file) "',
-    )
-    used = node.store.prepare([_absent()]).used
-    assert walks() == 5 and used == _du(node)
+    walks = _walks(node, listing=_missed(node.path / "wheels" / "file$listing"))
+    assert node.store.prepare([_absent()]).used == _du(node)
+    assert walks() == "wlllll"
 
 
-def test_a_file_deleted_between_two_walks_does_not_count(node):
+def test_a_file_deleted_between_two_listings_still_counts(node):
+    """Too much for a moment, never too little."""
     node.store.prepare([])
     path = node.path / "wheels" / "file"
     path.write_bytes(DATA)
-    walks = _walks(node, f'real "$@"; status=$?; rm -f {path}; exit $status')
-    assert node.store.prepare([_absent()]).used == _du(node)
-    assert walks() == 2
+    blocks = path.stat().st_blocks * 512
+    walks = _walks(node, listing=f'real "$@"; status=$?; rm -f {path}; exit $status')
+    assert node.store.prepare([_absent()]).used == _du(node) + blocks
+    assert walks() == "wll"
+
+
+@pytest.mark.parametrize("sizes", [(200_000, 0), (0, 200_000)])
+def test_of_a_file_whose_size_changes_the_larger_one_counts(node, sizes):
+    """A partial file that starts again gets smaller, and keeps its inode."""
+    node.store.prepare([])
+    path = node.path / "partial" / "file"
+    path.write_bytes(b"x" * sizes[0])
+    head = f"head -c {sizes[1]} /dev/zero"
+    walks = _walks(
+        node,
+        listing=f'real "$@"\n(( listing > 1 )) || {{ {head} > {path}; touch {path}.x; rm {path}.x; }}',
+    )
+    used = node.store.prepare([_absent()]).used
+    after = path.stat().st_blocks * 512
+    path.write_bytes(b"x" * 200_000)
+    larger = path.stat().st_blocks * 512
+    assert used == _du(node) and walks() == "wll"
+    assert after == (larger if sizes[1] else 0)
 
 
 HALF = int(wheel_store.PREPARE_SECONDS / 2)  # How long the store may be measured.
@@ -983,44 +1127,52 @@ def test_a_store_that_is_too_slow_to_measure_has_no_size(node):
     assert limits() == ["-k 5 1"]
 
 
-def test_when_the_time_is_over_the_finished_walks_count(node):
+@pytest.mark.parametrize("listings", [0, 1, 2])
+def test_a_size_from_a_single_listing_during_which_names_changed_is_not_known(node, listings):
+    """The first listing misses a file, and then the time is over: before the next listing,
+    or during it, after a line that must not count."""
     node.store.prepare([])
     path = node.path / "wheels" / "file"
     path.write_bytes(DATA)
     passes = node.clock()
-    walks = _walks(node, f'real "$@"; mv {path} {path}.x; {passes(100)}')
-    # The second walk is cut off after a line that must not count.
-    limits = _limits(
-        node, f'(( call == 1 )) || {{ echo 1:1 99999; {passes(HALF)}; exit 124; }}; real "$@"'
-    )
+    miss = f'if (( listing > 1 )); then real "$@"; else {_missed(path)}; fi\ntouch {path}.$listing'
+    ends = f"{{ echo 1:1 99999; {passes(HALF)}; exit 124; }}"
+    walks = _walks(node, listing=miss)
+    limits = _limits(node, f'(( call <= {listings} + 1 )) || {ends}; real "$@"; {passes(10)}')
     used = node.store.prepare([_absent()]).used
-    assert walks() == 1 and used == _du(node)
-    assert limits() == [f"-k 5 {HALF}", f"-k 5 {HALF - 100}"]
+    assert walks() == "w" + "l" * listings
+    assert used == (_du(node) if listings == 2 else None)
+    assert limits() == [f"-k 5 {HALF - 10 * n}" for n in range(listings + 2)]
 
 
-@pytest.mark.parametrize(("seconds", "count"), [(HALF // 2 + 1, 1), (HALF // 2 - 1, 2)])
-def test_no_walk_begins_that_cannot_end_in_time(node, seconds, count):
+@pytest.mark.parametrize(("seconds", "known"), [(HALF, False), (HALF - 1, True)])
+def test_nothing_begins_once_the_time_is_over(node, seconds, known):
+    """`timeout 0` would be no limit at all."""
     node.store.prepare([])
     passes = node.clock()
-    walks = _walks(node, f'real "$@"; touch {node.path}/wheels/x$walk; {passes(seconds)}')
-    assert node.store.prepare([_absent()]).used is not None
-    assert walks() == count
+    walks = _walks(node, f'real "$@"; {passes(seconds)}')
+    limits = _limits(node, 'real "$@"')
+    assert (node.store.prepare([_absent()]).used is not None) == known
+    assert walks() == ("wl" if known else "w")
+    assert limits() == [f"-k 5 {HALF}"] + ["-k 5 1"] * known
 
 
 @pytest.mark.parametrize("status", [124, 137])
-def test_a_find_that_ends_early_like_a_timeout_is_a_failure(node, status):
+@pytest.mark.parametrize("where", ["walk", "listing"])
+def test_a_find_that_ends_early_like_a_timeout_is_a_failure(node, where, status):
     node.store.prepare([])
-    _walks(node, f'real "$@"; exit {status}')
+    _walks(node, **{where: f'real "$@"; exit {status}'})
     assert node.reason(node.store.prepare, [_absent()]) == "tool_failed"
 
 
 @pytest.mark.parametrize("line", ["canary", "1:2 x", "1:2", "1 2", "a[$(touch hit)]:1 1", ""])
-def test_a_line_that_is_no_size_is_a_failure(node, line):
+@pytest.mark.parametrize("where", ["walk", "listing"])
+def test_a_line_that_is_no_size_is_a_failure(node, where, line):
     node.store.prepare([])
-    _walks(node, f"real \"$@\"; printf '%s\\n' '{line}'; exit 0")
+    _walks(node, **{where: f"real \"$@\"; printf '%s\\n' '{line}'; exit 0"})
     if line:
         assert node.reason(node.store.prepare, [_absent()]) == "tool_failed"
-    _walks(node, "exit 0")
+    _walks(node, **{where: "exit 0"})
     assert node.reason(node.store.prepare, [_absent()]) == "tool_failed"
 
 

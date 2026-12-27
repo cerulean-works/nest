@@ -136,8 +136,9 @@ _RULES = {
     "realpath": "a parent directory is a symbolic link; set the path `realpath` prints",
     "workdir": "it is, contains or lies inside the work directory, which every function "
     "can change; choose a directory beside it",
-    "platform": "its marker names another Platform or deployment, or is damaged; every "
-    "Platform of every deployment needs a store of its own",
+    "platform": "`.nest-store` in it names another Platform or deployment, or several; "
+    "every Platform of every deployment needs a store of its own. If two were started on "
+    "this one, make sure which of them uses it, then remove the other name",
 }
 """What the operator reads in the log about a store that is refused."""
 
@@ -208,8 +209,9 @@ class StoreState:
 
     Attributes:
         used (`int | None`): Bytes in the store, with partial files, builds and what a
-            killed step left. Never too low because files moved meanwhile. `None` when
-            every wheel is there, or when measuring took too long.
+            killed step left. A file that moved meanwhile isn't missed; one that was
+            deleted meanwhile may count. `None` when every wheel is there, or when there
+            was no time to be sure.
         free (`int`): Bytes `df` calls available. A quota may not show in it.
         present (`tuple[bool, ...]`): For each wheel asked about, whether a file with
             its name and size is there. Its hash is not checked.

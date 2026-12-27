@@ -136,6 +136,32 @@ class Turns:
                 self._changed.notify_all()
 
 
+@dataclass
+class _File:
+    """
+    A file that downloads of this Controller fetch. Runs with the same entry in their
+    locks continue the same partial file, so its bytes count once, whoever fetches them.
+
+    Attributes:
+        on_disk (`int`): Its bytes that `Space` counts as used.
+        needed (`int`): Those still to come; 0 when nobody knows.
+        runs (`set[object]`): Who waits for it. Without any, nothing is reserved.
+    """
+
+    on_disk: int
+    needed: int
+    runs: set[object]
+
+
+def _key(wheel: Wheel) -> tuple[str, int | None, str]:
+    """What names a wheel's partial file in the store."""
+    return wheel.sha256, wheel.size, wheel.url
+
+
+def _still_needed(wheel: Wheel, on_disk: int) -> int:
+    return max((wheel.size or 0) - on_disk, 0)
+
+
 class Space:
     """
     The room in a Platform's store, as far as this Controller knows: what `prepare` last
@@ -150,37 +176,50 @@ class Space:
         self.limit = limit
         self._lock = threading.Lock()
         self._used = 0
-        self._needs: dict[object, int] = {}
+        self._files: dict[tuple[str, int | None, str], _File] = {}
 
     def admit(self, run: object, state: StoreState, wheels: Sequence[Wheel]) -> bool:
         """
         Whether what `run` still needs fits, beside the other downloads. Then it is
-        reserved until [`package_download.Space.end`].
+        reserved until [`package_download.Space.end`]. What another run fetches too is
+        needed only once.
 
-        When measuring took too long (`state.used` is `None`), what was known before stays:
-        the last measurement, and what this Controller's downloads added since. It is at
-        least the run's own wheels that are there. So a slow store stays usable, and a run
-        that is larger than the limit by itself is refused all the same. Before the first
-        measurement, other files in the store aren't counted.
+        When there was no time to measure (`state.used` is `None`), what was known before
+        stays: the last measurement, and what this Controller's downloads added since. It
+        is at least the run's own wheels that are there. So a slow store stays usable, and
+        a run that is larger than the limit by itself is refused all the same. Before the
+        first measurement, other files in the store aren't counted.
         """
         here = need = 0
         unsized = False
+        parts: dict[tuple[str, int | None, str], _File] = {}
         for wheel, there, part in zip(wheels, state.present, state.partial, strict=True):
-            size = wheel.size or 0
-            here += size if there else part
-            need += 0 if there else max(size - part, 0)
-            unsized = unsized or (not there and wheel.size is None)
+            if there:
+                here += wheel.size or 0
+                continue
+            here += part
+            need += _still_needed(wheel, part)
+            unsized = unsized or wheel.size is None
+            parts[_key(wheel)] = _File(part, _still_needed(wheel, part), {run})
         with self._lock:
             # A measurement can lower the number. Not knowing can't: other downloads have
             # added bytes that their reservations don't hold any more.
             used = max(self._used, here) if state.used is None else state.used
             self._used = used
-            others = sum(n for key, n in self._needs.items() if key is not run)
+            others = sum(
+                file.needed
+                for key, file in self._files.items()
+                if key not in parts and file.runs != {run}
+            )
             # A wheel of unknown size needs room for at least one byte.
             more = need + unsized
             fits = not more or (used + others + more <= self.limit and others + more <= state.free)
             if fits:
-                self._needs[run] = need
+                self._forget(run)
+                for key, file in parts.items():
+                    if key in self._files:
+                        file.runs |= self._files[key].runs
+                    self._files[key] = file
         if state.used is None:
             logger.warning("Wheel store's size is not known: measuring it took too long")
         if not fits:
@@ -196,20 +235,45 @@ class Space:
             )
         return fits
 
-    def change(self, run: object, *, added: int, need: int) -> None:
-        """A step of `run` added bytes, or removed some, and this is what it needs now."""
+    def holds(self, run: object, wheel: Wheel, size: int) -> None:
+        """A step of `run` found so many bytes of the wheel's partial file."""
         with self._lock:
-            self._used += added
-            self._needs[run] = need
+            file = self._join(run, wheel)
+            self._used += size - file.on_disk
+            file.on_disk, file.needed = size, _still_needed(wheel, size)
+
+    def stored(self, run: object, wheel: Wheel) -> None:
+        """`run` found the wheel in the store, so nothing is added any more. If it wasn't
+        this Controller that stored it, the next measurement counts its bytes."""
+        with self._lock:
+            self._join(run, wheel).needed = 0
+
+    def repair(self, run: object, wheel: Wheel) -> None:
+        """The stored wheel is gone, and `run` will fetch it again. That says nothing about
+        a partial file that another run may fetch already."""
+        with self._lock:
+            self._join(run, wheel)
 
     def exceeded(self) -> bool:
         """Whether the store is over its limit, or will be by what is reserved."""
         with self._lock:
-            return self._used + sum(self._needs.values()) > self.limit
+            return self._used + sum(f.needed for f in self._files.values()) > self.limit
 
     def end(self, run: object) -> None:
         with self._lock:
-            self._needs.pop(run, None)
+            self._forget(run)
+
+    # With the lock held -----------------------------------------------------------
+
+    def _join(self, run: object, wheel: Wheel) -> _File:
+        file = self._files.setdefault(_key(wheel), _File(0, _still_needed(wheel, 0), set()))
+        file.runs.add(run)
+        return file
+
+    def _forget(self, run: object) -> None:
+        for file in self._files.values():
+            file.runs.discard(run)
+        self._files = {key: file for key, file in self._files.items() if file.runs}
 
 
 class PackageDownloader:
@@ -298,9 +362,6 @@ class _Run:
         self.marks: dict[str, int] = {}
         self.done: dict[str, int] = {}
         self.fetched: dict[str, tuple[Wheel, int]] = {}
-        # Of the wheels to download: the bytes on the disk, and those still to come.
-        self.on_disk: dict[str, int] = {}
-        self.needs: dict[str, int] = {}
 
     def download(self, begin: Callable[[str, Sequence[str], int | None], bool]) -> Downloaded:
         digest, _ = wheel_list(self.listed)
@@ -335,33 +396,18 @@ class _Run:
     def _look(self) -> tuple[bool, ...]:
         """Which wheels are there. Reserves the space for the others."""
         state = self.store.prepare(self.wheels)
-        self.on_disk, self.needs = {}, {}
         if all(state.present):
             self.owner.space.end(self)
-            return state.present
-        if not self.owner.space.admit(self, state, self.wheels):
+        elif not self.owner.space.admit(self, state, self.wheels):
             raise DownloadFailed("store_full")
-        for wheel, there, part in zip(self.wheels, state.present, state.partial, strict=True):
-            if not there:
-                self.on_disk[wheel.sha256] = part
-                self.needs[wheel.sha256] = max((wheel.size or 0) - part, 0)
         return state.present
-
-    def _holds(self, wheel: Wheel, size: int) -> None:
-        """So many bytes of a wheel are on the disk now."""
-        added = size - self.on_disk.get(wheel.sha256, 0)
-        self.on_disk[wheel.sha256] = size
-        self.needs[wheel.sha256] = max((wheel.size or 0) - size, 0)
-        self.owner.space.change(self, added=added, need=sum(self.needs.values()))
 
     def _fetch(self, wheel: Wheel) -> FetchResult:
         found = self.store.fetch(wheel)
         if found.state == "present":
-            # Stored by someone else: nothing to add. The next look counts its bytes.
-            self.needs[wheel.sha256] = 0
-            self.owner.space.change(self, added=0, need=sum(self.needs.values()))
+            self.owner.space.stored(self, wheel)
         else:
-            self._holds(wheel, found.size)
+            self.owner.space.holds(self, wheel, found.size)
         return found
 
     def _verify(self, wheel: Wheel, check: str | None) -> int:
@@ -371,7 +417,7 @@ class _Run:
             if error.reason in ("damaged", "too_large", "changed", "missing"):
                 # The partial file is gone, or may be. If it is still there, the next
                 # slice says so; until then its bytes only count as needed, not as used.
-                self._holds(wheel, 0)
+                self.owner.space.holds(self, wheel, 0)
             raise
 
     def _recheck(self, wheel: Wheel, check: str) -> int:
@@ -384,8 +430,8 @@ class _Run:
             )
             # It was there at the last look, so no space is reserved for it. The run isn't
             # refused for it: the new copy takes the old one's place.
-            if gone and wheel.sha256 not in self.needs:
-                self._holds(wheel, 0)
+            if gone:
+                self.owner.space.repair(self, wheel)
             raise
 
     # One wheel -------------------------------------------------------------------

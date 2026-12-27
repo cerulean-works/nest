@@ -10,7 +10,7 @@ import hashlib
 import shutil
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any, cast
 from uuid import uuid4
@@ -30,6 +30,7 @@ from nest.package_download import (
     Space,
     Turns,
 )
+from nest.wheel_selection import Wheel
 from nest.wheel_store import FetchResult, StoreState, WheelStore, WheelStoreError, wheel_list
 
 __all__ = ["certificate", "node", "other", "server"]  # Fixtures.
@@ -389,7 +390,7 @@ def test_whether_a_download_fits(state, size, fits):
     else:
         assert run.fails() == "store_full"
         assert store.log == ["prepare"]
-    assert run.downloader.space._needs == {}
+    assert run.downloader.space._files == {}
 
 
 def test_an_unknown_size_counts_the_runs_wheels_that_are_there():
@@ -431,8 +432,13 @@ def test_a_full_store_does_not_stop_a_run_that_has_everything():
 GB = 1000**3
 
 
+def _own(run: str, size: int | None) -> Wheel:
+    """A wheel that only this run needs."""
+    return _wheel(run.encode(), f"{run}-1.0-py3-none-any.whl", size=size)
+
+
 def _admits(space: Space, run: str, size: int, *, used: int | None, there: int = 0) -> bool:
-    return space.admit(run, holds(there, used=used), [_wheel(size=size)])
+    return space.admit(run, holds(there, used=used), [_own(run, size)])
 
 
 @pytest.mark.parametrize(("size", "fits"), [(30, False), (21, False), (20, True)])
@@ -440,11 +446,11 @@ def test_an_unknown_size_never_forgets_what_other_downloads_added(size, fits):
     """The first one has 25 of its 30 GB. Only 5 are still reserved for it."""
     space = Space(50 * GB)
     assert _admits(space, "first", 30 * GB, used=None)
-    space.change("first", added=25 * GB, need=5 * GB)
+    space.holds("first", _own("first", 30 * GB), 25 * GB)
     assert _admits(space, "second", size * GB, used=None) == fits
     # Nor when the first one has ended: its wheel is still there.
     space.end("second")
-    space.change("first", added=5 * GB, need=0)
+    space.holds("first", _own("first", 30 * GB), 30 * GB)
     space.end("first")
     assert _admits(space, "third", size * GB, used=None) == fits
 
@@ -465,7 +471,7 @@ def test_a_run_that_looks_again_does_not_count_its_bytes_twice():
     space = Space(50 * GB)
     assert _admits(space, "run", 50 * GB, used=30 * GB, there=30 * GB)
     assert _admits(space, "run", 50 * GB, used=None, there=30 * GB)
-    space.change("run", added=10 * GB, need=10 * GB)
+    space.holds("run", _own("run", 50 * GB), 40 * GB)
     assert _admits(space, "run", 50 * GB, used=None, there=40 * GB)
 
 
@@ -487,13 +493,119 @@ def test_a_run_that_is_larger_than_the_limit_is_refused(used):
     assert _admits(Space(50 * GB), "all of it", 50 * GB, used=used)
 
 
+def test_a_run_with_an_unknown_size_is_stopped_also_after_another_was_admitted():
+    space = Space(50 * GB)
+    unsized = _own("first", None)
+    assert space.admit("first", holds(used=49 * GB + GB // 2), [unsized])
+    space.holds("first", unsized, GB * 6 // 10)
+    assert space.exceeded()
+    # It has all it needs, but nobody could measure the store.
+    assert space.admit("second", holds(used=None), [_own("second", 0)])
+    space.holds("first", unsized, GB * 12 // 10)
+    assert space.exceeded()
+
+
+# A wheel that two runs need. They continue the same partial file.
+TORCH = _wheel(b"torch", "torch-1.0-py3-none-any.whl", size=3 * GB)
+
+
+def _both(space: Space, used: int | None = 44 * GB, more: int = GB) -> bool:
+    """`A` needs torch, and then `B` needs it and `more`."""
+    assert space.admit("A", holds(used=used), [TORCH])
+    return space.admit("B", holds(0, 0, used=used), [TORCH, _own("B", more)])
+
+
+@pytest.mark.parametrize(("more", "fits"), [(GB, True), (3 * GB, True), (3 * GB + 1, False)])
+def test_a_wheel_that_two_runs_need_is_reserved_once(more, fits):
+    assert _both(Space(50 * GB), more=more) == fits
+    # Also for the free space.
+    space = Space(10**15)
+    assert space.admit("A", holds(free=6 * GB), [TORCH])
+    assert space.admit("B", holds(0, 0, free=6 * GB), [TORCH, _own("B", more)]) == fits
+
+
+def test_what_one_run_fetches_of_a_shared_wheel_counts_once_for_the_other():
+    space = Space(50 * GB)
+    assert _both(space)
+    # 48 GB with everything that is reserved, whoever fetches.
+    for run, size in (("A", GB), ("B", 2 * GB), ("A", 3 * GB), ("B", 3 * GB)):
+        space.holds(run, TORCH, size)
+        assert not _admits(space, "C", 2 * GB + 1, used=None)
+        assert _admits(space, "C", 2 * GB, used=None)
+        space.end("C")
+    # Damaged: its bytes are gone, and needed again.
+    space.holds("B", TORCH, 0)
+    assert not _admits(space, "C", 2 * GB + 1, used=None)
+    assert _admits(space, "C", 2 * GB, used=None)
+
+
+@pytest.mark.parametrize("left", ["A", "B"])
+def test_a_shared_wheel_stays_reserved_until_the_last_run_ends(left):
+    space = Space(50 * GB)
+    assert _both(space, more=0)
+    space.holds("A", TORCH, GB)
+    space.end("A" if left == "B" else "B")
+    assert not _admits(space, "C", 3 * GB + 1, used=None)
+    assert _admits(space, "C", 3 * GB, used=None)
+    space.end("C")
+    space.end(left)
+    assert space._files == {}
+    # What was fetched is still there.
+    assert not _admits(space, "C", 5 * GB + 1, used=None)
+    assert _admits(space, "C", 5 * GB, used=None)
+
+
+def test_a_run_that_looks_again_leaves_a_shared_wheel_to_the_others():
+    space = Space(50 * GB)
+    assert _both(space, more=0)
+    # Now `A` needs nothing that `B` needs.
+    assert space.admit("A", holds(used=44 * GB), [_own("A", GB)])
+    space.end("A")
+    assert not _admits(space, "C", 3 * GB + 1, used=None)
+    space.end("B")
+    assert space._files == {}
+
+
+@pytest.mark.parametrize("other", [{"url": "https://b.test/torch.whl"}, {"size": 3 * GB - 1}])
+def test_the_same_hash_from_another_url_or_of_another_size_is_another_file(other):
+    """Both partial files can be there at once."""
+    space = Space(50 * GB)
+    assert space.admit("A", holds(used=45 * GB), [TORCH])
+    assert not space.admit("B", holds(used=45 * GB), [replace(TORCH, **other)])
+    assert space.admit("B", holds(used=45 * GB), [replace(TORCH, name="Torch")])
+
+
+def test_a_shared_wheel_that_is_stored_is_not_reserved_for_anyone():
+    space = Space(50 * GB)
+    assert _both(space, used=47 * GB, more=0)
+    space.stored("B", TORCH)
+    assert _admits(space, "C", 3 * GB, used=None)
+
+
+def test_a_repair_does_not_forget_what_another_run_has_fetched_already():
+    space = Space(50 * GB)
+    space.repair("A", TORCH)
+    space.holds("A", TORCH, GB)
+    space.repair("B", TORCH)
+    assert space._used == GB
+    assert _admits(space, "C", 47 * GB, used=None)
+    assert not _admits(space, "D", 1, used=None)
+
+
 class Two:
     """Two downloads of one Controller: the second begins once the first has got a slice."""
 
-    def __init__(self, first: list[Any], second: list[StoreState], used: int = 0):
+    def __init__(
+        self,
+        first: list[Any],
+        second: list[StoreState],
+        used: int = 0,
+        wheels: Sequence[Wheel] = (OTHER,),
+    ):
         self.first = Run(Script(prepare=[holds(used=used), True], fetch=first, verify=[SIZE] * 3))
         self.second = Run(
-            Script(prepare=[*second, True], fetch=[COMPLETE] * 3, verify=[SIZE] * 3), wheel=OTHER
+            Script(prepare=[*second, True], fetch=[COMPLETE] * 3, verify=[SIZE] * 3),
+            wheels=wheels,
         )
         self.second.downloader.space = self.first.downloader.space
         self.second.downloader.turns = self.first.turns
@@ -520,7 +632,7 @@ class Two:
             progress=first.progress.append,
             gained=gained,
         )
-        assert first.downloader.space._needs == {}
+        assert first.downloader.space._files == {}
         return self.answer
 
 
@@ -532,6 +644,13 @@ def test_two_downloads_fit_only_together(spare, answer):
     assert two.run() == answer
     two = Two([part(10), COMPLETE], [holds(free=2 * SIZE - 10 + spare)])
     assert two.run() == answer
+
+
+@pytest.mark.parametrize(("spare", "answer"), [(0, None), (-1, "store_full")])
+def test_two_downloads_that_share_a_wheel(spare, answer):
+    """The first has 10 bytes of it. The second needs the rest too, and one more wheel."""
+    state = holds(10, 0, used=LIMIT - 2 * SIZE + 10 - spare)
+    assert Two([part(10), COMPLETE], [state], wheels=(_wheel(), OTHER)).run() == answer
 
 
 @pytest.mark.parametrize(("spare", "answer"), [(0, None), (-1, "store_full")])
@@ -553,18 +672,18 @@ def test_what_a_download_has_got_is_not_reserved_any_more():
 def test_a_download_that_ended_reserves_nothing():
     run = Run(Script(fetch=[says("http_status", code="404")]))
     assert run.fails() == "refused"
-    assert run.downloader.space._needs == {}
+    assert run.downloader.space._files == {}
     run = Run(Script(fetch=[part(5)] * 9))
     run.stop_after = 6
     with pytest.raises(DownloadStopped):
         run.run()
-    assert "fetch" in run.store.log and run.downloader.space._needs == {}
+    assert "fetch" in run.store.log and run.downloader.space._files == {}
 
 
 def _needs(store: Script, run: Run) -> list[int]:
     """What was reserved whenever a step began."""
     seen: list[int] = []
-    store.on = lambda step: seen.append(sum(run.downloader.space._needs.values()))
+    store.on = lambda step: seen.append(sum(f.needed for f in run.downloader.space._files.values()))
     run.run()
     return seen
 
@@ -632,7 +751,7 @@ def test_space_is_only_counted_during_a_turn(monkeypatch):
     wheel = _wheel()
     run = Run(store, Marks(wheel.sha256), wheels=[wheel, OTHER])
     counted: list[bool] = []
-    for name in ("admit", "change", "end"):
+    for name in ("admit", "holds", "stored", "repair", "end"):
         real = getattr(Space, name)
 
         def noted(self, key, *args, real=real, name=name, **kwargs):

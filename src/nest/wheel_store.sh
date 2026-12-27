@@ -92,29 +92,32 @@ check_store() {
 }
 
 # A store belongs to one Platform of one deployment: only its database knows which files
-# are in use. The marker holds that Platform's ID, and every step reads it.
+# are in use. `.nest-store` is a directory, and that Platform's ID is the name of the only
+# directory in it. Every step checks that.
 #
-# Two deployments can start at once, so the name is only given when it is free, and what
-# has it then is read, also by the one that gave it. Where mv isn't atomic, a marker can
-# still be replaced: the loser finds the other ID in its next step.
+# `mkdir` is atomic on every filesystem, so there is no half-made marker, and no name
+# replaces another. When two deployments start at once, the one whose name comes second
+# sees both, because `prepare` always looks again after it made its own. Then both are
+# refused. No step removes a name: only a person knows which deployment uses the store.
 check_marker() {
-    local marker="$STORE/.nest-store" new
-    if ! describe "$marker"; then
+    local marker="$STORE/.nest-store" names
+    check_directory marker "$marker"
+    names=$(marker_names) || result tool_failed tool=find
+    if [[ -z "$names" ]]; then
+        # Also after a `prepare` that was killed between the two directories.
         [[ "$OP" == prepare ]] || result missing what=marker
-        # Written under a private name, so that a marker is never half there.
-        new="$marker.$NODE.$$.$RANDOM$RANDOM$RANDOM"
-        if ! printf '%s\n' "$PLATFORM" > "$new" || [[ "$(< "$new")" != "$PLATFORM" ]]; then
-            remove "$new"
-            result store_full
-        fi
-        ln -T -- "$new" "$marker" || mv -nT -- "$new" "$marker"
-        remove "$new"
-        describe "$marker" || result tool_failed tool=mv
+        mkdir -m 700 -- "$marker/$PLATFORM"
+        names=$(marker_names) || result tool_failed tool=find
+        [[ -n "$names" ]] || result tool_failed tool=mkdir
     fi
-    # A second link is normal while another node creates it.
-    require_file marker
-    (( SIZE == ${#PLATFORM} + 1 )) && [[ "$(< "$marker")" == "$PLATFORM" ]] ||
-        result unsafe rule=platform what=marker
+    [[ "$names" == "$PLATFORM/" ]] || result unsafe rule=platform what=marker
+    describe "$marker/$PLATFORM" || result missing what=marker
+    require_directory marker
+}
+
+# Every name in the marker, each with a slash behind it, which no name can contain.
+marker_names() {
+    find "$STORE/.nest-store" -mindepth 1 -maxdepth 1 -printf '%f/'
 }
 
 # One step at a time. Held until this shell and everything it started have ended, so an
@@ -224,49 +227,54 @@ list_names() {
     done
 }
 
-# Sets USED to the bytes the store takes on the disk, or to `-` when there was no time for
-# one whole walk. A file with several links counts once.
+# Sets USED to the bytes the store takes on the disk, or to `-` when there was no time to
+# find out. A file with several links counts once.
 #
-# Files come and go during a walk: build jobs and other login nodes take no lock. A file
-# that was deleted is passed over by -ignore_readdir_race; any other error still fails.
-# But a walk can miss a file that is only renamed. While names change, it walks again, and
-# when they never stop, all walks count together: too much, never too little. In `builds`
-# files are only deleted.
+# Files come and go meanwhile: build jobs and other login nodes take no lock. A file that
+# was deleted is passed over by -ignore_readdir_race; any other error still fails. But a
+# look can miss a file that is only renamed, which happens in `wheels`, `partial` and
+# `lists`. These are flat, so they are listed again until no name changed meanwhile.
+# Everything seen counts, once: too much, never too little. If names changed during the
+# only listing there was time for, the size isn't known.
 #
-# The walks end when half of the step's time is over (WAIT_SECONDS).
+# The rest, which is `builds` above all, is slow to walk, and nothing in it is renamed. So
+# it is walked once. Half of the step's time is for all of this (WAIT_SECONDS).
 measure() {
-    local try left last=0 start before after lines status inode blocks walked=0 sum
+    local try before after settled=0 count=0 blocks sum=0
+    local -a flat=("$STORE/wheels" "$STORE/partial" "$STORE/lists")
     local -A seen=()
     USED=-
-    for (( try = 0; try < TRIES; try++ )); do
-        left=$(( WAIT_SECONDS - SECONDS ))
-        # Another walk only when it can end in time.
-        (( left > last )) || break
-        start=$SECONDS status=0
-        before=$(changed_at "$STORE/wheels" "$STORE/partial" "$STORE/lists") ||
-            result tool_failed tool=find
-        lines=$(timeout -k 5 "$left" \
-            find "$STORE" -ignore_readdir_race -printf '%D:%i %b\n') || status=$?
-        if (( status == 124 || status == 137 )) && (( SECONDS >= WAIT_SECONDS )); then
-            break
-        fi
-        (( status == 0 )) || result tool_failed tool=find
-        after=$(changed_at "$STORE/wheels" "$STORE/partial" "$STORE/lists") ||
-            result tool_failed tool=find
-        [[ "$before" != "$after" ]] || seen=()
-        while read -r inode blocks; do
-            [[ "$inode" =~ ^[0-9]+:[0-9]+$ && "$blocks" =~ ^[0-9]+$ ]] ||
-                result tool_failed tool=find
-            # Of a file that grows, the larger size.
-            (( blocks <= ${seen[$inode]:--1} )) || seen[$inode]=$blocks
-        done < <(printf '%s\n' "$lines")
-        walked=1 last=$(( SECONDS - start ))
-        [[ "$before" != "$after" ]] || break
+    add_sizes "$STORE" -ignore_readdir_race \( -samefile "${flat[0]}" -o \
+        -samefile "${flat[1]}" -o -samefile "${flat[2]}" \) -prune -o || return 0
+    before=$(changed_at "${flat[@]}") || result tool_failed tool=find
+    for (( try = 0; try < TRIES && ! settled; try++ )); do
+        add_sizes "${flat[@]}" -ignore_readdir_race || break
+        count=$(( count + 1 ))
+        after=$(changed_at "${flat[@]}") || result tool_failed tool=find
+        [[ "$before" != "$after" ]] || settled=1
+        before=$after
     done
-    (( walked )) || return 0
-    sum=0
+    (( settled || count > 1 )) || return 0
     for blocks in "${seen[@]}"; do sum=$(( sum + blocks )); done
     USED=$(( sum * 512 ))
+}
+
+# Adds the files that `find "$@"` finds to `seen`, which belongs to `measure`. Fails when
+# the time is over first; then what was found until there doesn't count.
+add_sizes() {
+    local left=$(( WAIT_SECONDS - SECONDS )) lines status=0 inode blocks
+    (( left > 0 )) || return 1
+    lines=$(timeout -k 5 "$left" find "$@" -printf '%D:%i %b\n') || status=$?
+    if (( status == 124 || status == 137 )) && (( SECONDS >= WAIT_SECONDS )); then
+        return 1
+    fi
+    (( status == 0 )) || result tool_failed tool=find
+    while read -r inode blocks; do
+        [[ "$inode" =~ ^[0-9]+:[0-9]+$ && "$blocks" =~ ^[0-9]+$ ]] ||
+            result tool_failed tool=find
+        # A file can grow or start again meanwhile: the larger size.
+        (( blocks <= ${seen[$inode]:--1} )) || seen[$inode]=$blocks
+    done < <(printf '%s\n' "$lines")
 }
 
 # Which of the run's wheels are there, how much of each other one, and the store's size.

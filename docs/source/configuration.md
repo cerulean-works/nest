@@ -867,11 +867,14 @@ The store that is being built for this has requirements to check with the site e
 - It is given by its real path, without symbolic links, and belongs to the Controller's
   HPC account with mode 0700. Nest creates it and refuses one that is open to others or
   belongs to someone else; it never repairs one.
-- **Each Platform of each deployment needs a store of its own.** Nest writes the
-  Platform's ID from its database into `.nest-store` there, and refuses a store with
-  another ID, or with a damaged one. With a new database, use a new, empty directory;
-  delete the old one yourself once no build runs. A copy of a database has the same ID:
-  Nest can't notice that two deployments then share a store.
+- **Each Platform of each deployment needs a store of its own.** `.nest-store`
+  there is a directory, and Nest makes an empty directory in it whose name is the
+  Platform's ID from its database. It refuses a store with any other name there. With a
+  new database, use a new, empty directory; delete the old one yourself once no build
+  runs. If two deployments start on one new store at the same moment, both names can be
+  there, and both are refused. Nest never removes a name: make sure which deployment uses
+  the store, then remove the other name with `rmdir`. A copy of a database has the same
+  ID: Nest can't notice that two deployments then share a store.
 - It takes 50 GB at most: wheels, unfinished downloads, and the copies that build jobs
   make where the filesystem has no hard links. A run whose downloads don't fit fails
   before they start. A wheel whose size `uv.lock` doesn't give is stopped once the limit
