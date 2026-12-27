@@ -4,7 +4,7 @@
  */
 
 import type { StateTone } from '@cerulean-works/ui';
-import { formatLocale } from './i18n.ts';
+import { formatLocale, gap } from './i18n.ts';
 import { m } from './paraglide/messages.js';
 
 export const STATES = [
@@ -86,6 +86,30 @@ export interface ExecutionRow {
 	 * (#491). `attempt` is the latest one.
 	 */
 	matched_attempt: number;
+	/** How far the packages the run waits for are (#435); null when it waits for none. */
+	package_download?: PackageDownload | null;
+}
+
+/**
+ * The download of a waiting run's packages, on a Platform whose compute nodes have no network.
+ * `files` and `bytes` are the totals, null until they are known.
+ */
+export interface PackageDownload {
+	phase: 'waiting' | 'downloading' | 'checking';
+	files: number | null;
+	files_done: number;
+	bytes: number | null;
+	bytes_done: number;
+}
+
+/**
+ * That an attempt's environment works but can't be built again on its Platform (#435). `names`
+ * are part of the run's output: null for whoever may not read it.
+ */
+export interface RebuildNotice {
+	environment_id: string;
+	packages: number;
+	names: string[] | null;
 }
 
 export interface ExecutionList {
@@ -140,6 +164,8 @@ export interface Attempt {
 	resources: Resources;
 	environment_build: EnvironmentBuild | null;
 	accounting: Accounting | null;
+	package_download?: PackageDownload | null;
+	rebuild_notice?: RebuildNotice | null;
 }
 
 /**
@@ -339,6 +365,7 @@ export function stateLabel(state: string, cancelRequested = false): string {
 
 const STAGES: Record<string, () => string> = {
 	preparing: m.stage_preparing,
+	downloading_packages: m.stage_downloading_packages,
 	environment_build: m.stage_environment_build,
 	staging: m.stage_staging,
 	submitting: m.stage_submitting
@@ -347,6 +374,60 @@ const STAGES: Record<string, () => string> = {
 /** A live run's stage, said plainly; one this Console doesn't know, as the server names it. */
 export const stageLabel = (stage: string): string =>
 	Object.hasOwn(STAGES, stage) ? STAGES[stage]() : stage;
+
+/** To the nearest, an exact half to the even digit, as Python's `format` rounds. */
+function rounded(value: number, digits: 0 | 1): string {
+	const scale = 10 ** digits;
+	const half = 0.5 / 2 ** digits;
+	const tie = value % (2 * half) === half;
+	return number(
+		tie ? (2 * Math.round((value * scale) / 2)) / scale : Number(value.toFixed(digits)),
+		digits
+	);
+}
+
+/** A download's size as the CLI gives it (`package_status._amount`), as package indexes do:
+ * decimal units, "312 MB" or "1.2 GB". A log's size is `bytes`. */
+export function downloadSize(n: number): string {
+	if (n < 1_000_000) return `${number(Math.floor(n / 1000))} kB`;
+	if (n < 999_500_000) return `${rounded(n / 1e6, 0)} MB`;
+	return `${rounded(n / 1e9, 1)} GB`;
+}
+
+/** How far a run's packages are, in one line. */
+export function packageProgress(download: PackageDownload): string {
+	if (download.phase === 'checking') return m.exec_package_checking();
+	if (download.phase === 'waiting' || download.files === null) return m.exec_package_waiting();
+	if (download.bytes !== null)
+		return m.exec_package_bytes({
+			done: downloadSize(download.bytes_done),
+			total: downloadSize(download.bytes)
+		});
+	return (download.files === 1 ? m.exec_package_files_one : m.exec_package_files_other)({
+		done: number(download.files_done),
+		total: number(download.files)
+	});
+}
+
+/** Most package names a notice shows before "Show all". */
+export const SHOWN_NAMES = 20;
+
+/** The notice that an environment can't be built again, with every name when `all`. */
+export function rebuildText(notice: RebuildNotice, all = false): string {
+	const one = notice.packages === 1;
+	if (!notice.names?.length) {
+		const count = number(notice.packages);
+		const text = (one ? m.exec_rebuild_count_one : m.exec_rebuild_count_other)({ count });
+		if (notice.names !== null) return text;
+		const who = one ? m.exec_rebuild_withheld_one() : m.exec_rebuild_withheld_other();
+		return text + gap(text) + who;
+	}
+	const shown = all ? notice.names : notice.names.slice(0, SHOWN_NAMES);
+	const names = shown.length < notice.names.length ? [...shown, '…'] : shown;
+	return (one ? m.exec_rebuild_names_one : m.exec_rebuild_names_other)({
+		names: names.join(m.exec_rebuild_separator())
+	});
+}
 
 /** Where a state comes from (`ExecutionStatus.evidence`). */
 const EVIDENCE: Record<string, () => string> = {

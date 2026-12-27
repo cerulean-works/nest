@@ -143,4 +143,5 @@ own name is always written in that language (English, 繁體中文).
 - Full-width punctuation in Chinese text (，。：；（）「」), half-width around code and numbers.
 - A space between Chinese and Latin text or numbers: 「3 個 GPU」, 「Slurm 作業」.
 - Address the reader as 你, not 您, matching the English's plain second person.
-- Units: 秒, 分, 小時, 天; byte sizes stay B, KiB, MiB, GiB.
+- Units: 秒, 分, 小時, 天; byte sizes stay B, KiB, MiB, GiB, and
+  a package download's stay kB, MB, GB, as the CLI gives them.

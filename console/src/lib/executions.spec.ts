@@ -5,6 +5,7 @@ import {
 	submissionSteps,
 	bytes,
 	cpuUse,
+	downloadSize,
 	elapsed,
 	filtersFromUrl,
 	filtersToUrl,
@@ -18,19 +19,24 @@ import {
 	memoryUse,
 	NO_FILTERS,
 	noLog,
+	packageProgress,
 	ranges,
+	rebuildText,
 	reversed,
 	refLabel,
 	shape,
 	shapeCore,
 	since,
 	span,
+	stageLabel,
 	stateLabel,
 	submitter,
 	timeZone,
 	toneOf,
 	type Accounting,
-	type Filters
+	type Filters,
+	type PackageDownload,
+	type RebuildNotice
 } from './executions.ts';
 
 describe('executions', () => {
@@ -246,6 +252,89 @@ describe('executions', () => {
 		expect(memoryUse(used)).toBe('16.0 GiB allocated · 1.5 MiB peak');
 		expect(gpuUse(used)).toBe('2 × a100');
 		expect(gpuUse({ ...used, gpu_type: null })).toBe('2');
+	});
+
+	describe('packages', () => {
+		it.each([
+			[0, '0 kB'],
+			[999, '0 kB'],
+			[1_999, '1 kB'],
+			[999_999, '999 kB'],
+			[1_000_000, '1 MB'],
+			[312_400_000, '312 MB'],
+			// An exact half goes to the even digit, as Python rounds it for the CLI.
+			[2_500_000, '2 MB'],
+			[3_500_000, '4 MB'],
+			[999_499_999, '999 MB'],
+			[999_500_000, '1.0 GB'],
+			[1_150_000_000, '1.1 GB'],
+			[1_200_000_000, '1.2 GB'],
+			[1_250_000_000, '1.2 GB'],
+			[1_350_000_000, '1.4 GB'],
+			[1_750_000_000, '1.8 GB'],
+			[12_345_000_000, '12.3 GB']
+		])('says a download of %d bytes as the CLI does: %s', (count, text) => {
+			expect(downloadSize(count)).toBe(text);
+		});
+
+		const known: PackageDownload = {
+			phase: 'downloading',
+			files: 40,
+			files_done: 3,
+			bytes: 1_200_000_000,
+			bytes_done: 312_000_000
+		};
+		it.each<[string, Partial<PackageDownload>, string]>([
+			['size known', {}, '312 MB of 1.2 GB'],
+			['size unknown', { bytes: null }, '3 of 40 files'],
+			['one file', { bytes: null, files: 1, files_done: 0 }, '0 of 1 file'],
+			['nothing known yet', { bytes: null, files: null }, 'Waiting to download packages'],
+			['waiting', { phase: 'waiting' }, 'Waiting to download packages'],
+			[
+				'checking',
+				{ phase: 'checking', bytes_done: 1_200_000_000 },
+				'Checking the downloaded files'
+			]
+		])('says how far a download is: %s', (_, change, text) => {
+			expect(packageProgress({ ...known, ...change })).toBe(text);
+		});
+
+		it('names the stage, and shows one it does not know as the server says it', () => {
+			expect(stageLabel('downloading_packages')).toBe('Downloading packages');
+			expect(stageLabel('something_new')).toBe('something_new');
+		});
+
+		const start = 'This environment works, but it can’t be rebuilt on this Platform: ';
+		const notice = (packages: number, names: string[] | null): RebuildNotice => ({
+			environment_id: 'e'.repeat(64),
+			packages,
+			names
+		});
+		it.each<[string, RebuildNotice, string]>([
+			['one name', notice(1, ['demo']), 'demo has no usable wheel.'],
+			['two names', notice(2, ['demo', 'inner']), 'demo, inner have no usable wheel.'],
+			[
+				'one name withheld',
+				notice(1, null),
+				'1 package has no usable wheel. The run’s submitter and the Project’s Owners and Admins can see its name.'
+			],
+			[
+				'more names withheld',
+				notice(12, null),
+				'12 packages have no usable wheel. The run’s submitter and the Project’s Owners and Admins can see their names.'
+			],
+			['no name to show a reader', notice(2, []), '2 packages have no usable wheel.']
+		])('says why an environment cannot be rebuilt: %s', (_, given, text) => {
+			expect(rebuildText(given)).toBe(start + text);
+		});
+
+		it('shows 20 names, and every one when asked', () => {
+			const names = Array.from({ length: 21 }, (_, n) => `pkg-${n}`);
+			expect(rebuildText(notice(20, names.slice(0, 20)))).toContain('pkg-18, pkg-19 have');
+			expect(rebuildText(notice(21, names))).toContain('pkg-19, … have');
+			expect(rebuildText(notice(21, names))).not.toContain('pkg-20');
+			expect(rebuildText(notice(21, names), true)).toContain('pkg-19, pkg-20 have');
+		});
 	});
 
 	describe('submissionSteps', () => {
