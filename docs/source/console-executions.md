@@ -505,7 +505,12 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   - *Fence and lock hardening:* `.nest-sweep.lock` and `.nest-sweep.fence`
     live in the attempt's own, mutable directory.
   - *flock site validation:* the work directory's file system must make
-    `flock` exclude across login nodes (Phase 0 site check).
+    `flock` exclude across login nodes (Phase 0 site check). The rule for an
+    empty directory beside the file depends on this gate too: such a
+    directory is known to be left by a sweep that stopped only under the
+    lock. Where `flock` does not exclude across login nodes, a sweep on
+    another login node may still be about to move the file into a directory
+    that is empty when it is counted.
   - *Same-UID tampering* (the name windows and fence above, by a process
     running as the HPC identity) is outside the trusted Mode A model and
     becomes a blocking (P2) gate before any layout where the sweep runs as

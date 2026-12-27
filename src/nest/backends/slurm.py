@@ -3175,7 +3175,10 @@ class SlurmBackend:
         It is left there and is not a quarantine: only a directory beside the
         file that holds something counts as one and refuses the sweep, since
         nothing says that Nest made an empty one. So the next sweep goes on,
-        and each stop of that kind leaves one empty directory behind.
+        and each stop of that kind leaves one empty directory behind. Only a
+        listing of the directory that ends well and prints nothing says
+        empty; any other outcome, such as a listing that failed, says it
+        holds something.
 
         The fence, lock and quarantine guard against Nest's own Controllers
         acting late (a paused or partitioned sweeper, an interrupted command).
@@ -3222,14 +3225,16 @@ class SlurmBackend:
             # A quarantine is a directory below the prefix that holds something. An
             # empty one is not counted and never removed: nothing says that Nest
             # made it, since anything running as the HPC identity can (#431). What
-            # `ls` prints is counted, not read as a name: every entry ends with a
-            # newline, so a name of newlines alone is still one line or more. A
-            # listing that fails prints one line (`x`), so it counts as holding
-            # something.
+            # the listing of the directory prints says empty, and only that:
+            # `ls -A --` of an empty directory prints nothing and ends well,
+            # so the `.` that follows it is the whole output. A directory
+            # that holds something makes `ls` print its entries before the
+            # `.`; a name of newlines alone does too. A listing that fails or
+            # is killed is not followed by the `.`, so it says the directory
+            # holds something.
             'c=0; for x in ./"$p"*; do test -d "$x" && ! test -L "$x" '
-            '&& { m=$({ ls -A -- "$x" 2>/dev/null || echo x; } | wc -l); } '
-            '&& [ "$m" -gt 0 ] '
-            "&& { c=$((c + 1)); qd=$x; }; done; "
+            '&& { s=$(ls -A -- "$x" 2>/dev/null && echo .); '
+            "case $s in .) ;; *) c=$((c + 1)); qd=$x;; esac; }; done; "
             'if e "$n"; then '
             "[ $c -eq 0 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
             '{ test -f "$n" && ! test -L "$n"; } '

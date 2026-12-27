@@ -727,8 +727,9 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(self.root, ignore_errors=True))
         self.backend = object.__new__(SlurmBackend)
+        self.env = None  # The remote shell's environment; a stand-in is put first on its PATH.
         self.backend._ssh_bounded = lambda command, limit: subprocess.run(
-            ["sh", "-c", command], capture_output=True, check=False
+            ["sh", "-c", command], capture_output=True, check=False, env=self.env
         ).stdout[:limit]
         self.plain = self.backend._ssh_bounded
         self.backend._require_session = lambda operation, job_id=None: None
@@ -959,6 +960,105 @@ class DeleteVerifiedFileTests(unittest.TestCase):
             finally:
                 if os.path.lexists(entry):
                     os.unlink(entry)
+                os.rmdir(directory)
+
+    LISTINGS_THAT_DO_NOT_LIST: ClassVar[dict[str, str]] = {
+        "fails before printing": "exit 2",
+        "prints what an error prints and fails": 'echo "ls: cannot read" >&2; exit 2',
+        "lists, then fails": 'command -p ls -A -- "$@"; exit 2',
+    }
+    """What a stand-in for `ls` does. It exits or prints only; nothing is signalled."""
+
+    def stand_in(self, script: str) -> None:
+        """Puts a stand-in for `ls` first on the remote shell's PATH."""
+        tools = os.path.join(self.root, "tools")
+        if os.path.isdir(tools):
+            os.unlink(os.path.join(tools, "ls"))
+            os.rmdir(tools)
+        os.mkdir(tools)
+        ls = os.path.join(tools, "ls")
+        with open(ls, "w") as f:
+            f.write(f"#!/bin/sh\n{script}\n")
+        os.chmod(ls, 0o755)
+        self.env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+
+    def test_a_directory_holding_a_file_refuses_however_the_listing_ends(self):
+        # What the sweep reads is the listing's output and whether it ended
+        # well. Each stand-in here leaves at least one of the two wrong.
+        for how, script in self.LISTINGS_THAT_DO_NOT_LIST.items():
+            with self.subTest(ls=how):
+                directory = self.empty_directory()
+                kept = os.path.join(directory, "keep")
+                with open(kept, "wb") as f:
+                    f.write(b"not ours")
+                self.stand_in(script)
+                self.assertEqual(self.delete(), "mismatch quarantine-busy", how)
+                self.assertTrue(os.path.isfile(self.path), how)
+                with open(kept, "rb") as f:
+                    self.assertEqual(f.read(), b"not ours")
+                os.unlink(kept)
+                os.rmdir(directory)
+
+    def test_a_stopped_try_with_its_file_quarantined_is_finished_however_the_listing_ends(self):
+        # A listing that does not say empty must not make a quarantined file
+        # look absent.
+        for how, script in self.LISTINGS_THAT_DO_NOT_LIST.items():
+            with self.subTest(ls=how):
+                os.unlink(self.path)
+                quarantine = os.path.join(self.attempt, ".nest-sweep-user.out.aBcD1234")
+                os.mkdir(quarantine)
+                with open(os.path.join(quarantine, "f"), "wb") as f:
+                    f.write(b"the output\n")
+                self.stand_in(script)
+                self.assertEqual(self.delete(), "deleted", how)
+                self.assertFalse(os.path.lexists(self.path), how)
+                self.assertEqual(self.quarantines(), [], how)
+                with open(self.path, "wb") as f:
+                    f.write(b"the output\n")
+
+    def test_with_the_file_absent_an_empty_directory_beside_it_is_passed_over_and_stays(self):
+        # On `dev` this directory counted as a quarantine: its empty self was
+        # removed and the answer was `missing`. It is no quarantine, so it is
+        # not touched, and the answer is still `missing`.
+        os.unlink(self.path)
+        directory = self.empty_directory()
+        self.assertEqual(self.delete(), "missing")
+        self.assert_empty_directories(directory)
+        self.assertEqual(self.quarantines(), [os.path.basename(directory)])
+
+    def test_with_the_file_absent_a_directory_beside_it_that_holds_something_stays(self):
+        # Nothing there is a quarantined file, so nothing is finished or restored.
+        for made in ("keep", "the marker t"):
+            with self.subTest(made=made):
+                os.unlink(self.path)
+                directory = self.empty_directory()
+                with open(os.path.join(directory, made), "wb") as f:
+                    f.write(b"not ours")
+                self.assertEqual(self.delete(), "missing", made)
+                self.assertEqual(os.listdir(directory), [made], made)
+                os.unlink(os.path.join(directory, made))
+                os.rmdir(directory)
+                with open(self.path, "wb") as f:
+                    f.write(b"the output\n")
+
+    def test_a_directory_holding_only_a_dotfile_a_subdirectory_or_a_dangling_link_refuses(self):
+        for made in ("dotfile", "subdirectory", "dangling link"):
+            with self.subTest(made=made):
+                directory = self.empty_directory()
+                entry = os.path.join(
+                    directory,
+                    {"dotfile": ".x", "subdirectory": "d", "dangling link": "nowhere"}[made],
+                )
+                if made == "dotfile":
+                    with open(entry, "wb"):
+                        pass
+                elif made == "subdirectory":
+                    os.mkdir(entry)
+                else:
+                    os.symlink(os.path.join(self.root, "not-there"), entry)
+                self.assertEqual(self.delete(), "mismatch quarantine-busy", made)
+                self.assertTrue(os.path.isfile(self.path), made)
+                os.rmdir(entry) if made == "subdirectory" else os.unlink(entry)
                 os.rmdir(directory)
 
     def test_a_link_of_that_shape_is_left_alone(self):
