@@ -574,6 +574,12 @@ class ExecutionConsole:
         otherwise, as `GetExecution` withholds them, and `permissions.read_output`
         says whether its log may be opened.
 
+        Each attempt's `interconnect` is its validated, bounded interconnect
+        preflight report (status, constant reason phrase and per-node details), or
+        `None` when the attempt has none (an older worker or attempt, or a call not
+        checked). It is metadata, never user code or log content, so `run.read`
+        sees it whatever the output permission.
+
         Raises:
             [`authz.AccessDeniedError`]: Not found.
         """
@@ -1315,6 +1321,9 @@ def _attempt(
         "environment_build": _build(
             build, output=output, member=member, execution_id=execution.execution_id
         ),
+        # Validated metadata (constant reason phrases, bounded values), visible
+        # under `run.read`; no user code, log content or free-form error text.
+        "interconnect": attempt.interconnect,
     }
 
 

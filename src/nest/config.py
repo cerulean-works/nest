@@ -999,9 +999,9 @@ class JobShapePolicy:
         max_nodes (`int | None`): `<prefix>MAX_NODES`: nodes in the partition. A
             request for more is refused.
         interconnect_preflight (`str`): `<prefix>INTERCONNECT_PREFLIGHT`: `warn`
-            (default) checks each node's high-speed network stack before a GPU
-            distributed call's ranks start and records the result; `fail` also
-            refuses to start the ranks unless it passes; `off` skips the check. See
+            (default) checks each node's GPU and high-speed network stack before
+            every GPU call's function or ranks start and records the result; `fail`
+            also refuses to start them unless it passes; `off` skips the check. See
             [`interconnect`].
         interconnect_preflight_timeout (`int`): `<prefix>INTERCONNECT_PREFLIGHT_TIMEOUT`:
             seconds the per-node checks may take together (1 to 600, default 60).

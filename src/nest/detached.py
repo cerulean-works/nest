@@ -366,7 +366,177 @@ def execution_status(
             else None
         ),
         placement=placement_message(attempt),
+        interconnect=interconnect_message(attempt),
     )
+
+
+def _optional_int(target: Any, name: str, value: Any) -> None:
+    if type(value) is int:
+        setattr(target, name, value)
+
+
+def interconnect_message(attempt: Attempt) -> execution_pb2.ExecutionInterconnect | None:
+    """
+    An attempt's validated interconnect preflight report (migration 0054), as
+    `ExecutionStatus.interconnect`; `None` when the attempt has none or its stored
+    record is malformed.
+    """
+    report = attempt.interconnect
+    if not isinstance(report, dict):
+        return None
+    try:
+        nodes = []
+        for node in report.get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            gpu_in = node.get("gpu") if isinstance(node.get("gpu"), dict) else {}
+            gpu = execution_pb2.ExecutionInterconnectGpu(
+                driver=str(gpu_in.get("driver") or ""),
+                cuda=str(gpu_in.get("cuda") or ""),
+                visible=[str(v) for v in gpu_in.get("visible") or []],
+                models=[str(v) for v in gpu_in.get("models") or []],
+                names=[str(v) for v in gpu_in.get("names") or []],
+            )
+            _optional_int(gpu, "requested", gpu_in.get("requested"))
+            _optional_int(gpu, "expected", gpu_in.get("expected"))
+            _optional_int(gpu, "count", gpu_in.get("count"))
+            ecc_in = node.get("ecc") if isinstance(node.get("ecc"), dict) else {}
+            ecc = execution_pb2.ExecutionInterconnectEcc(readable=ecc_in.get("readable") is True)
+            if ecc.readable:
+                _optional_int(ecc, "uncorrected", ecc_in.get("uncorrected"))
+                _optional_int(ecc, "corrected", ecc_in.get("corrected"))
+            xid_in = node.get("xid") if isinstance(node.get("xid"), dict) else {}
+            xid = execution_pb2.ExecutionInterconnectXid(
+                readable=xid_in.get("readable") is True,
+                codes=[code for code in xid_in.get("codes") or [] if type(code) is int]
+                if xid_in.get("readable") is True
+                else [],
+            )
+            if xid.readable:
+                _optional_int(xid, "errors", xid_in.get("errors"))
+            nvlink_in = node.get("nvlink") if isinstance(node.get("nvlink"), dict) else {}
+            nvlink = execution_pb2.ExecutionInterconnectNvlink(
+                readable=nvlink_in.get("readable") is True,
+                topology=[
+                    str(line) for line in nvlink_in.get("topology") or [] if isinstance(line, str)
+                ]
+                if nvlink_in.get("readable") is True
+                else [],
+            )
+            if nvlink.readable:
+                _optional_int(nvlink, "links", nvlink_in.get("links"))
+                _optional_int(nvlink, "active", nvlink_in.get("active"))
+            peermem_in = node.get("peermem") if isinstance(node.get("peermem"), dict) else {}
+            peermem = execution_pb2.ExecutionInterconnectPeermem(
+                readable=peermem_in.get("readable") is True
+            )
+            if peermem.readable and isinstance(peermem_in.get("loaded"), bool):
+                peermem.loaded = peermem_in["loaded"]
+            node_message = execution_pb2.ExecutionInterconnectNode(
+                node=int(node.get("node") or 0),
+                hostname=str(node.get("hostname") or ""),
+                status=str(node.get("status") or ""),
+                reason=str(node.get("reason") or ""),
+                started_at=str(node.get("started_at") or ""),
+                finished_at=str(node.get("finished_at") or ""),
+                devices=[str(v) for v in node.get("devices") or []],
+                hcas=[
+                    execution_pb2.ExecutionInterconnectHca(
+                        name=str(hca.get("name") or ""),
+                        ports=[
+                            execution_pb2.ExecutionInterconnectPort(
+                                port=str(port.get("port") or ""),
+                                state=str(port.get("state") or ""),
+                                link_layer=str(port.get("link_layer") or ""),
+                                rate=str(port.get("rate") or ""),
+                            )
+                            for port in hca.get("ports") or []
+                            if isinstance(port, dict)
+                        ],
+                    )
+                    for hca in node.get("hcas") or []
+                    if isinstance(hca, dict)
+                ],
+                verbs_loaded=(
+                    isinstance(node.get("verbs"), dict) and node["verbs"].get("loaded") is True
+                ),
+                verbs_devices=[
+                    str(v)
+                    for v in (
+                        node["verbs"].get("devices") or []
+                        if isinstance(node.get("verbs"), dict)
+                        else []
+                    )
+                ],
+                interfaces=[
+                    execution_pb2.ExecutionInterconnectInterface(
+                        name=str(interface.get("name") or ""),
+                        kind=str(interface.get("kind") or ""),
+                        state=str(interface.get("state") or ""),
+                    )
+                    for interface in node.get("interfaces") or []
+                    if isinstance(interface, dict)
+                ],
+                gpu=gpu,
+                ecc=ecc,
+                xid=xid,
+                nvlink=nvlink,
+                peermem=peermem,
+                checks={
+                    str(k): str(v)
+                    for k, v in (
+                        node.get("checks").items() if isinstance(node.get("checks"), dict) else ()
+                    )
+                    if isinstance(v, str)
+                },
+                nccl_env={
+                    str(k): str(v)
+                    for k, v in (
+                        node.get("nccl_env").items()
+                        if isinstance(node.get("nccl_env"), dict)
+                        else ()
+                    )
+                    if isinstance(v, str)
+                },
+                libraries=[
+                    execution_pb2.ExecutionInterconnectLibrary(
+                        name=str(name),
+                        loaded=isinstance(entry, dict) and entry.get("loaded") is True,
+                        version=str(entry.get("version") or "") if isinstance(entry, dict) else "",
+                        providers=[
+                            str(p)
+                            for p in (
+                                entry.get("providers") or [] if isinstance(entry, dict) else []
+                            )
+                        ],
+                    )
+                    for name, entry in (
+                        node.get("libraries").items()
+                        if isinstance(node.get("libraries"), dict)
+                        else ()
+                    )
+                ],
+            )
+            _optional_int(node_message, "node_gpus", node.get("node_gpus"))
+            nodes.append(node_message)
+        message = execution_pb2.ExecutionInterconnect(
+            status=str(report.get("status") or ""),
+            reason=str(report.get("reason") or ""),
+            mode=str(report.get("mode") or ""),
+            node_count=int(report.get("node_count") or 0),
+            recorded_at=str(report.get("recorded_at") or ""),
+            started_at=str(report.get("started_at") or ""),
+            finished_at=str(report.get("finished_at") or ""),
+            platform_id=str(report.get("platform_id") or ""),
+            slurm_job_id=str(report.get("slurm_job_id") or ""),
+            image=str(report.get("image") or ""),
+            image_sha256=str(report.get("image_sha256") or ""),
+            nodes=nodes,
+        )
+        return message
+    except AttributeError, KeyError, TypeError, ValueError:
+        logger.warning("Malformed interconnect report attempt_id=%s", attempt.id)
+        return None
 
 
 _HIDDEN_EXCLUSIONS = frozenset({"not_allowlisted", "not_entitled"})

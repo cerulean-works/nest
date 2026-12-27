@@ -38,6 +38,7 @@ from fake_hpc import FakeHpc
 from postgres_fixture import PostgresTestCase, connect
 from psycopg.rows import dict_row
 
+from nest import interconnect
 from nest.admission import (
     ControllerIdentitySource,
     RecoverySweeper,
@@ -50,6 +51,7 @@ from nest.authz import AllowedProjects, ExecutionAccess, HPCIdentity, Principal,
 from nest.backends.slurm import SlurmBackend, SlurmConfig
 from nest.config import (
     ConfigError,
+    JobShapePolicy,
     LoginNode,
     PlatformProfile,
     load_controller_config,
@@ -2006,6 +2008,236 @@ class ConfigurationTests(unittest.TestCase):
         problems = self.problems(NEST_CONTROLLER_AUTH="none", NEST_EXECUTION_REGISTRY="required")
         self.assertIn("needs NEST_CONTROLLER_AUTH=session", problems)
         self.assertIn("must be one of", self.problems(NEST_EXECUTION_REGISTRY="sometimes"))
+
+
+class InterconnectPersistenceTests(_Base):
+    """The Controller stores each final attempt's interconnect preflight report once."""
+
+    def configure(self, *, preflight="warn"):
+        shape = JobShapePolicy(
+            memory_per_gpu_mb=1024,
+            interconnect_preflight=preflight,
+        )
+        self.backend = SlurmBackend(
+            dataclasses.replace(self.backend.config, shape=shape, platform_id="nano")
+        )
+        self.admission = RegistryAdmission(
+            self.db, self.backend, self.profile, self.platform_id, audit=self.audit
+        )
+        self.stub = self.serve(self.admission)
+
+    def call(self, func=lambda: 42, *, rpc="Execute", **fields):
+        request = execution_pb2.ExecuteRequest(payload=cloudpickle.dumps((func, (), {})), **fields)
+        response = getattr(self.stub, rpc)(request, timeout=60, metadata=self.metadata())
+        return cloudpickle.loads(response.result)
+
+    def attempt_dir(self, attempt) -> Path:
+        return (
+            self.hpc.base
+            / "jobs"
+            / attempt["execution_id"]
+            / "attempts"
+            / str(attempt["attempt_number"])
+        )
+
+    def assert_recorded(self, attempt, status, node_count, reason_code=None):
+        self.assertEqual(attempt["interconnect_status"], status)
+        self.assertEqual(attempt["interconnect_node_count"], node_count)
+        self.assertIsNotNone(attempt["interconnect_recorded_at"])
+        if reason_code is not None:
+            self.assertEqual(
+                attempt["interconnect_reason"], interconnect.REASON_PHRASES[reason_code]
+            )
+        report = attempt["interconnect_report"]
+        self.assertIsInstance(report, dict)
+        self.assertEqual(report["status"], status)
+        self.assertEqual(report["node_count"], node_count)
+        self.assertIn(report["reason"], interconnect.REASON_PHRASES.values())
+        return report
+
+    def test_single_process_gpu_attempt_stores_its_report(self):
+        self.configure()
+        self.assertEqual(self.call(gpu=1), 42)
+        [attempt] = self.attempts()
+        self.assertEqual((attempt["status"], attempt["error_kind"]), ("succeeded", None))
+        report = self.assert_recorded(attempt, "PASS", 1, "all_passed")
+        self.assertEqual(report["mode"], "warn")
+        self.assertEqual(report["platform_id"], "nano")
+        self.assertEqual(report["slurm_job_id"], str(attempt["slurm_job_id"]))
+        self.assertEqual(report["nodes"][0]["node"], 0)
+        self.assertEqual(report["nodes"][0]["gpu"]["visible"], ["0"])
+        self.assertEqual(report["nodes"][0]["gpu"]["expected"], 1)
+        self.assertEqual(report["nodes"][0]["gpu"]["count"], 1)
+        self.assertEqual(report["nodes"][0]["gpu"]["models"], ["NVIDIA H100 80GB HBM3"])
+        worker = self.sbatch_calls()[-1]
+        self.assertEqual(worker["args"][7:], ["", "warn", "60", "nano"])
+        self.assertTrue((self.attempt_dir(attempt) / "interconnect.json").is_file())
+
+    def test_cpu_only_attempt_stores_a_skipped_report(self):
+        self.configure()
+        self.assertEqual(self.call(), 42)
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["status"], "succeeded")
+        report = self.assert_recorded(attempt, "SKIPPED", 0, "skipped_cpu_only")
+        self.assertEqual(report["nodes"], [])
+        self.assertEqual(report["reason"], "CPU-only call")
+
+    def test_single_node_distributed_gpu_attempt_stores_one_node_report(self):
+        self.configure()
+        result = self.call(lambda: 42, rpc="ExecuteDistributed", gpu=2, nodes=1)
+        self.assertEqual(result, 42)
+        [attempt] = self.attempts()
+        report = self.assert_recorded(attempt, "PASS", 1, "all_passed")
+        self.assertEqual(report["nodes"][0]["gpu"]["visible"], ["0", "1"])
+        self.assertEqual(report["nodes"][0]["gpu"]["count"], 2)
+        worker = self.sbatch_calls()[-1]
+        self.assertEqual(worker["args"][7:], ["distributed", "warn", "60", "nano"])
+
+    def test_multi_node_gpu_attempt_stores_both_nodes(self):
+        self.configure()
+        self.hpc.fabric(
+            {
+                "mlx5_0": ("4: ACTIVE", "InfiniBand"),
+                "mlx5_1": ("4: ACTIVE", "Ethernet"),
+                "mlx5_3": ("4: ACTIVE", "InfiniBand"),
+            },
+            verbs=["mlx5_0", "mlx5_1", "mlx5_3"],
+        )
+        result = self.call(lambda: 42, rpc="ExecuteDistributed", gpu=2, nodes=2)
+        self.assertEqual(result, 42)
+        [attempt] = self.attempts()
+        report = self.assert_recorded(attempt, "PASS", 2, "all_passed")
+        self.assertEqual([node["node"] for node in report["nodes"]], [0, 1])
+        self.assertEqual(
+            [node["status"] for node in report["nodes"]],
+            ["PASS", "PASS"],
+        )
+        self.assertTrue(all(node["checks"]["fabric"] == "PASS" for node in report["nodes"]))
+        self.assertIn("rdma", report["reason"].lower())
+
+    def test_fail_mode_refusal_stores_the_report_and_starts_no_function(self):
+        self.configure(preflight="fail")
+        self.hpc.gpu_diagnostics(ecc_uncorrected=1)
+        marker = self.hpc.base.parent / "function-started"
+
+        def guarded():
+            from pathlib import Path
+
+            Path(str(marker)).write_text("yes")
+            return 42
+
+        result = self.call(guarded, gpu=1)
+        self.assertEqual(result["type"], "nest.interconnect.InterconnectPreflightError")
+        self.assertFalse(marker.exists())
+        [attempt] = self.attempts()
+        self.assertEqual(
+            (attempt["status"], attempt["slurm_state"], attempt["error_kind"]),
+            ("failed", "COMPLETED", "remote_application_error"),
+        )
+        report = self.assert_recorded(attempt, "WARN", 1, "ecc_uncorrected")
+        self.assertEqual(report["mode"], "fail")
+        self.assertEqual(report["nodes"][0]["ecc"]["uncorrected"], 1)
+        self.assertEqual(report["nodes"][0]["checks"]["ecc"], "WARN")
+        worker = self.sbatch_calls()[-1]
+        self.assertEqual(worker["args"][7:], ["", "fail", "60", "nano"])
+        output = self.hpc.job_output(worker["job_id"])
+        self.assertIn("no function was started", output)
+        self.assertEqual(self.hpc.job_state(worker["job_id"]), "COMPLETED")
+
+    def test_failed_application_attempt_stores_its_report(self):
+        self.configure()
+
+        def failing():
+            raise RuntimeError("application failure")
+
+        result = self.call(failing, gpu=1)
+        self.assertEqual(result["type"], "builtins.RuntimeError")
+        [attempt] = self.attempts()
+        self.assertEqual(
+            (attempt["status"], attempt["error_kind"]),
+            ("failed", "remote_application_error"),
+        )
+        self.assert_recorded(attempt, "PASS", 1, "all_passed")
+
+    def test_a_missing_report_leaves_the_attempt_unset_and_is_never_backfilled(self):
+        self.configure()
+        with mock.patch.object(SlurmBackend, "read_interconnect", return_value=None):
+            self.assertEqual(self.call(gpu=1), 42)
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["status"], "succeeded")
+        self.assertIsNone(attempt["interconnect_report"])
+        self.assertIsNone(attempt["interconnect_status"])
+        self.assertIsNone(attempt["interconnect_reason"])
+        self.assertIsNone(attempt["interconnect_node_count"])
+        self.assertIsNone(attempt["interconnect_recorded_at"])
+        # The worker did write a report in this fake; a settled attempt with none
+        # recorded is still never backfilled by a later query or sweep.
+        state = self.stub.GetJobStatus(
+            execution_pb2.JobStatusRequest(job_id=attempt["slurm_job_id"]),
+            timeout=30,
+            metadata=self.metadata(),
+        ).state
+        self.assertEqual(state, "COMPLETED")
+        self.admission.settle(timedelta(0))
+        [later] = self.attempts()
+        self.assertIsNone(later["interconnect_report"])
+
+    def test_an_unreadable_report_is_best_effort_and_leaves_the_attempt_unset(self):
+        self.configure()
+        with (
+            mock.patch.object(
+                SlurmBackend,
+                "read_interconnect",
+                side_effect=interconnect.InterconnectUnreadableError("not readable"),
+            ),
+            self.assertLogs("nest.admission", level="WARNING") as logs,
+        ):
+            self.assertEqual(self.call(gpu=1), 42)
+        self.assertTrue(any("not recorded" in line for line in logs.output))
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["status"], "succeeded")
+        self.assertIsNone(attempt["interconnect_report"])
+
+    def test_a_malformed_report_is_best_effort_and_leaves_the_attempt_unset(self):
+        self.configure()
+        original = SlurmBackend.wait_result
+
+        def corrupt(backend, job_id, job_dir, *args, **kwargs):
+            result = original(backend, job_id, job_dir, *args, **kwargs)
+            (Path(job_dir) / "interconnect.json").write_bytes(b"{not json")
+            return result
+
+        with (
+            mock.patch.object(SlurmBackend, "wait_result", autospec=True, side_effect=corrupt),
+            self.assertLogs("nest.admission", level="WARNING") as logs,
+        ):
+            self.assertEqual(self.call(gpu=1), 42)
+        self.assertTrue(any("not recorded" in line for line in logs.output))
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["status"], "succeeded")
+        self.assertIsNone(attempt["interconnect_report"])
+
+    def test_a_tampered_report_is_revalidated_before_storage(self):
+        self.configure()
+        original = SlurmBackend.wait_result
+
+        def tamper(backend, job_id, job_dir, *args, **kwargs):
+            result = original(backend, job_id, job_dir, *args, **kwargs)
+            path = Path(job_dir) / "interconnect.json"
+            report = json.loads(path.read_text())
+            report["reason"] = "SECRET-SENTINEL top level"
+            report["nodes"][0]["reason"] = "SECRET-SENTINEL node"
+            report["secret"] = "SECRET-SENTINEL extra"
+            path.write_text(json.dumps(report))
+            return result
+
+        with mock.patch.object(SlurmBackend, "wait_result", autospec=True, side_effect=tamper):
+            self.assertEqual(self.call(gpu=1), 42)
+        [attempt] = self.attempts()
+        report = self.assert_recorded(attempt, "PASS", 1, "all_passed")
+        self.assertEqual(report["reason"], interconnect.REASON_PHRASES["all_passed"])
+        self.assertEqual(report["nodes"][0]["reason"], interconnect.REASON_PHRASES["all_passed"])
+        self.assertNotIn("SECRET-SENTINEL", json.dumps(attempt))
 
 
 if __name__ == "__main__":

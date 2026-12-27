@@ -853,25 +853,34 @@ The store that is being built for this has requirements to check with the site e
 
 #### Interconnect preflight
 
-Before the ranks of a multi-node GPU call start, the worker checks each node's
-high-speed network stack as the ranks' container sees it, and records the result;
-see [Interconnect preflight](multinode#interconnect-preflight). Like the job shape,
-these are Platform fields (`NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, ...).
+Before the function or ranks of a GPU call start, the worker checks the GPU and
+high-speed network stack as the call's container sees it on every allocated node,
+and records the result per attempt; see
+[Interconnect preflight](multinode#interconnect-preflight). Every GPU call is
+checked, whether single-process, single-node or multi-node; CPU-only calls
+(`gpu=0`) are not. Like the job shape, these are Platform fields
+(`NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, ...).
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
-| `NEST_SLURM_INTERCONNECT_PREFLIGHT` | `warn` | `warn` checks and records `PASS`, `WARN`, `UNSUPPORTED` or `INCONCLUSIVE`, then starts the ranks whatever the result. `fail` starts them only on `PASS`; otherwise the call fails with `nest.interconnect.InterconnectPreflightError` and no rank starts. `off` skips the check (recorded as `SKIPPED`). Case-insensitive. |
+| `NEST_SLURM_INTERCONNECT_PREFLIGHT` | `warn` | `warn` checks and records `PASS`, `WARN`, `UNSUPPORTED` or `INCONCLUSIVE`, then starts the function or ranks whatever the result. `fail` starts them only on `PASS`; otherwise the call fails with `nest.interconnect.InterconnectPreflightError` and nothing of the user's runs. `off` skips the check (recorded as `SKIPPED`). Case-insensitive. |
 | `NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT` | `60` | Seconds, 1 to 600, the per-node checks may take together, container start included. A node that has not reported by then makes the result `INCONCLUSIVE`. |
 
-The check reads devices, sysfs and the image's verbs library only; it sends no
-traffic and does not prove that NCCL will use RDMA. It adds one short `srun` step
-with one task per node to each multi-node GPU call; single-node calls are recorded
-as `SKIPPED` and never refused. Use `fail` only on a Platform whose nodes are
-expected to pass: on a site without RDMA every multi-node GPU call would fail.
-`fail` also requires a deployed worker script that runs the preflight; with an
-older script, a multi-node GPU call is refused with `WorkerProtocolError` before
-anything is staged. In `warn` mode a failure of the check itself never stops the
-call.
+The check is read-only and short: it reads devices, sysfs and procfs, optional
+tools such as `nvidia-smi`, and the image's libraries; it sends no traffic and
+does not prove that NCCL will use RDMA. A missing optional tool or unreadable
+optional file is recorded as `UNSUPPORTED`, never as success. It runs on each
+allocated node inside the call's own container before the user's function or
+ranks start; a single-node call's node reports its GPU model, driver and CUDA
+version, ECC and XID state, NVLink topology, `nvidia_peermem`, RDMA/HCA ports,
+communication library versions and `NCCL_*` settings, with the inter-node fabric
+informational rather than a failure. Use `fail` only on a Platform whose nodes
+are expected to pass: on a site without RDMA every GPU call could fail. `fail`
+also requires a deployed worker script that runs the preflight; with an older
+script, a GPU call is refused with `WorkerProtocolError` before anything is
+staged. In `warn` mode a failure of the check itself never stops the call. The
+recorded result is stored with the attempt and shown by `GetExecution`, the
+Console and the SDK/CLI; see [Interconnect preflight](multinode#interconnect-preflight).
 
 #### Migrating from Compute Provider settings
 

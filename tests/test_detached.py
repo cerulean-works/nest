@@ -35,7 +35,7 @@ from nest.backends.slurm import SlurmBackend
 from nest.config import AdmissionLimits, JobShapePolicy
 from nest.controller import ExecutionService
 from nest.db import ExecutionRegistry
-from nest.detached import DetachedRunner, execution_status
+from nest.detached import DetachedRunner, execution_status, interconnect_message
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 
@@ -831,6 +831,51 @@ class StatusViewTests(_DetachedBase):
                     execution, replace(attempt, status=state, slurm_job_id=job), "recorded"
                 )
                 self.assertEqual((view.state, view.acknowledgement), expected)
+
+    def test_get_execution_carries_the_attempts_interconnect_report(self):
+        cpu = self.submit_detached()
+        self.idle()
+        seen = self.get(cpu.execution_id)
+        self.assertTrue(seen.HasField("interconnect"))
+        self.assertEqual(
+            (seen.interconnect.status, seen.interconnect.reason, seen.interconnect.node_count),
+            ("SKIPPED", "CPU-only call", 0),
+        )
+        self.assertEqual(list(seen.interconnect.nodes), [])
+        gpu = self.stub.SubmitExecution(
+            execution_pb2.ExecuteRequest(payload=payload(), gpu=1),
+            timeout=30,
+            metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex),
+        )
+        self.idle()
+        seen = self.get(gpu.execution_id)
+        report = seen.interconnect
+        self.assertEqual(
+            (report.status, report.reason, report.node_count),
+            ("PASS", "all applicable checks passed", 1),
+        )
+        [node] = report.nodes
+        self.assertEqual(node.gpu.visible, ["0"])
+        self.assertEqual(node.gpu.models, ["NVIDIA H100 80GB HBM3"])
+        self.assertEqual(node.checks["gpu_visibility"], "PASS")
+        self.assertEqual((node.ecc.readable, node.ecc.uncorrected), (True, 0))
+        self.assertTrue(node.peermem.readable)
+        self.assertTrue(node.peermem.loaded)
+
+    def test_a_malformed_stored_interconnect_report_is_not_exposed(self):
+        from dataclasses import replace
+
+        status = self.submit_detached()
+        self.idle()
+        execution = self.registry.get(status.execution_id, project_id=self.project)
+        [attempt] = self.registry.attempts(status.execution_id, project_id=self.project)
+        assert execution is not None
+        broken = replace(attempt, interconnect={"nodes": [{"node": "not-a-number"}]})
+        with self.assertLogs("nest.detached", level="WARNING") as logs:
+            self.assertIsNone(interconnect_message(broken))
+            view = execution_status(execution, broken, "recorded")
+        self.assertFalse(view.HasField("interconnect"))
+        self.assertTrue(any("Malformed interconnect report" in line for line in logs.output))
 
 
 class FenceSchemaTests(_DetachedBase):

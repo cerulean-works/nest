@@ -7,7 +7,6 @@ per-node probe step and summary unchanged.
 
 import hashlib
 import json
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -434,34 +433,79 @@ def test_a_probe_timeout_refuses_the_call_in_fail_mode(start, hpc):
     assert "INCONCLUSIVE" in caught.value.remote_message
 
 
-def test_a_single_process_call_records_skipped(start, hpc):
+def test_a_single_process_gpu_call_runs_the_preflight_before_the_function(start, hpc):
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
+    marker = hpc.state / "function-started"
 
     @nest.remote(gpu=1)
     def single():
+        from pathlib import Path
+
+        Path(marker).write_text("yes")
         return "ok"
 
     assert single.remote() == "ok"
+    assert marker.read_text() == "yes"
+    job = _worker(hpc)
+    assert job["args"][7:] == ["", "fail", "60", "default", hpc.bundle_id]
+    report = _report(hpc, job)
+    assert report["status"] == interconnect.PASS
+    assert report["mode"] == "fail"
+    assert report["node_count"] == 1
+    [node] = report["nodes"]
+    assert node["node"] == 0
+    assert node["status"] == interconnect.PASS
+    assert node["gpu"]["count"] == 1
+    assert node["gpu"]["models"] == ["NVIDIA H100 80GB HBM3"]
+    assert node["gpu"]["driver"] == "570.86.15"
+    assert node["gpu"]["cuda"] == "13.2"
+    assert node["ecc"] == {
+        "readable": True,
+        "uncorrected": 0,
+        "corrected": 0,
+        "error": None,
+    }
+    assert node["xid"]["readable"] and node["xid"]["errors"] == 0
+    assert node["nvlink"]["readable"] and node["nvlink"]["active"] == 1
+    assert node["peermem"]["readable"] and node["peermem"]["loaded"]
+    assert node["checks"]["gpu_visibility"] == interconnect.PASS
+    assert node["checks"]["ecc"] == interconnect.PASS
+    assert hpc.calls("srun") == []
+    output = hpc.job_output(job["job_id"])
+    assert output.index("Interconnect preflight mode=fail") < output.index(
+        "Worker execution started"
+    )
+
+
+def test_fail_mode_refuses_a_single_process_gpu_call_before_the_function(start, hpc):
+    hpc.gpu_diagnostics(ecc_uncorrected=1)
+    start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
+    marker = hpc.state / "function-started"
+
+    @nest.remote(gpu=1)
+    def single():
+        from pathlib import Path
+
+        Path(marker).write_text("yes")
+        return "ok"
+
+    with pytest.raises(RemoteExecutionError) as caught:
+        single.remote()
+    assert caught.value.remote_type == PREFLIGHT_ERROR
+    assert "Interconnect preflight WARN" in caught.value.remote_message
+    assert "uncorrected ECC error" in caught.value.remote_message
+    assert not marker.exists()
     job = _worker(hpc)
     report = _report(hpc, job)
-    assert report.pop("recorded_at") <= datetime.now(UTC).isoformat()
-    assert report == {
-        "nest_interconnect": 1,
-        "status": "SKIPPED",
-        "reason": "single-process call",
-        # Only a distributed call is passed the Platform ID.
-        "platform_id": "",
-        "slurm_job_id": str(job["job_id"]),
-    }
+    assert (report["status"], report["reason_code"]) == (interconnect.WARN, "ecc_uncorrected")
+    assert report["nodes"][0]["ecc"]["uncorrected"] == 1
+    assert report["nodes"][0]["checks"]["ecc"] == interconnect.WARN
+    assert "no function was started" in hpc.job_output(job["job_id"])
     assert hpc.calls("srun") == []
+    assert hpc.job_state(job["job_id"]) == "COMPLETED"
 
 
-def test_a_single_node_call_is_not_checked_and_never_refused(start, hpc):
-    # No RDMA device at all, and a script that predates the preflight: a single-node
-    # call's ranks never use the fabric, so fail mode neither checks nor refuses it.
-    hpc.use_legacy_checkout()
-    script = hpc.base / "project" / "scripts" / "worker.sbatch"
-    script.write_text(script.read_text().replace("# nest-worker-interconnect-preflight: 1\n", ""))
+def test_a_single_node_gpu_call_is_checked_and_passes_in_fail_mode(start, hpc):
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
 
     @nest.remote(gpu=2, nodes=1)
@@ -472,10 +516,103 @@ def test_a_single_node_call_is_not_checked_and_never_refused(start, hpc):
 
     assert train.remote() == "2"
     job = _worker(hpc)
+    assert job["args"][7:] == ["distributed", "fail", "60", "default", hpc.bundle_id]
     report = _report(hpc, job)
-    assert (report["status"], report["reason"]) == ("SKIPPED", "single-node call")
-    assert report["platform_id"] == "default"
-    assert len(hpc.calls("srun")) == 1  # the ranks only
+    assert report["status"] == interconnect.PASS
+    assert report["node_count"] == 1
+    assert [node["node"] for node in report["nodes"]] == [0]
+    assert report["nodes"][0]["gpu"]["count"] == 2
+    assert report["nodes"][0]["gpu"]["models"] == ["NVIDIA H100 80GB HBM3"]
+    # The probe runs directly on the batch node; srun starts only the ranks.
+    assert len(hpc.calls("srun")) == 1
+
+
+def test_fail_mode_refuses_a_single_node_gpu_call_before_any_rank(start, hpc):
+    hpc.gpu_diagnostics(peermem=False)
+    start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
+
+    @nest.remote(gpu=2, nodes=1)
+    def train():
+        import os
+
+        return os.environ["WORLD_SIZE"]
+
+    with pytest.raises(RemoteExecutionError) as caught:
+        train.remote()
+    assert caught.value.remote_type == PREFLIGHT_ERROR
+    assert "Interconnect preflight WARN" in caught.value.remote_message
+    assert "nvidia_peermem is not loaded" in caught.value.remote_message
+    job = _worker(hpc)
+    report = _report(hpc, job)
+    assert (report["status"], report["reason_code"]) == (interconnect.WARN, "peermem_missing")
+    assert report["nodes"][0]["peermem"]["loaded"] is False
+    assert hpc.calls("srun") == []
+    assert not (hpc.base / "jobs" / job["args"][0] / "ranks").exists()
+    assert "no rank was started" in hpc.job_output(job["job_id"])
+    assert hpc.job_state(job["job_id"]) == "COMPLETED"
+
+
+def test_a_single_node_gpu_warning_proceeds_in_warn_mode(start, hpc):
+    hpc.gpu_diagnostics(peermem=False)
+    start()
+
+    @nest.remote(gpu=2, nodes=1)
+    def train():
+        import os
+
+        return os.environ["WORLD_SIZE"]
+
+    assert train.remote() == "2"
+    job = _worker(hpc)
+    report = _report(hpc, job)
+    assert (report["status"], report["reason_code"]) == (interconnect.WARN, "peermem_missing")
+    assert len(hpc.calls("srun")) == 1
+    output = hpc.job_output(job["job_id"])
+    assert "Interconnect preflight status=WARN mode=warn nodes=1" in output
+    assert "Worker execution started" in output
+
+
+@pytest.mark.parametrize("shape", [{"gpu": 1}, {"gpu": 2, "nodes": 1}, {"gpu": 2, "nodes": 2}])
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "# nest-worker-interconnect-preflight: 1\n",
+        "# nest-worker-interconnect-preflight-all-gpu: 1\n",
+    ],
+)
+def test_fail_mode_refuses_a_gpu_call_without_the_preflight_marker_before_staging(
+    start, hpc, shape, marker
+):
+    hpc.use_legacy_checkout()
+    script = hpc.base / "project" / "scripts" / "worker.sbatch"
+    script.write_text(script.read_text().replace(marker, ""))
+    start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
+
+    @nest.remote(**shape)
+    def train():
+        return "ok"
+
+    with pytest.raises(WorkerProtocolError) as caught:
+        train.remote()
+    assert cast(grpc.Call, caught.value).code() == grpc.StatusCode.FAILED_PRECONDITION
+    assert "interconnect preflight" in str(caught.value)
+    assert hpc.calls("sbatch") == []
+    assert list((hpc.base / "jobs").iterdir()) == []
+
+
+def test_a_cpu_only_call_is_not_refused_without_the_preflight_marker(start, hpc):
+    hpc.use_legacy_checkout()
+    script = hpc.base / "project" / "scripts" / "worker.sbatch"
+    script.write_text(script.read_text().replace("# nest-worker-interconnect-preflight: 1\n", ""))
+    start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
+
+    @nest.remote(nodes=2, cpu=1)
+    def cpu_only():
+        return "ok"
+
+    assert cpu_only.remote() == "ok"
+    report = _report(hpc, _worker(hpc))
+    assert (report["status"], report["reason"]) == ("SKIPPED", "CPU-only call")
 
 
 def test_a_summary_failure_in_warn_mode_still_runs_the_ranks(start, hpc):

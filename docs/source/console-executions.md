@@ -16,7 +16,7 @@ the API. The server decides on every route, using the Controller's own checks:
 
 | | Owner | Admin | Member | Viewer | Refused with (a member) |
 | --- | --- | --- | --- | --- | --- |
-| List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name | every run | every run | every run | every run | never refused |
+| List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name, interconnect preflight result | every run | every run | every run | every run | never refused |
 | Read a run's **Output** (stdout and stderr), result and error text (`artifact.read_sensitive`) | every run | every run | own runs | no | `403`, `role` |
 | Read the **Worker log** and **Environment build log** (active Platform administrators only) | every run | every run | every run | every run | `403`, `platform_admin_required`; `role` for a run before worker protocol 7 |
 | Cancel a run (`run.cancel`) | own runs | own runs | own runs | no | `403`, `role` or `not_own_run` |
@@ -167,6 +167,19 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   attempt shows no "Slurm job recorded" step and no accounting for it, since the
   worker never ran (runs recorded before this change still show the build job
   there).
+- **Interconnect preflight**: for every GPU call (single-process, single-node
+  and multi-node), a compact status badge (`PASS`, `WARN`, `UNSUPPORTED`,
+  `INCONCLUSIVE`, or `SKIPPED`) with the constant reason phrase. Expanding it
+  shows each checked node: its status and reason, GPU model and visibility,
+  driver and CUDA version, ECC and XID state, NVLink state and topology,
+  `nvidia_peermem`, RDMA devices and verbs, HCA ports, communication library
+  versions (NCCL, UCX, MPI) and the `NCCL_*` variables. A Platform with the
+  policy `off` and a CPU-only call show `SKIPPED` with no nodes. A run with
+  multiple attempts shows a section per attempt that has a stored report. The
+  report is metadata: every role that can open the run sees it, including a
+  Viewer who cannot read the output, and it never contains user output or log
+  text. Attempts from before Nest stored the report, or whose worker wrote none,
+  show nothing for it. See [Interconnect preflight](multinode#interconnect-preflight).
 - **Build log** (under **Error**, when Slurm reported the build failed): the last
   lines of the build job's log, as the Controller read them once when the build
   failed, with the HPC system's work and home directories, Slurm accounts and

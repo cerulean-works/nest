@@ -119,8 +119,10 @@ and the worker script:
 
 1. syncs the project's environment **once**, in the batch step, before any rank
    starts (the shared filesystem holds one copy; ranks never run `uv sync`);
-2. for a GPU call on more than one node, runs the
-   [interconnect preflight](#interconnect-preflight), one task per node;
+2. for every GPU call, runs the
+   [interconnect preflight](#interconnect-preflight) on each allocated node
+   before the function or ranks start (directly for a single-node call, one
+   `srun` task per node for a multi-node call);
 3. starts every rank with
    `srun --kill-on-bad-exit=1 --ntasks-per-node=G --cpus-per-task=C`, each in its
    own `apptainer exec --cleanenv --nv` with the variables above passed
@@ -166,21 +168,30 @@ on each node. Things that differ from a single-node call:
 
 ## Interconnect preflight
 
-After Slurm allocates the nodes and before any rank starts, the worker runs a
-lightweight check on every node of a multi-node GPU call (one `srun` task per node,
-inside the same image and `--cleanenv` environment as the ranks). A single-node
-call is not checked: its ranks talk over NVLink, PCIe or shared memory, never the
-inter-node fabric, so `fail` never refuses it. The check reads, and never sends
-traffic:
+After Slurm allocates the nodes and before the function or any rank starts, the
+worker runs a lightweight, read-only check on every allocated node of a GPU call:
+single-process, single-node and multi-node alike, inside the same image and
+`--cleanenv` environment as the function or ranks. A single-node call checks its
+one node directly in the batch step; a multi-node call runs one `srun` task per
+node. CPU-only calls (`gpu=0`) and Platforms with the policy `off` are recorded
+as `SKIPPED`. The check reads, and never sends traffic:
 
+- GPU visibility and the expected GPU count, GPU model, driver and CUDA version
+  (from `nvidia-smi` when present and from the driver's procfs files where
+  readable);
+- ECC error counts and XID error state where readable (a bounded `dmesg` or
+  kernel-log fallback);
+- NVLink state and the NVLink/PCIe topology (`nvidia-smi nvlink -s`,
+  `nvidia-smi topo -m`), where available;
+- whether the `nvidia_peermem` module is loaded;
 - the RDMA devices in `/dev/infiniband`;
 - each HCA in `/sys/class/infiniband`, with its ports' state, link layer
   (`InfiniBand`, or `Ethernet` for RoCE) and rate;
 - whether the image's `libibverbs.so.1` loads and which devices it lists;
 - the network interfaces in `/sys/class/net` (what `ip -br link` shows);
-- the node's NVIDIA GPU count, as a topology hint;
-- the `NCCL_*` variables the ranks will see. The batch step also logs the names
-  of `NCCL_*` variables set on the host, which `--cleanenv` does not pass in;
+- the `NCCL_*` variables the function or ranks will see. The batch step also
+  logs the names of `NCCL_*` variables set on the host, which `--cleanenv` does
+  not pass in;
 - which communication libraries the image provides and their versions:
   `libibverbs.so.1` (the file the loader resolved, which names its version, and
   the verbs providers beside it), `libnccl.so.2` (with `ncclGetVersion`, which
@@ -193,11 +204,18 @@ Each node, and the call (its worst node), gets one of:
 
 | Result | Meaning |
 | --- | --- |
-| `PASS` | HCAs are visible, the verbs library loads and lists them, and at least one port is active. The stack NCCL needs for RDMA is present; whether NCCL uses it is not checked. |
-| `WARN` | HCAs are visible but the stack is incomplete, for example the image lacks `libibverbs` or its provider, there is no `uverbs` device, or no port is active. NCCL would likely fall back to TCP sockets. Like every result, this is a static capability check, not the transport the application actually uses. |
-| `UNSUPPORTED` | No RDMA device is visible in the container. |
-| `INCONCLUSIVE` | The check could not finish: a node did not report within the time limit, or a port state was unreadable. |
-| `SKIPPED` | Not checked: a single-process call, a single-node call, a CPU-only distributed call (`gpu=0`), or the Platform set `off`. |
+| `PASS` | Every applicable required check passed: the requested GPUs are visible and healthy on a single-node call, and on a multi-node call HCAs are also visible, the verbs library loads and lists them, and at least one port is active. The stack NCCL needs for RDMA is present; whether NCCL uses it is not checked. |
+| `WARN` | A readable health check reports a problem (for example uncorrected ECC errors, an XID error, or `nvidia_peermem` not loaded), or on a multi-node call HCAs are visible but the fabric stack is incomplete, for example the image lacks `libibverbs` or its provider, there is no `uverbs` device, or no port is active. NCCL would likely fall back to TCP sockets. Like every result, this is a static capability check, not the transport the application actually uses. |
+| `UNSUPPORTED` | No RDMA device is visible in the container for a multi-node call, or an optional diagnostic (a tool or file such as `nvidia-smi`, ECC/XID state, NVLink, peermem) is unavailable or unreadable. An unsupported check is not success and never becomes `PASS`; an unavailable optional check on its own does not downgrade an otherwise passing call. |
+| `INCONCLUSIVE` | The check could not finish: a node did not report within the time limit, a required value or port state was unreadable, or the check itself failed. |
+| `SKIPPED` | Not checked: a CPU-only call (`gpu=0`) or the Platform set `off`. An older worker that wrote no report leaves the attempt unset instead. |
+
+On a single-node call the inter-node fabric checks are informational: a node
+with no RDMA device or no active port does not fail or warn a single-node GPU
+call. Required GPU visibility and health, and (on a multi-node call) the fabric
+classification, decide the result. A node's individual result can be
+`UNSUPPORTED` for an optional check while the call still passes on its required
+checks.
 
 The result is logged in the job's output (`Interconnect preflight status=...`,
 plus one `Interconnect node=...` line per node) and written to
@@ -205,22 +223,45 @@ plus one `Interconnect node=...` line per node) and written to
 Besides the per-node reports, the file records the Platform ID, the Slurm job ID,
 the runtime image's path and SHA-256 (reusing the hash the worker already computes
 for a project environment), and when the preflight started and finished (UTC,
-ISO 8601). A `SKIPPED` record has the Slurm job ID, when it was written and, for a
-distributed call, the Platform ID. The file does not change the outcome record or
-the database schema.
+ISO 8601). A `SKIPPED` record has the Slurm job ID, when it was written and, for
+a distributed call, the Platform ID.
+
+The Controller re-validates that untrusted file when the attempt reaches a final
+state (including a `fail`-mode refusal and a run whose function or ranks failed)
+and stores the bounded, sanitized report with the attempt (migration
+`0054_attempt_interconnect`; see [Database](database#0054-interconnect-preflight-results)).
+A missing, unreadable or malformed report is logged and leaves the attempt unset;
+it is never backfilled. Attempts that have a stored report show it as metadata
+(`run.read`), without needing permission to read the run's output:
+
+- `GetExecution` returns it in `ExecutionStatus.interconnect` (field 28), and
+  the SDK exposes the same normalized report as `ExecutionStatus.interconnect`;
+  `nest execution status <ID>` prints `interconnect: <STATUS> — <reason>
+  (<N> nodes)` and includes the full report in `--json`;
+- the Console's run page shows a compact status badge that expands to per-node
+  details (GPU, driver/CUDA, ECC/XID, NVLink, peermem, RDMA/HCA, libraries and
+  `NCCL_*`); attempts without a report show nothing;
+- the channel execution detail API (`/api/executions/...`) includes the report
+  as each attempt's `interconnect` metadata;
+- Platform administrators read recent summary rows for a Platform through
+  `GET /api/admin/platforms/<platform>/interconnect`; see
+  [Privileged API](privileged-api).
 
 In `warn` mode the preflight never stops a call: if the summary step itself fails,
-the job log says so and the ranks start anyway. In `fail` mode such a failure fails
-the job before any rank starts.
+the job log says so and the function or ranks start anyway. In `fail` mode such a
+failure fails the job before the function or any rank starts, and any result
+other than `PASS` (`WARN`, `UNSUPPORTED` or `INCONCLUSIVE`) refuses the call
+before the function or any rank starts.
 
 The operator chooses the policy with `NEST_SLURM_INTERCONNECT_PREFLIGHT` (or
 `NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`): `warn` by default, `fail` to refuse
 a call that does not pass, or `off`; see
 [Interconnect preflight settings](configuration#interconnect-preflight). A refused
-call fails like a GPU check failure: Slurm reports the job `COMPLETED`, no rank
-started, and the caller gets a `RemoteExecutionError` whose `remote_type` is
-`nest.interconnect.InterconnectPreflightError`, recorded as a
-`remote_application_error` naming that type.
+call fails like a GPU check failure: Slurm reports the job `COMPLETED`, no
+function or rank started, and the caller gets a `RemoteExecutionError` whose
+`remote_type` is `nest.interconnect.InterconnectPreflightError`, recorded as a
+`remote_application_error` naming that type. This applies to single-node and
+single-process GPU calls as well as multi-node calls.
 
 On a runtime image without `libibverbs`, a Nano4 node reports `WARN`: eight InfiniBand HCAs and two RoCE ports visible, verbs library
 missing.
@@ -256,8 +297,8 @@ Other refusals:
   `WorkerProtocolError`, before anything is staged. Only a Controller without a
   [worker bundle](deploy#worker-bundle) can hit this: update `scripts/worker.sbatch`
   in the Platform's legacy `project/` checkout.
-- A multi-node GPU call when the Platform sets `INTERCONNECT_PREFLIGHT=fail` but
-  the deployed worker script does not run the preflight: `WorkerProtocolError`,
+- A GPU call when the Platform sets `INTERCONNECT_PREFLIGHT=fail` but the
+  deployed worker script does not run the preflight: `WorkerProtocolError`,
   before anything is staged.
 - `nodes=0` or a negative count: `ValueError` in the decorator.
 - `nodes` against a Controller older than this release, or one whose

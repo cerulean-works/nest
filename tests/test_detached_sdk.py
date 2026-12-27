@@ -1,5 +1,6 @@
 """The SDK's detached execution handle (C03) against a scripted in-process Controller."""
 
+import json
 import logging
 import os
 import tempfile
@@ -176,6 +177,207 @@ def test_each_submission_has_its_own_key(controller):
     double.submit(1)
     double.submit(2)
     assert len({key for key, _ in controller.submissions}) == 2
+
+
+def interconnect_report():
+    """A full `ExecutionInterconnect` message as the Controller sends it."""
+    return execution_pb2.ExecutionInterconnect(
+        status="WARN",
+        reason="uncorrected ECC errors are reported",
+        mode="fail",
+        node_count=2,
+        recorded_at="2026-01-02T03:04:06+00:00",
+        started_at="2026-01-02T03:04:05+00:00",
+        finished_at="2026-01-02T03:04:06+00:00",
+        platform_id="nano4",
+        slurm_job_id="4242",
+        image="/nest/images/uv-python314.sif",
+        image_sha256="ab" * 32,
+        nodes=[
+            execution_pb2.ExecutionInterconnectNode(
+                node=0,
+                hostname="node0",
+                status="WARN",
+                reason="uncorrected ECC errors are reported",
+                started_at="2026-01-02T03:04:05+00:00",
+                finished_at="2026-01-02T03:04:06+00:00",
+                devices=["uverbs0"],
+                hcas=[
+                    execution_pb2.ExecutionInterconnectHca(
+                        name="mlx5_0",
+                        ports=[
+                            execution_pb2.ExecutionInterconnectPort(
+                                port="1",
+                                state="4: ACTIVE",
+                                link_layer="InfiniBand",
+                                rate="400 Gb/sec (4X NDR)",
+                            )
+                        ],
+                    )
+                ],
+                verbs_loaded=True,
+                verbs_devices=["mlx5_0"],
+                interfaces=[
+                    execution_pb2.ExecutionInterconnectInterface(
+                        name="ib0", kind="infiniband", state="up"
+                    )
+                ],
+                node_gpus=8,
+                gpu=execution_pb2.ExecutionInterconnectGpu(
+                    requested=1,
+                    expected=1,
+                    count=1,
+                    driver="570.86.15",
+                    cuda="13.2",
+                    visible=["0"],
+                    models=["NVIDIA H100 80GB HBM3"],
+                    names=["NVIDIA H100 80GB HBM3"],
+                ),
+                ecc=execution_pb2.ExecutionInterconnectEcc(
+                    readable=True, uncorrected=1, corrected=2
+                ),
+                xid=execution_pb2.ExecutionInterconnectXid(readable=True, errors=0, codes=[]),
+                nvlink=execution_pb2.ExecutionInterconnectNvlink(
+                    readable=True, links=18, active=17, topology=["GPU0", "GPU0 X"]
+                ),
+                peermem=execution_pb2.ExecutionInterconnectPeermem(readable=True, loaded=True),
+                checks={"gpu_visibility": "PASS", "ecc": "WARN"},
+                libraries=[
+                    execution_pb2.ExecutionInterconnectLibrary(
+                        name="libnccl.so.2", loaded=True, version="2.21.5"
+                    ),
+                    execution_pb2.ExecutionInterconnectLibrary(
+                        name="libibverbs.so.1", loaded=True, providers=["libmlx5-rdmav34.so"]
+                    ),
+                ],
+                nccl_env={"NCCL_DEBUG": "WARN", "NCCL_IB_DISABLE": "0"},
+            ),
+            execution_pb2.ExecutionInterconnectNode(
+                node=1,
+                hostname="node1",
+                status="PASS",
+                reason="all applicable checks passed",
+            ),
+        ],
+    )
+
+
+def normalized_interconnect():
+    """The normalized dict shape `ExecutionStatus.interconnect` exposes."""
+    return {
+        "status": "WARN",
+        "reason": "uncorrected ECC errors are reported",
+        "mode": "fail",
+        "node_count": 2,
+        "recorded_at": "2026-01-02T03:04:06+00:00",
+        "started_at": "2026-01-02T03:04:05+00:00",
+        "finished_at": "2026-01-02T03:04:06+00:00",
+        "platform_id": "nano4",
+        "slurm_job_id": "4242",
+        "image": "/nest/images/uv-python314.sif",
+        "image_sha256": "ab" * 32,
+        "nodes": [
+            {
+                "node": 0,
+                "hostname": "node0",
+                "status": "WARN",
+                "reason": "uncorrected ECC errors are reported",
+                "started_at": "2026-01-02T03:04:05+00:00",
+                "finished_at": "2026-01-02T03:04:06+00:00",
+                "devices": ["uverbs0"],
+                "hcas": [
+                    {
+                        "name": "mlx5_0",
+                        "ports": [
+                            {
+                                "port": "1",
+                                "state": "4: ACTIVE",
+                                "link_layer": "InfiniBand",
+                                "rate": "400 Gb/sec (4X NDR)",
+                            }
+                        ],
+                    }
+                ],
+                "verbs": {"loaded": True, "devices": ["mlx5_0"]},
+                "interfaces": [{"name": "ib0", "kind": "infiniband", "state": "up"}],
+                "node_gpus": 8,
+                "gpu": {
+                    "requested": 1,
+                    "visible": ["0"],
+                    "expected": 1,
+                    "count": 1,
+                    "driver": "570.86.15",
+                    "cuda": "13.2",
+                    "models": ["NVIDIA H100 80GB HBM3"],
+                    "names": ["NVIDIA H100 80GB HBM3"],
+                },
+                "ecc": {"readable": True, "uncorrected": 1, "corrected": 2},
+                "xid": {"readable": True, "errors": 0, "codes": []},
+                "nvlink": {
+                    "readable": True,
+                    "links": 18,
+                    "active": 17,
+                    "topology": ["GPU0", "GPU0 X"],
+                },
+                "peermem": {"readable": True, "loaded": True},
+                "checks": {"gpu_visibility": "PASS", "ecc": "WARN"},
+                "libraries": {
+                    "libnccl.so.2": {"loaded": True, "version": "2.21.5"},
+                    "libibverbs.so.1": {"loaded": True, "providers": ["libmlx5-rdmav34.so"]},
+                },
+                "nccl_env": {"NCCL_DEBUG": "WARN", "NCCL_IB_DISABLE": "0"},
+            },
+            {
+                "node": 1,
+                "hostname": "node1",
+                "status": "PASS",
+                "reason": "all applicable checks passed",
+                "started_at": None,
+                "finished_at": None,
+                "devices": [],
+                "hcas": [],
+                "verbs": {"loaded": False, "devices": []},
+                "interfaces": [],
+                "node_gpus": None,
+                "gpu": {
+                    "requested": None,
+                    "visible": [],
+                    "expected": None,
+                    "count": None,
+                    "driver": None,
+                    "cuda": None,
+                    "models": [],
+                    "names": [],
+                },
+                "ecc": {"readable": False, "uncorrected": None, "corrected": None},
+                "xid": {"readable": False, "errors": None, "codes": []},
+                "nvlink": {"readable": False, "links": None, "active": None, "topology": []},
+                "peermem": {"readable": False, "loaded": None},
+                "checks": {},
+                "libraries": {},
+                "nccl_env": {},
+            },
+        ],
+    }
+
+
+def test_status_exposes_the_interconnect_report_and_keeps_it_json_ready(controller):
+    controller.states = [
+        status(
+            "SUCCEEDED",
+            exit_code_known=True,
+            outcome="returned",
+            interconnect=interconnect_report(),
+        )
+    ]
+    seen = Execution.attach(EXECUTION_ID).status()
+    assert seen.interconnect == normalized_interconnect()
+    payload = seen.as_dict()
+    assert payload["succeeded"] is True
+    assert payload["interconnect"] == normalized_interconnect()
+    json.dumps(payload)
+    controller.states = [status("SUCCEEDED", exit_code_known=True, outcome="returned")]
+    assert Execution.attach(EXECUTION_ID).status().interconnect is None
 
 
 @pytest.mark.parametrize(

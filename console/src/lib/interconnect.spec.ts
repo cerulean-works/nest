@@ -1,0 +1,117 @@
+import { describe, expect, it } from 'vitest';
+import {
+	interconnectDevicesValue,
+	interconnectEccValue,
+	interconnectGpuLines,
+	interconnectHcaLines,
+	interconnectLibraryName,
+	interconnectLibraryValue,
+	interconnectNcclEnv,
+	interconnectNvlinkValue,
+	interconnectPeermemValue,
+	interconnectTone,
+	interconnectVerbsValue,
+	interconnectXidValue,
+	type InterconnectGpu
+} from './interconnect.ts';
+
+const gpu: InterconnectGpu = {
+	requested: 2,
+	visible: ['0', '1'],
+	expected: 2,
+	count: 2,
+	driver: '570.86.15',
+	cuda: '13.2',
+	models: ['NVIDIA H100 80GB HBM3'],
+	names: ['NVIDIA H100 80GB HBM3']
+};
+
+describe('interconnect', () => {
+	it('colours every preflight status honestly', () => {
+		expect(interconnectTone('PASS')).toBe('finished');
+		expect(interconnectTone('WARN')).toBe('preempting');
+		expect(interconnectTone('UNSUPPORTED')).toBe('failed');
+		expect(interconnectTone('INCONCLUSIVE')).toBe('idle');
+		expect(interconnectTone('SKIPPED')).toBe('idle');
+	});
+
+	it('says what GPUs the container sees beside the Slurm assignment', () => {
+		expect(interconnectGpuLines(gpu)).toEqual([
+			'NVIDIA H100 80GB HBM3',
+			'CUDA devices 2 · Visible 0, 1 · Assigned 2 · Requested 2'
+		]);
+		expect(interconnectGpuLines({ ...gpu, models: [], visible: null, expected: null })).toEqual([
+			'Not recorded',
+			'CUDA devices 2 · Not set · Requested 2'
+		]);
+		expect(interconnectGpuLines({ ...gpu, count: null, visible: [] })).toEqual([
+			'NVIDIA H100 80GB HBM3',
+			'Visible None · Assigned 2 · Requested 2'
+		]);
+	});
+
+	it('never claims an unreadable or missing health check passed', () => {
+		expect(interconnectEccValue({ readable: true, uncorrected: 0, corrected: 3 })).toBe(
+			'Uncorrected 0 · Corrected 3'
+		);
+		expect(interconnectEccValue({ readable: false, uncorrected: null, corrected: null })).toBe(
+			'Unreadable'
+		);
+		expect(interconnectEccValue({ readable: true, uncorrected: null, corrected: null })).toBe(
+			'Not recorded'
+		);
+		expect(interconnectXidValue({ readable: true, errors: 0, codes: [] })).toBe(
+			'Errors recorded 0'
+		);
+		expect(interconnectXidValue({ readable: true, errors: 2, codes: [79, 119] })).toBe(
+			'Errors recorded 2 · Codes 79, 119'
+		);
+		expect(interconnectXidValue({ readable: false, errors: null, codes: [] })).toBe('Unreadable');
+		expect(interconnectNvlinkValue({ readable: true, links: 18, active: 18, topology: [] })).toBe(
+			'18 of 18 links active'
+		);
+		expect(
+			interconnectNvlinkValue({ readable: true, links: null, active: null, topology: ['GPU0'] })
+		).toBe('Not recorded');
+		expect(
+			interconnectNvlinkValue({ readable: false, links: null, active: null, topology: [] })
+		).toBe('Unreadable');
+		expect(interconnectPeermemValue({ readable: true, loaded: true })).toBe('Loaded');
+		expect(interconnectPeermemValue({ readable: true, loaded: false })).toBe('Not loaded');
+		expect(interconnectPeermemValue({ readable: false, loaded: null })).toBe('Unreadable');
+	});
+
+	it('describes RDMA devices, verbs, HCAs and communication libraries', () => {
+		expect(interconnectDevicesValue([])).toBe('None');
+		expect(interconnectDevicesValue(['uverbs0', 'uverbs1'])).toBe('uverbs0, uverbs1');
+		expect(interconnectVerbsValue({ loaded: false, devices: [] })).toBe('Not loaded');
+		expect(interconnectVerbsValue({ loaded: true, devices: [] })).toBe('No devices');
+		expect(interconnectVerbsValue({ loaded: true, devices: ['mlx5_0'] })).toBe('mlx5_0');
+		expect(interconnectHcaLines([])).toEqual(['None']);
+		expect(interconnectHcaLines([{ name: 'mlx5_0', ports: [] }])).toEqual(['mlx5_0 (no ports)']);
+		expect(
+			interconnectHcaLines([
+				{
+					name: 'mlx5_0',
+					ports: [
+						{ port: '1', state: '4: ACTIVE', link_layer: 'InfiniBand', rate: '200 Gb/s' },
+						{ port: '2', state: null, link_layer: null, rate: null }
+					]
+				}
+			])
+		).toEqual(['mlx5_0 port 1: 4: ACTIVE · InfiniBand · 200 Gb/s', 'mlx5_0 port 2: Not recorded']);
+		expect(interconnectLibraryName('libnccl.so.2')).toBe('NCCL');
+		expect(interconnectLibraryName('libucp.so.0')).toBe('UCX');
+		expect(interconnectLibraryName('libmpi.so.40')).toBe('MPI');
+		expect(interconnectLibraryName('libibverbs.so.1')).toBe('RDMA verbs');
+		expect(interconnectLibraryName('libunknown.so')).toBe('libunknown.so');
+		expect(interconnectLibraryValue({ loaded: true, version: '2.21.5' })).toBe('2.21.5');
+		expect(interconnectLibraryValue({ loaded: true })).toBe('Loaded');
+		expect(interconnectLibraryValue({ loaded: false })).toBe('Not loaded');
+		expect(interconnectNcclEnv({})).toEqual(['None set']);
+		expect(interconnectNcclEnv({ NCCL_IB_DISABLE: '0', NCCL_DEBUG: 'INFO' })).toEqual([
+			'NCCL_IB_DISABLE=0',
+			'NCCL_DEBUG=INFO'
+		]);
+	});
+});

@@ -25,6 +25,8 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `POST` | `/api/admin/projects/<id>/accounts/link`, `/unlink` | Slurm account link |
 | `GET` | `/api/admin/platforms` | The Platform catalog |
 | `GET` | `/api/admin/platforms/<platform>/accounts` | A Platform's Slurm accounts |
+| `GET` | `/api/admin/platforms/<platform>/storage` | A Platform's run storage health |
+| `GET` | `/api/admin/platforms/<platform>/interconnect?limit` | Recent interconnect preflight results on the Platform, newest first (`limit` 1 to 100, default 50) |
 | `GET` | `/api/admin/limits` | Every Platform's limit ceilings and the Projects with limits of their own |
 | `POST` | `/api/admin/platforms/<platform>/ceilings` | Set or clear a ceiling: `{"limit", "value" (null clears), "expected_version", "reason"}` |
 | `GET` | `/api/admin/projects/<id>/limits` | A Project's usage limits, ceilings and current use |
@@ -41,12 +43,20 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `GET` | `/api/admin/ci-access?status&limit` | CI access requests (G02e), pending by default |
 | `GET` | `/api/admin/ci-access/<id>` | One CI access request |
 | `POST` | `/api/admin/ci-access/<id>/approve`, `/reject`, `/revoke` | Decide or revoke it (see [`auth.ci_access_api`]) |
+| `GET` | `/api/admin/audit?limit&before&event&project_id&actor_user_id&target_user_id&changes` | Security audit log |
+
+`/api/admin/platforms/<platform>/interconnect?limit=N` answers
+`{"results": [...]}` newest first, with each recorded attempt's `attempt_id`,
+`execution_id`, `project_id`, `project_name`, `attempt`, `status`, `reason`
+(constant phrase or `null`), `node_count` and `recorded_at` (ISO 8601). A missing
+Platform answers `404`; a `limit` outside 1 to 100 answers `400`. `attempt_id` is
+the attempt's numeric registry ID as a decimal string (the `execution_attempts`
+identity is a `bigint`, not a UUID), so it is never a UUID.
 
 Every Provider approval answer carries `policy`: the serving Controller's
 `source` (`database`, `environment` or `unknown`), its `provider`, and
 `approvals_effective`, which is `false` unless recorded approvals decide here.
 Recorded revocations refuse new submissions in either mode.
-| `GET` | `/api/admin/audit?limit&before&event&project_id&actor_user_id&target_user_id&changes` | Security audit log |
 
 Granting or revoking `platform_admin` takes `{"reason": "..."}` and answers
 `{"changed": bool, "user": {...}}`, the User as stored after the change; `changed`
@@ -166,6 +176,7 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("platforms",): ("GET",),
     ("platforms", "{ref}", "accounts"): ("GET",),
     ("platforms", "{ref}", "storage"): ("GET",),
+    ("platforms", "{ref}", "interconnect"): ("GET",),
     ("platforms", "{ref}", "ceilings"): ("POST",),
     ("limits",): ("GET",),
     ("provider-approvals",): ("GET",),
@@ -793,6 +804,27 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
         handler._json(HTTPStatus.OK, {"platforms": [platform_json(p) for p in platforms]})
     elif route == ("platforms", "{ref}", "storage"):
         handler._json(HTTPStatus.OK, storage_json(service.platform_storage(who, parts[1])))
+    elif route == ("platforms", "{ref}", "interconnect"):
+        results = service.platform_interconnect(who, parts[1], limit=limit)
+        handler._json(
+            HTTPStatus.OK,
+            {
+                "results": [
+                    {
+                        "attempt_id": str(result.attempt_id),
+                        "execution_id": result.execution_id,
+                        "project_id": str(result.project_id),
+                        "project_name": result.project_name,
+                        "attempt": result.attempt,
+                        "status": result.status,
+                        "reason": result.reason,
+                        "node_count": result.node_count,
+                        "recorded_at": _iso(result.recorded_at),
+                    }
+                    for result in results
+                ]
+            },
+        )
     elif route == ("platforms", "{ref}", "accounts"):
         accounts = service.list_accounts(who, parts[1])
         handler._json(HTTPStatus.OK, {"accounts": [account_json(a) for a in accounts]})

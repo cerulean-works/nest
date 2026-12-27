@@ -813,6 +813,60 @@ class DetailTests(_ConsoleExecutionsBase):
         unknown = secrets.token_hex(16)
         self.assertEqual(self.api("GET", self.path(unknown), self.owner)[0], 404)
 
+    def test_attempt_interconnect_is_visible_to_every_role_as_metadata(self):
+        execution_id = self.submit_as(self.member)
+        answer = self.ok("GET", self.path(execution_id), self.member)
+        [attempt] = answer["attempts"]
+        report = attempt["interconnect"]
+        self.assertEqual(
+            (report["status"], report["reason"], report["node_count"]),
+            ("SKIPPED", "CPU-only call", 0),
+        )
+        self.assertEqual(report["nodes"], [])
+        # A viewer may not read the output, but the report is metadata under run.read.
+        viewer = self.ok("GET", self.path(execution_id), self.viewer)
+        self.assertFalse(viewer["permissions"]["read_output"])
+        self.assertEqual(viewer["attempts"][0]["interconnect"], report)
+        # The listing row does not carry the per-node report.
+        [row] = self.ok("GET", self.path(), self.viewer)["executions"]
+        self.assertNotIn("interconnect", row)
+
+    def test_a_gpu_attempts_report_reaches_a_viewer_without_output_permission(self):
+        status = self.stub.SubmitExecution(
+            execution_pb2.ExecuteRequest(payload=cloudpickle.dumps((lambda: 42, (), {})), gpu=1),
+            timeout=30,
+            metadata=self.metadata(
+                self.token(self.member), x_nest_idempotency_key=secrets.token_hex()
+            ),
+        )
+        self.idle()
+        self.get(status.execution_id)
+        seen = self.ok("GET", self.path(status.execution_id), self.viewer)
+        self.assertFalse(seen["permissions"]["read_output"])
+        [attempt] = seen["attempts"]
+        report = attempt["interconnect"]
+        self.assertEqual(
+            (report["status"], report["reason"], report["node_count"]),
+            ("PASS", "all applicable checks passed", 1),
+        )
+        [node] = report["nodes"]
+        self.assertEqual(node["gpu"]["visible"], ["0"])
+        self.assertEqual(node["gpu"]["models"], ["NVIDIA H100 80GB HBM3"])
+        self.assertEqual((node["ecc"]["readable"], node["ecc"]["uncorrected"]), (True, 0))
+        self.assertEqual(node["peermem"], {"readable": True, "loaded": True})
+        self.assertEqual(node["checks"]["gpu_visibility"], "PASS")
+        # No free-form output or error text rides along with the metadata.
+        self.assertIsNone(attempt["error_message"])
+
+    def test_an_attempt_without_a_recorded_report_exposes_no_interconnect(self):
+        # An older worker or attempt left no report: later reads do not invent one.
+        with mock.patch.object(SlurmBackend, "read_interconnect", return_value=None):
+            execution_id = self.submit_as(self.member)
+        for user in (self.member, self.viewer):
+            with self.subTest(user=user):
+                seen = self.ok("GET", self.path(execution_id), user)
+                self.assertIsNone(seen["attempts"][0]["interconnect"])
+
 
 class LogTests(_ConsoleExecutionsBase):
     def test_the_submitter_and_managers_read_it_and_a_viewer_is_refused(self):

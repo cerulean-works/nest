@@ -5,6 +5,7 @@
 
 import type { StateTone } from '@cerulean-works/ui';
 import { formatLocale } from './i18n.ts';
+import type { InterconnectReport } from './interconnect.ts';
 import { m } from './paraglide/messages.js';
 
 export const STATES = [
@@ -140,6 +141,11 @@ export interface Attempt {
 	resources: Resources;
 	environment_build: EnvironmentBuild | null;
 	accounting: Accounting | null;
+	/**
+	 * The attempt's validated interconnect preflight report (migration 0054), `null` when none
+	 * was stored; absent from an older Controller. Metadata under `run.read`.
+	 */
+	interconnect?: InterconnectReport | null;
 }
 
 /**

@@ -412,6 +412,119 @@ message ExecutionStatus {
     // observed_slurm.partition, once Slurm reports one). Unset for fixed
     // placement and from a Controller older than this field.
     PartitionPlacement placement = 27;
+    // The latest attempt's validated interconnect preflight report, recorded
+    // once the attempt is final (single-node, single-process and multi-node GPU
+    // calls alike; SKIPPED for a CPU-only call or off mode). Unset for an
+    // attempt with no report (an older worker or attempt), and from a Controller
+    // older than this field. Only constant reason phrases and bounded values;
+    // never user code or log content.
+    ExecutionInterconnect interconnect = 28;
+}
+
+// One attempt's interconnect preflight result. Every call status is PASS, WARN,
+// UNSUPPORTED, INCONCLUSIVE or SKIPPED; SKIPPED has no nodes.
+message ExecutionInterconnect {
+    string status = 1;
+    // A constant, API-safe reason phrase, never free-form worker text.
+    string reason = 2;
+    // "warn", "fail" or "off"; empty for a report that did not record it.
+    string mode = 3;
+    // Nodes checked: 0 when SKIPPED, otherwise 1 to 256.
+    int32 node_count = 4;
+    // RFC 3339, UTC.
+    string recorded_at = 5;
+    string started_at = 6;
+    string finished_at = 7;
+    string platform_id = 8;
+    string slurm_job_id = 9;
+    string image = 10;
+    string image_sha256 = 11;
+    repeated ExecutionInterconnectNode nodes = 12;
+}
+
+// One checked node's report. Optional checks that the hardware or commands did
+// not report say so (unreadable) and are never claimed as a pass.
+message ExecutionInterconnectNode {
+    int32 node = 1;
+    string hostname = 2;
+    string status = 3;
+    string reason = 4;
+    string started_at = 5;
+    string finished_at = 6;
+    repeated string devices = 7;
+    repeated ExecutionInterconnectHca hcas = 8;
+    bool verbs_loaded = 9;
+    repeated string verbs_devices = 10;
+    repeated ExecutionInterconnectInterface interfaces = 11;
+    optional int32 node_gpus = 12;
+    ExecutionInterconnectGpu gpu = 13;
+    ExecutionInterconnectEcc ecc = 14;
+    ExecutionInterconnectXid xid = 15;
+    ExecutionInterconnectNvlink nvlink = 16;
+    ExecutionInterconnectPeermem peermem = 17;
+    map<string, string> checks = 18;
+    repeated ExecutionInterconnectLibrary libraries = 19;
+    map<string, string> nccl_env = 20;
+}
+
+message ExecutionInterconnectHca {
+    string name = 1;
+    repeated ExecutionInterconnectPort ports = 2;
+}
+
+message ExecutionInterconnectPort {
+    string port = 1;
+    string state = 2;
+    string link_layer = 3;
+    string rate = 4;
+}
+
+message ExecutionInterconnectInterface {
+    string name = 1;
+    string kind = 2;
+    string state = 3;
+}
+
+message ExecutionInterconnectGpu {
+    optional int32 requested = 1;
+    optional int32 expected = 2;
+    optional int32 count = 3;
+    string driver = 4;
+    string cuda = 5;
+    repeated string visible = 6;
+    repeated string models = 7;
+    repeated string names = 8;
+}
+
+message ExecutionInterconnectEcc {
+    bool readable = 1;
+    optional int32 uncorrected = 2;
+    optional int32 corrected = 3;
+}
+
+message ExecutionInterconnectXid {
+    bool readable = 1;
+    optional int32 errors = 2;
+    repeated int32 codes = 3;
+}
+
+message ExecutionInterconnectNvlink {
+    bool readable = 1;
+    optional int32 links = 2;
+    optional int32 active = 3;
+    repeated string topology = 4;
+}
+
+message ExecutionInterconnectPeermem {
+    bool readable = 1;
+    optional bool loaded = 2;
+}
+
+message ExecutionInterconnectLibrary {
+    string name = 1;
+    bool loaded = 2;
+    string version = 3;
+    repeated string providers = 4;
 }
 
 // One automatic placement decision, as recorded with the attempt. Candidates are

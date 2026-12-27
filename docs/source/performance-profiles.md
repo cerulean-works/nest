@@ -26,9 +26,11 @@ only worth using if measurements on the target Platform show it helps.
 
 ## What Nest launches today
 
-When the interconnect preflight is enabled, it runs one probe task per node with
-its own `srun` before the ranks start. The rank launch below is unchanged by it,
-and the benchmark does not include the preflight step.
+When the interconnect preflight is enabled, every GPU call runs a read-only probe
+on each allocated node before the function or ranks start: directly in the batch
+step for a single-node call, or one probe task per node with its own `srun` for a
+multi-node call. CPU-only calls skip it. The rank launch below is unchanged by
+it, and the benchmark does not include the preflight step.
 
 | Setting | Single-process call | Distributed call (`nodes=`) | Source |
 | --- | --- | --- | --- |

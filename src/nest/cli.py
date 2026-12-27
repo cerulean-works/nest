@@ -1321,6 +1321,13 @@ def _print_status(status) -> None:
         print(f"  exit code:  {status.exit_code} (signal {status.exit_signal})")
     if status.outcome is not None:
         print(f"  outcome:    {status.outcome}")
+    if status.interconnect is not None:
+        interconnect = status.interconnect
+        count = interconnect.get("node_count", 0)
+        print(
+            f"  interconnect: {interconnect.get('status')} — "
+            f"{interconnect.get('reason')} ({count} node{'s' if count != 1 else ''})"
+        )
     if status.error_kind is not None:
         print(f"  error:      {error_text(status.error_kind, status.error_message)}")
     if status.build_log_tail:

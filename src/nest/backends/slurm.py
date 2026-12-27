@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import ClassVar
 
-from .. import outcome, user_output
+from .. import interconnect, outcome, user_output
 from .. import partition_discovery as discovery
 from .. import python_version as nest_python
 from .. import source as nest_source
@@ -3710,15 +3710,20 @@ class SlurmBackend:
 
     def worker_interconnect_preflight(self) -> bool:
         """
-        Whether the deployed worker script runs the interconnect preflight
-        (`# nest-worker-interconnect-preflight: 1`), read before a distributed
-        submission the Platform requires it to pass. A script without the line ignores
-        the preflight arguments, so `fail` mode could not be enforced.
+        Whether the deployed worker script runs the interconnect preflight on every
+        GPU call: it declares both `# nest-worker-interconnect-preflight: 1` (honors
+        the preflight arguments) and
+        `# nest-worker-interconnect-preflight-all-gpu: 1` (also runs the check for a
+        single-process or single-node GPU call, which an older script skipped). Read
+        before a GPU submission the Platform requires to pass. A script from before
+        either line could not enforce `fail`, so it is refused before staging.
 
         Raises:
             Like [`backends.slurm.SlurmBackend.worker_protocol`].
         """
-        return self._worker_declares("nest-worker-interconnect-preflight")
+        return self._worker_declares(
+            "nest-worker-interconnect-preflight"
+        ) and self._worker_declares("nest-worker-interconnect-preflight-all-gpu")
 
     def worker_step_options(self) -> bool:
         """
@@ -4032,15 +4037,14 @@ class SlurmBackend:
             step_options=bool(step_options),
         )
         preflight = self.config.shape.interconnect_preflight
-        if shape.distributed:
-            # Only a multi-node GPU call is checked; see scripts/worker.sbatch.
-            checked = preflight == "fail" and gpu > 0 and nodes > 1
-            if checked and not self.worker_interconnect_preflight():
-                raise WorkerProtocolError(
-                    "The Platform requires a passing interconnect preflight, but the deployed "
-                    "worker script does not run one; update the Platform's Nest checkout. "
-                    "Nothing was staged or submitted"
-                )
+        # Every GPU call is checked, single-node and single-process alike; see
+        # scripts/worker.sbatch.
+        if preflight == "fail" and gpu > 0 and not self.worker_interconnect_preflight():
+            raise WorkerProtocolError(
+                "The Platform requires a passing interconnect preflight, but the deployed "
+                "worker script does not run one; update the Platform's Nest checkout. "
+                "Nothing was staged or submitted"
+            )
 
         container = self.config.container_executable
 
@@ -4074,6 +4078,15 @@ class SlurmBackend:
             # interconnect preflight ignores the last three.
             script_args += (
                 "distributed",
+                preflight,
+                str(self.config.shape.interconnect_preflight_timeout),
+                self.config.platform_id,
+            )
+        elif gpu > 0:
+            # Single-node and single-process GPU calls run the same preflight; a
+            # script without the preflight marker ignores these arguments.
+            script_args += (
+                "",
                 preflight,
                 str(self.config.shape.interconnect_preflight_timeout),
                 self.config.platform_id,
@@ -4503,6 +4516,55 @@ class SlurmBackend:
         if not data.startswith(self._OUTCOME_PRESENT):
             raise RemoteCommandError("Unexpected reply while reading the worker's outcome record")
         return outcome.parse(data[len(self._OUTCOME_PRESENT) :])
+
+    def read_interconnect(self, job_dir: str) -> bytes | None:
+        """
+        Reads an attempt's bounded interconnect preflight record (`interconnect.json`)
+        over SSH, at most [`interconnect.MAX_REPORT_BYTES`] plus one byte so an
+        oversized file is rejected by [`interconnect.parse_report`].
+
+        Args:
+            job_dir (`str`): The attempt's artifact directory, as returned by
+                [`backends.slurm.SlurmBackend.submit_payload`] or
+                [`backends.slurm.SlurmBackend.attempt_dir`].
+
+        Returns:
+            `bytes` or `None`: The raw JSON record, or `None` when no record exists
+                there (for example an older worker, a CPU-only call in `off` mode, or
+                an attempt stopped before the preflight wrote it).
+
+        Raises:
+            [`interconnect.InterconnectUnreadableError`]: If the path exists but is
+                not a readable regular file.
+            [`errors.SessionUnavailableError`], [`errors.SSHError`],
+            [`errors.RemoteCommandError`], [`errors.SSHTimeoutError`]: If it cannot
+                be read now.
+        """
+        self._require_session(Operation.RESULT)
+        directory = shlex.quote(job_dir)
+        path = shlex.quote(f"{job_dir}/interconnect.json")
+        present, absent, no_access = (
+            marker.decode().strip()
+            for marker in (self._OUTCOME_PRESENT, self._OUTCOME_ABSENT, self._OUTCOME_NO_ACCESS)
+        )
+        data = self._ssh(
+            f"if [ -e {directory} ] && ! [ -x {directory} ]; then echo {no_access}; "
+            f"elif [ -e {path} ] || [ -L {path} ]; then "
+            f"if [ -f {path} ] && [ -r {path} ]; then echo {present} && "
+            f"head -c {interconnect.MAX_REPORT_BYTES + 1} {path}; else echo {no_access}; fi; "
+            f"else echo {absent}; fi"
+        )
+        if data == self._OUTCOME_ABSENT:
+            return None
+        if data == self._OUTCOME_NO_ACCESS:
+            raise interconnect.InterconnectUnreadableError(
+                "The interconnect report is not a readable regular file"
+            )
+        if not data.startswith(self._OUTCOME_PRESENT):
+            raise RemoteCommandError(
+                "Unexpected reply while reading the worker's interconnect report"
+            )
+        return data[len(self._OUTCOME_PRESENT) :]
 
     def stage_environment_files(self, project_dir: str) -> str:
         """

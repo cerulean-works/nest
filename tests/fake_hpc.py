@@ -828,6 +828,63 @@ if (STATE / "fabric-summary-fails").exists() and "nest.interconnect summarize" i
     sys.exit(f"fake {tool}: interconnect summary failed")
 os.execvpe(command[0], command, env)
 """,
+    "nvidia-smi": """
+args = sys.argv[1:]
+log("nvidia-smi", argv=args)
+config_path = STATE / "gpu.json"
+gpu = json.loads(config_path.read_text()) if config_path.exists() else {}
+if not gpu.get("nvidia_smi", True):
+    print("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.", file=sys.stderr)
+    sys.exit(9)
+visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+if visible is None:
+    devices = [0]
+elif not visible.strip():
+    devices = []
+else:
+    devices = [part.strip() for part in visible.split(",") if part.strip()]
+model = gpu.get("model", "NVIDIA H100 80GB HBM3")
+driver_version = gpu.get("driver", "570.86.15")
+cuda = gpu.get("cuda", "13.2")
+if args[:1] == ["--query-gpu=index,name,uuid,driver_version,memory.total"]:
+    for index, _device in enumerate(devices):
+        print(f"{index}, {model}, GPU-00000000-0000-0000-0000-{index:012d}, {driver_version}, 81559")
+    sys.exit(0)
+if args[:1] == ["--query-gpu=index,ecc.errors.uncorrected.volatile.total,ecc.errors.corrected.volatile.total"]:
+    for index, _device in enumerate(devices):
+        print(f"{index}, {gpu.get('ecc_uncorrected', 0)}, {gpu.get('ecc_corrected', 0)}")
+    sys.exit(0)
+if args == ["nvlink", "-s"]:
+    links = int(gpu.get("nvlink_links", 1))
+    active = int(gpu.get("nvlink_active", links))
+    if devices:
+        print(f"GPU 0: {model}")
+        for link in range(links):
+            speed = "25.781 GB/s" if link < active else "inactive"
+            print(f"\\tLink {link}: {speed}")
+    sys.exit(0)
+if args == ["topo", "-m"]:
+    print("        GPU0")
+    print("GPU0     X")
+    sys.exit(0)
+if not args:
+    print("+-----------------------------------------------------------------------------+")
+    print(f"| NVIDIA-SMI {driver_version}    Driver Version: {driver_version}    CUDA Version: {cuda} |")
+    print("+-----------------------------------------------------------------------------+")
+    sys.exit(0)
+sys.exit(f"fake nvidia-smi: unsupported arguments {args}")
+""",
+    "dmesg": """
+args = sys.argv[1:]
+log("dmesg", argv=args)
+config_path = STATE / "gpu.json"
+gpu = json.loads(config_path.read_text()) if config_path.exists() else {}
+if not gpu.get("dmesg", True):
+    print("dmesg: read kernel buffer failed: Operation not permitted", file=sys.stderr)
+    sys.exit(1)
+for code in gpu.get("xid_codes", []):
+    print(f"[12345.678901] NVRM: Xid (PCI:0000:01:00): {code}, fake XID")
+""",
     "uv": """
 args = sys.argv[1:]
 ENV_KEYS = (
@@ -1077,6 +1134,7 @@ class FakeHpc:
             build_fake_libibverbs(self.rdma_libs)
         # No high-speed network until `fabric` describes one.
         (self.state / "fabric").mkdir()
+        self.gpu_diagnostics()
 
         for name, body in {**_SHIMS, "singularity": _SHIMS["apptainer"]}.items():
             path = self.bin / name
@@ -1176,6 +1234,71 @@ class FakeHpc:
     def fail_interconnect_summary(self) -> None:
         """Makes the worker script's interconnect `summarize` step exit with an error."""
         (self.state / "fabric-summary-fails").write_text("")
+
+    def gpu_diagnostics(
+        self,
+        *,
+        model: str = "NVIDIA H100 80GB HBM3",
+        driver: str = "570.86.15",
+        cuda: str = "13.2",
+        ecc_uncorrected: int = 0,
+        ecc_corrected: int = 0,
+        xid_codes: list[int] | None = None,
+        nvlink_links: int = 1,
+        nvlink_active: int | None = None,
+        peermem: bool = True,
+        nvidia_smi: bool = True,
+        dmesg: bool = True,
+    ) -> None:
+        """Describes the GPU health every node's container sees.
+
+        Writes fake NVIDIA procfs entries and `nvidia_peermem` under the
+        interconnect root, and the state the fake `nvidia-smi` and `dmesg` shims
+        read. A clean GPU passes every readable check by default.
+
+        Args:
+            model (`str`): GPU model reported by procfs and `nvidia-smi`.
+            driver (`str`): Driver version reported by procfs and `nvidia-smi`.
+            cuda (`str`): CUDA version reported by `nvidia-smi`.
+            ecc_uncorrected (`int`): Uncorrected volatile ECC errors per GPU.
+            ecc_corrected (`int`): Corrected volatile ECC errors per GPU.
+            xid_codes (`list[int]`, *optional*): XID codes `dmesg` reports.
+            nvlink_links (`int`): NVLink links `nvidia-smi nvlink -s` lists.
+            nvlink_active (`int`, *optional*): Active links; defaults to all.
+            peermem (`bool`, *optional*, defaults to `True`): Whether
+                `nvidia_peermem` is in `/sys/module`.
+            nvidia_smi (`bool`, *optional*, defaults to `True`): Whether
+                `nvidia-smi` succeeds.
+            dmesg (`bool`, *optional*, defaults to `True`): Whether `dmesg` succeeds.
+        """
+        root = self.state / "fabric"
+        modules = root / "sys" / "module"
+        modules.mkdir(parents=True, exist_ok=True)
+        module = modules / "nvidia_peermem"
+        if peermem:
+            module.mkdir(exist_ok=True)
+        elif module.exists():
+            module.rmdir()
+        proc = root / "proc" / "driver" / "nvidia"
+        gpu_dir = proc / "gpus" / "0000:01:00.0"
+        gpu_dir.mkdir(parents=True, exist_ok=True)
+        (proc / "version").write_text(
+            f"NVRM version: NVIDIA UNIX x86_64 Kernel Module  {driver}  fake\n"
+        )
+        (gpu_dir / "information").write_text(f"Model: \t\t {model}\n")
+        config = {
+            "model": model,
+            "driver": driver,
+            "cuda": cuda,
+            "ecc_uncorrected": ecc_uncorrected,
+            "ecc_corrected": ecc_corrected,
+            "xid_codes": list(xid_codes or []),
+            "nvlink_links": nvlink_links,
+            "nvlink_active": nvlink_links if nvlink_active is None else nvlink_active,
+            "nvidia_smi": nvidia_smi,
+            "dmesg": dmesg,
+        }
+        (self.state / "gpu.json").write_text(json.dumps(config))
 
     def gpu_environment(self, **variables: str | None) -> None:
         """Overrides the GPU allocation variables later batch jobs start with.

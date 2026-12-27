@@ -5,6 +5,7 @@ Every test runs against a real PostgreSQL named by `NEST_TEST_DATABASE_URL` (see
 opening a new one on the same database, so only what was committed survives.
 """
 
+import json
 import logging
 import threading
 import uuid
@@ -15,6 +16,7 @@ from typing import Any
 import psycopg
 from postgres_fixture import PostgresTestCase, connect
 
+from nest import interconnect
 from nest.config import load_database_config
 from nest.db import (
     EXECUTION_AUTHORITIES,
@@ -56,6 +58,80 @@ CONTROLLER_PIN_COLUMNS = (
 CONTROLLER_PIN_VALUES = ", 'controller_owned', 1, 1"
 # An attempt recorded at schema 0014, before bindings existed (no authority pin).
 ALICE = HPCPrincipal("alice", 1001, binding_id="binding-1", binding_version=3)
+
+
+def _interconnect_report(status="PASS", *, finished_at="2026-01-02T03:04:06+00:00"):
+    """A raw worker `interconnect.json` summary, as the Controller receives it."""
+    if status == interconnect.SKIPPED:
+        return {
+            "nest_interconnect": interconnect.REPORT_VERSION,
+            "status": interconnect.SKIPPED,
+            "reason": "CPU-only call",
+            "platform_id": "alpha",
+            "slurm_job_id": "4242",
+            "recorded_at": finished_at,
+        }
+    reason_code = {
+        "PASS": "all_passed",
+        "WARN": "ecc_uncorrected",
+        "UNSUPPORTED": "no_rdma",
+        "INCONCLUSIVE": "ports_unreadable",
+    }[status]
+    checks = {name: interconnect.PASS for name in interconnect.CHECK_NAMES}
+    if status == interconnect.WARN:
+        checks["ecc"] = interconnect.WARN
+    elif status in (interconnect.UNSUPPORTED, interconnect.INCONCLUSIVE):
+        checks["fabric"] = status
+    node = {
+        "node": 0,
+        "hostname": "node0",
+        "status": status,
+        "reason": "free-form worker text",
+        "reason_code": reason_code,
+        "started_at": "2026-01-02T03:04:05+00:00",
+        "finished_at": finished_at,
+        "devices": [],
+        "hcas": [],
+        "verbs": {"loaded": False, "devices": [], "error": None},
+        "interfaces": [],
+        "node_gpus": 1,
+        "gpu": {
+            "requested": 1,
+            "visible": ["0"],
+            "expected": 1,
+            "count": 1,
+            "driver": "570.86.15",
+            "cuda": "13.2",
+            "models": ["NVIDIA H100 80GB HBM3"],
+            "names": ["NVIDIA H100 80GB HBM3"],
+        },
+        "ecc": {
+            "readable": True,
+            "uncorrected": 1 if status == interconnect.WARN else 0,
+            "corrected": 0,
+        },
+        "xid": {"readable": True, "errors": 0, "codes": []},
+        "nvlink": {"readable": True, "links": 1, "active": 1, "topology": ["GPU0 X"]},
+        "peermem": {"readable": True, "loaded": True},
+        "checks": checks,
+        "libraries": {},
+        "nccl_env": {"NCCL_DEBUG": "INFO"},
+    }
+    return {
+        "nest_interconnect": interconnect.REPORT_VERSION,
+        "status": status,
+        "mode": "warn",
+        "reason": "free-form worker summary",
+        "reason_code": reason_code,
+        "node_count": 1,
+        "started_at": "2026-01-02T03:04:05+00:00",
+        "finished_at": finished_at,
+        "platform_id": "alpha",
+        "slurm_job_id": "4242",
+        "image": "/nest/images/uv-python314.sif",
+        "image_sha256": "ab" * 32,
+        "nodes": [node],
+    }
 
 
 class _Base(PostgresTestCase):
@@ -1760,3 +1836,295 @@ class AbandonedAdmissionUpgradeTests(_Base):
         )
         [settled] = self.registry.settle_abandoned(timedelta(hours=24))
         self.assertEqual(settled.execution_id, stale.execution_id)
+
+
+class InterconnectReportTests(_Base):
+    """0054 stores a bounded, validated interconnect report once per attempt."""
+
+    def finished_attempt(self, key=None):
+        execution, _ = self.register(key=key)
+        attempt = self.begin(execution.execution_id)
+        self.registry.record_submission(attempt.id, 4242)
+        self.registry.finish_attempt(attempt.id, "succeeded", slurm_state="COMPLETED")
+        return execution, attempt
+
+    def test_attempt_report_is_unset_until_recorded(self):
+        _execution, attempt = self.finished_attempt()
+        loaded = self.registry.get_attempt(attempt.id)
+        assert loaded is not None
+        self.assertIsNone(loaded.interconnect)
+        [loaded] = self.registry.attempts(attempt.execution_id, project_id=self.project)
+        self.assertIsNone(loaded.interconnect)
+        row = self.conn.execute(
+            "SELECT interconnect_report, interconnect_status, interconnect_reason, "
+            "interconnect_node_count, interconnect_recorded_at "
+            "FROM execution_attempts WHERE id = %s",
+            (attempt.id,),
+        ).fetchone()
+        self.assertEqual(row, (None, None, None, None, None))
+
+    def test_record_interconnect_normalizes_and_persists_the_report_once(self):
+        _execution, attempt = self.finished_attempt()
+        raw = _interconnect_report(finished_at="2026-01-02T03:04:06+00:00")
+        self.assertTrue(self.registry.record_interconnect(attempt.id, json.dumps(raw)))
+        loaded = self.registry.get_attempt(attempt.id)
+        assert loaded is not None and loaded.interconnect is not None
+        report = loaded.interconnect
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["reason"], interconnect.REASON_PHRASES["all_passed"])
+        self.assertEqual(report["node_count"], 1)
+        self.assertEqual(report["recorded_at"], "2026-01-02T03:04:06+00:00")
+        self.assertEqual(report["nodes"][0]["gpu"]["models"], ["NVIDIA H100 80GB HBM3"])
+        self.assertEqual(report["nodes"][0]["reason"], interconnect.REASON_PHRASES["all_passed"])
+        # The raw free-form worker text was never stored.
+        self.assertNotIn("free-form", json.dumps(report))
+        [listed] = self.registry.attempts(attempt.execution_id, project_id=self.project)
+        self.assertEqual(listed.interconnect, report)
+        row = self.conn.execute(
+            "SELECT interconnect_status, interconnect_reason, interconnect_node_count, "
+            "interconnect_recorded_at, interconnect_report ->> 'status' "
+            "FROM execution_attempts WHERE id = %s",
+            (attempt.id,),
+        ).fetchone()
+        assert row is not None
+        self.assertEqual(
+            row[:4],
+            (
+                "PASS",
+                interconnect.REASON_PHRASES["all_passed"],
+                1,
+                row[3],
+            ),
+        )
+        self.assertEqual(row[3].isoformat(), "2026-01-02T03:04:06+00:00")
+        self.assertEqual(row[4], "PASS")
+        # A late or repeated report changes nothing, even if it is different.
+        self.assertFalse(
+            self.registry.record_interconnect(attempt.id, _interconnect_report("WARN"))
+        )
+        again = self.registry.get_attempt(attempt.id)
+        assert again is not None
+        self.assertEqual(again.interconnect, report)
+
+    def test_record_interconnect_revalidates_and_leaves_invalid_reports_unset(self):
+        _execution, attempt = self.finished_attempt()
+        with self.assertRaises(interconnect.InvalidInterconnectReport):
+            self.registry.record_interconnect(attempt.id, b"{not json")
+        with self.assertRaises(interconnect.InvalidInterconnectReport):
+            self.registry.record_interconnect(
+                attempt.id, _interconnect_report() | {"status": "GREAT"}
+            )
+        with self.assertRaises(interconnect.InvalidInterconnectReport):
+            self.registry.record_interconnect(
+                attempt.id, b" " * (interconnect.MAX_REPORT_BYTES + 1)
+            )
+        loaded = self.registry.get_attempt(attempt.id)
+        assert loaded is not None
+        self.assertIsNone(loaded.interconnect)
+        # Recording a missing attempt is a no-op, not an error.
+        self.assertFalse(self.registry.record_interconnect(999999999, _interconnect_report()))
+
+    def test_record_interconnect_accepts_a_skipped_report(self):
+        _execution, attempt = self.finished_attempt()
+        self.assertTrue(
+            self.registry.record_interconnect(attempt.id, _interconnect_report("SKIPPED"))
+        )
+        loaded = self.registry.get_attempt(attempt.id)
+        assert loaded is not None and loaded.interconnect is not None
+        self.assertEqual(loaded.interconnect["status"], "SKIPPED")
+        self.assertEqual(
+            loaded.interconnect["reason"], interconnect.REASON_PHRASES["skipped_cpu_only"]
+        )
+        self.assertEqual(loaded.interconnect["node_count"], 0)
+        self.assertEqual(loaded.interconnect["nodes"], [])
+
+    def test_interconnect_results_lists_newest_first_for_one_platform(self):
+        times = [
+            ("2026-01-02T03:04:05+00:00", "PASS"),
+            ("2026-01-02T03:04:07+00:00", "WARN"),
+            ("2026-01-02T03:04:06+00:00", "SKIPPED"),
+        ]
+        attempts = []
+        for finished_at, status in times:
+            _execution, attempt = self.finished_attempt()
+            raw = _interconnect_report(status, finished_at=finished_at)
+            self.assertTrue(self.registry.record_interconnect(attempt.id, raw))
+            attempts.append((attempt, status, finished_at))
+        # A report on another Platform is never included.
+        other_execution, _ = self.register(key="other-platform")
+        other_attempt = self.begin(other_execution.execution_id, endpoint=self.B1, account="shared")
+        self.registry.record_submission(other_attempt.id, 5151)
+        self.registry.finish_attempt(other_attempt.id, "succeeded", slurm_state="COMPLETED")
+        self.assertTrue(
+            self.registry.record_interconnect(
+                other_attempt.id,
+                _interconnect_report("PASS", finished_at="2026-01-02T03:04:09+00:00"),
+            )
+        )
+        # Project names survive deletion; results keep the Project name for history.
+        self.projects.delete_project(self.project, actor_user_id=self.owner)
+        results = self.registry.interconnect_results(self.alpha.id)
+        self.assertEqual(len(results), 3)
+        self.assertEqual(
+            [result.recorded_at.isoformat() for result in results],
+            [
+                "2026-01-02T03:04:07+00:00",
+                "2026-01-02T03:04:06+00:00",
+                "2026-01-02T03:04:05+00:00",
+            ],
+        )
+        by_attempt = {result.attempt_id: result for result in results}
+        for attempt, status, recorded_at in attempts:
+            result = by_attempt[attempt.id]
+            self.assertEqual(result.execution_id, attempt.execution_id)
+            self.assertEqual(result.project_id, self.project)
+            self.assertEqual(result.project_name, "p")
+            self.assertEqual(result.attempt, 1)
+            self.assertEqual(result.status, status)
+            self.assertEqual(result.node_count, 0 if status == "SKIPPED" else 1)
+            self.assertIsNotNone(result.reason)
+            self.assertEqual(result.recorded_at.isoformat(), recorded_at)
+        self.assertEqual(
+            [
+                result.status
+                for result in self.registry.interconnect_results(self.alpha.id, limit=2)
+            ],
+            ["WARN", "SKIPPED"],
+        )
+        self.assertEqual(
+            [
+                result.status
+                for result in self.registry.interconnect_results(self.alpha.id, limit=1)
+            ],
+            ["WARN"],
+        )
+        [beta] = self.registry.interconnect_results(self.beta.id)
+        self.assertEqual((beta.attempt_id, beta.status), (other_attempt.id, "PASS"))
+
+    def test_interconnect_results_rejects_invalid_limits(self):
+        for limit in (0, -1, 101, True, "10", 1.5):
+            invalid: Any = limit
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                self.registry.interconnect_results(self.alpha.id, limit=invalid)
+
+    def sql_record(self, attempt_id, *, report: Any, status: str, reason="x", node_count=1):
+        self.conn.execute(
+            "UPDATE execution_attempts SET interconnect_report = %s::jsonb, "
+            "interconnect_status = %s, interconnect_reason = %s, "
+            "interconnect_node_count = %s, interconnect_recorded_at = now() WHERE id = %s",
+            (json.dumps(report), status, reason, node_count, attempt_id),
+        )
+
+    def test_database_constraints_require_complete_consistent_results(self):
+        _execution, partial = self.finished_attempt()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.conn.execute(
+                "UPDATE execution_attempts SET interconnect_status = 'PASS' WHERE id = %s",
+                (partial.id,),
+            )
+        _execution, shape = self.finished_attempt()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.sql_record(
+                shape.id,
+                report=[],
+                status="PASS",
+                node_count=1,
+            )
+        _execution, status = self.finished_attempt()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.sql_record(
+                status.id,
+                report={"status": "WARN", "node_count": 1},
+                status="PASS",
+            )
+        _execution, nodes = self.finished_attempt()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.sql_record(
+                nodes.id,
+                report={"status": "PASS", "node_count": 2},
+                status="PASS",
+                node_count=1,
+            )
+        _execution, skipped = self.finished_attempt()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.sql_record(
+                skipped.id,
+                report={"status": "SKIPPED", "node_count": 1},
+                status="SKIPPED",
+                node_count=1,
+            )
+        _execution, oversized = self.finished_attempt()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.sql_record(
+                oversized.id,
+                report={"status": "PASS", "node_count": 1, "pad": "x" * (2 * 1024 * 1024)},
+                status="PASS",
+            )
+
+    def test_recorded_interconnect_result_is_immutable(self):
+        _execution, attempt = self.finished_attempt()
+        raw = _interconnect_report()
+        self.assertTrue(self.registry.record_interconnect(attempt.id, raw))
+        for sql in (
+            "UPDATE execution_attempts SET interconnect_status = 'WARN' WHERE id = %s",
+            "UPDATE execution_attempts SET interconnect_reason = 'other' WHERE id = %s",
+            "UPDATE execution_attempts SET interconnect_node_count = 2 WHERE id = %s",
+            "UPDATE execution_attempts SET interconnect_recorded_at = now() WHERE id = %s",
+            "UPDATE execution_attempts SET interconnect_report = '{}'::jsonb WHERE id = %s",
+            "UPDATE execution_attempts SET interconnect_report = NULL WHERE id = %s",
+        ):
+            with (
+                self.subTest(sql=sql),
+                self.assertRaises(psycopg.errors.CheckViolation) as caught,
+            ):
+                self.conn.execute(sql, (attempt.id,))
+            self.assertEqual(caught.exception.sqlstate, "23514")
+            assert caught.exception.diag is not None
+            self.assertEqual(
+                caught.exception.diag.constraint_name,
+                "execution_attempts_interconnect_immutable",
+            )
+        # Other columns stay writable once the report is stored.
+        self.conn.execute(
+            "UPDATE execution_attempts SET updated_at = now() WHERE id = %s", (attempt.id,)
+        )
+        loaded = self.registry.get_attempt(attempt.id)
+        assert loaded is not None and loaded.interconnect is not None
+        self.assertEqual(loaded.interconnect["status"], "PASS")
+
+
+class InterconnectUpgradeTests(_Base):
+    """0054 is additive: old attempts stay unset and are never backfilled."""
+
+    UP_TO = "0053_package_downloads"
+
+    def test_upgrade_adds_nullable_columns_without_changing_existing_rows(self):
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        self.registry.record_submission(attempt.id, 4242)
+        self.registry.finish_attempt(attempt.id, "succeeded", slurm_state="COMPLETED")
+        query = "SELECT id, execution_id, status, slurm_job_id, updated_at FROM execution_attempts ORDER BY id"
+        before = self.conn.execute(query).fetchall()
+        loaded = self.registry.get_attempt(attempt.id)
+        assert loaded is not None
+        self.assertIsNone(loaded.interconnect)
+        with connect(self.url) as conn:
+            self.assertEqual(next(m.label for m in upgrade(conn)), "0054_attempt_interconnect")
+            verify(conn)
+        self.assertEqual(self.conn.execute(query).fetchall(), before)
+        row = self.conn.execute(
+            "SELECT interconnect_report, interconnect_status, interconnect_reason, "
+            "interconnect_node_count, interconnect_recorded_at "
+            "FROM execution_attempts WHERE id = %s",
+            (attempt.id,),
+        ).fetchone()
+        self.assertEqual(row, (None, None, None, None, None))
+        loaded = self.registry.get_attempt(attempt.id)
+        assert loaded is not None
+        self.assertIsNone(loaded.interconnect)
+        self.assertEqual(self.registry.interconnect_results(self.alpha.id), [])
+        # Only new results are recorded, after the upgrade.
+        self.assertTrue(self.registry.record_interconnect(attempt.id, _interconnect_report()))
+        loaded = self.registry.get_attempt(attempt.id)
+        assert loaded is not None and loaded.interconnect is not None
+        self.assertEqual(loaded.interconnect["status"], "PASS")

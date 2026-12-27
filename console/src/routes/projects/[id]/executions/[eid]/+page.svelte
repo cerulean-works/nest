@@ -51,6 +51,7 @@
 	import { labelOf } from '#lib/projects.ts';
 	import Rich from '#lib/components/Rich.svelte';
 	import { m } from '#lib/paraglide/messages.js';
+	import InterconnectPreflight from '#lib/components/executions/InterconnectPreflight.svelte';
 	import LogText from '#lib/components/executions/LogText.svelte';
 	import { logHighlight } from '#lib/log-view.svelte.ts';
 	import type { PageProps } from './$types';
@@ -501,6 +502,8 @@
 				<p class="text-body text-muted-foreground">{m.exec_detail_no_attempt()}</p>
 			{/each}
 		</Section>
+
+		<InterconnectPreflight attempts={detail.attempts} />
 
 		{#if detail.attempts.length && run.terminal && run.slurm_job_id !== null}
 			{@const acct = detail.attempts[detail.attempts.length - 1].accounting}

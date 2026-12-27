@@ -212,6 +212,31 @@
   the Console is then in English whatever the browser asks for and shows no
   choice. See *Console languages* in the Console docs.
 
+## Interconnect preflight
+
+- **Every GPU call records a preflight result, and `fail` refuses before anything
+  runs.** The worker's read-only interconnect preflight now runs before the
+  function or ranks start on every GPU call — single-process, single-node and
+  multi-node — inside the call's own container, bounded by the Platform's
+  `INTERCONNECT_PREFLIGHT_TIMEOUT` (default 60 s, at most 600). It records GPU
+  visibility, model, driver and CUDA version, ECC/XID state where readable,
+  NVLink topology, `nvidia_peermem`, RDMA/HCA ports, NCCL/UCX/MPI versions and
+  `NCCL_*` settings, with optional unavailable checks recorded `UNSUPPORTED`
+  (never as success) and CPU-only or `off` calls `SKIPPED`. In `fail` mode a
+  result other than `PASS` refuses single-node and multi-node GPU calls with
+  `nest.interconnect.InterconnectPreflightError` before the function or ranks
+  start; `warn` records and proceeds. Database migration
+  `0054_attempt_interconnect` stores the validated, bounded report once per final
+  attempt (including fail-mode refusals and failed runs); older attempts keep no
+  report and are never backfilled. `GetExecution` (`ExecutionStatus.interconnect`),
+  the SDK, `nest execution status` (text and `--json`), the Console run page
+  (status badge expanding to per-node details, visible as metadata to every role
+  that may open the run) and the Platform administrator route
+  `GET /api/admin/platforms/<platform>/interconnect` expose it. On an older
+  worker script, a GPU call on a `fail` Platform is refused with
+  `WorkerProtocolError` before staging. See *Interconnect preflight* in the
+  multinode docs.
+
 ## Database
 
 - **Controller forward guard (#431, Phase 2b).** Database migration
