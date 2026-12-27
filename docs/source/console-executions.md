@@ -459,9 +459,11 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   An interrupted sweep is finished or restored by the next one; a file whose
   destruction had begun is never restored. One that stopped after making its
   private directory and before moving the file into it leaves that directory,
-  empty, beside the file; the next removes it with `rmdir`, so only while it
-  is empty, and goes on. Any other directory there is left alone and refuses
-  the sweep. Each run is
+  empty, beside the file. The sweep leaves it there and goes on: a directory
+  beside the file is a quarantine, which refuses the sweep, only when it holds
+  something, because nothing says that Nest and not a process running as the
+  HPC identity made an empty one. Each stop of that kind leaves one empty
+  directory behind. Each run is
   claimed by one Controller at a time (renewed before every deletion and
   checked when the outcome is recorded), and every claim has a newer
   generation: before deleting anything the sweep records it in the attempt

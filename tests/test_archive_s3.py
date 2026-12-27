@@ -837,15 +837,21 @@ class DeleteVerifiedFileTests(unittest.TestCase):
 
         self.backend._ssh_bounded = run
 
-    def empty_leftover(self, name: str = ".nest-sweep-user.out.aBcD1234") -> str:
+    def empty_directory(self, name: str = ".nest-sweep-user.out.aBcD1234") -> str:
         """An empty directory of the shape `mktemp -d` leaves beside the intact file."""
-        leftover = os.path.join(self.attempt, name)
-        os.mkdir(leftover, 0o700)
-        return leftover
+        path = os.path.join(self.attempt, name)
+        os.mkdir(path, 0o700)
+        return path
+
+    def assert_empty_directories(self, *paths: str) -> None:
+        for path in paths:
+            self.assertTrue(os.path.isdir(path) and not os.path.islink(path), path)
+            self.assertEqual(os.listdir(path), [])
 
     def test_a_try_that_stopped_between_mktemp_and_the_rename_does_not_refuse_the_next(self):
         # The try stops after `mktemp -d` and before the rename: an empty directory
-        # of the shape `mktemp` leaves beside the intact file.
+        # of the shape `mktemp` leaves beside the intact file. Nothing says that
+        # Nest made it, so it is left there; it is no quarantine.
         self.drop('mv -- "$n" "$qd/f"')
         with self.assertRaises(InfrastructureError):
             self.delete(generation=1)
@@ -853,24 +859,31 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         (leftover,) = self.quarantines(".nest-sweep-user.out.")
         # The shape `mktemp -d "./${p}XXXXXXXX"` leaves: eight characters.
         self.assertEqual(len(leftover), len(".nest-sweep-user.out.") + 8)
-        self.assertEqual(os.listdir(os.path.join(self.attempt, leftover)), [])
+        self.assert_empty_directories(os.path.join(self.attempt, leftover))
         with open(self.path, "rb") as f:
             self.assertEqual(f.read(), b"the output\n")
         # The next claim (a newer generation) goes on and deletes the file.
         self.assertEqual(self.delete(generation=2), "deleted")
         self.assertFalse(os.path.exists(self.path))
-        self.assertEqual(self.quarantines(), [])
+        self.assertEqual(self.quarantines(), [leftover])
+        self.assert_empty_directories(os.path.join(self.attempt, leftover))
         self.assertEqual(self.delete(generation=2), "missing")
+        self.assertEqual(self.quarantines(), [leftover])
 
     def test_a_retry_that_stopped_the_same_way_is_also_retried(self):
+        leftovers = []
         for generation in (1, 2):
             self.drop('mv -- "$n" "$qd/f"')
             with self.assertRaises(InfrastructureError):
                 self.delete(generation=generation)
             self.backend._ssh_bounded = self.plain
-            self.assertEqual(len(self.quarantines(".nest-sweep-user.out.")), 1)
+            (made,) = set(self.quarantines(".nest-sweep-user.out.")) - set(leftovers)
+            leftovers.append(made)
+        self.assertEqual(len(leftovers), 2)
         self.assertEqual(self.delete(generation=3), "deleted")
-        self.assertEqual(self.quarantines(), [])
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(self.quarantines(), sorted(leftovers))
+        self.assert_empty_directories(*(os.path.join(self.attempt, n) for n in leftovers))
 
     def test_a_stopped_try_with_a_file_that_does_not_match_still_restores_it(self):
         self.drop('mv -- "$n" "$qd/f"')
@@ -880,29 +893,30 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.assertEqual(self.delete(b"the OUTPUT\n"), "mismatch digest")
         with open(self.path, "rb") as f:
             self.assertEqual(f.read(), b"the output\n")
-        self.assertEqual(self.quarantines(), [])
+        (leftover,) = self.quarantines(".nest-sweep-user.out.")
+        self.assertEqual(self.quarantines(), [leftover])
+        self.assert_empty_directories(os.path.join(self.attempt, leftover))
 
-    def test_a_leftover_of_a_fenced_generation_is_not_removed(self):
-        self.drop('mv -- "$n" "$qd/f"')
-        with self.assertRaises(InfrastructureError):
-            self.delete(generation=1)
-        self.backend._ssh_bounded = self.plain
-        self.assertEqual(self.fence(3), "fence")
-        self.assertEqual(self.delete(generation=2), "fenced")
-        self.assertEqual(self.delete(generation=4), "deleted")
-        self.assertEqual(self.quarantines(), [])
+    def test_empty_directories_beside_the_file_are_left_alone_and_do_not_refuse_it(self):
+        # Made by anything that runs as the HPC identity, for its own use: a name of
+        # the shape `mktemp` leaves does not say who made the directory.
+        paths = [
+            self.empty_directory(name)
+            for name in (
+                ".nest-sweep-user.out.aBcD1234",
+                ".nest-sweep-user.out.EfGh5678",
+                ".nest-sweep-user.out.other-name",
+            )
+        ]
+        self.assertEqual(self.delete(), "deleted")
+        self.assertFalse(os.path.exists(self.path))
+        self.assert_empty_directories(*paths)
+        self.assertEqual(self.delete(), "missing")
+        self.assert_empty_directories(*paths)
 
-    def test_a_leftover_that_is_not_of_mktemps_shape_is_left_alone(self):
-        for name in (".nest-sweep-user.out.aBcD123", ".nest-sweep-user.out.aBcD12345"):
-            with self.subTest(name=name):
-                leftover = self.empty_leftover(name)
-                self.assertEqual(self.delete(), "mismatch quarantine-busy")
-                self.assertTrue(os.path.isdir(leftover) and os.path.isfile(self.path))
-                os.rmdir(leftover)
-
-    def test_a_leftover_of_mktemps_shape_that_holds_more_than_ours_is_left_alone(self):
-        leftover = self.empty_leftover()
-        kept = os.path.join(leftover, "keep")
+    def test_a_directory_beside_the_file_that_holds_a_file_still_refuses(self):
+        directory = self.empty_directory()
+        kept = os.path.join(directory, "keep")
         with open(kept, "wb") as f:
             f.write(b"not ours")
         self.assertEqual(self.delete(), "mismatch quarantine-busy")
@@ -910,13 +924,37 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         with open(kept, "rb") as f:
             self.assertEqual(f.read(), b"not ours")
 
-    def test_a_leftover_of_mktemps_shape_with_a_marker_is_left_alone(self):
-        leftover = self.empty_leftover()
-        with open(os.path.join(leftover, "t"), "wb"):
+    def test_a_directory_beside_the_file_that_holds_the_marker_still_refuses(self):
+        directory = self.empty_directory()
+        with open(os.path.join(directory, "t"), "wb"):
             pass
         self.assertEqual(self.delete(), "mismatch quarantine-busy")
-        self.assertEqual(os.listdir(leftover), ["t"])
+        self.assertEqual(os.listdir(directory), ["t"])
         self.assertTrue(os.path.isfile(self.path))
+
+    @unittest.skipIf(os.geteuid() == 0, "root lists any directory")
+    def test_a_directory_whose_content_cannot_be_read_still_refuses(self):
+        # Whether it holds anything is unknown, so it counts as holding something.
+        directory = self.empty_directory()
+        with open(os.path.join(directory, "keep"), "wb"):
+            pass
+        os.chmod(directory, 0)
+        self.addCleanup(os.chmod, directory, 0o700)
+        self.assertEqual(self.delete(), "mismatch quarantine-busy")
+        self.assertTrue(os.path.isfile(self.path))
+
+    def test_a_link_of_that_shape_is_left_alone(self):
+        elsewhere = os.path.join(self.root, "elsewhere")
+        os.makedirs(elsewhere)
+        with open(os.path.join(elsewhere, "keep"), "wb") as f:
+            f.write(b"not ours")
+        link = os.path.join(self.attempt, ".nest-sweep-user.out.aBcD1234")
+        os.symlink(elsewhere, link)
+        self.assertEqual(self.delete(), "deleted")
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(os.readlink(link), elsewhere)
+        with open(os.path.join(elsewhere, "keep"), "rb") as f:
+            self.assertEqual(f.read(), b"not ours")
 
     def test_a_file_put_at_the_old_name_after_the_rename_is_kept(self):
         self.race("nest-sweep-quarantined", f"printf other > {self.path}")
@@ -1001,17 +1039,24 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.path))
         self.assertEqual(self.quarantines(), [])
 
-    def test_an_empty_quarantine_directory_is_cleaned_up(self):
+    def test_an_empty_quarantine_directory_is_left_alone(self):
+        # The file is gone and an empty directory of the quarantine's shape is left:
+        # nothing says that Nest made it, so it is left there.
         quarantine = self.interrupt()
         os.unlink(os.path.join(quarantine, "f"))
+        self.assert_empty_directories(quarantine)
         self.assertEqual(self.delete(), "missing")
-        self.assertEqual(self.quarantines(), [])
+        self.assert_empty_directories(quarantine)
 
     def test_more_than_one_quarantine_is_refused(self):
         first = self.interrupt()
-        os.mkdir(first.replace("AbCd1234", "EfGh5678"))
+        second = first.replace("AbCd1234", "EfGh5678")
+        os.mkdir(second)
+        with open(os.path.join(second, "keep"), "wb") as f:
+            f.write(b"not ours")
         self.assertEqual(self.delete(), "mismatch quarantine-busy")
         self.assertTrue(os.path.exists(os.path.join(first, "f")))
+        self.assertTrue(os.path.exists(os.path.join(second, "keep")))
 
     def test_a_file_beside_a_leftover_quarantine_keeps_both(self):
         quarantine = self.interrupt()
