@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from ._logging import get_logger
+from .backends.slurm import REQUEUED_JOB_STATES
 from .db.connection import DatabaseError
 from .db.executions import record_slurm_observation
 from .errors import InfrastructureError
@@ -54,8 +55,7 @@ REQUEUE_GAP = timedelta(minutes=5)
 
 _MAX_REQUEUES = 100
 
-_ALWAYS_REQUEUED = ("REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED")
-"""States Slurm logs only for a run it requeued: a next run follows."""
+_ALWAYS_REQUEUED = REQUEUED_JOB_STATES
 
 _MAYBE_REQUEUED = ("PREEMPTED", "NODE_FAIL")
 """States Slurm logs both for a final run and for a run it requeued after a

@@ -265,6 +265,7 @@ on a trusted private network such as an authorized Tailnet.
 | `NEST_ACCOUNTING_INTERVAL` | `60` | Seconds between Slurm accounting (`sacct`) batch queries of the served Platform, shared by all of its Controller replicas. Each finished run's accounting is stored and shown in the Console (see [Executions in the browser](console-executions#for-operators-slurm-accounting)). Needs the Execution Registry. |
 | `NEST_ACCOUNTING_BATCH` | `100` | Most jobs one accounting query names, 1 to 500. |
 | `NEST_ACCOUNTING_DEADLINE` | `86400` | Seconds after a job ends that a missing or not yet final accounting record is retried before it is stored as `unavailable`. Nothing is assumed in its place. |
+| `NEST_OBSERVE_INTERVAL` | Unset (off) | Seconds between the batched queries of the served Platform's live attempts (one `squeue`, then one `sacct` for the jobs that left the queue, per 200 attempts), shared by all of its Controller replicas. A finished run is then recorded within one interval even when no client asks for its status, and its admission reservation and accounting are queued sooner. A whole number of seconds, at least 10. Unset or empty leaves it off: the recovery sweep then asks for an attempt only after 13 minutes unchanged, one at a time. Sites may limit `squeue` and `sacct` rates: choose the interval with the Platform's operator. Needs the Execution Registry. See [Observation of live attempts](#observation-of-live-attempts). |
 | `NEST_SUBMISSION_RECONCILE` | `true` | Record the Slurm job of an attempt whose `sbatch` outcome was lost (`submission_unknown`) when exactly one job in Slurm accounting carries its Nest identifier. Read-only on the cluster; no match leaves the attempt `unknown` for an operator. `false` turns it off. See [Reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt). Needs the Execution Registry. |
 | `NEST_ADMISSION_ABANDON_AFTER` | `86400` | Seconds a `pending` execution with no attempt (its admission was refused, or stopped before recording an attempt) stays unchanged before the recovery sweep settles it `failed` with `error_kind` `admission_abandoned`, audited as `execution.settled`. 3600 (1 hour) to 2592000 (30 days). Never touches an execution with an attempt, and deletes nothing. See [Executions with no attempt](execution-registry#executions-with-no-attempt). Needs the Execution Registry. |
 | `NEST_ARCHIVE_BACKEND` | `none` | The run archive (#392): `none` keeps no copy, and every log is read from the cluster as before. `s3` archives each finished run's logs, result and source archive into an S3-compatible bucket (`NEST_ARCHIVE_S3_*`); it needs the `s3` extra (`cerulean-nest[s3]`, included in the Controller image). `local` archives each finished run's logs, result and source archive into `NEST_ARCHIVE_LOCAL_DIR`, keeps a log excerpt of at most 64 KiB per stream in the database, and reads from them when the cluster file is missing. `local` is for development and tests only, not a durable deployment archive. Needs the Execution Registry. See [Run archive](console-executions#for-operators-run-archive). |
@@ -902,6 +903,63 @@ Platform's `operator` and `name`) in place of `providers` and `default_provider`
 the `controller.started` audit record adds `default_platform` and keeps
 `default_provider` with the same value.
 
+### Observation of live attempts
+
+A remote call's Slurm job can outlive the call that started it: a client whose
+deadline passed, an execution started with `.submit()`, or a run nobody asks about
+again. The Controller records what became of such a job only when something asks
+Slurm for it:
+
+- **Off (the default).** The recovery sweep, every 300 seconds, asks for a live
+  attempt (`submitted` or `running`) only after it has been unchanged for
+  `NEST_RESULT_TIMEOUT` + 2 × `NEST_SSH_TIMEOUT` + 60 seconds (780 seconds with
+  the defaults), so that a call still waiting for its result records the outcome
+  itself. It asks one job at a time, at most 50 attempts per sweep (two commands
+  each at most), so a finished run nobody polls can show `running` for 13 minutes
+  or more.
+- **On (`NEST_OBSERVE_INTERVAL=<seconds>`).** A pass runs every `<seconds>` for
+  the served Platform and asks for **every** live attempt at once: one `squeue` for
+  all of them, then one `sacct` for only the jobs that have left the queue. Each
+  command names at most 200 jobs, so the load on Slurm and the login node is two
+  commands per interval for up to 200 live attempts, four for up to 400, whatever
+  the number of attempts and of Controller replicas. A finished run is recorded
+  within one interval of Slurm reporting it final.
+
+What it costs:
+
+- **Slurm load.** At most two `squeue`/`sacct` commands per interval and per
+  200 live attempts, against the same two per attempt with the sweep. Sites may
+  rate-limit `squeue` and `sacct`: agree on an interval with the Platform's
+  operator before lowering it, and keep the sweep's behaviour in mind when
+  comparing.
+- **Outcome records.** A completed `execution` attempt is settled only from its
+  outcome record on the cluster, read with one more command per attempt. A pass
+  reads at most 20 such records, starting again where the previous pass stopped,
+  so a run beyond the 20th is recorded by the next pass.
+- **Earlier side effects.** An attempt nobody polls becomes final sooner, so its
+  admission reservation is released and its Slurm accounting is queued within an
+  interval. The accounting figures themselves do not change: they come from
+  Slurm's own record, once per attempt.
+
+What it does not change:
+
+- Only a state Slurm reports settles an attempt. A failed query, a job Slurm no
+  longer knows (`UNKNOWN`) or has no accounting record for yet, leaves the attempt
+  as it was until a later pass.
+- An attempt an `Execute` call of the same Controller is still waiting on is not
+  observed by the pass. An attempt whose outcome record is missing stays
+  `remote_outcome_pending` for the same grace as with the sweep before it is
+  failed.
+- A Mode B (user-owned) attempt is never asked for with the Controller's
+  credentials.
+- The recovery sweep keeps running unchanged, as the fallback for a pass that
+  failed.
+
+The pass writes no accounting. Its metrics and alert are described in
+[Slurm observation](monitoring#slurm-observation). To turn it off again, unset the
+variable and restart the Controller: the sweep then applies again with its own
+delay.
+
 ### SSH modes
 
 **Mode A, trusted operator SSH**, is the original deployment. The Controller runs
@@ -1154,6 +1212,7 @@ The image healthcheck runs `python -m nest.healthcheck`, which reads the same
 | SSH commands and file transfers | 60 seconds | `NEST_SSH_TIMEOUT` | `SSHTimeoutError`; `SubmissionUnknownError` during `sbatch` |
 | Worker job polling | 600 seconds | `NEST_RESULT_TIMEOUT` | `QueueTimeoutError` if the job never started, otherwise `ExecutionTimeoutError` |
 | Environment build polling | 1,800 seconds | `NEST_ENVIRONMENT_TIMEOUT` | `QueueTimeoutError` or `ExecutionTimeoutError` |
+| Recording a run that finished while no client asked for it | Sweep only (the default): one sweep after 780 seconds unchanged | `NEST_OBSERVE_INTERVAL`: within one interval | — |
 | Job pending for a reason it cannot outwait | 120 seconds | `NEST_PENDING_BLOCKED_TIMEOUT` | `JobBlockedError` |
 | Job pending on a QoS or association limit | Polling deadline | `NEST_PENDING_LIMIT_TIMEOUT` | `JobBlockedError` |
 | Slurm job time limit | `00:05:00` | `@nest.remote(time=...)` per call, bounded by `NEST_LIMIT_WALLTIME` under `NEST_ADMISSION_POLICY=bounded` and by a Project limit or Platform ceiling under either policy (on `NEST_EXECUTION_REGISTRY=legacy`, only by Slurm's partition and QoS limits); otherwise `NEST_SLURM_TIME` or `NEST_PROVIDER_<ID>_TIME` | `ExecutionTimeoutError` (Slurm state `TIMEOUT`) |

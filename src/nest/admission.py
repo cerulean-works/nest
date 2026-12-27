@@ -3441,7 +3441,7 @@ class RegistryAdmission:
 
     def observe(
         self, record: Mapping[str, Any], state: str, *, pending_grace: timedelta | None = None
-    ) -> None:
+    ) -> bool:
         """
         Applies a Slurm state seen by a job status query to the attempt.
 
@@ -3454,24 +3454,37 @@ class RegistryAdmission:
         checked under the lock that fails it. Never `succeeded` without a record,
         except for a legacy worker. A `batch` job has no record: `COMPLETED` is a
         success.
+
+        Every path that applies Slurm's state to an attempt goes through here: an
+        `Execute` call, a status query, the settle sweep and the batched observation
+        pass ([`observation.AttemptObserver`]).
+
+        Returns:
+            `bool`: Whether the attempt's status changed, or its outcome was first
+                marked pending. `False` for a state Nest does not apply (a job still
+                pending, `UNKNOWN`, none), and when the attempt had already moved on.
         """
         attempt_id = record["attempt_id"]
         base = state.split()[0] if state else ""
         try:
             if base in _RUNNING_STATES:
                 self.registry.record_running(attempt_id, slurm_state=base)
-            elif base == "COMPLETED":
-                self._observe_completed(record, pending_grace=pending_grace)
-            elif base.startswith("CANCELLED"):
+                return record.get("status") != "running"
+            if base == "COMPLETED":
+                return self._observe_completed(record, pending_grace=pending_grace)
+            if base.startswith("CANCELLED"):
                 self._settle_cancelled(attempt_id, base)
-            elif base in _FAILED_STATES:
+                return True
+            if base in _FAILED_STATES:
                 self.registry.finish_attempt(
                     attempt_id, "failed", slurm_state=base, error_kind="slurm_job_failed"
                 )
+                return True
         except ExecutionRegistryError:
             pass  # Already final, or moved on: the earlier record stands.
         except DatabaseError as exc:
             logger.error("Execution attempt state update failed attempt_id=%s: %s", attempt_id, exc)
+        return False
 
     def _settle_cancelled(
         self, attempt_id: int, slurm_state: str, *, slurm_job_id: int | None = None
@@ -3490,17 +3503,18 @@ class RegistryAdmission:
 
     def _observe_completed(
         self, record: Mapping[str, Any], *, pending_grace: timedelta | None
-    ) -> None:
+    ) -> bool:
+        """See [`admission.RegistryAdmission.observe`]; whether the attempt changed."""
         attempt_id = record["attempt_id"]
         if record.get("status") in FINAL_ATTEMPT_STATUSES:
-            return  # Already settled; nothing to read.
+            return False  # Already settled; nothing to read.
         attempt = self.registry.get_attempt(attempt_id)
         if attempt is None or attempt.status in FINAL_ATTEMPT_STATUSES:
-            return
+            return False
         kind = record.get("kind") or self.registry.kind_of(attempt.execution_id)
         if kind != "execution":
             self.registry.finish_attempt(attempt_id, "succeeded", slurm_state="COMPLETED")
-            return
+            return True
         job_dir = self.artifact_dir(
             self.backend, attempt.execution_id, attempt.attempt_number, attempt.worker_protocol
         )
@@ -3513,13 +3527,12 @@ class RegistryAdmission:
                 attempt_id,
                 exc.kind,
             )
-            return
+            return False
         decided = completion(remote, worker_protocol=attempt.worker_protocol)
         pending_for = None
         if decided is None:
             if pending_grace is None or attempt.error_kind != REMOTE_OUTCOME_PENDING:
-                self.registry.note_outcome_pending(attempt_id, _PENDING)
-                return
+                return self.registry.note_outcome_pending(attempt_id, _PENDING)
             # Fails only if still pending, and for the whole grace, under the row lock:
             # a mark made by a concurrent observation restarts the wait.
             decided, pending_for = missing_outcome(), pending_grace
@@ -3533,11 +3546,36 @@ class RegistryAdmission:
             error_message=message,
             pending_for=pending_for,
         )
+        return True
 
     # Recovery -----------------------------------------------------------------
 
     SETTLE_BATCH = 50
     """Most live attempts one [`admission.RegistryAdmission.settle`] queries Slurm for."""
+
+    def settleable(self) -> list[Attempt]:
+        """
+        The live attempts of the served Platform whose Slurm state the sweeps may
+        ask for, oldest first: `submitted` or `running` with a Slurm job ID, not
+        one an RPC of this Controller is still waiting on (see
+        [`admission.RegistryAdmission.waiting`]), and one this Controller may query
+        through its own channel ([`admission.RegistryAdmission.operable`]): a Mode
+        B or `user_owned` attempt is never asked for with its credentials.
+
+        Both [`admission.RegistryAdmission.settle`] and the batched observation
+        pass ([`observation.AttemptObserver`]) take their attempts from here, and
+        apply what Slurm reports through [`admission.RegistryAdmission.observe`].
+        """
+        with self._waiting_lock:
+            waiting = set(self._waiting)
+        return [
+            attempt
+            for attempt in self.registry.live_attempts(self.platform_id)
+            if attempt.status in ("submitted", "running")
+            and attempt.slurm_job_id is not None
+            and attempt.id not in waiting
+            and self.operable(attempt) is None
+        ]
 
     def settle(self, older_than: timedelta) -> int:
         """
@@ -3560,19 +3598,11 @@ class RegistryAdmission:
             `int`: How many attempts were queried.
         """
         now = time.time()
-        with self._waiting_lock:
-            waiting = set(self._waiting)
-        eligible = sorted(
-            (
-                attempt
-                for attempt in self.registry.live_attempts(self.platform_id)
-                if attempt.status in ("submitted", "running")
-                and attempt.slurm_job_id is not None
-                and attempt.id not in waiting
-                and now - attempt.updated_at.timestamp() > older_than.total_seconds()
-            ),
-            key=lambda attempt: attempt.id,
-        )
+        eligible = [
+            attempt
+            for attempt in self.settleable()
+            if now - attempt.updated_at.timestamp() > older_than.total_seconds()
+        ]
         cursor = self._settle_cursor
         ordered = [a for a in eligible if a.id > cursor] + [a for a in eligible if a.id <= cursor]
         candidates = ordered[: self.SETTLE_BATCH]
@@ -3591,7 +3621,11 @@ class RegistryAdmission:
                 )
                 continue
             self.observe(
-                {"attempt_id": attempt.id, "execution_id": attempt.execution_id},
+                {
+                    "attempt_id": attempt.id,
+                    "execution_id": attempt.execution_id,
+                    "status": attempt.status,
+                },
                 state,
                 pending_grace=older_than,
             )

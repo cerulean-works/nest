@@ -514,7 +514,8 @@ class ControllerSignalTests(unittest.TestCase):
             ("nest_env_builds_total", frozenset({("outcome", "failed"), ("side", "none")})),
             samples,
         )
-        self.assertLess(len(samples), 60)
+        # The observation signals seed 12 label sets of their own.
+        self.assertLess(len(samples), 80)
 
 
 class HealthTests(_Dirs):
@@ -1668,6 +1669,24 @@ def pilot_cases():
             [
                 _alert("NestDiskHigh", "12m", True),
                 _alert("NestDiskCritical", "12m", True),
+            ],
+        ),
+        _test(
+            [
+                # No failure for an hour, then three failed passes in three minutes.
+                _series(
+                    "nest_slurm_observes_total",
+                    "0x60 1+1x2 3x60",
+                    outcome="failed",
+                    observed="none",
+                    changed="none",
+                )
+            ],
+            [
+                _alert("NestSlurmObservationFailing", "30m", False),
+                _alert("NestSlurmObservationFailing", "64m", True),
+                _alert("NestSlurmObservationFailing", "115m", True),
+                _alert("NestSlurmObservationFailing", "122m", False),
             ],
         ),
         _test(

@@ -3017,6 +3017,35 @@ class ExecutionRegistry:
             ).fetchall()
             return [self._load_attempt(cursor, row) for row in rows]
 
+    def claim_observation(self, platform_id: UUID | str, interval: timedelta) -> bool:
+        """
+        Takes the Platform's observation lease for one batched pass of its live
+        attempts' Slurm states (`slurm_observers`, 0054; see
+        [`observation.AttemptObserver`]): whether no Controller of the Platform
+        asked Slurm within `interval`.
+
+        The Platform's last query time moves to now in the same transaction, so
+        every replica of the Platform together ask Slurm at most once per
+        `interval`, as the accounting collector shares its `sacct` calls
+        ([`db.accounting.AccountingQueue.claim`]). The two leases are separate:
+        neither pass delays the other. The time is the database's own clock, so
+        replicas agree on when a pass is due.
+
+        Returns:
+            `bool`: Whether this Controller may run the pass now.
+        """
+        if interval <= timedelta(0):
+            raise ValueError("interval must be positive")
+        with transaction(self.database, None, "claim the Slurm observation pass") as cursor:
+            row = cursor.execute(
+                "INSERT INTO slurm_observers AS o (platform_id, last_query_at) "
+                "VALUES (%s, now()) ON CONFLICT (platform_id) DO UPDATE "
+                "SET last_query_at = now() WHERE o.last_query_at <= now() - %s "
+                "RETURNING o.platform_id",
+                (as_uuid(platform_id, "platform_id"), interval),
+            ).fetchone()
+        return row is not None
+
     def mark_interrupted(self, older_than: timedelta) -> list[Attempt]:
         """
         Settles `submitting` attempts last updated more than `older_than` ago: their

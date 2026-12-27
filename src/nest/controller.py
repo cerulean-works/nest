@@ -161,6 +161,7 @@ from .executor import execute
 from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
 from .gpu_types import GpuTypeError, PlatformCapabilities, parse_gpu_type
 from .mail import start_email_service
+from .observation import AttemptObserver
 from .outcome import (
     MAX_RANK,
     WORKER_PROTOCOL,
@@ -4011,6 +4012,30 @@ def build_collector(
     )
 
 
+def build_observer(
+    config: ControllerConfig, admission: RegistryAdmission | None
+) -> AttemptObserver | None:
+    """
+    The served Platform's batched observation of its live attempts' Slurm states
+    (#462), or `None` while `NEST_OBSERVE_INTERVAL` is unset (the default) or
+    without the Execution Registry. It shares the admission's backend, and so its
+    SSH transport, with every other Slurm query of this Controller. An attempt
+    whose job completed but whose outcome record is missing is failed after the
+    same grace as the settle sweep ([`controller.settle_threshold`]).
+    """
+    if config.observe_interval is None or admission is None:
+        return None
+    logger.info(
+        "Slurm observation pass platform_id=%s interval=%g chunk=%s",
+        admission.platform_id,
+        config.observe_interval,
+        admission.backend.STATUS_CHUNK,
+    )
+    return AttemptObserver(
+        admission, interval=config.observe_interval, pending_grace=settle_threshold(config)
+    )
+
+
 def build_archive(
     config: ControllerConfig, database: Database | None, admission: RegistryAdmission | None
 ) -> RunArchiver | None:
@@ -4281,6 +4306,7 @@ def main():
     )
 
     collector = build_collector(config, database, admission)
+    observer = build_observer(config, admission)
     archiver = build_archive(config, database, admission)
     scratch = build_scratch(config, database, admission)
 
@@ -4321,6 +4347,8 @@ def main():
             sweeper.start()
         if collector is not None:
             collector.start()
+        if observer is not None:
+            observer.start()
         if archiver is not None:
             archiver.start()
         if scratch is not None:
@@ -4389,6 +4417,8 @@ def main():
             sweeper.stop()
         if collector is not None:
             collector.stop()
+        if observer is not None:
+            observer.stop()
         settings_monitor.stop()
         if archiver is not None:
             archiver.stop()

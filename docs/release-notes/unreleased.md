@@ -97,6 +97,26 @@
   close to the cleanup time, and never remove a stack's containers while its
   volumes are still needed (#494).
 
+- **The Controller observes finished runs without a client poll (#462, item 3).**
+  With `NEST_OBSERVE_INTERVAL=<seconds>` (unset, so off, by default; also
+  `controller.observe_interval` in `nest.toml`), the Controller asks Slurm for
+  every live attempt of its Platform in one batched pass per interval: one
+  `squeue`, then one `sacct` for the jobs that left the queue, each naming at
+  most 200 jobs. A run that finished while no client asked for its status is then
+  recorded within one interval, where the recovery sweep alone takes at least 13
+  minutes and up to two commands per attempt. One pass per interval is shared by
+  all replicas of a Platform through new database migration `0054_slurm_observers`
+  (additive, empty while the setting is off). Only a state Slurm reports settles an
+  attempt; a failed query or `UNKNOWN` leaves it as it was, and Mode B attempts are
+  never asked for with the Controller's credentials. New signals
+  `nest_slurm_observes_total` and `nest_slurm_commands_total` and the alert
+  `NestSlurmObservationFailing` (see *Slurm observation* in the monitoring docs).
+  The per-job state query now also reads every run of a requeued job (`sacct -D`),
+  as the accounting collector does, and reports its latest run's state; before, a
+  requeued job could be reported with the state of a run that had already ended.
+  Sites may limit `squeue`/`sacct` rates, so agree on the interval with the
+  Platform's operator.
+
 ## gRPC rate limits
 
 - **Configurable burst, and polite SDK polling (#462).**
