@@ -21,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 RUNNER_KIT = ROOT / "scripts" / "ci-runner"
+KILL_MARKED = ROOT / "tests" / "kill_marked.sh"
 if not WORKFLOWS.is_dir() or not RUNNER_KIT.is_dir():
     # Inside the Controller image only tests/ is present.
     raise unittest.SkipTest("requires the repository's .github/workflows and scripts/")
@@ -553,7 +554,25 @@ FORK_RUNS = runs_fixture("pull_request", "main", REPOSITORY_ID + 1)
 # file, else STUB_JOBS; or fails (STUB_API=fail), and compares a push's head with its
 # branch's tip as STUB_COMPARE says. The container's init process is its session's leader, recorded with its
 # real PID and start time, and a cgroup that never exists in the fake hierarchy.
-HOST_GATE_STUBS = r"""
+HOST_GATE_STUBS = (
+    f". {KILL_MARKED}\n"
+    + r"""
+# Kills the simulated container: the session that container.sh recorded, if all of it
+# was started with this test's WORK (kill_marked). The tests' own session and group are
+# refused too, and so is a missing record (container.sh writes it first, whole). On any
+# refusal nothing is signalled, and run_job fails on the file kill-refused.
+kill_session() {
+    local session=''
+    session=$(cat "$WORK/session" 2>/dev/null) || true
+    if [ -z "${TESTS_SESSION:-}" ] || [ "$session" = "$TESTS_SESSION" ] \
+        || [ -z "${TESTS_GROUP:-}" ] || [ "$session" = "$TESTS_GROUP" ]; then
+        echo "refused to kill the tests' own session '$session'" >>"$WORK/kill-refused"
+        return 1
+    fi
+    kill_marked session "$session" "WORK=$WORK" 2>>"$WORK/kill-errors" && return
+    cat "$WORK/kill-errors" >>"$WORK/kill-refused"
+    return 1
+}
 docker() {
     printf '%s\n' "docker $1" >> "$LOG"
     case $1 in
@@ -567,9 +586,19 @@ docker() {
         done
         kill_file=$CGROUP_ROOT/system.slice/docker-$CID.scope/cgroup.kill
         if [ -p "$kill_file" ]; then
-            (read -r _ <"$kill_file" && pkill -KILL -s "$(cat "$WORK/session")") &
+            (read -r _ <"$kill_file" && kill_session) &
         fi
-        setsid --wait bash "$WORK/container.sh" >/dev/null 2>&1
+        status=0
+        setsid --wait bash "$WORK/container.sh" >/dev/null 2>&1 || status=$?
+        # STUB_RUN_ENDS=last: the client returns only once root's watcher has ended and
+        # run_runner kills the container again: the third docker kill (at most 30 s).
+        if [ "${STUB_RUN_ENDS:-}" = last ]; then
+            for _ in $(seq 600); do
+                [ "$(grep -c '^docker kill$' "$LOG")" -lt 3 ] || break
+                sleep 0.05
+            done
+        fi
+        return "$status"
         ;;
     # A hung Docker (STUB_KILL=hang, STUB_LS=hang, STUB_INSPECT=hang) never answers;
     # a failing one (STUB_KILL=fail) fails at once, and one that lost a race with
@@ -580,7 +609,7 @@ docker() {
             echo "Error response from daemon: cannot kill container: stub failure" >&2
             return 1
         fi
-        pkill -KILL -s "$(cat "$WORK/session")" || true
+        kill_session || true
         if [ "${STUB_KILL:-}" = fail-gone ]; then
             echo "Error response from daemon: No such container: nest-ci-runner-2" >&2
             return 1
@@ -635,6 +664,16 @@ process_start() {
     real_process_start "$@"
 }
 cgroup_root_mounted() { :; }
+# Once the container is gone, docker run and root's watcher both end, in either order.
+# STUB_RUN_ENDS=first: the watcher learns that it is gone only once docker run (pid, in
+# run_runner) has ended and been waited for. "last": see docker run above.
+eval "real_$(declare -f container_gone)"
+container_gone() {
+    real_container_gone "$@" || return
+    if [ "${STUB_RUN_ENDS:-}" = first ]; then
+        while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+    fi
+}
 kill() {
     case $1 in
     -STOP | -CONT) printf '%s\n' "kill $1 $2" >> "$LOG" ;;
@@ -712,11 +751,12 @@ github_api() {
     esac
 }
 """
+)
 
 # Pieces of a simulated runner container. The worker is held from the job's start;
 # the gate can reach root only after root released it, and its steps run only after
 # root resumed it for the ACCEPT.
-SESSION = 'echo $$ > "$WORK/session"\n'
+SESSION = 'echo $$ > "$WORK/session.new"; mv "$WORK/session.new" "$WORK/session"\n'
 JOB_STARTS = 'touch "$WORK/started"\n'
 RELEASED = 'until grep -q "kill -CONT" "$LOG"; do sleep 0.05; done\n'
 ACCEPT = 'printf "accept %s\\n" "$TOKEN" > "$FIFO"\n'
@@ -741,8 +781,8 @@ def gate_dir(tmp: Path, token: str = TOKEN) -> Path:
 
 
 @unittest.skipUnless(
-    all(shutil.which(c) for c in ("bash", "jq", "setsid", "pkill")),
-    "needs bash, jq, setsid and pkill",
+    all(shutil.which(c) for c in ("bash", "jq", "setsid", "pkill", "ps")),
+    "needs bash, jq, setsid, pkill and ps",
 )
 class HostGateTest(unittest.TestCase):
     """Root on the host (run_runner) holds a job's worker from the job's start,
@@ -755,6 +795,9 @@ class HostGateTest(unittest.TestCase):
     # whether it left the runner marked unusable.
     last_marker = ""
     last_unusable = False
+    # With run_ends: the simulated container's processes left once run_runner returned,
+    # or None if it recorded no session.
+    last_left: list[str] | None = None
 
     def run_job(
         self,
@@ -779,6 +822,8 @@ class HostGateTest(unittest.TestCase):
         recorded: dict[str, str] | None = None,
         # GitHub rate-limits the credential for this many seconds from the first call.
         rate_limit: int | None = None,
+        # Whether docker run ends "first" or "last", root's watcher being the other.
+        run_ends: str = "",
     ) -> tuple[int, str, str, bool]:
         """Returns run_runner's status, the stubs' log, its output (stdout, then
         stderr), and whether the registration file is gone."""
@@ -845,6 +890,9 @@ class HostGateTest(unittest.TestCase):
                     "STUB_JOBS_DIR": str(tmp / "jobs"),
                     "STUB_JOBS_DELAY": jobs_delay,
                     "STUB_RECORD": record,
+                    "STUB_RUN_ENDS": run_ends,
+                    "TESTS_SESSION": str(os.getsid(0)),
+                    "TESTS_GROUP": str(os.getpgrp()),
                     "STUB_RATE_LIMIT": "" if rate_limit is None else str(rate_limit),
                     "RUN_DIR": str(tmp / "run"),
                     # Never the host's: a fake hierarchy, which exists only if a test
@@ -862,8 +910,13 @@ class HostGateTest(unittest.TestCase):
             assert found is not None, result.stdout
             # What a hung docker kill left running.
             session = tmp / "session"
+            if run_ends:
+                self.last_left = self.left_in(session)
+            # Without a record no container was started, so there is nothing to kill.
             if session.exists():
-                subprocess.run(["pkill", "-KILL", "-s", session.read_text().strip()], check=False)
+                self.kill_session(session)
+            refused = tmp / "kill-refused"
+            self.assertFalse(refused.exists(), refused.exists() and refused.read_text())
             marker = tmp / "marker"
             self.last_marker = marker.read_text() if marker.exists() else ""
             self.last_unusable = (run / "unusable").exists()
@@ -873,6 +926,86 @@ class HostGateTest(unittest.TestCase):
                 result.stdout + result.stderr,
                 not (run / "env").exists(),
             )
+
+    def kill_session(self, session: Path) -> None:
+        """Ends what is left of the simulated container. Fails, and signals nothing, if
+        the recorded session isn't, or is no longer, this test's (kill_marked)."""
+        recorded = session.read_text().removesuffix("\n")
+        ended = subprocess.run(
+            ["bash", "-c", '. "$1"; kill_marked session "$2" "$3"', "bash"]
+            + [str(KILL_MARKED), recorded, f"WORK={session.parent}"],
+            capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        self.assertEqual(ended.returncode, 0, ended.stderr)
+
+    def test_only_the_simulated_containers_session_is_killed(self) -> None:
+        # Of the stubs and of run_job. test_kill_marked.py tests kill_marked itself.
+        script = (
+            f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
+            'pkill() { echo "$*" >>"$WORK/signals"; command pkill "$@"; }\n'
+            "kill_session\n"
+        )
+        for case in ("missing", "empty", "tests' session", "tests' group", "reused", "ours"):
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
+                session = Path(tmp) / "session"
+                # Another test's container has the number now, or this one's own.
+                work = tmp if case == "ours" else f"{tmp}-other"
+                with subprocess.Popen(
+                    ["sleep", "60"],
+                    env={"PATH": os.environ["PATH"], "WORK": work},
+                    start_new_session=True,
+                ) as process:
+                    try:
+                        recorded = {
+                            "empty": "",
+                            "tests' session": os.getsid(0),
+                            "tests' group": os.getpgrp(),
+                        }.get(case, process.pid)
+                        if case != "missing":
+                            session.write_text(f"{recorded}\n")
+                        result = subprocess.run(
+                            ["bash", "-c", script],
+                            env={
+                                "PATH": os.environ["PATH"],
+                                "WORK": tmp,
+                                "TESTS_SESSION": str(os.getsid(0)),
+                                "TESTS_GROUP": str(os.getpgrp()),
+                            },
+                            capture_output=True, text=True, check=False, start_new_session=True,
+                        )  # fmt: skip
+                        refused = Path(tmp) / "kill-refused"
+                        if case == "ours":
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertFalse(refused.exists())
+                            self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+                            continue
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("refused to kill", refused.read_text())
+                        self.assertFalse((Path(tmp) / "signals").exists())
+                        if case != "missing":
+                            with self.assertRaisesRegex(AssertionError, "refused to kill"):
+                                self.kill_session(session)
+                        self.assertIsNone(process.poll())
+                    finally:
+                        process.kill()
+
+    def left_in(self, session: Path) -> list[str] | None:
+        """The processes of the recorded session (PID and state) that haven't ended. A
+        process sent SIGKILL gets a moment to end (at most 2 s)."""
+        leader = session.read_text().strip() if session.exists() else ""
+        if not leader.isdigit():
+            return None
+        deadline = time.monotonic() + 2
+        while True:
+            listed = subprocess.run(
+                ["ps", "-s", leader, "-o", "pid=,stat="],
+                capture_output=True, text=True, check=False,
+            )  # fmt: skip
+            self.assertEqual(listed.stderr, "")
+            left = [p for p in listed.stdout.splitlines() if not p.split()[1].startswith("Z")]
+            if not left or time.monotonic() > deadline:
+                return left
+            time.sleep(0.05)
 
     def test_an_accepted_trusted_job_runs_to_its_end(self) -> None:
         # The job outlasts the bound: an accepted job is not killed.
@@ -1041,19 +1174,44 @@ class HostGateTest(unittest.TestCase):
         # Root kills a fork's job, and docker kill never answers, twice: the host's
         # evidence shows the container still running, so root kills it through its
         # cgroup (cgroup.kill). The step it would run after 5 s never runs, and once
-        # the host shows it gone the runner stays in service. (Once the container
-        # ends, docker run returns and the watcher may be stopped before it logs the
-        # confirmation; DestroyContainerTest checks that line.)
+        # the host shows it gone the runner stays in service. (docker run returns
+        # first here, so the watcher may be stopped before it logs the confirmation: the
+        # container's own processes show it gone. The next test checks that line.)
         status, log, out, _ = self.run_job(
             JOB_STARTS + 'sleep 5\necho step >> "$WORK/marker"\n' + HOLDS,
             FORK_RUNS,
             hang="kill",
             cgroup=True,
+            run_ends="first",
         )
         self.assertNotEqual(status, 0, out)
         self.assertEqual(log.count("docker kill"), 2, log)
+        self.assertEqual(self.last_left, [], out)
         self.assertIn("docker kill returned status 124", out)
         self.assertIn("its container still runs after docker kill; killing it outside Docker", out)
+        self.assertFalse(self.last_unusable, out)
+        self.assertNotIn("ALERT", out)
+        self.assertEqual(self.last_marker, "", out)
+        self.assertEqual(log.count("kill -CONT"), 0, log)
+
+    def test_a_hung_docker_kill_with_docker_run_returning_last(self) -> None:
+        # The same, but the watcher ends before docker run returns: run_runner then
+        # kills the container once more, so the hung docker kill is asked four times.
+        # That costs time only: the job is refused and the container gone all the same.
+        status, log, out, _ = self.run_job(
+            JOB_STARTS + 'sleep 5\necho step >> "$WORK/marker"\n' + HOLDS,
+            FORK_RUNS,
+            hang="kill",
+            cgroup=True,
+            run_ends="last",
+        )
+        self.assertNotEqual(status, 0, out)
+        self.assertEqual(log.count("docker kill"), 4, log)
+        self.assertEqual(self.last_left, [], out)
+        self.assertIn("GitHub records a job the pool does not run; killing the container", out)
+        self.assertIn("root killed its container outside Docker; the host confirms it gone", out)
+        # What root says only when docker run ended first.
+        self.assertNotIn("the container ended (docker run returned", out)
         self.assertFalse(self.last_unusable, out)
         self.assertNotIn("ALERT", out)
         self.assertEqual(self.last_marker, "", out)
@@ -3462,6 +3620,10 @@ class ContainerGateTest(unittest.TestCase):
             's=0; STUB_PID=x find_worker x || s=$?; echo "inspect-nonsense=$s"\n'
             's=0; find_worker x || s=$?; echo "none=$s"\n'
             "/usr/local/bin/Runner.Worker -c 'sleep 30; :' & w=$!\n"
+            # Until both have called exec, the worker still has this shell's name, or the
+            # child it forks for sleep has the worker's. Wait (at most 5 s) for sleep.
+            'for _ in $(seq 100); do pgrep -P "$w" -x sleep >/dev/null && break; sleep 0.05; done\n'
+            'pgrep -P "$w" -x sleep >/dev/null || { echo "the worker never started sleep" >&2; exit 1; }\n'
             's=0; find_worker x || s=$?; echo "found=$s same=$([ "$worker" = "$w" ] && echo yes)"\n'
             # SIGSTOP and SIGCONT take effect asynchronously: /proc can show the old
             # state for a moment after kill returns. Wait (at most 5 s) for each.
@@ -3642,20 +3804,16 @@ class BoundedTest(unittest.TestCase):
                 delay + f"bounded 1 sh -c '{command}' || echo status=$?", Path(tmp)
             )
             pid = int(child.read_text())
-            try:
-                self.assertEqual(result.stdout, "status=124\n", result.stderr)
-                stat = Path(f"/proc/{pid}/stat")
-                for _ in range(100):  # killed; its new parent may not have reaped it yet
-                    if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
-                        break
-                    time.sleep(0.05)
-                else:
-                    self.fail(f"the command's child {pid} outlived the limit")
-            finally:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            self.assertEqual(result.stdout, "status=124\n", result.stderr)
+            # Only looked at: once it has ended, its PID may be another process's. If it
+            # outlives the limit, it ends by itself after its 30 s.
+            stat = Path(f"/proc/{pid}/stat")
+            for _ in range(100):  # killed; its new parent may not have reaped it yet
+                if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail(f"the command's child {pid} outlived the limit")
 
     def test_a_command_that_ends_on_its_own_keeps_its_status(self):
         script = (

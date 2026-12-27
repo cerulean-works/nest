@@ -76,6 +76,7 @@ Failure injection, for timeout and ambiguity regressions:
   Slurm does, instead of recording it cancelled.
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -88,7 +89,9 @@ import sys
 import textwrap
 import time
 import weakref
+from collections.abc import Generator
 from pathlib import Path
+from unittest import mock
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 
@@ -1021,11 +1024,27 @@ def build_fake_libibverbs(directory: Path) -> Path:
     return _compile(directory, "libibverbs", _FAKE_LIBIBVERBS, "fake verbs library")
 
 
+def _runs_hung_command(pid: int, state: Path) -> bool:
+    """Whether `pid` is still the shell that the fake ssh of `state` started for a command."""
+    try:
+        command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+        leads = os.getpgid(pid) == os.getsid(pid) == pid != os.getpgrp()
+    except OSError:
+        return False
+    # bash -c SCRIPT remote COMMAND FIFO STATE
+    return leads and len(command) == 7 and command[-1] == os.fsencode(state)
+
+
 def _kill_hung_commands(state: Path) -> None:
-    """Kills the sessions of `hang_ssh(after=True)` commands that are still running."""
+    """Kills the sessions of `hang_ssh(after=True)` commands that are still running.
+
+    A `.running` file can outlive its command, and its PID be another process's by now:
+    only a process that is provably the command's own shell gets a signal."""
     for marker in state.glob("after-*.running"):
         try:
-            os.killpg(int(marker.name.split("-")[1].split(".")[0]), signal.SIGKILL)
+            pid = int(marker.name.split("-")[1].split(".")[0])
+            if _runs_hung_command(pid, state):
+                os.killpg(pid, signal.SIGKILL)
         except ValueError, ProcessLookupError, PermissionError:
             pass
 
@@ -1249,6 +1268,37 @@ class FakeHpc:
             self._after_buffer += os.read(self._after_done, 4096)
         line, _, self._after_buffer = self._after_buffer.partition(b"\n")
         return int(line)
+
+    @contextlib.contextmanager
+    def timeout_from_hung_command(self) -> Generator[None]:
+        """
+        Within it, the timeout of an SSH command that `hang_ssh(match, after=True)`
+        intercepts counts from the start of the command on the fake login node. A
+        short timeout could otherwise kill the fake SSH, a Python script, before it has
+        started the command, which then never runs.
+        """
+        communicate = subprocess.Popen.communicate
+
+        def after_the_start(process, input=None, timeout=None):
+            path = self.state / "ssh-fault.json"
+            fault = json.loads(path.read_text()) if path.exists() else {}
+            if fault.get("mode") == "after" and fault["match"] in str(process.args):
+                deadline = time.monotonic() + 60
+                # The process of the command names its files.
+                while process.poll() is None and not self._hung_commands() - known:
+                    if time.monotonic() > deadline:
+                        raise AssertionError("the hung SSH command did not start in 60s")
+                    time.sleep(0.01)
+                known.update(self._hung_commands())
+            return communicate(process, input, timeout)
+
+        known = self._hung_commands()
+        with mock.patch.object(subprocess.Popen, "communicate", after_the_start):
+            yield
+
+    def _hung_commands(self) -> set[Path]:
+        """The output files of the commands `hang_ssh(match, after=True)` has started."""
+        return set(self.state.glob("after-*.out"))
 
     def drop_ssh(self, match: str) -> None:
         """Runs SSH commands containing `match`, then fails with SSH's exit status 255."""
