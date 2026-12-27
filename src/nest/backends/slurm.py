@@ -5189,7 +5189,9 @@ class SlurmBackend:
             '{ test -f "$m" && ! test -L "$m"; } || { echo "nest-gc unmarked $id"; continue; }; '
             f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] '
             '|| { echo "nest-gc recent $id"; continue; }; '
-            'mv -- "$id" "$t/$id" && echo "nest-gc removed $id"; '
+            # A removal whose line cannot be written ends the command: what
+            # was removed before is in the lines that arrived.
+            'mv -- "$id" "$t/$id" && { echo "nest-gc removed $id" || exit 1; }; '
             "done; "
             'if [ -n "$keep" ]; then '
             f"for id in {' '.join(idle)}; do "
@@ -5204,12 +5206,15 @@ class SlurmBackend:
             'case "$rid" in *[!0-9a-f]*) continue ;; esac; [ ${#rid} -eq 64 ] || continue; '
             'case " $keep " in *" $rid "*) continue ;; esac; '
             '{ test -d "$r" && ! test -L "$r"; } || continue; '
-            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" && echo "nest-gc runtime $id $rid" '
-            # Counted once its move and its line are done, so the answer holds
-            # one line for each. At the limit the loop is left: the rest stay
-            # for a later pass. The number is the constant the answer's limit
-            # is sized with.
-            "&& n=$((n + 1)); "
+            # Counted as soon as it is moved, before its line is written: the
+            # count does not depend on the line. At the limit the loop is left:
+            # the rest stay for a later pass. The number is the constant the
+            # answer's limit is sized with. A line which cannot be written ends
+            # the whole command: no more moves, no `nest-gc done`, and a
+            # failure for the caller. The one directory moved before it has
+            # no line; it stays in the trash and a later pass deletes it.
+            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" '
+            '&& { n=$((n + 1)); echo "nest-gc runtime $id $rid" || exit 1; }; '
             f'[ "$n" -lt {GC_RUNTIME_LINES_PER_ENVIRONMENT} ] || break; '
             "done; done; fi; "
             "exec 9>&-; "

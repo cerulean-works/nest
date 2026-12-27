@@ -228,6 +228,7 @@ class EnvironmentGcShellTests(_Shell):
             f'exec {real} "$@"\n'
         )
         (shim / "find").chmod(0o755)
+        self.find_shim = shim
         self.backend = self.make_backend(
             ssh_timeout=2, env={"PATH": f"{shim}:{os.environ['PATH']}"}
         )
@@ -554,6 +555,34 @@ class EnvironmentGcShellTests(_Shell):
             sorted(p.name for p in (env / "runtimes").iterdir()),
             sorted(set(current) | (set(stale) - removed)),
         )
+
+    def test_a_line_that_cannot_be_written_ends_the_command(self):
+        # The line of a removed runtime cannot be written (the answer goes to
+        # /dev/full), while the shell can go on. The removal is counted before
+        # its line is written, and the command ends with a failure when the
+        # line fails: one runtime is moved, not one more. The shell harness
+        # reports a command that ends with a non-zero status as a failure.
+        if not os.path.exists("/dev/full"):
+            self.skipTest("/dev/full is not available")
+        # A backend of its own, in a tree it makes: the environment is built
+        # there afterwards.
+        self.backend = self.make_backend(
+            prelude="exec > /dev/full\n", env={"PATH": f"{self.find_shim}:{os.environ['PATH']}"}
+        )
+        self.envs = self.workdir / "environments"
+        self.envs.mkdir()
+        old(self.image)
+        env = self.environment("a", runtimes=tuple(f"{j:063x}f" for j in range(40)))
+        with self.assertRaisesRegex(InfrastructureError, "remote command failed"):
+            self.collect(idle=[env])
+        self.assertEqual(len(list((env / "runtimes").iterdir())), 39)
+        # The same for removed environments: the one whose line fails is the
+        # last removed, and the next one stays.
+        first, second = self.environment("b"), self.environment("c")
+        with self.assertRaisesRegex(InfrastructureError, "remote command failed"):
+            self.collect(expired=[first, second])
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
 
     def test_only_the_lines_that_arrived_whole_are_read_from_a_failed_answer(self):
         # The answer is lost inside a `removed` line. What arrived whole before
