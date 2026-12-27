@@ -15,11 +15,12 @@ import json
 import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, LiteralString
 from uuid import UUID
 
 from ..wheel_selection import Refusal
 from ._transaction import as_uuid, transaction
+from .executions import FINAL_ATTEMPT_STATUSES
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Mapping
@@ -31,6 +32,7 @@ __all__ = [
     "EnvironmentSelection",
     "PackageDownload",
     "PackageRegistry",
+    "StoreUse",
 ]
 
 _ACTIVE_PHASES = ("waiting", "downloading", "checking")
@@ -117,6 +119,24 @@ class EnvironmentSelection:
     environment_id: str
     result: str
     refusals: tuple[Refusal, ...]
+
+
+@dataclass(frozen=True)
+class StoreUse:
+    """
+    Whether a file of the store is in use.
+
+    Attributes:
+        protected (`bool`): An attempt that isn't final has it in its wheel list. Taken
+            from the attempt's status, never from the download's `finished_at`: a run
+            still needs its wheels after the download, and the row of one that was
+            cancelled may stay open.
+        idle (`timedelta`): Since the last sign of a run that listed it, by the
+            database's clock. For a finished run that is about when it ended.
+    """
+
+    protected: bool
+    idle: timedelta
 
 
 class PackageRegistry:
@@ -368,6 +388,59 @@ class PackageRegistry:
                 ).rowcount
                 == 1
             )
+
+    # Which files of the store are in use --------------------------------------------
+
+    def wheel_use(self, platform_id: UUID | str, wheels: Iterable[str]) -> dict[str, StoreUse]:
+        """
+        How the wheels with these hashes are used on a Platform. One that isn't in the
+        answer was never listed there: the cleanup leaves it alone.
+
+        Every call reads what is committed when it starts. A run commits its list before
+        it looks into the store, so a cleanup that calls this **after** it set a wheel
+        aside sees every run that may have found the wheel.
+        """
+        return self._use("unnest(l.wheels)", "l.wheels && %(asked)s::text[]", platform_id, wheels)
+
+    def list_use(self, platform_id: UUID | str, lists: Iterable[str]) -> dict[str, StoreUse]:
+        """The same for the lists with these hashes."""
+        return self._use(
+            "(VALUES (l.list_sha256))", "l.list_sha256 = ANY(%(asked)s)", platform_id, lists
+        )
+
+    def _use(
+        self,
+        items: LiteralString,
+        having: LiteralString,
+        platform_id: UUID | str,
+        hashes: Iterable[str],
+    ) -> dict[str, StoreUse]:
+        asked = sorted({_hash(value, "A file's hash") for value in hashes})
+        if not asked:
+            return {}
+        with transaction(self.database, None, "read which packages are in use") as cursor:
+            rows = cursor.execute(
+                "WITH lists AS MATERIALIZED (SELECT l.list_sha256, l.created_at, l.wheels "
+                f"FROM wheel_lists l WHERE l.platform_id = %(platform)s AND {having}), "
+                "runs AS (SELECT d.list_sha256, "
+                "bool_or(a.status <> ALL(%(final)s)) AS protected, "
+                "max(GREATEST(d.updated_at, a.updated_at)) AS used_at "
+                "FROM attempt_package_downloads d "
+                "JOIN execution_attempts a ON a.id = d.attempt_id "
+                "WHERE d.platform_id = %(platform)s "
+                "AND d.list_sha256 IN (SELECT list_sha256 FROM lists) GROUP BY d.list_sha256) "
+                "SELECT i.sha256, COALESCE(bool_or(r.protected), false) AS protected, "
+                "now() - max(GREATEST(l.created_at, r.used_at)) AS idle "
+                f"FROM lists l CROSS JOIN LATERAL {items} AS i (sha256) "
+                "LEFT JOIN runs r ON r.list_sha256 = l.list_sha256 "
+                "WHERE i.sha256 = ANY(%(asked)s) GROUP BY i.sha256",
+                {
+                    "platform": as_uuid(platform_id, "platform_id"),
+                    "asked": asked,
+                    "final": list(FINAL_ATTEMPT_STATUSES),
+                },
+            ).fetchall()
+        return {row["sha256"]: StoreUse(row["protected"], row["idle"]) for row in rows}
 
     # Whether a ready environment could be built again -------------------------------
 

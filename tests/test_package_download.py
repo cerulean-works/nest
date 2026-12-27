@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
@@ -1127,3 +1128,73 @@ def test_an_older_check_on_another_node_does_not_clear_the_mark(node, other, dow
     assert len(cut) == package_download.CHECK_TRIES and len(set(cut)) == 1
     node.store.verify = verify
     assert _real(node, wheel, marks=marks).run().fetched == () and marks.numbers == {}
+
+
+# A partial file that the cleanup takes away meanwhile -------------------------------------
+
+MOMENTS = ["between slices", "before the check", "while curl writes", "before curl writes"]
+
+
+def _takes_away(node: Node, wheel, moment: str, times: int = 1) -> Path:
+    """The file has another name from then on, as after `set_aside`. Returns the log of
+    how often that happened."""
+    path, log = node.partial(wheel), node.tools.parent / "taken"
+    away = f"[[ $(wc -l < {log}) -ge {times} ]] || {{ echo >> {log}; mv {path} {path}.away; }}"
+    log.touch()
+    curl = (node.tools / "curl").read_text().split("\n", 1)[1].strip().removeprefix("exec ")
+    if moment == "while curl writes":
+        # It has the file open, so it goes on and ends well.
+        node.tool("curl", f"{curl}\nstatus=$?\n{away}\nexit $status")
+    elif moment == "before curl writes":
+        node.tool("curl", f"{away}\n{curl}")
+    return log
+
+
+@pytest.mark.parametrize("sized", [True, False])
+@pytest.mark.parametrize("moment", MOMENTS)
+def test_a_partial_file_that_is_taken_away_is_downloaded_again(node, moment, sized):
+    wheel = node.serve(_wheel())
+    wheel = wheel if sized else replace(wheel, size=None)
+    node.store.prepare([wheel])
+    node.partial(wheel).write_bytes(DATA[:1000])
+    log = _takes_away(node, wheel, moment)
+    run = Run(node.store, wheel=wheel)
+
+    def take(progress) -> None:
+        run.progress.append(progress)
+        path = node.partial(wheel)
+        due = "checking" if moment == "before the check" else "downloading"
+        if moment in MOMENTS[:2] and progress.phase == due and not log.read_text():
+            path.rename(f"{path}.away")
+            log.write_text("\n")
+
+    done = run.downloader.run(
+        run.wheels,
+        begin=run.begin,
+        wanted=run.wanted,
+        progress=take,
+        gained=lambda wheel, size: None,
+    )
+    assert log.read_text() == "\n"
+    assert node.final(wheel).read_bytes() == DATA
+    assert [w.sha256 for w, _ in done.fetched] == [wheel.sha256]
+
+
+def test_a_partial_file_that_is_taken_away_every_time_ends_the_download(node):
+    wheel = node.serve(_wheel())
+    log = _takes_away(node, wheel, "while curl writes", times=100)
+    run = Run(node.store, wheel=wheel)
+    assert run.fails() == "no_progress"
+    assert len(log.read_text()) == package_download.STALLED_SLICES
+
+
+@pytest.mark.parametrize("creates", [True, False])
+def test_an_empty_answer_of_the_server_ends_as_a_wrong_size(node, creates):
+    """Whether curl creates an empty file then, or none."""
+    wheel = node.serve(_wheel(), b"")
+    if not creates:
+        curl = (node.tools / "curl").read_text().split("\n", 1)[1].strip().removeprefix("exec ")
+        path = node.partial(wheel)
+        node.tool("curl", f"{curl}\nstatus=$?\n[[ -s {path} ]] || rm -f {path}\nexit $status")
+    assert Run(node.store, wheel=wheel).fails() == "wrong_size"
+    assert len(node.server.requests) == 1

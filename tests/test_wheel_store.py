@@ -21,6 +21,7 @@ import time
 import zipfile
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,14 @@ from nest.backends.slurm import SlurmBackend, SlurmConfig
 from nest.backends.transport import CommandResult, SlurmTransport
 from nest.errors import SSHError
 from nest.wheel_selection import Wheel
-from nest.wheel_store import WheelStore, WheelStoreError, check_store_path, download_record
+from nest.wheel_store import (
+    StoreFile,
+    WheelStore,
+    WheelStoreError,
+    aside_path,
+    check_store_path,
+    download_record,
+)
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 HOST = "files.example.test"
@@ -693,12 +701,23 @@ def _store(node: Node, platform: UUID) -> WheelStore:
     return WheelStore(node.shell, str(node.path), str(node.work), platform, tools=tools)
 
 
+TOKEN = "7" * 32
+
+
+def _file(path: str, **changes: Any) -> StoreFile:
+    return replace(StoreFile(path, "1", "1.0", 1, 1, timedelta()), **changes)
+
+
 def _steps(store: WheelStore, wheel: Wheel) -> list[Callable[[], Any]]:
     return [
         lambda: store.prepare([wheel]),
         lambda: store.fetch(wheel),
         lambda: store.verify(wheel),
         lambda: store.write_list([wheel]),
+        lambda: store.survey("wheels"),
+        lambda: store.set_aside([_file(f"wheels/{'a' * 64}")], TOKEN),
+        lambda: store.settle([(f"wheels/.gc.{TOKEN}.{'a' * 64}", True)]),
+        lambda: store.sweep(),
     ]
 
 
@@ -997,6 +1016,367 @@ def test_a_claim_that_cannot_be_made_is_reported(node, tool, when):
     )
     assert _reason(node.store) == f"tool_failed {tool}"
     assert _marks(node) == []
+
+
+# The cleanup's steps ----------------------------------------------------------------
+
+A, B, C = ("a" * 64, "b" * 64, "c" * 64)
+KINDS = ["wheels", "lists", "partial"]
+
+
+def _stored(node: Node, kind: str, sha256: str = A, data: bytes = b"data") -> Path:
+    name = f"{sha256}.{'1' * 32}.login-1" if kind == "partial" else sha256
+    path = node.path / kind / name
+    path.write_bytes(data)
+    return path
+
+
+def _seen(node: Node, what: str) -> dict[str, StoreFile]:
+    return {file.path: file for file in node.store.survey(what).files}
+
+
+def _aside(node: Node, *paths: Path, token: str = TOKEN) -> list[Path]:
+    """Sets these files aside, and returns where they are."""
+    files = [_seen(node, path.parent.name)[f"{path.parent.name}/{path.name}"] for path in paths]
+    assert node.store.set_aside(files, token) == (True,) * len(files)
+    return [node.path / aside_path(file.path, token) for file in files]
+
+
+def _below(node: Node, path: Path) -> str:
+    return str(path.relative_to(node.path))
+
+
+@pytest.fixture
+def cleaned(node):
+    """A node whose store is there."""
+    node.store.prepare([])
+    return node
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_survey_names_what_the_store_gave_a_name(cleaned, kind, tmp_path):
+    node = cleaned
+    path = _stored(node, kind)
+    os.utime(path, (time.time() - 5000, time.time() - 5000))
+    os.link(path, tmp_path / "link")
+    shared = _stored(node, kind, B, b"")
+    folder = node.path / kind
+    # Not Nest's: only counted.
+    (folder / "README").touch()
+    (folder / f"x\n{path.name}").touch()
+    (folder / path.name.replace("a", "A", 1)).touch()
+    (folder / path.name.replace(A, C)).symlink_to(path)
+    (folder / path.name.replace(A, "d" * 64)).mkdir()
+    os.mkfifo(folder / path.name.replace(A, "e" * 64))
+    # Private ones of the steps.
+    (folder / f".gc.{TOKEN}.{path.name}").touch()
+    found = node.store.survey(kind)
+    assert [file.path for file in found.files] == [_below(node, path), _below(node, shared)]
+    assert (found.more, found.other) == (False, 6)
+    [file, empty] = found.files
+    status = path.stat()
+    assert (file.inode, file.size, file.links) == (str(status.st_ino), 4, 2)
+    assert 5000 <= file.age.total_seconds() < 5100 and empty.age.total_seconds() < 100
+    assert (file.kind, file.sha256) == (kind, A)
+
+
+def test_a_survey_goes_on_where_the_last_one_ended(cleaned):
+    names = sorted(hashlib.sha256(bytes([n])).hexdigest() for n in range(7))
+    for name in names:
+        _stored(cleaned, "wheels", name)
+    seen, after, looks = [], "", 0
+    while True:
+        found = cleaned.store.survey("wheels", after=after, limit=3)
+        seen += [file.sha256 for file in found.files]
+        looks += 1
+        if not found.more:
+            break
+        after = found.files[-1].path
+    assert (seen, looks) == (names, 3)
+    assert cleaned.store.survey("wheels", after=f"wheels/{names[-1]}").files == ()
+    assert cleaned.store.survey("lists") == wheel_store.Survey((), False, 0)
+
+
+def test_a_full_survey_fits_into_the_answer(cleaned):
+    for number in range(501):
+        name = f"{hashlib.sha256(bytes([number % 256, number // 256])).hexdigest()}.{'1' * 32}"
+        (cleaned.path / "partial" / f".gc.{TOKEN}.{name}.{'n' * 64}").touch()
+    found = cleaned.store.survey("aside")
+    assert len(found.files) == 500 and found.more
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_file_is_set_aside_and_comes_back(cleaned, kind):
+    path = _stored(cleaned, kind)
+    before = _identity(path)[:4]  # Without the change time, which a rename sets.
+    [private] = _aside(cleaned, path)
+    assert not path.exists() and private.read_bytes() == b"data"
+    assert _seen(cleaned, kind) == {}
+    assert _seen(cleaned, "aside").keys() == {_below(cleaned, private)}
+    item = (_below(cleaned, private), False)
+    assert cleaned.store.settle([item]) == ("back",)
+    assert _identity(path)[:4] == before and not private.exists()
+    assert cleaned.store.settle([item]) == ("gone",)
+    assert _identity(path)[:4] == before
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_file_is_deleted_only_by_its_private_name(cleaned, kind):
+    path = _stored(cleaned, kind)
+    [private] = _aside(cleaned, path)
+    path.write_bytes(b"new")
+    assert cleaned.store.settle([(_below(cleaned, private), True)]) == ("deleted",)
+    assert path.read_bytes() == b"new" and not private.exists()
+
+
+def test_only_the_file_that_was_seen_is_set_aside(cleaned):
+    path = _stored(cleaned, "wheels")
+    [file] = _seen(cleaned, "wheels").values()
+    others = [
+        replace(file, inode=str(int(file.inode) + 1)),
+        replace(file, modified="1.0"),
+        replace(file, size=5),
+        replace(file, path=f"wheels/{B}"),
+    ]
+    moves = cleaned.tools / "moves"
+    cleaned.tool(
+        "mv", f'echo "${{@: -2:1}}" >> {moves}; exec {shutil.which("mv", path=SYSTEM)} "$@"'
+    )
+    assert cleaned.store.set_aside([*others, file], TOKEN) == (False,) * 4 + (True,)
+    # Not even for a moment.
+    assert moves.read_text().split() == [str(path)]
+    # The same token again, as after a lost answer.
+    assert cleaned.store.set_aside([file], TOKEN) == (False,)
+    path.write_bytes(b"data")
+    [file] = _seen(cleaned, "wheels").values()
+    assert cleaned.store.set_aside([file], TOKEN) == (False,)
+    assert path.exists()
+
+
+@pytest.mark.parametrize("links", [True, False])
+@pytest.mark.parametrize("again", [False, True])
+def test_a_file_that_came_in_between_goes_back(cleaned, tmp_path, links, again):
+    """It gets the name after the last look and before the rename."""
+    path = _stored(cleaned, "wheels")
+    [file] = _seen(cleaned, "wheels").values()
+    newer, newest = tmp_path / "newer", tmp_path / "newest"
+    newer.write_bytes(b"newer")
+    newest.write_bytes(b"newest")
+    mv = shutil.which("mv", path=SYSTEM)
+    then = f"{mv} {newest} {path}" if again else ":"
+    done = tmp_path / "done"
+    cleaned.tool(
+        "mv",
+        f'[[ ! -e {done} ]] || exec {mv} "$@"\ntouch {done}; {mv} -f {newer} {path}\n'
+        f'{mv} "$@"; {then}',
+    )
+    if not links:
+        cleaned.tool("ln", "exit 1")
+    assert cleaned.store.set_aside([file], TOKEN) == (False,)
+    assert path.read_bytes() == (b"newest" if again else b"newer")
+    assert _seen(cleaned, "aside") == {}
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_putting_back_never_replaces_a_newer_file(cleaned, links):
+    path = _stored(cleaned, "wheels")
+    [private] = _aside(cleaned, path)
+    path.write_bytes(b"newer")
+    if not links:
+        cleaned.tool("ln", "exit 1")
+    assert cleaned.store.settle([(_below(cleaned, private), False)]) == ("back",)
+    assert path.read_bytes() == b"newer" and not private.exists()
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_a_file_with_another_link_goes_back(cleaned, tmp_path, links):
+    """A build took it before it was set aside, or meanwhile by a way nobody knows."""
+    path = _stored(cleaned, "wheels")
+    [private] = _aside(cleaned, path)
+    os.link(private, tmp_path / "build")
+    if not links:
+        cleaned.tool("ln", "exit 1")
+    assert cleaned.store.settle([(_below(cleaned, private), True)]) == ("back",)
+    assert path.samefile(tmp_path / "build") and not private.exists()
+
+
+def test_a_file_that_cannot_go_back_stays_aside(cleaned):
+    path = _stored(cleaned, "wheels")
+    [private] = _aside(cleaned, path)
+    for name in ("ln", "mv"):
+        cleaned.tool(name, "exit 1")
+    item = (_below(cleaned, private), False)
+    with pytest.raises(WheelStoreError) as caught:
+        cleaned.store.settle([item])
+    assert caught.value.fields == {"tool": "mv"} and private.exists()
+    for name in ("ln", "mv"):
+        (cleaned.tools / name).unlink()
+    assert cleaned.store.settle([item]) == ("back",) and path.exists()
+
+
+def test_a_step_killed_between_the_two_names_is_finished_by_the_next(cleaned):
+    path = _stored(cleaned, "wheels")
+    [private] = _aside(cleaned, path)
+    os.link(private, path)  # `ln` was done, and `rm` wasn't.
+    assert cleaned.store.settle([(_below(cleaned, private), True)]) == ("back",)
+    assert path.stat().st_nlink == 1 and not private.exists()
+
+
+def test_a_wheels_receipts_go_with_it(node):
+    wheel = node.serve(_wheel())
+    other = node.serve(_wheel(b"other", "other-1.0-py3-none-any.whl"), b"other")
+    checks = [wheel_store.new_check() for _ in range(2)]
+    for which, check in zip((wheel, other), checks, strict=True):
+        node.download(which)
+        node.store.verify(which, check=check)
+    receipts = node.path / "partial"
+    assert len(list(receipts.glob(".checked.*"))) == 2
+    [private] = _aside(node, node.final(wheel))
+    assert [p.name for p in receipts.iterdir()] == [f".checked.{other.sha256}.{checks[1]}"]
+    node.final(wheel).write_bytes(b"wrong")
+    # The old check can't speak for the new file.
+    assert node.reason(lambda: node.store.verify(wheel, check=checks[0])) == "damaged"
+    assert private.exists()
+
+
+def test_other_steps_do_not_see_what_is_aside(node):
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    [private] = _aside(node, node.final(wheel))
+    assert node.store.prepare([wheel]).present == (False,)
+    assert node.reason(node.store.verify, wheel) == "missing"
+    node.download(wheel)
+    assert private.exists() and len(node.server.requests) == 2
+
+
+def test_nothing_is_set_aside_when_the_time_is_over(cleaned):
+    """The Controller has given the step up, and settles what it did until then."""
+    for sha256 in (A, B, C):
+        _stored(cleaned, "wheels", sha256)
+    files = list(_seen(cleaned, "wheels").values())
+    passes = cleaned.clock()
+    half = int(wheel_store.SETTLE_SECONDS / 2)
+    cleaned.tool("mv", f'{passes(half // 2 + 1)}; exec {shutil.which("mv", path=SYSTEM)} "$@"')
+    assert cleaned.store.set_aside(files, TOKEN) == (True, True, False)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["wheels/../lock", "../x", f"wheels/{A}/../../lock", f"builds/{A}", ".nest-store", "lock"]
+    + [f"wheels/.gc.{TOKEN}.{A}", f"wheels/.aside.{A}.n.1.2", f"lists/{A}"],
+)
+def test_the_script_takes_only_paths_of_its_kind(cleaned, path):
+    before = _contents(cleaned)
+    line = f"{path} 1 1.0 1"
+    with pytest.raises(WheelStoreError) as caught:
+        cleaned.store._step("take", {"WHAT": "wheels", "TOKEN": TOKEN, "TAKE": line})
+    assert caught.value.fields == {"tool": "bash"}
+    if ".gc." not in path:
+        with pytest.raises(WheelStoreError) as caught:
+            cleaned.store._step("settle", {"SETTLE": f"delete {path}"})
+        assert caught.value.fields == {"tool": "bash"}
+    assert [row for row in _contents(cleaned) if "/lock" not in row[0]] == [
+        row for row in before if "/lock" not in row[0]
+    ]
+
+
+def test_wrong_calls_of_the_cleanup_never_reach_the_store(cleaned):
+    calls = len(cleaned.shell.timeouts)
+    file = _file(f"wheels/{A}")
+    for call in (
+        lambda: cleaned.store.survey("builds"),
+        lambda: cleaned.store.survey("wheels", limit=501),
+        lambda: cleaned.store.set_aside([file, _file(f"lists/{A}")], TOKEN),
+        lambda: cleaned.store.set_aside([file] * 21, TOKEN),
+        lambda: cleaned.store.set_aside([_file(f"wheels/.gc.{TOKEN}.{A}")], TOKEN),
+        lambda: cleaned.store.set_aside([], TOKEN),
+        lambda: cleaned.store.settle([]),
+    ):
+        with pytest.raises(ValueError):
+            call()
+    assert len(cleaned.shell.timeouts) == calls
+
+
+def _private(node: Node) -> dict[str, Path]:
+    """A file of each kind that a killed step may leave."""
+    paths = {
+        "wheel": node.path / "wheels" / f".aside.{A}.login-1.12.345",
+        "list": node.path / "lists" / f".aside.{A}.login-1.12.345",
+        "receipt": node.path / "partial" / f".checked.{A}.{'2' * 32}",
+        "new list": node.path / "lists" / f".{A}.login-1.12",
+        "marker": node.path / ".nest-store.login-1.12.345",
+    }
+    for name, path in paths.items():
+        path.write_bytes(b"" if name == "receipt" else b"left")
+    return paths
+
+
+def _days_later(node: Node, days: int) -> None:
+    """What the store's server says the time is."""
+    node.tool("touch", f'exec {shutil.which("touch", path=SYSTEM)} -d "+{days} days" "$@"')
+
+
+def test_what_killed_steps_left_goes_after_a_day(cleaned):
+    paths = _private(cleaned)
+    for path in paths.values():
+        # A rename doesn't change the modification time: it may have happened just now.
+        os.utime(path, (1, 1))
+    assert cleaned.store.sweep() == (0, 0)
+    assert all(path.exists() for path in paths.values())
+    _days_later(cleaned, 2)
+    assert cleaned.store.sweep() == (5, 16)
+    assert not any(path.exists() for path in paths.values())
+    assert (cleaned.path / ".nest-store").exists() and (cleaned.path / "lock").exists()
+    cleaned.store.prepare([])
+
+
+def test_a_file_that_changed_since_is_not_swept(cleaned):
+    paths = _private(cleaned)
+    late = time.time() + 2 * 86400 - 3600
+    os.utime(paths["wheel"], (late, late))
+    _days_later(cleaned, 2)
+    assert cleaned.store.sweep()[0] == 4 and paths["wheel"].exists()
+
+
+@pytest.mark.parametrize("kind", ["wheels", "lists"])
+def test_the_two_kinds_of_private_files_never_mix(cleaned, kind):
+    """`check_final` sets damaged files aside, and they never come back. The cleanup sets
+    good ones aside, and they are never deleted by age."""
+    [good] = _aside(cleaned, _stored(cleaned, kind))
+    damaged = cleaned.path / kind / f".aside.{A}.login-1.12.345"
+    damaged.write_bytes(b"damaged")
+    assert _seen(cleaned, "aside").keys() == {_below(cleaned, good)}
+    with pytest.raises(WheelStoreError):
+        cleaned.store.settle([(_below(cleaned, damaged), False)])
+    _days_later(cleaned, 400)
+    assert cleaned.store.sweep() == (1, 7)
+    assert good.exists() and not damaged.exists()
+    assert cleaned.store.settle([(_below(cleaned, good), False)]) == ("back",)
+    assert (cleaned.path / kind / A).read_bytes() == b"data"
+
+
+def test_other_names_are_never_swept(cleaned, tmp_path):
+    others = [
+        cleaned.path / "wheels" / A,
+        cleaned.path / "wheels" / ".aside.x",
+        cleaned.path / "wheels" / f".{A}.login-1.12",
+        cleaned.path / "partial" / f".aside.{A}.login-1.12.345",
+        cleaned.path / "builds" / f".aside.{A}.login-1.12.345",
+        cleaned.path / "partial" / f"{A}.{'1' * 32}.login-1",
+        cleaned.path / f".aside.{A}.login-1.12.345",
+        cleaned.path / "other",
+    ]
+    for path in others:
+        path.write_bytes(b"x")
+    full = cleaned.path / "partial" / f".checked.{B}.{'2' * 32}"
+    full.write_bytes(b"x")
+    link = cleaned.path / "wheels" / f".aside.{B}.login-1.12.345"
+    link.symlink_to(tmp_path)
+    folder = cleaned.path / "lists" / f".{B}.login-1.12"
+    folder.mkdir()
+    _days_later(cleaned, 400)
+    assert cleaned.store.sweep() == (0, 0)
+    assert all(path.exists() for path in [*others, full, link, folder])
 
 
 # The store's size -----------------------------------------------------------------
@@ -2879,7 +3259,8 @@ def test_have_is_one_digit_for_each_wheel(node, monkeypatch, wheels, have, prese
 
 def test_the_script_sends_exactly_the_fields_the_controller_expects():
     script = Path(wheel_store._SCRIPT).read_text().replace("\\\n", " ")
-    functions = {name: name for name in ("prepare", "fetch", "verify")}
+    steps = ("prepare", "fetch", "verify", "survey", "take", "settle", "sweep")
+    functions = {name: name for name in steps}
     functions["write_list"] = "list"
     success: dict[str, set[frozenset[str]]] = {step: set() for step in functions.values()}
     refusal: dict[str, set[frozenset[str]]] = {}
