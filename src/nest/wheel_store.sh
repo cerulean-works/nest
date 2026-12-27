@@ -264,7 +264,7 @@ fetch() {
 # first renamed to a name only this process uses, and deleted there if it is still
 # wrong. A good one gets its final name back.
 check_final() {
-    local good="" size aside stuck=0 try
+    local good="" size seen aside stuck=0 try
     REMOVED=0
     for try in 1 2 3 4 5; do
         if ! describe "$1"; then
@@ -276,6 +276,12 @@ check_final() {
         require_file "$2"
         hash_file "$1" || continue
         if [[ "$HASH" == "$SHA" ]]; then
+            # The size must be the hashed file's: it may have replaced the one that
+            # `describe` saw.
+            seen=$SIZE
+            describe "$1" || continue
+            require_file "$2"
+            [[ "$SIZE" == "$seen" ]] || continue
             [[ -z "$good" ]] || remove "$good"
             return 0
         fi
@@ -354,6 +360,9 @@ verify() {
         remove "$part"
         result changed
     fi
+    # The size of what was hashed.
+    size=${after#* }
+    size=${size%% *}
     if ! place "$part" "$final"; then
         # Another login node was first.
         check_final "$final" wheel || result changed

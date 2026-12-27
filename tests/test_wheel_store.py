@@ -1053,6 +1053,45 @@ def test_a_good_file_placed_after_the_hash_is_not_deleted(stored):
     assert stored.private() == []
 
 
+@pytest.mark.parametrize("damaged", [DATA[:-5], DATA + b"x" * 5], ids=["short", "long"])
+@pytest.mark.parametrize("lock", [0, 1, None], ids=["right size", "wrong size", "no size"])
+def test_the_size_is_that_of_the_hashed_file(node, damaged, lock):
+    stored = Stored(node, "wheel")
+    stored.path.write_bytes(damaged)
+    # Another node repairs the file between the first look at it and the hash.
+    looked = stored.files / "looked"
+    node.tool(
+        "find",
+        f'{shutil.which("find", path=SYSTEM)} "$@"; status=$?\n'
+        f'if [[ "$1" == {stored.path} && ! -e {looked} ]]; then\n'
+        f"touch {looked}; {stored.appears('good')}\nfi\nexit $status",
+    )
+    wheel = replace(stored.wheel, size=None if lock is None else len(DATA) + lock)
+    if lock:
+        assert node.reason(node.store.verify, wheel) == "wrong_size"
+    else:
+        assert node.store.verify(wheel) == len(DATA)
+    assert looked.exists()
+    assert stored.path.read_bytes() == DATA and stored.private() == []
+
+
+def test_a_partial_files_size_is_that_of_the_hashed_file(node):
+    wheel = node.serve(_wheel(size=None))
+    node.store.prepare([wheel])
+    part = node.partial(wheel)
+    part.write_bytes(DATA[:-5])
+    (node.path / "rest").write_bytes(DATA[-5:])
+    # A step whose lock didn't hold writes the end after the first look.
+    looked = node.path / "looked"
+    node.tool(
+        "find",
+        f'{shutil.which("find", path=SYSTEM)} "$@"; status=$?\n'
+        f'if [[ "$1" == {part} && ! -e {looked} ]]; then\n'
+        f"touch {looked}; cat {node.path}/rest >> {part}\nfi\nexit $status",
+    )
+    assert node.store.verify(wheel) == len(DATA)
+
+
 @pytest.mark.usefixtures("links")
 @pytest.mark.parametrize("again", ["good", "bad"])
 def test_a_file_that_appears_again_before_the_restore_is_checked(stored, again):
