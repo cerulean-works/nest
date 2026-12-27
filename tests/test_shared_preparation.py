@@ -336,12 +336,8 @@ def test_one_download_and_one_build_for_all(world):
     world.finish_download()
     world.until(lambda: state(a) == ("build", None))
     assert a.wait(0).list_sha256 == LIST and state(b) is None
-    assert world.slots.held() == 1  # Until the build slot is taken.
-    b.build_slot_taken()
     b.built("ready")
-    assert world.slots.held() == 1 and state(c) is None  # It doesn't build.
-    a.build_slot_taken()
-    assert world.slots.held() == 0
+    assert state(c) is None  # It doesn't build.
     a.built("ready")
     assert state(b) == state(c) == ("ready", None)
     assert world.downloads.started == 1
@@ -352,23 +348,19 @@ def test_one_download_and_one_build_for_all(world):
 
 
 @pytest.mark.parametrize("result", ["shared_failure", "own_failure", "leaves"])
-@pytest.mark.parametrize("took_slot", [True, False])
-def test_how_a_build_ends(world, result, took_slot):
+def test_how_a_build_ends(world, result):
     a, b = world.waiting("alice"), world.waiting("bob")
     world.downloading()
     world.finish_download()
     world.until(lambda: state(a) == ("build", None))
-    if took_slot:
-        a.build_slot_taken()
     a.leave() if result == "leaves" else a.built(result)
     if result == "shared_failure":
-        assert state(b) == ("failed", "build_failed") and world.slots.held() == 0
+        assert state(b) == ("failed", "build_failed")
     else:
         world.until(lambda: state(b) == ("build", None))
-        assert world.slots.held() == (not took_slot)
-        assert world.slots._held["alice"] == 0
-        a.build_slot_taken()  # Too late: it changes nothing for the new builder.
-        assert world.slots.held() == (not took_slot)
+        a.built("ready")  # Too late: it changes nothing for the new builder.
+        assert world.shared._groups[KEY].builder is b
+    assert world.slots.held() == 0
     a.leave()
     b.leave()
     world.settled()
@@ -427,7 +419,7 @@ def test_the_next_leader_is_the_first_below_its_limit(world):
     world.settled()
 
 
-STEPS = ["checked", "admitted", "downloading", "building", "slot taken"]
+STEPS = ["checked", "admitted", "downloading", "building"]
 
 
 @pytest.mark.parametrize("step", STEPS)
@@ -448,16 +440,14 @@ def test_a_leader_that_goes_at_any_step(world, step, how, others):
     if step not in ("checked", "admitted"):
         world.downloading()
         assert world.shared._groups[KEY].lead is leader
-    if step in ("building", "slot taken"):
+    if step == "building":
         world.finish_download()
         world.until(lambda: state(leader) == ("build", None))
-    if step == "slot taken":
-        leader.build_slot_taken()
     if how == "cancelled elsewhere" and member_attempt is not None:
         world.registry.cancelled.add(member_attempt)
         world.now += 15
         world.shared.tick()
-        if step not in ("building", "slot taken"):
+        if step != "building":
             assert state(leader) == ("lost", None)
     if how == "raises":
         with pytest.raises(KeyError), leader:
@@ -467,7 +457,6 @@ def test_a_leader_that_goes_at_any_step(world, step, how, others):
         world.downloads.end.set()
         world.until(lambda: state(second) == ("build", None))
         assert world.slots._held["alice"] == 0
-        second.build_slot_taken()
         second.built("ready")
         second.leave()
     world.settled()
@@ -797,7 +786,6 @@ def test_a_run_that_ended_stays_so_when_the_group_ends_later(world, ending):
     assert a.wait(0) == expected and b.wait(0) is None
     world.finish_download()
     world.until(lambda: state(b) == ("build", None))
-    b.build_slot_taken()
     b.built("ready")
     assert a.wait(0) == expected
     # One thread makes all calls in order, so a second call for `a` would be before this one.
@@ -1093,7 +1081,318 @@ def test_no_step_starts_when_close_comes_during_the_question(world, monkeypatch)
     assert not world.shared._wanted(group, 0)
 
 
+# A slot depends on no callback and no `leave` ---------------------------------------------------------
+
+
+@pytest.fixture
+def one_slot():
+    """One download slot, and the thread for callbacks is held by another run's callback."""
+    world = World(total=1)
+    release, called = threading.Event(), threading.Event()
+
+    def block(outcome):
+        called.set()
+        release.wait(WAIT)
+
+    blocker = world.waiting("dave", Key("e" * 64, "x86_64"))
+    blocker.notify(block)
+    world.registry.cancelled.add(cast(int, blocker._attempt))
+    world.shared.tick()
+    assert called.wait(WAIT) and world.slots.held() == 0
+    yield world
+    release.set()
+    blocker.leave()
+    world.downloads.end.set()
+    world.settled()
+
+
+def _end_all(world: World, how: str, *members: Member) -> None:
+    """Ends the wait of these runs, which don't leave."""
+    for member in members:
+        member.notify(lambda outcome, m=member: m.leave())  # The thread is held: not called.
+    if how == "timeout":
+        world.now += 7201
+    else:
+        world.registry.cancelled.update(cast(int, m._attempt) for m in members)
+    world.shared.tick()
+    expected = ("failed", "download_timeout") if how == "timeout" else ("lost", None)
+    assert [state(m) for m in members] == [expected] * len(members)
+    assert not any(m._gone for m in members)
+
+
+@pytest.mark.parametrize("how", ["timeout", "lost"])
+def test_a_run_that_ended_holds_no_slot_although_it_has_not_left(one_slot, how):
+    """The slot is given back when the step has stopped, not earlier and not later."""
+    world = one_slot
+    a, b = world.waiting("alice"), world.waiting("bob")
+    world.downloading()
+    group = world.shared._groups[KEY]
+    stopping, stop = threading.Event(), threading.Event()
+    wanted = world.shared._wanted
+
+    def slow(*args):
+        found = wanted(*args)
+        if not found:
+            stopping.set()
+            assert stop.wait(WAIT)
+        return found
+
+    world.shared._wanted = slow
+    _end_all(world, how, a, b)
+    assert stopping.wait(WAIT)
+    # Before its admission: refused, because the step still runs.
+    with world.join("carol", OTHER) as early:
+        assert early.check(1).limit == LimitReached("platform", 1)
+    assert world.slots.held() == 1 and group.working
+    c = world.waiting("carol", OTHER)
+    world.shared.pump()
+    stop.set()
+    world.until(lambda: world.shared._groups[OTHER].slot is not None)
+    assert (world.slots.held(), world.slots._held["carol"]) == (1, 1)
+    assert group.slot is None and group.lead is None
+    for member in (a, b, c):
+        member.leave()
+    assert world.downloads.most == 1
+
+
+@pytest.mark.parametrize("how", ["timeout", "lost"])
+@pytest.mark.parametrize("free", [True, False])
+def test_a_run_that_joins_after_the_slot_was_given_back_takes_one_again(one_slot, how, free):
+    world = one_slot
+    a = world.waiting("alice")
+    world.downloading()
+    _end_all(world, how, a)
+    world.until(lambda: world.slots.held() == 0)
+    other = None if free else world.waiting("carol", OTHER)
+    if other is not None:
+        world.until(lambda: world.slots.held() == 1)
+        with world.join("bob") as early:
+            assert early._group is a._group
+            assert early.check(1).limit == LimitReached("platform", 1)
+    b = world.waiting("bob")
+    assert b._group is a._group
+    world.now += 2  # A download that stopped begins again after a second.
+    if other is not None:
+        for _ in range(3):
+            world.shared.pump()
+        assert state(b) is None and b._group.slot is None and world.slots.held() == 1
+        other.leave()
+    world.until(lambda: world.slots._held["bob"] == 1)
+    world.downloading()
+    assert (world.slots.held(), world.downloads.most) == (1, 1)
+    a.leave()
+    b.leave()
+
+
+def test_a_check_after_the_slot_was_given_back_takes_one_again(one_slot):
+    world = one_slot
+    a = world.waiting("alice")
+    world.downloading()
+    _end_all(world, "lost", a)
+    world.until(lambda: world.slots.held() == 0)
+    with world.join("bob") as b:
+        assert b.check(1).state == "download" and b._group.lead is b
+        assert (world.slots.held(), world.slots._held["bob"]) == (1, 1)
+    assert world.slots.held() == 0
+    a.leave()
+
+
+def test_a_builder_that_never_leaves_holds_no_slot(one_slot):
+    world = one_slot
+    a = world.waiting("alice")
+    world.downloading()
+    world.downloads.end.set()
+    world.until(lambda: state(a) == ("build", None))
+    assert world.slots.held() == 0
+    c = world.waiting("carol", OTHER)
+    world.until(lambda: state(c) == ("build", None))
+    # Joining what is downloaded needs no slot, even when there is none.
+    world.downloads.end.clear()
+    third = world.waiting("dave", Key("c" * 64, "x86_64"))
+    world.downloading()
+    with world.join("bob") as b:
+        assert b.check(1).state == "download"
+        world.admit(b)
+        a.leave()
+        world.until(lambda: state(b) == ("build", None))
+        assert (world.slots.held(), world.slots._held["dave"]) == (1, 1)
+    c.leave()
+    third.leave()
+
+
+def test_a_run_that_is_not_admitted_yet_keeps_the_slot(one_slot):
+    world = one_slot
+    a = world.waiting("alice")
+    world.downloading()
+    b = world.join("bob")
+    group = b._group
+    assert b.check(1).state == "download"
+    _end_all(world, "lost", a)
+    for _ in range(3):
+        world.shared.pump()
+    assert world.slots.held() == 1 and group.slot is not None
+    world.admit(b)
+    world.until(lambda: world.slots._held["bob"] == 1)
+    assert world.downloads.started == 1  # It never stopped.
+    b.leave()
+    world.until(lambda: world.slots.held() == 0)
+    a.leave()
+
+
+def test_no_slot_is_taken_for_a_download_that_is_over(world):
+    """It can end after the timer looked, and gives its slot back then."""
+    a = world.waiting()
+    world.downloading()
+    group = a._group
+    world.downloads.end.set()
+    deadline = time.monotonic() + WAIT
+    while group.working and time.monotonic() < deadline:
+        time.sleep(0.002)  # Without the timer.
+    assert group.downloaded is not None and world.slots.held() == 0
+    assert not world.shared._take_slot(group) and world.slots.held() == 0
+    assert world.shared._choose_lead(group) is None
+    world.until(lambda: state(a) == ("build", None))
+    a.leave()
+    world.settled()
+
+
+def _checked(world: World, principal: str = "alice") -> Member:
+    """A member that took a slot in its check. No thread works for its group."""
+    member = world.join(principal)
+    assert member.check(1).state == "download"
+    assert world.slots.held() == 1 and not member._group.working
+    return member
+
+
+@pytest.mark.parametrize("undecided", [True, False])
+def test_without_a_step_the_slot_goes_when_the_last_run_ends(world, undecided):
+    """Not when only the admitted ones have ended."""
+    a = _checked(world)
+    b = world.join("bob") if undecided else None
+    world.registry.cancelled.add(world.admit(a))
+    world.shared.tick()
+    assert state(a) == ("lost", None) and not a._gone
+    assert world.slots.held() == undecided
+    if b is not None:
+        b.leave()
+        assert world.slots.held() == 0
+    a.leave()
+
+
+@pytest.mark.parametrize("how", ["failed", "closed"])
+def test_a_group_that_ended_keeps_no_slot_for_an_undecided_run(world, how):
+    a = _checked(world)
+    if how == "closed":
+        world.shared.close()
+        assert world.slots.held() == 0
+    else:
+        b = world.waiting("bob")
+        world.downloading()
+        world.downloads.error = DownloadFailed("download_failed")
+        world.downloads.end.set()
+        world.until(lambda: state(b) is not None)
+        world.until(lambda: not a._group.working)
+        assert world.slots.held() == 0
+        b.leave()
+    assert a._outcome is None
+    a.leave()
+
+
+@pytest.mark.parametrize("lead_left", [True, False])
+def test_a_download_that_ends_while_the_timer_looks_never_starts_again(
+    world, monkeypatch, lead_left
+):
+    a, b = world.waiting("alice"), world.waiting("bob")
+    world.downloading()
+    group = a._group
+    if lead_left:
+        a.leave()
+        assert group.lead is None
+    name = "_still_waits" if lead_left else "_waiting"
+    real = getattr(world.shared, name)
+
+    def ends(argument):
+        found = real(argument)
+        if group.slot is not None:  # The timer has seen a download that isn't over.
+            world.downloads.end.set()
+            deadline = time.monotonic() + WAIT
+            while group.working and time.monotonic() < deadline:
+                time.sleep(0.002)
+            assert group.downloaded is not None
+        return found
+
+    monkeypatch.setattr(world.shared, name, ends)
+    world.shared.pump()
+    assert group.slot is None and group.lead is None
+    world.until(lambda: group.builder is not None)
+    assert world.downloads.started == 1 and world.slots.held() == 0
+    a.leave()
+    b.leave()
+    world.settled()
+
+
+def test_a_cancelled_run_is_never_told_to_build(world):
+    a, b = world.waiting("alice"), world.waiting("bob")
+    world.downloading()
+    world.downloads.end.set()
+    deadline = time.monotonic() + WAIT
+    while a._group.working and time.monotonic() < deadline:
+        time.sleep(0.002)  # Without the timer.
+    world.registry.cancelled.add(cast(int, a._attempt))
+    world.until(lambda: state(b) == ("build", None))
+    assert state(a) == ("lost", None)
+    a.leave()
+    b.leave()
+    world.settled()
+
+
+def test_a_slot_is_given_back_once():
+    slots = DownloadSlots(4)
+    first, second = slots.take("alice"), slots.take("alice")
+    assert isinstance(first, Slot) and isinstance(second, Slot)
+    first.release()
+    first.release()
+    first.hand_over("bob")
+    assert (slots.held(), slots._held["alice"], slots._held["bob"]) == (1, 1, 0)
+    second.hand_over("bob")
+    second.release()
+    assert slots.held() == slots._held["bob"] == 0
+
+
 # Many threads at once -----------------------------------------------------------------------------
+
+
+class _Watched:
+    """The state's lock, which checks the rule of the slots each time it is given back."""
+
+    def __init__(self, world: World):
+        self.world = world
+        self.lock = world.shared._lock
+        self.depth = 0
+        self.groups: set[Any] = set()
+        self.broken: list[str] = []
+
+    def __enter__(self):
+        self.lock.acquire()
+        self.depth += 1
+
+    def __exit__(self, *exc):
+        self.depth -= 1
+        if self.depth == 0:
+            self.check()
+        self.lock.release()
+
+    def check(self) -> None:
+        self.groups.update(self.world.shared._groups.values())
+        held = [g for g in self.groups if g.slot is not None]
+        for group in held:
+            waits = any(m._outcome is None for m in group.members)
+            if not group.slot.held or not (
+                group.working or (waits and group.downloaded is None and group.final is None)
+            ):
+                self.broken.append(f"a slot for nobody: {group}")
+        if len(held) != self.world.slots.held():
+            self.broken.append(f"{len(held)} groups have {self.world.slots.held()} slots")
 
 
 @pytest.mark.parametrize("seed", range(3))
@@ -1102,6 +1401,8 @@ def test_many_threads_never_lose_or_invent_a_slot(seed):
     world.downloads.end.set()
     world.shared._clock = time.monotonic
     stop, errors, bad = threading.Event(), [], []
+    watched = _Watched(world)
+    world.shared._lock = cast(Any, watched)
     timer = threading.Thread(target=world.shared.serve)
     timer.start()
     counts: dict[str, int] = {}
@@ -1142,11 +1443,8 @@ def test_many_threads_never_lose_or_invent_a_slot(seed):
                     assert found is not None, "it waited for ever"
                     with lock:
                         counts[found.state] = counts.get(found.state, 0) + 1
-                    if found.state == "build":
-                        if rng.random() < 0.7:
-                            member.build_slot_taken()
-                        if rng.random() < 0.7:
-                            member.built(rng.choice(["ready", "shared_failure", "own_failure"]))
+                    if found.state == "build" and rng.random() < 0.7:
+                        member.built(rng.choice(["ready", "shared_failure", "own_failure"]))
         except BaseException as exc:  # noqa: BLE001 - reported below
             errors.append(exc)
 
@@ -1160,8 +1458,8 @@ def test_many_threads_never_lose_or_invent_a_slot(seed):
     stop.set()
     for thread in helpers:
         thread.join(WAIT)
-    assert errors == [] and bad == []
-    assert counts["build"] and counts["ready"] and counts["lost"]
+    assert errors == [] and bad == [] and watched.broken == []
+    assert counts["build"] and counts["ready"]
     assert world.downloads.most <= 3
     world.settled()
     world.shared.close()

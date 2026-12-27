@@ -608,7 +608,7 @@ class SharedPreparationTests(_PackagesBase):
         self.assertEqual(
             self.packages.downloads(self.execution_of(attempts[2]), project_id=self.project), {}
         )
-        first.build_slot_taken()
+        self.assertEqual(slots.held(), 0)  # The download is over.
         first.built("ready")
         self.assertEqual(second.wait(30), Outcome("ready"))
         for member in members:

@@ -306,13 +306,6 @@ class Member:
         """
         self._owner._notify(self, callback)
 
-    def build_slot_taken(self) -> None:
-        """
-        The building run has its build slot, so the download slot is free for others.
-        Does nothing for a member that doesn't build, or no longer.
-        """
-        self._owner._build_slot_taken(self)
-
     def built(self, result: str) -> None:
         """
         Ends this member's build. Does nothing for a member that doesn't build.
@@ -476,23 +469,41 @@ class Preparations:
                 group.builder = None  # The next run builds.
             if group.lead is member:
                 group.lead = None
+            self._free_slot(group)
             self._tidy(group)
             self._changed.notify_all()
         self._wake.set()
 
-    def _tidy(self, group: _Group) -> None:
-        """Ends a group that nobody needs. A thread that works for it does this later."""
-        if group.members or group.working:
+    def _free_slot(self, group: _Group) -> None:
+        """
+        Gives the group's download slot back unless it is still needed: while a thread works
+        for the group, and before the download is over while a member has no outcome,
+        admitted or not. A member with an outcome never counts, although it hasn't left.
+        Called whenever a member gets an outcome or leaves and when a thread's work ends.
+        The lock is held.
+        """
+        if group.working:
             return
+        over = group.downloaded is not None or group.final is not None
+        if over or all(m._outcome is not None for m in group.members):
+            self._give_back(group)
+
+    def _give_back(self, group: _Group) -> None:
+        """Without a slot nobody leads. A later run takes one again. The lock is held."""
         if group.slot is not None:
             group.slot.release()
-        self._forget(group)
+            group.slot = group.lead = None
+            self._wake.set()
+
+    def _tidy(self, group: _Group) -> None:
+        """Ends a group that nobody needs. A thread that works for it does this later."""
+        if not group.members and not group.working:
+            self._forget(group)
 
     def _worked(self, group: _Group) -> None:
         """A thread's work for the group is over. The lock is held."""
         group.working = False
-        if group.final is not None and group.slot is not None:
-            group.slot.release()
+        self._free_slot(group)
         self._tidy(group)
         self._changed.notify_all()
 
@@ -509,17 +520,16 @@ class Preparations:
         if member._outcome is not None:
             return
         member._outcome = outcome
+        self._free_slot(member._group)
         if member._callback is not None:
             self._call(member._callback, outcome)
         self._changed.notify_all()
 
     def _finish(self, group: _Group, outcome: Outcome) -> None:
-        """Ends the group for every member. A call that comes later starts a new one. The
-        slot of a download that still runs is released when it has stopped."""
+        """Ends the group for every member. A call that comes later starts a new one."""
         group.final = outcome
         self._forget(group)
-        if group.slot is not None and not group.working:
-            group.slot.release()
+        self._free_slot(group)
         for member in group.members:
             if member._attempt is not None:
                 self._end(member, outcome)
@@ -576,8 +586,8 @@ class Preparations:
             return Check("no_answer")
         if group.final is not None:
             return Check("no_answer")
-        if group.wheels is not None and group.slot is not None:
-            return Check("download")  # Also while it runs, or is over.
+        if group.downloaded is not None or (group.wheels is not None and group.slot is not None):
+            return Check("download")  # Also while it runs. After it, no slot is needed.
         if group.ready is None or group.working:
             return None
         if group.slot is None:
@@ -619,9 +629,8 @@ class Preparations:
                 group.wheels, group.unsupported = wheels, refused
                 group.unanswered = wheels is None and refused is None
                 group.retry_at = self._clock() + (self._times.update if group.unanswered else 0)
-                if wheels is None and group.slot is not None:
-                    group.slot.release()
-                    group.slot = group.lead = None
+                if wheels is None:
+                    self._give_back(group)
                 now = self._clock()
                 for member in group.waiting():
                     member._slot_wait = now
@@ -642,12 +651,6 @@ class Preparations:
         self._wake.set()
 
     # The build --------------------------------------------------------------------------
-
-    def _build_slot_taken(self, member: Member) -> None:
-        with self._lock:
-            if member._group.builder is member and member._group.slot is not None:
-                member._group.slot.release()
-        self._wake.set()
 
     def _built(self, member: Member, result: str) -> None:
         with self._lock:
@@ -833,6 +836,7 @@ class Preparations:
         if group.lead is None or group.lead not in self._waiting(group):
             self._choose_lead(group)
         with self._lock:
+            # Nobody leads when the runs, or the download, have ended meanwhile.
             if group.working or group.lead is None or self._closed:
                 return
             if self._clock() < group.retry_at:
@@ -857,7 +861,9 @@ class Preparations:
             if self._slots.full_for(member._principal) or not self._still_waits(member):
                 continue
             with self._lock:
-                if member._gone or member._outcome is not None or group.slot is not None:
+                if group.slot is not None or group.downloaded is not None:
+                    break
+                if member._gone or member._outcome is not None:
                     continue
                 taken = self._slots.take(member._principal)
                 if isinstance(taken, Slot):
@@ -871,14 +877,16 @@ class Preparations:
         none, the longest-waiting one does, and exceeds it.
         """
         slot = group.slot
-        assert slot is not None
+        if slot is None:
+            return None
         members = self._waiting(group)
-        if slot.held:
-            members.sort(key=lambda m: not self._slots.allows(m._principal, slot))
+        members.sort(key=lambda m: not self._slots.allows(m._principal, slot))
         for member in members:
             if not self._still_waits(member):
                 continue
             with self._lock:
+                if group.slot is not slot:
+                    return None  # Freed meanwhile: nobody waited, or the download is over.
                 if member._gone or member._outcome is not None:
                     continue
                 slot.hand_over(member._principal)
@@ -887,17 +895,21 @@ class Preparations:
         return None
 
     def _start_build(self, group: _Group) -> None:
+        """The longest-waiting run builds. That needs no download slot."""
         if group.builder is not None:
             return
-        lead = group.lead
-        if lead is None or lead not in self._waiting(group) or not self._still_waits(lead):
-            lead = self._choose_lead(group)
-        with self._lock:
-            if lead is None or lead._gone or lead._outcome is not None or self._closed:
+        for member in self._waiting(group):
+            if not self._still_waits(member):
+                continue
+            with self._lock:
+                if self._closed:
+                    return
+                if member._gone or member._outcome is not None:
+                    continue
+                assert group.downloaded is not None
+                group.builder = member
+                self._end(member, Outcome("build", list_sha256=group.downloaded.list_sha256))
                 return
-            assert group.downloaded is not None
-            group.builder = lead
-            self._end(lead, Outcome("build", list_sha256=group.downloaded.list_sha256))
 
     # The download ------------------------------------------------------------------------
 
