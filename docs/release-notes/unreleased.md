@@ -700,6 +700,47 @@
   hint from its recorded exception type. The build script takes a fifth argument,
   so deploy `scripts/` (the worker bundle) of the same commit. See *Run where
   compute nodes have no network*.
+- **The Slurm benchmark harness starts each job from a structured runner and
+  proves the runtime it used, inside the job (#167).** The matrix's `runner` is an
+  object (`nest.bench.matrix/v2`), no longer a command line: the Platform's
+  container program (`apptainer`, `singularity` or an absolute path to either),
+  the image file and the environment lock by absolute path and SHA-256, the
+  SHA-256 of the image's Python interpreter, the options `--nv` and `--no-oci`,
+  and the interpreter uv starts in the lock's project, isolated (`-I`) in a
+  container with a clean environment and a fixed list of variables, passed
+  under the container program's own `APPTAINERENV_` or `SINGULARITYENV_` prefix
+  and never with `--env`. Before the
+  first workload step, every rank hashes, from inside its container, the image
+  file the container runtime reports it started, the approved lock and the real
+  file behind `sys.executable`, checks that the process imports only from the
+  interpreter's own library and the environment's site directories, where
+  every file is one an installed distribution's `RECORD` lists, checks that
+  the interpreter's Python version, machine and system are those the runner's
+  `target` names, and checks that its environment is the lock's project
+  environment and holds exactly the packages the plan names for the job's
+  platform. The lock's SHA-256 is compared with the matrix's before and after
+  planning. Planning asks uv, in two steps, which packages the lock installs
+  for the platform and Python version the runner's `target` names (its default
+  groups and no extra, as `uv sync` installs them); the plan holds that list
+  (`runner.packages`), the approval covers it and the approval's reader holds
+  each job's proof to it. A rank
+  that cannot prove each of them ends the job before any workload, and the
+  submission ledger names the reason. Before each workload step, the step's
+  process compares the runtime it finds with its rank's proof: the image file,
+  the lock and the environment, then the interpreter's file, its import path
+  and the packages its environment holds, read again; when they differ
+  the step writes no measurements and its records say `unavailable`, and the
+  job ends `FAILED`. A step records the versions of its environment, which
+  imports `torch` and `numpy`, only after its proof holds; a refused step
+  imports nothing and its record has `versions` null. A reader of a proof record or of a workload record refuses
+  one of another shape by name. The report (`nest.bench.report/v3`) carries
+  the proof under `proof` (what was approved and what each job's ranks
+  established) and refuses a run whose proof differs; the plan is
+  `nest.bench.plan/v3` and the accounting record `nest.bench.accounting/v2`.
+  **Compatibility:** a plan or accounting record made with the earlier schemas
+  is refused, so a plan made before this change needs a new plan, approval and GO
+  before any live batch. No live job was run or authorised by this change. Docs:
+  *Benchmark Slurm launch settings for performance profiles*.
 
 ## Offline packages
 

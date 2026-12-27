@@ -417,6 +417,8 @@ class WheelStore:
     ) -> dict[str, str]:
         nonce = secrets.token_hex(8)
         fixed = {"OP": op, "STORE": self.path, "WORK_DIR": self._work_dir, "NONCE": nonce}
+        # The other half is for hashing the file that the step waited for.
+        fixed["WAIT_SECONDS"] = str(int((timeout or self._transport.timeout) / 2))
         values = {**fixed, **values}
         assignments = "".join(f"{key}={shlex.quote(value)}\n" for key, value in values.items())
         script = _SCRIPT.read_text(encoding="utf-8") + assignments + "main\n"

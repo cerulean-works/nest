@@ -27,15 +27,20 @@ result() {
     exit 1
 }
 
+# How often a tool is tried when the file may be gone only for a moment, because another
+# login node is checking it.
+TRIES=5
+
 # Sets KIND, OWNER, MODE, LINKS and SIZE of a path, never following a symlink.
 # Fails when there is nothing.
 describe() {
-    local found
-    [[ -e "$1" || -L "$1" ]] || return 1
-    if ! found=$(find "$1" -maxdepth 0 -printf '%y %U %m %n %s\n'); then
+    local found try
+    for (( try = 0; try < TRIES; try++ )); do
         [[ -e "$1" || -L "$1" ]] || return 1
-        result tool_failed tool=find
-    fi
+        if found=$(find "$1" -maxdepth 0 -printf '%y %U %m %n %s\n'); then break; fi
+        found=""
+    done
+    [[ -n "$found" || -e "$1" || -L "$1" ]] || return 1
     set -- $found
     (( $# == 5 )) || result tool_failed tool=find
     KIND=$1 OWNER=$2 MODE=$3 LINKS=$4 SIZE=$5
@@ -106,26 +111,59 @@ remove() {
 
 # Sets HASH to a file's SHA-256. Fails when the file is gone.
 hash_file() {
-    if ! HASH=$(sha256sum < "$1"); then
+    local try
+    for (( try = 0; try < TRIES; try++ )); do
+        if HASH=$(sha256sum < "$1"); then break; fi
+        HASH=""
         [[ -e "$1" ]] || return 1
-        result tool_failed tool=sha256sum
-    fi
+    done
     HASH=${HASH%% *}
     [[ "$HASH" =~ ^[0-9a-f]{64}$ ]] || result tool_failed tool=sha256sum
 }
 
-# Gives a checked file its final name, and never replaces a file that has it already:
-# then it fails, and the caller checks that file.
+# One file, whatever its name is.
+identity() {
+    find "$1" -maxdepth 0 -printf '%y %i %s %T@'
+}
+
+# Gives a checked file its final name. Returns 0 when the file was seen there, and never
+# replaces a file that has the name already: then it returns 1, and the caller checks
+# that file.
 place() {
-    if ln -T -- "$1" "$2"; then
-        remove "$1"
-        return 0
-    fi
-    [[ ! -e "$2" && ! -L "$2" ]] || return 1
-    # The filesystem may have no hard links. When a file with that name appeared since,
-    # some versions of mv succeed without moving anything and others fail.
-    if mv -nT -- "$1" "$2" && [[ ! -e "$1" && -e "$2" ]]; then return 0; fi
-    [[ -e "$2" || -L "$2" ]] || result tool_failed tool=mv
+    local try file
+    file=$(identity "$1") || result tool_failed tool=find
+    for (( try = 0; try < TRIES; try++ )); do
+        if ln -T -- "$1" "$2"; then
+            remove "$1"
+            await_file "$2" "$file"
+            return
+        fi
+        [[ ! -e "$2" && ! -L "$2" ]] || return 1
+        # The filesystem may have no hard links. When a file with that name appeared since,
+        # some versions of mv succeed without moving anything and others fail.
+        if mv -nT -- "$1" "$2" && [[ ! -e "$1" && ! -L "$1" ]]; then
+            await_file "$2" "$file"
+            return
+        fi
+        [[ ! -e "$2" && ! -L "$2" ]] || return 1
+        # Nothing was moved, and the name is free again.
+    done
+    result tool_failed tool=mv
+}
+
+# Returns 0 when the placed file with the identity $2 has the final name $1. Where the
+# lock doesn't work across login nodes, another node that found the file before it
+# damaged may have taken this one aside to check it (see `check_final`). So this waits
+# until the name is back, and returns 1: what has it now must be checked.
+#
+# WAIT_SECONDS counts from the start of the script, so all the waits of a step share it.
+# If the name stays empty, that node was killed, or needs longer for a large file.
+await_file() {
+    [[ "$(identity "$1")" != "$2" ]] || return 0
+    until [[ -e "$1" || -L "$1" ]]; do
+        (( SECONDS < WAIT_SECONDS )) || result tool_failed tool=finalname
+        sleep 0.2
+    done
     return 1
 }
 
@@ -298,12 +336,18 @@ remove_receipts() {
 # first renamed to a name only this process uses, and deleted there if it is still
 # wrong. A good one gets its final name back.
 check_final() {
-    local good="" size seen aside stuck=0 try
+    local good="" size seen aside stuck=0 lost=0 try
     REMOVED=0 HASHED=0
     for try in 1 2 3 4 5; do
         if ! describe "$1"; then
+            # A good copy was placed, and another node has it now: not a missing file.
+            (( ! lost )) || result changed
             [[ -n "$good" ]] || return 1
-            place "$good" "$1" || continue
+            if ! place "$good" "$1"; then
+                # It may have been placed and then taken aside by another node.
+                [[ -e "$good" ]] || good="" lost=1
+                continue
+            fi
             SIZE=$size
             return 0
         fi
@@ -330,8 +374,9 @@ check_final() {
         fi
         stuck=0
         if [[ "$KIND" != f || "$OWNER" != "$EUID" ]]; then
-            # Not the file that was hashed. It goes back as it is.
-            place "$aside" "$1"
+            # Not the file that was hashed. It goes back as it is, and is refused also
+            # when it can't.
+            { ln -T -- "$aside" "$1" && rm -f -- "$aside"; } || mv -nT -- "$aside" "$1"
             require_file "$2"
         fi
         hash_file "$aside" || continue

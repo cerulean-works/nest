@@ -1,13 +1,15 @@
 """Approval-gated submission, budget rules and sacct reconciliation of the Slurm
 launch-setting benchmark (benchmarks/slurm-profiles), against FakeHpc. No real
-Slurm command runs: `sbatch`, `srun`, `sacct` and `scontrol` are FakeHpc's shims."""
+Slurm or container command runs: `sbatch`, `srun`, `sacct`, `scontrol`,
+`apptainer` and `uv` are FakeHpc's shims."""
 
 import copy
 import hashlib
 import importlib.util
 import json
 import os
-import shlex
+import re
+import shutil
 import subprocess
 import sys
 import unittest
@@ -32,45 +34,167 @@ spec.loader.exec_module(bench)
 
 PLATFORM = "example-gpu"
 CANDIDATE: dict = {}
-RUNNER: list = []
+CANDIDATE_RUNNER: dict = {}
 
 
 def sha256_of(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def make_candidate(directory, *, exit_code=None):
+PACKAGES = {"demo-math": "1.2.3"}
+"""The packages the benchmark lock of the tests names for the job's platform, and the
+environment holds."""
+TARGET = {"platform": "x86_64-manylinux_2_39", "python": "3.14"}
+"""The platform and Python version the tests plan the lock's packages for."""
+ELSEWHERE = "sys_platform == 'win32'"
+"""A marker of a package that the target does not install."""
+
+LOCK_HEAD = (
+    'version = 1\n\nrequires-python = ">=3.9"\n\n[[package]]\nname = "bench"\nversion = "0"\n'
+    'source = { virtual = "." }\n'
+)
+
+
+def lock_text(packages, markers=None):
     """
-    A runtime file and environment lock on disk, and a runner that uses both: the
-    runtime is a wrapper script standing in for `apptainer exec <sif>`; it drops
-    `--project <environment>` and runs the harness with this Python.
+    A `uv.lock` whose project is virtual and depends on `packages` (`name: version`). As
+    in a real lock, a package is installed only because the project depends on it;
+    `markers` gives the marker of a dependency that is installed only where it holds.
+    """
+    requirements = "".join(
+        f'    {{ name = "{name}"'
+        + (f', marker = "{markers[name]}"' if markers and name in markers else "")
+        + " },\n"
+        for name in packages
+    )
+    return (
+        LOCK_HEAD
+        + (f"dependencies = [\n{requirements}]\n" if requirements else "")
+        + "".join(
+            f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+            for name, version in packages.items()
+        )
+    )
+
+
+def venv_of(environment):
+    """A new, empty virtual environment of this Python at `environment`."""
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(environment)],
+        check=True,
+        capture_output=True,
+    )
+
+
+def install(environment, packages):
+    """Puts into the venv at `environment` one distribution per name: version."""
+    import site
+
+    # An interpreter may name more than one place; the proof reads them all.
+    site_packages = site.getsitepackages(prefixes=[str(environment)])[0]
+    for name, version in packages.items():
+        info = Path(site_packages) / f"{name.replace('-', '_')}-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+        # As an installer writes it: the distribution's own files, each listed.
+        (info / "RECORD").write_text(f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n")
+
+
+def package_whose_import_leaves_a_trace(environment: Path, name="torch", *, whole=True) -> Path:
+    """Installs into the environment a package `name` that, when imported, writes
+    a file next to itself; returns that file. Its module is in the `RECORD`, as an
+    installer writes it, so the distribution is whole."""
+    import site
+
+    folder = Path(site.getsitepackages(prefixes=[str(environment)])[0])
+    if whole:  # `whole=False`: the distribution is installed already, as the plan names it
+        install(environment, {name: "0.0.0"})
+    module = folder / name / "__init__.py"
+    code = (
+        "from pathlib import Path\nPath(__file__).with_name('imported').write_text('imported\\n')\n"
+    )
+    module.parent.mkdir()
+    module.write_text(code)
+    record = folder / f"{name}-0.0.0.dist-info" / "RECORD"
+    digest = hashlib.sha256(code.encode()).hexdigest()
+    record.write_text(
+        record.read_text() + f"{name}/__init__.py,sha256:{digest},{len(code.encode())}\n"
+    )
+    return module.with_name("imported")
+
+
+def make_candidate(directory, packages=None, *, installed=None, markers=None):
+    """
+    A candidate, and a runner whose image file and lock exist on disk: the runner
+    starts `apptainer` (FakeHpc's shim) with the image, and uv (the shim) starts
+    the interpreter in the lock's project, whose environment is a venv of this
+    Python. The lock names `packages` (PACKAGES by default), with the markers of
+    `markers`, and the environment holds `installed` (by default `packages`).
     """
     directory = Path(directory)
+    packages = PACKAGES if packages is None else packages
     environment = directory / "environment"
     environment.mkdir(parents=True, exist_ok=True)
-    runtime = directory / "runtime.sh"
-    body = (
-        f"exit {exit_code}"
-        if exit_code is not None
-        else f'exec {shlex.quote(sys.executable)} -I "$@"'
-    )
-    runtime.write_text(f"#!/bin/sh\nshift 2\n{body}\n")
+    (environment / "pyproject.toml").write_text('[project]\nname = "bench"\nversion = "0"\n')
+    venv_of(environment / ".venv")
+    install(environment / ".venv", packages if installed is None else installed)
+    image = directory / "runtime.sif"
+    image.write_bytes(b"fake image\n")
     lock = environment / "uv.lock"
-    lock.write_text("version = 1\n")
-    candidate = {
-        "nest_commit": "a" * 40,
-        "runtime_image": "sha256:" + "c" * 64,
-        "runtime_file": {"path": str(runtime), "sha256": sha256_of(runtime)},
+    lock.write_text(lock_text(packages, markers))
+    candidate = {"nest_commit": "a" * 40, "runtime_image": "sha256:" + "c" * 64}
+    runner = {
+        "container": "apptainer",
+        "image": {"path": str(image), "sha256": sha256_of(image)},
         "environment_lock": {"path": str(lock), "sha256": sha256_of(lock)},
+        # The interpreter uv starts in that environment is this Python.
+        "interpreter_sha256": sha256_of(Path(sys.executable).resolve()),
+        "target": dict(TARGET),
     }
-    return candidate, ["/bin/sh", str(runtime), "--project", str(environment)]
+    return candidate, runner
+
+
+@pytest.fixture(scope="session")
+def tools(tmp_path_factory):
+    """FakeHpc's tools directory, whose `uv` answers the two commands planning asks."""
+    return FakeHpc(
+        tmp_path_factory.mktemp("tools"), nvidia_driver=False, project_checkout=False
+    ).controller_settings()
+
+
+@pytest.fixture(autouse=True)
+def uv_of_the_tools(tools, monkeypatch):
+    """Planning runs uv, so the shim is first on `PATH` of every test; where the
+    shim reads the lock and what it says about the platform are the tools' own."""
+    for name, value in tools.items():
+        monkeypatch.setenv(name, value)
+
+
+def unit_proof(plan):
+    """What one rank's proof establishes for a plan, without a job having run."""
+    lock = plan["runner"]["environment_lock"]
+    return {
+        "image": {"sha256": plan["runner"]["image"]["sha256"]},
+        "environment_lock": {"sha256": lock["sha256"]},
+        "environment": {"prefix": str(Path(lock["path"]).parent / ".venv")},
+    }
+
+
+def unit_reconcile(plan, approval, ledger, rows):
+    """`reconcile_accounting` after a run whose jobs each proved their runtime."""
+    proofs = {
+        entry["index"]: bench.proof_summary([unit_proof(plan), unit_proof(plan)], [])
+        for entry in ledger["entries"]
+    }
+    return bench.reconcile_accounting(plan, approval, ledger, rows, proofs=proofs)
 
 
 @pytest.fixture(autouse=True, scope="session")
 def _candidate_files(tmp_path_factory):
     candidate, runner = make_candidate(tmp_path_factory.mktemp("candidate"))
     CANDIDATE.update(candidate)
-    RUNNER[:] = runner
+    CANDIDATE_RUNNER.update(runner)
 
 
 def profile():
@@ -96,7 +220,7 @@ def matrix(**changes):
             "memory": "8G",
             "time": "00:10:00",
         },
-        "runner": list(RUNNER),
+        "runner": copy.deepcopy(CANDIDATE_RUNNER),
         "workloads": [{"name": "probe"}],
         "variants": [
             {"name": "native", "srun": {}},
@@ -114,7 +238,9 @@ def matrix(**changes):
 
 
 def plan_of(value=None):
-    return bench.build_plan(value or matrix(), profile(), harness_sha256="0" * 64)
+    return bench.build_plan(
+        value or matrix(), profile(), harness_sha256="0" * 64, packages=PACKAGES
+    )
 
 
 def approval_of(plan, **changes):
@@ -130,7 +256,7 @@ def approval_of(plan, **changes):
 
 def harness(*args, env=None):
     return subprocess.run(
-        [sys.executable, "-I", str(HARNESS), *map(str, args)],
+        [sys.executable, "-I", "-S", str(HARNESS), *map(str, args)],
         capture_output=True,
         text=True,
         env=env,
@@ -145,6 +271,10 @@ def now():
 @pytest.fixture
 def hpc(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))  # never the real claims directory
+    # The job script makes its temporary directory under TMPDIR: each test its own,
+    # as job IDs repeat between tests that run at the same time.
+    (tmp_path / "job-tmp").mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "job-tmp"))
     fake = FakeHpc(tmp_path / "hpc", nvidia_driver=False, project_checkout=False)
     fake.accounting_from_request()
     return fake
@@ -267,7 +397,7 @@ def test_approved_plan_runs_reconciles_and_reports_on_fake_hpc(tmp_path, hpc):
     )
     assert done.returncode == 0, done.stderr
     report = json.loads(report_path.read_text())
-    assert report["schema"] == "nest.bench.report/v2"
+    assert report["schema"] == "nest.bench.report/v3"
     assert report["verdict"] == "ok" and report["problems"] == []
     assert report["plan"] == plan["digest"]
     assert report["candidate"] == CANDIDATE
@@ -281,6 +411,30 @@ def test_approved_plan_runs_reconciles_and_reports_on_fake_hpc(tmp_path, hpc):
     for variant in ("native", "cores"):
         assert report["variants"][variant]["status"] in ("ok", "binding-not-effective")
         assert report["variants"][variant]["steps"]["complete"] == 2
+    # Every job proved, inside its containers, the image and lock the plan names.
+    assert report["proof"]["approved"] == {
+        "container": "apptainer",
+        "image": CANDIDATE_RUNNER["image"],
+        "environment_lock": CANDIDATE_RUNNER["environment_lock"],
+        "interpreter_sha256": CANDIDATE_RUNNER["interpreter_sha256"],
+        "target": CANDIDATE_RUNNER["target"],
+        "packages": PACKAGES,
+    }
+    assert report["proof"]["method"] == bench.PROOF_METHOD
+    assert plan["runner"]["target"] == CANDIDATE_RUNNER["target"]
+    assert plan["runner"]["packages"] == PACKAGES
+    for index, job_id in enumerate(job_ids):
+        proof = report["proof"]["jobs"][str(job_id)]
+        assert proof["matches"] is True and proof["ranks"] == 2, proof
+        assert proof["image_sha256"] == CANDIDATE_RUNNER["image"]["sha256"]
+        assert proof["environment_lock_sha256"] == CANDIDATE_RUNNER["environment_lock"]["sha256"]
+        assert accounting["jobs"][index]["proof"] == proof
+        job_dir = plan_dir / "results" / str(job_id)
+        assert sorted(p.name for p in (job_dir / "proof").iterdir()) == ["rank0.json", "rank1.json"]
+        for record_path in job_dir.glob("*.rank*.json"):
+            record = json.loads(record_path.read_text())
+            assert record["runtime"]["image_path"] == CANDIDATE_RUNNER["image"]["path"]
+        assert "apptainer version" in (job_dir / "versions.txt").read_text()
 
 
 # ---------------------------------------------------------------- approval refusals
@@ -364,19 +518,15 @@ def test_check_approval_binds_platform_and_budget(field, value, message):
 
 def test_approval_needs_a_real_candidate_and_a_sane_window():
     plan = plan_of(matrix(candidate={"nest_commit": "a" * 40}))
-    with pytest.raises(
-        bench.BenchError, match="no candidate runtime_image or runtime_file or environment_lock"
-    ):
+    with pytest.raises(bench.BenchError, match="no candidate runtime_image"):
         approval_of(
             plan, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
         )
-    no_lock = plan_of(
-        matrix(candidate={k: v for k, v in CANDIDATE.items() if k != "environment_lock"})
-    )
-    with pytest.raises(bench.BenchError, match="no candidate environment_lock"):
-        approval_of(
-            no_lock, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
-        )
+    # Nothing approves an image or a lock the runner does not name.
+    runner = copy.deepcopy(CANDIDATE_RUNNER)
+    runner["image"] = None
+    with pytest.raises(bench.BenchError, match="must name the image file and the environment lock"):
+        plan_of(matrix(runner=runner))
     with pytest.raises(bench.BenchError, match="must be after"):
         approval_of(plan_of(), approver="operator", approved_at=now(), expires_at=now())
     with pytest.raises(bench.BenchError, match="approving operator"):
@@ -394,7 +544,7 @@ def test_synthetic_plans_cannot_be_approved():
     value["workloads"] = [{"name": "probe"}]
     value["variants"] = [{"name": "native", "srun": {}}]
     value["budget"] = {"max_jobs": 2, "max_gpu_hours": 0}
-    plan = bench.build_plan(value, synthetic, harness_sha256="0" * 64)
+    plan = bench.build_plan(value, synthetic, harness_sha256="0" * 64, packages=PACKAGES)
     with pytest.raises(bench.BenchError, match="synthetic"):
         approval_of(
             plan, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
@@ -560,14 +710,14 @@ def test_reconcile_ignores_an_older_job_under_a_reused_id_and_needs_epoch_times(
         unit_row(plan, 100, 0, epoch),
         unit_row(plan, 101, 1, epoch),
     ]
-    accounting = bench.reconcile_accounting(plan, approval, ledger, rows)
+    accounting = unit_reconcile(plan, approval, ledger, rows)
     assert accounting["reconciled"] is True, accounting["problems"]
     assert [j["records"] for j in accounting["jobs"]] == [1, 1]
     iso = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, "2026-01-01T00:00:00")]
-    accounting = bench.reconcile_accounting(plan, approval, ledger, iso)
+    accounting = unit_reconcile(plan, approval, ledger, iso)
     assert any("epoch seconds" in p for p in accounting["problems"])
     late = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, str(int(epoch) + 86400))]
-    accounting = bench.reconcile_accounting(plan, approval, ledger, late)
+    accounting = unit_reconcile(plan, approval, ledger, late)
     assert any("not this submission's" in p for p in accounting["problems"])
 
 
@@ -587,7 +737,7 @@ def test_reconcile_ignores_an_older_job_under_a_reused_id_and_needs_epoch_times(
 def test_reconcile_refuses_wrong_or_malformed_accounting(changes, message):
     plan, approval, ledger, epoch = unit_run()
     rows = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, epoch, **changes)]
-    accounting = bench.reconcile_accounting(plan, approval, ledger, rows)
+    accounting = unit_reconcile(plan, approval, ledger, rows)
     assert accounting["reconciled"] is False
     assert any(message in p for p in accounting["problems"]), accounting["problems"]
 
@@ -595,16 +745,16 @@ def test_reconcile_refuses_wrong_or_malformed_accounting(changes, message):
 def test_reconcile_refuses_an_inconsistent_ledger():
     plan, approval, ledger, epoch = unit_run(jobs=(42, 42))
     rows = [unit_row(plan, 42, 0, epoch)]
-    problems = bench.reconcile_accounting(plan, approval, ledger, rows)["problems"]
+    problems = unit_reconcile(plan, approval, ledger, rows)["problems"]
     assert any("share a Slurm job ID" in p for p in problems)
     plan, approval, ledger, epoch = unit_run()
     rows = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, epoch)]
     ledger["finished"] = False
-    problems = bench.reconcile_accounting(plan, approval, ledger, rows)["problems"]
+    problems = unit_reconcile(plan, approval, ledger, rows)["problems"]
     assert "the run did not finish" in problems
     ledger["finished"] = True
     ledger["entries"][1]["argv"] = ["sbatch", "--parsable", "--exclusive"]
-    problems = bench.reconcile_accounting(plan, approval, ledger, rows)["problems"]
+    problems = unit_reconcile(plan, approval, ledger, rows)["problems"]
     assert any("not the planned one" in p for p in problems)
 
 
@@ -707,7 +857,7 @@ def test_concurrent_submits_of_one_approval_claim_it_once(tmp_path, hpc):
     claim.unlink()
 
     env = {**os.environ, **hpc.controller_settings()}
-    command = [sys.executable, "-I", str(HARNESS), "submit", "--approval", str(approval_path)]
+    command = [sys.executable, "-I", "-S", str(HARNESS), "submit", "--approval", str(approval_path)]
     command += ["--approval-digest", approval["digest"], "--poll-seconds", "0.01"]
     runs = [
         subprocess.Popen(
@@ -757,17 +907,19 @@ def test_an_approval_file_changed_mid_run_stops_before_the_next_sbatch(
     assert len(hpc.calls("sbatch")) == 1
 
 
-@pytest.mark.parametrize("which", ["runtime_file", "environment_lock"])
-def test_a_candidate_file_replaced_after_approval_is_refused(tmp_path, hpc, which):
+@pytest.mark.parametrize(
+    ("which", "what"), [("image", "image file"), ("environment_lock", "environment lock")]
+)
+def test_a_candidate_file_replaced_after_approval_is_refused(tmp_path, hpc, which, what):
     candidate, runner = make_candidate(tmp_path / "candidate")
     plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
     approval_path, approval = approve(tmp_path, plan_dir)
-    path = Path(candidate[which]["path"])
+    path = Path(runner[which]["path"])
     original = path.read_bytes()
     path.write_bytes(original + b"# replaced\n")
     done = submit(hpc, plan_dir, approval_path, approval["digest"])
     assert done.returncode == 2
-    assert f"candidate {which} {path} has SHA-256" in done.stderr
+    assert f"runner {what} {path} has SHA-256" in done.stderr
     path.unlink()
     done = submit(hpc, plan_dir, approval_path, approval["digest"])
     assert done.returncode == 2 and "is missing" in done.stderr
@@ -785,7 +937,7 @@ def test_a_candidate_file_replaced_after_approval_is_refused(tmp_path, hpc, whic
         "--out",
         tmp_path / "late.json",
     )
-    assert done.returncode == 2 and f"candidate {which}" in done.stderr
+    assert done.returncode == 2 and f"runner {what}" in done.stderr
 
 
 def test_a_candidate_file_replaced_between_jobs_stops_the_run(tmp_path, hpc, monkeypatch):
@@ -794,7 +946,7 @@ def test_a_candidate_file_replaced_between_jobs_stops_the_run(tmp_path, hpc, mon
     approval_path, approval = approve(tmp_path, plan_dir)
     for name, value in hpc.controller_settings().items():
         monkeypatch.setenv(name, value)
-    lock = Path(candidate["environment_lock"]["path"])
+    lock = Path(runner["environment_lock"]["path"])
     calls = []
 
     def clock():
@@ -807,36 +959,533 @@ def test_a_candidate_file_replaced_between_jobs_stops_the_run(tmp_path, hpc, mon
         plan_dir, approval_path, approval["digest"], poll_seconds=0.01, now=clock
     )
     assert [e["state"] for e in ledger["entries"]] == ["COMPLETED"]
-    assert ledger["stopped"].startswith("before job 1: candidate environment_lock")
+    assert ledger["stopped"].startswith("before job 1: runner environment lock")
     assert len(hpc.calls("sbatch")) == 1
 
 
 def test_a_queued_job_refuses_to_run_with_a_replaced_runtime(tmp_path):
-    """The job checks the candidate files' SHA-256 before any step, so a runtime
-    or lock replaced while the job waits in the queue never runs."""
+    """The job checks the image file's and lock's SHA-256 on the host before any
+    container, so either replaced while the job waits in the queue never runs."""
     candidate, runner = make_candidate(tmp_path / "candidate")
     plan_dir, plan = planned(tmp_path, matrix(candidate=candidate, runner=runner))
     script = bench.render_job(plan, 0)
-    assert candidate["runtime_file"]["sha256"] in script
-    assert candidate["environment_lock"]["sha256"] in script
-    runtime = Path(candidate["runtime_file"]["path"])
+    assert runner["image"]["sha256"] in script
+    assert runner["environment_lock"]["sha256"] in script
+    runtime = Path(runner["image"]["path"])
     runtime.write_text("#!/bin/sh\necho swapped\n")
     env = {"PATH": os.environ["PATH"], "SLURM_SUBMIT_DIR": str(plan_dir), "SLURM_JOB_ID": "7"}
     done = subprocess.run(
         ["bash", "-c", script], env=env, capture_output=True, text=True, check=False
     )
     assert done.returncode == 1
-    assert "the candidate runtime or environment lock changed" in done.stderr
+    assert "the approved image file or environment lock changed" in done.stderr
     assert not (plan_dir / "results").exists()
 
 
-def test_the_runner_must_use_the_candidate_runtime_and_environment():
-    for runner, what in (
-        ([sys.executable, "-I"], "runtime file"),
-        (["/bin/sh", CANDIDATE["runtime_file"]["path"], sys.executable], "environment lock"),
-    ):
-        with pytest.raises(bench.BenchError, match=f"does not use the candidate {what}"):
-            approval_of(plan_of(matrix(runner=runner)))
+def test_a_completed_job_without_a_proof_is_not_reconciled():
+    plan, approval, ledger, epoch = unit_run()
+    rows = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, epoch)]
+    accounting = bench.reconcile_accounting(plan, approval, ledger, rows)
+    assert accounting["reconciled"] is False
+    assert all(
+        "no proof of the approved image and environment lock" in p for p in accounting["problems"]
+    )
+    accounting = bench.reconcile_accounting(
+        plan, approval, ledger, rows, proofs={0: {"matches": False, "problems": ["rank 0: x"]}}
+    )
+    assert accounting["reconciled"] is False
+    assert "job 0 (Slurm job 100): rank 0: x" in accounting["problems"]
+    assert any("job 1 (Slurm job 101)" in p and "no proof" in p for p in accounting["problems"])
+
+
+# ---------------------------------------------------------------- the in-job proof
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("in-sync", None),
+        (
+            "missing-environment",
+            (
+                "the environment is missing demo-math 1.2.3, which the plan installs on the job's "
+                "platform"
+            ),
+        ),
+        (
+            "empty-environment",
+            (
+                "the environment is missing demo-math 1.2.3, which the plan installs on the job's "
+                "platform"
+            ),
+        ),
+        (
+            "another-version",
+            "the environment holds demo-math 1.2.4; the plan installs 1.2.3 on the job's platform",
+        ),
+        (
+            "extra-package",
+            (
+                "the environment holds other 1.0, which the plan does not install on the job's "
+                "platform"
+            ),
+        ),
+        (
+            "missing-package",
+            "the environment is missing other 1.0, which the plan installs on the job's platform",
+        ),
+        # A package whose marker is for another platform is left out of the plan: an
+        # environment without it is the plan's, and one holding it is not.
+        ("package-of-another-platform", None),
+        (
+            "package-of-another-platform-installed",
+            (
+                "the environment holds only-elsewhere 2.0, which the plan does not install on the "
+                "job's platform"
+            ),
+        ),
+    ],
+)
+def test_a_job_whose_environment_is_not_the_plan_s_cannot_prove_it(tmp_path, hpc, change, message):
+    """The job's uv words (`--frozen --no-sync`) never compare the environment with
+    the lock, and uv makes an empty environment when there is none. The proof does
+    compare them: only an environment holding exactly the packages the plan names
+    for the job's platform, at the same versions, passes, and any other stops the
+    job before a workload step. What the lock installs on that platform, markers
+    included, is what planning wrote into the plan."""
+    elsewhere = {"only-elsewhere": "2.0"}
+    locked = (
+        {**PACKAGES, "other": "1.0"}
+        if change == "missing-package"
+        else {**PACKAGES, **elsewhere}
+        if change.startswith("package-of-another-platform")
+        else None
+    )
+    markers = (
+        {name: ELSEWHERE for name in elsewhere}
+        if change.startswith("package-of-another-platform")
+        else None
+    )
+    # The environment holds only what the plan installs; the marker case holds
+    # what uv installs on the job's platform, where the marker does not hold.
+    installed = PACKAGES if change.startswith("package-of-another-platform") else None
+    candidate, runner = make_candidate(
+        tmp_path / "candidate", locked, installed=installed, markers=markers
+    )
+    environment = Path(runner["environment_lock"]["path"]).parent / ".venv"
+    if change == "missing-environment":
+        shutil.rmtree(environment)  # uv makes an empty one when the job starts
+    elif change == "empty-environment":
+        shutil.rmtree(environment)
+        venv_of(environment)
+    elif change == "another-version":
+        shutil.rmtree(environment)
+        venv_of(environment)
+        install(environment, {"demo-math": "1.2.4"})
+    elif change == "extra-package":
+        install(environment, {"other": "1.0"})
+    elif change == "missing-package":
+        shutil.rmtree(environment)
+        venv_of(environment)
+        install(environment, {"demo-math": "1.2.3"})
+    elif change == "package-of-another-platform-installed":
+        install(environment, elsewhere)
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    if change == "missing-environment":
+        assert environment.is_dir()  # as real uv does: made, and empty
+    if message is None:
+        assert done.returncode == 0, done.stderr
+        assert len(hpc.calls("sbatch")) == 2
+        assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+        report = json.loads(report_of(plan_dir).stdout)
+        assert report["verdict"] == "ok", report["problems"]
+        assert all(job["matches"] is True for job in report["proof"]["jobs"].values())
+        return
+    assert done.returncode == 1, done.stderr
+    assert len(hpc.calls("sbatch")) == 1
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    job = ledger["entries"][0]["job_id"]
+    assert ledger["entries"][0]["state"] == "FAILED"
+    assert "job 0 proof: rank(s) [0, 1] left no proof" not in ledger["stopped"]
+    assert re.search(
+        rf"job 0 proof: rank \d+: (the environment \S+ )?{re.escape(message)}", ledger["stopped"]
+    ), ledger["stopped"]
+    results = plan_dir / "results" / str(job)
+    assert not (results / "steps.txt").exists() and list(results.glob("*.rank*.json")) == []
+    proofs = sorted((results / "proof").glob("rank*.json"))
+    assert proofs
+    for path in proofs:
+        record = json.loads(path.read_text())
+        assert record["matches"] is False
+        assert any(message in problem for problem in record["problems"]), record["problems"]
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 1
+    assert json.loads(report_of(plan_dir).stdout)["verdict"] == "failed"
+
+
+def test_ranks_that_find_no_environment_at_the_same_time_make_it_once(tmp_path, hpc):
+    """The ranks of a proof step start together. With no environment each asks uv for
+    one: every rank then runs in the same, empty environment, and none of them fails."""
+    _, runner = make_candidate(tmp_path / "candidate")
+    project = Path(runner["environment_lock"]["path"]).parent
+    environment = project / ".venv"
+    shutil.rmtree(environment)
+    env = {**os.environ, **hpc.controller_settings()}
+    runs = [
+        subprocess.Popen(
+            [
+                str(hpc.bin / "uv"),
+                "run",
+                "--frozen",
+                "--no-sync",
+                "--project",
+                str(project),
+                "python",
+                "-c",
+                "import sys; print(sys.prefix)",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(8)
+    ]
+    answers = [(run.communicate(), run.returncode) for run in runs]
+    assert [status for _, status in answers] == [0] * 8, answers
+    assert {out.strip() for (out, _), _ in answers} == {str(environment)}, answers
+    assert (environment / "pyvenv.cfg").is_file() and not list(environment.glob("*.lock"))
+
+
+def runtime_of(tmp_path, container="apptainer"):
+    """A candidate whose runner starts `container`, and its image file and lock."""
+    candidate, runner = make_candidate(tmp_path / "candidate")
+    runner["container"] = container
+    return (
+        candidate,
+        runner,
+        Path(runner["image"]["path"]),
+        Path(runner["environment_lock"]["path"]),
+    )
+
+
+def job_results(plan_dir, job):
+    """What the job left under `results/<job>`: its proofs, its steps and its records."""
+    results = plan_dir / "results" / str(job)
+    proofs = {p.name: json.loads(p.read_text()) for p in sorted((results / "proof").glob("*.json"))}
+    return (
+        results,
+        proofs,
+        (results / "steps.txt").read_text() if (results / "steps.txt").exists() else "",
+        [p.name for p in sorted(results.glob("*.rank*.json"))],
+    )
+
+
+@pytest.mark.parametrize("container", ["apptainer", "singularity"])
+@pytest.mark.parametrize(
+    ("replaced", "what"),
+    [("image", "the image file"), ("environment_lock", "the environment lock")],
+)
+def test_a_job_whose_runtime_is_swapped_after_the_host_check_stops_unproved(
+    tmp_path, hpc, container, replaced, what
+):
+    """The approved paths pass the job's own check on the host, and are the words on
+    the command line; then a site wrapper, or a file changed on the shared file
+    system, puts another runtime in use. The proof reads what is in use inside the
+    container, so it fails and no workload step starts."""
+    candidate, runner, image, lock = runtime_of(tmp_path, container)
+    approved = runner[replaced]["sha256"]
+    if replaced == "image":
+        other = tmp_path / "other.sif"
+        other.write_bytes(b"an image nobody approved\n")
+        hpc.container_starts(other)
+        found = sha256_of(other)
+    else:
+        hpc.container_replaces(lock, "version = 2\n")
+        found = hashlib.sha256(b"version = 2\n").hexdigest()
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1, done.stderr
+    assert len(hpc.calls("sbatch")) == 1  # stopped at the first job
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    job = ledger["entries"][0]["job_id"]
+    assert ledger["entries"][0]["state"] == "FAILED" and ledger["finished"] is False
+    assert (
+        f"{what} " in ledger["stopped"]
+        and f"SHA-256 {found}, not the approved {approved}" in (ledger["stopped"])
+    ), ledger["stopped"]
+    # The job output says the same, before any step.
+    output = (plan_dir / f"nest-bench-{job}.out").read_text()
+    assert "cannot prove the approved image and environment lock; no workload ran" in output
+    # The ranks that proved before srun stopped the step left a proof that says why;
+    # no workload step or record exists.
+    _, proofs, steps, records = job_results(plan_dir, job)
+    assert proofs
+    for name, record in proofs.items():
+        assert name == f"rank{record['rank']}.json"
+        assert record["matches"] is False and record["problems"], record
+        assert record[replaced]["sha256"] == found and approved not in record[replaced]["sha256"]
+    assert steps == "" and records == []
+    # The approved image was the operand every time: the swap is not in the argv.
+    started = [c for c in hpc.calls(container) if "image" in c]
+    assert started and all(str(image) in c["argv"] for c in started)
+    if replaced == "image":
+        assert all(c["image"] == str(other) for c in started)
+    other_program = "apptainer" if container == "singularity" else "singularity"
+    assert hpc.calls(other_program) == []
+
+    # Reconciliation and the report refuse the run for the same reason.
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 1
+    accounting = json.loads((plan_dir / "accounting.json").read_text())
+    assert accounting["reconciled"] is False
+    problems = " ".join(accounting["problems"])
+    assert re.search(rf"rank \d+: {what}", problems), problems
+    assert accounting["jobs"][0]["proof"]["matches"] is False
+    reported = report_of(plan_dir)
+    assert reported.returncode == 1
+    report = json.loads(reported.stdout)
+    assert report["verdict"] == "failed"
+    assert re.search(rf"rank \d+: {what}", " ".join(report["problems"])), report["problems"]
+    proof = report["proof"]["jobs"][str(job)]
+    assert proof["matches"] is False and proof["ranks"] == 0
+    assert proof["image_sha256"] is None and proof["environment_lock_sha256"] is None
+    assert {v["status"] for v in report["variants"].values()} <= {"unreconciled", "failed"}
+    assert {v.get("summary") for v in report["variants"].values()} <= {None, "not-comparable"}
+
+
+def test_a_job_started_with_singularity_proves_its_runtime(tmp_path, hpc):
+    """The runner names the Platform's container program; SingularityCE reports the
+    image it started under its own variable, which the proof reads."""
+    candidate, runner, image, _ = runtime_of(tmp_path, "singularity")
+    runner["options"] = ["--no-oci"]
+    plan_dir, plan = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 0, done.stderr
+    assert hpc.calls("apptainer") == [] and len(hpc.calls("singularity")) > len(plan["jobs"])
+    assert all(c["image"] == str(image) for c in hpc.calls("singularity") if "image" in c)
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    report = json.loads(report_of(plan_dir).stdout)
+    assert report["verdict"] == "ok", report["problems"]
+    assert report["proof"]["approved"]["container"] == "singularity"
+    for job in report["proof"]["jobs"].values():
+        assert job["matches"] is True and job["ranks"] == plan["allocation"]["world_size"]
+        assert job["image_sha256"] == runner["image"]["sha256"]
+    assert all(
+        p["versions"] == ["slurm 25.11.1", "singularity-ce version 4.6.0-noble"]
+        for p in report["provenance"]
+    )
+
+
+@pytest.mark.parametrize("container", ["apptainer", "singularity"])
+def test_every_step_starts_its_container_with_a_clean_environment(tmp_path, hpc, container):
+    """Each step of a job, the proof of each rank, the `cpu_bind` variants and the
+    `nccl-allreduce` workload included, starts its container with `--cleanenv`
+    and no `--env`: a variable reaches a container only under the prefix its
+    program reads, which the task's shell exports."""
+    candidate, runner, image, _ = runtime_of(tmp_path, container)
+    if container == "singularity":
+        runner["options"] = ["--no-oci"]
+    # A `cpu_bind` variant and the `nccl-allreduce` workload, beside the baseline.
+    value = matrix(
+        candidate=candidate,
+        runner=runner,
+        variants=[{"name": "native", "srun": {}}, {"name": "cores", "srun": {"cpu_bind": "cores"}}],
+        workloads=[{"name": "probe"}, {"name": "nccl-allreduce"}],
+    )
+    plan_dir, plan = planned(tmp_path, value)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    steps = [(v["name"], w["name"]) for v in value["variants"] for w in value["workloads"]]
+    assert ("cores", "nccl-allreduce") in steps  # a `cpu_bind` step
+    ranks = plan["allocation"]["world_size"]
+    # One container per rank and step of the job: the proof, then each workload.
+    per_rank = 1 + plan["rounds"] * len(steps)
+    started = [c for c in hpc.calls(container) if "image" in c]
+    # The fake node has no GPU, so `nccl-allreduce` ends as `unavailable` in each
+    # rank's container, which fails the job; the run stops there: the second job
+    # is not submitted. Every step of the first started, its containers included.
+    assert len(started) == 1 * ranks * per_rank, len(started)
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    assert [e["state"] for e in ledger["entries"]] == ["FAILED"]
+    assert done.returncode == 1 and "is not available" in ledger["stopped"], done.stderr
+    for variant in ("native", "cores"):
+        # The first rank to fail ends the step, so not every rank leaves a record.
+        left = list((plan_dir / "results" / "1000").glob(f"{variant}.nccl-allreduce.0.rank*.json"))
+        assert left and all(json.loads(p.read_text())["status"] == "unavailable" for p in left)
+    assert all(c["image"] == str(image) for c in started)
+    for call in hpc.calls(container):
+        assert "--env" not in call["argv"], call["argv"]
+        if "image" in call:
+            assert call["clean"] is True and call["env"] == {}, call
+    flags = [flag for call in hpc.calls("srun") for flag in call["flags"]]
+    assert "--cpu-bind=cores" in flags, flags
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 1
+    # The ledger names the step that found no GPU; the second job was never submitted.
+    assert "job 0 results: native.nccl-allreduce" in ledger["stopped"]
+    assert len(hpc.calls("sbatch")) == 1
+
+
+@pytest.mark.parametrize("container", ["apptainer", "singularity"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda record: {**record, "extra": 1},
+        lambda record: {k: v for k, v in record.items() if k != "metrics"},
+        lambda record: {**record, "status": "fine"},
+        lambda record: {**record, "versions": ["torch 2.9"]},
+        lambda record: {**record, "layout": {"rank": "0"}},
+    ],
+)
+def test_a_workload_record_of_the_wrong_shape_is_a_named_problem_of_the_job(
+    tmp_path, hpc, container, change
+):
+    """With either container program, a workload record that is not well formed
+    stops the report with its path and the problem named, never a traceback; the
+    proofs and the accounting, which read no workload record, still hold."""
+    candidate, runner, _, _ = runtime_of(tmp_path, container)
+    if container == "singularity":
+        runner["options"] = ["--no-oci"]
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    assert submit(hpc, plan_dir, approval_path, approval["digest"]).returncode == 0
+    job = json.loads((plan_dir / "submissions.json").read_text())["entries"][0]["job_id"]
+    record_path = plan_dir / "results" / str(job) / "native.probe.0.rank0.json"
+    record = json.loads(record_path.read_text())
+    assert bench.record_problems(record) == []
+    record_path.write_text(json.dumps(change(record)))
+    problem = bench.record_problems(json.loads(record_path.read_text()))
+    assert problem and "Traceback" not in " ".join(problem)
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    done = report_of(plan_dir)
+    assert done.returncode == 2 and "Traceback" not in done.stderr, done.stderr
+    assert done.stderr.startswith("nest_bench: "), done.stderr
+    assert f"{record_path} is not a well-formed workload record: " in done.stderr, done.stderr
+    assert problem[0] in done.stderr
+
+
+def test_a_job_whose_proof_refuses_imports_no_package_of_its_environment(tmp_path, hpc):
+    """An environment the proof refuses holds a package whose import leaves a
+    trace. The job proves before any step imports anything of the environment,
+    so the trace is never left and no workload record is written."""
+    candidate, runner, _, lock = runtime_of(tmp_path)
+    environment = lock.parent / ".venv"
+    trace = package_whose_import_leaves_a_trace(environment)
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1, done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    entry = ledger["entries"][0]
+    assert entry["state"] == "FAILED" and "job 0 proof:" in ledger["stopped"]
+    results = plan_dir / "results" / str(entry["job_id"])
+    assert list(results.glob("*.rank*.json")) == []  # no step ran
+    assert not trace.exists()
+    assert len(hpc.calls("sbatch")) == 1
+
+
+def pth_line(marker: Path) -> str:
+    """One line, as a `.pth` file or `sitecustomize.py` holds it, that writes `marker`."""
+    return f"import os; open({str(marker)!r}, 'w').write('ran')\n"
+
+
+@pytest.mark.parametrize("stray", ["sitecustomize.py", "zz.pth"])
+def test_an_unowned_sitecustomize_or_pth_line_leaves_no_trace_when_the_proof_refuses(
+    tmp_path, hpc, stray
+):
+    """An environment the proof refuses holds a `sitecustomize.py` or a `.pth` file
+    with an `import` line that no package owns; either writes a file when it runs.
+    The job starts its interpreters without `site`, so neither runs at a start. The
+    proof names the file and the job stops before any step adds the site
+    directories: the file is never written."""
+    candidate, runner, _, lock = runtime_of(tmp_path)
+    import site
+
+    folder = Path(site.getsitepackages(prefixes=[str(lock.parent / ".venv")])[0])
+    marker = tmp_path / "ran"
+    (folder / stray).write_text(pth_line(marker))
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1, done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    entry = ledger["entries"][0]
+    assert entry["state"] == "FAILED" and "job 0 proof:" in ledger["stopped"]
+    results = plan_dir / "results" / str(entry["job_id"])
+    proofs = sorted((results / "proof").glob("rank*.json"))
+    assert proofs
+    for path in proofs:
+        record = json.loads(path.read_text())
+        assert record["matches"] is False, record["problems"]
+        assert any(
+            problem.startswith(f"the environment's site directory holds {folder / stray}")
+            for problem in record["problems"]
+        ), record["problems"]
+    assert list(results.glob("*.rank*.json")) == []  # no step ran
+    assert not marker.exists()
+
+
+def test_a_pth_file_that_a_package_owns_runs_after_the_proof(tmp_path, hpc):
+    """A `.pth` file that the `RECORD` of a package lists holds an `import` line
+    that writes a file. The job starts its interpreters without `site`, so the
+    line does not run at a start. The proof passes, and a step adds the site
+    directories its rank proved, as a start with `site` does, which runs it."""
+    candidate, runner, _, lock = runtime_of(tmp_path)
+    environment = lock.parent / ".venv"
+    import site
+
+    folder = Path(site.getsitepackages(prefixes=[str(environment)])[0])
+    marker = tmp_path / "ran"
+    (folder / "demo.pth").write_text(pth_line(marker))
+    listed = folder / "demo_math-1.2.3.dist-info" / "RECORD"
+    line = pth_line(marker)
+    listed.write_text(
+        listed.read_text()
+        + f"demo.pth,sha256:{hashlib.sha256(line.encode()).hexdigest()},{len(line.encode())}\n"
+    )
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 0, done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    _, proofs, _, records = job_results(plan_dir, ledger["entries"][0]["job_id"])
+    assert proofs and all(proof["matches"] for proof in proofs.values())
+    assert records, "no step ran"
+    assert marker.read_text() == "ran"
+
+
+def test_a_step_that_finds_another_runtime_imports_no_package_of_its_environment(tmp_path, hpc):
+    """The plan names a package whose import leaves a trace, so both ranks prove
+    the runtime that holds it. Before the first workload step the image file is
+    swapped. The step compares what it finds with its rank's proof before it
+    imports anything of the environment: no trace is left, and every record of
+    the step is `unavailable` with `versions` null."""
+    packages = {**PACKAGES, "torch": "0.0.0"}
+    candidate, runner = make_candidate(tmp_path / "candidate", packages)
+    image, lock = Path(runner["image"]["path"]), Path(runner["environment_lock"]["path"])
+    environment = lock.parent / ".venv"
+    trace = package_whose_import_leaves_a_trace(environment, whole=False)
+    # The first two container starts are the proof step's two ranks.
+    hpc.container_replaces(image, "another image\n", from_start=3)
+    plan_dir, plan = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    assert plan["runner"]["packages"] == packages
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1, done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    assert ledger["entries"][0]["state"] == "FAILED"
+    results = plan_dir / "results" / str(ledger["entries"][0]["job_id"])
+    proofs = sorted((results / "proof").glob("rank*.json"))
+    records = sorted(results.glob("*.rank*.json"))
+    assert len(proofs) == 2 and all(json.loads(p.read_text())["matches"] for p in proofs)
+    assert records, "the step ran and was refused"
+    for path in records:
+        record = json.loads(path.read_text())
+        assert record["status"] == "unavailable" and record["versions"] is None
+        assert "cannot attest the runtime" in record["error"]
+    assert not trace.exists()
 
 
 # ---------------------------------------------------------------- budget rules
@@ -1046,13 +1695,26 @@ def test_a_job_failing_reconciliation_stops_before_the_next_sbatch(tmp_path, hpc
     assert len(hpc.calls("sbatch")) == 1
 
 
-def test_a_failed_step_fails_the_job_and_stops_the_run(tmp_path, hpc):
-    candidate, runner = make_candidate(tmp_path / "failing", exit_code=1)
-    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+def test_a_proof_that_cannot_run_stops_the_job_before_any_workload(tmp_path, hpc):
+    """The proof starts the first container of each rank: a container that cannot
+    start leaves no proof, so the job fails before any workload step and the run
+    stops."""
+    plan_dir, _ = planned(tmp_path)
     approval_path, approval = approve(tmp_path, plan_dir)
+    hpc.bin.joinpath("apptainer").write_text(
+        "#!/bin/sh\necho 'fake apptainer: exec failed' >&2\nexit 1\n"
+    )
     done = submit(hpc, plan_dir, approval_path, approval["digest"])
     assert done.returncode == 1 and "ended FAILED" in done.stderr
     assert len(hpc.calls("sbatch")) == 1
+    job = json.loads((plan_dir / "submissions.json").read_text())["entries"][0]["job_id"]
+    assert "job 0 proof: rank(s) [0, 1] left no proof of this plan" in done.stderr
+    _, proofs, steps, records = job_results(plan_dir, job)
+    assert proofs == {} and steps == "" and records == []
+    assert (
+        "cannot prove the approved image and environment lock; no workload ran"
+        in (plan_dir / f"nest-bench-{job}.out").read_text()
+    )
 
 
 def test_a_broken_rank_layout_stops_the_run(tmp_path, hpc):
@@ -1121,3 +1783,281 @@ def test_a_cpu_only_plan_cannot_be_approved():
             approved_at=now(),
             expires_at=now() + timedelta(days=1),
         )
+
+
+# ------------------------------------------------- what a report and a run compare again
+
+
+@pytest.mark.parametrize(
+    ("replaced", "other"),
+    [
+        ("lock", "a lock other than the proved one"),
+        ("image", "an image file other than the proved one"),
+    ],
+)
+def test_a_runtime_swapped_after_the_proof_stops_the_run_before_any_workload(
+    tmp_path, hpc, replaced, other
+):
+    """Both ranks prove the approved image and lock; then, before the first workload step,
+    a later container start opens another image or lock file. Each step's ranks compare
+    what they find with their own proof before any workload runs, write `unavailable`
+    records that say what they found, and the job fails: the run stops after that job."""
+    candidate, runner, image, lock = runtime_of(tmp_path)
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    # The first two container starts are the proof step's two ranks.
+    path, data = (lock, "version = 2\n") if replaced == "lock" else (image, "another image\n")
+    hpc.container_replaces(path, data, from_start=3)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1, done.stderr
+    assert len(hpc.calls("sbatch")) == 1
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    assert ledger["entries"][0]["state"] == "FAILED" and ledger["finished"] is False
+    job = ledger["entries"][0]["job_id"]
+    refused = f"cannot attest the runtime: this process would run in {other}"
+    # A step's first rank to fail ends the step (`--kill-on-bad-exit=1`), so the other
+    # may be stopped before it writes its record: each step names at least one rank.
+    assert ledger["stopped"].count(refused) >= 2, ledger["stopped"]
+    for label in ("native.probe.0", "cores.probe.0"):
+        assert re.search(rf"job 0 results: {label}\.rank\d\.json: {refused}", ledger["stopped"]), (
+            ledger["stopped"]
+        )
+    _, proofs, steps, records = job_results(plan_dir, job)
+    # The proofs are of the approved runtime; no workload ran: every record is unavailable.
+    assert len(proofs) == 2 and all(p["matches"] for p in proofs.values())
+    assert [line.split() for line in steps.splitlines()] == [
+        ["native.probe.0", "3"],
+        ["cores.probe.0", "3"],
+    ]
+    assert 2 <= len(records) <= 4  # one or two ranks of each of the two steps
+    for name in records:
+        record = json.loads((plan_dir / "results" / str(job) / name).read_text())
+        assert record["status"] == "unavailable" and record["metrics"] == []
+        # What the process found before it refused to run.
+        if replaced == "lock":
+            found = record["runtime"]["environment_lock_sha256"]
+            assert found == sha256_of(lock) != runner["environment_lock"]["sha256"]
+        assert record["error"] == refused
+
+
+def submit_with(hpc, plan_dir, approval_path, digest, **variables):
+    """`submit` from a shell that also holds `variables`."""
+    env = {**os.environ, **hpc.controller_settings(), **variables}
+    return harness(
+        "submit",
+        "--plan",
+        plan_dir / "plan.json",
+        "--approval",
+        approval_path,
+        "--approval-digest",
+        digest,
+        "--poll-seconds",
+        "0.01",
+        "--max-wait-hours",
+        "0.001",
+        env=env,
+    )
+
+
+def test_the_operator_s_python_path_and_the_plan_directory_never_reach_a_job(tmp_path, hpc):
+    """`PYTHONPATH` in the operator's shell and a module beside the plan's harness are
+    two ways a workload could import what the lock never named. Every container of a job
+    starts with a clean environment and the fixed list of variables, and its interpreter
+    isolated: neither place reaches a proof or a workload."""
+    candidate, runner, _image, _lock = runtime_of(tmp_path)
+    module = 'import sys\nraise SystemExit("imported from outside the lock: " + __file__)\n'
+    operator = tmp_path / "operator"
+    operator.mkdir()
+    (operator / "numpy.py").write_text(module)
+    plan_dir, _plan = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    (plan_dir / "numpy.py").write_text(module)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit_with(hpc, plan_dir, approval_path, approval["digest"], PYTHONPATH=str(operator))
+    assert done.returncode == 0, done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    assert [e["state"] for e in ledger["entries"]] == ["COMPLETED", "COMPLETED"]
+    starts = [c for c in hpc.calls("apptainer") if c["argv"][:1] == ["exec"]]
+    assert starts and all(c["clean"] for c in starts)
+    # Nothing is passed with `--env`: the fixed list reaches the container under
+    # the program's own prefix, from what the task's shell holds (not logged here).
+    assert all(c["env"] == {} for c in starts)
+    allowed = {str(plan_dir), str(operator)}
+    for entry in ledger["entries"]:
+        results = plan_dir / "results" / str(entry["job_id"])
+        assert (results / "job-index").read_text().strip() == str(entry["index"])
+        for proof in (results / "proof").glob("rank*.json"):
+            record = json.loads(proof.read_text())
+            assert record["matches"] is True, record["problems"]
+            sys_path = record["environment"]["sys_path"]
+            assert not allowed & set(sys_path) and "" not in sys_path
+            # The interpreter starts without `site`: no site directory is on the
+            # path a proof records; a step adds them after its proof.
+            assert not set(sys_path) & set(record["environment"]["site_directories"])
+            assert record["environment"]["system_site_packages"] is False
+    # The workload's interpreter, started as the job starts it on a script of the plan
+    # directory with `PYTHONPATH` set, finds no such module.
+    importer = plan_dir / "importer.py"
+    importer.write_text('import importlib.util\nprint(importlib.util.find_spec("numpy"))\n')
+    interpreter = Path(runner["environment_lock"]["path"]).parent / ".venv" / "bin" / "python"
+    found = subprocess.run(
+        [str(interpreter), "-I", "-S", str(importer)],
+        env={"PATH": os.environ["PATH"], "PYTHONPATH": str(operator)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert found.returncode == 0 and found.stdout.strip() == "None", found.stderr
+
+
+def test_a_process_outside_any_container_cannot_prove_with_the_variable_set(tmp_path):
+    """`prove` run on the host, in no container, with `APPTAINER_CONTAINER` naming the
+    approved image file: the variable and the file agree, and it proves nothing."""
+    candidate, runner, image, _lock = runtime_of(tmp_path)
+    plan_dir, plan = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    results = plan_dir / "results" / "5"
+    done = harness(
+        "prove",
+        "--plan",
+        plan_dir / "plan.json",
+        "--results",
+        results,
+        env={
+            "PATH": os.environ["PATH"],
+            "SLURM_PROCID": "0",
+            "NEST_BENCH_JOB_INDEX": "0",
+            "APPTAINER_CONTAINER": str(image),
+        },
+    )
+    assert done.returncode == 1, done.stderr
+    record = json.loads((results / "proof" / "rank0.json").read_text())
+    assert record["image"]["sha256"] == plan["runner"]["image"]["sha256"]
+    # On the fake cluster the host's interpreter is the one the venv links to, so its
+    # hash is the approved one here (another interpreter is refused by hash in the unit
+    # tests); the environment and the import path still say it is no container's process.
+    assert any(
+        p.startswith("the process runs in the environment") and "not the lock's" in p
+        for p in record["problems"]
+    ), record["problems"]
+    assert bench.check_job_proof(plan, results, 0)[0]["matches"] is False
+
+
+def edited_proof(plan_dir, job, rank, change):
+    """`results/<job>/proof/rank<rank>.json` with `change` applied and its digest made
+    again, as a file changed after the job wrote it."""
+    path = plan_dir / "results" / str(job) / "proof" / f"rank{rank}.json"
+    record = json.loads(path.read_text())
+    change(record)
+    record["digest"] = bench.digest({k: v for k, v in record.items() if k != "digest"})
+    path.write_text(json.dumps(record))
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda r: r.update(image="runtime.sif"), "its image is not an object"),
+        (lambda r: r.update(image=["runtime.sif"]), "its image is not an object"),
+        (lambda r: r.update(problems="oops", matches=False), "its problems are not a list"),
+        (lambda r: r.update(job_index=99), "its job index 99 is not job 0's"),
+    ],
+)
+def test_a_proof_of_the_wrong_shape_is_refused_by_name_by_every_reader(
+    tmp_path, hpc, change, message
+):
+    """`submit`, `reconcile` and `report` read a job's proofs through `check_job_proof`
+    and `job_proofs`: a record of the wrong shape is refused with a problem that names
+    it, never a traceback."""
+    plan_dir, approval_path, jobs = submitted(tmp_path, hpc)
+    job = jobs[0]
+    plan = json.loads((plan_dir / "plan.json").read_text())
+    edited_proof(plan_dir, job, 0, change)
+    # What `submit` reads once a job has ended.
+    _, problems = bench.check_job_proof(plan, plan_dir / "results" / str(job), 0)
+    assert problems[0].startswith(f"rank0.json: not a well-formed proof: {message}"), problems
+    # `reconcile` names it in its accounting record.
+    done = reconcile(hpc, plan_dir, approval_path)
+    assert done.returncode == 1 and "Traceback" not in done.stderr
+    accounting = json.loads((plan_dir / "accounting.json").read_text())
+    assert accounting["reconciled"] is False
+    named = f"rank0.json: not a well-formed proof: {message}"
+    assert any(p.startswith("job 0 (Slurm job ") and named in p for p in accounting["problems"]), (
+        accounting["problems"]
+    )
+    done = report_of(plan_dir)
+    assert done.returncode == 1 and "Traceback" not in done.stderr
+    report = json.loads(done.stdout)
+    assert report["verdict"] == "failed"
+    assert report["proof"]["jobs"][str(job)]["matches"] is False
+    assert report["proof"]["jobs"][str(job)]["problems"][0].startswith(
+        f"rank0.json: not a well-formed proof: {message}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (
+            lambda runtime: {**runtime, "image": None},
+            "ran in an image file other than the proved one",
+        ),
+        (
+            lambda runtime: {**runtime, "environment_lock_sha256": "0" * 64},
+            "read a lock other than the proved one",
+        ),
+        (
+            lambda runtime: {**runtime, "environment": "/elsewhere/.venv"},
+            "ran in an environment other than the proved one",
+        ),
+    ],
+)
+def test_a_record_whose_attestation_is_edited_fails_its_variant(tmp_path, hpc, change, message):
+    """A workload record has no digest of its own: the report is what compares what the
+    record says it ran in with what the job's proofs established."""
+    plan_dir, approval_path, jobs = submitted(tmp_path, hpc)
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    record_path = plan_dir / "results" / str(jobs[0]) / "native.probe.0.rank0.json"
+    record = json.loads(record_path.read_text())
+    record["runtime"] = change(record["runtime"])
+    record_path.write_text(json.dumps(record))
+    report = json.loads(report_of(plan_dir).stdout)
+    assert report["problems"] == []  # the accounting is whole; the record is what was edited
+    native = report["variants"]["native"]
+    assert native["status"] == "failed" and native["steps"]["failed"] == 1, native
+    assert [v for v in native["violations"] if v.endswith(f"rank 0: {message}")], native[
+        "violations"
+    ]
+    # The other variant of the same job is not failed, but as the baseline failed nothing
+    # is compared with it; the proofs still hold.
+    cores = report["variants"]["cores"]
+    assert (
+        cores["status"] in ("ok", "binding-not-effective") and cores["summary"] == "not-comparable"
+    )
+    assert all(job["matches"] for job in report["proof"]["jobs"].values())
+
+
+def test_a_proof_file_changed_after_reconcile_fails_the_report(tmp_path, hpc):
+    """The accounting record says what each job's proofs were when `reconcile` read them.
+    A proof file that differs later, in either direction, makes the report fail."""
+    plan_dir, approval_path, jobs = submitted(tmp_path, hpc)
+    job_dir = plan_dir / "results" / str(jobs[0])
+    proof_file = job_dir / "proof" / "rank1.json"
+    kept = proof_file.read_bytes()
+
+    # Incomplete when reconciled, complete afterwards.
+    proof_file.unlink()
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 1
+    accounting = json.loads((plan_dir / "accounting.json").read_text())
+    assert accounting["jobs"][0]["proof"]["ranks"] == 1
+    proof_file.write_bytes(kept)
+    report = json.loads(report_of(plan_dir).stdout)
+    assert report["proof"]["jobs"][str(jobs[0])]["matches"] is True  # the proofs are whole again
+    assert report["verdict"] == "failed"
+    differs = "job(s) [1000]: their runtime proof differs from the accounting's"
+    assert differs in report["problems"], report["problems"]
+
+    # Complete when reconciled, incomplete afterwards.
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    proof_file.unlink()
+    report = json.loads(report_of(plan_dir).stdout)
+    assert report["verdict"] == "failed"
+    differs = "job(s) [1000]: their runtime proof differs from the accounting's"
+    assert differs in report["problems"], report["problems"]
