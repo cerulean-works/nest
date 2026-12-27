@@ -2228,6 +2228,128 @@ class InterconnectPersistenceTests(_Base):
         self.assertEqual(attempt["status"], "succeeded")
         self.assertIsNone(attempt["interconnect_report"])
 
+    def test_a_deeply_nested_report_is_best_effort_and_changes_nothing_else(self):
+        self.configure()
+        nested = b'{"a":' * 10000 + b"1" + b"}" * 10000
+        with (
+            mock.patch.object(SlurmBackend, "read_interconnect", return_value=nested),
+            self.assertLogs("nest.admission", level="WARNING") as logs,
+        ):
+            self.assertEqual(self.call(gpu=1), 42)
+        self.assertTrue(
+            any("error=InvalidInterconnectReport" in line for line in logs.output),
+            logs.output,
+        )
+        self.assertFalse(any("nested" in line or "depth" in line for line in logs.output))
+        [attempt] = self.attempts()
+        self.assertEqual((attempt["status"], attempt["error_kind"]), ("succeeded", None))
+        self.assertIsNone(attempt["interconnect_report"])
+        self.assertIsNone(attempt["interconnect_status"])
+
+        def get_execution():
+            return self.stub.GetExecution(
+                execution_pb2.ExecutionRef(execution_id=attempt["execution_id"]),
+                timeout=30,
+                metadata=self.metadata(),
+            )
+
+        status = get_execution()
+        self.assertEqual(status.state, "SUCCEEDED")
+        self.assertEqual(status.interconnect.status, "")
+        self.admission.settle(timedelta(0))
+        settled = get_execution()
+        self.assertEqual(settled.state, "SUCCEEDED")
+        self.assertEqual(settled.interconnect.status, "")
+        self.assertEqual(self.attempts(), [attempt])
+
+    def test_a_deeply_nested_report_leaves_settlement_and_get_execution_unchanged(self):
+        self.configure()
+        patcher = mock.patch.object(RegistryAdmission, "completed", autospec=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        nested = b'{"a":' * 10000 + b"1" + b"}" * 10000
+        with (
+            mock.patch.object(SlurmBackend, "read_interconnect", return_value=nested),
+            self.assertLogs("nest.admission", level="WARNING") as logs,
+        ):
+            self.assertEqual(self.call(gpu=1), 42)
+            [pending] = self.attempts()
+            self.assertEqual(pending["status"], "submitted")
+            self.admission.settle(timedelta(0))
+        self.assertTrue(
+            any("error=InvalidInterconnectReport" in line for line in logs.output),
+            logs.output,
+        )
+        [attempt] = self.attempts()
+        self.assertEqual((attempt["status"], attempt["error_kind"]), ("succeeded", None))
+        self.assertIsNone(attempt["interconnect_report"])
+        status = self.stub.GetExecution(
+            execution_pb2.ExecutionRef(execution_id=attempt["execution_id"]),
+            timeout=30,
+            metadata=self.metadata(),
+        )
+        self.assertEqual((status.state, status.interconnect.status), ("SUCCEEDED", ""))
+
+    def test_a_collection_exception_is_logged_by_type_only_and_changes_nothing(self):
+        self.configure()
+        with (
+            mock.patch.object(
+                ExecutionRegistry,
+                "record_interconnect",
+                side_effect=RuntimeError("CANARY-MESSAGE /secret/path"),
+            ),
+            self.assertLogs("nest.admission", level="WARNING") as logs,
+        ):
+            self.assertEqual(self.call(gpu=1), 42)
+        joined = "\n".join(logs.output)
+        self.assertIn("error=RuntimeError", joined)
+        self.assertNotIn("CANARY", joined)
+        self.assertNotIn("/secret/path", joined)
+        [attempt] = self.attempts()
+        self.assertEqual((attempt["status"], attempt["error_kind"]), ("succeeded", None))
+        self.assertIsNone(attempt["interconnect_report"])
+        status = self.stub.GetExecution(
+            execution_pb2.ExecutionRef(execution_id=attempt["execution_id"]),
+            timeout=30,
+            metadata=self.metadata(),
+        )
+        self.assertEqual((status.state, status.interconnect.status), ("SUCCEEDED", ""))
+
+    def test_a_tampered_report_never_stores_hostnames_nccl_values_or_image_paths(self):
+        self.configure()
+        original = SlurmBackend.wait_result
+
+        def tamper(backend, job_id, job_dir, *args, **kwargs):
+            result = original(backend, job_id, job_dir, *args, **kwargs)
+            path = Path(job_dir) / "interconnect.json"
+            report = json.loads(path.read_text())
+            report["image"] = "/CANARY-IMAGE/secret/image.sif"
+            node = report["nodes"][0]
+            node["hostname"] = "CANARY-HOST"
+            node["interfaces"] = ["CANARY-IFACE"]
+            node["nvlink"]["topology"] = ["CANARY-TOPOLOGY"]
+            node["nccl_env"] = {"NCCL_DEBUG": "CANARY-NCCL-VALUE"}
+            path.write_text(json.dumps(report))
+            return result
+
+        with mock.patch.object(SlurmBackend, "wait_result", autospec=True, side_effect=tamper):
+            self.assertEqual(self.call(gpu=1), 42)
+        [attempt] = self.attempts()
+        report = self.assert_recorded(attempt, "PASS", 1, "all_passed")
+        self.assertEqual(report["nodes"][0]["nccl_env"], ["NCCL_DEBUG"])
+        serialized_attempt = json.dumps(attempt, default=str)
+        status = self.stub.GetExecution(
+            execution_pb2.ExecutionRef(execution_id=attempt["execution_id"]),
+            timeout=30,
+            metadata=self.metadata(),
+        )
+        serialized_status = status.SerializeToString().decode("utf-8", "ignore")
+        for canary in ("CANARY", "hostname", "interfaces", "topology"):
+            self.assertNotIn(canary, serialized_attempt)
+            self.assertNotIn(canary, serialized_status)
+        self.assertEqual(status.interconnect.reason_code, "all_passed")
+        self.assertEqual(list(status.interconnect.nodes[0].nccl_env), ["NCCL_DEBUG"])
+
     def test_a_tampered_report_is_revalidated_before_storage(self):
         self.configure()
         original = SlurmBackend.wait_result

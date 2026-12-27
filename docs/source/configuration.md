@@ -864,7 +864,7 @@ checked, whether single-process, single-node or multi-node; CPU-only calls
 | Variable | Default | Behavior |
 | --- | --- | --- |
 | `NEST_SLURM_INTERCONNECT_PREFLIGHT` | `warn` | `warn` checks and records `PASS`, `WARN`, `UNSUPPORTED` or `INCONCLUSIVE`, then starts the function or ranks whatever the result. `fail` starts them only on `PASS`; otherwise the call fails with `nest.interconnect.InterconnectPreflightError` and nothing of the user's runs. `off` skips the check (recorded as `SKIPPED`). Case-insensitive. |
-| `NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT` | `60` | Seconds, 1 to 600, the per-node checks may take together, container start included. A node that has not reported by then makes the result `INCONCLUSIVE`. |
+| `NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT` | `60` | Seconds, 1 to 600, the per-node checks and the summary step may take together, container start included. A node that has not reported by then makes the result `INCONCLUSIVE`; a summary that times out makes `warn` proceed and `fail` refuse. |
 
 The check is read-only and short: it reads devices, sysfs and procfs, optional
 tools such as `nvidia-smi`, and the image's libraries; it sends no traffic and
@@ -872,15 +872,21 @@ does not prove that NCCL will use RDMA. A missing optional tool or unreadable
 optional file is recorded as `UNSUPPORTED`, never as success. It runs on each
 allocated node inside the call's own container before the user's function or
 ranks start; a single-node call's node reports its GPU model, driver and CUDA
-version, ECC and XID state, NVLink topology, `nvidia_peermem`, RDMA/HCA ports,
-communication library versions and `NCCL_*` settings, with the inter-node fabric
-informational rather than a failure. Use `fail` only on a Platform whose nodes
-are expected to pass: on a site without RDMA every GPU call could fail. `fail`
-also requires a deployed worker script that runs the preflight; with an older
-script, a GPU call is refused with `WorkerProtocolError` before anything is
-staged. In `warn` mode a failure of the check itself never stops the call. The
-recorded result is stored with the attempt and shown by `GetExecution`, the
-Console and the SDK/CLI; see [Interconnect preflight](multinode#interconnect-preflight).
+version, ECC and XID state, NVLink state (when the node holds two or more GPUs),
+`nvidia_peermem` (which matters only on a multi-node call), RDMA/HCA ports,
+communication library versions and `NCCL_*` variable names — never their values,
+node hostnames, interface names, NVLink topology lines or the image path. The
+inter-node fabric is informational rather than a failure on a single-node call,
+and XID history is recorded for information without deciding the result. The
+worker caches the image SHA-256 so a GPU call does not hash the whole SIF again.
+Use `fail` only on a Platform whose nodes are expected to pass: on a site without
+RDMA every multi-node GPU call could fail (single-node calls do not require the
+inter-node fabric or peermem). `fail` also requires a deployed worker script that
+runs the preflight; with an older script, a GPU call is refused with
+`WorkerProtocolError` before anything is staged. In `warn` mode a failure of the
+check or its summary never stops the call. The recorded result is stored with
+the attempt (the Controller's collection time is `recorded_at`) and shown by
+`GetExecution`, the Console and the SDK/CLI; see [Interconnect preflight](multinode#interconnect-preflight).
 
 #### Migrating from Compute Provider settings
 

@@ -824,8 +824,12 @@ if verbs.exists():
     env["FAKE_IBV_DEVICES"] = ",".join(verbs["devices"])
     if verbs.get("hang"):
         env["FAKE_IBV_HANG"] = "1"
-if (STATE / "fabric-summary-fails").exists() and "nest.interconnect summarize" in " ".join(command):
-    sys.exit(f"fake {tool}: interconnect summary failed")
+if "nest.interconnect summarize" in " ".join(command):
+    if (STATE / "fabric-summary-hangs").exists():
+        import time
+        time.sleep(600)
+    if (STATE / "fabric-summary-fails").exists():
+        sys.exit(f"fake {tool}: interconnect summary failed")
 os.execvpe(command[0], command, env)
 """,
     "nvidia-smi": """
@@ -1234,6 +1238,10 @@ class FakeHpc:
     def fail_interconnect_summary(self) -> None:
         """Makes the worker script's interconnect `summarize` step exit with an error."""
         (self.state / "fabric-summary-fails").write_text("")
+
+    def hang_interconnect_summary(self) -> None:
+        """Makes the worker script's interconnect `summarize` step hang."""
+        (self.state / "fabric-summary-hangs").write_text("")
 
     def gpu_diagnostics(
         self,

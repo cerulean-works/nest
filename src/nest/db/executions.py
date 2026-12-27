@@ -1508,7 +1508,8 @@ class InterconnectResult:
         status (`str`): `PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`.
         reason (`str | None`): The constant, API-safe reason code, or `None`.
         node_count (`int`): Nodes checked (`0` when `SKIPPED`).
-        recorded_at (`datetime`): When the preflight finished.
+        recorded_at (`datetime`): When the Controller collected and stored the
+            report, not a timestamp taken from the worker report.
     """
 
     attempt_id: int
@@ -1694,7 +1695,7 @@ def _attempt(
             row.get("python_version"), row.get("function_module"), row.get("function_name")
         ),
         interconnect=(
-            row.get("interconnect_report")
+            interconnect.normalize_stored_report(row["interconnect_report"])
             if isinstance(row.get("interconnect_report"), dict)
             else None
         ),
@@ -2537,9 +2538,10 @@ class ExecutionRegistry:
                 malformed, inconsistent or too large.
         """
         report = interconnect.parse_report(raw)
-        recorded_at = datetime.fromisoformat(report["recorded_at"])
-        if recorded_at.tzinfo is None:
-            recorded_at = recorded_at.replace(tzinfo=UTC)
+        # Collection time is the Controller's clock: the worker report and its
+        # timestamps are untrusted and cannot place a result in the admin list.
+        recorded_at = datetime.now(UTC).replace(microsecond=0)
+        report["recorded_at"] = recorded_at.isoformat(timespec="seconds")
         with transaction(self.database, None, "record an attempt's interconnect report") as cursor:
             row = cursor.execute(
                 "UPDATE execution_attempts SET interconnect_report = %s, "
@@ -3551,7 +3553,8 @@ class ExecutionRegistry:
         results = []
         for row in rows:
             phrase = row.pop("reason_phrase")
-            reason = row.pop("reason_code") or interconnect.REASON_CODE_BY_PHRASE.get(phrase or "")
+            code = row.pop("reason_code")
+            reason = interconnect.normalize_reason_code(code, phrase, row.get("status"))
             results.append(InterconnectResult(**row, reason=reason))
         return results
 

@@ -5,7 +5,7 @@
 
 import type { StateTone } from '@cerulean-works/ui';
 import { formatLocale } from './i18n.ts';
-import type { InterconnectReport } from './interconnect.ts';
+import { parseInterconnectReport, type InterconnectReport } from './interconnect.ts';
 import { m } from './paraglide/messages.js';
 
 export const STATES = [
@@ -146,6 +146,20 @@ export interface Attempt {
 	 * was stored; absent from an older Controller. Metadata under `run.read`.
 	 */
 	interconnect?: InterconnectReport | null;
+}
+
+/**
+ * Shape-checks every attempt's interconnect preflight report, leaving a malformed one out.
+ * Extra fields (including legacy sensitive ones) are never passed on to the page.
+ */
+export function withInterconnectShape(detail: ExecutionDetail): ExecutionDetail {
+	return {
+		...detail,
+		attempts: detail.attempts.map((attempt) => ({
+			...attempt,
+			interconnect: parseInterconnectReport(attempt.interconnect)
+		}))
+	};
 }
 
 /**

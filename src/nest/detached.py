@@ -48,6 +48,7 @@ from concurrent import futures
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from . import interconnect
 from ._logging import get_logger
 from .admission import REMOTE_APPLICATION_ERROR
 from .backends.slurm import (
@@ -381,9 +382,10 @@ def interconnect_message(attempt: Attempt) -> execution_pb2.ExecutionInterconnec
     `ExecutionStatus.interconnect`; `None` when the attempt has none or its stored
     record is malformed.
     """
-    report = attempt.interconnect
-    if not isinstance(report, dict):
+    raw_report = attempt.interconnect
+    if not isinstance(raw_report, dict):
         return None
+    report = interconnect.normalize_stored_report(raw_report)
     try:
         nodes = []
         for node in report.get("nodes") or []:
@@ -417,11 +419,6 @@ def interconnect_message(attempt: Attempt) -> execution_pb2.ExecutionInterconnec
             nvlink_in = node.get("nvlink") if isinstance(node.get("nvlink"), dict) else {}
             nvlink = execution_pb2.ExecutionInterconnectNvlink(
                 readable=nvlink_in.get("readable") is True,
-                topology=[
-                    str(line) for line in nvlink_in.get("topology") or [] if isinstance(line, str)
-                ]
-                if nvlink_in.get("readable") is True
-                else [],
             )
             if nvlink.readable:
                 _optional_int(nvlink, "links", nvlink_in.get("links"))
@@ -432,9 +429,15 @@ def interconnect_message(attempt: Attempt) -> execution_pb2.ExecutionInterconnec
             )
             if peermem.readable and isinstance(peermem_in.get("loaded"), bool):
                 peermem.loaded = peermem_in["loaded"]
+            env_in = node.get("nccl_env")
+            if isinstance(env_in, Mapping):
+                nccl_env = sorted(str(name) for name in env_in)
+            elif isinstance(env_in, list):
+                nccl_env = [str(name) for name in env_in if isinstance(name, str)]
+            else:
+                nccl_env = []
             node_message = execution_pb2.ExecutionInterconnectNode(
                 node=int(node.get("node") or 0),
-                hostname=str(node.get("hostname") or ""),
                 status=str(node.get("status") or ""),
                 reason=str(node.get("reason") or ""),
                 reason_code=str(node.get("reason_code") or ""),
@@ -469,15 +472,6 @@ def interconnect_message(attempt: Attempt) -> execution_pb2.ExecutionInterconnec
                         else []
                     )
                 ],
-                interfaces=[
-                    execution_pb2.ExecutionInterconnectInterface(
-                        name=str(interface.get("name") or ""),
-                        kind=str(interface.get("kind") or ""),
-                        state=str(interface.get("state") or ""),
-                    )
-                    for interface in node.get("interfaces") or []
-                    if isinstance(interface, dict)
-                ],
                 gpu=gpu,
                 ecc=ecc,
                 xid=xid,
@@ -490,15 +484,7 @@ def interconnect_message(attempt: Attempt) -> execution_pb2.ExecutionInterconnec
                     )
                     if isinstance(v, str)
                 },
-                nccl_env={
-                    str(k): str(v)
-                    for k, v in (
-                        node.get("nccl_env").items()
-                        if isinstance(node.get("nccl_env"), dict)
-                        else ()
-                    )
-                    if isinstance(v, str)
-                },
+                nccl_env=nccl_env,
                 libraries=[
                     execution_pb2.ExecutionInterconnectLibrary(
                         name=str(name),
@@ -531,7 +517,6 @@ def interconnect_message(attempt: Attempt) -> execution_pb2.ExecutionInterconnec
             finished_at=str(report.get("finished_at") or ""),
             platform_id=str(report.get("platform_id") or ""),
             slurm_job_id=str(report.get("slurm_job_id") or ""),
-            image=str(report.get("image") or ""),
             image_sha256=str(report.get("image_sha256") or ""),
             nodes=nodes,
         )

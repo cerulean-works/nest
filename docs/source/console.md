@@ -334,7 +334,8 @@ than a healthy empty state.
 The **Interconnect preflight** section reads `GET /api/admin/platforms/<slug>/interconnect?limit=50`:
 the Platform's most recent preflight results, newest first, with counts by status over the
 returned set, the latest result time, a compact oldest-first status strip and a table of status,
-run (execution ID and Project), node count, recorded time and reason. Statuses and their hints
+run (execution ID and Project), node count, recorded time and reason. The recorded time is the
+Controller's collection time, not the worker's clock. Statuses and their hints
 come from the preflight contract (`PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE`, `SKIPPED`), and
 each reason is chosen by its closed reason code and shown in the page's language (an unknown code
 shows a generic localized sentence, never the stored English phrase); the table keeps its required

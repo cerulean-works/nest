@@ -13,6 +13,7 @@ import {
 	interconnectTone,
 	interconnectVerbsValue,
 	interconnectXidValue,
+	parseInterconnectReport,
 	type InterconnectGpu
 } from './interconnect.ts';
 
@@ -77,15 +78,15 @@ describe('interconnect', () => {
 			'Errors recorded 2 · Codes 79, 119'
 		);
 		expect(interconnectXidValue({ readable: false, errors: null, codes: [] })).toBe('Unreadable');
-		expect(interconnectNvlinkValue({ readable: true, links: 18, active: 18, topology: [] })).toBe(
+		expect(interconnectNvlinkValue({ readable: true, links: 18, active: 18 })).toBe(
 			'18 of 18 links active'
 		);
-		expect(
-			interconnectNvlinkValue({ readable: true, links: null, active: null, topology: ['GPU0'] })
-		).toBe('Not recorded');
-		expect(
-			interconnectNvlinkValue({ readable: false, links: null, active: null, topology: [] })
-		).toBe('Unreadable');
+		expect(interconnectNvlinkValue({ readable: true, links: null, active: null })).toBe(
+			'Not recorded'
+		);
+		expect(interconnectNvlinkValue({ readable: false, links: null, active: null })).toBe(
+			'Unreadable'
+		);
 		expect(interconnectPeermemValue({ readable: true, loaded: true })).toBe('Loaded');
 		expect(interconnectPeermemValue({ readable: true, loaded: false })).toBe('Not loaded');
 		expect(interconnectPeermemValue({ readable: false, loaded: null })).toBe('Unreadable');
@@ -118,10 +119,69 @@ describe('interconnect', () => {
 		expect(interconnectLibraryValue({ loaded: true, version: '2.21.5' })).toBe('2.21.5');
 		expect(interconnectLibraryValue({ loaded: true })).toBe('Loaded');
 		expect(interconnectLibraryValue({ loaded: false })).toBe('Not loaded');
-		expect(interconnectNcclEnv({})).toEqual(['None set']);
-		expect(interconnectNcclEnv({ NCCL_IB_DISABLE: '0', NCCL_DEBUG: 'INFO' })).toEqual([
-			'NCCL_IB_DISABLE=0',
-			'NCCL_DEBUG=INFO'
+		expect(interconnectNcclEnv([])).toEqual(['None set']);
+		expect(interconnectNcclEnv(['NCCL_DEBUG', 'NCCL_IB_DISABLE'])).toEqual([
+			'NCCL_DEBUG',
+			'NCCL_IB_DISABLE'
 		]);
+	});
+
+	it('shape-checks a stored report and drops legacy sensitive fields', () => {
+		const raw = {
+			status: 'PASS',
+			reason: 'all applicable checks passed',
+			reason_code: 'all_passed',
+			mode: 'warn',
+			node_count: 1,
+			recorded_at: '2026-12-27T10:00:00+00:00',
+			started_at: null,
+			finished_at: null,
+			platform_id: 'nano',
+			slurm_job_id: '12',
+			image: '/CANARY/IMAGE.sif',
+			image_sha256: 'a'.repeat(64),
+			nodes: [
+				{
+					node: 0,
+					hostname: 'CANARY_HOST',
+					status: 'PASS',
+					reason: 'all applicable checks passed',
+					reason_code: 'all_passed',
+					started_at: null,
+					finished_at: null,
+					devices: ['uverbs0'],
+					hcas: [{ name: 'mlx5_0', ports: [] }],
+					verbs: { loaded: true, devices: ['mlx5_0'] },
+					interfaces: [{ name: 'CANARY_IFACE', kind: 'CANARY_KIND', state: 'up' }],
+					node_gpus: 1,
+					gpu: {
+						requested: 1,
+						visible: ['0'],
+						expected: 1,
+						count: 1,
+						driver: '570.86.15',
+						cuda: '13.2',
+						models: ['NVIDIA H100 80GB HBM3'],
+						names: ['NVIDIA H100 80GB HBM3']
+					},
+					ecc: { readable: true, uncorrected: 0, corrected: 0 },
+					xid: { readable: true, errors: 0, codes: [] },
+					nvlink: { readable: true, links: 18, active: 0, topology: ['CANARY_TOPO'] },
+					peermem: { readable: true, loaded: false },
+					checks: { ecc: 'PASS' },
+					libraries: { 'libnccl.so.2': { loaded: true, version: '2.21.5' } },
+					nccl_env: { NCCL_DEBUG: 'CANARY_VALUE', NCCL_IB_DISABLE: '0' }
+				}
+			]
+		};
+		expect(parseInterconnectReport(raw)).toBeNull();
+		const legacy = { ...raw, nodes: [{ ...raw.nodes[0], nccl_env: ['NCCL_DEBUG'] }] };
+		const parsed = parseInterconnectReport(legacy);
+		expect(parsed).not.toBeNull();
+		expect(parsed?.nodes[0].nccl_env).toEqual(['NCCL_DEBUG']);
+		expect(JSON.stringify(parsed)).not.toContain('CANARY');
+		expect(JSON.stringify(parsed)).not.toContain('hostname');
+		expect(JSON.stringify(parsed)).not.toContain('topology');
+		expect(parseInterconnectReport({ ...legacy, nodes: 'not a list' })).toBeNull();
 	});
 });

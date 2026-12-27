@@ -244,7 +244,6 @@ def _interconnect_node_from_proto(
         libraries[library.name] = entry
     return {
         "node": node.node,
-        "hostname": node.hostname,
         "status": node.status,
         "reason": node.reason,
         "reason_code": node.reason_code or None,
@@ -270,10 +269,6 @@ def _interconnect_node_from_proto(
             "loaded": node.verbs_loaded,
             "devices": [str(device) for device in node.verbs_devices],
         },
-        "interfaces": [
-            {"name": interface.name, "kind": interface.kind, "state": interface.state}
-            for interface in node.interfaces
-        ],
         "node_gpus": node.node_gpus if node.HasField("node_gpus") else None,
         "gpu": {
             "requested": gpu.requested if gpu.HasField("requested") else None,
@@ -299,7 +294,6 @@ def _interconnect_node_from_proto(
             "readable": nvlink.readable,
             "links": nvlink.links if nvlink.HasField("links") else None,
             "active": nvlink.active if nvlink.HasField("active") else None,
-            "topology": [str(line) for line in nvlink.topology],
         },
         "peermem": {
             "readable": peermem.readable,
@@ -307,7 +301,7 @@ def _interconnect_node_from_proto(
         },
         "checks": {str(key): str(value) for key, value in node.checks.items()},
         "libraries": libraries,
-        "nccl_env": {str(key): str(value) for key, value in node.nccl_env.items()},
+        "nccl_env": [str(name) for name in node.nccl_env],
     }
 
 
@@ -324,7 +318,6 @@ def _interconnect_from_proto(message: execution_pb2.ExecutionInterconnect) -> di
         "finished_at": message.finished_at or None,
         "platform_id": message.platform_id or None,
         "slurm_job_id": message.slurm_job_id or None,
-        "image": message.image or None,
         "image_sha256": message.image_sha256 or None,
         "nodes": [_interconnect_node_from_proto(node) for node in message.nodes],
     }

@@ -3,6 +3,7 @@ import { render } from 'vitest-browser-svelte';
 import '#lib/i18n.ts';
 import {
 	interconnectReason,
+	parseInterconnectReport,
 	type InterconnectNode,
 	type InterconnectReport
 } from '#lib/interconnect.ts';
@@ -49,7 +50,6 @@ const SKIPPED_CODES = new Set(['skipped_off', 'skipped_cpu_only', 'skipped_other
 function node(overrides: Partial<InterconnectNode> = {}): InterconnectNode {
 	return {
 		node: 0,
-		hostname: 'gpu-01',
 		status: 'PASS',
 		reason: 'all applicable checks passed',
 		reason_code: 'all_passed',
@@ -63,7 +63,6 @@ function node(overrides: Partial<InterconnectNode> = {}): InterconnectNode {
 			}
 		],
 		verbs: { loaded: true, devices: ['mlx5_0'] },
-		interfaces: [],
 		node_gpus: 2,
 		gpu: {
 			requested: 2,
@@ -77,7 +76,7 @@ function node(overrides: Partial<InterconnectNode> = {}): InterconnectNode {
 		},
 		ecc: { readable: true, uncorrected: 0, corrected: 3 },
 		xid: { readable: true, errors: 0, codes: [] },
-		nvlink: { readable: true, links: 18, active: 18, topology: ['GPU0\tNV18\tGPU1'] },
+		nvlink: { readable: true, links: 18, active: 18 },
 		peermem: { readable: true, loaded: true },
 		checks: { gpu_visibility: 'PASS', gpu_details: 'PASS' },
 		libraries: {
@@ -86,7 +85,7 @@ function node(overrides: Partial<InterconnectNode> = {}): InterconnectNode {
 			'libucp.so.0': { loaded: true, version: '1.17.0' },
 			'libmpi.so.40': { loaded: false }
 		},
-		nccl_env: { NCCL_IB_DISABLE: '0' },
+		nccl_env: ['NCCL_IB_DISABLE'],
 		...overrides
 	};
 }
@@ -103,7 +102,6 @@ function report(overrides: Partial<InterconnectReport> = {}): InterconnectReport
 		finished_at: null,
 		platform_id: 'nano',
 		slurm_job_id: '12',
-		image: null,
 		image_sha256: null,
 		nodes: [node()],
 		...overrides
@@ -138,7 +136,7 @@ describe('InterconnectPreflight', () => {
 		expect(details.open).toBe(true);
 		const text = view.container.textContent ?? '';
 		for (const expected of [
-			'Node 0 · gpu-01',
+			'Node 0',
 			'NVIDIA H100 80GB HBM3',
 			'CUDA devices 2 · Visible 0, 1 · Assigned 2 · Requested 2',
 			'570.86.15',
@@ -146,7 +144,6 @@ describe('InterconnectPreflight', () => {
 			'Uncorrected 0 · Corrected 3',
 			'Errors recorded 0',
 			'18 of 18 links active',
-			'GPU0\tNV18\tGPU1',
 			'uverbs0',
 			'mlx5_0 port 1: 4: ACTIVE · InfiniBand · 200 Gb/s',
 			'NCCL',
@@ -155,11 +152,53 @@ describe('InterconnectPreflight', () => {
 			'1.17.0',
 			'MPI',
 			'Not loaded',
-			'NCCL_IB_DISABLE=0'
+			'NCCL_IB_DISABLE'
 		]) {
 			expect(text).toContain(expected);
 		}
+		expect(text).not.toContain('NCCL_IB_DISABLE=0');
 		expect(view.container.querySelectorAll('[data-testid="interconnect-node"]')).toHaveLength(1);
+	});
+
+	it('never shows hostnames, image paths, interface names, topology lines or NCCL values', () => {
+		const raw = {
+			...report(),
+			image: '/CANARY/IMAGE.sif',
+			nodes: [
+				{
+					...node(),
+					hostname: 'CANARY_HOST',
+					interfaces: [{ name: 'CANARY_IFACE', kind: 'ethernet', state: 'up' }],
+					nvlink: { readable: true, links: 18, active: 18, topology: ['CANARY_TOPO'] },
+					nccl_env: { NCCL_DEBUG: 'CANARY_VALUE' }
+				}
+			]
+		};
+		expect(parseInterconnectReport(raw)).toBeNull();
+		const parsed = parseInterconnectReport({
+			...raw,
+			nodes: [{ ...raw.nodes[0], nccl_env: ['NCCL_DEBUG'] }]
+		});
+		expect(parsed).not.toBeNull();
+		const view = render(InterconnectPreflight, {
+			attempts: [{ attempt: 1, interconnect: parsed }]
+		});
+		const text = view.container.textContent ?? '';
+		expect(text).toContain('Node 0');
+		expect(text).toContain('NCCL_DEBUG');
+		for (const canary of [
+			'CANARY_HOST',
+			'CANARY/IMAGE',
+			'CANARY_IFACE',
+			'CANARY_TOPO',
+			'CANARY_VALUE'
+		])
+			expect(text).not.toContain(canary);
+		// A malformed report is left out, never half-rendered.
+		const malformed = render(InterconnectPreflight, {
+			attempts: [{ attempt: 1, interconnect: parseInterconnectReport({ ...raw, nodes: null }) }]
+		});
+		expect(malformed.container.textContent?.trim()).toBe('');
 	});
 
 	it('shows every attempt that has a report, under its attempt number', () => {

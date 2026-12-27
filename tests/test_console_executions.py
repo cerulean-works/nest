@@ -34,7 +34,7 @@ from test_google_auth import free_port
 from test_registry_admission import OPS, browser
 from test_service_execution import RUN, _ServiceBase
 
-from nest import _logging, outcome
+from nest import _logging, interconnect, outcome
 from nest.accounting import AccountingCollector
 from nest.auth import (
     INSECURE_SESSION_COOKIE,
@@ -867,6 +867,127 @@ class DetailTests(_ConsoleExecutionsBase):
             with self.subTest(user=user):
                 seen = self.ok("GET", self.path(execution_id), user)
                 self.assertIsNone(seen["attempts"][0]["interconnect"])
+
+    def test_interconnect_metadata_never_exposes_hostnames_nccl_values_or_image_paths(self):
+        original = SlurmBackend.read_interconnect
+
+        def tampered(backend, job_dir):
+            raw = original(backend, job_dir)
+            if raw is None:
+                return None
+            report = json.loads(raw)
+            report["image"] = "/CANARY-IMAGE/secret/runtime.sif"
+            node = report["nodes"][0]
+            node["hostname"] = "CANARY-HOST"
+            node["interfaces"] = ["CANARY-IFACE"]
+            node["nvlink"]["topology"] = ["CANARY-TOPOLOGY"]
+            node["nccl_env"] = {
+                "NCCL_DEBUG": "CANARY-NCCL-VALUE",
+                "NCCL_IB_DISABLE": "CANARY-NCCL-VALUE",
+            }
+            return json.dumps(report)
+
+        with mock.patch.object(
+            SlurmBackend, "read_interconnect", autospec=True, side_effect=tampered
+        ):
+            status = self.stub.SubmitExecution(
+                execution_pb2.ExecuteRequest(
+                    payload=cloudpickle.dumps((lambda: 42, (), {})), gpu=1
+                ),
+                timeout=30,
+                metadata=self.metadata(
+                    self.token(self.member), x_nest_idempotency_key=secrets.token_hex()
+                ),
+            )
+            self.idle()
+            self.get(status.execution_id)
+        seen = self.ok("GET", self.path(status.execution_id), self.viewer)
+        [attempt] = seen["attempts"]
+        report = attempt["interconnect"]
+        self.assertEqual((report["status"], report["reason_code"]), ("PASS", "all_passed"))
+        [node] = report["nodes"]
+        self.assertEqual(node["nccl_env"], ["NCCL_DEBUG", "NCCL_IB_DISABLE"])
+        raw_answer = json.dumps(seen)
+        rpc = self.stub.GetExecution(
+            execution_pb2.ExecutionRef(execution_id=status.execution_id),
+            timeout=30,
+            metadata=self.metadata(self.token(self.member)),
+        )
+        raw_rpc = rpc.SerializeToString().decode("utf-8", "ignore")
+        for canary in (
+            "CANARY",
+            "hostname",
+            "interfaces",
+            "topology",
+            '"image"',
+            "secret/runtime.sif",
+        ):
+            self.assertNotIn(canary, raw_answer)
+            self.assertNotIn(canary, raw_rpc)
+        self.assertEqual(rpc.interconnect.reason_code, "all_passed")
+        self.assertEqual(
+            list(rpc.interconnect.nodes[0].nccl_env), ["NCCL_DEBUG", "NCCL_IB_DISABLE"]
+        )
+
+    def test_a_legacy_stored_report_is_sanitized_and_its_reason_code_matches_the_admin_route(self):
+        with mock.patch.object(SlurmBackend, "read_interconnect", return_value=None):
+            execution_id = self.submit_as(self.member)
+        phrase = interconnect.REASON_PHRASES["ecc_uncorrected"]
+        legacy = {
+            "nest_interconnect": interconnect.REPORT_VERSION,
+            "status": "WARN",
+            "mode": "warn",
+            "reason": phrase,
+            "node_count": 1,
+            "recorded_at": "2026-05-01T00:00:00+00:00",
+            "image": "/CANARY-IMAGE/legacy.sif",
+            "nodes": [
+                {
+                    "node": 0,
+                    "hostname": "CANARY-HOST",
+                    "status": "WARN",
+                    "reason": phrase,
+                    "interfaces": ["CANARY-IFACE"],
+                    "nvlink": {"readable": True, "topology": ["CANARY-TOPOLOGY"]},
+                    "nccl_env": {"NCCL_DEBUG": "CANARY-NCCL-VALUE"},
+                    "checks": {"ecc": "WARN"},
+                }
+            ],
+        }
+        self.sql(
+            "UPDATE execution_attempts SET interconnect_report = %s::jsonb, "
+            "interconnect_status = 'WARN', interconnect_reason = %s, "
+            "interconnect_node_count = 1, interconnect_recorded_at = now() "
+            "WHERE execution_id = %s",
+            json.dumps(legacy),
+            phrase,
+            execution_id,
+        )
+        seen = self.ok("GET", self.path(execution_id), self.viewer)
+        report = seen["attempts"][0]["interconnect"]
+        self.assertEqual(
+            (report["status"], report["reason"], report["reason_code"]),
+            ("WARN", phrase, "ecc_uncorrected"),
+        )
+        node = report["nodes"][0]
+        self.assertEqual(node["reason_code"], "ecc_uncorrected")
+        self.assertEqual(node["nccl_env"], ["NCCL_DEBUG"])
+        raw_answer = json.dumps(seen)
+        rpc = self.stub.GetExecution(
+            execution_pb2.ExecutionRef(execution_id=execution_id),
+            timeout=30,
+            metadata=self.metadata(self.token(self.member)),
+        )
+        raw_rpc = rpc.SerializeToString().decode("utf-8", "ignore")
+        for canary in ("CANARY", "hostname", "interfaces", "topology", '"image"'):
+            self.assertNotIn(canary, raw_answer)
+            self.assertNotIn(canary, raw_rpc)
+        self.assertEqual(
+            (rpc.interconnect.reason_code, rpc.interconnect.nodes[0].reason_code),
+            ("ecc_uncorrected", "ecc_uncorrected"),
+        )
+        [result] = self.registry.interconnect_results(self.admission.platform_id)
+        self.assertEqual((result.status, result.reason), ("WARN", "ecc_uncorrected"))
 
 
 class LogTests(_ConsoleExecutionsBase):

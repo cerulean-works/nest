@@ -48,10 +48,13 @@ session, identity subject, host, port, host key or HPC credential is returned.
 `/api/admin/platforms/<platform>/interconnect?limit=N` answers
 `{"results": [...]}` newest first, with each recorded attempt's `attempt_id`,
 `execution_id`, `project_id`, `project_name`, `attempt`, `status`, `reason`
-(constant phrase or `null`), `node_count` and `recorded_at` (ISO 8601). A missing
-Platform answers `404`; a `limit` outside 1 to 100 answers `400`. `attempt_id` is
-the attempt's numeric registry ID as a decimal string (the `execution_attempts`
-identity is a `bigint`, not a UUID), so it is never a UUID.
+(closed reason code such as `all_passed`, or `null`), `node_count` and
+`recorded_at` (ISO 8601, when the Controller collected the report). The JSON key
+is named `reason` for compatibility with this route's documented shape; its value
+is the same closed reason code the execution API exposes as `reason_code`. A
+missing Platform answers `404`; a `limit` outside 1 to 100 answers `400`.
+`attempt_id` is the attempt's numeric registry ID as a decimal string (the
+`execution_attempts` identity is a `bigint`, not a UUID), so it is never a UUID.
 
 Every Provider approval answer carries `policy`: the serving Controller's
 `source` (`database`, `environment` or `unknown`), its `provider`, and

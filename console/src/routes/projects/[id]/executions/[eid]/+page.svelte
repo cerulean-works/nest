@@ -38,6 +38,7 @@
 		stateLabel,
 		submitter,
 		toneOf,
+		withInterconnectShape,
 		type Attempt,
 		type CancelOutcome,
 		type ExecutionDetail,
@@ -167,7 +168,7 @@
 		refreshing = true;
 		try {
 			try {
-				const read = await get<ExecutionDetail>(path);
+				const read = withInterconnectShape(await get<ExecutionDetail>(path));
 				if (gone) return;
 				fresh = read;
 				refreshError = null;

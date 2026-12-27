@@ -10,7 +10,7 @@ import logging
 import threading
 import uuid
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -84,7 +84,6 @@ def _interconnect_report(status="PASS", *, finished_at="2026-01-02T03:04:06+00:0
         checks["fabric"] = status
     node = {
         "node": 0,
-        "hostname": "node0",
         "status": status,
         "reason": "free-form worker text",
         "reason_code": reason_code,
@@ -93,7 +92,6 @@ def _interconnect_report(status="PASS", *, finished_at="2026-01-02T03:04:06+00:0
         "devices": [],
         "hcas": [],
         "verbs": {"loaded": False, "devices": [], "error": None},
-        "interfaces": [],
         "node_gpus": 1,
         "gpu": {
             "requested": 1,
@@ -111,11 +109,11 @@ def _interconnect_report(status="PASS", *, finished_at="2026-01-02T03:04:06+00:0
             "corrected": 0,
         },
         "xid": {"readable": True, "errors": 0, "codes": []},
-        "nvlink": {"readable": True, "links": 1, "active": 1, "topology": ["GPU0 X"]},
+        "nvlink": {"readable": True, "links": 1, "active": 1},
         "peermem": {"readable": True, "loaded": True},
         "checks": checks,
         "libraries": {},
-        "nccl_env": {"NCCL_DEBUG": "INFO"},
+        "nccl_env": ["NCCL_DEBUG"],
     }
     return {
         "nest_interconnect": interconnect.REPORT_VERSION,
@@ -128,7 +126,6 @@ def _interconnect_report(status="PASS", *, finished_at="2026-01-02T03:04:06+00:0
         "finished_at": finished_at,
         "platform_id": "alpha",
         "slurm_job_id": "4242",
-        "image": "/nest/images/uv-python314.sif",
         "image_sha256": "ab" * 32,
         "nodes": [node],
     }
@@ -1866,7 +1863,9 @@ class InterconnectReportTests(_Base):
     def test_record_interconnect_normalizes_and_persists_the_report_once(self):
         _execution, attempt = self.finished_attempt()
         raw = _interconnect_report(finished_at="2026-01-02T03:04:06+00:00")
+        before = datetime.now(UTC).replace(microsecond=0)
         self.assertTrue(self.registry.record_interconnect(attempt.id, json.dumps(raw)))
+        after = datetime.now(UTC).replace(microsecond=0)
         loaded = self.registry.get_attempt(attempt.id)
         assert loaded is not None and loaded.interconnect is not None
         report = loaded.interconnect
@@ -1874,17 +1873,22 @@ class InterconnectReportTests(_Base):
         self.assertEqual(report["reason"], interconnect.REASON_PHRASES["all_passed"])
         self.assertEqual(report["reason_code"], "all_passed")
         self.assertEqual(report["node_count"], 1)
-        self.assertEqual(report["recorded_at"], "2026-01-02T03:04:06+00:00")
+        recorded_at = datetime.fromisoformat(report["recorded_at"])
+        self.assertGreaterEqual(recorded_at, before)
+        self.assertLessEqual(recorded_at, after)
+        self.assertNotEqual(report["recorded_at"], "2026-01-02T03:04:06+00:00")
         self.assertEqual(report["nodes"][0]["gpu"]["models"], ["NVIDIA H100 80GB HBM3"])
         self.assertEqual(report["nodes"][0]["reason"], interconnect.REASON_PHRASES["all_passed"])
         self.assertEqual(report["nodes"][0]["reason_code"], "all_passed")
+        self.assertEqual(report["nodes"][0]["nccl_env"], ["NCCL_DEBUG"])
         # The raw free-form worker text was never stored.
         self.assertNotIn("free-form", json.dumps(report))
         [listed] = self.registry.attempts(attempt.execution_id, project_id=self.project)
         self.assertEqual(listed.interconnect, report)
         row = self.conn.execute(
             "SELECT interconnect_status, interconnect_reason, interconnect_node_count, "
-            "interconnect_recorded_at, interconnect_report ->> 'status' "
+            "interconnect_recorded_at, interconnect_report ->> 'status', "
+            "interconnect_report ->> 'recorded_at' "
             "FROM execution_attempts WHERE id = %s",
             (attempt.id,),
         ).fetchone()
@@ -1898,8 +1902,9 @@ class InterconnectReportTests(_Base):
                 row[3],
             ),
         )
-        self.assertEqual(row[3].isoformat(), "2026-01-02T03:04:06+00:00")
+        self.assertEqual(row[3].isoformat(), report["recorded_at"])
         self.assertEqual(row[4], "PASS")
+        self.assertEqual(row[5], report["recorded_at"])
         # A late or repeated report changes nothing, even if it is different.
         self.assertFalse(
             self.registry.record_interconnect(attempt.id, _interconnect_report("WARN"))
@@ -1948,21 +1953,31 @@ class InterconnectReportTests(_Base):
             ("2026-01-02T03:04:06+00:00", "SKIPPED"),
         ]
         attempts = []
-        for finished_at, status in times:
+        for recorded_at, status in times:
             _execution, attempt = self.finished_attempt()
-            raw = _interconnect_report(status, finished_at=finished_at)
-            self.assertTrue(self.registry.record_interconnect(attempt.id, raw))
-            attempts.append((attempt, status, finished_at))
+            raw = _interconnect_report(status, finished_at="2000-01-01T00:00:00+00:00")
+            reason = raw.get("reason_code") or "skipped_cpu_only"
+            self.sql_record(
+                attempt.id,
+                report=raw,
+                status=status,
+                reason=interconnect.REASON_PHRASES[reason],
+                node_count=0 if status == "SKIPPED" else 1,
+                recorded_at=recorded_at,
+            )
+            attempts.append((attempt, status, recorded_at))
         # A report on another Platform is never included.
         other_execution, _ = self.register(key="other-platform")
         other_attempt = self.begin(other_execution.execution_id, endpoint=self.B1, account="shared")
         self.registry.record_submission(other_attempt.id, 5151)
         self.registry.finish_attempt(other_attempt.id, "succeeded", slurm_state="COMPLETED")
-        self.assertTrue(
-            self.registry.record_interconnect(
-                other_attempt.id,
-                _interconnect_report("PASS", finished_at="2026-01-02T03:04:09+00:00"),
-            )
+        self.sql_record(
+            other_attempt.id,
+            report=_interconnect_report("PASS"),
+            status="PASS",
+            reason=interconnect.REASON_PHRASES["all_passed"],
+            node_count=1,
+            recorded_at="2026-01-02T03:04:09+00:00",
         )
         # Project names survive deletion; results keep the Project name for history.
         self.projects.delete_project(self.project, actor_user_id=self.owner)
@@ -2004,6 +2019,46 @@ class InterconnectReportTests(_Base):
         [beta] = self.registry.interconnect_results(self.beta.id)
         self.assertEqual((beta.attempt_id, beta.status), (other_attempt.id, "PASS"))
 
+    def test_record_interconnect_ignores_worker_timestamps_for_collection_time(self):
+        _execution, forged = self.finished_attempt()
+        raw = _interconnect_report(finished_at="9999-12-31T23:59:59+00:00")
+        raw["recorded_at"] = "9999-12-31T23:59:59+00:00"
+        before = datetime.now(UTC).replace(microsecond=0)
+        self.assertTrue(self.registry.record_interconnect(forged.id, raw))
+        after = datetime.now(UTC).replace(microsecond=0)
+        loaded = self.registry.get_attempt(forged.id)
+        assert loaded is not None and loaded.interconnect is not None
+        recorded_at = datetime.fromisoformat(loaded.interconnect["recorded_at"])
+        self.assertGreaterEqual(recorded_at, before)
+        self.assertLessEqual(recorded_at, after)
+        self.assertNotEqual(loaded.interconnect["recorded_at"], "9999-12-31T23:59:59+00:00")
+        row = self.conn.execute(
+            "SELECT interconnect_recorded_at FROM execution_attempts WHERE id = %s",
+            (forged.id,),
+        ).fetchone()
+        assert row is not None
+        self.assertEqual(row[0].isoformat(), loaded.interconnect["recorded_at"])
+        self.assertNotEqual(row[0].year, 9999)
+        # The admin list orders by the Controller's collection time, not the
+        # forged worker timestamp: a report recorded later is listed first even
+        # when its worker clock says it happened years earlier.
+        _execution, later = self.finished_attempt()
+        raw_later = _interconnect_report("WARN", finished_at="2000-01-01T00:00:00+00:00")
+        self.sql_record(
+            later.id,
+            report=raw_later,
+            status="WARN",
+            reason=interconnect.REASON_PHRASES["ecc_uncorrected"],
+            node_count=1,
+            recorded_at="2099-01-01T00:00:00+00:00",
+        )
+        results = self.registry.interconnect_results(self.alpha.id)
+        self.assertEqual([result.attempt_id for result in results], [later.id, forged.id])
+        self.assertEqual(
+            [result.recorded_at.isoformat() for result in results],
+            ["2099-01-01T00:00:00+00:00", loaded.interconnect["recorded_at"]],
+        )
+
     def test_interconnect_results_maps_a_legacy_stored_phrase_to_its_reason_code(self):
         _execution, attempt = self.finished_attempt()
         self.sql_record(
@@ -2016,18 +2071,60 @@ class InterconnectReportTests(_Base):
         [result] = self.registry.interconnect_results(self.alpha.id)
         self.assertEqual((result.status, result.reason), ("PASS", "all_passed"))
 
+    def test_loading_an_attempt_sanitizes_legacy_reports_and_fills_reason_codes(self):
+        _execution, attempt = self.finished_attempt()
+        legacy = _interconnect_report("WARN")
+        legacy["image"] = "/CANARY/IMAGE/path.sif"
+        node = legacy["nodes"][0]
+        node["hostname"] = "CANARY-HOST"
+        node["interfaces"] = ["CANARY-IFACE"]
+        node["nvlink"]["topology"] = ["CANARY-TOPO"]
+        node["nccl_env"] = {"NCCL_DEBUG": "CANARY-VALUE", "NCCL_IB_HCA": "CANARY-HCA"}
+        node.pop("reason_code")
+        legacy.pop("reason_code")
+        legacy["reason"] = interconnect.REASON_PHRASES["ecc_uncorrected"]
+        node["reason"] = interconnect.REASON_PHRASES["ecc_uncorrected"]
+        self.sql_record(
+            attempt.id,
+            report=legacy,
+            status="WARN",
+            reason=interconnect.REASON_PHRASES["ecc_uncorrected"],
+            node_count=1,
+        )
+        loaded = self.registry.get_attempt(attempt.id)
+        assert loaded is not None and loaded.interconnect is not None
+        report = loaded.interconnect
+        serialized = json.dumps(report)
+        for canary in ("CANARY", "hostname", "interfaces", "topology", '"image"'):
+            self.assertNotIn(canary, serialized)
+        self.assertEqual(report["reason"], interconnect.REASON_PHRASES["ecc_uncorrected"])
+        self.assertEqual(report["reason_code"], "ecc_uncorrected")
+        self.assertEqual(report["nodes"][0]["reason_code"], "ecc_uncorrected")
+        self.assertEqual(report["nodes"][0]["nccl_env"], ["NCCL_DEBUG", "NCCL_IB_HCA"])
+        [listed] = self.registry.attempts(attempt.execution_id, project_id=self.project)
+        self.assertEqual(listed.interconnect, report)
+
     def test_interconnect_results_rejects_invalid_limits(self):
         for limit in (0, -1, 101, True, "10", 1.5):
             invalid: Any = limit
             with self.subTest(limit=limit), self.assertRaises(ValueError):
                 self.registry.interconnect_results(self.alpha.id, limit=invalid)
 
-    def sql_record(self, attempt_id, *, report: Any, status: str, reason="x", node_count=1):
+    def sql_record(
+        self,
+        attempt_id,
+        *,
+        report: Any,
+        status: str,
+        reason="x",
+        node_count=1,
+        recorded_at="2026-01-02T03:04:06+00:00",
+    ):
         self.conn.execute(
             "UPDATE execution_attempts SET interconnect_report = %s::jsonb, "
             "interconnect_status = %s, interconnect_reason = %s, "
-            "interconnect_node_count = %s, interconnect_recorded_at = now() WHERE id = %s",
-            (json.dumps(report), status, reason, node_count, attempt_id),
+            "interconnect_node_count = %s, interconnect_recorded_at = %s WHERE id = %s",
+            (json.dumps(report), status, reason, node_count, recorded_at, attempt_id),
         )
 
     def test_database_constraints_require_complete_consistent_results(self):

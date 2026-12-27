@@ -487,7 +487,7 @@ and a database upgraded release by release end with the same schema.
 | 0051 | `api_tokens` | **Personal API tokens and the Usage API (#457):** `api_tokens`, each User's tokens: name, scopes (`usage.read`, optionally `users.read_identity` and `admin.usage.read`), the Project allowlist or `all_projects`, a per-token salt and HMAC-SHA256 of the secret keyed by it (never the secret), creation, a mandatory expiry (at most a year, 90 days with `admin.usage.read`), last use, rotation and revocation with its reason. `execution_attempt_accounting.observed_gpu_types`, the inventory's logical type for each GRES of a mixed-type allocation, written by the collector from now on. Partial indexes for the GPU-hour reads' time ranges. Additive: existing rows keep NULL |
 | 0052 | `user_locale` | **Console language (#466):** `users.locale`, the Console language a User chose (`en` or `zh-TW`, a CHECK on a short BCP 47 shape), set through `/api/account/locale` only while `NEST_CONSOLE_LANGUAGES` offers it. Additive: existing Users keep NULL, which follows the browser |
 | 0053 | `package_downloads` | **Packages for compute nodes without a network (#435):** `attempt_package_downloads` (one row per run that waits for packages: phase, progress, reason code), `wheel_lists` (the wheels of each lock, per Platform), `wheel_checks` (wheels to check before their next use), `environment_selections` (whether a ready environment could be built again) and `attempt_environment_selections` (which run has which result). Additive: only new tables, empty on a Platform without a wheel store |
-| 0054 | `attempt_interconnect` | **Interconnect preflight results per attempt:** `execution_attempts.interconnect_report` (the bounded, sanitized normalized preflight report, at most 512 KiB from the Controller; JSONB text capped at 2 MiB), `interconnect_status` (`PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`), `interconnect_reason` (one constant API-safe phrase, or NULL), `interconnect_node_count` (nodes checked; 0 when SKIPPED) and `interconnect_recorded_at`. All five are set together once per final attempt, including fail-mode refusals and failed runs, and never changed afterwards (trigger `execution_attempt_interconnect`); a partial index on `(platform_id, interconnect_recorded_at DESC, id DESC)` serves the Platform's recent-results API. Additive: earlier attempts keep NULL and are never backfilled |
+| 0054 | `attempt_interconnect` | **Interconnect preflight results per attempt:** `execution_attempts.interconnect_report` (the bounded, sanitized normalized preflight report: node numbers and `NCCL_*` variable names only, never hostnames, image paths, interface names, topology lines or `NCCL_*` values; at most 512 KiB from the Controller, JSONB text capped at 2 MiB), `interconnect_status` (`PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`), `interconnect_reason` (one constant API-safe phrase, or NULL), `interconnect_node_count` (nodes checked; 0 when SKIPPED) and `interconnect_recorded_at` (the Controller's collection time, not the worker's clock). All five are set together once per final attempt, including fail-mode refusals and failed runs, and never changed afterwards (trigger `execution_attempt_interconnect`); a partial index on `(platform_id, interconnect_recorded_at DESC, id DESC)` serves the Platform's recent-results API. Additive: earlier attempts keep NULL and are never backfilled |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -511,14 +511,24 @@ NULL and are never backfilled.
 records a preflight result once its attempt is final, including a `fail`-mode
 refusal and a run whose function or ranks failed; a CPU-only call or a Platform
 with `off` records `SKIPPED`. The Controller validates the untrusted worker JSON
-(`nest.interconnect.parse_report`) into a bounded normalized report and stores it
-with its status, constant reason phrase, node count and completion time, all
-together. The columns are written once and never updated; the report holds only
-bounded diagnostic fields, constant reason phrases and their closed reason codes,
-never user output or log text. `GetExecution`, the Console run page and the
-channel execution detail API read it under `run.read` as metadata, without the
-sensitive-output permission; the Platform administrator recent-results route
-reads the summary columns and returns the closed reason code from the report.
+(`nest.interconnect.parse_report`) into a bounded normalized report — size
+limits, at most 256 nodes and a JSON nesting depth of at most 32 — and stores it
+with its status, constant reason phrase, node count and collection time, all
+together. `interconnect_recorded_at` (and the report's `recorded_at`) is the
+Controller's own collection time, never the worker report's `finished_at`, so a
+forged future timestamp cannot reorder the Platform's recent-results list. The
+columns are written once and never updated; the report holds only bounded
+diagnostic fields, constant reason phrases and their closed reason codes, node
+numbers, `NCCL_*` variable names (never values), and the image SHA-256 (never
+its path or URL) — never node hostnames, interface names, NVLink topology lines,
+user output or log text. Reports stored by an earlier shape are sanitized on
+read the same way, and a missing `reason_code` is filled from the constant
+phrase. A malformed or deeply nested report is logged by exception type only and
+leaves the attempt unset; collection never changes the attempt's outcome.
+`GetExecution`, the Console run page and the channel execution detail API read
+it under `run.read` as metadata, without the sensitive-output permission; the
+Platform administrator recent-results route reads the summary columns and
+returns the closed reason code in its `reason` field.
 
 **Rollback.** Restore the backup taken before the upgrade, as for every
 migration. Results recorded since are lost with the backup; a Controller from

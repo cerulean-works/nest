@@ -106,7 +106,7 @@ from uuid import UUID
 
 import grpc
 
-from . import interconnect, signals
+from . import signals
 from ._logging import get_logger, redact
 from .audit import AuditLog
 from .authz.accounts import (
@@ -3111,7 +3111,8 @@ class RegistryAdmission:
         (`interconnect.json`, migration 0054) once, read from its artifact
         directory and re-validated by
         [`db.ExecutionRegistry.record_interconnect`]. Best effort: a missing,
-        unreadable or malformed report, or a database error, is logged and never
+        unreadable or malformed (including deeply nested) report, or any error
+        reading or validating it, is logged by exception type only and never
         changes the attempt's outcome or fails a settlement. Never backfilled for
         an attempt whose worker wrote none.
         """
@@ -3139,16 +3140,11 @@ class RegistryAdmission:
             if raw is None:
                 return
             self.registry.record_interconnect(attempt.id, raw)
-        except (
-            DatabaseError,
-            ExecutionRegistryError,
-            InfrastructureError,
-            interconnect.InterconnectUnreadableError,
-            OSError,
-            ValueError,
-        ) as exc:
+        except Exception as exc:  # noqa: BLE001 - collection never changes an outcome
             logger.warning(
-                "Interconnect preflight result not recorded attempt_id=%s: %s", attempt_id, exc
+                "Interconnect preflight result not recorded attempt_id=%s error=%s",
+                attempt_id,
+                type(exc).__name__,
             )
 
     def failed(self, admission: Admission, exc: Exception, *, submitted: bool) -> None:

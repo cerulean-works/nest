@@ -1,7 +1,8 @@
 /**
  * An attempt's stored interconnect preflight report, as the execution detail API sends it
  * (`interconnect.InterconnectPreflightReport`, migration 0054). Values are already validated and
- * bounded by the Controller; these helpers only say them plainly.
+ * bounded by the Controller; these helpers shape-check what the page reads and say it plainly.
+ * Reports identify nodes by number only and `NCCL_*` variables by name only.
  */
 import type { StateTone } from '@cerulean-works/ui';
 import { m } from './paraglide/messages.js';
@@ -36,7 +37,6 @@ export interface InterconnectNvlink {
 	readable: boolean;
 	links: number | null;
 	active: number | null;
-	topology: string[];
 }
 
 export interface InterconnectPeermem {
@@ -61,12 +61,6 @@ export interface InterconnectVerbs {
 	devices: string[];
 }
 
-export interface InterconnectInterface {
-	name: string;
-	kind: string | null;
-	state: string | null;
-}
-
 export interface InterconnectLibrary {
 	loaded: boolean;
 	version?: string | null;
@@ -75,7 +69,6 @@ export interface InterconnectLibrary {
 
 export interface InterconnectNode {
 	node: number;
-	hostname: string;
 	status: InterconnectNodeStatus;
 	/** Constant API-safe phrase kept for callers that need the stored text. */
 	reason: string;
@@ -86,7 +79,6 @@ export interface InterconnectNode {
 	devices: string[];
 	hcas: InterconnectHca[];
 	verbs: InterconnectVerbs;
-	interfaces: InterconnectInterface[];
 	node_gpus: number | null;
 	gpu: InterconnectGpu;
 	ecc: InterconnectEcc;
@@ -95,7 +87,8 @@ export interface InterconnectNode {
 	peermem: InterconnectPeermem;
 	checks: Record<string, string>;
 	libraries: Record<string, InterconnectLibrary>;
-	nccl_env: Record<string, string>;
+	/** The names of the `NCCL_*` variables set for the ranks, never their values. */
+	nccl_env: string[];
 }
 
 export interface InterconnectReport {
@@ -111,7 +104,6 @@ export interface InterconnectReport {
 	finished_at: string | null;
 	platform_id: string | null;
 	slurm_job_id: string | null;
-	image: string | null;
 	image_sha256: string | null;
 	nodes: InterconnectNode[];
 }
@@ -258,8 +250,289 @@ export function interconnectLibraryValue(library: InterconnectLibrary): string {
 	return library.version || m.interconnect_loaded();
 }
 
-export function interconnectNcclEnv(env: Record<string, string>): string[] {
-	const entries = Object.entries(env);
-	if (!entries.length) return [m.interconnect_nccl_env_none()];
-	return entries.map(([key, value]) => `${key}=${value}`);
+export function interconnectNcclEnv(env: string[]): string[] {
+	if (!env.length) return [m.interconnect_nccl_env_none()];
+	return [...env];
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isCount = (value: unknown): value is number =>
+	typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+const isStringArray = (value: unknown): value is string[] =>
+	Array.isArray(value) && value.every((item) => typeof item === 'string');
+
+/** A required string, `null`, or `undefined` when it is neither. */
+const nullableString = (value: unknown): string | null | undefined =>
+	value === null || typeof value === 'string' ? value : undefined;
+
+/** A non-negative integer, `null`, or `undefined` when it is neither. */
+const nullableCount = (value: unknown): number | null | undefined =>
+	value === null ? null : isCount(value) ? value : undefined;
+
+/** An optional closed reason code: missing or null both become null. */
+const reasonCode = (value: unknown): string | null | undefined =>
+	value === undefined || value === null ? null : typeof value === 'string' ? value : undefined;
+
+const INTERCONNECT_STATUSES = new Set<string>([
+	'PASS',
+	'WARN',
+	'UNSUPPORTED',
+	'INCONCLUSIVE',
+	'SKIPPED'
+]);
+
+const NODE_STATUSES = new Set<string>(['PASS', 'WARN', 'UNSUPPORTED', 'INCONCLUSIVE']);
+
+function parsePort(value: unknown): InterconnectPort | null {
+	if (!isRecord(value) || typeof value.port !== 'string') return null;
+	const state = nullableString(value.state);
+	const link_layer = nullableString(value.link_layer);
+	const rate = nullableString(value.rate);
+	if (state === undefined || link_layer === undefined || rate === undefined) return null;
+	return { port: value.port, state, link_layer, rate };
+}
+
+function parseHca(value: unknown): InterconnectHca | null {
+	if (!isRecord(value) || typeof value.name !== 'string' || !Array.isArray(value.ports))
+		return null;
+	const ports: InterconnectPort[] = [];
+	for (const item of value.ports) {
+		const port = parsePort(item);
+		if (!port) return null;
+		ports.push(port);
+	}
+	return { name: value.name, ports };
+}
+
+function parseGpu(value: unknown): InterconnectGpu | null {
+	if (!isRecord(value)) return null;
+	const requested = nullableCount(value.requested);
+	const expected = nullableCount(value.expected);
+	const count = nullableCount(value.count);
+	const driver = nullableString(value.driver);
+	const cuda = nullableString(value.cuda);
+	const visible =
+		value.visible === null ? null : isStringArray(value.visible) ? [...value.visible] : undefined;
+	if (
+		requested === undefined ||
+		expected === undefined ||
+		count === undefined ||
+		driver === undefined ||
+		cuda === undefined ||
+		visible === undefined ||
+		!isStringArray(value.models) ||
+		!isStringArray(value.names)
+	) {
+		return null;
+	}
+	return {
+		requested,
+		visible,
+		expected,
+		count,
+		driver,
+		cuda,
+		models: [...value.models],
+		names: [...value.names]
+	};
+}
+
+function parseEcc(value: unknown): InterconnectEcc | null {
+	if (!isRecord(value) || typeof value.readable !== 'boolean') return null;
+	const uncorrected = nullableCount(value.uncorrected);
+	const corrected = nullableCount(value.corrected);
+	if (uncorrected === undefined || corrected === undefined) return null;
+	return { readable: value.readable, uncorrected, corrected };
+}
+
+function parseXid(value: unknown): InterconnectXid | null {
+	if (!isRecord(value) || typeof value.readable !== 'boolean') return null;
+	const errors = nullableCount(value.errors);
+	if (errors === undefined || !isNumberArray(value.codes)) return null;
+	return { readable: value.readable, errors, codes: [...value.codes] };
+}
+
+function isNumberArray(value: unknown): value is number[] {
+	return Array.isArray(value) && value.every((item) => isCount(item));
+}
+
+function parseNvlink(value: unknown): InterconnectNvlink | null {
+	if (!isRecord(value) || typeof value.readable !== 'boolean') return null;
+	const links = nullableCount(value.links);
+	const active = nullableCount(value.active);
+	if (links === undefined || active === undefined) return null;
+	return { readable: value.readable, links, active };
+}
+
+function parsePeermem(value: unknown): InterconnectPeermem | null {
+	if (!isRecord(value) || typeof value.readable !== 'boolean') return null;
+	const loaded = value.loaded;
+	if (loaded !== null && typeof loaded !== 'boolean') return null;
+	return { readable: value.readable, loaded };
+}
+
+function parseVerbs(value: unknown): InterconnectVerbs | null {
+	if (!isRecord(value) || typeof value.loaded !== 'boolean' || !isStringArray(value.devices))
+		return null;
+	return { loaded: value.loaded, devices: [...value.devices] };
+}
+
+function parseLibraries(value: unknown): Record<string, InterconnectLibrary> | null {
+	if (!isRecord(value)) return null;
+	const libraries: Record<string, InterconnectLibrary> = {};
+	for (const [name, entry] of Object.entries(value)) {
+		if (!isRecord(entry) || typeof entry.loaded !== 'boolean') return null;
+		const library: InterconnectLibrary = { loaded: entry.loaded };
+		if (entry.version !== undefined) {
+			const version = nullableString(entry.version);
+			if (version === undefined) return null;
+			library.version = version;
+		}
+		if (entry.providers !== undefined) {
+			if (!isStringArray(entry.providers)) return null;
+			library.providers = [...entry.providers];
+		}
+		libraries[name] = library;
+	}
+	return libraries;
+}
+
+function parseChecks(value: unknown): Record<string, string> | null {
+	if (!isRecord(value)) return null;
+	const checks: Record<string, string> = {};
+	for (const [name, status] of Object.entries(value)) {
+		if (typeof status !== 'string') return null;
+		checks[name] = status;
+	}
+	return checks;
+}
+
+function parseNcclEnv(value: unknown): string[] | null {
+	if (!isStringArray(value) || value.length > 64) return null;
+	if (!value.every((name) => name.startsWith('NCCL_') && name.length <= 64)) return null;
+	return [...value];
+}
+
+function parseNode(value: unknown): InterconnectNode | null {
+	if (!isRecord(value)) return null;
+	if (!isCount(value.node) || typeof value.status !== 'string' || !NODE_STATUSES.has(value.status))
+		return null;
+	if (typeof value.reason !== 'string') return null;
+	const code = reasonCode(value.reason_code);
+	const started_at = nullableString(value.started_at);
+	const finished_at = nullableString(value.finished_at);
+	const node_gpus = nullableCount(value.node_gpus);
+	if (
+		code === undefined ||
+		started_at === undefined ||
+		finished_at === undefined ||
+		node_gpus === undefined ||
+		!isStringArray(value.devices) ||
+		!Array.isArray(value.hcas)
+	) {
+		return null;
+	}
+	const hcas: InterconnectHca[] = [];
+	for (const item of value.hcas) {
+		const hca = parseHca(item);
+		if (!hca) return null;
+		hcas.push(hca);
+	}
+	const verbs = parseVerbs(value.verbs);
+	const gpu = parseGpu(value.gpu);
+	const ecc = parseEcc(value.ecc);
+	const xid = parseXid(value.xid);
+	const nvlink = parseNvlink(value.nvlink);
+	const peermem = parsePeermem(value.peermem);
+	const checks = parseChecks(value.checks);
+	const libraries = parseLibraries(value.libraries);
+	const nccl_env = parseNcclEnv(value.nccl_env);
+	if (!verbs || !gpu || !ecc || !xid || !nvlink || !peermem || !checks || !libraries || !nccl_env)
+		return null;
+	return {
+		node: value.node,
+		status: value.status as InterconnectNodeStatus,
+		reason: value.reason,
+		reason_code: code,
+		started_at,
+		finished_at,
+		devices: [...value.devices],
+		hcas,
+		verbs,
+		node_gpus,
+		gpu,
+		ecc,
+		xid,
+		nvlink,
+		peermem,
+		checks,
+		libraries,
+		nccl_env
+	};
+}
+
+/**
+ * Reads an interconnect preflight report's fields, or null when the answer is malformed.
+ * Extra fields are left out, so the API can grow and legacy sensitive fields never reach the
+ * page.
+ */
+export function parseInterconnectReport(value: unknown): InterconnectReport | null {
+	if (!isRecord(value)) return null;
+	if (typeof value.status !== 'string' || !INTERCONNECT_STATUSES.has(value.status)) return null;
+	if (typeof value.reason !== 'string') return null;
+	const code = reasonCode(value.reason_code);
+	const mode =
+		value.mode === undefined || value.mode === null
+			? null
+			: value.mode === 'warn' || value.mode === 'fail' || value.mode === 'off'
+				? value.mode
+				: undefined;
+	const node_count = isCount(value.node_count) ? value.node_count : undefined;
+	if (
+		code === undefined ||
+		mode === undefined ||
+		node_count === undefined ||
+		typeof value.recorded_at !== 'string' ||
+		!Array.isArray(value.nodes) ||
+		value.nodes.length > 256
+	) {
+		return null;
+	}
+	const started_at = nullableString(value.started_at);
+	const finished_at = nullableString(value.finished_at);
+	const platform_id = nullableString(value.platform_id);
+	const slurm_job_id = nullableString(value.slurm_job_id);
+	const image_sha256 = nullableString(value.image_sha256);
+	if (
+		started_at === undefined ||
+		finished_at === undefined ||
+		platform_id === undefined ||
+		slurm_job_id === undefined ||
+		image_sha256 === undefined
+	) {
+		return null;
+	}
+	const nodes: InterconnectNode[] = [];
+	for (const item of value.nodes) {
+		const node = parseNode(item);
+		if (!node) return null;
+		nodes.push(node);
+	}
+	return {
+		status: value.status as InterconnectStatus,
+		reason: value.reason,
+		reason_code: code,
+		mode,
+		node_count,
+		recorded_at: value.recorded_at,
+		started_at,
+		finished_at,
+		platform_id,
+		slurm_job_id,
+		image_sha256,
+		nodes
+	};
 }

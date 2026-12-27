@@ -60,6 +60,7 @@ from nest.authz import (
     SignInIdentity,
 )
 from nest.authz.policy import Action
+from nest.backends.slurm import SlurmBackend
 from nest.config import ConfigError, load_controller_config, load_database_config
 from nest.controller import build_access, build_admission
 from nest.db import (
@@ -1615,6 +1616,37 @@ class AdminInterconnectServiceTests(_AdmissionBase):
         # Another Platform sees none of this Platform's results.
         other = self.platforms.create_platform("other", "Other", **OPS)
         self.assertEqual(self.service.platform_interconnect(principal, other.id), [])
+
+    def test_recorded_at_uses_controller_collection_time_not_a_forged_worker_timestamp(self):
+        original = SlurmBackend.read_interconnect
+
+        def forged(backend, job_dir):
+            raw = original(backend, job_dir)
+            if raw is None:
+                return None
+            report = json.loads(raw)
+            report["finished_at"] = "9999-12-31T23:59:59+00:00"
+            report["recorded_at"] = "9999-12-31T23:59:59+00:00"
+            for node in report.get("nodes") or []:
+                node["finished_at"] = "9999-12-31T23:59:59+00:00"
+            return json.dumps(report)
+
+        before = datetime.now(UTC).replace(microsecond=0)
+        with mock.patch.object(
+            SlurmBackend, "read_interconnect", autospec=True, side_effect=forged
+        ):
+            attempt = _interconnect_attempt(self, gpu=1)
+        after = datetime.now(UTC).replace(microsecond=0)
+        principal = browser(self.operator)
+        [result] = self.service.platform_interconnect(principal, "nano")
+        self.assertEqual(result.attempt_id, attempt["id"])
+        self.assertGreaterEqual(result.recorded_at, before)
+        self.assertLessEqual(result.recorded_at, after)
+        self.assertNotEqual(result.recorded_at.year, 9999)
+        self.assertNotEqual(
+            attempt["interconnect_report"]["recorded_at"], "9999-12-31T23:59:59+00:00"
+        )
+        self.assertNotEqual(attempt["interconnect_recorded_at"].year, 9999)
 
     def test_invalid_limits_missing_platform_and_refusals_are_recorded(self):
         principal = browser(self.operator)

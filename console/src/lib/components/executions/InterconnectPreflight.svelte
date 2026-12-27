@@ -82,17 +82,14 @@
 								>
 									<div class="mb-1 flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
 										<h4 class="text-body font-medium">
-											{m.interconnect_node({
-												node: String(node.node),
-												hostname: node.hostname
-											})}
+											{m.interconnect_node({ node: String(node.node) })}
 										</h4>
 										<StateMark state={interconnectTone(node.status)} label={node.status} />
 									</div>
 									<p class="mb-2 text-small break-words text-muted-foreground">
 										{interconnectReason(node.reason_code)}
 									</p>
-									<Properties label={node.hostname} class={WIDE_LABELS}>
+									<Properties class={WIDE_LABELS}>
 										<Property label={m.interconnect_gpu()} stack>
 											<span class="min-w-0 break-words">{gpu[0]}</span>
 											<span class="text-small break-words text-muted-foreground">{gpu[1]}</span>
@@ -111,17 +108,6 @@
 											label={m.interconnect_nvlink()}
 											value={interconnectNvlinkValue(node.nvlink)}
 										/>
-										<Property label={m.interconnect_nvlink_topology()} stack>
-											{#if node.nvlink.topology.length}
-												<pre
-													class="max-w-full overflow-x-auto font-mono text-small whitespace-pre"
-													data-testid="interconnect-topology">{node.nvlink.topology.join(
-														'\n'
-													)}</pre>
-											{:else}
-												<span class="text-muted-foreground">{m.interconnect_not_recorded()}</span>
-											{/if}
-										</Property>
 										<Property
 											label={m.interconnect_peermem()}
 											value={interconnectPeermemValue(node.peermem)}

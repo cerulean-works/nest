@@ -170,19 +170,24 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
 - **Interconnect preflight**: for every GPU call (single-process, single-node
   and multi-node), a compact status badge (`PASS`, `WARN`, `UNSUPPORTED`,
   `INCONCLUSIVE`, or `SKIPPED`) with a reason localized in the page's language.
-  Expanding it shows each checked node: its status and reason, GPU model and visibility,
-  driver and CUDA version, ECC and XID state, NVLink state and topology,
-  `nvidia_peermem`, RDMA devices and verbs, HCA ports, communication library
-  versions (NCCL, UCX, MPI) and the `NCCL_*` variables. A Platform with the
-  policy `off` and a CPU-only call show `SKIPPED` with no nodes. A run with
-  multiple attempts shows a section per attempt that has a stored report. The
-  report is metadata: every role that can open the run sees it, including a
-  Viewer who cannot read the output, and it never contains user output or log
-  text. Reasons are chosen by the Controller's closed reason code and shown in
-  the page's language (English and Traditional Chinese); an unknown code shows
-  a generic localized sentence, never the stored English phrase. Attempts from
-  before Nest stored the report, or whose worker wrote none, show nothing for
-  it. See [Interconnect preflight](multinode#interconnect-preflight).
+  Expanding it shows each checked node, labeled by its number: its status and reason,
+  GPU model and visibility, driver and CUDA version, ECC and XID state, NVLink
+  state, `nvidia_peermem`, RDMA devices and verbs, HCA ports, communication
+  library versions (NCCL, UCX, MPI) and the `NCCL_*` variable names. A Platform
+  with the policy `off` and a CPU-only call show `SKIPPED` with no nodes. A run
+  with multiple attempts shows a section per attempt that has a stored report.
+  The report is metadata: every role that can open the run sees it, including a
+  Viewer who cannot read the output, and it never contains user output, log text,
+  node hostnames, image paths, interface names, NVLink topology lines or `NCCL_*`
+  values. The page shape-checks each attempt's stored report before showing it,
+  ignoring legacy or extra fields and treating a malformed report as unset; a
+  stored report without a `reason_code` falls back to the same constant-phrase
+  lookup the Platform results route uses. Reasons are chosen by the Controller's
+  closed reason code and shown in the page's language (English and Traditional
+  Chinese); an unknown code shows a generic localized sentence, never the stored
+  English phrase. Attempts from before Nest stored the report, or whose worker
+  wrote none, show nothing for it. See
+  [Interconnect preflight](multinode#interconnect-preflight).
 - **Build log** (under **Error**, when Slurm reported the build failed): the last
   lines of the build job's log, as the Controller read them once when the build
   failed, with the HPC system's work and home directories, Slurm accounts and

@@ -118,7 +118,10 @@ def test_clean_single_node_gpu_probe_passes_and_reads_every_check(gpu_node):
     assert report["nvlink"]["readable"] is True
     assert report["nvlink"]["links"] == 1
     assert report["nvlink"]["active"] == 1
-    assert report["nvlink"]["topology"] == ["GPU0", "GPU0     X"]
+    assert "topology" not in report["nvlink"]
+    assert "hostname" not in report
+    assert "interfaces" not in report
+    assert report["nccl_env"] == []
     assert report["peermem"] == {
         "readable": True,
         "loaded": True,
@@ -127,6 +130,24 @@ def test_clean_single_node_gpu_probe_passes_and_reads_every_check(gpu_node):
     }
     assert "NVIDIA H100 80GB HBM3 visible through the CUDA driver" in report["reason"]
     assert "transport use is not observed" in report["reason"]
+
+
+def test_probe_never_records_nccl_values_hostname_interfaces_or_topology(gpu_node, monkeypatch):
+    _hpc, root, environ = gpu_node
+    real = interconnect._run_command
+
+    def run(argv, environment, timeout=interconnect._COMMAND_TIMEOUT):
+        if argv == ["nvidia-smi", "topo", "-m"]:
+            return "CANARY_TOPO line\n", None
+        return real(argv, environment, timeout)
+
+    monkeypatch.setattr(interconnect, "_run_command", run)
+    report = _probe(root, environ, NCCL_DEBUG="CANARY_VALUE", NCCL_IB_DISABLE="CANARY_VALUE")
+    assert report["nccl_env"] == ["NCCL_DEBUG", "NCCL_IB_DISABLE"]
+    serialized = json.dumps(report)
+    for canary in ("CANARY_VALUE", "CANARY_TOPO", "hostname", "interfaces", '"image"'):
+        assert canary not in serialized
+    assert "topology" not in report["nvlink"]
 
 
 def test_multi_node_gpu_probe_passes_with_a_working_rdma_fabric(gpu_node):
@@ -304,12 +325,12 @@ def test_uncorrected_ecc_errors_warn_and_corrected_errors_alone_pass(gpu_node):
     assert report["checks"]["ecc"] == interconnect.PASS
 
 
-def test_xid_errors_warn(gpu_node):
+def test_xid_errors_are_recorded_but_informational(gpu_node):
     hpc, root, environ = gpu_node
     hpc.gpu_diagnostics(xid_codes=[48, 79])
     report = _probe(root, environ)
-    assert report["status"] == interconnect.WARN
-    assert report["reason_code"] == "xid_errors"
+    assert report["status"] == interconnect.PASS
+    assert report["reason_code"] == "all_passed"
     assert report["xid"]["errors"] == 2
     assert report["xid"]["codes"] == [48, 79]
     assert report["checks"]["xid"] == interconnect.WARN
@@ -333,13 +354,29 @@ def test_xid_falls_back_to_kern_log_when_dmesg_is_unreadable(gpu_node):
     assert report["checks"]["xid"] == interconnect.WARN
 
 
-def test_inactive_nvlink_links_warn(gpu_node):
+def test_inactive_nvlink_links_warn_when_the_job_holds_two_gpus(gpu_node):
     hpc, root, environ = gpu_node
     hpc.gpu_diagnostics(nvlink_links=4, nvlink_active=2)
-    report = _probe(root, environ)
+    report = _probe(
+        root,
+        environ,
+        CUDA_VISIBLE_DEVICES="0,1",
+        NEST_GPU_REQUESTED="2",
+        cuda_options={"count": 2},
+    )
     assert report["status"] == interconnect.WARN
     assert report["reason_code"] == "nvlink_inactive"
     assert report["nvlink"]["links"] == 4 and report["nvlink"]["active"] == 2
+    assert report["checks"]["nvlink"] == interconnect.WARN
+
+
+def test_inactive_nvlink_is_informational_on_a_one_gpu_call(gpu_node):
+    hpc, root, environ = gpu_node
+    hpc.gpu_diagnostics(nvlink_links=4, nvlink_active=0)
+    report = _probe(root, environ)
+    assert report["status"] == interconnect.PASS
+    assert report["reason_code"] == "all_passed"
+    assert report["nvlink"]["links"] == 4 and report["nvlink"]["active"] == 0
     assert report["checks"]["nvlink"] == interconnect.WARN
 
 
@@ -357,15 +394,26 @@ def test_nvlink_topology_alone_is_unsupported_not_a_pass(gpu_node, monkeypatch):
     nvlink = report["nvlink"]
     assert nvlink["readable"] is True
     assert nvlink["links"] is None and nvlink["active"] is None
-    assert nvlink["topology"] == ["GPU0", "GPU0     X"]
+    assert "topology" not in nvlink
     assert report["checks"]["nvlink"] == interconnect.UNSUPPORTED
     assert report["status"] == interconnect.PASS
 
 
-def test_missing_peermem_warns(gpu_node):
+def test_missing_peermem_is_informational_on_a_single_node_call(gpu_node):
     hpc, root, environ = gpu_node
     hpc.gpu_diagnostics(peermem=False)
     report = _probe(root, environ)
+    assert report["status"] == interconnect.PASS
+    assert report["reason_code"] == "all_passed"
+    assert report["peermem"]["loaded"] is False
+    assert report["checks"]["peermem"] == interconnect.WARN
+
+
+def test_missing_peermem_warns_on_a_multi_node_call(gpu_node):
+    hpc, root, environ = gpu_node
+    hpc.fabric(NANO4_HCAS, verbs=["mlx5_0", "mlx5_1", "mlx5_3"])
+    hpc.gpu_diagnostics(peermem=False)
+    report = _probe(root, environ, NEST_INTERCONNECT_NODES="2")
     assert report["status"] == interconnect.WARN
     assert report["reason_code"] == "peermem_missing"
     assert report["peermem"]["loaded"] is False
@@ -417,7 +465,6 @@ def test_run_command_absence_failure_and_timeout(tmp_path):
 def _summary_node(**updates):
     node = {
         "node": 0,
-        "hostname": "node0",
         "status": interconnect.PASS,
         "reason": "all applicable checks passed",
         "reason_code": "all_passed",
@@ -438,7 +485,6 @@ def _summary_node(**updates):
             }
         ],
         "verbs": {"loaded": True, "devices": ["mlx5_0"], "error": None},
-        "interfaces": [{"name": "ib0", "kind": "infiniband", "state": "up"}],
         "node_gpus": 8,
         "gpu": {
             "requested": 1,
@@ -458,7 +504,6 @@ def _summary_node(**updates):
             "readable": True,
             "links": 4,
             "active": 4,
-            "topology": ["GPU0 X"],
             "error": None,
         },
         "peermem": {"readable": True, "loaded": True, "source": "sysfs", "error": None},
@@ -478,7 +523,7 @@ def _summary_node(**updates):
             },
             "libucp.so.0": {"loaded": False, "path": None, "error": "not found"},
         },
-        "nccl_env": {"NCCL_IB_HCA": "mlx5", "NCCL_DEBUG": "INFO"},
+        "nccl_env": ["NCCL_DEBUG", "NCCL_IB_HCA"],
     }
     node.update(updates)
     return node
@@ -496,7 +541,6 @@ def _summary(**updates):
         "finished_at": "2026-01-02T03:04:06+00:00",
         "platform_id": "nano4",
         "slurm_job_id": "978471",
-        "image": "/nest/images/uv-python314.sif",
         "image_sha256": "ab" * 32,
         "nodes": [_summary_node()],
     }
@@ -511,7 +555,7 @@ def test_parse_report_normalizes_a_valid_summary_and_drops_unknown_content():
     raw["mode"] = "bogus"
     raw["platform_id"] = "Bad/Platform"
     raw["slurm_job_id"] = "12abc"
-    raw["image"] = " /img\x00\x07name "
+    raw["image"] = "/CANARY/IMAGE.sif"
     raw["image_sha256"] = "AB" * 32
     raw["started_at"] = "2026-01-02T03:04:05Z"
     raw["finished_at"] = "2026-01-02T03:04:06.789+00:00"
@@ -522,8 +566,11 @@ def test_parse_report_normalizes_a_valid_summary_and_drops_unknown_content():
     node["checks"]["ecc"] = "NOT_A_STATUS"
     node["checks"]["xid"] = interconnect.PASS
     node["libraries"]["libevil.so.9"] = {"loaded": True}
+    node["hostname"] = "CANARY_HOST"
+    node["interfaces"] = [{"name": "CANARY_IFACE", "kind": "ethernet", "state": "up"}]
+    node["nvlink"]["topology"] = ["CANARY_TOPO"]
     node["nccl_env"] = {
-        "NCCL_IB_HCA": "mlx5",
+        "NCCL_IB_HCA": "CANARY_VALUE",
         "NCCL_CTRL": "a\x00b",
         "LD_PRELOAD": "/tmp/evil.so",
         "NCCL_BAD": 3,
@@ -535,7 +582,7 @@ def test_parse_report_normalizes_a_valid_summary_and_drops_unknown_content():
     assert normalized["mode"] is None
     assert normalized["platform_id"] is None
     assert normalized["slurm_job_id"] is None
-    assert normalized["image"] == "/imgname"
+    assert "image" not in normalized
     assert normalized["image_sha256"] == "ab" * 32
     assert normalized["started_at"] == "2026-01-02T03:04:05+00:00"
     assert normalized["finished_at"] == "2026-01-02T03:04:06+00:00"
@@ -550,7 +597,12 @@ def test_parse_report_normalizes_a_valid_summary_and_drops_unknown_content():
         "libnccl.so.2": {"loaded": True, "version": "2.21.5"},
         "libucp.so.0": {"loaded": False},
     }
-    assert normalized["nodes"][0]["nccl_env"] == {"NCCL_CTRL": "ab", "NCCL_IB_HCA": "mlx5"}
+    assert normalized["nodes"][0]["nccl_env"] == ["NCCL_BAD", "NCCL_CTRL", "NCCL_IB_HCA"]
+    serialized = json.dumps(normalized)
+    for canary in ("CANARY_HOST", "CANARY_IFACE", "CANARY_TOPO", "CANARY_VALUE", "/CANARY/IMAGE"):
+        assert canary not in serialized
+    assert "hostname" not in normalized["nodes"][0]
+    assert "interfaces" not in normalized["nodes"][0]
     assert normalized["nodes"][0]["checks"] == {
         "gpu_visibility": interconnect.PASS,
         "gpu_details": interconnect.PASS,
@@ -569,7 +621,6 @@ def test_parse_report_normalizes_a_valid_summary_and_drops_unknown_content():
         "readable": True,
         "links": 4,
         "active": 4,
-        "topology": ["GPU0 X"],
     }
     assert normalized["nodes"][0]["peermem"] == {"readable": True, "loaded": True}
 
@@ -649,10 +700,13 @@ def test_parse_report_normalizes_an_older_worker_summary_shape():
         "readable": False,
         "links": None,
         "active": None,
-        "topology": [],
     }
     assert node["peermem"] == {"readable": False, "loaded": None}
-    assert node["nccl_env"] == {"NCCL_DEBUG": "INFO"}
+    assert node["nccl_env"] == ["NCCL_DEBUG"]
+    assert "image" not in normalized
+    assert "hostname" not in node
+    assert "interfaces" not in node
+    assert "topology" not in node["nvlink"]
 
 
 @pytest.mark.parametrize(
@@ -750,15 +804,11 @@ def test_parse_report_rejects_an_oversized_normalized_report():
         lambda report: report["nodes"][0].update(node="0"),
         lambda report: report["nodes"][0].update(node=-1),
         lambda report: report["nodes"][0].update(node=interconnect.MAX_NODES),
-        lambda report: report["nodes"][0].update(hostname=""),
-        lambda report: report["nodes"][0].update(hostname=3),
         lambda report: report["nodes"][0].update(status="SKIPPED"),
         lambda report: report["nodes"][0].update(verbs={}),
         lambda report: report["nodes"][0].update(verbs={"loaded": "yes"}),
         lambda report: report["nodes"][0].update(hcas=[{"name": "mlx5_0"}]),
         lambda report: report["nodes"][0].update(hcas="x"),
-        lambda report: report["nodes"][0].update(interfaces=[{"name": 3}]),
-        lambda report: report["nodes"][0].update(interfaces="x"),
         lambda report: report["nodes"][0].update(node_gpus=-1),
         lambda report: report["nodes"][0].update(node_gpus=100001),
         lambda report: report["nodes"][0].update(node_gpus=True),
@@ -771,9 +821,6 @@ def test_parse_report_rejects_an_oversized_normalized_report():
             xid={"readable": True, "errors": 1, "codes": list(range(33))}
         ),
         lambda report: report["nodes"][0].update(nvlink="x"),
-        lambda report: report["nodes"][0].update(
-            nvlink={"readable": True, "links": 1, "active": 1, "topology": ["x"] * 33}
-        ),
         lambda report: report["nodes"][0].update(peermem="x"),
         lambda report: report["nodes"][0].update(checks="x"),
         lambda report: report["nodes"][0].update(libraries="x"),
@@ -806,7 +853,7 @@ def test_parse_report_bounds_and_sanitizes_nested_fields():
         "readable": True,
         "links": 2,
         "active": 1,
-        "topology": ["GPU0 X", 3, ""],
+        "topology": ["CANARY_TOPO", 3, ""],
     }
     node["peermem"] = {"readable": True, "loaded": "yes"}
     node["libraries"]["libnccl.so.2"] = {"loaded": "yes", "version": "2.21.5"}
@@ -825,10 +872,11 @@ def test_parse_report_bounds_and_sanitizes_nested_fields():
     assert node["gpu"]["models"] == ["NVIDIA H100 80GB HBM3"]
     assert node["ecc"] == {"readable": False, "uncorrected": None, "corrected": None}
     assert node["xid"]["codes"] == [48, 79]
-    assert node["nvlink"]["topology"] == ["GPU0 X"]
+    assert "topology" not in node["nvlink"]
     assert node["peermem"] == {"readable": True, "loaded": None}
     assert "libnccl.so.2" not in node["libraries"]
-    assert node["nccl_env"] == {"NCCL_DEBUG": "x" * 256}
+    assert node["nccl_env"] == ["NCCL_DEBUG", "NCCL_EXTRA", "NCCL_NUM"]
+    assert "CANARY_TOPO" not in json.dumps(normalized)
 
 
 def test_parse_report_normalizes_a_real_summarize_report(gpu_node, tmp_path):
@@ -858,7 +906,6 @@ def test_parse_report_normalizes_a_real_summarize_report(gpu_node, tmp_path):
     provenance = {
         "platform_id": "nano4",
         "slurm_job_id": "978471",
-        "image": "/nest/images/uv-python314.sif",
         "image_sha256": "ab" * 32,
         "started_at": "2026-01-02T03:04:05+00:00",
     }
@@ -870,7 +917,7 @@ def test_parse_report_normalizes_a_real_summarize_report(gpu_node, tmp_path):
     assert normalized["reason_code"] == "all_passed"
     assert normalized["platform_id"] == "nano4"
     assert normalized["slurm_job_id"] == "978471"
-    assert normalized["image"] == "/nest/images/uv-python314.sif"
+    assert "image" not in normalized
     assert normalized["image_sha256"] == "ab" * 32
     assert normalized["node_count"] == 1
     [node] = normalized["nodes"]
@@ -884,3 +931,44 @@ def test_parse_report_normalizes_a_real_summarize_report(gpu_node, tmp_path):
     assert node["libraries"]["libnccl.so.2"] == {"loaded": True, "version": "2.21.5"}
     assert "path" not in node["libraries"]["libibverbs.so.1"]
     assert "error" not in node["libraries"]["libibverbs.so.1"]
+
+
+def test_parse_report_rejects_deeply_nested_json():
+    raw = b'{"a":' * 10000 + b"0" + b"}" * 10000
+    with pytest.raises(interconnect.InvalidInterconnectReport, match="nested too deeply"):
+        interconnect.parse_report(raw)
+
+
+def test_parse_report_ignores_brackets_inside_json_strings():
+    raw = _summary()
+    raw["extra"] = "[" * 100 + "{" * 100
+    raw["nodes"][0]["reason"] = "}" * 100
+    normalized = interconnect.parse_report(json.dumps(raw))
+    assert normalized["status"] == interconnect.PASS
+
+
+def test_parse_report_accepts_an_inconclusive_report_with_no_node_reports():
+    raw = _summary()
+    raw.update(
+        status=interconnect.INCONCLUSIVE,
+        reason_code="nodes_missing_timeout",
+        node_count=2,
+        nodes=[],
+    )
+    normalized = interconnect.parse_report(raw)
+    assert normalized["status"] == interconnect.INCONCLUSIVE
+    assert normalized["reason_code"] == "nodes_missing_timeout"
+    assert normalized["node_count"] == 2
+    assert normalized["nodes"] == []
+
+
+def test_summarize_treats_a_deeply_nested_node_report_as_missing(tmp_path):
+    job_dir = tmp_path / "call"
+    nodes_dir = job_dir / interconnect.NODE_DIR
+    nodes_dir.mkdir(parents=True)
+    (nodes_dir / "node-0.json").write_bytes(b'{"a":' * 10000 + b"0" + b"}" * 10000)
+    assert interconnect.summarize(job_dir, "warn", 1, 0) == 0
+    normalized = interconnect.parse_report((job_dir / interconnect.REPORT_FILE).read_bytes())
+    assert normalized["status"] == interconnect.INCONCLUSIVE
+    assert normalized["reason_code"] == "nodes_missing"
+    assert normalized["nodes"] == []

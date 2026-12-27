@@ -181,17 +181,16 @@ as `SKIPPED`. The check reads, and never sends traffic:
   readable);
 - ECC error counts and XID error state where readable (a bounded `dmesg` or
   kernel-log fallback);
-- NVLink state and the NVLink/PCIe topology (`nvidia-smi nvlink -s`,
-  `nvidia-smi topo -m`), where available;
+- NVLink state (`nvidia-smi nvlink -s`), where available. The topology output
+  is only used to tell whether the tool works; its lines are not recorded;
 - whether the `nvidia_peermem` module is loaded;
 - the RDMA devices in `/dev/infiniband`;
 - each HCA in `/sys/class/infiniband`, with its ports' state, link layer
   (`InfiniBand`, or `Ethernet` for RoCE) and rate;
 - whether the image's `libibverbs.so.1` loads and which devices it lists;
-- the network interfaces in `/sys/class/net` (what `ip -br link` shows);
-- the `NCCL_*` variables the function or ranks will see. The batch step also
-  logs the names of `NCCL_*` variables set on the host, which `--cleanenv` does
-  not pass in;
+- the names of the `NCCL_*` variables the function or ranks will see; values
+  are never recorded. The batch step also logs the names of `NCCL_*` variables
+  set on the host, which `--cleanenv` does not pass in — never their values;
 - which communication libraries the image provides and their versions:
   `libibverbs.so.1` (the file the loader resolved, which names its version, and
   the verbs providers beside it), `libnccl.so.2` (with `ncclGetVersion`, which
@@ -205,15 +204,20 @@ Each node, and the call (its worst node), gets one of:
 | Result | Meaning |
 | --- | --- |
 | `PASS` | Every applicable required check passed: the requested GPUs are visible and healthy on a single-node call, and on a multi-node call HCAs are also visible, the verbs library loads and lists them, and at least one port is active. The stack NCCL needs for RDMA is present; whether NCCL uses it is not checked. |
-| `WARN` | A readable health check reports a problem (for example uncorrected ECC errors, an XID error, or `nvidia_peermem` not loaded), or on a multi-node call HCAs are visible but the fabric stack is incomplete, for example the image lacks `libibverbs` or its provider, there is no `uverbs` device, or no port is active. NCCL would likely fall back to TCP sockets. Like every result, this is a static capability check, not the transport the application actually uses. |
+| `WARN` | An applicable, readable health check reports a problem — for example uncorrected ECC errors, inactive NVLink links when the node holds two or more GPUs, or `nvidia_peermem` not loaded on a multi-node call — or on a multi-node call HCAs are visible but the fabric stack is incomplete, for example the image lacks `libibverbs` or its provider, there is no `uverbs` device, or no port is active. NCCL would likely fall back to TCP sockets. Like every result, this is a static capability check, not the transport the application actually uses. XID errors are recorded as `WARN` in the node's checks for information only and never decide the call's status. |
 | `UNSUPPORTED` | No RDMA device is visible in the container for a multi-node call, or an optional diagnostic (a tool or file such as `nvidia-smi`, ECC/XID state, NVLink, peermem) is unavailable or unreadable. An unsupported check is not success and never becomes `PASS`; an unavailable optional check on its own does not downgrade an otherwise passing call. |
 | `INCONCLUSIVE` | The check could not finish: a node did not report within the time limit, a required value or port state was unreadable, or the check itself failed. |
 | `SKIPPED` | Not checked: a CPU-only call (`gpu=0`) or the Platform set `off`. An older worker that wrote no report leaves the attempt unset instead. |
 
 On a single-node call the inter-node fabric checks are informational: a node
 with no RDMA device or no active port does not fail or warn a single-node GPU
-call. Required GPU visibility and health, and (on a multi-node call) the fabric
-classification, decide the result. A node's individual result can be
+call. `nvidia_peermem` matters only across nodes, and NVLink only when the job
+holds two or more GPUs on the node (the largest of the requested, assigned,
+visible and reported GPU counts). XID history comes from the kernel log of the
+whole boot and is informational. Required GPU visibility and health, and (on a
+multi-node call) the fabric classification, decide the result; in `fail` mode a
+single-GPU call on a node without `nvidia_peermem`, with older XID entries, or
+with inactive NVLink still passes and runs. A node's individual result can be
 `UNSUPPORTED` for an optional check while the call still passes on its required
 checks.
 
@@ -221,18 +225,30 @@ The result is logged in the job's output (`Interconnect preflight status=...`,
 plus one `Interconnect node=...` line per node) and written to
 `interconnect.json` in the attempt's artifact directory, next to `output.pkl`.
 Besides the per-node reports, the file records the Platform ID, the Slurm job ID,
-the runtime image's path and SHA-256 (reusing the hash the worker already computes
-for a project environment), and when the preflight started and finished (UTC,
-ISO 8601). A `SKIPPED` record has the Slurm job ID, when it was written and, for
+the runtime image's SHA-256 (reusing the hash the worker already computes for a
+project environment, cached per image file so a call does not hash the whole SIF
+again), and when the preflight started and finished (UTC, ISO 8601). It never
+records or logs node hostnames, runtime image paths, network interface names,
+NVLink topology lines or `NCCL_*` values; nodes are identified by their number
+(0, 1, …). A `SKIPPED` record has the Slurm job ID, when it was written and, for
 a distributed call, the Platform ID.
 
 The Controller re-validates that untrusted file when the attempt reaches a final
 state (including a `fail`-mode refusal and a run whose function or ranks failed)
 and stores the bounded, sanitized report with the attempt (migration
 `0054_attempt_interconnect`; see [Database](database#0054-interconnect-preflight-results)).
-A missing, unreadable or malformed report is logged and leaves the attempt unset;
-it is never backfilled. Attempts that have a stored report show it as metadata
-(`run.read`), without needing permission to read the run's output:
+The report JSON is bounded in size and nesting depth (at most 32 levels), so a
+malformed or deeply nested file is rejected without affecting the run's outcome.
+The Controller records `recorded_at` (and `interconnect_recorded_at`) from its own
+collection clock, never from the worker's timestamps, so a forged future time in
+the worker report cannot place a result in the Platform's recent-results list.
+A missing, unreadable or malformed report is logged (by exception type only) and
+leaves the attempt unset; it is never backfilled. Stored reports from earlier
+shapes are sanitized on read the same way: hostnames, interface names, NVLink
+topology lines, `NCCL_*` values and the image path are dropped, `NCCL_*`
+variable names are kept, and a missing `reason_code` is filled from the constant
+phrase. Attempts that have a stored report show it as metadata (`run.read`),
+without needing permission to read the run's output:
 
 - `GetExecution` returns it in `ExecutionStatus.interconnect` (field 28), and
   the SDK exposes the same normalized report as `ExecutionStatus.interconnect`;
@@ -243,7 +259,9 @@ it is never backfilled. Attempts that have a stored report show it as metadata
   in `--json`;
 - the Console's run page shows a compact status badge that expands to per-node
   details (GPU, driver/CUDA, ECC/XID, NVLink, peermem, RDMA/HCA, libraries and
-  `NCCL_*`); attempts without a report show nothing;
+  `NCCL_*` variable names); nodes are labeled by number, and a stored report is
+  shape-checked before display so legacy or malformed fields are never rendered;
+  attempts without a report show nothing;
 - the channel execution detail API (`/api/executions/...`) includes the report
   as each attempt's `interconnect` metadata;
 - Platform administrators read recent summary rows for a Platform through
@@ -253,11 +271,12 @@ it is never backfilled. Attempts that have a stored report show it as metadata
   code, with a generic localized sentence for an unknown code. See
   [Privileged API](privileged-api).
 
-In `warn` mode the preflight never stops a call: if the summary step itself fails,
-the job log says so and the function or ranks start anyway. In `fail` mode such a
-failure fails the job before the function or any rank starts, and any result
-other than `PASS` (`WARN`, `UNSUPPORTED` or `INCONCLUSIVE`) refuses the call
-before the function or any rank starts.
+In `warn` mode the preflight never stops a call: if the summary step itself fails
+or times out, the job log says so and the function or ranks start anyway. The
+summary step is bounded by `INTERCONNECT_PREFLIGHT_TIMEOUT` as well as the probe.
+In `fail` mode such a failure fails the job before the function or any rank
+starts, and any result other than `PASS` (`WARN`, `UNSUPPORTED` or
+`INCONCLUSIVE`) refuses the call before the function or any rank starts.
 
 The operator chooses the policy with `NEST_SLURM_INTERCONNECT_PREFLIGHT` (or
 `NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`): `warn` by default, `fail` to refuse
@@ -271,6 +290,15 @@ single-process GPU calls as well as multi-node calls.
 
 On a runtime image without `libibverbs`, a Nano4 node reports `WARN`: eight InfiniBand HCAs and two RoCE ports visible, verbs library
 missing.
+
+**Upgrading.** A Controller from before this change does not pass the
+preflight arguments (9 to 11) to a single-process GPU call. With this release's
+worker script, that call uses the script's defaults (`${9:-warn}`, 60 seconds,
+empty Platform ID), so it is checked and writes a preflight report even on a Platform
+configured `off` until a current Controller submits it. Conversely, an older
+worker script with a `fail`-mode Platform is refused with `WorkerProtocolError`
+before staging. The protocol markers (`nest-worker-interconnect-preflight`,
+`nest-worker-interconnect-preflight-all-gpu`) let the Controller detect either.
 
 ## Limits and refusals
 

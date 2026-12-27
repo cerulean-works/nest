@@ -192,12 +192,10 @@ def interconnect_report():
         finished_at="2026-01-02T03:04:06+00:00",
         platform_id="nano4",
         slurm_job_id="4242",
-        image="/nest/images/uv-python314.sif",
         image_sha256="ab" * 32,
         nodes=[
             execution_pb2.ExecutionInterconnectNode(
                 node=0,
-                hostname="node0",
                 status="WARN",
                 reason="uncorrected ECC errors are reported",
                 reason_code="ecc_uncorrected",
@@ -219,11 +217,6 @@ def interconnect_report():
                 ],
                 verbs_loaded=True,
                 verbs_devices=["mlx5_0"],
-                interfaces=[
-                    execution_pb2.ExecutionInterconnectInterface(
-                        name="ib0", kind="infiniband", state="up"
-                    )
-                ],
                 node_gpus=8,
                 gpu=execution_pb2.ExecutionInterconnectGpu(
                     requested=1,
@@ -240,7 +233,7 @@ def interconnect_report():
                 ),
                 xid=execution_pb2.ExecutionInterconnectXid(readable=True, errors=0, codes=[]),
                 nvlink=execution_pb2.ExecutionInterconnectNvlink(
-                    readable=True, links=18, active=17, topology=["GPU0", "GPU0 X"]
+                    readable=True, links=18, active=17
                 ),
                 peermem=execution_pb2.ExecutionInterconnectPeermem(readable=True, loaded=True),
                 checks={"gpu_visibility": "PASS", "ecc": "WARN"},
@@ -252,11 +245,10 @@ def interconnect_report():
                         name="libibverbs.so.1", loaded=True, providers=["libmlx5-rdmav34.so"]
                     ),
                 ],
-                nccl_env={"NCCL_DEBUG": "WARN", "NCCL_IB_DISABLE": "0"},
+                nccl_env=["NCCL_DEBUG", "NCCL_IB_DISABLE"],
             ),
             execution_pb2.ExecutionInterconnectNode(
                 node=1,
-                hostname="node1",
                 status="PASS",
                 reason="all applicable checks passed",
                 reason_code="all_passed",
@@ -278,12 +270,10 @@ def normalized_interconnect():
         "finished_at": "2026-01-02T03:04:06+00:00",
         "platform_id": "nano4",
         "slurm_job_id": "4242",
-        "image": "/nest/images/uv-python314.sif",
         "image_sha256": "ab" * 32,
         "nodes": [
             {
                 "node": 0,
-                "hostname": "node0",
                 "status": "WARN",
                 "reason": "uncorrected ECC errors are reported",
                 "reason_code": "ecc_uncorrected",
@@ -304,7 +294,6 @@ def normalized_interconnect():
                     }
                 ],
                 "verbs": {"loaded": True, "devices": ["mlx5_0"]},
-                "interfaces": [{"name": "ib0", "kind": "infiniband", "state": "up"}],
                 "node_gpus": 8,
                 "gpu": {
                     "requested": 1,
@@ -322,7 +311,6 @@ def normalized_interconnect():
                     "readable": True,
                     "links": 18,
                     "active": 17,
-                    "topology": ["GPU0", "GPU0 X"],
                 },
                 "peermem": {"readable": True, "loaded": True},
                 "checks": {"gpu_visibility": "PASS", "ecc": "WARN"},
@@ -330,11 +318,10 @@ def normalized_interconnect():
                     "libnccl.so.2": {"loaded": True, "version": "2.21.5"},
                     "libibverbs.so.1": {"loaded": True, "providers": ["libmlx5-rdmav34.so"]},
                 },
-                "nccl_env": {"NCCL_DEBUG": "WARN", "NCCL_IB_DISABLE": "0"},
+                "nccl_env": ["NCCL_DEBUG", "NCCL_IB_DISABLE"],
             },
             {
                 "node": 1,
-                "hostname": "node1",
                 "status": "PASS",
                 "reason": "all applicable checks passed",
                 "reason_code": "all_passed",
@@ -343,7 +330,6 @@ def normalized_interconnect():
                 "devices": [],
                 "hcas": [],
                 "verbs": {"loaded": False, "devices": []},
-                "interfaces": [],
                 "node_gpus": None,
                 "gpu": {
                     "requested": None,
@@ -357,11 +343,11 @@ def normalized_interconnect():
                 },
                 "ecc": {"readable": False, "uncorrected": None, "corrected": None},
                 "xid": {"readable": False, "errors": None, "codes": []},
-                "nvlink": {"readable": False, "links": None, "active": None, "topology": []},
+                "nvlink": {"readable": False, "links": None, "active": None},
                 "peermem": {"readable": False, "loaded": None},
                 "checks": {},
                 "libraries": {},
-                "nccl_env": {},
+                "nccl_env": [],
             },
         ],
     }
@@ -381,6 +367,10 @@ def test_status_exposes_the_interconnect_report_and_keeps_it_json_ready(controll
     payload = seen.as_dict()
     assert payload["succeeded"] is True
     assert payload["interconnect"] == normalized_interconnect()
+    serialized = json.dumps(payload)
+    for key in ("hostname", "interfaces", "topology", '"image"'):
+        assert key not in serialized
+    assert "NCCL_DEBUG=WARN" not in serialized
     json.dumps(payload)
     controller.states = [status("SUCCEEDED", exit_code_known=True, outcome="returned")]
     assert Execution.attach(EXECUTION_ID).status().interconnect is None

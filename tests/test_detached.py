@@ -870,6 +870,62 @@ class StatusViewTests(_DetachedBase):
         self.assertTrue(node.peermem.readable)
         self.assertTrue(node.peermem.loaded)
 
+    def test_interconnect_message_drops_legacy_sensitive_fields_and_fills_reason_codes(self):
+        from dataclasses import replace
+
+        status = self.submit_detached()
+        self.idle()
+        execution = self.registry.get(status.execution_id, project_id=self.project)
+        [attempt] = self.registry.attempts(status.execution_id, project_id=self.project)
+        assert execution is not None
+        legacy = {
+            "status": "WARN",
+            "reason": "uncorrected ECC errors are reported",
+            "mode": "warn",
+            "node_count": 1,
+            "recorded_at": "2026-01-02T03:04:06+00:00",
+            "image": "/CANARY/IMAGE.sif",
+            "image_sha256": "ab" * 32,
+            "nodes": [
+                {
+                    "node": 0,
+                    "hostname": "CANARY_HOST",
+                    "status": "WARN",
+                    "reason": "uncorrected ECC errors are reported",
+                    "devices": [],
+                    "hcas": [],
+                    "verbs": {"loaded": False, "devices": []},
+                    "interfaces": [{"name": "CANARY_IFACE", "kind": "ethernet", "state": "up"}],
+                    "node_gpus": None,
+                    "pressure": {"topology": ["CANARY_TOPO"]},
+                    "nvlink": {
+                        "readable": False,
+                        "links": None,
+                        "active": None,
+                        "topology": ["CANARY_TOPO"],
+                    },
+                    "nccl_env": {"NCCL_DEBUG": "CANARY_VALUE", "LD_PRELOAD": "CANARY_PRELOAD"},
+                }
+            ],
+        }
+        message = interconnect_message(replace(attempt, interconnect=legacy))
+        assert message is not None
+        self.assertEqual(
+            (message.reason_code, message.nodes[0].reason_code),
+            ("ecc_uncorrected", "ecc_uncorrected"),
+        )
+        self.assertEqual(list(message.nodes[0].nccl_env), ["NCCL_DEBUG"])
+        raw = message.SerializeToString()
+        for canary in (
+            b"CANARY_HOST",
+            b"CANARY/IMAGE",
+            b"CANARY_IFACE",
+            b"CANARY_TOPO",
+            b"CANARY_VALUE",
+            b"CANARY_PRELOAD",
+        ):
+            self.assertNotIn(canary, raw)
+
     def test_a_malformed_stored_interconnect_report_is_not_exposed(self):
         from dataclasses import replace
 

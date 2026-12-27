@@ -416,8 +416,10 @@ message ExecutionStatus {
     // once the attempt is final (single-node, single-process and multi-node GPU
     // calls alike; SKIPPED for a CPU-only call or off mode). Unset for an
     // attempt with no report (an older worker or attempt), and from a Controller
-    // older than this field. Only constant reason phrases and bounded values;
-    // never user code or log content.
+    // older than this field. Nodes are identified by number only, reasons are
+    // constant phrases, and `NCCL_*` variables by name only; never node
+    // hostnames, image paths, interface names, topology lines, variable values,
+    // user code or log content.
     ExecutionInterconnect interconnect = 28;
 }
 
@@ -434,13 +436,15 @@ message ExecutionInterconnect {
     string mode = 3;
     // Nodes checked: 0 when SKIPPED, otherwise 1 to 256.
     int32 node_count = 4;
-    // RFC 3339, UTC.
+    // RFC 3339, UTC: when the Controller collected and stored the report.
     string recorded_at = 5;
     string started_at = 6;
     string finished_at = 7;
     string platform_id = 8;
     string slurm_job_id = 9;
-    string image = 10;
+    // The runtime image's SHA-256 only, never its path or URL.
+    reserved 10;
+    reserved "image";
     string image_sha256 = 11;
     repeated ExecutionInterconnectNode nodes = 12;
 }
@@ -448,8 +452,10 @@ message ExecutionInterconnect {
 // One checked node's report. Optional checks that the hardware or commands did
 // not report say so (unreadable) and are never claimed as a pass.
 message ExecutionInterconnectNode {
+    // The node's zero-based number in the call, never its hostname.
     int32 node = 1;
-    string hostname = 2;
+    reserved 2;
+    reserved "hostname";
     string status = 3;
     string reason = 4;
     // The closed reason code for this node's phrase.
@@ -460,7 +466,8 @@ message ExecutionInterconnectNode {
     repeated ExecutionInterconnectHca hcas = 8;
     bool verbs_loaded = 9;
     repeated string verbs_devices = 10;
-    repeated ExecutionInterconnectInterface interfaces = 11;
+    reserved 11;
+    reserved "interfaces";
     optional int32 node_gpus = 12;
     ExecutionInterconnectGpu gpu = 13;
     ExecutionInterconnectEcc ecc = 14;
@@ -469,7 +476,10 @@ message ExecutionInterconnectNode {
     ExecutionInterconnectPeermem peermem = 17;
     map<string, string> checks = 18;
     repeated ExecutionInterconnectLibrary libraries = 19;
-    map<string, string> nccl_env = 20;
+    // Field 20 held the `NCCL_*` variable values and is never populated.
+    reserved 20;
+    // The names of the `NCCL_*` variables set for the ranks, never their values.
+    repeated string nccl_env = 22;
 }
 
 message ExecutionInterconnectHca {
@@ -482,12 +492,6 @@ message ExecutionInterconnectPort {
     string state = 2;
     string link_layer = 3;
     string rate = 4;
-}
-
-message ExecutionInterconnectInterface {
-    string name = 1;
-    string kind = 2;
-    string state = 3;
 }
 
 message ExecutionInterconnectGpu {
@@ -517,7 +521,9 @@ message ExecutionInterconnectNvlink {
     bool readable = 1;
     optional int32 links = 2;
     optional int32 active = 3;
-    repeated string topology = 4;
+    // Field 4 held raw `nvidia-smi topo -m` lines and is never populated.
+    reserved 4;
+    reserved "topology";
 }
 
 message ExecutionInterconnectPeermem {

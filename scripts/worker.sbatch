@@ -246,10 +246,37 @@ fi
 # Resolve user Python environment
 IMAGE="$BASE/images/uv-python314.sif"
 
+# The runtime image's SHA-256, cached under the work directory by its size, mtime
+# and inode so repeated GPU calls do not hash the whole image again. Prints the
+# digest; returns 1 when the image cannot be stat'ed or hashed.
+image_digest() {
+    local stamp cache cached_stamp="" cached_hash="" hash tmp
+    stamp="$(stat -c '%s:%Y:%i' "$IMAGE")" || return 1
+    cache="$BASE/cache/image-sha256"
+    if [[ -f "$cache" ]]; then
+        { IFS= read -r cached_stamp; IFS= read -r cached_hash; } < "$cache" || true
+        if [[ "$cached_stamp" == "$stamp" && "$cached_hash" =~ ^[0-9a-f]{64}$ ]]; then
+            printf '%s\n' "$cached_hash"
+            return 0
+        fi
+    fi
+    hash="$(sha256sum "$IMAGE" | cut -d' ' -f1)" || return 1
+    [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || return 1
+    if tmp="$(mktemp "$BASE/cache/image-sha256.XXXXXX" 2>/dev/null)"; then
+        if printf '%s\n%s\n' "$stamp" "$hash" > "$tmp" 2>/dev/null &&
+            mv -f "$tmp" "$cache" 2>/dev/null; then
+            :
+        else
+            rm -f "$tmp" 2>/dev/null || true
+        fi
+    fi
+    printf '%s\n' "$hash"
+}
+
 if [[ -n "$ENV_ID" ]]; then
 
     # Calculate runtime identity
-    IMAGE_HASH=$(sha256sum "$IMAGE" | cut -d' ' -f1)
+    IMAGE_HASH="$(image_digest)"
     ARCH=$(uname -m)
 
     RUNTIME_ID=$(
@@ -487,10 +514,26 @@ probe_node() {
         "/workspace/jobs/$JOB_PATH/interconnect/node-${node}.json"
 }
 
+# Summarizes the per-node reports in the container. Runs under `timeout` in
+# run_preflight, which exports the helper functions it declares and passes these
+# six arguments plus the Slurm job ID.
+summarize_preflight() {
+    local mode="$1" nodes="$2" probe_status="$3" image_sha256="$4" started_at="$5"
+    local platform="$6" slurm_job="$7"
+    nest_python no-sync --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
+        --env "NEST_PREFLIGHT_PLATFORM=$platform" \
+        --env "NEST_PREFLIGHT_SLURM_JOB=$slurm_job" \
+        --env "NEST_PREFLIGHT_IMAGE_SHA256=$image_sha256" \
+        --env "NEST_PREFLIGHT_STARTED_AT=$started_at" -- \
+        -m nest.interconnect summarize "/workspace/jobs/$JOB_PATH" "$mode" \
+        "$nodes" "$probe_status"
+}
+
 # Runs the preflight for a GPU call of $1 nodes, before the function or ranks start.
 # In fail mode a result other than PASS publishes a classified error as the call's
 # result (exit status 3). Warn mode records a failed summary and proceeds; off mode
-# and CPU-only calls never call this.
+# and CPU-only calls never call this. Both probe and summary are bounded by the
+# Platform's preflight timeout.
 run_preflight() {
     local nodes="$1"
     export NEST_PREFLIGHT_NODES="$nodes"
@@ -513,17 +556,16 @@ run_preflight() {
             bash -c "set -euo pipefail; $(declare -f container_program container_missing container_exec gpu_error gpu_setup nest_python probe_node); probe_node 0" ||
             probe_status=$?
     fi
-    # The image's identity: reuse the hash computed for the environment, if any.
-    local image_sha256="${IMAGE_HASH:-$(sha256sum "$IMAGE" | cut -d' ' -f1 || true)}"
+    # The image's identity: reuse the environment's hash, else the cached digest.
+    local image_sha256="${IMAGE_HASH:-}"
+    if [[ -z "$image_sha256" ]]; then
+        image_sha256="$(image_digest 2>/dev/null || true)"
+    fi
     local preflight_status=0
-    nest_python no-sync --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
-        --env "NEST_PREFLIGHT_PLATFORM=$PLATFORM_ID" \
-        --env "NEST_PREFLIGHT_SLURM_JOB=${SLURM_JOB_ID:-}" \
-        --env "NEST_PREFLIGHT_IMAGE=$IMAGE" \
-        --env "NEST_PREFLIGHT_IMAGE_SHA256=$image_sha256" \
-        --env "NEST_PREFLIGHT_STARTED_AT=$PREFLIGHT_STARTED_AT" -- \
-        -m nest.interconnect summarize "/workspace/jobs/$JOB_PATH" "$PREFLIGHT_MODE" \
-        "$nodes" "$probe_status" ||
+    timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
+        bash -c "set -euo pipefail; $(declare -f container_program container_missing container_exec nest_python summarize_preflight); summarize_preflight \"\$@\"" _ \
+        "$PREFLIGHT_MODE" "$nodes" "$probe_status" "$image_sha256" "$PREFLIGHT_STARTED_AT" \
+        "$PLATFORM_ID" "${SLURM_JOB_ID:-}" ||
         preflight_status=$?
     if (( preflight_status != 0 && preflight_status != 3 )); then
         echo "Interconnect preflight could not be summarized status=$preflight_status" >&2

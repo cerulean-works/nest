@@ -264,17 +264,16 @@ def preflight(
     nodes = [
         execution_pb2.ExecutionInterconnectNode(
             node=0,
-            hostname="node0",
             status=status,
             reason=reason,
             reason_code=reason_code,
             gpu=execution_pb2.ExecutionInterconnectGpu(driver="570.86.15", visible=["0"]),
             ecc=execution_pb2.ExecutionInterconnectEcc(readable=True, uncorrected=1, corrected=0),
             checks={"gpu_visibility": "PASS", "ecc": status},
+            nccl_env=["NCCL_DEBUG"],
         ),
         execution_pb2.ExecutionInterconnectNode(
             node=1,
-            hostname="node1",
             status="PASS",
             reason="all applicable checks passed",
             reason_code="all_passed",
@@ -291,6 +290,57 @@ def preflight(
         recorded_at="2026-01-02T03:04:06+00:00",
         nodes=nodes[:node_count],
     )
+
+
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _bytes_field(field: int, payload: bytes) -> bytes:
+    return _varint((field << 3) | 2) + _varint(len(payload)) + payload
+
+
+def test_status_never_exposes_reserved_legacy_interconnect_wire_fields(controller, capsys):
+    # An older Controller may still put the removed fields on the wire under tags
+    # now reserved: hostname (node 2), topology (nvlink 4), image path (10),
+    # interfaces (node 11) and NCCL values (node 20 map). The SDK and CLI read
+    # only known fields and never print any of these canaries.
+    node = preflight().nodes[0]
+    nvlink = node.nvlink
+    nvlink.ParseFromString(nvlink.SerializeToString() + _bytes_field(4, b"CANARY-TOPO"))
+    nccl_value = _bytes_field(1, b"NCCL_DEBUG") + _bytes_field(2, b"CANARY-NCCL-VALUE")
+    node.ParseFromString(
+        node.SerializeToString()
+        + _bytes_field(2, b"CANARY-HOST")
+        + _bytes_field(11, b"CANARY-IFACE")
+        + _bytes_field(20, nccl_value)
+    )
+    report = preflight()
+    report.ParseFromString(
+        report.SerializeToString() + _bytes_field(10, b"/CANARY-IMAGE/runtime.sif")
+    )
+    controller.states = [
+        status("SUCCEEDED", exit_code_known=True, outcome="returned", interconnect=report)
+    ]
+    seen = Execution.attach(EXECUTION_ID).status()
+    assert seen.interconnect is not None
+    payload = json.dumps(seen.as_dict())
+    code, out, _ = run(capsys, "status", EXECUTION_ID)
+    assert code == 0
+    code, json_out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+    assert code == 0
+    for text in (payload, out, json_out):
+        for canary in ("CANARY", "hostname", "interfaces", "topology", '"image"'):
+            assert canary not in text
+    assert json.loads(json_out)["interconnect"]["nodes"][0]["nccl_env"] == ["NCCL_DEBUG"]
 
 
 def test_status_shows_the_interconnect_preflight_in_text_and_json(controller, capsys):
@@ -329,6 +379,10 @@ def test_status_shows_the_interconnect_preflight_in_text_and_json(controller, ca
         "uncorrected": 1,
         "corrected": 0,
     }
+    assert payload["interconnect"]["nodes"][0]["nccl_env"] == ["NCCL_DEBUG"]
+    serialized = json.dumps(payload)
+    for key in ("hostname", "interfaces", "topology", '"image"'):
+        assert key not in serialized
     # A skipped preflight is still shown, and a report on one node is singular.
     controller.states = [
         status(

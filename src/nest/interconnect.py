@@ -11,17 +11,20 @@ then `summarize` once in the batch step. Each node records:
 - the HCAs in `/sys/class/infiniband`, with each port's state, link layer
   (InfiniBand, or Ethernet for RoCE) and rate;
 - whether `libibverbs.so.1` loads and which devices it lists;
-- the network interfaces in `/sys/class/net` (an `ip -br link` equivalent);
 - the node's NVIDIA GPU count, as a topology hint;
-- the `NCCL_*` settings the ranks will see;
+- the names of the `NCCL_*` variables the ranks will see (never their values);
 - which communication libraries the image provides (verbs and its providers, NCCL,
   UCX, MPI) and their versions;
 - the GPUs visible to the container, their model, driver and CUDA version, ECC and
-  XID error state where readable, NVLink topology, and whether `nvidia_peermem` is
+  XID error state where readable, NVLink state, and whether `nvidia_peermem` is
   loaded;
 - when it started and finished.
 
-and is classified:
+It never records node hostnames, network interface names, NVLink topology lines,
+`NCCL_*` values or the runtime image path. Reports identify nodes only by their
+number.
+
+The call is classified:
 
 - `PASS`: the applicable checks passed. For a multi-node call that means HCAs are
   visible, the verbs library loads and lists them, and a port is active (the stack
@@ -31,9 +34,10 @@ and is classified:
   fault.
 - `WARN`: a capability is present but incomplete or unhealthy (for example the image
   lacks `libibverbs`, no port is active, the GPU count visible to CUDA differs from
-  the allocation, an uncorrected ECC or XID error was recorded, or
-  `nvidia_peermem` is not loaded). Every result is a static capability check: what
-  transport or code path the application actually uses is not observed.
+  the allocation, an uncorrected ECC error was recorded, a node with two or more
+  GPUs has inactive NVLink links, or on a multi-node call `nvidia_peermem` is not
+  loaded). Every result is a static capability check: what transport or code path
+  the application actually uses is not observed.
 - `UNSUPPORTED`: a required capability or device is not visible (`no RDMA device`
   for a multi-node call, no usable GPU for a GPU call), or its driver library is
   absent. A check the hardware or commands could not report is marked `UNSUPPORTED`
@@ -43,15 +47,18 @@ and is classified:
   state was unreadable, or the driver could not be queried).
 
 Single-node and single-process GPU calls are checked (GPU visibility, model, driver,
-CUDA, health, NVLink, peermem and the recorded RDMA/communication environment);
-their inter-node RDMA fabric classification is recorded but does not fail them. A
-CPU-only call or `off` mode records `SKIPPED`, written by the worker script. The
-call's status is its worst node's. `summarize` writes the report to `interconnect.json`
-in the attempt's artifact directory, with the Platform ID, Slurm job ID, runtime image
-and its SHA-256, and logs it in the job's output. In `fail` mode (see
+CUDA, ECC health, NVLink when the job holds two or more GPUs on the node, and the
+recorded RDMA/communication environment). Their inter-node RDMA fabric
+classification, `nvidia_peermem` state (needed only across nodes), XID history
+(recorded for information, since the kernel log covers the whole boot) and NVLink
+state on a one-GPU allocation are recorded without failing them. A CPU-only call or
+`off` mode records `SKIPPED`, written by the worker script. The call's status is its
+worst node's. `summarize` writes the report to `interconnect.json` in the attempt's
+artifact directory, with the Platform ID, Slurm job ID, runtime image SHA-256 and
+timestamps, and logs it in the job's output. In `fail` mode (see
 [`config.JobShapePolicy`]) a status other than `PASS` publishes an
-[`interconnect.InterconnectPreflightError`] as the call's result and neither the
-function nor any rank starts.
+[`interconnect.InterconnectPreflightError`] as the call's result, built from the
+constant reason phrase, and neither the function nor any rank starts.
 
 The Controller re-validates the bounded report before storing it per attempt
 ([`interconnect.parse_report`]); only constant reason phrases from
@@ -69,7 +76,6 @@ import ctypes
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
@@ -110,7 +116,6 @@ LIBRARIES = ("libibverbs.so.1", "libnccl.so.2", "libucp.so.0", "libmpi.so.40")
 PROVENANCE = {
     "NEST_PREFLIGHT_PLATFORM": "platform_id",
     "NEST_PREFLIGHT_SLURM_JOB": "slurm_job_id",
-    "NEST_PREFLIGHT_IMAGE": "image",
     "NEST_PREFLIGHT_IMAGE_SHA256": "image_sha256",
     "NEST_PREFLIGHT_STARTED_AT": "started_at",
 }
@@ -130,8 +135,7 @@ _MAX_NODE_REPORT = 256 * 1024
 _MAX_ENTRIES = 64
 _MAX_VALUE = 256
 _COMMAND_TIMEOUT = 5
-# /sys/class/net/<if>/type (ARPHRD_*)
-_LINK_TYPES = {1: "ether", 32: "infiniband", 772: "loopback"}
+_MAX_JSON_DEPTH = 32
 _STATIC = " (static capability check; the transport the application uses is not observed)"
 
 CHECK_NAMES = (
@@ -209,6 +213,73 @@ REASON_STATUS: dict[str, str] = {
     "warning_generic": WARN,
 }
 """The single status each constant reason code describes."""
+
+
+def normalize_reason_code(code: Any, phrase: Any, status: Any = None) -> str | None:
+    """
+    Resolves a stored report's closed reason code, falling back to the constant
+    phrase for reports stored before codes were recorded. A code or phrase whose
+    known status differs from `status` is not used.
+    """
+    if (
+        isinstance(code, str)
+        and code in REASON_PHRASES
+        and (not isinstance(status, str) or REASON_STATUS.get(code) == status)
+    ):
+        return code
+    if isinstance(phrase, str):
+        candidate = REASON_CODE_BY_PHRASE.get(phrase)
+        if candidate is not None and (
+            not isinstance(status, str) or REASON_STATUS.get(candidate) == status
+        ):
+            return candidate
+    return None
+
+
+def normalize_stored_report(report: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Returns a copy of a stored preflight report safe to expose to Viewers.
+
+    Fills missing reason codes from constant phrases (the Platform results route
+    uses the same resolution) and removes any fields earlier shapes stored but
+    APIs never expose: node hostnames, network interface names, NVLink topology
+    lines, `NCCL_*` values and the runtime image path.
+    """
+    out = dict(report)
+    out.pop("image", None)
+    out["reason_code"] = normalize_reason_code(
+        out.get("reason_code"), out.get("reason"), out.get("status")
+    )
+    nodes_raw = out.get("nodes")
+    if isinstance(nodes_raw, list):
+        nodes: list[Any] = []
+        for item in nodes_raw:
+            if not isinstance(item, Mapping):
+                continue
+            node = dict(item)
+            node.pop("hostname", None)
+            node.pop("interfaces", None)
+            nvlink = node.get("nvlink")
+            if isinstance(nvlink, Mapping):
+                clean_nvlink = dict(nvlink)
+                clean_nvlink.pop("topology", None)
+                node["nvlink"] = clean_nvlink
+            env = node.get("nccl_env")
+            if isinstance(env, Mapping | list):
+                node["nccl_env"] = sorted(
+                    {
+                        name
+                        for name in env
+                        if isinstance(name, str) and name.startswith("NCCL_") and len(name) <= 64
+                    }
+                )[:64]
+            node["reason_code"] = normalize_reason_code(
+                node.get("reason_code"), node.get("reason"), node.get("status")
+            )
+            nodes.append(node)
+        out["nodes"] = nodes
+    return out
+
 
 _SUMMARY_PHRASE = "interconnect preflight"
 
@@ -538,19 +609,14 @@ def probe(
         gpu["models"] = models
     report: dict[str, Any] = {
         "started_at": started_at,
-        "hostname": _clip(socket.gethostname()),
         "devices": _listdir(root / "dev/infiniband"),
         "hcas": _hcas(root / "sys/class/infiniband"),
         "verbs": verbs(),
-        "interfaces": _interfaces(root / "sys/class/net"),
         "node_gpus": _count(root / "proc/driver/nvidia/gpus"),
-        "nccl_env": dict(
-            sorted(
-                (_clip(name), _clip(value))
-                for name, value in environ.items()
-                if name.startswith("NCCL_")
-            )[:_MAX_ENTRIES]
-        ),
+        # Names only: the values can contain site paths, hostnames and credentials.
+        "nccl_env": sorted({_clip(name) for name in environ if name.startswith("NCCL_")})[
+            :_MAX_ENTRIES
+        ],
         "gpu": gpu,
         "ecc": _ecc_state(environ, gpu_requested),
         "xid": _xid_state(root, environ, gpu_requested),
@@ -764,10 +830,10 @@ def _nvlink_state(environ: Mapping[str, str], gpu_requested: bool) -> dict[str, 
             "readable": False,
             "links": None,
             "active": None,
-            "topology": None,
             "error": "not checked (no GPU requested)",
         }
     links_out, links_error = _run_command(["nvidia-smi", "nvlink", "-s"], environ)
+    # The topology is read only to tell whether the tool works; its lines are never stored.
     topo_out, topo_error = _run_command(["nvidia-smi", "topo", "-m"], environ)
     links = active = None
     if links_out is not None:
@@ -782,20 +848,16 @@ def _nvlink_state(environ: Mapping[str, str], gpu_requested: bool) -> dict[str, 
             and "inactive" not in line.lower()
             and "not supported" not in line.lower()
         )
-    topology = None
-    if topo_out is not None:
-        topology = [_clip(line.strip(), 160) for line in topo_out.splitlines() if line.strip()][:32]
     error = None
     if links_out is None:
         error = links_error
     elif topo_out is None and error is None:
         error = topo_error
-    readable = links is not None or topology is not None
+    readable = links is not None or topo_out is not None
     return {
         "readable": readable,
         "links": links,
         "active": active,
-        "topology": topology,
         "error": error if not readable else (links_error if links is None else None),
     }
 
@@ -880,7 +942,11 @@ def classify_full(
         Multi-node fabric status and its reason stay exactly those of
         [`interconnect._classify_fabric`]. Unreadable optional GPU health checks
         (ECC, XID, NVLink) are recorded as `UNSUPPORTED` per check and are never
-        claimed as success, but do not fail an otherwise passing call.
+        claimed as success, but do not fail an otherwise passing call. Checks
+        that do not apply to the call's shape stay recorded but do not decide its
+        status: `nvidia_peermem` matters only across nodes, NVLink only when the
+        node holds two or more GPUs, and XID history from the whole boot is
+        informational.
     """
     fabric_status, fabric_reason = _classify_fabric(report)
     gpu = report.get("gpu")
@@ -1051,16 +1117,32 @@ def classify_full(
 
     checks["fabric"] = fabric_status
 
-    # Overall status: required visibility/details checks, readable health faults,
-    # and for multi-node calls the existing fabric classification. Unreadable
-    # optional checks and single-node informational fabric do not downgrade it.
+    # Which health checks apply to this job's shape. A node can hold more GPUs than
+    # the request (Slurm deals out whole nodes), so use the largest assigned,
+    # requested, visible or reported count. The XID log covers the whole boot, so
+    # it is recorded as information and never decides the status.
+    assigned = [
+        value
+        for value in (requested, expected, count, len(visible) if isinstance(visible, list) else 0)
+        if type(value) is int and value > 0
+    ]
+    gpus_on_node = max(assigned, default=0)
+    applicable_health = ["ecc"]
+    if gpus_on_node >= 2:
+        applicable_health.append("nvlink")
+    if multi_node:
+        applicable_health.append("peermem")
+
+    # Overall status: required visibility/details checks, applicable readable health
+    # faults, and for multi-node calls the existing fabric classification.
+    # Unreadable optional checks and informational checks do not downgrade it.
     candidates: list[tuple[str, str, str]] = []
     for name in ("gpu_visibility", "gpu_details"):
         status = checks[name]
         if status != PASS:
             code, reason = gpu_reasons.get(name, ("warning_generic", f"{name} {status}"))
             candidates.append((status, reason, code))
-    for name in ("ecc", "xid", "nvlink", "peermem"):
+    for name in applicable_health:
         if checks[name] == WARN:
             code, reason = gpu_reasons.get(name, ("warning_generic", f"{name} warning"))
             candidates.append((WARN, reason, code))
@@ -1152,7 +1234,7 @@ def summarize(
             ran out of time.
         provenance (`Mapping[str, str]`, *optional*): What the report is about, keyed
             as the values of [`interconnect.PROVENANCE`]: the Platform ID, Slurm job
-            ID, runtime image and its SHA-256, and when the preflight started.
+            ID, runtime image SHA-256, and when the preflight started.
 
     Returns:
         `int`: `0` to start the function or ranks, or [`interconnect.REFUSED_EXIT`].
@@ -1180,7 +1262,7 @@ def summarize(
     else:
         worst = max(reports, key=lambda report: _SEVERITY[report["status"]])
         status = worst["status"]
-        reason = f"node {worst['node']} ({worst['hostname']}): {worst['reason']}"
+        reason = f"node {worst['node']}: {worst['reason']}"
         reason_code = _report_reason_code(worst)
 
     summary = {
@@ -1199,19 +1281,16 @@ def summarize(
 
     for report in reports:
         logger.info(
-            "Interconnect node=%s host=%s status=%s devices=%s hcas=%s verbs=%s "
-            "interfaces=%s node_gpus=%s nccl_env=%s gpu_models=%s gpu_count=%s "
+            "Interconnect node=%s status=%s devices=%s hcas=%s verbs=%s "
+            "node_gpus=%s nccl_env=%s gpu_models=%s gpu_count=%s "
             "gpu_driver=%s gpu_cuda=%s ecc=%s xid=%s nvlink=%s peermem=%s",
             report["node"],
-            report["hostname"],
             report["status"],
             ",".join(report["devices"]) or "none",
             ",".join(_hca_label(hca) for hca in report["hcas"]) or "none",
             _verbs_label(report["verbs"]),
-            ",".join(f"{i['name']}:{i['kind']}:{i['state']}" for i in report["interfaces"])
-            or "none",
             report["node_gpus"],
-            ",".join(report["nccl_env"]) or "none",
+            ",".join(report.get("nccl_env") or ()) or "none",
             ",".join(report.get("gpu", {}).get("models", []) or []) or "unknown",
             report.get("gpu", {}).get("count"),
             report.get("gpu", {}).get("driver") or "unknown",
@@ -1227,8 +1306,9 @@ def summarize(
     if mode == "fail" and status != PASS:
         from .worker import _write_error
 
+        phrase = REASON_PHRASES.get(reason_code, REASON_PHRASES["warning_generic"])
         error = InterconnectPreflightError(
-            f"Interconnect preflight {status}: {reason}. The Platform requires a passing "
+            f"Interconnect preflight {status}: {phrase}. The Platform requires a passing "
             f"preflight, so neither the function nor any rank was started; the full report "
             f"is {REPORT_FILE} in the execution's artifact directory"
         )
@@ -1306,12 +1386,49 @@ def _report_reason_code(report: Mapping[str, Any]) -> str:
     return "warning_generic"
 
 
+def _loads_bounded(data: bytes) -> Any:
+    """Parses JSON without recursion on deeply nested untrusted input."""
+    if len(data) > MAX_REPORT_BYTES:
+        raise ValueError("JSON document is too large")
+    text = data.decode("utf-8")
+    if not _json_depth_ok(text):
+        raise ValueError("JSON document is nested too deeply")
+    return json.loads(text, parse_constant=_reject_constant)
+
+
+def _json_depth_ok(text: str) -> bool:
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > _MAX_JSON_DEPTH:
+                return False
+        elif ch in "}]":
+            depth -= 1
+            if depth < 0:
+                return False
+    return True
+
+
 def _read_node(path: Path) -> dict[str, Any] | None:
     try:
         with path.open("rb") as f:
             data = f.read(_MAX_NODE_REPORT + 1)
-        report = json.loads(data) if len(data) <= _MAX_NODE_REPORT else None
-    except OSError, ValueError:
+        if len(data) > _MAX_NODE_REPORT:
+            return None
+        report = _loads_bounded(data)
+    except OSError, ValueError, RecursionError:
         return None
     return report if _well_formed(report) else None
 
@@ -1345,20 +1462,27 @@ def _well_formed(report: Any) -> bool:
             and all(port(item) for item in value["ports"])
         )
 
-    def interface(value: Any) -> bool:
-        return (
-            isinstance(value, dict)
-            and isinstance(value.get("name"), str)
-            and all(key in value for key in ("kind", "state"))
-            and all(isinstance(value[key], str | None) for key in ("kind", "state"))
+    nccl_env = report.get("nccl_env")
+    nccl_ok = (
+        isinstance(nccl_env, list)
+        and len(nccl_env) <= _MAX_ENTRIES
+        and all(isinstance(name, str) and len(name) <= _MAX_VALUE for name in nccl_env)
+    ) or (
+        isinstance(nccl_env, dict)
+        and len(nccl_env) <= _MAX_ENTRIES
+        and all(
+            isinstance(key, str)
+            and len(key) <= _MAX_VALUE
+            and isinstance(value, str)
+            and len(value) <= _MAX_VALUE
+            for key, value in nccl_env.items()
         )
-
+    )
     verbs = report.get("verbs")
     if not (
         report.get("status") in _SEVERITY
         and isinstance(report.get("reason"), str)
         and len(report["reason"]) <= 1024
-        and isinstance(report.get("hostname"), str)
         and strings(report.get("devices"))
         and isinstance(report.get("hcas"), list)
         and len(report["hcas"]) <= _MAX_ENTRIES
@@ -1366,20 +1490,9 @@ def _well_formed(report: Any) -> bool:
         and isinstance(verbs, dict)
         and isinstance(verbs.get("loaded"), bool)
         and strings(verbs.get("devices"))
-        and isinstance(report.get("interfaces"), list)
-        and len(report["interfaces"]) <= _MAX_ENTRIES
-        and all(interface(item) for item in report["interfaces"])
         and "node_gpus" in report
         and (report["node_gpus"] is None or type(report["node_gpus"]) is int)
-        and isinstance(report.get("nccl_env"), dict)
-        and len(report["nccl_env"]) <= _MAX_ENTRIES
-        and all(
-            isinstance(key, str)
-            and len(key) <= _MAX_VALUE
-            and isinstance(value, str)
-            and len(value) <= _MAX_VALUE
-            for key, value in report["nccl_env"].items()
-        )
+        and nccl_ok
     ):
         return False
     # New GPU/check fields are optional, so older node reports still summarize.
@@ -1435,9 +1548,8 @@ def parse_report(raw: bytes | bytearray | str | Mapping[str, Any]) -> dict[str, 
         if len(raw_bytes) > MAX_REPORT_BYTES:
             raise InvalidInterconnectReport(f"interconnect report exceeds {MAX_REPORT_BYTES} bytes")
         try:
-            text = raw_bytes.decode("utf-8")
-            data = json.loads(text, parse_constant=_reject_constant)
-        except (UnicodeDecodeError, ValueError) as exc:
+            data = _loads_bounded(raw_bytes)
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise InvalidInterconnectReport(
                 f"interconnect report is not valid JSON: {exc}"
             ) from None
@@ -1456,7 +1568,7 @@ def parse_report(raw: bytes | bytearray | str | Mapping[str, Any]) -> dict[str, 
         _check_normalized_size(normalized)
         return normalized
     nodes_raw = data.get("nodes")
-    if not isinstance(nodes_raw, list) or not nodes_raw or len(nodes_raw) > MAX_NODES:
+    if not isinstance(nodes_raw, list) or len(nodes_raw) > MAX_NODES:
         raise InvalidInterconnectReport("interconnect report has no valid nodes list")
     expected = data.get("node_count", len(nodes_raw))
     if type(expected) is not int or not (1 <= expected <= MAX_NODES):
@@ -1467,12 +1579,13 @@ def parse_report(raw: bytes | bytearray | str | Mapping[str, Any]) -> dict[str, 
     if len({node["node"] for node in nodes}) != len(nodes):
         raise InvalidInterconnectReport("interconnect report has duplicate node numbers")
     nodes.sort(key=lambda node: node["node"])
-    worst = max((node["status"] for node in nodes), key=lambda s: _SEVERITY[s])
     if len(nodes) < expected:
         if status != INCONCLUSIVE:
             raise InvalidInterconnectReport("incomplete node reports must be INCONCLUSIVE")
-    elif status != worst:
-        raise InvalidInterconnectReport("call status does not match its worst node report")
+    else:
+        worst = max((node["status"] for node in nodes), key=lambda s: _SEVERITY[s])
+        if status != worst:
+            raise InvalidInterconnectReport("call status does not match its worst node report")
     code = data.get("reason_code")
     if not isinstance(code, str) or REASON_STATUS.get(code) != status:
         if len(nodes) < expected:
@@ -1495,7 +1608,6 @@ def parse_report(raw: bytes | bytearray | str | Mapping[str, Any]) -> dict[str, 
         "finished_at": _iso_time(data.get("finished_at")),
         "platform_id": _safe_platform(data.get("platform_id")),
         "slurm_job_id": _safe_digits(data.get("slurm_job_id"), 20),
-        "image": _safe_text(data.get("image"), 256),
         "image_sha256": _safe_sha256(data.get("image_sha256")),
         "nodes": nodes,
     }
@@ -1525,7 +1637,6 @@ def _normalize_skipped(data: Mapping[str, Any]) -> dict[str, Any]:
         "finished_at": None,
         "platform_id": _safe_platform(data.get("platform_id")),
         "slurm_job_id": _safe_digits(data.get("slurm_job_id"), 20),
-        "image": None,
         "image_sha256": None,
         "nodes": [],
     }
@@ -1550,9 +1661,6 @@ def _normalize_node(node: Any) -> dict[str, Any]:
         raise InvalidInterconnectReport("node report has an invalid node number")
     if status not in (PASS, WARN, UNSUPPORTED, INCONCLUSIVE):
         raise InvalidInterconnectReport("node report has an invalid status")
-    hostname = _safe_text(node.get("hostname"), 128)
-    if not hostname:
-        raise InvalidInterconnectReport("node report has no hostname")
     devices = _string_list(node.get("devices"), 64, 64)
     verbs_in = node.get("verbs")
     if not isinstance(verbs_in, dict) or not isinstance(verbs_in.get("loaded"), bool):
@@ -1583,23 +1691,6 @@ def _normalize_node(node: Any) -> dict[str, Any]:
                 }
             )
         hcas.append({"name": name, "ports": ports})
-    interfaces_in = node.get("interfaces")
-    if not isinstance(interfaces_in, list) or len(interfaces_in) > 64:
-        raise InvalidInterconnectReport("node report has invalid interfaces")
-    interfaces = []
-    for interface in interfaces_in:
-        if not isinstance(interface, dict):
-            raise InvalidInterconnectReport("node report has an invalid interface")
-        name = _safe_token(interface.get("name"), 64)
-        if not name:
-            raise InvalidInterconnectReport("node report has an invalid interface")
-        interfaces.append(
-            {
-                "name": name,
-                "kind": _safe_text(interface.get("kind"), 32),
-                "state": _safe_text(interface.get("state"), 32),
-            }
-        )
     node_gpus = node.get("node_gpus")
     if node_gpus is not None and (type(node_gpus) is not int or not 0 <= node_gpus <= 100000):
         raise InvalidInterconnectReport("node report has an invalid node_gpus count")
@@ -1625,7 +1716,6 @@ def _normalize_node(node: Any) -> dict[str, Any]:
     nccl_env = _normalize_nccl_env(node.get("nccl_env"))
     return {
         "node": number,
-        "hostname": hostname,
         "status": status,
         "reason": REASON_PHRASES[code],
         "reason_code": code,
@@ -1637,7 +1727,6 @@ def _normalize_node(node: Any) -> dict[str, Any]:
             "loaded": bool(verbs_in["loaded"]),
             "devices": _string_list(verbs_in.get("devices"), 64, 64),
         },
-        "interfaces": interfaces,
         "node_gpus": node_gpus,
         "gpu": gpu,
         "ecc": ecc,
@@ -1718,27 +1807,14 @@ def _normalize_xid(value: Any) -> dict[str, Any]:
 
 def _normalize_nvlink(value: Any) -> dict[str, Any]:
     if value is None:
-        return {"readable": False, "links": None, "active": None, "topology": []}
+        return {"readable": False, "links": None, "active": None}
     if not isinstance(value, dict):
         raise InvalidInterconnectReport("node report has invalid NVLink state")
     readable = value.get("readable") is True
-    topology_in = value.get("topology")
-    if topology_in is None:
-        topology = []
-    elif isinstance(topology_in, list) and len(topology_in) <= 32:
-        topology = []
-        for line in topology_in:
-            if isinstance(line, str):
-                text = _safe_text(line, 160)
-                if text:
-                    topology.append(text)
-    else:
-        raise InvalidInterconnectReport("node report has invalid NVLink topology")
     return {
         "readable": readable,
         "links": _bounded_int(value.get("links"), 0, 10000) if readable else None,
         "active": _bounded_int(value.get("active"), 0, 10000) if readable else None,
-        "topology": topology if readable else [],
     }
 
 
@@ -1775,25 +1851,26 @@ def _normalize_libraries(value: Any) -> dict[str, Any]:
     return out
 
 
-def _normalize_nccl_env(value: Any) -> dict[str, str]:
+def _normalize_nccl_env(value: Any) -> list[str]:
+    """The names of set `NCCL_*` variables, never their values."""
     if value is None:
-        return {}
-    if not isinstance(value, dict):
+        return []
+    if isinstance(value, dict):
+        names = list(value.keys())
+    elif isinstance(value, list):
+        if len(value) > 64:
+            raise InvalidInterconnectReport("node report has invalid nccl_env")
+        names = value
+    else:
         raise InvalidInterconnectReport("node report has invalid nccl_env")
-    out: dict[str, str] = {}
-    for key, item in value.items():
-        if (
-            isinstance(key, str)
-            and key.startswith("NCCL_")
-            and len(key) <= 64
-            and isinstance(item, str)
-            and len(item) <= 512
-        ):
-            clean_key = _safe_text(key, 64)
-            clean_item = _safe_text(item, 256)
-            if clean_key and clean_item is not None and len(out) < 64:
-                out[clean_key] = clean_item
-    return dict(sorted(out.items()))
+    out: set[str] = set()
+    for name in names:
+        if not isinstance(name, str) or not name.startswith("NCCL_") or len(name) > 64:
+            continue
+        clean = _safe_text(name, 64)
+        if clean and clean.startswith("NCCL_") and len(out) < 64:
+            out.add(clean)
+    return sorted(out)
 
 
 def _fallback_code(status: str, nodes: list[dict[str, Any]]) -> str:
@@ -1968,17 +2045,6 @@ def _hcas(path: Path) -> list[dict[str, Any]]:
             )
         hcas.append({"name": name, "ports": ports})
     return hcas
-
-
-def _interfaces(path: Path) -> list[dict[str, Any]]:
-    interfaces = []
-    for name in _listdir(path):
-        kind = _read(path / name / "type")
-        link = _LINK_TYPES.get(int(kind), kind) if kind and kind.isdigit() else kind
-        if link == "loopback":
-            continue
-        interfaces.append({"name": name, "kind": link, "state": _read(path / name / "operstate")})
-    return interfaces
 
 
 def main(argv: list[str]) -> int:

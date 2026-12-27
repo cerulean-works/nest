@@ -335,6 +335,9 @@ Controller is unreachable. A failure to read never exits `0`. `--json` from
 `status` holds every `ExecutionStatus` field plus `succeeded`; `interconnect` is
 the stored preflight report (`null` when the attempt has none), with each report
 and node carrying the constant English `reason` and its closed `reason_code`, and
+`recorded_at` is the Controller's collection time. Reports identify nodes by
+number and `NCCL_*` variables by name only; they never include node hostnames,
+image paths, interface names, NVLink topology lines or `NCCL_*` values.
 `build_log_tail` is the build failure excerpt described above.
 
 A CI service identity uses the same commands once its service principal is
