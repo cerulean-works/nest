@@ -145,8 +145,39 @@ expired, 2 for invalid configuration, 3 when Nest is unreachable.
 A CLI session is a session family like a [browser session](authentication#browser-sessions),
 with the same lifetimes: a short-lived access token (`NEST_AUTH_ACCESS_TOKEN_TTL`,
 15 minutes by default), a refresh secret rotated on every use, with reuse detection
-(`NEST_AUTH_REFRESH_TTL`), and an end however often it is refreshed
-(`NEST_AUTH_SESSION_MAX_LIFETIME`, 7 days). The CLI refreshes it automatically.
+(`NEST_AUTH_REFRESH_TTL`, 30 days), and an end however often it is refreshed
+(`NEST_AUTH_SESSION_MAX_LIFETIME`, 30 days). The CLI refreshes it automatically.
+
+### When a login ends
+
+A login has a fixed end, 30 days after you sign in unless your operator chose another
+time. Using Nest doesn't extend it; `nest login` starts a new one. `nest auth status`
+shows the end in your local time:
+
+```text
+  login ends:    2027-01-26 14:39+08:00 (in 29 days); using Nest doesn't extend it
+```
+
+If your operator set a shorter `NEST_AUTH_REFRESH_TTL`, a login you don't use ends
+earlier, and `nest auth status` shows that time too (`if unused`).
+
+From 3 days before the end, commands that use the login print one line to standard
+error, at most once in 24 hours for each sign-in origin:
+
+```text
+Your Nest login ends in 2 days. Run nest login to sign in again.
+```
+
+- It never appears on standard output, with `--json`, or when a
+  [CI service identity](workload-identity) is configured, and it never changes the
+  exit status. The SDK doesn't print it.
+- `nest login`, `nest logout` and `nest auth status` don't print it, nor does a command
+  that failed because the login is no longer accepted: its error says to sign in again.
+- A login that lasts 3 days or less in total is always this close to its end, so the
+  line appears daily from the start.
+- The time of the last warning is kept beside the credentials file, in
+  `<credentials file>.notices.json` (mode `0600`, no secret). You can delete it. If it
+  can't be written, the warning isn't shown.
 
 - **Scoped.** A CLI session carries the scopes it was approved for, shown on the
   approval page: `jobs:run` (run and manage jobs in your Projects) and

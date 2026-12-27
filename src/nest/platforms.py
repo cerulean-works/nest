@@ -23,7 +23,7 @@ from .config import (
     CLIAuthConfig,
     load_cli_auth_config,
 )
-from .login import AuthClient, AuthError, ensure_session
+from .login import AuthClient, AuthError, SessionRefusedError, ensure_session
 
 
 class PlatformNotAvailableError(AuthError):
@@ -97,7 +97,7 @@ def _get(config: CLIAuthConfig, path: str, **options: Any) -> dict[str, Any]:
     session = ensure_session(config, **options)
     status, body = AuthClient(config.url).request(path, bearer=session.access_token)
     if status == 401:
-        raise AuthError("Nest did not accept the session; run nest login")
+        raise SessionRefusedError("Nest did not accept the session; run nest login")
     if status == 404:
         raise PlatformNotAvailableError("No such HPC Platform is available to you")
     if status == 403:

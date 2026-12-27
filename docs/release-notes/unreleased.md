@@ -134,6 +134,25 @@
   is an SDK change only, with no protocol change: older clients keep their
   behaviour against any Controller.
 
+- **`nest` says when your login is about to end (#506).** From 3 days before the end,
+  commands that use the login print one line to standard error, at most once a day per
+  sign-in origin; never with `--json` or a CI service identity. `nest auth status`
+  shows the end in local time and that using Nest doesn't extend it. Its `--json`
+  output is unchanged.
+
+## Sign-in
+
+- **Logins last 30 days by default (#506).** `NEST_AUTH_REFRESH_TTL` was 24 hours and
+  `NEST_AUTH_SESSION_MAX_LIFETIME` 7 days; both are now 30 days, for the browser and the
+  command line. An explicit value still wins. The end is stored at sign-in, so existing
+  logins keep their 7 days: sign in again to get 30. With only
+  `NEST_AUTH_SESSION_MAX_LIFETIME` set, to less than 30 days, the refresh lifetime
+  follows it, so such a deployment still starts. **Security:** a stolen refresh secret
+  that nobody else uses now stays valid for up to 30 days instead of 24 hours. To keep
+  the earlier limits, set `NEST_AUTH_REFRESH_TTL=86400` and
+  `NEST_AUTH_SESSION_MAX_LIFETIME=604800`. An operator ends every session of a User with
+  `nest-db sessions revoke --user-id`.
+
 ## Console
 
 - **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*

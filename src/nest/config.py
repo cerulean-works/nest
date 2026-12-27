@@ -461,12 +461,13 @@ DEFAULT_AUTH_HTTP_BIND = "127.0.0.1:8080"
 DEFAULT_ACCESS_TOKEN_TTL = 900.0
 """Seconds a browser access token is accepted: 15 minutes."""
 
-DEFAULT_REFRESH_TTL = 86_400.0
-"""Seconds a refresh session stays usable without being refreshed: 24 hours."""
+DEFAULT_REFRESH_TTL = 2_592_000.0
+"""Seconds a refresh session stays usable without being refreshed: 30 days, or the
+session lifetime when that is set shorter."""
 
-DEFAULT_SESSION_MAX_LIFETIME = 604_800.0
+DEFAULT_SESSION_MAX_LIFETIME = 2_592_000.0
 """Seconds from sign-in after which a session family ends, however often it is
-refreshed: 7 days."""
+refreshed: 30 days."""
 
 MAX_SESSION_LIFETIME = 7_776_000.0
 """Longest accepted `NEST_AUTH_SESSION_MAX_LIFETIME`: 90 days."""
@@ -4131,15 +4132,19 @@ def _session_policy(reader: _Reader) -> SessionPolicy:
     """Reads the `NEST_AUTH_*` session lifetimes and checks that they nest."""
     before = len(reader.problems)
     access = reader.seconds("NEST_AUTH_ACCESS_TOKEN_TTL", DEFAULT_ACCESS_TOKEN_TTL)
-    refresh = reader.seconds("NEST_AUTH_REFRESH_TTL", DEFAULT_REFRESH_TTL)
     lifetime = reader.seconds("NEST_AUTH_SESSION_MAX_LIFETIME", DEFAULT_SESSION_MAX_LIFETIME)
+    # Unset, it follows a shorter session lifetime, so setting only that one is valid.
+    refresh = reader.seconds("NEST_AUTH_REFRESH_TTL", min(DEFAULT_REFRESH_TTL, lifetime))
     if not 60 <= access <= 3600:
         reader.fail(
             f"NEST_AUTH_ACCESS_TOKEN_TTL must be between 60 and 3600 seconds, got {access:g}"
         )
     elif refresh < access:
+        # An unset refresh lifetime is only this short because the session's is.
+        given = reader.get("NEST_AUTH_REFRESH_TTL") is not None
+        name = "NEST_AUTH_REFRESH_TTL" if given else "NEST_AUTH_SESSION_MAX_LIFETIME"
         reader.fail(
-            f"NEST_AUTH_REFRESH_TTL ({refresh:.0f} seconds) must be at least "
+            f"{name} ({refresh:.0f} seconds) must be at least "
             f"NEST_AUTH_ACCESS_TOKEN_TTL ({access:.0f} seconds)"
         )
     elif lifetime < refresh:

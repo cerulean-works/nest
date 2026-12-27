@@ -136,7 +136,7 @@ it. Each has its own secret and its own cookie.
 | --- | --- | --- |
 | Cookie | `__Host-nest_session` (`nest_session` on `http://localhost`) | `__Secure-nest_refresh` (`nest_refresh` on `http://localhost`) |
 | Attributes | `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` on `https://` | `HttpOnly`, `SameSite=Strict`, `Path=/auth/session`, `Secure` on `https://` |
-| Lifetime | `NEST_AUTH_ACCESS_TOKEN_TTL`, default 15 minutes | `NEST_AUTH_REFRESH_TTL`, default 24 hours, started again by each refresh |
+| Lifetime | `NEST_AUTH_ACCESS_TOKEN_TTL`, default 15 minutes | `NEST_AUTH_REFRESH_TTL`, default 30 days, started again by each refresh |
 | Sent | On every request to Nest | Only to `/auth/session/refresh` and `/auth/session/logout` |
 
 Beside them the server sets `nest_access_exp`, a readable (not `HttpOnly`), `SameSite=Lax`,
@@ -147,10 +147,20 @@ cookie is already gone, so asking with it would be a `401` that the browser logs
 console error before the refresh. A `401` on a request is still handled by refreshing and
 retrying once; a refresh that itself fails is not hidden.
 
-The whole family ends `NEST_AUTH_SESSION_MAX_LIFETIME` after sign-in (default 7
+The whole family ends `NEST_AUTH_SESSION_MAX_LIFETIME` after sign-in (default 30
 days), however often it is refreshed; the User then signs in again. No access token
-outlives its refresh session, and no refresh session outlives its family. See
-[Environment variables and defaults](configuration#google-sign-in) for the limits.
+outlives its refresh session, and no refresh session outlives its family. The end is
+stored at sign-in, so changing the setting affects new sign-ins only. When only the
+session lifetime is set and it is shorter than 30 days, the refresh lifetime follows
+it. See [Environment variables and defaults](configuration#google-sign-in) for the
+limits.
+
+> [!WARNING]
+> A stolen refresh secret that nobody else uses stays valid until the login ends: up
+> to 30 days with the defaults. Rotation reveals a copy only when both it and the
+> original are used. If a device or a credentials file may have been exposed, end the
+> User's sessions at once (see [Revoke sessions](#revoke-sessions)). To limit an unused
+> login to a shorter time, such as 24 hours, set `NEST_AUTH_REFRESH_TTL=86400`.
 
 ### Routes
 
@@ -191,7 +201,9 @@ in flight cannot leave a revoked sign-in with a working pair of secrets.
 
 ### Revoke sessions
 
-- **Logout** revokes the browser's own session family.
+- **Logout** revokes the browser's own session family, and `nest logout` the command
+  line's. This is what a User can do alone: it ends that one login, not their others.
+  To end all of them, they ask an operator.
 - **Disabling a User** (for example with [`db.IdentityStore.set_user_status`])
   revokes all their sessions.
 - **Administrative revocation** with `nest-db`, which authenticates with the
@@ -202,6 +214,9 @@ in flight cannot leave a revoked sign-in with a working pair of secrets.
   nest-db sessions revoke --session-id 7f1e… # that session's whole family
   nest-db sessions revoke --user-id 0b6c…    # every session of the User
   ```
+
+  Revoking by `--user-id` ends every browser and command-line login of the User, and
+  their personal API tokens, without disabling the account.
 
   Revocations are recorded with reason `admin_revoked`. Both commands exit with
   status 1 when there was nothing to revoke, 2 for invalid arguments and 3 when the

@@ -47,6 +47,8 @@ A [`login.NestSession`] is a Nest identity only, never an HPC credential.
 
 [[autodoc]] login.NotSignedInError
 
+[[autodoc]] login.SessionRefusedError
+
 [[autodoc]] login.LoginDeniedError
 
 [[autodoc]] login.LoginExpiredError
