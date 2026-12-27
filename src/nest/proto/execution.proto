@@ -387,8 +387,8 @@ message ExecutionStatus {
     // accounting). Never names the Slurm account or the HPC UNIX user.
     AttemptAccounting accounting = 22;
     // Where a PREPARING execution is, from the latest attempt's durable records,
-    // as ExecutionSummary.stage: "preparing", "environment_build", "staging" or
-    // "submitting". Empty in every other state, when nothing is known, and from a
+    // as ExecutionSummary.stage: "preparing", "downloading_packages",
+    // "environment_build", "staging" or "submitting". Empty in every other state, when nothing is known, and from a
     // Controller older than this field. The SDK shows it as progress.
     string stage = 23;
     // The latest attempt's environment build step (#288), as the Controller
@@ -421,6 +421,14 @@ message ExecutionStatus {
     // hostnames, image paths, interface names, topology lines, variable values,
     // user code or log content.
     ExecutionInterconnect interconnect = 28;
+    // How far the packages of a PREPARING execution are, on a Platform whose
+    // compute nodes have no network (#435). Set only while stage is
+    // "downloading_packages".
+    PackageDownload package_download = 29;
+    // Set by GetExecution when the latest attempt's environment works but could
+    // not be built again on this Platform (#435). The check runs after the
+    // submission, so the notice can come later, or not at all for a short run.
+    RebuildNotice rebuild_notice = 30;
 }
 
 // One attempt's interconnect preflight result. Every call status is PASS, WARN,
@@ -539,6 +547,33 @@ message ExecutionInterconnectLibrary {
     bool loaded = 2;
     string version = 3;
     repeated string providers = 4;
+}
+
+// The download of one run's packages: what is in the Platform's store or on its
+// way, counted over the run's own uv.lock.
+message PackageDownload {
+    // "waiting" (for a check of the lock or for a free download), "downloading"
+    // or "checking" (the downloaded files' hashes).
+    string phase = 1;
+    // Unset until the wheels are chosen.
+    optional int32 files = 2;
+    int32 files_done = 3;
+    // Unset also when uv.lock doesn't give every file's size.
+    optional int64 bytes = 4;
+    int64 bytes_done = 5;
+}
+
+// Packages of a working environment that have no wheel this Platform could
+// install again. A blocking call gets the same message, shortened, in its
+// trailing metadata as nest-rebuild-notice-bin.
+message RebuildNotice {
+    // As EnvironmentBuild.environment_id.
+    string environment_id = 1;
+    // How many packages, by distinct name.
+    int32 packages = 2;
+    // Their normalized names, sorted. Empty for a caller who may not read the
+    // run's output (artifact.read_sensitive); fewer than packages in metadata.
+    repeated string names = 3;
 }
 
 // One automatic placement decision, as recorded with the attempt. Candidates are
@@ -758,7 +793,8 @@ message ExecutionSummary {
     // shows its earlier state.
     ExecutionStatus status = 1;
     // Where a PREPARING execution is, from the attempt's durable records:
-    // "preparing" (nothing sent to Slurm yet), "environment_build" (the
+    // "preparing" (nothing sent to Slurm yet), "downloading_packages" (see
+    // ExecutionStatus.package_download), "environment_build" (the
     // environment build job was submitted), "staging" (the environment is
     // ready; the call is staged and the worker submitted) or "submitting" (a
     // batch job's sbatch). Empty in every other state, and when nothing is known.

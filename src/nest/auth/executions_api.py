@@ -17,8 +17,9 @@ every run's metadata (state, timeline, resources, Slurm accounting, function
 name), as the `ListExecutions` and `GetExecution` RPCs show it, and only who may
 read its output (`artifact.read_sensitive`: its submitter, an Owner or an Admin)
 reads its output, its result, or its free-form text: the run's and its attempts'
-`error_message` and a build's `failure_reason` and `log_tail` (`null` otherwise;
-`error_kind` stays).
+`error_message`, a build's `failure_reason` and `log_tail`, and the package `names` of an
+attempt's `rebuild_notice` (`null` otherwise; `error_kind` stays, as does the number of
+packages).
 
 - The listing needs `run.read` in the Project and the served Platform's grant,
   as `ListExecutions`; `mine=1` narrows it to the caller's own runs. A member of
@@ -84,6 +85,10 @@ reads its output, its result, or its free-form text: the run's and its attempts'
   read is audited (`run.read`, `read: build_log`, with `platform_admin_only`
   when the caller's Project role would not open the output) before anything is
   read.
+- On a Platform with a wheel store (#435), a run and its attempts that wait for packages
+  have the stage `downloading_packages` and their progress in `package_download` (`null`
+  otherwise), and an attempt whose environment can't be built again has a
+  `rebuild_notice` with the number of `packages`.
 - A run a service principal submitted names its submitter by the approved CI
   access request that created the principal: its repository, workflow file and
   ref; one an operator created (`nest-db service-principal`), by its name. The
@@ -169,10 +174,12 @@ from ..execution_search import (
 )
 from ..execution_search import page_token as search_page_token
 from ..outcome import MAX_RANK, safe_worker_log, separates_output
+from ..package_status import active_downloads, read_selections, rebuild_notice
 
 if TYPE_CHECKING:
     from ..admission import RegistryAdmission
     from ..authz import ExecutionAccess, Principal
+    from ..db.packages import EnvironmentSelection, PackageDownload
     from ..rpc_guard import TokenBuckets
     from .web import _Handler
 
@@ -433,10 +440,14 @@ class ExecutionConsole:
             if owners
             else {}
         )
+        downloads = active_downloads(
+            admission, [row.attempt for row in listed[:limit]], project_id=project_id
+        )
         rows = [
             _row(
                 row.execution,
                 row.attempt,
+                downloads.get(row.attempt.id),
                 owner=_owner(
                     row.execution,
                     row.owner_member,
@@ -635,9 +646,12 @@ class ExecutionConsole:
             if owners
             else {}
         )
+        downloads = active_downloads(admission, attempts, project_id=project_id)
+        selections = read_selections(admission, execution_id, project_id=project_id)
         row = _row(
             execution,
             latest,
+            downloads.get(latest.id) if latest is not None else None,
             owner=_owner(
                 execution,
                 name is not None,
@@ -685,6 +699,8 @@ class ExecutionConsole:
                     a,
                     accounting.get(a.attempt_number),
                     builds.get(a.id),
+                    downloads.get(a.id),
+                    selections.get(a.id),
                     output=read_output,
                     operator=operator,
                 )
@@ -1234,6 +1250,7 @@ def _resources(execution: Execution, attempt: Attempt | None) -> dict[str, objec
 def _row(
     execution: Execution,
     attempt: Attempt | None,
+    download: PackageDownload | None = None,
     *,
     owner: dict | None,
     mine: bool,
@@ -1246,7 +1263,10 @@ def _row(
         "kind": execution.kind,
         "detached": bool(execution.requested_options.get("detached")),
         "state": status.state,
-        "stage": preparation_stage(execution.kind, attempt) if attempt is not None else "",
+        "stage": (
+            preparation_stage(execution.kind, attempt, download) if attempt is not None else ""
+        ),
+        "package_download": _download(download),
         "terminal": status.terminal,
         "attempt": status.attempt or None,
         "slurm_job_id": status.slurm_job_id or None,
@@ -1287,6 +1307,8 @@ def _attempt(
     attempt: Attempt,
     accounting: AttemptAccounting | None = None,
     build: EnvironmentBuild | None = None,
+    download: PackageDownload | None = None,
+    selection: EnvironmentSelection | None = None,
     *,
     output: bool = False,
     operator: bool = False,
@@ -1300,7 +1322,8 @@ def _attempt(
     return {
         "attempt": attempt.attempt_number,
         "state": status.state,
-        "stage": preparation_stage(execution.kind, attempt),
+        "stage": preparation_stage(execution.kind, attempt, download),
+        "package_download": _download(download),
         "slurm_job_id": attempt.slurm_job_id,
         "slurm_state": attempt.slurm_state,
         "error_kind": attempt.error_kind,
@@ -1328,6 +1351,33 @@ def _attempt(
         # variable names only), visible under `run.read`; no user code, log content,
         # hostnames, image paths, interface names, topology lines or NCCL values.
         "interconnect": attempt.interconnect,
+        "rebuild_notice": _notice(selection, output=output),
+    }
+
+
+def _download(download: PackageDownload | None) -> dict[str, object] | None:
+    """How far the packages of a waiting attempt are; `None` for any other."""
+    if download is None:
+        return None
+    return {
+        "phase": download.phase,
+        "files": download.files,
+        "files_done": download.files_done,
+        "bytes": download.bytes,
+        "bytes_done": download.bytes_done,
+    }
+
+
+def _notice(selection: EnvironmentSelection | None, *, output: bool) -> dict[str, object] | None:
+    """That an attempt's environment can't be built again; `None` without a notice. The
+    `names` are part of the run's output: `None` unless `output`."""
+    notice = rebuild_notice(selection, names=output)
+    if notice is None:
+        return None
+    return {
+        "environment_id": notice.environment_id,
+        "packages": notice.packages,
+        "names": list(notice.names) if output else None,
     }
 
 

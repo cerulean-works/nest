@@ -396,6 +396,44 @@ class DownloadTests(_PackagesBase):
         )
         self.assertEqual(self.packages.downloads(execution, project_id=self.other_project), {})
 
+    def test_only_a_download_that_a_run_waits_for_now_is_active(self):
+        waiting, cancelled, passed, ready, failed, none = (self.attempt() for _ in range(6))
+        attempts = [waiting, cancelled, passed, ready, failed, none]
+
+        def active(*wanted: int, project=self.project):
+            return self.packages.active_downloads(wanted or attempts, project_id=project)
+
+        self.assertEqual(active(), {})
+        for attempt in attempts[:-1]:
+            self.packages.join_download(attempt, ENV)
+        self.assertEqual({d.phase for d in active().values()}, {"waiting"})
+        self.assertEqual(sorted(active()), attempts[:-1])
+        self.list_for(*attempts[:-1])
+        for phase in ("downloading", "checking"):
+            progress = DownloadProgress(phase, 1, 100)
+            self.packages.keep_waiting(dict.fromkeys(attempts[:-1], progress))
+            found = active(waiting)[waiting]
+            self.assertEqual(
+                (found.phase, found.files, found.files_done, found.bytes, found.bytes_done),
+                (phase, 3, 1, 300, 100),
+            )
+        # Their rows stay open: only the attempts say that nobody waits.
+        self.cancel(cancelled)
+        self.registry.pass_sbatch_fence(passed)
+        self.packages.finish_downloads([ready])
+        self.packages.finish_downloads([failed], reason="internal")
+        self.assertEqual(
+            self.one(
+                "SELECT count(*) FROM attempt_package_downloads "
+                "WHERE finished_at IS NULL AND attempt_id = ANY(%s)",
+                [cancelled, passed],
+            )[0],
+            2,
+        )
+        self.assertEqual(list(active()), [waiting])
+        self.assertEqual(active(project=self.other_project), {})
+        self.assertEqual(self.packages.active_downloads([], project_id=self.project), {})
+
 
 class MarkTests(_PackagesBase):
     def test_a_mark_made_during_the_check_stays(self):
