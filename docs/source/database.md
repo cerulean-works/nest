@@ -503,7 +503,8 @@ column changes. They stay empty until a Platform has a wheel store.
 
 **What stays.** Runs are never deleted, so neither are their rows. Package names of
 a refused environment are stored once per Platform, without a User, Project or run,
-and are read only through a run that has this result, by those who may read the run.
+and are read only through a run that has this result, by those who may read the run's
+output. Others who may see the run get only how many packages there are.
 
 **Rollback.** Restore the backup taken before the upgrade, as for every migration.
 Files in the wheel store are not part of the backup and need no restore.

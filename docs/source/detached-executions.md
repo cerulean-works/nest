@@ -212,6 +212,30 @@ just asked Slurm through its own channel), `recorded` (from its records),
 the recorded state is shown, never a guess), or `user_session_required` /
 `other_platform` (this Controller may not ask on your behalf).
 
+### Packages without a network
+
+This is for Platforms with a wheel store, which none can have yet (see
+[Compute nodes without a network](configuration#compute-nodes-without-a-network)).
+
+- **While packages are downloaded**, `status().package_download` says how far that is.
+  `nest execution status` and the progress line of a blocking call show it as
+  `Downloading packages (312 MB of 1.2 GB)`.
+- **An environment that works may not be possible to build again**, for example because
+  the store came later, and a package in `uv.lock` has no wheel that Nest can use.
+  `status().rebuild_notice` then has the number of such packages and their names, and
+  the SDK warns once per environment and process with a
+  `nest.package_status.EnvironmentRebuildWarning`, also after a blocking call. The run
+  itself isn't affected.
+
+Only the run's submitter and the Project's Owners and Admins get the names. Others who
+may see the run get the number. `nest execution status <id>` prints every name; the
+warning has at most 20.
+
+The Controller finds this out in the background, after a run with a ready environment
+was submitted. The first run of an environment therefore often shows nothing, and a
+later one does. A very short run, or one submitted while much waits for its check or
+just before the Controller stops, can also stay without the notice.
+
 ## Exit codes and logs
 
 Once an execution is final, `status()` also reports:
@@ -395,6 +419,7 @@ durably recorded for the attempt; nothing is guessed:
 | Stage | Meaning |
 | --- | --- |
 | `preparing` | Accepted; nothing has been sent to Slurm yet. |
+| `downloading_packages` | The run waits for a check or download of its packages, which other runs may share. Only on a Platform with a wheel store (see below). |
 | `environment_build` | The environment build job was submitted. |
 | `staging` | The environment is ready; the call is being staged and the worker submitted. |
 | `submitting` | A batch job's `sbatch` is in progress. |
