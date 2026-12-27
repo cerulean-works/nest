@@ -1,0 +1,438 @@
+"""
+What the database keeps about packages for Platforms whose compute nodes have no
+network (migration 0053, #435): each waiting run's download, the wheels of each lock,
+wheels to check before their next use, and whether a ready environment could be built
+again.
+
+Controller-internal. Reads that can show a package name go through one execution of
+one Project, which the caller has already authorized. Every time is the database's own
+clock, so Controllers agree.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
+from uuid import UUID
+
+from ..wheel_selection import Refusal
+from ._transaction import as_uuid, transaction
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Iterable, Mapping
+
+    from .connection import Database
+
+__all__ = [
+    "DownloadProgress",
+    "EnvironmentSelection",
+    "PackageDownload",
+    "PackageRegistry",
+]
+
+_ACTIVE_PHASES = ("waiting", "downloading", "checking")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_REASON = re.compile(r"[a-z][a-z_]{0,63}")
+_ARCHITECTURE = re.compile(r"[a-z0-9_]{1,32}")
+_MAX_INTEGER = 2**31 - 1
+_MAX_BIGINT = 2**63 - 1
+
+SELECTION_RETRY = timedelta(hours=24)
+"""When a check that gave no answer is due again."""
+
+# The attempts among %(attempts)s that still wait: `submitting`, no `sbatch` begun and
+# nobody asked to cancel. Locks their rows, in one order, so a cancellation or a
+# recovery either came first and the attempt isn't here, or waits until this commits.
+_WAITING = (
+    "waiting AS MATERIALIZED (SELECT id, platform_id FROM execution_attempts "
+    "WHERE id = ANY(%(attempts)s::bigint[]) AND status = 'submitting' "
+    "AND sbatch_fence = 'armed' AND cancel_requested_at IS NULL "
+    "ORDER BY id FOR NO KEY UPDATE)"
+)
+
+
+def _hash(value: str, name: str) -> str:
+    if not isinstance(value, str) or not _SHA256.fullmatch(value):
+        raise ValueError(f"{name} must be 64 lowercase hex digits")
+    return value
+
+
+@dataclass(frozen=True)
+class DownloadProgress:
+    """How far a download is: `phase` (`waiting`, `downloading` or `checking`) and what
+    is in the store or on its way."""
+
+    phase: str
+    files_done: int = 0
+    bytes_done: int = 0
+
+    def __post_init__(self) -> None:
+        # One statement updates every waiting run, so a bad value must fail here.
+        if self.phase not in _ACTIVE_PHASES:
+            raise ValueError("Unknown download phase")
+        if not 0 <= self.files_done <= _MAX_INTEGER or not 0 <= self.bytes_done <= _MAX_BIGINT:
+            raise ValueError("Download progress is out of range")
+
+
+@dataclass(frozen=True)
+class PackageDownload:
+    """
+    One attempt's package download, as recorded.
+
+    Attributes:
+        phase (`str`): `waiting`, `downloading`, `checking`, `ready` or `failed`. An
+            attempt that ended otherwise keeps the last one.
+        list_sha256 (`str | None`), files (`int | None`): Set once the wheels are chosen.
+        bytes (`int | None`): `None` also when the lock doesn't give every size.
+        reason (`str | None`): A fixed code, for `failed`.
+    """
+
+    attempt_id: int
+    environment_id: str
+    phase: str
+    list_sha256: str | None
+    files: int | None
+    files_done: int
+    bytes: int | None
+    bytes_done: int
+    reason: str | None
+    created_at: datetime
+    updated_at: datetime
+    finished_at: datetime | None
+
+
+@dataclass(frozen=True)
+class EnvironmentSelection:
+    """Whether an environment could be built again: `result` is `unknown`, `supported`
+    or `refused`, and `refusals` names every package that prevents it."""
+
+    result: str
+    refusals: tuple[Refusal, ...]
+
+
+class PackageRegistry:
+    """
+    Records and reads for package downloads.
+
+    Args:
+        database ([`db.Database`]): The Controller's database.
+    """
+
+    def __init__(self, database: Database):
+        self.database = database
+
+    # Waiting runs ----------------------------------------------------------------
+
+    def keep_waiting(self, waiting: Mapping[int, DownloadProgress | None]) -> frozenset[int]:
+        """
+        Updates every waiting attempt in one statement, so that recovery
+        ([`db.ExecutionRegistry.mark_interrupted`]) leaves it alone, and records its
+        progress unless that is `None`.
+
+        This is also the check before an attempt takes a slot, a lead, a step or a
+        thread: only those returned may.
+
+        Returns:
+            `frozenset[int]`: The attempts that still wait. Any other one was
+                cancelled, settled, or has an `sbatch` behind it.
+        """
+        if not waiting:
+            return frozenset()
+        known = [(attempt, progress) for attempt, progress in waiting.items() if progress]
+        with transaction(self.database, None, "update waiting attempts") as cursor:
+            rows = cursor.execute(
+                f"WITH {_WAITING}, "
+                "progress AS (SELECT * FROM unnest(%(known)s::bigint[], %(phases)s::text[], "
+                "%(files)s::integer[], %(bytes)s::bigint[]) AS p (id, phase, files, bytes)), "
+                # Clamped, never refused: a wrong number must not stop the other runs.
+                "recorded AS (UPDATE attempt_package_downloads d SET "
+                "phase = CASE WHEN d.list_sha256 IS NULL THEN 'waiting' ELSE p.phase END, "
+                "files_done = LEAST(p.files, COALESCE(d.files, 0)), "
+                "bytes_done = LEAST(p.bytes, d.bytes), updated_at = now() "
+                "FROM waiting w JOIN progress p ON p.id = w.id "
+                "WHERE d.attempt_id = w.id AND d.finished_at IS NULL) "
+                "UPDATE execution_attempts a SET updated_at = now() "
+                "FROM waiting w WHERE a.id = w.id RETURNING a.id",
+                {
+                    "attempts": list(waiting),
+                    "known": [attempt for attempt, _ in known],
+                    "phases": [progress.phase for _, progress in known],
+                    "files": [progress.files_done for _, progress in known],
+                    "bytes": [progress.bytes_done for _, progress in known],
+                },
+            ).fetchall()
+        return frozenset(row["id"] for row in rows)
+
+    def join_download(self, attempt_id: int, environment_id: str) -> bool:
+        """Records, once, that a waiting attempt needs packages. `False` if it no longer
+        waits or already has a record."""
+        with transaction(self.database, None, "record a package download") as cursor:
+            row = cursor.execute(
+                f"WITH {_WAITING} INSERT INTO attempt_package_downloads "
+                "(attempt_id, platform_id, environment_id) "
+                "SELECT id, platform_id, %(environment)s FROM waiting "
+                "ON CONFLICT (attempt_id) DO NOTHING RETURNING attempt_id",
+                {
+                    "attempts": [attempt_id],
+                    "environment": _hash(environment_id, "environment_id"),
+                },
+            ).fetchone()
+        return row is not None
+
+    def list_wheels(
+        self,
+        attempts: Collection[int],
+        *,
+        platform_id: UUID | str,
+        list_sha256: str,
+        wheels: Iterable[str],
+        total_bytes: int | None,
+    ) -> frozenset[int]:
+        """
+        Records the chosen wheels, before the first byte is downloaded: from then on
+        cleanup keeps them while one of these attempts is unfinished.
+
+        Args:
+            wheels (`Iterable[str]`): The wheels' SHA-256 hashes.
+            total_bytes (`int | None`): `None` if the lock doesn't give every size.
+
+        Returns:
+            `frozenset[int]`: The attempts that wait and now have this list. If it is
+                empty, nothing may be downloaded.
+
+        Raises:
+            `ValueError`: If the same list hash is recorded with other wheels.
+        """
+        platform = as_uuid(platform_id, "platform_id")
+        _hash(list_sha256, "list_sha256")
+        hashes = sorted({_hash(wheel, "A wheel's hash") for wheel in wheels})
+        if total_bytes is not None and not 0 <= total_bytes <= _MAX_BIGINT:
+            raise ValueError("total_bytes is out of range")
+        with transaction(self.database, None, "record a wheel list") as cursor:
+            cursor.execute(
+                "INSERT INTO wheel_lists (platform_id, list_sha256, wheels) "
+                "VALUES (%s, %s, %s) ON CONFLICT (platform_id, list_sha256) DO NOTHING",
+                (platform, list_sha256, hashes),
+            )
+            same = cursor.execute(
+                "SELECT wheels = %s::text[] AS same FROM wheel_lists "
+                "WHERE platform_id = %s AND list_sha256 = %s",
+                (hashes, platform, list_sha256),
+            ).fetchone()
+            if same is None or not same["same"]:
+                raise ValueError("This list hash is recorded with other wheels")
+            rows = cursor.execute(
+                f"WITH {_WAITING} UPDATE attempt_package_downloads d SET "
+                "list_sha256 = %(list)s, files = %(files)s, bytes = %(bytes)s, "
+                "updated_at = now() FROM waiting w "
+                "WHERE d.attempt_id = w.id AND d.platform_id = %(platform)s "
+                "AND d.finished_at IS NULL "
+                "AND (d.list_sha256 IS NULL OR d.list_sha256 = %(list)s) "
+                "RETURNING d.attempt_id",
+                {
+                    "attempts": list(attempts),
+                    "platform": platform,
+                    "list": list_sha256,
+                    "files": len(hashes),
+                    "bytes": total_bytes,
+                },
+            ).fetchall()
+        return frozenset(row["attempt_id"] for row in rows)
+
+    def finish_downloads(
+        self, attempts: Collection[int], *, reason: str | None = None
+    ) -> frozenset[int]:
+        """
+        Makes the downloads of waiting attempts final: `ready`, or `failed` with the
+        fixed code `reason`. A failed run records this before its attempt fails.
+
+        Returns:
+            `frozenset[int]`: The attempts whose download this call finished.
+        """
+        if reason is not None and not _REASON.fullmatch(reason):
+            raise ValueError("reason must be a fixed code")
+        with transaction(self.database, None, "finish package downloads") as cursor:
+            rows = cursor.execute(
+                f"WITH {_WAITING} UPDATE attempt_package_downloads d SET "
+                "phase = CASE WHEN %(reason)s::text IS NULL THEN 'ready' ELSE 'failed' END, "
+                "reason = %(reason)s, "
+                "files_done = CASE WHEN %(reason)s::text IS NULL THEN files ELSE files_done END, "
+                "bytes_done = CASE WHEN %(reason)s::text IS NULL "
+                "THEN COALESCE(bytes, bytes_done) ELSE bytes_done END, "
+                "finished_at = now(), updated_at = now() FROM waiting w "
+                "WHERE d.attempt_id = w.id AND d.finished_at IS NULL "
+                "AND (%(reason)s::text IS NOT NULL OR d.list_sha256 IS NOT NULL) "
+                "RETURNING d.attempt_id",
+                {"attempts": list(attempts), "reason": reason},
+            ).fetchall()
+        return frozenset(row["attempt_id"] for row in rows)
+
+    def downloads(self, execution_id: str, *, project_id: UUID | str) -> dict[int, PackageDownload]:
+        """The execution's downloads by attempt ID; `{}` outside `project_id`."""
+        with transaction(self.database, None, "read package downloads") as cursor:
+            rows = cursor.execute(
+                "SELECT d.attempt_id, d.environment_id, d.phase, d.list_sha256, d.files, "
+                "d.files_done, d.bytes, d.bytes_done, d.reason, d.created_at, d.updated_at, "
+                "d.finished_at FROM attempt_package_downloads d "
+                "JOIN execution_attempts a ON a.id = d.attempt_id "
+                "JOIN executions e ON e.execution_id = a.execution_id "
+                "WHERE a.execution_id = %s AND e.project_id = %s",
+                (execution_id, as_uuid(project_id, "project_id")),
+            ).fetchall()
+        return {row["attempt_id"]: PackageDownload(**row) for row in rows}
+
+    # Wheels to check before use ---------------------------------------------------
+
+    def mark_list(self, platform_id: UUID | str, list_sha256: str) -> int:
+        """
+        Marks every wheel of a list "check before use", each with a new number, also
+        one that is marked already.
+
+        Returns:
+            `int`: How many were marked.
+
+        Raises:
+            `LookupError`: If the list isn't recorded, so nothing was marked.
+        """
+        key = (as_uuid(platform_id, "platform_id"), _hash(list_sha256, "list_sha256"))
+        with transaction(self.database, None, "mark wheels for a check") as cursor:
+            known = cursor.execute(
+                "SELECT 1 FROM wheel_lists WHERE platform_id = %s AND list_sha256 = %s", key
+            ).fetchone()
+            if known is None:
+                raise LookupError("The wheel list is not recorded")
+            return cursor.execute(
+                "INSERT INTO wheel_checks (platform_id, sha256) "
+                "SELECT platform_id, unnest(wheels) AS sha256 FROM wheel_lists "
+                "WHERE platform_id = %s AND list_sha256 = %s ORDER BY sha256 "
+                "ON CONFLICT (platform_id, sha256) DO UPDATE SET mark = DEFAULT, "
+                "marked_at = now()",
+                key,
+            ).rowcount
+
+    def marks(self, platform_id: UUID | str, wheels: Iterable[str]) -> dict[str, int]:
+        """The marked ones among `wheels`, each with its mark's number. Read it before
+        the check starts, for [`db.packages.PackageRegistry.clear_mark`]."""
+        with transaction(self.database, None, "read marked wheels") as cursor:
+            rows = cursor.execute(
+                "SELECT sha256, mark FROM wheel_checks WHERE platform_id = %s AND sha256 = ANY(%s)",
+                (
+                    as_uuid(platform_id, "platform_id"),
+                    [_hash(wheel, "A wheel's hash") for wheel in wheels],
+                ),
+            ).fetchall()
+        return {row["sha256"]: row["mark"] for row in rows}
+
+    def clear_mark(self, platform_id: UUID | str, wheel: str, mark: int) -> bool:
+        """Removes a wheel's mark after a check, only if it still has the number noted
+        before that check. `False` means it was marked again, or is already cleared."""
+        with transaction(self.database, None, "clear a wheel's mark") as cursor:
+            return (
+                cursor.execute(
+                    "DELETE FROM wheel_checks WHERE platform_id = %s AND sha256 = %s AND mark = %s",
+                    (
+                        as_uuid(platform_id, "platform_id"),
+                        _hash(wheel, "A wheel's hash"),
+                        mark,
+                    ),
+                ).rowcount
+                == 1
+            )
+
+    # Whether a ready environment could be built again -------------------------------
+
+    def link_selection(
+        self, attempt_id: int, environment_id: str, *, architecture: str, policy: str
+    ) -> int | None:
+        """
+        Links an attempt, once, to the result for its environment on its Platform,
+        which starts as `unknown`.
+
+        Returns:
+            `int | None`: The result's ID if its check is due, for
+                [`db.packages.PackageRegistry.claim_selection`]; otherwise `None`.
+        """
+        if not _ARCHITECTURE.fullmatch(architecture):
+            raise ValueError("Invalid architecture")
+        values = {
+            "attempt": attempt_id,
+            "environment": _hash(environment_id, "environment_id"),
+            "architecture": architecture,
+            "policy": _hash(policy, "policy"),
+            "retry": SELECTION_RETRY,
+        }
+        with transaction(self.database, None, "record an environment's check") as cursor:
+            cursor.execute(
+                "INSERT INTO environment_selections "
+                "(platform_id, environment_id, architecture, policy) "
+                "SELECT platform_id, %(environment)s, %(architecture)s, %(policy)s "
+                "FROM execution_attempts WHERE id = %(attempt)s "
+                "ON CONFLICT (platform_id, environment_id, architecture, policy) DO NOTHING",
+                values,
+            )
+            row = cursor.execute(
+                "SELECT s.id, s.result = 'unknown' AND (s.tried_at IS NULL "
+                "OR s.tried_at < now() - %(retry)s) AS due "
+                "FROM environment_selections s "
+                "JOIN execution_attempts a ON a.platform_id = s.platform_id "
+                "WHERE a.id = %(attempt)s AND s.environment_id = %(environment)s "
+                "AND s.architecture = %(architecture)s AND s.policy = %(policy)s",
+                values,
+            ).fetchone()
+            if row is None:
+                return None
+            cursor.execute(
+                "INSERT INTO attempt_environment_selections (attempt_id, selection_id) "
+                "VALUES (%s, %s) ON CONFLICT (attempt_id) DO NOTHING",
+                (attempt_id, row["id"]),
+            )
+        return row["id"] if row["due"] else None
+
+    def claim_selection(self, selection_id: int) -> bool:
+        """Takes a check that is due, right before it runs: `True` for one caller only,
+        in any Controller. If it gives no answer, it is due again after a day."""
+        with transaction(self.database, None, "start an environment's check") as cursor:
+            row = cursor.execute(
+                "UPDATE environment_selections SET tried_at = now() "
+                "WHERE id = %s AND result = 'unknown' "
+                "AND (tried_at IS NULL OR tried_at < now() - %s) RETURNING id",
+                (selection_id, SELECTION_RETRY),
+            ).fetchone()
+        return row is not None
+
+    def decide_selection(self, selection_id: int, refusals: Collection[Refusal]) -> bool:
+        """Fills in a check's result, once: `refused` with every package in `refusals`,
+        or `supported` if there is none. A check without an answer records nothing."""
+        names = json.dumps([asdict(refusal) for refusal in refusals]) if refusals else None
+        with transaction(self.database, None, "record an environment's check result") as cursor:
+            row = cursor.execute(
+                "UPDATE environment_selections SET result = %s, refusals = %s::jsonb, "
+                "decided_at = now() WHERE id = %s AND result = 'unknown' RETURNING id",
+                ("refused" if refusals else "supported", names, selection_id),
+            ).fetchone()
+        return row is not None
+
+    def selections(
+        self, execution_id: str, *, project_id: UUID | str
+    ) -> dict[int, EnvironmentSelection]:
+        """The results linked to the execution's attempts, by attempt ID; `{}` outside
+        `project_id`. The only way to read package names."""
+        with transaction(self.database, None, "read environment checks") as cursor:
+            rows = cursor.execute(
+                "SELECT l.attempt_id, s.result, s.refusals "
+                "FROM attempt_environment_selections l "
+                "JOIN environment_selections s ON s.id = l.selection_id "
+                "JOIN execution_attempts a ON a.id = l.attempt_id "
+                "JOIN executions e ON e.execution_id = a.execution_id "
+                "WHERE a.execution_id = %s AND e.project_id = %s",
+                (execution_id, as_uuid(project_id, "project_id")),
+            ).fetchall()
+        return {
+            row["attempt_id"]: EnvironmentSelection(
+                row["result"], tuple(Refusal(**refusal) for refusal in row["refusals"] or ())
+            )
+            for row in rows
+        }

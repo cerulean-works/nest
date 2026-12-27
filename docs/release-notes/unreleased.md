@@ -218,6 +218,10 @@
 - **Console language (#466).** Database migration `0052_user_locale` adds the
   nullable `users.locale`, the Console language a User chose. Additive. See
   *0052: Console language* in the database docs.
+- **Package downloads (#435).** Database migration `0053_package_downloads` adds five
+  tables for Platforms whose compute nodes have no network. Additive, and empty until
+  a Platform has a wheel store, which this release doesn't accept yet. See *0053:
+  Package downloads* in the database docs.
 
 ## Run archive
 

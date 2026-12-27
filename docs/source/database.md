@@ -486,6 +486,7 @@ and a database upgraded release by release end with the same schema.
 | 0049 | `scratch_maintenance` | **Scratch maintenance (#431 Phase 2):** `attempt_input_deletions`, what became of each final attempt's `input.pkl` (`deleted`, `missing` or `refused` with a detail), recorded once (`NEST_INPUT_DELETE_AT_TERMINAL`, off by default); `platform_disk_reports`, each Platform's latest disk level and percentage (`NEST_DISK_CHECK`, off by default). Written only with those settings on; empty otherwise. Additive |
 | 0051 | `api_tokens` | **Personal API tokens and the Usage API (#457):** `api_tokens`, each User's tokens: name, scopes (`usage.read`, optionally `users.read_identity` and `admin.usage.read`), the Project allowlist or `all_projects`, a per-token salt and HMAC-SHA256 of the secret keyed by it (never the secret), creation, a mandatory expiry (at most a year, 90 days with `admin.usage.read`), last use, rotation and revocation with its reason. `execution_attempt_accounting.observed_gpu_types`, the inventory's logical type for each GRES of a mixed-type allocation, written by the collector from now on. Partial indexes for the GPU-hour reads' time ranges. Additive: existing rows keep NULL |
 | 0052 | `user_locale` | **Console language (#466):** `users.locale`, the Console language a User chose (`en` or `zh-TW`, a CHECK on a short BCP 47 shape), set through `/api/account/locale` only while `NEST_CONSOLE_LANGUAGES` offers it. Additive: existing Users keep NULL, which follows the browser |
+| 0053 | `package_downloads` | **Packages for compute nodes without a network (#435):** `attempt_package_downloads` (one row per run that waits for packages: phase, progress, reason code), `wheel_lists` (the wheels of each lock, per Platform), `wheel_checks` (wheels to check before their next use), `environment_selections` (whether a ready environment could be built again) and `attempt_environment_selections` (which run has which result). Additive: only new tables, empty on a Platform without a wheel store |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -494,6 +495,18 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0053: Package downloads
+
+**Upgrade.** `nest-db upgrade` creates five empty tables. No existing table, row or
+column changes. They stay empty until a Platform has a wheel store.
+
+**What stays.** Runs are never deleted, so neither are their rows. Package names of
+a refused environment are stored once per Platform, without a User, Project or run,
+and are read only through a run that has this result, by those who may read the run.
+
+**Rollback.** Restore the backup taken before the upgrade, as for every migration.
+Files in the wheel store are not part of the backup and need no restore.
 
 #### 0052: Console language
 

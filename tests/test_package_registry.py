@@ -1,0 +1,520 @@
+"""What the database keeps about package downloads (migration 0053, #435).
+
+Against a real PostgreSQL named by `NEST_TEST_DATABASE_URL`, as `test_executions.py`.
+"""
+
+import threading
+import time
+from datetime import timedelta
+
+import psycopg
+from postgres_fixture import connect
+from test_executions import _Base
+
+from nest.db import ExecutionNotFoundError
+from nest.db.packages import DownloadProgress, PackageRegistry
+from nest.wheel_selection import Refusal
+
+ENV = "e" * 64
+LIST = "1" * 64
+WHEELS = ["a" * 64, "b" * 64, "c" * 64]
+POLICY = "d" * 64
+TABLES = (
+    "wheel_lists",
+    "attempt_package_downloads",
+    "wheel_checks",
+    "environment_selections",
+    "attempt_environment_selections",
+)
+
+
+class _PackagesBase(_Base):
+    def setUp(self):
+        super().setUp()
+        self.packages = PackageRegistry(self.db)
+
+    def attempt(self) -> int:
+        execution, _ = self.register()
+        return self.begin(execution.execution_id).id
+
+    def execution_of(self, attempt: int) -> str:
+        return self.one("SELECT execution_id FROM execution_attempts WHERE id = %s", attempt)[0]
+
+    def one(self, statement, *args):
+        row = self.conn.execute(statement, args).fetchone()
+        assert row is not None
+        return row
+
+    def age(self, *attempts: int) -> None:
+        self.conn.execute(
+            "UPDATE execution_attempts SET updated_at = now() - interval '1 hour' "
+            "WHERE id = ANY(%s)",
+            (list(attempts),),
+        )
+
+    def fresh(self, attempt: int) -> bool:
+        return self.one(
+            "SELECT updated_at > now() - interval '1 minute' FROM execution_attempts WHERE id = %s",
+            attempt,
+        )[0]
+
+    def cancel(self, attempt: int) -> None:
+        self.registry.request_cancel(
+            self.execution_of(attempt), project_id=self.project, user_id=self.owner
+        )
+
+    def list_for(self, *attempts: int, total_bytes: int | None = 300, **changes):
+        values = {"platform_id": self.alpha.id, "list_sha256": LIST, "wheels": WHEELS, **changes}
+        return self.packages.list_wheels(attempts, total_bytes=total_bytes, **values)
+
+    def listed(self) -> int:
+        """An attempt that is ready to download."""
+        attempt = self.attempt()
+        self.assertTrue(self.packages.join_download(attempt, ENV))
+        self.assertEqual(self.list_for(attempt), {attempt})
+        return attempt
+
+    def download(self, attempt: int):
+        return self.packages.downloads(self.execution_of(attempt), project_id=self.project)[attempt]
+
+    def refused(self, constraint: str, statement: str, *args) -> None:
+        with self.subTest(statement=statement), self.assertRaises(psycopg.Error) as raised:
+            self.conn.execute(statement, args)
+        self.assertEqual(raised.exception.diag.constraint_name, constraint)
+
+    def when_blocked(self, holder: psycopg.Connection, call):
+        """Runs `call` in a thread until it waits for a lock of `holder`'s transaction;
+        returns a function that joins it and gives its result."""
+        results: list = []
+
+        def run():
+            try:
+                results.append(call())
+            except BaseException as exc:  # noqa: BLE001 - reported by the caller
+                results.append(exc)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        pid = holder.info.backend_pid
+        deadline = time.monotonic() + 20
+        while not self.one(
+            "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", pid
+        )[0]:
+            if time.monotonic() > deadline or not thread.is_alive():
+                self.fail(f"the call never waited for the lock: {results}")
+            time.sleep(0.02)
+
+        def finish():
+            thread.join(20)
+            [result] = results
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        return finish
+
+
+class WaitingTests(_PackagesBase):
+    """`keep_waiting`: the update of all waiting runs, and the check before each step."""
+
+    def test_only_attempts_that_still_wait_are_kept(self):
+        waiting, cancelled, fenced, failed = (self.attempt() for _ in range(4))
+        self.cancel(cancelled)
+        self.assertTrue(self.registry.pass_sbatch_fence(fenced))
+        self.age(failed)
+        [settled] = self.registry.mark_interrupted(timedelta(minutes=30))
+        self.assertEqual((settled.id, settled.error_kind), (failed, "interrupted_before_sbatch"))
+        self.age(waiting, fenced)
+        every = dict.fromkeys((waiting, cancelled, fenced, failed, 10**9))
+        self.assertEqual(self.packages.keep_waiting(every), {waiting})
+        self.assertTrue(self.fresh(waiting))
+        self.assertFalse(self.fresh(fenced))
+        self.assertEqual(self.packages.keep_waiting({}), frozenset())
+
+    def test_an_updated_attempt_is_not_interrupted(self):
+        kept, left = self.attempt(), self.attempt()
+        self.age(kept, left)
+        self.packages.keep_waiting({kept: None})
+        self.assertEqual(
+            [a.id for a in self.registry.mark_interrupted(timedelta(minutes=30))], [left]
+        )
+
+    def test_a_cancellation_that_commits_first_wins(self):
+        attempt, other = self.attempt(), self.attempt()
+        with connect(self.url) as holder, holder.transaction():
+            holder.execute(
+                "UPDATE execution_attempts SET cancel_requested_at = now() WHERE id = %s",
+                (attempt,),
+            )
+            finish = self.when_blocked(
+                holder, lambda: self.packages.keep_waiting({attempt: None, other: None})
+            )
+        self.assertEqual(finish(), {other})
+
+    def test_another_update_of_the_row_does_not_drop_the_attempt(self):
+        attempt = self.listed()
+        self.age(attempt)
+        with connect(self.url) as holder, holder.transaction():
+            holder.execute(
+                "UPDATE execution_attempts SET updated_at = now() - interval '59 minutes' "
+                "WHERE id = %s",
+                (attempt,),
+            )
+            finish = self.when_blocked(
+                holder,
+                lambda: self.packages.keep_waiting({attempt: DownloadProgress("checking", 1, 9)}),
+            )
+        self.assertEqual(finish(), {attempt})
+        self.assertTrue(self.fresh(attempt))
+        self.assertEqual(self.download(attempt).phase, "checking")
+
+    def test_updates_cancellations_and_recovery_at_once(self):
+        attempts = [self.attempt() for _ in range(8)]
+        errors: list[BaseException] = []
+        stop = threading.Event()
+
+        def update(order):
+            try:
+                while not stop.is_set():
+                    self.packages.keep_waiting(dict.fromkeys(order))
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=update, args=(order,)) for order in (attempts, attempts[::-1])
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            for attempt in attempts[::2]:
+                self.cancel(attempt)
+                self.registry.mark_interrupted(timedelta(hours=1))
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join(20)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.packages.keep_waiting(dict.fromkeys(attempts)), set(attempts[1::2]))
+
+
+class DownloadTests(_PackagesBase):
+    def test_a_download_from_start_to_ready(self):
+        attempt = self.attempt()
+        self.assertTrue(self.packages.join_download(attempt, ENV))
+        self.assertFalse(self.packages.join_download(attempt, ENV))  # once
+        first = self.download(attempt)
+        self.assertEqual((first.phase, first.files, first.bytes), ("waiting", None, None))
+        self.assertEqual(self.list_for(attempt), {attempt})
+        self.assertEqual(self.list_for(attempt), {attempt})  # again, as for a run that joins
+        for phase, files, size in (
+            ("downloading", 0, 50),
+            ("checking", 2, 200),
+            ("downloading", 1, 100),  # a damaged file is downloaded again
+            ("waiting", 1, 100),
+        ):
+            self.packages.keep_waiting({attempt: DownloadProgress(phase, files, size)})
+            now = self.download(attempt)
+            self.assertEqual((now.phase, now.files_done, now.bytes_done), (phase, files, size))
+        self.assertEqual(self.packages.finish_downloads([attempt]), {attempt})
+        done = self.download(attempt)
+        self.assertEqual(
+            (done.phase, done.files, done.files_done, done.bytes, done.bytes_done, done.reason),
+            ("ready", 3, 3, 300, 300, None),
+        )
+        # It waits for the build now: still kept, and its download stays as it is.
+        progress = DownloadProgress("downloading")
+        self.assertEqual(self.packages.keep_waiting({attempt: progress}), {attempt})
+        self.assertEqual(self.packages.finish_downloads([attempt], reason="late"), frozenset())
+        self.assertEqual(self.list_for(attempt), frozenset())
+        self.assertEqual(self.download(attempt), done)
+
+    def test_a_failure_reaches_every_waiting_run_and_no_other(self):
+        first, second, cancelled, ready = (self.listed() for _ in range(4))
+        unlisted = self.attempt()
+        self.packages.join_download(unlisted, ENV)
+        self.cancel(cancelled)
+        self.packages.finish_downloads([ready])
+        everyone = [first, second, cancelled, ready, unlisted]
+        self.assertEqual(
+            self.packages.finish_downloads(everyone, reason="package_store_full"),
+            {first, second, unlisted},
+        )
+        self.assertEqual(self.download(first).reason, "package_store_full")
+        self.assertEqual(self.download(cancelled).phase, "waiting")
+        self.assertEqual(self.download(ready).phase, "ready")
+
+    def test_nothing_starts_for_a_run_that_no_longer_waits(self):
+        attempt, joined = self.attempt(), self.attempt()
+        self.packages.join_download(joined, ENV)
+        self.cancel(attempt)
+        self.cancel(joined)
+        self.assertFalse(self.packages.join_download(attempt, ENV))
+        self.assertEqual(self.list_for(joined), frozenset())
+        self.assertEqual(self.packages.finish_downloads([joined]), frozenset())
+
+    def test_without_a_list_a_download_neither_starts_nor_ends_well(self):
+        attempt = self.attempt()
+        self.packages.join_download(attempt, ENV)
+        progress = DownloadProgress("downloading", 2, 50)
+        self.assertEqual(self.packages.keep_waiting({attempt: progress}), {attempt})
+        self.assertEqual(
+            (self.download(attempt).phase, self.download(attempt).files_done), ("waiting", 0)
+        )
+        self.assertEqual(self.packages.finish_downloads([attempt]), frozenset())
+
+    def test_a_wrong_number_never_stops_the_other_runs(self):
+        wrong, right, unsized = self.listed(), self.listed(), self.attempt()
+        self.packages.join_download(unsized, ENV)
+        self.list_for(unsized, total_bytes=None)
+        big = DownloadProgress("downloading", 99, 10**12)
+        updates = {wrong: big, right: DownloadProgress("checking", 1, 10), unsized: big}
+        self.assertEqual(self.packages.keep_waiting(updates), set(updates))
+        self.assertEqual(
+            (self.download(wrong).files_done, self.download(wrong).bytes_done), (3, 300)
+        )
+        self.assertEqual(self.download(right).phase, "checking")
+        self.assertEqual(
+            (self.download(unsized).bytes, self.download(unsized).bytes_done), (None, 10**12)
+        )
+        for values in (("ready",), ("waiting", -1), ("waiting", 2**31), ("waiting", 0, 2**63)):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                DownloadProgress(*values)
+
+    def test_a_list_names_the_same_wheels_for_ever(self):
+        attempt, other = self.listed(), self.attempt()
+        self.packages.join_download(other, ENV)
+        # The order and a wheel named twice make no difference.
+        self.assertEqual(self.list_for(other, wheels=[*WHEELS[::-1], WHEELS[0]]), {other})
+        with self.assertRaisesRegex(ValueError, "other wheels"):
+            self.list_for(other, wheels=WHEELS[:2])
+        # Another list neither replaces an attempt's own, nor one of another Platform.
+        self.assertEqual(self.list_for(attempt, list_sha256="2" * 64), frozenset())
+        third = self.attempt()
+        self.packages.join_download(third, ENV)
+        self.assertEqual(self.list_for(third, platform_id=self.beta.id), frozenset())
+        self.assertIsNone(self.download(third).list_sha256)
+        # A lock without packages has an empty list.
+        self.assertEqual(self.list_for(third, list_sha256="3" * 64, wheels=[]), {third})
+        self.assertEqual(self.download(third).files, 0)
+
+    def test_the_database_refuses_what_the_methods_never_write(self):
+        attempt, open_one = self.listed(), self.listed()
+        table = "attempt_package_downloads"
+        self.packages.finish_downloads([attempt], reason="tls")
+        for change in ("phase = 'waiting', reason = NULL, finished_at = NULL", "files_done = 1"):
+            self.refused(
+                f"{table}_final", f"UPDATE {table} SET {change} WHERE attempt_id = %s", attempt
+            )
+        for constraint, change in (
+            ("list_immutable", "list_sha256 = NULL, files = NULL, bytes = NULL"),
+            ("environment_id_immutable", f"environment_id = '{'f' * 64}'"),
+            ("files", "files_done = 4"),
+            ("bytes", "bytes_done = 301"),
+            ("reason", "phase = 'failed', finished_at = now()"),
+            ("finished", "phase = 'ready'"),
+        ):
+            self.refused(
+                f"{table}_{constraint}",
+                f"UPDATE {table} SET {change} WHERE attempt_id = %s",
+                open_one,
+            )
+        unlisted = self.attempt()
+        self.packages.join_download(unlisted, ENV)
+        self.refused(
+            f"{table}_listed",
+            f"UPDATE {table} SET phase = 'downloading' WHERE attempt_id = %s",
+            unlisted,
+        )
+        self.refused(
+            f"{table}_list",
+            f"UPDATE {table} SET list_sha256 = %s, files = 1 WHERE attempt_id = %s",
+            "9" * 64,
+            unlisted,
+        )
+        # Cleanup can't lose the list of a run that names it.
+        self.refused(f"{table}_list", "DELETE FROM wheel_lists WHERE list_sha256 = %s", LIST)
+        with self.assertRaises(psycopg.Error):
+            self.conn.execute("UPDATE wheel_lists SET wheels = '{}'")
+        for wheels in (["x"], [None], [WHEELS[0] + "\n"], ["a" * 64 + "," + "b" * 64 + "x"]):
+            self.refused(
+                "wheel_lists_wheels",
+                "INSERT INTO wheel_lists (platform_id, list_sha256, wheels) VALUES (%s, %s, %s)",
+                self.alpha.id,
+                "4" * 64,
+                wheels,
+            )
+
+    def test_reads_stay_in_the_project(self):
+        attempt = self.listed()
+        execution = self.execution_of(attempt)
+        self.assertEqual(
+            list(self.packages.downloads(execution, project_id=self.project)), [attempt]
+        )
+        self.assertEqual(self.packages.downloads(execution, project_id=self.other_project), {})
+
+
+class MarkTests(_PackagesBase):
+    def test_a_mark_made_during_the_check_stays(self):
+        self.listed()
+        self.assertEqual(self.packages.mark_list(self.alpha.id, LIST), 3)
+        noted = self.packages.marks(self.alpha.id, [WHEELS[0], "f" * 64])
+        self.assertEqual(list(noted), [WHEELS[0]])
+        self.assertEqual(self.packages.mark_list(self.alpha.id, LIST), 3)  # while it is checked
+        self.assertFalse(self.packages.clear_mark(self.alpha.id, WHEELS[0], noted[WHEELS[0]]))
+        again = self.packages.marks(self.alpha.id, WHEELS)
+        self.assertGreater(again[WHEELS[0]], noted[WHEELS[0]])
+        self.assertTrue(self.packages.clear_mark(self.alpha.id, WHEELS[0], again[WHEELS[0]]))
+        self.assertEqual(set(self.packages.marks(self.alpha.id, WHEELS)), set(WHEELS[1:]))
+
+    def test_a_number_is_never_used_again(self):
+        self.listed()
+        seen: set[int] = set()
+        for _ in range(4):
+            self.packages.mark_list(self.alpha.id, LIST)
+            marks = self.packages.marks(self.alpha.id, WHEELS)
+            self.assertFalse(seen & set(marks.values()))
+            seen |= set(marks.values())
+            for wheel, mark in marks.items():
+                self.assertTrue(self.packages.clear_mark(self.alpha.id, wheel, mark))
+        self.assertEqual(self.packages.marks(self.alpha.id, WHEELS), {})
+
+    def test_marks_belong_to_one_platform(self):
+        self.listed()
+        self.packages.mark_list(self.alpha.id, LIST)
+        self.assertEqual(self.packages.marks(self.beta.id, WHEELS), {})
+        with self.assertRaises(LookupError):
+            self.packages.mark_list(self.beta.id, LIST)
+
+    def test_overlapping_lists_marked_at_once(self):
+        self.listed()
+        other = self.attempt()
+        self.packages.join_download(other, ENV)
+        self.list_for(other, list_sha256="2" * 64, wheels=[*WHEELS[1:], "0" * 64])
+        errors: list[BaseException] = []
+
+        def mark(name):
+            try:
+                for _ in range(20):
+                    self.packages.mark_list(self.alpha.id, name)
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=mark, args=(name,)) for name in (LIST, "2" * 64)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(errors, [])
+
+
+class SelectionTests(_PackagesBase):
+    REFUSALS = (Refusal("demo", "1.0", "no_wheel"), Refusal("inner", None, "host", "x.example"))
+
+    def link(self, attempt: int, **changes) -> int | None:
+        values = {"architecture": "x86_64", "policy": POLICY, **changes}
+        return self.packages.link_selection(attempt, ENV, **values)
+
+    def result(self, attempt: int):
+        return self.packages.selections(self.execution_of(attempt), project_id=self.project)[
+            attempt
+        ]
+
+    def test_a_result_is_filled_in_once_for_every_linked_run(self):
+        first, second = self.attempt(), self.attempt()
+        check = self.link(first)
+        assert check is not None
+        self.assertEqual(self.link(second), check)
+        self.assertEqual((self.result(first).result, self.result(first).refusals), ("unknown", ()))
+        self.assertTrue(self.packages.claim_selection(check))
+        self.assertFalse(self.packages.claim_selection(check))  # another Controller
+        self.assertTrue(self.packages.decide_selection(check, self.REFUSALS))
+        self.assertFalse(self.packages.decide_selection(check, ()))
+        for attempt in (first, second):
+            self.assertEqual(self.result(attempt).result, "refused")
+            self.assertEqual(self.result(attempt).refusals, self.REFUSALS)
+        self.assertIsNone(self.link(self.attempt()))  # decided: nothing is due
+        self.refused(
+            "environment_selections_final",
+            "UPDATE environment_selections SET tried_at = now() WHERE id = %s",
+            check,
+        )
+
+    def test_a_check_without_an_answer_is_due_again_after_a_day(self):
+        attempt = self.attempt()
+        check = self.link(attempt)
+        assert check is not None
+        self.packages.claim_selection(check)
+        self.assertIsNone(self.link(self.attempt()))
+        self.conn.execute("UPDATE environment_selections SET tried_at = now() - interval '25 h'")
+        self.assertEqual(self.link(self.attempt()), check)
+        self.assertTrue(self.packages.claim_selection(check))
+        self.assertTrue(self.packages.decide_selection(check, ()))
+        self.assertEqual(self.result(attempt).result, "supported")
+
+    def test_another_policy_has_its_own_result_and_a_run_keeps_its_first(self):
+        attempt = self.attempt()
+        check = self.link(attempt)
+        assert check is not None
+        self.packages.decide_selection(check, ())
+        other = self.link(self.attempt(), policy="0" * 64)
+        self.assertNotIn(other, (None, check))
+        self.assertNotEqual(self.link(self.attempt(), architecture="aarch64"), check)
+        self.link(attempt, policy="0" * 64)
+        self.assertEqual(self.result(attempt).result, "supported")
+
+    def test_names_are_read_only_through_the_project(self):
+        attempt = self.attempt()
+        check = self.link(attempt)
+        assert check is not None
+        self.packages.decide_selection(check, self.REFUSALS)
+        execution = self.execution_of(attempt)
+        self.assertEqual(self.packages.selections(execution, project_id=self.other_project), {})
+        columns = {
+            row[0]
+            for row in self.conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'environment_selections'"
+            )
+        }
+        self.assertFalse({c for c in columns if "project" in c or "user" in c or "execution" in c})
+
+    def test_unknown_attempts_and_bad_values_record_nothing(self):
+        self.assertIsNone(self.link(10**9))
+        attempt = self.attempt()
+        for changes in ({"architecture": "x86 64"}, {"policy": "short"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.link(attempt, **changes)
+        self.assertEqual(self.one("SELECT count(*) FROM environment_selections")[0], 0)
+
+
+class ScopeTests(_PackagesBase):
+    def test_existing_operations_leave_the_tables_empty(self):
+        attempt = self.attempt()
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt))
+        with self.assertRaises(ExecutionNotFoundError):
+            self.registry.request_cancel(
+                self.execution_of(attempt), project_id=self.other_project, user_id=self.owner
+            )
+        for table in TABLES:
+            self.assertEqual(self.one(f"SELECT count(*) FROM {table}")[0], 0, table)
+
+    def test_the_migration_changes_no_existing_object(self):
+        """Compared with 0052: only new tables, their sequences and functions."""
+        from test_migration_chain import fingerprint
+
+        from nest.db import load_migrations, upgrade
+
+        before = self.database()
+        with connect(before) as conn:
+            upgrade(conn, load_migrations()[:52])
+            old = fingerprint(conn)
+            upgrade(conn, load_migrations()[:53])
+            new = fingerprint(conn)
+        for kind, objects in old.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(set(objects) - set(new[kind]), set())
+        added = {row[0] for row in set(new["columns"]) - set(old["columns"])}
+        self.assertEqual(added, set(TABLES))
+        self.assertTrue(
+            {row[0] for row in set(new["triggers"]) - set(old["triggers"])} <= set(TABLES)
+        )
