@@ -9,6 +9,7 @@ import base64
 import hashlib
 import io
 import os
+import signal
 import stat
 import subprocess
 import tempfile
@@ -962,15 +963,28 @@ class DeleteVerifiedFileTests(unittest.TestCase):
                     os.unlink(entry)
                 os.rmdir(directory)
 
+    KILLED_LS = """#!/bin/sh
+# Stands in for `ls` in the sweep's listing and ends its own process only.
+# `$$` here is the shell that runs this script. The sweep's shell started it,
+# and the test started the sweep's shell. No other process is named.
+kill -s KILL "$$"
+# Not reached unless the signal did not end the script.
+echo "stand-in for ls is still running"
+exit 99
+"""
+    """A stand-in for `ls` that is killed. It ends its own shell and no other process."""
+
     LISTINGS_THAT_DO_NOT_LIST: ClassVar[dict[str, str]] = {
         "fails before printing": "exit 2",
         "prints what an error prints and fails": 'echo "ls: cannot read" >&2; exit 2',
         "lists, then fails": 'command -p ls -A -- "$@"; exit 2',
+        "is killed": KILLED_LS,
     }
-    """What a stand-in for `ls` does. It exits or prints only; nothing is signalled."""
+    """Stand-ins for `ls`, in the text of their script. The first three exit or print only."""
 
-    def stand_in(self, script: str) -> None:
-        """Puts a stand-in for `ls` first on the remote shell's PATH."""
+    def stand_in(self, text: str) -> str:
+        """Puts a stand-in for `ls`, a script with this text, first on the remote
+        shell's PATH. Returns the script's path."""
         tools = os.path.join(self.root, "tools")
         if os.path.isdir(tools):
             os.unlink(os.path.join(tools, "ls"))
@@ -978,9 +992,17 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         os.mkdir(tools)
         ls = os.path.join(tools, "ls")
         with open(ls, "w") as f:
-            f.write(f"#!/bin/sh\n{script}\n")
+            f.write(text if text.startswith("#!") else f"#!/bin/sh\n{text}\n")
         os.chmod(ls, 0o755)
         self.env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+        return ls
+
+    def test_the_stand_in_that_is_killed_ends_its_own_shell_and_prints_nothing(self):
+        ls = self.stand_in(self.KILLED_LS)
+        # Started here by the test and by nothing else: its end is read back.
+        ended = subprocess.run(["sh", ls], capture_output=True, check=False)
+        self.assertEqual(ended.returncode, -signal.SIGKILL)
+        self.assertEqual((ended.stdout, ended.stderr), (b"", b""))
 
     def test_a_directory_holding_a_file_refuses_however_the_listing_ends(self):
         # What the sweep reads is the listing's output and whether it ended
