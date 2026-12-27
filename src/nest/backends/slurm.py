@@ -1745,6 +1745,11 @@ ENVIRONMENT_GC_TRASH = ".gc-trash"
 """Where environment GC moves what it removes, under the lock, before deleting it."""
 MAX_LISTED_ENVIRONMENTS = 20000
 """Most environments one GC pass lists."""
+GC_RUNTIME_LINES_PER_ENVIRONMENT = 16
+"""Stale runtimes one GC command removes at most per idle environment, and so
+the most runtime lines its answer holds per idle environment. The command counts
+its moves and is left at this many; the rest stay for a later pass. The answer's
+limit is sized with the same number, so it cannot overflow on runtime lines."""
 MAX_GC_CHUNK = 400
 """Most idle environments one GC command considers, so its command line stays far
 below the kernel's limit on one argument (128 KiB)."""
@@ -5181,6 +5186,15 @@ class SlurmBackend:
         Returns:
             [`backends.slurm.EnvironmentCollection`]: What was removed and kept.
 
+        One command removes at most
+        [`backends.slurm.GC_RUNTIME_LINES_PER_ENVIRONMENT`] stale runtimes of an
+        idle environment; the rest stay for a later pass. So the answer of one
+        command holds at most that many runtime lines per idle environment. When
+        the command fails, times out or overflows, the
+        error carries what it printed before, and
+        [`backends.slurm.SlurmBackend.arrived`] reads from it the removals
+        whose lines arrived whole.
+
         Raises:
             `ValueError`: If an ID or `days` is invalid, or `worker_workdir` is missing.
             [`errors.InfrastructureError`]: If the command fails, the directory
@@ -5223,7 +5237,9 @@ class SlurmBackend:
             '{ test -f "$m" && ! test -L "$m"; } || { echo "nest-gc unmarked $id"; continue; }; '
             f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] '
             '|| { echo "nest-gc recent $id"; continue; }; '
-            'mv -- "$id" "$t/$id" && echo "nest-gc removed $id"; '
+            # A removal whose line cannot be written ends the command: what
+            # was removed before is in the lines that arrived.
+            'mv -- "$id" "$t/$id" && { echo "nest-gc removed $id" || exit 1; }; '
             "done; "
             'if [ -n "$keep" ]; then '
             f"for id in {' '.join(idle)}; do "
@@ -5233,11 +5249,21 @@ class SlurmBackend:
             # period, as for removing it whole.
             f'm="$id/{mark}"; {{ test -f "$m" && ! test -L "$m"; }} || continue; '
             f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] || continue; '
+            "n=0; "
             'for r in "$id"/runtimes/*; do rid=${r##*/}; '
             'case "$rid" in *[!0-9a-f]*) continue ;; esac; [ ${#rid} -eq 64 ] || continue; '
             'case " $keep " in *" $rid "*) continue ;; esac; '
             '{ test -d "$r" && ! test -L "$r"; } || continue; '
-            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" && echo "nest-gc runtime $id $rid"; '
+            # Counted as soon as it is moved, before its line is written: the
+            # count does not depend on the line. At the limit the loop is left:
+            # the rest stay for a later pass. The number is the constant the
+            # answer's limit is sized with. A line which cannot be written ends
+            # the whole command: no more moves, no `nest-gc done`, and a
+            # failure for the caller. The one directory moved before it has
+            # no line; it stays in the trash and a later pass deletes it.
+            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" '
+            '&& { n=$((n + 1)); echo "nest-gc runtime $id $rid" || exit 1; }; '
+            f'[ "$n" -lt {GC_RUNTIME_LINES_PER_ENVIRONMENT} ] || break; '
             "done; done; fi; "
             "exec 9>&-; "
             # Deleting can take long on a parallel file system: it runs on after
@@ -5247,9 +5273,13 @@ class SlurmBackend:
             'nohup rm -rf -- "$t" $old </dev/null >/dev/null 2>&1 & '
             "echo 'nest-gc done'"
         )
-        output = self._ssh_bounded(command, 200 * (len(expired) + len(idle)) + 4096)
+        # One line of at most 200 bytes per environment, and room for the
+        # runtime lines of each idle one.
+        limit = (
+            200 * len(expired) + (200 + 150 * GC_RUNTIME_LINES_PER_ENVIRONMENT) * len(idle) + 4096
+        )
         result = EnvironmentCollection()
-        for raw in output.decode(errors="replace").splitlines():
+        for raw in self._ssh_bounded(command, limit).decode(errors="replace").splitlines():
             found = self._GC_LINE.fullmatch(raw.strip())
             if found is None:
                 raise InfrastructureError(
@@ -5273,6 +5303,31 @@ class SlurmBackend:
             raise InfrastructureError("Environment GC did not finish")
         return result
 
+    def arrived(self, error: InfrastructureError) -> EnvironmentCollection:
+        """
+        What an environment GC command reported it removed before it failed, timed
+        out or overflowed, read from the error's `partial_output` (what the
+        transport read before it raised).
+
+        A line is used only when it arrived whole (it ends with a newline): a cut
+        line, and whatever came after it, is never reported as removed.
+        """
+        result = EnvironmentCollection()
+        output = error.partial_output
+        if not output:
+            return result
+        for raw in output[: output.rfind(b"\n") + 1].splitlines():
+            # Decoded after the cut: a line is read as text only once it is whole.
+            line = raw.decode("utf-8", errors="replace")
+            found = self._GC_LINE.fullmatch(line.strip())
+            if found is None:
+                continue
+            if found.group(1) == "removed":
+                result.removed.append(found.group(2))
+            elif found.group(3) is not None:
+                result.runtimes.append((found.group(3), found.group(4)))
+        return result
+
     _INPUT_ANSWER = re.compile(
         rb"nest-input (deleted|missing|noroot|noenter|mismatch [a-z-]{1,20})\n"
     )
@@ -5284,6 +5339,13 @@ class SlurmBackend:
         a regular file of that name, in the attempt's own directory, whose
         physical path must be exactly `<work_root>/<execution>/attempts/<n>` (no
         symbolic link below `work_root`). Nothing else is removed.
+
+        The check and the removal are two steps a moment apart: another writer
+        of the attempt's directory can change what has the name `input.pkl`
+        between them, and what has that name when the file is removed is
+        removed. This window is an accepted limit. The removal never follows a
+        link and never leaves the attempt's own directory, which the shell
+        stays in.
 
         Returns:
             `str`: `deleted`, `missing` (no such file or directory), or
@@ -5305,8 +5367,11 @@ class SlurmBackend:
             # entered: a directory that cannot be entered (or searched, so what is
             # below it cannot be seen) is not known to be gone, and is retried.
             'cd -P -- "$a" 2>/dev/null || { d="$a"; '
-            'while ! test -e "$d" && ! test -L "$d"; do d=${d%/*}; done; '
-            'if [ "$d" != "$a" ] && (cd -P -- "$d") 2>/dev/null; '
+            # Walk up to the work root, no further: were the root to disappear
+            # meanwhile, an empty `$d` would never leave the loop.
+            'while [ -n "$d" ] && [ "$d" != "$r" ] && ! test -e "$d" && ! test -L "$d"; '
+            "do d=${d%/*}; done; "
+            'if [ -n "$d" ] && [ "$d" != "$a" ] && (cd -P -- "$d") 2>/dev/null; '
             "then echo 'nest-input missing'; else echo 'nest-input noenter'; fi; exit 0; }; "
             '[ "$(pwd -P)" = "$a" ] || { echo \'nest-input mismatch path\'; exit 0; }; '
             "if test -L input.pkl; then echo 'nest-input mismatch link'; "
