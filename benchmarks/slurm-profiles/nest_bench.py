@@ -2571,7 +2571,8 @@ _LAYOUT_NUMBERS = ("rank", "local_rank", "node_rank", "job_id")
 
 def _layout_problems(layout: Any) -> list[str]:
     """Where the `layout` of a workload record is not what the report reads: a
-    host's name, whole numbers for the ranks, and lists for the CPUs and the GPUs."""
+    host's name, whole numbers for the ranks, a list of whole numbers for the CPUs
+    and a list for the GPUs."""
     if not isinstance(layout, dict):
         return ["its layout is not an object"]
     problems = []
@@ -2580,8 +2581,10 @@ def _layout_problems(layout: Any) -> list[str]:
     for key in (*_LAYOUT_NUMBERS, "gpu_selected", "gpu_numa_node"):
         if layout.get(key) is not None and type(layout[key]) is not int:
             problems.append(f"its layout.{key} is not a whole number or null")
-    if not isinstance(layout.get("cpus"), list):
-        problems.append("its layout.cpus is not a list")
+    if not isinstance(layout.get("cpus"), list) or not all(
+        type(cpu) is int for cpu in layout["cpus"]
+    ):
+        problems.append("its layout.cpus is not a list of whole numbers")
     if layout.get("visible_gpus") is not None and not isinstance(layout["visible_gpus"], list):
         problems.append("its layout.visible_gpus is not a list or null")
     return problems
@@ -2645,6 +2648,7 @@ def record_problems(value: Any) -> list[str]:
                 set(metric) != _METRIC_KEYS
                 or not all(isinstance(metric[k], str) for k in ("name", "unit", "aggregate"))
                 or type(metric["higher_is_better"]) is not bool
+                or not isinstance(metric["samples"], list)
                 or not all(type(sample) in (int, float) for sample in metric["samples"])
             ):
                 problems.append("a metric is not a named unit with its samples")
