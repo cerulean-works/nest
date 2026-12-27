@@ -591,17 +591,41 @@ class EndTests(_StoreBase):
         self.free()
         self.assertEqual(self.sbatch_calls(), [])
 
+    def stop_the_clock(self) -> Callable[[float], None]:
+        """A blocking call's time goes on only when the test says so."""
+        now = [0.0]
+        self.runs.clock = lambda: now[0]
+        self.runs.blocking_seconds = 60.0
+        return lambda seconds: now.__setitem__(0, now[0] + seconds)
+
+    def test_a_blocking_calls_own_time_ends_before_a_download(self):
+        go_on = self.stop_the_clock()
+        with self.ready(None):
+            call = self.blocking()
+            self.waiting(1)
+            go_on(61)
+            failed = self.failure(call)
+        self.assertEqual(failed.code(), grpc.StatusCode.RESOURCE_EXHAUSTED)
+        self.assertEqual(
+            failed.details(),
+            "This call waited 1 minute for its packages. Run it again later, or submit it "
+            "detached.",
+        )
+        self.assertEqual((self.curls(), self.sbatch_calls()), (0, []))
+        self.free()
+
     def test_a_blocking_calls_own_time_ends_only_its_wait(self):
-        self.runs.blocking_seconds = 1.0
+        go_on = self.stop_the_clock()
         self.hold_download()
         call = self.blocking()
         self.downloading()
         execution_id = self.detached()
+        go_on(61)
         failed = self.failure(call)
         self.assertEqual(failed.code(), grpc.StatusCode.RESOURCE_EXHAUSTED)
         self.assertEqual(
             failed.details(),
-            "This call waited 1 second for its packages. The downloaded files are kept: run it "
+            "This call waited 1 minute for its packages. The downloaded files are kept: run it "
             "again to continue, or submit it detached.",
         )
         self.assertEqual(len(self.held()), 1)
@@ -612,18 +636,17 @@ class EndTests(_StoreBase):
 
     def test_a_blocking_calls_time_counts_from_its_start(self):
         """Not from the end of the check before admission."""
-        self.runs.blocking_seconds = 1.0
+        go_on = self.stop_the_clock()
         check = Preparations._check
 
         def slow(shared, member, timeout):
-            time.sleep(1.2)
+            go_on(61)
             return check(shared, member, timeout)
 
         self.hold_download()
         with mock.patch.object(Preparations, "_check", autospec=True, side_effect=slow):
-            started = time.monotonic()
-            self.failure(self.blocking())
-        self.assertLess(time.monotonic() - started, 2.1)
+            failed = self.failure(self.blocking())
+        self.assertEqual(failed.code(), grpc.StatusCode.RESOURCE_EXHAUSTED)
 
     def test_a_controller_that_stops_submits_nothing_and_recovery_settles(self):
         self.hold_download()

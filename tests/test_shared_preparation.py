@@ -121,22 +121,29 @@ class Downloads:
 
     def __init__(self) -> None:
         self.running = 0
+        self.begun = 0  # Those of them that have told their progress.
         self.most = 0
         self.started = 0
         self.lock = threading.Lock()
         self.end = threading.Event()
         self.error: Exception | None = None
+        self.silent = False  # The login node never answers the store's first step.
 
     def run(self, wheels, *, begin, wanted, progress, gained):
         with self.lock:
             self.running += 1
             self.started += 1
             self.most = max(self.most, self.running)
+        begun = 0
         try:
             if not begin(LIST, [w.sha256 for w in wheels], 1):
                 raise DownloadStopped
-            progress(DownloadProgress("downloading", 0, 1))
+            if not self.silent:
+                progress(DownloadProgress("downloading", 0, 1))
             self.gained = gained
+            with self.lock:
+                begun = 1
+                self.begun += 1
             while not self.end.wait(0.002):
                 if not wanted(0):
                     raise DownloadStopped
@@ -146,6 +153,7 @@ class Downloads:
         finally:
             with self.lock:
                 self.running -= 1
+                self.begun -= begun
 
 
 class World:
@@ -208,7 +216,7 @@ class World:
             time.sleep(0.002)
 
     def downloading(self, count: int = 1) -> None:
-        self.until(lambda: self.downloads.running == count)
+        self.until(lambda: self.downloads.running == self.downloads.begun == count)
 
     def finish_download(self) -> None:
         self.downloads.end.set()
@@ -217,7 +225,9 @@ class World:
     def settled(self) -> None:
         """Nothing is left: no slot, no group, no memory, no thread at work."""
         self.until(lambda: not self.shared._groups and not self.downloads.running)
-        assert self.slots.held() == 0 and self.shared._bytes == 0
+        # A thread gives the slot back a moment after its download has ended.
+        self.until(lambda: self.slots.held() == 0)
+        assert self.shared._bytes == 0
 
 
 @pytest.fixture
@@ -846,6 +856,27 @@ def test_the_wait_for_another_runs_build_ends(world):
     world.settled()
 
 
+def test_no_run_is_told_that_nothing_was_submitted_once_a_build_was(world):
+    """Also when the store had every package, so that no download began."""
+    world.shared._times = Times(download=100.0, build=1000.0)
+    world.downloads.silent = True
+    a, b = world.waiting("alice"), world.waiting("bob")
+    world.downloading()
+    world.finish_download()
+    world.until(lambda: state(a) == ("build", None))
+    since = world.now
+    for later in (101, 999):
+        world.now = since + later
+        world.shared.tick()
+        assert state(b) is None
+    world.now = since + 1001
+    world.shared.tick()
+    assert state(b) == ("failed", "build_wait_timeout")
+    a.leave()
+    b.leave()
+    world.settled()
+
+
 @pytest.mark.parametrize("ending", ["timeout", "lost"])
 def test_a_run_that_ended_stays_so_when_the_group_ends_later(world, ending):
     """Its reservation is released, so it must never be told to go on."""
@@ -1134,7 +1165,7 @@ def test_close_wakes_everyone_and_starts_nothing(world):
     for member in (a, b, c, late):
         member.leave()
     deadline = time.monotonic() + WAIT
-    while world.downloads.running and time.monotonic() < deadline:
+    while (world.downloads.running or world.slots.held()) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert world.downloads.running == world.slots.held() == 0
     assert world.downloads.started == 1

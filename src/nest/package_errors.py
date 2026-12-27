@@ -101,6 +101,13 @@ _MESSAGES = {
             "run it again to continue."
         ),
     ),
+    "no_answer": (
+        _TIMEOUT,
+        (
+            "The cluster didn't answer in time, so Nest couldn't prepare the packages. Nothing "
+            "was submitted: try again later."
+        ),
+    ),
     "build_wait_timeout": (
         _TIMEOUT,
         (
@@ -221,12 +228,15 @@ def waiting_full_error() -> PackageError:
     )
 
 
-def waited_error(seconds: float) -> PackageError:
-    """For a blocking call whose own time to wait is over."""
+def waited_error(seconds: float, *, kept: bool) -> PackageError:
+    """For a blocking call whose own time to wait is over. `kept` if a download started."""
+    again = (
+        "The downloaded files are kept: run it again to continue, or submit it detached."
+        if kept
+        else "Run it again later, or submit it detached."
+    )
     return PackageError(
-        _TIMEOUT,
-        f"This call waited {_duration(seconds)} for its packages. The downloaded files are "
-        "kept: run it again to continue, or submit it detached.",
+        _TIMEOUT, f"This call waited {_duration(seconds)} for its packages. {again}"
     )
 
 

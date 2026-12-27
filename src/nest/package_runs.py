@@ -249,7 +249,8 @@ class PackageRun:
         while (slot := self.proceed()) is None:
             check("its packages were ready")
             if owner.clock() >= until:
-                raise waited_error(owner.blocking_seconds)
+                started = self._member.progress() is not None
+                raise waited_error(owner.blocking_seconds, kept=started)
             if self._member.outcome is None:
                 self._member.wait(_POLL)
             else:

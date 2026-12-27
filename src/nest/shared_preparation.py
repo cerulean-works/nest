@@ -130,7 +130,8 @@ class Outcome:
         reason (`str | None`): For `failed`: a code of
             [`package_download.DownloadFailed`], or `unsupported`, `build_failed`
             (another run's build), `database`, `internal`, or a time limit:
-            `download_timeout`, `slot_timeout`, `build_wait_timeout`.
+            `download_timeout`, `slot_timeout`, `build_wait_timeout`, or `no_answer` (the
+            login node gave none until the run's time was over).
         wheels (`tuple[str, ...]`): For `failed`: the SHA-256 of the wheels concerned.
         list_sha256 (`str | None`): For `build`: the build's list.
         check ([`shared_preparation.Check`] | `None`): For `unsupported`: the same object
@@ -930,14 +931,13 @@ class Preparations:
                     if now - since > times.build:
                         late.append((member, Outcome("failed", "build_wait_timeout")))
                 elif now - member._admitted_at > times.download:
-                    late.append((member, Outcome("failed", "download_timeout")))
+                    late.append((member, self._too_late(member)))
                 elif (
                     group.slot is None
                     and member._slot_wait is not None
                     and now - member._slot_wait > times.slot
                 ):
-                    full = self._slots.full_for(member._principal)
-                    late.append((member, Outcome("failed", "slot_timeout", limit=full)))
+                    late.append((member, self._no_slot(member)))
         for member, outcome in late:
             with group.recording:
                 self._record_end([member], outcome.reason)
@@ -945,6 +945,25 @@ class Preparations:
                     self._end(member, outcome)
                     if group.lead is member:
                         group.lead = None
+
+    def _too_late(self, member: Member) -> Outcome:
+        """
+        What the run waited for when its whole time was over. Only a download that really
+        started leaves files behind, and stays the reason if the login node stops
+        answering later. The lock is held.
+        """
+        group = member._group
+        if group.progress is not None:  # Told once the store has answered.
+            return Outcome("failed", "download_timeout")
+        if group.ready is not None and group.wheels is None:
+            return Outcome("failed", "internal")  # The selection never succeeded.
+        if group.slot is None and member._slot_wait is not None:
+            return self._no_slot(member)
+        return Outcome("failed", "no_answer")
+
+    def _no_slot(self, member: Member) -> Outcome:
+        full = self._slots.full_for(member._principal)
+        return Outcome("failed", "slot_timeout", limit=full)
 
     def _advance(self, group: _Group) -> None:
         with self._lock:
