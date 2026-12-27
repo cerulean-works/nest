@@ -785,6 +785,31 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         with open(seen, "rb") as f:
             self.assertEqual(f.read(), b"not ours")
 
+    def test_a_dangling_link_put_under_the_mark_stops_the_sweep(self):
+        # A name can appear under `t` between the check of the mark and the
+        # line that makes it. With a dangling link there, nothing is under the
+        # name (`test -e` is false), so the line that makes the mark runs, and
+        # `set -C` refuses to make the mark through the link. The sweep stops
+        # there: it answers no `deleted`, the file keeps its bytes in the
+        # private directory, and nothing is made at the link's target, which
+        # is outside the private directory.
+        # This fails without `set -C` in that line: a file is then made at
+        # the link's target. It fails when the failure of that line is
+        # ignored: the sweep answers `deleted` then, with no mark made.
+        target = os.path.join(self.root, "elsewhere", "target")
+        os.mkdir(os.path.dirname(target))
+        self.interrupt()
+        self.race("nest-sweep-verified", f'ln -s {shlex.quote(target)} "$qd/t"')
+        with self.assertRaises(InfrastructureError):
+            self.delete()
+        self.assertFalse(os.path.lexists(self.path))
+        inside = os.path.join(self.attempt, ".nest-sweep-user.out.AbCd1234")
+        self.assertTrue(os.path.islink(os.path.join(inside, "t")))
+        self.assertEqual(os.readlink(os.path.join(inside, "t")), target)
+        with open(os.path.join(inside, "f"), "rb") as f:
+            self.assertEqual(f.read(), b"the output\n")
+        self.assertFalse(os.path.lexists(target))
+
     def test_a_deletion_removes_the_emptied_name_and_the_mark_by_name(self):
         # Stated behaviour, an accepted window: the emptied name `f` and the
         # mark `t` are removed by name after the truncation, and no command

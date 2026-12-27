@@ -339,14 +339,19 @@
   touches nothing in the directory. A sweep stopped while it removes an
   emptied file and its mark can leave the directory with that mark alone,
   empty; the next sweep answers `missing` for the file, and the leftover is
-  safe to remove. The sweep makes its mark only where no name is and never
-  writes over a name. The name windows of the three names it removes by name
-  (the emptied file and its mark after a truncation and in the recovery of
-  an emptied quarantine, and the quarantined name in a restore) are accepted
-  as a limit: a file put under one of those names inside the private
-  directory, between the last check and the removal, is removed unverified.
-  Only a process running as the HPC identity can put a file there. The
-  archived bytes are destroyed only through the checked descriptor. It is not yet safe to enable: a Controller with the sweep on
+  safe to remove. When the sweep makes its mark, a `t` that it finds is
+  taken as the mark without another check; `set -C` refuses only a regular
+  file or a dangling link under that name, and the sweep stops then. Anything
+  else put there in that moment falls under the same window: it can leave no
+  mark, or block the sweep until its timeout. The name windows of the two
+  names it removes by name, `f` and `t`, at three points (the emptied file
+  and its mark after a truncation and in the recovery of an emptied
+  quarantine, and the quarantined name in a restore) are accepted as a
+  limit: a file put under one of those names inside the private directory,
+  between the last check and the removal, is removed unverified. Only a
+  process running as the HPC identity can put a file there. The archived
+  bytes are destroyed only through the checked descriptor. It is not yet
+  safe to enable: a Controller with the sweep on
   refuses to start unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development
   and test only) until its enablement gates, listed in the run archive
   documentation, are resolved. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
