@@ -251,9 +251,14 @@ defaults](configuration#google-sign-in).
   sessions (a single login alone may have more) in one short transaction, then
   goes on where it stopped. A pass is at most 20 batches and starts again one
   second later while more ended logins are waiting, so the first sweep of an
-  existing deployment finishes in the background. With the setting unset nothing
-  is deleted; the checks a submission and a sign-in request make use the new
-  indexes either way.
+  existing deployment finishes in the background. While nothing is deleted, a pass
+  looks at 128 logins a batch, so at most 20 × 128 = 2,560 logins, and then waits
+  the whole interval: with the setting at one hour and 100,000 live logins, one
+  sweep of the table takes about 39 intervals. A batch that fails, for example on
+  a login too large for a statement timeout, is logged and skipped until the walk
+  comes back to it; the logins behind it are served all the same. With the setting
+  unset nothing is deleted; the checks a submission and a sign-in request make
+  use the new indexes either way.
 
 ## Refused sign-ins
 
