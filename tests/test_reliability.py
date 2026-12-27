@@ -328,6 +328,47 @@ class PendingReasonTests(unittest.TestCase):
         self.assertIn("--format='%T|%r|%P|%q|%a|%N'", remote.call_args.args[0])
         self.assertEqual(info.pending_category, PENDING_LIMIT)
 
+    def test_job_info_reads_a_short_squeue_line(self):
+        # Fields `squeue` leaves out are empty: the state alone is still an answer.
+        slurm = backend()
+        for line, expected in (
+            ("RUNNING", job("RUNNING")),
+            ("PENDING|Resources", job("PENDING", "Resources")),
+        ):
+            with (
+                self.subTest(line=line),
+                mock.patch.object(slurm, "_run_remote", return_value=line),
+            ):
+                self.assertEqual(slurm.job_info(9), expected)
+
+    def test_job_info_reads_every_run_of_a_requeued_job(self):
+        slurm = backend()
+        # As sacct answers a job Slurm requeued: one line per run, all of them
+        # only when it is asked for duplicates (-D).
+        runs = "PREEMPTED\nREQUEUED\nCOMPLETED"
+
+        def answer(command: str) -> str:
+            if command.startswith("squeue"):
+                return ""
+            return runs if "-D" in command else runs.splitlines()[0]
+
+        with mock.patch.object(slurm, "_run_remote", side_effect=answer) as remote:
+            self.assertEqual(slurm.job_info(9), job("COMPLETED"))
+        self.assertEqual(
+            [call.args[0].split(" ")[0] for call in remote.call_args_list], ["squeue", "sacct"]
+        )
+        self.assertIn("sacct -X -n -P -D --jobs=9 --format=State", remote.call_args_list[1].args[0])
+
+    def test_job_info_reports_a_requeued_job_still_running_as_running(self):
+        slurm = backend()
+        with mock.patch.object(
+            slurm, "_run_remote", side_effect=["", "PREEMPTED\nREQUEUED\nRUNNING"]
+        ):
+            self.assertEqual(slurm.job_info(9).state, "RUNNING")
+        # Only requeue markers: the next run is not in accounting yet.
+        with mock.patch.object(slurm, "_run_remote", side_effect=["", "REQUEUED\nREQUEUE_HOLD"]):
+            self.assertEqual(slurm.job_info(9).state, "REQUEUE_HOLD")
+
     def test_job_info_treats_none_as_no_reason(self):
         slurm = backend()
         with mock.patch.object(slurm, "_run_remote", return_value="RUNNING|None|gpu|normal|acct"):

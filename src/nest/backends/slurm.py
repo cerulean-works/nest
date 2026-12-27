@@ -2821,6 +2821,9 @@ class SlurmBackend:
         return {job: latest_job_state(found) for job, found in states.items()}
 
     def _queue_info(self, job_id: int, fields: list[str]) -> SlurmJobInfo:
+        # Fields `squeue` left out are empty, as before this was shared with the
+        # batch: a short answer names the state and reason at the least.
+        fields = [*fields, *[""] * 6]
         return SlurmJobInfo(
             job_id=job_id,
             state=fields[0].strip(),
