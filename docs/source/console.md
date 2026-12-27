@@ -112,23 +112,59 @@ Project's limits is in the [privileged API](privileged-api), not the Console. Se
 
 ## Runtime settings
 
-*Platform → Runtime settings* (`GET /api/admin/settings`) shows, read-only, every
-setting a platform admin will later be able to change at run time (#428): the
-Console connection settings (`console.*`) and the deployment limits (`limits.*`).
-Each setting shows the value **in force** on this Controller and its source
-(`File (nest.toml)`, `Environment` or `Default`; a default shows as *Not set*), from the same code
-as `nest-controller config show`.
+*Platform → Runtime settings* (`GET /api/admin/settings`) shows every deployment
+setting a platform admin can change at run time or will later be able to change
+(#428): the Console connection settings (`console.*`) and the deployment limits
+(`limits.*`). Each setting shows the value **in force** on this Controller and its
+source (`File (nest.toml)`, `Environment`, `Database` or `Default`; a default shows
+as *Not set*), from the same code as `nest-controller config show`.
 
-Nothing imports a setting yet, so a section with a stored version (only a manual
-database edit can create one) is not applied by this Nest version: the page says
-so beside that section, keeps showing the environment's values as in force and adds
-a *Stored vN* column, with each value that differs from what is in force in full ink. A stored
-version that doesn't load is named with its problem in one line. Such a Controller
-refuses to start at its next restart (see [Runtime settings](database#runtime-settings)).
+Only a platform administrator can open the page or call its write routes; every
+other caller is refused by the server whatever the Console shows. While the
+`console` section comes from env or file, *Import settings* opens a dialog that
+says version 1 copies the values set in the environment or file, not built-in
+defaults, and requires a reason. Before the import is confirmed, the dialog warns
+that importing fences every earlier Controller release: after the import, every
+earlier release refuses to start on this database, going back to an earlier
+release then means restoring a backup taken before the import, and a backup
+should be taken first. Once stored, the section shows a *Stored vN* column, its
+source is `Database`, and *Edit settings* opens a dialog for `Controller address`,
+`Controller TLS`, `Hosted profile` and `Install ref`, filled from the stored
+version; the reason is optional. The dialog shows the server's validation
+refusals value-free, and a stale save (`version_conflict`) keeps the values
+entered, reads the current version, says to check them and try again, and uses the
+new version on the next save. Before import, edits are refused as `not_imported`.
+Every change is audited (`settings.imported`, `settings.changed`); cross-origin
+refusals of the two write routes are also audited as denied with reason
+`cross_origin`, without the request values.
 
-*Replicas* lists every Controller sharing the database with its last heartbeat,
-Nest version and the fields it reports as differing from the stored version. A
-replica whose lease expired is marked *Stale*, and its drift as unknown.
+The Console gives each settings request 10 seconds and checks the shape of every
+answer before using it. A malformed or unfinished answer shows an error notice
+with *Try again* instead of a blank page; a save that times out or returns an
+unreadable answer never shows success, and the page reads the current settings
+again before enabling another attempt. If that refresh also fails, the page says
+to reload before trying again.
+
+A stored version is applied on the next Console render and connection request,
+without a restart: each replica refreshes on `NOTIFY nest_config_changed` and on a
+periodic check, so replicas converge within seconds. Environment and file values
+that differ from the stored ones are ignored; a warning notice names them. An
+invalid stored version is never replaced by env, file or an earlier version: the
+page names its problem in a notice, shows *Invalid stored setting* instead of
+values, hides the stored values, and `/api/connect` fails closed with
+`config_invalid`; *Edit settings* starts empty and lets an administrator write a
+valid version to repair it. Before a replica's first successful read of stored
+settings it answers `/api/connect` with `503 config_unavailable` and does not use
+env or file values for the section. The four `console.*` settings only change what the
+Connect panel shows; they cannot enable the hosted default or approve hosted pilot
+Users, and the server still refuses a hosted-session binding or an `install_ref`
+newer than the running Controller.
+
+The `limits.*` section stays read-only in this release; its stored version, if one
+exists, is shown the same way. *Replicas* lists every Controller sharing the
+database with its last heartbeat, Nest version and the fields it reports as
+differing from the stored version. A replica whose lease expired is marked
+*Stale*, and its drift as unknown.
 
 ## Last sign-in and last active
 

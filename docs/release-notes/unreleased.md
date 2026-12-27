@@ -275,15 +275,36 @@
   counts, latest disk check, and why all-zero counts may just mean the scratch features are off).
   The Console checks the storage answer's shape before showing it, shows an error in the section
   if the answer is malformed, and gives the read 10 seconds before showing a timeout error.
-- **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*
-  shows each deployment setting that will become Console-tunable (`console.*`,
+- **Runtime settings: import and edit the Console connection (#428 items 1 and 3).**
+  *Platform → Runtime settings* shows each deployment setting (`console.*`,
   `limits.*`) with its effective value and source, and every Controller replica's
-  lease and drift report. Migration 0046 adds `config_versions`, the immutable
+  lease and drift report. A platform administrator imports the deployment `console`
+  section from env/file as version 1 (explicit values only, reason required), then
+  edits `console.install_ref`, `controller_address`, `controller_tls` and
+  `hosted_profile` with optimistic concurrency, startup validation and
+  `settings.imported` / `settings.changed` audit; refused writes are audited as
+  `admin.settings.*` with outcome `denied`. Cross-origin refusals of the two
+  settings writes are also audited as denied with reason `cross_origin` and no
+  request values. Before the import is confirmed, its dialog warns that importing
+  fences every earlier Controller release: after the import, every earlier release
+  refuses to start on this database. Going back to an earlier release then means
+  restoring a backup taken before the import, so take a backup first; this release
+  has no settings release or rollback command. Changes apply on the next Console
+  render without a restart, env/file values for the section are ignored with a
+  drift warning, and an invalid stored version fails closed (`config_invalid`) and
+  can be repaired by writing a valid version. Before its first successful read of
+  stored settings, a Controller answers `/api/connect` with `503 config_unavailable`
+  and never uses env or file values. The Console validates the shape of every
+  settings answer and gives settings requests 10 seconds, so a malformed or
+  unfinished answer is shown as an error, never as success, and after a timed-out
+  or malformed save the page reads the current version before enabling another
+  attempt. Values with surrounding whitespace or control characters are refused,
+  and a lost unique or sequence version race answers `409 version_conflict`.
+  `limits.*` stays read-only. Migration 0046 adds `config_versions`, the immutable
   settings store shared with Platforms (#436 Phase 3), and the replica heartbeat;
-  `nest-controller config show --database` reports the source `database vN`.
-  Nothing writes a settings version yet. Storing one registers forward-guard
-  requirements that this release does not support, so this release refuses to
-  start on a database that holds one.
+  `nest-controller config show --database` reports the source `database vN`. This
+  release supports `config_db_settings` and `config_schema_console_v1` (written by
+  the import) and refuses to start on any other requirement it does not support.
 
 - **The Release Console derives its install ref (#424).** With
   `NEST_BUILD_CHANNEL=release` (set once in the Release deployment's environment),
@@ -346,17 +367,22 @@
   `0044_controller_requirements` adds the empty table `controller_requirements`.
   A Controller refuses to start (exit status 3) while it lists a requirement the
   Controller does not support, and `nest-db verify` and `nest-db status` report
-  it. Nothing in this release writes a row, so behaviour is unchanged. Later
-  features that a rolled-back Controller would silently ignore (database-backed
-  Platforms and settings, agent transport) write their requirement, so this must
-  be in a deployed release first. See *Controller requirements*.
-- **Runtime settings storage (#428 item 1).** Database migration
+  it. This release supports `config_db_settings` and
+  `config_schema_console_v1`, written when the deployment `console` section is
+  imported; other features' requirements (database-backed Platforms, agent
+  transport) remain unsupported until they ship. See *Controller requirements*.
+- **Runtime settings storage (#428 items 1 and 3).** Database migration
   `0046_config_versions` adds `config_versions` (immutable, numbered settings
   versions; storing one records `config_db_settings` and
   `config_schema_<section>_v<N>` in `controller_requirements`), and
   `controller_replicas` and `config_drift_reports` for each Controller's lease and
-  drift report, written every 30 seconds. See *Runtime
-  settings* in the database docs.
+  drift report, written every 30 seconds. The Console's *Runtime settings* page
+  imports and edits the deployment `console` section (see *Runtime
+  settings* in the database docs). Importing fences every earlier Controller
+  release: after the import, every earlier release refuses to start on this
+  database, and going back then means restoring a backup taken before the import,
+  so take a backup first. Manual SQL inserts into `config_versions` are validated on
+  load but are not recorded by a database audit trigger yet.
 - **Personal API tokens (#457).** Database migration `0051_api_tokens` adds
   `api_tokens` (salted HMAC-SHA256 per token, never the secret),
   `execution_attempt_accounting.observed_gpu_types` and three partial indexes for
