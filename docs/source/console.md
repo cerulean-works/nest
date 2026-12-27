@@ -40,6 +40,7 @@ use, but hiding a control changes nothing on the server.
 | Platform: Usage | `/console#/admin/usage` | `platform_admin` | Every Project's and User's GPU-hours and each User × Project pair, sortable, with CSV export; each read is audited (see [See GPU usage](gpu-usage)) |
 | Platform: All API tokens | `/console#/admin/api-tokens` | `platform_admin` | Everyone's API tokens, never their values, with owner, scopes, Projects, last use and expiry; revoke with a reason. A user's own are also on their page in *Users* (see [Read GPU usage from a service](usage-api)) |
 | Platform: CI access | `/console#/admin/ci-access` | `platform_admin` | Requests for CI access across Projects; approve, reject or revoke with a reason (see [Approve CI access requests](ci-access-approval)) |
+| Platform: Platforms | `/console#/admin/platforms`, `#/admin/platforms/<slug>` | `platform_admin` | The Platform catalog (name, slug, operator, scheduler, source, status, CPU-only and default markers) and each Platform's run storage health (see [Platform status](#platform-status)) |
 
 The sidebar lists Home, Invitations (with the number pending) and Connect, then
 your Projects. The Project you are viewing opens in place with its pages. Platform
@@ -310,6 +311,33 @@ the granted Platform's registered accounts (made the default when there is none
 yet), or approve the Provider this Controller checks. Below are the members, the
 Platform grants, account links and Provider approvals, each with its revoke or
 unlink, and the Project's recent changes from the security audit log.
+
+### Platform status
+
+*Platform → Platforms* lists every Platform on this Nest: its display name (with a *Default*
+marker where it is the default and *CPU only* when it has no GPUs), slug, operator, scheduler,
+where its record comes from (*Operator* for one managed in the database, *Environment* for one
+mirrored from the Provider Profile), and whether it is active or disabled. Opening one shows its
+summary at once and a separate **Run storage** section loaded on its own.
+
+The **Run storage** section reads `GET /api/admin/platforms/<slug>/storage`: the run archive counts
+(pending, archived, failed and refused), verified sweep (swept and refused), input deletion
+(deleted, missing and refused), and the latest disk check's level, percentage and time. Refusal
+counts and disk levels carry a hint saying what they mean, and the archive's refused count is
+visibly noted as included in Failed. No path, host or file system name is shown. When no disk
+check is recorded, the section says so, and it always notes that the archive, sweep, input
+deletion and disk check are off by default, so zeros can mean nothing has been recorded yet rather
+than a healthy empty state.
+
+The Console checks the storage answer before showing it: every field it uses must be present with
+the expected type (non-negative integer counts; `disk` null or a level, an integer percentage or
+null, and a parseable time), and extra fields are ignored. A malformed answer shows an error in
+the storage section rather than numbers. The read times out after 10 seconds and says so in that
+section; other read failures are shown there too, while the summary stays usable.
+
+The page's *Refresh* re-reads the storage section. A missing Platform gets a page saying it
+doesn't exist with a link back to the list; a revoked administrator role or an ended session
+leaves the Platform pages at the next request.
 
 **Every change asks for its own reason** in its dialog, prefilled with a short
 description you can edit, and the reason goes to the security audit log with your
