@@ -42,3 +42,32 @@
 		{@render children()}
 	{/if}
 </Page>
+
+<style>
+	/* The library's header keeps its actions on the row of the title and never lets them
+	   shrink (ui 0.1.3), so on a phone 360 px wide they run past the edge of the screen.
+	   Here the header is a container of its own width: while it is narrower than 520 px
+	   the actions take a row of their own under the title, and wrap there. At any other
+	   width nothing below applies and the header is the library's. A container is asked
+	   about its content, not about itself, so the rules are for the header's parts. */
+	:global([data-slot='page'] > [data-slot='page-header']) {
+		container: header / inline-size;
+	}
+
+	@container header (max-width: 519px) {
+		:global([data-slot='page'] > [data-slot='page-header'] > div:first-child) {
+			flex-wrap: wrap;
+			height: auto;
+			padding-top: 10px;
+		}
+
+		/* The actions are the row's last part. */
+		:global([data-slot='page'] > [data-slot='page-header'] > div:first-child > div:last-child) {
+			width: 100%;
+			margin-left: 0;
+			padding-bottom: 6px;
+			flex-wrap: wrap;
+			justify-content: flex-end;
+		}
+	}
+</style>

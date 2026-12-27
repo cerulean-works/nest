@@ -12,11 +12,13 @@ The browser test checks the Console shows a Member no per-member breakdown.
 import csv
 import io
 import json
+import os
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
 from typing import ClassVar
 
+from test_console import _evidence
 from test_console_executions import _ConsoleExecutionsBase, _ExecutionsBrowserBase
 from test_registry_admission import browser
 
@@ -751,21 +753,73 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
                 return false; }
                 return [...document.querySelectorAll('body *')].filter((e) => {
                 const r = e.getBoundingClientRect();
-                const bar = document.querySelector('.ml-auto.flex.flex-none');
-                return r.width > 0 && r.right > 360.5 && !scrolls(e)
-                && !(bar && (bar.contains(e) || e.contains(bar))); }).length; })()"""
+                return r.width > 0 && r.right > 360.5 && !scrolls(e); }).length; })()"""
             )
             self.assertEqual(outside, 0, route)
             overflow = page.evaluate(
                 "Math.max(...[document.documentElement, document.getElementById('main')]"
                 ".map((e) => e.scrollWidth - e.clientWidth))"
             )
-            if route == "/usage":
-                # On the two other pages the page's own header is 24 px too wide at
-                # 360 px: the range picker and the Export CSV button together are
-                # 356 px in a column of 332 px. That header is not changed by the
-                # CPU-hours; it is named to the lead as an open point.
-                self.assertLessEqual(overflow, 0, route)
+            # So does no page: since the header's actions wrap below its title on
+            # a phone, no page here scrolls sideways.
+            self.assertLessEqual(overflow, 0, route)
+        self.assertEqual(self.problems, [])
+
+    def test_the_header_actions_wrap_below_the_title_on_a_phone(self):
+        # #460, after the ruling on #529: the shared header keeps its actions on
+        # the row of the title, so on a phone 360 px wide they ran past the
+        # screen. Now, while the header is narrower than 520 px, the actions
+        # take a row of their own under the title. The Usage page has the range
+        # picker; a Project's usage page has it beside the Export CSV button.
+        # At 560 px the actions are on the row of the title again, and at
+        # 1280 px the header is the library's: one row of 44 px with the actions
+        # at its right end.
+        self.scenario()
+        measure = """(() => {
+            const header = document.querySelector('[data-slot=page-header]');
+            const row = header.firstElementChild;
+            const title = header.querySelector('h1').getBoundingClientRect();
+            const actions = row.lastElementChild.getBoundingClientRect();
+            const wide = (e) => e.scrollWidth - e.clientWidth;
+            return { title, actions, row: row.getBoundingClientRect(), header: header.getBoundingClientRect(),
+                overflow: Math.max(...[document.documentElement, document.getElementById('main')].map(wide)) }; })()"""
+        for user, route, heading, name in (
+            (self.member, "/usage", "GPU usage", "usage"),
+            (self.owner, f"/projects/{self.project}/usage", "GPU usage", "project-usage"),
+        ):
+            page = self.open_as(user)
+            self.go(route, heading, page)
+            for width in (360, 560, 1280):
+                with self.subTest(route=route, width=width):
+                    page.set_viewport_size({"width": width, "height": 800})
+                    page.wait_for_timeout(100)
+                    m = page.evaluate(measure)
+                    # Nothing is wider than the screen: not the page, not the header's row.
+                    self.assertLessEqual(m["overflow"], 0)
+                    self.assertLessEqual(m["row"]["right"], width)
+                    box = m["actions"]
+                    self.assertLessEqual(box["right"], width)
+                    if width in (360, 1280):
+                        page.screenshot(
+                            path=os.path.join(_evidence(), f"header-actions-{name}-{width}.png"),
+                            clip={"x": 0, "y": 0, "width": width, "height": 240},
+                        )
+                    if width == 360:
+                        # The actions are on their own row, below the title.
+                        self.assertGreaterEqual(box["top"], m["title"]["bottom"] - 1)
+                    elif width == 1280:
+                        # One row: both are on the middle line of the header, which is 44 px.
+                        self.assertAlmostEqual(
+                            (box["top"] + box["bottom"]) / 2, m["header"]["top"] + 22, delta=1
+                        )
+                        self.assertAlmostEqual(
+                            (m["title"]["top"] + m["title"]["bottom"]) / 2,
+                            m["header"]["top"] + 22,
+                            delta=1,
+                        )
+                        self.assertEqual(m["header"]["height"], 44)
+                        # The actions end at the header's right padding of 20 px.
+                        self.assertAlmostEqual(box["right"], m["header"]["right"] - 20, delta=1)
         self.assertEqual(self.problems, [])
 
     def test_a_member_sees_no_per_member_breakdown(self):

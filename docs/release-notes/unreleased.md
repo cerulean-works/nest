@@ -182,6 +182,11 @@
 
 ## Console
 
+- **The header's actions wrap below the title on a phone (#460).** While a page is
+  narrower than 520 px, the actions in its header (a range picker, an export
+  button) take a row of their own under the title, right-aligned, and wrap there.
+  Before, they stayed on the row of the title and ran past the edge of the
+  screen on a phone 360 px wide. At any other width the header is as before.
 - **Platform status pages (#455).** *Platform → Platforms* lists the Platform catalog
   (name, slug, operator, scheduler, source, status, CPU-only and default markers), and each
   Platform's page shows its summary at once and loads its run storage health from
