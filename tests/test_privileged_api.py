@@ -341,6 +341,15 @@ class AdminServiceTests(_Base):
             expires,
             sid,
         )
+        # "Last active" is stored per User (migration 0055) and follows a session's
+        # times forward, so the backdated session is reflected there as well.
+        self.sql(
+            "INSERT INTO user_last_active (user_id, last_active_at) "
+            "SELECT user_id, max(GREATEST(created_at, last_used_at)) FROM user_sessions "
+            "WHERE user_id = %s GROUP BY user_id "
+            "ON CONFLICT (user_id) DO UPDATE SET last_active_at = EXCLUDED.last_active_at",
+            user,
+        )
         if revoked:
             self.identities.revoke_session(sid)
         return sid
@@ -458,6 +467,52 @@ class AdminServiceTests(_Base):
         self.assertEqual(
             set(self.projects.member_activity(browser(outsider), other) or {}), {outsider}
         )
+
+    def test_last_active_shown_survives_a_clean_up_of_the_sessions(self):
+        """Deleting the sessions of ended logins (#508) changes nothing the pages show."""
+        now = datetime.now(UTC).replace(microsecond=0)
+        owner, member = self.user("owner"), self.user("member")
+        pid = owned_project(self.projects, owner, "lab").id
+        self.projects.add_member(browser(owner), pid, member, "member")
+        self.signed_in(member, "https://accounts.google.com", now - timedelta(days=4))
+        live = self.session(member, "browser", now - timedelta(hours=5))
+        self.session(
+            member,
+            "cli",
+            now - timedelta(days=2),
+            used=now - timedelta(hours=2),
+            revoked=True,
+        )
+        # A login that ended by expiry, none of its sessions revoked.
+        self.session(
+            member,
+            "cli",
+            now - timedelta(days=3),
+            used=now - timedelta(days=3, hours=1),
+            expires=now - timedelta(minutes=1),
+        )
+        admin = browser(self.root)
+        before = self.admin_service.user_activity(admin, member)
+        days = self.projects.member_activity(browser(owner), pid)
+        assert days is not None
+        self.assertEqual(before.last_active_at, now - timedelta(hours=2))
+        self.assertEqual([s.created_at for s in before.active_sessions], [now - timedelta(hours=5)])
+        self.assertEqual(days[member], (now - timedelta(hours=2)).date())
+
+        # Every login of the member has ended, so the clean-up deletes all three sessions.
+        self.identities.revoke_session(live)
+        self.assertEqual(SessionStore(self.db).clean_up().deleted, 3)
+        self.assertEqual(
+            self.sql("SELECT count(*) FROM user_sessions WHERE user_id = %s", member),
+            [(0,)],
+        )
+
+        after = self.admin_service.user_activity(admin, member)
+        self.assertEqual(
+            (after.last_active_at, after.identities, after.active_sessions),
+            (before.last_active_at, before.identities, ()),
+        )
+        self.assertEqual(self.projects.member_activity(browser(owner), pid), days)
 
     def test_grants_links_and_approvals_are_audited_with_actor_and_reason(self):
         owner = self.user("owner")

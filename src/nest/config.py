@@ -2295,6 +2295,10 @@ DEFAULT_DISK_CRITICAL_PERCENT = 95
 DEFAULT_SCRATCH_INTERVAL = 600.0
 """Seconds between scratch maintenance passes (#431 Phase 2)."""
 MAX_ENV_GC_DAYS = 3650
+MIN_SESSION_CLEANUP_INTERVAL = 60.0
+"""Shortest `NEST_AUTH_SESSION_CLEANUP_INTERVAL`: a minute."""
+MAX_SESSION_CLEANUP_INTERVAL = 30 * 86400.0
+"""Longest `NEST_AUTH_SESSION_CLEANUP_INTERVAL`: 30 days."""
 
 _S3_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 _S3_REGION = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
@@ -2445,6 +2449,9 @@ class ControllerConfig:
             check's levels; 85 and 95.
         scratch_interval (`float`): `NEST_SCRATCH_INTERVAL`, seconds between
             scratch maintenance passes; 600.
+        session_cleanup_interval (`float | None`): `NEST_AUTH_SESSION_CLEANUP_INTERVAL`,
+            seconds between passes that delete the sessions of ended logins (see
+            [`session_cleanup.SessionCleaner`]); unset is off.
         observe_interval (`int | None`): `NEST_OBSERVE_INTERVAL`, seconds between
             the batched Slurm queries of the served Platform's live attempts (#462);
             unset (the default) is off. Needs the Execution Registry.
@@ -2505,6 +2512,7 @@ class ControllerConfig:
     disk_high_percent: int = DEFAULT_DISK_HIGH_PERCENT
     disk_critical_percent: int = DEFAULT_DISK_CRITICAL_PERCENT
     scratch_interval: float = DEFAULT_SCRATCH_INTERVAL
+    session_cleanup_interval: float | None = None
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -2596,6 +2604,7 @@ class ControllerConfig:
             "disk_high_percent": self.disk_high_percent,
             "disk_critical_percent": self.disk_critical_percent,
             "scratch_interval": self.scratch_interval,
+            "session_cleanup_interval": self.session_cleanup_interval,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -4690,6 +4699,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         )
     archive = _archive(reader, execution_registry, database)
     scratch = _scratch(reader, execution_registry, database)
+    session_cleanup_interval = _session_cleanup(reader, database)
     observe_interval = _observe_interval(reader, execution_registry, database)
     _reserved(reader)
 
@@ -4732,6 +4742,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         **archive,
         **scratch,
         **timeouts,
+        session_cleanup_interval=session_cleanup_interval,
     )
 
 
@@ -4925,6 +4936,34 @@ def _scratch(
         "disk_critical_percent": critical,
         "scratch_interval": interval,
     }
+
+
+def _session_cleanup(reader: _Reader, database: DatabaseConfig | None) -> float | None:
+    """
+    Reads `NEST_AUTH_SESSION_CLEANUP_INTERVAL`: seconds between passes that delete the
+    sessions of ended logins (see [`session_cleanup.SessionCleaner`]); unset is
+    off. It needs the database, where the sessions are.
+    """
+    if reader.get("NEST_AUTH_SESSION_CLEANUP_INTERVAL") is None:
+        return None
+    before = len(reader.problems)
+    interval = reader.seconds("NEST_AUTH_SESSION_CLEANUP_INTERVAL", 0.0)
+    if len(reader.problems) == before and not (
+        MIN_SESSION_CLEANUP_INTERVAL <= interval <= MAX_SESSION_CLEANUP_INTERVAL
+    ):
+        reader.fail(
+            "NEST_AUTH_SESSION_CLEANUP_INTERVAL must be a number of seconds from "
+            f"{MIN_SESSION_CLEANUP_INTERVAL:.0f} to {MAX_SESSION_CLEANUP_INTERVAL:.0f}, got "
+            f"{reader.get('NEST_AUTH_SESSION_CLEANUP_INTERVAL')!r}"
+        )
+        return None
+    if database is None:
+        reader.fail(
+            "NEST_AUTH_SESSION_CLEANUP_INTERVAL needs NEST_DATABASE_URL: sessions are stored "
+            "in the database"
+        )
+        return None
+    return interval
 
 
 _ARCHIVE_S3_SETTINGS = (
