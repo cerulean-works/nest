@@ -1313,6 +1313,7 @@ def test_a_placed_file_that_is_taken_aside_is_waited_for(stored, other, monkeypa
 
     first = threading.Thread(target=run, args=("first", other))
     second = threading.Thread(target=run, args=("second", node))
+    began = time.monotonic()
     first.start()
     try:
         _wait_for(hashed)
@@ -1340,6 +1341,8 @@ def test_a_placed_file_that_is_taken_aside_is_waited_for(stored, other, monkeypa
         "first": ("no_answer", None),
         "second": ("tool_failed", "finalname"),
     }
+    # It waited for 6 seconds, and the rest is for a slow machine.
+    assert time.monotonic() - began < 20
     monkeypatch.undo()
     # The good file is left under a name that never counts, and the next run gets another.
     assert not stored.path.exists()
@@ -1388,6 +1391,44 @@ def test_another_file_under_the_name_is_hashed_before_it_counts(stored, which, a
     assert stored.private() == []
 
 
+@pytest.mark.parametrize("differs", ["inode", "size", "time"])
+def test_a_file_that_differs_in_one_thing_is_not_the_placed_one(stored, differs):
+    """The wrong file under the name shares all but one of the inode, size and modification
+    time with the placed one. A new file can get the inode of a file that is gone."""
+    path, wrong = stored.path, stored.files / "wrong"
+    wrong.write_bytes(stored.bad + (b"x" if differs == "size" else b""))
+    ln, mv = (shutil.which(name, path=SYSTEM) for name in ("ln", "mv"))
+    if differs == "inode":
+        change = f"touch -r {path} {wrong}; {mv} -fT {wrong} {path}"
+    else:
+        change = f"touch -r {path} {path}.time; chmod u+w {path}; cat {wrong} > {path}; "
+        change += f"touch -r {path}.time {path}" if differs == "size" else f"touch -d @1 {path}"
+        change += f"; rm {path}.time"
+    stored.node.tool(
+        "ln",
+        f'{ln} "$@"; status=$?\n'
+        f'if [[ $status == 0 && "${{@: -1}}" == "{path}" ]]; then {change}; fi\nexit $status',
+    )
+    if stored.kind == "wheel":
+        stored.node.partial(stored.wheel).write_bytes(DATA)
+    # Found damaged and taken away, and never `ok`.
+    assert stored.answer() == ("changed", None)
+    assert not path.exists() and stored.private() == []
+
+
+def test_half_of_a_steps_time_is_for_waiting(node):
+    scripts, run = [], node.shell.run
+
+    def note(command, input=None, *, timeout=None):
+        scripts.append(((input or b"").decode(), timeout))
+        return run(command, input, timeout=timeout)
+
+    node.shell.run = note
+    node.store.prepare([_wheel()])
+    [(script, timeout)] = scripts
+    assert f"\nWAIT_SECONDS={int((timeout or node.shell.timeout) / 2)}\n" in script
+
+
 @pytest.mark.usefixtures("links")
 @pytest.mark.parametrize("removed", [False, True])
 def test_a_good_copy_that_is_lost_again_is_not_missing(stored, removed):
@@ -1415,6 +1456,24 @@ def test_a_good_copy_that_is_lost_again_is_not_missing(stored, removed):
     assert stored.answer() == ("changed", None)
     assert back.exists() and taken.read_bytes() == stored.good
     assert not stored.path.exists() and stored.private() == []
+
+
+def test_a_file_that_appears_at_the_last_try_is_checked(stored):
+    """The rename moves nothing five times, and the last time because another node's file
+    has the name by then."""
+    calls = stored.files / "calls"
+    stored.node.tool("ln", "exit 1")
+    stored.node.tool(
+        "mv",
+        f'[[ "${{@: -1}}" == "{stored.path}" ]] || exec {shutil.which("mv", path=SYSTEM)} "$@"\n'
+        f"echo >> {calls}; [[ $(wc -l < {calls}) != 5 ]] || {{ {stored.appears('good')}; }}\n"
+        "exit 1",
+    )
+    if stored.kind == "wheel":
+        stored.node.partial(stored.wheel).write_bytes(DATA)
+    assert stored.answer() == ("ok", None)
+    assert len(calls.read_text()) == 5
+    assert stored.path.read_bytes() == stored.good and stored.private() == []
 
 
 @pytest.mark.parametrize("tool", ["ln", "mv"])
