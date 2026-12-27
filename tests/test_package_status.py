@@ -153,6 +153,8 @@ def test_the_text(message, options, text):
         ),
         ({"files": 40, "files_done": 12}, "Downloading packages (12 of 40 files)"),
         ({"phase": "checking", "files": 0}, "Downloading packages (0 of 0 files)"),
+        # From a newer Controller.
+        ({"phase": "paused", "files": 4, "bytes": 9, "bytes_done": 3}, "Preparing packages"),
     ],
 )
 def test_the_progress_text(fields, text):
@@ -191,7 +193,8 @@ def test_a_read_has_a_limited_time_and_reads_that_hang_a_limited_number():
     started = time.monotonic()
     try:
         for _ in range(4):
-            assert in_time(hang.wait, 0.05) is None
+            # Ends by itself, so that a lost limit fails here and doesn't hang.
+            assert in_time(lambda: hang.wait(6), 0.05) is None
         # Every place is taken: not even started, and still in time.
         assert in_time(lambda: 1, 0.05) is None
         assert time.monotonic() - started < 5

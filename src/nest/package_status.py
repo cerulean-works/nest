@@ -285,7 +285,10 @@ def _amount(count: int) -> str:
 
 def download_text(download: execution_pb2.PackageDownload) -> str:
     """A package download as a short phrase, such as `Downloading packages (312 MB of
-    1.2 GB)`, or with the number of files when the total size is unknown."""
+    1.2 GB)`, or with the number of files when the total size is unknown. A phase that
+    only a newer Controller knows is never called a download."""
+    if download.phase not in ("waiting", "downloading", "checking"):
+        return "Preparing packages"
     if download.phase == "waiting" or not download.HasField("files"):
         return "Waiting to download packages"
     if download.HasField("bytes"):

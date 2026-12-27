@@ -302,6 +302,12 @@ class CallTests(_StoreBase):
             self.projects.change_role(browser(self.owner), self.project, self.member, "viewer")
         self.assertNames(call, [], environment_id)
 
+    def test_a_caller_removed_during_the_call_gets_the_result_and_the_number(self):
+        environment_id = self.known()
+        with self.running() as call:
+            self.projects.remove_member(browser(self.owner), self.project, self.member)
+        self.assertNames(call, [], environment_id)
+
     def test_a_session_without_the_scope_never_gets_that_far(self):
         # Names follow `jobs:run`, which the call itself needs.
         call = self.failure(self.blocking(token=self.token(self.member, scope="projects:read")))
