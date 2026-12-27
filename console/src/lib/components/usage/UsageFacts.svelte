@@ -9,9 +9,9 @@
 		failed = false
 	}: { uncounted: Uncounted; cpuUncounted?: Uncounted; failed?: boolean } = $props();
 	const left = $derived(uncountedText(uncounted));
-	// Both figures leave out the same running, pending and unavailable attempts. Only
-	// the CPU-hours leave out attempts with no CPU count or times, so the second notice
-	// appears only where the two figures differ.
+	// Both figures leave out the same running, pending and unavailable attempts. Each
+	// judges the incomplete ones by its own rule, and this page knows only their
+	// counts, so the second notice appears wherever either leaves any out.
 	const cpuLeft = $derived(
 		cpuUncounted && leftOutDifferently(cpuUncounted, uncounted) ? uncountedText(cpuUncounted) : null
 	);

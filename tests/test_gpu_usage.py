@@ -6,18 +6,21 @@ them, against a real PostgreSQL (see `postgres_fixture`). The end-to-end path,
 from `sacct` on `FakeHpc` to the Console's answers, is in `test_console_usage.py`.
 """
 
+import csv
+import io
 import unittest
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, date, datetime, timedelta
-from typing import LiteralString
+from typing import LiteralString, cast
 from unittest import mock
+from uuid import uuid4
 
 from test_accounting import CONTROLLER_OWNED, NESTOP
 from test_executions import OPS, _Base
 
-from nest.auth.usage_api import _cell
+from nest.auth.usage_api import _cell, admin_usage_csv, admin_usage_json
 from nest.authz.policy import Principal
-from nest.authz.usage import UsageService, parse_range
+from nest.authz.usage import AdminUsage, Figures, UsageService, parse_range
 from nest.backends.slurm import SlurmJobAccounting, parse_tres
 from nest.db import gpu_usage as gpu_usage_module
 from nest.db._transaction import audit_context, transaction
@@ -674,3 +677,186 @@ class ReadSnapshotRetryTests(unittest.TestCase):
         answer, cursors = self.attempt(1, sqlstate="42P01")
         self.assertIsNone(answer)
         self.assertEqual(len(cursors), 1)
+
+
+class AdminExportTests(unittest.TestCase):
+    """The administrator's JSON and CSV for a pair the GPU-hours know nothing of."""
+
+    def usage(self, *, cpu_pairs=(), cpu_left_out=()):
+        project, principal, platform = uuid4(), uuid4(), uuid4()
+        return AdminUsage(
+            T0,
+            T0 + timedelta(days=1),
+            Figures(),
+            [],
+            [],
+            [],
+            [],
+            {project: ("alpha", False)},
+            {},
+            {platform: ("nano", "Nano")},
+            cpu_pairs=[
+                CpuUsage(
+                    cpu_seconds=pair[0],
+                    attempts=pair[1],
+                    service_principal_id=principal,
+                    project_id=project,
+                    platform_id=platform,
+                )
+                for pair in cpu_pairs
+            ],
+            cpu_left_out=[
+                Uncounted(incomplete=left, service_principal_id=principal, project_id=project)
+                for left in cpu_left_out
+            ],
+        )
+
+    def test_a_pair_with_cpu_hours_and_no_gpu_hours_is_in_the_json_and_the_csv(self):
+        # Only the CPU rows know this pair: the GPU rows have none for it.
+        usage = self.usage(cpu_pairs=[(3600, 1)])
+        pairs = cast(list[dict[str, object]], admin_usage_json(usage)["pairs"])
+        [pair] = pairs
+        self.assertEqual(
+            (pair["gpu_hours"], pair["cpu_hours"], pair["cpu_seconds"], pair["cpu_attempts"]),
+            (0.0, 1.0, 3600, 1),
+        )
+        [row] = list(csv.DictReader(io.StringIO(admin_usage_csv(usage))))
+        self.assertEqual(
+            (row["owner_kind"], row["platform"], row["gpu_hours"], row["cpu_hours"]),
+            # On the row without a Platform and GPU type, where the CPU-hours are.
+            ("service", "", "", "1.0"),
+        )
+
+    def test_a_pair_left_out_of_the_cpu_hours_only_is_in_the_csv(self):
+        [row] = list(csv.DictReader(io.StringIO(admin_usage_csv(self.usage(cpu_left_out=[1])))))
+        self.assertEqual((row["cpu_hours"], row["cpu_uncounted_incomplete"]), ("0.0", "1"))
+
+    def test_an_owner_known_to_the_cpu_hours_only_is_in_the_json_and_the_csv(self):
+        # Four owners of one Project, none with GPU-hours: a User and a service
+        # principal by their CPU-hours, and a User and a service principal by
+        # the attempts left out of the CPU-hours. This fails if the pairs are
+        # chosen from the GPU figures alone, and if a pair left out of the
+        # CPU-hours gets no row in the CSV.
+        project, platform = uuid4(), uuid4()
+        user_hours, user_left, principal_hours, principal_left = (uuid4() for _ in range(4))
+        counted = [
+            CpuUsage(
+                cpu_seconds=seconds,
+                attempts=attempts,
+                user_id=user,
+                service_principal_id=principal,
+                project_id=project,
+                platform_id=platform,
+            )
+            for user, principal, seconds, attempts in (
+                (user_hours, None, 3600, 1),
+                (None, principal_hours, 7200, 2),
+            )
+        ]
+        left_out = [
+            Uncounted(
+                incomplete=left, user_id=user, service_principal_id=principal, project_id=project
+            )
+            for user, principal, left in ((user_left, None, 1), (None, principal_left, 2))
+        ]
+        usage = AdminUsage(
+            T0,
+            T0 + timedelta(days=1),
+            Figures(),
+            [],
+            [],
+            [],
+            [],
+            {project: ("alpha", False)},
+            {},
+            {platform: ("nano", "Nano")},
+            cpu_pairs=counted,
+            cpu_left_out=left_out,
+        )
+        owners = {str(o) for o in (user_hours, principal_hours, user_left, principal_left)}
+
+        def owner(figure: dict[str, object]) -> str:
+            return str(figure["user_id"] or figure["service_principal_id"])
+
+        pairs = cast(list[dict[str, object]], admin_usage_json(usage)["pairs"])
+        self.assertEqual({owner(p) for p in pairs}, owners)
+        self.assertEqual(
+            {
+                owner(p): (
+                    p["gpu_hours"],
+                    p["cpu_hours"],
+                    p["cpu_seconds"],
+                    p["cpu_attempts"],
+                    cast(dict[str, int], p["cpu_uncounted"])["incomplete"],
+                )
+                for p in pairs
+            },
+            {
+                str(user_hours): (0.0, 1.0, 3600, 1, 0),
+                str(principal_hours): (0.0, 2.0, 7200, 2, 0),
+                str(user_left): (0.0, 0.0, 0, 0, 1),
+                str(principal_left): (0.0, 0.0, 0, 0, 2),
+            },
+        )
+        rows = {
+            row["user_id"]: row
+            for row in csv.DictReader(io.StringIO(admin_usage_csv(usage)))
+            if row["gpu_type"] == ""
+        }
+        self.assertEqual(set(rows), owners)
+        self.assertEqual(
+            {
+                name: (
+                    row["owner_kind"],
+                    row["gpu_hours"],
+                    row["cpu_hours"],
+                    row["cpu_seconds"],
+                    row["cpu_attempts"],
+                    row["cpu_uncounted_incomplete"],
+                )
+                for name, row in rows.items()
+            },
+            {
+                str(user_hours): ("user", "", "1.0", "3600", "1", "0"),
+                str(principal_hours): ("service", "", "2.0", "7200", "2", "0"),
+                str(user_left): ("user", "", "0.0", "0", "0", "1"),
+                str(principal_left): ("service", "", "0.0", "0", "0", "2"),
+            },
+        )
+
+    def test_each_service_principal_is_left_out_by_its_own_attempts(self):
+        # Two service principals of one Project have no User, so the owner's half of
+        # the key is empty for both; the principal tells them apart.
+        principal, other, project, platform = uuid4(), uuid4(), uuid4(), uuid4()
+        usage = AdminUsage(
+            T0,
+            T0 + timedelta(days=1),
+            Figures(),
+            [],
+            [],
+            [],
+            [],
+            {project: ("alpha", False)},
+            {},
+            {platform: ("nano", "Nano")},
+            cpu_pairs=[
+                CpuUsage(
+                    cpu_seconds=60,
+                    attempts=1,
+                    service_principal_id=p,
+                    project_id=project,
+                    platform_id=platform,
+                )
+                for p in (principal, other)
+            ],
+            cpu_left_out=[
+                Uncounted(incomplete=left, service_principal_id=p, project_id=project)
+                for p, left in ((principal, 1), (other, 2))
+            ],
+        )
+        rows = {
+            row["user_id"]: (row["cpu_hours"], row["cpu_uncounted_incomplete"])
+            for row in csv.DictReader(io.StringIO(admin_usage_csv(usage)))
+        }
+        # 60 CPU-seconds is 0.017 hours.
+        self.assertEqual(rows, {str(principal): ("0.017", "1"), str(other): ("0.017", "2")})

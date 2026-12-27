@@ -77,6 +77,17 @@ describe('left-out work', () => {
 			leftOutDifferently({ ...none, running: 1, total: 1 }, { ...none, running: 1, total: 1 })
 		).toBe(false);
 		expect(leftOutDifferently(incomplete, none)).toBe(true);
+		// One GPU-incomplete attempt and another, CPU-incomplete one give equal counts.
+		// The page does not know the attempts, so equal counts of incomplete ones ask
+		// for both notices.
+		expect(leftOutDifferently(incomplete, incomplete)).toBe(true);
+		expect(leftOutDifferently(none, incomplete)).toBe(true);
+		expect(
+			leftOutDifferently(
+				{ ...none, running: 1, pending: 1, total: 2 },
+				{ ...none, running: 1, pending: 1, total: 2 }
+			)
+		).toBe(false);
 	});
 
 	it('adds up what several figures leave out', () => {

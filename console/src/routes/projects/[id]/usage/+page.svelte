@@ -59,7 +59,6 @@
 			id: 'cpu_hours',
 			label: m.usage_cpu_hours(),
 			align: 'end',
-			from: 'md',
 			value: (r) => r.cpu_hours,
 			format: (r) => hours(r.cpu_hours)
 		},

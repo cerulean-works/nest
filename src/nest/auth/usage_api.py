@@ -242,18 +242,28 @@ def admin_usage_json(usage: AdminUsage) -> dict[str, object]:
                 "cpu_hours": _hours(cpu_seconds),
                 "cpu_seconds": cpu_seconds,
                 "cpu_attempts": cpu_attempts,
+                "cpu_uncounted": uncounted_json(cpu_left),
             }
             for (user_id, principal_id, project_id), rows, left_out in _admin_pairs(usage)
+            # The CPU-hours are left out by owner and Project. Service principals
+            # have no User, so the principal is part of the key, as in the CSV.
+            for cpu_key in [(user_id, principal_id, project_id)]
             for cpu_rows in [
                 [
                     r
                     for r in usage.cpu_pairs
-                    if (r.user_id, r.service_principal_id, r.project_id)
-                    == (user_id, principal_id, project_id)
+                    if (r.user_id, r.service_principal_id, r.project_id) == cpu_key
                 ]
             ]
             for cpu_seconds, cpu_attempts in [
                 (sum(r.cpu_seconds for r in cpu_rows), sum(r.attempts for r in cpu_rows))
+            ]
+            for cpu_left in [
+                _summed(
+                    u
+                    for u in usage.cpu_left_out
+                    if (u.user_id, u.service_principal_id, u.project_id) == cpu_key
+                )
             ]
         ],
     }
@@ -349,11 +359,17 @@ def project_usage_csv(usage: ProjectUsage) -> str:
 def _admin_pairs(
     usage: AdminUsage,
 ) -> list[tuple[tuple[UUID | None, UUID | None, UUID | None], list[GpuUsage], Uncounted]]:
-    """Each User (or service principal) x Project with GPU-hours or attempts left out,
-    most GPU-hours first."""
+    """Each User (or service principal) x Project with GPU-hours or CPU-hours, or
+    attempts left out of either, most GPU-hours first."""
     rows = _group(usage.pairs)
     left_out = {(u.user_id, u.service_principal_id, u.project_id): u for u in usage.left_out}
-    keys = set(rows) | set(left_out)
+    # The CPU-hours know pairs the GPU-hours do not: a run with no GPU.
+    keys = (
+        set(rows)
+        | set(left_out)
+        | {(r.user_id, r.service_principal_id, r.project_id) for r in usage.cpu_pairs}
+        | {(u.user_id, u.service_principal_id, u.project_id) for u in usage.cpu_left_out}
+    )
     pairs = [(key, rows.get(key, []), left_out.get(key, Uncounted())) for key in keys]
     pairs.sort(
         key=lambda p: (-sum(r.gpu_seconds for r in p[1]), str(p[0][2]), str(p[0][0] or p[0][1]))
@@ -390,9 +406,13 @@ def admin_usage_csv(usage: AdminUsage) -> str:
             if (r.user_id, r.service_principal_id, r.project_id)
             == (user_id, principal_id, project_id)
         ]
-        # The CPU-hours are left out by User and Project; a User's rows are one owner's.
+        # The CPU-hours are left out by owner and Project. Service principals have
+        # no User, so the principal is part of the key here as on the GPU side.
         cpu_left = _summed(
-            u for u in usage.cpu_left_out if (u.user_id, u.project_id) == (user_id, project_id)
+            u
+            for u in usage.cpu_left_out
+            if (u.user_id, u.service_principal_id, u.project_id)
+            == (user_id, principal_id, project_id)
         )
         rows += _owner_rows(
             owner,

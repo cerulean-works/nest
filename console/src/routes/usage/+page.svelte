@@ -41,7 +41,6 @@
 			id: 'cpu_own',
 			label: m.usage_col_yours_cpu(),
 			align: 'end',
-			from: 'md',
 			value: (p) => p.own.cpu_hours,
 			format: (p) => hours(p.own.cpu_hours)
 		},
@@ -56,7 +55,6 @@
 			id: 'cpu_total',
 			label: m.usage_col_project_total_cpu(),
 			align: 'end',
-			from: 'md',
 			value: (p) => p.total.cpu_hours,
 			format: (p) => hours(p.total.cpu_hours)
 		},

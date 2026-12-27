@@ -55,11 +55,13 @@ nothing says. Every view reads its figures and what they leave out from one
 database snapshot, so an attempt the collector records mid-read is counted once,
 in one or the other, and each view and export reports the same counts.
 
-The CPU-hours are left out by the same attempts, with one difference: an attempt
-is `incomplete` for them when its record has no `cpu=` or no start and end. Where
-the two figures then leave out different attempts, the Console says so in a
-second notice, *For the CPU-hours: …*. An attempt without `cpu=` is never counted
-as zero.
+The CPU-hours are left out by the same `running`, `pending` and `unavailable`
+attempts. For `incomplete` each figure has its own rule: an attempt is incomplete
+for the CPU-hours when its record has no `cpu=` or no start and end. The Console
+knows only the counts, not which attempts they are, so when either figure leaves
+an attempt out as incomplete it shows a second notice as well, *For the
+CPU-hours: …*, with the counts of the CPU-hours. An attempt without `cpu=` is
+never counted as zero.
 
 ### Time ranges
 
@@ -90,6 +92,13 @@ figure to read; its GPU-hours show zero. Four limits:
    `cpu=` in `AllocTRES` holds the job's CPUs over all its nodes as Nest reads it.
    Where a site's Slurm reports it differently, the CPU-hours there are wrong and
    are counted as allocated, not left out.
+5. **The read slows as rows are recorded.** Each usage read looks through every
+   recorded row to find the attempts left out of the CPU-hours. Measured with a
+   30-day range: about 61 ms with 100,000 recorded rows, where the same count
+   for the GPU-hours takes 34 ms, and 268 ms with 1,000,000 rows. An index on
+   those rows is the known remedy: with it the read took 146 ms at 1,000,000
+   rows, the same as for the GPU-hours. It is not part of this release and can
+   come with a later database migration.
 
 ## Who sees what
 

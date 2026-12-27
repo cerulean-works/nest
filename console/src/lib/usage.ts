@@ -141,14 +141,21 @@ export function breakdownLabel(row: BreakdownRow): string {
 	return `${row.platform?.name ?? m.usage_unknown_platform()} · ${row.gpu_type ?? m.usage_type_not_reported()}`;
 }
 
-/** Whether two figures leave out different attempts, so both notices are needed. */
+/**
+ * Whether two figures may leave out different attempts, so both notices are needed.
+ * The page knows only the counts. The running, pending and unavailable attempts
+ * are the same for both figures; the incomplete ones are judged by each figure's
+ * own rule, and when either leaves any out the page cannot say which they are.
+ */
 export function leftOutDifferently(a: Uncounted, b: Uncounted): boolean {
 	return (
 		a.total !== b.total ||
 		a.running !== b.running ||
 		a.pending !== b.pending ||
 		a.unavailable !== b.unavailable ||
-		a.incomplete !== b.incomplete
+		a.incomplete !== b.incomplete ||
+		a.incomplete > 0 ||
+		b.incomplete > 0
 	);
 }
 

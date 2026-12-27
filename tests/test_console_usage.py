@@ -557,6 +557,68 @@ class CpuHoursTests(_UsageBase):
             [("nano", 32.0)],
         )
 
+    def test_a_cpu_run_alone_is_a_pair_of_the_admin_json_and_csv(self):
+        # This owner has no GPU row at all, so the pair must come from the CPU rows.
+        self.ran(self.member, "cpu=16,mem=1G,node=1", 2)
+        self.collect()
+        admin = self.ok_usage(self.root, "/api/admin/usage")
+        [pair] = admin["pairs"]
+        self.assertEqual(
+            (pair["user_id"], pair["gpu_hours"], pair["cpu_hours"], pair["cpu_attempts"]),
+            (str(self.member), 0.0, 32.0, 1),
+        )
+        [row] = self.csv_rows(self.root, "/api/admin/usage?format=csv")
+        self.assertEqual(
+            (row["name"], row["gpu_hours"], row["cpu_hours"], row["cpu_attempts"]),
+            ("member", "", "32.0", "1"),
+        )
+
+    def test_an_owner_with_only_cpu_work_or_only_work_left_out_is_in_every_list(self):
+        # The member has one CPU-only run and nothing else. The owner has one run
+        # that Slurm reported no `cpu=` for, so only attempts left out of the
+        # CPU-hours. Neither has GPU-hours, so each list of owners has to take
+        # its owners from the CPU figures as well.
+        self.ran(self.member, "cpu=16,mem=1G,node=1", 2)
+        self.ran(self.owner, "mem=1G,node=1", 1)
+        self.collect()
+        hours, left = (32.0, 1, 0), (0.0, 0, 1)
+        expected = {"member": hours, "owner": left}
+
+        def kept(figure: dict) -> tuple:
+            return (
+                figure["cpu_hours"],
+                figure["cpu_attempts"],
+                figure["cpu_uncounted"]["incomplete"],
+            )
+
+        admin = self.ok_usage(self.root, "/api/admin/usage")
+        self.assertEqual(
+            {p["user_id"]: kept(p) for p in admin["pairs"]},
+            {str(self.member): hours, str(self.owner): left},
+        )
+        self.assertEqual({u["display_name"]: kept(u) for u in admin["users"]}, expected)
+        [project] = admin["projects"]
+        # The Project has both: the CPU-hours of one owner and the left-out work of
+        # the other.
+        self.assertEqual((kept(project), project["gpu_hours"]), ((32.0, 1, 1), 0.0))
+        members = {m["display_name"]: kept(m) for m in self.ok_usage(self.owner)["members"]}
+        self.assertEqual(members, expected)
+        for user, path in (
+            (self.owner, f"/api/projects/{self.project}/usage?format=csv"),
+            (self.root, "/api/admin/usage?format=csv"),
+        ):
+            with self.subTest(path=path):
+                rows = {
+                    r["name"]: (
+                        r["cpu_hours"],
+                        r["cpu_attempts"],
+                        r["cpu_uncounted_incomplete"],
+                    )
+                    for r in self.csv_rows(user, path)
+                    if r["gpu_type"] == ""
+                }
+                self.assertEqual(rows, {"member": ("32.0", "1", "0"), "owner": ("0.0", "0", "1")})
+
 
 class RangeTests(_UsageBase):
     def test_a_range_clips_each_allocation(self):
@@ -623,6 +685,87 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
             ).count(),
             0,
         )
+        self.assertEqual(self.problems, [])
+
+    def test_at_360_px_the_cpu_hours_are_shown_where_the_gpu_hours_are(self):
+        # On a phone 360 px wide, each table shows its CPU-hours column beside the
+        # GPU-hours one, as at any other width: neither column has a breakpoint of
+        # its own. The page does not scroll sideways (#285); a table that is too
+        # wide scrolls inside its own box.
+        self.scenario()
+        gpu, cpu = ["GPU-hours"], ["CPU-hours"]
+        for user, route, heading, tables in (
+            (
+                self.member,
+                "/usage",
+                "GPU usage",
+                [
+                    (
+                        "GPU-hours by Project",
+                        ["Yours", "Project total"],
+                        ["Yours, CPU-hours", "Project total, CPU-hours"],
+                    )
+                ],
+            ),
+            (
+                self.owner,
+                f"/projects/{self.project}/usage",
+                "GPU usage",
+                [("GPU-hours by member", gpu, cpu)],
+            ),
+            (
+                self.root,
+                "/admin/usage",
+                "Usage",
+                [
+                    ("GPU-hours by Project", gpu, cpu),
+                    ("GPU-hours by user", gpu, cpu),
+                    ("GPU-hours by user and Project", gpu, cpu),
+                ],
+            ),
+        ):
+            page = self.open_as(user)
+            self.go(route, heading, page)
+            page.set_viewport_size({"width": 360, "height": 800})
+            for name, gpu_columns, cpu_columns in tables:
+                with self.subTest(route=route, table=name):
+                    table = page.get_by_role("table", name=name)
+                    headers = [
+                        t.strip() for t in table.get_by_role("columnheader").all_text_contents()
+                    ]
+                    for label in (*gpu_columns, *cpu_columns):
+                        self.assertIn(label, headers)
+            # Each table scrolls in its own box: it ends inside the viewport.
+            widest = page.evaluate(
+                "Math.max(...[...document.querySelectorAll('table')]"
+                ".map((t) => t.getBoundingClientRect().right))"
+            )
+            self.assertLessEqual(widest, 360, route)
+            # Nothing else reaches past the viewport: neither the page's content
+            # nor a table's box. Only what a table scrolls to inside its own box
+            # may lie beyond it.
+            outside = page.evaluate(
+                """(() => { const scrolls = (e) => {
+                for (let a = e.parentElement; a && a !== document.body; a = a.parentElement)
+                if (/(auto|scroll)/.test(getComputedStyle(a).overflowX)) return true;
+                return false; }
+                return [...document.querySelectorAll('body *')].filter((e) => {
+                const r = e.getBoundingClientRect();
+                const bar = document.querySelector('.ml-auto.flex.flex-none');
+                return r.width > 0 && r.right > 360.5 && !scrolls(e)
+                && !(bar && (bar.contains(e) || e.contains(bar))); }).length; })()"""
+            )
+            self.assertEqual(outside, 0, route)
+            overflow = page.evaluate(
+                "Math.max(...[document.documentElement, document.getElementById('main')]"
+                ".map((e) => e.scrollWidth - e.clientWidth))"
+            )
+            if route == "/usage":
+                # On the two other pages the page's own header is 24 px too wide at
+                # 360 px: the range picker and the Export CSV button together are
+                # 356 px in a column of 332 px. That header is not changed by the
+                # CPU-hours; it is named to the lead as an open point.
+                self.assertLessEqual(overflow, 0, route)
         self.assertEqual(self.problems, [])
 
     def test_a_member_sees_no_per_member_breakdown(self):
