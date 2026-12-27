@@ -103,7 +103,7 @@ digest of what it reads and refuses an edited record.
 | `nest.bench.plan/v3` | `plan` | The matrix as resolved: profile digest, harness SHA-256, `candidate` (Nest commit and runtime image digest, as provenance), the structured `runner` (container program, image file and environment lock by absolute path and SHA-256, options, interpreter), allocation, variants, step order and `budget` (`max_jobs`, `max_gpu_hours`, `gpu_hours_reserved`, `max_nodes_per_job: 4`, `exclusive: false`) |
 | `nest.bench.approval/v1` | `approve` | `approver`, the plan digest, the Platform ID, the budget (`jobs`, `nodes_per_job`, `max_gpu_hours`, copied from the plan), the operator's `claims_dir` and the validity window `approved_at` to `expires_at` (UTC) |
 | `nest.bench.submissions/v1` | `submit` | The plan and approval digests, the scheduler variables scrubbed, the `SLURM_CONF` kept, and per planned job its index, Slurm job ID, submission time, `sbatch` command and terminal state; why the run stopped, if it did |
-| `nest.bench.proof/v1` | `prove` | Per rank: the plan digest, the image file the container runtime reports it started and that file's SHA-256, the environment lock's SHA-256, the process's environment against the lock's project environment, the packages the lock names and the environment holds, and the problems found |
+| `nest.bench.proof/v1` | `prove` | Per rank: the plan digest, the image file the container runtime reports it started and that file's SHA-256, the environment lock's SHA-256, the process's environment against the lock's project environment, the packages the lock installs on the job's platform (`environment.kept`) and the environment holds (`environment.installed`), and the problems found |
 | `nest.bench.record/v2` | `run` | Per rank and step: the plan digest, the step, the layout, the metrics, and an attestation of the image file, lock and environment the process ran in |
 | `nest.bench.accounting/v2` | `reconcile` | The plan, harness, candidate and approval, and per job the `sacct` state, exit code, account, partition, QoS, `AllocTRES`, node list, elapsed time, GPU-hours and runtime-proof summary, plus every problem found |
 | `nest.bench.report/v3` | `report` | Everything above that the measurements depend on: the plan digest, harness SHA-256, candidate, approval, accounting digest, per-job provenance and the runtime proof, plus a `verdict` |
@@ -162,10 +162,11 @@ environment into use; the harness renders the container command from it:
 - `command` is the interpreter uv starts in the lock's project, `python` by
   default. The harness runs `uv run --frozen --no-sync --project
   /path/to/bench-env <interpreter>`, so the environment is the project the
-  approved lock describes. It must already hold exactly what the lock names:
-  uv changes nothing with these words, makes an empty environment when there is
-  none, and a job whose environment is missing, empty or partly installed stops
-  at its proof.
+  approved lock describes. It must already hold exactly what the lock installs
+  on the job's platform: uv changes nothing with these words, makes an empty
+  environment when there is none, and a job whose environment is missing, empty,
+  partly installed or holds more than the lock installs stops at its proof
+  ([Runtime proof](#runtime-proof)).
   The proof expects it at `/path/to/bench-env/.venv`: `UV_PROJECT_ENVIRONMENT`
   would move uv's environment elsewhere, and the job then stops at its proof, so
   leave it unset.
@@ -385,7 +386,7 @@ Each rank's proof (`results/<job>/proof/rank<N>.json`) reads:
 | --- | --- | --- |
 | Image | The image file the container runtime says it started (`APPTAINER_CONTAINER` or `SINGULARITY_CONTAINER`), hashed with SHA-256 inside the container | The runner's `image.sha256` |
 | Environment lock | The runner's `uv.lock`, read and hashed inside the container | The runner's `environment_lock.sha256` |
-| Environment | `sys.prefix` of the process, and the distributions installed in that environment (`importlib.metadata`), read inside the container | `/path/to/bench-env/.venv`, the lock's project environment, holding exactly the packages and versions the lock names: nothing missing, nothing extra, nothing at another version |
+| Environment | `sys.prefix` of the process, and the distributions installed in that environment (`importlib.metadata`), read inside the container | `/path/to/bench-env/.venv`, the lock's project environment, holding exactly what the lock installs on the job's platform: nothing missing, nothing extra, nothing at another version |
 
 The digest scheme is unchanged: the proof record has its own digest, the plan
 still binds the image file and lock by path and SHA-256, and the approval still
@@ -395,14 +396,44 @@ The environment is compared with the lock because nothing else does: the job
 starts the interpreter with `uv run --frozen --no-sync`, and with these words uv
 never reads the lock to check the environment. When the environment is missing uv
 makes an empty one, and an environment that is empty, partly installed or at
-other versions runs all the same. The proof therefore reads the packages and
-versions the approved lock names and what the environment holds, both inside the
-container and without the network, and fails when they differ. The record holds
-both lists (`environment.locked` and `environment.installed`), and the report
-compares them again instead of trusting the record's `matches`; a record that
-lists problems of its own is refused. Reading the lock needs Python 3.11 or later
-inside the image. A project whose lock names no package is in sync with an empty
+other versions runs all the same. The proof therefore reads what the approved
+lock installs and what the environment holds, both inside the container and
+without the network, and fails when they differ.
+
+A `uv.lock` holds a package for every platform, Python version and extra the
+project allows; a marker on each dependency says where it is installed. What
+the lock installs on a job's platform is what the proof reaches from the
+project's own dependencies, following a dependency only where its marker holds
+for the interpreter the proof runs in (its platform, Python version and
+implementation), together with the project's `dev` group and the extras the
+project depends on with. The record holds both maps (`environment.kept` and
+`environment.installed`), and the report compares them again instead of
+trusting the record's `matches`; a record that lists problems of its own is
+refused. A project whose lock installs no package here is in sync with an empty
 environment.
+
+A kept package that is missing, a package the resolution does not keep or
+another version each fail the proof, as does an empty or partly installed
+environment.
+
+**What the proof cannot decide.** The proof resolves the lock itself; it does not
+run uv, so it never installs or changes anything. A requirement it cannot decide
+is a problem of the proof, named as `the lock has a requirement the proof cannot
+decide: …`: the job fails, and nothing wrong passes. That is the case for:
+
+- a marker that names an extra (`extra == 's3'`), as an extra is installed only
+  when the project depends on a package with that extra;
+- a package resolved by markers (`resolution-markers`), as a package with a fork
+  for other platforms or Python versions is;
+- a dependency entry with a field or a marker the proof does not read.
+
+**Limits.** Only the project's `dev` group is installed. A dependency group with
+another name (this repository's lock also has `test`) is not: an environment that
+holds a package of such a group fails the proof as holding more than the lock
+installs. Reading the lock needs Python 3.11 or later inside the image. The
+proof resolves the lock itself and may differ from what a newer uv installs; when
+it disagrees with the environment uv made, the job fails, and nothing wrong
+passes.
 
 A rank that cannot establish any of the three still writes its record, with
 `matches: false` and the problems it found. `srun --kill-on-bad-exit=1` then ends
@@ -743,5 +774,8 @@ file or the lock replaced after the job's own check on the host; and a container
 program that cannot start, so no rank leaves a proof. In each failing case no
 workload step starts, `submit` stops before the next job, and reconciliation and
 the report refuse the run. `tests/test_slurm_profile_bench.py` checks each value
-of the runner object and the proof of one rank on its own. None of the tests
+of the runner object and the proof of one rank on its own, the evaluation of
+markers against the `packaging` module's, the resolution of a lock for a
+platform, and that this repository's own `uv.lock` resolves to what `uv export`
+names for this machine (skipped where `uv` is not installed). None of the tests
 runs a real Slurm or container command.

@@ -2194,7 +2194,7 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
     runtime reports it started, not a path from any command line: its SHA-256 is
     read here. The lock is the approved lock file, read here too. The environment
     is this process's `sys.prefix`: it must be the lock's project environment and
-    hold exactly the packages and versions the lock names, which uv's words do not
+    hold exactly what the lock installs here, which uv's words do not
     check (an environment that is missing, empty or partly installed runs all the
     same). Returns the record and its exit status: 0 when all three are the
     approved ones, 1 else.
@@ -2344,7 +2344,7 @@ def job_proofs(plan: dict, results: Path) -> tuple[list, list]:
     image, lock and environment), problems). The match is computed again from what
     each record observed, never read from its `matches`: the image and lock digests
     and the environment's path against the plan, and what the record says the
-    environment holds against what it says the lock names.
+    environment holds against what it says the lock installs here.
     """
     runner = plan["runner"]
     proofs, problems, seen = [], [], set()
@@ -2392,10 +2392,12 @@ def job_proofs(plan: dict, results: Path) -> tuple[list, list]:
             own = own or ["the proof does not establish the approved runtime"]
         elif not own:
             if locked is None or installed is None:
-                own = ["the proof does not record what the lock names and the environment holds"]
+                own = [
+                    "the proof does not record what the lock installs here and the environment holds"
+                ]
             else:
-                # The lock's packages were read from the bytes whose SHA-256 is approved
-                # above; what the environment holds is compared with them again here.
+                # What the lock keeps was read from the bytes whose SHA-256 is approved
+                # above; what the environment holds is compared with it again here.
                 own = environment_problems(installed, locked)
         if own:
             problems += [f"rank {rank}: {problem}" for problem in own]
