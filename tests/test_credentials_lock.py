@@ -208,6 +208,19 @@ def never_delete_renewed_files(path: str) -> contextlib.AbstractContextManager:
     return unittest.mock.patch.object(os, "unlink", unlink)
 
 
+def stop_in_write(path: str, count: int) -> contextlib.AbstractContextManager:
+    """Stops in the `count`th file it writes, says so in a file and waits to be killed."""
+    written = []
+
+    def fsync(_fd):
+        written.append(None)
+        if len(written) == count:
+            with open(path + ".writing", "w"):
+                time.sleep(120)
+
+    return unittest.mock.patch.object(os, "fsync", fsync)
+
+
 def cli_with_the_file_open(*argv: str) -> int:
     """Runs `nest` in a process of its own, whose test keeps the file open."""
     # As in a terminal, also when the tests themselves run with Ctrl-C switched off.
@@ -221,6 +234,8 @@ def cli_with_the_file_open(*argv: str) -> int:
             stack.enter_context(refuse_changes(path, os.environ.get("TEST_HELD_WHILE")))
         if os.environ.get("TEST_NEVER_DELETES"):
             stack.enter_context(never_delete_renewed_files(path))
+        if count := os.environ.get("TEST_STOPS_IN_WRITE"):
+            stack.enter_context(stop_in_write(path, int(count)))
         if os.environ.get("TEST_NO_RENEWED_FILE"):
             stack.enter_context(refuse_renewed_files())
         if os.environ.get("TEST_NOTHING_WRITABLE"):
@@ -612,7 +627,7 @@ class CredentialsLockTests(unittest.TestCase):
 
     def temporary_files(self) -> list[str]:
         names = os.listdir(os.path.dirname(self.path))
-        return [name for name in names if name.startswith(".credentials-")]
+        return [name for name in names if ".tmp-" in name]
 
     def wait_until(self, condition) -> None:
         deadline = time.monotonic() + 30
@@ -643,8 +658,6 @@ class CredentialsLockTests(unittest.TestCase):
                     end(process)
                     process.communicate(timeout=30)
                     self.assertNotEqual(process.returncode, 0)
-                    if name == "Ctrl-C":
-                        self.assertEqual(self.temporary_files(), [])
                     self.assertEqual(self.store.load(self.nest.url), old)
                     self.assertEqual(self.nest.refreshes, before + 1)
                 self.nest.usable = True
@@ -654,7 +667,7 @@ class CredentialsLockTests(unittest.TestCase):
                 stored = self.stored()
                 assert stored is not None
                 self.assertEqual(stored.refresh_token, self.nest.secrets[-1])
-                self.assertEqual(self.renewed(), [])
+                self.assertEqual((self.renewed(), self.temporary_files()), ([], []))
                 self.no_secret_was_sent_twice()
 
     def test_a_command_killed_before_it_deletes_the_second_file(self):
@@ -749,7 +762,7 @@ class CredentialsLockTests(unittest.TestCase):
             time.sleep(0.01)
             self.fail("the request went on")
 
-        with unittest.mock.patch.object(nest_login.urllib.request, "urlopen", request):
+        with unittest.mock.patch.object(nest_login._opener(), "open", request):
             self.ensure_interrupted()
         self.assertEqual((self.stored(), self.renewed()), (old, []))
 
@@ -783,7 +796,7 @@ class CredentialsLockTests(unittest.TestCase):
         refused, early = [], []
 
         def unlink(path, *args, **kwargs):
-            if ".credentials-" in str(path) and len(refused) < 3:
+            if ".tmp-" in str(path) and len(refused) < 3:
                 refused.append(path)
                 raise PermissionError(13, "Access is denied")
             real_unlink(path, *args, **kwargs)
@@ -801,6 +814,147 @@ class CredentialsLockTests(unittest.TestCase):
             self.ensure()
         self.assertEqual((len(refused), early), (3, []))
         self.assertEqual(self.temporary_files(), [])
+
+    # Unfinished files --------------------------------------------------------
+
+    def unfinished(self, name: str = "abcd_123", path: str | None = None) -> str:
+        """An unfinished file for the credentials file `path`."""
+        directory, credentials = os.path.split(path or self.path)
+        path = os.path.join(directory, f".{credentials}.tmp-{name}")
+        with open(path, "w") as handle:
+            handle.write("a secret")
+        os.chmod(path, 0o600)
+        return path
+
+    def test_a_file_that_a_killed_command_was_writing_is_deleted(self):
+        for argv in (["platforms", "list"], ["logout"]):
+            with self.subTest(argv=argv):
+                self.sign_in()
+                before = self.nest.refreshes
+                # In the third write: the retry, after the second file is complete.
+                with open(self.path):
+                    process = self.start_platforms(
+                        subprocess.PIPE, TEST_REPLACE_LIMIT="60", TEST_STOPS_IN_WRITE="3"
+                    )
+                    self.wait_until(lambda: os.path.exists(self.path + ".writing"))
+                    process.kill()
+                    process.communicate(timeout=30)
+                os.unlink(self.path + ".writing")
+                [name] = self.temporary_files()
+                with open(os.path.join(os.path.dirname(self.path), name)) as handle:
+                    self.assertIn(self.nest.secrets[-1], handle.read())
+                self.assertEqual(len(self.renewed()), 1)
+                if argv == ["logout"]:
+                    self.assertEqual(self.run_nest(*argv), (0, "Signed out of Nest.\n"))
+                    self.assertEqual(self.nest.revoked, "logout")
+                else:
+                    result = self.platforms(subprocess.PIPE, TEST_FILE_CLOSED="1")
+                    self.assertEqual((result.returncode, result.stderr), (0, b""))
+                    self.no_secret_was_sent_twice()
+                self.assertEqual((self.temporary_files(), self.renewed()), ([], []))
+                self.assertEqual(self.nest.refreshes, before + 1)
+
+    def test_only_unfinished_files_of_this_credentials_file_are_deleted(self):
+        self.sign_in(usable=True)
+        directory = os.path.dirname(self.path)
+        ours = self.unfinished()
+        kept = [
+            self.unfinished(path=os.path.join(directory, "other.json")),
+            self.unfinished(path=os.path.join(directory, "credentialsXjson")),
+            self.unfinished("abcd_12"),
+            self.unfinished("abcd_1234"),
+            self.unfinished("abcd-123"),
+            self.unfinished("abcd_123.bak"),
+            os.path.join(directory, ".credentials-abcd_123"),  # An earlier version's.
+            os.path.join(directory, "credentials.json.tmp-abcd_123"),
+            os.path.join(directory, ".credentials.json.tmp-folder_1"),
+        ]
+        for path in kept[-3:-1]:
+            with open(path, "w"):
+                pass
+        os.mkdir(kept[-1])
+        self.ensure()
+        self.assertFalse(os.path.exists(ours))
+        self.assertEqual([path for path in kept if not os.path.exists(path)], [])
+        self.assertEqual(self.run_nest("logout"), (0, "Signed out of Nest.\n"))
+        self.assertEqual([path for path in kept if not os.path.exists(path)], [])
+
+    if os.name == "posix":  # Defined, not skipped, as above.
+
+        def test_an_unfinished_file_that_is_a_link_or_of_another_user_stays(self):
+            self.sign_in(usable=True)
+            target = self.path + ".mine"
+            with open(target, "w"):
+                pass
+            link = f"{os.path.dirname(self.path)}/.credentials.json.tmp-linked_1"
+            os.symlink(target, link)
+            self.ensure()
+            self.assertTrue(os.path.islink(link) and os.path.exists(target))
+            path = self.unfinished()
+            with (
+                self.store.locked(),
+                unittest.mock.patch.object(os, "getuid", return_value=os.getuid() + 1),
+            ):
+                self.unfinished()
+                self.assertEqual(self.store.clean_temporary(), [])
+                self.assertTrue(os.path.exists(path))
+
+    def test_what_another_credentials_file_is_writing_stays(self):
+        """Two files in one directory have two locks."""
+        self.sign_in(usable=True)
+        other = CredentialStore(os.path.join(os.path.dirname(self.path), "other.json"))
+        session = NestSession.from_response(OTHER, self.nest.session(usable=True))
+        real = os.replace
+        seen = []
+
+        def change(source, target):
+            if target == other.path:
+                seen.append(self.temporary_files())
+                self.ensure()
+                self.assertEqual(self.temporary_files(), seen[0])
+            real(source, target)
+
+        with unittest.mock.patch.object(os, "replace", change), other.locked():
+            other.save(session)
+        self.assertEqual([len(names) for names in seen], [1])
+        self.assertEqual(other.load(OTHER), session)
+
+    def test_an_unfinished_file_that_cannot_be_deleted_fails_no_command(self):
+        session = self.sign_in(usable=True)
+        path = self.unfinished()
+        self.patch(nest_login, READ_LIMIT=0.2)
+        real = os.unlink
+
+        def refuse(name, *args, **kwargs):
+            if name == path:
+                raise PermissionError(13, "Access is denied")
+            real(name, *args, **kwargs)
+
+        with unittest.mock.patch.object(os, "unlink", refuse):
+            self.assertEqual(self.ensure(), session)
+            code, text = self.run_nest("logout")
+        self.assertEqual(code, 0)
+        self.assertIn("Signed out of Nest.", text)
+        self.assertIn(f"could not delete {path}", text)
+        self.assertEqual(self.run_nest("logout"), (0, "Not signed in to Nest.\n"))
+        self.assertEqual(self.temporary_files(), [])
+
+    def test_without_the_lock_no_unfinished_file_is_deleted(self):
+        session = self.sign_in(usable=True)
+        path = self.unfinished()
+        with unittest.mock.patch.multiple(file_lock, fcntl=None, msvcrt=None):
+            self.assertEqual(self.ensure(), session)
+            code, text = self.run_nest("logout")
+            self.assertEqual(code, 0)
+            self.assertIn(path, text)
+        self.assertTrue(os.path.exists(path))
+        self.sign_in()
+        self.lock_is_taken()
+        self.unfinished()  # The other command may be writing it.
+        code, text = self.run_nest("logout", "--local")
+        self.assertEqual(code, 1)
+        self.assertNotIn(path, text)
+        self.assertTrue(os.path.exists(path))
 
     def test_the_command_line_says_that_the_login_was_not_saved(self):
         self.sign_in(usable=True)

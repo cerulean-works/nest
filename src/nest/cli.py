@@ -1689,6 +1689,16 @@ def _run(args) -> int:
             return _platforms(config, args)
         if args.command == "logout" or (args.command == "auth" and args.action == "logout"):
             result = logout(config, revoke=not args.local)
+            unconfirmed = (
+                f"Nest did not confirm that the session ended (HTTP {result.http_status}"
+                + (
+                    ", a redirect: check the configured address)"
+                    if 300 <= result.http_status < 400
+                    else ")"
+                )
+                if result.http_status
+                else "Nest could not be reached to revoke the session"
+            )
             if result.busy and result.revoked is not None:
                 print(
                     "Signed out of Nest. The ended login is still in the credentials file, "
@@ -1699,7 +1709,9 @@ def _run(args) -> int:
             elif result.busy:
                 print(
                     "nest: the login is still stored, because another command is using the "
-                    "credentials file. Try again, or end that command." + _also_stored(result.left),
+                    "credentials file. Try again, or end that command."
+                    + (f" {unconfirmed}." if result.http_status else "")
+                    + _also_stored(result.left),
                     file=sys.stderr,
                 )
                 return 1
@@ -1707,8 +1719,7 @@ def _run(args) -> int:
                 print("Not signed in to Nest.", file=sys.stderr)
             elif result.revoked is None and not args.local:
                 print(
-                    "Signed out here, but Nest could not be asked to revoke the session; "
-                    "it ends when it expires.",
+                    f"Signed out here, but {unconfirmed}; it ends when it expires.",
                     file=sys.stderr,
                 )
             else:
