@@ -32,6 +32,7 @@ __all__ = [
     "download_message",
     "notice_text",
     "read_notice",
+    "read_rebuild_notice",
     "rebuild_notice",
     "shortened",
     "valid_names",
@@ -114,6 +115,29 @@ def rebuild_notice(
         packages=len(found),
         names=valid_names(found) if names else (),
     )
+
+
+def read_rebuild_notice(
+    admission: RegistryAdmission, record: Mapping[str, Any], *, names: bool = False
+) -> execution_pb2.RebuildNotice | None:
+    """
+    The notice for the latest attempt of an authorized `record`
+    ([`db.ExecutionRegistry.execution_owner`]), read within its Project. `None` without
+    a read on a Platform without a wheel store.
+
+    Args:
+        names (`bool`): As for [`package_status.rebuild_notice`]. Decide it with the rule
+            for the run's output, never with `run.read` alone.
+    """
+    attempt_id = record.get("attempt_id")
+    if admission.profile.wheel_store is None or attempt_id is None:
+        return None
+    from .db.packages import PackageRegistry
+
+    found = PackageRegistry(admission.registry.database).selections(
+        record["execution_id"], project_id=record["project_id"]
+    )
+    return rebuild_notice(found.get(attempt_id), names=names)
 
 
 def shortened(notice: execution_pb2.RebuildNotice) -> execution_pb2.RebuildNotice:

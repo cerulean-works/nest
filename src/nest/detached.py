@@ -172,10 +172,13 @@ def withhold_output(status: execution_pb2.ExecutionStatus) -> execution_pb2.Exec
     Clears what of `status` is the run's output rather than its metadata (#338),
     for a caller with `run.read` but not `artifact.read_sensitive`: the free-form
     `error_message` and a build's `failure_reason` and `log_tail`, which can carry
-    what the function, its environment or the scheduler wrote. The state, its
+    what the function, its environment or the scheduler wrote, and the package names of
+    a `rebuild_notice`, which come from the run's `uv.lock` (#435). The state, its
     `error_kind`, times, resources and accounting stay.
     """
     status.ClearField("error_message")
+    if status.HasField("rebuild_notice"):
+        status.rebuild_notice.ClearField("names")
     if status.HasField("environment_build"):
         status.environment_build.ClearField("failure_reason")
         status.environment_build.ClearField("log_tail")

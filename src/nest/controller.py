@@ -171,7 +171,7 @@ from .outcome import (
 )
 from .package_errors import PackageError
 from .package_runs import ControllerStoppingError, PackageRun, PackageRuns
-from .package_status import active_downloads
+from .package_status import active_downloads, read_rebuild_notice
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .scratch import DiskThresholds, ScratchMaintainer
@@ -3156,7 +3156,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Its `error_message` and a failed environment build's `failure_reason` and
         `log_tail` are returned only to a caller who may also read the execution's
         output (`artifact.read_sensitive`); everyone else sees the state,
-        `error_kind`, times and resources (#338).
+        `error_kind`, times and resources (#338). So are the package names of its
+        `rebuild_notice`; everyone else sees how many packages there are (#435).
         """
         principal = self._authenticate(context, "GetExecution")
         admission = self._require_registry(context, "GetExecution")
@@ -3173,13 +3174,22 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         """
         [`controller.ExecutionService._observed_status`] as `principal` may see it:
         its error message and a build's failure reason and `log_tail` are part of
-        the run's output (#234, #338), withheld without `artifact.read_sensitive`.
+        the run's output (#234, #338), withheld without `artifact.read_sensitive`, as
+        are the package names of the notice that its environment can't be rebuilt (#435).
         Anyone but a Platform administrator sees a build failure attributed to the
         operator as such, and any other build log without the lines meant for operators
         ([`detached.withhold_operator_detail`], #427).
         """
         status = self._observed_status(context, record)
-        if not self._reads_output(context, principal, record):
+        reads_output = self._reads_output(context, principal, record)
+        admission = self.admission
+        assert admission is not None
+        notice = self._guarded(
+            context, lambda: read_rebuild_notice(admission, record, names=reads_output)
+        )
+        if notice is not None:
+            status.rebuild_notice.CopyFrom(notice)
+        if not reads_output:
             withhold_output(status)
         elif operator_detail_in(status) and not self._platform_admin(context, principal):
             withhold_operator_detail(status)
