@@ -578,6 +578,53 @@ class MaintainerTests(unittest.TestCase):
         self.assertEqual([r.getMessage() for r in logs.records], ["signal env_gc outcome=failed"])
         self.assertEqual(backend.environment_ids.call_count, 1)
 
+    def test_the_chunks_removed_before_one_fails_are_still_recorded(self):
+        ids = sorted(f"{i:064x}" for i in range(2 * MAX_GC_CHUNK))
+        backend = mock.Mock()
+        backend.environment_ids.return_value = ids
+        backend.collect_environments.side_effect = [
+            SimpleNamespace(
+                removed=ids[:MAX_GC_CHUNK], runtimes=[], kept={}, image_unreadable=False
+            ),
+            InfrastructureError("busy"),
+        ]
+        index = _FakeIndex(idle=ids, expired=ids)
+        audit = mock.Mock()
+        maintainer = self.maintainer(index, backend, env_gc_days=30, audit=audit)
+        with self.signals() as logs:
+            maintainer.run_once()
+        # The first chunk's removals are audited and signalled, and the failure
+        # is still reported.
+        audit.record.assert_called_once_with(
+            "environment.collected",
+            "succeeded",
+            resource_type="platform",
+            resource_id=mock.ANY,
+            details={"environments": MAX_GC_CHUNK, "runtimes": 0},
+        )
+        self.assertEqual(
+            [r.getMessage() for r in logs.records].count("signal env_gc outcome=removed"),
+            MAX_GC_CHUNK,
+        )
+        self.assertEqual([r.getMessage() for r in logs.records][-1], "signal env_gc outcome=failed")
+        # The next pass goes on with the chunk that failed.
+        self.assertEqual(maintainer._gc_cursor, ids[MAX_GC_CHUNK - 1])
+
+        # Every chunk is recorded once: two chunks that both remove make two
+        # audit records, each with its own count.
+        backend.collect_environments.side_effect = lambda expired, idle, days: SimpleNamespace(
+            removed=list(idle), runtimes=[], kept={}, image_unreadable=False
+        )
+        audit.reset_mock()
+        with self.signals() as logs:
+            removed = self.maintainer(index, backend, env_gc_days=30, audit=audit)
+            self.assertEqual(removed.collect_environments(), 2 * MAX_GC_CHUNK)
+        self.assertEqual(audit.record.call_count, 2)
+        self.assertEqual(
+            [r.getMessage() for r in logs.records].count("signal env_gc outcome=removed"),
+            2 * MAX_GC_CHUNK,
+        )
+
     def test_disk_levels_are_recorded_and_signalled(self):
         backend = mock.Mock()
         index = _FakeIndex()
