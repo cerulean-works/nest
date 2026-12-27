@@ -53,6 +53,7 @@ from .errors import (
 from .gpu_type_selection import GpuTypeChoice, resolve_gpu_type_choice
 from .gpu_type_selection import how_to_change as how_to_change_gpu_type
 from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
+from .package_status import read_notice, warn_rebuild
 from .partition_selection import PartitionChoice, how_to_change, resolve_partition
 from .progress import POLL_TIMEOUT, Progress, run_url
 from .project_selection import ProjectChoice, forget_refused, is_interactive, select_project
@@ -1280,6 +1281,8 @@ def execute_remote(
     execution_id: str | None = None
     # Whether the Controller said the call's Platform has no compute network (#435).
     offline = False
+    # That the call's environment can't be built again (#435), shown once the call ended.
+    notice: execution_pb2.RebuildNotice | None = None
     # When the Execute call itself was sent (monotonic), for a gateway's reset at
     # its deadline; None while an earlier step (Project, features) is running.
     sent_at: float | None = None
@@ -1301,7 +1304,7 @@ def execute_remote(
             logger.info("Execution accepted execution_id=%s", execution_id)
 
     def attempt(stub, session) -> execution_pb2.ExecuteResponse:
-        nonlocal choice, sent_at
+        nonlocal choice, sent_at, notice
         sent_at = None
         token = session.access_token if session is not None else None
         user_id = session.user_id if session is not None else None
@@ -1357,6 +1360,7 @@ def execute_remote(
         # Raises the call (a grpc.RpcError) when it ends with an error status.
         responses = list(call)
         learn(call.trailing_metadata())
+        notice = read_notice(call.trailing_metadata())
         if len(responses) != 1:
             error = RuntimeError(f"Nest Controller at {address} answered {rpc} without one reply")
             _attach_execution_id(error, execution_id)
@@ -1479,6 +1483,7 @@ def execute_remote(
         raise
     finally:
         progress.close()
+        warn_rebuild(notice, execution_id)
 
 
 def _decode_remote_result(data: bytes) -> Any:

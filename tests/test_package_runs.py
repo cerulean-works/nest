@@ -32,11 +32,13 @@ from test_wheel_store import DATA, SYSTEM, _wheel
 
 from nest import controller
 from nest.admission import AdmissionRefusedError, RegistryAdmission, SubmissionFencedError
+from nest.auth.executions_api import ExecutionConsole
 from nest.backends.slurm import SlurmBackend, SlurmConfig
 from nest.backends.transport import CommandResult
 from nest.config import AUTO_PARTITION, AdmissionLimits
 from nest.controller import ExecutionService, build_packages
 from nest.db.connection import DatabaseError
+from nest.db.packages import PackageRegistry
 from nest.detached import DetachedRunner
 from nest.errors import SlurmJobError, SSHError, SubmissionUnknownError
 from nest.package_runs import PackageRun, PackageRuns, preparation_key
@@ -53,6 +55,9 @@ exec {original} "$@"
 """
 
 
+_ACTIVE = PackageRegistry.active_downloads
+
+
 class Selector:
     """Stands in for the wheel selection."""
 
@@ -65,6 +70,9 @@ class Selector:
         if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer
+
+    def policy(self) -> str:
+        return "d" * 64
 
 
 class _StoreBase(_DetachedBase):
@@ -114,7 +122,7 @@ class _StoreBase(_DetachedBase):
             audit=self.audit,
             limits=self.limits,
         )
-        self.selector = Selector()
+        self.selector, self.background = Selector(), Selector()
         self.store = WheelStore(
             self.backend.transport,
             self.store_path,
@@ -132,6 +140,7 @@ class _StoreBase(_DetachedBase):
             self.admission,
             self.store,
             cast(Any, self.selector),
+            background=cast(Any, self.background),
             downloads=self.downloads,
             times=self.times,
             runner=self.runner,
@@ -192,6 +201,11 @@ class _StoreBase(_DetachedBase):
         with self.assertRaises(grpc.RpcError):
             call.result(60)
         return cast(grpc.Call, call)
+
+    def console(self, token=None, project=None) -> tuple[ExecutionConsole, Any, Any]:
+        """The Console's view of the runs, with the caller and Project to ask it for."""
+        who = self.access.authenticate(self.metadata(token, project), "Console")
+        return ExecutionConsole(self.access, self.admission), who, project or self.project
 
     def value(self, call):
         return cloudpickle.loads(call.result(60).result)
@@ -1326,6 +1340,74 @@ class BuildTests(_StoreBase):
                 shutil.rmtree(self.store_path)
                 self.curl_log.unlink()
 
+    def test_a_waiting_run_shows_the_download_on_every_surface_but_not_its_leader(self):
+        self.hold_download()
+        call = self.blocking()
+        self.downloading()
+        other = self.detached(token=self.token_outsider, project=self.other)
+        self.waiting(2)
+        metadata = self.metadata(self.token_outsider, self.other)
+
+        def status():
+            return self.stub.GetExecution(
+                execution_pb2.ExecutionRef(execution_id=other), metadata=metadata
+            )
+
+        shown = self.until(lambda: (s := status()).package_download.phase == "downloading" and s)
+        size = WHEEL.size
+        self.assertEqual(
+            (shown.state, shown.stage, shown.package_download),
+            (
+                "PREPARING",
+                "downloading_packages",
+                execution_pb2.PackageDownload(
+                    phase="downloading", files=1, files_done=0, bytes=size, bytes_done=0
+                ),
+            ),
+        )
+        console, who, project = self.console(self.token_outsider, self.other)
+        with mock.patch.object(
+            PackageRegistry, "active_downloads", autospec=True, side_effect=_ACTIVE
+        ) as reads:
+            listed = self.stub.ListExecutions(
+                execution_pb2.ListExecutionsRequest(), metadata=metadata
+            )
+            rows = cast(Any, console.list(who, project))
+            self.assertEqual(reads.call_count, 2)
+        [summary] = listed.executions
+        self.assertEqual(summary.status.stage, shown.stage)
+        self.assertEqual(summary.status.package_download, shown.package_download)
+        detail = cast(Any, console.detail(who, project, other))
+        progress = {
+            "phase": "downloading",
+            "files": 1,
+            "files_done": 0,
+            "bytes": size,
+            "bytes_done": 0,
+        }
+        for row in (*rows["executions"], detail["execution"], *detail["attempts"]):
+            self.assertEqual(
+                (row["stage"], row["package_download"]), ("downloading_packages", progress)
+            )
+        leader = self.attempts()[0]
+        [execution] = self.sql(
+            "SELECT * FROM executions WHERE execution_id = %s", leader["execution_id"]
+        )
+        for answer in (shown, listed, rows, detail):
+            for secret in (
+                execution["project_id"],
+                execution["owner_user_id"],
+                leader["execution_id"],
+                self.store_path,
+            ):
+                self.assertNotIn(str(secret), str(answer))
+        self.curl_gate.touch()
+        self.assertEqual(self.value(call), 42)
+        done = self.ended_there(other, "SUCCEEDED")
+        self.assertFalse(done.HasField("package_download"))
+        [row] = cast(Any, console.list(who, project)["executions"])
+        self.assertEqual((row["stage"], row["package_download"]), ("", None))
+
     def test_another_projects_run_learns_nothing_about_the_leader(self):
         self.fail_builds("FAILED", (1, 0))
         call, other = self.two_projects()
@@ -1606,7 +1688,8 @@ def test_main_starts_the_packages_and_closes_them_before_the_server(monkeypatch)
         "call.server.stop(grace=10)",
         "call.packages.close()",
         "call.server.stop(grace=0)",
+        "call.packages.join(2)",
     ]
 
 
-_ORDER = ("packages.start", "packages.close", "server.start", "server.stop")
+_ORDER = ("packages.start", "packages.close", "packages.join", "server.start", "server.stop")

@@ -34,7 +34,8 @@ is guessed:
 | `submitting` attempt | Stage |
 | --- | --- |
 | a call's worker protocol pinned | `staging` |
-| `sbatch` fence armed (no `sbatch` issued) | `preparing` |
+| `sbatch` fence armed (no `sbatch` issued), waiting for its packages | `downloading_packages` |
+| `sbatch` fence armed otherwise | `preparing` |
 | a call's fence passed, no worker protocol pinned | `environment_build` |
 | a batch job's fence passed | `submitting` |
 | no fence recorded (before migration 0023) | none |
@@ -69,10 +70,12 @@ from .db.executions import (
 )
 from .errors import InfrastructureError
 from .outcome import RAISED, RETURNED, WORKER_PROTOCOL
+from .package_status import active_downloads, download_message
 from .proto import execution_pb2
 
 if TYPE_CHECKING:
     from .admission import RegistryAdmission
+    from .db.packages import PackageDownload
 
 logger = get_logger("nest.detached")
 
@@ -118,7 +121,7 @@ _ADMISSION_ABANDONED_MESSAGE = (
 )
 
 
-STAGES = ("preparing", "environment_build", "staging", "submitting")
+STAGES = ("preparing", "downloading_packages", "environment_build", "staging", "submitting")
 """Where a `PREPARING` execution is (see [`detached.preparation_stage`])."""
 
 
@@ -137,7 +140,7 @@ def attempt_statuses(states: Iterable[str]) -> list[str]:
     return [status for status, state in _STATE_OF_ATTEMPT.items() if state in wanted]
 
 
-def preparation_stage(kind: str, attempt: Attempt) -> str:
+def preparation_stage(kind: str, attempt: Attempt, download: PackageDownload | None = None) -> str:
     """
     Where a `submitting` attempt is, from its durable records only; `""` for an
     attempt in any other status, or one recorded without an `sbatch` fence, of
@@ -148,13 +151,17 @@ def preparation_stage(kind: str, attempt: Attempt) -> str:
     Args:
         kind (`str`): The execution's kind, `execution` or `batch`.
         attempt ([`db.executions.Attempt`]): Its latest attempt.
+        download ([`db.packages.PackageDownload`], *optional*): The download the attempt
+            waits for now ([`package_status.active_downloads`]). While another run builds
+            the shared environment there is none, and the stage is `preparing`: it says
+            nothing about that run (#435).
     """
     if attempt.status != "submitting":
         return ""
     if kind == "execution" and attempt.worker_protocol is not None:
         return "staging"
     if attempt.sbatch_fence == "armed":
-        return "preparing"
+        return "preparing" if download is None else "downloading_packages"
     if attempt.sbatch_fence == "passed":
         return "environment_build" if kind == "execution" else "submitting"
     return ""
@@ -165,10 +172,13 @@ def withhold_output(status: execution_pb2.ExecutionStatus) -> execution_pb2.Exec
     Clears what of `status` is the run's output rather than its metadata (#338),
     for a caller with `run.read` but not `artifact.read_sensitive`: the free-form
     `error_message` and a build's `failure_reason` and `log_tail`, which can carry
-    what the function, its environment or the scheduler wrote. The state, its
+    what the function, its environment or the scheduler wrote, and the package names of
+    a `rebuild_notice`, which come from the run's `uv.lock` (#435). The state, its
     `error_kind`, times, resources and accounting stay.
     """
     status.ClearField("error_message")
+    if status.HasField("rebuild_notice"):
+        status.rebuild_notice.ClearField("names")
     if status.HasField("environment_build"):
         status.environment_build.ClearField("failure_reason")
         status.environment_build.ClearField("log_tail")
@@ -208,7 +218,11 @@ def operator_detail_in(status: execution_pb2.ExecutionStatus) -> bool:
 
 
 def execution_summary(
-    listed: ListedExecution, *, owners_visible: bool, output: bool
+    listed: ListedExecution,
+    *,
+    owners_visible: bool,
+    output: bool,
+    download: PackageDownload | None = None,
 ) -> execution_pb2.ExecutionSummary:
     """
     One `ListExecutions` row: the recorded state (no Slurm query and no exit
@@ -223,6 +237,8 @@ def execution_summary(
             deleted ([`db.ListedExecution`]).
         output (`bool`): Whether the caller may read this run's output;
             otherwise its status is shown without it ([`detached.withhold_output`]).
+        download ([`db.packages.PackageDownload`], *optional*): As for
+            [`detached.execution_status`].
 
     `matched_attempt` ([`db.ListedExecution`]) is the attempt that matched a
     searched job ID; 0 in a listing that searched none.
@@ -230,14 +246,14 @@ def execution_summary(
     execution, attempt = listed.execution, listed.attempt
     options = execution.requested_options
     member = execution.owner_user_id if owners_visible and listed.owner_member else None
-    status = execution_status(execution, attempt, "recorded")
+    status = execution_status(execution, attempt, "recorded", download=download)
     kind = "user" if execution.owner_user_id is not None else "service"
     if operator_side_build_failure(status.error_message):
         # A listing names no build detail; who may see it opens the execution (#427).
         status.error_message = operator_side_build_message(status.execution_id)
     return execution_pb2.ExecutionSummary(
         status=status if output else withhold_output(status),
-        stage=preparation_stage(execution.kind, attempt),
+        stage=status.stage,
         owner_kind=kind if owners_visible else "",
         owner_user_id=str(member or ""),
         owner_name=(listed.owner_name or "") if member is not None else "",
@@ -279,9 +295,12 @@ def execution_status(
     accounting: AttemptAccounting | None = None,
     build: EnvironmentBuild | None = None,
     observation: SlurmObservation | None = None,
+    download: PackageDownload | None = None,
 ) -> execution_pb2.ExecutionStatus:
     """
     The client's view of an execution and its latest attempt. See the module table.
+    It never has a `rebuild_notice`, which depends on who asks
+    ([`package_status.rebuild_notice`]).
 
     Args:
         execution ([`db.executions.Execution`]): The execution.
@@ -298,6 +317,8 @@ def execution_status(
         observation ([`db.SlurmObservation`], *optional*): What Slurm last
             reported about the latest attempt's allocation; its account name is never
             part of the reply, only whether it matches.
+        download ([`db.packages.PackageDownload`], *optional*): The package download the
+            latest attempt waits for now ([`package_status.active_downloads`]).
     """
     if evidence not in EVIDENCE:
         raise ValueError(f"Unknown evidence {evidence!r}")
@@ -328,6 +349,7 @@ def execution_status(
         acknowledgement = "UNKNOWN"
     else:
         acknowledgement = "ACCEPTED"
+    stage = preparation_stage(execution.kind, attempt, download)
     return execution_pb2.ExecutionStatus(
         execution_id=execution.execution_id,
         state=state,
@@ -357,7 +379,7 @@ def execution_status(
         ),
         runtime_digest=attempt.runtime_digest or "",
         accounting=accounting_message(accounting) if accounting is not None else None,
-        stage=preparation_stage(execution.kind, attempt),
+        stage=stage,
         environment_build=environment_build_message(build) if build is not None else None,
         observed_gpu_type=(accounting.observed_gpu_type or "") if accounting is not None else "",
         observed_slurm=(
@@ -366,6 +388,11 @@ def execution_status(
             else None
         ),
         placement=placement_message(attempt),
+        package_download=(
+            download_message(download)
+            if download is not None and stage == "downloading_packages"
+            else None
+        ),
     )
 
 
@@ -569,6 +596,9 @@ def observed_status(
         evidence = admission.operable(attempt) or "recorded"
     assert execution is not None
     accounting = stored_accounting(admission, attempt)
+    downloads = active_downloads(
+        admission, [attempt] if attempt is not None else [], project_id=record["project_id"]
+    )
     return execution_status(
         execution,
         attempt,
@@ -577,6 +607,7 @@ def observed_status(
         accounting,
         admission.registry.environment_build(attempt.id) if attempt is not None else None,
         admission.registry.slurm_observation(attempt.id) if attempt is not None else None,
+        downloads.get(attempt.id) if attempt is not None else None,
     )
 
 

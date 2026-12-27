@@ -11,6 +11,7 @@ once, attaches it to the exceptions it raises, and exposes it through
 import logging
 import socket
 import threading
+import uuid
 from concurrent import futures
 
 import cloudpickle
@@ -25,6 +26,7 @@ from nest.errors import (
     RemoteExecutionError,
     RpcTimeoutError,
 )
+from nest.package_status import REBUILD_NOTICE_METADATA, EnvironmentRebuildWarning
 from nest.proto import execution_pb2, execution_pb2_grpc
 from nest.remote import Resources
 
@@ -49,6 +51,7 @@ class FakeController(execution_pb2_grpc.ExecutionServiceServicer):
         self.mode = "registry"
         self.release = threading.Event()
         self.calls = 0
+        self.trailing: tuple = ()
 
     def Execute(self, request, context):
         self.calls += 1
@@ -71,7 +74,7 @@ class FakeController(execution_pb2_grpc.ExecutionServiceServicer):
             )
             context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "Slurm job 4242 did not finish")
         if mode in ("registry", "raises", "trailing_only"):
-            context.set_trailing_metadata(((EXECUTION_ID_METADATA, EXECUTION_ID),))
+            context.set_trailing_metadata(((EXECUTION_ID_METADATA, EXECUTION_ID), *self.trailing))
         if mode == "raises":
             return execution_pb2.ExecuteResponse(result=_remote_error())
         return execution_pb2.ExecuteResponse(result=cloudpickle.dumps(42))
@@ -224,3 +227,23 @@ class socket_port:
 
     def __exit__(self, *exc) -> None:
         self.sock.close()
+
+
+@pytest.mark.parametrize("mode", ["registry", "raises"])
+def test_a_calls_rebuild_notice_is_a_warning_once_it_ended(fake, recwarn, mode):
+    fake.mode = mode
+    notice = execution_pb2.RebuildNotice(
+        environment_id=uuid.uuid4().hex, packages=30, names=[f"p{i:02d}" for i in range(20)]
+    )
+    for value in (b"\xff", notice.SerializeToString(), notice.SerializeToString()):
+        fake.trailing = ((REBUILD_NOTICE_METADATA, value),)
+        if mode == "raises":
+            with pytest.raises(RemoteExecutionError):
+                call()
+        else:
+            assert call() == 42
+    [warning] = [w for w in recwarn if w.category is EnvironmentRebuildWarning]
+    text = str(warning.message)
+    assert "p18, p19 and 10 more have no usable wheel" in text
+    assert text.endswith(f"`nest execution status {EXECUTION_ID}` shows all names.")
+    assert warning.filename == __file__

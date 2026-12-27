@@ -287,6 +287,17 @@ Do not ask the operator to turn authentication off (`NEST_CONTROLLER_AUTH=none`)
 to work around one of these: that removes every access check for everyone who can
 reach the Controller. Each refusal above has a fix that keeps the checks in place.
 
+## Warnings that aren't failures
+
+`nest.package_status.EnvironmentRebuildWarning` means that your call ran, but its
+environment couldn't be built again on that Platform, and which packages are the reason
+(see [Packages without a network](detached-executions#packages-without-a-network)). Choose
+versions with a wheel that fits, and run `uv lock`, before the environment is removed.
+
+To hide it, use `warnings.simplefilter("ignore", EnvironmentRebuildWarning)`. A filter
+that turns warnings into errors has no effect on this one: it is logged instead, so that
+you don't lose the result.
+
 ## Infrastructure failures and timeouts
 
 The Controller classifies SSH and Slurm failures. It reports each one with a gRPC

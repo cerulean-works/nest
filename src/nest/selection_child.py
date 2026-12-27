@@ -266,6 +266,7 @@ def _marker_needs_unknown_platform(marker: Marker) -> bool:
 
 # The process -----------------------------------------------------------------
 
+# A change here, or of the rules above, needs a new `wheel_selection.RULES`.
 UV_ARGUMENTS = (
     "export",
     "--frozen",

@@ -381,3 +381,56 @@ def test_an_unreachable_controller_exits_3(controller, capsys, monkeypatch):
     code, _, err = run(capsys, "status", EXECUTION_ID)
     assert code == 3
     assert err.startswith("nest: ")
+
+
+@pytest.mark.parametrize(
+    ("fields", "line"),
+    [
+        ({}, None),
+        (
+            {"package_download": execution_pb2.PackageDownload(phase="waiting")},
+            "  packages:   Waiting to download packages",
+        ),
+        (
+            {
+                "package_download": execution_pb2.PackageDownload(
+                    phase="downloading", files=40, files_done=12
+                )
+            },
+            "  packages:   Downloading packages (12 of 40 files)",
+        ),
+        (
+            {"rebuild_notice": execution_pb2.RebuildNotice(environment_id="e" * 64, packages=3)},
+            (
+                "  notice:     This environment works, but it can't be rebuilt on this Platform: "
+                "3 packages have no usable wheel. The run's submitter and the Project's Owners "
+                "and Admins can see their names."
+            ),
+        ),
+        (
+            # Every name, and none that could reach the terminal as something else.
+            {
+                "rebuild_notice": execution_pb2.RebuildNotice(
+                    environment_id="e" * 64,
+                    packages=501,
+                    names=[*(f"p{i:03d}" for i in range(500)), "a\x1b[31m"],
+                )
+            },
+            "  notice:     This environment works, but it can't be rebuilt on this Platform: "
+            + ", ".join(f"p{i:03d}" for i in range(500))
+            + " and 1 more have no usable wheel.",
+        ),
+    ],
+)
+def test_status_shows_the_packages_of_a_run(controller, capsys, recwarn, fields, line):
+    controller.states = [status("SUCCEEDED", **fields)]
+    _, out, err = run(capsys, "status", EXECUTION_ID)
+    shown = [text for text in out.splitlines() if text.startswith(("  packages:", "  notice:"))]
+    assert shown == ([] if line is None else [line])
+    # Said once: not as a warning too.
+    assert (err, len(recwarn)) == ("", 0)
+    _, out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+    answer = json.loads(out)
+    for field in ("package_download", "rebuild_notice"):
+        assert (answer[field] is not None) == (field in fields)
+    assert "u001b" not in out
