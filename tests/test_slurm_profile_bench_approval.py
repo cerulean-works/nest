@@ -101,14 +101,15 @@ def install(environment, packages):
         (info / "RECORD").write_text(f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n")
 
 
-def package_whose_import_leaves_a_trace(environment: Path, name="torch") -> Path:
+def package_whose_import_leaves_a_trace(environment: Path, name="torch", *, whole=True) -> Path:
     """Installs into the environment a package `name` that, when imported, writes
     a file next to itself; returns that file. Its module is in the `RECORD`, as an
     installer writes it, so the distribution is whole."""
     import site
 
     folder = Path(site.getsitepackages(prefixes=[str(environment)])[0])
-    install(environment, {name: "0.0.0"})
+    if whole:  # `whole=False`: the distribution is installed already, as the plan names it
+        install(environment, {name: "0.0.0"})
     module = folder / name / "__init__.py"
     code = (
         "from pathlib import Path\nPath(__file__).with_name('imported').write_text('imported\\n')\n"
@@ -1383,6 +1384,38 @@ def test_a_job_whose_proof_refuses_imports_no_package_of_its_environment(tmp_pat
     assert list(results.glob("*.rank*.json")) == []  # no step ran
     assert not trace.exists()
     assert len(hpc.calls("sbatch")) == 1
+
+
+def test_a_step_that_finds_another_runtime_imports_no_package_of_its_environment(tmp_path, hpc):
+    """The plan names a package whose import leaves a trace, so both ranks prove
+    the runtime that holds it. Before the first workload step the image file is
+    swapped. The step compares what it finds with its rank's proof before it
+    imports anything of the environment: no trace is left, and every record of
+    the step is `unavailable` with `versions` null."""
+    packages = {**PACKAGES, "torch": "0.0.0"}
+    candidate, runner = make_candidate(tmp_path / "candidate", packages)
+    image, lock = Path(runner["image"]["path"]), Path(runner["environment_lock"]["path"])
+    environment = lock.parent / ".venv"
+    trace = package_whose_import_leaves_a_trace(environment, whole=False)
+    # The first two container starts are the proof step's two ranks.
+    hpc.container_replaces(image, "another image\n", from_start=3)
+    plan_dir, plan = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    assert plan["runner"]["packages"] == packages
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1, done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    assert ledger["entries"][0]["state"] == "FAILED"
+    results = plan_dir / "results" / str(ledger["entries"][0]["job_id"])
+    proofs = sorted((results / "proof").glob("rank*.json"))
+    records = sorted(results.glob("*.rank*.json"))
+    assert len(proofs) == 2 and all(json.loads(p.read_text())["matches"] for p in proofs)
+    assert records, "the step ran and was refused"
+    for path in records:
+        record = json.loads(path.read_text())
+        assert record["status"] == "unavailable" and record["versions"] is None
+        assert "cannot attest the runtime" in record["error"]
+    assert not trace.exists()
 
 
 # ---------------------------------------------------------------- budget rules
