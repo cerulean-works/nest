@@ -226,7 +226,7 @@
 
 - **Sessions of ended logins can be cleaned up (#508).** Each refresh of a login
   adds a session, and rows were never deleted: a login that lasts the default 30
-  days has about 2,900. Migration `0054_ended_session_cleanup` stores when a User
+  days has about 2,900. Migration `0055_ended_session_cleanup` stores when a User
   was last active per User instead of reading every session for it, and adds
   indexes for the checks a submission and a sign-out make. With the new
   `NEST_AUTH_SESSION_CLEANUP_INTERVAL` set (off by default; 60 seconds to 30
@@ -264,7 +264,7 @@
   **Rollback:** restore the backup taken before the upgrade before starting a
   Controller of an earlier version; it does not start on the upgraded database,
   as `nest-db verify` refuses a migration that version does not have. See
-  *0054: Sessions of ended logins* in the database docs.
+  *0055: Sessions of ended logins* in the database docs.
 
 ## Console
 

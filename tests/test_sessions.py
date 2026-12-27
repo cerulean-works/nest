@@ -1707,9 +1707,9 @@ class SessionMigrationTests(PostgresTestCase):
         self.assertEqual(row, (session[0], session[1]))
 
     def test_upgrade_fills_last_active_and_it_survives_a_restart(self):
-        """Migration 0054 stores "last active" for each User from the sessions that exist."""
+        """Migration 0055 stores "last active" for each User from the sessions that exist."""
         url = self.database()
-        before = [m for m in load_migrations() if m.version < 54]
+        before = [m for m in load_migrations() if m.version < 55]
         now = datetime.now(UTC).replace(microsecond=0)
         day = timedelta(days=1)
         with connect(url) as conn:
@@ -1769,9 +1769,9 @@ class SessionMigrationTests(PostgresTestCase):
         self.assertEqual(identities.last_active([used, never])[used], later.created_at)
 
     def test_a_session_committed_during_the_upgrade_still_sets_last_active(self):
-        """Migration 0054 fills "last active" under the lock of its trigger."""
+        """Migration 0055 fills "last active" under the lock of its trigger."""
         url = self.database()
-        migration = next(m for m in load_migrations() if m.version == 54)
+        migration = next(m for m in load_migrations() if m.version == 55)
         # The migration in two, as its statements run: up to and including the
         # trigger, then everything after it.
         trigger = "EXECUTE FUNCTION nest_user_last_active();"
@@ -1800,7 +1800,7 @@ class SessionMigrationTests(PostgresTestCase):
                 signed_in.set()
 
         with connect(url) as upgrading:
-            upgrade(upgrading, [m for m in load_migrations() if m.version < 54])
+            upgrade(upgrading, [m for m in load_migrations() if m.version < 55])
             user = upgrading.execute("INSERT INTO users DEFAULT VALUES RETURNING id").fetchone()[0]
             upgrading.execute(
                 "INSERT INTO user_sessions (user_id, kind, token_hash, expires_at, "
@@ -1833,7 +1833,7 @@ class SessionMigrationTests(PostgresTestCase):
             ).fetchone()
         self.assertEqual(stored, now)
 
-    # The order in which migration 0054 takes its locks on these tables, and the
+    # The order in which migration 0055 takes its locks on these tables, and the
     # transactions of the application that touch them.
     TABLES = ("users", "user_sessions", "cli_login_requests")
     # Where the upgrade also waits first: the lock a new sign-in request takes
@@ -1858,7 +1858,7 @@ class SessionMigrationTests(PostgresTestCase):
 
     def transactions(self, database, user):
         """
-        For a User on the schema before 0054, each transaction that locks or
+        For a User on the schema before 0055, each transaction that locks or
         writes one of `TABLES`, as the store method runs it: (the method; what
         it leaves, as a query with parameters and the row it must answer).
         """
@@ -1960,8 +1960,8 @@ class SessionMigrationTests(PostgresTestCase):
         }
 
     def user_with_sessions(self, url):
-        """(User, the "last active" the back-fill must store) on the schema before 0054."""
-        upgrade_to = [m for m in load_migrations() if m.version < 54]
+        """(User, the "last active" the back-fill must store) on the schema before 0055."""
+        upgrade_to = [m for m in load_migrations() if m.version < 55]
         day = timedelta(days=1)
         now = datetime.now(UTC).replace(microsecond=0)
         with connect(url) as conn:
@@ -2006,7 +2006,7 @@ class SessionMigrationTests(PostgresTestCase):
 
     def migrate_in_thread(self, url):
         """
-        A thread that applies migration 0054 in one transaction, as the upgrade
+        A thread that applies migration 0055 in one transaction, as the upgrade
         does: (the thread, its errors, a dict that then holds its `pid`).
         """
         failures, state = [], {}
@@ -2016,7 +2016,7 @@ class SessionMigrationTests(PostgresTestCase):
                 with connect(url) as migrating, migrating.transaction():
                     state["pid"] = migrating.info.backend_pid
                     migrating.execute(
-                        next(m for m in load_migrations() if m.version == 54).sql.encode()
+                        next(m for m in load_migrations() if m.version == 55).sql.encode()
                     )
             except psycopg.Error as exc:
                 failures.append(exc)
@@ -2097,7 +2097,7 @@ class SessionMigrationTests(PostgresTestCase):
         among them, started while the upgrade holds its locks, waits for the whole
         upgrade and then goes through; neither is aborted.
         """
-        migration = next(m for m in load_migrations() if m.version == 54)
+        migration = next(m for m in load_migrations() if m.version == 55)
         end = 0
         for statement in (
             "SELECT pg_advisory_xact_lock(",
@@ -2146,7 +2146,7 @@ class SessionMigrationTests(PostgresTestCase):
         number is the constant, and the migration waits for a connection that holds
         the lock the code takes, before it holds any table.
         """
-        sql = next(m for m in load_migrations() if m.version == 54).sql
+        sql = next(m for m in load_migrations() if m.version == 55).sql
         # Comments are left out: they name the key in its hexadecimal form.
         statements = "\n".join(line for line in sql.splitlines() if not line.startswith("--"))
         [key] = re.findall(r"^SELECT pg_advisory_xact_lock\((\d+), 0\);$", statements, re.MULTILINE)

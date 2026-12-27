@@ -341,7 +341,7 @@ class AdminServiceTests(_Base):
             expires,
             sid,
         )
-        # "Last active" is stored per User (migration 0054) and follows a session's
+        # "Last active" is stored per User (migration 0055) and follows a session's
         # times forward, so the backdated session is reflected there as well.
         self.sql(
             "INSERT INTO user_last_active (user_id, last_active_at) "

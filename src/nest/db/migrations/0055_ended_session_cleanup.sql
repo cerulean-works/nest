@@ -1,4 +1,4 @@
--- 0054: the sessions of ended logins can be deleted, and "last active" no longer
+-- 0055: the sessions of ended logins can be deleted, and "last active" no longer
 -- reads every session (#508).
 --
 -- Applied migrations are immutable: never edit this file. Change the schema by

@@ -498,7 +498,7 @@ migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
 
-#### 0054: Sessions of ended logins
+#### 0055: Sessions of ended logins
 
 **Upgrade.** `nest-db upgrade` first takes the lock of the sign-in cap (an
 advisory lock of the application, which a new sign-in request of the command
@@ -557,9 +557,9 @@ of the command line keep their rows: the columns that named a deleted session
 become NULL.
 
 **Rollback.** Restore the backup taken before the upgrade, as for every
-migration, and do so before starting a Controller of a version before `0054`.
+migration, and do so before starting a Controller of a version before `0055`.
 Such a Controller does not start on the upgraded database: `nest-db verify`
-refuses it with `The database has migration 0054_ended_session_cleanup, which
+refuses it with `The database has migration 0055_ended_session_cleanup, which
 this Nest version does not have; upgrade Nest or restore a matching backup`.
 Only the restored backup brings back sessions that the clean-up deleted.
 
@@ -584,7 +584,7 @@ locks its request (`FOR UPDATE`) before the User and updates it again at the
 end. So the table can be locked neither before nor after the User without a
 deadlock: before, a redeem or a decision that holds a User waits for the
 migration while the migration waits for that User; after, the migration waits
-for a new request whose insert waits for the migration. Migration `0054` takes
+for a new request whose insert waits for the migration. Migration `0055` takes
 the lock of the sign-in cap first, which a new request holds before it writes
 its row, and then its table locks in the order of steps 2 to 4.
 
