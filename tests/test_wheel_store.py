@@ -11,6 +11,7 @@ import base64
 import hashlib
 import os
 import re
+import shlex
 import shutil
 import signal
 import ssl
@@ -1124,17 +1125,21 @@ def test_a_tool_kills_only_the_leader_of_its_own_session(node, record):
     body = node.kill_shell()
     if record is not None:
         node.shell.record.write_text(f"{os.getpid() if record == 'other' else record}\n")
-    # Its kill only writes down what it would signal. $$ is a session leader here.
+    # Its kill only writes down what it would signal. $$ is a session leader here. The
+    # marker shares the body's line, so it shows that bash could parse and ran that line.
     script = (
-        f'kill() {{ echo "$*"; }}\n[[ {record} != session ]] || echo $$ > {node.shell.record}\n'
+        f'kill() {{ echo "$*"; }}\n'
+        f"[[ {shlex.quote(str(record))} != session ]] || echo $$ > {node.shell.record}\n"
+        "echo ran >&2; "
     )
     done = subprocess.run(
         ["bash", "-c", script + body],
-        stdout=subprocess.PIPE,
+        capture_output=True,
         text=True,
         check=False,
         start_new_session=True,
     )
+    assert done.stderr.startswith("ran\n"), done.stderr
     assert bool(done.stdout) == (record == "session")
     assert (done.returncode == 0) == (record == "session")
 

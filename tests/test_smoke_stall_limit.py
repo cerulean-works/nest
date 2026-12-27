@@ -44,7 +44,9 @@ def alive(marker: str) -> list[int]:
     return found
 
 
-@unittest.skipUnless(shutil.which("bash") and shutil.which("timeout"), "needs bash and timeout")
+@unittest.skipUnless(
+    all(shutil.which(c) for c in ("bash", "setsid", "timeout")), "needs bash, setsid and timeout"
+)
 class SmokeStallLimitTest(unittest.TestCase):
     def run_smoke(self, network_create: str) -> tuple[subprocess.CompletedProcess, float]:
         with tempfile.TemporaryDirectory() as tmp:

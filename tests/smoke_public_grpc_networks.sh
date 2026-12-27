@@ -56,22 +56,25 @@ fail() {
 }
 
 # The job's own limit ends a stalled run with no trace (#490): no log, no cleanup. So
-# this script runs its body as a child under `timeout`, in a process group of its own:
-# past the limit (a run takes about 3 minutes) TERM, then KILL 15 s later, reach every
-# process in the group, a re-parented one included. Then, whatever the result, the
+# this script runs its body as a child under `timeout`, in a session of its own, which no
+# process from outside can join: past the limit (a run takes about 3 minutes) TERM, then
+# KILL 15 s later, reach every process in timeout's group, a re-parented one included.
+# What is left of the session is killed after that. Then, whatever the result, the
 # outer part names the command that was running, prints the services' state and logs
 # and cleans up, every Docker call bounded: Docker itself may be what stalled.
 
 if [ -z "${NEST_SMOKE_FIXTURE:-}" ]; then
     limit=${NEST_SMOKE_LIMIT_SECONDS:-600}
     status=0
-    NEST_SMOKE_FIXTURE=$fixture timeout --signal=TERM --kill-after=15 "$limit" bash "tests/${0##*/}" &
-    group=$! # timeout leads the group of its own it creates
-    wait "$group" || status=$?
+    NEST_SMOKE_FIXTURE=$fixture setsid --wait timeout --signal=TERM --kill-after=15 "$limit" bash "tests/${0##*/}" &
+    session=$! # timeout leads the session, unless setsid had to fork (under set -m)
+    wait "$session" || status=$?
     refused=
     # Whatever outlived the body: only processes that inherited this run's own fixture
-    # directory. A refusal fails below, once everything is cleaned up.
-    kill_marked group "$group" "NEST_SMOKE_FIXTURE=$fixture" || refused=yes
+    # directory. A refusal, or a body that noted another session or none, fails below,
+    # once everything is cleaned up.
+    { [ "$(cat "$fixture/session" 2>/dev/null)" = "$session" ] \
+        && kill_marked session "$session" "NEST_SMOKE_FIXTURE=$fixture"; } || refused=yes
     if [ "$status" = 124 ] || { [ "$status" = 137 ] && [ "$SECONDS" -ge "$limit" ]; }; then
         echo "FAIL: stopped after $limit s in: $(cat "$fixture/step" 2>/dev/null)" >&2
         status=124
@@ -86,9 +89,10 @@ if [ -z "${NEST_SMOKE_FIXTURE:-}" ]; then
     "${bounded[@]}" "${compose[@]}" down --timeout 10 --volumes --remove-orphans >/dev/null 2>&1 || true
     "${bounded[@]}" docker network rm "$edge_network" >/dev/null 2>&1 || true
     rm -rf "$fixture"
-    [ -z "$refused" ] || fail "process group '$group' was not ended"
+    [ -z "$refused" ] || fail "session '$session' was not ended"
     exit "$status"
 fi
+ps -o sid= -p $$ | tr -d ' ' > "$fixture/session"
 # The body records each command before it runs, for the outer part to name a stall.
 set -o functrace
 trap 'printf "%s\n" "$BASH_COMMAND" > "$fixture/step"' DEBUG
