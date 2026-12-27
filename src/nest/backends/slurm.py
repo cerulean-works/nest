@@ -4940,10 +4940,11 @@ class SlurmBackend:
         [`backends.slurm.SlurmBackend._attribute_build_failure`] attributed to the operator,
         so the build's own output never plants a node in it.
         """
-        match = line.search(log_tail or "")
-        if match is None:
+        # The last one is the script's: the build's own code may have run before it.
+        nodes = line.findall(log_tail or "")
+        if not nodes:
             return log_tail
-        node = match.group(1)
+        node = nodes[-1]
         found = "found no apptainer" if line is _APPTAINER_MISSING else "can't run on its node"
         logger.warning("Environment build %s job_id=%s node=%s", found, job_id, node)
         exclude = self.config.shape.env_build_exclude

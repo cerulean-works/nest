@@ -13,6 +13,7 @@ import signal
 import socket
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 from test_wheel_store import BUILD, ENV_ID, SYSTEM, Build, build, certificate, node, server
@@ -81,13 +82,16 @@ def _assert_line(done, reason: str) -> None:
     assert found is not None and found.group(1) == host
     shown = member_build_log(done.stdout + done.stderr)
     assert shown is not None and "the runtime was not marked ready" in shown
-    assert host not in shown and "this node" not in shown
+    # The host's name may also be part of a path in a tool's own error.
+    assert _BUILD_NODE_FAILED.search(shown) is None and "this node" not in shown
 
 
 def _assert_node_failed(build: Build, done, reason: str) -> None:
     text = done.stdout + done.stderr
     assert done.returncode == FAILED, text
     _assert_line(done, reason)
+    # Nor what bash says about a process that is gone or was killed.
+    assert "No such process" not in text and "Killed" not in text
     assert str(build.base) not in text and str(build.node.path) not in text
     assert list((build.node.path / "builds").iterdir()) == []
 
@@ -155,41 +159,6 @@ def test_a_missing_container_program_keeps_its_status(build):
     assert done.returncode == 4 and LINE not in done.stderr
 
 
-@pytest.mark.parametrize("group", [False, True], ids=["shell", "process group"])
-def test_a_build_cancelled_while_it_waits_for_the_lock_is_not_the_nodes_fault(build, group):
-    assert _run(build, store=True).returncode == 0
-    waits = build.bin.parent / "waits"
-    build.tool("flock", f'touch {waits}; exec {shutil.which("flock", path=SYSTEM)} "$@"')
-    with (build.runtime / ".build.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        process = subprocess.Popen(
-            ["bash", str(BUILD), ENV_ID, str(build.base), "copy", "apptainer", "none"]
-            + [str(build.node.path), build.list],
-            env={"PATH": f"{build.bin}:{os.environ['PATH']}", "HOME": str(build.base)},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        try:
-            deadline = time.monotonic() + 30
-            while not waits.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert waits.exists() and process.poll() is None
-            if group:
-                os.killpg(process.pid, signal.SIGTERM)
-            else:
-                process.terminate()
-            assert process.wait(30) == -signal.SIGTERM
-        finally:
-            if process.poll() is None:
-                process.kill()
-            # A `flock` that is left gets the lock now and ends.
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            stdout, stderr = process.communicate(timeout=30)
-    assert LINE not in stdout + stderr
-
-
 # The trial start ----------------------------------------------------------------------
 
 
@@ -219,18 +188,23 @@ def test_without_a_store_there_is_no_trial(logged):
     assert _starts(logged) and not any(start[-1] == "true" for start in _starts(logged))
 
 
-def _hangs(build: Build, body: str) -> None:
-    """The trial, and nothing else, does this. The script's own limit is made shorter."""
+def _trial(build: Build, body: str) -> None:
+    """The trial, and nothing else, does this."""
     build.tool("container-trial", body)
     real = (build.bin / "apptainer").read_text().split("\n", 1)[1]
     build.tool(
         "apptainer",
         f'[[ "${{@: -1}}" != true ]] || exec {build.bin}/container-trial "$@"\n{real}',
     )
+
+
+def _hangs(build: Build, body: str, seconds: int = 1) -> None:
+    """As `_trial`, and the script's own limit is made shorter."""
+    _trial(build, body)
     timeout = shutil.which("timeout", path=SYSTEM)
     build.tool(
         "timeout",
-        f'echo "$1 $2" > {build.bin.parent}/limit; shift 2; exec {timeout} --kill-after=1 1 "$@"',
+        f'echo "$1 $2" > {build.bin.parent}/limit; shift 2; exec {timeout} --kill-after=1 {seconds} "$@"',
     )
 
 
@@ -256,6 +230,136 @@ def test_a_container_that_does_not_start_is_the_nodes_fault(build, body):
     assert "canary" not in done.stdout + done.stderr
     assert not (build.bin.parent / "uv").exists()
     assert not (build.runtime / ".ready").exists() and not (build.runtime / ".venv").exists()
+
+
+def _leaves(build: Build, does: str) -> str:
+    """For the trial's body: leaves a process that ignores TERM and does this. It writes
+    `left` when it is there."""
+    left = build.bin.parent / "left"
+    build.tool("descendant", f"trap '' TERM; echo $$ > {left}.new; mv {left}.new {left}; {does}")
+    return (
+        f"{build.bin}/descendant & for (( i = 0; i < 300; i++ )); do\n"
+        f"[[ ! -e {left} ]] || break; {shutil.which('sleep', path=SYSTEM)} 0.1; done"
+    )
+
+
+@pytest.mark.parametrize(
+    ("then", "status"),
+    [("wait", FAILED), ("exit 1", FAILED), ("exit 0", 0)],
+    ids=["hangs", "fails", "starts"],
+)
+def test_nothing_of_the_trial_is_left(build, then, status):
+    """Also what ignores TERM, when the process that `timeout` started ends before it."""
+    ended, waits = build.bin.parent / "ended", build.bin.parent / "waits"
+    # Only the script starts this one.
+    sleep = shutil.which("sleep", path=SYSTEM)
+    build.tool("sleep", f'echo >> {waits}; exec {sleep} "$@"')
+    # Ends by itself, so that nothing stays if the script doesn't end it.
+    body = _leaves(build, f"for (( i = 0; i < 500; i++ )); do {sleep} 0.1; done; touch {ended}")
+    if then == "wait":
+        # Enough for a slow machine to get as far as `left`.
+        _hangs(build, f"{body}; {then}", seconds=8)
+    else:
+        _trial(build, f"{body}; {then}")
+    done = _run(build, store=True)
+    assert done.returncode == status, done.stdout + done.stderr
+    assert (build.runtime / ".ready").exists() == (status == 0)
+    process = Path("/proc", (build.bin.parent / "left").read_text().strip(), "cmdline")
+
+    def is_there() -> bool:
+        try:
+            return f"{build.bin}/descendant".encode() in process.read_bytes()
+        except OSError:
+            return False
+
+    # A signal takes a moment to arrive.
+    deadline = time.monotonic() + 20
+    while is_there() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not is_there() and not ended.exists()
+    # At once after a failure, and else after two seconds.
+    assert (len(waits.read_text()) if waits.exists() else 0) == (0 if status else 20)
+
+
+def test_a_container_that_started_may_clean_up(build):
+    """For a moment, before what is left of it is killed."""
+    cleaned = build.bin.parent / "cleaned"
+    _trial(build, _leaves(build, f"sleep 0.3; touch {cleaned}") + "; exit 0")
+    done = _run(build, store=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert cleaned.exists()
+
+
+def test_the_trial_has_its_own_process_group(build):
+    """`timeout` leads it, and the script isn't in it."""
+    groups = build.bin.parent / "groups"
+    _trial(build, f"echo $PPID $(ps -o pgid= -p $$) $(ps -o ppid= -p $PPID) > {groups}; exit 1")
+    assert _run(build, store=True).returncode == FAILED
+    timeout, group, script = groups.read_text().split()
+    assert group == timeout != script
+
+
+@pytest.mark.parametrize("group", ["", "0", "1", "-1", "x", "$$", "$own", "12345678"])
+@pytest.mark.parametrize("tries", [0, 2])
+def test_only_a_process_group_of_its_own_is_killed(group, tries):
+    script = BUILD.read_text()
+    start = script.index("end_trial() {")
+    function = script[start : script.index("\n}\n", start) + 3]
+    # `kill` only says what it would do.
+    setup = 'kill() { echo "$*"; }; sleep() { :; }; own=$(ps -o pgid= -p $$); own=${own// }'
+    done = subprocess.run(
+        ["bash", "-c", f'set -euo pipefail\n{setup}\n{function}end_trial "{group}" {tries}'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    kills = ["-0 -- -12345678"] * tries + ["-KILL -- -12345678"]
+    assert done.stdout.splitlines() == (kills if group == "12345678" else [])
+
+
+@pytest.mark.parametrize("group", [False, True], ids=["shell", "process group"])
+@pytest.mark.parametrize("during", ["lock", "trial"])
+def test_a_build_that_is_cancelled_is_not_the_nodes_fault(build, group, during):
+    """While it waits for the runtime's lock, or for the trial."""
+    assert _run(build, store=True).returncode == 0
+    waits, stop = build.bin.parent / "waits", build.bin.parent / "stop"
+    if during == "lock":
+        build.tool("flock", f'touch {waits}; exec {shutil.which("flock", path=SYSTEM)} "$@"')
+    else:
+        (build.runtime / ".ready").unlink()
+        # The trial isn't in the script's process group. It ends when the test says so.
+        _trial(build, f"touch {waits}; while [[ ! -e {stop} && -e {waits} ]]; do sleep 0.1; done")
+    with (build.runtime / ".build.lock").open("w") as lock:
+        if during == "lock":
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        process = subprocess.Popen(
+            ["bash", str(BUILD), ENV_ID, str(build.base), "copy", "apptainer", "none"]
+            + [str(build.node.path), build.list],
+            env={"PATH": f"{build.bin}:{os.environ['PATH']}", "HOME": str(build.base)}
+            | {"SLURM_JOB_ID": "7", "LOG": str(build.bin.parent)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not waits.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert waits.exists() and process.poll() is None
+            if group:
+                os.killpg(process.pid, signal.SIGTERM)
+            else:
+                process.terminate()
+            assert process.wait(30) == -signal.SIGTERM
+        finally:
+            stop.touch()
+            if process.poll() is None:
+                process.kill()
+            # A `flock` that is left gets the lock now and ends.
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            stdout, stderr = process.communicate(timeout=30)
+    assert LINE not in stdout + stderr
 
 
 def test_a_trial_that_hangs_does_not_keep_the_lock(build):

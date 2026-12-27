@@ -279,6 +279,23 @@ def test_with_both_lines_the_status_decides():
     assert "set gpu08 in" in (error.log_tail or "")
 
 
+@pytest.mark.parametrize(
+    ("line", "exit_code"),
+    [
+        ("error: this node can't run builds: the container doesn't start on {}.\n", "9:0"),
+        ("error: apptainer not found on {} (looked for 'x').\n", "4:0"),
+    ],
+)
+def test_the_last_line_names_the_node(line, exit_code, caplog):
+    """An earlier one may come from the build's own code."""
+    with caplog.at_level(logging.WARNING, logger="nest"):
+        error = _fail(line.format("gpu08") + "output\n" + line.format("gpu07"), exit_code)
+    assert operator_side_build_failure(str(error))
+    assert "set gpu07 in the Platform's" in (error.log_tail or "")
+    assert "set gpu08" not in (error.log_tail or "")
+    assert "node=gpu07" in caplog.text and "gpu08" not in caplog.text
+
+
 def test_a_member_never_gets_the_line_of_a_failure_that_is_not_attributed():
     error = _fail("own output\n" + NODE_FAILED, None)
     shown = "own output\nEnvironment build failed; the runtime was not marked ready."

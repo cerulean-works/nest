@@ -305,17 +305,44 @@ collect_wheels() {
 # store_failed writes to 4 is shown.
 } 4>&2 2>/dev/null
 
+# Ends what is left of the trial's process group $1, after up to $2 tenths of a second in
+# which it may end by itself.
+end_trial() {
+    local group=$1 tries=$2 own
+    # Never every process, nor this script's own group.
+    own=$(< "/proc/$$/stat") || return 0
+    read -r _ _ own _ <<< "${own##*) }"
+    [[ "$group" =~ ^[1-9][0-9]*$ && "$own" =~ ^[0-9]+$ ]] || return 0
+    (( group != 1 && group != own && group != $$ )) || return 0
+    while (( tries-- > 0 )); do
+        kill -0 -- "-$group" || return 0
+        sleep 0.1
+    done
+    kill -KILL -- "-$group" || true
+}
+
 # Starts the container once as install_from_store does, with a command that needs nothing
 # from the caller. So a node that can't start it isn't taken for a wheel that can't be
-# installed, which would fail every run that waits for this build. A start that hangs is
-# killed after 70 seconds; it doesn't keep the runtime's lock.
+# installed, which would fail every run that waits for this build. It doesn't keep the
+# runtime's lock.
+#
+# A start that takes 60 seconds gets TERM, and KILL 10 seconds later. timeout only waits
+# for the process it started, so what that leaves is killed here: at once after a failure,
+# and after 2 seconds if the container started. A process that made its own session or
+# group isn't found, and is ended by Slurm, if at all.
 try_container() {
-    if ! (
-        CONTAINER_LIMIT=(timeout --kill-after=10 60)
-        container_exec --bind "$JOB_WHEELS:/wheels:ro" "$IMAGE" true
-    ) < /dev/null > /dev/null 2>&1 9>&-; then
-        node_failed "the container doesn't start"
-    fi
+    # exec makes timeout the background process itself. It leads its own process group, so
+    # $! is also the group's ID.
+    local CONTAINER_LIMIT=(exec timeout --kill-after=10 60) group status=0
+    container_exec --bind "$JOB_WHEELS:/wheels:ro" "$IMAGE" true \
+        < /dev/null > /dev/null 2>&1 9>&- &
+    group=$!
+    # An empty group is normal, and nobody needs bash's words about it or a killed process.
+    {
+        wait "$group" || status=$?
+        end_trial "$group" "$(( status ? 0 : 20 ))"
+    } 2> /dev/null
+    (( status == 0 )) || node_failed "the container doesn't start"
 }
 
 install_from_store() {
