@@ -606,7 +606,10 @@ def test_uv_ends_after_the_controller_died(fake_uv, tmp_path, body, child):
 def test_one_selection_per_user_and_a_few_overall(fake_uv, tmp_path):
     uv = fake_uv("""
         note(f"run-{os.getpid()}", 1)
-        while not os.path.exists(f"{out}/go"): time.sleep(0.02)
+        end = time.monotonic() + 60
+        while not os.path.exists(f"{out}/go"):
+            if time.monotonic() > end or not os.path.isdir(out): sys.exit(1)
+            time.sleep(0.02)
         print(GOOD)
     """)
     selector = WheelSelector(uv=uv, limits=replace(FAST, seconds=20, wait_seconds=0.3))
