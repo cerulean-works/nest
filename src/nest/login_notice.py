@@ -12,10 +12,13 @@ token, User ID or session ID.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import tempfile
+from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
+from typing import IO
 
 from .config import CLIAuthConfig
 from .login import CredentialStore
@@ -153,17 +156,30 @@ class NoticeStore:
         except OSError:
             return False
 
-    def _claim(self, auth_url: str, now: datetime) -> bool:
-        directory = os.path.dirname(self.path)
-        if not directory:
-            return False
+    def release(self, auth_url: str, now: datetime) -> None:
+        """Takes back the claim made at `now`, whose warning could not be shown. Best
+        effort: never raises `OSError`."""
+        with contextlib.suppress(OSError), self._locked():
+            entries = self._read()
+            if entries.get(auth_url) == now.isoformat():
+                del entries[auth_url]
+                self._write(entries)
+
+    @contextlib.contextmanager
+    def _locked(self) -> Generator[None]:
+        """Holds the notices lock; `BlockingIOError` when another command has it."""
         lock_fd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
         try:
             if fcntl is not None:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    return False
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(lock_fd)
+
+    def _claim(self, auth_url: str, now: datetime) -> bool:
+        if not os.path.dirname(self.path):
+            return False
+        with self._locked():
             entries: dict[str, str] = {}
             for origin, value in self._read().items():
                 moment = _parse_time(value)
@@ -181,8 +197,43 @@ class NoticeStore:
             entries[auth_url] = now.isoformat()
             self._write(entries)
             return True
-        finally:
-            os.close(lock_fd)
+
+
+def _store(config: CLIAuthConfig) -> NoticeStore:
+    return NoticeStore(config.credentials_file + ".notices.json")
+
+
+def _write_line(stream: IO[str], line: str) -> None:
+    """
+    Writes `line` straight to the stream's file descriptor. Text left in a buffer
+    after a failed write would fail again when Python exits, and change the exit
+    status. A stream without a descriptor is written to as usual.
+    """
+    try:
+        fd = stream.fileno()
+    except io.UnsupportedOperation:
+        stream.write(line + "\n")
+        stream.flush()
+        return
+    os.write(fd, (line + os.linesep).encode("utf-8", "backslashreplace"))
+
+
+def show_login_warning(config: CLIAuthConfig, stream: IO[str] | None) -> None:
+    """
+    Writes [`login_notice.login_warning`] to `stream` when one is due. Without a
+    usable stream (`sys.stderr` is `None` when it is closed) nothing is written
+    anywhere, and the warning stays due.
+    """
+    if stream is None:
+        return
+    now = datetime.now(UTC)
+    warning = login_warning(config, now)
+    if warning is None:
+        return
+    try:
+        _write_line(stream, warning)
+    except OSError, ValueError:
+        _store(config).release(config.url, now)
 
 
 def login_warning(config: CLIAuthConfig, now: datetime | None = None) -> str | None:
@@ -201,8 +252,7 @@ def login_warning(config: CLIAuthConfig, now: datetime | None = None) -> str | N
     left = session.session_expires_at - now
     if left > WARNING_WINDOW:
         return None
-    store = NoticeStore(config.credentials_file + ".notices.json")
-    if not store.claim(config.url, now):
+    if not _store(config).claim(config.url, now):
         return None
     command = f"nest login --url {config.url}" if config.url_source == "--url" else "nest login"
     return f"Your Nest login ends {remaining_text(left)}. Run {command} to sign in again."

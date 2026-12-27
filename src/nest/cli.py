@@ -132,7 +132,7 @@ from .login import (
     logout,
     status,
 )
-from .login_notice import login_warning, remaining_text
+from .login_notice import remaining_text, show_login_warning
 from .platforms import (
     PlatformInfo,
     PlatformNotAvailableError,
@@ -1595,14 +1595,14 @@ def _warn_login_ends(args, code: int) -> None:
     """
     Prints one line on standard error when the stored Nest login a command uses
     ends within [`login_notice.WARNING_WINDOW`], at most once a day per sign-in
-    origin (see [`login_notice.login_warning`]).
+    origin (see [`login_notice.show_login_warning`]).
 
     `login`, `logout` and `auth status` do not warn: `login` has just renewed the
     login, `logout` ends it, and `auth status` shows its end itself. Nothing is
     printed for `--json` output, for `version` or profiles, when a CI service
     identity is configured, after invalid arguments or settings (`code` 2, where no
-    login was used) or Ctrl-C (130), or when the login was just refused. Best effort: no failure changes the exit status or
-    prints an error.
+    login was used) or Ctrl-C (130), or when the login was just refused. Best
+    effort: no failure changes the exit status or prints an error.
     """
     try:
         if args.command not in _WARNED_COMMANDS or getattr(args, "json", False):
@@ -1620,9 +1620,7 @@ def _warn_login_ends(args, code: int) -> None:
                 return
             config = load_cli_auth_config(url=client.auth_url)
             config = replace(config, url_source=client.auth_url_source)
-        warning = login_warning(config)
-        if warning is not None:
-            print(warning, file=sys.stderr)
+        show_login_warning(config, sys.stderr)
     except Exception:  # noqa: BLE001 - a notice never changes a command's result
         return
 

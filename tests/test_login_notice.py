@@ -743,6 +743,49 @@ class CLIWarningTests(unittest.TestCase):
             self.assertEqual(nest_cli.main(["platforms", "list"]), 5)
         self.assertEqual(out.getvalue(), "")
 
+    def run_nest(self, stderr: int | None):
+        """Runs the real program; `stderr=None` starts it with standard error closed."""
+        command = [sys.executable, "-m", "nest.cli", "projects", "forget"]
+        if stderr is None:
+            command = ["sh", "-c", 'exec "$@" 2>&-', "sh", *command]
+        return subprocess.run(
+            command, env=self.env(), stdout=subprocess.PIPE, stderr=stderr, timeout=60, check=False
+        )
+
+    @unittest.skipUnless(os.name == "posix", "needs POSIX file descriptors")
+    def test_an_unusable_stderr_changes_neither_stdout_nor_the_exit_status(self):
+        self.save_session()
+        expected = b"No Project was saved here.\n"
+
+        def closed():
+            return self.run_nest(None)
+
+        def full():
+            with open("/dev/full", "wb") as target:
+                return self.run_nest(target.fileno())
+
+        def broken_pipe():
+            reader, writer = os.pipe()
+            os.close(reader)
+            try:
+                return self.run_nest(writer)
+            finally:
+                os.close(writer)
+
+        cases = {"closed": closed, "broken pipe": broken_pipe}
+        if os.path.exists("/dev/full"):
+            cases["full"] = full
+        for name, run in cases.items():
+            with self.subTest(stderr=name):
+                result = run()
+                self.assertEqual((result.returncode, result.stdout), (0, expected))
+        # None of them counted as shown: the next command with a working stderr warns.
+        result = self.run_nest(subprocess.PIPE)
+        self.assertEqual((result.returncode, result.stdout), (0, expected))
+        self.assertEqual(result.stderr.decode(), self.warning_text + "\n")
+        result = self.run_nest(subprocess.PIPE)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b""))
+
     def test_warning_failure_never_changes_exit_code(self):
         self.save_session()
         with unittest.mock.patch.object(nest_cli, "_platforms", return_value=0):
