@@ -268,11 +268,13 @@
 
 ## Console
 
-- **The header's actions wrap below the title on a phone (#460).** While a page is
-  narrower than 520 px, the actions in its header (a range picker, an export
-  button) take a row of their own under the title, right-aligned, and wrap there.
-  Before, they stayed on the row of the title and ran past the edge of the
-  screen on a phone 360 px wide. At any other width the header is as before.
+- **The header's actions wrap below the title on a phone (#460).** On a phone (a
+  viewport below 640 px), when the actions in a page's header (a range picker,
+  an export button) do not fit beside the title, they take a row of their own
+  under the title, right-aligned, and wrap there. Before, they stayed on the row
+  of the title: the title was cut short, and on a phone 360 px wide they ran
+  past the edge of the screen. A header whose actions fit beside its title is
+  as before, at any width.
 - **Platform status pages (#455).** *Platform → Platforms* lists the Platform catalog
   (name, slug, operator, scheduler, source, status, CPU-only and default markers), and each
   Platform's page shows its summary at once and loads its run storage health from
