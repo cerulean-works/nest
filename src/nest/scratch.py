@@ -217,11 +217,17 @@ class ScratchMaintainer:
         result = EnvironmentCollection(done=True)
         for i in range(0, len(considered), MAX_GC_CHUNK):
             chunk = considered[i : i + MAX_GC_CHUNK]
-            part = self.backend.collect_environments(
-                expired=[env for env in chunk if env in expired],
-                idle=chunk,
-                days=self.env_gc_days,
-            )
+            try:
+                part = self.backend.collect_environments(
+                    expired=[env for env in chunk if env in expired],
+                    idle=chunk,
+                    days=self.env_gc_days,
+                )
+            except InfrastructureError as exc:
+                # What the login node said it removed before it stopped answering
+                # is recorded, then the failure is raised.
+                self._record_gc(self.backend.arrived(exc))
+                raise
             self._gc_cursor = chunk[-1]
             result.removed += part.removed
             result.runtimes += part.runtimes

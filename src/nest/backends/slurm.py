@@ -1740,6 +1740,10 @@ ENVIRONMENT_GC_TRASH = ".gc-trash"
 """Where environment GC moves what it removes, under the lock, before deleting it."""
 MAX_LISTED_ENVIRONMENTS = 20000
 """Most environments one GC pass lists."""
+GC_RUNTIME_LINES_PER_ENVIRONMENT = 16
+"""Stale runtimes per idle environment that the answer of one GC command has room
+for. Each runtime line is 146 bytes; beyond this many in one environment the
+answer can overflow, and what arrived whole is still recorded."""
 MAX_GC_CHUNK = 400
 """Most idle environments one GC command considers, so its command line stays far
 below the kernel's limit on one argument (128 KiB)."""
@@ -5113,6 +5117,13 @@ class SlurmBackend:
         Returns:
             [`backends.slurm.EnvironmentCollection`]: What was removed and kept.
 
+        The answer of one command has room for
+        [`backends.slurm.GC_RUNTIME_LINES_PER_ENVIRONMENT`] runtime lines per
+        idle environment. When the command fails, times out or overflows, the
+        error carries what it printed before, and
+        [`backends.slurm.SlurmBackend.arrived`] reads from it the removals
+        whose lines arrived whole.
+
         Raises:
             `ValueError`: If an ID or `days` is invalid, or `worker_workdir` is missing.
             [`errors.InfrastructureError`]: If the command fails, the directory
@@ -5179,9 +5190,13 @@ class SlurmBackend:
             'nohup rm -rf -- "$t" $old </dev/null >/dev/null 2>&1 & '
             "echo 'nest-gc done'"
         )
-        output = self._ssh_bounded(command, 200 * (len(expired) + len(idle)) + 4096)
+        # One line of at most 200 bytes per environment, and room for the
+        # runtime lines of each idle one.
+        limit = (
+            200 * len(expired) + (200 + 150 * GC_RUNTIME_LINES_PER_ENVIRONMENT) * len(idle) + 4096
+        )
         result = EnvironmentCollection()
-        for raw in output.decode(errors="replace").splitlines():
+        for raw in self._ssh_bounded(command, limit).decode(errors="replace").splitlines():
             found = self._GC_LINE.fullmatch(raw.strip())
             if found is None:
                 raise InfrastructureError(
@@ -5205,6 +5220,29 @@ class SlurmBackend:
             raise InfrastructureError("Environment GC did not finish")
         return result
 
+    def arrived(self, error: InfrastructureError) -> EnvironmentCollection:
+        """
+        What an environment GC command reported it removed before it failed, timed
+        out or overflowed, read from the error's `partial_output` (what the
+        transport read before it raised).
+
+        A line is used only when it arrived whole (it ends with a newline): a cut
+        line, and whatever came after it, is never reported as removed.
+        """
+        result = EnvironmentCollection()
+        output = error.partial_output
+        if not output:
+            return result
+        for raw in output[: output.rfind(b"\n") + 1].splitlines():
+            found = self._GC_LINE.fullmatch(raw.strip())  # ty: ignore[no-matching-overload]
+            if found is None:
+                continue
+            if found.group(1) == "removed":
+                result.removed.append(found.group(2))
+            elif found.group(3) is not None:
+                result.runtimes.append((found.group(3), found.group(4)))
+        return result
+
     _INPUT_ANSWER = re.compile(
         rb"nest-input (deleted|missing|noroot|noenter|mismatch [a-z-]{1,20})\n"
     )
@@ -5216,6 +5254,13 @@ class SlurmBackend:
         a regular file of that name, in the attempt's own directory, whose
         physical path must be exactly `<work_root>/<execution>/attempts/<n>` (no
         symbolic link below `work_root`). Nothing else is removed.
+
+        The check and the removal are two steps a moment apart: another writer
+        of the attempt's directory can change what has the name `input.pkl`
+        between them, and what has that name when the file is removed is
+        removed. This window is an accepted limit. The removal never follows a
+        link and never leaves the attempt's own directory, which the shell
+        stays in.
 
         Returns:
             `str`: `deleted`, `missing` (no such file or directory), or

@@ -29,13 +29,15 @@ from nest.audit import AuditLog
 from nest.backends.slurm import (
     ENVIRONMENT_USE_MARK,
     MAX_GC_CHUNK,
+    EnvironmentCollection,
     SlurmBackend,
     environment_id,
 )
+from nest.backends.transport import SlurmTransport
 from nest.config import ConfigError, load_controller_config
 from nest.db.connection import DatabaseError
 from nest.db.scratch import InputJob, ScratchIndex
-from nest.errors import InfrastructureError, ResultTooLargeError
+from nest.errors import InfrastructureError, ResultTooLargeError, SSHTimeoutError
 from nest.gpu_types import ARCHITECTURES
 from nest.proto import execution_pb2
 from nest.scratch import ENV_GC_PER_PASS, DiskThresholds, ScratchMaintainer, disk_level
@@ -437,6 +439,116 @@ class EnvironmentGcShellTests(_Shell):
         self.collect(idle=[])
         self.assertTrue((busy / "runtimes" / ("f" * 64)).exists())
 
+    def maintainer(self, index, audit):
+        return ScratchMaintainer(
+            index, self.backend, uuid.uuid4(), interval=60, batch=10, env_gc_days=30, audit=audit
+        )
+
+    @staticmethod
+    def lost_after(real, error_type, up_to: bytes):
+        """
+        A login node whose answer is lost inside the first line that holds
+        `up_to`: the error carries what arrived before the cut, as the SSH
+        transport's does. Nothing is signalled; the command runs to its end.
+        """
+
+        def run(command, limit):
+            output = real(command, limit)
+            cut = output.find(up_to)
+            cut = cut + len(up_to) + 12 if cut >= 0 else len(output) + 10
+            error = error_type("The login node stopped answering")
+            error.partial_output = output[:cut]
+            raise error
+
+        return run
+
+    def test_many_stale_runtimes_in_one_answer_are_all_recorded(self):
+        # Ten environments with five stale runtimes each: one answer of 50
+        # runtime lines, all recorded.
+        old(self.image)
+        envs = [
+            self.environment(f"e{i}", runtimes=tuple(f"{j:063x}f" for j in range(5)))
+            for i in range(10)
+        ]
+        names = [d.name for d in envs]
+        audit = mock.Mock()
+        maintainer = self.maintainer(_FakeIndex(idle=names), audit)
+        with self.assertLogs("nest.signal", logging.INFO) as logs:
+            self.assertEqual(maintainer.collect_environments(), 50)
+        audit.record.assert_called_once_with(
+            "environment.collected",
+            "succeeded",
+            resource_type="platform",
+            resource_id=mock.ANY,
+            details={"environments": 0, "runtimes": 50},
+        )
+        self.assertEqual(
+            [r.getMessage() for r in logs.records],
+            ["signal env_gc outcome=runtime_removed"] * 50,
+        )
+
+    def test_only_the_lines_that_arrived_whole_are_read_from_a_failed_answer(self):
+        # The answer is lost inside a `removed` line. What arrived whole before
+        # it is reported; the cut line, and what follows it, is not.
+        for error_type in (ResultTooLargeError, SSHTimeoutError):
+            for whole in (0, 1):
+                with self.subTest(error=error_type.__name__, whole=whole):
+                    first, second = self.environment("a"), self.environment("b")
+                    real = self.backend._ssh_bounded
+                    cut_in = second if whole else first
+                    self.backend._ssh_bounded = self.lost_after(
+                        real, error_type, b"nest-gc removed " + cut_in.name.encode()
+                    )
+                    with self.assertRaises(error_type) as caught:
+                        self.collect(expired=[first, second])
+                    self.backend._ssh_bounded = real
+                    arrived = self.backend.arrived(caught.exception)
+                    self.assertEqual(
+                        arrived.removed, [first.name] if whole else [], "what arrived whole"
+                    )
+                    self.assertEqual((arrived.runtimes, arrived.kept), ([], {}))
+                    self.assertFalse(first.exists() or second.exists())
+
+    def test_what_arrived_before_a_failed_command_is_recorded_once(self):
+        first, second, kept = (
+            self.environment("a"),
+            self.environment("b"),
+            self.environment("kept", aged=False),
+        )
+        index = _FakeIndex(
+            idle={first.name, second.name, kept.name}, expired={first.name, second.name}
+        )
+        audit = mock.Mock()
+        maintainer = self.maintainer(index, audit)
+        # Both expired environments were moved; only the first line arrived
+        # whole.
+        real = self.backend._ssh_bounded
+        self.backend._ssh_bounded = self.lost_after(
+            real, SSHTimeoutError, b"nest-gc removed " + second.name.encode()
+        )
+        with (
+            self.assertLogs("nest.signal", logging.INFO) as logs,
+            self.assertRaises(SSHTimeoutError),
+        ):
+            maintainer.collect_environments()
+        audit.record.assert_called_once_with(
+            "environment.collected",
+            "succeeded",
+            resource_type="platform",
+            resource_id=mock.ANY,
+            details={"environments": 1, "runtimes": 0},
+        )
+        self.assertEqual([r.getMessage() for r in logs.records], ["signal env_gc outcome=removed"])
+        # A later pass runs for the environment that is kept and finds the two
+        # gone: the answer is lost again, and nothing is recorded a second time.
+        with (
+            self.assertLogs("nest.signal", logging.INFO) as logs,
+            self.assertRaises(SSHTimeoutError),
+        ):
+            maintainer.collect_environments()
+        audit.record.assert_called_once()
+        self.assertEqual([r.getMessage() for r in logs.records], [])
+
     def test_listing_shows_environment_directories_only(self):
         env = self.environment("a")
         (self.envs / "not-an-id").mkdir()
@@ -454,6 +566,15 @@ class EnvironmentGcShellTests(_Shell):
             self.backend.collect_environments(expired=[], idle=ids, days=30)
         with self.assertRaises(ValueError):
             self.backend.collect_environments(expired=[], idle=[], days=0)
+
+
+class BoundedAnswerTests(unittest.TestCase):
+    def test_an_answer_over_its_limit_carries_what_arrived(self):
+        transport = object.__new__(SlurmTransport)
+        transport.check = lambda command, input=None: b"first\nsecond\nthird\n"
+        with self.assertRaises(ResultTooLargeError) as caught:
+            transport.run_bounded("a command", 12)
+        self.assertEqual(caught.exception.partial_output, b"first\nsecond\n")
 
 
 class DiskUsageTests(_Shell):
@@ -627,6 +748,7 @@ class MaintainerTests(unittest.TestCase):
             ),
             InfrastructureError("busy"),
         ]
+        backend.arrived.return_value = EnvironmentCollection()
         index = _FakeIndex(idle=ids, expired=ids)
         audit = mock.Mock()
         maintainer = self.maintainer(index, backend, env_gc_days=30, audit=audit)

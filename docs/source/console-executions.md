@@ -551,7 +551,12 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   deleted, newest first. Only that one name is removed, and only when it is a
   regular file in the attempt's own directory, reached without a symbolic link;
   a link, a directory or a directory reached through a link is kept and
-  recorded `refused`, for good. No other file is touched, so the result, logs
+  recorded `refused`, for good. The check and the removal are two steps a
+  moment apart: another writer of the attempt's directory can put something
+  else at the name `input.pkl` between them, and what has that name when the
+  file is removed is removed. This window is an accepted limit. The removal
+  never follows a link and never leaves the attempt's own directory. No other
+  file is touched, so the result, logs
   and source archive stay where the run left them. A live attempt is never
   touched: a retry of a failed run is a new attempt with its own directory and
   its own `input.pkl`. Slurm itself can requeue a job after a node failure or
@@ -597,7 +602,19 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   first moved into `environments/.gc-trash/` under the lock and deleted after
   it, in the background. A removed environment costs a rebuild the next time a
   run asks for it. Removals are audited as `environment.collected` (counts
-  only). GC is age-only: the per-Platform size cap and LRU eviction in the
+  only), once for each login-node command as soon as its answer arrives. The
+  answer of one command has room for up to 16 stale runtime lines per idle
+  environment. When a command fails, times out or answers more than the
+  Controller reads, what its answer said it removed before that is still
+  audited and signalled; a line that arrived only in part is not. **Limits of
+  the record and of the pass, to be fixed in later changes:** removals whose
+  lines never reached the Controller (a login node that stopped before it
+  printed them) cannot be audited; the listing of environments stops at
+  20,000 names without saying so, so environments beyond them are not
+  considered by that pass; and `environments/.gc-trash` is checked for being
+  a link once, so a writer of `environments/` can replace it afterwards and
+  have the removal run elsewhere. GC is age-only: the per-Platform size cap
+  and LRU eviction in the
   [design](nest-agent-design) are not implemented. One pass considers at most
   2,000 idle environments, 400 per login-node command, and the next pass goes
   on after the last one, so environments that are kept every time never hold
