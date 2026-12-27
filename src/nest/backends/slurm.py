@@ -810,6 +810,11 @@ class SlurmConfig:
                 raise ValueError("Managed SSH (mode B) requires " + ", ".join(missing))
 
 
+def _seconds(timeout: float | None) -> dict[str, float]:
+    """The `timeout` argument of a command, or nothing for the usual limit."""
+    return {} if timeout is None else {"timeout": timeout}
+
+
 def environment_id(pyproject_toml: bytes, uv_lock: bytes) -> str:
     """
     The SHA-256 ID of a Python environment, computed locally from its files.
@@ -2226,12 +2231,13 @@ class SlurmBackend:
         """
         return self.transport.check(command, input)
 
-    def _run_remote(self, command: str) -> str:
+    def _run_remote(self, command: str, *, timeout: float | None = None) -> str:
         """
         Runs a text command through the transport.
 
         Args:
             command (`str`): Shell command to execute on the login node.
+            timeout (`float`, *optional*): Seconds, instead of the transport's own.
 
         Returns:
             `str`: Standard output with leading and trailing whitespace removed.
@@ -2242,6 +2248,11 @@ class SlurmBackend:
             [`errors.SSHError`]: If SSH cannot reach or authenticate to the host.
             [`errors.RemoteCommandError`]: If the remote command exits unsuccessfully.
         """
+        if timeout is not None:
+            result = self.transport.run(command, timeout=timeout)
+            if result.returncode != 0:
+                raise self.transport.error(result)
+            return result.stdout.decode(errors="replace").strip()
         return self._ssh(command).decode(errors="replace").strip()
 
     def partition_query(self, command: str) -> str:
@@ -4980,7 +4991,22 @@ class SlurmBackend:
 
         self._wait_job(job_id, "Environment build", timeout, poll_interval, on_started=on_started)
 
-    def runtime_id(self, architecture: str | None = None) -> str:
+    def login_architecture(self) -> str:
+        """
+        The login node's `uname -m`, for a Platform whose inventory doesn't describe the
+        compute nodes' architecture.
+
+        Raises:
+            `ValueError`: If it is none of `gpu_types.ARCHITECTURES`.
+            [`errors.InfrastructureError`]: If the command fails.
+        """
+        self._require_session(Operation.PREPARE)
+        found = self._run_remote("uname -m")
+        if found not in ARCHITECTURES:
+            raise ValueError("Unknown CPU architecture of the login node")
+        return found
+
+    def runtime_id(self, architecture: str | None = None, *, timeout: float | None = None) -> str:
         """
         Hashes the remote container image checksum and the compute nodes' CPU
         architecture, exactly as `environment-smoke.sbatch` and `worker.sbatch`
@@ -4991,6 +5017,7 @@ class SlurmBackend:
                 `uname -m` reports it there (one of `gpu_types.ARCHITECTURES`), such
                 as the Platform inventory's. Unset uses the login node's `uname -m`,
                 right only when the login and compute nodes share it.
+            timeout (`float`, *optional*): Seconds, instead of `ssh_timeout`.
 
         Returns:
             `str`: SHA-256 runtime ID for `images/uv-python314.sif` and the
@@ -5020,7 +5047,7 @@ class SlurmBackend:
             "sha256sum | cut -d' ' -f1"
         )
 
-        return self._run_remote(command)
+        return self._run_remote(command, **_seconds(timeout))
 
     def runtime_digest(self) -> str:
         """
@@ -5314,7 +5341,9 @@ class SlurmBackend:
             raise ValueError("Malformed disk usage")
         return max(used)
 
-    def environment_ready(self, env_dir: str, *, architecture: str | None = None) -> bool:
+    def environment_ready(
+        self, env_dir: str, *, architecture: str | None = None, timeout: float | None = None
+    ) -> bool:
         """
         Checks the readiness marker and Python path for the current runtime.
 
@@ -5323,6 +5352,8 @@ class SlurmBackend:
                 `worker_workdir/environments`, named with its 64-character hash.
             architecture (`str`, *optional*): The compute nodes' CPU architecture;
                 see [`backends.slurm.SlurmBackend.runtime_id`].
+            timeout (`float`, *optional*): Seconds for all of it, instead of
+                `ssh_timeout` for each command.
 
         Returns:
             `bool`: Whether `.ready` holds `RUNTIME_READY_MARK` and
@@ -5349,7 +5380,8 @@ class SlurmBackend:
         if Path(env_dir) != expected_dir:
             raise ValueError("Invalid environment directory")
 
-        runtime_id = self.runtime_id(architecture)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        runtime_id = self.runtime_id(architecture, **_seconds(timeout))
         runtime_dir = f"{env_dir}/runtimes/{runtime_id}"
         ready = f"{runtime_dir}/.ready"
         python = f"{runtime_dir}/.venv/bin/python"
@@ -5368,7 +5400,8 @@ class SlurmBackend:
             "else printf missing; fi"
         )
 
-        ready = self._run_remote(command) == "ready"
+        left = None if deadline is None else max(0.1, deadline - time.monotonic())
+        ready = self._run_remote(command, **_seconds(left)) == "ready"
         logger.debug(
             "Runtime readiness environment_id=%s runtime_id=%s ready=%s",
             env_id,
