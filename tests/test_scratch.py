@@ -449,13 +449,17 @@ class EnvironmentGcShellTests(_Shell):
         """
         A login node whose answer is lost inside the first line that holds
         `up_to`: the error carries what arrived before the cut, as the SSH
-        transport's does. Nothing is signalled; the command runs to its end.
+        transport's does. A command whose answer does not hold `up_to` (the
+        listing, or a later pass) gets its answer unchanged. Nothing is
+        signalled; the command runs to its end.
         """
 
         def run(command, limit):
             output = real(command, limit)
-            cut = output.find(up_to)
-            cut = cut + len(up_to) + 12 if cut >= 0 else len(output) + 10
+            if up_to not in output:
+                return output
+            # 12 bytes before the end of the ID in `up_to`: that line is not whole.
+            cut = output.index(up_to) + len(up_to) - 12
             error = error_type("The login node stopped answering")
             error.partial_output = output[:cut]
             raise error
@@ -539,15 +543,17 @@ class EnvironmentGcShellTests(_Shell):
             details={"environments": 1, "runtimes": 0},
         )
         self.assertEqual([r.getMessage() for r in logs.records], ["signal env_gc outcome=removed"])
-        # A later pass runs for the environment that is kept and finds the two
-        # gone: the answer is lost again, and nothing is recorded a second time.
+        # A later pass finds the two gone, so its answer holds no removal. The
+        # answer is lost again, inside a line that is not a removal, and nothing
+        # is recorded a second time. The line cut is the last one the command
+        # prints, `nest-gc done`, which it prints whatever it removed.
+        self.backend._ssh_bounded = self.lost_after(real, SSHTimeoutError, b"nest-gc done")
         with (
-            self.assertLogs("nest.signal", logging.INFO) as logs,
+            self.assertNoLogs("nest.signal", logging.INFO),
             self.assertRaises(SSHTimeoutError),
         ):
             maintainer.collect_environments()
         audit.record.assert_called_once()
-        self.assertEqual([r.getMessage() for r in logs.records], [])
 
     def test_listing_shows_environment_directories_only(self):
         env = self.environment("a")
