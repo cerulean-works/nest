@@ -35,6 +35,7 @@ from ._logging import get_logger
 from .config import PACKAGE_SLOT_SECONDS
 from .db.connection import DatabaseError
 from .db.packages import DownloadProgress, PackageRegistry
+from .errors import InfrastructureError
 from .package_audit import DownloadAudit, Requester
 from .package_download import Downloaded, DownloadFailed, DownloadStopped, PackageDownloader
 from .wheel_selection import Refusal, SelectionError, UnsupportedPackagesError, Wheel
@@ -435,6 +436,8 @@ class _Group:
     # A thread asks, selects or downloads now. Only one does at a time.
     working: bool = False
     unanswered: bool = False
+    # The last selection had to ask the login node for something, and got no answer.
+    unreachable: bool = False
     retry_at: float = 0.0
     slot: Slot | None = None
     lead: Member | None = None
@@ -742,7 +745,7 @@ class Preparations:
 
     def _choose(self, group: _Group, principal: Hashable) -> None:
         """Selects the wheels. The caller has set `working`."""
-        wheels, refused = None, None
+        wheels, refused, unreachable = None, None, False
         try:
             wheels = self._select(group.files, group.key.architecture, principal)
         except UnsupportedPackagesError as error:
@@ -750,11 +753,15 @@ class Preparations:
         except SelectionError as error:
             # A busy selector says nothing about the lock.
             refused = None if error.retryable else Check("unsupported", (), error.reason)
+        except InfrastructureError as error:
+            unreachable = True
+            logger.warning("Wheel selection got no answer error=%s", type(error).__name__)
         except Exception as error:  # noqa: BLE001 - as no answer; the type only
             logger.error("Wheel selection failed error=%s", type(error).__name__)
         finally:
             with self._lock:
                 group.wheels, group.unsupported = wheels, refused
+                group.unreachable = unreachable
                 group.unanswered = wheels is None and refused is None
                 group.retry_at = self._clock() + (self._times.update if group.unanswered else 0)
                 if wheels is None:
@@ -958,7 +965,8 @@ class Preparations:
         if group.progress is not None:  # Told once the store has answered.
             return Outcome("failed", "download_timeout")
         if group.ready is not None and group.wheels is None:
-            return Outcome("failed", "internal")  # The selection never succeeded.
+            # The selection never succeeded.
+            return Outcome("failed", "no_answer" if group.unreachable else "internal")
         if group.slot is None and member._slot_wait is not None:
             return self._no_slot(member)
         return Outcome("failed", "no_answer")

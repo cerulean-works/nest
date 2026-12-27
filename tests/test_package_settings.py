@@ -21,6 +21,7 @@ from nest.config import (
     load_controller_config,
 )
 from nest.controller import package_times, recovery_threshold
+from nest.errors import SSHError
 from nest.package_errors import outcome_error
 from nest.shared_preparation import Times
 from nest.wheel_selection import SelectionError
@@ -249,6 +250,7 @@ _INTERNAL = (
         ("the login node never answers", _NO_ANSWER),
         ("the store never answers", _NO_ANSWER),
         ("the selection never succeeds", _INTERNAL),
+        ("the selection never reaches the login node", _NO_ANSWER),
     ],
 )
 def test_a_run_whose_whole_time_is_over_is_told_what_it_waited_for(case, expected):
@@ -269,6 +271,8 @@ def test_a_run_whose_whole_time_is_over_is_told_what_it_waited_for(case, expecte
         world.answers = [None] * 1000
     elif case == "the selection never succeeds":
         world.selections = [SelectionError("busy")] * 1000
+    elif case == "the selection never reaches the login node":
+        world.selections = [SSHError("no route")] * 1000
     elif case.endswith(("late", "hangs")):
         world.answers = [None] * 45
     world.downloads.silent = case == "the store never answers"
