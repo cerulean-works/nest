@@ -720,6 +720,16 @@ build's and the worker's GPUs and CPUs; see
 [What is reserved](admission-limits#what-is-reserved). The memory (`2G`) and
 time limit (`00:10:00`) stay in the script.
 
+A build ends with exit status 9 when its node can't run builds: the work directory or
+the runtime image is missing there, the container program is of an unknown kind, or
+another step of the script fails before the packages are looked at. With a wheel store,
+the script also starts the container once before it installs anything, for at most 70
+seconds. The Controller attributes this status to the operator; see
+[A node that can't run builds](deploy#a-node-that-cant-run-builds). Runs that wait for
+the same environment don't fail with such a build: the next one submits its own, which may
+get another node. So if every node has the problem, each waiting run submits its own build
+and fails with it, one after another.
+
 The build's partition must match the worker's CPU architecture, work directory
 and runtime image; only the scheduler resources may differ. The execution and
 audit records still show the call's partition: with `ENV_BUILD_PARTITION` set,

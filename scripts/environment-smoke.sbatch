@@ -13,10 +13,12 @@
 
 set -euo pipefail
 
-# Exit status 9: this node can't run builds, whoever's environment it is (#435).
+# Exit status 9: this node can't run builds, whoever's environment it is (#435). The
+# Controller reads this line for operators: one of a few fixed reasons and the node, never
+# a path or a program's output.
 nest_own_exit=0
 node_failed() {
-    echo "error: this node can't run builds: $1." >&2
+    echo "error: this node can't run builds: $1 on $(hostname)." >&2
     echo "Environment build failed; the runtime was not marked ready." >&2
     nest_own_exit=9
     exit 9

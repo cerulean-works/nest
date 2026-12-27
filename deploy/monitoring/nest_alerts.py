@@ -196,8 +196,8 @@ RULES = (
         "warning",
         "An environment build failed for an operator-side reason",
         "The Controller attributed a build failure to the operator from Slurm's exit "
-        "status (no apptainer on the build node). Members were told to contact the "
-        "operator; the admin build log names the node.",
+        "status (no apptainer on the build node, or a node that can't run builds). Members "
+        "were told to contact the operator; the admin build log names the node.",
         "environment-builds",
     ),
     Rule(

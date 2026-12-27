@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 import time
 
 import pytest
 from test_wheel_store import BUILD, ENV_ID, SYSTEM, Build, build, certificate, node, server
 
+from nest.backends.slurm import _BUILD_NODE_FAILED, member_build_log
 from nest.wheel_store import BUILD_NODE_FAILED_EXIT
 
 __all__ = ["build", "certificate", "node", "server"]
@@ -22,8 +24,15 @@ FAILED = BUILD_NODE_FAILED_EXIT[0]
 LINE = "error: this node can't run builds: "
 
 
-def _run(build: Build, *, store: bool, program: str = "apptainer", work: str | None = None):
-    arguments = [ENV_ID, work or str(build.base), "copy", program, "none"]
+def _run(
+    build: Build,
+    *,
+    store: bool,
+    program: str = "apptainer",
+    work: str | None = None,
+    network: str = "none",
+):
+    arguments = [ENV_ID, work or str(build.base), "copy", program, network]
     if store:
         arguments += [str(build.node.path), build.list]
     return subprocess.run(
@@ -61,11 +70,22 @@ def logged(build):
     return build
 
 
+def _assert_line(done, reason: str) -> None:
+    """The operator's line is this reason and the node. A member sees neither."""
+    host = socket.gethostname()
+    [line] = [line for line in done.stderr.splitlines() if line.startswith("error: this node")]
+    assert line == f"{LINE}{reason} on {host}."
+    found = _BUILD_NODE_FAILED.search(done.stderr)
+    assert found is not None and found.group(1) == host
+    shown = member_build_log(done.stdout + done.stderr)
+    assert shown is not None and "the runtime was not marked ready" in shown
+    assert host not in shown and "this node" not in shown
+
+
 def _assert_node_failed(build: Build, done, reason: str) -> None:
     text = done.stdout + done.stderr
     assert done.returncode == FAILED, text
-    assert f"{LINE}{reason}" in done.stderr
-    assert "the runtime was not marked ready" in done.stderr
+    _assert_line(done, reason)
     assert str(build.base) not in text and str(build.node.path) not in text
     assert list((build.node.path / "builds").iterdir()) == []
 
@@ -84,7 +104,9 @@ def test_a_missing_work_directory_is_the_nodes_fault(build, tmp_path, store):
 def test_an_unknown_container_program_is_the_nodes_fault(build, version):
     build.tool("singularity", f'[[ "$1" != --version ]] || echo "{version}"')
     done = _run(build, store=False, program="singularity")
-    _assert_node_failed(build, done, "the container program is neither Apptainer nor")
+    _assert_node_failed(
+        build, done, "the container program is neither Apptainer nor SingularityCE 4 or later"
+    )
     assert "canary" not in done.stdout + done.stderr
 
 
@@ -110,7 +132,7 @@ def test_a_failing_step_of_the_script_itself_is_the_nodes_fault(build, problem, 
         build.tool(problem, "exit 4" if problem == "flock" else "exit 1")
     done = _run(build, store=store)
     assert done.returncode == FAILED, done.stdout + done.stderr
-    assert f"{LINE}a step before the build failed" in done.stderr
+    _assert_line(done, "a step before the build failed")
     assert "Environment cache" not in done.stdout
 
 
@@ -201,23 +223,48 @@ def test_a_trial_that_hangs_does_not_keep_the_lock(build):
 
 # Not from a dependency ----------------------------------------------------------------
 
+VERIFY = "assert sys.prefix != sys.base_prefix"
 
-@pytest.mark.parametrize("store", [False, True])
-@pytest.mark.parametrize("where", ["install", "verify", "cache check"])
-def test_a_dependency_cannot_make_the_nodes_status(build, where, store):
-    """Neither when it prints the script's own line. The fake container plays it."""
-    says = f'echo "{LINE}the work directory is missing." >&2; exit {FAILED}'
-    install, python = (" uv sync " if not store else " uv venv "), ".venv/bin/python"
-    if where == "cache check":
-        # A runtime from before the mark: its own Python is started to look at it.
+
+@pytest.mark.parametrize(
+    ("ready", "store", "starts", "last"),
+    [
+        (False, False, [" uv sync "], "Environment cache miss"),
+        (False, True, [" uv venv "], "Environment cache miss"),
+        (False, True, [VERIFY], "Environment ready"),
+        (True, False, [VERIFY], "Environment cache hit"),
+        (True, True, [VERIFY], "Environment cache hit"),
+        # The runtime's Python is started to look at a runtime from before the mark.
+        (True, False, ["bin/python -c ", " uv sync "], "Environment cache miss"),
+        (True, True, ["bin/python -c ", " uv venv "], "Environment cache miss"),
+    ],
+    ids=[
+        "install",
+        "install from the store",
+        "verify",
+        "verify after a hit",
+        "verify after a hit, store",
+        "cache check",
+        "cache check, store",
+    ],
+)
+def test_a_dependency_cannot_make_the_nodes_status(build, ready, store, starts, last):
+    """Not even when it prints the script's own line. The fake container plays it."""
+    if ready:
         done = _run(build, store=True)
         assert done.returncode == 0, done.stderr
-        (build.runtime / ".ready").write_text("")
-    match = {"install": install, "verify": python, "cache check": python}[where]
+        if len(starts) == 2:
+            (build.runtime / ".ready").write_text("")
+    says = f'echo "{LINE}the work directory is missing on gpu07." >&2; exit {FAILED}'
     real = (build.bin / "apptainer").read_text().split("\n", 1)[1]
-    build.tool("apptainer", f'if [[ "$*" == *"{match}"* ]]; then {says}; fi\n{real}')
-    if where != "install" and not store:
-        build.tool("uv", "exit 0")
-    done = _run(build, store=store)
-    assert done.returncode not in (0, FAILED), done.stdout + done.stderr
-    assert "Environment cache" in done.stdout
+    plays = "".join(
+        f"if [[ \"$*\" == *'{start}'* ]]; then echo x >> {build.bin.parent}/played{i}; {says}; fi\n"
+        for i, start in enumerate(starts)
+    )
+    build.tool("apptainer", plays + real)
+    done = _run(build, store=store, network="none" if store else "full")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert last in done.stdout
+    # Each of them was reached, and the last one ended the build.
+    assert all((build.bin.parent / f"played{i}").exists() for i in range(len(starts)))
+    assert "gpu07" not in (member_build_log(done.stdout + done.stderr) or "")

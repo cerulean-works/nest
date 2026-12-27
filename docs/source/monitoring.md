@@ -130,8 +130,9 @@ as abandoned before any attempt was recorded is not counted.
 `nest_env_builds_total{outcome, side}` counts environment builds reaching a final
 state. `side` of a failure is `operator` when the Controller recorded the failure
 reason as operator-side (#427): it attributes that from Slurm's exit status (the
-build script exits 4 when the node has no `apptainer`, before any of the build's own
-code runs), never from the build log, which the User's dependencies can write.
+build script exits 4 when the node has no `apptainer` and 9 when the node can't run
+builds, and the build's own code can make neither), never from the build log alone, which
+the User's dependencies can write.
 Every other failure is `user`, for example `uv sync` failing on the User's
 dependencies. Members see an operator-side failure only as "contact the operator";
 the admin build log names the node.
@@ -350,7 +351,7 @@ Why these bounds:
   one failure among a handful of calls does not alert. Cancelled attempts are not in
   the ratio. No calls is no data and does not alert.
 - **Environment builds.** An operator-side failure always needs the operator (a
-  build node without `apptainer`), so one fires. User-side failures are the User's
+  build node without `apptainer`, or one that can't run builds), so one fires. User-side failures are the User's
   dependencies and are only on the dashboard.
 
 - **Storage.** A run the archive gave up on, a refused sweep or input.pkl

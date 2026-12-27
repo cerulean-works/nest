@@ -17,6 +17,7 @@ import pytest
 from test_env_build_resources import _run_build_script
 
 from nest.backends.slurm import (
+    BUILD_NODE_FAILED_REASON,
     OPERATOR_SIDE_BUILD_REASON,
     LogWindow,
     SlurmAccounting,
@@ -222,6 +223,70 @@ def test_a_failing_uv_sync_is_never_attributed(exit_code, caplog):
     assert str(error) == FAILED
     assert "ENV_BUILD_EXCLUDE" not in (error.log_tail or "")
     assert "gpu07" not in caplog.text
+
+
+# The same for exit status 9: the node can't run builds (#435).
+
+NODE_FAILED = (
+    "error: this node can't run builds: the container doesn't start on gpu07.\n"
+    "Environment build failed; the runtime was not marked ready."
+)
+
+
+def test_a_node_that_cannot_run_builds_is_attributed_to_the_operator(caplog):
+    with caplog.at_level(logging.WARNING, logger="nest"):
+        error = _fail(NODE_FAILED, "9:0")
+    assert str(error) == FAILED + BUILD_NODE_FAILED_REASON
+    assert operator_side_build_failure(str(error))
+    assert error.log_tail is not None and "doesn't start on gpu07" in error.log_tail
+    assert "set gpu07 in the Platform's ENV_BUILD_EXCLUDE" in error.log_tail
+    assert "node=gpu07" in caplog.text and "no apptainer" not in caplog.text
+    status = withhold_operator_detail(_status(error))
+    assert status.error_message == operator_side_build_message(EXECUTION_ID)
+    assert status.environment_build.log_tail == ""
+    _no_operator_detail(str(status))
+    assert _abort(error).details == operator_side_build_message(EXECUTION_ID)
+
+
+@pytest.mark.parametrize(
+    ("log", "exit_code"),
+    [
+        # The line without the status: a dependency can print it.
+        *((NODE_FAILED, code) for code in (None, "1:0", "4:0", "0:9", "9:9")),
+        # The status without the line, or with the other status's line.
+        ("some output", "9:0"),
+        ("error: apptainer not found on gpu07 (looked for 'x').", "9:0"),
+        # Not the script's own line.
+        ("uv: " + NODE_FAILED, "9:0"),
+        (NODE_FAILED + "\n" + UV_FAILURE, "9:0"),
+    ],
+)
+def test_one_sign_alone_attributes_nothing(log, exit_code, caplog):
+    with caplog.at_level(logging.WARNING, logger="nest"):
+        error = _fail(log, exit_code)
+    assert str(error) == FAILED
+    assert "ENV_BUILD_EXCLUDE" not in (error.log_tail or "")
+    assert "gpu07" not in caplog.text
+
+
+def test_with_both_lines_the_status_decides():
+    apptainer = "error: apptainer not found on gpu08 (looked for 'x').\n"
+    error = _fail(apptainer + NODE_FAILED, "9:0")
+    assert str(error) == FAILED + BUILD_NODE_FAILED_REASON
+    assert "set gpu07 in" in (error.log_tail or "")
+    error = _fail(apptainer + NODE_FAILED, "4:0")
+    assert str(error) == FAILED + OPERATOR_SIDE_BUILD_REASON
+    assert "set gpu08 in" in (error.log_tail or "")
+
+
+def test_a_member_never_gets_the_line_of_a_failure_that_is_not_attributed():
+    error = _fail("own output\n" + NODE_FAILED, None)
+    shown = "own output\nEnvironment build failed; the runtime was not marked ready."
+    assert member_build_log(error.log_tail) == shown
+    status = _status(error)
+    assert operator_detail_in(status)
+    assert withhold_operator_detail(status).environment_build.log_tail == shown
+    _no_operator_detail(_abort(error).details)
 
 
 # What a member sees, whatever the attribution.
