@@ -78,6 +78,7 @@ from .errors import (
 )
 from .gpu_type_selection import GpuTypeChoice
 from .outcome import MAX_RANK
+from .package_status import valid_names, warn_rebuild
 from .partition_selection import PartitionChoice
 from .polling import Pacer, is_rate_limited
 from .progress import run_url
@@ -91,6 +92,8 @@ __all__ = [
     "Execution",
     "ExecutionLog",
     "ExecutionStatus",
+    "PackageDownload",
+    "RebuildNotice",
     "submit_call",
     "submit_remote",
 ]
@@ -133,6 +136,82 @@ def error_text(kind: str | None, message: str | None) -> str:
 
 
 @dataclass(frozen=True)
+class PackageDownload:
+    """
+    How far a run's package download is, on a Platform whose compute nodes have no
+    network.
+
+    Attributes:
+        phase (`str`): `waiting` (for a check of the lock or a free download),
+            `downloading` or `checking` (the downloaded files' hashes).
+        files (`int | None`): How many files the run's `uv.lock` needs; `None`
+            until the wheels are chosen.
+        files_done (`int`): How many files are in the store or downloaded.
+        bytes (`int | None`): The files' total size; `None` when `uv.lock` does not
+            give every file's size, or until the wheels are chosen.
+        bytes_done (`int`): How many bytes are done.
+    """
+
+    phase: str
+    files: int | None
+    files_done: int
+    bytes: int | None
+    bytes_done: int
+
+    @classmethod
+    def from_proto(cls, download: execution_pb2.PackageDownload) -> PackageDownload:
+        return cls(
+            phase=download.phase,
+            files=download.files if download.HasField("files") else None,
+            files_done=download.files_done,
+            bytes=download.bytes if download.HasField("bytes") else None,
+            bytes_done=download.bytes_done,
+        )
+
+    def to_proto(self) -> execution_pb2.PackageDownload:
+        message = execution_pb2.PackageDownload(
+            phase=self.phase, files_done=self.files_done, bytes_done=self.bytes_done
+        )
+        if self.files is not None:
+            message.files = self.files
+        if self.bytes is not None:
+            message.bytes = self.bytes
+        return message
+
+
+@dataclass(frozen=True)
+class RebuildNotice:
+    """
+    A run whose environment works, but could not be rebuilt on this Platform: the
+    packages that have no wheel this Platform could install again.
+
+    Attributes:
+        environment_id (`str`): The environment's cache key.
+        packages (`int`): How many packages, by distinct name, have no wheel this
+            Platform could install again.
+        names (`tuple[str, ...]`): Their normalized names, sorted; empty for a
+            caller who may not read the run's output (`artifact.read_sensitive`).
+    """
+
+    environment_id: str
+    packages: int
+    names: tuple[str, ...]
+
+    @classmethod
+    def from_proto(cls, notice: execution_pb2.RebuildNotice) -> RebuildNotice:
+        return cls(
+            environment_id=notice.environment_id,
+            packages=notice.packages,
+            names=tuple(valid_names(notice.names)),
+        )
+
+    def to_proto(self) -> execution_pb2.RebuildNotice:
+        return execution_pb2.RebuildNotice(
+            environment_id=self.environment_id, packages=self.packages, names=self.names
+        )
+
+
+@dataclass(frozen=True)
 class ExecutionStatus:
     """
     An execution as the Controller reported it.
@@ -164,6 +243,12 @@ class ExecutionStatus:
             the sanitized last lines of its log, without colour sequences (the
             Console shows them in colour), for a caller who may read the
             execution's output; `None` otherwise.
+        package_download ([`execution.PackageDownload`] | None): How far the
+            packages of a `PREPARING` execution are; `None` otherwise, or from a
+            Controller that does not report it.
+        rebuild_notice ([`execution.RebuildNotice`] | None): That the run's
+            environment works but can't be rebuilt on this Platform; `None` when
+            there is no notice, or from a Controller that does not report it.
     """
 
     execution_id: str
@@ -182,6 +267,8 @@ class ExecutionStatus:
     exit_signal: int | None = None
     outcome: str | None = None
     build_log_tail: str | None = None
+    package_download: PackageDownload | None = None
+    rebuild_notice: RebuildNotice | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -212,6 +299,12 @@ class ExecutionStatus:
             exit_signal=status.exit_signal if known else None,
             outcome=status.outcome or None,
             build_log_tail=strip_sgr(status.environment_build.log_tail) or None,
+            package_download=PackageDownload.from_proto(status.package_download)
+            if status.HasField("package_download")
+            else None,
+            rebuild_notice=RebuildNotice.from_proto(status.rebuild_notice)
+            if status.HasField("rebuild_notice")
+            else None,
         )
 
 
@@ -910,7 +1003,10 @@ class Execution:
                 )
 
         with request_context():
-            self._last = ExecutionStatus.from_proto(_connected(config, get))
+            status = _connected(config, get)
+        self._last = ExecutionStatus.from_proto(status)
+        if status.HasField("rebuild_notice"):
+            warn_rebuild(status.rebuild_notice, self.id)
         return self._last
 
     def logs(

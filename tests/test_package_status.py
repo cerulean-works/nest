@@ -2,15 +2,20 @@
 
 import threading
 import time
+import warnings
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from test_environment_builds import _status_class_without
 
+from nest import package_status
 from nest.db.packages import EnvironmentSelection
 from nest.package_status import (
     MAX_SHOWN_NAMES,
     REBUILD_NOTICE_METADATA,
+    EnvironmentRebuildWarning,
     active_downloads,
     download_text,
     in_time,
@@ -19,6 +24,7 @@ from nest.package_status import (
     rebuild_notice,
     shortened,
     valid_names,
+    warn_rebuild,
 )
 from nest.proto import execution_pb2
 from nest.wheel_selection import Refusal
@@ -202,3 +208,58 @@ def test_without_a_thread_there_is_no_notice(monkeypatch):
         for _ in range(5):
             assert in_time(lambda: 1, 0.05) is None
     assert in_time(lambda: 1) == 1
+
+
+# The SDK's warning -------------------------------------------------------------------
+
+
+def _notice(environment: object) -> execution_pb2.RebuildNotice:
+    return execution_pb2.RebuildNotice(environment_id=str(environment), packages=1, names=["demo"])
+
+
+@pytest.fixture
+def none_warned(monkeypatch):
+    monkeypatch.setattr(package_status, "_warned", type(package_status._warned)())
+
+
+def test_the_sdk_remembers_the_last_thousand_environments(none_warned):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        warn_rebuild(None, None)
+        for environment in [*range(1001), *range(1, 1001), 0]:
+            warn_rebuild(_notice(environment), None)
+    # The first one was forgotten for the 1,001st, so it warns again.
+    assert [w.category for w in caught] == [EnvironmentRebuildWarning] * 1002
+    assert len(package_status._warned) == 1000
+
+
+def test_threads_warn_once_together(none_warned):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with ThreadPoolExecutor(16) as pool:
+            list(pool.map(lambda i: warn_rebuild(_notice(i % 5), None), range(500)))
+    assert len(caught) == 5
+
+
+def test_a_filter_that_raises_costs_no_result(none_warned, caplog):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warn_rebuild(_notice("e"), None)
+    assert "can't be rebuilt on this Platform: demo has no usable wheel." in caplog.text
+
+
+def test_an_older_sdk_and_an_older_controller_leave_the_new_fields_alone():
+    fields = execution_pb2.ExecutionStatus
+    assert fields.PACKAGE_DOWNLOAD_FIELD_NUMBER == 29
+    assert fields.REBUILD_NOTICE_FIELD_NUMBER == 30
+    new = fields(
+        execution_id="f" * 32,
+        package_download=execution_pb2.PackageDownload(phase="waiting"),
+        rebuild_notice=_notice("e"),
+    )
+    older = _status_class_without("package_download", "rebuild_notice")
+    old = older.FromString(new.SerializeToString())
+    assert old.execution_id == new.execution_id
+    assert fields.FromString(old.SerializeToString()) == new
+    answer = fields.FromString(older(execution_id="f" * 32).SerializeToString())
+    assert not answer.HasField("package_download") and not answer.HasField("rebuild_notice")

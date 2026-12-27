@@ -14,6 +14,9 @@ from __future__ import annotations
 import re
 import threading
 import time
+import warnings
+from collections import OrderedDict
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from google.protobuf.message import DecodeError
@@ -30,6 +33,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "REBUILD_NOTICE_METADATA",
+    "EnvironmentRebuildWarning",
     "active_downloads",
     "download_message",
     "download_text",
@@ -41,6 +45,7 @@ __all__ = [
     "rebuild_notice",
     "shortened",
     "valid_names",
+    "warn_rebuild",
 ]
 
 logger = get_logger(__name__)
@@ -227,6 +232,40 @@ def read_notice(metadata: Iterable[tuple[str, Any]] | None) -> execution_pb2.Reb
             return None
         return notice if notice.packages > 0 else None
     return None
+
+
+class EnvironmentRebuildWarning(UserWarning):
+    """The environment of a run works, but can't be built again on its Platform."""
+
+
+_MAX_WARNED = 1000
+_warned: OrderedDict[str, None] = OrderedDict()
+_warned_lock = threading.Lock()
+
+
+def warn_rebuild(notice: execution_pb2.RebuildNotice | None, execution_id: str | None) -> None:
+    """
+    Shows a notice as an [`package_status.EnvironmentRebuildWarning`] that points at the
+    caller's code, once per environment in this process (for the last 1,000 of them).
+
+    Never raises: with a filter that makes it an error, it is logged, because the run's
+    result would be lost otherwise.
+    """
+    if notice is None:
+        return
+    with _warned_lock:
+        if notice.environment_id in _warned:
+            return
+        _warned[notice.environment_id] = None
+        if len(_warned) > _MAX_WARNED:
+            _warned.popitem(last=False)
+    text = notice_text(notice, limit=MAX_SHOWN_NAMES, execution_id=execution_id or "")
+    try:
+        warnings.warn(
+            text, EnvironmentRebuildWarning, skip_file_prefixes=(str(Path(__file__).parent),)
+        )
+    except EnvironmentRebuildWarning:
+        logger.warning("%s", text)
 
 
 def _amount(count: int) -> str:
