@@ -105,6 +105,13 @@ _MESSAGES = {
 """The kind and text for each reason of [`shared_preparation.Outcome`]. `unsupported` and
 `slot_timeout` have the texts of a refusal before admission."""
 
+_SEVERAL = {
+    "too_large": (
+        "These packages are larger than this Platform accepts: {packages}. Ask your operator."
+    ),
+}
+"""The text for more than one package, where the usual one names just one."""
+
 
 class PackageError(InfrastructureError):
     """
@@ -156,7 +163,10 @@ def outcome_error(
         if error is not None:
             return error
     kind, text = _MESSAGES.get(outcome.reason or "", _MESSAGES["internal"])
-    packages = _packages(outcome.wheels, lock)
+    names = _packages(outcome.wheels, lock)
+    if len(names) > 1:
+        text = _SEVERAL.get(outcome.reason or "", text)
+    packages = ", ".join(names) or "a package"
     message = text.format(packages=packages, limit=_duration(download_timeout))
     if message.startswith("a package"):
         message = "A" + message[1:]
@@ -219,11 +229,10 @@ def _limit_error(limit: LimitReached | None) -> PackageError:
     return PackageError(_LIMIT, f"{who}; nothing was submitted, retry shortly")
 
 
-def _packages(hashes: Iterable[str], lock: Iterable[Wheel]) -> str:
+def _packages(hashes: Iterable[str], lock: Iterable[Wheel]) -> list[str]:
     """The packages of these hashes, by the names in the run's own lock."""
     wanted = set(hashes)
-    names = sorted({f"{w.name} {w.version}" for w in lock if w.sha256 in wanted})
-    return ", ".join(names) or "a package"
+    return sorted({f"{w.name} {w.version}" for w in lock if w.sha256 in wanted})
 
 
 def _duration(seconds: float) -> str:

@@ -260,6 +260,7 @@ on a trusted private network such as an authorized Tailnet.
 | `NEST_SSH_TIMEOUT` | `60` | Seconds allowed for each SSH command or file transfer. When it expires, the call raises `SSHTimeoutError`, or `SubmissionUnknownError` during `sbatch`. |
 | `NEST_RESULT_TIMEOUT` | `600` | Seconds the Controller polls a worker job for a blocking `.remote()` call. When it expires, the call raises `QueueTimeoutError` or `ExecutionTimeoutError`; the job keeps running to its own time limit. Detached `.submit()` calls do not wait on it. |
 | `NEST_ENVIRONMENT_TIMEOUT` | `1800` | Seconds the Controller polls an environment build job. When it expires, the same timeout classes are raised. |
+| `NEST_PACKAGE_DOWNLOAD_TIMEOUT` | `7200` | Seconds a run may wait for its packages on a Platform with a wheel store, counted from its admission. From 1200 to 86400; the Controller doesn't start with any other value. It has no effect yet, because no Platform can have a wheel store. |
 | `NEST_POLL_INTERVAL` | `5` | Seconds between Slurm status queries. |
 | `NEST_ACCOUNTING_INTERVAL` | `60` | Seconds between Slurm accounting (`sacct`) batch queries of the served Platform, shared by all of its Controller replicas. Each finished run's accounting is stored and shown in the Console (see [Executions in the browser](console-executions#for-operators-slurm-accounting)). Needs the Execution Registry. |
 | `NEST_ACCOUNTING_BATCH` | `100` | Most jobs one accounting query names, 1 to 500. |

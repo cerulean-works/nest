@@ -1823,7 +1823,13 @@ DEFAULT_LIMIT_ENVIRONMENT_BUILDS = 2
 DEFAULT_LIMIT_PACKAGE_DOWNLOADS = 4
 MAX_LIMIT_PACKAGE_DOWNLOADS = 64
 """Largest `NEST_LIMIT_PACKAGE_DOWNLOADS`: each download holds a thread."""
+PACKAGE_SLOT_SECONDS = 600.0
+"""How long an admitted run waits for a package download slot. No setting changes it."""
 DEFAULT_PACKAGE_DOWNLOAD_TIMEOUT = 7200.0
+MIN_PACKAGE_DOWNLOAD_TIMEOUT = 2 * PACKAGE_SLOT_SECONDS
+"""Smallest `NEST_PACKAGE_DOWNLOAD_TIMEOUT`. It covers the wait for a slot too, and a
+shorter one would end that wait early, as if a download had taken too long."""
+MAX_PACKAGE_DOWNLOAD_TIMEOUT = 86400.0
 MIN_SUBMISSION_WITH_STORE = 600.0
 """With a wheel store, the least time in seconds that restart recovery allows for the
 environment build ([`controller.recovery_threshold`]): checking one large wheel takes up to
@@ -2347,8 +2353,8 @@ class ControllerConfig:
             Controller runs at once for Platforms with a wheel store. One User may lead
             half of them, at least one. Has no effect without a wheel store.
         package_download_timeout (`float`): `NEST_PACKAGE_DOWNLOAD_TIMEOUT`: seconds a run
-            may wait for its packages, from its admission. Has no effect without a wheel
-            store.
+            may wait for its packages, from its admission, 1,200 to 86,400. Has no effect
+            without a wheel store.
         platforms (`Mapping[str, PlatformProfile]`): HPC Platform Profiles by
             Platform ID, read-only.
         default_platform (`str | None`): Platform used for Slurm calls.
@@ -4535,9 +4541,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         ),
         "cancel_blocked_jobs": reader.boolean("NEST_CANCEL_BLOCKED_JOBS"),
     }
-    package_download_timeout = reader.seconds(
-        "NEST_PACKAGE_DOWNLOAD_TIMEOUT", DEFAULT_PACKAGE_DOWNLOAD_TIMEOUT
-    )
+    package_download_timeout = _package_download_timeout(reader)
     accounting_interval = reader.seconds("NEST_ACCOUNTING_INTERVAL", DEFAULT_ACCOUNTING_INTERVAL)
     accounting_batch = reader.integer("NEST_ACCOUNTING_BATCH", DEFAULT_ACCOUNTING_BATCH, 1)
     if accounting_batch > MAX_ACCOUNTING_BATCH:
@@ -5440,6 +5444,24 @@ def _bounded(reader: _Reader, name: str, default: int, *, minimum: int = 1) -> i
         reader.fail(f"{name} must be at most {MAX_LIMIT}, got {value}")
         return default
     return value
+
+
+def _package_download_timeout(reader: _Reader) -> float:
+    name = "NEST_PACKAGE_DOWNLOAD_TIMEOUT"
+    raw = reader.get(name)
+    if raw is None:
+        return DEFAULT_PACKAGE_DOWNLOAD_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if MIN_PACKAGE_DOWNLOAD_TIMEOUT <= value <= MAX_PACKAGE_DOWNLOAD_TIMEOUT:
+        return value
+    reader.fail(
+        f"{name} must be from {MIN_PACKAGE_DOWNLOAD_TIMEOUT:g} to "
+        f"{MAX_PACKAGE_DOWNLOAD_TIMEOUT:g} seconds, got {raw!r}"
+    )
+    return DEFAULT_PACKAGE_DOWNLOAD_TIMEOUT
 
 
 def _burst(reader: _Reader, name: str, rate_name: str, rate: int) -> int | None:

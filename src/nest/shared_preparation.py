@@ -31,6 +31,7 @@ from typing import Protocol, Self
 from uuid import UUID
 
 from ._logging import get_logger
+from .config import PACKAGE_SLOT_SECONDS
 from .db.connection import DatabaseError
 from .db.packages import DownloadProgress, PackageRegistry
 from .package_download import Downloaded, DownloadFailed, DownloadStopped, PackageDownloader
@@ -153,7 +154,7 @@ class Times:
     """
 
     download: float = 7200.0
-    slot: float = 600.0
+    slot: float = PACKAGE_SLOT_SECONDS
     build: float = 3600.0
     admission: float = 60.0
     update: float = 15.0

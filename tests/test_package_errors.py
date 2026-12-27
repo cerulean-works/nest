@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import grpc
@@ -130,6 +131,16 @@ def test_a_package_is_named_from_the_runs_own_lock_only():
             assert "a package" in text.lower() and STRANGER not in text
             assert WHEEL.name not in text
             assert text[0].isupper()
+
+
+def test_several_packages_that_are_too_large():
+    other = replace(WHEEL, name="other", version="2.0", sha256="e" * 64)
+    outcome = Outcome("failed", "too_large", (other.sha256, WHEEL.sha256))
+    error = outcome_error(outcome, (WHEEL, other), download_timeout=7200)
+    assert str(error) == (
+        f"These packages are larger than this Platform accepts: {PACKAGE}, other 2.0. "
+        "Ask your operator."
+    )
 
 
 def test_an_unknown_reason_is_not_shown():
