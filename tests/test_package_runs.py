@@ -25,6 +25,8 @@ import cloudpickle
 import grpc
 import pytest
 from test_detached import _DetachedBase
+from test_registry_admission import OPS
+from test_service_execution import _ServiceBase
 from test_submission_golden import LOCK, PAYLOAD, PYPROJECT
 from test_wheel_store import DATA, SYSTEM, _wheel
 
@@ -36,11 +38,11 @@ from nest.config import AUTO_PARTITION, AdmissionLimits
 from nest.controller import ExecutionService, build_packages
 from nest.db.connection import DatabaseError
 from nest.detached import DetachedRunner
-from nest.errors import SlurmJobError, SSHError
-from nest.package_runs import PackageRuns, preparation_key
+from nest.errors import SlurmJobError, SSHError, SubmissionUnknownError
+from nest.package_runs import PackageRun, PackageRuns, preparation_key
 from nest.proto import execution_pb2, execution_pb2_grpc
 from nest.shared_preparation import Key, Preparations, Times
-from nest.wheel_selection import Refusal, UnsupportedPackagesError
+from nest.wheel_selection import Refusal, SelectionError, UnsupportedPackagesError
 from nest.wheel_store import WheelStore
 
 WHEEL = _wheel()
@@ -472,6 +474,229 @@ class RefusalTests(_StoreBase):
         self.assertEqual([a["status"] for a in self.attempts()], ["failed", "failed"])
         self.runs.preparations._max_bytes = 1 << 30
         self.free()
+
+
+class _SameAnswer(_StoreBase):
+    """A call may use the login node before its admission only by the admission's rules, so
+    a refused one is answered as on a Platform without a wheel store (ruling 8120282913)."""
+
+    __test__ = False
+
+    def answers(self, keys=("new-1", "new-2"), known=False, **extra) -> list[tuple]:
+        """What a blocking and a detached call are told, and what is recorded of each. The
+        execution ID counts only for a key that is `known`: another call has a new one."""
+        found = []
+        for rpc, key in zip((self.stub.Execute, self.stub.SubmitExecution), keys, strict=True):
+            [last] = self.sql("SELECT coalesce(max(id), 0) AS id FROM security_audit_events")
+            metadata = self.metadata(
+                extra.get("token"),
+                **{k: v for k, v in extra.items() if k != "token"},
+                x_nest_idempotency_key=key,
+            )
+            try:
+                reply = rpc(self.request(), timeout=60, metadata=metadata)
+                told: tuple = (reply.execution_id, reply.state)
+            except grpc.RpcError as error:
+                call = cast(grpc.Call, error)
+                trailers = dict(call.trailing_metadata() or ())
+                if not known:
+                    trailers.pop("nest-execution-id", None)
+                told = (call.code(), call.details(), trailers)
+            rows = self.sql(
+                "SELECT event, outcome, reason, actor_user_id, session_id, project_id, "
+                "resource_type, details FROM security_audit_events WHERE id > %s ORDER BY id",
+                last["id"],
+            )
+            for row in rows:
+                row["details"].pop("execution_id", None)
+            found.append((told, rows))
+        return found
+
+    def refused_the_same(self, code: grpc.StatusCode, reason: str, **extra) -> None:
+        """Both calls are refused for `reason`, before anything of the wheel store runs."""
+        ssh = len(self.hpc.calls("ssh"))
+        with mock.patch.object(self.service, "packages", None):
+            before = self.answers(**extra)
+        never = AssertionError("a refused call must not get here")
+        with (
+            mock.patch.object(Preparations, "join", side_effect=never) as join,
+            mock.patch.object(self.runs, "_may_start", side_effect=never) as start,
+            mock.patch.object(PackageRun, "check", side_effect=never) as check,
+            mock.patch.object(self.service, "_has_attempt", side_effect=never) as look,
+        ):
+            now = self.answers(**extra)
+        self.assertEqual(now, before)
+        for told, rows in now:
+            self.assertEqual(told[0], code)
+            if reason == "platform_not_found":
+                self.assertIn("Platform not found", told[1])
+            else:
+                self.assertIn(f"[{reason}]", told[1])
+            refusals = [r for r in rows if r["event"] == "execution.admit"]
+            self.assertEqual([(r["outcome"], r["reason"]) for r in refusals], [("denied", reason)])
+        self.assertFalse(join.called or start.called or check.called or look.called)
+        self.assertEqual((len(self.hpc.calls("ssh")), self.selector.calls), (ssh, []))
+        self.assertEqual((self.runs.preparations._groups, self.curls()), ({}, 0))
+        self.free()
+
+
+class AuthorizationTests(_SameAnswer):
+    __test__ = True
+
+    def test_an_authority_that_is_not_permitted(self):
+        self.refused_the_same(
+            grpc.StatusCode.PERMISSION_DENIED,
+            "authority_not_permitted",
+            x_nest_execution_authority="user_owned",
+        )
+
+    def test_an_unknown_platform_and_one_that_is_not_served(self):
+        self.refused_the_same(
+            grpc.StatusCode.NOT_FOUND, "platform_not_found", x_nest_platform="nope"
+        )
+        beta = self.platforms.create_platform("beta", "Beta", **OPS)
+        self.platforms.add_login_node(beta.id, "login.beta", transport_modes=["A"], **OPS)
+        self.platforms.grant_project(beta.id, self.project, **OPS)
+        self.refused_the_same(
+            grpc.StatusCode.FAILED_PRECONDITION, "platform_not_served", x_nest_platform="beta"
+        )
+
+    def test_a_project_without_a_grant(self):
+        self.platforms.revoke_project(self.platform_id, self.project, **OPS)
+        self.refused_the_same(grpc.StatusCode.FAILED_PRECONDITION, "none_authorized")
+
+    def test_a_project_without_an_account(self):
+        for account in ("proj", "spare"):
+            self.accounts.unlink_project(self.project, self.platform_id, account, **OPS)
+        self.refused_the_same(grpc.StatusCode.PERMISSION_DENIED, "no_account")
+
+    def test_a_login_node_that_this_controller_does_not_reach(self):
+        config = dataclasses.replace(
+            self.backend.config, ssh_host="elsewhere", allowed_hosts=("elsewhere",)
+        )
+        self.admission.backend = SlurmBackend(config)
+        self.refused_the_same(grpc.StatusCode.FAILED_PRECONDITION, "endpoint_not_served")
+
+    def test_an_identity_that_is_not_the_controllers(self):
+        source = self.admission.identities
+
+        class Bound:
+            def resolve(self, *args):
+                trusted = source.resolve(*args)
+                principal = dataclasses.replace(trusted.principal, binding_id="b-1")
+                return dataclasses.replace(trusted, principal=principal)
+
+        self.admission.identities = cast(Any, Bound())
+        self.refused_the_same(grpc.StatusCode.PERMISSION_DENIED, "identity_not_allowed")
+
+    def test_a_repeat_is_answered_as_without_a_store(self):
+        self.assertEqual(self.value(self.blocking(x_nest_idempotency_key="one")), 42)
+        execution_id = self.detached(key="two")
+        self.ended(execution_id)
+        with mock.patch.object(self.service, "packages", None):
+            before = self.answers(keys=("one", "two"), known=True)
+        with mock.patch.object(Preparations, "join", side_effect=AssertionError):
+            self.assertEqual(self.answers(keys=("one", "two"), known=True), before)
+        self.assertEqual(before[0][0][0], grpc.StatusCode.ALREADY_EXISTS)
+        self.assertEqual(before[1][0], (execution_id, "SUCCEEDED"))
+        # Without the permission nobody learns from the answer whether a key is known.
+        self.platforms.revoke_project(self.platform_id, self.project, **OPS)
+        for keys in (("one", "two"), ("three", "four")):
+            with mock.patch.object(self.service, "packages", None):
+                before = self.answers(keys=keys)
+            with mock.patch.object(Preparations, "join", side_effect=AssertionError):
+                now = self.answers(keys=keys)
+            self.assertEqual(now, before, keys)
+            self.assertEqual(now[0][0][0], grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertIn("[none_authorized]", now[0][0][1])
+        self.free()
+
+    def test_a_permission_that_is_withdrawn_during_the_check_is_refused(self):
+        check = PackageRun.check
+        shared = self.runs.preparations
+        for call in (self.blocking, self.detached):
+            with self.subTest(call=call.__name__):
+                [last] = self.sql("SELECT coalesce(max(id), 0) AS id FROM security_audit_events")
+                joined = []
+
+                def withdraw(run, submission, joined=joined):
+                    check(run, submission)
+                    joined.append(len(shared._groups))
+                    self.platforms.revoke_project(self.platform_id, self.project, **OPS)
+
+                with (
+                    mock.patch.object(PackageRun, "check", autospec=True, side_effect=withdraw),
+                    self.assertRaises(grpc.RpcError) as raised,
+                ):
+                    cast(Any, call()).result(30)
+                error = cast(grpc.Call, raised.exception)
+                self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertIn("[none_authorized]", error.details())
+                self.assertEqual(joined, [1])
+                self.assertEqual((shared._groups, shared._slots.held(), shared._bytes), ({}, 0, 0))
+                rows = self.sql(
+                    "SELECT outcome, reason FROM security_audit_events "
+                    "WHERE id > %s AND event = 'execution.admit'",
+                    last["id"],
+                )
+                self.assertEqual(rows, [{"outcome": "denied", "reason": "none_authorized"}])
+                self.platforms.grant_project(self.platform_id, self.project, **OPS)
+                self.accounts.link_project(
+                    self.project, self.platform_id, "proj", modes=["A"], default=True, **OPS
+                )
+        self.assertEqual((self.curls(), self.sbatch_calls()), (0, []))
+        self.assertEqual(self.sql("SELECT * FROM executions"), [])
+        self.free()
+
+    def test_the_rules_run_once_for_a_call_without_a_store_and_again_with_one(self):
+        decide = RegistryAdmission._authorize
+        with mock.patch.object(
+            RegistryAdmission, "_authorize", autospec=True, side_effect=decide
+        ) as rules:
+            for environment, count in ((False, 1), (True, 2)):
+                for call in (self.blocking, self.detached):
+                    with self.subTest(environment=environment, call=call.__name__):
+                        rules.reset_mock()
+                        done = call(self.request(environment=environment))
+                        if isinstance(done, str):
+                            self.ended(done)
+                        else:
+                            self.assertEqual(self.value(done), 42)
+                        self.assertEqual(rules.call_count, count)
+        # A permitted call is recorded once, by its admission.
+        rows = self.sql(
+            "SELECT outcome, count(*) AS n FROM security_audit_events "
+            "WHERE event = 'execution.admit' GROUP BY outcome"
+        )
+        self.assertEqual(rows, [{"outcome": "succeeded", "n": 4}])
+
+    def test_a_controller_that_cannot_read_lockfiles_refuses_before_admission(self):
+        self.selector.answer = SelectionError("unavailable")
+        for call in (self.blocking, self.detached):
+            with self.assertRaises(grpc.RpcError) as raised:
+                cast(Any, call()).result(30)
+            error = cast(grpc.Call, raised.exception)
+            self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(
+                dict(error.trailing_metadata() or ())["nest-error-kind"], "unsupported_packages"
+            )
+            self.assertIn(
+                "This Controller can't read lockfiles. Ask your operator.", error.details()
+            )
+        self.assertEqual(self.sql("SELECT * FROM executions"), [])
+        self.assertEqual((self.curls(), self.sbatch_calls()), (0, []))
+        self.free()
+
+
+class ServiceAuthorizationTests(_ServiceBase, _SameAnswer):
+    __test__ = True
+    limits = AdmissionLimits(active_per_user=8, environment_builds=1)
+
+    def test_a_service_principal_on_mode_b(self):
+        self.admission.profile = dataclasses.replace(self.admission.profile, ssh_mode="B")
+        self.refused_the_same(
+            grpc.StatusCode.PERMISSION_DENIED, "service_mode_unsupported", token=self.svc
+        )
 
 
 class StartsTests(_StoreBase):
@@ -1063,6 +1288,32 @@ class BuildTests(_StoreBase):
         self.assertEqual(self.installs.read_text(), "x\nx\n")
         self.assertEqual(len(self.builds()), 2)
         self.assert_unknown_and_held()
+
+    def test_a_build_that_could_not_be_submitted_is_that_runs_own_failure(self):
+        """Its cause may be that run's own, such as its account, so another Project's run
+        builds. Also when nobody knows whether Slurm has the job."""
+        submit = SlurmBackend.build_environment
+        for error in (SSHError("no route"), SubmissionUnknownError("lost")):
+            with self.subTest(type(error).__name__):
+                calls = []
+
+                def once(backend, *args, calls=calls, error=error, **kwargs):
+                    calls.append(args)
+                    if len(calls) == 1:
+                        raise error
+                    return submit(backend, *args, **kwargs)
+
+                with mock.patch.object(
+                    SlurmBackend, "build_environment", autospec=True, side_effect=once
+                ):
+                    call, other = self.two_projects()
+                    self.failure(call)
+                    self.ended_there(other, "SUCCEEDED")
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(self.marks(), 0)
+                shutil.rmtree(self.hpc.base / "environments")
+                shutil.rmtree(self.store_path)
+                self.curl_log.unlink()
 
     def test_another_projects_run_learns_nothing_about_the_leader(self):
         self.fail_builds("FAILED", (1, 0))

@@ -808,8 +808,38 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         execution and `submitting` attempt are committed. Every refusal aborts the
         RPC before anything is submitted; a database failure is `UNAVAILABLE`.
         """
-        admission = self.admission
-        assert admission is not None
+        assert self.admission is not None
+        return self._decided(
+            context, principal, attribution, request, execution_id, self.admission.admit
+        )
+
+    def _authorize_login_node(
+        self,
+        context,
+        principal: Principal | ServiceCaller | None,
+        attribution: dict,
+        request: SubmissionRequest,
+        execution_id: str,
+    ) -> None:
+        """
+        Aborts the RPC, as admission would, if the call may not use the Platform's login
+        node. For the commands that run there before the admission, which decides again.
+        """
+        assert self.admission is not None
+        self._decided(
+            context, principal, attribution, request, execution_id, self.admission.authorize
+        )
+
+    def _decided[T](
+        self,
+        context,
+        principal: Principal | ServiceCaller | None,
+        attribution: dict,
+        request: SubmissionRequest,
+        execution_id: str,
+        decide: Callable[..., T],
+    ) -> T:
+        """Asks admission, and aborts the RPC if it refuses."""
         if principal is None or "project_id" not in attribution:
             context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
@@ -820,7 +850,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         try:
             return self._guarded(
                 context,
-                lambda: admission.admit(principal, project_id, request, execution_id=execution_id),
+                lambda: decide(principal, project_id, request, execution_id=execution_id),
             )
         except AdmissionRefusedError as exc:
             if request.detached and exc.reason == "attempt_in_flight":
@@ -864,6 +894,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             assert self.packages is not None
             until = self.packages.blocking_deadline()
             with packages:
+                self._authorize_login_node(
+                    context, principal, attribution, submission, execution_id
+                )
                 if not self._has_attempt(context, principal, attribution, submission):
                     self._check_packages(context, packages, submission)
                 admission = self._admit_blocking(
@@ -2790,6 +2823,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         assert admission_service is not None and runner is not None and runs is not None
         reserved = handed_off = False
         try:
+            self._authorize_login_node(context, principal, attribution, submission, execution_id)
             self._check_packages(context, packages, submission)
             if packages.ready:
                 self._reserve_detached(context)
