@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import unittest
@@ -40,25 +41,63 @@ def sha256_of(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def make_candidate(directory):
-    """
-    A candidate, and a runner whose image file and lock exist on disk: the runner
-    starts `apptainer` (FakeHpc's shim) with the image, and uv (the shim) starts the
-    interpreter in the lock's project, whose environment is a venv of this Python.
-    """
-    directory = Path(directory)
-    environment = directory / "environment"
-    environment.mkdir(parents=True, exist_ok=True)
-    (environment / "pyproject.toml").write_text('[project]\nname = "bench"\nversion = "0"\n')
+PACKAGES = {"demo-math": "1.2.3"}
+"""The packages the benchmark lock of the tests names, and the environment holds."""
+
+LOCK_HEAD = (
+    'version = 1\n\nrequires-python = ">=3.9"\n\n[[package]]\nname = "bench"\nversion = "0"\n'
+    'source = { virtual = "." }\n'
+)
+
+
+def lock_text(packages):
+    """A `uv.lock` whose project is virtual and which names `packages` (`name: version`)."""
+    return LOCK_HEAD + "".join(
+        f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        for name, version in packages.items()
+    )
+
+
+def venv_of(environment):
+    """A new, empty virtual environment of this Python at `environment`."""
     subprocess.run(
-        [sys.executable, "-m", "venv", "--without-pip", str(environment / ".venv")],
+        [sys.executable, "-m", "venv", "--without-pip", str(environment)],
         check=True,
         capture_output=True,
     )
+
+
+def install(environment, packages):
+    """Puts into the venv at `environment` one distribution per name: version."""
+    import site
+
+    [site_packages] = site.getsitepackages(prefixes=[str(environment)])
+    for name, version in packages.items():
+        info = Path(site_packages) / f"{name.replace('-', '_')}-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+
+
+def make_candidate(directory, packages=None):
+    """
+    A candidate, and a runner whose image file and lock exist on disk: the runner
+    starts `apptainer` (FakeHpc's shim) with the image, and uv (the shim) starts
+    the interpreter in the lock's project, whose environment is a venv of this
+    Python. The lock names `packages` (PACKAGES by default) and the environment
+    holds exactly them.
+    """
+    directory = Path(directory)
+    packages = PACKAGES if packages is None else packages
+    environment = directory / "environment"
+    environment.mkdir(parents=True, exist_ok=True)
+    (environment / "pyproject.toml").write_text('[project]\nname = "bench"\nversion = "0"\n')
+    venv_of(environment / ".venv")
+    install(environment / ".venv", packages)
     image = directory / "runtime.sif"
     image.write_bytes(b"fake image\n")
     lock = environment / "uv.lock"
-    lock.write_text("version = 1\n")
+    lock.write_text(lock_text(packages))
     candidate = {"nest_commit": "a" * 40, "runtime_image": "sha256:" + "c" * 64}
     runner = {
         "container": "apptainer",
@@ -889,6 +928,77 @@ def test_a_completed_job_without_a_proof_is_not_reconciled():
 
 
 # ---------------------------------------------------------------- the in-job proof
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("in-sync", None),
+        ("missing-environment", "the environment is missing demo-math 1.2.3"),
+        ("empty-environment", "the environment is missing demo-math 1.2.3"),
+        (
+            "another-version",
+            "the environment holds demo-math 1.2.4; the lock names 1.2.3",
+        ),
+        ("extra-package", "the environment holds other 1.0, which the lock does not name"),
+        ("missing-package", "the environment is missing other 1.0, which the lock names"),
+    ],
+)
+def test_a_job_whose_environment_is_not_the_locks_cannot_prove_it(tmp_path, hpc, change, message):
+    """The job's uv words (`--frozen --no-sync`) never compare the environment with
+    the lock, and uv makes an empty environment when there is none. The proof does
+    compare them: only an environment holding exactly the lock's packages and
+    versions passes, and any other stops the job before a workload step."""
+    locked = {**PACKAGES, "other": "1.0"} if change == "missing-package" else None
+    candidate, runner = make_candidate(tmp_path / "candidate", locked)
+    environment = Path(runner["environment_lock"]["path"]).parent / ".venv"
+    if change == "missing-environment":
+        shutil.rmtree(environment)  # uv makes an empty one when the job starts
+    elif change == "empty-environment":
+        shutil.rmtree(environment)
+        venv_of(environment)
+    elif change == "another-version":
+        shutil.rmtree(environment)
+        venv_of(environment)
+        install(environment, {"demo-math": "1.2.4"})
+    elif change == "extra-package":
+        install(environment, {"other": "1.0"})
+    elif change == "missing-package":
+        shutil.rmtree(environment)
+        venv_of(environment)
+        install(environment, {"demo-math": "1.2.3"})
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    if change == "missing-environment":
+        assert environment.is_dir()  # as real uv does: made, and empty
+    if message is None:
+        assert done.returncode == 0, done.stderr
+        assert len(hpc.calls("sbatch")) == 2
+        assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+        report = json.loads(report_of(plan_dir).stdout)
+        assert report["verdict"] == "ok", report["problems"]
+        assert all(job["matches"] is True for job in report["proof"]["jobs"].values())
+        return
+    assert done.returncode == 1, done.stderr
+    assert len(hpc.calls("sbatch")) == 1
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    job = ledger["entries"][0]["job_id"]
+    assert ledger["entries"][0]["state"] == "FAILED"
+    assert "job 0 proof: rank(s) [0, 1] left no proof" not in ledger["stopped"]
+    assert re.search(
+        rf"job 0 proof: rank \d+: (the environment \S+ )?{re.escape(message)}", ledger["stopped"]
+    ), ledger["stopped"]
+    results = plan_dir / "results" / str(job)
+    assert not (results / "steps.txt").exists() and list(results.glob("*.rank*.json")) == []
+    proofs = sorted((results / "proof").glob("rank*.json"))
+    assert proofs
+    for path in proofs:
+        record = json.loads(path.read_text())
+        assert record["matches"] is False
+        assert any(message in problem for problem in record["problems"]), record["problems"]
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 1
+    assert json.loads(report_of(plan_dir).stdout)["verdict"] == "failed"
 
 
 def runtime_of(tmp_path, container="apptainer"):

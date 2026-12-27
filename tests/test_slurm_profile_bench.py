@@ -78,9 +78,12 @@ def runner_on(directory, **changes):
 
 
 def proof_of(plan, rank=0):
-    """A proof record in which `rank` established the plan's image and lock."""
+    """A proof record in which `rank` established the plan's image, lock and an
+    environment holding exactly what the lock names."""
     image, lock = plan["runner"]["image"], plan["runner"]["environment_lock"]
     environment = str(Path(lock["path"]).parent / bench.ENVIRONMENT_NAME)
+    lock_file = Path(lock["path"])
+    locked = bench.locked_packages(lock_file.read_bytes()) if lock_file.exists() else {}
     record = {
         "schema": bench.PROOF_SCHEMA,
         "plan": plan["digest"],
@@ -90,7 +93,12 @@ def proof_of(plan, rank=0):
         "method": bench.PROOF_METHOD,
         "image": {"path": image["path"], "sha256": image["sha256"], "identity": IDENTITY},
         "environment_lock": {"path": lock["path"], "sha256": lock["sha256"]},
-        "environment": {"prefix": environment, "expected": environment},
+        "environment": {
+            "prefix": environment,
+            "expected": environment,
+            "locked": locked,
+            "installed": dict(locked),
+        },
         "problems": [],
         "matches": True,
     }
@@ -755,6 +763,196 @@ def test_a_rank_that_runs_something_else_cannot_prove_it(tmp_path, monkeypatch, 
     assert any(re.search(message, problem) for problem in problems), problems
     # The record is still complete and digest-covered, so the report can say why.
     assert record["digest"] == bench.digest({k: v for k, v in record.items() if k != "digest"})
+
+
+LOCK_HEAD = (
+    'version = 1\n\nrequires-python = ">=3.9"\n\n[[package]]\nname = "bench"\nversion = "0"\n'
+    'source = { virtual = "." }\n'
+)
+"""The start of a `uv.lock` whose project is virtual: installed by nothing."""
+
+REGISTRY = 'registry = "https://pypi.org/simple"'
+
+
+def lock_text(*packages):
+    """A `uv.lock` that, after its project, names `packages` of `(name, version, source)`."""
+    return LOCK_HEAD + "".join(
+        f'\n[[package]]\nname = "{name}"\nversion = "{version}"\nsource = {{ {source} }}\n'
+        for name, version, source in packages
+    )
+
+
+def install(environment: Path, packages: dict) -> None:
+    """Puts into the environment at `environment` one distribution per name: version."""
+    import site
+
+    [site_packages] = site.getsitepackages(prefixes=[str(environment)])
+    for name, version in packages.items():
+        info = Path(site_packages) / f"{name.replace('-', '_')}-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+
+
+def environment_of(tmp_path, packages, *, locked=None, rank_plan=None):
+    """A plan whose lock names `locked` (by default `packages`) and whose project
+    environment holds `packages`; returns the plan, the lock file and the environment."""
+    runner = runner_on(tmp_path / "runtime")
+    lock = Path(runner["environment_lock"]["path"])
+    names = packages if locked is None else locked
+    lock.write_text(lock_text(*[(name, version, REGISTRY) for name, version in names.items()]))
+    runner["environment_lock"]["sha256"] = sha256_of(lock)
+    value = matrix(runner=runner, variants=[{"name": "native", "srun": {}}])
+    value["allocation"].update(gpus_per_node=2, cpus_per_task=2)
+    environment = lock.parent / ".venv"
+    environment.mkdir()
+    install(environment, packages)
+    return plan_for(value), lock, environment
+
+
+def test_locked_packages_are_the_locks_installed_packages():
+    """The project itself is installed by nothing when it is virtual; every other
+    package is, from any source. Names are compared as Python normalizes them."""
+    text = lock_text(
+        ("Demo_Math", "1.2.3", REGISTRY),
+        ("local.tool", "0.1", 'editable = "."'),
+        ("from-git", "2.0", 'git = "https://example.invalid/a.git"'),
+        ("from-url", "3", 'url = "https://example.invalid/w.whl"'),
+        ("from-path", "4", 'path = "../pkg"'),
+    )
+    assert bench.locked_packages(text.encode()) == {
+        "demo-math": "1.2.3",
+        "local-tool": "0.1",
+        "from-git": "2.0",
+        "from-url": "3",
+        "from-path": "4",
+    }
+    # A package without a source is installed too; a virtual one is not.
+    assert bench.locked_packages(b'version = 1\n[[package]]\nname = "a"\nversion = "1"\n') == {
+        "a": "1"
+    }
+    assert bench.locked_packages(LOCK_HEAD.encode()) == {}
+    assert bench.locked_packages(b"version = 1\n") == {}
+    for data, message in [
+        (b"version = 1\n[[package]", "not a readable uv.lock"),
+        (b"\xff\xfe", "not a readable uv.lock"),
+        (b'version = 1\n[[package]]\nname = "a"\n', "without a name or version"),
+        (b'version = 1\n[[package]]\nversion = "1"\n', "without a name or version"),
+    ]:
+        with pytest.raises(bench.BenchError, match=message):
+            bench.locked_packages(data)
+
+
+def test_installed_packages_read_the_environment_not_sys_path(tmp_path):
+    install(tmp_path / "env", {"demo-math": "1.2.3", "other_pkg": "0.1"})
+    assert bench.installed_packages(tmp_path / "env") == (
+        {"demo-math": "1.2.3", "other-pkg": "0.1"},
+        [],
+    )
+    # Nothing installed, or no environment at all, is an empty answer, not an error.
+    assert bench.installed_packages(tmp_path / "empty") == ({}, [])
+    assert bench.installed_packages(tmp_path / "none") == ({}, [])
+    install(tmp_path / "two", {"demo-math": "1.2.3"})
+    install(tmp_path / "two", {"demo_math": "1.2.4"})
+    installed, problems = bench.installed_packages(tmp_path / "two")
+    assert problems == ["the environment holds two distributions named demo-math"]
+    assert installed["demo-math"] in ("1.2.3", "1.2.4")
+
+
+def test_environment_problems_name_each_difference():
+    locked = {"demo-math": "1.2.3", "numpy": "2.1.0"}
+    assert bench.environment_problems(dict(locked), locked) == []
+    assert bench.environment_problems({"demo-math": "1.2.3", "extra": "1"}, locked) == [
+        "the environment is missing numpy 2.1.0, which the lock names",
+        "the environment holds extra 1, which the lock does not name",
+    ]
+    assert bench.environment_problems({"demo-math": "1.2.4", "numpy": "2.1.0"}, locked) == [
+        "the environment holds demo-math 1.2.4; the lock names 1.2.3"
+    ]
+    assert bench.environment_problems({}, locked) == [
+        "the environment is missing demo-math 1.2.3, which the lock names",
+        "the environment is missing numpy 2.1.0, which the lock names",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("packages", "message"),
+    [
+        ({"demo-math": "1.2.3", "other-pkg": "0.1"}, None),
+        ({"demo-math": "1.2.3"}, "the environment is missing other-pkg 0.1"),
+        ({}, "the environment is missing demo-math 1.2.3"),
+        ({"demo-math": "1.2.3", "other-pkg": "0.2"}, "other-pkg 0.2; the lock names 0.1"),
+        ({"demo-math": "1.2.3", "other-pkg": "0.1", "extra": "9"}, "holds extra 9"),
+    ],
+)
+def test_a_rank_proves_that_the_environment_holds_what_the_lock_names(
+    tmp_path, monkeypatch, packages, message
+):
+    """uv's words do not check the environment against the lock: one that is empty,
+    partly installed, at another version or holding more runs all the same."""
+    locked = {"demo-math": "1.2.3", "other-pkg": "0.1"}
+    plan, _, environment = environment_of(tmp_path, packages, locked=locked)
+    monkeypatch.setattr(sys, "prefix", str(environment))
+    results = tmp_path / "results" / "7"
+    record, status = bench.prove_runtime(plan, results, env=proving_env(plan))
+    if message is None:
+        assert status == 0 and record["problems"] == [], record
+        assert record["environment"] == {
+            "prefix": str(environment.resolve()),
+            "expected": str(environment.resolve()),
+            "locked": locked,
+            "installed": locked,
+        }
+    else:
+        assert status == 1 and record["matches"] is False
+        assert [problem for problem in record["problems"] if message in problem], record["problems"]
+        assert bench.check_job_proof(plan, results)[0]["matches"] is False
+
+
+def test_a_proof_reads_the_lock_with_the_python_it_runs_in(tmp_path, monkeypatch):
+    """Without `tomllib` the lock cannot be read, so the environment is not proven."""
+    plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
+    monkeypatch.setattr(sys, "prefix", str(environment))
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    record, status = bench.prove_runtime(plan, tmp_path / "results" / "7", env=proving_env(plan))
+    assert status == 1 and record["environment"]["locked"] == {}
+    assert any("no tomllib" in problem for problem in record["problems"]), record["problems"]
+
+
+def test_the_proof_checker_compares_the_environment_with_the_lock_again(tmp_path, monkeypatch):
+    """A record's `matches` and `problems` are not what the checker goes by: one
+    that says all is well, with the approved digests and environment path, but
+    records an environment that is not the lock's establishes nothing."""
+    plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
+    monkeypatch.setattr(sys, "prefix", str(environment))
+    results = tmp_path / "results" / "7"
+    record, status = bench.prove_runtime(plan, results, env=proving_env(plan, 0))
+    assert status == 0
+    path = results / "proof" / "rank0.json"
+    for change, message in [
+        ({"installed": {}}, "rank 0: the environment is missing demo-math 1.2.3"),
+        ({"installed": {"demo-math": "1.2.4"}}, "rank 0: the environment holds demo-math 1.2.4"),
+        (
+            {"installed": {"demo-math": "1.2.3", "extra": "1"}},
+            "rank 0: the environment holds extra",
+        ),
+        ({"locked": None}, "rank 0: the proof does not record"),
+        ({"installed": {"Demo_Math": "1.2.3"}}, "rank 0: the proof does not record"),
+        ({"installed": "demo-math 1.2.3"}, "rank 0: the proof does not record"),
+    ]:
+        forged = {key: value for key, value in record.items() if key != "digest"}
+        forged["environment"].update(change)
+        forged["digest"] = bench.digest(forged)
+        path.write_text(json.dumps(forged))
+        summary, problems = bench.check_job_proof(plan, results)
+        assert summary["matches"] is False and summary["ranks"] == 0, change
+        assert any(problem.startswith(message) for problem in problems), (change, problems)
+    # A record that reports a problem of its own is not accepted either.
+    forged = {key: value for key, value in record.items() if key != "digest"}
+    forged.update(problems=["a problem the rank reported"], matches=False)
+    forged["digest"] = bench.digest(forged)
+    path.write_text(json.dumps(forged))
+    summary, problems = bench.check_job_proof(plan, results)
+    assert problems[:1] == ["rank 0: a problem the rank reported"] and summary["ranks"] == 0
 
 
 def test_the_proof_checker_expects_the_environment_the_plan_names(tmp_path, monkeypatch):

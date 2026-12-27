@@ -867,13 +867,17 @@ if args[0] == "run":
     python = args.index("python")
     if "--project" in args:
         # `uv run --project <dir>` runs in the project's environment, `<dir>/.venv` unless
-        # `UV_PROJECT_ENVIRONMENT` names another one, as uv picks it. No sync: as with
-        # `--no-sync`, the environment must already exist.
+        # `UV_PROJECT_ENVIRONMENT` names another one, as uv picks it.
         target = os.environ.get("UV_PROJECT_ENVIRONMENT")
         target = target or os.path.join(args[args.index("--project") + 1], ".venv")
         interpreter = os.path.join(target, "bin", "python")
         if not Path(interpreter).is_file():
-            sys.exit(f"error: No virtual environment found at {target}; run `uv sync`")
+            # Like uv, which with a missing environment makes one and, without a sync,
+            # installs nothing into it: an empty environment, not a refusal.
+            subprocess.run(
+                [os.environ["FAKE_HPC_PYTHON"], "-m", "venv", "--without-pip", target],
+                check=True,
+            )
         os.execv(interpreter, [interpreter, *args[python + 1:]])
     os.execv(os.environ["FAKE_HPC_PYTHON"], [os.environ["FAKE_HPC_PYTHON"], *args[python + 1:]])
 if args[0] == "sync":

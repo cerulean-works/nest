@@ -38,12 +38,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib
+import importlib.metadata
 import json
 import math
 import os
 import re
 import shlex
 import shutil
+import site
 import socket
 import statistics
 import subprocess
@@ -76,7 +78,9 @@ file into the container or hide what the runtime reports."""
 _UV_RUN = ("uv", "run", "--frozen", "--no-sync", "--project")
 """How the harness starts the interpreter in the lock's project: `<lock directory>`
 is appended, so the environment is the project the approved lock describes. With
-`--frozen` and `--no-sync` uv changes neither the lock nor the environment."""
+`--frozen` and `--no-sync` uv changes neither the lock nor the environment. uv does
+not check that the environment exists: without one it creates an empty
+environment, so the proof compares what the environment holds with the lock."""
 ENVIRONMENT_NAME = ".venv"
 """The project environment uv runs unless `UV_PROJECT_ENVIRONMENT` names another."""
 IMAGE_VARIABLES = ("APPTAINER_CONTAINER", "SINGULARITY_CONTAINER")
@@ -86,7 +90,9 @@ PROOF_METHOD = {
     "image": "SHA-256 of the image file the container runtime reports it started "
     "(APPTAINER_CONTAINER or SINGULARITY_CONTAINER), read inside the container",
     "environment_lock": "SHA-256 of the approved lock file, read inside the container",
-    "environment": "sys.prefix of the process, which must be the lock's project environment",
+    "environment": "sys.prefix of the process, which must be the lock's project "
+    "environment, holding exactly the packages and versions the approved uv.lock "
+    "names (importlib.metadata against the lock, both read inside the container)",
 }
 """How the proof obtains each value."""
 
@@ -1167,6 +1173,14 @@ def _candidate(value: Any) -> dict:
     return candidate
 
 
+def _read_bytes(path: Path) -> bytes | None:
+    """A file's content, or None when it cannot be read."""
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
 def _file_sha256(path: Path) -> str | None:
     digest_ = hashlib.sha256()
     try:
@@ -1771,14 +1785,96 @@ def _file_identity(path: Path) -> dict | None:
     return {"inode": stat.st_ino, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
+def _normalize_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def locked_packages(data: bytes) -> dict[str, str]:
+    """
+    The packages a `uv.lock` installs, as `{name: version}` with the names as
+    Python normalizes them. A package with a `virtual` source (the project and
+    its workspace members when they are not built) is installed by nothing;
+    every other package is, from a registry, a URL, Git or a local path.
+    """
+    try:
+        import tomllib
+    except ImportError:
+        raise _fail(
+            "cannot read the lock: this Python has no tomllib (3.11 or later is needed)"
+        ) from None
+    try:
+        packages = tomllib.loads(data.decode("utf-8")).get("package")
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        raise _fail("the approved environment lock is not a readable uv.lock") from None
+    locked = {}
+    for package in packages or []:
+        name, version = package.get("name"), package.get("version")
+        if not isinstance(name, str) or not isinstance(version, str):
+            raise _fail("the approved environment lock names a package without a name or version")
+        if "virtual" not in (package.get("source") or {}):
+            locked[_normalize_name(name)] = version
+    return locked
+
+
+def installed_packages(prefix: Path) -> tuple[dict[str, str], list[str]]:
+    """
+    The distributions installed in the environment at `prefix`, as
+    `{name: version}`, and the problems met: an unreadable distribution or two
+    of one name. Reads the environment's own site-packages, not `sys.path`, which
+    could hold directories of another environment.
+    """
+    installed: dict[str, str] = {}
+    problems = []
+    try:
+        paths = [str(path) for path in site.getsitepackages(prefixes=[str(prefix)])]
+    except (OSError, ValueError) as error:
+        return {}, [f"cannot list the environment's packages: {error}"]
+    try:
+        found = [
+            (dist.metadata["Name"], dist.version)
+            for dist in importlib.metadata.distributions(path=paths)
+        ]
+    except Exception as error:  # noqa: BLE001 - an unreadable distribution is a failed proof
+        return {}, [f"cannot read what the environment holds: {type(error).__name__}: {error}"]
+    for name, version in found:
+        if not isinstance(name, str) or not isinstance(version, str):
+            problems.append("the environment holds a distribution without a name or version")
+            continue
+        key = _normalize_name(name)
+        if key in installed and installed[key] != version:
+            problems.append(f"the environment holds two distributions named {key}")
+        installed[key] = version
+    return installed, problems
+
+
+def environment_problems(installed: dict[str, str], locked: dict[str, str]) -> list[str]:
+    """What keeps `installed` from being exactly `locked`."""
+    problems = []
+    for name in sorted(set(locked) - set(installed)):
+        problems.append(f"the environment is missing {name} {locked[name]}, which the lock names")
+    for name in sorted(set(installed) - set(locked)):
+        problems.append(
+            f"the environment holds {name} {installed[name]}, which the lock does not name"
+        )
+    for name in sorted(set(installed) & set(locked)):
+        if installed[name] != locked[name]:
+            problems.append(
+                f"the environment holds {name} {installed[name]}; the lock names {locked[name]}"
+            )
+    return problems
+
+
 def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tuple[dict, int]:
     """
     Proves, from inside the container the job's workload later runs in, what is in
     use, and writes one `proof/rank<N>.json`. The image is the file the container
     runtime reports it started, not a path from any command line: its SHA-256 is
     read here. The lock is the approved lock file, read here too. The environment
-    is this process's `sys.prefix`, which the lock's project must own. Returns the
-    record and its exit status: 0 when all three are the approved ones, 1 else.
+    is this process's `sys.prefix`: it must be the lock's project environment and
+    hold exactly the packages and versions the lock names, which uv's words do not
+    check (an environment that is missing, empty or partly installed runs all the
+    same). Returns the record and its exit status: 0 when all three are the
+    approved ones, 1 else.
     """
     env = dict(os.environ if env is None else env)
     rank = env.get("SLURM_PROCID", "")
@@ -1795,8 +1891,9 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
             f"not the approved {runner['image']['sha256']}"
         )
     lock = runner["environment_lock"]["path"]
-    lock_sha = _file_sha256(Path(lock))
-    if lock_sha is None:
+    lock_data = _read_bytes(Path(lock))
+    lock_sha = hashlib.sha256(lock_data).hexdigest() if lock_data is not None else None
+    if lock_data is None:
         problems.append(f"cannot read the environment lock {lock} inside the container")
     elif lock_sha != runner["environment_lock"]["sha256"]:
         problems.append(
@@ -1810,6 +1907,14 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
             f"the process runs in the environment {prefix}, not the lock's project "
             f"environment {expected}"
         )
+    locked = {}
+    if lock_data is not None:
+        try:
+            locked = locked_packages(lock_data)
+        except BenchError as error:
+            problems.append(str(error))
+    installed, own = installed_packages(prefix)
+    problems += own + environment_problems(installed, locked)
     record = {
         "schema": PROOF_SCHEMA,
         "plan": plan["digest"],
@@ -1823,7 +1928,12 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
             "identity": _file_identity(Path(image)) if image else None,
         },
         "environment_lock": {"path": lock, "sha256": lock_sha},
-        "environment": {"prefix": str(prefix), "expected": str(expected)},
+        "environment": {
+            "prefix": str(prefix),
+            "expected": str(expected),
+            "locked": locked,
+            "installed": installed,
+        },
         "problems": problems,
         "matches": not problems,
     }
@@ -1884,11 +1994,27 @@ def check_attestations(proofs: list, records: list) -> list:
     return problems
 
 
+def _package_map(value: Any) -> dict[str, str] | None:
+    """`value` when it maps package names to versions as a proof records them, else None."""
+    if not isinstance(value, dict):
+        return None
+    for name, version in value.items():
+        if (
+            not isinstance(name, str)
+            or _normalize_name(name) != name
+            or not isinstance(version, str)
+        ):
+            return None
+    return value
+
+
 def job_proofs(plan: dict, results: Path) -> tuple[list, list]:
     """
     ((the proof records that are this plan's, unedited, and establish the approved
     image, lock and environment), problems). The match is computed again from what
-    each record observed, never read from its `matches`.
+    each record observed, never read from its `matches`: the image and lock digests
+    and the environment's path against the plan, and what the record says the
+    environment holds against what it says the lock names.
     """
     runner = plan["runner"]
     proofs, problems, seen = [], [], set()
@@ -1922,14 +2048,25 @@ def job_proofs(plan: dict, results: Path) -> tuple[list, list]:
         expected = str(
             (Path(runner["environment_lock"]["path"]).parent / ENVIRONMENT_NAME).resolve()
         )
-        prefix = (record.get("environment") or {}).get("prefix")
+        found = record.get("environment") or {}
+        prefix = found.get("prefix")
+        locked, installed = _package_map(found.get("locked")), _package_map(found.get("installed"))
+        recorded = record.get("problems")
+        own = [str(problem) for problem in recorded] if isinstance(recorded, list) else []
         if (
             observed.get("sha256") != runner["image"]["sha256"]
             or (record.get("environment_lock") or {}).get("sha256")
             != runner["environment_lock"]["sha256"]
             or prefix != expected
         ):
-            own = record.get("problems") or ["the proof does not establish the approved runtime"]
+            own = own or ["the proof does not establish the approved runtime"]
+        elif not own and (locked is None or installed is None):
+            own = ["the proof does not record what the lock names and the environment holds"]
+        elif not own:
+            # The lock's packages were read from the bytes whose SHA-256 is approved
+            # above; what the environment holds is compared with them again here.
+            own = environment_problems(installed, locked)
+        if own:
             problems += [f"rank {rank}: {problem}" for problem in own]
             continue
         proofs.append(record)
