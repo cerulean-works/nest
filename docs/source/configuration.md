@@ -851,6 +851,14 @@ on such a Platform without a pre-filled cache is planned separately. Nest can't
 download packages for such a Platform yet. The Controller refuses to start while
 `WHEEL_STORE` is set.
 
+With a store, the Controller will also check in the background whether environments that
+are ready could be built again, and tell the users of those that can't (see
+[Packages without a network](detached-executions#packages-without-a-network)). It does
+one check at a time, apart from the checks that runs wait for, and keeps each result. An
+environment is checked again after a change of uv, `packaging`, the allowed hosts or the
+runtime image's Python or glibc version. This needs `packaging` 26.3 or newer on the
+Controller, as the downloads do.
+
 The store that is being built for this has requirements to check with the site early:
 
 - It is a directory outside `WORKDIR`, which every function can change. Nest refuses one

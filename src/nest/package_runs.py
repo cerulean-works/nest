@@ -42,6 +42,7 @@ from .db.connection import DatabaseError
 from .db.executions import ExecutionRegistryError
 from .db.packages import PackageRegistry
 from .detached import DetachedRunner
+from .environment_checks import EnvironmentChecks
 from .errors import InfrastructureError, SlurmJobError
 from .package_audit import DownloadAudit, Requester
 from .package_download import PackageDownloader, Turns
@@ -380,6 +381,15 @@ class PackageRun:
             logger.error("Environment build failed on the wheel store error=%s", error)
         return found or error
 
+    def submitted(self) -> None:
+        """
+        The run's `sbatch` succeeded and is recorded. If its environment was ready before
+        admission, nobody has looked at its packages: whether it could be built again is
+        then found out in the background. Never raises or waits.
+        """
+        if self.ready and self._admission is not None and self._key is not None:
+            self._owner.checks.offer(self._admission.attempt.id, self._files, self._key)
+
 
 class _Entry:
     """A detached run that waits, with what starts or ends it."""
@@ -403,6 +413,8 @@ class PackageRuns:
         admission ([`admission.RegistryAdmission`]): Of that Platform.
         store ([`wheel_store.WheelStore`]): The store.
         selector ([`wheel_selection.WheelSelector`]): Chooses the wheels.
+        background ([`wheel_selection.WheelSelector`]): Another one with the same settings,
+            for [`package_runs.PackageRuns.checks`].
         downloads (`int`): Most package downloads at once.
         times ([`shared_preparation.Times`]): The limits of a wait.
         runner ([`detached.DetachedRunner`], *optional*): Prepares detached runs.
@@ -418,6 +430,7 @@ class PackageRuns:
         store: WheelStore,
         selector: WheelSelector,
         *,
+        background: WheelSelector,
         downloads: int,
         times: Times,
         runner: DetachedRunner | None = None,
@@ -451,6 +464,7 @@ class PackageRuns:
             audit=DownloadAudit(admission.audit),
             clock=clock,
         )
+        self.checks = EnvironmentChecks(self._registry, background, self._architecture)
         self._lock = threading.Lock()
         self._runs: dict[int, PackageRun] = {}  # The admitted ones, by attempt.
         self._entries: list[_Entry] = []  # Detached runs whose wait is over, in order.
@@ -458,17 +472,25 @@ class PackageRuns:
         self._wake = threading.Event()
 
     def start(self) -> None:
-        """Starts the timer of the waiting runs and the thread that starts detached ones."""
+        """Starts the timer of the waiting runs, the thread that starts detached ones and
+        the background check."""
         for name, target in (
             ("nest-package-timer", self.preparations.serve),
             ("nest-package-runs", self._serve),
         ):
             threading.Thread(target=target, name=name, daemon=True).start()
+        self.checks.start()
 
     def close(self) -> None:
-        """Ends every wait. Nothing waits for a store step that runs."""
+        """Ends every wait and the background check. Waits for nothing that runs."""
         self.preparations.close()
         self._wake.set()
+        self.checks.close()
+
+    def join(self, timeout: float) -> bool:
+        """After [`package_runs.PackageRuns.close`]: waits for the background check's
+        processes to end ([`environment_checks.EnvironmentChecks.join`])."""
+        return self.checks.join(timeout)
 
     def run(
         self, files: tuple[bytes, bytes], principal: Principal | ServiceCaller, size: int
@@ -655,11 +677,15 @@ class PackageRuns:
     def _select(
         self, files: tuple[bytes, bytes], architecture: str, principal: Hashable
     ) -> tuple[Wheel, ...]:
-        if not architecture:
-            if self._login_architecture is None:
-                self._login_architecture = self.admission.backend.login_architecture()
-            architecture = self._login_architecture
-        return self._selector.select(*files, architecture, user=principal)
+        return self._selector.select(*files, self._architecture(architecture), user=principal)
+
+    def _architecture(self, architecture: str) -> str:
+        """The compute nodes' architecture for that of a [`shared_preparation.Key`]."""
+        if architecture:
+            return architecture
+        if self._login_architecture is None:
+            self._login_architecture = self.admission.backend.login_architecture()
+        return self._login_architecture
 
 
 def _principal(principal: Principal | ServiceCaller) -> Hashable:

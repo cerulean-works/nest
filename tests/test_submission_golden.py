@@ -33,6 +33,8 @@ from nest.admission import RegistryAdmission
 from nest.backends.slurm import SlurmBackend
 from nest.config import AdmissionLimits
 from nest.controller import build_packages
+from nest.db.packages import PackageRegistry
+from nest.environment_checks import EnvironmentChecks
 from nest.package_runs import PackageRuns
 from nest.proto import execution_pb2
 from nest.shared_preparation import Preparations
@@ -132,7 +134,14 @@ class _GoldenBase(_DetachedBase):
 
     def setUp(self):
         # Without a wheel store nothing that provides packages exists.
-        for made in (PackageRuns, Preparations, WheelStore, WheelSelector):
+        for made in (
+            PackageRuns,
+            Preparations,
+            WheelStore,
+            WheelSelector,
+            PackageRegistry,  # Nothing reads downloads or notices either.
+            EnvironmentChecks,
+        ):
             patcher = mock.patch.object(made, "__init__", side_effect=AssertionError(made))
             self.addCleanup(patcher.start().assert_not_called)
             self.addCleanup(patcher.stop)

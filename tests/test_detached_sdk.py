@@ -1,5 +1,6 @@
 """The SDK's detached execution handle (C03) against a scripted in-process Controller."""
 
+import json
 import logging
 import os
 import tempfile
@@ -21,7 +22,8 @@ from nest.errors import (
     RemoteExecutionError,
     SubmissionNotAcknowledgedError,
 )
-from nest.execution import NO_MESSAGE_SHOWN, Execution
+from nest.execution import NO_MESSAGE_SHOWN, Execution, PackageDownload, RebuildNotice
+from nest.package_status import EnvironmentRebuildWarning
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 EXECUTION_ID = uuid.uuid4().hex
@@ -383,3 +385,42 @@ def test_the_key_is_logged_and_kept_on_an_interrupt(controller, caplog):
     [(key, _)] = controller.submissions
     assert any(key in record.getMessage() for record in caplog.records)
     assert any(key in note for note in getattr(interrupted.value, "__notes__", []))
+
+
+def test_status_has_the_packages_of_a_run_and_warns_of_its_notice_once(controller):
+    env = uuid.uuid4().hex * 2
+    notice = execution_pb2.RebuildNotice(
+        environment_id=env, packages=3, names=("inner", "demo", "a\x1b[31m")
+    )
+    download = execution_pb2.PackageDownload(phase="downloading", files=40, files_done=12, bytes=0)
+    waiting = execution_pb2.PackageDownload(phase="waiting")
+    controller.states = [
+        status("PREPARING", package_download=download),
+        status("PREPARING", package_download=waiting),
+        status("SUCCEEDED", rebuild_notice=notice),
+        status("SUCCEEDED", rebuild_notice=notice),
+        status("SUCCEEDED"),  # Also an older Controller's answer.
+    ]
+    job = Execution.attach(EXECUTION_ID)
+    for message, shown in (
+        (download, PackageDownload("downloading", 40, 12, 0, 0)),
+        (waiting, PackageDownload("waiting", None, 0, None, 0)),
+    ):
+        read = job.status()
+        assert (read.package_download, read.rebuild_notice) == (shown, None)
+        again = shown.to_proto()
+        assert [again.HasField(f) for f in ("files", "bytes")] == [
+            message.HasField(f) for f in ("files", "bytes")
+        ]
+    with pytest.warns(EnvironmentRebuildWarning, match="demo, inner and 1 more have") as caught:
+        reads = [job.status() for _ in range(2)]
+    assert [w.filename for w in caught] == [__file__]
+    # Only valid names, sorted, and JSON-ready.
+    assert reads[1].rebuild_notice == RebuildNotice(env, 3, ("demo", "inner"))
+    assert json.loads(json.dumps(reads[1].as_dict()))["rebuild_notice"] == {
+        "environment_id": env,
+        "packages": 3,
+        "names": ["demo", "inner"],
+    }
+    last = job.status().as_dict()
+    assert (last["package_download"], last["rebuild_notice"]) == (None, None)
