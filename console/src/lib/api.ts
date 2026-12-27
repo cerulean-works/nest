@@ -104,7 +104,8 @@ const send = (
 		signal
 	});
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
+/** A JSON object, rather than a list, a scalar or null. */
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === 'object' && value !== null && !Array.isArray(value);
 
 const isAbortFailure = (failure: unknown): boolean => {

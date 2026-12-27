@@ -15,7 +15,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 import pytest
-from test_wheel_store import DATA, SYSTEM, Node, _wheel, certificate, node, other, server
+from test_wheel_store import DATA, SYSTEM, Node, _hold, _wheel, certificate, node, other, server
 
 from nest import package_download
 from nest.db.connection import DatabaseError
@@ -603,9 +603,7 @@ def test_an_older_check_on_another_node_does_not_clear_the_mark(node, other, dow
     other.partial(wheel, "other-node").write_bytes(DATA)
     hashed, go = other.tools / "hashed", other.tools / "go"
     real = shutil.which("ln", path=SYSTEM)
-    other.tool(
-        "ln", f'touch {hashed}; while [[ ! -e {go} ]]; do sleep 0.02; done; exec {real} "$@"'
-    )
+    other.tool("ln", f'touch {hashed}\n{_hold(go)}\nexec {real} "$@"')
     older = threading.Thread(target=lambda: other.store.verify(wheel))
     older.start()
     deadline = time.monotonic() + 20

@@ -1256,6 +1256,38 @@ def _wait(path: Path) -> str:
     return f"for _ in {{1..3000}}; do [[ ! -e {path} ]] || break; {sleep} 0.01; done"
 
 
+def _hold(gate: Path, seconds: float = 120) -> str:
+    """Shell for a fake program: waits until `gate` exists. If its folder is gone, or after
+    `seconds`, which is longer than any test needs, the program ends with an error. So
+    nothing is left running, however the test ends."""
+    sleep = shutil.which("sleep", path=SYSTEM)
+    return (
+        f"for (( tries = {round(seconds / 0.05)}; ; tries-- )); do\n"
+        f"[[ ! -e {gate} ]] || break\n"
+        f"[[ -d {gate.parent} ]] && (( tries > 0 )) || exit 1\n"
+        f"{sleep} 0.05\ndone"
+    )
+
+
+@pytest.mark.parametrize("end", ["gate", "folder", "time"])
+def test_a_held_fake_always_ends(tmp_path, end):
+    """Only an open gate lets it go on."""
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    script = f"echo waits\n{_hold(folder / 'gate', 0.2 if end == 'time' else 60)}\necho went on"
+    with subprocess.Popen(["bash", "-c", script], stdout=subprocess.PIPE, text=True) as fake:
+        assert fake.stdout is not None and fake.stdout.readline() == "waits\n"
+        if end == "gate":
+            (folder / "gate").touch()
+        elif end == "folder":
+            folder.rmdir()
+        try:
+            stdout, _ = fake.communicate(timeout=20)
+        finally:
+            fake.kill()
+    assert (fake.returncode, stdout) == ((0, "went on\n") if end == "gate" else (1, ""))
+
+
 def _wait_for(path: Path) -> None:
     end = time.monotonic() + 30
     while not path.exists():
@@ -1843,9 +1875,7 @@ def test_a_file_from_an_older_check_does_not_count_as_checked(node, other, found
     other.partial(wheel, "other-node").write_bytes(DATA)
     hashed, go = other.tools / "hashed", other.tools / "go"
     real = shutil.which("ln", path=SYSTEM)
-    other.tool(
-        "ln", f'touch {hashed}; while [[ ! -e {go} ]]; do sleep 0.02; done; exec {real} "$@"'
-    )
+    other.tool("ln", f'touch {hashed}\n{_hold(go)}\nexec {real} "$@"')
     results: list[int] = []
     older = threading.Thread(target=lambda: results.append(other.store.verify(wheel, check=None)))
     older.start()
