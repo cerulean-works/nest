@@ -416,6 +416,10 @@ if not any(a.startswith("--jobs=") for a in sys.argv[1:]):
 if (STATE / "squeue-jobs-fails").exists():
     print("squeue: error: Unable to contact slurm controller", file=sys.stderr)
     sys.exit(1)
+if (STATE / "squeue-jobs-silent").exists():
+    # Failed without a word, as a wrapper or a killed command does.
+    sys.exit(1)
+named = job_flag(sys.argv[1:]).split(",")
 fmt = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--format=")), "%T")
 listed = 0
 listed_all = 0
@@ -424,11 +428,12 @@ listed_all = 0
 lost_file = STATE / "squeue-rows-lost"
 lost = set(lost_file.read_text().split()) if lost_file.exists() else frozenset()
 error_file = STATE / "squeue-jobs-error"
-for job_id in job_flag(sys.argv[1:]).split(","):
+for job_id in named:
     path = state_file(job_id)
     state = path.read_text() if path.exists() else None
-    # Real Slurm forgets finished jobs after MinJobAge: with several jobs named it
-    # lists those still active and fails for a job that is no longer in the queue.
+    # Real Slurm forgets finished jobs after MinJobAge. With several jobs named it
+    # lists those still active, leaves the others out and ends well; asked for one
+    # job it no longer knows, it says so and ends with an error (below).
     listed_all += 1
     if state not in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING") or job_id in lost:
         continue
@@ -446,14 +451,12 @@ for job_id in job_flag(sys.argv[1:]).split(","):
         "%N": "fake-node1" if state != "PENDING" else "",
     }
     print("|".join(fields[field] for field in fmt.split("|")))
-if error_file.exists() and lost & set(job_flag(sys.argv[1:]).split(",")):
+if error_file.exists() and lost & set(named):
     # The rows were printed first, then the error FakeHpc.drop_queue_rows named.
     sys.stdout.flush()
     print(error_file.read_text(), file=sys.stderr)
     sys.exit(1)
-if listed < listed_all:
-    # Real squeue prints the jobs it still lists, then exits unsuccessfully
-    # because of a job it no longer knows: one that ended, or none of them.
+if listed < listed_all and len(named) == 1:
     print("slurm_load_jobs error: Invalid job id specified", file=sys.stderr)
     sys.exit(1)
 """,
@@ -1399,6 +1402,15 @@ class FakeHpc:
         """Ends what `drop_queue_rows` set up."""
         for name in ("squeue-rows-lost", "squeue-jobs-error"):
             (self.state / name).unlink(missing_ok=True)
+
+    def silence_queue(self, silent: bool = True) -> None:
+        """Makes `squeue --jobs=…` end with an error and print nothing, as a
+        wrapper that gives up silently or a killed command does."""
+        marker = self.state / "squeue-jobs-silent"
+        if silent:
+            marker.write_text("")
+        else:
+            marker.unlink(missing_ok=True)
 
     def hide_accounting(self, job_id: int, hidden: bool = True) -> None:
         """Makes `sacct` omit a job, as while slurmdbd has not recorded it yet."""

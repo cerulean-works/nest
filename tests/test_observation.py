@@ -128,8 +128,7 @@ class PassTests(_Observing):
             self.assertTrue(self.observer().observe())
 
         # One squeue for both attempts; one sacct, for the job that left the queue.
-        # squeue exited unsuccessfully because of that finished job, after listing
-        # the other: its answer is read all the same.
+        # With two jobs named, squeue lists the other and ends well.
         self.assertEqual(self.commands("squeue"), [[first, second]])
         self.assertEqual(self.commands("sacct"), [[first]])
         settled, live = self.states()
@@ -378,7 +377,7 @@ class NothingMovesTests(_Observing):
         self.assertEqual(self.commands("squeue"), [jobs[0:2], jobs[2:4]])
         # The first chunk is answered as usual; the failed one is not applied at
         # all, so it sends nothing to accounting and its jobs stay as they were.
-        accounting.assert_called_once_with([jobs[1]])
+        accounting.assert_called_once_with([jobs[1]], since=mock.ANY)
         self.assertEqual(
             [s for s, _ in self.states()], ["running", "succeeded", "submitted", "submitted"]
         )
@@ -386,6 +385,82 @@ class NothingMovesTests(_Observing):
         self.open_lease()
         self.assertTrue(self.observer().observe())
         self.assertEqual([s for s, _ in self.states()], ["running", "succeeded"] * 2)
+
+    def test_a_queue_that_failed_without_a_word_leaves_every_attempt_as_it_was(self):
+        # No row, no error line and an error status: nothing says a job left the
+        # queue, so nothing is asked of the accounting base.
+        jobs = self.held_jobs(2)
+        self.hpc.set_job_state(jobs[0], "COMPLETED")
+        before = self.states()
+        self.hpc.silence_queue()
+        try:
+            with self.observing() as logs:
+                self.assertTrue(self.observer().observe())
+        finally:
+            self.hpc.silence_queue(False)
+        self.assertEqual(self.states(), before)
+        self.assertEqual(self.commands("sacct"), [])
+        self.assertEqual(
+            self.signals(logs.output),
+            [
+                "signal slurm_command command=squeue_failed",
+                "signal observe outcome=failed observed=none changed=none",
+            ],
+        )
+        # The next pass, with an answer, settles the finished job.
+        self.open_lease()
+        self.assertTrue(self.observer().observe())
+        self.assertEqual([s for s, _ in self.states()], ["succeeded", "running"])
+
+    def test_a_record_from_before_the_attempts_submission_does_not_end_it(self):
+        # Slurm gave the job ID to this attempt's job, and the accounting base holds
+        # the earlier job's record only, dated before the submission began.
+        (job_id,) = self.held_jobs()
+        self.hpc.set_job_state(job_id, "COMPLETED")
+        self.hpc.set_accounting(job_id, Submit="2020-01-01T00:00:00")
+        before = self.states()
+        with self.observing() as logs:
+            self.assertTrue(self.observer().observe())
+        self.assertEqual(self.commands("sacct"), [[job_id]])
+        self.assertEqual(self.states(), before)
+        self.assertEqual(
+            self.signals(logs.output)[-1], "signal observe outcome=ok observed=none changed=none"
+        )
+        # The job's own record, dated from its submission, ends it.
+        self.hpc.set_accounting(job_id, Submit="Unknown")  # Unreadable: left alone too.
+        self.open_lease()
+        self.assertTrue(self.observer().observe())
+        self.assertEqual(self.states(), before)
+        # The fake's own record is dated from its `sbatch`, after the attempt's
+        # submission began: it ends the attempt.
+        (self.hpc.state / f"job-{job_id}.sacct.json").write_text("{}")
+        self.open_lease()
+        self.assertTrue(self.observer().observe())
+        self.assertEqual(self.states(), [("succeeded", "COMPLETED")])
+
+    def test_a_job_whose_newest_record_says_it_was_requeued_is_left_alone(self):
+        # `PREEMPTED` then `REQUEUED`: Slurm requeued it and its next run has no
+        # record yet. The older record is a run that ended, and does not count.
+        (job_id,) = self.held_jobs()
+        self.hpc.accounting_from_request()
+        self.hpc.requeue(job_id, state="PREEMPTED")
+        self.hpc.set_job_state(job_id, "REQUEUED")
+        before = self.states()
+        with self.observing() as logs:
+            self.assertTrue(self.observer().observe())
+        self.assertEqual(self.states(), before)
+        self.assertEqual(
+            self.signals(logs.output)[-1], "signal observe outcome=ok observed=few changed=none"
+        )
+        # The per-job query answers the same, and the sweep leaves the attempt too.
+        self.assertEqual(self.admission.backend.job_info(job_id).state, "REQUEUED")
+        self.assertEqual(self.admission.settle(timedelta(0)), 1)
+        self.assertEqual(self.states(), before)
+        # Its next run ends: that record is the job's.
+        self.hpc.set_job_state(job_id, "COMPLETED")
+        self.open_lease()
+        self.assertTrue(self.observer().observe())
+        self.assertEqual(self.states(), [("succeeded", "COMPLETED")])
 
     def test_a_failed_sacct_leaves_the_departed_job_as_it_was(self):
         (job_id,) = self.held_jobs()
@@ -417,11 +492,11 @@ class NothingMovesTests(_Observing):
         # The accounting base answers every chunk but the first one asked.
         answers = iter([OSError("answer lost"), None])
 
-        def answer_or_lost(job_ids: list[int]) -> dict[int, str]:
+        def answer_or_lost(job_ids: list[int], **kwargs) -> dict[int, str]:
             failure = next(answers)
             if failure is not None:
                 raise failure
-            return answer(job_ids)
+            return answer(job_ids, **kwargs)
 
         with (
             mock.patch.object(SlurmBackend, "STATUS_CHUNK", 2),
@@ -852,6 +927,52 @@ class ExecutionAttemptTests(_Observing):
         self.assertEqual(live, [])
         self.assertEqual([a["status"] for a in self.attempts()], ["succeeded"] * 3)
         self.assertEqual(OUTCOME_READS_PER_PASS, 20)
+
+    def test_the_turn_is_renewed_before_each_outcome_record(self):
+        # Two finished attempts, each settled through its outcome record (a command
+        # that may last the SSH timeout). The turn is lost between them: the second
+        # record is not read, its state is not applied and the pass counts as
+        # failed, so no second pass runs beside this one.
+        self.record_nothing_on_completion()
+        for _ in range(2):
+            self.execute()
+        read = SlurmBackend.read_outcome
+        renew = ExecutionRegistry.renew_observation
+        lost = [False]
+
+        def read_then_lose(backend, job_dir):
+            record = read(backend, job_dir)
+            lost[0] = True  # Another Controller takes the turn over here.
+            return record
+
+        def renew_until_lost(self_registry, platform_id, token, stale):
+            return False if lost[0] else renew(self_registry, platform_id, token, stale)
+
+        with (
+            mock.patch.object(
+                SlurmBackend, "read_outcome", autospec=True, side_effect=read_then_lose
+            ) as records,
+            mock.patch.object(
+                ExecutionRegistry, "renew_observation", autospec=True, side_effect=renew_until_lost
+            ) as turns,
+            self.observing() as logs,
+            self.assertLogs("nest.observation", logging.WARNING) as given_up,
+        ):
+            self.assertTrue(self.observer().observe())
+        self.assertEqual(records.call_count, 1)
+        # The first query, its `sacct`, the first record, then the second's renewal.
+        self.assertEqual(turns.call_count, 4)
+        self.assertEqual([a["status"] for a in self.attempts()], ["succeeded", "submitted"])
+        self.assertEqual(
+            self.signals(logs.output)[-1], "signal observe outcome=failed observed=few changed=some"
+        )
+        [line] = [line for line in given_up.output if "gave up its turn" in line]
+        self.assertIn(f"platform={self.platform_id}", line)
+        self.assertIn("before its next outcome record", line)
+        # The turn is over: the next pass reads the second record.
+        self.open_lease()
+        self.assertTrue(self.observer().observe())
+        self.assertEqual([a["status"] for a in self.attempts()], ["succeeded"] * 2)
 
 
 class ThreadTests(_Observing):

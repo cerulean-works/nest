@@ -5,6 +5,7 @@ These are `unittest` cases so they also run inside the Controller image.
 
 import subprocess
 import unittest
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest import mock
 
@@ -14,10 +15,12 @@ from nest.backends.slurm import (
     PENDING_BLOCKED,
     PENDING_LIMIT,
     PENDING_QUEUED,
+    SUBMIT_SKEW,
     SlurmBackend,
     SlurmConfig,
     SlurmJobInfo,
     classify_pending_reason,
+    latest_job_state,
 )
 from nest.client import GATEWAY_CAP_WINDOW, _controller_error, execute_remote
 from nest.config import PUBLIC_GATEWAY_DEADLINE_MAX, load_client_config, load_controller_config
@@ -388,28 +391,179 @@ class QueueBatchTests(unittest.TestCase):
     ROW = "8|RUNNING|None|gpu|normal|acct|fake-node1\n"
     LOST = "slurm_load_jobs error: Socket timed out on send/recv operation\n"
     DEPARTED = "slurm_load_jobs error: Invalid job id specified\n"
+    WELL = "nest-rc=0\n"
+    BADLY = "nest-rc=1\n"
+
+    def answer(self, slurm, output):
+        return mock.patch.object(slurm, "_ssh_bounded", return_value=output.encode())
+
+    def test_the_queue_names_how_it_ended_after_its_rows(self):
+        slurm = backend()
+        with self.answer(slurm, self.ROW + self.WELL) as remote:
+            self.assertEqual(list(slurm.queue_batch([7, 8])), [8])
+        self.assertIn(
+            "{ squeue --noheader --jobs=7,8 --format='%i|%T|%r|%P|%q|%a|%N'; "
+            'echo "nest-rc=$?"; } 2>&1',
+            remote.call_args.args[0],
+        )
+
+    def test_a_job_that_ended_well_without_a_row_has_left_the_queue(self):
+        slurm = backend()
+        for output, listed in ((self.ROW, [8]), ("", [])):
+            with self.subTest(output=output), self.answer(slurm, output + self.WELL):
+                self.assertEqual(list(slurm.queue_batch([7, 8])), listed)
+
+    def test_a_job_slurm_no_longer_knows_has_left_the_queue(self):
+        slurm = backend()
+        with self.answer(slurm, self.DEPARTED + self.BADLY):
+            self.assertEqual(slurm.queue_batch([8]), {})
+
+    def test_an_answer_that_failed_without_saying_why_fails_the_chunk(self):
+        # No row, no error line and an error status: a `squeue` that was killed or
+        # gave up says nothing about any job, so none is known to have left.
+        slurm = backend()
+        for output in (self.BADLY, self.ROW + self.BADLY, ""):
+            with self.subTest(output=output), self.answer(slurm, output):
+                with self.assertRaises(RemoteCommandError) as caught:
+                    slurm.queue_batch([7, 8])
+                self.assertNotIn("Socket timed out", str(caught.exception))
+
+    def test_an_answer_without_its_exit_status_fails_the_chunk(self):
+        slurm = backend()
+        for output in (self.ROW, ""):
+            with (
+                self.subTest(output=output),
+                self.answer(slurm, output),
+                self.assertRaises(RemoteCommandError),
+            ):
+                slurm.queue_batch([7, 8])
 
     def test_another_error_fails_the_chunk_whatever_was_listed(self):
         # The row of one job, then an error, and no row of the other: the job left
         # out is not known to have left the queue, so nothing of the chunk is read.
         slurm = backend()
-        for output in (self.ROW + self.LOST, self.LOST + self.ROW, self.LOST):
-            with (
-                self.subTest(output=output),
-                mock.patch.object(slurm, "_ssh_bounded", return_value=output.encode()),
-                self.assertRaises(RemoteCommandError) as caught,
-            ):
-                slurm.queue_batch([7, 8])
-            self.assertIn("Socket timed out", str(caught.exception))
+        for output in (
+            self.ROW + self.LOST + self.WELL,
+            self.LOST + self.ROW + self.WELL,
+            self.LOST + self.BADLY,
+            self.DEPARTED + self.LOST + self.BADLY,
+        ):
+            with self.subTest(output=output), self.answer(slurm, output):
+                with self.assertRaises(RemoteCommandError) as caught:
+                    slurm.queue_batch([7, 8])
+                self.assertIn("Socket timed out", str(caught.exception))
 
-    def test_a_departed_job_among_rows_of_others_costs_them_nothing(self):
+    def test_a_row_beside_an_error_that_is_not_explained_fails_the_chunk(self):
+        # Rows printed, then an error that `Invalid job id specified` explains:
+        # a job that is missing may be the one the error is about, or not.
         slurm = backend()
-        for output in (self.ROW + self.DEPARTED, self.DEPARTED + self.ROW):
-            with (
-                self.subTest(output=output),
-                mock.patch.object(slurm, "_ssh_bounded", return_value=output.encode()),
-            ):
+        for output in (self.ROW + self.BADLY, self.ROW + self.DEPARTED + self.BADLY):
+            with self.subTest(output=output), self.answer(slurm, output):
+                with self.assertRaises(RemoteCommandError) as caught:
+                    slurm.queue_batch([7, 8])
+                self.assertIn("status 1", str(caught.exception))
+
+    def test_a_departed_job_line_among_rows_that_ended_well_costs_them_nothing(self):
+        slurm = backend()
+        for output in (self.ROW + self.DEPARTED + self.WELL, self.DEPARTED + self.ROW + self.WELL):
+            with self.subTest(output=output), self.answer(slurm, output):
                 self.assertEqual(list(slurm.queue_batch([7, 8])), [8])
+
+
+class LatestJobStateTests(unittest.TestCase):
+    def test_the_newest_record_is_the_jobs_whatever_it_says(self):
+        # `sacct -D` prints a job's records oldest first.
+        for states, expected in (
+            (["PREEMPTED", "REQUEUED"], "REQUEUED"),
+            (["FAILED", "REQUEUED"], "REQUEUED"),
+            (["PREEMPTED", "REQUEUED", "RUNNING"], "RUNNING"),
+            (["COMPLETED"], "COMPLETED"),
+            (["UNKNOWN", "COMPLETED"], "COMPLETED"),
+        ):
+            with self.subTest(states=states):
+                self.assertEqual(latest_job_state(states), expected)
+
+    def test_empty_lines_are_skipped_and_nothing_is_raised(self):
+        for states, expected in (
+            (["COMPLETED", ""], "COMPLETED"),
+            (["", "COMPLETED"], "COMPLETED"),
+            (["COMPLETED", "", "RUNNING"], "RUNNING"),
+            (["", "REQUEUED"], "REQUEUED"),
+        ):
+            with self.subTest(states=states):
+                self.assertEqual(latest_job_state(states), expected)
+
+    def test_only_empty_lines_or_no_line_gives_no_state(self):
+        for states in ([], [""], ["", ""]):
+            with self.subTest(states=states):
+                self.assertEqual(latest_job_state(states), "")
+
+    def test_a_newest_requeue_marker_hides_no_older_record(self):
+        # Not final yet: the next run is not in accounting, and the older record
+        # is a run that ended.
+        self.assertEqual(latest_job_state(["PREEMPTED", "REQUEUED"]), "REQUEUED")
+        self.assertEqual(latest_job_state(["COMPLETED", "REQUEUE_FED"]), "REQUEUE_FED")
+        self.assertNotEqual(latest_job_state(["PREEMPTED", "REQUEUED"]), "PREEMPTED")
+
+
+class FinalStatesTests(unittest.TestCase):
+    """The batched read of a job's final state, with the time its own submission began."""
+
+    BEGUN = datetime(2026, 12, 27, 10, 0, 0, tzinfo=UTC)
+    OLD = "12|2020-01-01T00:00:00|COMPLETED"
+    OWN = "12|2026-12-27T10:00:00|RUNNING"
+
+    def final_states(self, output, since=None):
+        slurm = backend()
+        with mock.patch.object(slurm, "_ssh_bounded", return_value=output.encode()) as remote:
+            result = slurm.final_states([12], {12: self.BEGUN} if since is None else since)
+        self.assertEqual(
+            remote.call_args.args[0],
+            "TZ=UTC sacct -X -n -P -D --jobs=12 --format=JobID,Submit,State",
+        )
+        return result
+
+    def test_the_submit_time_is_asked_for_and_parsed(self):
+        self.assertEqual(self.final_states("12|2026-12-27T10:00:01|COMPLETED\n"), {12: "COMPLETED"})
+
+    def test_a_record_from_before_the_attempts_own_submission_is_not_the_jobs(self):
+        # Slurm gave the ID to a newer job; the older job's record must not end it.
+        self.assertEqual(self.final_states(self.OLD), {})
+        self.assertEqual(self.final_states(self.OLD + "\n" + self.OWN), {12: "RUNNING"})
+        # Wherever it comes among the job's records, by the file's order.
+        self.assertEqual(self.final_states(self.OWN + "\n" + self.OLD), {12: "RUNNING"})
+
+    def test_the_clocks_may_differ_by_a_minute(self):
+        within = (self.BEGUN - SUBMIT_SKEW).strftime("%Y-%m-%dT%H:%M:%S")
+        before = (self.BEGUN - SUBMIT_SKEW - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S")
+        self.assertEqual(self.final_states(f"12|{within}|COMPLETED\n"), {12: "COMPLETED"})
+        self.assertEqual(self.final_states(f"12|{before}|COMPLETED\n"), {})
+        self.assertEqual(SUBMIT_SKEW, timedelta(minutes=1))
+
+    def test_a_record_without_a_readable_submit_time_leaves_the_job_alone(self):
+        for stamp in ("Unknown", "None", "", "not a time", "2026-13-45T99:00:00"):
+            with self.subTest(stamp=stamp):
+                self.assertEqual(self.final_states(f"12|{stamp}|COMPLETED\n"), {})
+                # Also when it is newer than a record that could be read.
+                self.assertEqual(self.final_states(f"{self.OWN}\n12|{stamp}|COMPLETED"), {})
+        self.assertEqual(self.final_states("12|COMPLETED\n"), {})
+
+    def test_a_job_without_the_time_its_submission_began_is_left_alone(self):
+        self.assertEqual(self.final_states(self.OWN + "\n12|2026-12-27T10:00:01|COMPLETED", {}), {})
+        self.assertEqual(
+            self.final_states(self.OWN + "\n12|2026-12-27T10:00:01|COMPLETED", {7: self.BEGUN}), {}
+        )
+
+    def test_without_submission_times_every_record_counts(self):
+        slurm = backend()
+        with mock.patch.object(slurm, "_ssh_bounded", return_value=(self.OLD + "\n").encode()):
+            self.assertEqual(slurm.final_states([12]), {12: "COMPLETED"})
+
+    def test_a_maybe_requeued_run_is_left_to_the_sweep_and_a_requeue_marker_is_reported(self):
+        # `PREEMPTED` alone may be a run Slurm requeued: not read as final here.
+        self.assertEqual(self.final_states("12|2026-12-27T10:00:00|PREEMPTED\n"), {})
+        # `REQUEUED` says the job is not final yet; the caller applies nothing.
+        self.assertEqual(self.final_states("12|2026-12-27T10:00:00|REQUEUED\n"), {12: "REQUEUED"})
 
 
 class PendingWaitTests(Polling, unittest.TestCase):

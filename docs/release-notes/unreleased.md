@@ -117,7 +117,13 @@
   `nest_slurm_observes_total` and `nest_slurm_commands_total` and the alert
   `NestSlurmObservationFailing` (see *Slurm observation* in the monitoring docs).
   The per-job state query now also reads every run of a requeued job (`sacct -D`),
-  as the accounting collector does, and reports the state of its latest run.
+  as the accounting collector does, and reports the state of its newest record.
+  When that record says Slurm requeued the job, nothing is applied until its next
+  run has a record. A pass counts no accounting record dated from more than a
+  minute before the attempt's own submission began (Slurm may give a job ID to a
+  newer job), and a `squeue` answer that failed without saying which job it no
+  longer knows fails its whole batch instead of reading every job of it as
+  finished.
   Choosing that run relies on `sacct` printing a job's records oldest first (found
   in the Slurm source for 22.05 and master); it was not checked on a cluster.
   Sites may limit `squeue`/`sacct` rates, so agree on the interval with the

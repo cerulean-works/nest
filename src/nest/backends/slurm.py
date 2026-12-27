@@ -4,9 +4,9 @@ import shlex
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import ClassVar
 
@@ -685,6 +685,17 @@ REQUEUED_JOB_STATES = ("REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED")
 """States Slurm logs only for a run it requeued: a next run follows under the same
 job ID."""
 
+SUBMIT_SKEW = timedelta(seconds=60)
+"""How much earlier than its own submission a job's `sacct` record may be dated.
+The submission's time is the database's clock; the record's `Submit` is Slurm's,
+printed to the second. A minute covers the clock difference between the two that
+is usual on a run site, and keeps the window short in which a record of an older
+job that had the same ID could pass for this job's."""
+
+_SQUEUE_STATUS = "nest-rc"
+"""Name of the line the batched queue query prints after `squeue`'s output, with
+its exit status."""
+
 MAYBE_REQUEUED_JOB_STATES = ("PREEMPTED", "NODE_FAIL")
 """States Slurm logs both for a job's last run and for a run it requeued: whether
 another record follows under the job ID is known only once it is there, or once
@@ -697,11 +708,12 @@ def latest_job_state(states: Sequence[str]) -> str:
     job it requeued (each run has its own record) or, after its counter wrapped, an
     older job that had the ID before.
 
-    That of its latest run: the last record that is not a run Slurm requeued
-    ([`backends.slurm.REQUEUED_JOB_STATES`]), whose only outcome is that another
-    record follows it. With only such records, the last of them: the next run is not
-    in accounting yet. A run still active (`PENDING`, `RUNNING`, ...) is a record of
-    its own, so it is never hidden by an earlier final one.
+    That of its newest record, as it is: `sacct -D` prints a job's records oldest
+    first, so the last line that is not empty is the newest. A newest record that
+    is a requeue marker ([`backends.slurm.REQUEUED_JOB_STATES`]) means that the job
+    is not final yet: its next run is not in accounting, and no older record stands
+    for it. A run still active (`PENDING`, `RUNNING`, ...) is a record of its own,
+    so it is never hidden by an earlier final one.
 
     Args:
         states (`Sequence[str]`): The records' states, in the order Slurm printed
@@ -710,8 +722,8 @@ def latest_job_state(states: Sequence[str]) -> str:
     Returns:
         `str`: The state to report; empty when there is no record.
     """
-    runs = [state for state in states if state.split()[0] not in REQUEUED_JOB_STATES]
-    return (runs or list(states))[-1].strip() if states else ""
+    lines = [state.strip() for state in states if state.strip()]
+    return lines[-1] if lines else ""
 
 
 def _positive(job_ids: list[int]) -> list[int]:
@@ -2743,14 +2755,15 @@ class SlurmBackend:
         [`backends.slurm.SlurmBackend.final_states`] is asked for it. When Slurm
         lists none of the jobs named, the result is empty as well.
 
-        A job Slurm no longer lists makes `squeue` print an error for it, and exit
-        unsuccessfully, while it lists the other jobs as usual. So the answer is
-        read from what `squeue` printed, not from its exit status: a finished job
-        among those named costs nothing to the others.
-
-        Any other line makes the whole chunk fail, also when `squeue` listed some of
-        its jobs: a job it left out is then not known to have left the queue, and a
-        state read from accounting could be that of an earlier run of its job ID.
+        The answer is read from what `squeue` printed and from how it ended. With
+        several jobs named, `squeue` lists those still in the queue and ends well,
+        leaving out the others. Asked for one job it no longer knows, it prints
+        `Invalid job id specified` and ends with an error: that line is expected
+        for a job that has left the queue. Any other line, an answer without the
+        exit status, or an error that is not explained by that line alone makes the
+        whole chunk fail, also when `squeue` listed some of its jobs. A job it left
+        out is then not known to have left the queue, and a state read from
+        accounting could be that of an earlier run of its job ID.
 
         Args:
             job_ids (`list[int]`): Slurm job IDs, each positive.
@@ -2763,55 +2776,78 @@ class SlurmBackend:
         Raises:
             `ValueError`: If no job is named, or one is not positive.
             [`errors.SessionUnavailableError`]: If the transport cannot read now.
-            [`errors.InfrastructureError`]: If the remote query fails or prints another
-                error, except for jobs Slurm no longer lists.
+            [`errors.InfrastructureError`]: If the remote query failed, printed
+                another error or ended with an error it does not explain.
         """
         ids = _positive(job_ids)
         queued: dict[int, SlurmJobInfo] = {}
         self._require_session(Operation.STATUS)
         for chunk in _chunks(ids, self.STATUS_CHUNK):
-            # Its error lines arrive with its rows, and its exit status is not
-            # relied on (see above).
+            # Its rows, its error lines and its exit status arrive together.
             output = self._ssh_bounded(
-                "squeue --noheader --jobs="
+                "{ squeue --noheader --jobs="
                 + ",".join(map(str, chunk))
-                + f" --format={shlex.quote(self._QUEUE_BATCH_FORMAT)} 2>&1 || :",
+                + f" --format={shlex.quote(self._QUEUE_BATCH_FORMAT)}; "
+                'echo "' + _SQUEUE_STATUS + '=$?"; } 2>&1',
                 self._STATUS_BYTES,
             ).decode(errors="replace")
             wanted = set(chunk)
             failures: list[str] = []
+            departed = False
+            status: int | None = None
             for line in output.splitlines():
                 fields = [*line.split("|"), *[""] * 6]
                 if fields[0].strip().isdigit() and int(fields[0]) in wanted:
                     job_id = int(fields[0])
                     queued[job_id] = self._queue_info(job_id, fields[1:])
-                elif "Invalid job id specified" not in line and line.strip():
+                elif line.startswith(_SQUEUE_STATUS + "="):
+                    digits = line[len(_SQUEUE_STATUS) + 1 :].strip()
+                    if digits.isdigit():
+                        status = int(digits)
+                elif "Invalid job id specified" in line and line.strip():
+                    departed = True
+                elif line.strip():
                     failures.append(line.strip())
-            if failures:
-                # Nothing of the chunk is answered: a job missing beside an error
-                # is not known to have left the queue.
-                raise RemoteCommandError("Remote command failed:\n" + "\n".join(failures))
+            # A job that is not listed has left the queue only when `squeue`
+            # ended well, or ended with an error that the line about a job it
+            # no longer knows explains on its own. Nothing else of the chunk is
+            # answered.
+            if failures or status is None or (status != 0 and (queued or not departed)):
+                raise RemoteCommandError(
+                    "Remote command failed:\n"
+                    + ("\n".join(failures) if failures else f"squeue ended with status {status}")
+                )
         return queued
 
     @operation(logger, "Slurm final state batch")
-    def final_states(self, job_ids: list[int]) -> dict[int, str]:
+    def final_states(
+        self, job_ids: list[int], since: Mapping[int, datetime] | None = None
+    ) -> dict[int, str]:
         """
         Reads the state of several jobs from Slurm accounting, in one `sacct` per
         [`backends.slurm.SlurmBackend.STATUS_CHUNK`] jobs. Read-only.
 
         Every record Slurm keeps under a job ID is read (`-D`), as the accounting
-        collector does, so a job Slurm requeued, or whose ID it reused, is reported
-        in the state of its latest run ([`backends.slurm.latest_job_state`]). A job
-        accounting does not know yet (slurmdbd lags behind the controller) is absent
-        from the result, never `UNKNOWN`.
+        collector does, so a job Slurm requeued is reported in the state of its
+        latest run ([`backends.slurm.latest_job_state`]). A job accounting does not
+        know yet (slurmdbd lags behind the controller) is absent from the result,
+        never `UNKNOWN`.
 
         A job whose latest run ended [`backends.slurm.MAYBE_REQUEUED_JOB_STATES`] is
         left out too: Slurm may have requeued it while its next run has no record
         yet, and this read cannot tell that from a job that ended there.
         [`backends.slurm.SlurmBackend.job_info`] still reports such a state.
 
+        With `since`, Slurm may have given a job ID to a newer job: a record
+        submitted before that job's own submission does not count, and a record
+        whose submit time is missing or cannot be read leaves the whole job out.
+
         Args:
             job_ids (`list[int]`): Slurm job IDs, each positive.
+            since (`Mapping[int, datetime]`, *optional*): For each job ID, when
+                its own submission began. A record Slurm dates before that, less
+                [`backends.slurm.SUBMIT_SKEW`], is not the job's. A job ID that
+                is absent here is left out.
 
         Returns:
             `dict[int, str]`: The state `sacct` reported, by job ID.
@@ -2823,18 +2859,36 @@ class SlurmBackend:
         """
         self._require_session(Operation.STATUS)
         states: dict[int, list[str]] = {}
+        dropped: set[int] = set()
         for chunk in _chunks(_positive(job_ids), self.STATUS_CHUNK):
+            # Under TZ=UTC, so `Submit` parses as parse_slurm_time expects.
             output = self._ssh_bounded(
-                "sacct -X -n -P -D --jobs=" + ",".join(map(str, chunk)) + " --format=JobID,State",
+                "TZ=UTC sacct -X -n -P -D --jobs="
+                + ",".join(map(str, chunk))
+                + " --format=JobID,Submit,State",
                 self._STATUS_BYTES,
             ).decode(errors="replace")
             wanted = set(chunk)
             for line in output.splitlines():
-                job, _, state = line.partition("|")
-                if job.strip().isdigit() and int(job) in wanted and state.strip():
-                    states.setdefault(int(job), []).append(state.strip())
+                job, _, rest = line.partition("|")
+                if not (job.strip().isdigit() and int(job) in wanted):
+                    continue
+                job_id = int(job)
+                submitted, _, state = rest.rpartition("|")
+                if not state.strip():
+                    continue
+                if since is not None:
+                    when = parse_slurm_time(submitted)
+                    if when is None or since.get(job_id) is None:
+                        dropped.add(job_id)  # Not known to be the job's own record.
+                        continue
+                    if when < since[job_id] - SUBMIT_SKEW:
+                        continue  # A record of a job that had the ID before.
+                states.setdefault(job_id, []).append(state.strip())
         settled = {}
         for job, found in states.items():
+            if job in dropped:
+                continue
             state = latest_job_state(found)
             if state.split()[0] not in MAYBE_REQUEUED_JOB_STATES:
                 settled[job] = state

@@ -961,6 +961,22 @@ What it does not change:
   `NODE_FAIL` is left to the recovery sweep and to status queries, which settle it
   as before: Slurm may have requeued it while its next run has no accounting record
   yet. A later pass records the next run once the queue lists it.
+- A `squeue` answer fails its whole batch of up to 200 jobs unless it ended well,
+  or ended with an error that its line about a job it no longer knows
+  (`Invalid job id specified`) explains on its own: any other line, an error
+  without a word, or an answer without the exit status leaves every job of the
+  batch as it was, and the pass counts as failed. With several jobs named, Slurm
+  leaves out those that have left the queue and ends well.
+- A job whose newest accounting record says Slurm requeued it (`REQUEUED`,
+  `REQUEUE_HOLD`, `REQUEUE_FED`) is left as it is until its next run has a record:
+  the run before it has ended and does not count. Status queries and the recovery
+  sweep answer the same.
+- A record Slurm dates from more than a minute before the attempt's own submission
+  began does not count for the attempt: Slurm may have given its job ID to this
+  attempt's job after an older job had it. The minute allows for a clock
+  difference between the database and Slurm. A record without a submit time that
+  can be read leaves the job alone. This check is made by the pass only; a status
+  query and the recovery sweep read the job ID's records as before.
 - An attempt an `Execute` call of the same Controller is still waiting on is not
   observed by the pass. An attempt whose outcome record is missing stays
   `remote_outcome_pending` for the same grace as with the sweep before it is

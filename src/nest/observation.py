@@ -23,8 +23,10 @@ What Slurm reported is applied through [`admission.RegistryAdmission.observe`], 
 one path that records an attempt's state, to the same attempts `settle` takes
 ([`admission.RegistryAdmission.settleable`]) and with the same `pending_grace`: only
 a state Slurm reports settles an attempt, and a job it does not know (`UNKNOWN`, no
-record yet) or a failed query leaves the attempt as it is. The sweep's age threshold
-does not apply. Nothing here writes accounting: an attempt that becomes final
+record yet) or a failed query leaves the attempt as it is. A `squeue` answer that
+failed without saying which job it no longer knows fails its whole batch, and a
+record Slurm dates from before the attempt's own submission is not the job's. The
+sweep's age threshold does not apply. Nothing here writes accounting: an attempt that becomes final
 enqueues the accounting collector as every other final attempt does.
 
 One pass per interval is shared by every replica of the Platform through the
@@ -44,7 +46,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -170,10 +172,18 @@ class AttemptObserver:
         backend = self.admission.backend
         states: dict[int, str] = {}
         failed = False
+        # When each job's own submission began: the earliest of the attempts that
+        # name the job ID. A job ID with no such time is left out of the answer.
+        submitted: dict[int, list[datetime]] = {}
+        for attempt in attempts:
+            if attempt.sbatch_started_at is not None:
+                assert attempt.slurm_job_id is not None
+                submitted.setdefault(attempt.slurm_job_id, []).append(attempt.sbatch_started_at)
+        begun = {job_id: min(times) for job_id, times in submitted.items()}
         for chunk in _chunks(attempts, backend.STATUS_CHUNK):
             if not self._renew(token, "its next Slurm command"):
                 return states, failed, False
-            ids = [attempt.slurm_job_id for attempt in chunk if attempt.slurm_job_id is not None]
+            ids = list(dict.fromkeys(a.slurm_job_id for a in chunk if a.slurm_job_id is not None))
             queued, failed = self._command("squeue", failed, backend.queue_batch, ids)
             if queued is None:
                 continue
@@ -183,7 +193,11 @@ class AttemptObserver:
             if left:
                 if not self._renew(token, "its next Slurm command"):
                     return states, failed, False
-                found, failed = self._command("sacct", failed, backend.final_states, left)
+                # Each job is asked for its own runs only: a record Slurm dates
+                # from before the attempt's submission is not the job's.
+                found, failed = self._command(
+                    "sacct", failed, lambda ids: backend.final_states(ids, since=begun), left
+                )
                 states.update(found or {})
         return states, failed, True
 
