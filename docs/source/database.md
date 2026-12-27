@@ -405,8 +405,9 @@ Create a dedicated role and database. The role that runs `nest-db upgrade` needs
 create tables in the target schema; the Controller then needs only `SELECT`,
 `INSERT` and `UPDATE` on the Nest tables, plus `DELETE` on `project_memberships`,
 `organization_memberships` and `platform_role_assignments` (removing a member or a
-role deletes its row) and on `oidc_login_flows` (a finished or expired sign-in
-deletes its row). For example:
+role deletes its row), on `oidc_login_flows` (a finished or expired sign-in
+deletes its row) and, when `NEST_AUTH_SESSION_CLEANUP_INTERVAL` is set, on
+`user_sessions` (the clean-up of ended logins deletes their sessions). For example:
 
 ```sql
 CREATE ROLE nest LOGIN PASSWORD '...';
@@ -496,6 +497,96 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0055: Sessions of ended logins
+
+**Upgrade.** `nest-db upgrade` first takes the lock of the sign-in cap (an
+advisory lock of the application, which a new sign-in request of the command
+line holds while it stores its request), then a table lock on `users`, on
+`user_sessions` and on `cli_login_requests`, in that order. Then it creates
+`user_last_active` and the trigger that keeps it up to date, fills it from the
+existing sessions (for each User, the latest sign-in or refresh of any session
+they ever had), and creates three indexes on `user_sessions` and two on
+`cli_login_requests`. Migrations run in one transaction, and these locks are
+held until it commits, the index builds included. Whatever waits for one of them
+waits for the whole migration.
+
+| A statement that was started before the migration and holds | Waits at | While it waits, the migration holds |
+| --- | --- | --- |
+| the lock of the sign-in cap: a new sign-in request of the command line | that lock, before any table | nothing |
+| a lock on a row of `users`: a sign-in, a refresh, a sign-in decision or a CLI sign-in redeem past its request, a sign-out everywhere, a disabling, a deletion | `users` | nothing |
+| a session of one login it is signing out | `user_sessions` | `users` |
+| a sign-in request it is updating: the poll of a pending request | `cli_login_requests` | `users` and `user_sessions` |
+
+Each of them then needs nothing the migration holds, so none is aborted as a
+deadlocked transaction. A statement that starts after the migration took its
+locks waits at its first lock, the lock of the sign-in cap or one of these
+tables, until the migration commits. So CLI sign-ins (a new sign-in request and a
+redeem), disabling and deleting Users, sign-out everywhere and refreshes wait
+until the migration has finished. So does every other statement that locks a row
+of `users` or writes to it, and every insert of a row that references a User: the
+sign-in of a new User, a submission's check of its submitter, a change of status
+or of the Console language. Plain reads go on.
+
+The lock on `users` is first and in a mode that `SELECT ... FOR UPDATE` does not
+pass, on purpose. The fill inserts rows that reference Users, and a disabling, a
+deletion or a sign-out everywhere locks the User's row before it updates that
+User's sessions. With any other order the migration and such a transaction can
+wait for each other, and PostgreSQL then aborts one of them.
+
+**Grants.** The Controller's role writes to `user_last_active` at every sign-in
+and every refresh, also when `NEST_AUTH_SESSION_CLEANUP_INTERVAL` is unset, because
+the trigger runs as that role. A deployment that grants the role's rights per
+table (see [Database user](#database-user)) grants `INSERT` and `UPDATE` on it
+once the migration has run, before the Controller starts; without them every
+sign-in and every refresh fails.
+
+How long they wait depends on the size of the tables. In a measurement on this
+change, the whole migration took 0.7 to 0.9 seconds (three runs) on 25,000 Users
+with 725,000 sessions (218 MB) and 50,000 sign-in requests. It ran on a shared
+test server with `fsync` off, which is faster than a server with its default
+settings, so take it as a lower bound. No existing row changes, and nothing is
+deleted by the upgrade.
+
+**What is deleted.** Nothing unless `NEST_AUTH_SESSION_CLEANUP_INTERVAL` is set.
+Then the Controller deletes the sessions of a login once every session of that
+login is revoked or has expired; see [Sessions of ended
+logins](authentication#sessions-of-ended-logins). `session_access_tokens` rows
+of those sessions go with them. The security audit log and the sign-in requests
+of the command line keep their rows: the columns that named a deleted session
+become NULL.
+
+**Rollback.** Restore the backup taken before the upgrade, as for every
+migration, and do so before starting a Controller of a version before `0055`.
+Such a Controller does not start on the upgraded database: `nest-db verify`
+refuses it with `The database has migration 0055_ended_session_cleanup, which
+this Nest version does not have; upgrade Nest or restore a matching backup`.
+Only the restored backup brings back sessions that the clean-up deleted.
+
+#### Lock order
+
+Transactions of the Controller take their locks in one order, and so never wait
+for each other in a circle:
+
+1. The family of a login (an advisory lock), by a refresh, a sign-out and the
+   clean-up of ended logins.
+2. The User: `FOR SHARE` by a sign-in, a refresh, a sign-in decision and the
+   clean-up; `FOR UPDATE` by a sign-out everywhere, a disabling and a deletion.
+3. The sessions of the User or of the family.
+4. The sign-in requests that name one of these sessions: a redeem holds its
+   request from the start and updates it at the end, a decision updates it last.
+
+Two paths touch `cli_login_requests` without a User: a new sign-in request takes
+the lock of the sign-in cap and then writes its request (its insert locks the
+User's table through its foreign key, although it names no User yet), and a
+poll of a pending request updates its request and commits. A CLI sign-in redeem
+locks its request (`FOR UPDATE`) before the User and updates it again at the
+end. So the table can be locked neither before nor after the User without a
+deadlock: before, a redeem or a decision that holds a User waits for the
+migration while the migration waits for that User; after, the migration waits
+for a new request whose insert waits for the migration. Migration `0055` takes
+the lock of the sign-in cap first, which a new request holds before it writes
+its row, and then its table locks in the order of steps 2 to 4.
 
 #### 0053: Package downloads
 

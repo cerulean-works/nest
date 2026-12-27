@@ -31,9 +31,15 @@ then run unmodified:
   reporting. `scontrol show hostnames` expands `fake-node[1-N]`, one per line.
 - `sinfo` and `scontrol show partition --oneliner` print what
   `FakeHpc.partitions` set, and fail until it is set.
+- `FakeHpc.container_starts` makes `apptainer` and `singularity` start another image
+  than the one on the command line, and `FakeHpc.container_replaces` makes them
+  overwrite a file before each container starts, or from a given start on.
 - `apptainer exec --bind SRC:DST` rewrites `DST` to `SRC` in the command and in
-  `--env` values. `--home SRC` sets HOME (the directory must exist), `--pwd` the
-  working directory; an exec with neither `--home` nor `--no-home` fails, since it
+  `--env` values. The fake reads one `--env` word as the real flag does, by the
+  number of `=` in the word: one pair when there is one (commas included), a line
+  of pairs split at commas when there are more, and a word without `=` is refused.
+  `--home SRC` sets HOME (the directory must exist), `--pwd` the working
+  directory; an exec with neither `--home` nor `--no-home` fails, since it
   would mount the host home directory. `--nv`
   puts a fake NVIDIA driver (`libcuda.so.1`, built with `cc`) on `LD_LIBRARY_PATH`;
   `FakeHpc.nvidia_driver` makes it fail or removes it. Every container inspects a
@@ -48,7 +54,14 @@ then run unmodified:
   A host `SINGULARITY_OCI` with `--no-oci` fails as SingularityCE does; without it,
   and with `SINGULARITY_NO_COMPAT`, a one-path `--home` fails, since OCI mode would
   mount the host home there.
+- `uv export --frozen` and `uv pip compile - --python-platform P --python-version V`
+  answer the benchmark harness when it plans: every package of the lock as one
+  requirement, with the marker of a dependency on it, then those requirements for
+  the target, where `packaging` evaluates each marker.
 - `uv run ... python` uses the test interpreter, which has Nest installed;
+  `uv run --project <dir> python` runs `<dir>/.venv`'s interpreter and, as uv does
+  when that environment is missing, creates an empty one first (nothing installed;
+  starts that find it missing together make it once, under a lock);
   `uv sync` creates a real virtual environment at `UV_PROJECT_ENVIRONMENT`. With
   `UV_OFFLINE=1` it fails, as uv does, unless the uv cache already holds the
   package it installs (from an earlier build). Each
@@ -639,6 +652,11 @@ flags = []
 while args and args[0].startswith("--"):
     flags.append(args.pop(0))
 log("srun", flags=flags, argv=args)
+if flags == ["--version"] and not args:
+    # `srun --version` prints Slurm's version and runs nothing.
+    version = STATE / "srun-version.txt"
+    print(version.read_text() if version.exists() else "slurm 25.11.1")
+    sys.exit(0)
 nodes = int(os.environ["SLURM_NNODES"])
 per_node = int(os.environ["SLURM_NTASKS_PER_NODE"])
 for flag in flags:
@@ -780,13 +798,42 @@ while args[0].startswith("--"):
     elif flag == "--pwd":
         pwd = args.pop(0)
     elif flag == "--env":
-        key, value = args.pop(0).split("=", 1)
-        extra_env[key] = value
+        # As the real `--env`, a `StringToString` flag of `pflag`, reads one word by
+        # the number of `=` in it: one makes the whole word one pair, commas included;
+        # two or more make it one comma-separated line of pairs; a pair without `=` is
+        # refused.
+        word = args.pop(0)
+        import csv
+
+        listed = [word] if word.count("=") == 1 else next(csv.reader([word]), [])
+        pairs = [pair.split("=", 1) for pair in listed]
+        if not pairs or any(len(pair) != 2 for pair in pairs):
+            sys.exit(f'invalid argument "{word}" for "--env" flag: must be in KEY=VALUE form')
+        for key, value in pairs:
+            extra_env[key] = value
     elif flag == "--bind":
-        binds.append(args.pop(0).split(":", 1))
+        # `--bind <path>` mounts a path at the same path; `<path>:<target>` elsewhere.
+        source, _, target = args.pop(0).partition(":")
+        binds.append((source, target or source))
     else:
         sys.exit(f"unsupported {tool} flag {flag}")
 image, command = args[0], args[1:]
+# What a site's wrapper or an image link repointed after the job's own check made the
+# program start: `FakeHpc.container_starts` and `FakeHpc.container_replaces`.
+import fcntl
+
+settings = STATE / "container-start.json"
+# Each start counts, under a lock, so ranks that start together each see their own.
+with open(STATE / "container-start.lock", "w") as lock_file:
+    fcntl.flock(lock_file, fcntl.LOCK_EX)
+    start = json.loads(settings.read_text()) if settings.exists() else {}
+    number = start.get("starts", 0) + 1
+    start["starts"] = number
+    settings.write_text(json.dumps(start))
+if number >= start.get("replace_from", 1):
+    for path, data in start.get("replace", []):
+        Path(path).write_text(data)
+image = start.get("image", image)
 if not Path(image).is_file():
     sys.exit(f"image not found: {image}")
 # Host variables each program reads, from its documentation (see test_container_executable):
@@ -833,6 +880,11 @@ env.update(extra_env)
 if home:
     # Like Apptainer, which mounts the home directory and sets HOME to it.
     env["HOME"] = outside(home.split(":", 1)[-1])
+# Like the runtime, which tells the process it starts which image file it opened: the
+# absolute, link-resolved path, as the container sees it.
+env[("SINGULARITY" if singularity else "APPTAINER") + "_CONTAINER"] = outside(
+    os.path.realpath(image)
+)
 if pwd:
     os.chdir(outside(pwd))
 driver = STATE / "nvidia-driver.json"
@@ -873,10 +925,83 @@ ENV_KEYS = (
 )
 env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith("GIT_")}
 log("uv", argv=args, cwd=os.getcwd(), env=env)
-if "--frozen" not in args:
+if args[0] not in ("export", "pip") and "--frozen" not in args:
     sys.exit("Nest must always use a frozen lock")
+if args[0] == "export" or args[:2] == ["pip", "compile"]:
+    # What the benchmark harness asks when it plans: the frozen lock as one
+    # requirement per line, then that export read for a target platform and
+    # Python version, where each marker is evaluated (`packaging` is the test
+    # interpreter's). As uv does, the export fails where the project is not.
+    import json as json_module
+    import re
+
+    if not Path("pyproject.toml").is_file() or not Path("uv.lock").is_file():
+        sys.exit("error: No `pyproject.toml` found in current directory or any parent directory")
+    blocks = Path("uv.lock").read_text().split("[[package]]")[1:]
+    requirements = []
+    for block in blocks:
+        name = re.search(r'^name = "([^"]+)"', block, re.M)
+        if not name or re.search(r"^source = [{] (virtual|editable) = ", block, re.M):
+            continue
+        version = re.search(r'^version = "([^"]+)"', block, re.M)
+        marker = re.search(
+            '[{] name = "' + re.escape(name.group(1)) + r'", marker = "(.*)" }', "\\n".join(blocks)
+        )
+        line = f"{name.group(1)}=={version.group(1)}"
+        if marker:
+            line += " ; " + json_module.loads('"' + marker.group(1) + '"')
+        requirements.append(line)
+    if args[0] == "export":
+        sys.stdout.write("".join(line + "\\n" for line in requirements))
+        sys.exit(0)
+    name = args[args.index("--python-platform") + 1]
+    python = args[args.index("--python-version") + 1]
+    family = (
+        "windows" if "windows" in name else ("darwin" if "macos" in name or "darwin" in name else "linux")
+    )
+    from packaging.markers import Marker
+
+    target = {
+        "sys_platform": {"windows": "win32", "darwin": "darwin", "linux": "linux"}[family],
+        "os_name": "nt" if family == "windows" else "posix",
+        "platform_system": {"windows": "Windows", "darwin": "Darwin", "linux": "Linux"}[family],
+        "platform_machine": name.split("-")[0],
+        "platform_python_implementation": "CPython",
+        "implementation_name": "cpython",
+        "python_version": ".".join(python.split(".")[:2]),
+        "python_full_version": python if python.count(".") >= 2 else python + ".0",
+    }
+    sys.stdout.write(
+        "".join(
+            pin + "\\n"
+            for pin, _, marker in (line.partition(" ; ") for line in sys.stdin.read().splitlines())
+            if not marker or Marker(marker).evaluate(target)
+        )
+    )
+    sys.exit(0)
 if args[0] == "run":
     python = args.index("python")
+    if "--project" in args:
+        # `uv run --project <dir>` runs in the project's environment, `<dir>/.venv` unless
+        # `UV_PROJECT_ENVIRONMENT` names another one, as uv picks it.
+        target = os.environ.get("UV_PROJECT_ENVIRONMENT")
+        target = target or os.path.join(args[args.index("--project") + 1], ".venv")
+        interpreter = os.path.join(target, "bin", "python")
+        if not Path(interpreter).is_file():
+            # Like uv, which with a missing environment makes one and, without a sync,
+            # installs nothing into it: an empty environment, not a refusal. The ranks of
+            # a step start together and each finds none: one makes it under a lock, and
+            # the others then find it made.
+            with open(STATE / "uv-environment.lock", "w") as lock_file:
+                import fcntl
+
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                if not Path(interpreter).is_file():
+                    subprocess.run(
+                        [os.environ["FAKE_HPC_PYTHON"], "-m", "venv", "--without-pip", target],
+                        check=True,
+                    )
+        os.execv(interpreter, [interpreter, *args[python + 1:]])
     os.execv(os.environ["FAKE_HPC_PYTHON"], [os.environ["FAKE_HPC_PYTHON"], *args[python + 1:]])
 if args[0] == "sync":
     for name in ("pyproject.toml", "uv.lock"):
@@ -1223,6 +1348,37 @@ class FakeHpc:
     def fail_interconnect_summary(self) -> None:
         """Makes the worker script's interconnect `summarize` step exit with an error."""
         (self.state / "fabric-summary-fails").write_text("")
+
+    def container_starts(self, image: Path) -> None:
+        """Makes `apptainer` and `singularity` start `image`, whatever image the command names.
+
+        A site wrapper, or an image link repointed after the job's own check, has this
+        effect: the approved path is on the command line and another runtime runs.
+
+        Args:
+            image (`Path`): The image file the programs start instead.
+        """
+        self._container_start(image=str(image))
+
+    def container_replaces(self, path: Path, data: str, *, from_start: int = 1) -> None:
+        """Makes `apptainer` and `singularity` overwrite `path` before a container starts.
+
+        The file then differs from what the job checked just before, on the host.
+
+        Args:
+            path (`Path`): The file to overwrite.
+            data (`str`): What it holds from then on.
+            from_start (`int`): The start of a container, counted over both programs
+                from the fake's first, from which on the file is overwritten
+                (1, the default, is every start).
+        """
+        self._container_start(replace=[[str(path), data]], replace_from=from_start)
+
+    def _container_start(self, **changes) -> None:
+        path = self.state / "container-start.json"
+        start = json.loads(path.read_text()) if path.exists() else {}
+        start.update(changes)
+        path.write_text(json.dumps(start))
 
     def gpu_environment(self, **variables: str | None) -> None:
         """Overrides the GPU allocation variables later batch jobs start with.

@@ -736,12 +736,12 @@ def _check_submitter(
 
     The locks follow the order session rotation and revocation use (see
     `db.identity.lock_session_family`): the session family's advisory lock, then the User
-    row (`FOR SHARE`), then the family's session rows (`FOR SHARE`), then the
-    membership. So a revocation (`revoke_session` takes the family lock and
-    updates the family's rows; `revoke_user_sessions` and a disable lock the User
-    row `FOR UPDATE`; a removal or role change updates the membership) that
-    commits first is seen here and refuses the attempt, and one that starts later
-    waits until this attempt and its reservation are committed.
+    row (`FOR SHARE`), then the submitting session's row and the live session of
+    its family (`FOR SHARE`), then the membership. So a revocation (`revoke_session`
+    takes the family lock and updates the family's rows; `revoke_user_sessions` and
+    a disable lock the User row `FOR UPDATE`; a removal or role change updates the
+    membership) that commits first is seen here and refuses the attempt, and one
+    that starts later waits until this attempt and its reservation are committed.
     """
     if submitter.service_principal_id is not None:
         if platform_id is None:
@@ -766,17 +766,25 @@ def _check_submitter(
         # revocation that committed while this transaction waited. A session
         # rotated by a refresh is still the same sign-in while its family has a
         # live session; a revocation (sign-out, an admin) revokes the whole family.
-        sessions = cursor.execute(
-            "SELECT id, revoked_at, revoked_reason, expires_at > now() AS live "
-            "FROM user_sessions WHERE family_id = %s FOR SHARE",
+        # Only the submitting session's row is read and locked, besides whether
+        # its family still has one that can be refreshed (at most one session of a
+        # family is unrevoked, so user_sessions_family_live answers that directly).
+        # The sessions a refresh rotated away are neither read nor locked: none can
+        # be refreshed, and a revocation ends the family through its live session.
+        own = cursor.execute(
+            "SELECT revoked_at, revoked_reason, expires_at > now() AS live "
+            "FROM user_sessions WHERE id = %s AND family_id = %s FOR SHARE",
+            (submitter.session_id, family["family_id"]),
+        ).fetchone()
+        family_live = cursor.execute(
+            "SELECT 1 FROM user_sessions WHERE family_id = %s AND revoked_at IS NULL "
+            "AND expires_at > now() LIMIT 1 FOR SHARE",
             (family["family_id"],),
-        ).fetchall()
-        own = next((row for row in sessions if row["id"] == submitter.session_id), None)
-        family_live = any(row["revoked_at"] is None and row["live"] for row in sessions)
+        ).fetchone()
         if (
             own is None
             or not own["live"]
-            or not family_live
+            or family_live is None
             or (own["revoked_at"] is not None and own["revoked_reason"] != "rotated")
         ):
             raise SubmitterNotAuthorizedError("Your Nest session was revoked or has expired")

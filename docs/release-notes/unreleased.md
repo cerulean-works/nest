@@ -224,6 +224,48 @@
   `.credentials-` and eight characters, stay: delete them yourself. See *Unfinished files*
   in the command-line sign-in guide.
 
+- **Sessions of ended logins can be cleaned up (#508).** Each refresh of a login
+  adds a session, and rows were never deleted: a login that lasts the default 30
+  days has about 2,900. Migration `0055_ended_session_cleanup` stores when a User
+  was last active per User instead of reading every session for it, and adds
+  indexes for the checks a submission and a sign-out make. With the new
+  `NEST_AUTH_SESSION_CLEANUP_INTERVAL` set (off by default; 60 seconds to 30
+  days; in the configuration file `[auth] session_cleanup_interval`), the
+  Controller deletes the sessions of a login once every session of it is revoked
+  or has expired, in batches of up to 1,000 sessions, in the background. A login
+  that can still be refreshed keeps every session, so a refresh secret used twice
+  is still detected, and a sign-out, a revocation, a disabling or a deletion still
+  stops a submission that waits for them. The security audit log and the sign-in
+  requests of the command line are kept, and nothing shown to a User or an
+  operator changes when sessions are deleted.
+  **Measured** (PostgreSQL 16 with default settings, one submission re-check per
+  run; median milliseconds by sessions in the login's family):
+
+  | Sessions in the family | 1 | 670 | 2,900 |
+  | --- | --- | --- | --- |
+  | Before | 0.5 to 0.7 | 2.1 to 2.6 | 7.1 to 7.5 |
+  | After | 0.7 to 0.8 | 0.6 to 1.0 | 0.8 to 0.9 |
+
+  The clean-up deleted the 580,000 sessions of 200 ended logins of 2,900 sessions
+  each in about 22 seconds, in 200 batches of 98 ms (median). **Upgrade:** the
+  migration adds a table, a trigger and indexes only; it deletes nothing and
+  changes no existing row. It takes the lock of the sign-in cap and table locks on
+  `users`, `user_sessions` and `cli_login_requests` first, and holds them until
+  it commits. While it runs, CLI sign-ins, disabling and deleting Users, sign-out
+  everywhere and refreshes wait until the migration has finished: 0.7 to 0.9
+  seconds in a measurement on 25,000 Users with 725,000 sessions, on a test
+  server with `fsync` off, so a lower bound. Submissions wait as well, as they
+  lock a User. A deployment that grants per table grants the Controller's role
+  `INSERT` and `UPDATE` on the new table `user_last_active` once the migration
+  has run, before the Controller starts: its trigger runs at every sign-in and
+  refresh with the setting off too, and without the grants they fail. The first
+  pass with the setting on deletes ended logins of existing Users in the
+  background.
+  **Rollback:** restore the backup taken before the upgrade before starting a
+  Controller of an earlier version; it does not start on the upgraded database,
+  as `nest-db verify` refuses a migration that version does not have. See
+  *0055: Sessions of ended logins* in the database docs.
+
 ## Console
 
 - **The header's actions wrap below the title on a phone (#460).** While a page is
@@ -575,6 +617,47 @@
   hint from its recorded exception type. The build script takes a fifth argument,
   so deploy `scripts/` (the worker bundle) of the same commit. See *Run where
   compute nodes have no network*.
+- **The Slurm benchmark harness starts each job from a structured runner and
+  proves the runtime it used, inside the job (#167).** The matrix's `runner` is an
+  object (`nest.bench.matrix/v2`), no longer a command line: the Platform's
+  container program (`apptainer`, `singularity` or an absolute path to either),
+  the image file and the environment lock by absolute path and SHA-256, the
+  SHA-256 of the image's Python interpreter, the options `--nv` and `--no-oci`,
+  and the interpreter uv starts in the lock's project, isolated (`-I`) in a
+  container with a clean environment and a fixed list of variables, passed
+  under the container program's own `APPTAINERENV_` or `SINGULARITYENV_` prefix
+  and never with `--env`. Before the
+  first workload step, every rank hashes, from inside its container, the image
+  file the container runtime reports it started, the approved lock and the real
+  file behind `sys.executable`, checks that the process imports only from the
+  interpreter's own library and the environment's site directories, where
+  every file is one an installed distribution's `RECORD` lists, checks that
+  the interpreter's Python version, machine and system are those the runner's
+  `target` names, and checks that its environment is the lock's project
+  environment and holds exactly the packages the plan names for the job's
+  platform. The lock's SHA-256 is compared with the matrix's before and after
+  planning. Planning asks uv, in two steps, which packages the lock installs
+  for the platform and Python version the runner's `target` names (its default
+  groups and no extra, as `uv sync` installs them); the plan holds that list
+  (`runner.packages`), the approval covers it and the approval's reader holds
+  each job's proof to it. A rank
+  that cannot prove each of them ends the job before any workload, and the
+  submission ledger names the reason. Before each workload step, the step's
+  process compares the runtime it finds with its rank's proof: the image file,
+  the lock and the environment, then the interpreter's file, its import path
+  and the packages its environment holds, read again; when they differ
+  the step writes no measurements and its records say `unavailable`, and the
+  job ends `FAILED`. A step records the versions of its environment, which
+  imports `torch` and `numpy`, only after its proof holds; a refused step
+  imports nothing and its record has `versions` null. A reader of a proof record or of a workload record refuses
+  one of another shape by name. The report (`nest.bench.report/v3`) carries
+  the proof under `proof` (what was approved and what each job's ranks
+  established) and refuses a run whose proof differs; the plan is
+  `nest.bench.plan/v3` and the accounting record `nest.bench.accounting/v2`.
+  **Compatibility:** a plan or accounting record made with the earlier schemas
+  is refused, so a plan made before this change needs a new plan, approval and GO
+  before any live batch. No live job was run or authorised by this change. Docs:
+  *Benchmark Slurm launch settings for performance profiles*.
 
 ## Offline packages
 
