@@ -2,7 +2,7 @@ import re
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any
 
 import grpc
 
@@ -276,8 +276,8 @@ class InfrastructureError(RuntimeError, grpc.RpcError):
         job_id (`int`, *optional*): Related Slurm job ID, when one is known.
     """
 
-    kind: ClassVar[str] = "infrastructure_error"
-    status: ClassVar[grpc.StatusCode] = grpc.StatusCode.INTERNAL
+    kind: str = "infrastructure_error"
+    status: grpc.StatusCode = grpc.StatusCode.INTERNAL
 
     def __init__(self, message: str, *, job_id: int | None = None):
         """
