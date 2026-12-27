@@ -164,6 +164,18 @@
   need a new sign-in.
   A system without file locks no longer refreshes: it asks for `nest login`. See *Several
   commands at once* in the command-line sign-in guide.
+- **Only Nest's own refusal signs you out (#511).** A `404`, `429` or a proxy's page in
+  answer to a refresh, for example during an upgrade, no longer deletes the stored login.
+  The command goes on while its access token is valid, and otherwise fails with exit
+  status 3 and the HTTP status. `nest logout` shows the status when Nest doesn't confirm
+  that the session ended. The refusal must be complete: an answer that breaks off keeps the
+  login. The CLI's sign-in requests don't follow redirects; if the Nest address answers with
+  one, the message asks you to check it (`NEST_AUTH_URL`).
+- **Unfinished login files are deleted (#511).** A `nest` command that was killed while it
+  wrote the login could leave a private file with a secret in it beside the credentials
+  file. The next command now deletes it. Files that earlier versions left, named
+  `.credentials-` and eight characters, stay: delete them yourself. See *Unfinished files*
+  in the command-line sign-in guide.
 
 - **Sessions of ended logins can be cleaned up (#508).** Each refresh of a login
   adds a session, and rows were never deleted: a login that lasts the default 30
