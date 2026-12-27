@@ -75,10 +75,12 @@ When another range is picked, the figures stay until its answer comes, and the p
 says that they are from the range shown before. A read that Nest does not finish
 within 30 seconds, or whose answer is not a usage answer, leaves them there with an
 error and *Try again*, which reads the range picked again. When the page's first
-read ends that way, it shows the error with *Try again* and no figure. The Console
-checks the shape of every answer of the usage page before it draws a figure from
-it. A Project's usage page and the admin usage page end a read after the same 30
-seconds and say that it failed; they do not check the shape of an answer.
+read ends that way, it shows the error with *Try again* and no figure. The
+Console checks the shape of every answer of this page before it draws a figure
+from it. A Project's usage page and the admin usage page end a read made after
+the range changes after the same 30 seconds, and say that it failed; their first
+read has no limit. They do not check the shape of an answer and do not mark
+figures as from an earlier range.
 
 ### CPU-hours
 
