@@ -28,6 +28,7 @@ from test_execution_logs import _LogBase
 from nest.audit import AuditLog
 from nest.backends.slurm import (
     ENVIRONMENT_USE_MARK,
+    GC_RUNTIME_LINES_PER_ENVIRONMENT,
     MAX_GC_CHUNK,
     EnvironmentCollection,
     SlurmBackend,
@@ -491,6 +492,69 @@ class EnvironmentGcShellTests(_Shell):
             ["signal env_gc outcome=runtime_removed"] * 50,
         )
 
+    def test_more_stale_runtimes_than_one_pass_removes_need_more_passes(self):
+        # 40 stale runtimes: three passes remove 16, 16 and 8. The rest stay
+        # where they are until their own pass, and each removal is audited once.
+        old(self.image)
+        stale = [f"{j:063x}f" for j in range(40)]
+        env = self.environment("a", runtimes=tuple(stale))
+        audit = mock.Mock()
+        maintainer = self.maintainer(_FakeIndex(idle=[env.name]), audit)
+        removed = []
+        for left in (24, 8, 0):
+            with self.assertLogs("nest.signal", logging.INFO) as logs:
+                removed.append(maintainer.collect_environments())
+            self.assertEqual(
+                [r.getMessage() for r in logs.records],
+                ["signal env_gc outcome=runtime_removed"] * removed[-1],
+            )
+            self.assertEqual(len(list((env / "runtimes").iterdir())), left)
+        self.assertEqual(removed, [16, 16, 8])
+        self.assertEqual(
+            [call.kwargs["details"] for call in audit.record.call_args_list],
+            [{"environments": 0, "runtimes": n} for n in (16, 16, 8)],
+        )
+
+    def test_many_stale_runtimes_in_several_environments_stay_under_the_limit(self):
+        # Three environments with 40 stale runtimes each: one command removes
+        # 16 of each, and its answer stays under what the Controller reads.
+        old(self.image)
+        envs = [
+            self.environment(f"e{i}", runtimes=tuple(f"{j:063x}f" for j in range(40)))
+            for i in range(3)
+        ]
+        real = self.backend._ssh_bounded
+        sizes = []
+
+        def sized(command, limit):
+            output = real(command, limit)
+            sizes.append((len(output), limit))
+            return output
+
+        self.backend._ssh_bounded = sized
+        result = self.collect(idle=envs)
+        self.backend._ssh_bounded = real
+        self.assertEqual(len(result.runtimes), 48)
+        self.assertEqual([len(list((env / "runtimes").iterdir())) for env in envs], [24] * 3)
+        for size, limit in sizes:
+            self.assertLess(size, limit)
+
+    def test_the_runtimes_of_the_current_image_are_not_counted_towards_the_limit(self):
+        # 20 stale runtimes beside the current ones: the pass removes 16 stale
+        # ones. The current ones are neither counted nor removed.
+        old(self.image)
+        current = sorted(self.current_runtimes())
+        stale = [f"{j:063x}f" for j in range(20)]
+        env = self.environment("a", runtimes=(*current, *stale))
+        result = self.collect(idle=[env])
+        removed = {rid for _, rid in result.runtimes}
+        self.assertEqual(len(removed), 16)
+        self.assertTrue(removed <= set(stale))
+        self.assertEqual(
+            sorted(p.name for p in (env / "runtimes").iterdir()),
+            sorted(set(current) | (set(stale) - removed)),
+        )
+
     def test_only_the_lines_that_arrived_whole_are_read_from_a_failed_answer(self):
         # The answer is lost inside a `removed` line. What arrived whole before
         # it is reported; the cut line, and what follows it, is not.
@@ -555,6 +619,45 @@ class EnvironmentGcShellTests(_Shell):
         ):
             maintainer.collect_environments()
         audit.record.assert_called_once()
+
+    def test_what_arrived_before_an_answer_over_the_limit_is_recorded(self):
+        # An answer that overflows for real: the login node's answer is longer
+        # than the Controller reads. The limit is set lower here, because an
+        # answer cannot overflow on its own. What arrived whole is recorded
+        # before the error is raised.
+        first, second = self.environment("a"), self.environment("b")
+        index = _FakeIndex(idle={first.name, second.name}, expired={first.name, second.name})
+        audit = mock.Mock()
+        maintainer = self.maintainer(index, audit)
+        real = self.backend._ssh_bounded
+        # The command answers the environments in sorted order. A limit that
+        # holds the first removed line and 40 bytes of the second.
+        answered_last = max(first.name, second.name)
+        lowered = len(f"nest-gc removed {answered_last}".encode()) + 40
+        command_limit = 200 * 2 + (200 + 150 * GC_RUNTIME_LINES_PER_ENVIRONMENT) * 2 + 4096
+
+        def limited(command, limit):
+            # The listing has its own, much larger limit.
+            return real(command, lowered if limit == command_limit else limit)
+
+        self.backend._ssh_bounded = limited
+        with (
+            self.assertLogs("nest.signal", logging.INFO) as logs,
+            self.assertRaises(ResultTooLargeError) as caught,
+        ):
+            maintainer.collect_environments()
+        self.backend._ssh_bounded = real
+        # What arrived is cut inside a line: it does not end with a newline.
+        partial = caught.exception.partial_output
+        self.assertTrue(partial is not None and not partial.endswith(b"\n"))
+        self.assertEqual([r.getMessage() for r in logs.records], ["signal env_gc outcome=removed"])
+        audit.record.assert_called_once_with(
+            "environment.collected",
+            "succeeded",
+            resource_type="platform",
+            resource_id=mock.ANY,
+            details={"environments": 1, "runtimes": 0},
+        )
 
     def test_listing_shows_environment_directories_only(self):
         env = self.environment("a")

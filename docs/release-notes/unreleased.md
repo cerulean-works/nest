@@ -373,11 +373,11 @@
     directory.
   - Environment GC records (signals and the audit count) what each command
     removed as soon as its answer arrives, so a later command that fails does
-    not lose the record of what was removed before it. The answer of one
-    command now has room for up to 16 stale runtime lines per idle
-    environment, where it overflowed before when an environment had several.
-    When a command fails, times out or overflows, the removals whose lines
-    arrived whole are still recorded.
+    not lose the record of what was removed before it. One command now removes
+    at most 16 stale runtimes of an environment and leaves the rest for a later
+    pass, so its answer cannot overflow on runtime lines, where it overflowed
+    before when an environment had more. When a command fails or times out,
+    the removals whose lines arrived whole are still recorded.
   - Stated limits, to be fixed in later changes: removals whose lines never
     reached the Controller cannot be audited; the listing of environments
     stops at 20,000 names without saying so; and `environments/.gc-trash` can

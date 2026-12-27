@@ -615,14 +615,16 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   first moved into `environments/.gc-trash/` under the lock and deleted after
   it, in the background. A removed environment costs a rebuild the next time a
   run asks for it. Removals are audited as `environment.collected` (counts
-  only), once for each login-node command as soon as its answer arrives. The
-  answer of one command has room for up to 16 stale runtime lines per idle
-  environment. When a command fails, times out or answers more than the
-  Controller reads, what its answer said it removed before that is still
-  audited and signalled; a line that arrived only in part is not. **Limits of
+  only), once for each login-node command as soon as its answer arrives. One
+  command removes at most 16 stale runtimes of an environment and leaves the
+  rest for a later pass, so its answer holds a line for each removal and cannot
+  overflow on runtime lines. When a command fails or times out, what its answer
+  said it removed before that is still audited and signalled; a line that
+  arrived only in part is not. **Limits of
   the record and of the pass, to be fixed in later changes:** removals whose
   lines never reached the Controller (a login node that stopped before it
-  printed them) cannot be audited; the listing of environments stops at
+  printed them, or a connection that broke or timed out before the Controller
+  read them) cannot be audited; the listing of environments stops at
   20,000 names without saying so, so environments beyond them are not
   considered by that pass; and `environments/.gc-trash` is checked for being
   a link once, so a writer of `environments/` can replace it afterwards and

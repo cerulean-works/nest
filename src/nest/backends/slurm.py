@@ -1741,9 +1741,10 @@ ENVIRONMENT_GC_TRASH = ".gc-trash"
 MAX_LISTED_ENVIRONMENTS = 20000
 """Most environments one GC pass lists."""
 GC_RUNTIME_LINES_PER_ENVIRONMENT = 16
-"""Stale runtimes per idle environment that the answer of one GC command has room
-for. Each runtime line is 146 bytes; beyond this many in one environment the
-answer can overflow, and what arrived whole is still recorded."""
+"""Stale runtimes one GC command removes at most per idle environment, and so
+the most runtime lines its answer holds per idle environment. The command counts
+its moves and is left at this many; the rest stay for a later pass. The answer's
+limit is sized with the same number, so it cannot overflow on runtime lines."""
 MAX_GC_CHUNK = 400
 """Most idle environments one GC command considers, so its command line stays far
 below the kernel's limit on one argument (128 KiB)."""
@@ -5137,9 +5138,11 @@ class SlurmBackend:
         Returns:
             [`backends.slurm.EnvironmentCollection`]: What was removed and kept.
 
-        The answer of one command has room for
-        [`backends.slurm.GC_RUNTIME_LINES_PER_ENVIRONMENT`] runtime lines per
-        idle environment. When the command fails, times out or overflows, the
+        One command removes at most
+        [`backends.slurm.GC_RUNTIME_LINES_PER_ENVIRONMENT`] stale runtimes of an
+        idle environment; the rest stay for a later pass. So the answer of one
+        command holds at most that many runtime lines per idle environment. When
+        the command fails, times out or overflows, the
         error carries what it printed before, and
         [`backends.slurm.SlurmBackend.arrived`] reads from it the removals
         whose lines arrived whole.
@@ -5196,11 +5199,18 @@ class SlurmBackend:
             # period, as for removing it whole.
             f'm="$id/{mark}"; {{ test -f "$m" && ! test -L "$m"; }} || continue; '
             f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] || continue; '
+            "n=0; "
             'for r in "$id"/runtimes/*; do rid=${r##*/}; '
             'case "$rid" in *[!0-9a-f]*) continue ;; esac; [ ${#rid} -eq 64 ] || continue; '
             'case " $keep " in *" $rid "*) continue ;; esac; '
             '{ test -d "$r" && ! test -L "$r"; } || continue; '
-            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" && echo "nest-gc runtime $id $rid"; '
+            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" && echo "nest-gc runtime $id $rid" '
+            # Counted once its move and its line are done, so the answer holds
+            # one line for each. At the limit the loop is left: the rest stay
+            # for a later pass. The number is the constant the answer's limit
+            # is sized with.
+            "&& n=$((n + 1)); "
+            f'[ "$n" -lt {GC_RUNTIME_LINES_PER_ENVIRONMENT} ] || break; '
             "done; done; fi; "
             "exec 9>&-; "
             # Deleting can take long on a parallel file system: it runs on after
