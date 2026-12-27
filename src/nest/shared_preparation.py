@@ -444,6 +444,7 @@ class _Group:
     downloaded_at: float = 0.0
     builder: Member | None = None
     asked_at: float = float("-inf")
+    stopping: bool = False  # The download was told that nobody waits, and will stop.
     final: Outcome | None = None
     # The audit records: the download's random ID, whether it runs, whose record is open,
     # which runs have one, and what was downloaded since the last one was closed.
@@ -982,7 +983,7 @@ class Preparations:
                 return
             if self._clock() < group.retry_at:
                 return
-            group.working = True
+            group.working, group.stopping = True, False
             self._downloads.submit(lambda: self._download(group))
 
     def _check_later(self, group: _Group, principal: Hashable) -> None:
@@ -1125,7 +1126,8 @@ class Preparations:
                 if age <= 0:
                     raise
         with self._lock:
-            return not self._closed and bool(group.waiting())
+            group.stopping = self._closed or not group.waiting()
+            return not group.stopping
 
     def _begin(self, group: _Group, digest: str, hashes: list[str], total: int | None) -> bool:
         with group.recording:
@@ -1147,8 +1149,8 @@ class Preparations:
             self._write_rows(group, listing)
             if self._audit is None or group.download_id is None:
                 return
-            if not group.auditing and group.downloaded is None:
-                return  # It has stopped. The next one has its own record.
+            if group.stopping or (not group.auditing and group.downloaded is None):
+                return  # It stops, or has stopped. The next one has its own record.
             with self._lock:
                 lead = group.lead if group.lead in group.waiting() else None
             if group.auditing and lead is not None:

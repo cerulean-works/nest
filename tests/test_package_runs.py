@@ -816,9 +816,15 @@ class BuildTests(_StoreBase):
             self.sql(old, attempt)
         self.runs.preparations.tick()
         self.admission.recover(timedelta(minutes=5))
+        # One that is cancelled ends now, not once a thread is free.
+        [entry, _] = self.runs._entries
+        cancelled = cast(Any, entry.run._admission).execution_id
+        self.assertEqual(self.cancel(cancelled).outcome, "CANCELLED")
+        self.until(lambda: entry not in self.runs._entries)
+        self.assertEqual(self.runs._active, 4)
         gate.release.set()
         for execution_id in ids:
-            self.ended(execution_id)
+            self.ended(execution_id, "CANCELLED" if execution_id == cancelled else "SUCCEEDED")
         self.free()
 
     def fail_builds(self, state: str, exit_code: tuple[int, int] | None):
@@ -863,8 +869,18 @@ class BuildTests(_StoreBase):
 
     def test_a_damaged_wheel_fails_all_and_the_next_run_checks_it_again(self):
         self.fail_builds("FAILED", (6, 0))
-        call, other = self.two_projects()
-        failed = self.failure(call)
+        mark, told = PackageRuns._mark, []
+
+        def marking(runs, list_sha256):
+            # Another run could use the store as soon as it knows.
+            [group] = runs.preparations._groups.values()
+            told.extend(m._outcome for m in group.waiting())
+            mark(runs, list_sha256)
+
+        with mock.patch.object(PackageRuns, "_mark", autospec=True, side_effect=marking):
+            call, other = self.two_projects()
+            failed = self.failure(call)
+        self.assertEqual(told, [None])
         self.assertEqual(
             failed.details(),
             "A stored package was damaged. Run it again: Nest checks and replaces it.",

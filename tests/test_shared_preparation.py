@@ -1668,6 +1668,78 @@ def test_a_download_that_nobody_waits_for_is_closed_and_a_new_one_has_its_own_id
     b.leave()
 
 
+def test_a_run_admitted_while_a_download_stops_belongs_to_the_next_one_only(audited):
+    """The download was told to stop, but hasn't yet."""
+    world, log = audited
+    told, stop = threading.Event(), threading.Event()
+    wanted = world.shared._wanted
+
+    def slow(*args):
+        found = wanted(*args)
+        if not found:
+            told.set()
+            assert stop.wait(WAIT)
+        return found
+
+    world.shared._wanted = slow
+    a, b, c = world.waiting("alice"), world.join("bob"), world.join("carol")
+    world.until(lambda: len(log.records) == 1)
+    a.leave()
+    assert told.wait(WAIT)
+    world.admit(b)
+    world.admit(c)
+    for _ in range(3):
+        world.shared.pump()
+    assert log.told() == [("exec-1", "started")]
+    stop.set()
+    world.until(lambda: not b._group.working)
+    world.now += 2
+    world.until(lambda: len(log.records) == 4)
+    for _ in range(3):
+        world.shared.pump()
+    assert log.told() == [
+        ("exec-1", "started"),
+        ("exec-1", "stopped"),
+        ("exec-2", "started"),
+        ("exec-3", "joined"),
+    ]
+    ids = [r["details"]["download_id"] for r in log.records]
+    assert ids[0] == ids[1] != ids[2] == ids[3]
+    b.leave()
+    c.leave()
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_run_admitted_while_a_download_ends_joins_it_once(audited, when):
+    world, log = audited
+    end = world.shared._end_audit
+    a, b = world.waiting("alice"), world.join("bob")
+
+    def ending(group, reason):
+        for step in ("before", "after"):
+            if step == when:
+                world.admit(b)
+                for _ in range(3):
+                    world.shared.pump()
+            if step == "before":
+                end(group, reason)
+
+    world.shared._end_audit = ending
+    world.until(lambda: len(log.records) == 1)
+    world.finish_download()
+    world.until(lambda: state(a) == ("build", None) and len(log.records) == 3)
+    for _ in range(3):
+        world.shared.pump()
+    assert sorted(log.told()) == [
+        ("exec-1", "finished"),
+        ("exec-1", "started"),
+        ("exec-2", "joined"),
+    ]
+    assert len({r["details"]["download_id"] for r in log.records}) == 1
+    a.leave()
+    b.leave()
+
+
 def test_a_run_without_a_name_is_refused_when_downloads_are_recorded(audited):
     world, _ = audited
     member = world.join()
