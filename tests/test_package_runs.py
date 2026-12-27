@@ -15,7 +15,7 @@ import signal
 import time
 from collections.abc import Callable
 from concurrent import futures
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, cast
 from unittest import mock
 
@@ -27,7 +27,7 @@ from test_submission_golden import LOCK, PAYLOAD, PYPROJECT
 from test_wheel_store import DATA, SYSTEM, _wheel
 
 from nest import controller
-from nest.admission import AdmissionRefusedError, RegistryAdmission
+from nest.admission import AdmissionRefusedError, RegistryAdmission, SubmissionFencedError
 from nest.backends.slurm import SlurmBackend, SlurmConfig
 from nest.backends.transport import CommandResult
 from nest.config import AUTO_PARTITION, AdmissionLimits
@@ -545,6 +545,12 @@ class AdmissionTests(_StoreBase):
         self.assertEqual((len(group.members), shared._slots.held()), (1, 1))
         self.curl_gate.touch()
         self.ended(waits)
+        # With a ready environment it gives back its thread.
+        with (
+            mock.patch.object(RegistryAdmission, "admit", side_effect=refused),
+            self.assertRaises(grpc.RpcError),
+        ):
+            self.detached()
         self.free()
 
 
@@ -1094,6 +1100,24 @@ class KeyTests(_StoreBase):
         self.assertEqual(len(group.members), 3)
         self.assertEqual(len({m._principal for m in group.members}), 2)
         self.assertEqual(group.key, preparation_key((PYPROJECT, LOCK), ""))
+
+
+@pytest.mark.parametrize(
+    ("status", "asked", "stopped"),
+    [
+        ("submitting", None, False),
+        ("submitting", datetime.now(UTC), True),
+        ("cancelled", None, True),
+        ("failed", None, True),
+    ],
+)
+def test_why_a_run_that_waited_may_not_go_on(status, asked, stopped):
+    admission = cast(Any, object.__new__(RegistryAdmission))
+    admission.registry = mock.Mock()
+    row = admission.registry.get_attempt.return_value
+    row.status, row.cancel_requested_at = status, asked
+    found = admission.stopped(mock.Mock(), "its packages were ready")
+    assert isinstance(found, SubmissionFencedError) if stopped else found is None
 
 
 def test_where_the_expected_architecture_comes_from():
