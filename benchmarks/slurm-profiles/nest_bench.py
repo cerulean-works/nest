@@ -997,6 +997,8 @@ def render_job(plan: dict, index: int) -> str:
 
 
 def write_plan(matrix_path: Path, out: Path) -> dict:
+    """Writes a plan into the empty directory `out`; nothing is submitted."""
+    _check_bindable("the plan directory (--out)", str(out))
     matrix = _load_json(matrix_path)
     if not isinstance(matrix, dict) or not isinstance(matrix.get("profile"), str):
         raise _fail("matrix.profile must be the path of a profile file")
@@ -1040,6 +1042,21 @@ def gpu_hours_reserved(jobs: int, nodes: int, gpus_per_node: int, time_limit: st
     return math.ceil(reserved_gpu_seconds(jobs, nodes, gpus_per_node, time_limit) / 3.6) / 1000
 
 
+_BIND_UNSAFE = {":", ","}
+"""Characters that separate the sources and targets of a container's `--bind`, so
+a bound directory may not have one in its path."""
+
+
+def _check_bindable(where: str, path: str) -> None:
+    found = sorted(set(path) & _BIND_UNSAFE)
+    if found:
+        raise _fail(
+            f"{where} must not contain {' or '.join(repr(c) for c in found)}: the job "
+            "binds the directory into its containers, and --bind reads those "
+            "characters as separators"
+        )
+
+
 def _runner_file(where: str, value: Any) -> dict | None:
     """A file the runner names by absolute path and SHA-256."""
     if value is None:
@@ -1053,6 +1070,7 @@ def _runner_file(where: str, value: Any) -> dict | None:
         or len(path) > 4096
     ):
         raise _fail(f"{where}.path must be an absolute path on one line")
+    _check_bindable(f"{where}.path", path)
     if not isinstance(value["sha256"], str) or not _SHA256.match(value["sha256"]):
         raise _fail(f"{where}.sha256 must be 64 lowercase hex digits")
     return {"path": path, "sha256": value["sha256"]}
@@ -1434,7 +1452,9 @@ def load_checked_plan(directory: Path) -> dict:
 
 
 def verify_plan_directory(directory: Path, plan: dict) -> None:
-    """The plan directory holds the planned harness and unedited batch scripts."""
+    """The plan directory can be bound into the job's containers and holds the
+    planned harness and unedited batch scripts."""
+    _check_bindable("the plan directory", str(directory))
     harness = directory / "nest_bench.py"
     try:
         harness_sha = hashlib.sha256(harness.read_bytes()).hexdigest()

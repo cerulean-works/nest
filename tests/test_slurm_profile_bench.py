@@ -385,6 +385,14 @@ def test_rendered_script_uses_only_validated_words(tmp_path):
         ({"image": {"path": "runtime.sif", "sha256": "e" * 64}}, "image.path must be an absolute"),
         ({"image": {"path": "/r.sif", "sha256": "abc"}}, "image.sha256 must be 64"),
         (
+            {"image": {"path": "/data/images:v1/runtime.sif", "sha256": "e" * 64}},
+            "image.path must not contain ':'",
+        ),
+        (
+            {"environment_lock": {"path": "/data/a,b/uv.lock", "sha256": "d" * 64}},
+            "environment_lock.path must not contain ','",
+        ),
+        (
             {"environment_lock": {"path": "/e/requirements.txt", "sha256": "d" * 64}},
             "must name a uv.lock file",
         ),
@@ -478,6 +486,22 @@ def test_the_harness_renders_the_container_command(tmp_path):
     assert "/opt/singularity/bin/singularity --version" in script
     assert "prove --plan" in script
     assert subprocess.run(["bash", "-n"], input=script, text=True, check=False).returncode == 0
+
+
+def test_a_plan_directory_a_container_would_bind_partly_is_refused(tmp_path):
+    """`--bind` splits its argument at `:` and `,`: a plan directory with either
+    would reach the job's containers as another directory than the plan's."""
+    value = matrix()
+    value["profile"] = str(BENCH / "profiles" / "nano4-h200.json")
+    (tmp_path / "matrix.json").write_text(json.dumps(value))
+    for name in ("plan:one", "plan,two"):
+        with pytest.raises(bench.BenchError, match="the plan directory .* must not contain"):
+            bench.write_plan(tmp_path / "matrix.json", tmp_path / name)
+        assert not (tmp_path / name).exists()
+    plan = bench.write_plan(tmp_path / "matrix.json", tmp_path / "plan")
+    bench.verify_plan_directory(tmp_path / "plan", plan)
+    with pytest.raises(bench.BenchError, match="the plan directory must not contain ':'"):
+        bench.verify_plan_directory(tmp_path / "else:where", plan)
 
 
 def test_synthetic_plan_scripts_refuse_to_run():
