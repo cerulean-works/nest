@@ -55,6 +55,7 @@ __all__ = [
     "WheelStoreError",
     "check_store_path",
     "download_record",
+    "new_check",
 ]
 
 logger = get_logger(__name__)
@@ -87,6 +88,7 @@ _TOOLS = "/usr/bin:/bin"
 _MAX_OUTPUT = 256 * 1024
 _MAX_WHEELS = 20_000
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_CHECK = re.compile(r"[0-9a-f]{32}")
 _FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!-]{0,250}\.whl")
 _FIELD = re.compile(r"([a-z]+)=([A-Za-z0-9_-]+)")
 _STORE_PATH = re.compile(r"(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)+")
@@ -220,6 +222,12 @@ class DownloadRecord:
     hosts: tuple[str, ...]
 
 
+def new_check() -> str:
+    """An ID for one check of a marked wheel. Make it after the mark was read, and use it
+    only to ask for that check again: a check that began earlier can't know it."""
+    return secrets.token_hex(16)
+
+
 def download_record(downloaded: Iterable[tuple[Wheel, int]]) -> DownloadRecord:
     """The record of the wheels a run downloaded, each with its size on disk."""
     found = list(downloaded)
@@ -331,14 +339,27 @@ class WheelStore:
         )
         return FetchResult(fields["state"], int(fields["size"]), int(fields["gained"]))
 
-    def verify(self, wheel: Wheel) -> int:
+    def verify(self, wheel: Wheel, *, check: str | None = None) -> int:
         """
         Checks a complete download's size and hash, gives it its final name and returns
         its size. Without a download it checks the stored wheel instead, and removes one
         with a wrong hash. A stored wheel with the right hash always stays: if the lock
         gives another size, the step fails with `wrong_size`.
+
+        Only this answer shows that a wheel was checked, never its presence: an older
+        check on another login node may still give a file its final name.
+
+        Args:
+            check (`str`, *optional*): An ID from [`wheel_store.new_check`], for a wheel
+                that was marked. If SSH was given up, ask again with the same ID: once
+                the check has ended on the login node and found the stored wheel right,
+                this answers without hashing it again.
         """
-        fields = self._step("verify", self._wheel(wheel), timeout=VERIFY_SECONDS)
+        if check is not None and not _CHECK.fullmatch(check):
+            raise ValueError("Not a check's ID")
+        fields = self._step(
+            "verify", {**self._wheel(wheel), "CHECK": check or "-"}, timeout=VERIFY_SECONDS
+        )
         return int(fields["size"])
 
     def write_list(self, wheels: Sequence[Wheel]) -> str:
