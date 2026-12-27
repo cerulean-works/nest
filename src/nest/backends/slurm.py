@@ -3157,25 +3157,34 @@ class SlurmBackend:
            hashing, exactly that size and sha256, and no other hard link
            (`linked`), since destroying the inode empties every link to it.
         4. It marks the quarantine directory (`t`), a name it creates only where
-           nothing is, never writes over. Then it destroys the bytes through
+           nothing is and never writes over. Then it destroys the bytes through
            that descriptor (truncating the inode it hashed, by `/proc/$$/fd/3`),
            not by any name, so a file swapped in under a name after the check
-           is never what is destroyed. It removes no name there: no command
-           takes a name away only while it is still the inode that was checked,
-           so a removal by name could take a file put under that name after the
-           check. The emptied file and its mark stay in the private directory,
-           and every later sweep answers `deleted` for them.
+           is never what is destroyed. Only then does it remove the emptied name,
+           the mark and the directory when it is empty, and only while the name
+           is still that inode.
 
         On a mismatch it puts the file back with `ln -P -T`, which never replaces
         a file or enters a directory that took the old name meanwhile (then the
         file stays in its quarantine directory for an operator). The quarantined
-        name is then removed by name, as before: that window is not closed, and
-        it can take only a file put under that name inside the private directory
-        after the link-back, since the file itself is under its old name by
-        then. Removing no name there would leave the file linked a second time,
-        and every later sweep of it would refuse the run (`mismatch
-        quarantine-busy`), as it does for any file at the old name beside a
-        directory that holds something.
+        name is then removed by name.
+        The sweep removes three names, and each removal has a window that `sh`
+        cannot close: no command takes a name away only while it is still the
+        inode that was checked, so a file put under the name after that last
+        check can be removed instead.
+        - After a truncation: the emptied name `f` and the mark `t`, removed
+          after the last check of `f`.
+        - In the recovery of an emptied quarantine: the same two names, removed
+          after the check that `f` is empty.
+        - In a restore: the quarantined name, removed after the link-back, by
+          which time the file itself is under its old name.
+        What can be removed unverified is a file put under one of those names
+        inside the private directory between the last check and the removal.
+        The directory is made with `mktemp -d` and Nest puts nothing in it but
+        `f` and `t`, so only a process running as the HPC identity can put a
+        file there, and the sweep does not defend against one. The archived
+        bytes are destroyed only through the checked descriptor. These windows
+        are accepted as a limit of `sh` (decision on #431).
         A sweep interrupted after step 2
         is finished or restored by the next: one quarantine directory and no
         file at the old name are checked the same way; more than one is refused.
@@ -3188,10 +3197,8 @@ class SlurmBackend:
         read without following links. When it is there and is not that, the
         answer is `mismatch quarantine-busy` and nothing in the directory is
         touched.
-        A marked quarantine is never restored: when its file is empty the
-        destruction finished and the answer is `deleted`, with nothing
-        removed; otherwise the file is checked and destroyed again, or kept for
-        an operator.
+        A marked quarantine is never restored: its file is removed when it is
+        empty (the destruction finished) and otherwise kept for an operator.
         One interrupted between the `mktemp -d` of step 2 and the rename leaves
         an empty directory of the shape `mktemp` makes beside the intact file.
         It is left there and is not a quarantine: only a directory beside the
@@ -3279,14 +3286,11 @@ class SlurmBackend:
             '&& ! test -s "$qd/t" '
             '&& [ "$(stat -c \'%h\' -- "$qd/t")" = 1 ]; }; '
             "then echo 'nest-sweep mismatch quarantine-busy'; exit 0; fi; "
-            # Marked: an earlier sweep verified this file and destroyed its
-            # bytes. Its emptied inode is never put back under the old name, and
-            # nothing here is removed: no command takes a name away only while
-            # it is still the inode that was checked, so the sweep removes no
-            # name on this path (#431). The emptied file and the mark stay in
-            # the private directory, and every later sweep answers `deleted`.
+            # Marked: an earlier sweep verified this file and began destroying
+            # it. Its emptied inode is never put back under the old name.
             'if test -e "$qd/t" && test -f "$qd/f" && ! test -L "$qd/f" '
             f'&& ! test -s "$qd/f" && [ {size} -gt 0 ]; then '
+            'rm -f -- "$qd/f" "$qd/t" && rmdir -- "$qd"; '
             "echo 'nest-sweep deleted'; exit 0; fi; "
             'fi; q="$qd/f"; '
             ": nest-sweep-quarantined; "
@@ -3316,10 +3320,18 @@ class SlurmBackend:
             f": > {fd} || exit 1; "
             ": nest-sweep-truncated; "
             f"set -- $(stat -L -c '%s %d:%i' {fd}); "
-            # The bytes are destroyed through that descriptor alone. What is
-            # left, the emptied file and its mark, stays: its removal by name
-            # could remove a file put under that name after any check.
+            # The bytes are destroyed through that descriptor alone. The emptied
+            # name and the mark are then removed by name, while the name is
+            # still the inode that was checked. That removal has a window: no
+            # command takes a name away only while it is still that inode, so a
+            # file put under the name inside the private directory after that
+            # last check can be removed instead. The window is accepted (the
+            # decision on #431): the directory is Nest's own, made with
+            # `mktemp -d`, and only a process running as the HPC identity can
+            # put a file there.
             '[ "$1" = 0 ] && [ "$2" = "$i" ] || exit 1; '
+            '[ "$(stat -c \'%d:%i\' -- "$q" 2>/dev/null)" = "$i" ] '
+            '&& rm -f -- "$q" "$qd/t" && rmdir -- "$qd" 2>/dev/null; '
             "echo 'nest-sweep deleted'"
         )
         return self._sweep_answer(command, job_id)

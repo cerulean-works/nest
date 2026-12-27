@@ -457,21 +457,9 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   file that does not match is linked back to its name (or, if something took
   that name meanwhile, left in its `.nest-sweep-` directory for an operator).
   An interrupted sweep is finished or restored by the next one; a file whose
-  destruction had begun is never restored. On the way to a deletion the
-  sweep removes no name: the bytes are destroyed through the opened descriptor
-  alone, so nothing put under a name after a check is removed. A deleted file
-  leaves its private directory, holding the emptied file `f` and the empty
-  mark `t`. That directory stays, and every later sweep of that file answers
-  `deleted` for it again. A file written at the file's old name after its
-  deletion then refuses the run for good (`mismatch quarantine-busy`), since
-  the sweep finds a file and a directory that holds something and cannot
-  choose between them. A file that does not match is linked back to its name
-  before the quarantined name is removed from the private directory; only
-  what was put under that name inside the private directory after the
-  link-back can be removed there, not the file, which is under its old name
-  again. One sweep that stopped after making its private directory and before
-  moving the file into it leaves that directory, empty, beside the file. The
-  sweep leaves it there and goes on: a directory
+  destruction had begun is never restored. One that stopped after making its
+  private directory and before moving the file into it leaves that directory,
+  empty, beside the file. The sweep leaves it there and goes on: a directory
   beside the file is a quarantine, which refuses the sweep, only when it holds
   something, because nothing says that Nest and not a process running as the
   HPC identity made an empty one. Each stop of that kind leaves one empty
@@ -480,17 +468,17 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   `missing` for the run's file and removes nothing in that directory, not
   a file named `t` nor the directory when it is empty, because it knows the
   directory by the shape of its name only and nothing says that Nest made
-  it. One that a sweep of an earlier version left with the mark `t` alone
-  and empty holds no bytes and is safe to remove. An operator who finds such
-  a directory looks at what it holds and removes it by hand only when nothing
-  there is needed. A file named `t` in that directory counts as Nest's mark
-  only when it is an empty regular file that is not a link and has a link
-  count of exactly 1, read without following links: when it is there and is
-  not, the sweep answers `mismatch quarantine-busy` and touches nothing in the
-  directory. The sweep makes its mark only where no name is and never writes
-  over a name. Each run is claimed by one Controller at a time (renewed before
-  every deletion and checked when the outcome is recorded), and every claim
-  has a newer
+  it. An operator who finds such a directory looks at what it holds and
+  removes it by hand only when nothing there is needed. A file named `t` in
+  that directory counts as Nest's mark only when it is an empty regular file
+  that is not a link and has a link count of exactly 1, read without following
+  links: when it is there and is not, the sweep answers `mismatch quarantine-busy`
+  and touches nothing in the directory. A sweep stopped while it removes the
+  emptied file and its mark can leave that directory with the mark `t` alone
+  and empty; the next sweep then answers `missing` for that file. That leftover
+  holds no bytes and is safe to remove. Each run is
+  claimed by one Controller at a time (renewed before every deletion and
+  checked when the outcome is recorded), and every claim has a newer
   generation: before deleting anything the sweep records it in the attempt
   directory's `.nest-sweep.fence`, under `flock` on `.nest-sweep.lock` beside
   it, and the login node refuses every later step of an older generation. So a
@@ -522,13 +510,20 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   - *Concurrent append:* a process still writing to the file after its last
     hash and before its bytes are destroyed loses what it wrote, which the
     archive does not hold.
-  - *Name windows:* closed for the deletion and for the recovery of an
-    emptied quarantine (#431): the sweep removes no name there, so the
-    emptied file and its mark stay in the private directory. It stays open
-    for the restore of a file that does not match: between the link-back to
-    the old name and the removal of the quarantined name, a file put under
-    that name inside the private directory is removed without a check. The
-    file itself is under its old name by then.
+  - *Name windows (accepted as a limit, by decision on #431):* the sweep
+    removes three names by name: after a truncation, the emptied file `f` and
+    its mark `t`; in the recovery of an emptied quarantine, the same two; and
+    in a restore, the quarantined name, after the file is linked back under
+    its old name. `sh` has no command that takes a name away only while it is
+    still the inode that was checked, so in each of them a file put under the
+    name between the last check and the removal is removed unverified. That
+    can happen only inside the private directory, which the sweep makes with
+    `mktemp -d` and in which Nest puts nothing but `f` and `t`: only a process
+    running as the HPC identity can put a file there, and the sweep does not
+    defend against one. The archived bytes are destroyed only through the
+    checked descriptor, so the only file that can be removed unverified is
+    one put into that directory on purpose. The sweep makes its mark only
+    where no name is and never writes over a name.
   - *Late hard links:* a hard link made after the link-count check is emptied
     with the checked file.
   - *Fence and lock hardening:* `.nest-sweep.lock` and `.nest-sweep.fence`
