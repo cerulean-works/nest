@@ -3125,7 +3125,10 @@ class ExecutionsLookupBrowserTests(_ExecutionsBrowserBase):
         # Typed again, the ID is asked of the server again.
         field.fill(named)
         self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
-        field.fill(str(job))
+        # The menu may still list the row of the search before, which reads the same, so the
+        # answer to this search is waited for.
+        with page.expect_response(lambda r: r.url.endswith(f"/api/executions/lookup?q={job}")):
+            field.fill(str(job))
         self.answered(menu, f"Model.fit · {named[:12]} alpha · Succeeded")
         self.assertEqual(len(self.lookups()), 5)
         page.keyboard.press("Enter")

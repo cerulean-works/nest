@@ -1,4 +1,4 @@
-import { get, q } from '#lib/api.ts';
+import { get, MalformedResponseError, q, RequestTimeoutError } from '#lib/api.ts';
 import { revoked } from '#lib/components/admin/admin.ts';
 import { describe } from '#lib/messages.ts';
 import { m } from '#lib/paraglide/messages.js';
@@ -185,9 +185,15 @@ export async function readPlatformStorage(
 	const path = `/api/admin/platforms/${q(slug)}/storage`;
 	const answer = await readWithTimeout(path, fetch, timeoutMs);
 	if (!answer.ok) {
+		const failure = answer.failure;
 		return {
 			storage: null,
-			error: answer.timedOut ? m.platforms_storage_timeout() : describe(answer.failure)
+			error:
+				answer.timedOut || failure instanceof RequestTimeoutError || isTimeoutFailure(failure)
+					? m.platforms_storage_timeout()
+					: failure instanceof MalformedResponseError
+						? m.platforms_storage_malformed()
+						: describe(failure)
 		};
 	}
 	const storage = parseStorage(answer.value);
@@ -209,9 +215,15 @@ export async function readPlatformInterconnect(
 	const path = `/api/admin/platforms/${q(slug)}/interconnect?limit=${INTERCONNECT_LIMIT}`;
 	const answer = await readWithTimeout(path, fetch, timeoutMs);
 	if (!answer.ok) {
+		const failure = answer.failure;
 		return {
 			results: null,
-			error: answer.timedOut ? m.platforms_trend_timeout() : describe(answer.failure)
+			error:
+				answer.timedOut || failure instanceof RequestTimeoutError || isTimeoutFailure(failure)
+					? m.platforms_trend_timeout()
+					: failure instanceof MalformedResponseError
+						? m.platforms_trend_malformed()
+						: describe(failure)
 		};
 	}
 	const results = parseInterconnect(answer.value);

@@ -1,5 +1,5 @@
 /**
- * GPU-hour showback (#456): the answers of `/api/usage`, `/api/projects/<id>/usage` and
+ * GPU-hour showback (#456), with CPU-hours beside it (#460): the answers of `/api/usage`, `/api/projects/<id>/usage` and
  * `/api/admin/usage`, the range the pages ask for, and how figures read.
  */
 
@@ -22,12 +22,25 @@ export interface BreakdownRow {
 	attempts: number;
 }
 
+export interface CpuBreakdownRow {
+	platform: { id: string; slug: string; name: string } | null;
+	cpu_hours: number;
+	cpu_seconds: number;
+	attempts: number;
+}
+
 export interface Figures {
 	gpu_hours: number;
 	gpu_seconds: number;
 	attempts: number;
 	uncounted: Uncounted;
 	breakdown: BreakdownRow[];
+	/** CPUs allocated × the time the allocation ran, for attempts with or without GPUs. */
+	cpu_hours: number;
+	cpu_seconds: number;
+	cpu_attempts: number;
+	cpu_uncounted: Uncounted;
+	cpu_breakdown: CpuBreakdownRow[];
 }
 
 export interface OwnUsage {
@@ -72,6 +85,9 @@ export interface AdminUsage {
 		gpu_seconds: number;
 		attempts: number;
 		uncounted: Uncounted;
+		cpu_hours: number;
+		cpu_seconds: number;
+		cpu_attempts: number;
 	}[];
 }
 
@@ -115,7 +131,7 @@ export function rangeQuery(range: Range, now = new Date()): string | null {
 	return `?from=${iso(from)}&to=${iso(to + DAY)}`;
 }
 
-/** `1,234.5` GPU-hours: one decimal, none when whole. */
+/** `1,234.5` GPU- or CPU-hours: one decimal, none when whole. */
 export function hours(value: number): string {
 	return value.toLocaleString(formatLocale(), { maximumFractionDigits: 1 });
 }
@@ -123,6 +139,24 @@ export function hours(value: number): string {
 /** A breakdown row's name: `Platform · a100`. */
 export function breakdownLabel(row: BreakdownRow): string {
 	return `${row.platform?.name ?? m.usage_unknown_platform()} · ${row.gpu_type ?? m.usage_type_not_reported()}`;
+}
+
+/**
+ * Whether two figures may leave out different attempts, so both notices are needed.
+ * The page knows only the counts. The running, pending and unavailable attempts
+ * are the same for both figures; the incomplete ones are judged by each figure's
+ * own rule, and when either leaves any out the page cannot say which they are.
+ */
+export function leftOutDifferently(a: Uncounted, b: Uncounted): boolean {
+	return (
+		a.total !== b.total ||
+		a.running !== b.running ||
+		a.pending !== b.pending ||
+		a.unavailable !== b.unavailable ||
+		a.incomplete !== b.incomplete ||
+		a.incomplete > 0 ||
+		b.incomplete > 0
+	);
 }
 
 /** What a figure leaves out, in one sentence, or null when nothing is. */

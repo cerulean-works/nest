@@ -182,7 +182,7 @@ from .service_principals import (
     ServiceSession,
     TrustPolicy,
 )
-from .sessions import AccessGrant, Rotation, SessionRefreshError, SessionStore
+from .sessions import AccessGrant, CleanUp, Rotation, SessionRefreshError, SessionStore
 from .store import JobStore, PlatformIdentityError, sync_platforms, sync_providers
 
 __all__ = [
@@ -229,6 +229,7 @@ __all__ = [
     "CLIPoll",
     "CallIdentity",
     "CancelResult",
+    "CleanUp",
     "Database",
     "DatabaseError",
     "DecidingSessionNotActiveError",

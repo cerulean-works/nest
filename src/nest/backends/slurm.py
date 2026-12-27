@@ -4,7 +4,7 @@ import shlex
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -681,6 +681,57 @@ def _pending_history(reasons: list[str]) -> str:
     return f" Pending reasons seen: {', '.join(reasons)}."
 
 
+REQUEUED_JOB_STATES = ("REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED")
+"""States Slurm logs only for a run it requeued: a next run follows under the same
+job ID."""
+
+_SQUEUE_STATUS = "nest-rc"
+"""Name of the line the batched queue query prints after `squeue`'s output, with
+its exit status."""
+
+MAYBE_REQUEUED_JOB_STATES = ("PREEMPTED", "NODE_FAIL")
+"""States Slurm logs both for a job's last run and for a run it requeued: whether
+another record follows under the job ID is known only once it is there, or once
+Slurm was seen to report that state as the job's."""
+
+
+def latest_job_state(states: Sequence[str]) -> str:
+    """
+    The state of a job Slurm keeps several `sacct` records for under one job ID: a
+    job it requeued (each run has its own record) or, after its counter wrapped, an
+    older job that had the ID before.
+
+    That of its newest record, as it is: `sacct -D` prints a job's records oldest
+    first, so the last line that is not empty is the newest. A newest record that
+    is a requeue marker ([`backends.slurm.REQUEUED_JOB_STATES`]) means that the job
+    is not final yet: its next run is not in accounting, and no older record stands
+    for it. A run still active (`PENDING`, `RUNNING`, ...) is a record of its own,
+    so it is never hidden by an earlier final one.
+
+    Args:
+        states (`Sequence[str]`): The records' states, in the order Slurm printed
+            them, oldest first.
+
+    Returns:
+        `str`: The state to report; empty when there is no record.
+    """
+    lines = [state.strip() for state in states if state.strip()]
+    return lines[-1] if lines else ""
+
+
+def _positive(job_ids: list[int]) -> list[int]:
+    """The distinct positive job IDs named, sorted; `ValueError` when one is not."""
+    ids = sorted({int(job_id) for job_id in job_ids})
+    if not ids or ids[0] <= 0:
+        raise ValueError("Name positive Slurm job IDs")
+    return ids
+
+
+def _chunks[T](items: list[T], size: int) -> Iterator[list[T]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
 def _field(value: str | None) -> str | None:
     """Returns a stripped `squeue` field, or `None` when Slurm left it unset."""
     value = (value or "").strip()
@@ -808,6 +859,11 @@ class SlurmConfig:
             ]
             if missing:
                 raise ValueError("Managed SSH (mode B) requires " + ", ".join(missing))
+
+
+def _seconds(timeout: float | None) -> dict[str, float]:
+    """The `timeout` argument of a command, or nothing for the usual limit."""
+    return {} if timeout is None else {"timeout": timeout}
 
 
 def environment_id(pyproject_toml: bytes, uv_lock: bytes) -> str:
@@ -1740,6 +1796,11 @@ ENVIRONMENT_GC_TRASH = ".gc-trash"
 """Where environment GC moves what it removes, under the lock, before deleting it."""
 MAX_LISTED_ENVIRONMENTS = 20000
 """Most environments one GC pass lists."""
+GC_RUNTIME_LINES_PER_ENVIRONMENT = 16
+"""Stale runtimes one GC command removes at most per idle environment, and so
+the most runtime lines its answer holds per idle environment. The command counts
+its moves and is left at this many; the rest stay for a later pass. The answer's
+limit is sized with the same number, so it cannot overflow on runtime lines."""
 MAX_GC_CHUNK = 400
 """Most idle environments one GC command considers, so its command line stays far
 below the kernel's limit on one argument (128 KiB)."""
@@ -2226,12 +2287,13 @@ class SlurmBackend:
         """
         return self.transport.check(command, input)
 
-    def _run_remote(self, command: str) -> str:
+    def _run_remote(self, command: str, *, timeout: float | None = None) -> str:
         """
         Runs a text command through the transport.
 
         Args:
             command (`str`): Shell command to execute on the login node.
+            timeout (`float`, *optional*): Seconds, instead of the transport's own.
 
         Returns:
             `str`: Standard output with leading and trailing whitespace removed.
@@ -2242,6 +2304,11 @@ class SlurmBackend:
             [`errors.SSHError`]: If SSH cannot reach or authenticate to the host.
             [`errors.RemoteCommandError`]: If the remote command exits unsuccessfully.
         """
+        if timeout is not None:
+            result = self.transport.run(command, timeout=timeout)
+            if result.returncode != 0:
+                raise self.transport.error(result)
+            return result.stdout.decode(errors="replace").strip()
         return self._ssh(command).decode(errors="replace").strip()
 
     def partition_query(self, command: str) -> str:
@@ -2640,6 +2707,9 @@ class SlurmBackend:
             [`backends.slurm.SlurmJobInfo`]: State, reason, partition, QoS, and account
                 from `squeue` while the job is active. Only the state, from `sacct`,
                 once it has left the queue, or `"UNKNOWN"` when neither knows the job.
+                A job Slurm requeued, or whose ID it reused, has several `sacct`
+                records: the state is that of its latest run
+                ([`backends.slurm.latest_job_state`]).
 
         Raises:
             [`errors.RemoteCommandError`]: If a remote query fails, except an invalid
@@ -2661,24 +2731,196 @@ class SlurmBackend:
             output = ""
 
         if output:
-            fields = [*output.splitlines()[0].split("|"), "", "", "", "", ""]
-            return SlurmJobInfo(
-                job_id=job_id,
-                state=fields[0].strip(),
-                reason=_field(fields[1]),
-                partition=_field(fields[2]),
-                qos=_field(fields[3]),
-                account=_field(fields[4]),
-                node_list=_field(fields[5]),
-            )
+            fields = output.splitlines()[0].split("|")
+            return self._queue_info(job_id, fields)
 
-        # Check job accounting history
-        output = self._run_remote(f"sacct -X -n -P --jobs={job_id} --format=State")
+        # Check job accounting history. With -D, a job Slurm requeued has one record
+        # per run, as in `final_states` and the accounting collector's query.
+        output = self._run_remote(f"sacct -X -n -P -D --jobs={job_id} --format=State")
 
         if output:
-            return SlurmJobInfo(job_id=job_id, state=output.splitlines()[0].strip())
+            state = latest_job_state([line.strip() for line in output.splitlines()])
+            if state:
+                return SlurmJobInfo(job_id=job_id, state=state)
 
         return SlurmJobInfo(job_id=job_id, state="UNKNOWN")
+
+    STATUS_CHUNK = 200
+    """Most jobs one `squeue` or `sacct` of [`backends.slurm.SlurmBackend.queue_batch`]
+    and [`backends.slurm.SlurmBackend.final_states`] names, so a long job list stays
+    within the command-line limit."""
+    _STATUS_BYTES = 1024 * 1024
+    """Most `squeue` output one batch reads."""
+    _QUEUE_BATCH_FORMAT = "%i|" + _SQUEUE_FORMAT
+
+    @operation(logger, "Slurm queue batch")
+    def queue_batch(self, job_ids: list[int]) -> dict[int, SlurmJobInfo]:
+        """
+        Reads the state of several jobs that may still be in the active queue, in
+        one `squeue` per [`backends.slurm.SlurmBackend.STATUS_CHUNK`] jobs. Read-only.
+
+        A job `squeue` does not list has left the queue (or is not known to the
+        controller); it is absent from the result, never reported `UNKNOWN`, and
+        [`backends.slurm.SlurmBackend.final_states`] is asked for it. When Slurm
+        lists none of the jobs named, the result is empty as well.
+
+        The answer is read from what `squeue` printed and from how it ended. With
+        several jobs named, `squeue` lists those still in the queue and ends well,
+        leaving out the others. Asked for one job it no longer knows, it prints
+        `Invalid job id specified` and ends with an error: that line is expected
+        for a job that has left the queue. Any other line, an answer without the
+        exit status, or an error that is not explained by that line alone makes the
+        whole chunk fail, also when `squeue` listed some of its jobs. A job it left
+        out is then not known to have left the queue, and a state read from
+        accounting could be that of an earlier run of its job ID.
+
+        Args:
+            job_ids (`list[int]`): Slurm job IDs, each positive.
+
+        Returns:
+            `dict[int, SlurmJobInfo]`: What `squeue` reported, by job ID: the state
+                and, while the job is active, the reason, partition, QoS, account
+                and nodes.
+
+        Raises:
+            `ValueError`: If no job is named, or one is not positive.
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote query failed, printed
+                another error or ended with an error it does not explain.
+        """
+        ids = _positive(job_ids)
+        queued: dict[int, SlurmJobInfo] = {}
+        self._require_session(Operation.STATUS)
+        for chunk in _chunks(ids, self.STATUS_CHUNK):
+            # Its rows, its error lines and its exit status arrive together.
+            output = self._ssh_bounded(
+                "{ squeue --noheader --jobs="
+                + ",".join(map(str, chunk))
+                + f" --format={shlex.quote(self._QUEUE_BATCH_FORMAT)}; "
+                'echo "' + _SQUEUE_STATUS + '=$?"; } 2>&1',
+                self._STATUS_BYTES,
+            ).decode(errors="replace")
+            wanted = set(chunk)
+            failures: list[str] = []
+            departed = False
+            status: int | None = None
+            for line in output.splitlines():
+                fields = [*line.split("|"), *[""] * 6]
+                if fields[0].strip().isdigit() and int(fields[0]) in wanted:
+                    job_id = int(fields[0])
+                    queued[job_id] = self._queue_info(job_id, fields[1:])
+                elif line.startswith(_SQUEUE_STATUS + "="):
+                    digits = line[len(_SQUEUE_STATUS) + 1 :].strip()
+                    if digits.isdigit():
+                        status = int(digits)
+                elif "Invalid job id specified" in line and line.strip():
+                    departed = True
+                elif line.strip():
+                    failures.append(line.strip())
+            # A job that is not listed has left the queue only when `squeue`
+            # ended well, or ended with an error that the line about a job it
+            # no longer knows explains on its own. Nothing else of the chunk is
+            # answered.
+            if failures or status is None or (status != 0 and (queued or not departed)):
+                raise RemoteCommandError(
+                    "Remote command failed:\n"
+                    + ("\n".join(failures) if failures else f"squeue ended with status {status}")
+                )
+        return queued
+
+    @operation(logger, "Slurm final state batch")
+    def final_states(
+        self, job_ids: list[int], since: Mapping[int, datetime] | None = None
+    ) -> dict[int, str]:
+        """
+        Reads the state of several jobs from Slurm accounting, in one `sacct` per
+        [`backends.slurm.SlurmBackend.STATUS_CHUNK`] jobs. Read-only.
+
+        Every record Slurm keeps under a job ID is read (`-D`), as the accounting
+        collector does, so a job Slurm requeued is reported in the state of its
+        latest run ([`backends.slurm.latest_job_state`]). A job accounting does not
+        know yet (slurmdbd lags behind the controller) is absent from the result,
+        never `UNKNOWN`.
+
+        A job whose latest run ended [`backends.slurm.MAYBE_REQUEUED_JOB_STATES`] is
+        left out too: Slurm may have requeued it while its next run has no record
+        yet, and this read cannot tell that from a job that ended there.
+        [`backends.slurm.SlurmBackend.job_info`] still reports such a state.
+
+        With `since`, Slurm may have given a job ID to a newer job: a record
+        submitted before the second in which that job's own submission began does
+        not count, and a record whose submit time is missing or cannot be read
+        leaves the whole job out. No margin is allowed for a clock difference:
+        a wrong final state cannot be taken back, and a record left out only means
+        the job is settled later, by the sweep.
+
+        Args:
+            job_ids (`list[int]`): Slurm job IDs, each positive.
+            since (`Mapping[int, datetime]`, *optional*): For each job ID, when
+                its own submission began. A record Slurm dates before the second
+                in which that began is not the job's (`Submit` has no fraction of
+                a second). A job ID that is absent here is left out.
+
+        Returns:
+            `dict[int, str]`: The state `sacct` reported, by job ID.
+
+        Raises:
+            `ValueError`: If no job is named, or one is not positive.
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote query fails.
+        """
+        self._require_session(Operation.STATUS)
+        states: dict[int, list[str]] = {}
+        dropped: set[int] = set()
+        for chunk in _chunks(_positive(job_ids), self.STATUS_CHUNK):
+            # Under TZ=UTC, so `Submit` parses as parse_slurm_time expects.
+            output = self._ssh_bounded(
+                "TZ=UTC sacct -X -n -P -D --jobs="
+                + ",".join(map(str, chunk))
+                + " --format=JobID,Submit,State",
+                self._STATUS_BYTES,
+            ).decode(errors="replace")
+            wanted = set(chunk)
+            for line in output.splitlines():
+                job, _, rest = line.partition("|")
+                if not (job.strip().isdigit() and int(job) in wanted):
+                    continue
+                job_id = int(job)
+                submitted, _, state = rest.rpartition("|")
+                if not state.strip():
+                    continue
+                if since is not None:
+                    when = parse_slurm_time(submitted)
+                    if when is None or since.get(job_id) is None:
+                        dropped.add(job_id)  # Not known to be the job's own record.
+                        continue
+                    # Cut to the whole second: `Submit` has no fraction of one, so
+                    # a record of the job's own submission shares its second.
+                    if when < since[job_id].replace(microsecond=0):
+                        continue  # A record of a job that had the ID before.
+                states.setdefault(job_id, []).append(state.strip())
+        settled = {}
+        for job, found in states.items():
+            if job in dropped:
+                continue
+            state = latest_job_state(found)
+            if state.split()[0] not in MAYBE_REQUEUED_JOB_STATES:
+                settled[job] = state
+        return settled
+
+    def _queue_info(self, job_id: int, fields: list[str]) -> SlurmJobInfo:
+        # Fields `squeue` left out are empty, as before this was shared with the
+        # batch: a short answer names the state and reason at the least.
+        fields = [*fields, *[""] * 6]
+        return SlurmJobInfo(
+            job_id=job_id,
+            state=fields[0].strip(),
+            reason=_field(fields[1]),
+            partition=_field(fields[2]),
+            qos=_field(fields[3]),
+            account=_field(fields[4]),
+            node_list=_field(fields[5]),
+        )
 
     def _with_details(self, info: SlurmJobInfo) -> SlurmJobInfo:
         """
@@ -3156,20 +3398,59 @@ class SlurmBackend:
            link count and nanosecond times as the moved name before and after
            hashing, exactly that size and sha256, and no other hard link
            (`linked`), since destroying the inode empties every link to it.
-        4. It marks the quarantine directory (`t`), then destroys the bytes
-           through that descriptor (truncating the inode it hashed, by
-           `/proc/$$/fd/3`), not by any name, so a file swapped in under a name
-           after the check is never what is destroyed. Only then does it remove
-           the emptied name and directory, and only while the name is still
-           that inode.
+        4. It marks the quarantine directory (`t`). A `t` that is there is
+           taken as the mark without another check; otherwise `set -C` makes it.
+           Then it destroys the bytes through that descriptor (truncating the
+           inode it hashed, by `/proc/$$/fd/3`), not by any name, so a file
+           swapped in under a name after the check is never what is destroyed.
+           Only then does it remove the emptied name, the mark and the directory
+           when it is empty, after checking that the name is still that inode.
 
         On a mismatch it puts the file back with `ln -P -T`, which never replaces
         a file or enters a directory that took the old name meanwhile (then the
-        file stays in its quarantine directory for an operator). A sweep interrupted after step 2
+        file stays in its quarantine directory for an operator). The quarantined
+        name is then removed by name.
+        The sweep removes two names by name, `f` and `t`, at three points,
+        and each removal has a window that `sh` cannot close: no command takes
+        a name away only while it is still the inode that was checked, so a
+        file put under the name after that last check can be removed instead.
+        - After a truncation: the emptied name `f` and the mark `t`, removed
+          after the last check of `f`.
+        - In the recovery of an emptied quarantine: the same two names, removed
+          after the check that `f` is empty.
+        - In a restore: the quarantined name, removed after the link-back, by
+          which time the file itself is under its old name.
+        What can be removed unverified is a file put under one of those names
+        inside the private directory between the last check and the removal.
+        The directory is made with `mktemp -d` and Nest puts nothing in it but
+        `f` and `t`, so only a process running as the HPC identity can put a
+        file there, and the sweep does not defend against one. The archived
+        bytes are destroyed only through the checked descriptor. These windows
+        are accepted as a limit of `sh` (decision on #431).
+        When the sweep makes its mark, a `t` that it finds is taken as the mark without another check; `set -C` refuses only a regular file or a dangling link under that name, and the sweep stops then. Anything else put there in that moment falls under the same window: it can leave no mark, or block the sweep until its timeout.
+        A sweep interrupted after step 2
         is finished or restored by the next: one quarantine directory and no
         file at the old name are checked the same way; more than one is refused.
+        When that directory holds no file named `f`, the answer is `missing` and
+        the directory is left exactly as it is: Nest removes nothing in it, not
+        a file named `t` nor the directory when it is empty, since it knows the
+        directory by its name's shape only and nothing says Nest made it.
+        A file `t` in that directory counts as Nest's mark only when it is an
+        empty regular file that is not a link and has a link count of exactly 1,
+        read without following links. When it is there and is not that, the
+        answer is `mismatch quarantine-busy` and nothing in the directory is
+        touched.
         A marked quarantine is never restored: its file is removed when it is
         empty (the destruction finished) and otherwise kept for an operator.
+        One interrupted between the `mktemp -d` of step 2 and the rename leaves
+        an empty directory of the shape `mktemp` makes beside the intact file.
+        It is left there and is not a quarantine: only a directory beside the
+        file that holds something counts as one and refuses the sweep, since
+        nothing says that Nest made an empty one. So the next sweep goes on,
+        and each stop of that kind leaves one empty directory behind. Only a
+        listing of the directory that ends well and prints nothing says
+        empty; any other outcome, such as a listing that failed, says it
+        holds something.
 
         The fence, lock and quarantine guard against Nest's own Controllers
         acting late (a paused or partitioned sweeper, an interrupted command).
@@ -3213,8 +3494,19 @@ class SlurmBackend:
             + enter
             + f"n={shlex.quote(name)}; p={prefix}; "
             'e() { test -e "$1" || test -L "$1"; }; '
+            # A quarantine is a directory below the prefix that holds something. An
+            # empty one is not counted and never removed: nothing says that Nest
+            # made it, since anything running as the HPC identity can (#431). What
+            # the listing of the directory prints says empty, and only that:
+            # `ls -A --` of an empty directory prints nothing and ends well,
+            # so the `.` that follows it is the whole output. A directory
+            # that holds something makes `ls` print its entries before the
+            # `.`; a name of newlines alone does too. A listing that fails or
+            # is killed is not followed by the `.`, so it says the directory
+            # holds something.
             'c=0; for x in ./"$p"*; do test -d "$x" && ! test -L "$x" '
-            "&& { c=$((c + 1)); qd=$x; }; done; "
+            '&& { s=$(ls -A -- "$x" 2>/dev/null && echo .); '
+            "case $s in .) ;; *) c=$((c + 1)); qd=$x;; esac; }; done; "
             'if e "$n"; then '
             "[ $c -eq 0 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
             '{ test -f "$n" && ! test -L "$n"; } '
@@ -3223,8 +3515,20 @@ class SlurmBackend:
             'mv -- "$n" "$qd/f" || exit 1; '
             "else [ $c -eq 0 ] && { echo 'nest-sweep missing'; exit 0; }; "
             "[ $c -eq 1 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
-            'e "$qd/f" || { rm -f -- "$qd/t"; rmdir -- "$qd" 2>/dev/null; '
-            "echo 'nest-sweep missing'; exit 0; }; "
+            # No file in that directory: nothing is finished or restored, and
+            # nothing there is removed. The directory is known by its name's
+            # shape only, so Nest did not show that it made it or a `t` in it.
+            "e \"$qd/f\" || { echo 'nest-sweep missing'; exit 0; }; "
+            # Nest's mark is an empty regular file with no other hard link: the
+            # one Nest makes always has a link count of 1. A `t` that is there and
+            # is not exactly that is not shown to be Nest's, so nothing in the
+            # directory is touched: not by the marked branch below, and not by
+            # the mark the resume path makes. The link count is read without
+            # following a link (`stat` without `-L`).
+            'if e "$qd/t" && ! { test -f "$qd/t" && ! test -L "$qd/t" '
+            '&& ! test -s "$qd/t" '
+            '&& [ "$(stat -c \'%h\' -- "$qd/t")" = 1 ]; }; '
+            "then echo 'nest-sweep mismatch quarantine-busy'; exit 0; fi; "
             # Marked: an earlier sweep verified this file and began destroying
             # it. Its emptied inode is never put back under the old name.
             'if test -e "$qd/t" && test -f "$qd/f" && ! test -L "$qd/f" '
@@ -3248,11 +3552,28 @@ class SlurmBackend:
             f'set -- $b; i=$2; [ "$1" = {size} ] && [ "$h" = {sha256} ] || k digest; '
             '[ "$3" = 1 ] || k linked; '
             ": nest-sweep-verified; "
-            ': > "$qd/t" || exit 1; '
+            # The mark is made with `set -C`, in a subshell so that no later
+            # redirection inherits it. A `t` that is there is taken as the mark
+            # without another check. `set -C` refuses only a regular file or a
+            # dangling link under that name, and the sweep stops then. Anything
+            # else put under that name in that moment falls under the accepted
+            # window: it can leave no mark, or block the sweep until its
+            # timeout.
+            'test -e "$qd/t" || { ( set -C; : > "$qd/t" ) 2>/dev/null || exit 1; }; '
             ": nest-sweep-marked; "
             f": > {fd} || exit 1; "
             ": nest-sweep-truncated; "
             f"set -- $(stat -L -c '%s %d:%i' {fd}); "
+            # The bytes are destroyed through that descriptor alone. The emptied
+            # name and the mark are then removed by name, after checking that
+            # the name is still the inode that was checked. That removal has
+            # a window: no
+            # command takes a name away only while it is still that inode, so a
+            # file put under the name inside the private directory after that
+            # last check can be removed instead. The window is accepted (the
+            # decision on #431): the directory is Nest's own, made with
+            # `mktemp -d`, and only a process running as the HPC identity can
+            # put a file there.
             '[ "$1" = 0 ] && [ "$2" = "$i" ] || exit 1; '
             '[ "$(stat -c \'%d:%i\' -- "$q" 2>/dev/null)" = "$i" ] '
             '&& rm -f -- "$q" "$qd/t" && rmdir -- "$qd" 2>/dev/null; '
@@ -5022,7 +5343,22 @@ class SlurmBackend:
 
         self._wait_job(job_id, "Environment build", timeout, poll_interval, on_started=on_started)
 
-    def runtime_id(self, architecture: str | None = None) -> str:
+    def login_architecture(self) -> str:
+        """
+        The login node's `uname -m`, for a Platform whose inventory doesn't describe the
+        compute nodes' architecture.
+
+        Raises:
+            `ValueError`: If it is none of `gpu_types.ARCHITECTURES`.
+            [`errors.InfrastructureError`]: If the command fails.
+        """
+        self._require_session(Operation.PREPARE)
+        found = self._run_remote("uname -m")
+        if found not in ARCHITECTURES:
+            raise ValueError("Unknown CPU architecture of the login node")
+        return found
+
+    def runtime_id(self, architecture: str | None = None, *, timeout: float | None = None) -> str:
         """
         Hashes the remote container image checksum and the compute nodes' CPU
         architecture, exactly as `environment-smoke.sbatch` and `worker.sbatch`
@@ -5033,6 +5369,7 @@ class SlurmBackend:
                 `uname -m` reports it there (one of `gpu_types.ARCHITECTURES`), such
                 as the Platform inventory's. Unset uses the login node's `uname -m`,
                 right only when the login and compute nodes share it.
+            timeout (`float`, *optional*): Seconds, instead of `ssh_timeout`.
 
         Returns:
             `str`: SHA-256 runtime ID for `images/uv-python314.sif` and the
@@ -5062,7 +5399,7 @@ class SlurmBackend:
             "sha256sum | cut -d' ' -f1"
         )
 
-        return self._run_remote(command)
+        return self._run_remote(command, **_seconds(timeout))
 
     def runtime_digest(self) -> str:
         """
@@ -5175,6 +5512,15 @@ class SlurmBackend:
         Returns:
             [`backends.slurm.EnvironmentCollection`]: What was removed and kept.
 
+        One command removes at most
+        [`backends.slurm.GC_RUNTIME_LINES_PER_ENVIRONMENT`] stale runtimes of an
+        idle environment; the rest stay for a later pass. So the answer of one
+        command holds at most that many runtime lines per idle environment. When
+        the command fails, times out or overflows, the
+        error carries what it printed before, and
+        [`backends.slurm.SlurmBackend.arrived`] reads from it the removals
+        whose lines arrived whole.
+
         Raises:
             `ValueError`: If an ID or `days` is invalid, or `worker_workdir` is missing.
             [`errors.InfrastructureError`]: If the command fails, the directory
@@ -5217,7 +5563,9 @@ class SlurmBackend:
             '{ test -f "$m" && ! test -L "$m"; } || { echo "nest-gc unmarked $id"; continue; }; '
             f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] '
             '|| { echo "nest-gc recent $id"; continue; }; '
-            'mv -- "$id" "$t/$id" && echo "nest-gc removed $id"; '
+            # A removal whose line cannot be written ends the command: what
+            # was removed before is in the lines that arrived.
+            'mv -- "$id" "$t/$id" && { echo "nest-gc removed $id" || exit 1; }; '
             "done; "
             'if [ -n "$keep" ]; then '
             f"for id in {' '.join(idle)}; do "
@@ -5227,11 +5575,21 @@ class SlurmBackend:
             # period, as for removing it whole.
             f'm="$id/{mark}"; {{ test -f "$m" && ! test -L "$m"; }} || continue; '
             f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] || continue; '
+            "n=0; "
             'for r in "$id"/runtimes/*; do rid=${r##*/}; '
             'case "$rid" in *[!0-9a-f]*) continue ;; esac; [ ${#rid} -eq 64 ] || continue; '
             'case " $keep " in *" $rid "*) continue ;; esac; '
             '{ test -d "$r" && ! test -L "$r"; } || continue; '
-            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" && echo "nest-gc runtime $id $rid"; '
+            # Counted as soon as it is moved, before its line is written: the
+            # count does not depend on the line. At the limit the loop is left:
+            # the rest stay for a later pass. The number is the constant the
+            # answer's limit is sized with. A line which cannot be written ends
+            # the whole command: no more moves, no `nest-gc done`, and a
+            # failure for the caller. The one directory moved before it has
+            # no line; it stays in the trash and a later pass deletes it.
+            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" '
+            '&& { n=$((n + 1)); echo "nest-gc runtime $id $rid" || exit 1; }; '
+            f'[ "$n" -lt {GC_RUNTIME_LINES_PER_ENVIRONMENT} ] || break; '
             "done; done; fi; "
             "exec 9>&-; "
             # Deleting can take long on a parallel file system: it runs on after
@@ -5241,9 +5599,13 @@ class SlurmBackend:
             'nohup rm -rf -- "$t" $old </dev/null >/dev/null 2>&1 & '
             "echo 'nest-gc done'"
         )
-        output = self._ssh_bounded(command, 200 * (len(expired) + len(idle)) + 4096)
+        # One line of at most 200 bytes per environment, and room for the
+        # runtime lines of each idle one.
+        limit = (
+            200 * len(expired) + (200 + 150 * GC_RUNTIME_LINES_PER_ENVIRONMENT) * len(idle) + 4096
+        )
         result = EnvironmentCollection()
-        for raw in output.decode(errors="replace").splitlines():
+        for raw in self._ssh_bounded(command, limit).decode(errors="replace").splitlines():
             found = self._GC_LINE.fullmatch(raw.strip())
             if found is None:
                 raise InfrastructureError(
@@ -5267,6 +5629,31 @@ class SlurmBackend:
             raise InfrastructureError("Environment GC did not finish")
         return result
 
+    def arrived(self, error: InfrastructureError) -> EnvironmentCollection:
+        """
+        What an environment GC command reported it removed before it failed, timed
+        out or overflowed, read from the error's `partial_output` (what the
+        transport read before it raised).
+
+        A line is used only when it arrived whole (it ends with a newline): a cut
+        line, and whatever came after it, is never reported as removed.
+        """
+        result = EnvironmentCollection()
+        output = error.partial_output
+        if not output:
+            return result
+        for raw in output[: output.rfind(b"\n") + 1].splitlines():
+            # Decoded after the cut: a line is read as text only once it is whole.
+            line = raw.decode("utf-8", errors="replace")
+            found = self._GC_LINE.fullmatch(line.strip())
+            if found is None:
+                continue
+            if found.group(1) == "removed":
+                result.removed.append(found.group(2))
+            elif found.group(3) is not None:
+                result.runtimes.append((found.group(3), found.group(4)))
+        return result
+
     _INPUT_ANSWER = re.compile(
         rb"nest-input (deleted|missing|noroot|noenter|mismatch [a-z-]{1,20})\n"
     )
@@ -5278,6 +5665,13 @@ class SlurmBackend:
         a regular file of that name, in the attempt's own directory, whose
         physical path must be exactly `<work_root>/<execution>/attempts/<n>` (no
         symbolic link below `work_root`). Nothing else is removed.
+
+        The check and the removal are two steps a moment apart: another writer
+        of the attempt's directory can change what has the name `input.pkl`
+        between them, and what has that name when the file is removed is
+        removed. This window is an accepted limit. The removal never follows a
+        link and never leaves the attempt's own directory, which the shell
+        stays in.
 
         Returns:
             `str`: `deleted`, `missing` (no such file or directory), or
@@ -5299,8 +5693,11 @@ class SlurmBackend:
             # entered: a directory that cannot be entered (or searched, so what is
             # below it cannot be seen) is not known to be gone, and is retried.
             'cd -P -- "$a" 2>/dev/null || { d="$a"; '
-            'while ! test -e "$d" && ! test -L "$d"; do d=${d%/*}; done; '
-            'if [ "$d" != "$a" ] && (cd -P -- "$d") 2>/dev/null; '
+            # Walk up to the work root, no further: were the root to disappear
+            # meanwhile, an empty `$d` would never leave the loop.
+            'while [ -n "$d" ] && [ "$d" != "$r" ] && ! test -e "$d" && ! test -L "$d"; '
+            "do d=${d%/*}; done; "
+            'if [ -n "$d" ] && [ "$d" != "$a" ] && (cd -P -- "$d") 2>/dev/null; '
             "then echo 'nest-input missing'; else echo 'nest-input noenter'; fi; exit 0; }; "
             '[ "$(pwd -P)" = "$a" ] || { echo \'nest-input mismatch path\'; exit 0; }; '
             "if test -L input.pkl; then echo 'nest-input mismatch link'; "
@@ -5356,7 +5753,9 @@ class SlurmBackend:
             raise ValueError("Malformed disk usage")
         return max(used)
 
-    def environment_ready(self, env_dir: str, *, architecture: str | None = None) -> bool:
+    def environment_ready(
+        self, env_dir: str, *, architecture: str | None = None, timeout: float | None = None
+    ) -> bool:
         """
         Checks the readiness marker and Python path for the current runtime.
 
@@ -5365,6 +5764,8 @@ class SlurmBackend:
                 `worker_workdir/environments`, named with its 64-character hash.
             architecture (`str`, *optional*): The compute nodes' CPU architecture;
                 see [`backends.slurm.SlurmBackend.runtime_id`].
+            timeout (`float`, *optional*): Seconds for all of it, instead of
+                `ssh_timeout` for each command.
 
         Returns:
             `bool`: Whether `.ready` holds `RUNTIME_READY_MARK` and
@@ -5391,7 +5792,8 @@ class SlurmBackend:
         if Path(env_dir) != expected_dir:
             raise ValueError("Invalid environment directory")
 
-        runtime_id = self.runtime_id(architecture)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        runtime_id = self.runtime_id(architecture, **_seconds(timeout))
         runtime_dir = f"{env_dir}/runtimes/{runtime_id}"
         ready = f"{runtime_dir}/.ready"
         python = f"{runtime_dir}/.venv/bin/python"
@@ -5410,7 +5812,8 @@ class SlurmBackend:
             "else printf missing; fi"
         )
 
-        ready = self._run_remote(command) == "ready"
+        left = None if deadline is None else max(0.1, deadline - time.monotonic())
+        ready = self._run_remote(command, **_seconds(left)) == "ready"
         logger.debug(
             "Runtime readiness environment_id=%s runtime_id=%s ready=%s",
             env_id,

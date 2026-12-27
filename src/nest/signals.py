@@ -87,6 +87,19 @@ SIGNALS: dict[str, dict[str, tuple[str, ...]]] = {
     # level against NEST_DISK_HIGH_PERCENT and NEST_DISK_CRITICAL_PERCENT, or
     # `unknown` when the login node did not answer.
     "disk": {"level": ("ok", "high", "critical", "unknown")},
+    # The batched observation of live attempts' Slurm states (#462): one line per
+    # Slurm command it ran. A `_failed` command could not be run or Slurm refused
+    # it, so every attempt it alone could see was left as it was.
+    "slurm_command": {"command": ("squeue", "squeue_failed", "sacct", "sacct_failed")},
+    # The same pass, one line per pass that asked Slurm: `observed` is how many
+    # attempts Slurm reported a state for (none, 1 to 9, 10 or more) and `changed`
+    # how many of them that moved (`some`: one or more). A `failed` pass had a
+    # command that failed or an answer it could not apply.
+    "observe": {
+        "outcome": ("ok", "failed"),
+        "observed": ("none", "few", "many"),
+        "changed": ("none", "some"),
+    },
 }
 """Each signal's fields and their values; `other` is added to every field."""
 

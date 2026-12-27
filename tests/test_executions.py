@@ -2317,7 +2317,7 @@ class InterconnectReportTests(_Base):
 class InterconnectUpgradeTests(_Base):
     """0056 is additive: old attempts stay unset and are never backfilled."""
 
-    UP_TO = "0053_package_downloads"
+    UP_TO = "0055_ended_session_cleanup"
 
     def test_upgrade_adds_nullable_columns_without_changing_existing_rows(self):
         execution, _ = self.register()

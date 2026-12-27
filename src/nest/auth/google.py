@@ -26,6 +26,7 @@ from urllib.parse import urlencode
 
 import jwt
 
+from .. import no_redirect
 from .._logging import get_logger, register_secret
 from ..config import GoogleAuthConfig, SessionPolicy
 from ..db import (
@@ -503,7 +504,7 @@ class GoogleSignIn:
         )
 
     def _exchange(self, code: str, verifier: str) -> str:
-        """Returns the ID token Google issues for `code`."""
+        """Returns the ID token Google issues for `code`. Follows no redirect."""
         secret = self.config.read_client_secret()
         register_secret(secret)
         body = urlencode(
@@ -526,7 +527,7 @@ class GoogleSignIn:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with no_redirect.opener().open(request, timeout=self.timeout) as response:
                 payload = json.loads(response.read(_MAX_RESPONSE_BYTES))
         except urllib.error.HTTPError as exc:
             logger.warning("Sign-in: code exchange refused status=%s", exc.code)

@@ -1344,6 +1344,7 @@ class AutomaticReconciliationTests(_Base):
 
     def setUp(self):
         super().setUp()
+        self.enterContext(self.hpc.timeout_from_hung_command())
         # sacct gets the usual timeout; only sbatch is made to hang.
         self.search = SlurmBackend(dataclasses.replace(self.backend.config, ssh_timeout=10.0))
 

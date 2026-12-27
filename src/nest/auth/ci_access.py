@@ -117,6 +117,9 @@ class GitHubRepositoryLookup:
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
+        # Follows redirects, unlike requests that carry credentials: this one carries none,
+        # and a renamed repository is found through one. GitHub's API asks clients to:
+        # https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#follow-redirects
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 body = response.read(MAX_ANSWER_BYTES + 1)

@@ -76,6 +76,7 @@ Failure injection, for timeout and ambiguity regressions:
   Slurm does, instead of recording it cancelled.
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -88,7 +89,9 @@ import sys
 import textwrap
 import time
 import weakref
+from collections.abc import Generator
 from pathlib import Path
+from unittest import mock
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 
@@ -413,14 +416,35 @@ if not any(a.startswith("--jobs=") for a in sys.argv[1:]):
         if path.read_text() in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING"):
             print(meta(path.name[4:-6]).get("command", ""))
     sys.exit(0)
-job_id = job_flag(sys.argv[1:])
-path = state_file(job_id)
-state = path.read_text() if path.exists() else None
-if state in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING"):
-    fmt = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--format=")), "%T")
+if (STATE / "squeue-jobs-fails").exists():
+    print("squeue: error: Unable to contact slurm controller", file=sys.stderr)
+    sys.exit(1)
+if (STATE / "squeue-jobs-silent").exists():
+    # Failed without a word, as a wrapper or a killed command does.
+    sys.exit(1)
+named = job_flag(sys.argv[1:]).split(",")
+fmt = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--format=")), "%T")
+listed = 0
+listed_all = 0
+# FakeHpc.drop_queue_rows: jobs this answer leaves out whatever their state, while
+# `squeue-jobs-error` is the error it prints after the rows.
+lost_file = STATE / "squeue-rows-lost"
+lost = set(lost_file.read_text().split()) if lost_file.exists() else frozenset()
+error_file = STATE / "squeue-jobs-error"
+for job_id in named:
+    path = state_file(job_id)
+    state = path.read_text() if path.exists() else None
+    # Real Slurm forgets finished jobs after MinJobAge. With several jobs named it
+    # lists those still active, leaves the others out and ends well; asked for one
+    # job it no longer knows, it says so and ends with an error (below).
+    listed_all += 1
+    if state not in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING") or job_id in lost:
+        continue
+    listed += 1
     info = meta(job_id)
     reason = info.get("reason", "None") if state == "PENDING" else "None"
     fields = {
+        "%i": job_id,
         "%T": state,
         "%r": reason,
         "%P": info.get("partition", ""),
@@ -430,8 +454,12 @@ if state in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING"):
         "%N": "fake-node1" if state != "PENDING" else "",
     }
     print("|".join(fields[field] for field in fmt.split("|")))
-else:
-    # Real Slurm forgets finished jobs after MinJobAge.
+if error_file.exists() and lost & set(named):
+    # The rows were printed first, then the error FakeHpc.drop_queue_rows named.
+    sys.stdout.flush()
+    print(error_file.read_text(), file=sys.stderr)
+    sys.exit(1)
+if listed < listed_all and len(named) == 1:
     print("slurm_load_jobs error: Invalid job id specified", file=sys.stderr)
     sys.exit(1)
 """,
@@ -486,6 +514,9 @@ if not any(a.startswith("--jobs=") for a in sys.argv[1:]):
     for _, row in sorted(rows):
         print(row)
     sys.exit(0)
+if (STATE / "sacct-jobs-fails").exists():
+    print("sacct: error: Problem talking to the database", file=sys.stderr)
+    sys.exit(1)
 for job_id in job_flag(sys.argv[1:]).split(","):
     path = state_file(job_id)
     # A job slurmdbd has not recorded yet (FakeHpc.hide_accounting) is absent.
@@ -1100,11 +1131,27 @@ def build_fake_libibverbs(directory: Path) -> Path:
     return _compile(directory, "libibverbs", _FAKE_LIBIBVERBS, "fake verbs library")
 
 
+def _runs_hung_command(pid: int, state: Path) -> bool:
+    """Whether `pid` is still the shell that the fake ssh of `state` started for a command."""
+    try:
+        command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+        leads = os.getpgid(pid) == os.getsid(pid) == pid != os.getpgrp()
+    except OSError:
+        return False
+    # bash -c SCRIPT remote COMMAND FIFO STATE
+    return leads and len(command) == 7 and command[-1] == os.fsencode(state)
+
+
 def _kill_hung_commands(state: Path) -> None:
-    """Kills the sessions of `hang_ssh(after=True)` commands that are still running."""
+    """Kills the sessions of `hang_ssh(after=True)` commands that are still running.
+
+    A `.running` file can outlive its command, and its PID be another process's by now:
+    only a process that is provably the command's own shell gets a signal."""
     for marker in state.glob("after-*.running"):
         try:
-            os.killpg(int(marker.name.split("-")[1].split(".")[0]), signal.SIGKILL)
+            pid = int(marker.name.split("-")[1].split(".")[0])
+            if _runs_hung_command(pid, state):
+                os.killpg(pid, signal.SIGKILL)
         except ValueError, ProcessLookupError, PermissionError:
             pass
 
@@ -1424,19 +1471,54 @@ class FakeHpc:
         line, _, self._after_buffer = self._after_buffer.partition(b"\n")
         return int(line)
 
+    @contextlib.contextmanager
+    def timeout_from_hung_command(self) -> Generator[None]:
+        """
+        Within it, the timeout of an SSH command that `hang_ssh(match, after=True)`
+        intercepts counts from the start of the command on the fake login node. A
+        short timeout could otherwise kill the fake SSH, a Python script, before it has
+        started the command, which then never runs.
+        """
+        communicate = subprocess.Popen.communicate
+
+        def after_the_start(process, input=None, timeout=None):
+            path = self.state / "ssh-fault.json"
+            fault = json.loads(path.read_text()) if path.exists() else {}
+            if fault.get("mode") == "after" and fault["match"] in str(process.args):
+                deadline = time.monotonic() + 60
+                # The process of the command names its files.
+                while process.poll() is None and not self._hung_commands() - known:
+                    if time.monotonic() > deadline:
+                        raise AssertionError("the hung SSH command did not start in 60s")
+                    time.sleep(0.01)
+                known.update(self._hung_commands())
+            return communicate(process, input, timeout)
+
+        known = self._hung_commands()
+        with mock.patch.object(subprocess.Popen, "communicate", after_the_start):
+            yield
+
+    def _hung_commands(self) -> set[Path]:
+        """The output files of the commands `hang_ssh(match, after=True)` has started."""
+        return set(self.state.glob("after-*.out"))
+
     def drop_ssh(self, match: str) -> None:
         """Runs SSH commands containing `match`, then fails with SSH's exit status 255."""
         (self.state / "ssh-fault.json").write_text(json.dumps({"match": match, "mode": "drop"}))
 
-    def hold_jobs(self, state: str, reason: str | None = None) -> None:
+    def hold_jobs(self, state: str | None, reason: str | None = None) -> None:
         """Makes later `sbatch` calls record `state` without running their script.
 
         Args:
-            state (`str`): Slurm state to record, such as `PENDING`.
+            state (`str | None`): Slurm state to record, such as `PENDING`; `None`
+                lets later jobs run, as they do until the first hold.
             reason (`str`, *optional*): Pending reason `squeue` reports, such as
                 `MaxGRESPerAccount`. Unset reports `None`, as Slurm does.
         """
-        (self.state / "hold-state").write_text(state)
+        if state is None:
+            (self.state / "hold-state").unlink(missing_ok=True)
+        else:
+            (self.state / "hold-state").write_text(state)
         if reason is not None:
             (self.state / "hold-reason").write_text(reason)
 
@@ -1532,6 +1614,27 @@ class FakeHpc:
     def fail_sacct_search(self) -> None:
         """Makes a `sacct` search by user and window fail, as when slurmdbd is down."""
         (self.state / "sacct-search-fails").write_text("")
+
+    def drop_queue_rows(self, job_ids: list[int], error: str) -> None:
+        """Makes `squeue --jobs=…` print no row for `job_ids` whatever their state,
+        then print `error` and exit unsuccessfully: a job it was asked for and could
+        not read."""
+        (self.state / "squeue-rows-lost").write_text("\n".join(map(str, job_ids)))
+        (self.state / "squeue-jobs-error").write_text(error)
+
+    def clear_queue_rows(self) -> None:
+        """Ends what `drop_queue_rows` set up."""
+        for name in ("squeue-rows-lost", "squeue-jobs-error"):
+            (self.state / name).unlink(missing_ok=True)
+
+    def silence_queue(self, silent: bool = True) -> None:
+        """Makes `squeue --jobs=…` end with an error and print nothing, as a
+        wrapper that gives up silently or a killed command does."""
+        marker = self.state / "squeue-jobs-silent"
+        if silent:
+            marker.write_text("")
+        else:
+            marker.unlink(missing_ok=True)
 
     def hide_accounting(self, job_id: int, hidden: bool = True) -> None:
         """Makes `sacct` omit a job, as while slurmdbd has not recorded it yet."""

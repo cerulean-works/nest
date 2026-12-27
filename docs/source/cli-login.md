@@ -133,13 +133,14 @@ nest logout --local        # only delete it here
 ```
 
 `nest auth status` never prints a token. `nest logout` deletes the local session
-even when Nest cannot be reached, and says so (on Windows, see also
+even when Nest cannot be reached or doesn't confirm it, and says so with the HTTP status
+of the answer (on Windows, see also
 [Several commands at once](#several-commands-at-once)). Signing in again with `nest login`
 revokes the previous session (see
 [One account per sign-in origin](#one-account-per-sign-in-origin)).
 
 Exit status: 0 on success, 1 when not signed in or the sign-in was denied or
-expired, 2 for invalid configuration, 3 when Nest is unreachable.
+expired, 2 for invalid configuration, 3 when Nest is unreachable or gave no usable answer.
 
 ## Sessions
 
@@ -148,6 +149,28 @@ with the same lifetimes: a short-lived access token (`NEST_AUTH_ACCESS_TOKEN_TTL
 15 minutes by default), a refresh secret rotated on every use, with reuse detection
 (`NEST_AUTH_REFRESH_TTL`, 30 days), and an end however often it is refreshed
 (`NEST_AUTH_SESSION_MAX_LIFETIME`, 30 days). The CLI refreshes it automatically.
+
+Only Nest's own, complete refusal (`401` with the JSON `{"error": "unauthenticated"}`)
+removes the stored login. Any other answer to a refresh, such as a rate limit or a proxy's
+`404` while Nest is being upgraded, keeps it: the command goes on while its access token is
+still valid, and otherwise fails with exit status 3, the HTTP status and when to try again.
+It doesn't repeat the refresh by itself, because the refresh secret may already be used.
+
+A redirect counts as such an answer too, because requests that carry credentials don't
+follow redirects. If a command says that the Nest address answered with a redirect, check
+the configured address (`NEST_AUTH_URL`).
+
+A refresh can also end without a complete answer from Nest: after a timeout, a dropped
+connection, or an answer from something else, such as a proxy's `502` or `504`. The stored
+login stays, but if Nest did renew it, the next refresh sends a used secret. Nest then ends
+the login and records it as reuse (`refresh_reuse`), although nobody stole it: run
+`nest login`.
+
+- **No complete answer** (a timeout, a dropped connection, an answer that breaks off, a
+  redirect): the same command or program never sends that secret again. It goes on while its
+  access token is valid, then fails with exit status 3 and asks you to run it again.
+- **A complete answer from something else** (such as `404`, `429` or `502`), or no
+  connection at all: the same program can try again once its access token has expired.
 
 ### When a login ends
 
@@ -204,6 +227,9 @@ under a lock on `<credentials file>.lock`, an empty file beside it. The lock end
 the program that holds it, so a killed command never blocks the next one. On Linux and
 macOS a command waits for its turn as long as it takes.
 
+A system without file locks never refreshes: when the access token expires, commands ask
+you to run `nest login`.
+
 Windows differs in two ways. A command waits at most 120 seconds for its turn, and the
 file can't be replaced while another program (a virus scanner, a backup, an editor) has
 it open, which a command retries for up to 10 seconds. When that time is over:
@@ -245,11 +271,24 @@ and deletes them, so normally there are none.
   is possible, the next command sends it, which ends the login.
 - **A command killed at the wrong moment** can still lose the renewed login, on every
   system: while its refresh request is under way, or in the short moment between Nest's
-  answer and the first write. The next command then sends the used secret, which ends the
-  login: run `nest login`. Ctrl-C in that short moment takes effect after the write.
+  answer and the first write. Ctrl-C while the request is under way loses it in the same
+  way. The next command then sends the used secret, which ends the login: run
+  `nest login`. Once the headers of Nest's answer have arrived, Ctrl-C takes effect only
+  after the answer is read and the login is saved. If the answer stalls there, that is
+  when 30 seconds have passed without any data.
 
-A system without file locks never refreshes: when the access token expires, commands ask
-you to run `nest login`.
+#### Unfinished files
+
+Nest writes each of these files under a temporary name first, `.<credentials file
+name>.tmp-` and eight random characters, in the same directory. A command that is killed
+while it writes or waits leaves that file, which can hold a secret but is never used. The
+next command that gets the lock deletes it. If `nest logout` can't delete it, it names it.
+
+Nest deletes only regular files of your own with exactly such a name, for the credentials
+file in use, and none on a system without file locks. Versions before this one named them
+`.credentials-` and eight characters, whatever the credentials file. Nest leaves those
+alone, because they could belong to another credentials file in the same directory:
+delete them yourself while no Nest command runs.
 
 ## How it works
 

@@ -2271,6 +2271,12 @@ DEFAULT_ACCOUNTING_BATCH = 100
 MAX_ACCOUNTING_BATCH = 500
 DEFAULT_ACCOUNTING_DEADLINE = 86400.0
 """Seconds after a job ends that its accounting is retried before it is `unavailable`."""
+MIN_OBSERVE_INTERVAL = 10
+"""Smallest `NEST_OBSERVE_INTERVAL`, in whole seconds: the shortest wait between two
+batched Slurm queries of a Platform's live attempts (#462)."""
+MAX_OBSERVE_INTERVAL = 86400
+"""Largest `NEST_OBSERVE_INTERVAL`, in whole seconds: a day. Past it the pass is
+slower than the recovery sweep, which asks for an idle attempt after 13 minutes."""
 DEFAULT_ADMISSION_ABANDON_AFTER = 86400.0
 """
 Seconds a `pending` execution without an attempt stays unchanged before the
@@ -2290,6 +2296,10 @@ DEFAULT_DISK_CRITICAL_PERCENT = 95
 DEFAULT_SCRATCH_INTERVAL = 600.0
 """Seconds between scratch maintenance passes (#431 Phase 2)."""
 MAX_ENV_GC_DAYS = 3650
+MIN_SESSION_CLEANUP_INTERVAL = 60.0
+"""Shortest `NEST_AUTH_SESSION_CLEANUP_INTERVAL`: a minute."""
+MAX_SESSION_CLEANUP_INTERVAL = 30 * 86400.0
+"""Longest `NEST_AUTH_SESSION_CLEANUP_INTERVAL`: 30 days."""
 
 _S3_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 _S3_REGION = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
@@ -2440,6 +2450,12 @@ class ControllerConfig:
             check's levels; 85 and 95.
         scratch_interval (`float`): `NEST_SCRATCH_INTERVAL`, seconds between
             scratch maintenance passes; 600.
+        session_cleanup_interval (`float | None`): `NEST_AUTH_SESSION_CLEANUP_INTERVAL`,
+            seconds between passes that delete the sessions of ended logins (see
+            [`session_cleanup.SessionCleaner`]); unset is off.
+        observe_interval (`int | None`): `NEST_OBSERVE_INTERVAL`, seconds between
+            the batched Slurm queries of the served Platform's live attempts (#462);
+            unset (the default) is off. Needs the Execution Registry.
 
     `providers`, `default_provider`, and `provider` are deprecated read-only aliases
     of `platforms`, `default_platform`, and `platform`.
@@ -2481,6 +2497,7 @@ class ControllerConfig:
     accounting_interval: float = DEFAULT_ACCOUNTING_INTERVAL
     accounting_batch: int = DEFAULT_ACCOUNTING_BATCH
     accounting_deadline: float = DEFAULT_ACCOUNTING_DEADLINE
+    observe_interval: int | None = None
     submission_reconcile: bool = True
     admission_abandon_after: float = DEFAULT_ADMISSION_ABANDON_AFTER
     archive_backend: str = "none"
@@ -2496,6 +2513,7 @@ class ControllerConfig:
     disk_high_percent: int = DEFAULT_DISK_HIGH_PERCENT
     disk_critical_percent: int = DEFAULT_DISK_CRITICAL_PERCENT
     scratch_interval: float = DEFAULT_SCRATCH_INTERVAL
+    session_cleanup_interval: float | None = None
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -2571,6 +2589,7 @@ class ControllerConfig:
             "accounting_interval": self.accounting_interval,
             "accounting_batch": self.accounting_batch,
             "accounting_deadline": self.accounting_deadline,
+            "observe_interval": self.observe_interval,
             "submission_reconcile": self.submission_reconcile,
             "admission_abandon_after": self.admission_abandon_after,
             "archive_backend": self.archive_backend,
@@ -2586,6 +2605,7 @@ class ControllerConfig:
             "disk_high_percent": self.disk_high_percent,
             "disk_critical_percent": self.disk_critical_percent,
             "scratch_interval": self.scratch_interval,
+            "session_cleanup_interval": self.session_cleanup_interval,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -4398,6 +4418,20 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
     )
 
 
+def console_connect_from_environ(
+    environ: Mapping[str, str], redirect_url: str | None
+) -> tuple[ConsoleConnectConfig, list[str]]:
+    """
+    Builds the Console connection settings from an effective environment (env and
+    file merged with a stored document, when one applies), using the same reader
+    and checks as startup. Returns the settings and any problems; on problems the
+    settings are the empty default and must not be served.
+    """
+    reader = _Reader(environ)
+    config = _console_connect(reader, redirect_url)
+    return config, list(reader.problems)
+
+
 def _console_languages(reader: _Reader) -> tuple[str, ...]:
     """`NEST_CONSOLE_LANGUAGES`: a comma-separated list from [`config.CONSOLE_LOCALES`],
     matched without regard to case, in their canonical order with English always first.
@@ -4666,6 +4700,8 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         )
     archive = _archive(reader, execution_registry, database)
     scratch = _scratch(reader, execution_registry, database)
+    session_cleanup_interval = _session_cleanup(reader, database)
+    observe_interval = _observe_interval(reader, execution_registry, database)
     _reserved(reader)
 
     if reader.problems:
@@ -4701,11 +4737,13 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         accounting_interval=accounting_interval,
         accounting_batch=accounting_batch,
         accounting_deadline=accounting_deadline,
+        observe_interval=observe_interval,
         submission_reconcile=submission_reconcile,
         admission_abandon_after=admission_abandon_after,
         **archive,
         **scratch,
         **timeouts,
+        session_cleanup_interval=session_cleanup_interval,
     )
 
 
@@ -4800,6 +4838,38 @@ def _archive(
     }
 
 
+def _observe_interval(
+    reader: _Reader, execution_registry: str, database: DatabaseConfig | None
+) -> int | None:
+    """
+    Reads `NEST_OBSERVE_INTERVAL` (#462; see [`observation.AttemptObserver`]): the
+    seconds between the batched Slurm queries of the served Platform's live
+    attempts, as a whole number from [`config.MIN_OBSERVE_INTERVAL`] to
+    [`config.MAX_OBSERVE_INTERVAL`]. Unset or empty is off. It needs the Execution
+    Registry, whose attempts it observes.
+
+    Returns:
+        `int | None`: The interval in seconds, or `None` when the pass is off.
+    """
+    raw = reader.get("NEST_OBSERVE_INTERVAL")
+    if raw is None:
+        return None
+    if not raw.isdecimal() or not MIN_OBSERVE_INTERVAL <= int(raw) <= MAX_OBSERVE_INTERVAL:
+        reader.fail(
+            "NEST_OBSERVE_INTERVAL must be a whole number of seconds, at least "
+            f"{MIN_OBSERVE_INTERVAL} and at most {MAX_OBSERVE_INTERVAL}, or unset to leave "
+            f"the batched Slurm observation off, got {raw!r}"
+        )
+        return None
+    if execution_registry != "required" or database is None:
+        reader.fail(
+            "NEST_OBSERVE_INTERVAL needs NEST_EXECUTION_REGISTRY=required and a database: "
+            "the registry holds the attempts whose Slurm state is observed"
+        )
+        return None
+    return int(raw)
+
+
 def _scratch(
     reader: _Reader, execution_registry: str, database: DatabaseConfig | None
 ) -> dict[str, Any]:
@@ -4867,6 +4937,34 @@ def _scratch(
         "disk_critical_percent": critical,
         "scratch_interval": interval,
     }
+
+
+def _session_cleanup(reader: _Reader, database: DatabaseConfig | None) -> float | None:
+    """
+    Reads `NEST_AUTH_SESSION_CLEANUP_INTERVAL`: seconds between passes that delete the
+    sessions of ended logins (see [`session_cleanup.SessionCleaner`]); unset is
+    off. It needs the database, where the sessions are.
+    """
+    if reader.get("NEST_AUTH_SESSION_CLEANUP_INTERVAL") is None:
+        return None
+    before = len(reader.problems)
+    interval = reader.seconds("NEST_AUTH_SESSION_CLEANUP_INTERVAL", 0.0)
+    if len(reader.problems) == before and not (
+        MIN_SESSION_CLEANUP_INTERVAL <= interval <= MAX_SESSION_CLEANUP_INTERVAL
+    ):
+        reader.fail(
+            "NEST_AUTH_SESSION_CLEANUP_INTERVAL must be a number of seconds from "
+            f"{MIN_SESSION_CLEANUP_INTERVAL:.0f} to {MAX_SESSION_CLEANUP_INTERVAL:.0f}, got "
+            f"{reader.get('NEST_AUTH_SESSION_CLEANUP_INTERVAL')!r}"
+        )
+        return None
+    if database is None:
+        reader.fail(
+            "NEST_AUTH_SESSION_CLEANUP_INTERVAL needs NEST_DATABASE_URL: sessions are stored "
+            "in the database"
+        )
+        return None
+    return interval
 
 
 _ARCHIVE_S3_SETTINGS = (

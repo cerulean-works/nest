@@ -4,6 +4,7 @@
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import Breakdown from '#lib/components/usage/Breakdown.svelte';
+	import CpuBreakdown from '#lib/components/usage/CpuBreakdown.svelte';
 	import RangePicker from '#lib/components/usage/RangePicker.svelte';
 	import UsageFacts from '#lib/components/usage/UsageFacts.svelte';
 	import { m } from '#lib/paraglide/messages.js';
@@ -33,7 +34,14 @@
 	const owner = (p: PairRow) =>
 		p.user_id ? (userNames.get(p.user_id) ?? p.user_id) : m.usage_service_identity();
 
-	const figures = <R extends { gpu_hours: number; attempts: number; uncounted: { total: number } }>(
+	const figures = <
+		R extends {
+			gpu_hours: number;
+			cpu_hours: number;
+			attempts: number;
+			uncounted: { total: number };
+		}
+	>(
 		hideCounts = false
 	): Column<R>[] => [
 		{
@@ -42,6 +50,13 @@
 			align: 'end',
 			value: (r) => r.gpu_hours,
 			format: (r) => hours(r.gpu_hours)
+		},
+		{
+			id: 'cpu_hours',
+			label: m.usage_cpu_hours(),
+			align: 'end',
+			value: (r) => r.cpu_hours,
+			format: (r) => hours(r.cpu_hours)
 		},
 		{
 			id: 'attempts',
@@ -105,6 +120,13 @@
 			format: (p) => hours(p.gpu_hours)
 		},
 		{
+			id: 'cpu_hours',
+			label: m.usage_cpu_hours(),
+			align: 'end',
+			value: (p) => p.cpu_hours,
+			format: (p) => hours(p.cpu_hours)
+		},
+		{
 			id: 'attempts',
 			label: m.usage_attempts(),
 			align: 'end',
@@ -145,15 +167,25 @@
 			>
 		{/snippet}
 		<div class="grid gap-6">
-			<div class="grid max-w-xs">
+			<div class="grid max-w-xl grid-cols-2 gap-3">
 				<StatTile
 					title={m.usage_every_project()}
 					value={hours(usage.total.gpu_hours)}
 					unit={m.usage_gpu_hours()}
 				/>
+				<StatTile
+					title={m.usage_every_project_cpu_hours()}
+					value={hours(usage.total.cpu_hours)}
+					unit={m.usage_cpu_hours()}
+				/>
 			</div>
-			<UsageFacts uncounted={usage.total.uncounted} failed={view.failed} />
+			<UsageFacts
+				uncounted={usage.total.uncounted}
+				cpuUncounted={usage.total.cpu_uncounted}
+				failed={view.failed}
+			/>
 			<Breakdown rows={usage.total.breakdown} label={m.usage_all_by_platform()} />
+			<CpuBreakdown rows={usage.total.cpu_breakdown} label={m.usage_cpu_by_platform()} />
 			<Section title={m.nav_projects()} id="usage-projects">
 				<Table
 					label={m.usage_by_project()}

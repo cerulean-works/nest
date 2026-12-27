@@ -21,8 +21,11 @@ from uuid import uuid4
 import pytest
 from test_wheel_store import _wheel
 
+from nest.audit import AuditLog
 from nest.db.connection import DatabaseError
 from nest.db.packages import DownloadProgress, PackageRegistry
+from nest.errors import DatabaseUnavailableError
+from nest.package_audit import DownloadAudit, Requester
 from nest.package_download import (
     Downloaded,
     DownloadFailed,
@@ -40,6 +43,7 @@ from nest.shared_preparation import (
     Preparations,
     Slot,
     Times,
+    TooManyStarts,
     WaitingFull,
     _Threads,
 )
@@ -50,6 +54,28 @@ FILES = (b"pyproject", b"lock")
 LIST = "1" * 64
 REFUSALS = (Refusal("demo", "1.0", "no_wheel"),)
 WAIT = 20.0
+
+
+def _who(attempt: int) -> Requester:
+    return Requester(f"exec-{attempt}", uuid4(), uuid4())
+
+
+class Audit(AuditLog):
+    """Keeps the records. `fail` counts required ones that can't be stored."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.records: list[dict[str, Any]] = []
+        self.fail = 0
+
+    def record(self, event, outcome, **values):
+        if values.get("required") and self.fail:
+            self.fail -= 1
+            raise DatabaseUnavailableError("down")
+        self.records.append({"event": event, "outcome": outcome, **values})
+
+    def told(self) -> list[tuple[str, str]]:
+        return [(r["resource_id"], r["reason"]) for r in self.records]
 
 
 class Registry:
@@ -95,21 +121,29 @@ class Downloads:
 
     def __init__(self) -> None:
         self.running = 0
+        self.begun = 0  # Those of them that have told their progress.
         self.most = 0
         self.started = 0
         self.lock = threading.Lock()
         self.end = threading.Event()
         self.error: Exception | None = None
+        self.silent = False  # The login node never answers the store's first step.
 
-    def run(self, wheels, *, begin, wanted, progress):
+    def run(self, wheels, *, begin, wanted, progress, gained):
         with self.lock:
             self.running += 1
             self.started += 1
             self.most = max(self.most, self.running)
+        begun = 0
         try:
             if not begin(LIST, [w.sha256 for w in wheels], 1):
                 raise DownloadStopped
-            progress(DownloadProgress("downloading", 0, 1))
+            if not self.silent:
+                progress(DownloadProgress("downloading", 0, 1))
+            self.gained = gained
+            with self.lock:
+                begun = 1
+                self.begun += 1
             while not self.end.wait(0.002):
                 if not wanted(0):
                     raise DownloadStopped
@@ -119,6 +153,7 @@ class Downloads:
         finally:
             with self.lock:
                 self.running -= 1
+                self.begun -= begun
 
 
 class World:
@@ -162,7 +197,7 @@ class World:
 
     def admit(self, member: Member) -> int:
         attempt = next(self.numbers)
-        member.admitted(attempt)
+        member.admitted(attempt, _who(attempt))
         self.now += 0.001  # So that the order of admission is clear.
         return attempt
 
@@ -181,7 +216,7 @@ class World:
             time.sleep(0.002)
 
     def downloading(self, count: int = 1) -> None:
-        self.until(lambda: self.downloads.running == count)
+        self.until(lambda: self.downloads.running == self.downloads.begun == count)
 
     def finish_download(self) -> None:
         self.downloads.end.set()
@@ -190,7 +225,9 @@ class World:
     def settled(self) -> None:
         """Nothing is left: no slot, no group, no memory, no thread at work."""
         self.until(lambda: not self.shared._groups and not self.downloads.running)
-        assert self.slots.held() == 0 and self.shared._bytes == 0
+        # A thread gives the slot back a moment after its download has ended.
+        self.until(lambda: self.slots.held() == 0)
+        assert self.shared._bytes == 0
 
 
 @pytest.fixture
@@ -501,17 +538,64 @@ def test_a_lead_never_goes_to_a_cancelled_run(world, monkeypatch):
     world.settled()
 
 
-def test_a_download_goes_on_for_a_run_that_is_not_admitted_yet(world):
+def test_a_download_stops_until_a_run_is_admitted(world):
+    """The run that isn't admitted yet keeps the slot, but nothing is downloaded for it."""
     first = world.waiting()
     world.downloading()
     with world.join("bob") as second:
         first.leave()
         group = world.shared._groups[KEY]
-        assert world.shared._wanted(group, 0) and world.shared._wanted(group, 15)
-        time.sleep(0.05)
-        assert world.downloads.running == world.downloads.started == 1
+        assert not world.shared._wanted(group, 0) and not world.shared._wanted(group, 15)
+        world.until(lambda: not group.working)
+        world.now += 30
+        for _ in range(3):
+            world.shared.tick()
+        assert (world.downloads.running, world.downloads.started) == (0, 1)
+        assert world.slots.held() == 1
         world.admit(second)
-        world.until(lambda: world.slots._held["bob"] == 1)
+        world.downloading()
+        assert (world.downloads.started, world.slots._held["bob"]) == (2, 1)
+    world.settled()
+
+
+def test_calls_at_the_same_time_start_no_more_than_the_limit():
+    """One call for each environment that exists already is free, also when it was made a
+    moment ago."""
+    world = World()
+    left, asked = [None] * 3, []
+    barrier = threading.Barrier(16)
+    joined: list[Member] = []
+    refused: list[int] = []
+
+    def may_start(principal):
+        asked.append(principal)
+        time.sleep(0.002)  # Another call would get in here.
+        return bool(left) and left.pop() is None
+
+    def call(number: int) -> None:
+        # Twelve different environments, and four calls for one more.
+        key = Key(f"{min(number, 12):064x}", "x86_64")
+        barrier.wait(WAIT)
+        try:
+            joined.append(world.shared.join(key, FILES, "alice", size=1, may_start=may_start))
+        except TooManyStarts:
+            refused.append(number)
+
+    threads = [threading.Thread(target=call, args=(n,)) for n in range(16)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(WAIT)
+    groups = world.shared._groups
+    assert len(groups) == 3 and len(joined) + len(refused) == 16
+    assert len(asked) == len(refused) + 3  # Whoever found an environment wasn't counted.
+    # Whichever three they are, another call for one of them is free.
+    joined += [world.shared.join(k, FILES, "bob", size=1, may_start=may_start) for k in groups]
+    assert len(asked) == len(refused) + 3
+    assert sum(len(g.members) for g in groups.values()) == world.shared._bytes == len(joined)
+    assert world.asked == [] and world.slots.held() == 0
+    for member in joined:
+        member.leave()
     world.settled()
 
 
@@ -775,6 +859,27 @@ def test_the_wait_for_another_runs_build_ends(world):
     world.settled()
 
 
+def test_no_run_is_told_that_nothing_was_submitted_once_a_build_was(world):
+    """Also when the store had every package, so that no download began."""
+    world.shared._times = Times(download=100.0, build=1000.0)
+    world.downloads.silent = True
+    a, b = world.waiting("alice"), world.waiting("bob")
+    world.downloading()
+    world.finish_download()
+    world.until(lambda: state(a) == ("build", None))
+    since = world.now
+    for later in (101, 999):
+        world.now = since + later
+        world.shared.tick()
+        assert state(b) is None
+    world.now = since + 1001
+    world.shared.tick()
+    assert state(b) == ("failed", "build_wait_timeout")
+    a.leave()
+    b.leave()
+    world.settled()
+
+
 @pytest.mark.parametrize("ending", ["timeout", "lost"])
 def test_a_run_that_ended_stays_so_when_the_group_ends_later(world, ending):
     """Its reservation is released, so it must never be told to go on."""
@@ -951,13 +1056,16 @@ def test_an_error_during_a_download_keeps_its_slot_until_it_has_stopped(world, m
 
 def test_the_time_limits_hold_when_the_update_fails_unexpectedly(world):
     world.shared._times = Times(download=100.0)
+    # Only the timer meets the error. The download asks the same registry on its own
+    # thread, and would end with "internal" if it came first.
+    world.shared._wanted = lambda group, age: True
     with world.waiting() as member:
         world.downloading()
         world.registry.errors = [cast(Exception, ValueError("broken"))] * 1000
         world.now += 101
         world.shared.tick()
         assert state(member) == ("failed", "download_timeout")
-    world.registry.errors = []
+    world.finish_download()
     world.settled()
 
 
@@ -1063,7 +1171,7 @@ def test_close_wakes_everyone_and_starts_nothing(world):
     for member in (a, b, c, late):
         member.leave()
     deadline = time.monotonic() + WAIT
-    while world.downloads.running and time.monotonic() < deadline:
+    while (world.downloads.running or world.slots.held()) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert world.downloads.running == world.slots.held() == 0
     assert world.downloads.started == 1
@@ -1071,10 +1179,8 @@ def test_close_wakes_everyone_and_starts_nothing(world):
 
 
 def test_no_step_starts_when_close_comes_during_the_question(world, monkeypatch):
-    """The database is asked before a step, and the answer comes after `close`. The run
-    that isn't admitted yet, for which a download goes on, doesn't count any more."""
-    member, undecided = world.join("alice"), world.join("bob")
-    world.admit(member)
+    """The database is asked before a step, and the answer comes after `close`."""
+    member = world.waiting()
     group = member._group
     assert world.shared._wanted(group, 0)
     keep = world.registry.keep_waiting
@@ -1085,7 +1191,6 @@ def test_no_step_starts_when_close_comes_during_the_question(world, monkeypatch)
         return found
 
     monkeypatch.setattr(world.registry, "keep_waiting", answer)
-    assert undecided.wait(0) is None
     assert not world.shared._wanted(group, 0)
 
 
@@ -1237,12 +1342,12 @@ def test_a_run_that_is_not_admitted_yet_keeps_the_slot(one_slot):
     group = b._group
     assert b.check(1).state == "download"
     _end_all(world, "lost", a)
-    for _ in range(3):
-        world.shared.pump()
+    world.until(lambda: not group.working)
     assert world.slots.held() == 1 and group.slot is not None
     world.admit(b)
-    world.until(lambda: world.slots._held["bob"] == 1)
-    assert world.downloads.started == 1  # It never stopped.
+    world.now += 2  # A download that stopped begins again after a second.
+    world.downloading()
+    assert world.slots._held["bob"] == 1
     b.leave()
     world.until(lambda: world.slots.held() == 0)
     a.leave()
@@ -1482,6 +1587,269 @@ def test_close_ends_the_threads_that_have_nothing_to_do():
         assert not thread.is_alive()
     for member in (a, b):
         member.leave()
+
+
+# The audit log -----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def audited():
+    log = Audit()
+    world = World(audit=DownloadAudit(log))
+    yield world, log
+    world.shared.close()
+
+
+def test_a_download_is_recorded_before_it_starts_and_when_it_ends(audited):
+    world, log = audited
+    a = world.waiting("alice")
+    world.until(lambda: hasattr(world.downloads, "gained"))
+    [start] = log.records
+    assert (start["event"], start["outcome"], start["required"]) == (
+        "packages.download",
+        "succeeded",
+        True,
+    )
+    details = start["details"]
+    assert details["planned_files"] == 1 and details["planned_bytes"] == 1
+    assert details["hosts"] == _wheel().host
+    b = world.waiting("bob")
+    world.until(lambda: len(log.records) == 2)
+    world.downloads.gained(_wheel(), 100)
+    world.downloads.gained(_wheel(), 50)
+    world.finish_download()
+    world.until(lambda: state(a) == ("build", None))
+    assert log.told() == [("exec-1", "started"), ("exec-2", "joined"), ("exec-1", "finished")]
+    end = log.records[-1]["details"]
+    assert (end["files"], end["bytes"], end["hosts"]) == (1, 150, _wheel().host)
+    # One random ID links them, and nothing else does.
+    assert len({r["details"]["download_id"] for r in log.records}) == 1
+    joined = log.records[1]
+    assert set(joined["details"]) == {"download_id"}
+    assert joined["project_id"] != start["project_id"]
+    # A run that comes for the build has its own record too.
+    c = world.waiting("carol")
+    world.until(lambda: len(log.records) == 4)
+    assert log.told()[-1] == ("exec-3", "joined")
+    for member in (a, b, c):
+        member.leave()
+
+
+@pytest.mark.parametrize("fail", [1, 10**6])
+def test_nothing_is_downloaded_without_the_first_record(audited, monkeypatch, fail):
+    world, log = audited
+    log.fail = fail
+    begun = []
+
+    def run(wheels, *, begin, wanted, progress, gained):
+        for _ in range(3):  # As the real loop does.
+            try:
+                if begin(LIST, [w.sha256 for w in wheels], 1):
+                    begun.append(len(log.records))
+                    return Downloaded(LIST, ())
+            except DatabaseError:
+                continue
+        raise DatabaseError("away")
+
+    monkeypatch.setattr(world.downloads, "run", run)
+    a = world.waiting()
+    world.until(lambda: state(a) is not None)
+    if fail == 1:
+        assert begun == [1] and state(a) == ("build", None)
+        assert log.told() == [("exec-1", "started"), ("exec-1", "finished")]
+    else:
+        assert begun == [] and state(a) == ("failed", "database")
+        assert log.records == []
+    a.leave()
+
+
+def test_a_new_leading_run_closes_the_old_record_although_that_run_is_gone(audited):
+    world, log = audited
+    a, b = world.waiting("alice"), world.waiting("bob")
+    world.until(lambda: len(log.records) == 2)
+    world.downloads.gained(_wheel(), 100)
+    log.fail = 2
+    a.leave()
+    # The new record can't be written at first. It is tried again, the old one isn't.
+    world.until(lambda: len(log.records) == 4)
+    world.downloads.gained(_wheel(), 7)
+    world.downloads.error = DownloadFailed("refused", _wheel().sha256)
+    world.finish_download()
+    world.until(lambda: state(b) is not None)
+    assert log.told() == [
+        ("exec-1", "started"),
+        ("exec-2", "joined"),
+        ("exec-1", "handed_over"),
+        ("exec-2", "started"),
+        ("exec-2", "refused"),
+    ]
+    assert [r["details"].get("bytes") for r in log.records] == [None, None, 100, None, 7]
+    assert [r["outcome"] for r in log.records] == ["succeeded"] * 4 + ["failed"]
+    b.leave()
+
+
+def test_a_download_that_nobody_waits_for_is_closed_and_a_new_one_has_its_own_id(audited):
+    world, log = audited
+    a, b = world.waiting("alice"), world.join("bob")  # Bob keeps the group.
+    world.until(lambda: len(log.records) == 1)
+    a.leave()
+    world.until(lambda: len(log.records) == 2)
+    assert log.told()[-1] == ("exec-1", "stopped")
+    world.until(lambda: not b._group.working)
+    world.admit(b)
+    world.now += 2
+    world.until(lambda: len(log.records) == 3)
+    assert log.told()[-1] == ("exec-2", "started")  # And it never joined the old one.
+    ids = [r["details"]["download_id"] for r in log.records]
+    assert ids[0] == ids[1] != ids[2]
+    b.leave()
+
+
+def test_a_run_admitted_while_a_download_stops_belongs_to_the_next_one_only(audited):
+    """The download was told to stop, but hasn't yet."""
+    world, log = audited
+    told, stop = threading.Event(), threading.Event()
+    wanted = world.shared._wanted
+
+    def slow(*args):
+        found = wanted(*args)
+        if not found:
+            told.set()
+            assert stop.wait(WAIT)
+        return found
+
+    world.shared._wanted = slow
+    a, b, c = world.waiting("alice"), world.join("bob"), world.join("carol")
+    world.until(lambda: len(log.records) == 1)
+    a.leave()
+    assert told.wait(WAIT)
+    world.admit(b)
+    world.admit(c)
+    for _ in range(3):
+        world.shared.pump()
+    assert log.told() == [("exec-1", "started")]
+    stop.set()
+    world.until(lambda: not b._group.working)
+    world.now += 2
+    world.until(lambda: len(log.records) == 4)
+    for _ in range(3):
+        world.shared.pump()
+    assert log.told() == [
+        ("exec-1", "started"),
+        ("exec-1", "stopped"),
+        ("exec-2", "started"),
+        ("exec-3", "joined"),
+    ]
+    ids = [r["details"]["download_id"] for r in log.records]
+    assert ids[0] == ids[1] != ids[2] == ids[3]
+    b.leave()
+    c.leave()
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_run_admitted_while_a_download_ends_joins_it_once(audited, when):
+    world, log = audited
+    end = world.shared._end_audit
+    a, b = world.waiting("alice"), world.join("bob")
+
+    def ending(group, reason):
+        for step in ("before", "after"):
+            if step == when:
+                world.admit(b)
+                for _ in range(3):
+                    world.shared.pump()
+            if step == "before":
+                end(group, reason)
+
+    world.shared._end_audit = ending
+    world.until(lambda: len(log.records) == 1)
+    world.finish_download()
+    world.until(lambda: state(a) == ("build", None) and len(log.records) == 3)
+    for _ in range(3):
+        world.shared.pump()
+    assert sorted(log.told()) == [
+        ("exec-1", "finished"),
+        ("exec-1", "started"),
+        ("exec-2", "joined"),
+    ]
+    assert len({r["details"]["download_id"] for r in log.records}) == 1
+    a.leave()
+    b.leave()
+
+
+def test_a_run_never_joins_the_old_record_before_the_next_download_begins(audited):
+    world, log = audited
+    a, b, c = world.waiting("alice"), world.join("bob"), world.join("carol")
+    world.until(lambda: len(log.records) == 1)
+    a.leave()
+    world.until(lambda: len(log.records) == 2 and not b._group.working)
+    run, entered, go_on = world.downloads.run, threading.Event(), threading.Event()
+
+    def late(*args, **values):
+        entered.set()
+        assert go_on.wait(WAIT)
+        return run(*args, **values)
+
+    world.downloads.run = late
+    world.admit(b)
+    world.now += 2
+    world.until(entered.is_set)
+    world.admit(c)
+    for _ in range(3):
+        world.shared.pump()
+    assert log.told() == [("exec-1", "started"), ("exec-1", "stopped")]
+    go_on.set()
+    world.until(lambda: len(log.records) == 4)
+    assert log.told()[2:] == [("exec-2", "started"), ("exec-3", "joined")]
+    ids = [r["details"]["download_id"] for r in log.records]
+    assert ids[0] == ids[1] != ids[2] == ids[3]
+    b.leave()
+    c.leave()
+
+
+def test_a_run_admitted_after_a_download_failed_joins_no_record(audited):
+    """Its record is closed, but the runs haven't been told yet."""
+    world, log = audited
+    end = world.shared._end_audit
+    a, b = world.waiting("alice"), world.join("bob")
+
+    def ending(group, reason):
+        end(group, reason)
+        world.admit(b)
+        world.shared.pump()
+
+    world.shared._end_audit = ending
+    world.downloads.error = DownloadFailed("store_full")
+    world.until(lambda: len(log.records) == 1)
+    world.finish_download()
+    world.until(lambda: state(a) == state(b) == ("failed", "store_full"))
+    assert log.told() == [("exec-1", "started"), ("exec-1", "store_full")]
+    a.leave()
+    b.leave()
+
+
+def test_a_run_without_a_name_is_refused_when_downloads_are_recorded(audited):
+    world, _ = audited
+    member = world.join()
+    with pytest.raises(ValueError, match="audit"):
+        member.admitted(1)
+    member.leave()
+
+
+def test_a_refused_check_delays_no_waiting_run():
+    """The login node answered, so the wheels are chosen at once for whoever waits."""
+    world = World(total=2)  # One slot for each principal.
+    first = world.waiting("alice", OTHER)
+    world.downloading()
+    asking, waits = world.join("alice"), world.waiting("bob")
+    assert asking.check(1).limit == LimitReached("user", 1)
+    asking.leave()
+    now = world.now
+    world.downloading(2)
+    assert world.now == now and len(world.asked) == 2
+    for member in (first, waits):
+        member.leave()
+    world.settled()
 
 
 # Many threads at once -----------------------------------------------------------------------------
