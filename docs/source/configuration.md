@@ -878,8 +878,9 @@ The store that is being built for this has requirements to check with the site e
   is passed. Two Controllers that download at the same moment can go over it together.
   Measuring a slow store can take up to five minutes, and the Controller's other
   downloads on that Platform wait meanwhile. When that isn't enough, the Controller logs
-  `Wheel store's size is not known`, and only the free space and the run's own packages
-  are compared with their limits.
+  `Wheel store's size is not known`. It then goes on with the last size it measured and
+  what its own downloads added since. If it has measured none since it started, it counts
+  only its own downloads. The free space is always compared.
 - **The compute nodes that build environments must see the store and be able to write to
   it.** Each build job links its wheels into a directory of its own there, or copies them
   when the filesystem has no hard links, and checks them again. A job that can't write

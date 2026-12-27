@@ -415,12 +415,76 @@ def test_a_store_without_a_known_size_is_told_in_the_log(caplog):
     Run(Script(prepare=[holds(used=None, present=(True,))])).run()
     assert caplog.text == ""
     assert Run(Script(prepare=[holds(used=LIMIT)])).fails() == "store_full"
-    assert f"used={LIMIT} limit={LIMIT}" in caplog.text
+    assert f"used={LIMIT} measured=yes limit={LIMIT}" in caplog.text
+    caplog.clear()
+    # The number that decided, and that nobody measured it now.
+    state = holds(5, used=None)
+    assert Run(Script(prepare=[state]), wheel=_wheel(size=LIMIT + 1)).fails() == "store_full"
+    assert f"used=5 measured=no limit={LIMIT}" in caplog.text
 
 
 def test_a_full_store_does_not_stop_a_run_that_has_everything():
     run = Run(Script(prepare=[holds(used=LIMIT + 5, free=0, present=(True,))]))
     assert run.run().fetched == ()
+
+
+GB = 1000**3
+
+
+def _admits(space: Space, run: str, size: int, *, used: int | None, there: int = 0) -> bool:
+    return space.admit(run, holds(there, used=used), [_wheel(size=size)])
+
+
+@pytest.mark.parametrize(("size", "fits"), [(30, False), (21, False), (20, True)])
+def test_an_unknown_size_never_forgets_what_other_downloads_added(size, fits):
+    """The first one has 25 of its 30 GB. Only 5 are still reserved for it."""
+    space = Space(50 * GB)
+    assert _admits(space, "first", 30 * GB, used=None)
+    space.change("first", added=25 * GB, need=5 * GB)
+    assert _admits(space, "second", size * GB, used=None) == fits
+    # Nor when the first one has ended: its wheel is still there.
+    space.end("second")
+    space.change("first", added=5 * GB, need=0)
+    space.end("first")
+    assert _admits(space, "third", size * GB, used=None) == fits
+
+
+def test_an_unknown_size_never_forgets_a_measurement():
+    space = Space(50 * GB)
+    assert _admits(space, "first", GB, used=40 * GB)
+    space.end("first")
+    assert not _admits(space, "second", 11 * GB, used=None)
+    assert _admits(space, "second", 10 * GB, used=None)
+    space.end("second")
+    # A run's own bytes that are there can be more than what was known.
+    assert not _admits(space, "third", 51 * GB, used=None, there=45 * GB)
+    assert not _admits(space, "fourth", 6 * GB, used=None)
+
+
+def test_a_run_that_looks_again_does_not_count_its_bytes_twice():
+    space = Space(50 * GB)
+    assert _admits(space, "run", 50 * GB, used=30 * GB, there=30 * GB)
+    assert _admits(space, "run", 50 * GB, used=None, there=30 * GB)
+    space.change("run", added=10 * GB, need=10 * GB)
+    assert _admits(space, "run", 50 * GB, used=None, there=40 * GB)
+
+
+def test_a_new_measurement_can_lower_the_size():
+    space = Space(50 * GB)
+    assert _admits(space, "first", GB, used=49 * GB)
+    space.end("first")
+    assert not _admits(space, "second", 30 * GB, used=None)
+    assert _admits(space, "second", 30 * GB, used=20 * GB)
+    space.end("second")
+    assert _admits(space, "third", 30 * GB, used=None)
+
+
+@pytest.mark.parametrize("used", [None, 0])
+def test_a_run_that_is_larger_than_the_limit_is_refused(used):
+    space = Space(50 * GB)
+    assert not _admits(space, "large", 50 * GB + 1, used=used)
+    assert not _admits(space, "large", 51 * GB, used=used, there=GB - 1)
+    assert _admits(Space(50 * GB), "all of it", 50 * GB, used=used)
 
 
 class Two:
@@ -467,6 +531,15 @@ def test_two_downloads_fit_only_together(spare, answer):
     two = Two([part(10), COMPLETE], [holds(used=used)])
     assert two.run() == answer
     two = Two([part(10), COMPLETE], [holds(free=2 * SIZE - 10 + spare)])
+    assert two.run() == answer
+
+
+@pytest.mark.parametrize(("spare", "answer"), [(0, None), (-1, "store_full")])
+def test_two_downloads_whose_size_nobody_could_measure(spare, answer):
+    """The first got all but 5 bytes before the second looked. The store was measured before
+    that, and then never again."""
+    first = [FetchResult("partial", SIZE - 5, SIZE - 5), COMPLETE]
+    two = Two(first, [holds(used=None)], used=LIMIT - 2 * SIZE - spare)
     assert two.run() == answer
 
 

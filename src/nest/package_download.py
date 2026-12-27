@@ -157,9 +157,11 @@ class Space:
         Whether what `run` still needs fits, beside the other downloads. Then it is
         reserved until [`package_download.Space.end`].
 
-        A size that isn't known (`state.used`) is taken as the run's own wheels that are
-        there. So a slow store stays usable, and a run that is larger than the limit by
-        itself is refused all the same.
+        When measuring took too long (`state.used` is `None`), what was known before stays:
+        the last measurement, and what this Controller's downloads added since. It is at
+        least the run's own wheels that are there. So a slow store stays usable, and a run
+        that is larger than the limit by itself is refused all the same. Before the first
+        measurement, other files in the store aren't counted.
         """
         here = need = 0
         unsized = False
@@ -168,8 +170,10 @@ class Space:
             here += size if there else part
             need += 0 if there else max(size - part, 0)
             unsized = unsized or (not there and wheel.size is None)
-        used = here if state.used is None else state.used
         with self._lock:
+            # A measurement can lower the number. Not knowing can't: other downloads have
+            # added bytes that their reservations don't hold any more.
+            used = max(self._used, here) if state.used is None else state.used
             self._used = used
             others = sum(n for key, n in self._needs.items() if key is not run)
             # A wheel of unknown size needs room for at least one byte.
@@ -181,8 +185,10 @@ class Space:
             logger.warning("Wheel store's size is not known: measuring it took too long")
         if not fits:
             logger.warning(
-                "Wheel store has no room used=%s limit=%s free=%s needed=%s other_downloads=%s",
-                "unknown" if state.used is None else used,
+                "Wheel store has no room used=%s measured=%s limit=%s free=%s needed=%s "
+                "other_downloads=%s",
+                used,
+                "no" if state.used is None else "yes",
                 self.limit,
                 state.free,
                 need,
