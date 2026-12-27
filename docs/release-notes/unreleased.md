@@ -405,3 +405,21 @@
   hint from its recorded exception type. The build script takes a fifth argument,
   so deploy `scripts/` (the worker bundle) of the same commit. See *Run where
   compute nodes have no network*.
+- **The Slurm benchmark harness starts each job from a structured runner and
+  proves the runtime it used, inside the job (#167).** The matrix's `runner` is an
+  object (`nest.bench.matrix/v2`), no longer a command line: the Platform's
+  container program (`apptainer`, `singularity` or an absolute path to either),
+  the image file and the environment lock by absolute path and SHA-256, the
+  options `--nv` and `--no-oci`, and the interpreter uv starts in the lock's
+  project. Before the first workload step, every rank hashes, from inside its
+  container, the image file the container runtime reports it started and the
+  approved lock, and checks its environment against the lock's project. A rank
+  that cannot prove all three ends the job before any workload, and the
+  submission ledger names the reason. The report (`nest.bench.report/v3`) carries
+  the proof under `proof` (what was approved and what each job's ranks
+  established) and refuses a run whose proof differs; the plan is
+  `nest.bench.plan/v3` and the accounting record `nest.bench.accounting/v2`.
+  **Compatibility:** a plan or accounting record made with the earlier schemas
+  is refused, so a plan made before this change needs a new plan, approval and GO
+  before any live batch. No live job was run or authorised by this change. Docs:
+  *Benchmark Slurm launch settings for performance profiles*.

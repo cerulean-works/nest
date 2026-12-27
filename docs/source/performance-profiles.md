@@ -86,7 +86,8 @@ the exact plan. It never cancels a job.
 | `plan MATRIX --out DIR` | anywhere | Validates a matrix and its budget, writes `plan.json`, `profile.json`, a copy of the harness and one `job-N.sbatch` per job. Submits nothing |
 | `approve --plan … --approver … --expires … --out APPROVAL` | anywhere | Writes the operator's approval record for one plan digest, its Platform and budget. Submits nothing |
 | `submit --plan … --approval … --approval-digest …` | login node, after a GO | Checks the approval, budget and plan directory, then runs `sbatch` once per planned job, one job at a time, recording each in `submissions.json` |
-| `run …` | inside one `srun` task | Probes the task's layout, runs one workload, writes one JSON record |
+| `prove …` | inside one `srun` task, before any workload | Proves from inside the task's container which image file and environment lock are in use, and writes `proof/rank<N>.json` |
+| `run …` | inside one `srun` task | Probes the task's layout, runs one workload, writes one JSON record that says which image file, lock and environment its process ran in |
 | `reconcile --plan … --approval …` | login node | Checks every submitted job against `sacct` and writes `accounting.json` |
 | `report --plan … --results … --accounting …` | anywhere | Aggregates records into a report with dispersion, baseline comparison, provenance and a `verdict` |
 
@@ -98,11 +99,14 @@ digest of what it reads and refuses an edited record.
 
 | Schema | Written by | Binds |
 | --- | --- | --- |
-| `nest.bench.plan/v2` | `plan` | The matrix as resolved: profile digest, harness SHA-256, `candidate` (Nest commit, runtime image digest, and the runtime file and environment lock by absolute path and SHA-256), runner, allocation, variants, step order and `budget` (`max_jobs`, `max_gpu_hours`, `gpu_hours_reserved`, `max_nodes_per_job: 4`, `exclusive: false`) |
+| `nest.bench.matrix/v2` | the operator | The plan's input. Its `runner` is an object, not a command line (see [Runner](#plan-approval-and-accounting-records)) |
+| `nest.bench.plan/v3` | `plan` | The matrix as resolved: profile digest, harness SHA-256, `candidate` (Nest commit and runtime image digest, as provenance), the structured `runner` (container program, image file and environment lock by absolute path and SHA-256, options, interpreter), allocation, variants, step order and `budget` (`max_jobs`, `max_gpu_hours`, `gpu_hours_reserved`, `max_nodes_per_job: 4`, `exclusive: false`) |
 | `nest.bench.approval/v1` | `approve` | `approver`, the plan digest, the Platform ID, the budget (`jobs`, `nodes_per_job`, `max_gpu_hours`, copied from the plan), the operator's `claims_dir` and the validity window `approved_at` to `expires_at` (UTC) |
 | `nest.bench.submissions/v1` | `submit` | The plan and approval digests, the scheduler variables scrubbed, the `SLURM_CONF` kept, and per planned job its index, Slurm job ID, submission time, `sbatch` command and terminal state; why the run stopped, if it did |
-| `nest.bench.accounting/v1` | `reconcile` | The plan, harness, candidate and approval, and per job the `sacct` state, exit code, account, partition, QoS, `AllocTRES`, node list, elapsed time and GPU-hours, plus every problem found |
-| `nest.bench.report/v2` | `report` | Everything above that the measurements depend on: the plan digest, harness SHA-256, candidate, approval, accounting digest and per-job provenance, plus a `verdict` |
+| `nest.bench.proof/v1` | `prove` | Per rank: the plan digest, the image file the container runtime reports it started and that file's SHA-256, the environment lock's SHA-256, the process's environment against the lock's project environment, and the problems found |
+| `nest.bench.record/v2` | `run` | Per rank and step: the plan digest, the step, the layout, the metrics, and an attestation of the image file, lock and environment the process ran in |
+| `nest.bench.accounting/v2` | `reconcile` | The plan, harness, candidate and approval, and per job the `sacct` state, exit code, account, partition, QoS, `AllocTRES`, node list, elapsed time, GPU-hours and runtime-proof summary, plus every problem found |
+| `nest.bench.report/v3` | `report` | Everything above that the measurements depend on: the plan digest, harness SHA-256, candidate, approval, accounting digest, per-job provenance and the runtime proof, plus a `verdict` |
 
 **Budget rules.** These are checked when planning and again by `submit` before
 any `sbatch`:
@@ -128,21 +132,60 @@ the plan is not for a synthetic profile and it names a complete candidate. The
 approval is reloaded from its file and checked again before every `sbatch`, so an
 approval file edited or removed mid-run stops the run before the next job.
 
-**Candidate.** The candidate names the Nest commit and the runtime image's OCI
-digest as provenance, and two files by absolute path and SHA-256: `runtime_file`,
-the runtime the runner executes (for example the local SIF, whose hash differs
-from the OCI digest), and `environment_lock`, the benchmark environment's lock
-file. The runner must use both: the runtime file's path and the lock's directory
-must each be one of its words. `approve` refuses unless both files on disk have
-the planned hashes, `submit` checks them before the first and every later
-`sbatch`, and each job checks them again before its first step. A runtime or lock
-replaced after approval, between jobs or while a job waits in the queue never
-runs. `approve`,
-`submit` and `reconcile` re-validate every field of `plan.json` by rebuilding it
-from its own fields and `profile.json`. A hand-made plan with a self-consistent
-digest is therefore refused, and so is non-finite JSON (`NaN`, `Infinity`).
-`submit` refuses a plan directory whose harness copy or job scripts differ from
-the plan.
+**Runner.** The runner names what each job starts its containers with. It is an
+object, never a command line, so no word of it can bring another image or
+environment into use; the harness renders the container command from it:
+
+```json
+"runner": {
+  "container": "apptainer",
+  "image": {"path": "/path/to/runtime.sif", "sha256": "<sha256sum of the file>"},
+  "environment_lock": {"path": "/path/to/bench-env/uv.lock", "sha256": "<sha256sum>"},
+  "options": ["--nv"],
+  "command": ["python"]
+}
+```
+
+- `container` is the Platform's container program, the value a Platform's
+  `CONTAINER_EXECUTABLE` has ([Container program](configuration#container-program-apptainer-or-singularityce)):
+  `apptainer`, `singularity`, or an absolute path to either. The harness does not
+  choose one for you.
+- `image` and `environment_lock` name the runtime image file (for example the
+  local SIF, whose hash differs from the OCI digest) and the benchmark
+  environment's `uv.lock` by absolute path and SHA-256.
+- `options` may contain `--nv` and, for `singularity` only, `--no-oci`. Nothing
+  else is accepted: `--bind`, `--env` and `--cleanenv` could bring another file
+  into the container or hide what the runtime reports.
+- `command` is the interpreter uv starts in the lock's project, `python` by
+  default. The harness runs `uv run --frozen --no-sync --project
+  /path/to/bench-env <interpreter>`, so the environment is the project the
+  approved lock describes, and the environment must exist before the job starts.
+  The proof expects it at `/path/to/bench-env/.venv`: `UV_PROJECT_ENVIRONMENT`
+  would move uv's environment elsewhere, and the job then stops at its proof, so
+  leave it unset.
+
+The plan's digest covers the whole runner, and the approval covers the plan's
+digest, so an approval binds the container program, the image file and the lock.
+The `candidate` names the Nest commit and the runtime image's OCI digest as
+provenance only: what runs is the runner's image file and lock.
+
+`approve` refuses unless the image file and lock on disk have the planned hashes,
+`submit` checks them before the first and every later `sbatch`, and each job
+checks them again on the host before its first container. A file replaced after
+approval, between jobs or while a job waits in the queue never runs. Inside the
+job, each rank then proves what is actually in use (see
+[Runtime proof](#runtime-proof)), which is what a path in a command line cannot
+show.
+
+`approve`, `submit` and `reconcile` re-validate every field of `plan.json` by
+rebuilding it from its own fields and `profile.json`. A hand-made plan with a
+self-consistent digest is therefore refused, and so is non-finite JSON (`NaN`,
+`Infinity`). `submit` refuses a plan directory whose harness copy or job scripts
+differ from the plan.
+
+A plan or accounting record made before the runner was an object
+(`nest.bench.plan/v2`, `nest.bench.accounting/v1`) is refused: make a new plan,
+which needs a new approval and GO.
 
 **Single use.** A plan is submitted at most once. `approve` binds the operator's
 claims directory into the approval record (`approve --claims-dir`, default
@@ -166,22 +209,29 @@ approval and GO.
 - It passes the plan's allocation as options and the batch script on standard
   input. The script is rendered from the verified plan, not read from disk.
 - Before each job it reloads the approval file and re-checks its digest and
-  validity, `plan.json`, the harness copy, the job scripts and the candidate files.
-- Before its first step, each job checks the SHA-256 of the plan directory's
-  `nest_bench.py` and `plan.json`, and of the candidate runtime file and
-  environment lock, and exits if any changed. A failed step
-  fails the job.
+  validity, `plan.json`, the harness copy, the job scripts and the image file and
+  environment lock.
+- Before its first container, each job checks the SHA-256 of the plan directory's
+  `nest_bench.py` and `plan.json`, and of the image file and environment lock on
+  the host, and exits if any changed.
+- Then every rank proves, inside a container started exactly as its workload
+  containers are, which image file and environment lock are in use
+  ([Runtime proof](#runtime-proof)). A rank that cannot prove both makes the job
+  fail before any workload step. A failed step fails the job too.
 - `submit` records the job before and after `sbatch`. It keeps the cluster that
   `sbatch --parsable` reports, and polls `sacct` at `--poll-seconds` (default 60)
   until the job ends, for at most `--max-wait-hours` (default 48).
 - Before the next job, the finished job must reconcile with `sacct` (as below),
+  every rank must have left a proof of the approved image, lock and environment,
   every planned step must be in `steps.txt` with status 0, every rank's records
-  must be present, `ok` and within the rank contract, and the GPU-hours used plus
-  the worst case of the remaining jobs must fit the cap.
+  must be present, `ok`, within the rank contract and attested to the proved
+  runtime, and the GPU-hours used plus the worst case of the remaining jobs must
+  fit the cap. A job that stopped at its proof names, in the ledger and on stderr,
+  the problems its proofs found.
 
 It stops at the first problem: an `sbatch` failure or missing job ID, a job that
-does not end `COMPLETED` with exit code `0:0`, a reconciliation or results
-problem, a budget that no longer fits, or a state still unknown when the wait
+does not end `COMPLETED` with exit code `0:0`, a job whose ranks did not prove
+the approved runtime, a reconciliation or results problem, a budget that no longer fits, or a state still unknown when the wait
 runs out. It never retries, resubmits or cancels. A job still running when the
 wait runs out is left alone; check it with `squeue` and `sacct`.
 
@@ -192,6 +242,9 @@ more than five minutes before the job's ledger time belong to an earlier job wit
 a reused ID and are ignored. A job is reconciled only when:
 
 - it has exactly one accounting record (a requeue adds one);
+- a proof from every rank shows the approved image file, lock and environment
+  (a completed job without one is not reconciled; the accounting record holds
+  each job's proof summary);
 - the record's `Submit` time matches the submission;
 - it ended `COMPLETED` with exit code `0:0`;
 - its job name is the planned one, and it ran on the cluster `sbatch` reported;
@@ -220,7 +273,10 @@ Rerun `reconcile` if `sacct` lags behind; it rewrites `accounting.json`.
 - the accounting record reconciled;
 - the jobs that left results are exactly the submitted ones;
 - each job's results carry the planned job index the ledger gives it;
-- every completed job left results.
+- every completed job left results;
+- every rank of every job proved the approved image file and environment lock,
+  and the proof in the results is the one the accounting record holds;
+- every record comes from the runtime its job proved.
 
 Without `--accounting` the verdict is `unreconciled`, and with a failed
 reconciliation it is `failed`. In both cases every variant that would otherwise
@@ -305,8 +361,59 @@ digest, the candidate Nest commit and runtime image, the full allocation and eve
 step's order. Records carry the plan digest;
 `report` refuses records of another plan and `run` refuses an edited plan.
 Records also carry Python, PyTorch, CUDA build, NCCL and NumPy versions, and each
-job saves `srun --version`, `apptainer --version` and `scontrol show job` (for
-`AllocTRES`).
+job saves `srun --version`, the container program's `--version` and
+`scontrol show job` (for `AllocTRES`).
+
+### Runtime proof
+
+A path on a command line does not show what ran: a site's wrapper script can start
+another image, and a file on a shared file system can change between a job's
+check and the moment the container program reads it. Each job therefore proves,
+from inside the container its workload later runs in, what is in use. The proof
+runs once per rank before the first workload step, in a container the job starts
+with the same words as every workload container of that job.
+
+Each rank's proof (`results/<job>/proof/rank<N>.json`) reads:
+
+| What | How it is obtained | Must equal |
+| --- | --- | --- |
+| Image | The image file the container runtime says it started (`APPTAINER_CONTAINER` or `SINGULARITY_CONTAINER`), hashed with SHA-256 inside the container | The runner's `image.sha256` |
+| Environment lock | The runner's `uv.lock`, read and hashed inside the container | The runner's `environment_lock.sha256` |
+| Environment | `sys.prefix` of the process | `/path/to/bench-env/.venv`, the lock's project environment |
+
+The digest scheme is unchanged: the proof record has its own digest, the plan
+still binds the image file and lock by path and SHA-256, and the approval still
+binds the plan's digest.
+
+A rank that cannot establish any of the three still writes its record, with
+`matches: false` and the problems it found. `srun --kill-on-bad-exit=1` then ends
+the proof step at the first failing rank, so not every rank always leaves a
+record; the job exits before any workload step, and `submit` stops before the
+next job. The ledger's stop reason (`submissions.json`, `stopped`) and the job's
+Slurm output file name the problems, for example:
+
+```text
+job 0 proof: rank 0: the image file /path/to/runtime.sif the runtime started has
+SHA-256 <hash>, not the approved <hash>
+```
+
+To read the proof in the report:
+
+- `proof.approved` is what the plan's runner names: the container program, the
+  image file and the environment lock.
+- `proof.method` says how each value was obtained.
+- `proof.jobs` holds, per Slurm job ID, `ranks` (how many ranks proved the
+  approved runtime), `image_sha256`, `environment_lock_sha256`, `environment`
+  and `matches`. A job whose proof does not match has `ranks: 0`, null values,
+  `matches: false` and its problems.
+- Every workload record carries a `runtime` attestation (the image file, its
+  inode, size and modification time, the lock's SHA-256 and the environment). The
+  report compares each with the job's proof, and a record that ran with another
+  image file, lock or environment fails its step.
+
+A job that cannot prove the approved runtime makes the report's `verdict` not
+`ok` and every variant `unreconciled` or `failed`, so its measurements are never
+compared with the baseline.
 
 ## Profile data
 
@@ -424,41 +531,56 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
 
 1. **Prepare the approval request.** Write down the Platform, partition, Slurm
    account, QoS, Nest Project and HPC identity; the candidate Nest commit, runtime
-   image digest and benchmark environment lock; the job count, *including any
+   image digest, the container program, and the benchmark image file and
+   environment lock with their SHA-256; the job count, *including any
    environment build and dry timing*; walltime per job; the total GPU-hour cap;
    concurrency (one benchmark job at a time) and the shared account's GPU limit
    across its other users; isolation (no other users' jobs touched, no
    `--exclusive`); stop conditions (any failed or unknown submission, unexpected
-   `AllocTRES`, a budget overrun, a broken rank layout); cleanup; and the baseline
+   `AllocTRES`, a budget overrun, a broken rank layout, a job that cannot prove
+   the approved runtime); cleanup; and the baseline
    and rollback (none needed: nothing in Nest changes). See the
    [Stage B checklist](performance-profiles-design#46-stage-b-budget-and-approval-checklist).
-2. **Prepare the runner.** The batch script runs
-   `srun … <runner> nest_bench.py run …`. The runner must reach PyTorch (and NumPy
-   for `cpu-triad`) built for the Platform, for example the canonical runtime image
-   with a pinned benchmark project:
+2. **Prepare the runner.** Each step of the batch script runs
+   `srun … <container program> exec … <image> uv run --frozen --no-sync --project
+   /path/to/bench-env python nest_bench.py run …`. The image must reach PyTorch
+   (and NumPy for `cpu-triad`) built for the Platform, for example the canonical
+   runtime image with a pinned benchmark project. Describe that in the matrix's
+   `runner` object:
 
    ```json
-   "runner": ["apptainer", "exec", "--nv", "--bind", "/path/to/plan",
-              "/path/to/runtime.sif", "uv", "run", "--frozen", "--no-sync",
-              "--project", "/path/to/bench-env", "python"]
+   "runner": {
+     "container": "apptainer",
+     "image": {"path": "/path/to/runtime.sif", "sha256": "<sha256sum of the file>"},
+     "environment_lock": {"path": "/path/to/bench-env/uv.lock", "sha256": "<sha256sum>"},
+     "options": ["--nv"],
+     "command": ["python"]
+   }
    ```
 
-   The runner must name the candidate runtime file (`/path/to/runtime.sif`) and
-   the directory of the candidate environment lock (`/path/to/bench-env`) as
-   words of their own.
+   Set `container` to the Platform's `CONTAINER_EXECUTABLE`, `--no-oci` when it is
+   `singularity`, and the two hashes with `sha256sum`. `plan` refuses anything
+   else in `options`, a relative path, a lock file not named `uv.lock` and a
+   `runner` that is a command line ([Runner](#plan-approval-and-accounting-records)).
 
-   Do not use `--cleanenv` unless you pass `SLURM_*`, `MASTER_ADDR`,
-   `MASTER_PORT`, `CUDA_VISIBLE_DEVICES` and the `NCCL_*` variables with `--env`.
-   Building the benchmark environment is a job and counts toward the budget.
+   The harness binds each job's own temporary home directory, the plan directory
+   and the directories of the image file and the lock into the container, so a
+   process inside can read the files it proves. It passes neither `--cleanenv` nor
+   `--env`: the job's `SLURM_*`, `MASTER_ADDR`, `MASTER_PORT`,
+   `CUDA_VISIBLE_DEVICES` and `NCCL_*` variables must reach the container for the
+   workloads to run.
+   Building the benchmark environment (`uv sync` in `/path/to/bench-env`) is a job
+   and counts toward the budget; the benchmark jobs never sync it.
    Size `time` and `rounds` from a dry timing of one step per workload with this
    runner (interpreter start, PyTorch/CUDA import and NCCL setup on every rank add
    to each step); that timing job is part of the approved budget too. The draft
    matrix's 72 steps in 45 minutes is a placeholder, not a measured fit.
 3. **Plan.** Copy the draft matrix in `benchmarks/slurm-profiles/`, set
    `allocation.account` to the approved account (planning refuses `null`), set
-   `candidate` to the exact Nest commit and runtime image digest, and the runtime
-   file and environment lock by absolute path and SHA-256 (`sha256sum`), and adjust variants, `jobs`, `rounds`, `allocation.nodes` (at most 4) and
-   `budget` (`max_jobs` and the total `max_gpu_hours`) to the request. Then:
+   `candidate` to the exact Nest commit and runtime image digest, the runner's
+   image file and environment lock as in step 2, and adjust variants, `jobs`,
+   `rounds`, `allocation.nodes` (at most 4) and `budget` (`max_jobs` and the
+   total `max_gpu_hours`) to the request. Then:
 
    ```bash
    python3 benchmarks/slurm-profiles/nest_bench.py plan my-matrix.json --out /path/to/plan
@@ -478,7 +600,7 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
        --claims-dir /path/to/operator/claims --out /path/to/approval.json
    ```
 
-   It checks the candidate files on disk, copies the plan digest, `<platform-id>`
+   It checks the image file and lock on disk, copies the plan digest, `<platform-id>`
    and budget from the plan, binds the claims directory and prints the approval
    digest. The operator's GO names that digest. Keep the record with
    the plan directory; it is not a secret, but it stays operator-only like the
@@ -491,12 +613,15 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
    ```
 
    `submit` refuses before any `sbatch` if the approval does not match, has
-   expired or is not yet valid, the budget rules fail, a candidate file changed,
-   or the plan was already claimed in the approval's claims directory. It submits one job at
+   expired or is not yet valid, the budget rules fail, the image file or the lock
+   changed, or the plan was already claimed in the approval's claims directory. It submits one job at
    a time and stops at the first failed or unknown submission or job. Do not
    resubmit or retry. A stopped run needs a new plan, approval and GO. If `submit`
    stopped because a job's state is unknown, check that job with `squeue` and
-   `sacct` before doing anything else.
+   `sacct` before doing anything else. If it stopped because a job could not
+   prove its runtime, read the reason in `submissions.json` and in the proofs
+   under `results/<job>/proof/`, report it, and stop: do not edit the plan, the
+   image file or the lock to make the proof pass.
 6. **Reconcile with Slurm accounting.**
 
    ```bash
@@ -506,8 +631,9 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
 
    It exits with status 1 and lists every problem when a job is missing from
    `sacct`, was requeued, did not complete, ran outside the planned account,
-   partition, QoS, nodes, GPUs or time limit, or when the GPU-hours used exceed
-   the approved cap. Rerun it if `sacct` is only lagging. Otherwise report the
+   partition, QoS, nodes, GPUs or time limit, when a job's ranks did not prove
+   the approved image file, lock and environment, or when the GPU-hours used
+   exceed the approved cap. Rerun it if `sacct` is only lagging. Otherwise report the
    problem and stop; don't fix it by editing records.
 7. **Verify the layout.** The report's `allocations` copies each job's
    `AllocTRES`, node list and state from `results/<job>/job.txt` as captured when
@@ -525,12 +651,19 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
        --out report.json
    ```
 
-   Only a report with `verdict: ok` is evidence. The full report, with host names,
-   node lists, job IDs, `AllocTRES` and paths, stays operator-only. Post a
-   sanitized summary on the issue: report, plan and approval digests, the number
-   of jobs and their terminal states, GPU-hours used against the cap, variant
-   statistics and outcomes, failures, variability, and `unsupported`/`unverified`
-   variants, with no host, node, account, partition or path names. Do not retry
+   Only a report with `verdict: ok` is evidence. Check `proof` first (see
+   [Runtime proof](#runtime-proof)): `proof.jobs[<job>].matches` must be `true`
+   with `ranks` equal to the job's task count, and `proof.approved` must name the
+   image file and lock the request named. A report whose jobs proved another
+   runtime is not evidence, whatever its measurements say.
+
+   The full report, with host names, node lists, job IDs, `AllocTRES` and paths,
+   stays operator-only. Post a sanitized summary on the issue: report, plan and
+   approval digests, the image file's and lock's SHA-256 that every job proved,
+   the number of jobs and their terminal states, GPU-hours used against the cap,
+   variant statistics and outcomes, failures, variability, and
+   `unsupported`/`unverified` variants, with no host, node, account, partition or
+   path names. Do not retry
    silently or expand the budget.
 9. **Propose defaults.** A profile change cites the report digest for each
    measured value, states where it applies, keeps override precedence, and is
@@ -556,8 +689,18 @@ against a fake sysfs/procfs node, NCCL log classification, report statistics and
 outcomes, and a plan → run → report pass through the CLI on a fake two-node
 allocation. `test_slurm_profile_bench_approval.py` runs plan → approve → submit →
 reconcile → report against the `FakeHpc` test backend, whose `sbatch`, `srun`,
-`sacct` and `scontrol` are local shims. It also covers a missing, mismatched,
-edited, expired or not-yet-valid approval, budget violations (more than 4 nodes,
-`--exclusive`, a GPU-hour overrun) and accounting mismatches (`AllocTRES`, state,
-account, partition, elapsed time, missing or requeued jobs, stray results). None
-of the tests runs a real Slurm command.
+`sacct`, `scontrol`, `apptainer`, `singularity` and `uv` are local shims. It
+also covers a missing, mismatched, edited, expired or not-yet-valid approval,
+budget violations (more than 4 nodes, `--exclusive`, a GPU-hour overrun) and
+accounting mismatches (`AllocTRES`, state, account, partition, elapsed time,
+missing or requeued jobs, stray results).
+
+For the runtime proof, the tests run whole jobs against the fake cluster: the
+normal case with `apptainer` and with `singularity`; the approved image path on
+the command line while the container program starts another image; the image
+file or the lock replaced after the job's own check on the host; and a container
+program that cannot start, so no rank leaves a proof. In each failing case no
+workload step starts, `submit` stops before the next job, and reconciliation and
+the report refuse the run. `tests/test_slurm_profile_bench.py` checks each value
+of the runner object and the proof of one rank on its own. None of the tests
+runs a real Slurm or container command.
