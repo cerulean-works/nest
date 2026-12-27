@@ -256,19 +256,61 @@ fetch() {
         "curl=$status"
 }
 
-# Checks a file with a wheel's final name. One with a wrong hash is removed. The size in
-# the run's lock never decides that: other runs use the same file. Sets REMOVED to 1 when
-# it removed the file.
-verify_final() {
+# Checks the file with the final name $1, a wheel or a list. Returns 0 when it is right,
+# and 1 when there is none any more. REMOVED is 1 when a wrong file was removed.
+#
+# The lock may not work across login nodes, so another one can put a good file there
+# between any two commands. Nothing is ever deleted by its final name: a wrong file is
+# first renamed to a name only this process uses, and deleted there if it is still
+# wrong. A good one gets its final name back.
+check_final() {
+    local good="" size aside stuck=0 try
     REMOVED=0
-    describe "$1" || return 1
-    require_file wheel
-    hash_file "$1" || return 1
-    if [[ "$HASH" != "$SHA" ]]; then
-        remove "$1"
-        REMOVED=1
-        return 1
+    for try in 1 2 3 4 5; do
+        if ! describe "$1"; then
+            [[ -n "$good" ]] || return 1
+            place "$good" "$1" || continue
+            SIZE=$size
+            return 0
+        fi
+        require_file "$2"
+        hash_file "$1" || continue
+        if [[ "$HASH" == "$SHA" ]]; then
+            [[ -z "$good" ]] || remove "$good"
+            return 0
+        fi
+        aside="${1%/*}/.aside.$SHA.$NODE.$$.$RANDOM$RANDOM$RANDOM"
+        mv -nT -- "$1" "$aside"
+        if ! describe "$aside"; then
+            # Another node was faster. Twice in a row, it is mv that fails.
+            (( ++stuck < 2 )) || result tool_failed tool=mv
+            continue
+        fi
+        stuck=0
+        if [[ "$KIND" != f || "$OWNER" != "$EUID" ]]; then
+            # Not the file that was hashed. It goes back as it is.
+            place "$aside" "$1"
+            require_file "$2"
+        fi
+        hash_file "$aside" || continue
+        if [[ "$HASH" != "$SHA" ]]; then
+            remove "$aside"
+            REMOVED=1
+        elif [[ -n "$good" ]]; then
+            remove "$aside"
+        else
+            good=$aside size=$SIZE
+        fi
+    done
+    if [[ -n "$good" ]] && place "$good" "$1"; then
+        SIZE=$size
+        return 0
     fi
+    result changed
+}
+
+# The size in a run's lock never decides about a stored wheel: other runs use it too.
+require_size() {
     [[ "$WANTED_SIZE" == - || "$SIZE" == "$WANTED_SIZE" ]] || result wrong_size
 }
 
@@ -280,7 +322,8 @@ verify() {
     part=$PART
     check_store
     take_lock
-    if verify_final "$final"; then
+    if check_final "$final" wheel; then
+        require_size
         size=$SIZE
         remove "$part"
         result ok state=stored "size=$size"
@@ -313,7 +356,8 @@ verify() {
     fi
     if ! place "$part" "$final"; then
         # Another login node was first.
-        verify_final "$final" || result changed
+        check_final "$final" wheel || result changed
+        require_size
         remove "$part"
     fi
     result ok state=stored "size=$size"
@@ -324,11 +368,7 @@ write_list() {
     local final="$STORE/lists/$SHA" new="$STORE/lists/.$SHA.$NODE.$$"
     check_store
     take_lock
-    if describe "$final"; then
-        require_file list
-        if hash_file "$final" && [[ "$HASH" == "$SHA" ]]; then result ok; fi
-        remove "$final"
-    fi
+    if check_final "$final" list; then result ok; fi
     if ! printf '%s' "$LIST" > "$new"; then
         remove "$new"
         result store_full
@@ -340,7 +380,7 @@ write_list() {
     fi
     if ! place "$new" "$final"; then
         remove "$new"
-        hash_file "$final" && [[ "$HASH" == "$SHA" ]] || result changed
+        check_final "$final" list || result changed
     fi
     result ok
 }

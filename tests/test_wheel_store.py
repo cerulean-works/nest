@@ -975,6 +975,246 @@ def test_the_script_checks_the_names_it_builds_paths_from(node, monkeypatch):
     assert node.server.requests == []
 
 
+# Two login nodes repair one file -------------------------------------------------------
+
+
+class Stored:
+    """A wheel or a list with its final name, and the step that checks it."""
+
+    def __init__(self, node: Node, kind: str):
+        self.node = node
+        self.wheel = node.serve(_wheel())
+        node.store.prepare([self.wheel])
+        # A lock that says yes to everyone, as on some shared filesystems.
+        node.tool("flock", "exit 0")
+        self.good, self.path = DATA, node.final(self.wheel)
+        if kind == "list":
+            self.good = f"{self.wheel.sha256}  {self.wheel.filename}\n".encode()
+            self.path = node.path / "lists" / hashlib.sha256(self.good).hexdigest()
+        self.kind = kind
+        self.bad = b"\xff" + self.good[1:]
+        self.path.write_bytes(self.bad)
+        self.files = node.path.parent / "files"
+        self.files.mkdir()
+        (self.files / "good").write_bytes(self.good)
+        (self.files / "bad").write_bytes(self.bad)
+
+    def step(self) -> str:
+        """Runs the step and returns `ok` or its reason."""
+        try:
+            if self.kind == "wheel":
+                self.node.store.verify(self.wheel)
+            else:
+                self.node.store.write_list([self.wheel])
+        except WheelStoreError as error:
+            return error.reason
+        return "ok"
+
+    def appears(self, which: str) -> str:
+        """Shell: another node gives a file the final name, in one move."""
+        new = self.files / "new"
+        return f"cp {self.files / which} {new}; mv -fT {new} {self.path}"
+
+    def after_hash(self, **actions: str) -> None:
+        """Does something right after the nth hash: `h1="..."`, or `every="..."`."""
+        count = self.files / "count"
+        cases = " ".join(
+            f"{name[1:]}) {act} ;;" for name, act in actions.items() if name != "every"
+        )
+        self.node.tool(
+            "sha256sum",
+            f'{shutil.which("sha256sum", path=SYSTEM)} "$@"; status=$?\n'
+            f"echo >> {count}; n=$(wc -l < {count})\n"
+            f"case $n in {cases} esac\n{actions.get('every', '')}\nexit $status",
+        )
+
+    def private(self) -> list[Path]:
+        return [p for p in self.path.parent.iterdir() if p.name.startswith(".")]
+
+
+@pytest.fixture(params=["wheel", "list"])
+def stored(node, request):
+    return Stored(node, request.param)
+
+
+@pytest.fixture(params=["links", "no links"])
+def links(node, request):
+    if request.param == "no links":
+        node.tool("ln", "exit 1")
+
+
+@pytest.mark.usefixtures("links")
+def test_a_good_file_placed_after_the_hash_is_not_deleted(stored):
+    inode = (stored.files / "inode").as_posix()
+    stored.after_hash(h1=f"{stored.appears('good')}; stat -c %i {stored.path} > {inode}")
+    assert stored.step() == "ok"
+    assert stored.path.read_bytes() == stored.good
+    assert stored.path.stat().st_ino == int(Path(inode).read_text())
+    assert stored.private() == []
+
+
+@pytest.mark.usefixtures("links")
+@pytest.mark.parametrize("again", ["good", "bad"])
+def test_a_file_that_appears_again_before_the_restore_is_checked(stored, again):
+    stored.after_hash(h1=stored.appears("good"), h2=stored.appears(again))
+    assert stored.step() == "ok"
+    assert stored.path.read_bytes() == stored.good
+    assert stored.private() == []
+
+
+@pytest.mark.usefixtures("links")
+@pytest.mark.parametrize("replaced", [True, False])
+def test_a_kill_after_the_rename_is_recovered_by_the_next_run(stored, replaced):
+    if replaced:
+        stored.after_hash(h1=stored.appears("good"))
+    mv = shutil.which("mv", path=SYSTEM)
+    stored.node.tool("mv", f'{mv} "$@"; [[ "$*" != *.aside.* ]] || kill -KILL $PPID')
+    assert stored.step() == "no_answer"
+    assert not stored.path.exists()
+    [private] = stored.private()
+    assert private.read_bytes() == (stored.good if replaced else stored.bad)
+    for name in ("mv", "sha256sum"):
+        (stored.node.tools / name).unlink(missing_ok=True)
+    # What is left never counts as the file.
+    assert stored.node.store.prepare([stored.wheel]).present == (False,)
+    if stored.kind == "wheel":
+        assert stored.step() == "missing"
+        stored.node.download(stored.wheel)
+    assert stored.step() == "ok"
+    assert stored.path.read_bytes() == stored.good
+    assert stored.private() == [private]
+
+
+def test_a_file_that_another_node_removed_was_not_removed_here(stored):
+    stored.after_hash(h1=f"rm -f {stored.path}")
+    assert stored.step() == ("missing" if stored.kind == "wheel" else "ok")
+    assert stored.private() == []
+
+
+def test_a_wrong_file_that_comes_back_each_time_ends_the_step(stored):
+    stored.after_hash(every=stored.appears("bad"))
+    assert stored.step() == "changed"
+    assert len((stored.files / "count").read_text()) == 10
+    assert stored.private() == []
+
+
+def test_a_good_copy_is_kept_when_wrong_files_keep_coming(stored):
+    stored.after_hash(
+        h1=stored.appears("good"), every=f"[ $n = 1 ] || {{ {stored.appears('bad')}; }}"
+    )
+    assert stored.step() == "changed"
+    [private] = stored.private()
+    assert private.read_bytes() == stored.good
+
+
+def test_of_two_good_copies_only_one_is_kept(stored):
+    good, bad = stored.appears("good"), stored.appears("bad")
+    stored.after_hash(h1=good, h2=bad, h3=good)
+    assert stored.step() == "ok"
+    assert stored.path.read_bytes() == stored.good
+    assert stored.private() == []
+
+
+def test_a_rename_that_always_fails_is_reported(stored):
+    stored.node.tool("mv", "exit 1")
+    assert stored.step() == "tool_failed"
+    assert stored.path.read_bytes() == stored.bad and stored.private() == []
+
+
+def test_a_link_that_appears_after_the_hash_is_neither_followed_nor_deleted(stored):
+    target = stored.files / "good"
+    stored.after_hash(h1=f"ln -sfT {target} {stored.path}")
+    assert stored.step() == "unsafe"
+    assert stored.path.is_symlink() and stored.path.readlink() == target
+    assert target.read_bytes() == stored.good
+    assert stored.private() == []
+
+
+@pytest.mark.parametrize("tool", ["mv", "sha256sum", "ln", "rm"])
+@pytest.mark.parametrize("found", ["good", "bad"])
+def test_a_tool_that_fails_during_a_repair_leaves_no_wrong_file(stored, tool, found):
+    # The tool fails from the first hash on; mv only when it gives the file its name back,
+    # which it does on a filesystem without hard links.
+    failed = stored.files / "failed"
+    stored.after_hash(h1=f"{stored.appears(found)}; touch {failed}")
+    fails = f"[[ -e {failed} ]]"
+    if tool == "mv":
+        stored.node.tool("ln", "exit 1")
+        fails += ' && [[ "${@: -1}" != *.aside.* ]]'
+    if tool == "sha256sum":
+        run = (stored.node.tools / tool).read_text().split("\n", 1)[1]
+    else:
+        run = f'exec {shutil.which(tool, path=SYSTEM)} "$@"'
+    stored.node.tool(tool, f"if {fails}; then exit 1; fi\n{run}")
+    outcome = stored.step()
+    left = [p.read_bytes() for p in stored.private()]
+    if stored.path.exists():
+        assert stored.path.read_bytes() == stored.good
+    elif found == "good":
+        assert stored.good in left
+    assert outcome in ("tool_failed", "ok", "missing", "damaged")
+    if outcome == "ok":
+        assert stored.path.read_bytes() == stored.good
+    if outcome == "damaged":
+        assert found == "bad" and not stored.path.exists()
+
+
+@pytest.mark.usefixtures("links")
+@pytest.mark.parametrize("both", [True, False])
+def test_two_real_processes_repair_the_same_file(stored, tmp_path, certificate, server, both):
+    node, wheel = stored.node, stored.wheel
+    root = tmp_path / "second"
+    root.mkdir()
+    other = Node(root, certificate, server)
+    other.path = node.path
+    other.store = WheelStore(
+        other.shell, str(node.path), str(node.work), tools=f"{other.tools}:{SYSTEM}"
+    )
+    for name in ("flock", "ln"):
+        if (node.tools / name).exists():
+            shutil.copy(node.tools / name, other.tools / name)
+    other.tool("uname", "echo other-node")
+    sha256sum = shutil.which("sha256sum", path=SYSTEM)
+    for one in (node, other):
+        # Shifts the two against each other, differently each time.
+        pause = 'sleep "0.0$((RANDOM % 4))"'
+        one.tool("sha256sum", f'{pause}; {sha256sum} "$@"; status=$?; {pause}; exit $status')
+    repaired = 0
+    for _ in range(25):
+        stored.path.unlink(missing_ok=True)
+        stored.path.write_bytes(stored.bad)
+        node.partial(wheel).write_bytes(DATA)
+        if both:
+            node.partial(wheel, "other-node").write_bytes(DATA)
+        results: dict[str, str] = {}
+
+        def run(name: str, one: Node, results=results) -> None:
+            try:
+                if stored.kind == "wheel":
+                    one.store.verify(wheel)
+                else:
+                    one.store.write_list([wheel])
+                results[name] = "ok"
+            except WheelStoreError as error:
+                results[name] = error.reason
+
+        threads = [
+            threading.Thread(target=run, args=(name, one))
+            for name, one in (("first", node), ("second", other))
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert set(results.values()) <= {"ok", "changed", "missing", "damaged"}, results
+        if "ok" in results.values():
+            repaired += 1
+            assert stored.path.read_bytes() == stored.good, results
+        assert not stored.path.exists() or stored.path.read_bytes() == stored.good
+        assert stored.private() == []
+    assert repaired >= 20
+
+
 # The answer's shape -------------------------------------------------------------------
 
 ANSWERS = {
