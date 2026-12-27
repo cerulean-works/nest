@@ -7,6 +7,7 @@
 		breadcrumbs = [],
 		class: className,
 		wide = false,
+		actions,
 		children,
 		...rest
 	}: PageProps & { wide?: boolean } = $props();
@@ -27,6 +28,14 @@
 	<title>{[title, ...breadcrumbs.map((s) => s.label).reverse(), m.app_name()].join(' · ')}</title>
 </svelte:head>
 
+<!-- The page's actions, in a box of their own, so that a phone's header can wrap them below the
+     title (the rule in the style block). -->
+{#snippet wrapped()}
+	{#if actions}
+		<div data-nest-actions>{@render actions()}</div>
+	{/if}
+{/snippet}
+
 <!-- `wide`: for a table page. The library's own `wide` caps the column at 1024 px, so a table stays
      984 px on any desktop; `full` fills the pane, and the padding is the same as the capped one's. -->
 <Page
@@ -35,6 +44,7 @@
 	class={cn(CRUMBS, PANE, className)}
 	{...rest}
 	width={wide ? 'full' : rest.width}
+	actions={actions ? wrapped : undefined}
 >
 	{#if wide}
 		<div class="px-5 pt-6 pb-16">{@render children()}</div>
@@ -44,30 +54,49 @@
 </Page>
 
 <style>
-	/* The library's header keeps its actions on the row of the title and never lets them
-	   shrink (ui 0.1.3), so on a phone 360 px wide they run past the edge of the screen.
-	   Here the header is a container of its own width: while it is narrower than 520 px
-	   the actions take a row of their own under the title, and wrap there. At any other
-	   width nothing below applies and the header is the library's. A container is asked
-	   about its content, not about itself, so the rules are for the header's parts. */
-	:global([data-slot='page'] > [data-slot='page-header']) {
-		container: header / inline-size;
+	/* The library's header keeps its actions on the row of the title and never lets them shrink
+	   (ui 0.1.3), so on a phone they can run past the edge of the screen. Only a header whose
+	   actions do not fit beside its title changes: on a phone (a viewport below 640 px) the row
+	   may wrap, and the actions take a row of their own below the title, right-aligned. The row
+	   keeps its 44 px as a minimum, with its items centred, so a header with nothing to wrap is
+	   as at any other width; there, nothing below applies and the header is the library's. */
+
+	/* The box of the actions, laid out as the library lays out its own box beside the title. */
+	:global([data-nest-actions]) {
+		display: flex;
+		align-items: center;
+		gap: 4px;
 	}
 
-	@container header (max-width: 519px) {
-		:global([data-slot='page'] > [data-slot='page-header'] > div:first-child) {
+	@media (max-width: 639px) {
+		:global(
+			[data-slot='page']
+				> [data-slot='page-header']
+				> div:first-child:has(> div > [data-nest-actions])
+		) {
 			flex-wrap: wrap;
 			height: auto;
-			padding-top: 10px;
+			min-height: 44px;
 		}
 
-		/* The actions are the row's last part. */
-		:global([data-slot='page'] > [data-slot='page-header'] > div:first-child > div:last-child) {
-			width: 100%;
-			margin-left: 0;
-			padding-bottom: 6px;
+		/* The library's box around the actions may shrink to the width of the row. */
+		:global(
+			[data-slot='page']
+				> [data-slot='page-header']
+				> div:first-child
+				> div:has(> [data-nest-actions])
+		) {
+			flex-shrink: 1;
+			min-width: 0;
+		}
+
+		/* The actions wrap inside their box too when it is narrower than they are together, so
+		   each action stays inside the screen. */
+		:global([data-nest-actions]) {
+			min-width: 0;
 			flex-wrap: wrap;
 			justify-content: flex-end;
+			row-gap: 4px;
 		}
 	}
 </style>

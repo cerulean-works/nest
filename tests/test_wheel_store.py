@@ -1018,21 +1018,28 @@ class Stored:
         (self.files / "good").write_bytes(self.good)
         (self.files / "bad").write_bytes(self.bad)
 
-    def step(self) -> str:
-        """Runs the step and returns `ok` or its reason."""
+    def answer(self, node: Node | None = None) -> tuple[str, str | None]:
+        """Runs the step, on this node or another one, and returns `ok` or its reason, and
+        the tool that failed."""
+        store = (node or self.node).store
         try:
             if self.kind == "wheel":
-                self.node.store.verify(self.wheel)
+                store.verify(self.wheel)
             else:
-                self.node.store.write_list([self.wheel])
+                store.write_list([self.wheel])
         except WheelStoreError as error:
-            return error.reason
-        return "ok"
+            return error.reason, error.fields.get("tool")
+        return "ok", None
+
+    def step(self) -> str:
+        """Runs the step and returns `ok` or its reason."""
+        return self.answer()[0]
 
     def appears(self, which: str) -> str:
-        """Shell: another node gives a file the final name, in one move."""
-        new = self.files / "new"
-        return f"cp {self.files / which} {new}; mv -fT {new} {self.path}"
+        """Shell: another node gives a file the final name, in one move. Never with this
+        node's own `mv`, which a test may have replaced."""
+        new, mv = self.files / "new", shutil.which("mv", path=SYSTEM)
+        return f"cp {self.files / which} {new}; {mv} -fT {new} {self.path}"
 
     def after_hash(self, **actions: str) -> None:
         """Does something right after the nth hash: `h1="..."`, or `every="..."`."""
@@ -1242,6 +1249,437 @@ def test_a_tool_that_fails_during_a_repair_leaves_no_wrong_file(stored, tool, fo
         assert found == "bad" and not stored.path.exists()
 
 
+def _wait(path: Path) -> str:
+    """Shell: waits until the file is there, for at most half a minute. Never with a node's
+    own `sleep`, which shows that the step itself waits."""
+    sleep = shutil.which("sleep", path=SYSTEM)
+    return f"for _ in {{1..3000}}; do [[ ! -e {path} ]] || break; {sleep} 0.01; done"
+
+
+def _wait_for(path: Path) -> None:
+    end = time.monotonic() + 30
+    while not path.exists():
+        assert time.monotonic() < end, f"{path.name} never came"
+        time.sleep(0.01)
+
+
+def _placing(node: Node) -> str:
+    """The tool that gives a file its final name."""
+    return "mv" if (node.tools / "ln").exists() else "ln"
+
+
+def _wait_seconds(monkeypatch, node: Node, seconds: int) -> None:
+    """Half of a step's time is for waiting, so a step gets twice as much."""
+    monkeypatch.setattr(wheel_store, "VERIFY_SECONDS", 2.0 * seconds)
+    monkeypatch.setattr(node.shell, "timeout", 2.0 * seconds)
+
+
+def _taken_when_placed(stored: Stored) -> Path:
+    """Another node takes the file aside as soon as this one has placed it. Returns where
+    it is then."""
+    tool, taken = _placing(stored.node), stored.files / "taken"
+    stored.node.tool(
+        tool,
+        f'{shutil.which(tool, path=SYSTEM)} "$@"; status=$?\n'
+        f'if [[ "${{@: -1}}" == "{stored.path}" && ! -e {taken} ]]; then\n'
+        f"/usr/bin/mv -T {stored.path} {taken}\nfi\nexit $status",
+    )
+    if stored.kind == "wheel":
+        stored.node.partial(stored.wheel).write_bytes(DATA)
+    return taken
+
+
+@pytest.mark.usefixtures("links")
+@pytest.mark.parametrize("killed", [False, True])
+def test_a_placed_file_that_is_taken_aside_is_waited_for(stored, other, monkeypatch, killed):
+    """The other node hashed the wrong file, and renames the good one that replaced it. It
+    puts it back, or is killed before that."""
+    node, files = stored.node, stored.files
+    hashed, placed, aside, waits, back = (
+        files / name for name in ("hashed", "placed", "aside", "waits", "back")
+    )
+    tool = _placing(node)
+    if tool == "mv":
+        shutil.copy(node.tools / "ln", other.tools / "ln")
+    # This node goes on after placing its file only when the other one has taken it.
+    node.tool(
+        tool,
+        f'{shutil.which(tool, path=SYSTEM)} "$@"; status=$?\n'
+        f'if [[ "${{@: -1}}" == "{stored.path}" ]]; then touch {placed}; {_wait(aside)}; fi\n'
+        "exit $status",
+    )
+    node.tool("sleep", f'echo >> {waits}; exec {shutil.which("sleep", path=SYSTEM)} "$@"')
+    other.tool(
+        "sha256sum",
+        f'{shutil.which("sha256sum", path=SYSTEM)} "$@"; status=$?\n'
+        f"if [[ ! -e {hashed} ]]; then touch {hashed}; {_wait(placed)}; fi\nexit $status",
+    )
+    # And the other one looks at what it took only when this node waits for it.
+    other.tool(
+        "mv",
+        f'{shutil.which("mv", path=SYSTEM)} "$@"; status=$?\n'
+        f'if [[ "${{@: -1}}" == *.aside.* ]]; then touch {aside}; {_wait(back)}; fi\n'
+        "exit $status",
+    )
+    if killed:
+        _wait_seconds(monkeypatch, node, 15)
+    if stored.kind == "wheel":
+        node.partial(stored.wheel).write_bytes(DATA)
+    answers: dict[str, tuple[str, str | None]] = {}
+
+    def run(name: str, one: Node) -> None:
+        answers[name] = stored.answer(one)
+
+    first = threading.Thread(target=run, args=("first", other))
+    second = threading.Thread(target=run, args=("second", node))
+    started = ended = time.monotonic()
+    first.start()
+    try:
+        _wait_for(hashed)
+        started = time.monotonic()
+        second.start()
+        while second.is_alive() and not waits.exists():
+            time.sleep(0.01)
+        assert "second" not in answers, f"{answers} while the name was empty"
+        assert aside.exists() and not stored.path.exists()
+        if killed:
+            # The step's own process group, which this test started and which still runs.
+            step = other.shell.processes[-1]
+            assert step.returncode is None
+            os.killpg(step.pid, signal.SIGKILL)
+            second.join()
+            ended = time.monotonic()
+    finally:
+        back.touch()
+        first.join()
+        if second.ident is not None:
+            second.join()
+    if not killed:
+        assert answers == {"first": ("ok", None), "second": ("ok", None)}
+        assert stored.path.read_bytes() == stored.good and stored.private() == []
+        return
+    assert answers == {
+        "first": ("no_answer", None),
+        "second": ("tool_failed", "finalname"),
+    }
+    # It waited until its 15 seconds were over (bash may count the first one too early) and
+    # no longer: each nap takes a fifth of a second or more. A slow machine only makes the
+    # time longer and the naps fewer.
+    assert ended - started > 14
+    assert len(waits.read_text()) <= 15 * 5 + 1
+    monkeypatch.undo()
+    # The good file is left under a name that never counts, and the next run gets another.
+    assert not stored.path.exists()
+    [private] = stored.private()
+    assert private.read_bytes() == stored.good
+    for name in ("mv", "ln"):
+        (node.tools / name).unlink(missing_ok=True)
+    if stored.kind == "wheel":
+        assert node.store.prepare([stored.wheel]).present == (False,)
+        assert stored.answer() == ("missing", None)
+        node.download(stored.wheel)
+    assert stored.answer() == ("ok", None)
+    assert stored.path.read_bytes() == stored.good and stored.private() == [private]
+
+
+@pytest.mark.usefixtures("links")
+def test_a_file_that_comes_back_within_the_time_is_waited_for(stored, monkeypatch):
+    """The other node needs four seconds, and this step may wait for much longer."""
+    _wait_seconds(monkeypatch, stored.node, 100)
+    taken, naps = _taken_when_placed(stored), stored.files / "naps"
+    # Nothing is back after the first nap, so the step has to decide to go on waiting.
+    stored.node.tool(
+        "sleep",
+        f"echo >> {naps}; if [[ $(wc -l < {naps}) == 1 ]]; then\n"
+        f"exec {shutil.which('sleep', path=SYSTEM)} 4\nfi\n/usr/bin/mv -T {taken} {stored.path}",
+    )
+    assert stored.answer() == ("ok", None)
+    assert len(naps.read_text()) == 2
+    assert stored.path.read_bytes() == stored.good and stored.private() == []
+
+
+@pytest.mark.usefixtures("links")
+def test_all_of_a_step_counts_towards_its_time_to_wait(stored, monkeypatch):
+    """The first hash alone needs longer than this step may wait, so it doesn't wait."""
+    _wait_seconds(monkeypatch, stored.node, 2)
+    sleep = shutil.which("sleep", path=SYSTEM)
+    stored.after_hash(h1=f"{sleep} 4")
+    taken, waits = _taken_when_placed(stored), stored.files / "waits"
+    stored.node.tool("sleep", f'touch {waits}; exec {sleep} "$@"')
+    assert stored.answer() == ("tool_failed", "finalname")
+    assert not waits.exists()
+    assert taken.read_bytes() == stored.good and not stored.path.exists()
+
+
+@pytest.mark.usefixtures("links")
+def test_a_dangling_link_that_appears_during_the_wait_is_refused_at_once(stored, monkeypatch):
+    _wait_seconds(monkeypatch, stored.node, 100)
+    taken, naps, link = _taken_when_placed(stored), stored.files / "naps", stored.files / "nothing"
+    ln = shutil.which("ln", path=SYSTEM)
+    # A second nap would end the wait with a good file.
+    stored.node.tool(
+        "sleep",
+        f"echo >> {naps}; [[ -L {stored.path} ]] || exec {ln} -sT {link} {stored.path}\n"
+        f"exec /usr/bin/mv -fT {taken} {stored.path}",
+    )
+    assert stored.answer() == ("unsafe", None)
+    assert len(naps.read_text()) == 1
+    assert stored.path.readlink() == link and not link.exists()
+    assert taken.read_bytes() == stored.good and stored.private() == []
+
+
+@pytest.mark.usefixtures("links")
+@pytest.mark.parametrize("which", ["good", "bad"])
+@pytest.mark.parametrize("at_once", [True, False])
+def test_another_file_under_the_name_is_hashed_before_it_counts(stored, which, at_once):
+    """The placed file is taken aside, and another node's file has the name instead."""
+    node, taken, hashes = stored.node, stored.files / "taken", stored.files / "hashes"
+    tool = _placing(node)
+    appears = stored.appears(which)
+    node.tool(
+        tool,
+        f'{shutil.which(tool, path=SYSTEM)} "$@"; status=$?\n'
+        f'if [[ "${{@: -1}}" == "{stored.path}" && ! -e {taken} ]]; then\n'
+        f"/usr/bin/mv -T {stored.path} {taken}; echo > {hashes}\n"
+        f"{appears if at_once else ':'}\nfi\nexit $status",
+    )
+    node.tool("sleep", f"[[ -e {stored.path} ]] || {{ {appears}; }}")
+    node.tool(
+        "sha256sum",
+        f"[[ ! -e {hashes} ]] || echo >> {hashes}\n"
+        f'exec {shutil.which("sha256sum", path=SYSTEM)} "$@"',
+    )
+    if stored.kind == "wheel":
+        node.partial(stored.wheel).write_bytes(DATA)
+    assert stored.answer() == ("ok" if which == "good" else "changed", None)
+    assert len(hashes.read_text()) > 1
+    assert taken.read_bytes() == stored.good
+    if which == "good":
+        assert stored.path.read_bytes() == stored.good
+    else:
+        assert not stored.path.exists()
+    assert stored.private() == []
+
+
+@pytest.mark.parametrize("differs", ["inode", "size", "time"])
+def test_a_file_that_differs_in_one_thing_is_not_the_placed_one(stored, differs):
+    """The wrong file under the name shares all but one of the inode, size and modification
+    time with the placed one. A new file can get the inode of a file that is gone."""
+    path, wrong = stored.path, stored.files / "wrong"
+    wrong.write_bytes(stored.bad + (b"x" if differs == "size" else b""))
+    ln, mv = (shutil.which(name, path=SYSTEM) for name in ("ln", "mv"))
+    if differs == "inode":
+        change = f"touch -r {path} {wrong}; {mv} -fT {wrong} {path}"
+    else:
+        change = f"touch -r {path} {path}.time; chmod u+w {path}; cat {wrong} > {path}; "
+        change += f"touch -r {path}.time {path}" if differs == "size" else f"touch -d @1 {path}"
+        change += f"; rm {path}.time"
+    stored.node.tool(
+        "ln",
+        f'{ln} "$@"; status=$?\n'
+        f'if [[ $status == 0 && "${{@: -1}}" == "{path}" ]]; then {change}; fi\nexit $status',
+    )
+    if stored.kind == "wheel":
+        stored.node.partial(stored.wheel).write_bytes(DATA)
+    # Found damaged and taken away, and never `ok`.
+    assert stored.answer() == ("changed", None)
+    assert not path.exists() and stored.private() == []
+
+
+def test_half_of_a_steps_time_is_for_waiting(node):
+    scripts, run = [], node.shell.run
+
+    def note(command, input=None, *, timeout=None):
+        scripts.append(((input or b"").decode(), timeout))
+        return run(command, input, timeout=timeout)
+
+    node.shell.run = note
+    node.store.prepare([_wheel()])
+    [(script, timeout)] = scripts
+    assert f"\nWAIT_SECONDS={int((timeout or node.shell.timeout) / 2)}\n" in script
+
+
+@pytest.mark.usefixtures("links")
+@pytest.mark.parametrize("removed", [False, True])
+def test_a_good_copy_that_is_lost_again_is_not_missing(stored, removed):
+    """A good file that this step took aside goes back, is taken aside by another node, and
+    is taken again between the wait and the next look. Also after a wrong file was removed."""
+    node, taken, back = stored.node, stored.files / "taken", stored.files / "back"
+    good, bad = stored.appears("good"), stored.appears("bad")
+    if removed:
+        stored.after_hash(h2=bad, h3=good)
+    else:
+        stored.after_hash(h1=good)
+    tool = _placing(node)
+    node.tool(
+        tool,
+        f'{shutil.which(tool, path=SYSTEM)} "$@"; status=$?\n'
+        f'if [[ "${{@: -1}}" == "{stored.path}" && ! -e {taken} ]]; then\n'
+        f"/usr/bin/mv -T {stored.path} {taken}\nfi\nexit $status",
+    )
+    node.tool("sleep", f"[[ -e {back} ]] || {{ {good}; touch {back}; }}")
+    node.tool(
+        "find",
+        f'if [[ "$1" == "{stored.path}" && -e {back} ]]; then rm -f {stored.path}; fi\n'
+        f'exec {shutil.which("find", path=SYSTEM)} "$@"',
+    )
+    assert stored.answer() == ("changed", None)
+    assert back.exists() and taken.read_bytes() == stored.good
+    assert not stored.path.exists() and stored.private() == []
+
+
+def test_a_file_that_appears_at_the_last_try_is_checked(stored):
+    """The rename moves nothing five times, and the last time because another node's file
+    has the name by then."""
+    calls = stored.files / "calls"
+    stored.node.tool("ln", "exit 1")
+    stored.node.tool(
+        "mv",
+        f'[[ "${{@: -1}}" == "{stored.path}" ]] || exec {shutil.which("mv", path=SYSTEM)} "$@"\n'
+        f"echo >> {calls}; [[ $(wc -l < {calls}) != 5 ]] || {{ {stored.appears('good')}; }}\n"
+        "exit 1",
+    )
+    if stored.kind == "wheel":
+        stored.node.partial(stored.wheel).write_bytes(DATA)
+    assert stored.answer() == ("ok", None)
+    assert len(calls.read_text()) == 5
+    assert stored.path.read_bytes() == stored.good and stored.private() == []
+
+
+@pytest.mark.parametrize("tool", ["ln", "mv"])
+def test_a_name_that_is_taken_and_free_again_is_tried_again(stored, tool):
+    """Another node's file is there when this one is placed, and is taken aside before this
+    step looks at it."""
+    seen, taken = stored.files / "seen", stored.files / "taken"
+    if tool == "mv":
+        stored.node.tool("ln", "exit 1")
+    real = shutil.which(tool, path=SYSTEM)
+    stored.node.tool(
+        tool,
+        f'if [[ "${{@: -1}}" != "{stored.path}" || -e {seen} ]]; then exec {real} "$@"; fi\n'
+        f'touch {seen}; {stored.appears("good")}\n{real} "$@"; status=$?\n'
+        f"/usr/bin/mv -fT {stored.path} {taken}\nexit $status",
+    )
+    if stored.kind == "wheel":
+        stored.node.partial(stored.wheel).write_bytes(DATA)
+    assert stored.answer() == ("ok", None)
+    assert taken.read_bytes() == stored.good
+    assert stored.path.read_bytes() == stored.good and stored.private() == []
+
+
+@pytest.mark.parametrize("tool", ["find", "sha256sum"])
+def test_a_file_that_is_gone_only_for_the_tool_is_looked_at_again(stored, tool):
+    """Another node takes the file away before the tool sees it, and a good one is there
+    when the step looks why the tool failed. For the hash the tool fails by itself, as it
+    does when a network filesystem loses the file while it is read: bash opens the file
+    before the tool starts, so no tool can stand between the two looks."""
+    seen = stored.files / "seen"
+    real = shutil.which(tool, path=SYSTEM)
+    this = f'"$1" == "{stored.path}"' if tool == "find" else "1 == 1"
+    fails = f'{real} "$@"; status=$?' if tool == "find" else "status=1"
+    stored.node.tool(
+        tool,
+        f'if [[ -e {seen} || ! ( {this} ) ]]; then exec {real} "$@"; fi\n'
+        f"touch {seen}; rm -f {stored.path}\n{fails}\n{stored.appears('good')}\nexit $status",
+    )
+    assert stored.answer() == ("ok", None)
+    assert seen.exists()
+    assert stored.path.read_bytes() == stored.good and stored.private() == []
+
+
+@pytest.mark.parametrize("tool", ["find", "sha256sum"])
+def test_a_look_that_always_fails_is_reported(stored, tool):
+    calls = stored.files / "calls"
+    this = f'"$1" == "{stored.path}"' if tool == "find" else "1 == 1"
+    stored.node.tool(
+        tool,
+        f"if [[ {this} ]]; then echo >> {calls}; exit 1; fi\n"
+        f'exec {shutil.which(tool, path=SYSTEM)} "$@"',
+    )
+    assert stored.answer() == ("tool_failed", tool)
+    assert len(calls.read_text()) == 5
+    assert stored.path.read_bytes() == stored.bad and stored.private() == []
+
+
+@pytest.mark.parametrize("how", ["exit 1", "exit 0"], ids=["fails", "moves nothing"])
+@pytest.mark.parametrize("found", ["bad", "good"])
+def test_a_file_that_can_never_be_placed_is_reported(stored, how, found):
+    """Whether it is new, or a good one that was taken aside."""
+    calls = stored.files / "calls"
+    if found == "good":
+        stored.after_hash(h1=stored.appears("good"))
+    if stored.kind == "wheel":
+        stored.node.partial(stored.wheel).write_bytes(DATA)
+    stored.node.tool("ln", "exit 1")
+    stored.node.tool(
+        "mv",
+        f'if [[ "$1" == -nT && "${{@: -1}}" == "{stored.path}" ]]; then\n'
+        f"echo >> {calls}; {how}\nfi\n"
+        f'exec {shutil.which("mv", path=SYSTEM)} "$@"',
+    )
+    assert stored.answer() == ("tool_failed", "mv")
+    assert len(calls.read_text()) <= 5
+    # Nothing has the final name, and what there was is kept.
+    assert not stored.path.exists()
+    left = stored.private()
+    if stored.kind == "wheel" and found == "bad":
+        assert left == [] and stored.node.partial(stored.wheel).read_bytes() == DATA
+    else:
+        assert [p.read_bytes() for p in left] == [stored.good]
+
+
+@pytest.mark.usefixtures("links")
+@pytest.mark.parametrize("then", ["is taken again", "can't go back"])
+def test_a_link_that_goes_back_is_refused_without_a_wait(stored, then):
+    """What isn't a regular file goes back as it was, and nothing waits for it."""
+    node, taken, waits = stored.node, stored.files / "taken", stored.files / "waits"
+    link = stored.files / "nothing"
+    real_ln = shutil.which("ln", path=SYSTEM)
+    stored.after_hash(h1=f"{real_ln} -sfT {link} {stored.path}")
+    tool = _placing(node)
+    if then == "is taken again":
+        does = (
+            f'{shutil.which(tool, path=SYSTEM)} "$@"; status=$?\n'
+            f"/usr/bin/mv -T {stored.path} {taken}\nexit $status"
+        )
+    else:
+        does = "exit 1"
+        node.tool("ln", "exit 1")
+        tool = "mv"
+    node.tool(
+        tool,
+        f'if [[ "${{@: -1}}" == "{stored.path}" ]]; then\n{does}\nfi\n'
+        f'exec {shutil.which(tool, path=SYSTEM)} "$@"',
+    )
+    node.tool("sleep", f"touch {waits}")
+    assert stored.answer() == ("unsafe", None)
+    assert not waits.exists()
+    left = [taken] if then == "is taken again" else stored.private()
+    assert [p.readlink() for p in left if p.is_symlink()] == [link]
+
+
+@pytest.mark.usefixtures("links")
+@pytest.mark.parametrize("kind", ["link", "pipe"])
+def test_what_goes_back_never_replaces_another_nodes_file(stored, kind):
+    """The name got something that isn't a regular file after the hash. When that was taken
+    aside, another node placed a good file."""
+    link, new = stored.files / "nothing", stored.files / "unsafe"
+    ln, mv = (shutil.which(name, path=SYSTEM) for name in ("ln", "mv"))
+    make = f"{ln} -sT {link} {new}" if kind == "link" else f"mkfifo {new}"
+    stored.after_hash(h1=f"{make}; {mv} -fT {new} {stored.path}")
+    stored.node.tool(
+        "mv",
+        f'{mv} "$@"; status=$?\n'
+        f'if [[ "${{@: -1}}" == *.aside.* ]]; then {stored.appears("good")}; fi\nexit $status',
+    )
+    assert stored.answer() == ("unsafe", None)
+    # Not opened before it is known to be a regular file: a pipe would block.
+    assert stored.path.is_file() and not stored.path.is_symlink()
+    assert stored.path.read_bytes() == stored.good
+    [private] = stored.private()
+    assert private.readlink() == link if kind == "link" else private.is_fifo()
+
+
 @pytest.mark.usefixtures("links")
 @pytest.mark.parametrize("both", [True, False])
 def test_two_real_processes_repair_the_same_file(stored, tmp_path, certificate, server, both):
@@ -1425,7 +1863,8 @@ def test_a_file_from_an_older_check_does_not_count_as_checked(node, other, found
     assert _receipts(node) == ([] if found == "damaged" else [_receipt(node, wheel, OTHER_ID).name])
     hashes = _hashes(node, before="exit 1")
     assert node.reason(lambda: node.store.verify(wheel, check=ID)) == "tool_failed"
-    assert hashes() == 1
+    # Tried again each time, because the file is still there.
+    assert hashes() == 5
     hashes = _hashes(node)
     assert node.store.verify(wheel, check=ID) == len(DATA) and hashes() == 1
 
@@ -2001,13 +2440,13 @@ def test_no_failing_program_shows_the_stores_path(build, tool, links):
     text = done.stdout + done.stderr
     assert str(build.node.path) not in text
     if tool == "apptainer":
-        assert "cannot use WHEEL_STORE/builds/7" in text
+        assert "cannot use" not in text  # Of its trial start nothing is shown.
     if tool in ("none", "ln") or (links and tool in ("df", "tail", "tr", "cp")):
         assert done.returncode == 0, text
     elif not links and tool in ("df", "tail", "tr"):
         assert done.returncode == 0, text  # Unknown space: the copies show it.
     else:
-        expected = {"cat": 6, "sha256sum": 6, "cut": 6, "cp": 8, "apptainer": 1}
+        expected = {"cat": 6, "sha256sum": 6, "cut": 6, "cp": 8, "apptainer": 9}
         assert done.returncode == expected.get(tool, 7), text
         assert "the runtime was not marked ready" in text
         assert not (build.runtime / ".ready").exists()
@@ -2053,7 +2492,7 @@ def test_a_requeued_job_replaces_what_its_killed_run_left(build):
     assert "evil" not in (build.bin.parent / "mounted").read_text()
 
 
-@pytest.mark.parametrize("status", [4, 5, 6, 7, 8])
+@pytest.mark.parametrize("status", [4, 5, 6, 7, 8, 9])
 def test_a_package_cannot_make_the_stores_statuses(build, status):
     evil, data = _package("evil")
     # Runs when the verify step starts the environment's Python.

@@ -721,6 +721,21 @@ build's and the worker's GPUs and CPUs; see
 [What is reserved](admission-limits#what-is-reserved). The memory (`2G`) and
 time limit (`00:10:00`) stay in the script.
 
+A build ends with exit status 9 when its node can't run builds: the work directory or
+the runtime image is missing there, the container program is of an unknown kind, or
+another step of the script fails before the packages are looked at. With a wheel store,
+the script also starts the container once before it installs anything. It ends a start
+that takes 60 seconds, by force 10 seconds later, and then kills what is left of the
+container's process group. After a start that worked, that group gets 2 seconds to end by
+itself. A process that starts its own session or process group is ended only by Slurm
+when the job ends, and that depends on the site's process tracking: according to Slurm's
+documentation, `proctrack/cgroup` finds such a process and `proctrack/pgid` may not. Nest
+hasn't tested this. The Controller attributes status 9 to the operator; see
+[A node that can't run builds](deploy#a-node-that-cant-run-builds). Runs that wait for
+the same environment don't fail with such a build: the next one submits its own, which may
+get another node. So if every node has the problem, each waiting run submits its own build
+and fails with it, one after another.
+
 The build's partition must match the worker's CPU architecture, work directory
 and runtime image; only the scheduler resources may differ. The execution and
 audit records still show the call's partition: with `ENV_BUILD_PARTITION` set,
@@ -836,6 +851,14 @@ on such a Platform without a pre-filled cache is planned separately. Nest can't
 download packages for such a Platform yet. The Controller refuses to start while
 `WHEEL_STORE` is set.
 
+With a store, the Controller will also check in the background whether environments that
+are ready could be built again, and tell the users of those that can't (see
+[Packages without a network](detached-executions#packages-without-a-network)). It does
+one check at a time, apart from the checks that runs wait for, and keeps each result. An
+environment is checked again after a change of uv, `packaging`, the allowed hosts or the
+runtime image's Python or glibc version. This needs `packaging` 26.3 or newer on the
+Controller, as the downloads do.
+
 The store that is being built for this has requirements to check with the site early:
 
 - It is a directory outside `WORKDIR`, which every function can change. Nest refuses one
@@ -851,6 +874,13 @@ The store that is being built for this has requirements to check with the site e
 - The login node needs `bash`, `curl`, `flock`, GNU coreutils and findutils in `/usr/bin`
   or `/bin`, and direct HTTPS access to `files.pythonhosted.org`: a proxy set in the
   account's environment is not used.
+- If the SSH host name leads to several login nodes, `flock` on the store's filesystem
+  should exclude across them (a Lustre mount with `localflock` does not). Without that,
+  two nodes can repair the same file at once. No wrong file is ever used, but a step then
+  waits for the other node. If the Controller's log says `Wheel store step failed` with
+  `tool=finalname`, the file's name stayed empty for the whole wait: the other node's
+  step was killed, or the storage is too slow for a very large wheel. Run it again; if it
+  comes back, check the lock.
 
 #### Interconnect preflight
 

@@ -29,7 +29,8 @@ other refusal ends the polls. A
 Controller that sends no execution ID, or refuses `GetExecution`, gets no polls;
 the call itself is never affected by progress. The environment build shows only on a Controller whose
 `ExecutionStatus` carries `stage`; an older one reports "Preparing" until the job
-is queued.
+is queued. A stage of `downloading_packages` shows the package download: one line on
+a plain stream, and the newest phrase on the updating line.
 
 How the environment became ready comes from the Controller's build record
 (`ExecutionStatus.environment_build`, #288): "Environment ready (cached)" only for
@@ -67,6 +68,7 @@ from .errors import (
     check_executions_hint,
     is_unconfirmed,
 )
+from .package_status import download_text
 from .polling import BACKOFF_BASE, MAX_RETRY_AFTER, Pacer, is_rate_limited, retry_after
 
 logger = get_logger("nest.progress")
@@ -124,11 +126,21 @@ BUILD_LINE = (
 )
 
 # Phases in the order an execution passes them; a poll never moves backwards.
-_RANK = {"submitting": 0, "preparing": 1, "build": 2, "staging": 3, "queued": 4, "running": 5}
+# "packages" shares "preparing"'s rank: after a download the run prepares a build.
+_RANK = {
+    "submitting": 0,
+    "preparing": 1,
+    "packages": 1,
+    "build": 2,
+    "staging": 3,
+    "queued": 4,
+    "running": 5,
+}
 
 _DOING = {
     "submitting": "submitting to Nest",
     "preparing": "preparing",
+    "packages": "downloading packages",
     "build": "building the Python environment",
     "staging": "submitting to Slurm",
     "queued": "queued on Slurm",
@@ -390,7 +402,11 @@ class Progress:
         )
         job = status.slurm_job_id
         if state == "PREPARING":
-            phase = {"environment_build": "build", "staging": "staging"}.get(stage, "preparing")
+            phase = {
+                "downloading_packages": "packages",
+                "environment_build": "build",
+                "staging": "staging",
+            }.get(stage, "preparing")
         elif state == "QUEUED":
             phase = "queued"
         elif state == "RUNNING":
@@ -398,6 +414,14 @@ class Progress:
         else:
             # A final or unknown state: the Execute call itself reports how it ended.
             return False
+        text = ""
+        if phase == "packages":
+            # A Controller that sends the stage without the progress message.
+            text = (
+                download_text(status.package_download)
+                if status.HasField("package_download")
+                else "Downloading packages"
+            )
         with self._lock:
             if self._stop.is_set() or _RANK[phase] < _RANK[self._phase]:
                 return False
@@ -411,8 +435,18 @@ class Progress:
             if recorded is not None and _RANK[phase] != _RANK["build"]:
                 reported = self._report_environment(recorded)
             if not changed:
+                if phase == "packages":
+                    # Newer numbers update the spinner text only: a plain stream
+                    # gets one line, and a change would make the poller poll faster.
+                    self._text = text
                 return reported
-            if phase == "build":
+            if phase == "packages":
+                self._emit(text)
+                self._enter(phase, text)
+            elif phase == "preparing":
+                # The download ended and the run now waits for its build.
+                self._enter(phase, "Preparing")
+            elif phase == "build":
                 self._emit(BUILD_LINE)
                 self._enter(phase, "Building Python environment")
             elif phase == "staging":

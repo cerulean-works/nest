@@ -27,7 +27,7 @@ are set, bounded and guarded as described in
 | `SubmitJob` | `workdir`, `script`, `account`, `partition`, `time` (strings), `gpu` and `cpu` (int32), `script_args` (repeated string) | `job_id` (int64) |
 | `CancelJob` | `job_id` (int64) | Empty response |
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
-| `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17), `outcome` (18), and what the latest attempt recorded: `python_version` (19), `function` (20, `module` and `qualname`) and `runtime_digest` (21), each empty when not recorded |
+| `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17), `outcome` (18), and what the latest attempt recorded: `python_version` (19), `function` (20, `module` and `qualname`) and `runtime_digest` (21), each empty when not recorded; on a Platform with a wheel store also `package_download` (29) and `rebuild_notice` (30), see [Packages of a run](#packages-of-a-run) |
 | `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
 | `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` and `created_before` (RFC 3339 strings), `page_token`, and the run search `query`, `name`, `partition` and `submitter` (strings) and `slurm_job_id` (int64), in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`, `matched_attempt`), `next_page_token` |
 
@@ -181,6 +181,29 @@ accept a submission from now (role, Provider approval and the served Platform's
 grant), for the SDK's [Project selection](../project-selection). It only reads,
 records no per-Project refusal, and is advice: every submission is authorized
 again. Without session authentication it answers `projects_required: false`.
+
+## Packages of a run
+
+Only a Platform with a wheel store has these, and no Platform can have one yet (see
+[Compute nodes without a network](../configuration#compute-nodes-without-a-network)).
+Older clients ignore both fields, and older Controllers never send them.
+
+| Field | Where | Content |
+| --- | --- | --- |
+| `package_download` (`PackageDownload`) | `GetExecution` and `ListExecutions`, while the stage is `downloading_packages` | `phase` (`waiting`, `downloading` or `checking`), `files_done` and `bytes_done`, and `files` and `bytes`, which are unset while they aren't known |
+| `rebuild_notice` (`RebuildNotice`) | `GetExecution`, and a repeated submission's answer | `environment_id`, `packages` (how many have no usable wheel) and `names` |
+
+A run that waits for a download that another run started shows the progress, and
+nothing about the other run.
+
+`names` are part of the run's output: only a caller who may read that
+(`artifact.read_sensitive`) gets them, decided for every answer. Anyone else who may
+read the run gets the number.
+
+A blocking call that returned a result, or an exception of the function, has the notice
+in its trailing metadata: `nest-rebuild-notice-bin`, a serialized `RebuildNotice` with at
+most 20 names. The caller's right to see names is read when the call ends. If that takes
+longer than two seconds, the reply goes out without the notice.
 
 ## Request metadata
 

@@ -495,7 +495,7 @@
           },
           "annotations": {
             "summary": "An environment build failed for an operator-side reason",
-            "description": "The Controller attributed a build failure to the operator from Slurm's exit status (no apptainer on the build node). Members were told to contact the operator; the admin build log names the node.",
+            "description": "The Controller attributed a build failure to the operator from Slurm's exit status (no apptainer on the build node, or a node that can't run builds). Members were told to contact the operator; the admin build log names the node.",
             "runbook_url": "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#environment-builds"
           },
           "isPaused": false,

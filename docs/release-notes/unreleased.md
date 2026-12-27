@@ -268,11 +268,13 @@
 
 ## Console
 
-- **The header's actions wrap below the title on a phone (#460).** While a page is
-  narrower than 520 px, the actions in its header (a range picker, an export
-  button) take a row of their own under the title, right-aligned, and wrap there.
-  Before, they stayed on the row of the title and ran past the edge of the
-  screen on a phone 360 px wide. At any other width the header is as before.
+- **The header's actions wrap below the title on a phone (#460).** On a phone (a
+  viewport below 640 px), when the actions in a page's header (a range picker,
+  an export button) do not fit beside the title, they take a row of their own
+  under the title, right-aligned, and wrap there. Before, they stayed on the row
+  of the title: the title was cut short, and on a phone 360 px wide they ran
+  past the edge of the screen. A header whose actions fit beside its title is
+  as before, at any width.
 - **The Usage page shows an error when Nest's answer cannot be read (#460).**
   The Console checks the shape of the answer of the usage page before it draws
   any figure from it. An answer of the wrong shape, or one that does not come
@@ -413,6 +415,17 @@
   tables for Platforms whose compute nodes have no network. Additive, and empty until
   a Platform has a wheel store, which this release doesn't accept yet. See *0053:
   Package downloads* in the database docs.
+
+## Environment builds
+
+- **A node that can't run builds has its own exit status, 9 (#435).** The build ended
+  with 1 before, like a failed installation. When Slurm's accounting reports 9, the
+  Controller attributes the failure to the operator, as it does for a missing
+  `apptainer` (4): it logs the reason and the node, suggests `ENV_BUILD_EXCLUDE`, and
+  counts the build as `side="operator"`, so the `NestEnvBuildOperatorFailure` alert
+  fires. Operator lines are filtered for members. The alert's text changed: render and
+  provision the rules again. Deploy the `scripts/` (the worker bundle) and the
+  Controller of the same commit. See *A node that can't run builds* in the deploy docs.
 
 ## Run archive
 

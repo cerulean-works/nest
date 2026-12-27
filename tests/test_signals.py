@@ -14,7 +14,7 @@ from nest import _logging, signals
 from nest.admission import REMOTE_APPLICATION_ERROR, build_failure_side
 from nest.auth.google import SIGN_IN_ERRORS
 from nest.auth.web import _Handler
-from nest.backends.slurm import OPERATOR_SIDE_BUILD_REASON
+from nest.backends.slurm import BUILD_NODE_FAILED_REASON, OPERATOR_SIDE_BUILD_REASON
 from nest.db.connection import DatabaseError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,6 +127,9 @@ class ClassificationTests(unittest.TestCase):
         operator = f"Environment build failed{OPERATOR_SIDE_BUILD_REASON}"
         self.assertEqual(build_failure_side("succeeded", None), "none")
         self.assertEqual(build_failure_side("failed", operator), "operator")
+        node = f"Environment build failed{BUILD_NODE_FAILED_REASON}"
+        self.assertEqual(build_failure_side("failed", node), "operator")
+        self.assertEqual(build_failure_side("failed", f"{node}."), "user")
         self.assertEqual(build_failure_side("failed", "uv sync failed"), "user")
         self.assertEqual(build_failure_side("failed", None), "user")
         # Text that only mentions the operator-side wording is not attributed.

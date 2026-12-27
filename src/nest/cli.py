@@ -136,6 +136,7 @@ from .login import (
     status,
 )
 from .login_notice import remaining_text, show_login_warning, write_line
+from .package_status import EnvironmentRebuildWarning, download_text, notice_text
 from .platforms import (
     PlatformInfo,
     PlatformNotAvailableError,
@@ -1326,6 +1327,10 @@ def _print_status(status) -> None:
         print(f"  outcome:    {status.outcome}")
     if status.error_kind is not None:
         print(f"  error:      {error_text(status.error_kind, status.error_message)}")
+    if status.package_download is not None:
+        print(f"  packages:   {download_text(status.package_download.to_proto())}")
+    if status.rebuild_notice is not None:
+        print(f"  notice:     {notice_text(status.rebuild_notice.to_proto())}")
     if status.build_log_tail:
         print("  build log (last lines):")
         for line in status.build_log_tail.splitlines():
@@ -1490,6 +1495,15 @@ def _list_executions(args) -> int:
 
 def _execution(args) -> int:
     """`nest execution list|status|logs`: detached executions, for scripts and CI."""
+    import warnings
+
+    with warnings.catch_warnings():
+        # `status` prints the notice itself.
+        warnings.simplefilter("ignore", EnvironmentRebuildWarning)
+        return _execution_command(args)
+
+
+def _execution_command(args) -> int:
     import time
 
     from .execution import Execution

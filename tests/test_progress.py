@@ -61,10 +61,21 @@ class Terminal(io.StringIO):
         return True
 
 
-def status(state, stage="", job=0, terminal=False):
+def status(state, stage="", job=0, terminal=False, download=None):
     return execution_pb2.ExecutionStatus(
-        execution_id=EXECUTION_ID, state=state, stage=stage, slurm_job_id=job, terminal=terminal
+        execution_id=EXECUTION_ID,
+        state=state,
+        stage=stage,
+        slurm_job_id=job,
+        terminal=terminal,
+        package_download=download,
     )
+
+
+def downloading(**fields):
+    """A status while the run waits for its packages."""
+    download = execution_pb2.PackageDownload(phase="downloading", **fields) if fields else None
+    return status("PREPARING", "downloading_packages", download=download)
 
 
 def plain(clock=None, stream=None):
@@ -242,6 +253,64 @@ def test_a_controller_without_stages_goes_from_preparing_to_the_queue():
     progress.observe(status("PREPARING"))
     progress.observe(status("QUEUED", job=3))
     assert lines(stream)[1:] == ["nest: Queued on Slurm (job 3)"]
+
+
+def test_a_download_is_one_line_and_never_comes_back_after_the_build():
+    clock = Clock()
+    progress, stream = plain(clock)
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    size = {"files": 4, "bytes": 1_200_000_000}
+    # Whether the phase changed, which decides how soon the next poll comes.
+    assert progress.observe(downloading(**size, bytes_done=312_000_000)) is True
+    assert progress.observe(downloading(**size, bytes_done=900_000_000)) is False
+    assert progress._text == "Downloading packages (900 MB of 1.2 GB)"
+    # The run waits for its build. A stage that this SDK doesn't know reads the same.
+    assert progress.observe(status("PREPARING", "preparing")) is True
+    assert progress._text == "Preparing"
+    assert progress.observe(status("PREPARING", "future_stage")) is False
+    clock.advance(10)
+    assert progress.observe(status("PREPARING", "environment_build")) is True
+    clock.advance(182)
+    assert progress.observe(downloading(**size)) is False
+    assert progress.observe(status("QUEUED", job=12345)) is True
+    assert progress.observe(downloading(**size)) is False
+    progress.finished()
+    assert lines(stream)[1:] == [
+        "nest: Downloading packages (312 MB of 1.2 GB)",
+        f"nest: {BUILD_LINE}",
+        "nest: Environment built (about 3m 02s)",
+        "nest: Queued on Slurm (job 12345)",
+        "nest: Finished in 3m 12s",
+    ]
+
+
+def test_a_failure_during_a_download_names_the_phase():
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    progress.observe(downloading())  # Without the message, the stage still names it.
+    progress.failed(RuntimeError("disk full"))
+    assert lines(stream)[1] == "nest: Downloading packages"
+    assert lines(stream)[-1].startswith("nest: Failed while downloading packages after 0s.")
+
+
+def test_on_a_terminal_the_spinner_follows_the_download(monkeypatch):
+    monkeypatch.setattr(progress_module, "_owner", [None])
+    monkeypatch.setattr(progress_module, "_waiting", [])
+    stream = Terminal()
+    progress = Progress("auto", stream, environ={"TERM": "xterm"})
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    for done in (2, 12):
+        progress.observe(downloading(files=40, files_done=done))
+        for _ in range(100):
+            if f"Downloading packages ({done} of 40 files)" in stream.getvalue():
+                break
+            threading.Event().wait(0.05)
+        assert f"Downloading packages ({done} of 40 files)" in stream.getvalue()
+    progress.finished()
+    progress.close()
 
 
 def test_final_and_unknown_states_are_left_to_the_call_itself():
