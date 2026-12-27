@@ -16,6 +16,7 @@ from nest.config import (
     ControllerConfig,
     LoginNode,
     PlatformProfile,
+    _check_stores_apart,
     _check_wheel_store,
     _Reader,
     load_controller_config,
@@ -96,6 +97,49 @@ def test_an_empty_total_counts_as_unset():
     assert _timeout("", "environment") == 7200.0
 
 
+HOST, SAME, ELSEWHERE = "login.example", "LOGIN.example.", "login.elsewhere"
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "host", "apart"),
+    [
+        ("/a/store", "/a/store", HOST, False),
+        ("/a/store", "/a/store", SAME, False),
+        ("/a/store", "/a/store/", HOST, False),
+        ("/a/store", "/a/store/two", HOST, False),
+        ("/a/store/two", "/a/store", HOST, False),
+        ("/a/store", "/a/store-two", HOST, True),
+        ("/a/store", "/a/two", HOST, True),
+        # Another cluster: the same path is another directory.
+        ("/a/store", "/a/store", ELSEWHERE, True),
+        ("/a/store", None, HOST, True),
+        (None, None, HOST, True),
+    ],
+)
+def test_two_platforms_never_share_a_store(first, second, host, apart):
+    reader = _Reader({})
+    nodes = (LoginNode("other.example"), LoginNode(host, 2222))
+    profiles = [
+        _profile(wheel_store=first),
+        _profile(id="none", wheel_store=None),
+        _profile(id="two", wheel_store=second, login_nodes=nodes),
+    ]
+    _check_stores_apart(reader, profiles)
+    problems = list(reader.problems)
+    assert (problems == []) == apart
+    if not apart:
+        [problem] = problems
+        assert "Platforms lab and two" in problem and "/a/" not in problem
+
+
+def test_every_pair_of_platforms_is_compared():
+    reader = _Reader({})
+    stores = {"one": "/a/x", "two": "/a/y", "three": "/a/z", "four": "/a/y"}
+    _check_stores_apart(reader, [_profile(id=i, wheel_store=s) for i, s in stores.items()])
+    [problem] = reader.problems
+    assert "Platforms two and four" in problem
+
+
 def test_a_usable_store_and_no_store_have_no_problems():
     assert _problems(_profile()) == []
     assert _problems(_profile(), ssh_timeout=16) == []
@@ -132,7 +176,11 @@ def test_a_store_needs_the_registry():
 
 
 def test_the_start_checks_every_platforms_store(monkeypatch):
-    checked = []
+    checked, compared = [], []
+    monkeypatch.setattr(
+        "nest.config._check_stores_apart",
+        lambda reader, profiles: compared.append([p.id for p in profiles]),
+    )
     monkeypatch.setattr(
         "nest.config._check_wheel_store",
         lambda reader, profile, **values: checked.append((profile.id, values)),
@@ -147,6 +195,7 @@ def test_the_start_checks_every_platforms_store(monkeypatch):
     load_controller_config(environ)
     values = {"ssh_timeout": 20.0, "execution_registry": "legacy"}
     assert checked == [("one", values), ("two", values)]
+    assert compared == [["one", "two"]]
 
 
 @pytest.mark.parametrize(

@@ -867,6 +867,18 @@ The store that is being built for this has requirements to check with the site e
 - It is given by its real path, without symbolic links, and belongs to the Controller's
   HPC account with mode 0700. Nest creates it and refuses one that is open to others or
   belongs to someone else; it never repairs one.
+- **Each Platform of each deployment needs a store of its own.** Nest writes the
+  Platform's ID from its database into `.nest-store` there, and refuses a store with
+  another ID, or with a damaged one. With a new database, use a new, empty directory;
+  delete the old one yourself once no build runs. A copy of a database has the same ID:
+  Nest can't notice that two deployments then share a store.
+- It takes 50 GB at most: wheels, unfinished downloads, and the copies that build jobs
+  make where the filesystem has no hard links. A run whose downloads don't fit fails
+  before they start. A wheel whose size `uv.lock` doesn't give is stopped once the limit
+  is passed. Two Controllers that download at the same moment can go over it together.
+  When the store is too slow to be measured in five minutes, the Controller logs
+  `Wheel store's size is not known`, and only the free space and the run's own packages
+  are compared with their limits.
 - **The compute nodes that build environments must see the store and be able to write to
   it.** Each build job links its wheels into a directory of its own there, or copies them
   when the filesystem has no hard links, and checks them again. A job that can't write

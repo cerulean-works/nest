@@ -4663,6 +4663,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
             ssh_timeout=float(timeouts["ssh_timeout"] or 0),
             execution_registry=execution_registry,
         )
+    _check_stores_apart(reader, list(platforms.values()))
     capped = sorted(
         platform.id
         for platform in platforms.values()
@@ -5255,6 +5256,31 @@ def _check_wheel_store(
             f"{name} needs a NEST_SSH_TIMEOUT of at least {SLICE_MARGIN + 1} seconds, got "
             f"{ssh_timeout:g}: a download step ends {SLICE_MARGIN} seconds before it"
         )
+
+
+def _check_stores_apart(reader: _Reader, profiles: list[PlatformProfile]) -> None:
+    """
+    Reports Platforms that would share a wheel store. Each needs its own: a store's limit,
+    cleanup and build jobs belong to one Platform.
+
+    The same path is another directory on another cluster, so only Platforms with a login
+    node in common are compared. The store's own marker catches what this can't see, such
+    as two names of one login node.
+    """
+
+    def hosts(profile: PlatformProfile) -> set[str]:
+        return {node.host.lower().rstrip(".") for node in profile.login_nodes}
+
+    stores = [(p, os.path.normpath(p.wheel_store)) for p in profiles if p.wheel_store]
+    for index, (one, path) in enumerate(stores):
+        for other, second in stores[index + 1 :]:
+            if not hosts(one) & hosts(other):
+                continue
+            if f"{path}/".startswith(f"{second}/") or f"{second}/".startswith(f"{path}/"):
+                reader.fail(
+                    f"The wheel stores of Platforms {one.id} and {other.id} must be separate "
+                    "directories, neither inside the other: a store belongs to one Platform"
+                )
 
 
 def _check_platform_names(reader: _Reader, names: list[str], ids: list[str]) -> None:

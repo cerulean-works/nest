@@ -4225,7 +4225,9 @@ def build_packages(
     assert workdir is not None, "load_controller_config requires a work directory"
     return PackageRuns(
         admission,
-        WheelStore(backend.transport, admission.profile.wheel_store, workdir),
+        WheelStore(
+            backend.transport, admission.profile.wheel_store, workdir, admission.platform_id
+        ),
         WheelSelector(),
         background=WheelSelector(),
         downloads=config.package_downloads,

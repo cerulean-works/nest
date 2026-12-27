@@ -127,6 +127,7 @@ class _StoreBase(_DetachedBase):
             self.backend.transport,
             self.store_path,
             str(self.hpc.base),
+            self.platform_id,
             tools=f"{curl.parent}:{SYSTEM}",
         )
         stub = self.serve_runs()

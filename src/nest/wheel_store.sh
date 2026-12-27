@@ -88,6 +88,33 @@ check_store() {
     for name in wheels partial lists builds; do
         check_directory "$name" "$STORE/$name"
     done
+    check_marker
+}
+
+# A store belongs to one Platform of one deployment: only its database knows which files
+# are in use. The marker holds that Platform's ID, and every step reads it.
+#
+# Two deployments can start at once, so the name is only given when it is free, and what
+# has it then is read, also by the one that gave it. Where mv isn't atomic, a marker can
+# still be replaced: the loser finds the other ID in its next step.
+check_marker() {
+    local marker="$STORE/.nest-store" new
+    if ! describe "$marker"; then
+        [[ "$OP" == prepare ]] || result missing what=marker
+        # Written under a private name, so that a marker is never half there.
+        new="$marker.$NODE.$$.$RANDOM$RANDOM$RANDOM"
+        if ! printf '%s\n' "$PLATFORM" > "$new" || [[ "$(< "$new")" != "$PLATFORM" ]]; then
+            remove "$new"
+            result store_full
+        fi
+        ln -T -- "$new" "$marker" || mv -nT -- "$new" "$marker"
+        remove "$new"
+        describe "$marker" || result tool_failed tool=mv
+    fi
+    # A second link is normal while another node creates it.
+    require_file marker
+    (( SIZE == ${#PLATFORM} + 1 )) && [[ "$(< "$marker")" == "$PLATFORM" ]] ||
+        result unsafe rule=platform what=marker
 }
 
 # One step at a time. Held until this shell and everything it started have ended, so an
@@ -167,34 +194,122 @@ await_file() {
     return 1
 }
 
-# Which of the run's wheels are there, and the store's size.
-prepare() {
-    local entries kind owner size name have="" used free wanted
-    local -A there=()
-    check_store
-    entries=$(find "$STORE/wheels" -mindepth 1 -maxdepth 1 -regextype posix-extended \
-        -regex '.*/[0-9a-f]{64}' -printf '%y %U %s %f\n') || result tool_failed tool=find
-    while read -r kind owner size name; do
-        [[ -z "$name" ]] || there[$name]="$kind $owner $size"
-    done < <(printf '%s\n' "$entries")
-    while read -r name wanted; do
-        [[ -n "$name" ]] || continue
-        if [[ -z "${there[$name]:-}" ]]; then
-            have+=0
-            continue
+# When a name was last added to, removed from or renamed in these directories.
+changed_at() {
+    find "$@" -maxdepth 0 -printf '%T@ '
+}
+
+# Sets FOUND to the type, owner and size of the entries of directory $1 whose whole name
+# matches $2.
+#
+# One look can miss a file that is only renamed meanwhile, and -ignore_readdir_race then
+# hides that. So it looks again while names change, and half of the step's time isn't over.
+# When they never stop, what any look found counts.
+list_names() {
+    local try before after entries kind owner size name
+    FOUND=()
+    for (( try = 0; try < TRIES; try++ )); do
+        before=$(changed_at "$1") || result tool_failed tool=find
+        entries=$(find "$1" -ignore_readdir_race -mindepth 1 -maxdepth 1 \
+            -regextype posix-extended -regex ".*/$2" -printf '%y %U %s %f\n') ||
+            result tool_failed tool=find
+        after=$(changed_at "$1") || result tool_failed tool=find
+        [[ "$before" != "$after" ]] || FOUND=()
+        while read -r kind owner size name; do
+            [[ -z "$name" ]] || FOUND[$name]="$kind $owner $size"
+        done < <(printf '%s\n' "$entries")
+        [[ "$before" != "$after" ]] && (( SECONDS < WAIT_SECONDS )) || return 0
+    done
+}
+
+# Sets USED to the bytes the store takes on the disk, or to `-` when there was no time for
+# one whole walk. A file with several links counts once.
+#
+# Files come and go during a walk: build jobs and other login nodes take no lock. A file
+# that was deleted is passed over by -ignore_readdir_race; any other error still fails.
+# But a walk can miss a file that is only renamed. While names change, it walks again, and
+# when they never stop, all walks count together: too much, never too little. In `builds`
+# files are only deleted.
+#
+# The walks end when half of the step's time is over (WAIT_SECONDS).
+measure() {
+    local try left last=0 start before after lines status inode blocks walked=0 sum
+    local -A seen=()
+    USED=-
+    for (( try = 0; try < TRIES; try++ )); do
+        left=$(( WAIT_SECONDS - SECONDS ))
+        # Another walk only when it can end in time.
+        (( left > last )) || break
+        start=$SECONDS status=0
+        before=$(changed_at "$STORE/wheels" "$STORE/partial" "$STORE/lists") ||
+            result tool_failed tool=find
+        lines=$(timeout -k 5 "$left" \
+            find "$STORE" -ignore_readdir_race -printf '%D:%i %b\n') || status=$?
+        if (( status == 124 || status == 137 )) && (( SECONDS >= WAIT_SECONDS )); then
+            break
         fi
-        read -r KIND OWNER SIZE < <(printf '%s\n' "${there[$name]}")
-        require_file wheel
-        if [[ "$wanted" == - || "$wanted" == "$SIZE" ]]; then have+=1; else have+=0; fi
+        (( status == 0 )) || result tool_failed tool=find
+        after=$(changed_at "$STORE/wheels" "$STORE/partial" "$STORE/lists") ||
+            result tool_failed tool=find
+        [[ "$before" != "$after" ]] || seen=()
+        while read -r inode blocks; do
+            [[ "$inode" =~ ^[0-9]+:[0-9]+$ && "$blocks" =~ ^[0-9]+$ ]] ||
+                result tool_failed tool=find
+            # Of a file that grows, the larger size.
+            (( blocks <= ${seen[$inode]:--1} )) || seen[$inode]=$blocks
+        done < <(printf '%s\n' "$lines")
+        walked=1 last=$(( SECONDS - start ))
+        [[ "$before" != "$after" ]] || break
+    done
+    (( walked )) || return 0
+    sum=0
+    for blocks in "${seen[@]}"; do sum=$(( sum + blocks )); done
+    USED=$(( sum * 512 ))
+}
+
+# Which of the run's wheels are there, how much of each other one, and the store's size.
+prepare() {
+    local name wanted tag kind owner size have="" parts="" free index=0 count=0 missing=0
+    local -A FOUND=() there=()
+    check_store
+    list_names "$STORE/wheels" '[0-9a-f]{64}'
+    # Bash 4.2 calls an empty array unset.
+    if (( ${#FOUND[@]} )); then
+        for name in "${!FOUND[@]}"; do there[$name]=${FOUND[$name]}; done
+    fi
+    # This node's partial files. NODE has only letters, digits, - and _.
+    list_names "$STORE/partial" "[0-9a-f]{64}\\.[0-9a-f]{32}\\.$NODE"
+    while read -r name wanted tag; do
+        [[ -n "$name" ]] || continue
+        index=$(( index + 1 ))
+        if [[ -n "${there[$name]:-}" ]]; then
+            read -r KIND OWNER SIZE < <(printf '%s\n' "${there[$name]}")
+            require_file wheel
+            if [[ "$wanted" == - || "$wanted" == "$SIZE" ]]; then
+                have+=1
+                continue
+            fi
+        fi
+        have+=0 missing=1
+        name="$name.$tag.$NODE"
+        # Left out: what `fetch` won't continue. The answer has room for the first 2,000.
+        [[ -n "${FOUND[$name]:-}" ]] && (( count < 2000 )) || continue
+        read -r kind owner size < <(printf '%s\n' "${FOUND[$name]}")
+        [[ "$kind $owner" == "f $EUID" ]] && (( size > 0 )) || continue
+        [[ "$wanted" == - ]] || (( size <= wanted )) || continue
+        parts+="${parts:+-}$(( index - 1 ))_$size"
+        count=$(( count + 1 ))
     done < <(printf '%s\n' "$WANTED")
-    # Counts a file with several links once.
-    used=$(du -s -B1 -- "$STORE") || result tool_failed tool=du
-    used=${used%%[[:space:]]*}
+    # Nothing is added to a store that has everything, so its size doesn't matter.
+    USED=-
+    (( ! missing )) || measure
     free=$(df -B1 --output=avail -- "$STORE") || result tool_failed tool=df
     free=${free##*[[:space:]]}
-    [[ "$used" =~ ^[0-9]+$ ]] || result tool_failed tool=du
     [[ "$free" =~ ^[0-9]+$ ]] || result tool_failed tool=df
-    result ok "used=$used" "free=$free" "have=${have:--}"
+    # An empty request, and no partial files.
+    [[ -n "$have" ]] || have=-
+    [[ -n "$parts" ]] || parts=-
+    result ok "used=$USED" "free=$free" "have=$have" "parts=$parts"
 }
 
 # Sets PART to the run's partial file. Its name has TAG, made of the size and URL in the

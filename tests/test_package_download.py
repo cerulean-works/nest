@@ -11,6 +11,7 @@ import shutil
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, cast
 from uuid import uuid4
 
@@ -26,6 +27,7 @@ from nest.package_download import (
     DownloadFailed,
     DownloadStopped,
     PackageDownloader,
+    Space,
     Turns,
 )
 from nest.wheel_store import FetchResult, StoreState, WheelStore, WheelStoreError, wheel_list
@@ -78,6 +80,7 @@ class Script:
     after a `verify` that returned a size, or as `present` says."""
 
     max_wheel_bytes = 10 * SIZE
+    max_store_bytes = 10**12
 
     def __init__(self, present: bool = False, **answers: Any):
         self.answers = answers
@@ -102,8 +105,10 @@ class Script:
             answer = self.answers["prepare"].pop(0)
             if isinstance(answer, Exception):
                 raise answer
+            if isinstance(answer, StoreState):
+                return answer
             self.present = answer
-        return StoreState(0, 10**12, (self.present,) * len(wheels))
+        return StoreState(0, 10**12, (self.present,) * len(wheels), (0,) * len(wheels))
 
     def fetch(self, wheel):
         found = self._next("fetch")
@@ -238,7 +243,7 @@ ENDS = [
     ("server sends less", {"fetch": [SHORT]}, "wrong_size"),
     ("full", {"fetch": [says("store_full")]}, "store_full"),
     ("unsafe", {"fetch": [says("unsafe", rule="mode", what="store")]}, "store_unusable"),
-    ("tool", {"fetch": [says("tool_failed", tool="curl")]}, "store_unusable"),
+    ("tool", {"fetch": [says("tool_failed", tool="curl")] * 3}, "store_unusable"),
     ("store gone", {"fetch": [says("missing", what="parent")]}, "store_unusable"),
     ("no store", {"prepare": [says("missing", what="parent")]}, "store_unusable"),
     ("no login node", {"prepare": [SSHError("x")] * 5}, "no_progress"),
@@ -298,6 +303,273 @@ def test_a_busy_store_is_asked_again_for_twenty_minutes():
 def test_a_wheel_that_keeps_disappearing_ends_the_download():
     store = Script(prepare=[False] * 3, fetch=[PRESENT] * 3)
     assert Run(store).fails() == "store_busy"
+
+
+@pytest.mark.parametrize("step", ["prepare", "fetch", "verify", "list"])
+def test_a_tool_that_fails_twice_ends_nothing(step):
+    failing = [says("tool_failed", tool="find")] * 2
+    answers: dict[str, Any] = {"prepare": [False], "fetch": [COMPLETE], "verify": [SIZE]}
+    answers[step] = [*failing, *answers.get(step, [])]
+    run = Run(Script(False, **answers))
+    run.run()
+    assert run.store.log.count(step) >= 3 and run.now == 2 + 4
+
+
+@pytest.mark.parametrize("step", ["prepare", "fetch", "verify", "list"])
+@pytest.mark.parametrize(
+    ("answer", "tries"),
+    [
+        (says("tool_failed", tool="find"), 3),
+        (says("tool_failed", tool="finalname"), 1),
+        (says("unsafe", rule="platform", what="marker"), 1),
+        (says("missing", what="marker"), 1),
+    ],
+    ids=["tool", "finalname", "unsafe", "no marker"],
+)
+def test_how_often_a_store_that_cannot_be_used_is_tried(step, answer, tries):
+    answers: dict[str, Any] = {"fetch": [COMPLETE], "verify": [SIZE]}
+    answers[step] = [answer] * 9
+    store = Script(False, **answers)
+    assert Run(store).fails() == "store_unusable"
+    assert len(store.answers[step]) == 9 - tries
+
+
+# The store's limit ----------------------------------------------------------------------
+
+LIMIT = Script.max_store_bytes
+OTHER = _wheel(b"o" * SIZE, "other-1.0-py3-none-any.whl")
+
+
+def holds(*partial: int, used: int | None = 0, free: int = 10**15, present=None) -> StoreState:
+    partial = partial or (0,)
+    return StoreState(used, free, present or (False,) * len(partial), partial)
+
+
+@pytest.mark.parametrize(
+    ("state", "size", "fits"),
+    [
+        (holds(used=LIMIT - SIZE), SIZE, True),
+        (holds(used=LIMIT - SIZE + 1), SIZE, False),
+        (holds(used=LIMIT + 1), SIZE, False),
+        (holds(free=SIZE), SIZE, True),
+        (holds(free=SIZE - 1), SIZE, False),
+        # What is there already is in `used`, and isn't needed again.
+        (holds(100, used=LIMIT - SIZE + 100), SIZE, True),
+        (holds(100, used=LIMIT - SIZE + 101), SIZE, False),
+        (holds(100, free=SIZE - 100), SIZE, True),
+        (holds(100, free=SIZE - 101), SIZE, False),
+        # Only the check is missing, which adds nothing.
+        (holds(SIZE, used=LIMIT + 5, free=0), SIZE, True),
+        # A size nobody knows needs one byte at least.
+        (holds(used=LIMIT - 1), None, True),
+        (holds(used=LIMIT), None, False),
+        (holds(free=0), None, False),
+        (holds(50, used=LIMIT), None, False),
+        # The store's size isn't known: only its own wheels and `free` count.
+        (holds(used=None), SIZE, True),
+        (holds(used=None), LIMIT, True),
+        (holds(used=None), LIMIT + 1, False),
+        (holds(100, used=None), LIMIT + 1, False),
+        (holds(used=None, free=SIZE - 1), SIZE, False),
+        (holds(used=None), None, True),
+    ],
+)
+def test_whether_a_download_fits(state, size, fits):
+    store = Script(prepare=[state], fetch=[COMPLETE], verify=[SIZE])
+    store.max_wheel_bytes = 2 * LIMIT
+    run = Run(store, wheel=_wheel(size=size))
+    if fits:
+        # The size in the answers is not the lock's in every case here.
+        try:
+            run.run()
+        except DownloadFailed as error:
+            # Or, for the size nobody knew, over the limit after its first slice.
+            assert error.reason == ("wrong_size" if size else "store_full")
+        assert "fetch" in store.log
+    else:
+        assert run.fails() == "store_full"
+        assert store.log == ["prepare"]
+    assert run.downloader.space._needs == {}
+
+
+def test_an_unknown_size_counts_the_runs_wheels_that_are_there():
+    big = _wheel(b"b", "big-1.0-py3-none-any.whl", size=LIMIT - SIZE + 1)
+    for size, reason in ((big.size, "store_full"), (LIMIT - SIZE, None)):
+        store = Script(
+            prepare=[holds(0, 0, used=None, present=(True, False)), True],
+            fetch=[COMPLETE],
+            verify=[SIZE],
+        )
+        run = Run(store, wheels=[replace(big, size=size), _wheel()])
+        if reason:
+            assert run.fails() == reason
+        else:
+            run.run()
+
+
+def test_a_store_without_a_known_size_is_told_in_the_log(caplog):
+    Run(Script(prepare=[holds(used=None), True], fetch=[COMPLETE], verify=[SIZE])).run()
+    assert "size is not known" in caplog.text
+    caplog.clear()
+    # Not measured, because nothing is missing.
+    Run(Script(prepare=[holds(used=None, present=(True,))])).run()
+    assert caplog.text == ""
+    assert Run(Script(prepare=[holds(used=LIMIT)])).fails() == "store_full"
+    assert f"used={LIMIT} limit={LIMIT}" in caplog.text
+
+
+def test_a_full_store_does_not_stop_a_run_that_has_everything():
+    run = Run(Script(prepare=[holds(used=LIMIT + 5, free=0, present=(True,))]))
+    assert run.run().fetched == ()
+
+
+class Two:
+    """Two downloads of one Controller: the second begins once the first has got a slice."""
+
+    def __init__(self, first: list[Any], second: list[StoreState], used: int = 0):
+        self.first = Run(Script(prepare=[holds(used=used), True], fetch=first, verify=[SIZE] * 3))
+        self.second = Run(
+            Script(prepare=[*second, True], fetch=[COMPLETE] * 3, verify=[SIZE] * 3), wheel=OTHER
+        )
+        self.second.downloader.space = self.first.downloader.space
+        self.second.downloader.turns = self.first.turns
+        self.answer: str | None = "it never began"
+
+    def run(self, after: int = 1) -> str | None:
+        """What became of the second one."""
+        slices = [after]
+
+        def gained(wheel: Any, size: int) -> None:
+            slices[0] -= 1
+            if slices[0] == 0:
+                try:
+                    self.second.run()
+                    self.answer = None
+                except DownloadFailed as error:
+                    self.answer = error.reason
+
+        first = self.first
+        first.downloader.run(
+            first.wheels,
+            begin=first.begin,
+            wanted=first.wanted,
+            progress=first.progress.append,
+            gained=gained,
+        )
+        assert first.downloader.space._needs == {}
+        return self.answer
+
+
+@pytest.mark.parametrize(("spare", "answer"), [(0, None), (-1, "store_full")])
+def test_two_downloads_fit_only_together(spare, answer):
+    """The first has 10 bytes and needs the rest."""
+    used = LIMIT - 2 * SIZE + 10 - spare
+    two = Two([part(10), COMPLETE], [holds(used=used)])
+    assert two.run() == answer
+    two = Two([part(10), COMPLETE], [holds(free=2 * SIZE - 10 + spare)])
+    assert two.run() == answer
+
+
+def test_what_a_download_has_got_is_not_reserved_any_more():
+    first = [FetchResult("partial", 10, 10), FetchResult("partial", SIZE - 5, SIZE - 15), COMPLETE]
+    state = holds(used=LIMIT - SIZE - 5)
+    assert Two(list(first), [state]).run(after=1) == "store_full"
+    assert Two(list(first), [state]).run(after=2) is None
+
+
+def test_a_download_that_ended_reserves_nothing():
+    run = Run(Script(fetch=[says("http_status", code="404")]))
+    assert run.fails() == "refused"
+    assert run.downloader.space._needs == {}
+    run = Run(Script(fetch=[part(5)] * 9))
+    run.stop_after = 6
+    with pytest.raises(DownloadStopped):
+        run.run()
+    assert "fetch" in run.store.log and run.downloader.space._needs == {}
+
+
+def _needs(store: Script, run: Run) -> list[int]:
+    """What was reserved whenever a step began."""
+    seen: list[int] = []
+    store.on = lambda step: seen.append(sum(run.downloader.space._needs.values()))
+    run.run()
+    return seen
+
+
+@pytest.mark.parametrize("answer", [HASH, GONE, says("changed")])
+def test_a_download_that_has_to_begin_again_is_reserved_again(answer):
+    store = Script(fetch=[part(10), COMPLETE, COMPLETE], verify=[answer, SIZE])
+    run = Run(store)
+    # prepare, two slices, the check, the slice after it, the check, and the last look.
+    assert _needs(store, run) == [0, SIZE, SIZE - 10, 0, SIZE, 0, 0, 0]
+    assert run.downloader.space._used == SIZE
+
+
+def test_a_wheel_that_another_node_stored_is_not_reserved_any_more():
+    store = Script(fetch=[PRESENT])
+    assert _needs(store, Run(store)) == [0, SIZE, 0, 0]
+
+
+@pytest.mark.parametrize("answer", [HASH, GONE])
+def test_a_wheel_that_is_repaired_is_reserved_but_never_refused(answer):
+    store = Script(
+        prepare=[holds(used=None, present=(True,)), True],
+        verify=[answer, SIZE],
+        fetch=[part(10), COMPLETE],
+    )
+    run = _marked(store)
+    assert _needs(store, run) == [0, 0, SIZE, SIZE - 10, 0, 0, 0]
+
+
+def test_a_wheel_of_unknown_size_is_stopped_at_the_limit():
+    fetch = [FetchResult("partial", 10, 10), FetchResult("partial", 21, 11), COMPLETE]
+    for used, slices in ((LIMIT - 20, 2), (LIMIT - 9, 1)):
+        store = Script(prepare=[holds(used=used)], fetch=list(fetch), verify=[SIZE])
+        run = Run(store, wheel=_wheel(size=None))
+        assert run.fails() == "store_full"
+        assert store.log == ["prepare", *["fetch"] * slices]
+        # What it got is in the audit record all the same.
+        assert len(run.gains) == slices
+    store = Script(prepare=[holds(used=LIMIT - SIZE), True], fetch=[COMPLETE], verify=[SIZE])
+    Run(store, wheel=_wheel(size=None)).run()
+
+
+def test_a_wheel_of_unknown_size_leaves_the_others_their_space():
+    unsized = _wheel(size=None)
+    store = Script(
+        prepare=[holds(0, 0, used=LIMIT - SIZE - 5)], fetch=[FetchResult("partial", 6, 6)]
+    )
+    assert Run(store, wheels=[unsized, OTHER]).fails() == "store_full"
+    store = Script(
+        prepare=[holds(0, 0, used=LIMIT - SIZE - 5), True],
+        fetch=[FetchResult("complete", 5, 5), COMPLETE],
+        verify=[5, SIZE],
+    )
+    Run(store, wheels=[unsized, OTHER]).run()
+
+
+def test_space_is_only_counted_during_a_turn(monkeypatch):
+    """Otherwise another download could measure and reserve in between."""
+    store = Script(
+        present=True,
+        prepare=[holds(0, 0, present=(True, False)), True],
+        verify=[HASH, SIZE, HASH, SIZE],
+        fetch=[COMPLETE, part(3), COMPLETE, COMPLETE],
+    )
+    wheel = _wheel()
+    run = Run(store, Marks(wheel.sha256), wheels=[wheel, OTHER])
+    counted: list[bool] = []
+    for name in ("admit", "change", "end"):
+        real = getattr(Space, name)
+
+        def noted(self, key, *args, real=real, name=name, **kwargs):
+            if name != "end":
+                counted.append(bool(run.turns._queue))
+            return real(self, key, *args, **kwargs)
+
+        monkeypatch.setattr(Space, name, noted)
+    run.run()
+    assert len(counted) >= 6 and all(counted)
 
 
 # Marked wheels -------------------------------------------------------------------------
@@ -541,6 +813,23 @@ def test_the_real_store_is_filled_and_resumed(node):
     assert node.final(wheel).read_bytes() == DATA
     assert sum(size for _, size in done.fetched) == SIZE + 5
     assert _real(node, wheel, other).run().fetched == ()
+
+
+def test_the_real_store_is_kept_below_its_limit(node):
+    first = node.serve(_wheel())
+    second = node.serve(_wheel(b"2" * SIZE, "two-1.0-py3-none-any.whl"), b"2" * SIZE)
+    _real(node, first).run()
+    used = node.store.prepare([second]).used
+    assert used is not None and used >= SIZE
+    # The two lists and the partial file's name need a little more than the wheel itself.
+    node.store.max_store_bytes = used + SIZE - 1
+    requests = len(node.server.requests)
+    assert _real(node, second).fails() == "store_full"
+    assert len(node.server.requests) == requests and not node.final(second).exists()
+    assert _real(node, first).run().fetched == ()
+    node.store.max_store_bytes = used + SIZE
+    _real(node, second).run()
+    assert node.final(second).exists()
 
 
 @pytest.mark.parametrize("size", [SIZE, SIZE + 1, SIZE - 1, None])
