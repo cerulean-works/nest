@@ -348,6 +348,7 @@ def test_a_marked_wheel_found_right_after_a_download_clears_its_mark():
 SLOW = [
     ("moved, then right", [CUT, SIZE], [None], [], None, 0),
     ("finished alone", [CUT, CUT], [None], [PRESENT], None, 0),
+    ("host away", [CUT, CUT, SIZE], [None], [FetchResult("partial", SIZE, 0)], None, 0),
     ("third check", [CUT, CUT, SIZE], [None], [COMPLETE], None, 1),
     ("never", [CUT, CUT, CUT], [None], [COMPLETE], "check_timeout", 1),
     ("busy, then moved", [CUT, SIZE], [says("busy"), None], [], None, 0),
@@ -374,6 +375,17 @@ def test_a_marked_wheel_whose_check_is_cut_off(verify, recheck, fetch, reason, f
         assert len(run.run().fetched) == fetched
         assert run.marks.numbers == {}
     assert not any(store.answers.values())
+
+
+def test_a_marked_wheel_that_appears_meanwhile_is_checked_too():
+    """Another Controller stored it, perhaps after a check older than the mark."""
+    store = Script(verify=[GONE, SIZE], fetch=[PRESENT])
+    run = _marked(store)
+    run.run()
+    assert store.log == ["prepare", "verify", "fetch", "verify", "prepare", "list"]
+    assert run.marks.numbers == {}
+    run = _marked(Script(verify=[GONE] * 3, fetch=[PRESENT] * 3))
+    assert run.fails() == "store_busy" and run.marks.numbers
 
 
 # Who still waits, turns and the database ---------------------------------------------------
@@ -502,6 +514,35 @@ def test_the_real_store_is_filled_and_resumed(node):
     assert node.final(wheel).read_bytes() == DATA
     assert sum(size for _, size in done.fetched) == SIZE + 5
     assert _real(node, wheel, other).run().fetched == ()
+
+
+@pytest.mark.parametrize("size", [SIZE, SIZE + 1, SIZE - 1, None])
+@pytest.mark.parametrize("cut", [1, 2, 3])
+def test_a_real_check_that_is_cut_off(node, monkeypatch, size, cut):
+    """SSH is given up before the check begins, so nothing finishes by itself."""
+    wheel = node.serve(_wheel(size=size))
+    node.download(node.serve(_wheel()))
+    marks, left, real = Marks(wheel.sha256), [cut], node.store.verify
+
+    def verify(asked):
+        if left[0]:
+            left[0] -= 1
+            raise SSHTimeoutError("cut off")
+        return real(asked)
+
+    monkeypatch.setattr(node.store, "verify", verify)
+    run = _real(node, wheel, marks=marks)
+    if cut == 3:
+        assert run.fails() == "check_timeout"
+        assert marks.numbers and not node.final(wheel).exists()
+    else:
+        if size in (SIZE, None):
+            assert run.run().fetched == ()
+        else:
+            assert run.fails() == "wrong_size"
+        assert node.final(wheel).read_bytes() == DATA and marks.numbers == {}
+    # At most the question whether anything follows the last byte.
+    assert [r for _, r in node.server.requests] in ([None], [None, f"bytes={SIZE}-"])
 
 
 @pytest.mark.parametrize("good", [True, False])

@@ -228,9 +228,16 @@ class _Run:
 
     def _provide(self, wheel: Wheel) -> int:
         """Makes sure that the store has a wheel checked since its mark, if it has one."""
-        size = self._check_stored(wheel) if wheel.sha256 in self.marks else None
-        if size is None:
-            size = self._fetch_and_check(wheel)
+        size = None
+        for _ in range(ROUNDS):
+            if wheel.sha256 in self.marks:
+                size = self._check_stored(wheel)
+            if size is None:
+                size = self._fetch_and_check(wheel)
+            if size is not None:
+                break
+        else:
+            raise DownloadFailed("store_busy", wheel.sha256)
         self._clear_mark(wheel)
         if wheel.size is not None and size != wheel.size:
             raise DownloadFailed("wrong_size", wheel.sha256)
@@ -291,16 +298,22 @@ class _Run:
                 return None
             if found.state == "present":
                 return found.size
-            if found.state == "partial":
+            if found.state == "partial" and (found.gained or not found.size):
                 return None
+            # Complete, or the host couldn't say so: the wheel was moved as a whole.
 
-    def _fetch_and_check(self, wheel: Wheel) -> int:
+    def _fetch_and_check(self, wheel: Wheel) -> int | None:
+        """Downloads a wheel and returns its size, or `None` when a marked one is there
+        that must be checked like any other stored wheel."""
         stalled = cut_off = wrong = again = 0
         while True:
             self._tell("downloading")
             try:
                 found = self._slice(wheel)
                 if found.state == "present":
+                    if wheel.sha256 in self.marks and not cut_off:
+                        # Another check stored it, which may have begun before the mark.
+                        return None
                     return found.size
                 if found.state == "partial":
                     stalled = 0 if found.gained else self._stalled(stalled, wheel)
