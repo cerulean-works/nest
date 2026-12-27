@@ -56,6 +56,7 @@ __all__ = [
     "check_store_path",
     "download_record",
     "new_check",
+    "wheel_list",
 ]
 
 logger = get_logger(__name__)
@@ -280,7 +281,7 @@ class WheelStore:
             raise ValueError("The work directory is not an absolute path")
         self._work_dir = work_dir
         self._transport = transport
-        self._max_wheel_bytes = max_wheel_bytes
+        self.max_wheel_bytes = max_wheel_bytes
         self._tools = tools
 
     def prepare(self, wheels: Sequence[Wheel]) -> StoreState:
@@ -328,7 +329,7 @@ class WheelStore:
             seconds = min(SLICE_SECONDS, longest)
         if not 1 <= seconds <= longest:
             raise ValueError(f"A download step takes 1 to {longest} seconds, not {seconds}")
-        if wheel.size is not None and wheel.size > self._max_wheel_bytes:
+        if wheel.size is not None and wheel.size > self.max_wheel_bytes:
             raise WheelStoreError("too_large")
         if not wheel.url.startswith("https://") or not wheel.url.isascii():
             raise ValueError("Not an HTTPS URL")
@@ -364,16 +365,7 @@ class WheelStore:
 
     def write_list(self, wheels: Sequence[Wheel]) -> str:
         """Writes the run's list of hashes and file names, and returns its SHA-256."""
-        if len(wheels) > _MAX_WHEELS:
-            raise ValueError("Too many wheels")
-        for wheel in wheels:
-            if not _FILENAME.fullmatch(wheel.filename):
-                raise ValueError("Not a plain wheel file name")
-        if len({wheel.filename for wheel in wheels}) != len(wheels):
-            raise ValueError("Two wheels have the same file name")
-        lines = sorted(f"{_sha256(w.sha256)}  {w.filename}\n" for w in wheels)
-        text = "".join(lines)
-        digest = hashlib.sha256(text.encode()).hexdigest()
+        digest, text = wheel_list(wheels)
         self._step("list", {"SHA": digest, "LIST": text})
         return digest
 
@@ -385,7 +377,7 @@ class WheelStore:
             # In the partial file's name: only runs whose locks give the same size and
             # URL continue each other's download.
             "TAG": hashlib.sha256(f"{size} {wheel.url}".encode()).hexdigest()[:32],
-            "MAX_BYTES": str(self._max_wheel_bytes),
+            "MAX_BYTES": str(self.max_wheel_bytes),
         }
 
     def _step(
@@ -464,6 +456,19 @@ def _answer(output: bytes, nonce: str, op: str) -> tuple[str, dict[str, str]] | 
     if not all(re.fullmatch(values[name], value) for name, value in fields.items()):
         return None
     return reason, fields
+
+
+def wheel_list(wheels: Sequence[Wheel]) -> tuple[str, str]:
+    """The SHA-256 and the text of a run's list, as `write_list` stores it."""
+    if len(wheels) > _MAX_WHEELS:
+        raise ValueError("Too many wheels")
+    for wheel in wheels:
+        if not _FILENAME.fullmatch(wheel.filename):
+            raise ValueError("Not a plain wheel file name")
+    if len({wheel.filename for wheel in wheels}) != len(wheels):
+        raise ValueError("Two wheels have the same file name")
+    text = "".join(sorted(f"{_sha256(w.sha256)}  {w.filename}\n" for w in wheels))
+    return hashlib.sha256(text.encode()).hexdigest(), text
 
 
 def _sha256(value: str) -> str:
