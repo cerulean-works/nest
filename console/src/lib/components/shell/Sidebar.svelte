@@ -252,6 +252,14 @@
 				</a>
 				<a
 					class={ITEM}
+					href={resolve('/admin/platforms')}
+					aria-current={current(!!route?.startsWith('/admin/platforms'))}
+				>
+					<Icon name="server" />
+					{m.nav_platforms()}
+				</a>
+				<a
+					class={ITEM}
 					href={resolve('/admin/users')}
 					aria-current={current(!!route?.startsWith('/admin/users'))}
 				>
