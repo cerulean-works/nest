@@ -867,6 +867,12 @@ class BuildTests(_StoreBase):
         self.assertEqual(status.state, state, status)
         return status
 
+    def test_a_detached_run_whose_build_fails_gives_everything_back(self):
+        self.fail_builds("FAILED", (1, 0))
+        status = self.ended(self.detached(), "FAILED")
+        self.assertEqual(status.error_kind, "slurm_job_failed")
+        self.free()
+
     def test_a_damaged_wheel_fails_all_and_the_next_run_checks_it_again(self):
         self.fail_builds("FAILED", (6, 0))
         mark, told = PackageRuns._mark, []
