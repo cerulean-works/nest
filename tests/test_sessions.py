@@ -1177,6 +1177,71 @@ class SessionMigrationTests(PostgresTestCase):
             upgrade(conn)
         self.assertEqual(identities.last_active([used, never])[used], later.created_at)
 
+    def test_a_session_committed_during_the_upgrade_still_sets_last_active(self):
+        """Migration 0054 fills "last active" under the lock of its trigger."""
+        url = self.database()
+        migration = next(m for m in load_migrations() if m.version == 54)
+        # The migration in two, as its statements run: up to and including the
+        # trigger, then everything after it.
+        trigger = "EXECUTE FUNCTION nest_user_last_active();"
+        end = migration.sql.index(trigger) + len(trigger)
+        with_trigger, after_the_trigger = migration.sql[:end], migration.sql[end:]
+        self.assertIn("CREATE TRIGGER", with_trigger)
+        self.assertIn("INSERT INTO user_last_active", after_the_trigger)
+
+        day = timedelta(days=1)
+        now = datetime.now(UTC).replace(microsecond=0)
+        signed_in = threading.Event()
+        failures = []
+
+        def sign_in_later():
+            try:
+                with connect(url) as other:
+                    other.execute("SET lock_timeout = '30s'")
+                    other.execute(
+                        "INSERT INTO user_sessions (user_id, kind, token_hash, expires_at, "
+                        "created_at) VALUES (%s, 'browser', sha256('late'), %s, %s)",
+                        (user, now + day, now),
+                    )
+            except psycopg.Error as exc:
+                failures.append(exc)
+            finally:
+                signed_in.set()
+
+        with connect(url) as upgrading:
+            upgrade(upgrading, [m for m in load_migrations() if m.version < 54])
+            user = upgrading.execute("INSERT INTO users DEFAULT VALUES RETURNING id").fetchone()[0]
+            upgrading.execute(
+                "INSERT INTO user_sessions (user_id, kind, token_hash, expires_at, "
+                "created_at, last_used_at) VALUES (%s, 'browser', sha256('early'), %s, %s, %s)",
+                (user, now + 30 * day, now - 9 * day, now - 8 * day),
+            )
+            threading.Thread(target=sign_in_later, daemon=True).start()
+            with upgrading.transaction():
+                upgrading.execute(with_trigger.encode())
+                # The trigger locks user_sessions until the upgrade commits, so the
+                # sign-in of the other connection waits for a lock.
+                deadline = time.monotonic() + 5
+                waiting = 0
+                while time.monotonic() < deadline and not waiting:
+                    # A transaction keeps its first snapshot of the activity statistics.
+                    upgrading.execute("SELECT pg_stat_clear_snapshot()")
+                    [waiting] = upgrading.execute(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                    ).fetchone()
+                    time.sleep(0.05)
+                self.assertEqual(waiting, 1, (signed_in.is_set(), failures))
+                self.assertFalse(signed_in.is_set())
+                upgrading.execute(after_the_trigger.encode())
+            # The upgrade committed: the sign-in goes through and the trigger records it.
+            self.assertTrue(signed_in.wait(30))
+            self.assertEqual(failures, [])
+            [stored] = upgrading.execute(
+                "SELECT last_active_at FROM user_last_active WHERE user_id = %s", (user,)
+            ).fetchone()
+        self.assertEqual(stored, now)
+
 
 class BrowserSessionHTTPTests(PostgresTestCase):
     def setUp(self):

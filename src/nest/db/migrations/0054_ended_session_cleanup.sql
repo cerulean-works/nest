@@ -31,11 +31,6 @@ CREATE TABLE user_last_active (
     last_active_at   timestamptz NOT NULL
 );
 
-INSERT INTO user_last_active (user_id, last_active_at)
-SELECT user_id, max(GREATEST(created_at, last_used_at))
-FROM user_sessions
-GROUP BY user_id;
-
 -- The stored time only moves forward, so it is the latest use of any session.
 CREATE FUNCTION nest_user_last_active() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -52,6 +47,14 @@ $$;
 CREATE TRIGGER user_sessions_last_active
     AFTER INSERT OR UPDATE OF created_at, last_used_at ON user_sessions
     FOR EACH ROW EXECUTE FUNCTION nest_user_last_active();
+
+-- Below the trigger, which locks user_sessions against inserts and updates until
+-- this migration commits: a session signed in meanwhile waits for that, and the
+-- trigger records it when it goes through.
+INSERT INTO user_last_active (user_id, last_active_at)
+SELECT user_id, max(GREATEST(created_at, last_used_at))
+FROM user_sessions
+GROUP BY user_id;
 
 -- A login (a session family) that still has a session which can be refreshed,
 -- and so is never deleted: one row per such login at most.
