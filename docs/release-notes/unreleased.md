@@ -152,6 +152,13 @@
   the earlier limits, set `NEST_AUTH_REFRESH_TTL=86400` and
   `NEST_AUTH_SESSION_MAX_LIFETIME=604800`. An operator ends every session of a User with
   `nest-db sessions revoke --user-id`.
+- **Windows: commands that run at once no longer end the login (#509).** Windows had no
+  lock around the refresh, so two commands could send the same refresh secret, which
+  Nest takes for a stolen one and ends the login. They now take turns, as on Linux and
+  macOS, waiting at most 120 seconds. Replacing a credentials file that another program
+  has open is retried for 10 seconds; after that the command goes on and warns that the
+  renewed login couldn't be saved. A system without file locks no longer refreshes: it
+  asks for `nest login`. See *Several commands at once* in the command-line sign-in guide.
 
 ## Console
 

@@ -36,13 +36,9 @@ from datetime import UTC, datetime, timedelta
 from typing import IO, Any
 from uuid import UUID
 
+from . import file_lock
 from ._logging import get_logger, register_secret
 from .config import DEFAULT_CLI_SCOPE, CLIAuthConfig, load_cli_auth_config
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - not on Windows
-    fcntl = None
 
 logger = get_logger("nest.login")
 
@@ -63,6 +59,13 @@ LOGOUT_PATH = "/auth/cli/logout"
 
 ACCESS_MARGIN = timedelta(seconds=30)
 """An access token this close to expiry is refreshed before use."""
+
+REPLACE_LIMIT = 10.0
+"""Seconds to retry replacing the credentials file on Windows while another program
+has it open. A refreshed secret exists only in memory until then."""
+
+READ_LIMIT = 2.0
+"""Seconds to retry opening the credentials file on Windows while it is replaced."""
 
 _MAX_RESPONSE_BYTES = 64 * 1024
 
@@ -93,6 +96,11 @@ class NestUnavailableError(AuthError):
 
 class CredentialsFileError(AuthError):
     """The credentials file is unsafe or unreadable."""
+
+
+class CredentialsBusyError(AuthError):
+    """The credentials file cannot be locked or changed now, because another program
+    is using it or the system offers no file lock."""
 
 
 def _parse_time(value: object) -> datetime:
@@ -205,6 +213,7 @@ class CredentialStore:
 
     def __init__(self, path: str):
         self.path = path
+        self.replace_limit = REPLACE_LIMIT
 
     def _entries(self) -> dict[str, dict[str, Any]]:
         """
@@ -215,10 +224,17 @@ class CredentialStore:
             [`login.CredentialsFileError`]: If the file is accessible to other users.
         """
         try:
-            fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = file_lock.retry_open_file(lambda: os.open(self.path, flags), READ_LIMIT)
         except FileNotFoundError:
             return {}
         except OSError as exc:
+            if file_lock.WINDOWS and isinstance(exc, PermissionError):
+                # In use, not unsafe: login and logout must not delete it for this.
+                raise CredentialsBusyError(
+                    f"Cannot read the Nest credentials file {self.path}: another program has it "
+                    "open. Try again, or end that program."
+                ) from None
             raise CredentialsFileError(
                 f"Cannot read the Nest credentials file {self.path}: {exc.strerror}"
             ) from None
@@ -295,11 +311,22 @@ class CredentialStore:
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
+            self._change(lambda: os.replace(temporary, self.path))
         except BaseException:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temporary)
             raise
+
+    def _change(self, action: Callable[[], None]) -> None:
+        """Replaces or deletes the file, waiting on Windows until no one has it open."""
+        try:
+            file_lock.retry_open_file(action, self.replace_limit)
+        except PermissionError:
+            if not file_lock.WINDOWS:
+                raise
+            raise CredentialsBusyError(
+                f"Cannot change the Nest credentials file {self.path}: another program has it open"
+            ) from None
 
     def save(self, session: NestSession) -> None:
         """Stores `session` atomically, replacing only the session of its origin."""
@@ -324,29 +351,42 @@ class CredentialStore:
     def clear(self) -> bool:
         """Deletes the whole file, with every Nest's session. Returns whether there was one."""
         try:
-            os.unlink(self.path)
+            self._change(lambda: os.unlink(self.path))
         except FileNotFoundError:
             return False
         return True
 
     @contextlib.contextmanager
-    def locked(self) -> Generator[None]:
+    def locked(self, *, required: bool = True) -> Generator[None]:
         """
         Holds an exclusive lock beside the file, so concurrent Nest commands refresh
         one at a time. Without it, two refreshes of one secret would look like a
-        replayed secret and end the session.
+        replayed secret and end the session. On Windows the wait is limited to
+        [`file_lock.WINDOWS_WAIT_LIMIT`].
+
+        Args:
+            required (`bool`): Refuse a system without file locks. Otherwise go on
+                without one there, for uses that never refresh.
+
+        Raises:
+            [`login.CredentialsBusyError`]: If the lock cannot be had.
         """
-        if fcntl is None:
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(file_lock.hold(self.path + ".lock", wait=True))
+            except file_lock.LockTimeoutError:
+                raise CredentialsBusyError(
+                    "Another Nest command has been using the stored login for "
+                    f"{file_lock.WINDOWS_WAIT_LIMIT:g} seconds. Try again, or end that command."
+                ) from None
+            except file_lock.LockUnavailableError:
+                if required:
+                    raise CredentialsBusyError(
+                        "This system cannot lock the stored Nest login, so it cannot be "
+                        "renewed safely; run nest login"
+                    ) from None
             yield
-            return
-        directory = os.path.dirname(self.path)
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        fd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(fd)
 
 
 class AuthClient:
@@ -507,13 +547,19 @@ def login(
 
     session = NestSession.from_response(config.url, answer)
     store = CredentialStore(config.credentials_file)
-    with store.locked():
-        try:
-            previous = store.load(config.url)
-        except CredentialsFileError:
-            previous = None
-            store.clear()
-        store.save(session)
+    try:
+        with store.locked(required=False):
+            try:
+                previous = store.load(config.url)
+            except CredentialsFileError:
+                previous = None
+                store.clear()
+            store.save(session)
+    except CredentialsBusyError:
+        # It cannot be stored, so no one could use or end it later.
+        with contextlib.suppress(AuthError):
+            client.request(LOGOUT_PATH, {"refresh_token": session.refresh_token})
+        raise
     if previous is not None and previous.session_id != session.session_id:
         with contextlib.suppress(AuthError):
             client.request(LOGOUT_PATH, {"refresh_token": previous.refresh_token})
@@ -536,6 +582,39 @@ def _refresh(client: AuthClient, session: NestSession) -> NestSession | None:
     return NestSession.from_response(session.auth_url, answer)
 
 
+_unsaved: dict[tuple[str, str], tuple[UUID, NestSession]] = {}
+"""Refreshed sessions this process could not store, by credentials file and origin,
+each with the ID of the stored session it replaced, whose secret must not be sent again."""
+
+
+def _load_current(store: CredentialStore, auth_url: str) -> NestSession | None:
+    """The stored session, or this process's unsaved successor of exactly that one."""
+    session = store.load(auth_url)
+    replaced, successor = _unsaved.get((store.path, auth_url), (None, None))
+    if session is not None and session.session_id == replaced:
+        return successor
+    _unsaved.pop((store.path, auth_url), None)
+    return session
+
+
+def _save_refreshed(store: CredentialStore, stored: UUID, refreshed: NestSession) -> None:
+    """Stores a refreshed session, or keeps it for this process when the file cannot
+    be replaced. `stored` is the ID of the session the file holds. Warns once."""
+    key = (store.path, refreshed.auth_url)
+    try:
+        store.save(refreshed)
+    except CredentialsBusyError as exc:
+        known, _unsaved[key] = key in _unsaved, (stored, refreshed)
+        if known:
+            return
+        logger.warning(
+            "The renewed Nest login could not be saved, so you may have to run nest login again. %s",
+            exc,
+        )
+    else:
+        _unsaved.pop(key, None)
+
+
 def ensure_session(
     config: CLIAuthConfig | None = None,
     *,
@@ -555,23 +634,40 @@ def ensure_session(
 
     Raises:
         [`login.NotSignedInError`]: If not signed in and `interactive` is `False`.
+        [`login.CredentialsBusyError`]: If the session must be refreshed and the
+            credentials file cannot be locked.
         [`login.AuthError`]: If signing in fails.
     """
     config = config or load_cli_auth_config()
     store = CredentialStore(config.credentials_file)
-    with store.locked():
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(store.locked())
+        except CredentialsBusyError:
+            # Never refresh without the lock, but a usable access token needs none.
+            session = _load_current(store, config.url)
+            if session is not None and session.access_usable():
+                return session
+            raise
         # Read under the lock: another command may have just refreshed.
-        session = store.load(config.url)
+        session = _load_current(store, config.url)
+        pending = _unsaved.get((store.path, config.url))
         if session is not None and session.access_usable():
+            if pending is not None:
+                # Try again, without another wait on every call.
+                store.replace_limit = 0
+                _save_refreshed(store, pending[0], session)
             return session
         if session is not None and session.refreshable():
             refreshed = _refresh(AuthClient(config.url), session)
             if refreshed is not None:
-                store.save(refreshed)
+                _save_refreshed(store, pending[0] if pending else session.session_id, refreshed)
                 return refreshed
             logger.info("The stored Nest session has ended")
         if session is not None:
-            store.remove(config.url)
+            # Left in place when the file is in use: Nest refuses it, whoever sends it.
+            with contextlib.suppress(CredentialsBusyError):
+                store.remove(config.url)
     if not interactive:
         raise NotSignedInError("Not signed in to Nest; run nest login")
     return login(config, **login_options)
@@ -586,10 +682,13 @@ class LogoutResult:
         removed (`bool`): Whether a stored session was deleted.
         revoked (`bool | None`): Whether Nest revoked it; `None` when not asked or
             Nest could not be reached.
+        busy (`bool`): Whether the session is still stored, because another program
+            was using the credentials file (Windows only).
     """
 
     removed: bool
     revoked: bool | None
+    busy: bool = False
 
 
 def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> LogoutResult:
@@ -599,11 +698,19 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
 
     The local session is deleted even when Nest cannot be reached, so signing out
     always ends it on this machine. A credentials file that other users can access
-    is deleted whole, unread.
+    is deleted whole, unread. When another program keeps the file in use on Windows,
+    the session is still revoked, but stays in the file (`busy`).
     """
     config = config or load_cli_auth_config()
     store = CredentialStore(config.credentials_file)
-    with store.locked():
+    with contextlib.ExitStack() as stack:
+        busy = False
+        try:
+            stack.enter_context(store.locked(required=False))
+        except CredentialsBusyError:
+            # Changing the file without the lock could undo another command's refresh.
+            # Revoking needs no lock: any secret of the sign-in, rotated or not, ends it.
+            busy = True
         unsafe = False
         try:
             session = store.load(config.url)
@@ -620,10 +727,15 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
                 revoked = status == 200 and answer.get("signed_out") is True
             except NestUnavailableError:
                 revoked = None
-        removed = store.clear() if unsafe else store.remove(config.url)
+        removed = False
+        if not busy:
+            try:
+                removed = store.clear() if unsafe else store.remove(config.url)
+            except CredentialsBusyError:
+                busy = True
     if session is not None:
         logger.info("Signed out of Nest session_id=%s", session.session_id)
-    return LogoutResult(removed=removed, revoked=revoked)
+    return LogoutResult(removed, revoked, busy=busy and (session is not None or unsafe))
 
 
 def status(config: CLIAuthConfig | None = None, *, check: bool = False) -> dict[str, object]:

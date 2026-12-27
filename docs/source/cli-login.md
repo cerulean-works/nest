@@ -133,7 +133,8 @@ nest logout --local        # only delete it here
 ```
 
 `nest auth status` never prints a token. `nest logout` deletes the local session
-even when Nest cannot be reached, and says so. Signing in again with `nest login`
+even when Nest cannot be reached, and says so (on Windows, see also
+[Several commands at once](#several-commands-at-once)). Signing in again with `nest login`
 revokes the previous session (see
 [One account per sign-in origin](#one-account-per-sign-in-origin)).
 
@@ -177,7 +178,8 @@ Your Nest login ends in 2 days. Run nest login to sign in again.
   line appears daily from the start.
 - The time of the last warning is kept beside the credentials file, in
   `<credentials file>.notices.json` (mode `0600`, no secret). You can delete it. If it
-  can't be written, the warning isn't shown.
+  can't be written, the warning isn't shown. Commands take turns to change it under a
+  lock on `<credentials file>.notices.json.lock`, an empty file.
 
 - **Scoped.** A CLI session carries the scopes it was approved for, shown on the
   approval page: `jobs:run` (run and manage jobs in your Projects) and
@@ -191,9 +193,33 @@ Your Nest login ends in 2 days. Run nest login to sign in again.
   Nest leaves the others' sessions alone, and a session is sent only to the origin
   that issued it. A file that other users can read is refused. Concurrent
   Nest commands refresh one at a time under a lock, so they never trip reuse
-  detection.
+  detection (see [Several commands at once](#several-commands-at-once)).
 - **Revocable.** `nest logout`, `nest-db sessions revoke`, and disabling the User
   end it at once (see [Revoke sessions](authentication#revoke-sessions)).
+
+### Several commands at once
+
+Commands and programs that share a credentials file take turns to refresh the login,
+under a lock on `<credentials file>.lock`, an empty file beside it. The lock ends with
+the program that holds it, so a killed command never blocks the next one. On Linux and
+macOS a command waits for its turn as long as it takes.
+
+Windows differs in two ways. A command waits at most 120 seconds for its turn, and the
+file can't be replaced while another program (a virus scanner, a backup, an editor) has
+it open, which a command retries for up to 10 seconds. When that time is over:
+
+- **No turn:** a command whose access token is still valid goes on with it. Otherwise it
+  fails with exit status 1 and sends no refresh, so the login stays valid: try again, or
+  end the other command.
+- **A refreshed login can't be saved:** the command goes on with it and warns on standard
+  error. The file still holds the old login, so you may have to run `nest login` again.
+- **`nest login`** ends the new login again and fails with exit status 1.
+- **`nest logout`** still ends the login at Nest and says that the ended login is still in
+  the file. With `--local`, or when Nest can't be reached, it changes nothing and exits
+  with status 1.
+
+A system without file locks never refreshes: when the access token expires, commands ask
+you to run `nest login`.
 
 ## How it works
 

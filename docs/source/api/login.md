@@ -57,6 +57,8 @@ A [`login.NestSession`] is a Nest identity only, never an HPC credential.
 
 [[autodoc]] login.CredentialsFileError
 
+[[autodoc]] login.CredentialsBusyError
+
 ## HPC Platform discovery
 
 See [Register HPC Platforms and login nodes](../platforms#discover-platforms).

@@ -20,13 +20,9 @@ from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from typing import IO
 
+from . import file_lock
 from .config import CLIAuthConfig
 from .login import CredentialStore
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - not on Windows
-    fcntl = None
 
 WARNING_WINDOW = timedelta(days=3)
 """A login ending within this much time is about to end."""
@@ -153,13 +149,13 @@ class NoticeStore:
         """
         try:
             return self._claim(auth_url, now)
-        except OSError:
+        except OSError, file_lock.LockUnavailableError:
             return False
 
     def release(self, auth_url: str, now: datetime) -> None:
         """Takes back the claim made at `now`, whose warning could not be shown. Best
         effort: never raises `OSError`."""
-        with contextlib.suppress(OSError), self._locked():
+        with contextlib.suppress(OSError, file_lock.LockUnavailableError), self._locked():
             entries = self._read()
             if entries.get(auth_url) == now.isoformat():
                 del entries[auth_url]
@@ -168,13 +164,8 @@ class NoticeStore:
     @contextlib.contextmanager
     def _locked(self) -> Generator[None]:
         """Holds the notices lock; `BlockingIOError` when another command has it."""
-        lock_fd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
-        try:
-            if fcntl is not None:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with file_lock.hold(self.path + ".lock", wait=False, follow_symlinks=False):
             yield
-        finally:
-            os.close(lock_fd)
 
     def _claim(self, auth_url: str, now: datetime) -> bool:
         if not os.path.dirname(self.path):
