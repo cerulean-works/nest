@@ -205,9 +205,16 @@
   The clean-up deleted the 580,000 sessions of 200 ended logins of 2,900 sessions
   each in about 22 seconds, in 200 batches of 98 ms (median). **Upgrade:** the
   migration adds a table, a trigger and indexes only; it deletes nothing and
-  changes no existing row. While it runs, statements that lock a User wait, which
-  includes sign-ins, refreshes and submissions. The first pass with the
-  setting on deletes ended logins of existing Users in the background.
+  changes no existing row. It takes the lock of the sign-in cap and table locks on
+  `users`, `user_sessions` and `cli_login_requests` first, and holds them until
+  it commits. While it runs, new sign-in requests of the command line wait, and
+  so do statements that lock a User, which includes sign-ins, refreshes and
+  submissions, and sign-outs of one login. A deployment that grants per table grants the Controller's
+  role `INSERT` and `UPDATE` on the new table `user_last_active` once the
+  migration has run, before the Controller starts: its trigger runs at every
+  sign-in and refresh with the setting off too, and without the grants they
+  fail. The first pass with the setting on
+  deletes ended logins of existing Users in the background.
   **Rollback:** restore the backup taken before the upgrade before starting a
   Controller of an earlier version; it does not start on the upgraded database,
   as `nest-db verify` refuses a migration that version does not have. See
