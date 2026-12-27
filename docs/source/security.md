@@ -318,8 +318,8 @@ files. The child's Landlock rules allow:
 
 - the selection's private temporary directory (`project/`, `home/`, `cache/`): read,
   write, create regular files and directories, remove, rename and truncate, as the
-  kernel's ABI allows, but not execute or create symlinks, FIFOs, sockets or device
-  files;
+  kernel's ABI allows, but not execute directly or create symlinks, FIFOs, sockets or
+  device files;
 - the configured `uv` binary: read and execute;
 - the child's Python interpreter (`sys.executable`) and the dynamic loader
   (`ld-linux-x86-64.so.2` on x86_64, `ld-linux-aarch64.so.1` on aarch64): read and
@@ -331,10 +331,11 @@ files. The child's Landlock rules allow:
 - `/etc/ld.so.cache` and, if present, `/etc/ld.so.preload`: read;
 - `/dev/null`: read and write, for the child's `stdin`.
 
-The dynamic loader can map any readable ELF file, so a program in a readable library
-directory, such as `/usr/lib/git-core/git`, can still run when invoked through the
-loader. It remains inside the same Landlock ruleset and cannot open files outside the
-allowed paths.
+The dynamic loader can map any readable ELF file, including files the child writes
+into its temporary directory, so a program such as `/usr/lib/git-core/git`, or an ELF
+file the child writes there, can still run when invoked through the loader. It
+remains inside the same Landlock ruleset and cannot open files outside the allowed
+paths.
 
 The child reports this on a dedicated pipe file descriptor that the Controller passes
 to it: the child writes one fixed status word and closes the descriptor before it

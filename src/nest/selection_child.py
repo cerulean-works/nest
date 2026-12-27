@@ -524,8 +524,8 @@ def _landlock_rules(home: str, uv: str) -> list[tuple[str, int]]:
     if packaging.__file__:
         add(os.path.dirname(packaging.__file__), _DIR_READ)
     # The dynamic loader and the shared libraries uv and Python link. The directories
-    # are read-only; the loader itself may still map other readable ELF files, inside
-    # this same Landlock domain.
+    # are read-only; the loader can still map any readable ELF file, including one in
+    # the temporary directory, inside this same Landlock domain.
     for directory in ("/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib"):
         if os.path.isdir(directory):
             add(directory, _DIR_READ)

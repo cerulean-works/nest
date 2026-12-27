@@ -22,6 +22,7 @@ import shutil
 from datetime import date, datetime
 from pathlib import Path
 from typing import ClassVar, cast
+from unittest import mock
 
 import cloudpickle
 import grpc
@@ -31,7 +32,12 @@ from test_detached import _DetachedBase
 from nest.admission import RegistryAdmission
 from nest.backends.slurm import SlurmBackend
 from nest.config import AdmissionLimits
+from nest.controller import build_packages
+from nest.package_runs import PackageRuns
 from nest.proto import execution_pb2
+from nest.shared_preparation import Preparations
+from nest.wheel_selection import WheelSelector
+from nest.wheel_store import WheelStore
 
 GOLDEN = Path(__file__).parent / "fixtures" / "submission-golden.json"
 RECORD = os.environ.get("NEST_RECORD_GOLDEN") == "1"
@@ -125,7 +131,13 @@ class _GoldenBase(_DetachedBase):
         return super().serve(self.admission, self.backend)
 
     def setUp(self):
+        # Without a wheel store nothing that provides packages exists.
+        for made in (PackageRuns, Preparations, WheelStore, WheelSelector):
+            patcher = mock.patch.object(made, "__init__", side_effect=AssertionError(made))
+            self.addCleanup(patcher.start().assert_not_called)
+            self.addCleanup(patcher.stop)
         super().setUp()
+        self.assertIsNone(build_packages(mock.Mock(), self.admission, self.runner))
         if self.network == "none":
             self.fill_cache()
         self.seeded = self.rows()
