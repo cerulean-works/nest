@@ -28,10 +28,10 @@
 --    status or of the Console language, a deletion). From the trigger on,
 --    writes to user_sessions wait as well. Plain reads go on.
 --
--- Additive: no existing row changes. Running an older Controller on this schema
--- works, but it still reads every session for "last active"; as with every
--- migration, restoring the pre-upgrade backup is the way back after rows of
--- ended logins were deleted.
+-- Additive: no existing row changes and nothing is deleted. A Controller of a
+-- version before this migration does not start on the database afterwards: it
+-- refuses a database with a migration it does not have. To go back, restore the
+-- backup taken before the upgrade first, then start the older Controller.
 
 -- Taken before anything else, so that the migration never waits for a row of
 -- users while it holds the lock on user_sessions that the trigger below takes.

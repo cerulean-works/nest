@@ -532,10 +532,11 @@ of the command line keep their rows: the columns that named a deleted session
 become NULL.
 
 **Rollback.** Restore the backup taken before the upgrade, as for every
-migration. An older Controller runs on this schema but reads no new table: it
-takes "last active" from the sessions, so after sessions of ended logins were
-deleted it shows an older time for those Users, until they sign in or refresh
-again. Only the restored backup brings back the deleted sessions.
+migration, and do so before starting a Controller of a version before `0054`.
+Such a Controller does not start on the upgraded database: `nest-db verify`
+refuses it with `The database has migration 0054_ended_session_cleanup, which
+this Nest version does not have; upgrade Nest or restore a matching backup`.
+Only the restored backup brings back sessions that the clean-up deleted.
 
 #### 0053: Package downloads
 

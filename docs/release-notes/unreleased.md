@@ -205,9 +205,12 @@
   The clean-up deleted the 580,000 sessions of 200 ended logins of 2,900 sessions
   each in about 22 seconds, in 200 batches of 98 ms (median). **Upgrade:** the
   migration adds a table, a trigger and indexes only; it deletes nothing and
-  changes no existing row. The first pass with the setting on deletes ended
-  logins of existing Users in the background. **Rollback:** restore the backup
-  taken before the upgrade; an older Controller runs on the new schema. See
+  changes no existing row. While it runs, statements that lock a User wait, which
+  includes sign-ins, refreshes and submissions. The first pass with the
+  setting on deletes ended logins of existing Users in the background.
+  **Rollback:** restore the backup taken before the upgrade before starting a
+  Controller of an earlier version; it does not start on the upgraded database,
+  as `nest-db verify` refuses a migration that version does not have. See
   *0054: Sessions of ended logins* in the database docs.
 
 ## Console
