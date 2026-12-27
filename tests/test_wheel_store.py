@@ -1206,8 +1206,10 @@ def test_a_tool_that_fails_during_a_repair_leaves_no_wrong_file(stored, tool, fo
 
 
 def _wait(path: Path) -> str:
-    """Shell: waits until the file is there, for at most half a minute."""
-    return f"for _ in {{1..3000}}; do [[ ! -e {path} ]] || break; sleep 0.01; done"
+    """Shell: waits until the file is there, for at most half a minute. Never with a node's
+    own `sleep`, which shows that the step itself waits."""
+    sleep = shutil.which("sleep", path=SYSTEM)
+    return f"for _ in {{1..3000}}; do [[ ! -e {path} ]] || break; {sleep} 0.01; done"
 
 
 def _wait_for(path: Path) -> None:
