@@ -2375,11 +2375,12 @@ _SYSTEMS = (
     ("macos", "Darwin"),
     ("linux", "Linux"),
     ("manylinux", "Linux"),
+    ("manylinux2014", "Linux"),
     ("musl", "Linux"),
 )
 """The words of a `--python-platform` value that name an operating system (`linux`
-of `unknown-linux-gnu`, `manylinux` of `manylinux_2_39`), and how `platform.system()`
-names it."""
+of `unknown-linux-gnu`, `manylinux` of `manylinux_2_39`, `manylinux2014`), and how
+`platform.system()` names it."""
 
 
 def target_problems(target: dict, found: dict) -> list[str]:

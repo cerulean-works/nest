@@ -1540,6 +1540,31 @@ def test_a_proof_against_a_target_the_harness_cannot_name_fails(
         assert problems == [f"its environment.{key} is not a text"], problems
 
 
+@pytest.mark.parametrize("machine", ["x86_64", "aarch64"])
+def test_a_manylinux2014_target_names_linux(tmp_path, monkeypatch, machine):
+    """Planning takes `<machine>-manylinux2014`, so the proof reads Linux in it:
+    against an interpreter of that machine on Linux it names no problem, and
+    against one of the other machine it names the one problem of the machine."""
+    plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
+    platform_name = f"{machine}-manylinux2014"
+    del plan["digest"]
+    plan["runner"]["target"]["platform"] = platform_name
+    plan["digest"] = bench.digest(plan)
+    prove_as(monkeypatch, str(environment))
+    record, status = prove(plan, tmp_path / "results" / "7", env=proving_env(plan))
+    if machine == platform.machine().lower():
+        assert status == 0, record["problems"]
+        assert record["problems"] == []
+    else:
+        assert status == 1 and record["matches"] is False, record["problems"]
+        expected = (
+            f"the interpreter is Python {platform.python_version()} on "
+            f"{platform.machine().lower()} ({platform.system()}), but the plan's "
+            f"target is {platform_name} with Python {TARGET['python']}"
+        )
+        assert record["problems"] == [expected], record["problems"]
+
+
 def test_planning_refuses_a_lock_that_is_not_the_matrix_s(tmp_path, monkeypatch):
     """The packages are read from the lock the matrix names: one whose SHA-256
     is not the matrix's is refused before uv runs, and one that changes while
