@@ -167,6 +167,18 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   attempt shows no "Slurm job recorded" step and no accounting for it, since the
   worker never ran (runs recorded before this change still show the build job
   there).
+- **Downloading packages**: on a Platform whose compute nodes have no network, a
+  run can wait for its packages before its environment is built. The state says so,
+  with how far the download is: its size as the CLI gives it ("812 MB of 3.1 GB"),
+  or the number of files while the total size is unknown. It says instead when the
+  run waits for the download or its files are being checked. A download can be shared
+  with other runs; the page says nothing about them.
+- **An environment that can't be rebuilt**: also on such a Platform, a notice at the
+  top of the page says when the latest attempt's environment works but can't be built
+  again there, because some of its packages have no usable wheel. It doesn't change
+  the run's result. The run's submitter and the Project's Owners and Admins see the
+  packages' names, the first five until they choose **Show all names**; everyone else sees how
+  many there are.
 - **Build log** (under **Error**, when Slurm reported the build failed): the last
   lines of the build job's log, as the Controller read them once when the build
   failed, with the HPC system's work and home directories, Slurm accounts and
