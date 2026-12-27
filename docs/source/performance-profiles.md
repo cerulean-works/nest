@@ -100,10 +100,11 @@ digest of what it reads and refuses an edited record.
 | Schema | Written by | Binds |
 | --- | --- | --- |
 | `nest.bench.matrix/v2` | the operator | The plan's input. Its `runner` is an object, not a command line (see [Runner](#plan-approval-and-accounting-records)) |
-| `nest.bench.plan/v3` | `plan` | The matrix as resolved: profile digest, harness SHA-256, `candidate` (Nest commit and runtime image digest, as provenance), the structured `runner` (container program, image file and environment lock by absolute path and SHA-256, options, interpreter), allocation, variants, step order and `budget` (`max_jobs`, `max_gpu_hours`, `gpu_hours_reserved`, `max_nodes_per_job: 4`, `exclusive: false`) |
+| `nest.bench.plan/v3` | `plan` | The matrix as resolved: profile digest, harness SHA-256, `candidate` (Nest commit and runtime image digest, as provenance), the structured `runner` (container program, image file and environment lock by absolute path and SHA-256, options, the interpreter uv starts and the SHA-256 of the image's Python
+  interpreter), allocation, variants, step order and `budget` (`max_jobs`, `max_gpu_hours`, `gpu_hours_reserved`, `max_nodes_per_job: 4`, `exclusive: false`) |
 | `nest.bench.approval/v1` | `approve` | `approver`, the plan digest, the Platform ID, the budget (`jobs`, `nodes_per_job`, `max_gpu_hours`, copied from the plan), the operator's `claims_dir` and the validity window `approved_at` to `expires_at` (UTC) |
 | `nest.bench.submissions/v1` | `submit` | The plan and approval digests, the scheduler variables scrubbed, the `SLURM_CONF` kept, and per planned job its index, Slurm job ID, submission time, `sbatch` command and terminal state; why the run stopped, if it did |
-| `nest.bench.proof/v1` | `prove` | Per rank: the plan digest, the image file the container runtime reports it started and that file's SHA-256, the environment lock's SHA-256, the process's environment against the lock's project environment, the packages the lock installs on the job's platform (`environment.kept`) and the environment holds (`environment.installed`), and the problems found |
+| `nest.bench.proof/v1` | `prove` | Per rank: the plan digest, the image file the container runtime reports it started and that file's SHA-256, the environment lock's SHA-256, the real file behind `sys.executable` and its SHA-256, where the process imports from, the process's environment against the lock's project environment, the packages the lock installs on the job's platform (`environment.kept`) and the environment holds (`environment.installed`), and the problems found |
 | `nest.bench.record/v2` | `run` | Per rank and step: the plan digest, the step, the layout, the metrics, and an attestation of the image file, lock and environment the process ran in |
 | `nest.bench.accounting/v2` | `reconcile` | The plan, harness, candidate and approval, and per job the `sacct` state, exit code, account, partition, QoS, `AllocTRES`, node list, elapsed time, GPU-hours and runtime-proof summary, plus every problem found |
 | `nest.bench.report/v3` | `report` | Everything above that the measurements depend on: the plan digest, harness SHA-256, candidate, approval, accounting digest, per-job provenance and the runtime proof, plus a `verdict` |
@@ -141,6 +142,7 @@ environment into use; the harness renders the container command from it:
   "container": "apptainer",
   "image": {"path": "/path/to/runtime.sif", "sha256": "<sha256sum of the file>"},
   "environment_lock": {"path": "/path/to/bench-env/uv.lock", "sha256": "<sha256sum>"},
+  "interpreter_sha256": "<sha256sum of the image's python>",
   "options": ["--nv"],
   "command": ["python"]
 }
@@ -156,23 +158,43 @@ environment into use; the harness renders the container command from it:
   plan directory (`plan --out`), may contain `:` or `,`: the job binds the plan
   directory into its containers, and `--bind` reads those characters as
   separators.
+- `interpreter_sha256` is the SHA-256 of the image's Python interpreter, the real
+  file behind `sys.executable` of a process that `command` starts in the lock's
+  project. To get it, start a container from the approved image on the login
+  node, with the lock's project bound in, and run there the same words a job
+  runs to print the digest:
+
+  ```text
+  apptainer exec --cleanenv --bind /path/to/bench-env /path/to/runtime.sif \
+    uv run --frozen --no-sync --project /path/to/bench-env python -I -c \
+    'import hashlib, os, sys; print(hashlib.sha256(open(os.path.realpath(sys.executable), "rb").read()).hexdigest())'
+  ```
+
+  Each rank's proof then hashes that file again inside the job and fails when
+  the digest differs or when the file lies below a directory the job binds from
+  the host ([Runtime proof](#runtime-proof)).
 - `options` may contain `--nv` and, for `singularity` only, `--no-oci`. Nothing
   else is accepted: `--bind`, `--env` and `--cleanenv` could bring another file
   into the container or hide what the runtime reports.
 - `command` is the interpreter uv starts in the lock's project, `python` by
   default. The harness runs `uv run --frozen --no-sync --project
-  /path/to/bench-env <interpreter>`, so the environment is the project the
-  approved lock describes. It must already hold exactly what the lock installs
-  on the job's platform: uv changes nothing with these words, makes an empty
-  environment when there is none, and a job whose environment is missing, empty,
-  partly installed or holds more than the lock installs stops at its proof
+  /path/to/bench-env <interpreter> -I`, so the environment is the project the
+  approved lock describes and the interpreter starts isolated: no `PYTHON*`
+  variable of the job's environment and no script directory adds to what it
+  imports. The container starts with a clean environment and receives only the
+  variables listed under [Runtime proof](#runtime-proof). The project's
+  environment must already hold exactly what the lock installs on the job's
+  platform: uv changes nothing with these words, makes an empty environment
+  when there is none, and a job whose environment is missing, empty, partly
+  installed or holds more than the lock installs stops at its proof
   ([Runtime proof](#runtime-proof)).
   The proof expects it at `/path/to/bench-env/.venv`: `UV_PROJECT_ENVIRONMENT`
   would move uv's environment elsewhere, and the job then stops at its proof, so
   leave it unset.
 
 The plan's digest covers the whole runner, and the approval covers the plan's
-digest, so an approval binds the container program, the image file and the lock.
+digest, so an approval binds the container program, the image file, the lock
+and the image's Python interpreter.
 The `candidate` names the Nest commit and the runtime image's OCI digest as
 provenance only: what runs is the runner's image file and lock.
 
@@ -373,12 +395,17 @@ job saves `srun --version`, the container program's `--version` and
 
 ### Runtime proof
 
-A path on a command line does not show what ran: a site's wrapper script can start
-another image, and a file on a shared file system can change between a job's
-check and the moment the container program reads it. Each job therefore proves,
-from inside the container its workload later runs in, what is in use. The proof
+A path on a command line does not show what ran. Each job therefore proves,
 runs once per rank before the first workload step, in a container the job starts
-with the same words as every workload container of that job.
+with the same words as every workload container of that job. Before a workload
+step runs, the step's process compares the runtime it finds with its rank's
+proof.
+
+The proof is there to find mistakes: another image file than the approved one
+where the runtime looks, a lock changed after the approval, an environment that
+is stale, empty or mixed, or variables left over in the operator's shell. It is
+not a defence against someone who forges the proof on purpose; see
+[Limits](#runtime-proof).
 
 Each rank's proof (`results/<job>/proof/rank<N>.json`) reads:
 
@@ -386,6 +413,8 @@ Each rank's proof (`results/<job>/proof/rank<N>.json`) reads:
 | --- | --- | --- |
 | Image | The image file the container runtime says it started (`APPTAINER_CONTAINER` or `SINGULARITY_CONTAINER`), hashed with SHA-256 inside the container | The runner's `image.sha256` |
 | Environment lock | The runner's `uv.lock`, read and hashed inside the container | The runner's `environment_lock.sha256` |
+| Interpreter | The real file behind `sys.executable`, hashed inside the container | The runner's `interpreter_sha256`; and the file is not below a directory the job binds from the host |
+| Import path | `sys.path` of the process and its `pyvenv.cfg`, read inside the container | Only the interpreter's own library and the environment's site directories; `include-system-site-packages = false` |
 | Environment | `sys.prefix` of the process, and the distributions installed in that environment (`importlib.metadata`), read inside the container | `/path/to/bench-env/.venv`, the lock's project environment, holding exactly what the lock installs on the job's platform: nothing missing, nothing extra, nothing at another version |
 
 The digest scheme is unchanged: the proof record has its own digest, the plan
@@ -416,10 +445,35 @@ A kept package that is missing, a package the resolution does not keep or
 another version each fail the proof, as does an empty or partly installed
 environment.
 
+The interpreter is checked because the environment is the lock's project, but a
+virtual environment's `python` is a link to another interpreter: the image's own,
+or one the operator's environment names. The proof follows the link and hashes
+the file it finds. A process that would import from anywhere else, the plan
+directory or a directory named in `PYTHONPATH` for example, fails the proof as
+well.
+
+**The variables a container receives.** Every container of a job starts with
+`--cleanenv`, so nothing of the batch script's environment reaches it except
+what the harness passes itself. The list is fixed; a matrix cannot add to it or
+take from it, as an added variable could change what a process imports or which
+library it loads. A variable that is unset in the job arrives empty.
+
+| Variable | Why it is passed |
+| --- | --- |
+| `TMPDIR` | Where the job's temporary directory is, on the host and in the container |
+| `SLURM_JOB_ID`, `SLURM_STEP_ID`, `SLURM_PROCID`, `SLURM_LOCALID`, `SLURM_NODEID`, `SLURM_NTASKS`, `SLURM_NTASKS_PER_NODE`, `SLURM_CPUS_PER_TASK`, `SLURM_JOB_NUM_NODES`, `SLURM_STEP_NUM_NODES`, `SLURM_JOB_NODELIST`, `SLURMD_NODENAME`, `SLURM_CPU_BIND`, `SLURM_MEM_BIND`, `SLURM_TIME_FORMAT`, `SLURM_CONF` | What Slurm sets for the step: the harness reads the process's rank and node from them, and a distributed workload its layout |
+| `NEST_BENCH_JOB_INDEX` | The job's index in the plan, set by the batch script |
+| `MASTER_ADDR`, `MASTER_PORT` | Where the ranks of a distributed step find each other |
+| `CUDA_VISIBLE_DEVICES` | The GPUs Slurm allocated to the step |
+| `NCCL_DEBUG`, `NCCL_DEBUG_SUBSYS`, `NCCL_DEBUG_FILE` | NCCL's log, which the `nccl-allreduce` step writes to its results |
+
+No `PYTHON*`, `UV_*`, `LD_*` or `PATH` variable is passed, and no other `NCCL_*`:
+a process uses the image's own `PATH`.
+
 **What the proof cannot decide.** The proof resolves the lock itself; it does not
 run uv, so it never installs or changes anything. A requirement it cannot decide
 is a problem of the proof, named as `the lock has a requirement the proof cannot
-decide: …`: the job fails, and nothing wrong passes. That is the case for:
+decide: …`: the job fails. That is the case for:
 
 - a marker that names an extra (`extra == 's3'`), as an extra is installed only
   when the project depends on a package with that extra;
@@ -434,15 +488,18 @@ another name (this repository's lock also has `test`) is not: an environment tha
 holds a package of such a group fails the proof as holding more than the lock
 installs. Reading the lock needs Python 3.11 or later inside the image. The
 proof resolves the lock itself and may differ from what a newer uv installs; when
-it disagrees with the environment uv made, the job fails, and nothing wrong
-passes.
+it disagrees with the environment uv made, the job fails.
 
-A rank that cannot establish any of the three still writes its record, with
+A rank that cannot establish each of them still writes its record, with
 `matches: false` and the problems it found. `srun --kill-on-bad-exit=1` then ends
 the proof step at the first failing rank, so not every rank always leaves a
 record; the job exits before any workload step, and `submit` stops before the
-next job. The ledger's stop reason (`submissions.json`, `stopped`) and the job's
-Slurm output file name the problems, for example:
+next job. When a later step finds another runtime than its rank proved (the
+image file, the lock or the environment changed after the proof), that step
+writes `unavailable` records without measurements, the job ends `FAILED`, and
+the ledger's stop reason names those records. In both cases the ledger's stop
+reason (`submissions.json`, `stopped`) and the job's Slurm output file name the
+problems, for example:
 
 ```text
 job 0 proof: rank 0: the image file /path/to/runtime.sif the runtime started has
@@ -461,12 +518,22 @@ not the file the runtime itself opened. Someone who can write the image
 directory can swap a file out and back in the time between the runtime's start
 and the proof's read, and that is not detected. The proof also trusts its
 records: a record written by another process with a correct digest is accepted,
-as is every other record of the harness (#445).
+as is every other record of the harness (#445). The interpreter's hash is of the
+file at the path the process resolves, and a proof made with the approved
+interpreter in hand can be written without running the workload. The proof
+finds mistakes; it does not defend against someone who forges it on purpose.
+
+A reader of a proof record (`submit`, `reconcile`, `report`) also checks its
+shape before it trusts it: a record whose keys or values have another form, or
+whose `matches` is not what its own values give, is refused by name, for example
+`results/7/proof/rank0.json: not a well-formed proof: its problems is not a list
+of problems`, and a record that names another job than its results directory
+belongs to.
 
 To read the proof in the report:
 
 - `proof.approved` is what the plan's runner names: the container program, the
-  image file and the environment lock.
+  image file, the environment lock and the interpreter's SHA-256.
 - `proof.method` says how each value was obtained.
 - `proof.jobs` holds, per Slurm job ID, `ranks` (how many ranks proved the
   approved runtime), `image_sha256`, `environment_lock_sha256`, `environment`

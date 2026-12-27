@@ -448,18 +448,26 @@
   object (`nest.bench.matrix/v2`), no longer a command line: the Platform's
   container program (`apptainer`, `singularity` or an absolute path to either),
   the image file and the environment lock by absolute path and SHA-256, the
-  options `--nv` and `--no-oci`, and the interpreter uv starts in the lock's
-  project. Before the first workload step, every rank hashes, from inside its
-  container, the image file the container runtime reports it started and the
-  approved lock, and checks that its environment is the lock's project
+  SHA-256 of the image's Python interpreter, the options `--nv` and `--no-oci`,
+  and the interpreter uv starts in the lock's project, isolated (`-I`) in a
+  container with a clean environment and a fixed list of variables. Before the
+  first workload step, every rank hashes, from inside its container, the image
+  file the container runtime reports it started, the approved lock and the real
+  file behind `sys.executable`, checks that the process imports only from the
+  interpreter's library and the environment's site directories, and checks that
+  its environment is the lock's project
   environment and holds exactly what the lock installs on the job's platform
   (what the project's dependencies reach through the markers that hold there,
   its `dev` group and the extras it depends on with; an extra, a dependency
   group other than `dev` or a package for another platform is not installed, and
   a requirement the proof cannot decide, such as a marker naming an extra or a
   package resolved for another platform, fails the proof). A rank
-  that cannot prove all three ends the job before any workload, and the
-  submission ledger names the reason. The report (`nest.bench.report/v3`) carries
+  that cannot prove each of them ends the job before any workload, and the
+  submission ledger names the reason. Before each workload step, the step's
+  process compares the runtime it finds with its rank's proof; when they differ
+  the step writes no measurements and its records say `unavailable`, and the
+  job ends `FAILED`. A reader of a proof record refuses one of another shape by
+  name. The report (`nest.bench.report/v3`) carries
   the proof under `proof` (what was approved and what each job's ranks
   established) and refuses a run whose proof differs; the plan is
   `nest.bench.plan/v3` and the accounting record `nest.bench.accounting/v2`.

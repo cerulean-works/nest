@@ -72,6 +72,44 @@ CONTAINER_PROGRAMS = ("apptainer", "singularity")
 may (`nest.config.container_executable`, #485). This harness is standalone, so it
 states that rule itself; `tests/test_slurm_profile_bench.py` checks both agree."""
 CONTAINER_OPTIONS = ("--nv", "--no-oci")
+CONTAINER_PASSTHROUGH = (
+    "TMPDIR",
+    "SLURM_JOB_ID",
+    "SLURM_STEP_ID",
+    "SLURM_PROCID",
+    "SLURM_LOCALID",
+    "SLURM_NODEID",
+    "SLURM_NTASKS",
+    "SLURM_NTASKS_PER_NODE",
+    "SLURM_CPUS_PER_TASK",
+    "SLURM_JOB_NUM_NODES",
+    "SLURM_STEP_NUM_NODES",
+    "SLURM_JOB_NODELIST",
+    "SLURMD_NODENAME",
+    "SLURM_CPU_BIND",
+    "SLURM_MEM_BIND",
+    "SLURM_TIME_FORMAT",
+    "SLURM_CONF",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "CUDA_VISIBLE_DEVICES",
+    "NCCL_DEBUG",
+    "NCCL_DEBUG_SUBSYS",
+    "NCCL_DEBUG_FILE",
+    "NEST_BENCH_JOB_INDEX",
+)
+"""
+The only variables a container receives from the job's environment (each as
+`--env NAME=VALUE`, with the value the task's shell sees; one that is unset
+arrives empty) next to the clean
+environment `--cleanenv` gives it. `TMPDIR`: where the job's temporary directory
+is, on the host and in the container. The `SLURM_*` variables: which task the
+process is, as the harness reads its rank and node from them, and a distributed
+workload its layout. `MASTER_*`: the rendezvous of a distributed workload.
+`CUDA_VISIBLE_DEVICES`: the GPUs a rank sees. `NCCL_DEBUG*`: the log of the
+`nccl-allreduce` workload, written to the results. `NEST_BENCH_JOB_INDEX`: the
+job a process belongs to. No `PYTHON*`, `UV_*`, `LD_*` or `PATH` is passed.
+"""
 """Options a runner may give the container program. `--no-oci` is SingularityCE's, so
 the flags mean what they mean for Apptainer, as in Nest's worker script. Nothing
 else: in particular no `--bind`, `--env` or `--cleanenv`, which could bring another
@@ -92,8 +130,12 @@ PROOF_METHOD = {
     "(APPTAINER_CONTAINER or SINGULARITY_CONTAINER), read inside the container",
     "environment_lock": "SHA-256 of the approved lock file, read inside the container",
     "environment": "sys.prefix of the process, which must be the lock's project "
-    "environment, holding exactly the packages and versions the approved uv.lock "
-    "names (importlib.metadata against the lock, both read inside the container)",
+    "environment, holding exactly what the approved uv.lock installs here "
+    "(importlib.metadata against the lock, both read inside the container)",
+    "interpreter": "the real file behind sys.executable, hashed inside the "
+    "container; it must not be below a directory the job binds from the host",
+    "imports": "sys.path of the process and the environment's pyvenv.cfg, read "
+    "inside the container",
 }
 """How the proof obtains each value."""
 
@@ -848,18 +890,22 @@ def _runner_check(plan: dict) -> list:
 
 def container_argv(plan: dict, *, home: str, home_directory: str, directory: str) -> list:
     """
-    The words that start one container of the plan's runner, without what the
-    interpreter then runs: the Platform's container program; a home directory of
-    this job and the plan directory bound into the container, and the directories
-    of the image file and of the lock, so a process inside can read the files it
-    proves; the runner's options; the image; and the interpreter, started by uv in
-    the lock's project environment.
+    The words that start one container of the plan's runner, without the script
+    the interpreter then runs: the Platform's container program; a clean
+    environment (`CONTAINER_PASSTHROUGH` says which variables the task's shell
+    adds back with `--env`); a home directory of this job and the plan directory
+    bound into the container, and the directories of the image file and of the
+    lock, so a process inside can read the files it proves; the runner's options;
+    the image; and the interpreter, started by uv in the lock's project
+    environment and isolated (`-I`), so that no `PYTHON*` variable and no script
+    directory adds to what it imports.
     """
     runner = plan["runner"]
     lock_directory = str(Path(runner["environment_lock"]["path"]).parent)
     argv = [
         runner["container"],
         "exec",
+        "--cleanenv",
         "--home",
         home,
         "--bind",
@@ -876,13 +922,43 @@ def container_argv(plan: dict, *, home: str, home_directory: str, directory: str
         *_UV_RUN,
         lock_directory,
         *runner["command"],
+        # The interpreter's own option, after its word: before it, `uv run` would
+        # read `-I` as its `--isolated`, an environment of its own.
+        "-I",
     ]
+
+
+_PASS_THROUGH = (
+    " ".join(
+        ("runtime=$1;", "subcommand=$2;", "shift", "2;", "for name in", *CONTAINER_PASSTHROUGH)
+    )
+    + '; do set -- --env "$name=${!name-}" "$@"; done; exec "$runtime" "$subcommand" "$@"'
+)
+"""The shell words that, inside an srun task, put each variable of the fixed
+list on the container command as `--env NAME=VALUE`: a task's own scheduler
+variables (`SLURM_PROCID` and the like) are set when the task starts, never in
+the batch script that launches it."""
+
+
+def container_command(plan: dict, **places: str) -> str:
+    """
+    The shell command of one container of the job, as `render_job` writes it:
+    inside the task, each variable of the fixed list is passed with `--env`
+    from what the task's own shell holds; then the runtime starts the image with
+    a clean environment and the interpreter, isolated, in the lock's project.
+    """
+    return " ".join(
+        _shell_word(word)
+        for word in ("bash", "-c", _PASS_THROUGH, "nest-bench", *container_argv(plan, **places))
+    )
 
 
 def _shell_word(word: str) -> str:
     """A word of `container_argv` as the job script spells it: the job's own
     directories are shell variables and stay in double quotes."""
-    return f'"{word}"' if word.startswith("$") else shlex.quote(word)
+    if word.startswith("$"):
+        return f'"{word}"'
+    return shlex.quote(word)
 
 
 def plan_file_text(plan: dict) -> str:
@@ -924,6 +1000,8 @@ def render_job(plan: dict, index: int) -> str:
                 'JOB_TMP=$(mktemp -d "${TMPDIR:-/tmp}/nest-bench-$SLURM_JOB_ID.XXXXXXXX") '
                 '|| { echo "nest-bench: cannot create the job\'s temporary directory" >&2; exit 1; }'
             ),
+            # Each task's shell reads the job's own directories, so they are exported.
+            "export HERE JOB_TMP",
             # A directory this job made, never one an earlier job with the same ID left.
             'mkdir "$JOB_TMP/home"',
             "trap 'rm -rf -- \"$JOB_TMP\"' EXIT",
@@ -946,14 +1024,8 @@ def render_job(plan: dict, index: int) -> str:
                 "if ! "
                 + " ".join(_shell_word(w) for w in srun_argv(plan, {"srun": {}}))
                 + " "
-                + " ".join(
-                    _shell_word(w)
-                    for w in container_argv(
-                        plan,
-                        home="$CONTAINER_HOME",
-                        home_directory="$JOB_TMP",
-                        directory="$HERE",
-                    )
+                + container_command(
+                    plan, home="$CONTAINER_HOME", home_directory="$JOB_TMP", directory="$HERE"
                 )
                 + ' "$HERE/nest_bench.py" prove --plan "$HERE/plan.json" --results "$RESULTS"; '
                 'then echo "nest-bench: this job cannot prove the approved image and '
@@ -970,11 +1042,8 @@ def render_job(plan: dict, index: int) -> str:
         lines.insert(
             len(directives) + 1, 'echo "Synthetic profile: not for submission" >&2; exit 1'
         )
-    runner = " ".join(
-        _shell_word(w)
-        for w in container_argv(
-            plan, home="$CONTAINER_HOME", home_directory="$JOB_TMP", directory="$HERE"
-        )
+    runner = container_command(
+        plan, home="$CONTAINER_HOME", home_directory="$JOB_TMP", directory="$HERE"
     )
     for step, item in enumerate(plan["jobs"][index]):
         variant = variants[item["variant"]]
@@ -1112,7 +1181,7 @@ def _runner(value: Any) -> dict:
     value = _expect_keys(
         "matrix.runner",
         value,
-        ("container", "image", "environment_lock"),
+        ("container", "image", "environment_lock", "interpreter_sha256"),
         ("options", "command"),
     )
     if not valid_container(value["container"]):
@@ -1145,6 +1214,13 @@ def _runner(value: Any) -> dict:
     lock = _runner_file("matrix.runner.environment_lock", value["environment_lock"])
     if image is None or lock is None:
         raise _fail("matrix.runner must name the image file and the environment lock")
+    if not isinstance(value["interpreter_sha256"], str) or not _SHA256.match(
+        value["interpreter_sha256"]
+    ):
+        raise _fail(
+            "matrix.runner.interpreter_sha256 must be 64 lowercase hex digits: the "
+            "SHA-256 of the image's Python interpreter"
+        )
     if lock is not None and Path(lock["path"]).name != "uv.lock":
         raise _fail("matrix.runner.environment_lock.path must name a uv.lock file")
     return {
@@ -1152,6 +1228,7 @@ def _runner(value: Any) -> dict:
         "options": list(options),
         "image": image,
         "environment_lock": lock,
+        "interpreter_sha256": value["interpreter_sha256"],
         "command": list(command),
     }
 
@@ -1837,6 +1914,8 @@ _MARKER_TOKEN = re.compile(
     r"\s*(?:(?P<word>[A-Za-z_][A-Za-z0-9_.]*)|(?P<string>'[^']*'|\"[^\"]*\")"
     r"|(?P<op>===|==|!=|~=|<=|>=|<|>)|(?P<brace>[()]))"
 )
+_PURE_RELEASE = re.compile(r"(?:\d+!)?\d+(?:\.\d+)*")
+"""A version's release part, which alone may carry `.*`."""
 _VERSION_TEXT = re.compile(
     r"^\s*v?(?:(?P<epoch>\d+)!)?(?P<release>\d+(?:\.\d+)*)"
     r"(?P<pre>[._-]?(?P<pre_l>a|b|c|alpha|beta|pre|preview|rc)[._-]?(?P<pre_n>\d+)?)?"
@@ -1995,14 +2074,18 @@ class _Marker:
                 raise _fail(f"{_UNDECIDABLE}: {self.text!r}")
             return value
         key, left = self.operand()
+        if key is None:
+            # Only a key is compared: a string stands on the right.
+            raise _fail(f"{_UNDECIDABLE}: {self.text!r} compares a string, not a key")
         if self.word("in"):
             return left in self.operand()[1]
         if self.word("not"):
-            self.take("word")  # `in`
+            if not self.word("in"):
+                raise _fail(f"{_UNDECIDABLE}: {self.text!r} has `not` before another word")
             return left not in self.operand()[1]
         op = self.take("op")[1]
-        other_key, right = self.operand()
-        return self.compare(key or other_key, left, op, right)
+        _, right = self.operand()
+        return self.compare(key, left, op, right)
 
     def operand(self) -> tuple[str | None, str]:
         """The environment key a side names (None for a string) and the side's value."""
@@ -2025,6 +2108,14 @@ class _Marker:
             raise _fail(f"{_UNDECIDABLE}: {self.text!r} names an extra")
         if op == "===":
             return left == right
+        if right.endswith(".*") and (
+            op not in ("==", "!=") or not _PURE_RELEASE.fullmatch(right[:-2])
+        ):
+            raise _fail(f"{_UNDECIDABLE}: {self.text!r} ends its version with `.*`")
+        if op == "~=" and key in _VERSION_KEYS:
+            release = _VERSION_TEXT.match(right)
+            if release and "." not in release.group("release"):
+                raise _fail(f"{_UNDECIDABLE}: {self.text!r} uses `~=` with one release part")
         if key in _VERSION_KEYS:
             if "+" in right:
                 # The proof compares no local part, and one on this side changes the answer.
@@ -2186,6 +2277,105 @@ def installed_packages(prefix: Path) -> tuple[dict[str, str], list[str]]:
     return installed, problems
 
 
+_SITE_DIRECTORY = re.compile(r"(^|/)(site-packages|dist-packages)(/|$)")
+
+
+def _real(path: str) -> Path:
+    return Path(os.path.realpath(path))
+
+
+def _within(path: Path, directory: Path) -> bool:
+    return path == directory or directory in path.parents
+
+
+def _outside_library(place: Path | None, base: Path, sites: list[Path]) -> str:
+    """The entry of `sys.path` when the process may not import from it, else ""."""
+    if place is not None and (
+        any(_within(place, directory) for directory in sites)
+        or (_within(place, base) and not _SITE_DIRECTORY.search(str(place)))
+    ):
+        return ""
+    return (
+        f"the process would import from {place or 'its own directory'}, which is neither "
+        "the interpreter's library nor the environment's own site directories"
+    )
+
+
+def import_account(prefix: Path, host_directories: list[Path]) -> tuple[dict, list[str]]:
+    """
+    (what the process imports from, the problems). The process may import only
+    from the interpreter's own library and from the site directories of the
+    environment at `prefix`. Problems: any other place on `sys.path`; an
+    environment whose `pyvenv.cfg` does not say `include-system-site-packages =
+    false`; and an interpreter whose real path (`sys.executable`, `sys.base_prefix`)
+    is below a directory the job binds from the host.
+    """
+    found: dict[str, Any] = {
+        "executable": str(_real(sys.executable)),
+        "base_prefix": str(_real(sys.base_prefix)),
+        "sha256": _file_sha256(_real(sys.executable)),
+        "site_directories": [],
+        "sys_path": [str(entry) for entry in sys.path],
+        "system_site_packages": None,
+    }
+    problems = []
+    try:
+        found["site_directories"] = sorted(
+            {str(_real(str(path))) for path in site.getsitepackages(prefixes=[str(prefix)])}
+        )
+    except (OSError, ValueError) as error:
+        problems.append(f"cannot list the environment's site directories: {error}")
+    try:
+        config = (prefix / "pyvenv.cfg").read_text()
+    except (OSError, UnicodeDecodeError):
+        config = ""
+    settings = {}
+    for line in config.splitlines():
+        name, _, value = line.strip().partition("=")
+        if value:
+            settings[name.strip()] = value.strip()
+    found["system_site_packages"] = (
+        None
+        if "include-system-site-packages" not in settings
+        else settings["include-system-site-packages"].lower() == "true"
+    )
+    if found["system_site_packages"] is not False:
+        problems.append("the environment does not refuse the system's site-packages (pyvenv.cfg)")
+    base, sites = Path(found["base_prefix"]), [Path(d) for d in found["site_directories"]]
+    for entry in found["sys_path"]:
+        problem = _outside_library(_real(entry) if entry else None, base, sites)
+        if problem:
+            problems.append(problem)
+    for name in ("executable", "base_prefix"):
+        for directory in host_directories:
+            if _within(Path(found[name]), _real(str(directory))):
+                problems.append(
+                    f"the interpreter {found[name]} ({name.replace('_', ' ')}) is below "
+                    f"{directory}, a directory the job binds from the host"
+                )
+                break
+    return found, problems
+
+
+def recorded_import_problems(found: dict, host_directories: list[Path]) -> list[str]:
+    """The rules of `import_account` read again on what a proof record holds."""
+    problems = []
+    if found["system_site_packages"] is not False:
+        problems.append("the environment does not refuse the system's site-packages (pyvenv.cfg)")
+    base, sites = Path(found["base_prefix"]), [Path(d) for d in found["site_directories"]]
+    for entry in found["sys_path"]:
+        problem = _outside_library(_real(entry) if entry else None, base, sites)
+        if problem:
+            problems.append(f"it records that {problem}")
+    for name in ("executable", "base_prefix"):
+        if any(_within(Path(found[name]), _real(str(d))) for d in host_directories):
+            problems.append(
+                f"its interpreter {found[name]} ({name.replace('_', ' ')}) is below a "
+                "directory the job binds from the host"
+            )
+    return problems
+
+
 def environment_problems(installed: dict[str, str], kept: dict[str, str]) -> list[str]:
     """What keeps `installed` from being exactly what the lock keeps (`kept`)."""
     problems = []
@@ -2250,6 +2440,19 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
             f"the process runs in the environment {prefix}, not the lock's project "
             f"environment {expected}"
         )
+    # What only the container provides: its own interpreter, not one on a directory
+    # the job binds from the host (the image's and the lock's directories, the plan
+    # directory and the job's temporary directory).
+    bound = [Path(image or "").parent, Path(lock).parent, Path(sys.argv[0]).resolve().parent]
+    if env.get("CONTAINER_HOME"):
+        bound.append(Path(env["CONTAINER_HOME"]).resolve().parent)
+    imports, own = import_account(prefix, [directory for directory in bound if directory.name])
+    problems += own
+    if imports["sha256"] != runner["interpreter_sha256"]:
+        problems.append(
+            f"the interpreter {imports['executable']} has SHA-256 {imports['sha256']}, "
+            f"not the approved {runner['interpreter_sha256']}"
+        )
     if lock_data is not None:
         # What the lock installs on this platform, Python and implementation, from the
         # bytes whose SHA-256 is approved above; a requirement the proof cannot decide
@@ -2278,6 +2481,7 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
             "expected": str(expected),
             "kept": kept,
             "installed": installed,
+            **imports,
         },
         "problems": problems,
         "matches": not problems,
@@ -2356,15 +2560,112 @@ def _package_map(value: Any) -> dict[str, str] | None:
     return value
 
 
-def job_proofs(plan: dict, results: Path) -> tuple[list, list]:
+_PROOF_TEXTS = ("schema", "plan", "hostname", "digest")
+_PROOF_MAPS = ("image", "environment_lock", "environment")
+
+
+def _shape_problems(value: Any, plan: dict, index: int | None) -> list[str]:
+    """Where `value` is not shaped as a proof record of this plan and job; else []."""
+    if set(value) != {
+        *_PROOF_TEXTS,
+        "job_index",
+        "rank",
+        "method",
+        *_PROOF_MAPS,
+        "problems",
+        "matches",
+    }:
+        return ["its keys are not those of a runtime proof"]
+    problems = [f"{key} is not a text" for key in _PROOF_TEXTS if not isinstance(value[key], str)]
+    if value["method"] != PROOF_METHOD:
+        problems.append("its method is not the proof's")
+    if type(value["rank"]) is not int:
+        problems.append(f"its rank {value['rank']!r} is not a whole number")
+    if type(value["job_index"]) is not int:
+        problems.append(f"its job index {value['job_index']!r} is not a whole number")
+    elif index is None:
+        problems.append("the job's own index is unknown, so its job index cannot be checked")
+    elif value["job_index"] != index:
+        problems.append(f"its job index {value['job_index']} is not job {index}'s")
+    image, lock, environment = (value[key] for key in _PROOF_MAPS)
+    for name, found, keys in (
+        ("image", image, {"path", "sha256", "identity"}),
+        ("environment_lock", lock, {"path", "sha256"}),
+    ):
+        if not isinstance(found, dict) or set(found) != keys:
+            problems.append(f"its {name} is not an object with the keys {sorted(keys)}")
+            continue
+        problems += [
+            f"its {name}.{key} is not a text or null"
+            for key in ("path", "sha256")
+            if found[key] is not None and not isinstance(found[key], str)
+        ]
+    identity = image.get("identity") if isinstance(image, dict) else None
+    if identity is not None and not (
+        isinstance(identity, dict)
+        and set(identity) == {"inode", "size", "mtime_ns"}
+        and all(type(number) is int for number in identity.values())
+    ):
+        problems.append("its image.identity is not an object of three integers")
+    environment_keys = {
+        "prefix",
+        "expected",
+        "kept",
+        "installed",
+        "executable",
+        "base_prefix",
+        "sha256",
+        "site_directories",
+        "sys_path",
+        "system_site_packages",
+    }
+    if not isinstance(environment, dict) or set(environment) != environment_keys:
+        problems.append(
+            f"its environment is not an object with the keys {sorted(environment_keys)}"
+        )
+    else:
+        for key in ("prefix", "expected", "executable", "base_prefix"):
+            if not isinstance(environment[key], str):
+                problems.append(f"its environment.{key} is not a text")
+        for key in ("kept", "installed"):
+            if _package_map(environment[key]) is None:
+                problems.append(f"its environment.{key} is not a map of names to versions")
+        if environment["sha256"] is not None and not (
+            isinstance(environment["sha256"], str) and _SHA256.match(environment["sha256"])
+        ):
+            problems.append("its environment.sha256 is not 64 hex digits or null")
+        for key in ("site_directories", "sys_path"):
+            if not isinstance(environment[key], list) or not all(
+                isinstance(entry, str) for entry in environment[key]
+            ):
+                problems.append(f"its environment.{key} is not a list of texts")
+        if not isinstance(environment["system_site_packages"], bool):
+            problems.append("its environment.system_site_packages is not true or false")
+    if not isinstance(value["problems"], list) or not all(
+        isinstance(problem, str) for problem in value["problems"]
+    ):
+        problems.append("its problems are not a list of texts")
+    elif value["matches"] is not (not value["problems"]):
+        problems.append("its matches does not follow from its problems")
+    return problems
+
+
+def job_proofs(plan: dict, results: Path, index: int | None = None) -> tuple[list, list]:
     """
     ((the proof records that are this plan's, unedited, and establish the approved
-    image, lock and environment), problems). The match is computed again from what
-    each record observed, never read from its `matches`: the image and lock digests
-    and the environment's path against the plan, and what the record says the
-    environment holds against what it says the lock installs here.
+    image, lock and environment), problems). A record is first checked for its
+    shape: exact keys and types at every level, `problems` a list, `matches` what
+    its problems give, and `job_index` the job's own (`index`, or what the job
+    wrote to `results/job-index`). The match is then computed again from what
+    the record observed, never read from its `matches`: the image, lock and
+    interpreter digests and the environment's path against the plan, what the
+    record says the environment holds against what it says the lock installs
+    here, and what it says the process could import.
     """
     runner = plan["runner"]
+    if index is None:
+        written = (_read(results / "job-index") or "").strip()
+        index = int(written) if written.isdigit() else None
     proofs, problems, seen = [], [], set()
     for path in sorted(results.glob("proof/*.json")):
         try:
@@ -2380,7 +2681,11 @@ def job_proofs(plan: dict, results: Path) -> tuple[list, list]:
         except BenchError as error:
             problems.append(f"{path.name}: {error}")
             continue
-        rank = record.get("rank")
+        shape = _shape_problems(record, plan, index)
+        if shape:
+            problems.append(f"{path.name}: not a well-formed proof: {'; '.join(shape)}")
+            continue
+        rank = record["rank"]
         if record.get("plan") != plan["digest"]:
             problems.append(f"{path.name}: proves another plan")
             continue
@@ -2391,32 +2696,32 @@ def job_proofs(plan: dict, results: Path) -> tuple[list, list]:
             problems.append(f"rank {rank}: two proofs ({path.name})")
             continue
         seen.add(rank)
-        observed = record.get("image") or {}
+        observed = record["image"]
         # Where the environment must be comes from the plan, never from the record.
         expected = str(
             (Path(runner["environment_lock"]["path"]).parent / ENVIRONMENT_NAME).resolve()
         )
-        found = record.get("environment") or {}
-        prefix = found.get("prefix")
-        locked, installed = _package_map(found.get("kept")), _package_map(found.get("installed"))
-        recorded = record.get("problems")
-        own = [str(problem) for problem in recorded] if isinstance(recorded, list) else []
+        found = record["environment"]
+        prefix = found["prefix"]
+        # What the job binds from the host, as far as the plan and the results
+        # directory name them: the image's and the lock's directories and the plan
+        # directory, under which the job writes its results.
+        bound = [
+            Path(runner["image"]["path"]).parent,
+            Path(runner["environment_lock"]["path"]).parent,
+            results.resolve().parent.parent,
+        ]
+        own = list(record["problems"])
         if (
-            observed.get("sha256") != runner["image"]["sha256"]
-            or (record.get("environment_lock") or {}).get("sha256")
-            != runner["environment_lock"]["sha256"]
+            observed["sha256"] != runner["image"]["sha256"]
+            or record["environment_lock"]["sha256"] != runner["environment_lock"]["sha256"]
+            or found["sha256"] != runner["interpreter_sha256"]
             or prefix != expected
         ):
             own = own or ["the proof does not establish the approved runtime"]
         elif not own:
-            if locked is None or installed is None:
-                own = [
-                    "the proof does not record what the lock installs here and the environment holds"
-                ]
-            else:
-                # What the lock keeps was read from the bytes whose SHA-256 is approved
-                # above; what the environment holds is compared with it again here.
-                own = environment_problems(installed, locked)
+            own = environment_problems(found["installed"], found["kept"])
+            own += recorded_import_problems(found, bound)
         if own:
             problems += [f"rank {rank}: {problem}" for problem in own]
             continue
@@ -2443,10 +2748,56 @@ def proof_summary(proofs: list, problems: list) -> dict:
     }
 
 
-def check_job_proof(plan: dict, results: Path) -> tuple[dict, list]:
+def unavailable_errors(results: Path) -> list[str]:
+    """`<record>: <error>` of every record under `results` that says `unavailable`."""
+    named = []
+    for path in sorted(results.glob("*.json")):
+        try:
+            record = json.loads(path.read_text(), parse_constant=_reject_constant)
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(record, dict)
+            and record.get("schema") == RECORD_SCHEMA
+            and record.get("status") == "unavailable"
+        ):
+            named.append(f"{path.name}: {record.get('error')}")
+    return named
+
+
+def check_job_proof(plan: dict, results: Path, index: int | None = None) -> tuple[dict, list]:
     """(the proof summary of the job whose results are in `results`, its problems)."""
-    proofs, problems = job_proofs(plan, results)
+    proofs, problems = job_proofs(plan, results, index)
     return proof_summary(proofs, problems), problems
+
+
+def _proved_runtime(
+    plan: dict, results: Path, rank: int | None, found: dict, index: int | None
+) -> str | None:
+    """
+    Why this rank's process does not run in the runtime it proved, read before any
+    workload runs; "" when it does. The proof record is this rank's own and is
+    checked as the job's proofs are.
+    """
+    if type(rank) is not int:
+        return f"rank {rank!r} is not one of this allocation's"
+    proofs, _ = job_proofs(plan, results, index)
+    proof = next((proof for proof in proofs if proof["rank"] == rank), None)
+    if proof is None:
+        return f"rank {rank} has no proof of the approved runtime"
+    proved = {
+        "image": proof["image"]["identity"],
+        "environment_lock_sha256": proof["environment_lock"]["sha256"],
+        "environment": proof["environment"]["prefix"],
+    }
+    for key, what in (
+        ("image", "an image file other than the proved one"),
+        ("environment_lock_sha256", "a lock other than the proved one"),
+        ("environment", "an environment other than the proved one"),
+    ):
+        if canonical_json(found.get(key)) != canonical_json(proved[key]):
+            return f"this process would run in {what}"
+    return None
 
 
 def run_step(
@@ -2484,6 +2835,11 @@ def run_step(
     spec = workloads[workload]
     try:
         record["runtime"], unproved = runtime_attestation(plan, env)
+        if unproved:
+            raise Unavailable(f"cannot attest the runtime: {unproved}")
+        unproved = _proved_runtime(
+            plan, results, layout.get("rank"), record["runtime"], record["job_index"]
+        )
         if unproved:
             raise Unavailable(f"cannot attest the runtime: {unproved}")
         if workload == "cpu-triad":
@@ -2776,7 +3132,7 @@ def check_job_results(plan: dict, results: Path, index: int) -> list:
     """
     planned = [f"{s['variant']}.{s['workload']}.{s['round']}" for s in plan["jobs"][index]]
     lines = [line.split() for line in (_read(results / "steps.txt") or "").splitlines()]
-    proofs, problems = job_proofs(plan, results)
+    proofs, problems = job_proofs(plan, results, index)
     if [line[0] for line in lines if line] != planned:
         problems.append("steps.txt does not list exactly the planned steps")
     failed = [line[0] for line in lines if len(line) != 2 or line[1] != "0"]
@@ -2983,10 +3339,15 @@ def submit_plan(
                 for p in check_job_results(plan, directory / "results" / job, index)
             ]
         elif entry["state"] in TERMINAL_STATES and (directory / "results" / job).is_dir():
-            # A job that stopped at its proof says why, from the proofs it left.
+            # A job that stopped at its proof says why, from the proofs it left, and
+            # one whose steps found another runtime, from the records they wrote.
             problems += [
                 f"job {index} proof: {p}"
-                for p in check_job_proof(plan, directory / "results" / job)[1]
+                for p in check_job_proof(plan, directory / "results" / job, index)[1]
+            ]
+            problems += [
+                f"job {index} results: {named}"
+                for named in unavailable_errors(directory / "results" / job)
             ]
         used += gpu_seconds
         remaining = len(plan["jobs"]) - index - 1
@@ -3134,7 +3495,7 @@ def reconcile_plan(directory: Path, approval: dict) -> dict:
     for entry in ledger["entries"]:
         results = directory / "results" / str(entry["job_id"])
         if entry["job_id"] is not None and results.is_dir():
-            proofs[entry["index"]], _ = check_job_proof(plan, results)
+            proofs[entry["index"]], _ = check_job_proof(plan, results, entry["index"])
     ids = sorted({e["job_id"] for e in ledger["entries"] if e["job_id"] is not None})
     accounting = reconcile_accounting(plan, approval, ledger, sacct_rows(ids), proofs=proofs)
     _write_json(directory / "accounting.json", accounting)
@@ -3432,6 +3793,7 @@ def build_report(plan: dict, results: Path, accounting: dict | None = None) -> d
     proved: dict = {}
     unproved: list = []
     for job in sorted(result_jobs - {None}, key=str):
+        # The job's own index is what the job wrote beside its proofs.
         proofs[job], found = check_job_proof(plan, results / str(job))
         proved[job], _ = job_proofs(plan, results / str(job))
         unproved += [f"job {job}: {problem}" for problem in found]
@@ -3641,6 +4003,7 @@ def build_report(plan: dict, results: Path, accounting: dict | None = None) -> d
                 "container": plan["runner"]["container"],
                 "image": plan["runner"]["image"],
                 "environment_lock": plan["runner"]["environment_lock"],
+                "interpreter_sha256": plan["runner"]["interpreter_sha256"],
             },
             "method": PROOF_METHOD,
             "jobs": {str(job): proofs[job] for job in sorted(proofs, key=str)},

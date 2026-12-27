@@ -112,6 +112,8 @@ def make_candidate(directory, packages=None):
         "container": "apptainer",
         "image": {"path": str(image), "sha256": sha256_of(image)},
         "environment_lock": {"path": str(lock), "sha256": sha256_of(lock)},
+        # The interpreter uv starts in that environment is this Python.
+        "interpreter_sha256": sha256_of(Path(sys.executable).resolve()),
     }
     return candidate, runner
 
@@ -359,6 +361,7 @@ def test_approved_plan_runs_reconciles_and_reports_on_fake_hpc(tmp_path, hpc):
         "container": "apptainer",
         "image": CANDIDATE_RUNNER["image"],
         "environment_lock": CANDIDATE_RUNNER["environment_lock"],
+        "interpreter_sha256": CANDIDATE_RUNNER["interpreter_sha256"],
     }
     assert report["proof"]["method"] == bench.PROOF_METHOD
     for index, job_id in enumerate(job_ids):
@@ -1471,39 +1474,206 @@ def test_a_cpu_only_plan_cannot_be_approved():
 # ------------------------------------------------- what a report and a run compare again
 
 
-def test_a_lock_replaced_between_the_proof_and_a_workload_step_stops_the_run(tmp_path, hpc):
-    """Both ranks prove the approved lock; then the file on the shared file system changes
-    before the first workload step. That step's records say which lock they read, and the
-    run stops after the one job: no other job starts on evidence of two locks."""
-    candidate, runner, _, lock = runtime_of(tmp_path)
+@pytest.mark.parametrize(
+    ("replaced", "other"),
+    [
+        ("lock", "a lock other than the proved one"),
+        ("image", "an image file other than the proved one"),
+    ],
+)
+def test_a_runtime_swapped_after_the_proof_stops_the_run_before_any_workload(
+    tmp_path, hpc, replaced, other
+):
+    """Both ranks prove the approved image and lock; then, before the first workload step,
+    a later container start opens another image or lock file. Each step's ranks compare
+    what they find with their own proof before any workload runs, write `unavailable`
+    records that say what they found, and the job fails: the run stops after that job."""
+    candidate, runner, image, lock = runtime_of(tmp_path)
     plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
     approval_path, approval = approve(tmp_path, plan_dir)
     # The first two container starts are the proof step's two ranks.
-    hpc.container_replaces(lock, "version = 2\n", from_start=3)
+    path, data = (lock, "version = 2\n") if replaced == "lock" else (image, "another image\n")
+    hpc.container_replaces(path, data, from_start=3)
     done = submit(hpc, plan_dir, approval_path, approval["digest"])
     assert done.returncode == 1, done.stderr
     assert len(hpc.calls("sbatch")) == 1
     ledger = json.loads((plan_dir / "submissions.json").read_text())
-    assert ledger["entries"][0]["state"] == "COMPLETED" and ledger["finished"] is False
-    assert re.search(
-        r"job 0 \(Slurm job \d+\): job 0 results: native\.probe\.0: rank \d: read a lock "
-        r"other than the proved one",
-        ledger["stopped"],
-    ), ledger["stopped"]
+    assert ledger["entries"][0]["state"] == "FAILED" and ledger["finished"] is False
     job = ledger["entries"][0]["job_id"]
+    refused = f"cannot attest the runtime: this process would run in {other}"
+    # A step's first rank to fail ends the step (`--kill-on-bad-exit=1`), so the other
+    # may be stopped before it writes its record: each step names at least one rank.
+    assert ledger["stopped"].count(refused) >= 2, ledger["stopped"]
+    for label in ("native.probe.0", "cores.probe.0"):
+        assert re.search(rf"job 0 results: {label}\.rank\d\.json: {refused}", ledger["stopped"]), (
+            ledger["stopped"]
+        )
     _, proofs, steps, records = job_results(plan_dir, job)
-    # The proofs are of the approved lock; the step ran, and its records say what they read.
+    # The proofs are of the approved runtime; no workload ran: every record is unavailable.
     assert len(proofs) == 2 and all(p["matches"] for p in proofs.values())
     assert [line.split() for line in steps.splitlines()] == [
-        ["native.probe.0", "0"],
-        ["cores.probe.0", "0"],
+        ["native.probe.0", "3"],
+        ["cores.probe.0", "3"],
     ]
-    assert len(records) == 4
+    assert 2 <= len(records) <= 4  # one or two ranks of each of the two steps
     for name in records:
         record = json.loads((plan_dir / "results" / str(job) / name).read_text())
-        assert record["status"] == "ok"
-        assert record["runtime"]["environment_lock_sha256"] == sha256_of(lock)
-        assert record["runtime"]["environment_lock_sha256"] != runner["environment_lock"]["sha256"]
+        assert record["status"] == "unavailable" and record["metrics"] == []
+        # What the process found before it refused to run.
+        if replaced == "lock":
+            found = record["runtime"]["environment_lock_sha256"]
+            assert found == sha256_of(lock) != runner["environment_lock"]["sha256"]
+        assert record["error"] == refused
+
+
+def submit_with(hpc, plan_dir, approval_path, digest, **variables):
+    """`submit` from a shell that also holds `variables`."""
+    env = {**os.environ, **hpc.controller_settings(), **variables}
+    return harness(
+        "submit",
+        "--plan",
+        plan_dir / "plan.json",
+        "--approval",
+        approval_path,
+        "--approval-digest",
+        digest,
+        "--poll-seconds",
+        "0.01",
+        "--max-wait-hours",
+        "0.001",
+        env=env,
+    )
+
+
+def test_the_operator_s_python_path_and_the_plan_directory_never_reach_a_job(tmp_path, hpc):
+    """`PYTHONPATH` in the operator's shell and a module beside the plan's harness are
+    two ways a workload could import what the lock never named. Every container of a job
+    starts with a clean environment and the fixed list of variables, and its interpreter
+    isolated: neither place reaches a proof or a workload."""
+    candidate, runner, _image, _lock = runtime_of(tmp_path)
+    module = 'import sys\nraise SystemExit("imported from outside the lock: " + __file__)\n'
+    operator = tmp_path / "operator"
+    operator.mkdir()
+    (operator / "numpy.py").write_text(module)
+    plan_dir, _plan = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    (plan_dir / "numpy.py").write_text(module)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit_with(hpc, plan_dir, approval_path, approval["digest"], PYTHONPATH=str(operator))
+    assert done.returncode == 0, done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    assert [e["state"] for e in ledger["entries"]] == ["COMPLETED", "COMPLETED"]
+    starts = [c for c in hpc.calls("apptainer") if c["argv"][:1] == ["exec"]]
+    assert starts and all(c["clean"] for c in starts)
+    # Only the fixed list is passed, from what the task's shell holds.
+    assert all(set(c["env"]) == set(bench.CONTAINER_PASSTHROUGH) for c in starts)
+    assert "PYTHONPATH" not in {k for c in starts for k in c["env"]}
+    allowed = {str(plan_dir), str(operator)}
+    for entry in ledger["entries"]:
+        results = plan_dir / "results" / str(entry["job_id"])
+        assert (results / "job-index").read_text().strip() == str(entry["index"])
+        for proof in (results / "proof").glob("rank*.json"):
+            record = json.loads(proof.read_text())
+            assert record["matches"] is True, record["problems"]
+            sys_path = record["environment"]["sys_path"]
+            assert not allowed & set(sys_path) and "" not in sys_path
+            assert sys_path[-1] in record["environment"]["site_directories"]
+            assert record["environment"]["system_site_packages"] is False
+    # The workload's interpreter, started as the job starts it on a script of the plan
+    # directory with `PYTHONPATH` set, finds no such module.
+    importer = plan_dir / "importer.py"
+    importer.write_text('import importlib.util\nprint(importlib.util.find_spec("numpy"))\n')
+    interpreter = Path(runner["environment_lock"]["path"]).parent / ".venv" / "bin" / "python"
+    found = subprocess.run(
+        [str(interpreter), "-I", str(importer)],
+        env={"PATH": os.environ["PATH"], "PYTHONPATH": str(operator)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert found.returncode == 0 and found.stdout.strip() == "None", found.stderr
+
+
+def test_a_process_outside_any_container_cannot_prove_with_the_variable_set(tmp_path):
+    """`prove` run on the host, in no container, with `APPTAINER_CONTAINER` naming the
+    approved image file: the variable and the file agree, and it proves nothing."""
+    candidate, runner, image, _lock = runtime_of(tmp_path)
+    plan_dir, plan = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    results = plan_dir / "results" / "5"
+    done = harness(
+        "prove",
+        "--plan",
+        plan_dir / "plan.json",
+        "--results",
+        results,
+        env={
+            "PATH": os.environ["PATH"],
+            "SLURM_PROCID": "0",
+            "NEST_BENCH_JOB_INDEX": "0",
+            "APPTAINER_CONTAINER": str(image),
+        },
+    )
+    assert done.returncode == 1, done.stderr
+    record = json.loads((results / "proof" / "rank0.json").read_text())
+    assert record["image"]["sha256"] == plan["runner"]["image"]["sha256"]
+    # On the fake cluster the host's interpreter is the one the venv links to, so its
+    # hash is the approved one here (another interpreter is refused by hash in the unit
+    # tests); the environment and the import path still say it is no container's process.
+    assert any(
+        p.startswith("the process runs in the environment") and "not the lock's" in p
+        for p in record["problems"]
+    ), record["problems"]
+    assert bench.check_job_proof(plan, results, 0)[0]["matches"] is False
+
+
+def edited_proof(plan_dir, job, rank, change):
+    """`results/<job>/proof/rank<rank>.json` with `change` applied and its digest made
+    again, as a file changed after the job wrote it."""
+    path = plan_dir / "results" / str(job) / "proof" / f"rank{rank}.json"
+    record = json.loads(path.read_text())
+    change(record)
+    record["digest"] = bench.digest({k: v for k, v in record.items() if k != "digest"})
+    path.write_text(json.dumps(record))
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda r: r.update(image="runtime.sif"), "its image is not an object"),
+        (lambda r: r.update(image=["runtime.sif"]), "its image is not an object"),
+        (lambda r: r.update(problems="oops", matches=False), "its problems are not a list"),
+        (lambda r: r.update(job_index=99), "its job index 99 is not job 0's"),
+    ],
+)
+def test_a_proof_of_the_wrong_shape_is_refused_by_name_by_every_reader(
+    tmp_path, hpc, change, message
+):
+    """`submit`, `reconcile` and `report` read a job's proofs through `check_job_proof`
+    and `job_proofs`: a record of the wrong shape is refused with a problem that names
+    it, never a traceback."""
+    plan_dir, approval_path, jobs = submitted(tmp_path, hpc)
+    job = jobs[0]
+    plan = json.loads((plan_dir / "plan.json").read_text())
+    edited_proof(plan_dir, job, 0, change)
+    # What `submit` reads once a job has ended.
+    _, problems = bench.check_job_proof(plan, plan_dir / "results" / str(job), 0)
+    assert problems[0].startswith(f"rank0.json: not a well-formed proof: {message}"), problems
+    # `reconcile` names it in its accounting record.
+    done = reconcile(hpc, plan_dir, approval_path)
+    assert done.returncode == 1 and "Traceback" not in done.stderr
+    accounting = json.loads((plan_dir / "accounting.json").read_text())
+    assert accounting["reconciled"] is False
+    named = f"rank0.json: not a well-formed proof: {message}"
+    assert any(p.startswith("job 0 (Slurm job ") and named in p for p in accounting["problems"]), (
+        accounting["problems"]
+    )
+    done = report_of(plan_dir)
+    assert done.returncode == 1 and "Traceback" not in done.stderr
+    report = json.loads(done.stdout)
+    assert report["verdict"] == "failed"
+    assert report["proof"]["jobs"][str(job)]["matches"] is False
+    assert report["proof"]["jobs"][str(job)]["problems"][0].startswith(
+        f"rank0.json: not a well-formed proof: {message}"
+    )
 
 
 @pytest.mark.parametrize(

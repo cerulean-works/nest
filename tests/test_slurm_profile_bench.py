@@ -45,6 +45,7 @@ RUNNER = {
     "container": "apptainer",
     "image": {"path": "/placeholder/runtime.sif", "sha256": "e" * 64},
     "environment_lock": {"path": "/placeholder/environment/uv.lock", "sha256": "d" * 64},
+    "interpreter_sha256": "f" * 64,
 }
 IDENTITY = {"inode": 7, "size": 11, "mtime_ns": 1}
 """What names the image file a record's process ran in, as a proof also does."""
@@ -78,12 +79,14 @@ def runner_on(directory, **changes):
         "container": "apptainer",
         "image": {"path": str(image), "sha256": sha256_of(image)},
         "environment_lock": {"path": str(lock), "sha256": sha256_of(lock)},
+        # The interpreter the tests prove in is this process's own.
+        "interpreter_sha256": sha256_of(Path(sys.executable).resolve()),
     }
     runner.update(changes)
     return runner
 
 
-def proof_of(plan, rank=0):
+def proof_of(plan, rank=0, index=0):
     """A proof record in which `rank` established the plan's image, lock and an
     environment holding exactly what the lock installs here."""
     image, lock = plan["runner"]["image"], plan["runner"]["environment_lock"]
@@ -97,7 +100,7 @@ def proof_of(plan, rank=0):
     record = {
         "schema": bench.PROOF_SCHEMA,
         "plan": plan["digest"],
-        "job_index": 0,
+        "job_index": index,
         "rank": rank,
         "hostname": "hgpn01",
         "method": bench.PROOF_METHOD,
@@ -108,6 +111,7 @@ def proof_of(plan, rank=0):
             "expected": environment,
             "kept": kept,
             "installed": dict(kept),
+            **dict(PROVED_IMPORTS, sha256=plan["runner"]["interpreter_sha256"]),
         },
         "problems": [],
         "matches": True,
@@ -116,12 +120,32 @@ def proof_of(plan, rank=0):
     return record
 
 
-def write_proofs(plan, results, job=7, ranks=2):
-    """The proofs `job`'s ranks left under `results/<job>/proof`."""
+PROVED_IMPORTS = {
+    "executable": "/usr/bin/python3",
+    "base_prefix": "/usr",
+    "sha256": RUNNER["interpreter_sha256"],
+    "site_directories": ["/placeholder/environment/.venv/lib/python3/site-packages"],
+    "sys_path": [
+        "/usr/lib/python3",
+        "/usr/lib/python3/lib-dynload",
+        "/placeholder/environment/.venv/lib/python3/site-packages",
+    ],
+    "system_site_packages": False,
+}
+"""What a proof records of what its process could import: the interpreter's own
+library and the environment's site directory only."""
+
+
+def write_proofs(plan, results, job=7, ranks=2, index=0, marked=True):
+    """The proofs `job`'s ranks left under `results/<job>/proof`, each for job
+    `index`; with `marked`, the `job-index` file the job wrote beside them."""
+    results.joinpath(str(job)).mkdir(parents=True, exist_ok=True)
+    if marked:
+        results.joinpath(str(job), "job-index").write_text(f"{index}\n")
     for rank in range(ranks):
         path = results / str(job) / "proof" / f"rank{rank}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(proof_of(plan, rank)))
+        path.write_text(json.dumps(proof_of(plan, rank, index)))
 
 
 APPROVED_AT = datetime(2026, 1, 10, 9, 0, tzinfo=UTC)
@@ -420,6 +444,9 @@ def test_rendered_script_uses_only_validated_words(tmp_path):
         ({"options": ["--nv", "--nv"]}, "repeats an option"),
         ({"options": "--nv"}, "must be a list"),
         ({"options": ["--no-oci"]}, "--no-oci is a SingularityCE option"),
+        ({"interpreter_sha256": "abc"}, "interpreter_sha256 must be 64 lowercase hex"),
+        ({"interpreter_sha256": "A" * 64}, "interpreter_sha256 must be 64 lowercase hex"),
+        ({"interpreter_sha256": None}, "interpreter_sha256 must be 64 lowercase hex"),
         ({"command": ["uv", "run", "--project", "/other", "python"]}, "one interpreter"),
         ({"command": ["sh", "-c", "python"]}, "one interpreter"),
         ({"command": []}, "one interpreter"),
@@ -480,10 +507,16 @@ def test_the_harness_renders_the_container_command(tmp_path):
     binds = [argv[i + 1] for i, word in enumerate(argv) if word == "--bind"]
     assert binds[:2] == ["/tmp/job", "/path/to/plan"]
     assert sorted(binds[2:]) == sorted([str(tmp_path), "/path with 'quotes'/dir"])
-    assert argv[:4] == ["/opt/singularity/bin/singularity", "exec", "--home", "/tmp/job/home"]
-    assert argv[12:] == [
-        "--no-oci",
-        "--nv",
+    assert argv[:5] == [
+        "/opt/singularity/bin/singularity",
+        "exec",
+        # Only the variables the harness names reach the container, and the
+        # interpreter starts isolated, as the proof's and every workload's do.
+        "--cleanenv",
+        "--home",
+        "/tmp/job/home",
+    ]
+    assert argv[-9:] == [
         "/path with 'quotes'/dir/x y.sif",
         "uv",
         "run",
@@ -492,17 +525,42 @@ def test_the_harness_renders_the_container_command(tmp_path):
         "--project",
         str(tmp_path),
         "python3",
+        "-I",
     ]
+    assert argv[-11:-9] == ["--no-oci", "--nv"]
+    assert not {"--env", "PYTHONPATH", "LD_PRELOAD", "PATH", "UV_PROJECT_ENVIRONMENT"} & set(argv)
     script = bench.render_job(plan, 0)
+    # The proof and every workload start the interpreter the same way.
+    assert script.count("exec --cleanenv --home ") == 1 + len(plan["jobs"][0])
+    assert script.count(" python3 -I ") == 1 + len(plan["jobs"][0])
     start = shlex.quote(runner["image"]["path"]) + " uv run --frozen --no-sync --project "
     assert start in script  # the image is one operand, then uv
     assert '--home "$CONTAINER_HOME" --bind "$JOB_TMP" --bind "$HERE"' in script
     # Once for the proof and once per step; no other project is ever named.
-    assert script.count(f"--project {tmp_path} python3 ") == 1 + len(plan["jobs"][0])
+    assert script.count(f"--project {tmp_path} python3 -I ") == 1 + len(plan["jobs"][0])
+    assert " -I python" not in script  # never uv's own option
     assert script.count("--project ") == 1 + len(plan["jobs"][0])
     assert "apptainer --version" not in script
     assert "/opt/singularity/bin/singularity --version" in script
     assert "prove --plan" in script
+    assert "if ! srun --kill-on-bad-exit=1 " in script  # one srun task per rank proves
+    # Only the variables of the fixed list go back into the clean environment, each
+    # taken from what the task's own shell holds when it starts the container.
+    assert script.count(bench._PASS_THROUGH) == 1 + len(plan["jobs"][0])
+    named = re.search(r"for name in (.*?); do set", bench._PASS_THROUGH)
+    assert named is not None
+    passed = named.group(1).split()
+    assert passed == list(bench.CONTAINER_PASSTHROUGH)
+    assert not {
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "PATH",
+        "UV_PROJECT_ENVIRONMENT",
+        "APPTAINER_BIND",
+        "SINGULARITY_BIND",
+    } & set(passed)
     assert subprocess.run(["bash", "-n"], input=script, text=True, check=False).returncode == 0
 
 
@@ -675,6 +733,36 @@ def proving_plan(tmp_path):
     return plan_for(value), Path(runner["environment_lock"]["path"]).parent / ".venv"
 
 
+def prove_as(monkeypatch, prefix):
+    """
+    Makes this process report what the isolated interpreter of the environment at
+    `prefix` reports: that environment, only the interpreter's library and the
+    environment's own site directory on `sys.path`, and an environment whose
+    `pyvenv.cfg` refuses the system's site-packages.
+    """
+    import site
+
+    prefix = Path(prefix)
+    prefix.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    library = f"{sys.base_prefix}/lib/python{sys.version_info.major}.{sys.version_info.minor}"
+    places = site.getsitepackages(prefixes=[str(prefix)])
+    monkeypatch.setattr(sys, "path", [library, f"{library}/lib-dynload", *places[:1]])
+    (prefix / "pyvenv.cfg").write_text(
+        "home = /placeholder/bin\ninclude-system-site-packages = false\n"
+    )
+
+
+def prove(plan, results, **arguments):
+    """`prove_runtime` as the job script reaches it: the job's own index is
+    written beside the proofs before any rank proves."""
+    index = arguments["env"].get("NEST_BENCH_JOB_INDEX")
+    if index is not None:
+        results.mkdir(parents=True, exist_ok=True)
+        (results / "job-index").write_text(f"{index}\n")
+    return bench.prove_runtime(plan, results, **arguments)
+
+
 def proving_env(plan, rank=0, image=None, **variables):
     env = {
         "APPTAINER_CONTAINER": image or plan["runner"]["image"]["path"],
@@ -688,10 +776,10 @@ def proving_env(plan, rank=0, image=None, **variables):
 
 def test_a_rank_proves_the_image_and_lock_it_runs(tmp_path, monkeypatch):
     plan, environment = proving_plan(tmp_path)
-    monkeypatch.setattr(sys, "prefix", str(environment))
+    prove_as(monkeypatch, str(environment))
     results = tmp_path / "results" / "7"
     for rank in range(2):
-        record, status = bench.prove_runtime(plan, results, env=proving_env(plan, rank))
+        record, status = prove(plan, results, env=proving_env(plan, rank))
         assert status == 0 and record["matches"] is True and record["problems"] == []
         assert record["schema"] == bench.PROOF_SCHEMA and record["rank"] == rank
         assert record["method"] == bench.PROOF_METHOD
@@ -739,33 +827,33 @@ def test_a_rank_that_runs_something_else_cannot_prove_it(tmp_path, monkeypatch, 
     if change == "other-image":
         other = tmp_path / "other.sif"
         other.write_bytes(b"another image")
-        monkeypatch.setattr(sys, "prefix", str(environment))
+        prove_as(monkeypatch, str(environment))
         env = proving_env(plan, image=str(other))
     elif change == "replaced-image":
         image.write_bytes(b"replaced after the job's own check")
-        monkeypatch.setattr(sys, "prefix", str(environment))
+        prove_as(monkeypatch, str(environment))
         env = proving_env(plan)
     elif change == "replaced-lock":
         lock.write_text("version = 2\n")
-        monkeypatch.setattr(sys, "prefix", str(environment))
+        prove_as(monkeypatch, str(environment))
         env = proving_env(plan)
     elif change == "no-runtime":
-        monkeypatch.setattr(sys, "prefix", str(environment))
-        env = {"SLURM_PROCID": "0"}
+        prove_as(monkeypatch, str(environment))
+        env = {key: value for key, value in proving_env(plan).items() if "_CONTAINER" not in key}
     elif change == "two-runtimes":
-        monkeypatch.setattr(sys, "prefix", str(environment))
+        prove_as(monkeypatch, str(environment))
         env = proving_env(plan, SINGULARITY_CONTAINER="/elsewhere/other.sif")
     elif change == "missing-image":
-        monkeypatch.setattr(sys, "prefix", str(environment))
+        prove_as(monkeypatch, str(environment))
         env = proving_env(plan, image=str(tmp_path / "missing.sif"))
     elif change == "missing-lock":
         lock.unlink()
-        monkeypatch.setattr(sys, "prefix", str(environment))
+        prove_as(monkeypatch, str(environment))
         env = proving_env(plan)
     else:
-        monkeypatch.setattr(sys, "prefix", str(tmp_path / "elsewhere"))
+        prove_as(monkeypatch, str(tmp_path / "elsewhere"))
         env = proving_env(plan)
-    record, status = bench.prove_runtime(plan, tmp_path / "results" / "7", env=env)
+    record, status = prove(plan, tmp_path / "results" / "7", env=env)
     assert status == 1 and record["matches"] is False
     assert re.search(message, "; ".join(record["problems"])), record["problems"]
     summary, problems = bench.check_job_proof(plan, tmp_path / "results" / "7")
@@ -773,6 +861,248 @@ def test_a_rank_that_runs_something_else_cannot_prove_it(tmp_path, monkeypatch, 
     assert any(re.search(message, problem) for problem in problems), problems
     # The record is still complete and digest-covered, so the report can say why.
     assert record["digest"] == bench.digest({k: v for k, v in record.items() if k != "digest"})
+
+
+def standing_interpreter(tmp_path, plan, monkeypatch, *, below=None, digest=None):
+    """
+    Makes this process run what looks like another interpreter: `sys.executable`
+    is a file of `tmp_path` (below `below`, a directory the job binds from the
+    host, when given), whose SHA-256 the plan approves when `digest` is set.
+    """
+    elsewhere = tmp_path / "elsewhere" / "python"
+    if below is not None:
+        elsewhere = Path(below) / "python"
+    elsewhere.parent.mkdir(parents=True, exist_ok=True)
+    elsewhere.write_bytes(b"another interpreter\n")
+    monkeypatch.setattr(sys, "executable", str(elsewhere))
+    if digest == "approved":
+        runner = copy.deepcopy(plan["runner"])
+        runner["interpreter_sha256"] = sha256_of(elsewhere)
+        return plan_for(matrix(runner=runner))
+    return plan
+
+
+@pytest.mark.parametrize("where", ["operator", "plan"])
+def test_a_process_that_may_import_from_elsewhere_cannot_prove(tmp_path, monkeypatch, where):
+    """The interpreter's library and the environment's own site directories are
+    the only places a proving process may import from: a directory the operator's
+    `PYTHONPATH` names or the plan directory (the script's own, without `-I`)
+    is refused, and the proof records the `sys.path` that said so."""
+    plan, environment = proving_plan(tmp_path)
+    prove_as(monkeypatch, str(environment))
+    elsewhere = tmp_path / ("operator" if where == "operator" else "plan")
+    elsewhere.mkdir()
+    (elsewhere / "numpy.py").write_text("")
+    monkeypatch.setattr(sys, "path", [*sys.path, str(elsewhere)])
+    results = tmp_path / "results" / "7"
+    record, status = prove(plan, results, env=proving_env(plan))
+    assert status == 1 and record["matches"] is False
+    assert record["problems"] == [
+        (
+            f"the process would import from {elsewhere}, which is neither the interpreter's "
+            "library nor the environment's own site directories"
+        )
+    ]
+    assert str(elsewhere) in record["environment"]["sys_path"]
+    summary, problems = bench.check_job_proof(plan, results)
+    assert summary["matches"] is False
+    assert problems[:1] == [f"rank 0: {record['problems'][0]}"]
+
+
+def test_an_environment_that_sees_the_system_s_site_packages_cannot_prove(tmp_path, monkeypatch):
+    plan, environment = proving_plan(tmp_path)
+    prove_as(monkeypatch, str(environment))
+    (Path(environment) / "pyvenv.cfg").write_text("include-system-site-packages = true\n")
+    results = tmp_path / "results" / "7"
+    record, status = prove(plan, results, env=proving_env(plan))
+    assert status == 1 and record["environment"]["system_site_packages"] is True
+    assert record["problems"] == [
+        "the environment does not refuse the system's site-packages (pyvenv.cfg)"
+    ]
+    assert bench.check_job_proof(plan, results)[0]["matches"] is False
+
+
+def test_a_proof_whose_pyvenv_cfg_is_missing_or_says_nothing_cannot_prove(tmp_path, monkeypatch):
+    plan, environment = proving_plan(tmp_path)
+    prove_as(monkeypatch, str(environment))
+    (Path(environment) / "pyvenv.cfg").unlink()
+    record, status = prove(plan, tmp_path / "results" / "7", env=proving_env(plan))
+    assert status == 1 and record["environment"]["system_site_packages"] is None
+    assert record["problems"] == [
+        "the environment does not refuse the system's site-packages (pyvenv.cfg)"
+    ]
+
+
+@pytest.mark.parametrize("started", ["nothing", "another-image"])
+def test_only_the_approved_image_s_interpreter_proves_it(tmp_path, monkeypatch, started):
+    """The container variable alone proves nothing: a process that runs the
+    operator's own interpreter, with no container or in another image, while the
+    variable names the approved image file, is refused by its interpreter's hash."""
+    plan, environment = proving_plan(tmp_path)
+    plan = standing_interpreter(tmp_path, plan, monkeypatch)
+    prove_as(monkeypatch, str(environment))
+    image = plan["runner"]["image"]["path"]
+    if started == "another-image":
+        # In a directory of its own: one whose files are not the interpreter's.
+        (tmp_path / "images").mkdir()
+        other = tmp_path / "images" / "other.sif"
+        other.write_bytes(b"another image\n")
+        image = str(other)
+    env = {**proving_env(plan), "APPTAINER_CONTAINER": image}
+    record, status = prove(plan, tmp_path / "results" / "7", env=env)
+    assert status == 1 and record["matches"] is False
+    elsewhere = tmp_path / "elsewhere" / "python"
+    about_image = [p for p in record["problems"] if "the runtime started has SHA-256" in p]
+    assert len(about_image) == (1 if started == "another-image" else 0), record["problems"]
+    assert [p for p in record["problems"] if p not in about_image] == [
+        (
+            f"the interpreter {elsewhere} has SHA-256 {sha256_of(elsewhere)}, "
+            f"not the approved {plan['runner']['interpreter_sha256']}"
+        )
+    ]
+    # Neither the container variable nor a matching image digest is enough.
+    assert bench.check_job_proof(plan, tmp_path / "results" / "7")[0]["matches"] is False
+
+
+def test_an_interpreter_on_a_directory_bound_from_the_host_cannot_prove_it(tmp_path, monkeypatch):
+    """Even with the hash the plan approves: a Python on the lock's directory, the
+    image's, the plan's or the job's temporary one is the host's, not the image's."""
+    plan, environment = proving_plan(tmp_path)
+    below = Path(plan["runner"]["environment_lock"]["path"]).parent
+    plan = standing_interpreter(tmp_path, plan, monkeypatch, below=below, digest="approved")
+    assert plan["runner"]["interpreter_sha256"] == sha256_of(below / "python")
+    prove_as(monkeypatch, str(environment))
+    record, status = prove(plan, tmp_path / "results" / "7", env=proving_env(plan))
+    assert status == 1
+    assert record["problems"] == [
+        (
+            f"the interpreter {below / 'python'} (executable) is below {below}, "
+            "a directory the job binds from the host"
+        )
+    ]
+    assert bench.check_job_proof(plan, tmp_path / "results" / "7")[0]["matches"] is False
+
+
+def edited(path, change):
+    """`path`'s proof record with `change` applied to it and its digest made again."""
+    forged = json.loads(path.read_text())
+    change(forged)
+    forged["digest"] = bench.digest({k: v for k, v in forged.items() if k != "digest"})
+    path.write_text(json.dumps(forged))
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda r: r.update(image="runtime.sif"), "its image is not an object"),
+        (lambda r: r.update(image=["runtime.sif"]), "its image is not an object"),
+        (lambda r: r.update(environment_lock=[]), "its environment_lock is not an object"),
+        (lambda r: r.update(environment="x"), "its environment is not an object"),
+        (lambda r: r.update(problems="oops", matches=False), "its problems are not a list"),
+        (lambda r: r.update(matches="false"), "its matches does not follow from its problems"),
+        (lambda r: r.update(job_index=99), "its job index 99 is not job 0's"),
+        (lambda r: r.update(job_index="0"), "its job index '0' is not a whole number"),
+        (lambda r: r.update(job_index=None), "its job index None is not a whole number"),
+        (lambda r: r.update(rank="0"), "its rank '0' is not a whole number"),
+        (lambda r: r.pop("hostname"), "its keys are not those of a runtime proof"),
+        (lambda r: r.update(extra=1), "its keys are not those of a runtime proof"),
+        (lambda r: r.update(method={}), "its method is not the proof's"),
+        (lambda r: r["image"].update(identity="x"), "its image.identity is not an object"),
+        (lambda r: r["image"].update(identity={"inode": 1, "size": 2}), "image.identity"),
+        (lambda r: r["image"].update(sha256=5), "its image.sha256 is not a text or null"),
+        (lambda r: r["environment"].update(sha256="zz"), "its environment.sha256"),
+        (lambda r: r["environment"].update(kept=None), "its environment.kept is not a map"),
+        (lambda r: r["environment"].update(sys_path="x"), "its environment.sys_path"),
+        (lambda r: r["environment"].update(system_site_packages="false"), "is not true or false"),
+        (lambda r: r["environment"].update(site_directories=[1]), "its environment.site_"),
+        (lambda r: r["environment"].pop("executable"), "its environment is not an object"),
+    ],
+)
+def test_a_proof_of_the_wrong_shape_is_refused_by_name(tmp_path, change, message):
+    """Each level of a proof record has exact keys and types; one that differs is
+    refused with a problem that names it, never a traceback."""
+    plan, _ = proving_plan(tmp_path)
+    results = tmp_path / "results"
+    job = results / "7"
+    write_proofs(plan, results)
+    path = job / "proof" / "rank0.json"
+    edited(path, change)
+    proofs, problems = bench.job_proofs(plan, job)
+    named = [p for p in problems if p.startswith("rank0.json: not a well-formed proof: ")]
+    assert len(named) == 1 and message in named[0], problems
+    # rank 1's record is well-formed; it stays a proof of its rank and no more.
+    assert [proof["rank"] for proof in proofs] == [1]
+
+
+def test_a_proof_of_the_wrong_job_is_refused_by_name(tmp_path):
+    plan, _ = proving_plan(tmp_path)
+    results = tmp_path / "results"
+    job = results / "7"
+    # The job's own index is what the job wrote beside its proofs: here job 1's.
+    write_proofs(plan, results, job=7, index=1, ranks=2)
+    path = job / "proof" / "rank0.json"
+    edited(path, lambda record: record.update(job_index=0))  # a proof of job 0's
+    proofs, problems = bench.job_proofs(plan, job)
+    assert problems[0] == "rank0.json: not a well-formed proof: its job index 0 is not job 1's"
+    assert [proof["rank"] for proof in proofs] == [1]  # rank 1's is job 1's own
+    # With no index of its own written, the job's proofs cannot be read as its.
+    (job / "job-index").unlink()
+    _, problems = bench.job_proofs(plan, job)
+    assert problems[0] == (
+        "rank0.json: not a well-formed proof: the job's own index is unknown, so its job "
+        "index cannot be checked"
+    )
+    # A reader that knows the job's index needs no file: job 1's proof is job 1's.
+    proofs, problems = bench.job_proofs(plan, job, 1)
+    edited(path, lambda record: record.update(job_index=1))
+    proofs, problems = bench.job_proofs(plan, job, 1)
+    assert problems == [] and [proof["rank"] for proof in proofs] == [0, 1]
+    edited(path, lambda record: record.update(job_index=99))
+    _, problems = bench.job_proofs(plan, job, 1)
+    assert problems[0] == "rank0.json: not a well-formed proof: its job index 99 is not job 1's"
+
+
+def test_a_step_whose_process_is_not_in_its_rank_s_proved_runtime_does_not_run(
+    tmp_path, monkeypatch
+):
+    """Before any workload, each rank compares what its process runs in with its own
+    proof; a difference leaves an `unavailable` record and no workload."""
+    plan, environment = proving_plan(tmp_path)
+    prove_as(monkeypatch, str(environment))
+    results = tmp_path / "results" / "7"
+    prove(plan, results, env=proving_env(plan, 0))
+    for changed, message in [
+        ({"image": None}, "an image file other than the proved one"),
+        ({"environment_lock_sha256": "0" * 64}, "a lock other than the proved one"),
+        ({"environment": "/elsewhere/.venv"}, "an environment other than the proved one"),
+    ]:
+        original = bench.runtime_attestation
+
+        def other_runtime(plan, env, changed=changed, original=original):
+            found, unproved = original(plan, env)
+            return {**found, **changed}, unproved
+
+        monkeypatch.setattr(bench, "runtime_attestation", other_runtime)
+        record, status = bench.run_step(
+            plan, results, "native", "probe", 0, env=proving_env(plan), layout={"rank": 0}
+        )
+        assert status != 0 and record["status"] == "unavailable"
+        assert record["metrics"] == [] and record["error"] == (
+            f"cannot attest the runtime: this process would run in {message}"
+        )
+        monkeypatch.setattr(bench, "runtime_attestation", original)
+    # A rank without a proof of its own has nothing to compare with.
+    record, status = bench.run_step(
+        plan, results, "native", "probe", 0, env=proving_env(plan, 5), layout={"rank": 5}
+    )
+    assert status != 0 and record["error"] == (
+        "cannot attest the runtime: rank 5 has no proof of the approved runtime"
+    )
+    # In the runtime it proved, the workload runs.
+    record, status = bench.run_step(
+        plan, results, "native", "probe", 0, env=proving_env(plan), layout={"rank": 0}
+    )
+    assert status == 0 and record["status"] == "ok" and record["error"] is None
 
 
 LOCK_HEAD = (
@@ -864,13 +1194,10 @@ def test_the_marker_environment_is_the_interpreter_s():
         # every key, with both string operators
         *[(f"{key} == '{value}'", True) for key, value in BOX.items()],
         *[(f"{key} != '{value}'", False) for key, value in BOX.items()],
-        ("'linux' == sys_platform", True),
         ("sys_platform == 'linux' and os_name == 'posix'", True),
         ("sys_platform == 'win32' or os_name == 'posix'", True),
         ("sys_platform == 'win32' and os_name == 'posix'", False),
         ("(sys_platform == 'win32' or (os_name == 'posix')) and sys_platform == 'linux'", True),
-        ("'inux' in sys_platform", True),
-        ("'inux' not in sys_platform", False),
         # versions as PEP 440 orders them, on the keys compared as versions
         ("python_version > '3.13'", True),
         ("python_version > '3.14'", False),
@@ -913,6 +1240,15 @@ def test_a_marker_is_evaluated_as_packaging_evaluates_it(marker, holds):
         "python_full_version == '3.14.0+build1'",  # a local part on the marker's side
         "(sys_platform == 'linux'",
         "sys_platform =~ 'linux'",
+        # The grammar: a key, an operator and a string; nothing else.
+        "'linux' == sys_platform",  # the string on the left
+        "'inux' in sys_platform",
+        "'3.12.*' != python_full_version",
+        "sys_platform not foo 'linux'",  # `not` before another word than `in`
+        "python_version ~= '3'",  # `~=` of one release segment
+        "python_full_version == '3.13.0rc1.*'",  # a wildcard after a pre-release
+        "python_full_version > '3.14.*'",  # a wildcard after another operator
+        "sys_platform not linux",
         "",
     ],
 )
@@ -1263,17 +1599,25 @@ def test_a_rank_proves_that_the_environment_holds_what_the_lock_installs(
     partly installed, at another version or holding more runs all the same."""
     wanted = {"demo-math": "1.2.3", "other-pkg": "0.1"}
     plan, _, environment = environment_of(tmp_path, packages, locked=wanted)
-    monkeypatch.setattr(sys, "prefix", str(environment))
+    prove_as(monkeypatch, str(environment))
     results = tmp_path / "results" / "7"
-    record, status = bench.prove_runtime(plan, results, env=proving_env(plan))
+    record, status = prove(plan, results, env=proving_env(plan))
     if message is None:
         assert status == 0 and record["problems"] == [], record["problems"]
-        assert record["environment"] == {
+        found = record["environment"]
+        assert {key: found[key] for key in ("prefix", "expected", "kept", "installed")} == {
             "prefix": str(environment.resolve()),
             "expected": str(environment.resolve()),
             "kept": wanted,
             "installed": wanted,
         }
+        # What the process could import: the interpreter's own file and library,
+        # and the environment's site directory only.
+        assert found["sha256"] == plan["runner"]["interpreter_sha256"]
+        assert found["executable"] == str(Path(sys.executable).resolve())
+        assert found["base_prefix"] == str(Path(sys.base_prefix).resolve())
+        assert found["system_site_packages"] is False
+        assert found["sys_path"][-1] in found["site_directories"]
     else:
         assert status == 1 and record["matches"] is False
         assert [problem for problem in record["problems"] if message in problem], record["problems"]
@@ -1331,11 +1675,11 @@ def test_a_rank_proves_against_what_the_lock_installs_on_its_platform(
     environment = lock.parent / ".venv"
     environment.mkdir()
     install(environment, packages)
-    monkeypatch.setattr(sys, "prefix", str(environment))
+    prove_as(monkeypatch, str(environment))
     plan = plan_for(value)
     results = tmp_path / "results" / "7"
     for rank in range(plan["allocation"]["world_size"]):
-        record, status = bench.prove_runtime(plan, results, env=proving_env(plan, rank))
+        record, status = prove(plan, results, env=proving_env(plan, rank))
         if message is None:
             assert status == 0 and record["problems"] == [], record["problems"]
         else:
@@ -1349,7 +1693,7 @@ def test_a_proof_record_is_published_whole_or_not_at_all(tmp_path, monkeypatch):
     """A rank stopped while it writes its record (another rank's failure ends the step)
     must not leave a half-written proof behind."""
     plan, environment = proving_plan(tmp_path)
-    monkeypatch.setattr(sys, "prefix", str(environment))
+    prove_as(monkeypatch, str(environment))
     results = tmp_path / "results" / "7"
     write_text = Path.write_text
 
@@ -1414,9 +1758,9 @@ def test_this_repository_s_lock_is_resolved_as_uv_resolves_it():
 def test_a_proof_reads_the_lock_with_the_python_it_runs_in(tmp_path, monkeypatch):
     """Without `tomllib` the lock cannot be read, so the environment is not proven."""
     plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
-    monkeypatch.setattr(sys, "prefix", str(environment))
+    prove_as(monkeypatch, str(environment))
     monkeypatch.setitem(sys.modules, "tomllib", None)
-    record, status = bench.prove_runtime(plan, tmp_path / "results" / "7", env=proving_env(plan))
+    record, status = prove(plan, tmp_path / "results" / "7", env=proving_env(plan))
     assert status == 1 and record["environment"]["kept"] == {}
     assert any("no tomllib" in problem for problem in record["problems"]), record["problems"]
 
@@ -1426,9 +1770,9 @@ def test_the_proof_checker_compares_the_environment_with_the_lock_again(tmp_path
     that says all is well, with the approved digests and environment path, but
     records an environment that is not the lock's establishes nothing."""
     plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
-    monkeypatch.setattr(sys, "prefix", str(environment))
+    prove_as(monkeypatch, str(environment))
     results = tmp_path / "results" / "7"
-    record, status = bench.prove_runtime(plan, results, env=proving_env(plan, 0))
+    record, status = prove(plan, results, env=proving_env(plan, 0))
     assert status == 0
     path = results / "proof" / "rank0.json"
     for change, message in [
@@ -1438,11 +1782,21 @@ def test_the_proof_checker_compares_the_environment_with_the_lock_again(tmp_path
             {"installed": {"demo-math": "1.2.3", "extra": "1"}},
             "rank 0: the environment holds extra",
         ),
-        ({"kept": None}, "rank 0: the proof does not record"),
-        ({"installed": {"Demo_Math": "1.2.3"}}, "rank 0: the proof does not record"),
-        ({"installed": "demo-math 1.2.3"}, "rank 0: the proof does not record"),
+        (
+            {"kept": None},
+            "rank0.json: not a well-formed proof: its environment.kept is not a map",
+        ),
+        (
+            {"installed": {"Demo_Math": "1.2.3"}},
+            "rank0.json: not a well-formed proof: its environment.installed is not a map",
+        ),
+        (
+            {"installed": "demo-math 1.2.3"},
+            "rank0.json: not a well-formed proof: its environment.installed is not a map",
+        ),
     ]:
-        forged = {key: value for key, value in record.items() if key != "digest"}
+        forged = copy.deepcopy(record)
+        del forged["digest"]  # each case starts from the record the rank wrote
         forged["environment"].update(change)
         forged["digest"] = bench.digest(forged)
         path.write_text(json.dumps(forged))
@@ -1462,10 +1816,10 @@ def test_the_proof_checker_expects_the_environment_the_plan_names(tmp_path, monk
     """A proof re-digested with another environment as both what ran and what was
     expected is no proof: the expected environment comes from the plan."""
     plan, environment = proving_plan(tmp_path)
-    monkeypatch.setattr(sys, "prefix", str(environment))
+    prove_as(monkeypatch, str(environment))
     results = tmp_path / "results" / "7"
-    record, _ = bench.prove_runtime(plan, results, env=proving_env(plan, 0))
-    bench.prove_runtime(plan, results, env=proving_env(plan, 1))
+    record, _ = prove(plan, results, env=proving_env(plan, 0))
+    prove(plan, results, env=proving_env(plan, 1))
     assert bench.check_job_proof(plan, results)[0]["matches"] is True
     path = results / "proof" / "rank0.json"
     for change in (
@@ -1483,7 +1837,7 @@ def test_the_proof_checker_expects_the_environment_the_plan_names(tmp_path, monk
 
 def test_prove_runs_only_inside_a_planned_step(tmp_path, monkeypatch):
     plan, environment = proving_plan(tmp_path)
-    monkeypatch.setattr(sys, "prefix", str(environment))
+    prove_as(monkeypatch, str(environment))
     with pytest.raises(bench.BenchError, match="inside one srun task"):
         bench.prove_runtime(plan, tmp_path, env={"APPTAINER_CONTAINER": "x"})
     assert not (tmp_path / "proof").exists()
@@ -1492,8 +1846,8 @@ def test_prove_runs_only_inside_a_planned_step(tmp_path, monkeypatch):
 def test_job_proofs_refuse_edited_foreign_and_missing_proofs(tmp_path, monkeypatch):
     plan, environment = proving_plan(tmp_path)
     results = tmp_path / "results" / "7"
-    monkeypatch.setattr(sys, "prefix", str(environment))
-    bench.prove_runtime(plan, results, env=proving_env(plan, 0))
+    prove_as(monkeypatch, str(environment))
+    prove(plan, results, env=proving_env(plan, 0))
     path = results / "proof" / "rank0.json"
     original = path.read_text()
     # An edited proof no longer matches its digest, and one of another plan is no
@@ -1523,7 +1877,7 @@ def test_job_proofs_refuse_edited_foreign_and_missing_proofs(tmp_path, monkeypat
     # A rank of another allocation is refused as well.
     # A rank of another allocation is refused as well.
     path.write_text(original)
-    bench.prove_runtime(plan, results, env=proving_env(plan, 5))
+    prove(plan, results, env=proving_env(plan, 5))
     assert any("rank 5" in p for p in bench.job_proofs(plan, results)[1])
 
 
@@ -1728,7 +2082,9 @@ def write_records(
     job_index=0,
     workload="gpu-matmul",
 ):
-    write_proofs(plan, results, job)
+    # A job whose records name an index the plan does not planned wrote no marker.
+    planned = type(job_index) is int and 0 <= job_index < len(plan["jobs"])
+    write_proofs(plan, results, job, index=job_index, marked=planned)
     for round_index in rounds:
         for rank in range(2):
             samples = [value * (1 + spread * ((i % 2) * 2 - 1)) for i in range(4)]
@@ -1995,6 +2351,31 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
         capture_output=True,
     )
     results = out / "results" / "99"
+    # The lock's project environment, whose interpreter starts every step as uv's
+    # `run` does in a job.
+    environment = tmp_path / "runtime" / ".venv"
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(environment)],
+        check=True,
+        capture_output=True,
+    )
+    harness = [str(environment / "bin" / "python"), "-I", str(HARNESS)]
+    # What the job script does before any step: the job's own index, then each
+    # rank's proof. The proof runs in this process, which stands in for the
+    # environment the lock's project holds.
+    plan = json.loads((out / "plan.json").read_text())
+    with pytest.MonkeyPatch.context() as standing:
+        prove_as(standing, environment)
+        for rank in range(2):
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "SLURM_PROCID": str(rank),
+                "SLURMD_NODENAME": f"node{rank}",
+                "NEST_BENCH_JOB_INDEX": "0",
+                "APPTAINER_CONTAINER": value["runner"]["image"]["path"],
+            }
+            record, status = prove(plan, results, env=env)
+            assert status == 0, record["problems"]
     for variant in ("native", "cores"):
         for rank in range(2):
             env = {
@@ -2050,11 +2431,14 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
     report = json.loads(report_path.read_text())
     assert report["verdict"] == "unreconciled"
     assert report["jobs"] == [99]
-    # No job proved its runtime: the records say which image they ran in, and no proof
-    # of it exists.
-    assert "left no proof of this plan" in " ".join(report["problems"])
+    # Both ranks proved the runtime every record attests; what keeps the report from
+    # being evidence is the missing sacct reconciliation, not a proof.
+    assert "left no proof of this plan" not in " ".join(report["problems"])
     assert report["proof"]["approved"]["image"] == value["runner"]["image"]
-    assert report["proof"]["jobs"]["99"]["matches"] is False
+    assert (
+        report["proof"]["approved"]["interpreter_sha256"] == (value["runner"]["interpreter_sha256"])
+    )
+    assert report["proof"]["jobs"]["99"]["matches"] is True
     assert report["reconciliation"]["complete"] is True
     assert report["reconciliation"]["observed"] == {"0": [99]}
     assert report["hosts"] == ["node0", "node1"]
