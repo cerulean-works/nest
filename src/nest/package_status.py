@@ -12,6 +12,8 @@ its caller asks for them.
 from __future__ import annotations
 
 import re
+import threading
+import time
 from typing import TYPE_CHECKING, Any
 
 from google.protobuf.message import DecodeError
@@ -20,7 +22,7 @@ from ._logging import get_logger
 from .proto import execution_pb2
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from .admission import RegistryAdmission
     from .db.executions import Attempt
@@ -31,6 +33,7 @@ __all__ = [
     "active_downloads",
     "download_message",
     "download_text",
+    "in_time",
     "notice_text",
     "read_notice",
     "read_rebuild_notice",
@@ -51,6 +54,12 @@ _MAX_METADATA_NAME_BYTES = 2048
 """Of all names together: gRPC refuses replies with more than 8 KiB of metadata."""
 
 _MAX_METADATA_BYTES = 4096
+
+NOTICE_SECONDS = 2.0
+"""Longest a blocking call's finished result waits for its notice."""
+
+_NOTICE_READS = threading.BoundedSemaphore(4)
+"""So that reads that hang hold no more of the pool's connections than this."""
 
 # A normalized package name, as `wheel_selection` checks it. Names are checked again here,
 # so nothing else from the database or the network reaches a terminal.
@@ -139,6 +148,39 @@ def read_rebuild_notice(
         record["execution_id"], project_id=record["project_id"]
     )
     return rebuild_notice(found.get(attempt_id), names=names)
+
+
+def in_time[T](read: Callable[[], T | None], seconds: float = NOTICE_SECONDS) -> T | None:
+    """
+    What `read` returns, or `None` once `seconds` are over or if it fails. It runs on a
+    thread of its own, because nothing else ends the wait for a database that hangs.
+    """
+    until = time.monotonic() + seconds
+    if not _NOTICE_READS.acquire(timeout=seconds):
+        logger.warning("A notice was left out: too many reads hang")
+        return None
+    found: list[T | None] = []
+
+    def work() -> None:
+        try:
+            found.append(read())
+        except Exception:
+            logger.exception("A notice could not be read")
+            found.append(None)
+        finally:
+            _NOTICE_READS.release()
+
+    thread = threading.Thread(target=work, name="nest-notice-read", daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:  # No thread can start, for example at the end of the process.
+        _NOTICE_READS.release()
+        return None
+    thread.join(max(0.0, until - time.monotonic()))
+    if not found:
+        logger.warning("A notice was left out: its read took longer than %g s", seconds)
+        return None
+    return found[0]
 
 
 def shortened(notice: execution_pb2.RebuildNotice) -> execution_pb2.RebuildNotice:

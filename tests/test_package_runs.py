@@ -66,6 +66,9 @@ class Selector:
             raise self.answer
         return self.answer
 
+    def policy(self) -> str:
+        return "d" * 64
+
 
 class _StoreBase(_DetachedBase):
     """The Platform `nano` without a compute network, with a wheel store."""
@@ -114,7 +117,7 @@ class _StoreBase(_DetachedBase):
             audit=self.audit,
             limits=self.limits,
         )
-        self.selector = Selector()
+        self.selector, self.background = Selector(), Selector()
         self.store = WheelStore(
             self.backend.transport,
             self.store_path,
@@ -132,6 +135,7 @@ class _StoreBase(_DetachedBase):
             self.admission,
             self.store,
             cast(Any, self.selector),
+            background=cast(Any, self.background),
             downloads=self.downloads,
             times=self.times,
             runner=self.runner,
@@ -1606,7 +1610,8 @@ def test_main_starts_the_packages_and_closes_them_before_the_server(monkeypatch)
         "call.server.stop(grace=10)",
         "call.packages.close()",
         "call.server.stop(grace=0)",
+        "call.packages.join(2)",
     ]
 
 
-_ORDER = ("packages.start", "packages.close", "server.start", "server.stop")
+_ORDER = ("packages.start", "packages.close", "packages.join", "server.start", "server.stop")

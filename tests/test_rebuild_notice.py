@@ -1,22 +1,35 @@
 """Who sees which packages keep a working environment from being built again (#435).
 
-Real gRPC calls against PostgreSQL and `FakeHpc`. The result of the background check is
-written by hand; `test_environment_checks.py` tests the check itself.
+Real gRPC calls against PostgreSQL and `FakeHpc`. For status reads, the result of the
+background check is written by hand. For whole calls the check runs, with a stand-in for
+the wheel selection; `test_environment_checks.py` tests the check itself.
 """
 
+import contextlib
 import dataclasses
 import json
+import shutil
+import threading
+import time
 from unittest import mock
 
 import grpc
 from test_detached import _DetachedBase
+from test_package_runs import _StoreBase
 from test_registry_admission import browser
 from test_service_execution import OPS, _ServiceBase
 
+from nest.admission import RegistryAdmission
+from nest.authz import ExecutionAccess
+from nest.backends.slurm import SlurmBackend
+from nest.db.connection import DatabaseError
 from nest.db.packages import PackageRegistry
 from nest.detached import execution_status, withhold_output
+from nest.environment_checks import EnvironmentChecks
+from nest.package_runs import PackageRuns
+from nest.package_status import read_notice
 from nest.proto import execution_pb2
-from nest.wheel_selection import Refusal
+from nest.wheel_selection import Refusal, UnsupportedPackagesError
 
 ENV = "e" * 64
 NAMES = ["demo-canary", "inner-canary"]
@@ -165,3 +178,198 @@ class ServiceTests(_ServiceBase, _NoticeBase):
         theirs = self.checked()
         refused = self.refused(lambda: self.get(theirs, self.svc))
         self.assertEqual(refused.code(), grpc.StatusCode.NOT_FOUND)
+
+
+class CallTests(_StoreBase):
+    """Whole calls on a Platform with a wheel store, and the check that they lead to."""
+
+    __test__ = True
+
+    def setUp(self):
+        super().setUp()
+        self.background.answer = UnsupportedPackagesError(REFUSALS)
+
+    def known(self) -> str:
+        """An environment that is ready and was found not to be rebuildable. Its ID."""
+        self.assertEqual(self.value(self.blocking()), 42)
+        self.assertEqual(self.value(self.blocking()), 42)
+        found = "SELECT environment_id FROM environment_selections WHERE result = 'refused'"
+        [row] = self.until(lambda: self.sql(found))
+        return row["environment_id"]
+
+    def links(self) -> int:
+        return len(self.sql("SELECT 1 FROM attempt_environment_selections"))
+
+    def assertNames(self, call, names, environment_id) -> None:
+        self.assertEqual(self.value(call), 42)
+        self.assertEqual(
+            read_notice(call.trailing_metadata()),
+            execution_pb2.RebuildNotice(environment_id=environment_id, packages=2, names=names),
+        )
+        self.assertEqual("canary" in str(call.trailing_metadata()), bool(names))
+
+    @contextlib.contextmanager
+    def running(self):
+        """A blocking call whose job waits, linked to its environment's result. The job
+        runs at the end."""
+        before = self.links()
+        self.hpc.hold_jobs("PENDING")
+        call = self.blocking()
+        self.until(lambda: self.links() > before)
+        yield call
+        (self.hpc.state / "hold-state").unlink()
+        self.hpc.release_job(self.workers()[-1]["job_id"])
+
+    def test_a_blocking_call_returns_the_notice_of_a_known_environment(self):
+        environment_id = self.known()
+        self.assertNames(self.blocking(), NAMES, environment_id)
+        # The check ran once, and never as a selection that a run waits for.
+        self.assertEqual([c[2:] for c in self.background.calls], [("x86_64", "background")])
+        self.assertEqual(len(self.selector.calls), 1)
+        self.free()
+
+    def test_a_detached_run_shows_it_too(self):
+        environment_id = self.known()
+        execution_id = self.detached()
+        self.ended(execution_id)
+        self.until(lambda: self.links() == 2)
+        notice = self.get(execution_id).rebuild_notice
+        self.assertEqual((notice.environment_id, list(notice.names)), (environment_id, NAMES))
+
+    def test_an_environment_without_a_refusal_has_no_notice(self):
+        self.background.answer = ()
+        self.value(self.blocking())
+        self.value(self.blocking())
+        self.until(lambda: self.sql("SELECT 1 FROM environment_selections WHERE result <> ''"))
+        with mock.patch.object(ExecutionAccess, "reads_output", side_effect=AssertionError):
+            call = self.blocking()
+            self.assertEqual(self.value(call), 42)
+        self.assertIsNone(read_notice(call.trailing_metadata()))
+
+    def test_the_right_to_see_names_is_that_of_the_end_of_the_call(self):
+        environment_id = self.known()
+        with self.running() as call:
+            self.projects.change_role(browser(self.owner), self.project, self.member, "viewer")
+        self.assertNames(call, [], environment_id)
+
+    def test_a_session_without_the_scope_never_gets_that_far(self):
+        # Names follow `jobs:run`, which the call itself needs.
+        call = self.failure(self.blocking(token=self.token(self.member, scope="projects:read")))
+        self.assertEqual(call.code(), grpc.StatusCode.PERMISSION_DENIED)
+
+    def test_a_read_that_hangs_or_fails_costs_the_notice_and_not_the_result(self):
+        self.known()
+        hang = threading.Event()
+        self.addCleanup(hang.set)
+
+        def hangs(*args, **kwargs):
+            hang.wait(60)
+            raise DatabaseError("late")
+
+        for owner, name, effect in (
+            (PackageRegistry, "selections", hangs),
+            (PackageRegistry, "selections", DatabaseError("away")),
+            (ExecutionAccess, "reads_output", DatabaseError("away")),
+        ):
+            with self.subTest(name=name, effect=effect):
+                with mock.patch.object(owner, name, side_effect=effect) as read:
+                    with self.running() as call:
+                        read.assert_not_called()
+                    started = time.monotonic()
+                    self.assertEqual(self.value(call), 42)
+                    self.assertLess(time.monotonic() - started, 10)
+                    read.assert_called()
+                self.assertIsNone(read_notice(call.trailing_metadata()))
+                self.assertEqual(self.attempts()[-1]["status"], "succeeded")
+
+    def test_a_run_whose_environment_was_not_ready_is_not_offered(self):
+        with mock.patch.object(EnvironmentChecks, "offer") as offer:
+            # It builds, has none, or waits.
+            self.value(self.blocking())
+            self.value(self.blocking(self.request(environment=False)))
+            with self.ready(None, True):
+                self.value(self.blocking())
+            # It looked ready, but for another architecture.
+            with (
+                mock.patch.object(PackageRuns, "_expected_architecture", return_value="aarch64"),
+                mock.patch.object(
+                    self.runs.preparations, "_ready", side_effect=lambda key, _: key.architecture
+                ),
+            ):
+                self.value(self.blocking(self.request(b"version = 1\nrevision = 2\n")))
+            offer.assert_not_called()
+
+    def test_only_a_submitted_run_is_offered_and_once(self):
+        self.value(self.blocking())
+        with mock.patch.object(EnvironmentChecks, "offer") as offer:
+            # Not again for a repeated call.
+            self.value(self.blocking(x_nest_idempotency_key="one"))
+            self.ended(self.detached(key="two"))
+            self.failure(self.blocking(x_nest_idempotency_key="one"))
+            self.stub.SubmitExecution(
+                self.request(), metadata=self.metadata(x_nest_idempotency_key="two")
+            )
+            ids = [a["id"] for a in self.attempts()][-2:]
+            self.assertEqual([c.args[0] for c in offer.call_args_list], ids)
+            offer.reset_mock()
+            # Not one that Slurm refused, or whose environment is gone.
+            with mock.patch.object(SlurmBackend, "submit_payload", side_effect=ValueError("no")):
+                self.failure(self.blocking())
+                self.ended(self.detached(), "FAILED")
+            with self.ready(True):
+                shutil.rmtree(self.hpc.base / "environments")
+                self.failure(self.blocking())
+                self.ended(self.detached(), "FAILED")
+            offer.assert_not_called()
+
+    def test_a_run_that_could_not_be_recorded_is_not_offered(self):
+        self.value(self.blocking())
+        with (
+            mock.patch.object(EnvironmentChecks, "offer") as offer,
+            mock.patch.object(RegistryAdmission, "submitted", return_value=False),
+        ):
+            self.failure(self.blocking())
+            self.detached()
+            self.until(lambda: len(self.workers()) == 3)
+            self.free_threads()
+        offer.assert_not_called()
+
+    def free_threads(self) -> None:
+        self.until(lambda: self.runs._active == 0 and not self.runs._runs)
+        self.idle()
+
+    def test_a_run_cancelled_after_its_submission_is_still_checked(self):
+        self.value(self.blocking())
+        self.hpc.hold_jobs("PENDING")
+        execution_id = self.detached()
+        self.until(lambda: len(self.workers()) == 2)
+        self.cancel(execution_id)
+        self.until(
+            lambda: self.sql("SELECT 1 FROM environment_selections WHERE result = 'refused'")
+        )
+        self.assertEqual(self.links(), 1)
+
+    def test_a_check_that_hangs_delays_no_run_and_no_stop(self):
+        hang, started = threading.Event(), threading.Event()
+        self.addCleanup(hang.set)
+
+        def hangs(*args, **kwargs):
+            started.set()
+            hang.wait(60)
+            return ()
+
+        self.value(self.blocking())
+        with mock.patch.object(self.background, "select", side_effect=hangs):
+            self.value(self.blocking())
+            self.assertTrue(started.wait(10))
+            call = self.blocking()
+            self.assertEqual(self.value(call), 42)
+            self.ended(self.detached())
+            self.assertIsNone(read_notice(call.trailing_metadata()))
+            self.free()
+            before = time.monotonic()
+            self.runs.close()
+            self.assertFalse(self.runs.join(0.2))
+            self.assertLess(time.monotonic() - before, 5)
+            hang.set()
+            self.assertTrue(self.runs.join(10))

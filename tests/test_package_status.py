@@ -1,5 +1,7 @@
 """What a caller sees of a run's packages (#435): the messages, their limits and texts."""
 
+import threading
+import time
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -11,6 +13,7 @@ from nest.package_status import (
     REBUILD_NOTICE_METADATA,
     active_downloads,
     download_text,
+    in_time,
     notice_text,
     read_notice,
     rebuild_notice,
@@ -168,3 +171,34 @@ def test_without_a_store_or_a_waiting_run_nothing_is_read():
         for status, fence in (("submitting", "passed"), ("submitting", None), ("failed", "armed"))
     ]
     assert active_downloads(admission, cast(Any, others), project_id=None) == {}
+
+
+# The time limit of a call's notice --------------------------------------------------
+
+
+def test_a_read_has_a_limited_time_and_reads_that_hang_a_limited_number():
+    assert in_time(lambda: 1) == 1
+    assert in_time(lambda: None) is None
+    assert in_time(lambda: 1 // 0) is None
+    hang = threading.Event()
+    started = time.monotonic()
+    try:
+        for _ in range(4):
+            assert in_time(hang.wait, 0.05) is None
+        # Every place is taken: not even started, and still in time.
+        assert in_time(lambda: 1, 0.05) is None
+        assert time.monotonic() - started < 5
+    finally:
+        hang.set()
+    assert in_time(lambda: 1) == 1  # The places are given back.
+
+
+def test_without_a_thread_there_is_no_notice(monkeypatch):
+    def full(thread):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", full)
+        for _ in range(5):
+            assert in_time(lambda: 1, 0.05) is None
+    assert in_time(lambda: 1) == 1

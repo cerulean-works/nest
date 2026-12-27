@@ -171,7 +171,13 @@ from .outcome import (
 )
 from .package_errors import PackageError
 from .package_runs import ControllerStoppingError, PackageRun, PackageRuns
-from .package_status import active_downloads, read_rebuild_notice
+from .package_status import (
+    REBUILD_NOTICE_METADATA,
+    active_downloads,
+    in_time,
+    read_rebuild_notice,
+    shortened,
+)
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .scratch import DiskThresholds, ScratchMaintainer
@@ -911,6 +917,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                         admission_service,
                         admission,
                         BuildSlot(None),
+                        principal,
                         packages,
                         lambda check: self._wait_for_packages(
                             packages, admission, principal, check, until
@@ -924,7 +931,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             self._acknowledge_admission(context, admission_service, admission)
             with admission_service.waiting(admission):
                 return self._run_registry_execution(
-                    request, context, admission_service, admission, slot
+                    request, context, admission_service, admission, slot, principal
                 )
         finally:
             slot.release()
@@ -1216,6 +1223,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         admission_service,
         admission,
         slot,
+        principal: Principal | ServiceCaller | None,
         packages: PackageRun | None = None,
         wait: Callable[[Callable[[str], None]], BuildSlot] | None = None,
     ):
@@ -1274,6 +1282,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             submitted = True
             if not admission_service.submitted(admission, job_id):
                 self._abort_unrecorded(context, admission, job_id)
+            if packages is not None:
+                packages.submitted()
             admission_service.after_submission(admission)
             result_bytes = admission.backend.wait_result(
                 job_id,
@@ -1300,7 +1310,13 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     worker_protocol=protocol,
                     output_ref=f"{job_dir}/output.pkl",
                 )
-            context.set_trailing_metadata(((EXECUTION_ID_METADATA, admission.execution_id),))
+            notice = None if packages is None else self._call_notice(principal, admission)
+            context.set_trailing_metadata(
+                (
+                    (EXECUTION_ID_METADATA, admission.execution_id),
+                    *(((REBUILD_NOTICE_METADATA, notice),) if notice is not None else ()),
+                )
+            )
             return execution_pb2.ExecuteResponse(result=result_bytes)
         except InfrastructureError as exc:
             logger.exception("Slurm execution failed kind=%s", exc.kind)
@@ -1311,6 +1327,28 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             admission_service.failed(admission, exc, submitted=submitted)
             context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
         raise AssertionError("context.abort raises")
+
+    def _call_notice(self, principal: Principal | ServiceCaller | None, admission) -> bytes | None:
+        """
+        For the trailing metadata of a blocking call whose result is there: the notice that
+        its environment can't be built again, as `principal` may see it now, not as when the
+        call started. The result never waits long for it or fails because of it
+        ([`package_status.in_time`]).
+        """
+        service = self.admission
+        assert service is not None
+
+        def read() -> bytes | None:
+            record = service.registry.execution_owner(admission.execution_id)
+            if record is None:
+                return None
+            record = {**record, "attempt_id": admission.attempt.id}
+            notice = read_rebuild_notice(service, record)
+            if notice is not None and self._may_read_output(principal, record):
+                notice = read_rebuild_notice(service, record, names=True)
+            return None if notice is None else shortened(notice).SerializeToString()
+
+        return in_time(read)
 
     def _acknowledge_admission(self, context, admission_service, admission) -> None:
         """
@@ -1404,6 +1442,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         finally:
             slot.release()
         if admission_service.submitted(admission, job_id):
+            if packages is not None:
+                packages.submitted()
             admission_service.after_submission(admission)
         # Otherwise the job ID is kept and recorded by the next recovery sweep; the
         # attempt is never acknowledged, or resubmitted, without it.
@@ -3210,11 +3250,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Whether a caller allowed `run.read` on an execution may also read its
         output; a service principal reads only its own executions, so it may.
         """
+        return self._guarded(context, lambda: self._may_read_output(principal, record))
+
+    def _may_read_output(self, principal: Principal | ServiceCaller | None, record: dict) -> bool:
+        """[`controller.ExecutionService._reads_output`], which raises a database failure."""
         if not isinstance(principal, Principal):
             return True
         access = self.access
         assert access is not None
-        return self._guarded(context, lambda: access.reads_output(principal, record))
+        return access.reads_output(principal, record)
 
     def _execution_by_key(self, context, principal, admission, request) -> str:
         """
@@ -4181,6 +4225,7 @@ def build_packages(
         admission,
         WheelStore(backend.transport, admission.profile.wheel_store, workdir),
         WheelSelector(),
+        background=WheelSelector(),
         downloads=config.package_downloads,
         times=package_times(config),
         runner=detached,
@@ -4707,6 +4752,8 @@ def main():
         if packages is not None:
             packages.close()
         server.stop(grace=0)
+        if packages is not None:
+            packages.join(2)
         if detached is not None:
             # Daemon threads: an execution still preparing is settled by restart
             # recovery from its durable fence, never resubmitted.
