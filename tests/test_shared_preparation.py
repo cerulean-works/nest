@@ -777,6 +777,37 @@ def test_the_wait_for_another_runs_build_ends(world):
     world.settled()
 
 
+@pytest.mark.parametrize("ending", ["timeout", "lost"])
+def test_a_run_that_ended_stays_so_when_the_group_ends_later(world, ending):
+    """Its reservation is released, so it must never be told to go on."""
+    a = world.waiting("alice")
+    calls: list[Outcome] = []
+    a.notify(calls.append)
+    world.downloading()
+    world.now += 7000
+    b = world.waiting("bob")
+    if ending == "timeout":
+        expected = Outcome("failed", "download_timeout")
+        world.now += 300
+    else:
+        expected = Outcome("lost")
+        world.registry.cancelled.add(1)
+    world.shared.tick()
+    assert a.wait(0) == expected and b.wait(0) is None
+    world.finish_download()
+    world.until(lambda: state(b) == ("build", None))
+    b.build_slot_taken()
+    b.built("ready")
+    assert a.wait(0) == expected
+    # One thread makes all calls in order, so a second call for `a` would be before this one.
+    after = threading.Event()
+    b.notify(lambda outcome: after.set())
+    assert after.wait(WAIT) and calls == [expected]
+    a.leave()
+    b.leave()
+    world.settled()
+
+
 # The timer, the database and callbacks ----------------------------------------------------------
 
 
