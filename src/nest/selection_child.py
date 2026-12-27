@@ -6,16 +6,17 @@ Run as a script by its path with `python -I`, never as part of `nest`, so it imp
 only the standard library and `packaging`. It limits itself before it touches the
 user's files; uv inherits the limits. On Linux, where the kernel supports Landlock, it
 also confines the filesystem of itself and uv to the temporary directory, the uv
-binary and the libraries they need. It writes how that went to a status file in the
-temporary directory, which the parent logs once when it isn't active; it is not part of
-the answer. It prints one JSON object: `{"wheels", "refused"}` or `{"error": <reason>}`,
-never text from the lock or from uv.
+binary and the libraries they need. It writes how that went to a pipe the parent
+passed, closes it before it reads the lock or starts uv, and the parent logs once when
+it isn't active; it is not part of the answer. It prints one JSON object:
+`{"wheels", "refused"}` or `{"error": <reason>}`, never text from the lock or from uv.
 """
 
 from __future__ import annotations
 
 import ctypes
 import dataclasses
+import errno
 import json
 import math
 import os
@@ -387,7 +388,7 @@ _LL_FS_ABI1 = (1 << 13) - 1
 """Every filesystem right Landlock ABI 1 handles: EXECUTE through MAKE_SYM."""
 
 _DIR_READ = _LL_READ_FILE | _LL_READ_DIR
-_DIR_RX = _DIR_READ | _LL_EXECUTE
+_FILE_RX = _LL_READ_FILE | _LL_EXECUTE
 _FILE_RIGHTS = _LL_EXECUTE | _LL_WRITE_FILE | _LL_READ_FILE | _LL_TRUNCATE
 _TEMP_RIGHTS = (
     _LL_READ_FILE
@@ -397,11 +398,11 @@ _TEMP_RIGHTS = (
     | _LL_REMOVE_FILE
     | _LL_MAKE_DIR
     | _LL_MAKE_REG
-    | _LL_MAKE_SYM
     | _LL_REFER
     | _LL_TRUNCATE
 )
-"""Read, write, create and remove inside the temporary directory, but not execute."""
+"""Read, write, create regular files and directories, and remove inside the temporary
+directory, but not execute or create symlinks, FIFOs, sockets or device files."""
 
 _REQUIRED_RIGHTS = (
     _LL_EXECUTE
@@ -414,14 +415,29 @@ _REQUIRED_RIGHTS = (
     | _LL_MAKE_REG
     | _LL_MAKE_SYM
 )
-"""Rights present since ABI 1 that the restriction needs; without them it falls back."""
+"""Rights present since ABI 1 that the ruleset must handle; without them it fails."""
+
+_LANDLOCK_UNAVAILABLE_ERRNOS = frozenset({errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM})
+
+# The dynamic loader is the one shared-library directory entry executed directly; the
+# directories themselves only need read access. Debian and Ubuntu install it here on
+# the two machines the runtime image supports.
+_LOADER_NAMES = ("ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1")
+_LOADER_DIRECTORIES = (
+    "/lib64",
+    "/lib",
+    "/usr/lib64",
+    "/usr/lib",
+    "/usr/local/lib",
+    "/lib/x86_64-linux-gnu",
+    "/lib/aarch64-linux-gnu",
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+)
 
 LANDLOCK_ACTIVE = "active"
 LANDLOCK_UNSUPPORTED = "unsupported"
 LANDLOCK_FAILED = "failed"
-LANDLOCK_STATUS_FILE = ".landlock"
-"""In the temporary directory's root; `wheel_selection` reads and logs it. Not part of
-the answer, and fixed text only: it never holds a path or lock data."""
 
 
 class _RulesetAttr(ctypes.Structure):
@@ -437,20 +453,41 @@ class _PathBeneathAttr(ctypes.Structure):
 def _load_libc() -> Any:
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
+    libc.prctl.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    libc.prctl.restype = ctypes.c_int
     return libc
 
 
 def landlock_abi(libc: Any | None = None) -> int | None:
-    """The running kernel's Landlock ABI version, or None if it can't be used."""
+    """
+    The running kernel's Landlock ABI version.
+
+    Returns None only off Linux, or when the probe syscall reports ENOSYS,
+    EOPNOTSUPP or EPERM (the kernel lacks Landlock or seccomp blocks it). Any other
+    errno or failure raises, so the caller fails closed instead of running unrestricted.
+    """
     if sys.platform != "linux":
         return None
-    try:
-        libc = libc or _load_libc()
-        version = libc.syscall(_SYS_LANDLOCK_CREATE_RULESET, 0, 0, _CREATE_RULESET_VERSION)
-    except AttributeError, OSError, TypeError, ValueError:
+    libc = libc or _load_libc()
+    version = libc.syscall(
+        ctypes.c_long(_SYS_LANDLOCK_CREATE_RULESET),
+        ctypes.c_void_p(None),
+        ctypes.c_size_t(0),
+        ctypes.c_uint32(_CREATE_RULESET_VERSION),
+    )
+    if version >= 1:
+        return int(version)
+    error = ctypes.get_errno() if version < 0 else errno.EINVAL
+    if version < 0 and error in _LANDLOCK_UNAVAILABLE_ERRNOS:
         return None
-    # A negative result is -1 with errno ENOSYS, EOPNOTSUPP or EPERM (seccomp).
-    return int(version) if version >= 1 else None
+    error = error or errno.EINVAL
+    raise OSError(error, os.strerror(error))
 
 
 def _handled_rights(abi: int) -> int:
@@ -477,19 +514,25 @@ def _landlock_rules(home: str, uv: str) -> list[tuple[str, int]]:
             rules.append((real, rights))
 
     add(home, _TEMP_RIGHTS)
-    add(uv, _LL_READ_FILE | _LL_EXECUTE)
-    add(sys.executable, _LL_READ_FILE | _LL_EXECUTE)
+    add(uv, _FILE_RX)
+    add(sys.executable, _FILE_RX)
     # Python's standard library and shared library; uv may start sys.executable.
     for name in ("lib", "lib64"):
         directory = os.path.join(sys.base_prefix, name)
         if os.path.isdir(directory):
-            add(directory, _DIR_RX)
+            add(directory, _DIR_READ)
     if packaging.__file__:
         add(os.path.dirname(packaging.__file__), _DIR_READ)
-    # The dynamic loader and the shared libraries uv and Python link.
+    # The dynamic loader and the shared libraries uv and Python link. Only the loader
+    # itself, uv and the interpreter may be executed, not other programs in these trees.
     for directory in ("/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib"):
         if os.path.isdir(directory):
-            add(directory, _DIR_RX)
+            add(directory, _DIR_READ)
+    for directory in _LOADER_DIRECTORIES:
+        for name in _LOADER_NAMES:
+            loader = os.path.join(directory, name)
+            if os.path.exists(loader):
+                add(loader, _FILE_RX)
     for config in ("/etc/ld.so.cache", "/etc/ld.so.preload"):
         if os.path.exists(config):
             add(config, _LL_READ_FILE)
@@ -499,7 +542,7 @@ def _landlock_rules(home: str, uv: str) -> list[tuple[str, int]]:
 
 
 def _call(libc: Any, number: int, *args: Any) -> int:
-    result = libc.syscall(number, *args)
+    result = libc.syscall(ctypes.c_long(number), *args)
     if result < 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error))
@@ -509,7 +552,11 @@ def _call(libc: Any, number: int, *args: Any) -> int:
 def _apply_landlock(libc: Any, handled: int, home: str, uv: str) -> None:
     attr = _RulesetAttr(handled)
     ruleset_fd = _call(
-        libc, _SYS_LANDLOCK_CREATE_RULESET, ctypes.byref(attr), ctypes.sizeof(attr), 0
+        libc,
+        _SYS_LANDLOCK_CREATE_RULESET,
+        ctypes.byref(attr),
+        ctypes.c_size_t(ctypes.sizeof(attr)),
+        ctypes.c_uint32(0),
     )
     try:
         for path, wanted in _landlock_rules(home, uv):
@@ -527,17 +574,26 @@ def _apply_landlock(libc: Any, handled: int, home: str, uv: str) -> None:
                 _call(
                     libc,
                     _SYS_LANDLOCK_ADD_RULE,
-                    ruleset_fd,
-                    _RULE_PATH_BENEATH,
+                    ctypes.c_int(ruleset_fd),
+                    ctypes.c_int(_RULE_PATH_BENEATH),
                     ctypes.byref(rule),
-                    0,
+                    ctypes.c_uint32(0),
                 )
             finally:
                 os.close(path_fd)
-        if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0:
+        if (
+            libc.prctl(
+                ctypes.c_int(_PR_SET_NO_NEW_PRIVS),
+                ctypes.c_ulong(1),
+                ctypes.c_ulong(0),
+                ctypes.c_ulong(0),
+                ctypes.c_ulong(0),
+            )
+            < 0
+        ):
             error = ctypes.get_errno()
             raise OSError(error, os.strerror(error))
-        _call(libc, _SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0)
+        _call(libc, _SYS_LANDLOCK_RESTRICT_SELF, ctypes.c_int(ruleset_fd), ctypes.c_uint32(0))
     finally:
         os.close(ruleset_fd)
 
@@ -547,35 +603,37 @@ def restrict_filesystem(home: str, uv: str, *, libc: Any | None = None) -> str:
     Confines this process and its children to `home`, `uv` and the runtime libraries.
 
     Returns `LANDLOCK_ACTIVE` once restricted, `LANDLOCK_UNSUPPORTED` when the kernel
-    can't do it (then nothing is restricted and the caller keeps today's behavior), or
-    `LANDLOCK_FAILED` when the kernel supports it but applying it failed (the process
-    is not left running unrestricted; the caller stops).
+    lacks Landlock or blocks its probe syscall (then nothing is restricted and the
+    caller keeps today's behavior), or `LANDLOCK_FAILED` on any other probe or setup
+    failure (the process is not left running unrestricted; the caller stops).
     """
     if sys.platform != "linux":
         return LANDLOCK_UNSUPPORTED
     try:
         libc = libc or _load_libc()
-    except OSError:
-        return LANDLOCK_UNSUPPORTED
-    abi = landlock_abi(libc)
-    if abi is None:
-        return LANDLOCK_UNSUPPORTED
-    handled = _handled_rights(abi)
-    if handled & _REQUIRED_RIGHTS != _REQUIRED_RIGHTS:
-        return LANDLOCK_UNSUPPORTED
-    try:
+        abi = landlock_abi(libc)
+        if abi is None:
+            return LANDLOCK_UNSUPPORTED
+        handled = _handled_rights(abi)
+        if handled & _REQUIRED_RIGHTS != _REQUIRED_RIGHTS:
+            return LANDLOCK_FAILED
         _apply_landlock(libc, handled, home, uv)
-    except OSError:
+    except Exception:  # noqa: BLE001 - any unexpected probe or setup failure fails closed
         return LANDLOCK_FAILED
     return LANDLOCK_ACTIVE
 
 
-def _write_landlock_status(home: str, status: str) -> None:
+def _send_landlock_status(fd: int, status: str) -> None:
+    """Writes the fixed status to the parent's pipe and closes it before uv runs."""
     try:
-        with open(os.path.join(home, LANDLOCK_STATUS_FILE), "w", encoding="ascii") as file:
-            file.write(status)
+        os.write(fd, status.encode("ascii"))
     except OSError:
         pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _start_uv(argv: list[str], home: str, seconds: float) -> subprocess.Popen[bytes]:
@@ -716,11 +774,11 @@ def select(uv: str, machine: str, home: str, options: Mapping[str, Any]) -> dict
 
 
 def main(argv: list[str]) -> None:
-    uv, machine, home, raw = argv
+    uv, machine, home, raw, status_fd = argv
     options = json.loads(raw)
     limit_process(options)
     status = restrict_filesystem(home, uv)
-    _write_landlock_status(home, status)
+    _send_landlock_status(int(status_fd), status)
     if status == LANDLOCK_FAILED:
         # The kernel supports Landlock but the restriction didn't apply: stop rather
         # than parse a user's lock with the Controller's full file access.

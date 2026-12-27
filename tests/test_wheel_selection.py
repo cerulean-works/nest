@@ -7,6 +7,7 @@ The last tests run the real uv on hostile projects, when it is installed.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import resource
 import shutil
@@ -153,12 +154,6 @@ def _note_text(tmp_path: Path, name: str) -> str:
     return notes[0].read_text()
 
 
-def _status(tmp_path: Path) -> str:
-    notes = _notes(tmp_path, ".landlock")
-    assert len(notes) == 1, notes
-    return notes[0].read_text()
-
-
 def _control(tmp_path: Path, name: str) -> None:
     """Gives running and later selection temporary directories the file `name`."""
     control = tmp_path / "control"
@@ -216,7 +211,11 @@ def test_the_selection_process_gets_an_empty_environment(monkeypatch, tmp_path):
     assert not seen["canary"]
 
 
-def test_the_child_and_uv_see_none_of_the_controllers_environment(fake_uv, tmp_path, monkeypatch):
+def test_the_child_and_uv_see_none_of_the_controllers_environment(
+    fake_uv, tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setattr(wheel_selection, "_landlock_reported", set())
+    caplog.set_level(logging.WARNING)
     for name in ("NEST_DATABASE_PASSWORD", "NEST_API_TOKEN", "HOME", "PYTHONSTARTUP"):
         monkeypatch.setenv(name, "canary")
     # /proc/PID/environ is what a process was started with. The selection child is uv's
@@ -242,7 +241,8 @@ def test_the_child_and_uv_see_none_of_the_controllers_environment(fake_uv, tmp_p
     seen = _read(tmp_path, "seen")
 
     if selection_child.landlock_abi() is None:
-        assert _status(tmp_path) == selection_child.LANDLOCK_UNSUPPORTED
+        warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+        assert [record.getMessage() for record in warnings] == [wheel_selection._LANDLOCK_WARNING]
         assert str(wheel_selection._CHILD) in seen["child"]["command"]
         assert seen["child"]["names"] == []
         assert not seen["child"]["canary"]
@@ -251,7 +251,8 @@ def test_the_child_and_uv_see_none_of_the_controllers_environment(fake_uv, tmp_p
         assert not any(name.startswith("NEST_") for name in seen["uv"]["names"])
         assert not seen["uv"]["canary"]
     else:
-        assert _status(tmp_path) == selection_child.LANDLOCK_ACTIVE
+        assert wheel_selection._LANDLOCK_WARNING not in caplog.text
+        assert wheel_selection._LANDLOCK_ERROR not in caplog.text
         assert seen["child"] == "denied"
         assert seen["uv"] == "denied"
     assert "HOME" in seen["uv_env"]
