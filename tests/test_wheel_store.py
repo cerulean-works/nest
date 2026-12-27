@@ -11,6 +11,7 @@ import base64
 import hashlib
 import os
 import re
+import shlex
 import shutil
 import signal
 import ssl
@@ -58,6 +59,8 @@ class LocalShell(SlurmTransport):
         self.cut: int | None = None
         self.timeouts: list[float | None] = []
         self.processes: list[subprocess.Popen[bytes]] = []
+        # Where to write the PID of each shell started, if a test needs it.
+        self.record: Path | None = None
 
     def run(self, command, input=None, *, timeout=None):
         self.timeouts.append(timeout)
@@ -70,6 +73,9 @@ class LocalShell(SlurmTransport):
             start_new_session=True,
         )
         self.processes.append(process)
+        if self.record is not None:
+            # Before the shell gets its script, so before any tool runs.
+            self.record.write_text(f"{process.pid}\n")
         out, err = process.communicate((input or b"")[: self.cut], timeout=60)
         return CommandResult(process.returncode, out, err)
 
@@ -189,6 +195,16 @@ class Node:
         path = self.tools / name
         path.write_text(f"#!/bin/bash\n{body}\n")
         path.chmod(0o755)
+
+    def kill_shell(self) -> str:
+        """For a tool's body: kills the shell that `LocalShell` started and recorded,
+        and nothing without a record or if that isn't the leader of the tool's own
+        session. The tool runs in it, so no other process can have its PID meanwhile."""
+        self.shell.record = self.tools.parent / "shell"
+        return (
+            f"{{ read -r shell < {self.shell.record} && [[ $shell =~ ^[1-9][0-9]{{0,9}}$ ]] && "
+            '(( shell > 1 && shell == $(ps -o sid= -p $$) )) && kill -KILL "$shell"; }'
+        )
 
     def serve(self, wheel: Wheel, data: bytes = DATA) -> Wheel:
         self.server.files[f"/{wheel.filename}"] = data
@@ -851,7 +867,9 @@ def test_a_step_killed_midway_is_continued(node, step):
         ):
             break
         time.sleep(0.02)
-    os.killpg(node.shell.processes[before].pid, signal.SIGKILL)
+    shell = node.shell.processes[before]
+    assert shell.returncode is None  # Not reaped, so its PID is still its own.
+    os.killpg(shell.pid, signal.SIGKILL)
     thread.join()
     assert [e.reason for e in errors if isinstance(e, WheelStoreError)] == ["no_answer"]
     assert not node.final(wheel).exists()
@@ -1109,14 +1127,39 @@ def test_a_file_that_appears_again_before_the_restore_is_checked(stored, again):
     assert stored.private() == []
 
 
+@pytest.mark.parametrize("record", [None, "", "0", "1", "-5", "text", "other", "session"])
+def test_a_tool_kills_only_the_leader_of_its_own_session(node, record):
+    body = node.kill_shell()
+    if record is not None:
+        node.shell.record.write_text(f"{os.getpid() if record == 'other' else record}\n")
+    # Its kill only writes down what it would signal. $$ is a session leader here. The
+    # marker shares the body's line, so it shows that bash could parse and ran that line.
+    script = (
+        f'kill() {{ echo "$*"; }}\n'
+        f"[[ {shlex.quote(str(record))} != session ]] || echo $$ > {node.shell.record}\n"
+        "echo ran >&2; "
+    )
+    done = subprocess.run(
+        ["bash", "-c", script + body],
+        capture_output=True,
+        text=True,
+        check=False,
+        start_new_session=True,
+    )
+    assert done.stderr.startswith("ran\n"), done.stderr
+    assert bool(done.stdout) == (record == "session")
+    assert (done.returncode == 0) == (record == "session")
+
+
 @pytest.mark.usefixtures("links")
 @pytest.mark.parametrize("replaced", [True, False])
 def test_a_kill_after_the_rename_is_recovered_by_the_next_run(stored, replaced):
     if replaced:
         stored.after_hash(h1=stored.appears("good"))
     mv = shutil.which("mv", path=SYSTEM)
-    stored.node.tool("mv", f'{mv} "$@"; [[ "$*" != *.aside.* ]] || kill -KILL $PPID')
+    stored.node.tool("mv", f'{mv} "$@"; [[ "$*" != *.aside.* ]] || {stored.node.kill_shell()}')
     assert stored.step() == "no_answer"
+    assert stored.node.shell.processes[-1].returncode == -signal.SIGKILL
     assert not stored.path.exists()
     [private] = stored.private()
     assert private.read_bytes() == (stored.good if replaced else stored.bad)
@@ -1686,8 +1729,9 @@ def test_a_wrong_wheel_takes_only_its_own_receipts_with_it(node):
     node.final(wheel).write_bytes(b"\xff" + DATA[1:])
     # Before the wheel goes, also if the step ends in between.
     mv = shutil.which("mv", path=SYSTEM)
-    node.tool("mv", f'{mv} "$@"; kill -KILL $PPID')
+    node.tool("mv", f'{mv} "$@"; {node.kill_shell()}')
     assert node.reason(node.store.verify, wheel) == "no_answer"
+    assert node.shell.processes[-1].returncode == -signal.SIGKILL
     assert _receipts(node) == [_receipt(node, neighbour, c).name for c in (ID, OTHER_ID)]
 
 
