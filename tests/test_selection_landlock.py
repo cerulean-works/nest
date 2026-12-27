@@ -492,6 +492,14 @@ def test_read_landlock_status_without_written_bytes_is_none() -> None:
         os.close(write_fd)
 
 
+def test_read_landlock_status_treats_other_read_errors_as_failed(monkeypatch) -> None:
+    def fail(_fd: int, _size: int) -> bytes:
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(os, "read", fail)
+    assert wheel_selection._read_landlock_status(0) == wheel_selection._LANDLOCK_FAILED
+
+
 def test_the_missing_restriction_is_logged_once(caplog, monkeypatch) -> None:
     monkeypatch.setattr(wheel_selection, "_landlock_reported", set())
     caplog.set_level(logging.WARNING)

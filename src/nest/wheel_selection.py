@@ -474,8 +474,10 @@ def _read_landlock_status(fd: int) -> str | None:
     """
     try:
         raw = os.read(fd, _LANDLOCK_STATUS_BYTES)
-    except OSError:
+    except BlockingIOError:
         return None
+    except OSError:
+        return _LANDLOCK_FAILED
     if not raw:
         return None
     try:
