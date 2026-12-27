@@ -4,6 +4,7 @@
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import Breakdown from '#lib/components/usage/Breakdown.svelte';
+	import CpuBreakdown from '#lib/components/usage/CpuBreakdown.svelte';
 	import RangePicker from '#lib/components/usage/RangePicker.svelte';
 	import UsageFacts from '#lib/components/usage/UsageFacts.svelte';
 	import { m } from '#lib/paraglide/messages.js';
@@ -37,11 +38,27 @@
 			format: (p) => hours(p.own.gpu_hours)
 		},
 		{
+			id: 'cpu_own',
+			label: m.usage_col_yours_cpu(),
+			align: 'end',
+			from: 'md',
+			value: (p) => p.own.cpu_hours,
+			format: (p) => hours(p.own.cpu_hours)
+		},
+		{
 			id: 'total',
 			label: m.usage_col_project_total(),
 			align: 'end',
 			value: (p) => p.total.gpu_hours,
 			format: (p) => hours(p.total.gpu_hours)
+		},
+		{
+			id: 'cpu_total',
+			label: m.usage_col_project_total_cpu(),
+			align: 'end',
+			from: 'md',
+			value: (p) => p.total.cpu_hours,
+			format: (p) => hours(p.total.cpu_hours)
 		},
 		{
 			id: 'uncounted',
@@ -70,15 +87,25 @@
 		<RangePicker bind:range={view.range} />
 	{/snippet}
 	<div class="grid gap-6">
-		<div class="grid max-w-xs">
+		<div class="grid max-w-xl grid-cols-2 gap-3">
 			<StatTile
 				title={m.usage_your_gpu_hours()}
 				value={hours(usage.own.gpu_hours)}
 				unit={m.usage_gpu_hours()}
 			/>
+			<StatTile
+				title={m.usage_your_cpu_hours()}
+				value={hours(usage.own.cpu_hours)}
+				unit={m.usage_cpu_hours()}
+			/>
 		</div>
-		<UsageFacts uncounted={usage.own.uncounted} failed={view.failed} />
+		<UsageFacts
+			uncounted={usage.own.uncounted}
+			cpuUncounted={usage.own.cpu_uncounted}
+			failed={view.failed}
+		/>
 		<Breakdown rows={usage.own.breakdown} label={m.usage_your_by_platform()} />
+		<CpuBreakdown rows={usage.own.cpu_breakdown} label={m.usage_cpu_by_platform()} />
 		<Section title={m.usage_your_projects()} id="usage-projects">
 			<Table
 				label={m.usage_by_project()}

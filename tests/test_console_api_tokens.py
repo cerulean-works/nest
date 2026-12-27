@@ -380,6 +380,49 @@ class UsageTests(_TokenBase):
         [none] = self.rows(value, platform="elsewhere")
         self.assertEqual(none["gpu_hours"], 0.0)
 
+    def test_rows_carry_the_cpu_hours_beside_the_gpu_hours(self):
+        value = self.value(self.owner, all_projects=True)
+        # CPUs allocated x time: the member 8 x 3 h and 1 x 2 h, the owner 32 x 1 h.
+        [total] = self.rows(value)
+        self.assertEqual(
+            (
+                total["cpu_hours"],
+                total["cpu_seconds"],
+                total["cpu_attempts"],
+                total["cpu_attempts_pending"],
+                total["gpu_hours"],
+            ),
+            (58.0, 208800, 3, 1, 14.0),
+        )
+        self.assertEqual(
+            {
+                (r["user_id"], r["cpu_hours"], r["cpu_attempts"], r["gpu_hours"])
+                for r in self.rows(value, group_by="user,project")
+            },
+            {
+                (str(self.owner), 32.0, 1, 8.0),
+                (str(self.member), 26.0, 2, 6.0),
+            },
+        )
+        [platform] = self.rows(value, group_by="platform")
+        self.assertEqual((platform["platform"]["slug"], platform["cpu_hours"]), ("nano", 58.0))
+        self.assertAlmostEqual(
+            sum(r["cpu_hours"] for r in self.rows(value, group_by="day")), 58.0, places=6
+        )
+        [nano] = self.rows(value, platform="nano")
+        self.assertEqual((nano["cpu_hours"], nano["cpu_attempts_pending"]), (58.0, 1))
+        # The CPU-hours are never grouped or filtered by GPU type: no figure there,
+        # not zero, which would read as a real count.
+        for query in ({"group_by": "gpu_type"}, {"gpu_type": "h100"}):
+            with self.subTest(query=query):
+                rows = self.rows(value, **query)
+                self.assertTrue(rows)
+                for row in rows:
+                    self.assertIsNone(row["cpu_hours"])
+                    self.assertIsNone(row["cpu_seconds"])
+                    self.assertIsNone(row["cpu_attempts"])
+                    self.assertIsNone(row["cpu_attempts_pending"])
+
     def test_pages_follow_a_stable_cursor(self):
         value = self.value(self.owner, all_projects=True)
         everything = self.rows(value, group_by="user,gpu_type", limit=1000)

@@ -43,6 +43,19 @@ migration 0031, and attempts the Controller may not query with its own
 credentials (a user-owned HPC identity), have no accounting row and appear
 nowhere: Nest counts only the jobs it submitted and may account for.
 
+**CPU-hours** ([`db.gpu_usage.cpu_usage`], #460), next to the GPU-hours and on the
+same rows: the CPUs Slurm allocated (`alloc_cpus`, the `cpu=` of `AllocTRES`)
+times the same time, for every recorded attempt that has a CPU count and a
+start and an end, with or without GPUs. They say what was allocated, not the
+CPU time the job used (`TotalCPU`). They are grouped by Platform, never by GPU
+type: the CPUs of an allocation of several GPU types cannot be split between
+them. A Platform with no GPU has CPU-hours and no GPU-hours.
+
+What the CPU-hours leave out ([`db.gpu_usage.cpu_uncounted`]) is counted like
+`uncounted`, except for `incomplete`: a recorded row without a `cpu=` count is
+incomplete for the CPU-hours while its GPU-hours may well be counted, and a
+row with GPUs in a form Nest does not read is the other way round.
+
 The functions take the caller's cursor: who may see which figures is decided by
 [`authz.UsageService`], not here. They read only; nothing is stored.
 """
@@ -68,9 +81,12 @@ __all__ = [
     "GROUPS",
     "MAX_RANGE",
     "UNKNOWN_GPU_TYPE",
+    "CpuUsage",
     "GpuUsage",
     "Uncounted",
     "UsageFilter",
+    "cpu_uncounted",
+    "cpu_usage",
     "gpu_usage",
     "read_snapshot",
     "snapshot",
@@ -80,6 +96,10 @@ __all__ = [
 GROUPS = ("user", "project", "platform", "gpu_type", "day", "month")
 """What [`db.gpu_usage.gpu_usage`] can group by, in any combination (at most one
 of `day` and `month`)."""
+
+CPU_GROUPS = ("user", "project", "platform", "day", "month")
+"""What [`db.gpu_usage.cpu_usage`] can group by, in any combination (at most one
+of `day` and `month`): the groups of [`db.gpu_usage.GROUPS`] without `gpu_type`."""
 
 UNCOUNTED_GROUPS = ("user", "project", "platform", "day", "month")
 """What [`db.gpu_usage.uncounted`] can group by: an attempt not yet recorded has
@@ -163,7 +183,9 @@ _OWNER: LiteralString = (
     "e.project_id, e.owner_user_id AS user_id, "
     "e.owner_service_principal_id AS service_principal_id, t.platform_id, "
 )
-_UNCOUNTED: LiteralString = (
+# The branches every left-out count shares: live attempts without a row yet, and
+# rows not settled. `UNION ALL` joins them to the `incomplete` branch of one figure.
+_UNSETTLED: LiteralString = (
     "SELECT " + _OWNER + "'running' AS kind, COALESCE(t.submitted_at, t.created_at) AS since, "
     "COALESCE(t.finished_at, 'infinity'::timestamptz) AS until "
     "FROM execution_attempts t "
@@ -179,12 +201,43 @@ _UNCOUNTED: LiteralString = (
     "JOIN executions e ON e.execution_id = t.execution_id "
     "WHERE acc.status IN ('pending', 'unavailable') "
     "UNION ALL "
+)
+
+_INCOMPLETE_SELECT: LiteralString = (
     "SELECT " + _OWNER + "'incomplete', COALESCE(t.submitted_at, t.created_at), "
     "COALESCE(t.finished_at, acc.enqueued_at, 'infinity'::timestamptz) "
     "FROM execution_attempt_accounting acc "
     "JOIN execution_attempts t ON t.id = acc.attempt_id "
     "JOIN executions e ON e.execution_id = t.execution_id "
-    "WHERE acc.status = 'recorded' AND " + _INCOMPLETE
+    "WHERE acc.status = 'recorded' AND "
+)
+
+# The predicate of the index `execution_attempt_accounting_incomplete` (0051).
+_UNCOUNTED: LiteralString = _UNSETTLED + _INCOMPLETE_SELECT + _INCOMPLETE
+
+# Recorded rows the CPU-hours cannot count. This predicate is not the one of that
+# index, so the planner reads the recorded rows for it, once per figure.
+_CPU_INCOMPLETE: LiteralString = (
+    "(acc.alloc_cpus IS NULL OR acc.start_time IS NULL OR acc.end_time IS NULL "
+    "OR acc.end_time < acc.start_time)"
+)
+_CPU_UNCOUNTED: LiteralString = _UNSETTLED + _INCOMPLETE_SELECT + _CPU_INCOMPLETE
+
+# Every recorded attempt that allocated CPUs and whose allocation overlaps the range:
+# one row, with or without GPUs. Served by 0051
+# `execution_attempt_accounting_recorded_span`.
+_CPU_COUNTED: LiteralString = (
+    "SELECT e.project_id, e.owner_user_id AS user_id, "
+    "e.owner_service_principal_id AS service_principal_id, acc.platform_id, "
+    "acc.attempt_id, acc.alloc_cpus AS cpus, "
+    "GREATEST(acc.start_time, %(start)s) AS s, LEAST(acc.end_time, %(end)s) AS f "
+    "FROM execution_attempt_accounting acc "
+    "JOIN execution_attempts t ON t.id = acc.attempt_id "
+    "JOIN executions e ON e.execution_id = t.execution_id "
+    "WHERE acc.status = 'recorded' AND acc.alloc_cpus IS NOT NULL "
+    "AND acc.start_time IS NOT NULL AND acc.end_time IS NOT NULL "
+    "AND acc.start_time < %(end)s AND acc.end_time > %(start)s "
+    "AND acc.end_time > acc.start_time"
 )
 
 
@@ -286,6 +339,38 @@ class GpuUsage:
 
 
 @dataclass(frozen=True)
+class CpuUsage:
+    """
+    One group's CPU usage (see the module documentation). Only the attributes of
+    the query's `group_by` are set.
+
+    Attributes:
+        cpu_seconds (`int`): CPU-seconds, rounded to the second.
+        attempts (`int`): Attempts that added time to the group.
+        user_id (`UUID`, *optional*): The owning User (`user`).
+        service_principal_id (`UUID`, *optional*): The owning service principal,
+            when no User owns the execution (`user`).
+        project_id (`UUID`, *optional*): `project`.
+        platform_id (`UUID`, *optional*): `platform`.
+        period (`date`, *optional*): First day of the UTC day or month (`day`,
+            `month`).
+    """
+
+    cpu_seconds: int
+    attempts: int
+    user_id: UUID | None = None
+    service_principal_id: UUID | None = None
+    project_id: UUID | None = None
+    platform_id: UUID | None = None
+    period: date | None = None
+
+    @property
+    def cpu_hours(self) -> float:
+        """CPU-hours."""
+        return self.cpu_seconds / 3600
+
+
+@dataclass(frozen=True)
 class Uncounted:
     """
     How many attempts one group's GPU-hours leave out, and why (see the module
@@ -327,6 +412,52 @@ def _utc(cursor: Any) -> None:
     cursor.execute("SELECT set_config('TimeZone', 'UTC', true)")
 
 
+def _timed(
+    cursor: Any,
+    columns: list[LiteralString],
+    counted: LiteralString,
+    value: LiteralString,
+    measures: LiteralString,
+    where: sql.Composable,
+    params: dict[str, object],
+    unit: LiteralString | None,
+) -> list[dict[str, Any]]:
+    """The rows of one figure over time: `counted` gives each attempt a span `s`
+    to `f` and a `value` on each side of what is summed; clipped to each period."""
+    if unit is None:
+        spans = sql.SQL("SELECT c.*, NULL::date AS period, c.s AS ps, c.f AS pf FROM counted c")
+    else:
+        _utc(cursor)
+        spans = sql.SQL(
+            "SELECT c.*, p.period::date AS period, GREATEST(c.s, p.period) AS ps, "
+            "LEAST(c.f, p.period + {step}) AS pf FROM counted c "
+            "CROSS JOIN LATERAL generate_series(date_trunc({unit}, c.s), c.f, {step}) "
+            "AS p(period)"
+        ).format(unit=sql.Literal(unit), step=sql.SQL(_STEPS[unit]))
+    keys = sql.SQL(", ").join(sql.Identifier(c) for c in columns)
+    query = sql.SQL(
+        "WITH counted AS ({counted}{where}), spans AS ({spans}) "
+        "SELECT {select}{measures} FROM spans WHERE pf > ps "
+        "{group}ORDER BY seconds DESC{order}"
+    ).format(
+        counted=sql.SQL(counted),
+        where=where,
+        spans=spans,
+        select=keys + sql.SQL(", ") if columns else sql.SQL(""),
+        measures=sql.SQL(
+            "COALESCE(round(sum({value} * extract(epoch FROM pf - ps))), 0)::bigint "
+            "AS seconds, count(DISTINCT attempt_id) AS attempts{extra}"
+        ).format(value=sql.SQL(value), extra=sql.SQL(measures)),
+        group=sql.SQL("GROUP BY {} ").format(keys) if columns else sql.SQL(""),
+        order=sql.SQL(", ") + keys if columns else sql.SQL(""),
+    )
+    return cursor.execute(query, params).fetchall()
+
+
+def _unit(group_by: Sequence[str]) -> LiteralString | None:
+    return "day" if "day" in group_by else "month" if "month" in group_by else None
+
+
 def gpu_usage(
     cursor: Any, usage_filter: UsageFilter, group_by: Sequence[str] = ()
 ) -> list[GpuUsage]:
@@ -345,39 +476,20 @@ def gpu_usage(
     if usage_filter.gpu_types is not None:
         where = where + sql.SQL(" AND part.gpu_type = ANY(%(gpu_types)s)")
         params["gpu_types"] = list(usage_filter.gpu_types)
-    unit: LiteralString | None = (
-        "day" if "day" in group_by else "month" if "month" in group_by else None
+    rows = _timed(
+        cursor,
+        columns,
+        _COUNTED,
+        "gpus",
+        # Each type an attempt used counts it; the total counts it once.
+        ", count(DISTINCT attempt_id) FILTER (WHERE is_first) AS primary_attempts",
+        where,
+        params,
+        _unit(group_by),
     )
-    if unit is None:
-        spans = sql.SQL("SELECT c.*, NULL::date AS period, c.s AS ps, c.f AS pf FROM counted c")
-    else:
-        _utc(cursor)
-        spans = sql.SQL(
-            "SELECT c.*, p.period::date AS period, GREATEST(c.s, p.period) AS ps, "
-            "LEAST(c.f, p.period + {step}) AS pf FROM counted c "
-            "CROSS JOIN LATERAL generate_series(date_trunc({unit}, c.s), c.f, {step}) "
-            "AS p(period)"
-        ).format(unit=sql.Literal(unit), step=sql.SQL(_STEPS[unit]))
-    keys = sql.SQL(", ").join(sql.Identifier(c) for c in columns)
-    query = sql.SQL(
-        "WITH counted AS ({counted}{where}), spans AS ({spans}) "
-        "SELECT {select}COALESCE(round(sum(gpus * extract(epoch FROM pf - ps))), 0)::bigint "
-        "AS gpu_seconds, count(DISTINCT attempt_id) AS attempts, "
-        "count(DISTINCT attempt_id) FILTER (WHERE is_first) AS primary_attempts "
-        "FROM spans WHERE pf > ps "
-        "{group}ORDER BY gpu_seconds DESC{order}"
-    ).format(
-        counted=sql.SQL(_COUNTED),
-        where=where,
-        spans=spans,
-        select=keys + sql.SQL(", ") if columns else sql.SQL(""),
-        group=sql.SQL("GROUP BY {} ").format(keys) if columns else sql.SQL(""),
-        order=sql.SQL(", ") + keys if columns else sql.SQL(""),
-    )
-    rows = cursor.execute(query, params).fetchall()
     return [
         GpuUsage(
-            int(row["gpu_seconds"]),
+            int(row["seconds"]),
             int(row["attempts"]),
             **{c: row[c] for c in columns},
             primary_attempts=int(row["primary_attempts"]),
@@ -386,22 +498,35 @@ def gpu_usage(
     ]
 
 
-def uncounted(
+def cpu_usage(
     cursor: Any, usage_filter: UsageFilter, group_by: Sequence[str] = ()
-) -> list[Uncounted]:
+) -> list[CpuUsage]:
     """
-    How many of the filtered attempts [`db.gpu_usage.gpu_usage`] cannot count yet,
-    grouped by any of [`db.gpu_usage.UNCOUNTED_GROUPS`]. Without `group_by` the
-    answer is one row; grouped, only groups with something left out have one.
+    CPU-hours of the filtered attempts, grouped by any of [`db.gpu_usage.CPU_GROUPS`]:
+    every recorded attempt that allocated CPUs, with or without GPUs. Without
+    `group_by` the answer is one row, the total (zero when nothing ran). Grouped,
+    a group that used no CPU time has no row. Rows come most CPU-seconds first.
 
     Raises:
         `ValueError`: If `group_by` names another group, or both `day` and `month`.
     """
-    columns = _group_columns(group_by, UNCOUNTED_GROUPS)
+    columns = _group_columns(group_by, CPU_GROUPS)
+    where, params = usage_filter._where("e.project_id", "e.owner_user_id", "acc.platform_id")
+    rows = _timed(cursor, columns, _CPU_COUNTED, "cpus", "", where, params, _unit(group_by))
+    return [
+        CpuUsage(int(row["seconds"]), int(row["attempts"]), **{c: row[c] for c in columns})
+        for row in rows
+    ]
+
+
+def _uncounted(
+    cursor: Any,
+    usage_filter: UsageFilter,
+    columns: list[LiteralString],
+    branches: LiteralString,
+    unit: LiteralString | None,
+) -> list[Uncounted]:
     where, params = usage_filter._where("x.project_id", "x.user_id", "x.platform_id")
-    unit: LiteralString | None = (
-        "day" if "day" in group_by else "month" if "month" in group_by else None
-    )
     if unit is None:
         spans = sql.SQL("SELECT x.*, NULL::date AS period FROM uncounted x")
     else:
@@ -423,7 +548,7 @@ def uncounted(
         "count(*) FILTER (WHERE kind = 'incomplete') AS incomplete "
         "FROM spans {group}"
     ).format(
-        branches=sql.SQL(_UNCOUNTED),
+        branches=sql.SQL(branches),
         where=where,
         spans=spans,
         select=keys + sql.SQL(", ") if columns else sql.SQL(""),
@@ -440,6 +565,47 @@ def uncounted(
         )
         for row in rows
     ]
+
+
+def uncounted(
+    cursor: Any, usage_filter: UsageFilter, group_by: Sequence[str] = ()
+) -> list[Uncounted]:
+    """
+    How many of the filtered attempts [`db.gpu_usage.gpu_usage`] cannot count yet,
+    grouped by any of [`db.gpu_usage.UNCOUNTED_GROUPS`]. Without `group_by` the
+    answer is one row; grouped, only groups with something left out have one.
+
+    Raises:
+        `ValueError`: If `group_by` names another group, or both `day` and `month`.
+    """
+    return _uncounted(
+        cursor,
+        usage_filter,
+        _group_columns(group_by, UNCOUNTED_GROUPS),
+        _UNCOUNTED,
+        _unit(group_by),
+    )
+
+
+def cpu_uncounted(
+    cursor: Any, usage_filter: UsageFilter, group_by: Sequence[str] = ()
+) -> list[Uncounted]:
+    """
+    How many of the filtered attempts [`db.gpu_usage.cpu_usage`] cannot count yet:
+    [`db.gpu_usage.uncounted`] with `incomplete` read for the CPU-hours (see the
+    module documentation). Without `group_by` the answer is one row; grouped, only
+    groups with something left out have one.
+
+    Raises:
+        `ValueError`: If `group_by` names another group, or both `day` and `month`.
+    """
+    return _uncounted(
+        cursor,
+        usage_filter,
+        _group_columns(group_by, UNCOUNTED_GROUPS),
+        _CPU_UNCOUNTED,
+        _unit(group_by),
+    )
 
 
 def snapshot(cursor: Any) -> None:

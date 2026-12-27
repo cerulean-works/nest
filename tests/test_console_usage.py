@@ -15,6 +15,7 @@ import json
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
+from typing import ClassVar
 
 from test_console_executions import _ConsoleExecutionsBase, _ExecutionsBrowserBase
 from test_registry_admission import browser
@@ -78,6 +79,11 @@ class _UsageBase(_ConsoleExecutionsBase):
             "WHERE event = %s ORDER BY id",
             event,
         )
+
+    def csv_rows(self, user, path):
+        status, _, body = self.raw("GET", path, user)
+        self.assertEqual(status, 200, body)
+        return list(csv.DictReader(io.StringIO(body.decode())))
 
 
 class VisibilityTests(_UsageBase):
@@ -247,15 +253,18 @@ class VisibilityTests(_UsageBase):
         self.assertEqual(
             sorted((r["name"], r["email"], r["gpu_type"], r["gpu_hours"]) for r in rows),
             [
-                # The member's run whose accounting is still pending.
+                # The member's run whose accounting is still pending, on the row
+                # without a GPU type that also holds the CPU-hours.
                 ("member", "member@example.org", "", ""),
                 ("member", "member@example.org", "a100", "6.0"),
+                ("owner", "owner@example.org", "", ""),
                 ("owner", "owner@example.org", "h100", "8.0"),
             ],
         )
         left_out = [r for r in rows if not r["gpu_type"]]
         self.assertEqual(
-            [(r["uncounted_pending"], r["uncounted_running"]) for r in left_out], [("1", "0")]
+            [(r["uncounted_pending"], r["uncounted_running"]) for r in left_out],
+            [("0", "0"), ("1", "0")],
         )
         status, answer, _ = self.usage(self.owner, format="xml")
         self.assertEqual((status, answer), (400, {"error": "invalid_request"}))
@@ -296,7 +305,12 @@ class VisibilityTests(_UsageBase):
             sorted(
                 (r["name"], r["gpu_type"], r["gpu_hours"], r["uncounted_pending"]) for r in rows
             ),
-            [("member", "", "", "1"), ("member", "a100", "6.0", ""), ("owner", "h100", "8.0", "")],
+            [
+                ("member", "", "", "1"),
+                ("member", "a100", "6.0", ""),
+                ("owner", "", "", "0"),
+                ("owner", "h100", "8.0", ""),
+            ],
         )
         reads = [r for r in self.admin_reads("admin.usage.read") if r["outcome"] == "succeeded"]
         self.assertEqual([r["details"]["format"] for r in reads], ["json", "csv"])
@@ -326,11 +340,6 @@ class VisibilityTests(_UsageBase):
 
 
 class LeftOutTests(_UsageBase):
-    def csv_rows(self, user, path):
-        status, _, body = self.raw("GET", path, user)
-        self.assertEqual(status, 200, body)
-        return list(csv.DictReader(io.StringIO(body.decode())))
-
     def test_a_range_with_only_pending_work_shows_it_everywhere(self):
         self.ran(self.member, "cpu=1,gres/gpu=1,mem=1G,node=1", 1, collect=False)
         self.collect()
@@ -382,9 +391,12 @@ class LeftOutTests(_UsageBase):
         ):
             with self.subTest(path=path):
                 rows = self.csv_rows(user, path)
+                # The row without a GPU type holds the owner's CPU-hours: 2 CPUs, 1 h.
                 self.assertEqual(
-                    sorted((r["gpu_type"], r["gpu_hours"], r["attempts"]) for r in rows),
-                    [("a100", "1.0", "1"), ("h100", "1.0", "1")],
+                    sorted(
+                        (r["gpu_type"], r["gpu_hours"], r["attempts"], r["cpu_hours"]) for r in rows
+                    ),
+                    [("", "", "", "2.0"), ("a100", "1.0", "1", ""), ("h100", "1.0", "1", "")],
                 )
 
     def test_names_never_reach_a_spreadsheet_as_formulas(self):
@@ -414,6 +426,138 @@ class LeftOutTests(_UsageBase):
                 self.assertEqual({r["project"] for r in rows.values()}, {"'-2+3"})
 
 
+class CpuHoursTests(_UsageBase):
+    """CPU-hours (#460) beside the GPU-hours on every page and export of #456."""
+
+    LEFT_OUT: ClassVar[dict[str, int]] = {
+        "running": 0,
+        "pending": 1,
+        "unavailable": 0,
+        "incomplete": 0,
+        "total": 1,
+    }
+
+    def test_every_page_and_export_carries_the_cpu_hours_beside_the_gpu_hours(self):
+        self.scenario()
+        # CPUs allocated x time: the member 8 x 3 h and 1 x 2 h, the owner 32 x 1 h.
+        answer = self.ok_usage(self.member)
+        total = answer["total"]
+        self.assertEqual(
+            (total["cpu_hours"], total["cpu_seconds"], total["cpu_attempts"]), (58.0, 208800, 3)
+        )
+        self.assertEqual((total["gpu_hours"], total["attempts"]), (14.0, 2))
+        self.assertEqual((answer["own"]["cpu_hours"], answer["own"]["gpu_hours"]), (26.0, 6.0))
+        self.assertEqual(
+            [
+                (b["platform"]["slug"], b["cpu_hours"], b["attempts"])
+                for b in total["cpu_breakdown"]
+            ],
+            [("nano", 58.0, 3)],
+        )
+        # The same run is pending for both figures; nothing is left out of only one.
+        self.assertEqual(
+            (total["cpu_uncounted"], total["uncounted"]), (self.LEFT_OUT, self.LEFT_OUT)
+        )
+        members = {
+            m["display_name"]: (m["cpu_hours"], m["cpu_attempts"], m["gpu_hours"])
+            for m in self.ok_usage(self.owner)["members"]
+        }
+        self.assertEqual(members, {"owner": (32.0, 1, 8.0), "member": (26.0, 2, 6.0)})
+
+        own = self.ok_usage(self.member, "/api/usage")
+        self.assertEqual((own["own"]["cpu_hours"], own["own"]["gpu_hours"]), (26.0, 6.0))
+        [project] = own["projects"]
+        self.assertEqual((project["own"]["cpu_hours"], project["total"]["cpu_hours"]), (26.0, 58.0))
+        self.assertEqual((own["elsewhere"]["cpu_hours"], own["elsewhere"]["gpu_hours"]), (0.0, 0.0))
+
+        admin = self.ok_usage(self.root, "/api/admin/usage")
+        self.assertEqual((admin["total"]["cpu_hours"], admin["total"]["gpu_hours"]), (58.0, 14.0))
+        self.assertEqual(
+            [(p["cpu_hours"], p["gpu_hours"]) for p in admin["projects"]], [(58.0, 14.0)]
+        )
+        self.assertEqual(
+            {u["display_name"]: (u["cpu_hours"], u["gpu_hours"]) for u in admin["users"]},
+            {"owner": (32.0, 8.0), "member": (26.0, 6.0)},
+        )
+        self.assertEqual(
+            [(p["user_id"], p["cpu_hours"], p["gpu_hours"]) for p in admin["pairs"]],
+            [
+                (str(self.owner), 32.0, 8.0),
+                (str(self.member), 26.0, 6.0),
+            ],
+        )
+
+        for user, path in (
+            (self.owner, f"/api/projects/{self.project}/usage?format=csv"),
+            (self.root, "/api/admin/usage?format=csv"),
+        ):
+            with self.subTest(path=path):
+                rows = self.csv_rows(user, path)
+                # Each owner's CPU-hours are on its row without a GPU type.
+                self.assertEqual(
+                    sorted(
+                        (r["name"], r["gpu_type"], r["cpu_hours"], r["cpu_attempts"]) for r in rows
+                    ),
+                    [
+                        ("member", "", "26.0", "2"),
+                        ("member", "a100", "", ""),
+                        ("owner", "", "32.0", "1"),
+                        ("owner", "h100", "", ""),
+                    ],
+                )
+                [member] = [r for r in rows if r["cpu_hours"] == "26.0"]
+                self.assertEqual(
+                    (member["cpu_uncounted_pending"], member["cpu_uncounted_incomplete"]),
+                    ("1", "0"),
+                )
+
+    def test_a_requeued_job_adds_the_hours_of_its_final_run_only(self):
+        execution_id = self.submit_as(self.owner)
+        job = self.get(execution_id).slurm_job_id
+        # The run is recorded once it ends, so the record is asked for again.
+        self.sql(
+            "DELETE FROM execution_attempt_accounting q USING execution_attempts a "
+            "WHERE a.id = q.attempt_id AND a.execution_id = %s",
+            execution_id,
+        )
+        self.sql(
+            "INSERT INTO execution_attempt_accounting (attempt_id, platform_id, slurm_job_id) "
+            "SELECT id, platform_id, slurm_job_id FROM execution_attempts "
+            "WHERE execution_id = %s",
+            execution_id,
+        )
+        # Slurm requeued the job: the first run lasted 5 s, the final run 1 s. The
+        # fake login node dates both from the submission, moments ago, so the range
+        # is asked for until an hour from now.
+        self.hpc.requeue(job, after_seconds=10)
+        self.hpc.set_accounting(job, AllocTRES="cpu=100,gres/gpu=2,mem=1G,node=1")
+        self.collect()
+        until = (datetime.now(UTC) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        total = self.ok_usage(self.owner, to=until)["total"]
+        # The final run only: 100 CPUs and 2 GPUs for a second, not for the 6 s of both.
+        self.assertEqual(
+            (total["cpu_seconds"], total["gpu_seconds"], total["cpu_attempts"]), (100, 2, 1)
+        )
+        self.assertEqual(total["cpu_uncounted"]["total"], 0)
+        # It is the final run that was attached: the requeued run ran on fake-node2.
+        [accounting] = [
+            a["accounting"] for a in self.ok("GET", self.path(execution_id), self.owner)["attempts"]
+        ]
+        self.assertEqual(accounting["node_list"], "fake-node1")
+
+    def test_a_cpu_run_without_gpus_is_cpu_hours_only(self):
+        self.ran(self.member, "cpu=16,mem=1G,node=1", 2)
+        self.collect()
+        total = self.ok_usage(self.member)["total"]
+        self.assertEqual((total["cpu_hours"], total["cpu_attempts"]), (32.0, 1))
+        self.assertEqual((total["gpu_hours"], total["attempts"]), (0.0, 0))
+        self.assertEqual(total["breakdown"], [])
+        self.assertEqual(
+            [(b["platform"]["slug"], b["cpu_hours"]) for b in total["cpu_breakdown"]],
+            [("nano", 32.0)],
+        )
+
+
 class RangeTests(_UsageBase):
     def test_a_range_clips_each_allocation(self):
         self.ran(self.member, "cpu=4,gres/gpu=4,mem=8G,node=1", 2)
@@ -433,6 +577,54 @@ class RangeTests(_UsageBase):
 
 
 class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
+    def test_the_pages_show_the_cpu_hours_beside_the_gpu_hours(self):
+        self.scenario()
+        page = self.go("/usage", "GPU usage")
+        # The tiles' names are their accessible names; the member's 26 CPU-hours
+        # stand beside their 6 GPU-hours.
+        tile = page.get_by_label("Your CPU-hours", exact=True)
+        tile.wait_for()
+        self.assertIn("26", tile.inner_text())
+        self.assertIn("6", page.get_by_label("Your GPU-hours", exact=True).inner_text())
+        page.get_by_text("The CPU-hours are CPUs allocated", exact=False).wait_for()
+        # One Platform: no table that would repeat the total.
+        self.assertEqual(page.get_by_role("table", name="CPU-hours by Platform").count(), 0)
+        self.assertEqual(page.get_by_text("For the CPU-hours:", exact=False).count(), 0)
+        owner = self.open_as(self.owner)
+        page = self.go(f"/projects/{self.project}/usage", "GPU usage", owner)
+        table = page.get_by_role("table", name="GPU-hours by member")
+        table.wait_for()
+        self.assertIn("CPU-hours", table.inner_text())
+        self.assertIn("58", page.get_by_label("Project CPU-hours", exact=True).inner_text())
+        root = self.open_as(self.root)
+        page = self.go("/admin/usage", "Usage", root)
+        page.get_by_role("table", name="GPU-hours by user and Project").wait_for()
+        self.assertIn(
+            "CPU-hours",
+            page.get_by_role("table", name="GPU-hours by user", exact=True).inner_text(),
+        )
+        self.shoot("usage-cpu-hours", root)
+        self.assertEqual(self.problems, [])
+
+    def test_a_run_without_a_cpu_count_is_named_as_left_out_of_the_cpu_hours_only(self):
+        # Slurm reported GPUs but no `cpu=` for this run: it has GPU-hours, and is
+        # left out of the CPU-hours as incomplete, never counted as zero.
+        self.ran(self.member, "gres/gpu=1,mem=1G,node=1", 1)
+        self.collect()
+        page = self.go("/usage", "GPU usage")
+        page.get_by_text(
+            "For the CPU-hours: 1 attempt isn’t counted: 1 without a complete Slurm record.",
+            exact=True,
+        ).wait_for()
+        # Nothing is left out of the GPU-hours: no notice without the prefix.
+        self.assertEqual(
+            page.get_by_text(
+                "1 attempt isn’t counted: 1 without a complete Slurm record.", exact=True
+            ).count(),
+            0,
+        )
+        self.assertEqual(self.problems, [])
+
     def test_a_member_sees_no_per_member_breakdown(self):
         self.scenario()
         page = self.go(f"/projects/{self.project}/usage", "GPU usage")

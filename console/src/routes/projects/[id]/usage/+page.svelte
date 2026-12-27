@@ -6,6 +6,7 @@
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import Breakdown from '#lib/components/usage/Breakdown.svelte';
+	import CpuBreakdown from '#lib/components/usage/CpuBreakdown.svelte';
 	import RangePicker from '#lib/components/usage/RangePicker.svelte';
 	import UsageFacts from '#lib/components/usage/UsageFacts.svelte';
 	import { m } from '#lib/paraglide/messages.js';
@@ -55,6 +56,14 @@
 			format: (r) => hours(r.gpu_hours)
 		},
 		{
+			id: 'cpu_hours',
+			label: m.usage_cpu_hours(),
+			align: 'end',
+			from: 'md',
+			value: (r) => r.cpu_hours,
+			format: (r) => hours(r.cpu_hours)
+		},
+		{
 			id: 'attempts',
 			label: m.usage_attempts(),
 			align: 'end',
@@ -89,11 +98,16 @@
 			{/if}
 		{/snippet}
 		<div class="grid gap-6">
-			<div class="grid max-w-lg grid-cols-2 gap-3">
+			<div class="grid max-w-2xl grid-cols-2 gap-3 sm:grid-cols-4">
 				<StatTile
 					title={m.usage_project_gpu_hours()}
 					value={hours(usage.total.gpu_hours)}
 					unit={m.usage_gpu_hours()}
+				/>
+				<StatTile
+					title={m.usage_project_cpu_hours()}
+					value={hours(usage.total.cpu_hours)}
+					unit={m.usage_cpu_hours()}
 				/>
 				<StatTile
 					title={m.usage_your_gpu_hours()}
@@ -101,9 +115,20 @@
 					unit={m.usage_unit_yours()}
 					meter={usage.total.gpu_seconds ? usage.own.gpu_seconds / usage.total.gpu_seconds : 0}
 				/>
+				<StatTile
+					title={m.usage_your_cpu_hours()}
+					value={hours(usage.own.cpu_hours)}
+					unit={m.usage_unit_yours()}
+					meter={usage.total.cpu_seconds ? usage.own.cpu_seconds / usage.total.cpu_seconds : 0}
+				/>
 			</div>
-			<UsageFacts uncounted={usage.total.uncounted} failed={view.failed} />
+			<UsageFacts
+				uncounted={usage.total.uncounted}
+				cpuUncounted={usage.total.cpu_uncounted}
+				failed={view.failed}
+			/>
 			<Breakdown rows={usage.total.breakdown} label={m.usage_project_by_platform()} />
+			<CpuBreakdown rows={usage.total.cpu_breakdown} label={m.usage_cpu_by_platform()} />
 			{#if usage.members}
 				<Section title={m.nav_members()} id="usage-members">
 					<Table

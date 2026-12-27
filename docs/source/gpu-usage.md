@@ -1,7 +1,8 @@
 # See GPU usage
 
 Nest shows how many GPU-hours its jobs used: your own, each of your Projects', and,
-for a Project's Owner and Admins and for platform administrators, everyone's. It is
+for a Project's Owner and Admins and for platform administrators, everyone's. The
+same pages and answers carry **CPU-hours** beside the GPU-hours. It is
 read-only showback. Nothing here sets a budget, enforces a quota or puts a price on
 the hours; for limits on what may run at once, see [Usage limits](admission-limits).
 
@@ -54,6 +55,12 @@ nothing says. Every view reads its figures and what they leave out from one
 database snapshot, so an attempt the collector records mid-read is counted once,
 in one or the other, and each view and export reports the same counts.
 
+The CPU-hours are left out by the same attempts, with one difference: an attempt
+is `incomplete` for them when its record has no `cpu=` or no start and end. Where
+the two figures then leave out different attempts, the Console says so in a
+second notice, *For the CPU-hours: …*. An attempt without `cpu=` is never counted
+as zero.
+
 ### Time ranges
 
 The Console offers *This month*, *Last 30 days* (the default) and *Custom* dates.
@@ -61,6 +68,28 @@ Days are UTC. **Each attempt's allocation is clipped to the range**: a job that 
 from 23:00 to 01:00 adds one hour to the day that ends at midnight and one to the
 next, so consecutive ranges add up to their total and no hour is counted twice. An
 attempt counts in *Attempts* in every range it ran in.
+
+### CPU-hours
+
+The CPU-hours of one attempt are the CPUs Slurm allocated to it (`cpu=` in
+`AllocTRES`, as Slurm reports it for the job over all its nodes) times how long the
+allocation ran (`end_time` − `start_time`). They come from the same records as the
+GPU-hours, on the same pages, exports and API answers, and count every recorded
+attempt, with or without GPUs. On a Platform with no GPU the CPU-hours are the
+figure to read; its GPU-hours show zero. Four limits:
+
+1. **Allocation, not use.** The figure is what Slurm allocated, for the time
+   between `start_time` and `end_time`. It is not the CPU time the job consumed
+   (Slurm's `TotalCPU`): a job that allocated 32 CPUs for an hour and used one of
+   them for ten minutes is 32 CPU-hours.
+2. **Only jobs Nest recorded**, since schema migration 0031, and only the final run
+   of a requeued job, as for the GPU-hours.
+3. **A whole-node allocation** shows the hours of every CPU of the node, whether
+   the job asked for them or not.
+4. **A site fact to check (Phase 0 site check), not checked on a site here:** that
+   `cpu=` in `AllocTRES` holds the job's CPUs over all its nodes as Nest reads it.
+   Where a site's Slurm reports it differently, the CPU-hours there are wrong and
+   are counted as allocated, not left out.
 
 ## Who sees what
 
@@ -83,9 +112,14 @@ name, address or figure, and no figure is written to logs or metrics.
 type, with the columns `from`, `to`, `project_id`, `project`, `owner_kind` (`user`,
 `former` or `service`), `user_id`, `name`, `email`, `platform`, `gpu_type`,
 `gpu_hours`, `gpu_seconds`, `attempts`, `uncounted_running`, `uncounted_pending`,
-`uncounted_unavailable` and `uncounted_incomplete`. An owner with attempts not
-counted yet also has one row without a Platform and GPU type that holds those
-counts, so a range with only unsettled work doesn't export an empty file. Names and
+`uncounted_unavailable`, `uncounted_incomplete`, then the CPU-hours of the same
+owner: `cpu_hours`, `cpu_seconds`, `cpu_attempts`, `cpu_uncounted_running`,
+`cpu_uncounted_pending`, `cpu_uncounted_unavailable` and `cpu_uncounted_incomplete`.
+The CPU columns hold a figure on one row per owner only: an owner with CPU-hours
+or with attempts not counted yet also has one row without a Platform and GPU
+type that holds them, the counts left out of the CPU-hours and the counts left
+out of the GPU-hours (its GPU columns are empty), so a range with only unsettled
+work doesn't export an empty file. Names and
 addresses appear only for current members (Project export) or for every User
 (platform export), as those viewers already see them in the Console. When only one former member exists, the `former` row is that person's usage. Control
 characters are removed from every cell, and a cell whose first visible character
@@ -104,7 +138,9 @@ with `'`.
 `from` and `to` are dates (midnight UTC) or ISO 8601 times with an offset; `to` is
 exclusive and defaults to now, `from` to 30 days earlier; a range is at most 731
 days. Each figure has `gpu_hours`, `gpu_seconds`, `attempts`, `uncounted` and
-`breakdown`; each pair of the platform answer has `uncounted` too. Refusals: `404 not_found` (not a member), `403 forbidden` with
+`breakdown`, and `cpu_hours`, `cpu_seconds`, `cpu_attempts`, `cpu_uncounted` and
+`cpu_breakdown` (by Platform only; see [CPU-hours](#cpu-hours)); each pair of the
+platform answer has `uncounted` and the CPU figures too. Refusals: `404 not_found` (not a member), `403 forbidden` with
 `role`, `browser_only` or `platform_admin_required`, and `400 invalid_request`.
 
 A service reads the same figures with a personal API token from `GET /api/v1/usage`,

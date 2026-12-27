@@ -3,6 +3,7 @@ import {
 	elsewhereText,
 	hours,
 	initialRange,
+	leftOutDifferently,
 	rangeQuery,
 	sumUncounted,
 	uncountedText,
@@ -60,7 +61,22 @@ describe('left-out work', () => {
 		gpu_seconds: gpu_hours * 3600,
 		attempts: gpu_hours ? 1 : 0,
 		uncounted: { ...none, pending, total: pending },
-		breakdown: []
+		breakdown: [],
+		cpu_hours: 0,
+		cpu_seconds: 0,
+		cpu_attempts: 0,
+		cpu_uncounted: none,
+		cpu_breakdown: []
+	});
+
+	it('asks for a second notice only where the CPU-hours leave out other attempts', () => {
+		const incomplete = { ...none, incomplete: 1, total: 1 };
+		expect(leftOutDifferently(none, none)).toBe(false);
+		// An attempt that is still running is left out of both figures: one notice says it.
+		expect(
+			leftOutDifferently({ ...none, running: 1, total: 1 }, { ...none, running: 1, total: 1 })
+		).toBe(false);
+		expect(leftOutDifferently(incomplete, none)).toBe(true);
 	});
 
 	it('adds up what several figures leave out', () => {

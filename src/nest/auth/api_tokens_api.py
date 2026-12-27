@@ -28,7 +28,11 @@ answers `api_version`, `as_of`, `from`, `to`, `group_by`, `rows` and
 (`owner_kind`, `user_id`, `service_principal_id`, `project_id`, `platform`,
 `gpu_type`, `period`), `gpu_hours`, `gpu_seconds`, `attempts_counted`, and the
 attempts left out: `attempts_running`, `attempts_pending`,
-`attempts_unavailable`, `attempts_incomplete`. `email` and `display_name` appear
+`attempts_unavailable`, `attempts_incomplete`. The CPU-hours (#460) are on the
+same row: `cpu_hours`, `cpu_seconds`, `cpu_attempts` and the attempts left out of
+them, `cpu_attempts_running`, `cpu_attempts_pending`, `cpu_attempts_unavailable`
+and `cpu_attempts_incomplete`. They are `null` on every row of a query that
+groups or filters by `gpu_type`, since CPU-hours cannot be split by GPU type. `email` and `display_name` appear
 only with `users.read_identity`, for people the token's owner may see. A
 CPU-only Platform's rows answer `gpu_hours` and `gpu_seconds` as `null`. Rows sort
 by their keys; a cursor is bound to its query and range.
@@ -355,6 +359,17 @@ def usage_page_json(page: UsagePage) -> dict[str, object]:
                 "attempts_pending": left.pending,
                 "attempts_unavailable": left.unavailable,
                 "attempts_incomplete": left.incomplete,
+                "cpu_hours": None if row.cpu_seconds is None else _hours(row.cpu_seconds),
+                "cpu_seconds": row.cpu_seconds,
+                "cpu_attempts": row.cpu_attempts,
+                "cpu_attempts_running": row.cpu_uncounted.running if row.cpu_uncounted else None,
+                "cpu_attempts_pending": row.cpu_uncounted.pending if row.cpu_uncounted else None,
+                "cpu_attempts_unavailable": (
+                    row.cpu_uncounted.unavailable if row.cpu_uncounted else None
+                ),
+                "cpu_attempts_incomplete": (
+                    row.cpu_uncounted.incomplete if row.cpu_uncounted else None
+                ),
             }
         )
         rows.append(item)
