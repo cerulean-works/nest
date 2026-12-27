@@ -2060,12 +2060,13 @@ def job_proofs(plan: dict, results: Path) -> tuple[list, list]:
             or prefix != expected
         ):
             own = own or ["the proof does not establish the approved runtime"]
-        elif not own and (locked is None or installed is None):
-            own = ["the proof does not record what the lock names and the environment holds"]
         elif not own:
-            # The lock's packages were read from the bytes whose SHA-256 is approved
-            # above; what the environment holds is compared with them again here.
-            own = environment_problems(installed, locked)
+            if locked is None or installed is None:
+                own = ["the proof does not record what the lock names and the environment holds"]
+            else:
+                # The lock's packages were read from the bytes whose SHA-256 is approved
+                # above; what the environment holds is compared with them again here.
+                own = environment_problems(installed, locked)
         if own:
             problems += [f"rank {rank}: {problem}" for problem in own]
             continue
