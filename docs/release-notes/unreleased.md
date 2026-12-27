@@ -167,6 +167,13 @@
 
 ## Console
 
+- **Platform status pages (#455).** *Platform → Platforms* lists the Platform catalog
+  (name, slug, operator, scheduler, source, status, CPU-only and default markers), and each
+  Platform's page shows its summary at once and loads its run storage health from
+  `GET /api/admin/platforms/<slug>/storage` in its own section (archive, sweep and input deletion
+  counts, latest disk check, and why all-zero counts may just mean the scratch features are off).
+  The Console checks the storage answer's shape before showing it, shows an error in the section
+  if the answer is malformed, and gives the read 10 seconds before showing a timeout error.
 - **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*
   shows each deployment setting that will become Console-tunable (`console.*`,
   `limits.*`) with its effective value and source, and every Controller replica's

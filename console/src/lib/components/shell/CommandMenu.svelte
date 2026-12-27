@@ -97,6 +97,14 @@
 			keywords: ['platform', 'admin', 'setup', 'ready']
 		},
 		{
+			id: 'admin-platforms',
+			label: m.nav_platforms(),
+			href: resolve('/admin/platforms'),
+			icon: 'server',
+			group: m.nav_platform(),
+			keywords: ['cluster', 'scheduler', 'slurm', 'storage', 'admin']
+		},
+		{
 			id: 'admin-users',
 			label: m.nav_users(),
 			href: resolve('/admin/users'),

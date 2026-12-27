@@ -501,3 +501,31 @@ export interface RuntimeSettings {
 	replicas_error?: string | null;
 	replicas: Replica[];
 }
+
+/** A Platform's latest disk check: only its level, percentage and time are kept. */
+export interface PlatformDiskCheck {
+	level: string;
+	/** `null` when the level is `unknown` (the login node didn't answer). */
+	used_percent: number | null;
+	checked_at: string;
+}
+
+/** `GET /api/admin/platforms/{ref}/storage`: run storage health, counts only. */
+export interface PlatformStorage {
+	archive: {
+		pending: number;
+		archived: number;
+		failed: number;
+		refused: number;
+	};
+	sweep: {
+		swept: number;
+		refused: number;
+	};
+	input_deletion: {
+		deleted: number;
+		missing: number;
+		refused: number;
+	};
+	disk: PlatformDiskCheck | null;
+}
