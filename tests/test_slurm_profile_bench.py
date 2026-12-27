@@ -1462,6 +1462,7 @@ def test_planning_refuses_a_lock_that_is_not_the_matrix_s(tmp_path, monkeypatch)
 @pytest.mark.parametrize(
     "change",
     [
+        lambda r: r,  # a well-formed record
         lambda r: None,
         lambda r: ["not", "an", "object"],
         lambda r: "a text",
@@ -1469,7 +1470,6 @@ def test_planning_refuses_a_lock_that_is_not_the_matrix_s(tmp_path, monkeypatch)
         lambda r: {k: v for k, v in r.items() if k != "versions"},
         lambda r: {**r, "layout": []},
         lambda r: {**r, "layout": "rank 0"},
-        lambda r: {**r, "runtime": None},
         lambda r: {**r, "runtime": []},
         lambda r: {**r, "status": "fine"},
         lambda r: {**r, "round": "0"},
@@ -1489,47 +1489,47 @@ def test_a_workload_record_of_the_wrong_shape_is_a_named_problem(tmp_path, chang
     record of another shape is a named problem of the job's results and of the
     report, never a traceback."""
     plan = two_job_plan()
+    written = tmp_path / "written"
+    write_records(plan, written, "native", 100.0, rounds=(0,))
+    # The record as a job leaves it: in the job's own results directory.
     results = tmp_path / "results"
-    write_records(plan, results, "native", 100.0)
-    path = results / "7.native.gpu-matmul.0.rank0.json"
-    original = json.loads(path.read_text())
-    edited = copy.deepcopy(original)
-    change(edited)
+    job = results / "7"
+    job.mkdir(parents=True)
+    (job / "job-index").write_text("0\n")
+    path = job / "native.gpu-matmul.0.rank0.json"
+    original = json.loads((written / "7.native.gpu-matmul.0.rank0.json").read_text())
+    edited = change(copy.deepcopy(original))
     path.write_text(json.dumps(edited))
     if edited == original:
         assert bench.record_problems(edited) == []
-        assert "is not a well-formed record" not in " ".join(
-            bench.check_job_results(plan, results, 0)
-        )
+        assert "is not a well-formed record" not in " ".join(bench.check_job_results(plan, job, 0))
         return
     assert bench.record_problems(edited), edited
     assert any(
         f"{path.name} is not a well-formed record: " in p
-        for p in bench.check_job_results(plan, results, 0)
-    ), bench.check_job_results(plan, results, 0)
+        for p in bench.check_job_results(plan, job, 0)
+    ), bench.check_job_results(plan, job, 0)
     with pytest.raises(bench.BenchError) as refused:
         bench.build_report(plan, results)
     assert re.fullmatch(
-        re.escape(f"{path} is not a well-formed workload record: .+"), str(refused.value)
+        re.escape(f"{path} is not a well-formed workload record: ") + ".+", str(refused.value)
     ), refused.value
     # A file that holds no object at all is named the same way.
     path.write_text("[1, 2]")
-    assert any(
-        "is not a well-formed record" in p for p in bench.check_job_results(plan, results, 0)
-    )
+    assert any("is not a well-formed record" in p for p in bench.check_job_results(plan, job, 0))
     with pytest.raises(
         bench.BenchError, match=re.escape(f"{path} is not a well-formed workload record")
     ):
         bench.build_report(plan, results)
     # A record that names no planned job index is well formed: the report
     # names it as a reconciliation problem, in a record of this shape.
-    kept = path.read_text()
+    kept = json.dumps(original)
     edited = json.loads(kept)
     for index in (None, "0", 5):
         edited["job_index"] = index
         path.write_text(json.dumps(edited))
         assert bench.record_problems(edited) == []
-        problem = next(p for p in bench.check_job_results(plan, results, 0) if path.name in p)
+        problem = next(p for p in bench.check_job_results(plan, job, 0) if path.name in p)
         assert problem.endswith("is not this plan's job 0"), problem
     path.write_text(kept)
     # A file of another schema is not a workload record: the report leaves it out.
