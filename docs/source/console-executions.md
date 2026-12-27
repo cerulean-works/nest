@@ -470,9 +470,10 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   directory by the shape of its name only and nothing says that Nest made
   it. An operator who finds such a directory looks at what it holds and
   removes it by hand only when nothing there is needed. A file named `t` in
-  that directory counts as Nest's mark only when it is an empty regular file:
-  when it is there and is not, the sweep answers `mismatch quarantine-busy` and
-  touches nothing in the directory. A sweep stopped while it removes the
+  that directory counts as Nest's mark only when it is an empty regular file
+  that is not a link and has a link count of exactly 1, read without following
+  links: when it is there and is not, the sweep answers `mismatch quarantine-busy`
+  and touches nothing in the directory. A sweep stopped while it removes the
   emptied file and its mark can leave that directory with the mark `t` alone
   and empty; the next sweep then answers `missing` for that file. That leftover
   holds no bytes and is safe to remove. Each run is

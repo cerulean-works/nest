@@ -1162,6 +1162,64 @@ exit 99
                 with open(self.path, "wb") as f:
                     f.write(b"the output\n")
 
+    def assert_a_t_that_is_not_nests_mark_refuses(self, made):
+        """A quarantine directory with an empty `f` and a `t` made by `made`.
+
+        The file is not at its old name, so the sweep reaches the check of the
+        mark. The answer is `mismatch quarantine-busy` and nothing changes."""
+        quarantine = os.path.join(self.attempt, ".nest-sweep-user.out.aBcD1234")
+        os.mkdir(quarantine)
+        with open(os.path.join(quarantine, "f"), "wb"):
+            pass
+        mark = os.path.join(quarantine, "t")
+        made(mark)
+        os.unlink(self.path)
+        self.assertEqual(self.delete(), "mismatch quarantine-busy")
+        self.assertEqual(sorted(os.listdir(quarantine)), ["f", "t"])
+
+    def assert_elsewhere_is_an_empty_file(self, elsewhere):
+        self.assertTrue(os.path.isfile(elsewhere) and not os.path.islink(elsewhere))
+        with open(elsewhere, "rb") as f:
+            self.assertEqual(f.read(), b"")
+
+    def test_a_file_named_t_linked_to_another_file_is_not_nests_mark(self):
+        # Nest's mark is an empty regular file with a link count of exactly 1,
+        # read without following links. This fails without the link count in
+        # the guard.
+        elsewhere = os.path.join(self.root, "elsewhere")
+        with open(elsewhere, "wb"):
+            pass
+
+        def link(mark):
+            os.link(elsewhere, mark)
+
+        self.assert_a_t_that_is_not_nests_mark_refuses(link)
+        # The other name of that file is still there and is still empty.
+        self.assert_elsewhere_is_an_empty_file(elsewhere)
+        mark = os.path.join(self.attempt, ".nest-sweep-user.out.aBcD1234", "t")
+        self.assertTrue(os.path.samefile(elsewhere, mark))
+        self.assertEqual(os.stat(mark).st_nlink, 2)
+
+    def test_a_file_named_t_that_is_a_fifo_is_not_nests_mark(self):
+        # This fails without `test -f` in the guard.
+
+        self.assert_a_t_that_is_not_nests_mark_refuses(os.mkfifo)
+        mark = os.path.join(self.attempt, ".nest-sweep-user.out.aBcD1234", "t")
+        self.assertTrue(stat.S_ISFIFO(os.lstat(mark).st_mode))
+
+    def test_a_file_named_t_that_is_a_dangling_link_is_not_nests_mark(self):
+        # A dangling link fails `test -f` too, so this fails only when `test -f`
+        # and `! test -L` are both dropped from the guard. Dropping `! test -L`
+        # alone fails the earlier test, whose link is to an empty file.
+
+        def link(mark):
+            os.symlink(os.path.join(self.root, "not-there"), mark)
+
+        self.assert_a_t_that_is_not_nests_mark_refuses(link)
+        mark = os.path.join(self.attempt, ".nest-sweep-user.out.aBcD1234", "t")
+        self.assertTrue(stat.S_ISLNK(os.lstat(mark).st_mode))
+        self.assertFalse(os.path.exists(mark))
+
     def test_a_directory_holding_only_a_dotfile_a_subdirectory_or_a_dangling_link_refuses(self):
         for made in ("dotfile", "subdirectory", "dangling link"):
             with self.subTest(made=made):
