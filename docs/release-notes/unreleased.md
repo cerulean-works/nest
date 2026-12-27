@@ -273,15 +273,18 @@
   button) take a row of their own under the title, right-aligned, and wrap there.
   Before, they stayed on the row of the title and ran past the edge of the
   screen on a phone 360 px wide. At any other width the header is as before.
-- **The Usage page shows an error when Nest's answer cannot be read (#460).**
+- - **The Usage page shows an error when Nest's answer cannot be read (#460).**
   The Console checks the shape of the answer of the usage page before it draws
   any figure from it. An answer of the wrong shape, or one that does not come
   within 30 seconds, shows the page's error with *Try again* instead of broken
   figures. While another range is being read, or after its read failed, the
   figures of the range shown before stay on screen and the page says that they
-  are from it. On a Project's usage page and the admin usage page, a read made
-  after the range changes ends after the same 30 seconds; the first read of
-  those pages has no limit.
+  are from it. Only the newest read counts: an answer or a failure that comes
+  after another range was picked, or after the range picked was read again,
+  changes nothing. A Project's usage page and the admin usage page get the same
+  correction: only the newest of their reads counts. On them, a read made after
+  the range changes ends after the same 30 seconds, and their first read has no
+  limit.
 - **Platform status pages (#455).** *Platform → Platforms* lists the Platform catalog
   (name, slug, operator, scheduler, source, status, CPU-only and default markers), and each
   Platform's page shows its summary at once and loads its run storage health from
