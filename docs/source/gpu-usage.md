@@ -71,6 +71,15 @@ from 23:00 to 01:00 adds one hour to the day that ends at midnight and one to th
 next, so consecutive ranges add up to their total and no hour is counted twice. An
 attempt counts in *Attempts* in every range it ran in.
 
+When another range is picked, the figures stay until its answer comes, and the page
+says that they are from the range shown before. A read that Nest does not finish
+within 30 seconds, or whose answer is not a usage answer, leaves them there with an
+error and *Try again*, which reads the range picked again. When the page's first
+read ends that way, it shows the error with *Try again* and no figure. The Console
+checks the shape of every answer of the usage page before it draws a figure from
+it. A Project's usage page and the admin usage page end a read after the same 30
+seconds and say that it failed; they do not check the shape of an answer.
+
 ### CPU-hours
 
 The CPU-hours of one attempt are the CPUs Slurm allocated to it (`cpu=` in

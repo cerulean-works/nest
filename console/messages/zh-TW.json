@@ -1538,5 +1538,8 @@
 	"platforms_storage_error_title": "無法讀取執行存放區狀態",
 	"platforms_storage_off_note": "封存、已驗證清理、輸入檔刪除和磁碟檢查預設為停用，因此數值 0 可能代表尚未記錄任何資料。",
 	"platforms_storage_timeout": "Nest 未及時回應存放區讀取。請再試一次。",
-	"platforms_storage_malformed": "Nest 傳回的存放區內容無法讀取。"
+	"platforms_storage_malformed": "Nest 傳回的存放區內容無法讀取。",
+	"usage_load_timeout": "Nest 未及時回應用量讀取。請再試一次。",
+	"usage_load_malformed": "Nest 傳回的用量內容無法讀取。",
+	"usage_figures_old": "這些數字是先前期間的資料。您所選的期間尚未讀取，或無法讀取。"
 }
