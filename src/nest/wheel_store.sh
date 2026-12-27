@@ -655,6 +655,10 @@ write_list() {
 # A file that is set aside is called `.gc.<token>.<name>`, in the same directory. No other
 # step uses that name. `check_final` calls its own files `.aside.*`: those had a wrong
 # hash, and never come back.
+#
+# Each of them reads the store's marker again right before it renames or deletes a file:
+# where mv isn't atomic, another deployment's marker can replace this one's meanwhile, and
+# then its files are not this Controller's to touch.
 
 # Sets ENTRIES to the regular expression for the paths, below the store, of what the
 # cleanup handles in $WHAT. `aside` stands for everything `take` has set aside. PRIVATE is
@@ -758,8 +762,10 @@ take() {
         fi
         if [[ "$WHAT" == wheels ]]; then
             SHA=$NAME
+            check_marker
             remove_receipts
         fi
+        check_marker
         mv -nT -- "$DIR/$NAME" "$private"
         if [[ "$(identity "$private")" == "$file" ]]; then
             taken+=1
@@ -768,6 +774,7 @@ take() {
         # Another file came in between, or another node was faster.
         taken+=0
         if [[ -e "$private" || -L "$private" ]]; then
+            check_marker
             put_back "$private" "$DIR/$NAME" || result tool_failed tool=mv
         fi
     done < <(printf '%s\n' "$TAKE")
@@ -790,11 +797,15 @@ settle() {
         name=${name#*.}
         if ! describe "$DIR/$NAME"; then
             ended+=g
-        elif [[ "$what" == delete && "$KIND $OWNER $LINKS" == "f $EUID 1" ]]; then
+            continue
+        fi
+        # Another link means that a build may use it.
+        [[ "$KIND $OWNER $LINKS" == "f $EUID 1" ]] || what=back
+        check_marker
+        if [[ "$what" == delete ]]; then
             remove "$DIR/$NAME"
             ended+=d
         else
-            # Another link means that a build may use it.
             put_back "$DIR/$NAME" "$DIR/$name" || result tool_failed tool=mv
             ended+=b
         fi
@@ -824,6 +835,7 @@ sweep() {
         [[ "$path" != */.checked.* || "$size" == 0 ]] || continue
         changed=${changed%%.*} status=${status%%.*}
         (( NOW - (changed > status ? changed : status) >= AGE )) || continue
+        check_marker
         remove "$path"
         count=$(( count + 1 )) bytes=$(( bytes + size ))
     done < <(printf '%s\n' "$found")

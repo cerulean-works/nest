@@ -34,7 +34,7 @@ class _Store(WheelStore):
     def __init__(self, *args: Any, **values: Any):
         super().__init__(*args, **values)
         self.steps: list[str] = []
-        self.after: dict[str, Callable[[], None]] = {}
+        self.after: dict[str, Callable[[], object]] = {}
 
     def _step(self, op, values, **options):
         self.steps.append(op)
@@ -400,6 +400,18 @@ class FailureTests(_CleanupBase):
         self.assertEqual([file.sha256 for file in done.deleted], [OTHER.sha256])
         self.assertEqual((done.back, self.told), (1, [[done.deleted[0].path]]))
         self.assert_back(self.wheel)
+
+    def test_a_store_that_became_another_deployments_is_left_as_it_is(self):
+        """Its marker is replaced after the files were set aside."""
+        marker = self.path / ".nest-store"
+        ours = marker.read_text()
+        self.store.after["take"] = lambda: marker.write_text(f"{self.beta.id}\n")
+        with self.assertRaises(UnsettledError) as caught:
+            self.collect()
+        self.assertIsInstance(caught.exception.__cause__, WheelStoreError)
+        self.assertEqual(len(list((self.path / "wheels").glob(".gc.*"))), 2)
+        marker.write_text(ours)
+        self.assertEqual(len(self.leftovers().deleted), 2)
 
     def test_a_lost_end_is_said_and_can_be_repeated(self):
         def cut_off():

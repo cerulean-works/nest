@@ -1355,6 +1355,106 @@ def test_the_two_kinds_of_private_files_never_mix(cleaned, kind):
     assert (cleaned.path / kind / A).read_bytes() == b"data"
 
 
+def _replaced(node: Node, tool: str, *, after: int) -> UUID:
+    """Another deployment's marker replaces this one's once `tool` ran so often."""
+    theirs, log = uuid4(), node.tools / f"{tool}.log"
+    log.touch()
+    node.tool(
+        tool,
+        f'{shutil.which(tool, path=SYSTEM)} "$@"; status=$?; echo >> {log}\n'
+        f"(( $(wc -l < {log}) != {after} )) || echo {theirs} > {node.path}/.nest-store\n"
+        "exit $status",
+    )
+    return theirs
+
+
+def test_no_step_touches_a_file_after_the_marker_was_replaced(cleaned):
+    """Between any two steps of the cleanup."""
+    store, marker = cleaned.store, cleaned.path / ".nest-store"
+    for sha256 in (A, B):
+        _stored(cleaned, "wheels", sha256)
+    [first, second] = _seen(cleaned, "wheels").values()
+    assert store.set_aside([first], TOKEN) == (True,)
+    _private(cleaned)
+    _days_later(cleaned, 2)
+    marker.write_text(f"{uuid4()}\n")
+    before = _contents(cleaned)
+    aside = aside_path(first.path, TOKEN)
+    steps: list[Callable[[], Any]] = [
+        lambda: store.survey("wheels"),
+        lambda: store.set_aside([second], TOKEN),
+        lambda: store.settle([(aside, True)]),
+        lambda: store.settle([(aside, False)]),
+        lambda: store.sweep(),
+    ]
+    _refused(steps, "platform")
+    assert _contents(cleaned) == before
+    marker.write_text(f"{PLATFORM}\n")
+    assert store.settle([(aside, False)]) == ("back",)
+
+
+def test_setting_aside_stops_when_the_marker_is_replaced(cleaned):
+    for sha256 in (A, B):
+        _stored(cleaned, "wheels", sha256)
+    files = list(_seen(cleaned, "wheels").values())
+    _replaced(cleaned, "mv", after=1)
+    _refused([lambda: cleaned.store.set_aside(files, TOKEN)], "platform")
+    assert not (cleaned.path / "wheels" / A).exists() and (cleaned.path / "wheels" / B).exists()
+
+
+def test_receipts_stay_when_the_marker_is_replaced(cleaned):
+    _stored(cleaned, "wheels")
+    receipt = cleaned.path / "partial" / f".checked.{A}.{'2' * 32}"
+    receipt.touch()
+    files = list(_seen(cleaned, "wheels").values())
+    _replaced(cleaned, "flock", after=1)
+    _refused([lambda: cleaned.store.set_aside(files, TOKEN)], "platform")
+    assert receipt.exists() and (cleaned.path / "wheels" / A).exists()
+
+
+def test_a_wheel_stays_when_the_marker_is_replaced_after_its_receipts(cleaned):
+    _stored(cleaned, "wheels")
+    (cleaned.path / "partial" / f".checked.{A}.{'2' * 32}").touch()
+    files = list(_seen(cleaned, "wheels").values())
+    _replaced(cleaned, "rm", after=1)
+    _refused([lambda: cleaned.store.set_aside(files, TOKEN)], "platform")
+    assert (cleaned.path / "wheels" / A).exists()
+
+
+def test_another_file_does_not_go_back_when_the_marker_is_replaced(cleaned, tmp_path):
+    path = _stored(cleaned, "wheels")
+    [file] = _seen(cleaned, "wheels").values()
+    newer = tmp_path / "newer"
+    newer.write_bytes(b"newer")
+    mv, theirs = shutil.which("mv", path=SYSTEM), uuid4()
+    cleaned.tool(
+        "mv", f'{mv} -f {newer} {path}; {mv} "$@"; echo {theirs} > {cleaned.path}/.nest-store'
+    )
+    _refused([lambda: cleaned.store.set_aside([file], TOKEN)], "platform")
+    assert not path.exists()
+    assert (cleaned.path / aside_path(file.path, TOKEN)).read_bytes() == b"newer"
+
+
+@pytest.mark.parametrize("delete", [True, False])
+def test_settling_stops_when_the_marker_is_replaced(cleaned, delete):
+    paths = [_stored(cleaned, "wheels", sha256) for sha256 in (A, B)]
+    private = _aside(cleaned, *paths)
+    # Putting back removes the private name as well.
+    _replaced(cleaned, "rm", after=1)
+    items = [(_below(cleaned, path), delete) for path in private]
+    _refused([lambda: cleaned.store.settle(items)], "platform")
+    assert not private[0].exists() and private[1].exists()
+    assert paths[0].exists() != delete and not paths[1].exists()
+
+
+def test_a_sweep_stops_when_the_marker_is_replaced(cleaned):
+    paths = _private(cleaned)
+    _days_later(cleaned, 2)
+    _replaced(cleaned, "rm", after=2)
+    _refused([lambda: cleaned.store.sweep()], "platform")
+    assert sum(path.exists() for path in paths.values()) == 3
+
+
 def test_other_names_are_never_swept(cleaned, tmp_path):
     others = [
         cleaned.path / "wheels" / A,
