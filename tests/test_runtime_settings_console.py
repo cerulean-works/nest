@@ -31,6 +31,7 @@ from nest.authz import AccessDeniedError, AdminService, Principal
 from nest.authz.admin import SettingsChange
 from nest.config import HOSTED_AUTH_URL, load_database_config
 from nest.db import Database, DatabaseError, upgrade
+from nest.db.config_versions import ConfigVersionStore
 from nest.db.config_versions import append_version as real_append_version
 from nest.db.config_versions import current_version as real_current_version
 from nest.runtime_settings import (
@@ -1385,16 +1386,19 @@ class ConsoleSettingsHTTPTests(_ConsoleBase):
             check_interval=3600,
         )
         self.addCleanup(monitor.stop)
-        real_current = monitor.store.current
-        failing = {"first": True}
 
-        def current():
-            if failing["first"]:
-                failing["first"] = False
-                raise DatabaseError("Cannot read the stored settings: down")
-            return real_current()
+        class FailingOnceStore(ConfigVersionStore):
+            def __init__(self, database: Database):
+                super().__init__(database)
+                self.fail = True
 
-        monitor.store.current = current  # type: ignore[method-assign]
+            def current(self):
+                if self.fail:
+                    self.fail = False
+                    raise DatabaseError("Cannot read the stored settings: down")
+                return super().current()
+
+        monitor.store = FailingOnceStore(self.db)
         with self.assertLogs("nest.settings", "WARNING"):
             monitor.start()
         self.assertTrue(monitor.unavailable)
