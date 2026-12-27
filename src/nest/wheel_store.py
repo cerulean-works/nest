@@ -610,7 +610,7 @@ class WheelStore:
     def sweep(self, age: timedelta = SWEEP_AGE) -> tuple[int, int]:
         """
         Deletes what killed steps left and nobody can need, when nothing changed there for
-        `age`: files that a check found damaged, receipts, unfinished lists and markers.
+        `age`: files that a check found damaged, receipts and unfinished lists.
 
         Returns:
             `tuple[int, int]`: How many files, and their bytes.

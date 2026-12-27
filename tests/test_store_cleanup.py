@@ -402,15 +402,14 @@ class FailureTests(_CleanupBase):
         self.assert_back(self.wheel)
 
     def test_a_store_that_became_another_deployments_is_left_as_it_is(self):
-        """Its marker is replaced after the files were set aside."""
-        marker = self.path / ".nest-store"
-        ours = marker.read_text()
-        self.store.after["take"] = lambda: marker.write_text(f"{self.beta.id}\n")
+        """Its name appears in the marker after the files were set aside."""
+        theirs = self.path / ".nest-store" / str(self.beta.id)
+        self.store.after["take"] = lambda: theirs.mkdir(mode=0o700)
         with self.assertRaises(UnsettledError) as caught:
             self.collect()
         self.assertIsInstance(caught.exception.__cause__, WheelStoreError)
         self.assertEqual(len(list((self.path / "wheels").glob(".gc.*"))), 2)
-        marker.write_text(ours)
+        theirs.rmdir()
         self.assertEqual(len(self.leftovers().deleted), 2)
 
     def stuck(self, sha256: str) -> None:

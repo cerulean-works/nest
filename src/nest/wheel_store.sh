@@ -656,9 +656,9 @@ write_list() {
 # step uses that name. `check_final` calls its own files `.aside.*`: those had a wrong
 # hash, and never come back.
 #
-# Each of them reads the store's marker again right before it renames or deletes a file:
-# where mv isn't atomic, another deployment's marker can replace this one's meanwhile, and
-# then its files are not this Controller's to touch.
+# Each of them checks the store's marker again right before it renames or deletes a file.
+# Another deployment that started at the same time can have added its name meanwhile, and
+# then nobody knows whose files these are.
 
 # Sets ENTRIES to the regular expression for the paths, below the store, of what the
 # cleanup handles in $WHAT. `aside` stands for everything `take` has set aside. PRIVATE is
@@ -673,7 +673,6 @@ name_entries() {
         wheels | lists) ENTRIES="$WHAT/$hash" ;;
         partial) ENTRIES="partial/$partial" ;;
         aside) ENTRIES=$ASIDE ;;
-        store) ENTRIES="\\.nest-store\\.$id\\.[0-9]+" ;;
         *) result tool_failed tool=bash ;;
     esac
 }
@@ -811,20 +810,20 @@ settle() {
 }
 
 # Deletes what steps that were killed have left, and needs no database for: files that
-# `check_final` found damaged, empty receipts, and lists and markers never finished.
+# `check_final` found damaged, empty receipts, and lists never finished.
 #
 # Their age is that of the last change of any kind: a rename doesn't change the
 # modification time, and a wheel that was just set aside may still be a good one.
 sweep() {
     local path size changed status count=0 bytes=0 found
-    WHAT=store
+    WHAT=aside
     name_entries
     check_store
     take_lock
     read_clock
-    found=$(find "$STORE" "$STORE/wheels" "$STORE/partial" "$STORE/lists" \
+    found=$(find "$STORE/wheels" "$STORE/partial" "$STORE/lists" \
         -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f -user "$EUID" \
-        -regextype posix-extended -regex ".*/($ENTRIES|$PRIVATE)" \
+        -regextype posix-extended -regex ".*/($PRIVATE)" \
         -printf '%p %s %T@ %C@\n') || result tool_failed tool=find
     while read -r path size changed status; do
         [[ -n "$path" ]] || continue
