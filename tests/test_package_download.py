@@ -543,8 +543,9 @@ def test_what_one_run_fetches_of_a_shared_wheel_counts_once_for_the_other():
 def test_a_shared_wheel_stays_reserved_until_the_last_run_ends(left):
     space = Space(50 * GB)
     assert _both(space, more=0)
-    space.holds("A", TORCH, GB)
-    space.end("A" if left == "B" else "B")
+    gone = "A" if left == "B" else "B"
+    space.holds(gone, TORCH, GB)
+    space.end(gone)
     assert not _admits(space, "C", 3 * GB + 1, used=None)
     assert _admits(space, "C", 3 * GB, used=None)
     space.end("C")
@@ -558,12 +559,14 @@ def test_a_shared_wheel_stays_reserved_until_the_last_run_ends(left):
 def test_a_run_that_looks_again_leaves_a_shared_wheel_to_the_others():
     space = Space(50 * GB)
     assert _both(space, more=0)
-    # Now `A` needs nothing that `B` needs.
-    assert space.admit("A", holds(used=44 * GB), [_own("A", GB)])
-    space.end("A")
-    assert not _admits(space, "C", 3 * GB + 1, used=None)
+    # Now `A` needs something else, beside what `B` still needs.
+    assert not space.admit("A", holds(used=44 * GB), [_own("A", 3 * GB + 1)])
+    assert space.admit("A", holds(used=44 * GB), [_own("A", 3 * GB)])
     space.end("B")
-    assert space._files == {}
+    assert _admits(space, "C", 3 * GB, used=None)
+    space.end("C")
+    # And what it needed before is no other download's.
+    assert space.admit("A", holds(used=44 * GB), [_own("other", 6 * GB)])
 
 
 @pytest.mark.parametrize("other", [{"url": "https://b.test/torch.whl"}, {"size": 3 * GB - 1}])

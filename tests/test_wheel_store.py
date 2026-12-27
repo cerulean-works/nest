@@ -892,6 +892,20 @@ def test_a_kill_between_the_two_directories_is_completed_by_the_next_prepare(nod
     assert _marks(node) == [str(PLATFORM)]
 
 
+def test_a_marker_that_could_not_be_read_is_not_taken_for_an_empty_one(node):
+    node.store.prepare([])
+    marker, theirs = node.path / ".nest-store", uuid4()
+    (marker / str(PLATFORM)).rename(marker / str(theirs))
+    find, once = shutil.which("find", path=SYSTEM), node.tools / "once"
+    node.tool(
+        "find",
+        f'if [[ "$1 $2" == "{marker} -mindepth" && ! -e {once} ]]; then touch {once}; exit 1; fi\n'
+        f'exec {find} "$@"',
+    )
+    assert node.reason(node.store.prepare, []) == "tool_failed"
+    assert _marks(node) == [str(theirs)]
+
+
 def test_a_marker_that_cannot_be_made_or_read_is_reported(node):
     _before_the_name(node, "exit 1")
     with pytest.raises(WheelStoreError) as caught:
@@ -1047,7 +1061,9 @@ def test_names_that_change_while_the_builds_are_walked_need_no_second_listing(no
     node.store.prepare([])
     path = node.path / "partial" / "file"
     path.write_bytes(DATA)
-    walks = _walks(node, f'real "$@"; mv {path} {node.path}/wheels/file')
+    deleted = node.path / "lists" / "file"
+    deleted.write_bytes(DATA)
+    walks = _walks(node, f'real "$@"; mv {path} {node.path}/wheels/file; rm {deleted}')
     assert node.store.prepare([_absent()]).used == _du(node)
     assert walks() == "wl"
 
