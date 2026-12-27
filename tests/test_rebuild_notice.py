@@ -14,6 +14,7 @@ import time
 from unittest import mock
 
 import grpc
+from test_console_executions import _ConsoleExecutionsBase
 from test_detached import _DetachedBase
 from test_package_runs import _StoreBase
 from test_registry_admission import browser
@@ -171,6 +172,37 @@ class CallerTests(_NoticeBase):
         self.assertNotIn("canary", "\n".join(logs.output) + json.dumps(events))
 
 
+class ConsoleTests(_ConsoleExecutionsBase, _NoticeBase):
+    def test_the_console_answers_as_the_status_read_does(self):
+        execution_id = self.checked()
+        notice = {"environment_id": ENV, "packages": 2}
+        for user, names in (
+            (self.owner, NAMES),
+            (self.admin, NAMES),
+            (self.member, NAMES),
+            (self.viewer, None),
+        ):
+            with self.subTest(names=names):
+                answer = self.ok("GET", self.path(execution_id), user)
+                [attempt] = answer["attempts"]
+                self.assertEqual(attempt["rebuild_notice"], {**notice, "names": names})
+                self.assertEqual(answer["permissions"]["read_output"], names is not None)
+                self.assertEqual("canary" in json.dumps(answer), names is not None)
+                self.assertNotIn("canary", json.dumps(self.ok("GET", self.path(), user)))
+        self.projects.change_role(browser(self.owner), self.project, self.member, "viewer")
+        answer = self.ok("GET", self.path(execution_id), self.member)
+        self.assertEqual(answer["attempts"][0]["rebuild_notice"], {**notice, "names": None})
+
+    def test_a_platform_without_a_store_reads_nothing(self):
+        execution_id = self.checked()
+        self.store(None)
+        with mock.patch.object(PackageRegistry, "__init__", side_effect=AssertionError):
+            answer = self.ok("GET", self.path(execution_id), self.owner)
+            [row] = self.ok("GET", self.path(), self.owner)["executions"]
+        self.assertIsNone(answer["attempts"][0]["rebuild_notice"])
+        self.assertIsNone(row["package_download"])
+
+
 class ServiceTests(_ServiceBase, _NoticeBase):
     def test_a_service_principal_sees_the_names_of_its_own_runs_only(self):
         mine, theirs = self.checked(self.svc), None
@@ -235,6 +267,24 @@ class CallTests(_StoreBase):
         self.until(lambda: self.links() == 2)
         notice = self.get(execution_id).rebuild_notice
         self.assertEqual((notice.environment_id, list(notice.names)), (environment_id, NAMES))
+
+    def test_a_run_of_another_project_learns_nothing_about_who_was_first(self):
+        environment_id = self.known()
+        first = self.attempts()[0]["execution_id"]
+        call = self.blocking(token=self.token_outsider, project=self.other)
+        self.assertNames(call, NAMES, environment_id)
+        [mine] = {a["execution_id"] for a in self.attempts()} - {
+            r["execution_id"]
+            for r in self.sql(
+                "SELECT execution_id FROM executions WHERE project_id = %s", self.project
+            )
+        }
+        console, who, project = self.console(self.token_outsider, self.other)
+        detail = console.detail(who, project, mine)
+        self.assertIn("canary", str(detail))
+        for answer in (call.trailing_metadata(), detail):
+            for secret in (first, self.project, self.member, self.store_path):
+                self.assertNotIn(str(secret), str(answer))
 
     def test_an_environment_without_a_refusal_has_no_notice(self):
         self.background.answer = ()

@@ -37,6 +37,7 @@ __all__ = [
     "notice_text",
     "read_notice",
     "read_rebuild_notice",
+    "read_selections",
     "rebuild_notice",
     "shortened",
     "valid_names",
@@ -140,14 +141,25 @@ def read_rebuild_notice(
             for the run's output, never with `run.read` alone.
     """
     attempt_id = record.get("attempt_id")
-    if admission.profile.wheel_store is None or attempt_id is None:
+    if attempt_id is None:
         return None
+    found = read_selections(admission, record["execution_id"], project_id=record["project_id"])
+    return rebuild_notice(found.get(attempt_id), names=names)
+
+
+def read_selections(
+    admission: RegistryAdmission, execution_id: str, *, project_id: Any
+) -> Mapping[int, EnvironmentSelection]:
+    """The results linked to an authorized execution's attempts, by attempt ID. **They have
+    the package names**: show them through [`package_status.rebuild_notice`]. Nothing is
+    read on a Platform without a wheel store."""
+    if admission.profile.wheel_store is None:
+        return {}
     from .db.packages import PackageRegistry
 
-    found = PackageRegistry(admission.registry.database).selections(
-        record["execution_id"], project_id=record["project_id"]
+    return PackageRegistry(admission.registry.database).selections(
+        execution_id, project_id=project_id
     )
-    return rebuild_notice(found.get(attempt_id), names=names)
 
 
 def in_time[T](read: Callable[[], T | None], seconds: float = NOTICE_SECONDS) -> T | None:
