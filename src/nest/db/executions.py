@@ -49,14 +49,14 @@ import json
 import re
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, LiteralString
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from .. import signals
+from .. import interconnect, signals
 from .._logging import get_logger
 from ..backends.slurm import new_execution_id
 from ..config import AdmissionLimits
@@ -167,6 +167,12 @@ _ATTEMPT_COLUMNS = (
     "to_jsonb(a) ->> 'python_version' AS python_version, "
     "to_jsonb(a) ->> 'function_module' AS function_module, "
     "to_jsonb(a) ->> 'function_name' AS function_name"
+)
+# The per-attempt preflight report (0056) is up to 512 KiB, so it is selected only
+# where a caller may see it, never by a listing. Read through to_jsonb so a
+# database not yet upgraded reads NULL.
+_ATTEMPT_DETAIL_COLUMNS = (
+    _ATTEMPT_COLUMNS + ", to_jsonb(a) -> 'interconnect_report' AS interconnect_report"
 )
 _ATTEMPT_FROM = "execution_attempts a JOIN hpc_platforms p ON p.id = a.platform_id"
 # Restricts an attempt query to one Project; its parameter comes first.
@@ -1413,6 +1419,11 @@ class Attempt:
         call ([`db.executions.CallIdentity`]): The Python version and function
             name the caller sent; empty for an attempt recorded before 0030 or
             from an SDK that did not send them.
+        interconnect (`dict | None`): The attempt's validated interconnect
+            preflight report (migration 0056, see
+            [`interconnect.parse_report`]), or `None` when none was recorded
+            (an older worker or attempt, a call that did not reach the check, or
+            a listing that does not load it).
     """
 
     id: int
@@ -1482,11 +1493,42 @@ class Attempt:
     cancel_signalled_at: datetime | None = None
     cancel_requested_by_service_principal_id: UUID | None = None
     call: CallIdentity = field(default_factory=lambda: CallIdentity())
+    interconnect: dict[str, Any] | None = None
 
     @property
     def no_sbatch_issued(self) -> bool:
         """Whether the durable fence proves no `sbatch` was issued for the attempt."""
         return self.sbatch_fence == "armed"
+
+
+@dataclass(frozen=True)
+class InterconnectResult:
+    """
+    One recorded interconnect preflight result, for a Platform's recent-results
+    view (0056).
+
+    Attributes:
+        attempt_id (`int`): The execution attempt's record ID.
+        execution_id (`str`): The execution.
+        project_id (`UUID`): The Project the execution belongs to.
+        project_name (`str`): That Project's name (kept even when deleted).
+        attempt (`int`): The attempt number.
+        status (`str`): `PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`.
+        reason_code (`str | None`): The closed reason code, or `None`.
+        node_count (`int`): Nodes checked (`0` when `SKIPPED`).
+        recorded_at (`datetime`): When the Controller collected and stored the
+            report, not a timestamp taken from the worker report.
+    """
+
+    attempt_id: int
+    execution_id: str
+    project_id: UUID
+    project_name: str
+    attempt: int
+    status: str
+    reason_code: str | None
+    node_count: int
+    recorded_at: datetime
 
 
 @dataclass(frozen=True)
@@ -1659,6 +1701,11 @@ def _attempt(
         ),
         call=CallIdentity(
             row.get("python_version"), row.get("function_module"), row.get("function_name")
+        ),
+        interconnect=(
+            interconnect.normalize_stored_report(row["interconnect_report"])
+            if isinstance(row.get("interconnect_report"), dict)
+            else None
         ),
     )
 
@@ -2478,6 +2525,46 @@ class ExecutionRegistry:
                 "WHERE id = %s AND status = 'submitting' AND runtime_digest IS NULL "
                 "RETURNING id",
                 (runtime_digest, attempt_id),
+            ).fetchone()
+        return row is not None
+
+    def record_interconnect(
+        self, attempt_id: int, raw: bytes | bytearray | str | Mapping[str, Any]
+    ) -> bool:
+        """
+        Re-validates an untrusted worker `interconnect.json` report
+        ([`interconnect.parse_report`]) and stores its bounded, normalized form on
+        the attempt, once (migration 0056). A repeated or late write changes
+        nothing.
+
+        Returns:
+            `bool`: Whether it was recorded; `False` when the attempt does not
+                exist or already has a report.
+
+        Raises:
+            [`interconnect.InvalidInterconnectReport`]: If the report is
+                malformed, inconsistent or too large.
+        """
+        report = interconnect.parse_report(raw)
+        # Collection time is the Controller's clock: the worker report and its
+        # timestamps are untrusted and cannot place a result in the admin list.
+        recorded_at = datetime.now(UTC).replace(microsecond=0)
+        report["recorded_at"] = recorded_at.isoformat(timespec="seconds")
+        with transaction(self.database, None, "record an attempt's interconnect report") as cursor:
+            row = cursor.execute(
+                "UPDATE execution_attempts SET interconnect_report = %s, "
+                "interconnect_status = %s, interconnect_reason = %s, "
+                "interconnect_node_count = %s, interconnect_recorded_at = %s, "
+                "updated_at = now() "
+                "WHERE id = %s AND interconnect_report IS NULL RETURNING id",
+                (
+                    _jsonb(report),
+                    report["status"],
+                    report.get("reason"),
+                    report["node_count"],
+                    recorded_at,
+                    attempt_id,
+                ),
             ).fetchone()
         return row is not None
 
@@ -3517,7 +3604,8 @@ class ExecutionRegistry:
         """
         with transaction(self.database, None, "read an execution attempt") as cursor:
             row = cursor.execute(
-                f"SELECT {_ATTEMPT_COLUMNS} FROM {_ATTEMPT_FROM} WHERE a.id = %s", (attempt_id,)
+                f"SELECT {_ATTEMPT_DETAIL_COLUMNS} FROM {_ATTEMPT_FROM} WHERE a.id = %s",
+                (attempt_id,),
             ).fetchone()
             return self._load_attempt(cursor, row) if row else None
 
@@ -3537,12 +3625,50 @@ class ExecutionRegistry:
         project = as_uuid(project_id, "project_id")
         with transaction(self.database, None, "read execution attempts") as cursor:
             rows = cursor.execute(
-                f"SELECT {_ATTEMPT_COLUMNS} FROM {_ATTEMPT_FROM} "
+                f"SELECT {_ATTEMPT_DETAIL_COLUMNS} FROM {_ATTEMPT_FROM} "
                 "JOIN executions e USING (execution_id) "
                 "WHERE a.execution_id = %s AND e.project_id = %s ORDER BY a.attempt_number",
                 (execution_id, project),
             ).fetchall()
             return [self._load_attempt(cursor, row) for row in rows]
+
+    def interconnect_results(
+        self, platform_id: UUID | str, *, limit: int = 50
+    ) -> list[InterconnectResult]:
+        """
+        Recorded interconnect preflight results on a Platform, newest first, at
+        most `limit` (1 to 100). Controller-internal: the platform administrator
+        API authorizes the caller before reading across Projects.
+
+        Raises:
+            `ValueError`: If `limit` is not an integer from 1 to 100.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        with transaction(self.database, None, "read Platform interconnect results") as cursor:
+            rows = cursor.execute(
+                "SELECT a.id AS attempt_id, a.execution_id, e.project_id, "
+                "p.name AS project_name, a.attempt_number AS attempt, "
+                "a.interconnect_status AS status, "
+                "COALESCE(a.interconnect_report ->> 'reason_code', '') AS reason_code, "
+                "COALESCE(a.interconnect_reason, a.interconnect_report ->> 'reason', '') "
+                "AS reason_phrase, "
+                "a.interconnect_node_count AS node_count, "
+                "a.interconnect_recorded_at AS recorded_at "
+                "FROM execution_attempts a "
+                "JOIN executions e ON e.execution_id = a.execution_id "
+                "JOIN projects p ON p.id = e.project_id "
+                "WHERE a.platform_id = %s AND a.interconnect_report IS NOT NULL "
+                "ORDER BY a.interconnect_recorded_at DESC, a.id DESC LIMIT %s",
+                (as_uuid(platform_id, "platform_id"), limit),
+            ).fetchall()
+        results = []
+        for row in rows:
+            phrase = row.pop("reason_phrase")
+            code = row.pop("reason_code")
+            reason_code = interconnect.normalize_reason_code(code, phrase, row.get("status"))
+            results.append(InterconnectResult(**row, reason_code=reason_code))
+        return results
 
     def gpu_type_usage(self, project_id: UUID | str, platform_id: UUID | str) -> dict[str, int]:
         """
@@ -3973,7 +4099,8 @@ class ExecutionRegistry:
     @classmethod
     def _load(cls, cursor: Any, attempt_id: int) -> Attempt:
         row = cursor.execute(
-            f"SELECT {_ATTEMPT_COLUMNS} FROM {_ATTEMPT_FROM} WHERE a.id = %s", (attempt_id,)
+            f"SELECT {_ATTEMPT_DETAIL_COLUMNS} FROM {_ATTEMPT_FROM} WHERE a.id = %s",
+            (attempt_id,),
         ).fetchone()
         assert row is not None
         return cls._load_attempt(cursor, row)

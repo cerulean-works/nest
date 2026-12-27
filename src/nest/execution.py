@@ -45,6 +45,7 @@ from typing import Any, cast
 
 import grpc
 
+from . import interconnect
 from ._logging import get_logger, operation, request_context, strip_sgr
 from .client import (
     ControllerFeatures,
@@ -243,6 +244,11 @@ class ExecutionStatus:
             the sanitized last lines of its log, without colour sequences (the
             Console shows them in colour), for a caller who may read the
             execution's output; `None` otherwise.
+        interconnect (`dict | None`): The latest attempt's validated interconnect
+            preflight report (`status`, constant `reason`, `node_count`,
+            `recorded_at` and per-node GPU, ECC/XID, NVLink, peermem, RDMA,
+            library and `NCCL_*` details), or `None` when the attempt has none
+            (an older worker or attempt, or a Controller that predates it).
         package_download ([`execution.PackageDownload`] | None): How far the
             packages of a `PREPARING` execution are; `None` otherwise, or from a
             Controller that does not report it.
@@ -267,6 +273,7 @@ class ExecutionStatus:
     exit_signal: int | None = None
     outcome: str | None = None
     build_log_tail: str | None = None
+    interconnect: dict[str, Any] | None = None
     package_download: PackageDownload | None = None
     rebuild_notice: RebuildNotice | None = None
 
@@ -299,6 +306,11 @@ class ExecutionStatus:
             exit_signal=status.exit_signal if known else None,
             outcome=status.outcome or None,
             build_log_tail=strip_sgr(status.environment_build.log_tail) or None,
+            interconnect=(
+                _interconnect_from_proto(status.interconnect)
+                if status.HasField("interconnect")
+                else None
+            ),
             package_download=PackageDownload.from_proto(status.package_download)
             if status.HasField("package_download")
             else None,
@@ -306,6 +318,105 @@ class ExecutionStatus:
             if status.HasField("rebuild_notice")
             else None,
         )
+
+
+def _interconnect_node_from_proto(
+    node: execution_pb2.ExecutionInterconnectNode,
+) -> dict[str, Any]:
+    gpu = node.gpu
+    ecc = node.ecc
+    xid = node.xid
+    nvlink = node.nvlink
+    peermem = node.peermem
+    libraries: dict[str, Any] = {}
+    for library in node.libraries:
+        entry: dict[str, Any] = {"loaded": library.loaded}
+        if library.version:
+            entry["version"] = library.version
+        if library.name == "libibverbs.so.1" or library.providers:
+            entry["providers"] = [str(provider) for provider in library.providers]
+        libraries[library.name] = entry
+    return {
+        "node": node.node,
+        "status": node.status,
+        "reason": node.reason,
+        "reason_code": node.reason_code or None,
+        "started_at": node.started_at or None,
+        "finished_at": node.finished_at or None,
+        "devices": [str(device) for device in node.devices],
+        "hcas": [
+            {
+                "name": hca.name,
+                "ports": [
+                    {
+                        "port": port.port,
+                        "state": port.state,
+                        "link_layer": port.link_layer,
+                        "rate": port.rate,
+                    }
+                    for port in hca.ports
+                ],
+            }
+            for hca in node.hcas
+        ],
+        "verbs": {
+            "loaded": node.verbs_loaded,
+            "devices": [str(device) for device in node.verbs_devices],
+        },
+        "node_gpus": node.node_gpus if node.HasField("node_gpus") else None,
+        "gpu": {
+            "requested": gpu.requested if gpu.HasField("requested") else None,
+            "visible": [str(visible) for visible in gpu.visible],
+            "expected": gpu.expected if gpu.HasField("expected") else None,
+            "count": gpu.count if gpu.HasField("count") else None,
+            "driver": gpu.driver or None,
+            "cuda": gpu.cuda or None,
+            "models": [str(model) for model in gpu.models],
+            "names": [str(name) for name in gpu.names],
+        },
+        "ecc": {
+            "readable": ecc.readable,
+            "uncorrected": ecc.uncorrected if ecc.HasField("uncorrected") else None,
+            "corrected": ecc.corrected if ecc.HasField("corrected") else None,
+        },
+        "xid": {
+            "readable": xid.readable,
+            "errors": xid.errors if xid.HasField("errors") else None,
+            "codes": [int(code) for code in xid.codes],
+        },
+        "nvlink": {
+            "readable": nvlink.readable,
+            "links": nvlink.links if nvlink.HasField("links") else None,
+            "active": nvlink.active if nvlink.HasField("active") else None,
+        },
+        "peermem": {
+            "readable": peermem.readable,
+            "loaded": peermem.loaded if peermem.HasField("loaded") else None,
+        },
+        "checks": {str(key): str(value) for key, value in node.checks.items()},
+        "libraries": libraries,
+        "nccl_env": [str(name) for name in node.nccl_env],
+    }
+
+
+def _interconnect_from_proto(message: execution_pb2.ExecutionInterconnect) -> dict[str, Any]:
+    """The normalized report shape an `ExecutionStatus.interconnect` carries."""
+    raw = {
+        "status": message.status,
+        "reason": message.reason,
+        "reason_code": message.reason_code or None,
+        "mode": message.mode or None,
+        "node_count": message.node_count,
+        "recorded_at": message.recorded_at,
+        "started_at": message.started_at or None,
+        "finished_at": message.finished_at or None,
+        "platform_id": message.platform_id or None,
+        "slurm_job_id": message.slurm_job_id or None,
+        "image_sha256": message.image_sha256 or None,
+        "nodes": [_interconnect_node_from_proto(node) for node in message.nodes],
+        "dropped_values": message.dropped_values,
+    }
+    return interconnect.normalize_stored_report(raw)
 
 
 @dataclass(frozen=True)

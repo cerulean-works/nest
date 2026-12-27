@@ -489,6 +489,8 @@ and a database upgraded release by release end with the same schema.
 | 0052 | `user_locale` | **Console language (#466):** `users.locale`, the Console language a User chose (`en` or `zh-TW`, a CHECK on a short BCP 47 shape), set through `/api/account/locale` only while `NEST_CONSOLE_LANGUAGES` offers it. Additive: existing Users keep NULL, which follows the browser |
 | 0053 | `package_downloads` | **Packages for compute nodes without a network (#435):** `attempt_package_downloads` (one row per run that waits for packages: phase, progress, reason code), `wheel_lists` (the wheels of each lock, per Platform), `wheel_checks` (wheels to check before their next use), `environment_selections` (whether a ready environment could be built again) and `attempt_environment_selections` (which run has which result). Additive: only new tables, empty on a Platform without a wheel store |
 | 0054 | `slurm_observers` | **Batched observation of live attempts (#462):** `slurm_observers`, one row per Platform holding when a Controller last asked Slurm for the state of its live attempts and which pass is running (its token and last renewal), the lease that lets every replica of a Platform share one pass per `NEST_OBSERVE_INTERVAL` (off by default) and run one pass at a time, as `accounting_collectors` does for the accounting collector's `sacct`. Additive: empty while the setting is off |
+| 0055 | `ended_session_cleanup` | **Sessions of ended logins (#508):** `user_last_active`, each User's last sign-in or session refresh kept current by a trigger on `user_sessions` and filled from existing sessions; indexes for session families, Users and references; with `NEST_AUTH_SESSION_CLEANUP_INTERVAL` set, the Controller deletes a login's sessions once every one is revoked or expired. Additive: no existing row changes or is deleted by the upgrade |
+| 0056 | `attempt_interconnect` | **Interconnect preflight results per attempt:** `execution_attempts.interconnect_report` (the bounded, sanitized normalized preflight report: node numbers and `NCCL_*` variable names only, never hostnames, image paths, interface names, topology lines or `NCCL_*` values; at most 512 KiB from the Controller, JSONB text capped at 2 MiB), `interconnect_status` (`PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`), `interconnect_reason` (one constant API-safe phrase, or NULL), `interconnect_node_count` (nodes checked; 0 when SKIPPED) and `interconnect_recorded_at` (the Controller's collection time, not the worker's clock). All five are set together once per final attempt, including fail-mode refusals and failed runs, and never changed afterwards (trigger `execution_attempt_interconnect`); a partial index on `(platform_id, interconnect_recorded_at DESC, id DESC)` serves the Platform's recent-results API. Additive: earlier attempts keep NULL and are never backfilled |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -497,6 +499,69 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0056: Interconnect preflight results
+
+**Upgrade.** `nest-db upgrade` adds five nullable columns to `execution_attempts`
+(`interconnect_report`, `interconnect_status`, `interconnect_reason`,
+`interconnect_node_count`, `interconnect_recorded_at`), their checks, a partial
+index for a Platform's recent results and a trigger that keeps a recorded result
+immutable. No existing row changes; the table is not rewritten. Attempts recorded
+before the upgrade, and attempts whose worker wrote no `interconnect.json`, keep
+NULL and are never backfilled.
+
+**What is stored.** Every GPU call (single-process, single-node and multi-node)
+records a preflight result once its attempt is final, including a `fail`-mode
+refusal and a run whose function or ranks failed; a CPU-only call or a Platform
+with `off` records `SKIPPED`. The Controller validates the untrusted worker JSON
+(`nest.interconnect.parse_report`) into a bounded normalized report — size
+limits, at most 256 nodes and a JSON nesting depth of at most 32 — and stores it
+with its status, constant reason phrase, node count and collection time, all
+together. `interconnect_recorded_at` (and the report's `recorded_at`) is the
+Controller's own collection time, never the worker report's `finished_at`, so a
+forged future timestamp cannot reorder the Platform's recent-results list. The
+columns are written once and never updated; the report holds only bounded
+diagnostic fields, constant reason phrases and their closed reason codes, node
+numbers, `NCCL_*` variable names (never values), and the image SHA-256 (never
+its path or URL) — never node hostnames, interface names, NVLink topology lines,
+user output or log text. Retained text fields must fit one format table used by
+`parse_report` and when a stored report is read: statuses, modes, reason codes,
+port states, link layers, check names and statuses and library names are fixed
+lists; device, HCA and provider names use letters, digits, `_`, `-` and `.`,
+starting with a letter or digit (`:` only in a PCI address, `/` only in a
+pre-R470 `MIG-GPU-<uuid>/<n>/<n>` device id); rates are a number with `Gb/sec`
+and an optional speed name; versions are digits with their fixed separators; GPU
+models use letters, digits, spaces and `()._+-`, starting with a letter or
+digit; timestamps, platform IDs,
+Slurm job IDs, SHA-256 digests and `NCCL_*` names use their fixed shapes. No
+field allows `/`, `\`, `=`, `@`, quotes or line breaks, except that a rate
+contains `Gb/sec` and a pre-R470 MIG device id contains `/`. A value that does
+not fit is dropped from its field and
+counted in the report's `dropped_values` counter; the rest of the report stays,
+and a dropped value never changes a status or the run's result. XID errors are
+always information only and never affect the result; ECC and NVLink affect it
+only when `nvidia-smi` lists the job's own GPUs (as many as the job holds there,
+none in MIG mode), and otherwise are information only.
+Reports stored by an earlier shape are sanitized on read the same way, dropping
+and counting values that do not fit the format table, and a missing `reason_code`
+is filled from the constant phrase. A malformed or deeply nested report is
+logged by exception type only and leaves the attempt unset; collection never
+changes the attempt's outcome.
+`GetExecution`, the Console run page and the channel execution detail API read
+it under `run.read` as metadata, without the sensitive-output permission; the
+Platform administrator recent-results route reads the summary columns and
+returns the closed reason code in its `reason_code` field, or `null`, with the
+same fallback through the stored report's constant phrase as the execution API's
+`reason_code`.
+The report is written inside the job's own container, and the job's own code can
+change that file in the attempt directory after the preflight. Its trust
+boundary is simple: the report is what the job says about its node; its author can write into it, so it is no proof. The Controller bounds and sanitizes it and
+uses its own collection time, and no collection error changes the attempt's
+outcome.
+
+**Rollback.** Restore the backup taken before the upgrade, as for every
+migration. Results recorded since are lost with the backup; a Controller from
+before this migration ignores the new columns if the schema is kept instead.
 
 #### 0055: Sessions of ended logins
 

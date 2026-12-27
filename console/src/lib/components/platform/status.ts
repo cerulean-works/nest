@@ -2,14 +2,24 @@ import { get, MalformedResponseError, q, RequestTimeoutError } from '#lib/api.ts
 import { revoked } from '#lib/components/admin/admin.ts';
 import { describe } from '#lib/messages.ts';
 import { m } from '#lib/paraglide/messages.js';
-import type { PlatformDiskCheck, PlatformStorage } from '#lib/types.ts';
+import type { InterconnectResult, PlatformDiskCheck, PlatformStorage } from '#lib/types.ts';
 
-/** How long the storage read may take before its section reports an error. */
+/** How long each section's read may take before it reports its own error. */
 export const STORAGE_TIMEOUT_MS = 10_000;
+export const INTERCONNECT_TIMEOUT_MS = 10_000;
+
+/** The most recent results the interconnect section asks for; the API accepts 1 to 100. */
+export const INTERCONNECT_LIMIT = 50;
 
 /** The result of reading a Platform's storage health; a failure stays in its own section. */
 export interface PlatformStorageRead {
 	storage: PlatformStorage | null;
+	error: string | null;
+}
+
+/** The result of reading a Platform's recent interconnect results; a failure stays in its section. */
+export interface PlatformInterconnectRead {
+	results: InterconnectResult[] | null;
 	error: string | null;
 }
 
@@ -18,6 +28,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 const isCount = (value: unknown): value is number =>
 	typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+const isPositiveCount = (value: unknown): value is number => isCount(value) && value > 0;
 
 const isPercent = (value: unknown): value is number => isCount(value) && value <= 100;
 
@@ -61,12 +73,104 @@ function parseStorage(value: unknown): PlatformStorage | null {
 	};
 }
 
+const INTERCONNECT_STATUSES = new Set(['PASS', 'WARN', 'UNSUPPORTED', 'INCONCLUSIVE', 'SKIPPED']);
+
+/** One well-typed preflight result, or null when the answer is malformed. */
+function parseInterconnectResult(value: unknown): InterconnectResult | null {
+	if (!isRecord(value)) return null;
+	const {
+		attempt_id,
+		execution_id,
+		project_id,
+		project_name,
+		attempt,
+		status,
+		reason_code,
+		node_count,
+		recorded_at
+	} = value;
+	if (typeof attempt_id !== 'string' || !attempt_id) return null;
+	if (typeof execution_id !== 'string' || !execution_id) return null;
+	if (typeof project_id !== 'string' || !project_id) return null;
+	if (typeof project_name !== 'string' || !project_name) return null;
+	if (!isPositiveCount(attempt)) return null;
+	if (typeof status !== 'string' || !INTERCONNECT_STATUSES.has(status)) return null;
+	if (reason_code !== null && typeof reason_code !== 'string') return null;
+	if (!isCount(node_count)) return null;
+	if (!isTime(recorded_at)) return null;
+	return {
+		attempt_id,
+		execution_id,
+		project_id,
+		project_name,
+		attempt,
+		status,
+		reason_code,
+		node_count,
+		recorded_at
+	};
+}
+
+/**
+ * Reads a recent-results answer's fields, or null when it is malformed. Every result must be
+ * well typed and have a unique `attempt_id`; extra fields are left out, so the API can grow.
+ */
+function parseInterconnect(value: unknown): InterconnectResult[] | null {
+	if (!isRecord(value) || !Array.isArray(value.results)) return null;
+	const results: InterconnectResult[] = [];
+	const seen = new Set<string>();
+	for (const item of value.results) {
+		const result = parseInterconnectResult(item);
+		if (!result || seen.has(result.attempt_id)) return null;
+		seen.add(result.attempt_id);
+		results.push(result);
+	}
+	return results;
+}
+
 /** Whether the browser aborted the read for its timeout rather than Nest refusing it. */
 const isTimeoutFailure = (failure: unknown): boolean => {
 	if (typeof failure !== 'object' || failure === null || !('name' in failure)) return false;
 	const name = (failure as { name?: unknown }).name;
 	return name === 'TimeoutError' || name === 'AbortError';
 };
+
+type TimedRead = { ok: true; value: unknown } | { ok: false; failure: unknown; timedOut: boolean };
+
+/**
+ * One section's read, with a timeout and a signal the browser aborts too. An admin role revoked
+ * mid-read refreshes the shell; the caller turns every failure into its own section's error.
+ */
+async function readWithTimeout(
+	path: string,
+	fetch: typeof globalThis.fetch,
+	timeoutMs: number
+): Promise<TimedRead> {
+	const signal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+	const timedFetch: typeof globalThis.fetch = (input, init) =>
+		fetch(input, signal ? { ...(init ?? {}), signal } : init);
+
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<{ ok: false; failure: null; timedOut: true }>((resolve) => {
+		if (timeoutMs > 0)
+			timer = setTimeout(() => resolve({ ok: false, failure: null, timedOut: true }), timeoutMs);
+	});
+	const request = get<unknown>(path, timedFetch).then(
+		(value) => ({ ok: true as const, value }),
+		(failure: unknown) => ({ ok: false as const, failure, timedOut: false })
+	);
+	const answer = await Promise.race([request, timeout]);
+	if (timer !== undefined) clearTimeout(timer);
+	if (!answer.ok) {
+		revoked(answer.failure);
+		return {
+			ok: false,
+			failure: answer.failure,
+			timedOut: answer.timedOut || isTimeoutFailure(answer.failure)
+		};
+	}
+	return answer;
+}
 
 /**
  * Reads a Platform's run storage health on its own, with a timeout. Every failure — a refusal,
@@ -79,28 +183,13 @@ export async function readPlatformStorage(
 	timeoutMs: number = STORAGE_TIMEOUT_MS
 ): Promise<PlatformStorageRead> {
 	const path = `/api/admin/platforms/${q(slug)}/storage`;
-	const signal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
-	const timedFetch: typeof globalThis.fetch = (input, init) =>
-		fetch(input, signal ? { ...(init ?? {}), signal } : init);
-
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const timeout = new Promise<null>((resolve) => {
-		if (timeoutMs > 0) timer = setTimeout(() => resolve(null), timeoutMs);
-	});
-	const request = get<unknown>(path, timedFetch).then(
-		(value) => ({ value, failure: null }),
-		(failure: unknown) => ({ value: null, failure })
-	);
-	const answer = await Promise.race([request, timeout.then(() => null)]);
-	if (timer !== undefined) clearTimeout(timer);
-	if (answer === null) return { storage: null, error: m.platforms_storage_timeout() };
-	if (answer.failure) {
-		revoked(answer.failure);
+	const answer = await readWithTimeout(path, fetch, timeoutMs);
+	if (!answer.ok) {
 		const failure = answer.failure;
 		return {
 			storage: null,
 			error:
-				failure instanceof RequestTimeoutError || isTimeoutFailure(failure)
+				answer.timedOut || failure instanceof RequestTimeoutError || isTimeoutFailure(failure)
 					? m.platforms_storage_timeout()
 					: failure instanceof MalformedResponseError
 						? m.platforms_storage_malformed()
@@ -111,4 +200,34 @@ export async function readPlatformStorage(
 	return storage
 		? { storage, error: null }
 		: { storage: null, error: m.platforms_storage_malformed() };
+}
+
+/**
+ * Reads a Platform's recent interconnect preflight results on its own, with a timeout. Every
+ * failure — a refusal, a timeout, an unreachable Nest or a malformed answer — becomes this
+ * section's own error; an admin role revoked mid-read refreshes the shell too.
+ */
+export async function readPlatformInterconnect(
+	slug: string,
+	fetch: typeof globalThis.fetch = globalThis.fetch,
+	timeoutMs: number = INTERCONNECT_TIMEOUT_MS
+): Promise<PlatformInterconnectRead> {
+	const path = `/api/admin/platforms/${q(slug)}/interconnect?limit=${INTERCONNECT_LIMIT}`;
+	const answer = await readWithTimeout(path, fetch, timeoutMs);
+	if (!answer.ok) {
+		const failure = answer.failure;
+		return {
+			results: null,
+			error:
+				answer.timedOut || failure instanceof RequestTimeoutError || isTimeoutFailure(failure)
+					? m.platforms_trend_timeout()
+					: failure instanceof MalformedResponseError
+						? m.platforms_trend_malformed()
+						: describe(failure)
+		};
+	}
+	const results = parseInterconnect(answer.value);
+	return results
+		? { results, error: null }
+		: { results: null, error: m.platforms_trend_malformed() };
 }

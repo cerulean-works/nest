@@ -35,7 +35,7 @@ from nest.backends.slurm import SlurmBackend
 from nest.config import AdmissionLimits, JobShapePolicy
 from nest.controller import ExecutionService
 from nest.db import ExecutionRegistry
-from nest.detached import DetachedRunner, execution_status
+from nest.detached import DetachedRunner, execution_status, interconnect_message
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 
@@ -831,6 +831,115 @@ class StatusViewTests(_DetachedBase):
                     execution, replace(attempt, status=state, slurm_job_id=job), "recorded"
                 )
                 self.assertEqual((view.state, view.acknowledgement), expected)
+
+    def test_get_execution_carries_the_attempts_interconnect_report(self):
+        cpu = self.submit_detached()
+        self.idle()
+        seen = self.get(cpu.execution_id)
+        self.assertTrue(seen.HasField("interconnect"))
+        self.assertEqual(
+            (
+                seen.interconnect.status,
+                seen.interconnect.reason,
+                seen.interconnect.reason_code,
+                seen.interconnect.node_count,
+            ),
+            ("SKIPPED", "CPU-only call", "skipped_cpu_only", 0),
+        )
+        self.assertEqual(list(seen.interconnect.nodes), [])
+        gpu = self.stub.SubmitExecution(
+            execution_pb2.ExecuteRequest(payload=payload(), gpu=1),
+            timeout=30,
+            metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex),
+        )
+        self.idle()
+        seen = self.get(gpu.execution_id)
+        report = seen.interconnect
+        self.assertEqual(
+            (report.status, report.reason, report.reason_code, report.node_count),
+            ("PASS", "all applicable checks passed", "all_passed", 1),
+        )
+        [node] = report.nodes
+        self.assertEqual(
+            (node.reason, node.reason_code), ("all applicable checks passed", "all_passed")
+        )
+        self.assertEqual(node.gpu.visible, ["0"])
+        self.assertEqual(node.gpu.models, ["NVIDIA H100 80GB HBM3"])
+        self.assertEqual(node.checks["gpu_visibility"], "PASS")
+        self.assertEqual((node.ecc.readable, node.ecc.uncorrected), (True, 0))
+        self.assertTrue(node.peermem.readable)
+        self.assertTrue(node.peermem.loaded)
+
+    def test_interconnect_message_drops_legacy_sensitive_fields_and_fills_reason_codes(self):
+        from dataclasses import replace
+
+        status = self.submit_detached()
+        self.idle()
+        execution = self.registry.get(status.execution_id, project_id=self.project)
+        [attempt] = self.registry.attempts(status.execution_id, project_id=self.project)
+        assert execution is not None
+        legacy = {
+            "status": "WARN",
+            "reason": "uncorrected ECC errors are reported",
+            "mode": "warn",
+            "node_count": 1,
+            "recorded_at": "2026-01-02T03:04:06+00:00",
+            "image": "/CANARY/IMAGE.sif",
+            "image_sha256": "ab" * 32,
+            "nodes": [
+                {
+                    "node": 0,
+                    "hostname": "CANARY_HOST",
+                    "status": "WARN",
+                    "reason": "uncorrected ECC errors are reported",
+                    "devices": [],
+                    "hcas": [],
+                    "verbs": {"loaded": False, "devices": []},
+                    "interfaces": [{"name": "CANARY_IFACE", "kind": "ethernet", "state": "up"}],
+                    "node_gpus": None,
+                    "pressure": {"topology": ["CANARY_TOPO"]},
+                    "nvlink": {
+                        "readable": False,
+                        "links": None,
+                        "active": None,
+                        "topology": ["CANARY_TOPO"],
+                    },
+                    "nccl_env": {"NCCL_DEBUG": "CANARY_VALUE", "LD_PRELOAD": "CANARY_PRELOAD"},
+                }
+            ],
+        }
+        message = interconnect_message(replace(attempt, interconnect=legacy))
+        assert message is not None
+        self.assertEqual(
+            (message.reason_code, message.nodes[0].reason_code),
+            ("ecc_uncorrected", "ecc_uncorrected"),
+        )
+        self.assertEqual(list(message.nodes[0].nccl_env), ["NCCL_DEBUG"])
+        raw = message.SerializeToString()
+        for canary in (
+            b"CANARY_HOST",
+            b"CANARY/IMAGE",
+            b"CANARY_IFACE",
+            b"CANARY_TOPO",
+            b"CANARY_VALUE",
+            b"CANARY_PRELOAD",
+        ):
+            self.assertNotIn(canary, raw)
+
+    def test_a_malformed_stored_interconnect_report_is_not_exposed(self):
+        from dataclasses import replace
+
+        status = self.submit_detached()
+        self.idle()
+        execution = self.registry.get(status.execution_id, project_id=self.project)
+        [attempt] = self.registry.attempts(status.execution_id, project_id=self.project)
+        assert execution is not None
+        broken = replace(attempt, interconnect={"nodes": [{"node": "not-a-number"}]})
+        with self.assertLogs("nest.detached", level="WARNING") as logs:
+            self.assertIsNone(interconnect_message(broken))
+            view = execution_status(execution, broken, "recorded")
+        self.assertFalse(view.HasField("interconnect"))
+        self.assertTrue(any("Malformed interconnect report" in line for line in logs.output))
 
 
 class FenceSchemaTests(_DetachedBase):

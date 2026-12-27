@@ -585,6 +585,15 @@ class ExecutionConsole:
         otherwise, as `GetExecution` withholds them, and `permissions.read_output`
         says whether its log may be opened.
 
+        Each attempt's `interconnect` is its validated, bounded interconnect
+        preflight report (status, constant reason phrase and reason code, and
+        per-node details keyed by node number, with `NCCL_*` variable names only),
+        or `None` when the attempt has none (an older worker or attempt, or a call
+        not checked). It never includes node hostnames, runtime image paths,
+        network interface names, NVLink topology lines or `NCCL_*` values. It is
+        metadata, never user code or log content, so `run.read` sees it whatever
+        the output permission.
+
         Raises:
             [`authz.AccessDeniedError`]: Not found.
         """
@@ -1338,6 +1347,10 @@ def _attempt(
         "environment_build": _build(
             build, output=output, member=member, execution_id=execution.execution_id
         ),
+        # Validated metadata (constant reason phrases/codes, node numbers, NCCL
+        # variable names only), visible under `run.read`; no user code, log content,
+        # hostnames, image paths, interface names, topology lines or NCCL values.
+        "interconnect": attempt.interconnect,
         "rebuild_notice": _notice(selection, output=output),
     }
 

@@ -64,7 +64,7 @@ Audited on `dev` at `2cc2833`. Line numbers refer to that revision.
 | Rank environment | `RANK`, `LOCAL_RANK`, `NODE_RANK`, `WORLD_SIZE`, `LOCAL_WORLD_SIZE`, `NNODES`, `MASTER_ADDR`, `MASTER_PORT` (20000 + job ID mod 10000) | `scripts/worker.sbatch:390-397`, `450` |
 | Container environment | `apptainer exec --cleanenv`; host `NCCL_*` variables are not passed in (the worker logs their names) | `scripts/worker.sbatch:140-149`, `478-480` |
 | NCCL variables | none set by Nest | `scripts/worker.sbatch` (no `NCCL_` exports) |
-| Interconnect preflight | `warn` by default, 60 s, one probe task per node with its own `srun --ntasks-per-node=1 --cpus-per-task=1`; skipped for single-node and CPU-only calls; step options never reach it | `src/nest/interconnect.py:66-67`, `scripts/worker.sbatch:467-489` |
+| Interconnect preflight | `warn` by default, 60 s, every GPU call: a direct probe for a single-node call, one probe task per node with its own `srun --ntasks-per-node=1 --cpus-per-task=1` for a multi-node call; skipped for CPU-only calls; step options never reach it | `src/nest/interconnect.py:66-67`, `scripts/worker.sbatch:463-538` |
 
 ### 1.3 Slurm profiles and resolution
 

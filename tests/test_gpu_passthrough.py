@@ -41,8 +41,17 @@ def slurm_controller(monkeypatch, hpc):
 
 
 def _worker_runs(hpc):
-    """The Apptainer launches of `worker.sbatch`, which always pass the GPU request."""
-    return [call for call in hpc.calls("apptainer") if "NEST_GPU_REQUESTED" in call["env"]]
+    """The function container launches of `worker.sbatch`, which pass the GPU request.
+
+    The interconnect preflight probe runs in its own container launch with the
+    same variable, so it is left out.
+    """
+    return [
+        call
+        for call in hpc.calls("apptainer")
+        if "NEST_GPU_REQUESTED" in call["env"]
+        and not any("nest.interconnect" in arg for arg in call["argv"])
+    ]
 
 
 def _gpu_view():

@@ -16,7 +16,7 @@ the API. The server decides on every route, using the Controller's own checks:
 
 | | Owner | Admin | Member | Viewer | Refused with (a member) |
 | --- | --- | --- | --- | --- | --- |
-| List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name | every run | every run | every run | every run | never refused |
+| List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name, interconnect preflight result | every run | every run | every run | every run | never refused |
 | Read a run's **Output** (stdout and stderr), result and error text (`artifact.read_sensitive`) | every run | every run | own runs | no | `403`, `role` |
 | Read the **Worker log** and **Environment build log** (active Platform administrators only) | every run | every run | every run | every run | `403`, `platform_admin_required`; `role` for a run before worker protocol 7 |
 | Cancel a run (`run.cancel`) | own runs | own runs | own runs | no | `403`, `role` or `not_own_run` |
@@ -167,6 +167,32 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   attempt shows no "Slurm job recorded" step and no accounting for it, since the
   worker never ran (runs recorded before this change still show the build job
   there).
+- **Interconnect preflight**: for every GPU call (single-process, single-node
+  and multi-node), a compact status badge (`PASS`, `WARN`, `UNSUPPORTED`,
+  `INCONCLUSIVE`, or `SKIPPED`) with a reason localized in the page's language.
+  Expanding it shows each checked node, labeled by its number: its status and reason,
+  GPU model and visibility, driver and CUDA version, ECC and XID state, NVLink
+  state, `nvidia_peermem`, RDMA devices and verbs, HCA ports, communication
+  library versions (NCCL, UCX, MPI) and the `NCCL_*` variable names. A Platform
+  with the policy `off` and a CPU-only call show `SKIPPED` with no nodes. A run
+  with multiple attempts shows a section per attempt that has a stored report.
+  The report is sanitized metadata: every role that can open the run, including
+  a Viewer who cannot read the output, sees this bounded diagnostic report and
+  nothing else. It never contains user output, log text, node hostnames, image
+  paths, interface names, NVLink topology lines or `NCCL_*` values — only node
+  numbers, the image SHA-256, `NCCL_*` variable names and the sanitized check
+  values. The page shape-checks each attempt's stored report before showing it,
+  ignoring legacy or extra fields and treating a malformed report as unset; a
+  stored report without a `reason_code` is resolved through a constant-phrase
+  lookup to its closed code. Reasons are chosen by
+  the Controller's closed reason code — a known constant phrase is mapped to its
+  code first — and shown in the page's language (English and Traditional
+  Chinese); an unknown code or phrase shows a generic localized sentence, never
+  the stored English phrase. The report is written in the job's own container,
+  and the job's own code can change that file after the preflight, so it is a
+  hint for troubleshooting, not evidence. Attempts from before Nest stored the
+  report, or whose worker wrote none, show nothing for it. See
+  [Interconnect preflight](multinode#interconnect-preflight).
 - **Downloading packages**: on a Platform whose compute nodes have no network, a
   run can wait for its packages before its environment is built. The state says so,
   with how far the download is: its size as the CLI gives it ("812 MB of 3.1 GB"),
@@ -696,7 +722,8 @@ controller` (see [Monitoring](monitoring#storage-signals)): archive
 `unknown`. Platform administrators read the same picture as counts from
 `GET /api/admin/platforms/<platform>/storage` (see
 [Privileged API](privileged-api)), and the Console's
-[Platform status](console#platform-status) page shows those counts and the latest disk check.
+[Platform status](console#platform-status) page shows those counts and the latest disk check,
+beside the Platform's recent interconnect preflight results.
 Migration `0049_scratch_maintenance` adds
 `attempt_input_deletions` and `platform_disk_reports`, empty while the tasks
 are off. To stop a task, unset its setting and restart.

@@ -38,7 +38,9 @@ import {
 	submitter,
 	timeZone,
 	toneOf,
+	withInterconnectShape,
 	type Accounting,
+	type ExecutionDetail,
 	type Filters,
 	type PackageDownload,
 	type RebuildNotice
@@ -1038,5 +1040,37 @@ describe('executions', () => {
 			// A time that isn't one sends no bound.
 			expect(listQuery({ range: 'custom', from: '1', to: '' }, now)).toBe('');
 		});
+	});
+});
+
+describe('withInterconnectShape', () => {
+	it('keeps a valid report, drops a malformed one and leaves older attempts alone', () => {
+		const detail = {
+			attempts: [
+				{ attempt: 1 },
+				{
+					attempt: 2,
+					interconnect: {
+						status: 'SKIPPED',
+						reason: 'CPU-only call',
+						reason_code: 'skipped_cpu_only',
+						mode: null,
+						node_count: 0,
+						recorded_at: '2026-12-27T10:00:00+00:00',
+						started_at: null,
+						finished_at: null,
+						platform_id: 'nano',
+						slurm_job_id: null,
+						image_sha256: null,
+						nodes: []
+					}
+				},
+				{ attempt: 3, interconnect: { status: 'PASS', nodes: 'nonsense' } }
+			]
+		} as unknown as ExecutionDetail;
+		const shaped = withInterconnectShape(detail);
+		expect(shaped.attempts[0].interconnect).toBeNull();
+		expect(shaped.attempts[1].interconnect?.status).toBe('SKIPPED');
+		expect(shaped.attempts[2].interconnect).toBeNull();
 	});
 });

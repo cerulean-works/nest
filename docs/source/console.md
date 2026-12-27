@@ -40,7 +40,7 @@ use, but hiding a control changes nothing on the server.
 | Platform: Usage | `/console#/admin/usage` | `platform_admin` | Every Project's and User's GPU-hours and CPU-hours, and each User × Project pair, sortable, with CSV export; each read is audited (see [See GPU usage](gpu-usage)) |
 | Platform: All API tokens | `/console#/admin/api-tokens` | `platform_admin` | Everyone's API tokens, never their values, with owner, scopes, Projects, last use and expiry; revoke with a reason. A user's own are also on their page in *Users* (see [Read GPU usage from a service](usage-api)) |
 | Platform: CI access | `/console#/admin/ci-access` | `platform_admin` | Requests for CI access across Projects; approve, reject or revoke with a reason (see [Approve CI access requests](ci-access-approval)) |
-| Platform: Platforms | `/console#/admin/platforms`, `#/admin/platforms/<slug>` | `platform_admin` | The Platform catalog (name, slug, operator, scheduler, source, status, CPU-only and default markers) and each Platform's run storage health (see [Platform status](#platform-status)) |
+| Platform: Platforms | `/console#/admin/platforms`, `#/admin/platforms/<slug>` | `platform_admin` | The Platform catalog (name, slug, operator, scheduler, source, status, CPU-only and default markers) and each Platform's run storage health and recent interconnect preflight results (see [Platform status](#platform-status)) |
 
 The sidebar lists Home, Invitations (with the number pending) and Connect, then
 your Projects. The Project you are viewing opens in place with its pages. Platform
@@ -354,7 +354,9 @@ unlink, and the Project's recent changes from the security audit log.
 marker where it is the default and *CPU only* when it has no GPUs), slug, operator, scheduler,
 where its record comes from (*Operator* for one managed in the database, *Environment* for one
 mirrored from the Provider Profile), and whether it is active or disabled. Opening one shows its
-summary at once and a separate **Run storage** section loaded on its own.
+summary at once and two separate sections, **Run storage** and **Interconnect preflight**, each
+loaded on its own with a 10-second timeout, so one slow or failed read leaves the summary and the
+other section usable.
 
 The **Run storage** section reads `GET /api/admin/platforms/<slug>/storage`: the run archive counts
 (pending, archived, failed and refused), verified sweep (swept and refused), input deletion
@@ -365,15 +367,30 @@ check is recorded, the section says so, and it always notes that the archive, sw
 deletion and disk check are off by default, so zeros can mean nothing has been recorded yet rather
 than a healthy empty state.
 
-The Console checks the storage answer before showing it: every field it uses must be present with
-the expected type (non-negative integer counts; `disk` null or a level, an integer percentage or
-null, and a parseable time), and extra fields are ignored. A malformed answer shows an error in
-the storage section rather than numbers. The read times out after 10 seconds and says so in that
-section; other read failures are shown there too, while the summary stays usable.
+The **Interconnect preflight** section reads `GET /api/admin/platforms/<slug>/interconnect?limit=50`:
+the Platform's most recent preflight results, newest first, with counts by status over the
+returned set, the latest result time, a compact oldest-first status strip and a table of status,
+run (execution ID and Project), node count, recorded time and reason. The recorded time is the
+Controller's collection time, not the worker's clock. Statuses and their hints
+come from the preflight contract (`PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE`, `SKIPPED`), and
+each reason is chosen by its closed reason code — the route returns the `reason_code` closed
+code or `null` — and shown in the page's language (an unknown code shows a generic localized
+sentence, never stored text); the table
+keeps its required columns and fits a 320 px-wide page. When no results have been
+recorded the section says so; an empty list is not shown for a malformed answer.
 
-The page's *Refresh* re-reads the storage section. A missing Platform gets a page saying it
-doesn't exist with a link back to the list; a revoked administrator role or an ended session
-leaves the Platform pages at the next request.
+The Console checks each answer before showing it. For storage, every field it uses must be present
+with the expected type (non-negative integer counts; `disk` null or a level, an integer percentage
+or null, and a parseable time). For preflight results, `results` must be an array of well-typed
+rows with unique `attempt_id`s, a known status, an integer `attempt` of at least 1, a non-negative
+integer `node_count`, a string or `null` `reason_code`, and a parseable
+`recorded_at`. Extra fields are ignored. A malformed answer shows an error in that section rather than numbers or an empty state.
+A read that times out, is refused (including a missing route or Platform), or cannot reach Nest
+shows its error in that section alone, while the summary and the other section stay usable.
+
+The page's *Refresh* re-reads both sections. A missing Platform gets a page saying it doesn't exist
+with a link back to the list; a revoked administrator role or an ended session leaves the Platform
+pages at the next request.
 
 **Every change asks for its own reason** in its dialog, prefilled with a short
 description you can edit, and the reason goes to the security audit log with your

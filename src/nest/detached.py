@@ -49,6 +49,7 @@ from concurrent import futures
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from . import interconnect
 from ._logging import get_logger
 from .admission import REMOTE_APPLICATION_ERROR
 from .backends.slurm import (
@@ -388,12 +389,186 @@ def execution_status(
             else None
         ),
         placement=placement_message(attempt),
+        interconnect=interconnect_message(attempt),
         package_download=(
             download_message(download)
             if download is not None and stage == "downloading_packages"
             else None
         ),
     )
+
+
+def _optional_int(target: Any, name: str, value: Any) -> None:
+    if type(value) is int:
+        setattr(target, name, value)
+
+
+def interconnect_message(attempt: Attempt) -> execution_pb2.ExecutionInterconnect | None:
+    """
+    An attempt's validated interconnect preflight report (migration 0056), as
+    `ExecutionStatus.interconnect`; `None` when the attempt has none or its stored
+    record is malformed.
+    """
+    raw_report = attempt.interconnect
+    if not isinstance(raw_report, dict):
+        return None
+    try:
+        # A stored report with a malformed structural value stays out of APIs and
+        # the wire, as before; text values are sanitized by normalize_stored_report.
+        raw_nodes = raw_report.get("nodes")
+        if isinstance(raw_nodes, list):
+            for raw_node in raw_nodes:
+                if (
+                    isinstance(raw_node, dict)
+                    and "node" in raw_node
+                    and (
+                        type(raw_node["node"]) is not int
+                        or not 0 <= raw_node["node"] < interconnect.MAX_NODES
+                    )
+                ):
+                    raise ValueError("malformed node number")
+        raw_node_count = raw_report.get("node_count")
+        if raw_node_count is not None and type(raw_node_count) is not int:
+            raise ValueError("malformed node_count")
+        report = interconnect.normalize_stored_report(raw_report)
+        nodes = []
+        for node in report.get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            gpu_in = node.get("gpu") if isinstance(node.get("gpu"), dict) else {}
+            gpu = execution_pb2.ExecutionInterconnectGpu(
+                driver=str(gpu_in.get("driver") or ""),
+                cuda=str(gpu_in.get("cuda") or ""),
+                visible=[str(v) for v in gpu_in.get("visible") or []],
+                models=[str(v) for v in gpu_in.get("models") or []],
+                names=[str(v) for v in gpu_in.get("names") or []],
+            )
+            _optional_int(gpu, "requested", gpu_in.get("requested"))
+            _optional_int(gpu, "expected", gpu_in.get("expected"))
+            _optional_int(gpu, "count", gpu_in.get("count"))
+            ecc_in = node.get("ecc") if isinstance(node.get("ecc"), dict) else {}
+            ecc = execution_pb2.ExecutionInterconnectEcc(readable=ecc_in.get("readable") is True)
+            if ecc.readable:
+                _optional_int(ecc, "uncorrected", ecc_in.get("uncorrected"))
+                _optional_int(ecc, "corrected", ecc_in.get("corrected"))
+            xid_in = node.get("xid") if isinstance(node.get("xid"), dict) else {}
+            xid = execution_pb2.ExecutionInterconnectXid(
+                readable=xid_in.get("readable") is True,
+                codes=[code for code in xid_in.get("codes") or [] if type(code) is int]
+                if xid_in.get("readable") is True
+                else [],
+            )
+            if xid.readable:
+                _optional_int(xid, "errors", xid_in.get("errors"))
+            nvlink_in = node.get("nvlink") if isinstance(node.get("nvlink"), dict) else {}
+            nvlink = execution_pb2.ExecutionInterconnectNvlink(
+                readable=nvlink_in.get("readable") is True,
+            )
+            if nvlink.readable:
+                _optional_int(nvlink, "links", nvlink_in.get("links"))
+                _optional_int(nvlink, "active", nvlink_in.get("active"))
+            peermem_in = node.get("peermem") if isinstance(node.get("peermem"), dict) else {}
+            peermem = execution_pb2.ExecutionInterconnectPeermem(
+                readable=peermem_in.get("readable") is True
+            )
+            if peermem.readable and isinstance(peermem_in.get("loaded"), bool):
+                peermem.loaded = peermem_in["loaded"]
+            env_in = node.get("nccl_env")
+            if isinstance(env_in, Mapping):
+                nccl_env = sorted(str(name) for name in env_in)
+            elif isinstance(env_in, list):
+                nccl_env = [str(name) for name in env_in if isinstance(name, str)]
+            else:
+                nccl_env = []
+            node_message = execution_pb2.ExecutionInterconnectNode(
+                node=int(node.get("node") or 0),
+                status=str(node.get("status") or ""),
+                reason=str(node.get("reason") or ""),
+                reason_code=str(node.get("reason_code") or ""),
+                started_at=str(node.get("started_at") or ""),
+                finished_at=str(node.get("finished_at") or ""),
+                devices=[str(v) for v in node.get("devices") or []],
+                hcas=[
+                    execution_pb2.ExecutionInterconnectHca(
+                        name=str(hca.get("name") or ""),
+                        ports=[
+                            execution_pb2.ExecutionInterconnectPort(
+                                port=str(port.get("port") or ""),
+                                state=str(port.get("state") or ""),
+                                link_layer=str(port.get("link_layer") or ""),
+                                rate=str(port.get("rate") or ""),
+                            )
+                            for port in hca.get("ports") or []
+                            if isinstance(port, dict)
+                        ],
+                    )
+                    for hca in node.get("hcas") or []
+                    if isinstance(hca, dict)
+                ],
+                verbs_loaded=(
+                    isinstance(node.get("verbs"), dict) and node["verbs"].get("loaded") is True
+                ),
+                verbs_devices=[
+                    str(v)
+                    for v in (
+                        node["verbs"].get("devices") or []
+                        if isinstance(node.get("verbs"), dict)
+                        else []
+                    )
+                ],
+                gpu=gpu,
+                ecc=ecc,
+                xid=xid,
+                nvlink=nvlink,
+                peermem=peermem,
+                checks={
+                    str(k): str(v)
+                    for k, v in (
+                        node.get("checks").items() if isinstance(node.get("checks"), dict) else ()
+                    )
+                    if isinstance(v, str)
+                },
+                nccl_env=nccl_env,
+                libraries=[
+                    execution_pb2.ExecutionInterconnectLibrary(
+                        name=str(name),
+                        loaded=isinstance(entry, dict) and entry.get("loaded") is True,
+                        version=str(entry.get("version") or "") if isinstance(entry, dict) else "",
+                        providers=[
+                            str(p)
+                            for p in (
+                                entry.get("providers") or [] if isinstance(entry, dict) else []
+                            )
+                        ],
+                    )
+                    for name, entry in (
+                        node.get("libraries").items()
+                        if isinstance(node.get("libraries"), dict)
+                        else ()
+                    )
+                ],
+            )
+            _optional_int(node_message, "node_gpus", node.get("node_gpus"))
+            nodes.append(node_message)
+        message = execution_pb2.ExecutionInterconnect(
+            status=str(report.get("status") or ""),
+            reason=str(report.get("reason") or ""),
+            reason_code=str(report.get("reason_code") or ""),
+            mode=str(report.get("mode") or ""),
+            node_count=int(report.get("node_count") or 0),
+            recorded_at=str(report.get("recorded_at") or ""),
+            started_at=str(report.get("started_at") or ""),
+            finished_at=str(report.get("finished_at") or ""),
+            platform_id=str(report.get("platform_id") or ""),
+            slurm_job_id=str(report.get("slurm_job_id") or ""),
+            image_sha256=str(report.get("image_sha256") or ""),
+            nodes=nodes,
+            dropped_values=int(report.get("dropped_values") or 0),
+        )
+        return message
+    except AttributeError, KeyError, TypeError, ValueError:
+        logger.warning("Malformed interconnect report attempt_id=%s", attempt.id)
+        return None
 
 
 _HIDDEN_EXCLUSIONS = frozenset({"not_allowlisted", "not_entitled"})

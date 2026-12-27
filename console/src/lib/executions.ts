@@ -6,6 +6,7 @@
 import type { StateTone } from '@cerulean-works/ui';
 import { get, isRecord } from './api.ts';
 import { formatLocale, gap } from './i18n.ts';
+import { parseInterconnectReport, type InterconnectReport } from './interconnect.ts';
 import { m } from './paraglide/messages.js';
 
 export const STATES = [
@@ -166,9 +167,28 @@ export interface Attempt {
 	resources: Resources;
 	environment_build: EnvironmentBuild | null;
 	accounting: Accounting | null;
+	/**
+	 * The attempt's validated interconnect preflight report (migration 0056), `null` when none
+	 * was stored; absent from an older Controller. Metadata under `run.read`.
+	 */
+	interconnect?: InterconnectReport | null;
 	/** How far the packages the attempt waits for are (#435); null when it waits for none. */
 	package_download: PackageDownload | Malformed | null;
 	rebuild_notice: RebuildNotice | Malformed | null;
+}
+
+/**
+ * Shape-checks every attempt's interconnect preflight report, leaving a malformed one out.
+ * Extra fields (including legacy sensitive ones) are never passed on to the page.
+ */
+export function withInterconnectShape(detail: ExecutionDetail): ExecutionDetail {
+	return {
+		...detail,
+		attempts: detail.attempts.map((attempt) => ({
+			...attempt,
+			interconnect: parseInterconnectReport(attempt.interconnect)
+		}))
+	};
 }
 
 /**

@@ -16,8 +16,13 @@
 # one its uv.lock pins; see nest.outcome.SUPPLIED_NEST_PROTOCOL.
 # nest-worker-protocol: 7
 # The next line says this script honors the interconnect preflight arguments (ninth
-# to eleventh); see nest.interconnect.
+# to eleventh); see nest.interconnect. It runs on every GPU call: single-process and
+# single-node (GPU health, model, driver/CUDA, ECC/XID, NVLink, peermem, settings)
+# and multi-node (also the RDMA fabric check).
 # nest-worker-interconnect-preflight: 1
+# The next line says this script runs the preflight on every GPU call, single-process
+# and single-node included, not only distributed calls.
+# nest-worker-interconnect-preflight-all-gpu: 1
 # The twelfth argument names the worker bundle the job runs: the Controller staged it
 # at <work directory>/releases/<bundle ID>/ and submitted this script from there.
 # Unset or empty (a Controller without a bundle) runs the legacy project/ checkout.
@@ -241,10 +246,47 @@ fi
 # Resolve user Python environment
 IMAGE="$BASE/images/uv-python314.sif"
 
+# The runtime image's SHA-256, computed from the image itself. Prints the digest;
+# returns 1 when the image cannot be read or hashed.
+image_real_sha256() {
+    local hash
+    hash="$(sha256sum "$IMAGE" | cut -d' ' -f1)" || return 1
+    [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s\n' "$hash"
+}
+
+# The runtime image's SHA-256 for preflight provenance only, cached under the work
+# directory by its size, mtime and inode so repeated GPU calls without a project
+# environment do not hash the whole image again. Never used for the environment's
+# runtime identity. Prints the digest; returns 1 when the image cannot be stat'ed
+# or hashed.
+image_digest_cached() {
+    local stamp cache cached_stamp="" cached_hash="" hash tmp
+    stamp="$(stat -c '%s:%Y:%i' "$IMAGE")" || return 1
+    cache="$BASE/cache/image-sha256"
+    if [[ -f "$cache" ]]; then
+        { IFS= read -r cached_stamp; IFS= read -r cached_hash; } < "$cache" || true
+        if [[ "$cached_stamp" == "$stamp" && "$cached_hash" =~ ^[0-9a-f]{64}$ ]]; then
+            printf '%s\n' "$cached_hash"
+            return 0
+        fi
+    fi
+    hash="$(image_real_sha256)" || return 1
+    if tmp="$(mktemp "$BASE/cache/image-sha256.XXXXXX" 2>/dev/null)"; then
+        if printf '%s\n%s\n' "$stamp" "$hash" > "$tmp" 2>/dev/null &&
+            mv -f "$tmp" "$cache" 2>/dev/null; then
+            :
+        else
+            rm -f "$tmp" 2>/dev/null || true
+        fi
+    fi
+    printf '%s\n' "$hash"
+}
+
 if [[ -n "$ENV_ID" ]]; then
 
-    # Calculate runtime identity
-    IMAGE_HASH=$(sha256sum "$IMAGE" | cut -d' ' -f1)
+    # Calculate runtime identity from the real image digest, never the cache.
+    IMAGE_HASH="$(image_real_sha256)"
     ARCH=$(uname -m)
 
     RUNTIME_ID=$(
@@ -461,17 +503,103 @@ run_rank() {
 # Records that the interconnect preflight did not run, and why (a constant phrase).
 skip_preflight() {
     local report="$BASE/jobs/$JOB_PATH/interconnect.json"
-    printf '{"nest_interconnect":1,"status":"SKIPPED","reason":"%s","platform_id":"%s","slurm_job_id":"%s","recorded_at":"%s"}\n' \
-        "$1" "$PLATFORM_ID" "${SLURM_JOB_ID:-}" "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" > "$report.tmp"
+    local platform_id=""
+    if [[ -n "$PLATFORM_ID" ]]; then
+        platform_id=",\"platform_id\":\"$PLATFORM_ID\""
+    fi
+    local slurm_job_id=""
+    if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+        slurm_job_id=",\"slurm_job_id\":\"${SLURM_JOB_ID}\""
+    fi
+    printf '{"nest_interconnect":1,"status":"SKIPPED","reason":"%s"%s%s,"recorded_at":"%s"}\n' \
+        "$1" "$platform_id" "$slurm_job_id" "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" > "$report.tmp"
     mv -f "$report.tmp" "$report"
     echo "Interconnect preflight status=SKIPPED: $1"
 }
 
-# Run by srun once per node: records what the ranks' container sees of the node's
-# high-speed network (see nest.interconnect). Reads only; opens no device.
+# Records what the function/ranks' container sees of one node: GPU visibility and
+# health, communication environment and RDMA fabric (see nest.interconnect). Reads
+# only; opens no device. Run once per node via srun for multi-node calls, or directly
+# on the batch node for single-process and single-node calls (node 0). $1 overrides
+# the node number; unset uses Slurm's SLURM_NODEID in an srun task.
 probe_node() {
-    nest_python no-sync --env "CUDA_VISIBLE_DEVICES=" -- \
-        -m nest.interconnect probe "/workspace/jobs/$JOB_PATH/interconnect/node-${SLURM_NODEID:?}.json"
+    local node="${1:-${SLURM_NODEID:?}}"
+    gpu_setup
+    nest_python no-sync "${GPU_ARGS[@]}" \
+        --env "NEST_GPU_REQUESTED=$GPU_REQUEST" \
+        --env "NEST_INTERCONNECT_NODES=${NEST_PREFLIGHT_NODES:-1}" -- \
+        -m nest.interconnect probe \
+        "/workspace/jobs/$JOB_PATH/interconnect/node-${node}.json"
+}
+
+# Summarizes the per-node reports in the container. Runs under `timeout` in
+# run_preflight, which exports the helper functions it declares and passes these
+# six arguments plus the Slurm job ID.
+summarize_preflight() {
+    local mode="$1" nodes="$2" probe_status="$3" image_sha256="$4" started_at="$5"
+    local platform="$6" slurm_job="$7"
+    nest_python no-sync --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
+        --env "NEST_PREFLIGHT_PLATFORM=$platform" \
+        --env "NEST_PREFLIGHT_SLURM_JOB=$slurm_job" \
+        --env "NEST_PREFLIGHT_IMAGE_SHA256=$image_sha256" \
+        --env "NEST_PREFLIGHT_STARTED_AT=$started_at" -- \
+        -m nest.interconnect summarize "/workspace/jobs/$JOB_PATH" "$mode" \
+        "$nodes" "$probe_status"
+}
+
+# Runs the preflight for a GPU call of $1 nodes, before the function or ranks start.
+# In fail mode a result other than PASS publishes a classified error as the call's
+# result (exit status 3). Warn mode records a failed summary and proceeds; off mode
+# and CPU-only calls never call this. Both probe and summary are bounded by the
+# Platform's preflight timeout.
+run_preflight() {
+    local nodes="$1"
+    export NEST_PREFLIGHT_NODES="$nodes"
+    rm -rf "$BASE/jobs/$JOB_PATH/interconnect"
+    mkdir -p "$BASE/jobs/$JOB_PATH/interconnect"
+    PREFLIGHT_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%S+00:00)"
+    echo "Interconnect preflight mode=$PREFLIGHT_MODE timeout=${PREFLIGHT_TIMEOUT}s nodes=$nodes"
+    HOST_NCCL="$(compgen -e NCCL_ || true)"
+    if [[ -n "$HOST_NCCL" ]]; then
+        echo "Host NCCL settings not passed into the containers (--cleanenv): ${HOST_NCCL//$'\n'/,}"
+    fi
+    local probe_status=0
+    if (( nodes > 1 )); then
+        timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
+            srun --ntasks="$nodes" --ntasks-per-node=1 --cpus-per-task=1 \
+            bash -c "set -euo pipefail; $(declare -f container_program container_missing container_exec gpu_error gpu_setup nest_python probe_node); probe_node" ||
+            probe_status=$?
+    else
+        timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
+            bash -c "set -euo pipefail; $(declare -f container_program container_missing container_exec gpu_error gpu_setup nest_python probe_node); probe_node 0" ||
+            probe_status=$?
+    fi
+    # Preflight provenance: reuse the real hash the runtime step computed, else
+    # use the cached digest only for the report's image_sha256.
+    local image_sha256="${IMAGE_HASH:-}"
+    if [[ -z "$image_sha256" ]]; then
+        image_sha256="$(image_digest_cached 2>/dev/null || true)"
+    fi
+    local preflight_status=0
+    timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
+        bash -c "set -euo pipefail; $(declare -f container_program container_missing container_exec nest_python summarize_preflight); summarize_preflight \"\$@\"" _ \
+        "$PREFLIGHT_MODE" "$nodes" "$probe_status" "$image_sha256" "$PREFLIGHT_STARTED_AT" \
+        "$PLATFORM_ID" "${SLURM_JOB_ID:-}" ||
+        preflight_status=$?
+    if (( preflight_status != 0 && preflight_status != 3 )); then
+        echo "Interconnect preflight could not be summarized status=$preflight_status" >&2
+        if [[ "$PREFLIGHT_MODE" == fail ]]; then
+            exit 1
+        fi
+        # warn never stops the call: start the function/ranks without a report.
+        if [[ "$MODE" == distributed ]]; then
+            echo "Interconnect preflight mode=warn: starting the ranks anyway" >&2
+        else
+            echo "Interconnect preflight mode=warn: starting the function anyway" >&2
+        fi
+        preflight_status=0
+    fi
+    PREFLIGHT_STATUS=$preflight_status
 }
 
 # Protocol 4: verify and extract the caller's source archive, once per job, before the
@@ -483,7 +611,22 @@ fi
 
 if [[ "$MODE" != distributed ]]; then
     gpu_setup
-    skip_preflight "single-process call"
+    export CONTAINER BASE IMAGE BUNDLE BUNDLE_PY JOB_PATH USER_PYTHON_CONTAINER GPU_REQUEST REQUEST_ID LOG_LEVEL
+    PREFLIGHT_STATUS=0
+    if [[ "$PREFLIGHT_MODE" == off ]]; then
+        skip_preflight "disabled by the Platform"
+    elif (( GPU_REQUEST == 0 )); then
+        skip_preflight "CPU-only call"
+    else
+        run_preflight 1
+    fi
+    if (( PREFLIGHT_STATUS == 3 )); then
+        # The refusal is the call's result, already published with its outcome.
+        test -s "$BASE/jobs/$JOB_PATH/output.pkl"
+        test -s "$BASE/jobs/$JOB_PATH/outcome.json"
+        echo "Interconnect preflight refused the call; no function was started"
+        exit 0
+    fi
     run_worker output.pkl sync
 else
     NEST_NNODES="${SLURM_NNODES:?Slurm did not set SLURM_NNODES}"
@@ -514,50 +657,16 @@ else
     export CONTAINER BASE IMAGE BUNDLE BUNDLE_PY JOB_PATH USER_PYTHON_CONTAINER GPU_REQUEST REQUEST_ID LOG_LEVEL \
         NEST_NNODES NEST_WORLD_SIZE NEST_TASKS_PER_NODE NEST_MASTER_ADDR NEST_MASTER_PORT
 
-    # Interconnect preflight, before any rank starts. In fail mode, a result other
-    # than PASS publishes a classified error as the call's result (exit status 3).
-    # A single-node call is not checked: its ranks never use the inter-node fabric.
+    # Interconnect preflight, before any rank starts. Off and CPU-only calls record
+    # SKIPPED; single-node and multi-node GPU calls are checked (single-node uses
+    # one direct probe, multi-node one srun task per node).
     PREFLIGHT_STATUS=0
     if [[ "$PREFLIGHT_MODE" == off ]]; then
         skip_preflight "disabled by the Platform"
-    elif (( NEST_NNODES == 1 )); then
-        skip_preflight "single-node call"
     elif (( GPU_REQUEST == 0 )); then
         skip_preflight "CPU-only call"
     else
-        rm -rf "$BASE/jobs/$JOB_PATH/interconnect"
-        mkdir -p "$BASE/jobs/$JOB_PATH/interconnect"
-        PREFLIGHT_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%S+00:00)"
-        echo "Interconnect preflight mode=$PREFLIGHT_MODE timeout=${PREFLIGHT_TIMEOUT}s"
-        HOST_NCCL="$(compgen -e NCCL_ || true)"
-        if [[ -n "$HOST_NCCL" ]]; then
-            echo "Host NCCL settings not passed into the containers (--cleanenv): ${HOST_NCCL//$'\n'/,}"
-        fi
-        PROBE_STATUS=0
-        timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
-            srun --ntasks="$NEST_NNODES" --ntasks-per-node=1 --cpus-per-task=1 \
-            bash -c "set -euo pipefail; $(declare -f container_program container_missing container_exec nest_python probe_node); probe_node" ||
-            PROBE_STATUS=$?
-        # The image's identity: reuse the hash computed for the environment, if any.
-        IMAGE_SHA256="${IMAGE_HASH:-$(sha256sum "$IMAGE" | cut -d' ' -f1 || true)}"
-        nest_python no-sync --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
-            --env "NEST_PREFLIGHT_PLATFORM=$PLATFORM_ID" \
-            --env "NEST_PREFLIGHT_SLURM_JOB=${SLURM_JOB_ID:-}" \
-            --env "NEST_PREFLIGHT_IMAGE=$IMAGE" \
-            --env "NEST_PREFLIGHT_IMAGE_SHA256=$IMAGE_SHA256" \
-            --env "NEST_PREFLIGHT_STARTED_AT=$PREFLIGHT_STARTED_AT" -- \
-            -m nest.interconnect summarize "/workspace/jobs/$JOB_PATH" "$PREFLIGHT_MODE" \
-            "$NEST_NNODES" "$PROBE_STATUS" ||
-            PREFLIGHT_STATUS=$?
-        if (( PREFLIGHT_STATUS != 0 && PREFLIGHT_STATUS != 3 )); then
-            echo "Interconnect preflight could not be summarized status=$PREFLIGHT_STATUS" >&2
-            if [[ "$PREFLIGHT_MODE" == fail ]]; then
-                exit 1
-            fi
-            # warn never stops the call: start the ranks without a report.
-            echo "Interconnect preflight mode=warn: starting the ranks anyway" >&2
-            PREFLIGHT_STATUS=0
-        fi
+        run_preflight "$NEST_NNODES"
     fi
 
     if (( PREFLIGHT_STATUS == 3 )); then

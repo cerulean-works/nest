@@ -68,6 +68,7 @@ from ..db.config_versions import (
     lock_section,
 )
 from ..db.connection import Database, DatabaseError
+from ..db.executions import ExecutionRegistry, InterconnectResult
 from ..db.identity import IdentityStore, UserNotActiveError
 from ..db.platforms import Platform, PlatformNotFoundError, PlatformStore
 from ..db.projects import (
@@ -1600,6 +1601,28 @@ class AdminService:
         if found is None:
             raise PlatformNotFoundError("No such Platform")
         return ScratchIndex(self.database).summary(found.id)
+
+    def platform_interconnect(
+        self, principal: Principal, platform: UUID | str, *, limit: int = 50
+    ) -> list[InterconnectResult]:
+        """
+        A Platform's recent interconnect preflight results, newest first, at most
+        `limit` (1 to 100, default 50). Each names its execution, Project and
+        attempt (the numeric `execution_attempts.id`, a bigint, not a UUID), and
+        the recorded status and closed reason code (or none), never node names or
+        report contents.
+
+        Raises:
+            `ValueError`: If `limit` is not an integer from 1 to 100.
+            [`db.PlatformNotFoundError`]: If there is no such Platform.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        self._read(principal, "admin.platform.interconnect", "read interconnect preflight results")
+        found = self.platforms.get_platform(platform)
+        if found is None:
+            raise PlatformNotFoundError("No such Platform")
+        return ExecutionRegistry(self.database).interconnect_results(found.id, limit=limit)
 
     def list_accounts(self, principal: Principal, platform: UUID | str) -> list[SlurmAccount]:
         """

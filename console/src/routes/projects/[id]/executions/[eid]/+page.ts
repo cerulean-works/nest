@@ -1,7 +1,7 @@
 import { error } from '@sveltejs/kit';
 import { ApiError, q } from '#lib/api.ts';
 import { attempt } from '#lib/components/project/load.ts';
-import { readExecution } from '#lib/executions.ts';
+import { readExecution, withInterconnectShape } from '#lib/executions.ts';
 import type { PageLoad } from './$types';
 
 /** One Execution: its state (refreshed from Slurm), attempts and what the caller may do. */
@@ -12,7 +12,9 @@ export const load: PageLoad = async ({ fetch, params }) => {
 	if (!/^[0-9a-f]{32}$/.test(eid)) error(404, 'Not found');
 	try {
 		const detail = await attempt(
-			readExecution(`/api/projects/${q(id)}/executions/${q(eid)}`, fetch)
+			readExecution(`/api/projects/${q(id)}/executions/${q(eid)}`, fetch).then(
+				withInterconnectShape
+			)
 		);
 		return { id, eid, detail, unavailable: false };
 	} catch (failure) {
