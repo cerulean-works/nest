@@ -2001,13 +2001,13 @@ def test_no_failing_program_shows_the_stores_path(build, tool, links):
     text = done.stdout + done.stderr
     assert str(build.node.path) not in text
     if tool == "apptainer":
-        assert "cannot use WHEEL_STORE/builds/7" in text
+        assert "cannot use" not in text  # Of its trial start nothing is shown.
     if tool in ("none", "ln") or (links and tool in ("df", "tail", "tr", "cp")):
         assert done.returncode == 0, text
     elif not links and tool in ("df", "tail", "tr"):
         assert done.returncode == 0, text  # Unknown space: the copies show it.
     else:
-        expected = {"cat": 6, "sha256sum": 6, "cut": 6, "cp": 8, "apptainer": 1}
+        expected = {"cat": 6, "sha256sum": 6, "cut": 6, "cp": 8, "apptainer": 9}
         assert done.returncode == expected.get(tool, 7), text
         assert "the runtime was not marked ready" in text
         assert not (build.runtime / ".ready").exists()
@@ -2053,7 +2053,7 @@ def test_a_requeued_job_replaces_what_its_killed_run_left(build):
     assert "evil" not in (build.bin.parent / "mounted").read_text()
 
 
-@pytest.mark.parametrize("status", [4, 5, 6, 7, 8])
+@pytest.mark.parametrize("status", [4, 5, 6, 7, 8, 9])
 def test_a_package_cannot_make_the_stores_statuses(build, status):
     evil, data = _package("evil")
     # Runs when the verify step starts the environment's Python.

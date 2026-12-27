@@ -85,6 +85,10 @@ node, isn't safe, or the job can't write to it."""
 BUILD_STORE_FULL_EXIT = (8, 0)
 """The `ExitCode` of a build without space for its own copies of the wheels."""
 
+BUILD_NODE_FAILED_EXIT = (9, 0)
+"""The `ExitCode` of a build on a node that can't run builds: the script's own steps
+failed there, or the container doesn't start."""
+
 _SCRIPT = Path(__file__).with_name("wheel_store.sh")
 _TOOLS = "/usr/bin:/bin"
 _MAX_OUTPUT = 256 * 1024
@@ -224,10 +228,10 @@ class DownloadRecord:
     hosts: tuple[str, ...]
 
 
+# Not when the store or the container can't be used: that may be so on one node only.
 _SHARED_EXITS = (
     (1, 0),
     BUILD_WHEELS_CHANGED_EXIT,
-    BUILD_STORE_UNUSABLE_EXIT,
     BUILD_STORE_FULL_EXIT,
 )
 
@@ -241,11 +245,11 @@ def build_end(state: str | None, exit_code: tuple[int, int] | None) -> tuple[str
         exit_code (`tuple[int, int] | None`): Its exit status and signal, if known.
 
     Returns:
-        `tuple[str, bool]`: `shared_failure` when the packages or the store are the
-            reason, so that every run waiting for this build fails, else `own_failure`
-            (see [`shared_preparation.Member.built`]); and whether the listed wheels must
-            be marked "check before use". They are marked too when nobody knows the exit
-            status.
+        `tuple[str, bool]`: `shared_failure` when the packages or the store's content
+            are the reason, so that every run waiting for this build fails, else
+            `own_failure` (see [`shared_preparation.Member.built`]); and whether the
+            listed wheels must be marked "check before use". They are marked too when
+            nobody knows the exit status.
     """
     if not state or state.split()[0] != "FAILED":
         return "own_failure", False
