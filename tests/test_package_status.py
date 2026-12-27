@@ -32,7 +32,7 @@ from nest.wheel_selection import Refusal
 
 ENV = "e" * 64
 START = "This environment works, but it can't be rebuilt on this Platform: "
-WHO = " The run's submitter and the Project's Owners and Admins can see "
+WHO = " Only the run's submitter and the Project's Owners and Admins can see "
 BAD_NAMES = [
     "",
     "Upper",

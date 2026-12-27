@@ -403,7 +403,7 @@ def test_an_unreachable_controller_exits_3(controller, capsys, monkeypatch):
             {"rebuild_notice": execution_pb2.RebuildNotice(environment_id="e" * 64, packages=3)},
             (
                 "  notice:     This environment works, but it can't be rebuilt on this Platform: "
-                "3 packages have no usable wheel. The run's submitter and the Project's Owners "
+                "3 packages have no usable wheel. Only the run's submitter and the Project's Owners "
                 "and Admins can see their names."
             ),
         ),

@@ -4,7 +4,8 @@
  */
 
 import type { StateTone } from '@cerulean-works/ui';
-import { formatLocale } from './i18n.ts';
+import { get, isRecord } from './api.ts';
+import { formatLocale, gap } from './i18n.ts';
 import { m } from './paraglide/messages.js';
 
 export const STATES = [
@@ -88,6 +89,31 @@ export interface ExecutionRow {
 	matched_attempt: number;
 }
 
+/**
+ * The download of a waiting run's packages, on a Platform whose compute nodes have no network.
+ * `files` and `bytes` are the totals, null until they are known.
+ */
+export interface PackageDownload {
+	/** `waiting`, `downloading` or `checking`; a newer server may send another. */
+	phase: string;
+	files: number | null;
+	files_done: number;
+	bytes: number | null;
+	bytes_done: number;
+}
+
+/**
+ * That an attempt's environment works but can't be built again on its Platform (#435). `names`
+ * are part of the run's output: null for whoever may not read it.
+ */
+export interface RebuildNotice {
+	packages: number;
+	names: string[] | null;
+}
+
+/** What `readExecution` leaves in place of a value that has another shape than Nest sends. */
+export type Malformed = 'malformed';
+
 export interface ExecutionList {
 	platform: string;
 	executions: ExecutionRow[];
@@ -140,6 +166,9 @@ export interface Attempt {
 	resources: Resources;
 	environment_build: EnvironmentBuild | null;
 	accounting: Accounting | null;
+	/** How far the packages the attempt waits for are (#435); null when it waits for none. */
+	package_download: PackageDownload | Malformed | null;
+	rebuild_notice: RebuildNotice | Malformed | null;
 }
 
 /**
@@ -218,6 +247,8 @@ export interface ExecutionDetail {
 		 * for a caller who may not read the run's output. Absent from an older server.
 		 */
 		failure_hint?: string | null;
+		/** The latest attempt's. */
+		package_download: PackageDownload | Malformed | null;
 	};
 	/** Whether the run's Platform's compute nodes reach the network (#435). Absent from an older server. */
 	compute_network?: 'full' | 'none';
@@ -246,6 +277,51 @@ export interface ExecutionDetail {
 		distributed: boolean;
 		result: 'available' | 'pending' | 'none';
 	};
+}
+
+const isCount = (value: unknown): value is number =>
+	Number.isSafeInteger(value) && Number(value) >= 0;
+
+const isTotal = (value: unknown): value is number | null => value === null || isCount(value);
+
+/** A `package_download` as the server sent it; null when there is none, as from an older server. */
+export function checkDownload(value: unknown): PackageDownload | Malformed | null {
+	if (value === undefined || value === null) return null;
+	if (!isRecord(value)) return 'malformed';
+	const { phase, files, files_done, bytes, bytes_done } = value;
+	if (typeof phase !== 'string') return 'malformed';
+	if (!isTotal(files) || !isTotal(bytes)) return 'malformed';
+	if (!isCount(files_done) || !isCount(bytes_done)) return 'malformed';
+	return { phase, files, files_done, bytes, bytes_done };
+}
+
+/** A `rebuild_notice` as the server sent it; null when there is none. */
+export function checkNotice(value: unknown): RebuildNotice | Malformed | null {
+	if (value === undefined || value === null) return null;
+	if (!isRecord(value)) return 'malformed';
+	const { packages, names } = value;
+	if (!isCount(packages) || packages === 0) return 'malformed';
+	if (names === null) return { packages, names };
+	if (!Array.isArray(names) || !names.every((name) => typeof name === 'string')) return 'malformed';
+	return { packages, names };
+}
+
+/**
+ * A run with its state asked now. The only place that reads one, so that its package fields are
+ * checked once: whatever they hold, the rest of the page works.
+ */
+export async function readExecution(
+	path: string,
+	fetch: typeof globalThis.fetch = globalThis.fetch
+): Promise<ExecutionDetail> {
+	const detail = await get<ExecutionDetail>(path, fetch);
+	const { execution, attempts } = detail;
+	if (isRecord(execution)) execution.package_download = checkDownload(execution.package_download);
+	for (const attempt of attempts) {
+		attempt.package_download = checkDownload(attempt.package_download);
+		attempt.rebuild_notice = checkNotice(attempt.rebuild_notice);
+	}
+	return detail;
 }
 
 /** `output`: what the function wrote to stdout and stderr. `worker`: the whole worker job log. */
@@ -339,6 +415,7 @@ export function stateLabel(state: string, cancelRequested = false): string {
 
 const STAGES: Record<string, () => string> = {
 	preparing: m.stage_preparing,
+	downloading_packages: m.stage_downloading_packages,
 	environment_build: m.stage_environment_build,
 	staging: m.stage_staging,
 	submitting: m.stage_submitting
@@ -347,6 +424,77 @@ const STAGES: Record<string, () => string> = {
 /** A live run's stage, said plainly; one this Console doesn't know, as the server names it. */
 export const stageLabel = (stage: string): string =>
 	Object.hasOwn(STAGES, stage) ? STAGES[stage]() : stage;
+
+/** To the nearest, an exact half to the even digit, as Python's `format` rounds. */
+function rounded(value: number, digits: 0 | 1): string {
+	const scale = 10 ** digits;
+	const half = 0.5 / 2 ** digits;
+	const tie = value % (2 * half) === half;
+	return number(
+		tie ? (2 * Math.round((value * scale) / 2)) / scale : Number(value.toFixed(digits)),
+		digits
+	);
+}
+
+/** A download's size as the CLI gives it (`package_status._amount`), as package indexes do:
+ * decimal units, "312 MB" or "1.2 GB". A log's size is `bytes`. */
+export function downloadSize(n: number): string {
+	if (n < 1_000_000) return `${number(Math.floor(n / 1000))} kB`;
+	if (n < 999_500_000) return `${rounded(n / 1e6, 0)} MB`;
+	return `${rounded(n / 1e9, 1)} GB`;
+}
+
+/** A run's or attempt's stage. While its packages wait or are checked, that in its place. */
+export function stageText(row: {
+	stage: string;
+	package_download: PackageDownload | Malformed | null;
+}): string {
+	const download = row.package_download;
+	if (row.stage !== 'downloading_packages' || !download) return stageLabel(row.stage);
+	if (download === 'malformed') return m.exec_package_other();
+	if (download.phase === 'checking') return m.exec_package_checking();
+	if (!['waiting', 'downloading'].includes(download.phase)) return m.exec_package_other();
+	if (download.phase === 'waiting' || download.files === null) return m.exec_package_waiting();
+	return stageLabel(row.stage);
+}
+
+/** How far a run's download is; empty while there is nothing to count. */
+export function packageProgress(download: PackageDownload | Malformed | null): string {
+	if (!download || download === 'malformed') return '';
+	const { phase, files, files_done, bytes, bytes_done } = download;
+	if (phase !== 'downloading' || files === null) return '';
+	if (bytes !== null)
+		return m.exec_package_bytes({ done: downloadSize(bytes_done), total: downloadSize(bytes) });
+	return (files === 1 ? m.exec_package_files_one : m.exec_package_files_other)({
+		done: number(files_done),
+		total: number(files)
+	});
+}
+
+/** Most package names a notice shows until every one is asked for. */
+const SHOWN_NAMES = 5;
+
+/** Whether the notice has names it shows only when asked. */
+export const hidesNames = (notice: RebuildNotice | Malformed): boolean =>
+	notice !== 'malformed' && (notice.names?.length ?? 0) > SHOWN_NAMES;
+
+/** The notice that an environment can't be built again, with every name when `all`. */
+export function rebuildText(notice: RebuildNotice | Malformed, all = false): string {
+	if (notice === 'malformed') return m.exec_rebuild_malformed();
+	const one = notice.packages === 1;
+	if (!notice.names?.length) {
+		const count = number(notice.packages);
+		const text = (one ? m.exec_rebuild_count_one : m.exec_rebuild_count_other)({ count });
+		if (notice.names !== null) return text;
+		const who = one ? m.exec_rebuild_withheld_one() : m.exec_rebuild_withheld_other();
+		return text + gap(text) + who;
+	}
+	const shown = all ? notice.names : notice.names.slice(0, SHOWN_NAMES);
+	const names = shown.join(m.exec_rebuild_separator());
+	const rest = Math.max(notice.packages, notice.names.length) - shown.length;
+	if (rest) return m.exec_rebuild_names_more({ names, rest: number(rest) });
+	return (one ? m.exec_rebuild_names_one : m.exec_rebuild_names_other)({ names });
+}
 
 /** Where a state comes from (`ExecutionStatus.evidence`). */
 const EVIDENCE: Record<string, () => string> = {
