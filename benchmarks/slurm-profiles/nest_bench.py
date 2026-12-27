@@ -1918,15 +1918,15 @@ def job_proofs(plan: dict, results: Path) -> tuple[list, list]:
             continue
         seen.add(rank)
         observed = record.get("image") or {}
-        prefix, expected = (
-            (record.get("environment") or {}).get("prefix"),
-            (record.get("environment") or {}).get("expected"),
+        # Where the environment must be comes from the plan, never from the record.
+        expected = str(
+            (Path(runner["environment_lock"]["path"]).parent / ENVIRONMENT_NAME).resolve()
         )
+        prefix = (record.get("environment") or {}).get("prefix")
         if (
             observed.get("sha256") != runner["image"]["sha256"]
             or (record.get("environment_lock") or {}).get("sha256")
             != runner["environment_lock"]["sha256"]
-            or prefix is None
             or prefix != expected
         ):
             own = record.get("problems") or ["the proof does not establish the approved runtime"]

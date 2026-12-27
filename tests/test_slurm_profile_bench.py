@@ -757,6 +757,29 @@ def test_a_rank_that_runs_something_else_cannot_prove_it(tmp_path, monkeypatch, 
     assert record["digest"] == bench.digest({k: v for k, v in record.items() if k != "digest"})
 
 
+def test_the_proof_checker_expects_the_environment_the_plan_names(tmp_path, monkeypatch):
+    """A proof re-digested with another environment as both what ran and what was
+    expected is no proof: the expected environment comes from the plan."""
+    plan, environment = proving_plan(tmp_path)
+    monkeypatch.setattr(sys, "prefix", str(environment))
+    results = tmp_path / "results" / "7"
+    record, _ = bench.prove_runtime(plan, results, env=proving_env(plan, 0))
+    bench.prove_runtime(plan, results, env=proving_env(plan, 1))
+    assert bench.check_job_proof(plan, results)[0]["matches"] is True
+    path = results / "proof" / "rank0.json"
+    for change in (
+        {"prefix": "/elsewhere/.venv", "expected": "/elsewhere/.venv"},
+        {"prefix": "/elsewhere/.venv", "expected": str(environment.resolve())},
+    ):
+        forged = {key: value for key, value in record.items() if key != "digest"}
+        forged["environment"].update(change)
+        forged["digest"] = bench.digest(forged)
+        path.write_text(json.dumps(forged))
+        summary, problems = bench.check_job_proof(plan, results)
+        assert summary["matches"] is False and summary["ranks"] == 1  # rank 1 still proved
+        assert problems[:1] == ["rank 0: the proof does not establish the approved runtime"]
+
+
 def test_prove_runs_only_inside_a_planned_step(tmp_path, monkeypatch):
     plan, environment = proving_plan(tmp_path)
     monkeypatch.setattr(sys, "prefix", str(environment))
