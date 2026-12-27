@@ -1120,8 +1120,13 @@ exit 99
         ]
         for how, kept_too, held in cases:
             with self.subTest(t=how):
-                os.unlink(self.path)
+                # Each case starts from the file at its old name and no
+                # directory beside it, whatever the case before left.
                 quarantine = os.path.join(self.attempt, ".nest-sweep-user.out.aBcD1234")
+                if os.path.lexists(quarantine):
+                    shutil.rmtree(quarantine)
+                if os.path.lexists(self.path):
+                    os.unlink(self.path)
                 os.mkdir(quarantine)
                 with open(os.path.join(quarantine, "f"), "wb") as f:
                     f.write(held)
@@ -1153,9 +1158,7 @@ exit 99
                 else:
                     with open(mark, "rb") as f:
                         self.assertEqual(f.read(), b"not ours", how)
-                # The next case starts from a clean directory and the file at
-                # its old name.
-                shutil.rmtree(quarantine)
+                # The file is back at its old name for the next case.
                 with open(self.path, "wb") as f:
                     f.write(b"the output\n")
 
