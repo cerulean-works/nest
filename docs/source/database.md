@@ -499,12 +499,16 @@ revoking a Project's grant removes its account links and default Platform.
 
 #### 0054: Sessions of ended logins
 
-**Upgrade.** `nest-db upgrade` creates `user_last_active`, fills it from the
-existing sessions (for each User, the latest sign-in or refresh of any session
-they ever had), adds a trigger that keeps it up to date, and creates four
-indexes on `user_sessions` and two on `cli_login_requests`. Building them reads
-those tables once. No existing row changes, and nothing is deleted by the
-upgrade.
+**Upgrade.** `nest-db upgrade` creates `user_last_active` and the trigger that
+keeps it up to date, fills it from the existing sessions (for each User, the
+latest sign-in or refresh of any session they ever had), and creates four
+indexes on `user_sessions` and two on `cli_login_requests`. Migrations run in a
+transaction: from the trigger on, sign-ins, refreshes and sign-outs wait until
+the migration commits, and they wait first behind any open transaction that has
+written to `user_sessions`. How long depends on the size of the tables. The
+review of this migration built the indexes in 0.58 seconds on 725,000 sessions,
+on a test server with `fsync` off, which is a lower bound. No existing row
+changes, and nothing is deleted by the upgrade.
 
 **What is deleted.** Nothing unless `NEST_AUTH_SESSION_CLEANUP_INTERVAL` is set.
 Then the Controller deletes the sessions of a login once every session of that
