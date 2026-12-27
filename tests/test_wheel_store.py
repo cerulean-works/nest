@@ -1344,6 +1344,35 @@ def test_another_file_under_the_name_is_hashed_before_it_counts(stored, which, a
     assert stored.private() == []
 
 
+@pytest.mark.usefixtures("links")
+@pytest.mark.parametrize("removed", [False, True])
+def test_a_good_copy_that_is_lost_again_is_not_missing(stored, removed):
+    """A good file that this step took aside goes back, is taken aside by another node, and
+    is taken again between the wait and the next look. Also after a wrong file was removed."""
+    node, taken, back = stored.node, stored.files / "taken", stored.files / "back"
+    good, bad = stored.appears("good"), stored.appears("bad")
+    if removed:
+        stored.after_hash(h2=bad, h3=good)
+    else:
+        stored.after_hash(h1=good)
+    tool = _placing(node)
+    node.tool(
+        tool,
+        f'{shutil.which(tool, path=SYSTEM)} "$@"; status=$?\n'
+        f'if [[ "${{@: -1}}" == "{stored.path}" && ! -e {taken} ]]; then\n'
+        f"/usr/bin/mv -T {stored.path} {taken}\nfi\nexit $status",
+    )
+    node.tool("sleep", f"[[ -e {back} ]] || {{ {good}; touch {back}; }}")
+    node.tool(
+        "find",
+        f'if [[ "$1" == "{stored.path}" && -e {back} ]]; then rm -f {stored.path}; fi\n'
+        f'exec {shutil.which("find", path=SYSTEM)} "$@"',
+    )
+    assert stored.answer() == ("changed", None)
+    assert back.exists() and taken.read_bytes() == stored.good
+    assert not stored.path.exists() and stored.private() == []
+
+
 @pytest.mark.parametrize("tool", ["ln", "mv"])
 def test_a_name_that_is_taken_and_free_again_is_tried_again(stored, tool):
     """Another node's file is there when this one is placed, and is taken aside before this
