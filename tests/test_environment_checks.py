@@ -367,6 +367,47 @@ def test_the_policy_changes_with_everything_an_answer_depends_on(tmp_path, monke
     assert len(seen) == 7
 
 
+def test_an_environment_is_checked_again_after_uv_changed_in_place(make, tmp_path):
+    program = uv(tmp_path, "echo 'uv 1.2.3'")
+    selector = WheelSelector(uv=program)
+    calls = []
+
+    def select(*files, **rest):
+        calls.append(files)
+        if len(calls) == 2:
+            raise UnsupportedPackagesError(REFUSALS)
+        return ()
+
+    cast(Any, selector).select = select
+    checks, registry = make(selector)
+    for attempt in (1, 2):  # The same uv: one check.
+        checks.offer(attempt, FILES, key())
+        until(lambda attempt=attempt: attempt in registry.links and empty(checks))
+    assert (len(calls), registry.results) == (1, {1: ()})
+    uv(tmp_path, "echo 'uv 1.2.4'")
+    checks.offer(3, FILES, key())
+    until(lambda: 3 in registry.links and empty(checks))
+    assert (len(calls), registry.results) == (2, {1: (), 2: REFUSALS})
+    assert registry.links[1] == registry.links[2] != registry.links[3]
+
+
+def test_runs_are_dropped_while_uv_does_not_answer_and_the_next_ones_go_on(make, tmp_path, caplog):
+    program = uv(tmp_path, "echo 'uv 1.2.3'")
+    selector = WheelSelector(uv=program)
+    cast(Any, selector).select = lambda *files, **rest: ()
+    checks, registry = make(selector)
+    checks.offer(1, FILES, key())
+    until(lambda: registry.results and empty(checks))
+    uv(tmp_path, "exit 1")
+    caplog.set_level(logging.WARNING, "nest")
+    checks.offer(2, FILES, key())
+    until(lambda: "check failed" in caplog.text and empty(checks))
+    uv(tmp_path, "echo 'uv 1.2.3'")
+    checks.offer(3, FILES, key())
+    until(lambda: 3 in registry.links and empty(checks))
+    assert set(registry.links) == {1, 3}
+
+
 def test_a_controller_with_an_older_packaging_starts_and_has_no_policy():
     # `packaging.pylock` came with 26.0; `pyproject.toml` allows older versions.
     code = """

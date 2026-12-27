@@ -207,7 +207,7 @@ class SlurmTransport:
         """
         stdout = self.check(command)
         if len(stdout) > limit:
-            raise _too_large(limit)
+            raise _too_large(limit, stdout)
         return stdout
 
     def check(self, command: str, input: bytes | None = None) -> bytes:
@@ -256,11 +256,13 @@ class SlurmTransport:
         raise NotImplementedError(f"{type(self).__name__} cannot change login nodes")
 
 
-def _too_large(limit: int) -> ResultTooLargeError:
-    return ResultTooLargeError(
+def _too_large(limit: int, partial: bytes = b"") -> ResultTooLargeError:
+    error = ResultTooLargeError(
         f"The result is larger than {limit} bytes, the most this Controller returns "
         "(NEST_GRPC_MAX_MESSAGE_BYTES); it was not downloaded"
     )
+    error.partial_output = partial[: limit + 1]
+    return error
 
 
 class _OpenSSHTransport(SlurmTransport):
@@ -326,7 +328,9 @@ class _OpenSSHTransport(SlurmTransport):
             [`errors.ResultTooLargeError`]: If the output exceeds `limit`; SSH is
                 killed and reaped.
             [`errors.SSHTimeoutError`], [`errors.SSHError`],
-            [`errors.RemoteCommandError`]: As [`backends.transport.SlurmTransport.check`].
+            [`errors.RemoteCommandError`]: As [`backends.transport.SlurmTransport.check`.
+                Each of these carries what the command printed before
+                (`partial_output`).
         """
         deadline = time.monotonic() + self.timeout
         process = subprocess.Popen(
@@ -383,12 +387,17 @@ class _OpenSSHTransport(SlurmTransport):
                 process.stdout.close()
                 process.stderr.close()
         if too_large:
-            raise _too_large(limit)
+            raise _too_large(limit, bytes(out))
+        error: InfrastructureError
         if timed_out:
-            raise self.timed_out()
-        if process.returncode != 0:
-            raise self.error(CommandResult(process.returncode, bytes(out), bytes(kept_err)))
-        return bytes(out)
+            error = self.timed_out()
+        elif process.returncode != 0:
+            error = self.error(CommandResult(process.returncode, bytes(out), bytes(kept_err)))
+        else:
+            return bytes(out)
+        # What printed before the failure travels with the error.
+        error.partial_output = bytes(out)
+        raise error
 
 
 class ControllerSSHTransport(_OpenSSHTransport):

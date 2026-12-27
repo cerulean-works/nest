@@ -28,14 +28,17 @@ from test_execution_logs import _LogBase
 from nest.audit import AuditLog
 from nest.backends.slurm import (
     ENVIRONMENT_USE_MARK,
+    GC_RUNTIME_LINES_PER_ENVIRONMENT,
     MAX_GC_CHUNK,
+    EnvironmentCollection,
     SlurmBackend,
     environment_id,
 )
+from nest.backends.transport import SlurmTransport
 from nest.config import ConfigError, load_controller_config
 from nest.db.connection import DatabaseError
 from nest.db.scratch import InputJob, ScratchIndex
-from nest.errors import InfrastructureError
+from nest.errors import InfrastructureError, ResultTooLargeError, SSHTimeoutError
 from nest.gpu_types import ARCHITECTURES
 from nest.proto import execution_pb2
 from nest.scratch import ENV_GC_PER_PASS, DiskThresholds, ScratchMaintainer, disk_level
@@ -54,7 +57,18 @@ def old(path: Path, days: int = 40) -> None:
 class _Shell(unittest.TestCase):
     """A backend whose login node is a real shell in a temporary directory."""
 
-    def make_backend(self, ssh_timeout: float = 60.0, env: dict | None = None) -> SlurmBackend:
+    def make_backend(
+        self,
+        ssh_timeout: float = 60.0,
+        env: dict | None = None,
+        prelude: str = "",
+        timeout: float | None = None,
+    ) -> SlurmBackend:
+        """
+        `prelude` is shell that runs before each command, as the login node's
+        shell would provide it: a test uses it to make the work root disappear
+        after it was resolved. `timeout` fails a command that runs longer.
+        """
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, True)
         self.workdir = self.root / "nest"
@@ -73,14 +87,29 @@ class _Shell(unittest.TestCase):
 
         def run(command, input=None):
             done = subprocess.run(
-                ["sh", "-c", command], input=input, capture_output=True, env=run_env, check=False
+                ["sh", "-c", prelude + command],
+                input=input,
+                capture_output=True,
+                env=run_env,
+                check=False,
+                timeout=timeout,
             )
             if done.returncode:
                 raise InfrastructureError(f"remote command failed: {done.stderr!r}")
             return done.stdout
 
+        def run_bounded(command, limit):
+            # As the SSH transport answers: what arrived, cut where the limit
+            # was crossed, travels with the error.
+            output = run(command)
+            if len(output) > limit:
+                error = ResultTooLargeError(f"larger than {limit} bytes")
+                error.partial_output = output[: limit + 1]
+                raise error
+            return output
+
         backend._ssh = run
-        backend._ssh_bounded = lambda command, limit: run(command)[:limit]
+        backend._ssh_bounded = run_bounded
         backend._require_session = lambda operation, job_id=None: None
         return backend
 
@@ -131,6 +160,19 @@ class DeleteInputTests(_Shell):
         (self.attempt / "input.pkl").mkdir()
         self.assertEqual(self.backend.delete_input(EXECUTION, 1), "mismatch not-a-file")
         self.assertTrue((self.attempt / "input.pkl").is_dir())
+
+    def test_a_work_root_that_vanished_before_the_walk_up_is_an_error_not_a_hang(self):
+        # The walk up from a missing attempt directory stops at the first
+        # directory that exists, so it can only run past the work root and down
+        # to nothing when the root was a directory directly below `/` (a mount
+        # point such as `/scratch`) and is gone by then: nothing of its path is
+        # left. The root was resolved; `pwd` now answers a path of that shape.
+        vanished = f"/nest-gone-{uuid.uuid4().hex}/jobs"
+        self.backend = self.make_backend(prelude=f"pwd() {{ echo {vanished}; }}\n", timeout=10)
+        for attempt in (1, 9):
+            with self.assertRaises(InfrastructureError):
+                self.backend.delete_input(EXECUTION, attempt)
+        self.assertEqual((self.attempt / "input.pkl").read_bytes(), b"input.pkl")
 
     def test_an_attempt_directory_reached_through_a_link_is_refused(self):
         real = self.root / "real"
@@ -186,6 +228,7 @@ class EnvironmentGcShellTests(_Shell):
             f'exec {real} "$@"\n'
         )
         (shim / "find").chmod(0o755)
+        self.find_shim = shim
         self.backend = self.make_backend(
             ssh_timeout=2, env={"PATH": f"{shim}:{os.environ['PATH']}"}
         )
@@ -398,6 +441,253 @@ class EnvironmentGcShellTests(_Shell):
         self.collect(idle=[])
         self.assertTrue((busy / "runtimes" / ("f" * 64)).exists())
 
+    def maintainer(self, index, audit):
+        return ScratchMaintainer(
+            index, self.backend, uuid.uuid4(), interval=60, batch=10, env_gc_days=30, audit=audit
+        )
+
+    @staticmethod
+    def lost_after(real, error_type, up_to: bytes):
+        """
+        A login node whose answer is lost inside the first line that holds
+        `up_to`: the error carries what arrived before the cut, as the SSH
+        transport's does. A command whose answer does not hold `up_to` (the
+        listing, or a later pass) gets its answer unchanged. Nothing is
+        signalled; the command runs to its end.
+        """
+
+        def run(command, limit):
+            output = real(command, limit)
+            if up_to not in output:
+                return output
+            # 12 bytes before the end of the ID in `up_to`: that line is not whole.
+            cut = output.index(up_to) + len(up_to) - 12
+            error = error_type("The login node stopped answering")
+            error.partial_output = output[:cut]
+            raise error
+
+        return run
+
+    def test_many_stale_runtimes_in_one_answer_are_all_recorded(self):
+        # Ten environments with five stale runtimes each: one answer of 50
+        # runtime lines, all recorded.
+        old(self.image)
+        envs = [
+            self.environment(f"e{i}", runtimes=tuple(f"{j:063x}f" for j in range(5)))
+            for i in range(10)
+        ]
+        names = [d.name for d in envs]
+        audit = mock.Mock()
+        maintainer = self.maintainer(_FakeIndex(idle=names), audit)
+        with self.assertLogs("nest.signal", logging.INFO) as logs:
+            self.assertEqual(maintainer.collect_environments(), 50)
+        audit.record.assert_called_once_with(
+            "environment.collected",
+            "succeeded",
+            resource_type="platform",
+            resource_id=mock.ANY,
+            details={"environments": 0, "runtimes": 50},
+        )
+        self.assertEqual(
+            [r.getMessage() for r in logs.records],
+            ["signal env_gc outcome=runtime_removed"] * 50,
+        )
+
+    def test_more_stale_runtimes_than_one_pass_removes_need_more_passes(self):
+        # 40 stale runtimes: three passes remove 16, 16 and 8. The rest stay
+        # where they are until their own pass, and each removal is audited once.
+        old(self.image)
+        stale = [f"{j:063x}f" for j in range(40)]
+        env = self.environment("a", runtimes=tuple(stale))
+        audit = mock.Mock()
+        maintainer = self.maintainer(_FakeIndex(idle=[env.name]), audit)
+        removed = []
+        for left in (24, 8, 0):
+            with self.assertLogs("nest.signal", logging.INFO) as logs:
+                removed.append(maintainer.collect_environments())
+            self.assertEqual(
+                [r.getMessage() for r in logs.records],
+                ["signal env_gc outcome=runtime_removed"] * removed[-1],
+            )
+            self.assertEqual(len(list((env / "runtimes").iterdir())), left)
+        self.assertEqual(removed, [16, 16, 8])
+        self.assertEqual(
+            [call.kwargs["details"] for call in audit.record.call_args_list],
+            [{"environments": 0, "runtimes": n} for n in (16, 16, 8)],
+        )
+
+    def test_many_stale_runtimes_in_several_environments_stay_under_the_limit(self):
+        # Three environments with 40 stale runtimes each: one command removes
+        # 16 of each, and its answer stays under what the Controller reads.
+        old(self.image)
+        envs = [
+            self.environment(f"e{i}", runtimes=tuple(f"{j:063x}f" for j in range(40)))
+            for i in range(3)
+        ]
+        real = self.backend._ssh_bounded
+        sizes = []
+
+        def sized(command, limit):
+            output = real(command, limit)
+            sizes.append((len(output), limit))
+            return output
+
+        self.backend._ssh_bounded = sized
+        result = self.collect(idle=envs)
+        self.backend._ssh_bounded = real
+        self.assertEqual(len(result.runtimes), 48)
+        self.assertEqual([len(list((env / "runtimes").iterdir())) for env in envs], [24] * 3)
+        for size, limit in sizes:
+            self.assertLess(size, limit)
+
+    def test_the_runtimes_of_the_current_image_are_not_counted_towards_the_limit(self):
+        # 20 stale runtimes beside the current ones: the pass removes 16 stale
+        # ones. The current ones are neither counted nor removed.
+        old(self.image)
+        current = sorted(self.current_runtimes())
+        stale = [f"{j:063x}f" for j in range(20)]
+        env = self.environment("a", runtimes=(*current, *stale))
+        result = self.collect(idle=[env])
+        removed = {rid for _, rid in result.runtimes}
+        self.assertEqual(len(removed), 16)
+        self.assertTrue(removed <= set(stale))
+        self.assertEqual(
+            sorted(p.name for p in (env / "runtimes").iterdir()),
+            sorted(set(current) | (set(stale) - removed)),
+        )
+
+    def test_a_line_that_cannot_be_written_ends_the_command(self):
+        # The line of a removed runtime cannot be written (the answer goes to
+        # /dev/full), while the shell can go on. The removal is counted before
+        # its line is written, and the command ends with a failure when the
+        # line fails: one runtime is moved, not one more. The shell harness
+        # reports a command that ends with a non-zero status as a failure.
+        if not os.path.exists("/dev/full"):
+            self.skipTest("/dev/full is not available")
+        # A backend of its own, in a tree it makes: the environment is built
+        # there afterwards.
+        self.backend = self.make_backend(
+            prelude="exec > /dev/full\n", env={"PATH": f"{self.find_shim}:{os.environ['PATH']}"}
+        )
+        self.envs = self.workdir / "environments"
+        self.envs.mkdir()
+        old(self.image)
+        env = self.environment("a", runtimes=tuple(f"{j:063x}f" for j in range(40)))
+        with self.assertRaisesRegex(InfrastructureError, "remote command failed"):
+            self.collect(idle=[env])
+        self.assertEqual(len(list((env / "runtimes").iterdir())), 39)
+        # The same for removed environments: the one whose line fails is the
+        # last removed, and the next one stays.
+        first, second = self.environment("b"), self.environment("c")
+        with self.assertRaisesRegex(InfrastructureError, "remote command failed"):
+            self.collect(expired=[first, second])
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
+
+    def test_only_the_lines_that_arrived_whole_are_read_from_a_failed_answer(self):
+        # The answer is lost inside a `removed` line. What arrived whole before
+        # it is reported; the cut line, and what follows it, is not.
+        for error_type in (ResultTooLargeError, SSHTimeoutError):
+            for whole in (0, 1):
+                with self.subTest(error=error_type.__name__, whole=whole):
+                    first, second = self.environment("a"), self.environment("b")
+                    real = self.backend._ssh_bounded
+                    cut_in = second if whole else first
+                    self.backend._ssh_bounded = self.lost_after(
+                        real, error_type, b"nest-gc removed " + cut_in.name.encode()
+                    )
+                    with self.assertRaises(error_type) as caught:
+                        self.collect(expired=[first, second])
+                    self.backend._ssh_bounded = real
+                    arrived = self.backend.arrived(caught.exception)
+                    self.assertEqual(
+                        arrived.removed, [first.name] if whole else [], "what arrived whole"
+                    )
+                    self.assertEqual((arrived.runtimes, arrived.kept), ([], {}))
+                    self.assertFalse(first.exists() or second.exists())
+
+    def test_what_arrived_before_a_failed_command_is_recorded_once(self):
+        first, second, kept = (
+            self.environment("a"),
+            self.environment("b"),
+            self.environment("kept", aged=False),
+        )
+        index = _FakeIndex(
+            idle={first.name, second.name, kept.name}, expired={first.name, second.name}
+        )
+        audit = mock.Mock()
+        maintainer = self.maintainer(index, audit)
+        # The maintainer answers the environments in sorted order, so the line
+        # answered last is the one of the greater ID. Both expired environments
+        # were moved; only the line answered before the last arrived whole.
+        real = self.backend._ssh_bounded
+        self.backend._ssh_bounded = self.lost_after(
+            real, SSHTimeoutError, b"nest-gc removed " + max(first.name, second.name).encode()
+        )
+        with (
+            self.assertLogs("nest.signal", logging.INFO) as logs,
+            self.assertRaises(SSHTimeoutError),
+        ):
+            maintainer.collect_environments()
+        audit.record.assert_called_once_with(
+            "environment.collected",
+            "succeeded",
+            resource_type="platform",
+            resource_id=mock.ANY,
+            details={"environments": 1, "runtimes": 0},
+        )
+        self.assertEqual([r.getMessage() for r in logs.records], ["signal env_gc outcome=removed"])
+        # A later pass finds the two gone, so its answer holds no removal. The
+        # answer is lost again, inside a line that is not a removal, and nothing
+        # is recorded a second time. The line cut is the last one the command
+        # prints, `nest-gc done`, which it prints whatever it removed.
+        self.backend._ssh_bounded = self.lost_after(real, SSHTimeoutError, b"nest-gc done")
+        with (
+            self.assertNoLogs("nest.signal", logging.INFO),
+            self.assertRaises(SSHTimeoutError),
+        ):
+            maintainer.collect_environments()
+        audit.record.assert_called_once()
+
+    def test_what_arrived_before_an_answer_over_the_limit_is_recorded(self):
+        # An answer that overflows for real: the login node's answer is longer
+        # than the Controller reads. The limit is set lower here, because an
+        # answer cannot overflow on its own. What arrived whole is recorded
+        # before the error is raised.
+        first, second = self.environment("a"), self.environment("b")
+        index = _FakeIndex(idle={first.name, second.name}, expired={first.name, second.name})
+        audit = mock.Mock()
+        maintainer = self.maintainer(index, audit)
+        real = self.backend._ssh_bounded
+        # The command answers the environments in sorted order. A limit that
+        # holds the first removed line and 40 bytes of the second.
+        answered_last = max(first.name, second.name)
+        lowered = len(f"nest-gc removed {answered_last}".encode()) + 40
+        command_limit = 200 * 2 + (200 + 150 * GC_RUNTIME_LINES_PER_ENVIRONMENT) * 2 + 4096
+
+        def limited(command, limit):
+            # The listing has its own, much larger limit.
+            return real(command, lowered if limit == command_limit else limit)
+
+        self.backend._ssh_bounded = limited
+        with (
+            self.assertLogs("nest.signal", logging.INFO) as logs,
+            self.assertRaises(ResultTooLargeError) as caught,
+        ):
+            maintainer.collect_environments()
+        self.backend._ssh_bounded = real
+        # What arrived is cut inside a line: it does not end with a newline.
+        partial = caught.exception.partial_output
+        self.assertTrue(partial is not None and not partial.endswith(b"\n"))
+        self.assertEqual([r.getMessage() for r in logs.records], ["signal env_gc outcome=removed"])
+        audit.record.assert_called_once_with(
+            "environment.collected",
+            "succeeded",
+            resource_type="platform",
+            resource_id=mock.ANY,
+            details={"environments": 1, "runtimes": 0},
+        )
+
     def test_listing_shows_environment_directories_only(self):
         env = self.environment("a")
         (self.envs / "not-an-id").mkdir()
@@ -415,6 +705,15 @@ class EnvironmentGcShellTests(_Shell):
             self.backend.collect_environments(expired=[], idle=ids, days=30)
         with self.assertRaises(ValueError):
             self.backend.collect_environments(expired=[], idle=[], days=0)
+
+
+class BoundedAnswerTests(unittest.TestCase):
+    def test_an_answer_over_its_limit_carries_what_arrived(self):
+        transport = object.__new__(SlurmTransport)
+        transport.check = lambda command, input=None: b"first\nsecond\nthird\n"
+        with self.assertRaises(ResultTooLargeError) as caught:
+            transport.run_bounded("a command", 12)
+        self.assertEqual(caught.exception.partial_output, b"first\nsecond\n")
 
 
 class DiskUsageTests(_Shell):
@@ -577,6 +876,54 @@ class MaintainerTests(unittest.TestCase):
             maintainer.run_once()
         self.assertEqual([r.getMessage() for r in logs.records], ["signal env_gc outcome=failed"])
         self.assertEqual(backend.environment_ids.call_count, 1)
+
+    def test_the_chunks_removed_before_one_fails_are_still_recorded(self):
+        ids = sorted(f"{i:064x}" for i in range(2 * MAX_GC_CHUNK))
+        backend = mock.Mock()
+        backend.environment_ids.return_value = ids
+        backend.collect_environments.side_effect = [
+            SimpleNamespace(
+                removed=ids[:MAX_GC_CHUNK], runtimes=[], kept={}, image_unreadable=False
+            ),
+            InfrastructureError("busy"),
+        ]
+        backend.arrived.return_value = EnvironmentCollection()
+        index = _FakeIndex(idle=ids, expired=ids)
+        audit = mock.Mock()
+        maintainer = self.maintainer(index, backend, env_gc_days=30, audit=audit)
+        with self.signals() as logs:
+            maintainer.run_once()
+        # The first chunk's removals are audited and signalled, and the failure
+        # is still reported.
+        audit.record.assert_called_once_with(
+            "environment.collected",
+            "succeeded",
+            resource_type="platform",
+            resource_id=mock.ANY,
+            details={"environments": MAX_GC_CHUNK, "runtimes": 0},
+        )
+        self.assertEqual(
+            [r.getMessage() for r in logs.records].count("signal env_gc outcome=removed"),
+            MAX_GC_CHUNK,
+        )
+        self.assertEqual([r.getMessage() for r in logs.records][-1], "signal env_gc outcome=failed")
+        # The next pass goes on with the chunk that failed.
+        self.assertEqual(maintainer._gc_cursor, ids[MAX_GC_CHUNK - 1])
+
+        # Every chunk is recorded once: two chunks that both remove make two
+        # audit records, each with its own count.
+        backend.collect_environments.side_effect = lambda expired, idle, days: SimpleNamespace(
+            removed=list(idle), runtimes=[], kept={}, image_unreadable=False
+        )
+        audit.reset_mock()
+        with self.signals() as logs:
+            removed = self.maintainer(index, backend, env_gc_days=30, audit=audit)
+            self.assertEqual(removed.collect_environments(), 2 * MAX_GC_CHUNK)
+        self.assertEqual(audit.record.call_count, 2)
+        self.assertEqual(
+            [r.getMessage() for r in logs.records].count("signal env_gc outcome=removed"),
+            2 * MAX_GC_CHUNK,
+        )
 
     def test_disk_levels_are_recorded_and_signalled(self):
         backend = mock.Mock()

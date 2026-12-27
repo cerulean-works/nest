@@ -1,5 +1,6 @@
 """
-The GPU-hour showback routes (#456), served by the auth listener. Read-only.
+The GPU-hour showback routes (#456), with the CPU-hours beside them (#460),
+served by the auth listener. Read-only.
 
 | Method | Route | Who | Answers |
 | --- | --- | --- | --- |
@@ -18,7 +19,9 @@ Every figure is an object with `gpu_hours` (rounded to 0.001), `gpu_seconds`,
 `attempts`, `uncounted` (`running`, `pending`, `unavailable`, `incomplete`,
 `total`: attempts the figure cannot count yet) and `breakdown` (the same by
 Platform and GPU type; an attempt with GPUs of several types is split by type, and
-counted once in `attempts`). Both CSVs carry the attempts left out too (see
+counted once in `attempts`); then `cpu_hours`, `cpu_seconds`, `cpu_attempts`,
+`cpu_uncounted` (the same four reasons, for the CPU-hours) and `cpu_breakdown` (by
+Platform only). Both CSVs carry the CPU figures and the attempts left out too (see
 `CSV_COLUMNS`), and every answer is read from one snapshot. A key the caller may
 not see is absent, never zero: a Member's answer has no `members`. Refusals: `404 not_found` for a non-member of
 the Project (a platform administrator without a role in it included: they use
@@ -45,6 +48,7 @@ from ..authz.usage import (
     OwnUsage,
     ProjectUsage,
     UsageService,
+    _summed,
     parse_range,
 )
 from ..config import USAGE_API_PATH
@@ -73,12 +77,21 @@ CSV_COLUMNS = (
     "uncounted_pending",
     "uncounted_unavailable",
     "uncounted_incomplete",
+    "cpu_hours",
+    "cpu_seconds",
+    "cpu_attempts",
+    "cpu_uncounted_running",
+    "cpu_uncounted_pending",
+    "cpu_uncounted_unavailable",
+    "cpu_uncounted_incomplete",
 )
 """The columns of both CSV exports. `owner_kind` is `user`, `former` (members who
 have left, together; Project export only) or `service` (CI identities). A row with
-a Platform and GPU type holds GPU-hours; each owner with attempts left out also
-has one row without them that holds those counts (`uncounted_*`), so a range with
-only unsettled work does not export an empty file."""
+a Platform and GPU type holds GPU-hours. Each owner with CPU-hours or with attempts
+left out also has one row without a Platform and GPU type: it holds the attempts left out of the GPU-hours
+(`uncounted_*`), the owner's CPU-hours (`cpu_*`) and the attempts left out of
+them (`cpu_uncounted_*`), so a range with only unsettled work does not export an
+empty file."""
 
 # Characters a spreadsheet may read as the start of a formula, ASCII and full-width
 # or small forms, after any leading whitespace or invisible formatting.
@@ -128,6 +141,19 @@ def figures_json(figures: Figures, platforms: dict[UUID, tuple[str, str]]) -> di
                 "attempts": row.attempts,
             }
             for row in figures.breakdown
+        ],
+        "cpu_hours": _hours(figures.cpu_seconds),
+        "cpu_seconds": figures.cpu_seconds,
+        "cpu_attempts": figures.cpu_attempts,
+        "cpu_uncounted": uncounted_json(figures.cpu_uncounted),
+        "cpu_breakdown": [
+            {
+                "platform": _platform(row.platform_id, platforms),
+                "cpu_hours": _hours(row.cpu_seconds),
+                "cpu_seconds": row.cpu_seconds,
+                "attempts": row.attempts,
+            }
+            for row in figures.cpu_breakdown
         ],
     }
 
@@ -213,8 +239,32 @@ def admin_usage_json(usage: AdminUsage) -> dict[str, object]:
                 "gpu_seconds": sum(r.gpu_seconds for r in rows),
                 "attempts": sum(r.primary_attempts for r in rows),
                 "uncounted": uncounted_json(left_out),
+                "cpu_hours": _hours(cpu_seconds),
+                "cpu_seconds": cpu_seconds,
+                "cpu_attempts": cpu_attempts,
+                "cpu_uncounted": uncounted_json(cpu_left),
             }
             for (user_id, principal_id, project_id), rows, left_out in _admin_pairs(usage)
+            # The CPU-hours are left out by owner and Project. Service principals
+            # have no User, so the principal is part of the key, as in the CSV.
+            for cpu_key in [(user_id, principal_id, project_id)]
+            for cpu_rows in [
+                [
+                    r
+                    for r in usage.cpu_pairs
+                    if (r.user_id, r.service_principal_id, r.project_id) == cpu_key
+                ]
+            ]
+            for cpu_seconds, cpu_attempts in [
+                (sum(r.cpu_seconds for r in cpu_rows), sum(r.attempts for r in cpu_rows))
+            ]
+            for cpu_left in [
+                _summed(
+                    u
+                    for u in usage.cpu_left_out
+                    if (u.user_id, u.service_principal_id, u.project_id) == cpu_key
+                )
+            ]
         ],
     }
 
@@ -244,11 +294,13 @@ def _csv(rows: list[list[object]]) -> str:
 
 def _owner_rows(
     owner: list[object],
-    breakdown: list[GpuUsage],
-    left_out: Uncounted,
+    figures: Figures,
     platforms: dict[UUID, tuple[str, str]],
 ) -> list[list[object]]:
-    """One owner's rows: GPU-hours by Platform and GPU type, then what is left out."""
+    """One owner's rows: GPU-hours by Platform and GPU type, then one row without a
+    Platform and GPU type, when the owner has any of those. That row holds what is
+    left out of the GPU-hours, the CPU-hours and what is left out of them."""
+    blank: list[object] = [""] * 8
     rows: list[list[object]] = [
         [
             *owner,
@@ -257,14 +309,12 @@ def _owner_rows(
             _hours(part.gpu_seconds),
             part.gpu_seconds,
             part.attempts,
-            "",
-            "",
-            "",
-            "",
+            *blank,
         ]
-        for part in breakdown
+        for part in figures.breakdown
     ]
-    if left_out.total:
+    left_out, cpu_left_out = figures.uncounted, figures.cpu_uncounted
+    if left_out.total or figures.cpu_seconds or figures.cpu_attempts or cpu_left_out.total:
         rows.append(
             [
                 *owner,
@@ -277,6 +327,13 @@ def _owner_rows(
                 left_out.pending,
                 left_out.unavailable,
                 left_out.incomplete,
+                _hours(figures.cpu_seconds),
+                figures.cpu_seconds,
+                figures.cpu_attempts,
+                cpu_left_out.running,
+                cpu_left_out.pending,
+                cpu_left_out.unavailable,
+                cpu_left_out.incomplete,
             ]
         )
     return rows
@@ -295,19 +352,24 @@ def project_usage_csv(usage: ProjectUsage) -> str:
             member.display_name or "",
             member.email or "",
         ]
-        figures = member.figures
-        rows += _owner_rows(owner, figures.breakdown, figures.uncounted, usage.platforms)
+        rows += _owner_rows(owner, member.figures, usage.platforms)
     return _csv(rows)
 
 
 def _admin_pairs(
     usage: AdminUsage,
 ) -> list[tuple[tuple[UUID | None, UUID | None, UUID | None], list[GpuUsage], Uncounted]]:
-    """Each User (or service principal) x Project with GPU-hours or attempts left out,
-    most GPU-hours first."""
+    """Each User (or service principal) x Project with GPU-hours or CPU-hours, or
+    attempts left out of either, most GPU-hours first."""
     rows = _group(usage.pairs)
     left_out = {(u.user_id, u.service_principal_id, u.project_id): u for u in usage.left_out}
-    keys = set(rows) | set(left_out)
+    # The CPU-hours know pairs the GPU-hours do not: a run with no GPU.
+    keys = (
+        set(rows)
+        | set(left_out)
+        | {(r.user_id, r.service_principal_id, r.project_id) for r in usage.cpu_pairs}
+        | {(u.user_id, u.service_principal_id, u.project_id) for u in usage.cpu_left_out}
+    )
     pairs = [(key, rows.get(key, []), left_out.get(key, Uncounted())) for key in keys]
     pairs.sort(
         key=lambda p: (-sum(r.gpu_seconds for r in p[1]), str(p[0][2]), str(p[0][0] or p[0][1]))
@@ -338,7 +400,33 @@ def admin_usage_csv(usage: AdminUsage) -> str:
             name or "",
             email or "",
         ]
-        rows += _owner_rows(owner, parts, left_out, usage.platforms)
+        cpu = [
+            r
+            for r in usage.cpu_pairs
+            if (r.user_id, r.service_principal_id, r.project_id)
+            == (user_id, principal_id, project_id)
+        ]
+        # The CPU-hours are left out by owner and Project. Service principals have
+        # no User, so the principal is part of the key here as on the GPU side.
+        cpu_left = _summed(
+            u
+            for u in usage.cpu_left_out
+            if (u.user_id, u.service_principal_id, u.project_id)
+            == (user_id, principal_id, project_id)
+        )
+        rows += _owner_rows(
+            owner,
+            Figures(
+                sum(r.gpu_seconds for r in parts),
+                sum(r.primary_attempts for r in parts),
+                list(parts),
+                left_out,
+                sum(r.cpu_seconds for r in cpu),
+                sum(r.attempts for r in cpu),
+                cpu_uncounted=cpu_left,
+            ),
+            usage.platforms,
+        )
     return _csv(rows)
 
 

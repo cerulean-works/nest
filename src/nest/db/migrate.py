@@ -52,7 +52,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 """
 
 
-SUPPORTED_REQUIREMENTS: frozenset[str] = frozenset()
+SUPPORTED_REQUIREMENTS: frozenset[str] = frozenset(
+    {"config_db_settings", "config_schema_console_v1"}
+)
 """
 Requirements in `controller_requirements` this build supports. A database listing
 any other one is refused. The release that adds a feature needing a requirement

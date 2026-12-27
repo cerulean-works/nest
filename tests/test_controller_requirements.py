@@ -3,7 +3,8 @@
 A database lists the features it needs from every Controller that serves it. A
 Controller whose build does not support one refuses to start, naming it, so a
 rollback cannot silently ignore what a newer release stored. This release supports
-no requirement and writes none.
+the requirements of the shared settings table and the deployment `console` schema,
+writes none itself (settings writes do).
 
 PostgreSQL tests run against the server named by `NEST_TEST_DATABASE_URL` (see
 `postgres_fixture`).
@@ -44,8 +45,11 @@ class StatusTests(unittest.TestCase):
         applied = {m.version: _applied(m) for m in chain}
         return SchemaStatus(chain, applied, True, requirements, supported)
 
-    def test_this_release_supports_no_requirement(self):
-        self.assertEqual(SUPPORTED_REQUIREMENTS, frozenset())
+    def test_this_release_supports_the_console_settings_requirements(self):
+        self.assertEqual(
+            SUPPORTED_REQUIREMENTS,
+            frozenset({"config_db_settings", "config_schema_console_v1"}),
+        )
 
     def test_no_requirement_is_ok(self):
         self.assertTrue(self.status({}).ok)
@@ -141,23 +145,23 @@ class GuardTests(PostgresTestCase):
                 verify(conn)
 
     def test_an_unknown_requirement_refuses_startup(self):
-        self.require("config_db_settings", "0.2.0")
+        self.require("config_schema_limits_v1", "0.2.0")
         with self.assertRaises(MigrationError) as raised:
             self.open()
         self.assertIn(
-            "requires `config_db_settings` (written by Nest 0.2.0)", str(raised.exception)
+            "requires `config_schema_limits_v1` (written by Nest 0.2.0)", str(raised.exception)
         )
 
         result = self.run_controller()
         self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn("requires `config_db_settings` (written by Nest 0.2.0)", result.stderr)
+        self.assertIn("requires `config_schema_limits_v1` (written by Nest 0.2.0)", result.stderr)
         self.assertIn("deploy a Nest version that supports it (0.2.0 or later)", result.stderr)
         self.assertNotIn("Controller listening", result.stderr)
         with connect(self.url) as conn:
             # The refused start wrote nothing.
             self.assertEqual(
                 conn.execute("SELECT requirement FROM controller_requirements").fetchall(),
-                [("config_db_settings",)],
+                [("config_schema_limits_v1",)],
             )
 
     def test_one_unknown_among_supported_requirements_is_still_refused(self):

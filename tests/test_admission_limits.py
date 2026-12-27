@@ -657,13 +657,41 @@ class RecheckTests(_LimitsBase):
         self.assertEqual(caught.exception.reason, "submitter_not_authorized")
         self.assertEqual(self.held(), [])
 
-    def race_revocation(self, revoke):
+    def long_session(self, rotations):
+        """
+        A CLI session of the member whose login was refreshed `rotations` times
+        after it was issued. Returns the ID of the first, rotated session.
+        """
+        refresh = hash_token(secrets.token_urlsafe())
+        session = self.identities.create_session(
+            self.member,
+            kind="cli",
+            token_hash=refresh,
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            scope="jobs:run",
+        )
+        for _ in range(rotations):
+            following = hash_token(secrets.token_urlsafe())
+            self.sessions.rotate(
+                refresh,
+                new_refresh_hash=following,
+                new_access_hash=hash_token(secrets.token_urlsafe()),
+                refresh_ttl=3600,
+                access_ttl=600,
+            )
+            refresh = following
+        return session.id
+
+    def race_revocation(self, revoke, rotations=0):
         """
         Holds an attempt's transaction open just after the submitter recheck, starts
         `revoke(session_id)`, and checks that it waits until the attempt commits and
         refuses every later attempt.
         """
-        _, session_id = self.session(self.member)
+        if rotations:
+            session_id = self.long_session(rotations)
+        else:
+            _, session_id = self.session(self.member)
         checked, release = threading.Event(), threading.Event()
         original = executions_module._check_submitter
 
@@ -729,9 +757,38 @@ class RecheckTests(_LimitsBase):
             lambda _: self.projects.remove_member(browser(self.owner), self.project, self.member)
         )
 
-    def test_revocation_committed_first_refuses_the_waiting_attempt(self):
-        """An attempt that waits for an in-flight revocation sees it and is refused."""
-        _, session_id = self.session(self.member)
+    def test_concurrent_sign_out_of_a_long_login_waits_for_the_admitted_attempt(self):
+        """The same, from a session that many refreshes of its login rotated away (#508)."""
+        self.race_revocation(self.identities.revoke_session, rotations=30)
+        # The login's whole history is kept while it can be refreshed, then goes.
+        self.assertEqual(self.sessions.clean_up().deleted, 31)
+
+    def test_concurrent_user_revocation_of_a_long_login_waits_for_the_admitted_attempt(self):
+        self.race_revocation(
+            lambda _: self.identities.revoke_user_sessions(self.member), rotations=30
+        )
+
+    def test_concurrent_disable_of_a_long_login_waits_for_the_admitted_attempt(self):
+        self.race_revocation(
+            lambda _: self.identities.set_user_status(self.member, "disabled"), rotations=30
+        )
+
+    def test_concurrent_deletion_of_a_long_login_waits_for_the_admitted_attempt(self):
+        admin = self.identities.create_user(display_name="admin").id
+        self.identities.grant_platform_role(admin, **OPS)
+        service = AdminService(self.db)
+        self.race_revocation(
+            lambda _: service.delete_user(browser(admin), self.member, reason="offboarded"),
+            rotations=30,
+        )
+        deleted = self.identities.get_user(self.member)
+        assert deleted is not None
+        self.assertEqual(deleted.status, "deleted")
+        [attempt] = self.attempts()
+        self.assertNotEqual(attempt["status"], "cancelled")
+
+    def assert_revocation_first_refuses(self, session_id):
+        """An attempt that waits for an in-flight sign-out sees it and is refused."""
         locked, release = threading.Event(), threading.Event()
         family = self.sql("SELECT family_id FROM user_sessions WHERE id = %s", session_id)[0]
 
@@ -761,6 +818,58 @@ class RecheckTests(_LimitsBase):
         revoker.join(30)
         admitter.join(30)
         self.assertEqual(outcome, ["submitter_not_authorized"])
+        self.assertEqual(self.attempts(), [])
+        self.assert_nothing_sent()
+
+    def test_revocation_committed_first_refuses_the_waiting_attempt(self):
+        self.assert_revocation_first_refuses(self.session(self.member)[1])
+
+    def test_sign_out_committed_first_refuses_a_waiting_rotated_session(self):
+        """The same for a session that 30 refreshes of its login rotated away (#508)."""
+        session_id = self.long_session(rotations=30)
+        self.assert_revocation_first_refuses(session_id)
+        self.assertEqual(self.sessions.clean_up().deleted, 31)
+
+    def test_rotated_sessions_of_a_long_login_are_admitted_until_it_ends(self):
+        session_id = self.long_session(rotations=30)
+        self.admit(session_id)
+        self.assertEqual(len(self.held()), 1)
+        # Thirty rows of the same login are rotated away; only the last can be refreshed.
+        [live] = self.sql(
+            "SELECT id FROM user_sessions WHERE family_id = "
+            "(SELECT family_id FROM user_sessions WHERE id = %s) AND revoked_at IS NULL "
+            "ORDER BY created_at DESC LIMIT 1",
+            session_id,
+        )
+        # The current session expires: the login has ended, though the rotated sessions
+        # that name it have not.
+        self.sql(
+            "UPDATE user_sessions SET created_at = now() - interval '2 minutes', "
+            "expires_at = now() - interval '1 minute', "
+            "family_expires_at = now() - interval '1 minute' WHERE id = %s",
+            live["id"],
+        )
+        self.assertGreater(
+            self.sql(
+                "SELECT count(*) AS n FROM user_sessions WHERE family_id = "
+                "(SELECT family_id FROM user_sessions WHERE id = %s) "
+                "AND expires_at > now()",
+                session_id,
+            )[0]["n"],
+            0,
+        )
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            self.admit(session_id)
+        self.assertEqual(caught.exception.reason, "submitter_not_authorized")
+        self.assertEqual(len(self.attempts()), 1)  # nothing new was recorded
+
+    def test_an_attempt_is_refused_once_the_login_was_cleaned_up(self):
+        session_id = self.long_session(rotations=5)
+        self.identities.revoke_session(session_id)
+        self.assertEqual(self.sessions.clean_up().deleted, 6)
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            self.admit(session_id)
+        self.assertEqual(caught.exception.reason, "submitter_not_authorized")
         self.assertEqual(self.attempts(), [])
         self.assert_nothing_sent()
 

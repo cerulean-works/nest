@@ -3,21 +3,34 @@ Stored settings versions and the replica heartbeat (migration 0046, #428 item 1)
 
 [`db.config_versions.ConfigVersionStore`] reads the current version of each
 section in `config_versions` and records each Controller replica's lease and drift
-reports. It never writes a settings version: import and editing come with later
-releases, and the 0046 triggers register their forward-guard requirements.
+reports. Settings versions are inserted in the caller's authorization transaction
+through [`db.config_versions.lock_section`], [`db.config_versions.current_version`]
+and [`db.config_versions.append_version`]; the 0046 triggers enforce immutability,
+sequential versions and the forward-guard requirements in that same transaction.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 from uuid import UUID
+
+from psycopg.types.json import Jsonb
 
 from ..runtime_settings import StoredVersion
 from ._transaction import transaction
 from .connection import Database
 
-__all__ = ["ConfigVersionStore", "DriftReport", "ReplicaState"]
+__all__ = [
+    "ConfigVersionStore",
+    "DriftReport",
+    "ReplicaState",
+    "append_version",
+    "current_version",
+    "lock_section",
+]
 
 REPLICA_RETENTION_DAYS = 7
 """Replicas whose lease expired this long ago are removed, with their reports."""
@@ -60,6 +73,79 @@ class ReplicaState:
     reports: tuple[DriftReport, ...] = field(default_factory=tuple)
 
 
+def _row(row: Mapping[str, Any]) -> StoredVersion:
+    return StoredVersion(
+        scope=row["scope"],
+        section=row["section"],
+        version=row["version"],
+        schema_version=row["schema_version"],
+        document=row["document"],
+        actor=row["actor"],
+        reason=row["reason"],
+        created_at=row["created_at"],
+        platform_id=row["platform_id"],
+    )
+
+
+def lock_section(cursor: Any, *, scope: str, section: str, platform_id: UUID | None = None) -> None:
+    """Serializes writers of one section in the current transaction, so two edits of
+    the same version leave one winner and one `version_conflict`."""
+    key = f"nest.settings:{scope}:{section}:{platform_id or 'all'}"
+    cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+
+
+def current_version(
+    cursor: Any, *, scope: str, section: str, platform_id: UUID | None = None
+) -> StoredVersion | None:
+    """The latest stored version of one section, or `None` while env and file own it."""
+    row = cursor.execute(
+        "SELECT scope, section, platform_id, version, schema_version, document, actor, "
+        "reason, created_at FROM config_versions "
+        "WHERE scope = %s AND section = %s AND platform_id IS NOT DISTINCT FROM %s::uuid "
+        "ORDER BY version DESC LIMIT 1 FOR SHARE",
+        (scope, section, platform_id),
+    ).fetchone()
+    return _row(row) if row is not None else None
+
+
+def append_version(
+    cursor: Any,
+    *,
+    scope: str,
+    section: str,
+    version: int,
+    schema_version: int,
+    document: Mapping[str, object],
+    actor: str,
+    reason: str | None = None,
+    platform_id: UUID | None = None,
+) -> StoredVersion:
+    """
+    Inserts one immutable version of a section in the caller's transaction. The
+    0046 trigger enforces that `version` follows the current one and registers the
+    forward-guard requirements and `NOTIFY nest_config_changed`.
+    """
+    row = cursor.execute(
+        "INSERT INTO config_versions "
+        "(scope, section, platform_id, version, schema_version, document, actor, reason) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+        "RETURNING scope, section, platform_id, version, schema_version, document, actor, "
+        "reason, created_at",
+        (
+            scope,
+            section,
+            platform_id,
+            version,
+            schema_version,
+            Jsonb(document),
+            actor,
+            reason,
+        ),
+    ).fetchone()
+    assert row is not None
+    return _row(row)
+
+
 class ConfigVersionStore:
     """Reads `config_versions`; writes only the replica heartbeat."""
 
@@ -75,20 +161,7 @@ class ConfigVersionStore:
                 "FROM config_versions ORDER BY scope, section, platform_id, version DESC"
             )
             rows = cursor.fetchall()
-        return [
-            StoredVersion(
-                scope=row["scope"],
-                section=row["section"],
-                version=row["version"],
-                schema_version=row["schema_version"],
-                document=row["document"],
-                actor=row["actor"],
-                reason=row["reason"],
-                created_at=row["created_at"],
-                platform_id=row["platform_id"],
-            )
-            for row in rows
-        ]
+        return [_row(row) for row in rows]
 
     def heartbeat(
         self,

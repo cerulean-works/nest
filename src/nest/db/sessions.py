@@ -8,6 +8,9 @@ refresh secret is presented only to refresh, which replaces the session with a n
 one and a new secret. Presenting a secret that was already rotated away revokes
 every session of that sign-in, because only a copy of a stolen secret can be
 replayed after its owner refreshed. Only SHA-256 digests of secrets are stored.
+
+Every refresh adds a session. Once the sign-in has ended (none of its sessions can
+be refreshed any more), its sessions can be deleted ([`db.SessionStore.clean_up`]).
 """
 
 from __future__ import annotations
@@ -27,6 +30,11 @@ from .identity import _SESSION_COLUMNS, Session, lock_session_family
 logger = get_logger("nest.db.sessions")
 
 _S_COLUMNS = ", ".join("s." + column.strip() for column in _SESSION_COLUMNS.split(","))
+
+CLEAN_UP_ROWS = 1000
+"""Most sessions one clean-up batch deletes; one login alone may have more."""
+CLEAN_UP_LOGINS = 128
+"""Most logins one clean-up batch examines."""
 
 
 class SessionRefreshError(Exception):
@@ -70,6 +78,27 @@ class Rotation:
     session: Session
     replaced: Session
     access_expires_at: datetime
+
+
+@dataclass(frozen=True)
+class CleanUp:
+    """
+    What one clean-up batch did (see [`db.SessionStore.clean_up`]).
+
+    Attributes:
+        deleted (`int`): Sessions deleted.
+        logins (`int`): Logins the batch looked at, kept or deleted.
+        after (`UUID | None`): Where the next batch goes on; `None` when this batch
+            reached the last login, so the next starts again at the first.
+        pending (`bool`): An ended login was found that this batch left undeleted,
+            because it had its fill of sessions. A later batch deletes it, from
+            the first login when this one reached the last.
+    """
+
+    deleted: int
+    logins: int
+    after: UUID | None
+    pending: bool = False
 
 
 def _digest(value: bytes, name: str) -> bytes:
@@ -122,7 +151,16 @@ class SessionStore:
         _digest(token_hash, "token_hash")
         _positive(ttl_seconds, "ttl_seconds")
         with transaction(self.database, conn, "issue an access token") as cursor:
-            cursor.execute("DELETE FROM session_access_tokens WHERE expires_at <= now()")
+            # A clean-up batch takes the tokens of the logins it deletes, one
+            # login after another, while this removal takes the expired tokens in
+            # the order of their expiry: in opposite orders, the two would wait
+            # for each other. A token another transaction holds is skipped here
+            # and removed by a later removal.
+            cursor.execute(
+                "DELETE FROM session_access_tokens WHERE token_hash IN ("
+                "SELECT token_hash FROM session_access_tokens "
+                "WHERE expires_at <= now() FOR UPDATE SKIP LOCKED)"
+            )
             row = cursor.execute(
                 "INSERT INTO session_access_tokens (token_hash, session_id, expires_at) "
                 "SELECT %s, id, LEAST(now() + make_interval(secs => %s), expires_at) "
@@ -346,3 +384,170 @@ class SessionStore:
                 (uid,),
             ).fetchall()
         return [Session(**row) for row in rows]
+
+    def next_login(self, after: UUID | None = None) -> UUID | None:
+        """
+        The first login (session family) after `after` in `family_id` order, from
+        the family index alone.
+
+        Args:
+            after (`UUID`, *optional*): The login to go past; unset starts at the
+                first.
+
+        Returns:
+            `UUID | None`: The next login, or `None` when `after` is the last.
+        """
+        with transaction(self.database, None, "find the next login") as cursor:
+            row = cursor.execute(
+                "SELECT family_id FROM user_sessions WHERE family_id > %s "
+                "ORDER BY family_id LIMIT 1",
+                (after or UUID(int=0),),
+            ).fetchone()
+        return None if row is None else row["family_id"]
+
+    def clean_up(
+        self,
+        *,
+        after: UUID | None = None,
+        batch: int = CLEAN_UP_ROWS,
+        logins: int = CLEAN_UP_LOGINS,
+    ) -> CleanUp:
+        """
+        Deletes the sessions of the logins that have ended among the next logins,
+        in one transaction ([`session_cleanup.SessionCleaner`] runs it periodically).
+
+        A login (a session family) has ended when none of its sessions can be
+        refreshed any more: every one of them is revoked or has expired. A login
+        that can still be refreshed keeps every session, so a refresh secret that
+        was rotated away is still detected as reused; whether a login can still be
+        refreshed is answered from an index, without reading its sessions. Only
+        the logins that look ended are locked, each as a refresh or a sign-out
+        locks it, and checked again under the lock; a login found ended is
+        deleted whole.
+
+        The logins are examined in `family_id` order. A call looks at the next
+        `logins` logins after `after` and deletes those that have ended, in
+        order, until it has deleted `batch` sessions (one login alone may have
+        more). The result's `after` says where the next call goes on: behind the
+        last login it examined, or behind the last it deleted when the batch was
+        cut, so the logins it left are the next to be examined.
+
+        Args:
+            after (`UUID`, *optional*): The last login an earlier call examined;
+                unset starts at the first.
+            batch (`int`, *optional*): Most sessions to delete.
+            logins (`int`, *optional*): Most logins to look at.
+
+        Returns:
+            [`db.CleanUp`]: How many sessions were deleted, how many logins were
+            looked at, and where to go on.
+
+        Raises:
+            `ValueError`: If `batch` or `logins` is not positive.
+        """
+        if batch < 1 or logins < 1:
+            raise ValueError("batch and logins must be positive")
+        first = UUID(int=0)
+        with transaction(self.database, None, "clean up ended sessions") as cursor:
+            # The next logins in order, each found with one lookup in the family
+            # index: grouping the whole table would read every session a batch.
+            found = [
+                row["family_id"]
+                for row in cursor.execute(
+                    "WITH RECURSIVE next AS ("
+                    "(SELECT family_id FROM user_sessions WHERE family_id > %s "
+                    "ORDER BY family_id LIMIT 1) "
+                    "UNION ALL "
+                    "SELECT following.family_id FROM next CROSS JOIN LATERAL ("
+                    "SELECT s.family_id FROM user_sessions s "
+                    "WHERE s.family_id > next.family_id ORDER BY s.family_id LIMIT 1"
+                    ") following) "
+                    "SELECT family_id FROM next WHERE family_id IS NOT NULL LIMIT %s",
+                    (after or first, logins),
+                ).fetchall()
+            ]
+            # The logins that look ended, read without locks: a login that can
+            # still be refreshed is not locked, so a refresh of it never waits
+            # for a batch. New statements after the locks below check them again.
+            candidates = [
+                row["family_id"]
+                for row in cursor.execute(
+                    "SELECT f.family_id FROM unnest(%s::uuid[]) AS f(family_id) "
+                    "WHERE NOT EXISTS (SELECT 1 FROM user_sessions s WHERE s.family_id = "
+                    "f.family_id AND s.revoked_at IS NULL AND s.expires_at > now()) "
+                    "ORDER BY 1",
+                    (found,),
+                ).fetchall()
+            ]
+            # Every candidate is locked before any session is read or deleted,
+            # in one order: a refresh, a sign-out and an admission take the same
+            # lock.
+            for family_id in candidates:
+                lock_session_family(cursor, family_id)
+            # New statements after the locks: under READ COMMITTED they see every
+            # revocation and expiry as it is now. A candidate that is no longer
+            # ended is left alone.
+            ended = [
+                row["family_id"]
+                for row in cursor.execute(
+                    "SELECT f.family_id FROM unnest(%s::uuid[]) AS f(family_id) "
+                    "WHERE NOT EXISTS (SELECT 1 FROM user_sessions s WHERE s.family_id = "
+                    "f.family_id AND s.revoked_at IS NULL AND s.expires_at > now()) "
+                    "ORDER BY 1",
+                    (candidates,),
+                ).fetchall()
+            ]
+            taken: list[UUID] = []
+            deleted = 0
+            cut = False
+            for login in cursor.execute(
+                "SELECT family_id, count(*) AS sessions FROM user_sessions "
+                "WHERE family_id = ANY(%s) GROUP BY family_id ORDER BY family_id",
+                (ended,),
+            ).fetchall():
+                if deleted >= batch:
+                    cut = True
+                    break
+                taken.append(login["family_id"])
+                deleted += login["sessions"]
+            if taken:
+                # The order of the rest of the code: family, User, then the rows
+                # that reference the sessions. A sign-out everywhere, a disabling
+                # and a deletion lock the User FOR UPDATE and then the sessions,
+                # so the batch takes the User first and waits for one in progress
+                # instead of holding sessions it then waits for. FOR SHARE, as a
+                # sign-in and a refresh take it.
+                owner = cursor.execute(
+                    "SELECT array_agg(DISTINCT user_id) AS owners FROM user_sessions "
+                    "WHERE family_id = ANY(%s)",
+                    (taken,),
+                ).fetchone()
+                assert owner is not None
+                cursor.execute(
+                    "SELECT id FROM users WHERE id = ANY(%s) ORDER BY id FOR SHARE",
+                    (owner["owners"],),
+                )
+                # The sign-in requests that name a session of these logins, by
+                # ID, as a redeem holds them: deleting a session clears the
+                # references, and a redeem that holds a request goes on to its
+                # tokens, so the requests come before the sessions here.
+                cursor.execute(
+                    "SELECT id FROM cli_login_requests WHERE session_id IN ("
+                    "SELECT id FROM user_sessions WHERE family_id = ANY(%s)) "
+                    "OR decided_by_session_id IN ("
+                    "SELECT id FROM user_sessions WHERE family_id = ANY(%s)) "
+                    "ORDER BY id FOR UPDATE",
+                    (taken, taken),
+                )
+                cursor.execute("DELETE FROM user_sessions WHERE family_id = ANY(%s)", (taken,))
+                deleted = cursor.rowcount
+        # A cut batch goes on behind the last login it took, also when that is
+        # the last one in the table: the logins it left are examined next, not
+        # after a whole sweep.
+        after = taken[-1] if cut else found[-1] if found else None
+        return CleanUp(
+            deleted=deleted,
+            logins=len(found),
+            after=after if cut else None if len(found) < logins else after,
+            pending=cut,
+        )

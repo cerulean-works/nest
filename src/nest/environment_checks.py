@@ -88,7 +88,6 @@ class EnvironmentChecks:
         self._closed = False
         self._dropped = 0
         self._logged: float | None = None
-        self._policy: str | None = None
         self._thread = threading.Thread(
             target=self._serve, name="nest-environment-checks", daemon=True
         )
@@ -222,14 +221,14 @@ class EnvironmentChecks:
     def _link(self, key: Key, attempts: list[int]) -> tuple[int, str] | None:
         """Links the runs to their environment's result. Returns a check that is due."""
         architecture = self._architecture(key.architecture)
-        if self._policy is None:
-            self._policy = self._selector.policy()
+        # Asked every time: uv can be replaced while the Controller runs.
+        policy = self._selector.policy()
         due = None
         for attempt_id in attempts:
             if self._closed:
                 return None
             found = self._registry.link_selection(
-                attempt_id, key.environment_id, architecture=architecture, policy=self._policy
+                attempt_id, key.environment_id, architecture=architecture, policy=policy
             )
             if found is not None:
                 due = (found, architecture)
