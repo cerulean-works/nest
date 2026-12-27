@@ -53,6 +53,7 @@ __all__ = [
     "StoreState",
     "WheelStore",
     "WheelStoreError",
+    "build_end",
     "check_store_path",
     "download_record",
     "new_check",
@@ -221,6 +222,37 @@ class DownloadRecord:
     files: int
     bytes: int
     hosts: tuple[str, ...]
+
+
+_SHARED_EXITS = (
+    (1, 0),
+    BUILD_WHEELS_CHANGED_EXIT,
+    BUILD_STORE_UNUSABLE_EXIT,
+    BUILD_STORE_FULL_EXIT,
+)
+
+
+def build_end(state: str | None, exit_code: tuple[int, int] | None) -> tuple[str, bool]:
+    """
+    What the end of a failed build from the store means for others.
+
+    Args:
+        state (`str | None`): The build job's final state in Slurm.
+        exit_code (`tuple[int, int] | None`): Its exit status and signal, if known.
+
+    Returns:
+        `tuple[str, bool]`: `shared_failure` when the packages or the store are the
+            reason, so that every run waiting for this build fails, else `own_failure`
+            (see [`shared_preparation.Member.built`]); and whether the listed wheels must
+            be marked "check before use". They are marked too when nobody knows the exit
+            status.
+    """
+    if not state or state.split()[0] != "FAILED":
+        return "own_failure", False
+    if exit_code is None:
+        return "own_failure", True
+    shared = exit_code in _SHARED_EXITS
+    return "shared_failure" if shared else "own_failure", exit_code == BUILD_WHEELS_CHANGED_EXIT
 
 
 def new_check() -> str:

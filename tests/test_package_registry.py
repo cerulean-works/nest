@@ -147,6 +147,19 @@ class WaitingTests(_PackagesBase):
             [a.id for a in self.registry.mark_interrupted(timedelta(minutes=30))], [left]
         )
 
+    def test_recovery_needs_nothing_from_a_controller_that_ended(self):
+        """Its download was running: nobody ended the row. The run is settled, the row stays
+        open, and the same environment can be downloaded for the next run."""
+        attempt = self.listed()
+        self.packages.keep_waiting({attempt: DownloadProgress("downloading", 0, 1)})
+        self.age(attempt)
+        [settled] = self.registry.mark_interrupted(timedelta(minutes=30))
+        self.assertEqual((settled.id, settled.error_kind), (attempt, "interrupted_before_sbatch"))
+        self.assertIsNone(self.download(attempt).finished_at)
+        self.assertEqual(self.packages.finish_downloads([attempt]), frozenset())
+        following = self.listed()
+        self.assertEqual(self.packages.keep_waiting({following: None}), {following})
+
     def test_a_cancellation_that_commits_first_wins(self):
         attempt, other = self.attempt(), self.attempt()
         with connect(self.url) as holder, holder.transaction():

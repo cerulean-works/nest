@@ -2,7 +2,7 @@ import re
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any
 
 import grpc
 
@@ -276,8 +276,8 @@ class InfrastructureError(RuntimeError, grpc.RpcError):
         job_id (`int`, *optional*): Related Slurm job ID, when one is known.
     """
 
-    kind: ClassVar[str] = "infrastructure_error"
-    status: ClassVar[grpc.StatusCode] = grpc.StatusCode.INTERNAL
+    kind: str = "infrastructure_error"
+    status: grpc.StatusCode = grpc.StatusCode.INTERNAL
 
     def __init__(self, message: str, *, job_id: int | None = None):
         """
@@ -358,11 +358,15 @@ class SlurmJobError(InfrastructureError):
             Controller adds them to the status it returns to the caller; they are
             not part of the message, so the attempt's recorded error never holds
             them.
+        exit_code (`tuple[int, int] | None`): For an environment build from a wheel
+            store, the exit status and signal Slurm's accounting reports for the
+            failed job, when known (see [`wheel_store.build_end`]).
     """
 
     kind = "slurm_job_failed"
     slurm_state: str | None = None
     log_tail: str | None = None
+    exit_code: tuple[int, int] | None = None
 
 
 class SubmissionUnknownError(InfrastructureError):

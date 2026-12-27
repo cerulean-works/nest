@@ -69,7 +69,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import interconnect
 from ._logging import LOG_LEVELS, parse_log_level
-from .compute_network import COMPUTE_NETWORK_MODES, DEFAULT_COMPUTE_NETWORK
+from .compute_network import COMPUTE_NETWORK_MODES, DEFAULT_COMPUTE_NETWORK, NO_NETWORK
 from .gpu_types import PlatformCapabilities, parse_gpu_type, parse_inventory
 from .runtime_files import (
     RuntimeFileError,
@@ -1273,6 +1273,8 @@ class PlatformProfile:
             `<prefix>SLURM_PROFILES_FILE` (see [`slurm_options.parse_profiles`]).
             Unset leaves only the `native` profile, which sets nothing and permits no
             allocation option, as before.
+        wheel_store (`str | None`): Directory of the Platform's wheel store (#435 Phase
+            2). No setting sets it yet: `<prefix>WHEEL_STORE` is refused.
     """
 
     id: str
@@ -1292,6 +1294,7 @@ class PlatformProfile:
     partitions: tuple[PartitionPolicy, ...] = ()
     gpu_types: PlatformCapabilities | None = None
     slurm_profiles: SlurmProfiles = DEFAULT_SLURM_PROFILES
+    wheel_store: str | None = None
 
     def partition_policy(self, name: str) -> PartitionPolicy | None:
         """
@@ -1818,6 +1821,20 @@ MAX_CALL_MEMORY_MB = MAX_LIMIT * 100
 DEFAULT_LIMIT_MEMORY_PER_NODE_MB = MAX_CALL_MEMORY_MB
 DEFAULT_LIMIT_SUBMISSIONS_PER_MINUTE = 30
 DEFAULT_LIMIT_ENVIRONMENT_BUILDS = 2
+DEFAULT_LIMIT_PACKAGE_DOWNLOADS = 4
+MAX_LIMIT_PACKAGE_DOWNLOADS = 64
+"""Largest `NEST_LIMIT_PACKAGE_DOWNLOADS`: each download holds a thread."""
+PACKAGE_SLOT_SECONDS = 600.0
+"""How long an admitted run waits for a package download slot. No setting changes it."""
+DEFAULT_PACKAGE_DOWNLOAD_TIMEOUT = 7200.0
+MIN_PACKAGE_DOWNLOAD_TIMEOUT = 2 * PACKAGE_SLOT_SECONDS
+"""Smallest `NEST_PACKAGE_DOWNLOAD_TIMEOUT`. It covers the wait for a slot too, and a
+shorter one would end that wait early, as if a download had taken too long."""
+MAX_PACKAGE_DOWNLOAD_TIMEOUT = 86400.0
+MIN_SUBMISSION_WITH_STORE = 600.0
+"""With a wheel store, the least time in seconds that restart recovery allows for the
+environment build ([`controller.recovery_threshold`]): checking one large wheel takes up to
+this long, whatever `NEST_ENVIRONMENT_TIMEOUT` is."""
 BATCH_SCRIPT_MODES = ("trusted", "refuse")
 ADMISSION_POLICIES = ("bounded", "slurm")
 """`NEST_ADMISSION_POLICY`: whether Nest enforces its own compute quotas (`bounded`)
@@ -2333,6 +2350,12 @@ class ControllerConfig:
             at the first such observation; `None` waits until the polling deadline.
         cancel_blocked_jobs (`bool`): Whether to cancel a job the Controller stopped
             waiting for because of its pending reason.
+        package_downloads (`int`): `NEST_LIMIT_PACKAGE_DOWNLOADS`: package downloads one
+            Controller runs at once for Platforms with a wheel store. One User may lead
+            half of them, at least one. Has no effect without a wheel store.
+        package_download_timeout (`float`): `NEST_PACKAGE_DOWNLOAD_TIMEOUT`: seconds a run
+            may wait for its packages, from its admission, 1,200 to 86,400. Has no effect
+            without a wheel store.
         platforms (`Mapping[str, PlatformProfile]`): HPC Platform Profiles by
             Platform ID, read-only.
         default_platform (`str | None`): Platform used for Slurm calls.
@@ -2431,6 +2454,8 @@ class ControllerConfig:
     pending_blocked_timeout: float = DEFAULT_PENDING_BLOCKED_TIMEOUT
     pending_limit_timeout: float | None = None
     cancel_blocked_jobs: bool = False
+    package_downloads: int = DEFAULT_LIMIT_PACKAGE_DOWNLOADS
+    package_download_timeout: float = DEFAULT_PACKAGE_DOWNLOAD_TIMEOUT
     platforms: Mapping[str, PlatformProfile] = field(default_factory=lambda: MappingProxyType({}))
     default_platform: str | None = None
     ssh: SSHPolicy = field(default_factory=SSHPolicy)
@@ -4521,6 +4546,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         ),
         "cancel_blocked_jobs": reader.boolean("NEST_CANCEL_BLOCKED_JOBS"),
     }
+    package_download_timeout = _package_download_timeout(reader)
     accounting_interval = reader.seconds("NEST_ACCOUNTING_INTERVAL", DEFAULT_ACCOUNTING_INTERVAL)
     accounting_batch = reader.integer("NEST_ACCOUNTING_BATCH", DEFAULT_ACCOUNTING_BATCH, 1)
     if accounting_batch > MAX_ACCOUNTING_BATCH:
@@ -4588,6 +4614,21 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
     legacy_workers = reader.choice("NEST_LEGACY_WORKERS", LEGACY_WORKER_POLICIES, "refuse")
     rpc = _rpc_policy(reader, bind, auth, executor)
     limits = _admission_limits(reader, execution_registry)
+    package_downloads = _bounded(
+        reader, "NEST_LIMIT_PACKAGE_DOWNLOADS", DEFAULT_LIMIT_PACKAGE_DOWNLOADS
+    )
+    if package_downloads > MAX_LIMIT_PACKAGE_DOWNLOADS:
+        reader.fail(
+            f"NEST_LIMIT_PACKAGE_DOWNLOADS must be at most {MAX_LIMIT_PACKAGE_DOWNLOADS}, "
+            f"got {package_downloads}"
+        )
+    for platform in platforms.values():
+        _check_wheel_store(
+            reader,
+            platform,
+            ssh_timeout=float(timeouts["ssh_timeout"] or 0),
+            execution_registry=execution_registry,
+        )
     capped = sorted(
         platform.id
         for platform in platforms.values()
@@ -4651,6 +4692,8 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         legacy_workers=legacy_workers,
         rpc=rpc,
         limits=limits,
+        package_downloads=package_downloads,
+        package_download_timeout=package_download_timeout,
         execution_authorities=execution_authorities,
         public_pilot=public_pilot,
         worker_bundle=worker_bundle,
@@ -5084,6 +5127,38 @@ def _refuse_wheel_store(reader: _Reader, name: str) -> None:
     )
 
 
+def _check_wheel_store(
+    reader: _Reader, profile: PlatformProfile, *, ssh_timeout: float, execution_registry: str
+) -> None:
+    """Reports what keeps a Platform's wheel store from working, as far as the settings
+    show it. What the login node says about the directory is checked before each use."""
+    if profile.wheel_store is None:
+        return
+    from .wheel_store import SLICE_MARGIN, check_store_path
+
+    name = f"The wheel store of Platform {profile.id}"
+    try:
+        store = check_store_path(profile.wheel_store)
+    except ValueError as error:
+        reader.fail(f"{name}: {error}")
+    else:
+        workdir = os.path.normpath(profile.workdir or "/")
+        if os.path.commonpath((store, workdir)) in (store, workdir):
+            reader.fail(
+                f"{name} must be outside the Platform's WORKDIR and must not contain it: every "
+                "function can change that directory"
+            )
+    if profile.compute_network != NO_NETWORK:
+        reader.fail(f"{name} needs COMPUTE_NETWORK=none")
+    if execution_registry != "required":
+        reader.fail(f"{name} needs NEST_EXECUTION_REGISTRY=required")
+    if int(ssh_timeout - SLICE_MARGIN) < 1:
+        reader.fail(
+            f"{name} needs a NEST_SSH_TIMEOUT of at least {SLICE_MARGIN + 1} seconds, got "
+            f"{ssh_timeout:g}: a download step ends {SLICE_MARGIN} seconds before it"
+        )
+
+
 def _check_platform_names(reader: _Reader, names: list[str], ids: list[str]) -> None:
     """Reports `NEST_PLATFORM_*` settings that belong to no listed Platform or field."""
     known = {f"NEST_PLATFORM_{i.upper()}_{f}" for i in ids for f in PLATFORM_FIELDS}
@@ -5374,6 +5449,24 @@ def _bounded(reader: _Reader, name: str, default: int, *, minimum: int = 1) -> i
         reader.fail(f"{name} must be at most {MAX_LIMIT}, got {value}")
         return default
     return value
+
+
+def _package_download_timeout(reader: _Reader) -> float:
+    name = "NEST_PACKAGE_DOWNLOAD_TIMEOUT"
+    raw = reader.get(name)
+    if raw is None:
+        return DEFAULT_PACKAGE_DOWNLOAD_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if MIN_PACKAGE_DOWNLOAD_TIMEOUT <= value <= MAX_PACKAGE_DOWNLOAD_TIMEOUT:
+        return value
+    reader.fail(
+        f"{name} must be from {MIN_PACKAGE_DOWNLOAD_TIMEOUT:g} to "
+        f"{MAX_PACKAGE_DOWNLOAD_TIMEOUT:g} seconds, got {raw!r}"
+    )
+    return DEFAULT_PACKAGE_DOWNLOAD_TIMEOUT
 
 
 def _burst(reader: _Reader, name: str, rate_name: str, rate: int) -> int | None:

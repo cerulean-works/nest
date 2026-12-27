@@ -7,10 +7,14 @@ known, uncancelled attempt still waits.
 
 from __future__ import annotations
 
+import os
 import random
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Hashable
+from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
@@ -37,6 +41,7 @@ from nest.shared_preparation import (
     Slot,
     Times,
     WaitingFull,
+    _Threads,
 )
 from nest.wheel_selection import Refusal, SelectionError, UnsupportedPackagesError
 
@@ -746,6 +751,9 @@ def test_an_admitted_run_waits_ten_minutes_for_a_slot():
         world.now = start + later
         world.shared.tick()
     assert state(b) == ("failed", "slot_timeout")
+    # Whose limit it is, as a refusal before admission says it.
+    found = [member.wait(0) for member in (a, b)]
+    assert [f and f.limit for f in found] == [LimitReached("platform", 1)] * 2
     for member in (a, b, holder):
         member.leave()
     world.settled()
@@ -1092,7 +1100,7 @@ def one_slot():
 
     def block(outcome):
         called.set()
-        release.wait(WAIT)
+        release.wait(3 * WAIT)  # Longer than any test waits for a slot.
 
     blocker = world.waiting("dave", Key("e" * 64, "x86_64"))
     blocker.notify(block)
@@ -1138,6 +1146,7 @@ def test_a_run_that_ended_holds_no_slot_although_it_has_not_left(one_slot, how):
         return found
 
     world.shared._wanted = slow
+    world.until(lambda: group.progress is not None)  # The list is recorded.
     _end_all(world, how, a, b)
     assert stopping.wait(WAIT)
     # Before its admission: refused, because the step still runs.
@@ -1357,6 +1366,122 @@ def test_a_slot_is_given_back_once():
     second.hand_over("bob")
     second.release()
     assert slots.held() == slots._held["bob"] == 0
+
+
+def test_a_member_gives_the_wheels_of_its_own_lock(world):
+    with world.join() as member:
+        assert member.wheels() == ()
+        assert member.check(1).state == "download"
+        assert member.wheels() == (_wheel(),)
+
+
+def test_the_process_ends_although_steps_hang():
+    """In a real process: one download and both later checks hang for ten minutes, and
+    work is queued behind them. After `close` the process ends, and nothing else began."""
+    code = """
+import threading, time
+from test_shared_preparation import Key, World
+
+world, begun = World(total=1), []
+
+def hang(name):
+    begun.append(name)
+    time.sleep(600)
+
+world.downloads.run = lambda wheels, **calls: hang("download")
+download = world.waiting("alice")
+world.until(lambda: begun == ["download"])
+world.shared._ready = lambda key, timeout: hang("check")
+checks = [world.waiting(f"user{n}", Key(str(n) * 64, "x86_64")) for n in range(4)]
+world.until(lambda: len(begun) == 3)
+world.shared.close()
+time.sleep(0.3)
+assert begun == ["download", "check", "check"], begun
+assert all(m.wait(0).state == "closed" for m in [download, *checks])
+print("closed", world.slots.held())
+"""
+    tests = str(Path(__file__).parent)
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        check=False,
+        env={**os.environ, "PYTHONPATH": tests},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    # The slot was still taken: it is gone with the process.
+    assert (done.returncode, done.stdout) == (0, "closed 1\n"), done.stderr
+
+
+def test_threads_begin_at_most_so_much_at_once_and_go_on_after_an_error():
+    threads = _Threads(2, "test")
+    running, most, done = [], [], threading.Semaphore(0)
+    lock = threading.Lock()
+
+    def work(number):
+        with lock:
+            running.append(number)
+            most.append(len(running))
+        time.sleep(0.01)
+        with lock:
+            running.remove(number)
+        done.release()
+        if number % 3 == 0:
+            raise RuntimeError("broken")
+
+    for number in range(12):
+        threads.submit(lambda number=number: work(number))
+    for _ in range(12):
+        assert done.acquire(timeout=WAIT)
+    assert max(most) == 2
+    threads.close()
+    threads.close()
+    threads.submit(lambda: done.release())
+    assert not done.acquire(timeout=0.1)
+
+
+def test_after_close_queued_work_is_dropped_and_no_thread_stays():
+    before = set(threading.enumerate())
+    threads, idle = _Threads(1, "test"), _Threads(1, "test")
+    entered, release = threading.Event(), threading.Event()
+    begun: list[str] = []
+
+    def hold() -> None:
+        entered.set()
+        release.wait(WAIT)
+
+    threads.submit(hold)
+    threads.submit(lambda: begun.append("queued"))
+    assert entered.wait(WAIT)
+    for each in (threads, idle):
+        each.close()
+        each.submit(lambda: begun.append("late"))
+    assert idle._threads == 0
+    release.set()
+    for thread in set(threading.enumerate()) - before:
+        thread.join(WAIT)
+        assert not thread.is_alive()
+    assert begun == []
+
+
+def test_close_ends_the_threads_that_have_nothing_to_do():
+    before = set(threading.enumerate())
+    world = World()
+    world.answers = [None]
+    a, b = world.join("alice"), world.waiting("bob", OTHER)
+    assert a.check(1).state == "no_answer"
+    world.admit(a)
+    world.now += 15  # Then it is asked again, on a thread of its own.
+    world.downloading(2)
+    world.finish_download()
+    left = set(threading.enumerate()) - before
+    assert {t.name.rpartition("-")[0] for t in left} == {"nest-package-check", "nest-packages"}
+    world.shared.close()
+    for thread in left:
+        thread.join(WAIT)
+        assert not thread.is_alive()
+    for member in (a, b):
+        member.leave()
 
 
 # Many threads at once -----------------------------------------------------------------------------

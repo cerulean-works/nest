@@ -587,6 +587,8 @@ def parse_tres(value: str | None) -> AllocatedTres:
     return AllocatedTres(cpus, memory_mb, gpus if gpus is not None else typed, gpu_type)
 
 
+BUILD_EXIT_SECONDS = 12.0
+BUILD_EXIT_PAUSE = 3.0
 FINAL_JOB_STATES = frozenset({*_FAILED_STATES, "COMPLETED", "TIMEOUT"})
 """Slurm states after which a job's `ExitCode` no longer changes."""
 
@@ -846,12 +848,13 @@ operator (#427), and so its recorded failure reason and error message. Written o
 
 _OPERATOR_ONLY_LINE = re.compile(
     r"^(?:error: (?:apptainer|singularity) not found on .*"
+    r"|error: (?:the wheel store\b|this job can't write to the wheel store\b).*"
     r"|.*(?:\bNEST_SLURM_|\bNEST_PLATFORM_|\bENV_BUILD_\w|\bWORKER_EXCLUDE\b).*)(?:\n|$)",
     re.MULTILINE,
 )
 """A build log line meant for operators: the script's `apptainer not found on <node>` (or
-`singularity`, when that is the program it looked for) and the
-hints naming Platform settings, or the Controller's exclude suggestion."""
+`singularity`, when that is the program it looked for), what it says about a wheel store
+that a node can't use, and the hints naming Platform settings, or the Controller's exclude suggestion."""
 
 
 def operator_side_build_failure(reason: str | None) -> bool:
@@ -4747,6 +4750,7 @@ class SlurmBackend:
         *,
         account: str | None = None,
         in_attempt: tuple[str, int] | None = None,
+        store: str | None = None,
     ) -> str | None:
         """
         The sanitized last lines of an environment build's log (`env-<job_id>.out`)
@@ -4762,6 +4766,7 @@ class SlurmBackend:
                 hidden from the excerpt like the Platform's default account.
             in_attempt (`tuple[str, int]`, *optional*): The attempt whose own
                 directory holds the log, as the build was submitted.
+            store (`str`, *optional*): The wheel store's path, to hide.
         """
         # The build runs code the caller's lockfile pulls in, as the service user, in
         # the shared work directory: it could put a link where its log goes. The
@@ -4781,9 +4786,35 @@ class SlurmBackend:
         return build_log_excerpt(
             window.data,
             truncated=window.offset > 0,
-            paths=tuple(p for p in (config.worker_workdir, config.work_root) if p),
+            paths=tuple(p for p in (config.worker_workdir, config.work_root, store) if p),
             names=tuple(n for n in (account, config.account, config.ssh_user) if n),
         )
+
+    def _build_exit(self, job_id: int) -> tuple[int, int] | None:
+        """
+        A failed build's exit status and signal from Slurm's accounting, or `None` if it
+        stays unknown.
+
+        The queue can report the failure a few seconds before accounting does, so a missing
+        or unfinished record and a failed query are asked for again, every
+        [`backends.slurm.BUILD_EXIT_PAUSE`] seconds. No query starts later than
+        [`backends.slurm.BUILD_EXIT_SECONDS`] after the first.
+        """
+        last = time.monotonic() + BUILD_EXIT_SECONDS
+        while True:
+            try:
+                record = self.accounting(job_id)
+                state = record.state.split()[0] if record is not None else "no record"
+                if record is not None and state in FINAL_JOB_STATES:
+                    return parse_exit_code(record.exit_code) if state == "FAILED" else None
+            except (InfrastructureError, ValueError) as error:
+                state = type(error).__name__
+            if time.monotonic() + BUILD_EXIT_PAUSE > last:
+                logger.warning(
+                    "Environment build exit status not known job_id=%s last=%s", job_id, state
+                )
+                return None
+            time.sleep(BUILD_EXIT_PAUSE)
 
     def _attribute_build_failure(self, exc: SlurmJobError, job_id: int) -> None:
         """
@@ -5369,6 +5400,7 @@ class SlurmBackend:
         partition: str | None = None,
         architecture: str | None = None,
         log_in_attempt: tuple[str, int] | None = None,
+        wheel_store: tuple[str, str] | None = None,
     ) -> str:
         """
         Stages dependency files and reuses or builds their runtime environment.
@@ -5398,6 +5430,9 @@ class SlurmBackend:
             log_in_attempt (`tuple[str, int]`, *optional*): Passed to
                 [`backends.slurm.SlurmBackend.build_environment`]: the attempt whose
                 own directory gets the build's log.
+            wheel_store (`tuple[str, str]`, *optional*): Passed to
+                [`backends.slurm.SlurmBackend.build_environment`]. A failed build's
+                error then also has the job's `exit_code`.
 
         Returns:
             `str`: Remote environment directory after its runtime is ready.
@@ -5430,6 +5465,7 @@ class SlurmBackend:
             account=account,
             partition=partition,
             log_in_attempt=log_in_attempt,
+            wheel_store=wheel_store,
         )
         if progress is not None:
             progress.submitted(job_id)
@@ -5447,7 +5483,15 @@ class SlurmBackend:
         except SlurmJobError as exc:
             # Slurm reported a final failure state; any other error leaves the
             # build's outcome unknown, so nothing more is reported.
-            exc.log_tail = self.build_log_tail(job_id, account=account, in_attempt=log_in_attempt)
+            exc.log_tail = self.build_log_tail(
+                job_id,
+                account=account,
+                in_attempt=log_in_attempt,
+                store=wheel_store[0] if wheel_store is not None else None,
+            )
+            # Any other end says nothing about the packages or the store.
+            if wheel_store is not None and exc.slurm_state == "FAILED":
+                exc.exit_code = self._build_exit(job_id)
             self._attribute_build_failure(exc, job_id)
             self._attribute_offline_build(exc, job_id)
             if progress is not None:
