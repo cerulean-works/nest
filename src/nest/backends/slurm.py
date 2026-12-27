@@ -5234,7 +5234,9 @@ class SlurmBackend:
         if not output:
             return result
         for raw in output[: output.rfind(b"\n") + 1].splitlines():
-            found = self._GC_LINE.fullmatch(raw.strip())  # ty: ignore[no-matching-overload]
+            # Decoded after the cut: a line is read as text only once it is whole.
+            line = raw.decode("utf-8", errors="replace")
+            found = self._GC_LINE.fullmatch(line.strip())
             if found is None:
                 continue
             if found.group(1) == "removed":
