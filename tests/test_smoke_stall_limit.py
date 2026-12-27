@@ -71,10 +71,9 @@ class SmokeStallLimitTest(unittest.TestCase):
             if not alive(marker):
                 return
             time.sleep(0.1)
-        pids = alive(marker)
-        for pid in pids:
-            os.kill(pid, 9)
-        self.fail(f"left running past the limit: {pids}")
+        # Not killed here: a command line doesn't prove that this test started it. What the
+        # test left ends by itself, when its sleep does.
+        self.fail(f"left running past the limit: {alive(marker)}")
 
     def test_a_reparented_grandchild_ignoring_term_is_gone_at_the_limit(self):
         # TERM ends the middle bash; its child ignores TERM, is re-parented and holds

@@ -3717,20 +3717,16 @@ class BoundedTest(unittest.TestCase):
                 delay + f"bounded 1 sh -c '{command}' || echo status=$?", Path(tmp)
             )
             pid = int(child.read_text())
-            try:
-                self.assertEqual(result.stdout, "status=124\n", result.stderr)
-                stat = Path(f"/proc/{pid}/stat")
-                for _ in range(100):  # killed; its new parent may not have reaped it yet
-                    if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
-                        break
-                    time.sleep(0.05)
-                else:
-                    self.fail(f"the command's child {pid} outlived the limit")
-            finally:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            self.assertEqual(result.stdout, "status=124\n", result.stderr)
+            # Only looked at: once it has ended, its PID may be another process's. If it
+            # outlives the limit, it ends by itself after its 30 s.
+            stat = Path(f"/proc/{pid}/stat")
+            for _ in range(100):  # killed; its new parent may not have reaped it yet
+                if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail(f"the command's child {pid} outlived the limit")
 
     def test_a_command_that_ends_on_its_own_keeps_its_status(self):
         script = (
