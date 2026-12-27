@@ -9,7 +9,6 @@ connection:
 - `prepare` creates the store and says which wheels it has.
 - `fetch` continues one download for some seconds, with the login node's own `curl`.
 - `verify` checks a complete file and gives it its final name.
-- `recheck` takes a stored wheel's final name away until `verify` has checked it again.
 - `write_list` writes the run's list, whose SHA-256 the build job gets as an argument.
 
 `scripts/environment-smoke.sbatch` then installs from the store and checks every hash
@@ -36,7 +35,7 @@ import re
 import secrets
 import shlex
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -56,6 +55,7 @@ __all__ = [
     "WheelStoreError",
     "check_store_path",
     "download_record",
+    "new_check",
 ]
 
 logger = get_logger(__name__)
@@ -88,6 +88,7 @@ _TOOLS = "/usr/bin:/bin"
 _MAX_OUTPUT = 256 * 1024
 _MAX_WHEELS = 20_000
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_CHECK = re.compile(r"[0-9a-f]{32}")
 _FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!-]{0,250}\.whl")
 _FIELD = re.compile(r"([a-z]+)=([A-Za-z0-9_-]+)")
 _STORE_PATH = re.compile(r"(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)+")
@@ -123,7 +124,6 @@ _SUCCESS = {
     "prepare": {"used", "free", "have"},
     "fetch": {"state", "size", "gained"},
     "verify": {"state", "size"},
-    "recheck": {"size"},
     "list": set(),
 }
 """The fields of each step's `ok`. A `partial` fetch also has `curl`."""
@@ -220,6 +220,12 @@ class DownloadRecord:
     files: int
     bytes: int
     hosts: tuple[str, ...]
+
+
+def new_check() -> str:
+    """An ID for one check of a marked wheel. Make it after the mark was read, and use it
+    only to ask for that check again: a check that began earlier can't know it."""
+    return secrets.token_hex(16)
 
 
 def download_record(downloaded: Iterable[tuple[Wheel, int]]) -> DownloadRecord:
@@ -333,34 +339,28 @@ class WheelStore:
         )
         return FetchResult(fields["state"], int(fields["size"]), int(fields["gained"]))
 
-    def verify(self, wheel: Wheel) -> int:
+    def verify(self, wheel: Wheel, *, check: str | None = None) -> int:
         """
         Checks a complete download's size and hash, gives it its final name and returns
         its size. Without a download it checks the stored wheel instead, and removes one
         with a wrong hash. A stored wheel with the right hash always stays: if the lock
         gives another size, the step fails with `wrong_size`.
+
+        Only this answer shows that a wheel was checked, never its presence: an older
+        check on another login node may still give a file its final name.
+
+        Args:
+            check (`str`, *optional*): An ID from [`wheel_store.new_check`], for a wheel
+                that was marked. If SSH was given up, ask again with the same ID: once
+                the check has ended on the login node and found the stored wheel right,
+                this answers without hashing it again.
         """
-        fields = self._step("verify", self._wheel(wheel), timeout=VERIFY_SECONDS)
+        if check is not None and not _CHECK.fullmatch(check):
+            raise ValueError("Not a check's ID")
+        fields = self._step(
+            "verify", {**self._wheel(wheel), "CHECK": check or "-"}, timeout=VERIFY_SECONDS
+        )
         return int(fields["size"])
-
-    def recheck(self, wheel: Wheel) -> Wheel:
-        """
-        Moves a stored wheel back to a partial file, without a download. It gets its
-        final name again only from a [`wheel_store.WheelStore.verify`] that began later,
-        also from one that ended on the login node after SSH was given up. Builds that
-        need the wheel meanwhile find it missing.
-
-        `missing` means there is no stored wheel: `fetch` it. `verify` can answer the
-        same after a `recheck`, when SSH reached another login node.
-
-        Returns:
-            `Wheel`: What to pass to `verify`. It has no size: a wrong size in this lock
-                must not remove a wheel that other runs use, so compare the size that
-                `verify` returns with the lock's.
-        """
-        unsized = replace(wheel, size=None)
-        self._step("recheck", self._wheel(unsized))
-        return unsized
 
     def write_list(self, wheels: Sequence[Wheel]) -> str:
         """Writes the run's list of hashes and file names, and returns its SHA-256."""

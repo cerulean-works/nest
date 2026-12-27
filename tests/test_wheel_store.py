@@ -18,6 +18,7 @@ import subprocess
 import threading
 import time
 import zipfile
+from collections.abc import Callable
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -568,10 +569,9 @@ def test_an_unsafe_file_is_refused_and_left_alone(node, tmp_path, what, rule):
         path.symlink_to(outside) if rule == "symlink" else path.mkdir()
     steps = {
         "wheel": [lambda: node.store.prepare([wheel]), lambda: node.store.fetch(wheel)]
-        + [lambda: node.store.verify(wheel), lambda: node.store.recheck(wheel)],
+        + [lambda: node.store.verify(wheel), lambda: node.store.verify(wheel, check=ID)],
         "partial": [lambda: node.store.fetch(wheel), lambda: node.store.verify(wheel)],
-        "lock": [lambda: node.store.fetch(wheel), lambda: node.store.write_list([])]
-        + [lambda: node.store.recheck(wheel)],
+        "lock": [lambda: node.store.fetch(wheel), lambda: node.store.write_list([])],
         "list": [lambda: node.store.write_list([wheel])],
     }[what]
     before = _identity(path)
@@ -728,7 +728,6 @@ def test_a_busy_lock_is_its_own_answer(node):
             time.sleep(0.02)
         assert node.reason(node.store.fetch, wheel) == "busy"
         assert node.reason(node.store.verify, wheel) == "busy"
-        assert node.reason(node.store.recheck, wheel) == "busy"
         assert node.store.prepare([wheel]).present == (False,)
         subprocess.run(["pkill", "-P", str(holder.pid)], check=False)
         holder.kill()
@@ -740,7 +739,6 @@ USES = {
     "prepare": ["uname", "mkdir", "find", "realpath", "du", "df"],
     "fetch": ["uname", "find", "realpath", "flock", "curl"],
     "verify": ["uname", "find", "realpath", "flock", "chmod", "sha256sum", "rm"],
-    "recheck": ["uname", "find", "realpath", "flock", "mv"],
     "list": ["uname", "find", "realpath", "flock", "sha256sum", "rm"],
 }
 
@@ -750,7 +748,6 @@ def _step(node: Node, step: str, wheel: Wheel):
         "prepare": lambda: node.store.prepare([wheel]),
         "fetch": lambda: node.store.fetch(wheel),
         "verify": lambda: node.store.verify(wheel),
-        "recheck": lambda: node.store.recheck(wheel),
         "list": lambda: node.store.write_list([wheel]),
     }[step]
 
@@ -763,8 +760,6 @@ def test_a_failing_tool_is_reported_and_the_next_run_recovers(node, step, tool, 
         node.store.prepare([wheel])
     if step in ("verify", "list"):
         node.store.fetch(wheel)
-    if step == "recheck":
-        node.download(wheel)
     node.tool(tool, how) if tool != "curl" else node.tool("curl", how)
     harmless = how.startswith("echo") and tool in ("uname", "flock", "chmod", "rm")
     if (step, tool) == ("verify", "uname") and harmless:
@@ -1262,51 +1257,164 @@ def test_two_real_processes_repair_the_same_file(stored, tmp_path, certificate, 
 
 # A stored wheel that must be checked again -----------------------------------------------
 
-
-def _unsized(wheel: Wheel) -> Wheel:
-    return replace(wheel, size=None)
+ID, OTHER_ID = "1" * 32, "2" * 32
 
 
-@pytest.mark.usefixtures("links")
+def _receipt(node: Node, wheel: Wheel, check: str = ID) -> Path:
+    return node.path / "partial" / f".checked.{wheel.sha256}.{check}"
+
+
+def _receipts(node: Node) -> list[str]:
+    return sorted(p.name for p in (node.path / "partial").glob(".checked.*"))
+
+
+def _hashes(node: Node, before: str = "") -> Callable[[], int]:
+    """Counts the node's hashes from now on, each after the shell text `before`."""
+    count = node.tools / "hashes"
+    count.write_text("")
+    real = shutil.which("sha256sum", path=SYSTEM)
+    node.tool("sha256sum", f'echo >> {count}\n{before}\nexec {real} "$@"')
+    return lambda: len(count.read_text())
+
+
+@pytest.fixture
+def other(node, tmp_path, certificate, server):
+    """Another login node with the same store, where `flock` sees no other node's lock."""
+    root = tmp_path / "second"
+    root.mkdir()
+    other = Node(root, certificate, server)
+    other.path = node.path
+    other.store = WheelStore(
+        other.shell, str(node.path), str(node.work), tools=f"{other.tools}:{SYSTEM}"
+    )
+    other.tool("uname", "echo other-node")
+    for one in (node, other):
+        one.tool("flock", "exit 0")
+    return other
+
+
 @pytest.mark.parametrize("size", [len(DATA), None, 5, len(DATA) + 5])
-def test_a_wheel_is_checked_again_without_a_download(node, size):
-    """Also when this lock gives a wrong size: the wheel stays for the other runs."""
+def test_asking_for_a_check_again_answers_the_same_without_hashing(node, size):
     wheel = node.serve(_wheel())
     node.download(wheel)
-    build = node.path / "builds" / "link"
-    os.link(node.final(wheel), build)
-    again = node.store.recheck(replace(wheel, size=size))
-    assert not node.final(wheel).exists()
-    assert node.partial(_unsized(wheel)).read_bytes() == DATA
-    assert node.store.prepare([wheel]).present == (False,)
-    assert node.store.verify(again) == len(DATA)
-    assert node.final(wheel).read_bytes() == build.read_bytes() == DATA
-    assert list((node.path / "partial").iterdir()) == []
-    assert len(node.server.requests) == 1
+    asked, hashes = replace(wheel, size=size), _hashes(node)
 
+    def verify(check: str | None) -> str | int:
+        try:
+            return node.store.verify(asked, check=check)
+        except WheelStoreError as error:
+            return error.reason
 
-@pytest.mark.parametrize("bad", [b"\xff" + DATA[1:], DATA[:-5], DATA + b"x"])
-def test_a_damaged_wheel_is_found_by_the_check_and_downloaded_again(node, bad):
-    wheel = node.serve(_wheel())
-    node.store.prepare([wheel])
-    node.final(wheel).write_bytes(bad)
-    assert node.reason(node.store.verify, node.store.recheck(wheel)) == "damaged"
-    assert not node.final(wheel).exists()
-    assert list((node.path / "partial").iterdir()) == []
-    node.download(wheel)
+    expected = len(DATA) if size in (None, len(DATA)) else "wrong_size"
+    assert [verify(ID), hashes(), _receipts(node)] == [expected, 1, [_receipt(node, wheel).name]]
+    assert [verify(ID), hashes()] == [expected, 1]
+    # Only the same check.
+    assert [verify(OTHER_ID), hashes()] == [expected, 2]
+    assert [verify(None), hashes()] == [expected, 3]
+    assert len(_receipts(node)) == 2
     assert node.final(wheel).read_bytes() == DATA
 
 
-@pytest.mark.parametrize("good", [True, False])
-def test_a_check_that_outlives_ssh_still_decides(node, monkeypatch, good):
-    """A hash that always takes longer than SSH waits, but ends on the login node."""
+def test_only_a_check_of_the_final_file_leaves_a_receipt(node):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.store.fetch(wheel)
+    hashes = _hashes(node)
+    assert node.store.verify(wheel, check=ID) == len(DATA)  # It places its own file.
+    assert _receipts(node) == []
+    assert node.store.verify(wheel) == len(DATA)  # Not asked for.
+    assert _receipts(node) == []
+    assert node.store.verify(wheel, check=ID) == len(DATA)
+    assert _receipts(node) == [_receipt(node, wheel).name] and hashes() == 3
+
+
+@pytest.mark.parametrize("theirs", ["good", "bad"])
+def test_when_another_node_was_first_its_file_is_what_counts(node, theirs):
+    stored = Stored(node, "wheel")
+    stored.path.unlink()
+    node.partial(stored.wheel).write_bytes(DATA)
+    stored.after_hash(h1=stored.appears(theirs))
+    if theirs == "good":
+        assert node.store.verify(stored.wheel, check=ID) == len(DATA)
+        assert _receipts(node) == [_receipt(node, stored.wheel).name]
+    else:
+        assert node.reason(lambda: node.store.verify(stored.wheel, check=ID)) == "changed"
+        assert _receipts(node) == []
+
+
+@pytest.mark.usefixtures("links")
+def test_a_file_that_got_its_name_back_leaves_no_receipt(node):
+    """It was hashed under a private name."""
+    stored = Stored(node, "wheel")
+    stored.after_hash(h1=stored.appears("good"))
+    assert node.store.verify(stored.wheel, check=ID) == len(DATA)
+    assert _receipts(node) == []
+
+
+@pytest.mark.parametrize("found", ["damaged", "missing"])
+def test_a_file_from_an_older_check_does_not_count_as_checked(node, other, found):
+    """The other node has hashed its own file and stops just before it gives it the final
+    name. A check that begins now gets no `ok` from that file's presence."""
     wheel = node.serve(_wheel())
     node.download(wheel)
-    if not good:
+    assert node.store.verify(wheel, check=OTHER_ID) == len(DATA)
+    node.final(wheel).unlink()
+    other.partial(wheel, "other-node").write_bytes(DATA)
+    hashed, go = other.tools / "hashed", other.tools / "go"
+    real = shutil.which("ln", path=SYSTEM)
+    other.tool(
+        "ln", f'touch {hashed}; while [[ ! -e {go} ]]; do sleep 0.02; done; exec {real} "$@"'
+    )
+    results: list[int] = []
+    older = threading.Thread(target=lambda: results.append(other.store.verify(wheel, check=None)))
+    older.start()
+    deadline = time.monotonic() + 20
+    while not hashed.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if found == "damaged":
+        node.final(wheel).write_bytes(b"\xff" + DATA[1:])
+    assert node.reason(lambda: node.store.verify(wheel, check=ID)) == found
+    go.touch()
+    older.join(20)
+    assert results == [len(DATA)]
+    assert node.store.prepare([wheel]).present == (True,)
+    # It is there, but neither this check nor the one before the damage speaks for it.
+    assert _receipts(node) == ([] if found == "damaged" else [_receipt(node, wheel, OTHER_ID).name])
+    hashes = _hashes(node, before="exit 1")
+    assert node.reason(lambda: node.store.verify(wheel, check=ID)) == "tool_failed"
+    assert hashes() == 1
+    hashes = _hashes(node)
+    assert node.store.verify(wheel, check=ID) == len(DATA) and hashes() == 1
+
+
+def test_a_wrong_wheel_takes_only_its_own_receipts_with_it(node):
+    wheel, neighbour = node.serve(_wheel()), _wheel(b"other", "other-1.0-py3-none-any.whl")
+    node.serve(neighbour, b"other")
+    for one in (wheel, neighbour):
+        node.download(one)
+        for check in (ID, OTHER_ID):
+            node.store.verify(one, check=check)
+    node.final(wheel).chmod(0o600)
+    node.final(wheel).write_bytes(b"\xff" + DATA[1:])
+    # Before the wheel goes, also if the step ends in between.
+    mv = shutil.which("mv", path=SYSTEM)
+    node.tool("mv", f'{mv} "$@"; kill -KILL $PPID')
+    assert node.reason(node.store.verify, wheel) == "no_answer"
+    assert _receipts(node) == [_receipt(node, neighbour, c).name for c in (ID, OTHER_ID)]
+
+
+@pytest.mark.parametrize("found", ["stored", "damaged", "downloaded"])
+def test_a_check_that_outlives_ssh_still_decides(node, monkeypatch, found):
+    """A hash that takes longer than SSH waits, but ends on the login node."""
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.store.fetch(wheel)
+    if found != "downloaded":
+        node.store.verify(wheel)
+    if found == "damaged":
         node.final(wheel).chmod(0o600)
         node.final(wheel).write_bytes(b"\xff" + DATA[1:])
-    again = node.store.recheck(wheel)
-    node.tool("sha256sum", f'sleep 1; exec {shutil.which("sha256sum", path=SYSTEM)} "$@"')
+    hashes = _hashes(node, before="sleep 1")
     left: list[subprocess.Popen[bytes]] = []
 
     def cut_off(command, input, *, timeout=None):
@@ -1323,105 +1431,109 @@ def test_a_check_that_outlives_ssh_still_decides(node, monkeypatch, good):
     with monkeypatch.context() as patch:
         patch.setattr(node.shell, "run", cut_off)
         with pytest.raises(SSHError):
-            node.store.verify(again)
-    # While it runs, the wheel isn't there and nothing else can touch it.
-    assert node.store.prepare([wheel]).present == (False,)
-    assert node.reason(node.store.recheck, wheel) == "busy"
+            node.store.verify(wheel, check=ID)
+    # While it runs, asking again waits for it.
+    assert node.reason(lambda: node.store.verify(wheel, check=ID)) == "busy"
     left[0].wait(30)
-    assert node.store.prepare([wheel]).present == (good,)
-    assert node.final(wheel).exists() == good
-    if not good:
-        assert node.store.fetch(wheel).gained == len(DATA)
+    before = hashes()
+    if found == "damaged":
+        assert node.reason(lambda: node.store.verify(wheel, check=ID)) == "missing"
+        assert not node.final(wheel).exists()
+        return
+    assert node.store.verify(wheel, check=ID) == len(DATA)
+    # The step that placed its own file left no receipt: the file is hashed once more.
+    assert hashes() - before == (found == "downloaded")
 
 
-def test_without_a_stored_wheel_the_download_goes_on(node):
-    wheel = node.serve(_wheel(size=None))
-    node.store.prepare([wheel])
-    node.partial(wheel).write_bytes(DATA[:1000])
-    assert node.reason(node.store.recheck, wheel) == "missing"
-    assert node.partial(wheel).read_bytes() == DATA[:1000]
-    assert node.store.fetch(wheel).gained == len(DATA) - 1000
-
-
-@pytest.mark.parametrize("left", ["unfinished", "damaged", "the wheel itself"])
-def test_the_stored_wheel_takes_the_place_of_a_partial_file(node, left):
+def test_a_receipt_without_its_wheel_proves_nothing(node):
     wheel = node.serve(_wheel())
     node.download(wheel)
-    part = node.partial(_unsized(wheel))
-    if left == "the wheel itself":  # `verify` was killed between `ln` and `rm`.
-        os.link(node.final(wheel), part)
+    node.store.verify(wheel, check=ID)
+    node.final(wheel).unlink()
+    assert node.reason(lambda: node.store.verify(wheel, check=ID)) == "missing"
+    node.store.fetch(wheel)
+    hashes = _hashes(node)
+    assert node.store.verify(wheel, check=ID) == len(DATA) and hashes() == 1
+
+
+@pytest.mark.parametrize("what", ["link", "dangling", "directory", "not empty", "other's"])
+def test_anything_but_an_empty_file_of_ours_is_no_receipt(node, tmp_path, what):
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    path, outside = _receipt(node, wheel), tmp_path / "outside"
+    if what in ("link", "dangling"):
+        if what == "link":
+            outside.touch()
+        path.symlink_to(outside)
+    elif what == "directory":
+        path.mkdir()
     else:
-        part.write_bytes(DATA[:9] if left == "unfinished" else b"x" * len(DATA))
-    again = node.store.recheck(wheel)
-    assert not node.final(wheel).exists()
-    assert part.read_bytes() == DATA
-    assert node.store.verify(again) == len(DATA)
-    assert node.final(wheel).read_bytes() == DATA
+        path.write_bytes(b"x" if what == "not empty" else b"")
+    if what == "other's":
+        find = shutil.which("find", path=SYSTEM)
+        node.tool("find", f'[[ "$1" == {path} ]] && echo "f 1 600 1 0" && exit\n{find} "$@"')
+    before, hashes = _identity(path), _hashes(node)
+    for n in (1, 2):
+        assert node.store.verify(wheel, check=ID) == len(DATA)
+        assert hashes() == n
+    assert _identity(path) == before
+    assert outside.exists() == (what == "link") and (what != "link" or not outside.read_bytes())
 
 
-def test_another_login_node_downloads_again(node):
+def test_a_receipt_that_cannot_be_written_costs_only_another_hash(node):
     wheel = node.serve(_wheel())
     node.download(wheel)
-    again = node.store.recheck(wheel)
-    node.tool("uname", "echo other-node")
-    assert node.reason(node.store.verify, again) == "missing"
-    assert node.reason(node.store.recheck, wheel) == "missing"
+    hashes = _hashes(node, before=f"chmod 500 {node.path}/partial")
+    assert node.store.verify(wheel, check=ID) == len(DATA)
+    (node.path / "partial").chmod(0o700)
+    if os.geteuid():
+        assert _receipts(node) == []
+        assert node.store.verify(wheel, check=ID) == len(DATA) and hashes() == 2
+        (node.path / "partial").chmod(0o700)
+
+
+@pytest.mark.parametrize("there", [True, False])
+def test_a_receipt_changes_no_other_step(node, there):
+    wheel = node.serve(_wheel())
     node.download(wheel)
-    # Back on the first node: both files are good, and one is kept.
-    (node.tools / "uname").unlink()
-    assert node.store.verify(again) == len(DATA)
-    assert node.final(wheel).read_bytes() == DATA
+    node.store.verify(wheel, check=ID)
+    if not there:
+        node.final(wheel).unlink()
+    before = _identity(_receipt(node, wheel))
+    assert node.store.prepare([wheel]).present == (there,)
+    fetched = node.store.fetch(wheel)
+    assert (fetched.state, fetched.gained) == (("present", 0) if there else ("complete", len(DATA)))
+    assert node.store.verify(wheel) == len(DATA)
+    assert _identity(_receipt(node, wheel)) == before
+    assert [p.name for p in (node.path / "partial").iterdir()] == _receipts(node)
+
+
+@pytest.mark.parametrize("bad", ["", "-", ID[1:], ID + "1", "../" + ID, "A" * 32, ID + "\n"])
+def test_an_id_is_checked_here_and_in_the_script(node, monkeypatch, bad):
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    with pytest.raises(ValueError, match="check's ID"):
+        node.store.verify(wheel, check=bad)
+    if bad in ("", "-"):
+        return  # What the script gets without an ID.
+    monkeypatch.setattr(wheel_store, "_CHECK", re.compile(r"(?s).*"))
+    with pytest.raises(WheelStoreError) as caught:
+        node.store.verify(wheel, check=bad)
+    assert caught.value.fields == {"tool": "bash"}
     assert list((node.path / "partial").iterdir()) == []
 
 
-@pytest.mark.usefixtures("links")
-@pytest.mark.parametrize("change", ["gone", "link", "directory", "new before", "new after"])
-def test_a_change_by_another_node_during_the_move_loses_nothing(node, tmp_path, change):
-    wheel = node.serve(_wheel())
-    node.download(wheel)
-    final, new = node.final(wheel), tmp_path / "new"
-    new.write_bytes(DATA)
-    (tmp_path / "outside").write_bytes(b"outside")
-    act = {
-        "gone": f"rm -f {final}",
-        "link": f"rm -f {final}; ln -s {tmp_path / 'outside'} {final}",
-        "directory": f"rm -f {final}; mkdir -p {final}",
-        "new before": f"cp {new} {new}2; /bin/mv -fT {new}2 {final}",
-        "new after": f"cp {new} {new}2; /bin/mv -fT {new}2 {final}",
-    }[change]
-    act = act.replace("ln -s", "/bin/ln -s")
-    once = f"if [[ ! -e {tmp_path}/done ]]; then touch {tmp_path}/done; {act}; fi"
-    real = shutil.which("mv", path=SYSTEM)
-    if change == "new after":
-        node.tool("mv", f'{real} "$@"; status=$?; {once}; exit $status')
-    else:
-        node.tool("mv", f'{once}; exec {real} "$@"')
-    if change.startswith("new"):
-        assert node.store.verify(node.store.recheck(wheel)) == len(DATA)
-        assert final.read_bytes() == DATA
-        assert list((node.path / "partial").iterdir()) == []
-        return
-    assert node.reason(node.store.recheck, wheel) == ("missing" if change == "gone" else "unsafe")
-    assert final.is_symlink() == (change == "link")
-    assert final.is_dir() == (change == "directory")
-    assert (tmp_path / "outside").read_bytes() == b"outside"
+def test_every_check_gets_a_new_id(node):
+    ids = {wheel_store.new_check() for _ in range(100)}
+    assert len(ids) == 100 and all(wheel_store._CHECK.fullmatch(one) for one in ids)
 
 
-def test_a_wheel_above_the_limit_stays(node):
-    wheel = node.serve(_wheel())
-    node.download(wheel)
-    node.store._max_wheel_bytes = 1000
-    assert node.reason(node.store.recheck, wheel) == "too_large"
-    assert node.final(wheel).read_bytes() == DATA
-
-
-def test_a_moved_wheel_that_was_left_can_be_continued(node):
-    """The run ended after `recheck`, and the wheel was cut short and read-only."""
+def test_a_partial_file_left_read_only_is_continued(node):
+    """`verify` was cut off after it had made the file read-only."""
     wheel = node.serve(_wheel(size=None))
     node.store.prepare([wheel])
-    node.final(wheel).write_bytes(DATA[:1000])
-    node.final(wheel).chmod(0o400)
-    node.store.recheck(wheel)
+    node.partial(wheel).write_bytes(DATA[:1000])
+    node.partial(wheel).chmod(0o400)
     assert node.store.fetch(wheel).gained == len(DATA) - 1000
     assert node.store.verify(wheel) == len(DATA)
 
@@ -1434,11 +1546,10 @@ ANSWERS = {
     ("fetch", "ok "): "state=partial size=5 gained=5 curl=28",
     ("fetch", "ok  "): "state=present size=5 gained=0",
     ("verify", "ok"): "state=stored size=5",
-    ("recheck", "ok"): "size=5",
     ("list", "ok"): "",
     **{
         (step, reason): fields
-        for step in ("prepare", "fetch", "verify", "recheck", "list")
+        for step in ("prepare", "fetch", "verify", "list")
         for reason, fields in {
             "busy": "",
             "unsafe": "rule=owner what=store",
@@ -1545,7 +1656,7 @@ def test_have_is_one_digit_for_each_wheel(node, monkeypatch, wheels, have, prese
 
 def test_the_script_sends_exactly_the_fields_the_controller_expects():
     script = Path(wheel_store._SCRIPT).read_text().replace("\\\n", " ")
-    functions = {name: name for name in ("prepare", "fetch", "verify", "recheck")}
+    functions = {name: name for name in ("prepare", "fetch", "verify")}
     functions["write_list"] = "list"
     success: dict[str, set[frozenset[str]]] = {step: set() for step in functions.values()}
     refusal: dict[str, set[frozenset[str]]] = {}

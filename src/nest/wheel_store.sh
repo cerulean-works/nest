@@ -192,7 +192,7 @@ fetch() {
             result ok state=complete "size=$SIZE" gained=0
         else
             before=$SIZE
-            # A stored wheel that `recheck` moved here is read-only.
+            # A `verify` that was cut off may have made it read-only.
             chmod u+w -- "$part" || result tool_failed tool=chmod
         fi
     fi
@@ -258,8 +258,40 @@ fetch() {
         "curl=$status"
 }
 
+# A receipt says that the check with the ID $CHECK hashed the stored wheel under its final
+# name and found it right. So a caller whose SSH was cut off can ask for that ID again.
+# The wheel's presence would prove nothing: an older check on another login node may have
+# put it there. Anything but an empty file of ours is no receipt, and the check runs.
+name_receipt() {
+    RECEIPT=""
+    [[ "$CHECK" != - ]] || return 0
+    [[ "$CHECK" =~ ^[0-9a-f]{32}$ ]] || result tool_failed tool=bash
+    RECEIPT="$STORE/partial/.checked.$SHA.$CHECK"
+}
+
+has_receipt() {
+    [[ -n "$RECEIPT" ]] && describe "$RECEIPT" || return 1
+    [[ "$KIND" == f && "$OWNER" == "$EUID" && "$SIZE" == 0 ]]
+}
+
+# After `check_final`. A wheel that this step placed itself gets none: it was hashed under
+# another name. Without a receipt, asking again only means hashing again.
+write_receipt() {
+    (( HASHED )) && [[ -n "$RECEIPT" && ! -e "$RECEIPT" && ! -L "$RECEIPT" ]] || return 0
+    # Creates the file, and never opens one that has the name already.
+    ( set -C; : > "$RECEIPT" ) || return 0
+}
+
+# Before a wrong wheel goes away, so that no receipt can speak for the next one.
+remove_receipts() {
+    [[ "$OP" == verify ]] || return 0
+    find "$STORE/partial" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f \
+        -name ".checked.$SHA.*" -exec rm -f -- {} + || result tool_failed tool=find
+}
+
 # Checks the file with the final name $1, a wheel or a list. Returns 0 when it is right,
-# and 1 when there is none any more. REMOVED is 1 when a wrong file was removed.
+# and 1 when there is none any more. REMOVED is 1 when a wrong file was removed, and
+# HASHED when the right one was hashed under its final name.
 #
 # The lock may not work across login nodes, so another one can put a good file there
 # between any two commands. Nothing is ever deleted by its final name: a wrong file is
@@ -267,7 +299,7 @@ fetch() {
 # wrong. A good one gets its final name back.
 check_final() {
     local good="" size seen aside stuck=0 try
-    REMOVED=0
+    REMOVED=0 HASHED=0
     for try in 1 2 3 4 5; do
         if ! describe "$1"; then
             [[ -n "$good" ]] || return 1
@@ -285,8 +317,10 @@ check_final() {
             require_file "$2"
             [[ "$SIZE" == "$seen" ]] || continue
             [[ -z "$good" ]] || remove "$good"
+            HASHED=1
             return 0
         fi
+        remove_receipts
         aside="${1%/*}/.aside.$SHA.$NODE.$$.$RANDOM$RANDOM$RANDOM"
         mv -nT -- "$1" "$aside"
         if ! describe "$aside"; then
@@ -323,14 +357,24 @@ require_size() {
 }
 
 # Checks a complete partial file and gives it its final name. Without a partial file it
-# checks the final one, which is how a damaged wheel is found and removed.
+# checks the final one, which is how a damaged wheel is found and removed. With a receipt
+# for CHECK it answers as that check would have, without hashing again.
 verify() {
     local final="$STORE/wheels/$SHA" part size before after
     name_partial
     part=$PART
+    name_receipt
     check_store
     take_lock
+    if has_receipt && describe "$final"; then
+        require_file wheel
+        require_size
+        size=$SIZE
+        remove "$part"
+        result ok state=stored "size=$size"
+    fi
     if check_final "$final" wheel; then
+        write_receipt
         require_size
         size=$SIZE
         remove "$part"
@@ -368,41 +412,11 @@ verify() {
     if ! place "$part" "$final"; then
         # Another login node was first.
         check_final "$final" wheel || result changed
+        write_receipt
         require_size
         remove "$part"
     fi
     result ok state=stored "size=$size"
-}
-
-# Moves a stored wheel back to the run's partial file, so that it has its final name
-# again only after a `verify` that began later. For a wheel that must be checked and
-# takes longer than one `verify` may: its presence alone would prove nothing.
-recheck() {
-    local final="$STORE/wheels/$SHA" try
-    name_partial
-    check_store
-    take_lock
-    for try in 1 2; do
-        # An unfinished download is left for `fetch`, which can continue it.
-        describe "$final" || result missing what=wheel
-        require_file wheel
-        (( SIZE <= MAX_BYTES )) || result too_large
-        # Unchecked, and only this node's: the stored wheel takes its place.
-        if describe "$PART"; then
-            require_file partial
-            remove "$PART"
-        fi
-        mv -nT -- "$final" "$PART"
-        if ! describe "$PART"; then continue; fi
-        if [[ "$KIND" != f || "$OWNER" != "$EUID" ]]; then
-            # Another node replaced the wheel since. It goes back as it is.
-            place "$PART" "$final"
-            require_file wheel
-        fi
-        result ok "size=$SIZE"
-    done
-    # There is a wheel each time, but it can't be moved.
-    result tool_failed tool=mv
 }
 
 # Writes a run's list of wheels under the list's own hash.
@@ -441,7 +455,6 @@ main() {
         prepare) prepare ;;
         fetch) fetch ;;
         verify) verify ;;
-        recheck) recheck ;;
         list) write_list ;;
     esac
     result tool_failed tool=bash
