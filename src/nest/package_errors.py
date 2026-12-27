@@ -23,7 +23,14 @@ from .wheel_store import (
     BUILD_WHEELS_CHANGED_EXIT,
 )
 
-__all__ = ["PackageError", "build_error", "check_error", "outcome_error", "waiting_full_error"]
+__all__ = [
+    "PackageError",
+    "build_error",
+    "check_error",
+    "outcome_error",
+    "waited_error",
+    "waiting_full_error",
+]
 
 _UNSUPPORTED = "unsupported_packages"
 _FAILED = "package_download_failed"
@@ -211,6 +218,15 @@ def waiting_full_error() -> PackageError:
         _WAITING,
         "Too many runs are waiting for packages on this Platform; nothing was submitted, "
         "retry shortly",
+    )
+
+
+def waited_error(seconds: float) -> PackageError:
+    """For a blocking call whose own time to wait is over."""
+    return PackageError(
+        _TIMEOUT,
+        f"This call waited {_duration(seconds)} for its packages. The downloaded files are "
+        "kept: run it again to continue, or submit it detached.",
     )
 
 

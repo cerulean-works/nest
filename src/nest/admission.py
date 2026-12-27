@@ -3223,6 +3223,23 @@ class RegistryAdmission:
             return
         raise self._fenced(admission, self.registry.get_attempt(admission.attempt.id), step)
 
+    def stopped(self, admission: Admission, step: str) -> SubmissionFencedError | None:
+        """
+        Why an attempt that waited may not go on: it was cancelled, or recovery settled it.
+        `None` if its row says neither.
+
+        Raises:
+            [`db.DatabaseError`]: If the row can't be read.
+        """
+        current = self.registry.get_attempt(admission.attempt.id)
+        if (
+            current is not None
+            and current.status == "submitting"
+            and current.cancel_requested_at is None
+        ):
+            return None
+        return self._fenced(admission, current, step)
+
     @staticmethod
     def _fenced(admission: Admission, current: Attempt | None, step: str) -> SubmissionFencedError:
         """

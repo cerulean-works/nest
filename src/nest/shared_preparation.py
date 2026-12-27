@@ -50,6 +50,7 @@ __all__ = [
     "Outcome",
     "Preparations",
     "Times",
+    "TooManyStarts",
     "WaitingFull",
 ]
 
@@ -69,6 +70,10 @@ _DEADLOCK_TRIES = 3
 class MemberDropped(Exception):
     """The member is no longer part of the preparation, for example because its run was
     not admitted in time. Join again; there is no slot for it."""
+
+
+class TooManyStarts(Exception):
+    """The caller may not start another shared preparation now. Joining one is no start."""
 
 
 class WaitingFull(Exception):
@@ -365,6 +370,26 @@ class Member:
             self._owner._changed.wait_for(lambda: self._outcome is not None, timeout)
             return self._outcome
 
+    @property
+    def outcome(self) -> Outcome | None:
+        """How the wait ended, or `None` while it goes on."""
+        with self._owner._lock:
+            return self._outcome
+
+    @property
+    def gone(self) -> bool:
+        """Whether the member has left, for example because its run was cancelled."""
+        with self._owner._lock:
+            return self._gone
+
+    def confirm(self) -> bool | None:
+        """
+        Asks the database whether the run may go on after its wait: its attempt is still
+        `submitting` and nobody cancelled it. `None` when the database doesn't answer now;
+        ask again. After five minutes without an answer it is `False`.
+        """
+        return self._owner._confirm(self)
+
     def notify(self, callback: Callable[[Outcome], None]) -> None:
         """
         Calls `callback` once with the outcome, also when it is there already.
@@ -485,6 +510,8 @@ class Preparations:
         self._changed = threading.Condition(self._lock)
         self._wake = threading.Event()
         self._groups: dict[Key, _Group] = {}
+        # Ended, but with runs that haven't gone on yet: their attempts are still updated.
+        self._ended: set[_Group] = set()
         self._bytes = 0
         self._closed = False
         self._later = _Threads(LATER_CHECKS, "nest-package-check")
@@ -497,8 +524,18 @@ class Preparations:
 
     # Members ------------------------------------------------------------------------
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def join(
-        self, key: Key, files: tuple[bytes, bytes], principal: Hashable, *, size: int
+        self,
+        key: Key,
+        files: tuple[bytes, bytes],
+        principal: Hashable,
+        *,
+        size: int,
+        may_start: Callable[[Hashable], bool] | None = None,
     ) -> Member:
         """
         Joins the preparation of this environment, or starts one. No SSH command runs.
@@ -507,8 +544,11 @@ class Preparations:
             files (`tuple[bytes, bytes]`): `pyproject.toml` and `uv.lock`.
             principal (`Hashable`): The authenticated user or service principal.
             size (`int`): Bytes of the request that is kept while the run waits.
+            may_start (`Callable`, *optional*): Asked only when no preparation of this
+                environment exists. It must not block.
 
         Raises:
+            [`shared_preparation.TooManyStarts`]: If `may_start` says no.
             `ValueError`: If the files aren't those of the runs with the same key. Runs of
                 different Projects share a preparation only because their files are
                 identical, so this doesn't depend on how the key was made. The message
@@ -523,6 +563,8 @@ class Preparations:
             if self._bytes + size > self._max_bytes:
                 raise WaitingFull
             if group is None:
+                if may_start is not None and not self._closed and not may_start(principal):
+                    raise TooManyStarts
                 group = _Group(key, files)
                 if not self._closed:
                     self._groups[key] = group
@@ -591,6 +633,7 @@ class Preparations:
             return group.waiting()
 
     def _forget(self, group: _Group) -> None:
+        self._ended.discard(group)
         if self._groups.get(group.key) is group:
             del self._groups[group.key]
 
@@ -608,6 +651,8 @@ class Preparations:
         """Ends the group for every member. A call that comes later starts a new one."""
         group.final = outcome
         self._forget(group)
+        if group.members:
+            self._ended.add(group)
         self._free_slot(group)
         for member in group.members:
             if member._attempt is not None:
@@ -732,6 +777,18 @@ class Preparations:
                 self._end(member, member._group.final)
         self._wake.set()
 
+    def _confirm(self, member: Member) -> bool | None:
+        attempt, started = member._attempt, self._clock()
+        assert attempt is not None
+        try:
+            alive = attempt in self._keep({attempt: None})
+        except DatabaseError:
+            return None if started - member._updated <= self._times.stale else False
+        with self._lock:
+            if alive:
+                member._updated = started
+            return alive and not member._gone and not self._closed
+
     # The build --------------------------------------------------------------------------
 
     def _built(self, member: Member, result: str) -> None:
@@ -770,7 +827,7 @@ class Preparations:
         """One round of the timer: updates every waiting attempt in one statement, drops
         the lost ones and those out of time, then does what [`pump`] does."""
         with self._lock:
-            groups = list(self._groups.values())
+            groups = [*self._groups.values(), *self._ended]
             waiting = {
                 m._attempt: group.progress if m._listed else None
                 for group in groups
