@@ -1,0 +1,193 @@
+import { flushSync } from 'svelte';
+import { afterEach, describe, expect, it } from 'vitest';
+import { UsageView } from './usage-view.svelte.ts';
+import type { Range } from './usage.ts';
+
+const LAST_30_DAYS: Range = { kind: '30d', from: '', to: '' };
+const MONTH: Range = { kind: 'month', from: '', to: '' };
+const CUSTOM: Range = { kind: 'custom', from: '2026-11-01', to: '2026-11-30' };
+
+interface Reading {
+	query: string;
+	/** Ends the read with an answer or with a failure; the view has handled it on return. */
+	answer: (value: string) => Promise<void>;
+	fail: () => Promise<void>;
+}
+
+/**
+ * A view whose reads the test ends itself: each read waits until the test answers or fails it,
+ * so no test waits for time to pass. The figures are the text of the answer; the load's are
+ * `load`.
+ */
+function page(initial = () => 'load') {
+	const reads: Reading[] = [];
+	let view!: UsageView<string>;
+	const root = $effect.root(() => {
+		view = new UsageView<string>(
+			() => '/api/usage',
+			initial,
+			(_path, query) =>
+				new Promise<string>((answer, refuse) => {
+					reads.push({
+						query,
+						answer: async (value) => {
+							answer(value);
+							await flushSync();
+						},
+						fail: async () => {
+							refuse(new Error('unreadable'));
+							await flushSync();
+						}
+					});
+				})
+		);
+	});
+	flushSync();
+	return {
+		view,
+		reads,
+		/** Picks a range; the effects of the view have run when it returns. */
+		pick(range: Range) {
+			view.range = { ...range };
+			flushSync();
+		},
+		stop: () => root()
+	};
+}
+
+afterEach(() => flushSync());
+
+describe('UsageView: only the newest read counts', () => {
+	it('keeps the newer figures when an older read of the same range answers later (A, B, A)', async () => {
+		const { view, reads, pick, stop } = page();
+		// The range A, then B, then A again: the second read of A answers first; the first
+		// answers after it, although the range picked is still A.
+		pick(MONTH);
+		pick(CUSTOM);
+		pick(MONTH);
+		await reads[2].answer('new');
+		expect(view.value).toBe('new');
+		await reads[0].answer('old');
+		expect(view.value).toBe('new');
+		expect(view.failed).toBe(false);
+		expect(view.stale).toBe(false);
+		stop();
+	});
+
+	it('shows no failure when an older read of the same range fails later (A, B, A)', async () => {
+		const { view, reads, pick, stop } = page();
+		pick(MONTH);
+		pick(CUSTOM);
+		pick(MONTH);
+		await reads[2].answer('new');
+		await reads[0].fail();
+		expect(view.value).toBe('new');
+		expect(view.failed).toBe(false);
+		stop();
+	});
+
+	it('shows no failure when a read of a range no longer picked fails later (case A)', async () => {
+		const { view, reads, pick, stop } = page();
+		// This month is read; custom dates are picked and answered; then the read of this month
+		// ends with a failure, as a read that timed out does.
+		pick(MONTH);
+		pick(CUSTOM);
+		await reads[1].answer('custom');
+		await reads[0].fail();
+		expect(view.value).toBe('custom');
+		expect(view.failed).toBe(false);
+		expect(view.stale).toBe(false);
+		stop();
+	});
+
+	it('shows no failure once the range picked is the one whose figures are shown (case B)', async () => {
+		const { view, reads, pick, stop } = page();
+		// This month is read and fails; the last 30 days, whose figures are shown, are picked again.
+		pick(MONTH);
+		await reads[0].fail();
+		expect(view.failed).toBe(true);
+		expect(view.stale).toBe(true);
+		pick(LAST_30_DAYS);
+		expect(reads).toHaveLength(1);
+		expect(view.value).toBe('load');
+		expect(view.failed).toBe(false);
+		expect(view.stale).toBe(false);
+		stop();
+	});
+
+	it('counts a pending read out of date when the reader goes back to the range shown', async () => {
+		const { view, reads, pick, stop } = page();
+		// No read starts for the range shown, and the read made before it ends uncounted.
+		pick(MONTH);
+		pick(LAST_30_DAYS);
+		expect(reads).toHaveLength(1);
+		await reads[0].answer('month');
+		expect(view.value).toBe('load');
+		expect(view.query).toBe('');
+		expect(view.stale).toBe(false);
+		stop();
+	});
+
+	it('starts exactly one read on Try again while the error shows, and its answer clears the error', async () => {
+		const { view, reads, pick, stop } = page();
+		pick(MONTH);
+		await reads[0].fail();
+		expect(view.failed).toBe(true);
+		view.retry();
+		flushSync();
+		expect(reads).toHaveLength(2);
+		expect(view.failed).toBe(false);
+		expect(view.stale).toBe(true);
+		await reads[1].answer('month');
+		expect(view.value).toBe('month');
+		expect(view.failed).toBe(false);
+		expect(view.stale).toBe(false);
+		stop();
+	});
+
+	it('shows the failure again when the read made again fails', async () => {
+		const { view, reads, pick, stop } = page();
+		pick(MONTH);
+		await reads[0].fail();
+		view.retry();
+		flushSync();
+		expect(reads).toHaveLength(2);
+		await reads[1].fail();
+		expect(view.failed).toBe(true);
+		stop();
+	});
+});
+
+describe('UsageView: a load made again', () => {
+	it("counts the load's figures as the newest: a read started before them ends uncounted", async () => {
+		const figures = $state({ usage: 'load' });
+		const { view, reads, pick, stop } = page(() => figures.usage);
+		// A range is picked and its read is pending when the page's load brings new figures.
+		pick(MONTH);
+		expect(reads).toHaveLength(1);
+		figures.usage = 'load again';
+		flushSync();
+		expect(view.value).toBe('load again');
+		// The range picked is still not the one shown, so it is read again.
+		expect(reads).toHaveLength(2);
+		await reads[0].answer('month, old read');
+		expect(view.value).toBe('load again');
+		expect(view.failed).toBe(false);
+		await reads[1].answer('month');
+		expect(view.value).toBe('month');
+		stop();
+	});
+
+	it("shows no failure of a read that fails after the load's new figures", async () => {
+		const figures = $state({ usage: 'load' });
+		const { view, reads, pick, stop } = page(() => figures.usage);
+		pick(MONTH);
+		figures.usage = 'load again';
+		flushSync();
+		await reads[0].fail();
+		expect(view.value).toBe('load again');
+		expect(view.failed).toBe(false);
+		expect(view.stale).toBe(true);
+		stop();
+	});
+});
