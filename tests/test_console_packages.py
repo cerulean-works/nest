@@ -20,6 +20,7 @@ from nest.wheel_selection import Refusal
 LONG = "averylongpackagename" * 9  # Without a place to break it.
 MANY = [LONG, *(f"package-{n:02}" for n in range(1, 35))]
 START = "This environment works, but it can’t be rebuilt on this Platform: "
+MORE = re.compile(r"^Show \d+ more$")
 WHO = " Only the run’s submitter and the Project’s Owners and Admins can see their names."
 
 
@@ -42,6 +43,16 @@ class _PackagesBase(_ExecutionsBrowserBase):
             page,
         )
 
+    def answered(self, page) -> list[dict]:
+        """The run's answers that reach `page` from now on, as the server sends them."""
+        answers: list[dict] = []
+        run = re.compile(r"/api/projects/[^/]+/executions/[0-9a-f]{32}$")
+        page.on(
+            "requestfinished",
+            lambda r: answers.append(r.response().json()) if run.search(r.url) else None,
+        )
+        return answers
+
     def edit(self, page, change) -> None:
         """The server's answers about one run reach `page` as `change` leaves them."""
 
@@ -63,6 +74,11 @@ class NoticeTests(_PackagesBase, _NoticeBase):
 
     def test_who_may_read_the_output_sees_the_names_and_others_their_number(self):
         execution_id = self.unbuildable()
+        # Every key, always: the page takes a notice without one for malformed.
+        for user, names in ((self.member, list(NAMES)), (self.viewer, None)):
+            sent = self.ok("GET", self.path(execution_id), user)["attempts"][-1]["rebuild_notice"]
+            environment = sent["environment_id"]
+            self.assertEqual(sent, {"environment_id": environment, "packages": 2, "names": names})
         for user in (self.member, self.owner, self.admin):
             with self.subTest(user=user):
                 page = self.run_page(execution_id, self.open_as(user))
@@ -74,7 +90,7 @@ class NoticeTests(_PackagesBase, _NoticeBase):
                 # A notice about a run that succeeded, not an error.
                 self.assertIn("Succeeded", page.get_by_label("Execution summary").inner_text())
                 self.assertEqual(page.locator("[role=alert]").count(), 0)
-                self.assertEqual(page.get_by_role("button", name="Show all").count(), 0)
+                self.assertEqual(page.locator("#main").get_by_role("button", name=MORE).count(), 0)
         answers = []
         page = self.open_as(self.viewer)
         page.on("response", lambda r: answers.append(r) if "/api/" in r.url else None)
@@ -111,7 +127,7 @@ class NoticeTests(_PackagesBase, _NoticeBase):
         # The long name wraps: nothing of it is cut off.
         fits = "(e) => e.scrollWidth <= e.clientWidth"
         self.assertTrue(notice.evaluate(fits))
-        button = page.get_by_role("button", name="Show all 35", expanded=False)
+        button = page.get_by_role("button", name="Show 30 more", expanded=False)
         self.assertEqual(button.get_attribute("aria-controls"), notice.get_attribute("id"))
         button.focus()
         page.keyboard.press("Enter")
@@ -128,11 +144,11 @@ class NoticeTests(_PackagesBase, _NoticeBase):
         self.assertTrue(fewer.evaluate("(b) => b === document.activeElement"))
         self.shoot("packages-notice-all", page)  # Fails if anything scrolls sideways.
         page.keyboard.press("Space")
-        page.get_by_role("button", name="Show all 35", expanded=False).wait_for()
+        page.get_by_role("button", name="Show 30 more", expanded=False).wait_for()
         self.assertNotIn(shown[5], notice.inner_text())
         # The same button, which keeps the focus.
         self.assertTrue(
-            page.get_by_role("button", name="Show all 35").evaluate(
+            page.get_by_role("button", name="Show 30 more").evaluate(
                 "(b) => b === document.activeElement"
             )
         )
@@ -153,13 +169,63 @@ class NoticeTests(_PackagesBase, _NoticeBase):
         self.assertEqual(notice.locator("img, b").count(), 0)
         self.assertEqual(self.problems, [])
 
+    def test_the_button_promises_only_the_names_it_adds(self):
+        names = [f"package-{n}" for n in range(6)]
+        execution_id = self.unbuildable(names)
+
+        def change(body):
+            body["attempts"][-1]["rebuild_notice"]["packages"] = 8
+
+        self.edit(self.page, change)
+        self.run_page(execution_id)
+        notice = self.page.get_by_test_id("rebuild-notice")
+        self.page.get_by_role("button", name="Show 1 more", expanded=False).click()
+        self.page.get_by_role("button", name="Show fewer", expanded=True).wait_for()
+        self.assertEqual(
+            notice.inner_text(), f"{START}{', '.join(names)} and 2 more have no usable wheel."
+        )
+        self.assertEqual(self.problems, [])
+
+    def test_a_notice_of_another_shape_leaves_the_page_working(self):
+        execution_id = self.unbuildable()
+        count = f"{START}2 packages have no usable wheel."
+        unread = "Nest sent a notice about this run’s environment that this Console can’t read."
+        kept = {"environment_id": "e" * 64, "packages": 2, "names": list(NAMES)}
+        for value, text in (
+            ({**kept, "names": "demo-package"}, count),
+            ({**kept, "packages": "2"}, unread),
+            ("demo", unread),
+        ):
+            with self.subTest(value=value):
+                page = self.open_as(self.member)
+
+                def change(body, value=value):
+                    body["attempts"][-1]["rebuild_notice"] = value
+
+                self.edit(page, change)
+                self.run_page(execution_id, page)
+                notice = page.get_by_test_id("rebuild-notice")
+                notice.wait_for()
+                self.assertEqual(notice.inner_text(), text)
+                more = page.locator("#main").get_by_role("button", name=MORE)
+                self.assertEqual(more.count(), 0)
+                self.assertIn("Succeeded", page.get_by_label("Execution summary").inner_text())
+                # A refresh reads the run and its log again, through the same check.
+                with page.expect_response(re.compile(rf"/executions/{execution_id}/logs")) as log:
+                    page.get_by_role("button", name="Refresh", exact=True).first.click()
+                self.assertEqual(log.value.status, 200)
+                self.assertEqual(notice.inner_text(), text)
+                page.unroute_all(behavior="wait")
+                page.context.close()
+        self.assertEqual(self.problems, [])
+
     def test_five_names_need_no_button(self):
         execution_id = self.unbuildable(MANY[:5])
         self.run_page(execution_id)
         notice = self.page.get_by_test_id("rebuild-notice")
         notice.wait_for()
         self.assertIn(f"{', '.join(sorted(MANY[:5]))} have", notice.inner_text())
-        self.assertEqual(self.page.get_by_role("button", name="Show all").count(), 0)
+        self.assertEqual(self.page.locator("#main").get_by_role("button", name=MORE).count(), 0)
         self.assertEqual(self.problems, [])
 
     def test_only_the_latest_attempt_counts_and_an_older_server_shows_nothing(self):
@@ -237,10 +303,16 @@ class ProgressTests(_PackagesBase, _StoreBase):
         pages = {}
         for language, (stage, progress) in self.WORDS.items():
             page = pages[language] = self.in_language(self.outsider, language)
+            answers = self.answered(page)
             self.run_page(waits, page, language, self.other)
             shown = page.get_by_test_id("run-stage")
             shown.wait_for()
             self.assertEqual(shown.inner_text(), f"· {stage} · {progress.format(size)}")
+            # Every key, always: the page takes a download without one for malformed.
+            sent = {"phase": "downloading", "files": 1, "files_done": 0}
+            sent |= {"bytes": WHEEL.size, "bytes_done": 0}
+            for row in (answers[0]["execution"], *answers[0]["attempts"]):
+                self.assertEqual(row["package_download"], sent)
             # In the state's row and in the timeline.
             self.assertEqual(page.locator("#main").inner_text().count(stage), 2)
             for secret in (*leader.values(), self.store_path):
@@ -251,6 +323,36 @@ class ProgressTests(_PackagesBase, _StoreBase):
         page = pages["en"]
         page.get_by_test_id("run-stage").wait_for(state="detached", timeout=40_000)
         self.assertNotIn("Downloading packages", page.locator("#main").inner_text())
+        self.assertEqual(self.problems, [])
+
+    def test_a_run_whose_answer_has_another_shape_can_still_be_cancelled(self):
+        self.hold_download()
+        execution_id = self.detached()
+        self.downloading()
+
+        def change(body):
+            body["execution"]["package_download"] = {"phase": "downloading", "files": "148"}
+            for row in body["attempts"]:
+                row["package_download"] = []
+                row["rebuild_notice"] = {"packages": 2, "names": "demo"}
+
+        self.edit(self.page, change)
+        page = self.run_page(execution_id)
+        shown = page.get_by_test_id("run-stage")
+        shown.wait_for()
+        self.assertEqual(shown.inner_text(), "· Preparing packages")
+        self.assertIn("Preparing packages", page.get_by_label("Attempt 1 timeline").inner_text())
+        self.assertEqual(
+            page.get_by_test_id("rebuild-notice").inner_text(),
+            f"{START}2 packages have no usable wheel.",
+        )
+        page.get_by_role("button", name="Cancel run").click()
+        dialog = page.get_by_role("dialog").or_(page.get_by_role("alertdialog"))
+        dialog.get_by_role("button", name="Cancel run").click()
+        self.ended(execution_id, "CANCELLED")
+        self.curl_gate.touch()
+        shown.wait_for(state="detached", timeout=40_000)
+        self.assertIn("Cancelled", page.get_by_label("Execution summary").inner_text())
         self.assertEqual(self.problems, [])
 
     def test_each_phase_is_photographed(self):

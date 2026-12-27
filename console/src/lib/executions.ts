@@ -4,6 +4,7 @@
  */
 
 import type { StateTone } from '@cerulean-works/ui';
+import { get, isRecord } from './api.ts';
 import { formatLocale, gap } from './i18n.ts';
 import { m } from './paraglide/messages.js';
 
@@ -86,8 +87,6 @@ export interface ExecutionRow {
 	 * (#491). `attempt` is the latest one.
 	 */
 	matched_attempt: number;
-	/** How far the packages the run waits for are (#435); null when it waits for none. */
-	package_download?: PackageDownload | null;
 }
 
 /**
@@ -105,13 +104,16 @@ export interface PackageDownload {
 
 /**
  * That an attempt's environment works but can't be built again on its Platform (#435). `names`
- * are part of the run's output: null for whoever may not read it.
+ * are part of the run's output: null for whoever may not read it. Empty when the server sent
+ * none that can be shown.
  */
 export interface RebuildNotice {
-	environment_id: string;
 	packages: number;
 	names: string[] | null;
 }
+
+/** What `readExecution` leaves in place of a value that has another shape than Nest sends. */
+export type Malformed = 'malformed';
 
 export interface ExecutionList {
 	platform: string;
@@ -165,8 +167,9 @@ export interface Attempt {
 	resources: Resources;
 	environment_build: EnvironmentBuild | null;
 	accounting: Accounting | null;
-	package_download?: PackageDownload | null;
-	rebuild_notice?: RebuildNotice | null;
+	/** How far the packages the attempt waits for are (#435); null when it waits for none. */
+	package_download: PackageDownload | Malformed | null;
+	rebuild_notice: RebuildNotice | Malformed | null;
 }
 
 /**
@@ -245,6 +248,8 @@ export interface ExecutionDetail {
 		 * for a caller who may not read the run's output. Absent from an older server.
 		 */
 		failure_hint?: string | null;
+		/** The latest attempt's. */
+		package_download: PackageDownload | Malformed | null;
 	};
 	/** Whether the run's Platform's compute nodes reach the network (#435). Absent from an older server. */
 	compute_network?: 'full' | 'none';
@@ -273,6 +278,54 @@ export interface ExecutionDetail {
 		distributed: boolean;
 		result: 'available' | 'pending' | 'none';
 	};
+}
+
+const isCount = (value: unknown): value is number =>
+	Number.isSafeInteger(value) && Number(value) >= 0;
+
+const isTotal = (value: unknown): value is number | null => value === null || isCount(value);
+
+/** A `package_download` as the server sent it; null when there is none, as from an older server. */
+export function checkDownload(value: unknown): PackageDownload | Malformed | null {
+	if (value === undefined || value === null) return null;
+	if (!isRecord(value)) return 'malformed';
+	const { phase, files, files_done, bytes, bytes_done } = value;
+	if (typeof phase !== 'string') return 'malformed';
+	if (!isTotal(files) || !isTotal(bytes)) return 'malformed';
+	if (!isCount(files_done) || !isCount(bytes_done)) return 'malformed';
+	return { phase, files, files_done, bytes, bytes_done };
+}
+
+/**
+ * A `rebuild_notice` as the server sent it; null when there is none. A notice whose names can't
+ * be read keeps its number, and never says that they were withheld.
+ */
+export function checkNotice(value: unknown): RebuildNotice | Malformed | null {
+	if (value === undefined || value === null) return null;
+	if (!isRecord(value)) return 'malformed';
+	const { packages, names } = value;
+	if (!isCount(packages) || packages === 0) return 'malformed';
+	if (names === null) return { packages, names };
+	const readable = Array.isArray(names) && names.every((name) => typeof name === 'string');
+	return { packages, names: readable ? names : [] };
+}
+
+/**
+ * A run with its state asked now. The only place that reads one, so that its package fields are
+ * checked once: whatever they hold, the rest of the page works.
+ */
+export async function readExecution(
+	path: string,
+	fetch: typeof globalThis.fetch = globalThis.fetch
+): Promise<ExecutionDetail> {
+	const detail = await get<ExecutionDetail>(path, fetch);
+	const { execution, attempts } = detail;
+	if (isRecord(execution)) execution.package_download = checkDownload(execution.package_download);
+	for (const attempt of attempts) {
+		attempt.package_download = checkDownload(attempt.package_download);
+		attempt.rebuild_notice = checkNotice(attempt.rebuild_notice);
+	}
+	return detail;
 }
 
 /** `output`: what the function wrote to stdout and stderr. `worker`: the whole worker job log. */
@@ -396,34 +449,46 @@ export function downloadSize(n: number): string {
 }
 
 /** A run's or attempt's stage. While its packages wait or are checked, that in its place. */
-export function stageText(row: Pick<ExecutionRow, 'stage' | 'package_download'>): string {
+export function stageText(row: {
+	stage: string;
+	package_download: PackageDownload | Malformed | null;
+}): string {
 	const download = row.package_download;
 	if (row.stage !== 'downloading_packages' || !download) return stageLabel(row.stage);
+	if (download === 'malformed') return m.exec_package_other();
 	if (download.phase === 'checking') return m.exec_package_checking();
 	if (!['waiting', 'downloading'].includes(download.phase)) return m.exec_package_other();
 	if (download.phase === 'waiting' || download.files === null) return m.exec_package_waiting();
 	return stageLabel(row.stage);
 }
 
-/** How far a run's download is; empty while there is nothing to count. */
-export function packageProgress(download: PackageDownload | null | undefined): string {
-	if (download?.phase !== 'downloading' || download.files === null) return '';
-	if (download.bytes !== null)
-		return m.exec_package_bytes({
-			done: downloadSize(download.bytes_done),
-			total: downloadSize(download.bytes)
-		});
-	return (download.files === 1 ? m.exec_package_files_one : m.exec_package_files_other)({
-		done: number(download.files_done),
-		total: number(download.files)
+/** How far a run's download is; empty while there is nothing to count, or when more is done than
+ * there is. */
+export function packageProgress(download: PackageDownload | Malformed | null): string {
+	if (!download || download === 'malformed') return '';
+	const { phase, files, files_done, bytes, bytes_done } = download;
+	if (phase !== 'downloading' || files === null) return '';
+	if (bytes !== null) {
+		if (bytes_done > bytes) return '';
+		return m.exec_package_bytes({ done: downloadSize(bytes_done), total: downloadSize(bytes) });
+	}
+	if (files_done > files) return '';
+	return (files === 1 ? m.exec_package_files_one : m.exec_package_files_other)({
+		done: number(files_done),
+		total: number(files)
 	});
 }
 
-/** Most package names a notice shows before "Show all". */
-export const SHOWN_NAMES = 5;
+/** Most package names a notice shows before "Show more". */
+const SHOWN_NAMES = 5;
+
+/** How many names opening the notice adds. */
+export const hiddenNames = (notice: RebuildNotice | Malformed): number =>
+	notice === 'malformed' ? 0 : Math.max(0, (notice.names?.length ?? 0) - SHOWN_NAMES);
 
 /** The notice that an environment can't be built again, with every name when `all`. */
-export function rebuildText(notice: RebuildNotice, all = false): string {
+export function rebuildText(notice: RebuildNotice | Malformed, all = false): string {
+	if (notice === 'malformed') return m.exec_rebuild_malformed();
 	const one = notice.packages === 1;
 	if (!notice.names?.length) {
 		const count = number(notice.packages);

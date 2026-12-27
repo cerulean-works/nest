@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	accessPeople,
 	buildStep,
+	checkDownload,
+	checkNotice,
 	submissionSteps,
 	bytes,
 	cpuUse,
@@ -10,6 +12,7 @@ import {
 	filtersFromUrl,
 	filtersToUrl,
 	gpuUse,
+	hiddenNames,
 	idLike,
 	isFiltered,
 	unusable,
@@ -21,6 +24,7 @@ import {
 	noLog,
 	packageProgress,
 	ranges,
+	readExecution,
 	rebuildText,
 	reversed,
 	refLabel,
@@ -304,8 +308,9 @@ describe('executions', () => {
 			expect(
 				stageText({ stage: 'staging', package_download: { ...known, phase: 'waiting' } })
 			).toBe('Staging the call');
-			expect(stageText({ stage: 'downloading_packages' })).toBe('Downloading packages');
-			expect(packageProgress(undefined)).toBe('');
+			expect(stageText({ stage: 'downloading_packages', package_download: null })).toBe(
+				'Downloading packages'
+			);
 			expect(packageProgress(null)).toBe('');
 		});
 
@@ -316,7 +321,6 @@ describe('executions', () => {
 
 		const start = 'This environment works, but it can’t be rebuilt on this Platform: ';
 		const notice = (packages: number, names: string[] | null): RebuildNotice => ({
-			environment_id: 'e'.repeat(64),
 			packages,
 			names
 		});
@@ -350,6 +354,127 @@ describe('executions', () => {
 				`${start}a, b and 1 more have no usable wheel.`
 			);
 			expect(text(7, true)).toBe(`${start}a, b, c, d, e, f, g have no usable wheel.`);
+		});
+
+		it('offers only the names that opening adds', () => {
+			const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+			expect(hiddenNames(notice(7, names))).toBe(2);
+			expect(hiddenNames(notice(5, names.slice(0, 5)))).toBe(0);
+			expect(hiddenNames(notice(7, null))).toBe(0);
+			expect(hiddenNames('malformed')).toBe(0);
+			// Eight packages, six names: one more to show, and two that stay a number.
+			const some = notice(8, names.slice(0, 6));
+			expect(rebuildText(some)).toBe(`${start}a, b, c, d, e and 3 more have no usable wheel.`);
+			expect(hiddenNames(some)).toBe(1);
+			expect(rebuildText(some, true)).toBe(
+				`${start}a, b, c, d, e, f and 2 more have no usable wheel.`
+			);
+		});
+
+		it('gives no figure when more is done than there is', () => {
+			const over = { ...known, bytes: 5_000_000_000, bytes_done: 9_000_000_000 };
+			expect(packageProgress(over)).toBe('');
+			expect(stageText({ stage: 'downloading_packages', package_download: over })).toBe(
+				'Downloading packages'
+			);
+			expect(packageProgress({ ...known, bytes: null, files_done: 41 })).toBe('');
+			expect(packageProgress({ ...known, bytes: null, files_done: 40 })).toBe('40 of 40 files');
+			expect(packageProgress({ ...known, bytes_done: 1_200_000_000 })).toBe('1.2 GB of 1.2 GB');
+		});
+
+		const MISSING = Symbol('missing');
+		const put = (row: object, key: string, value: unknown) =>
+			Object.fromEntries(
+				Object.entries({ ...row, [key]: value }).filter(([, held]) => held !== MISSING)
+			);
+		const containers = [[], [1], {}, { a: 1 }];
+		const notCounts = [MISSING, '3', '', true, false, -1, 1.5, 2 ** 53, NaN, ...containers];
+
+		const badDownload: [string, unknown[]][] = [
+			['phase', [MISSING, null, 3, true, ...containers]],
+			['files', notCounts],
+			['bytes', notCounts],
+			['files_done', [null, ...notCounts]],
+			['bytes_done', [null, ...notCounts]]
+		];
+		it.each(badDownload)('takes a download with a wrong `%s` for malformed', (key, values) => {
+			for (const value of values)
+				expect(checkDownload(put(known, key, value)), String(value)).toBe('malformed');
+		});
+
+		it('reads a download and a notice that are right, whatever else they hold', () => {
+			expect(checkDownload({ ...known, added: [1] })).toEqual(known);
+			const zero = { phase: '', files: 0, files_done: 0, bytes: 0, bytes_done: 0 };
+			expect(checkDownload(zero)).toEqual(zero);
+			const unknown = { ...known, files: null, bytes: null };
+			expect(checkDownload(unknown)).toEqual(unknown);
+			for (const names of [['a', 'b'], [], null])
+				expect(checkNotice({ environment_id: 'e', packages: 2, names, added: 1 })).toEqual({
+					packages: 2,
+					names
+				});
+		});
+
+		it.each([['a string'], [''], [0], [7], [true], [false], [[]], [[known]]])(
+			'takes %j in place of either for malformed',
+			(value) => {
+				expect(checkDownload(value)).toBe('malformed');
+				expect(checkNotice(value)).toBe('malformed');
+			}
+		);
+
+		it('takes null, and an older server’s answer without either, for none', () => {
+			for (const none of [null, undefined]) {
+				expect(checkDownload(none)).toBeNull();
+				expect(checkNotice(none)).toBeNull();
+			}
+		});
+
+		it('keeps the number of a notice whose names are wrong, and does not call them withheld', () => {
+			const wrong = [MISSING, 'demo', '', 3, true, {}, { 0: 'a' }, [1], ['a', null], [['a']]];
+			for (const names of wrong) {
+				const read = checkNotice(put({ packages: 12 }, 'names', names));
+				expect(read, String(names)).toEqual({ packages: 12, names: [] });
+				expect(rebuildText(read!)).toBe(`${start}12 packages have no usable wheel.`);
+				expect(hiddenNames(read!)).toBe(0);
+			}
+		});
+
+		it('says only that a notice without a right number can’t be read', () => {
+			for (const packages of [null, 0, ...notCounts])
+				expect(checkNotice(put({ names: ['a'] }, 'packages', packages)), String(packages)).toBe(
+					'malformed'
+				);
+			expect(rebuildText('malformed', true)).toBe(
+				'Nest sent a notice about this run’s environment that this Console can’t read.'
+			);
+		});
+
+		it('says no more than that packages are prepared for a malformed download', () => {
+			expect(stageText({ stage: 'downloading_packages', package_download: 'malformed' })).toBe(
+				'Preparing packages'
+			);
+			expect(stageText({ stage: 'staging', package_download: 'malformed' })).toBe(
+				'Staging the call'
+			);
+			expect(packageProgress('malformed')).toBe('');
+		});
+
+		it('checks the run and every attempt of an answer', async () => {
+			const answer = (row: object) =>
+				vi.fn(async () => new Response(JSON.stringify({ execution: row, attempts: [row, row] })));
+			const wrong = { state: 'RUNNING', package_download: 'x', rebuild_notice: { packages: 0 } };
+			const read = await readExecution('/api/run', answer(wrong));
+			expect(read.execution).toMatchObject({ state: 'RUNNING', package_download: 'malformed' });
+			for (const attempt of read.attempts)
+				expect(attempt).toMatchObject({
+					package_download: 'malformed',
+					rebuild_notice: 'malformed'
+				});
+			// An older server sends neither.
+			const older = await readExecution('/api/run', answer({ state: 'RUNNING' }));
+			expect(older.execution.package_download).toBeNull();
+			expect(older.attempts[1]).toMatchObject({ package_download: null, rebuild_notice: null });
 		});
 	});
 

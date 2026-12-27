@@ -29,13 +29,14 @@
 		elapsed,
 		evidenceLabel,
 		gpuUse,
+		hiddenNames,
 		memoryUse,
 		noLog,
 		packageProgress,
+		readExecution,
 		rebuildText,
 		refLabel,
 		shape,
-		SHOWN_NAMES,
 		span,
 		stageText,
 		stateLabel,
@@ -172,7 +173,7 @@
 		refreshing = true;
 		try {
 			try {
-				const read = await get<ExecutionDetail>(path);
+				const read = await readExecution(path);
 				if (gone) return;
 				fresh = read;
 				refreshError = null;
@@ -336,7 +337,7 @@
 				<p id="rebuild-notice" class="[overflow-wrap:anywhere]" data-testid="rebuild-notice">
 					{rebuildText(rebuild, allNames)}
 				</p>
-				{#if rebuild.names && rebuild.names.length > SHOWN_NAMES}
+				{#if hiddenNames(rebuild)}
 					<Button
 						size="xs"
 						class="mt-2"
@@ -345,7 +346,7 @@
 						onclick={() => (allNames = !allNames)}
 						>{allNames
 							? m.exec_rebuild_show_fewer()
-							: m.exec_rebuild_show_all({ count: String(rebuild.names.length) })}</Button
+							: m.exec_rebuild_show_more({ count: String(hiddenNames(rebuild)) })}</Button
 					>
 				{/if}
 			</Notice>
