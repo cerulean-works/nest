@@ -335,9 +335,14 @@
   removes it by hand when nothing there is needed. A file `t` in
   such a directory counts as Nest's mark only when it is an empty regular
   file; when it is there and is not, the sweep refuses the run and touches
-  nothing in the directory. A sweep stopped while it removes an emptied file
-  and its mark can leave the directory with that mark alone, empty; the next
-  sweep answers `missing` for the file, and the leftover is safe to remove. It is not yet safe to enable: a Controller with the sweep on
+  nothing in the directory. The sweep removes no name once it has checked a
+  file: the bytes are destroyed through the opened descriptor alone. A
+  deleted file leaves its private directory with the emptied file and the
+  empty mark, and every later sweep of that file answers `deleted` again. A
+  file written at the file's old name after its deletion refuses the run for
+  good (`mismatch quarantine-busy`). The sweep makes its mark only where no
+  name is. One such directory that a sweep of an earlier version left with
+  the mark alone and empty holds no bytes and is safe to remove. It is not yet safe to enable: a Controller with the sweep on
   refuses to start unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development
   and test only) until its enablement gates, listed in the run archive
   documentation, are resolved. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
