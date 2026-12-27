@@ -507,6 +507,25 @@ while len(pids.split()) < 2 or not pids.endswith(b" "):
     pids += os.read(r, 100)
 note("family", [os.getpgid(0), [os.getpid(), *map(int, pids.split())]])
 """
+# The selection child leads the group and session it was started in, and is uv's parent.
+# Anything else, or the tests' own group, is left alone.
+KILL_CHILD = f"""
+child = os.getpgrp()
+if child == os.getsid(0) == os.getppid() and child != {os.getpgrp()}:
+    os.kill(child, signal.SIGKILL)
+time.sleep(60)
+"""
+
+
+def _how_it_ended(process: subprocess.Popen[bytes], seconds: float = 5.0) -> tuple[int, int] | None:
+    """How `process` ended, by itself or by a signal, without reaping it."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        ended = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if ended is not None:
+            return ended.si_code, ended.si_status
+        time.sleep(0.02)
+    return None
 
 
 @pytest.mark.parametrize(
@@ -515,13 +534,25 @@ note("family", [os.getpgid(0), [os.getpid(), *map(int, pids.split())]])
         ("time.sleep(60)", {"seconds": 1.0}, "time_limit"),
         ("print('x' * 300_000, flush=True); time.sleep(60)", {"export_bytes": 9}, "output_limit"),
         ("os.kill(os.getpid(), signal.SIGSEGV)", {}, "failed"),
-        ("os.kill(os.getppid(), signal.SIGKILL); time.sleep(60)", {}, "failed"),
+        (KILL_CHILD, {}, "failed"),
     ],
     ids=["timeout", "too much output", "uv crashed", "child killed"],
 )
-def test_no_process_of_the_group_is_left(fake_uv, tmp_path, ending, limits, reason):
+def test_no_process_of_the_group_is_left(fake_uv, tmp_path, monkeypatch, ending, limits, reason):
+    ended = []
+    kill_group = wheel_selection._kill_group
+
+    def watched(process):
+        # Before the Controller kills the group, which would end the child the same way.
+        if ending == KILL_CHILD:
+            ended.append(_how_it_ended(process))
+        return kill_group(process)
+
+    monkeypatch.setattr(wheel_selection, "_kill_group", watched)
     uv = fake_uv(FAMILY + ending)
     assert _reason(uv, replace(FAST, **limits)) == reason
+    if ending == KILL_CHILD:
+        assert ended == [(os.CLD_KILLED, signal.SIGKILL)]
     group, pids = _read(tmp_path, "family")
     assert group != os.getpgid(0)
     _assert_group_gone(group, pids)
@@ -558,6 +589,9 @@ def test_uv_ends_after_the_controller_died(fake_uv, tmp_path, body, child):
     )
     controller = subprocess.Popen([sys.executable, "-c", code])
     group, pids = _read(tmp_path, "family")
+    # uv's parent is the group's leader, the selection child. Had that died already, it
+    # would be a process outside this test, which must get no signal.
+    assert pids[1] == group != os.getpgrp()
     if child:
         os.kill(pids[1], signal.SIGKILL)
     controller.kill()
