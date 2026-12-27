@@ -1632,6 +1632,22 @@ def test_a_run_without_a_name_is_refused_when_downloads_are_recorded(audited):
     member.leave()
 
 
+def test_a_refused_check_delays_no_waiting_run():
+    """The login node answered, so the wheels are chosen at once for whoever waits."""
+    world = World(total=2)  # One slot for each principal.
+    first = world.waiting("alice", OTHER)
+    world.downloading()
+    asking, waits = world.join("alice"), world.waiting("bob")
+    assert asking.check(1).limit == LimitReached("user", 1)
+    asking.leave()
+    now = world.now
+    world.downloading(2)
+    assert world.now == now and len(world.asked) == 2
+    for member in (first, waits):
+        member.leave()
+    world.settled()
+
+
 # Many threads at once -----------------------------------------------------------------------------
 
 

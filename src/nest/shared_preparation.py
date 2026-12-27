@@ -732,7 +732,7 @@ class Preparations:
             with self._lock:
                 group.ready = answer
                 group.unanswered = answer is None
-                group.retry_at = self._clock() + self._times.update
+                group.retry_at = self._clock() + (self._times.update if answer is None else 0)
                 self._worked(group)
             self._wake.set()
 
