@@ -101,6 +101,28 @@ def install(environment, packages):
         (info / "RECORD").write_text(f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n")
 
 
+def package_whose_import_leaves_a_trace(environment: Path, name="torch") -> Path:
+    """Installs into the environment a package `name` that, when imported, writes
+    a file next to itself; returns that file. Its module is in the `RECORD`, as an
+    installer writes it, so the distribution is whole."""
+    import site
+
+    folder = Path(site.getsitepackages(prefixes=[str(environment)])[0])
+    install(environment, {name: "0.0.0"})
+    module = folder / name / "__init__.py"
+    code = (
+        "from pathlib import Path\nPath(__file__).with_name('imported').write_text('imported\\n')\n"
+    )
+    module.parent.mkdir()
+    module.write_text(code)
+    record = folder / f"{name}-0.0.0.dist-info" / "RECORD"
+    digest = hashlib.sha256(code.encode()).hexdigest()
+    record.write_text(
+        record.read_text() + f"{name}/__init__.py,sha256:{digest},{len(code.encode())}\n"
+    )
+    return module.with_name("imported")
+
+
 def make_candidate(directory, packages=None, *, installed=None, markers=None):
     """
     A candidate, and a runner whose image file and lock exist on disk: the runner
@@ -1341,6 +1363,26 @@ def test_a_workload_record_of_the_wrong_shape_is_a_named_problem_of_the_job(
     assert done.stderr.startswith("nest_bench: "), done.stderr
     assert f"{record_path} is not a well-formed workload record: " in done.stderr, done.stderr
     assert problem[0] in done.stderr
+
+
+def test_a_job_whose_proof_refuses_imports_no_package_of_its_environment(tmp_path, hpc):
+    """An environment the proof refuses holds a package whose import leaves a
+    trace. The job proves before any step imports anything of the environment,
+    so the trace is never left and no workload record is written."""
+    candidate, runner, _, lock = runtime_of(tmp_path)
+    environment = lock.parent / ".venv"
+    trace = package_whose_import_leaves_a_trace(environment)
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1, done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    entry = ledger["entries"][0]
+    assert entry["state"] == "FAILED" and "job 0 proof:" in ledger["stopped"]
+    results = plan_dir / "results" / str(entry["job_id"])
+    assert list(results.glob("*.rank*.json")) == []  # no step ran
+    assert not trace.exists()
+    assert len(hpc.calls("sbatch")) == 1
 
 
 # ---------------------------------------------------------------- budget rules

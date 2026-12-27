@@ -2608,8 +2608,8 @@ def record_problems(value: Any) -> list[str]:
             and isinstance(found["environment"], str)
         ):
             problems.append("its runtime does not name an image file, a lock and an environment")
-    if not isinstance(value["versions"], dict):
-        problems.append("its versions is not an object")
+    if value["versions"] is not None and not isinstance(value["versions"], dict):
+        problems.append("its versions is not an object or null")
     if value["status"] not in _RECORD_STATUSES:
         problems.append(f"its status {value['status']!r} is not one of {_RECORD_STATUSES}")
     metrics = value["metrics"]
@@ -2959,7 +2959,13 @@ def run_step(
     env: dict | None = None,
     layout: dict | None = None,
 ) -> tuple[dict, int]:
-    """Runs one rank of one step and writes its record. Returns it and the exit status."""
+    """
+    Runs one rank of one step and writes its record. Returns it and the exit
+    status. Until this rank's proof has accepted the runtime, nothing of the
+    environment is imported: `environment_versions` imports `torch` and `numpy`,
+    so it runs after the proof, and the record of a refused rank has `versions`
+    null.
+    """
     env = dict(os.environ if env is None else env)
     variants = {v["name"]: v for v in plan["variants"]}
     workloads = {w["name"]: w for w in plan["workloads"]}
@@ -2975,7 +2981,7 @@ def run_step(
         "job_index": _job_index(env, plan),
         "layout": layout,
         "runtime": None,
-        "versions": environment_versions(),
+        "versions": None,
         "status": "ok",
         "metrics": [],
         "error": None,
@@ -2991,6 +2997,7 @@ def run_step(
         )
         if unproved:
             raise Unavailable(f"cannot attest the runtime: {unproved}")
+        record["versions"] = environment_versions()
         if workload == "cpu-triad":
             record["metrics"] = workload_cpu_triad(spec, plan["warmup"], plan["trials"])
         elif workload == "gpu-matmul":

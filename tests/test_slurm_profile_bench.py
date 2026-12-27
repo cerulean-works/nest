@@ -825,6 +825,7 @@ def test_a_rank_proves_the_image_and_lock_it_runs(tmp_path, monkeypatch):
     assert status == 0
     record = json.loads((results / "native.probe.0.rank0.json").read_text())
     assert bench.check_attestations(bench.job_proofs(plan, results)[0], [record]) == []
+    assert record["versions"] == {"python": platform.python_version()}
 
 
 @pytest.mark.parametrize(
@@ -1606,6 +1607,45 @@ def test_the_task_shell_passes_only_the_fixed_variables_unchanged(tmp_path):
         assert inside[container.upper() + "_CONTAINER"] == str(image.resolve())
 
 
+def test_a_step_whose_proof_fails_imports_nothing_of_its_environment(tmp_path, monkeypatch):
+    """`run_step` reads the versions of its environment only after its rank's
+    proof holds: reading them imports `torch` and `numpy`. A rank with no proof
+    writes `unavailable` with `versions` null, and a package of the environment
+    whose import leaves a trace leaves none."""
+    plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
+    trace = package_whose_import_leaves_a_trace(environment)
+    assert "torch" not in plan["runner"]["packages"]  # the plan does not name it
+    prove_as(monkeypatch, str(environment))
+    results = tmp_path / "results" / "7"
+    env = proving_env(plan)
+    record, status = bench.run_step(
+        plan,
+        results,
+        "native",
+        "gpu-matmul",
+        0,
+        env=env,
+        layout=bench.probe_layout(env),
+    )
+    assert status == 3 and record["status"] == "unavailable"
+    assert "cannot attest the runtime" in record["error"] and record["metrics"] == []
+    assert record["versions"] is None and not trace.exists()
+    # The record as the step wrote it is well formed with `versions` null.
+    written = json.loads((results / "native.gpu-matmul.0.rank0.json").read_text())
+    assert written["versions"] is None and bench.record_problems(written) == []
+
+
+def test_a_workload_record_s_versions_are_an_object_or_null(tmp_path):
+    """A step whose proof holds records its environment's versions; one whose
+    proof refuses has none. Both shapes are well formed; any other is refused."""
+    record = attested_record(0, dict(RUNTIME))
+    assert bench.record_problems(record) == []  # `versions` is an object
+    record["versions"] = None
+    assert bench.record_problems(record) == []
+    record["versions"] = ["torch 2.9"]
+    assert bench.record_problems(record) == ["its versions is not an object or null"]
+
+
 LOCK_HEAD = (
     'version = 1\n\nrequires-python = ">=3.9"\n\n[[package]]\nname = "bench"\nversion = "0"\n'
     'source = { virtual = "." }\n'
@@ -1644,6 +1684,28 @@ def install(environment: Path, packages: dict) -> None:
         (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
         # As an installer writes it: the distribution's own files, each listed.
         (info / "RECORD").write_text(f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n")
+
+
+def package_whose_import_leaves_a_trace(environment: Path, name="torch") -> Path:
+    """Installs into the environment a package `name` that, when imported, writes
+    a file next to itself; returns that file. Its module is in the `RECORD`, as an
+    installer writes it, so the distribution is whole."""
+    import site
+
+    folder = Path(site.getsitepackages(prefixes=[str(environment)])[0])
+    install(environment, {name: "0.0.0"})
+    module = folder / name / "__init__.py"
+    code = (
+        "from pathlib import Path\nPath(__file__).with_name('imported').write_text('imported\\n')\n"
+    )
+    module.parent.mkdir()
+    module.write_text(code)
+    record = folder / f"{name}-0.0.0.dist-info" / "RECORD"
+    digest = hashlib.sha256(code.encode()).hexdigest()
+    record.write_text(
+        record.read_text() + f"{name}/__init__.py,sha256:{digest},{len(code.encode())}\n"
+    )
+    return module.with_name("imported")
 
 
 def environment_of(tmp_path, packages, *, locked=None, rank_plan=None):

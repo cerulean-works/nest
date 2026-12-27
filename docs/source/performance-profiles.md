@@ -408,7 +408,9 @@ step's order. Records carry the plan digest;
 `report` refuses records of another plan and `run` refuses an edited plan.
 Records also carry Python, PyTorch, CUDA build, NCCL and NumPy versions, and each
 job saves `srun --version`, the container program's `--version` and
-`scontrol show job` (for `AllocTRES`).
+`scontrol show job` (for `AllocTRES`). A step reads these versions, which imports
+`torch` and `numpy`, only after its rank's proof holds: the record of a step
+whose proof failed has `versions` null and imports nothing of the environment.
 
 ### Runtime proof
 

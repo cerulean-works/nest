@@ -473,7 +473,9 @@
   the lock and the environment, then the interpreter's file, its import path
   and the packages its environment holds, read again; when they differ
   the step writes no measurements and its records say `unavailable`, and the
-  job ends `FAILED`. A reader of a proof record or of a workload record refuses
+  job ends `FAILED`. A step records the versions of its environment, which
+  imports `torch` and `numpy`, only after its proof holds; a refused step
+  imports nothing and its record has `versions` null. A reader of a proof record or of a workload record refuses
   one of another shape by name. The report (`nest.bench.report/v3`) carries
   the proof under `proof` (what was approved and what each job's ranks
   established) and refuses a run whose proof differs; the plan is
