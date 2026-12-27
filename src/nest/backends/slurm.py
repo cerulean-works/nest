@@ -5237,8 +5237,11 @@ class SlurmBackend:
             # entered: a directory that cannot be entered (or searched, so what is
             # below it cannot be seen) is not known to be gone, and is retried.
             'cd -P -- "$a" 2>/dev/null || { d="$a"; '
-            'while ! test -e "$d" && ! test -L "$d"; do d=${d%/*}; done; '
-            'if [ "$d" != "$a" ] && (cd -P -- "$d") 2>/dev/null; '
+            # Walk up to the work root, no further: were the root to disappear
+            # meanwhile, an empty `$d` would never leave the loop.
+            'while [ -n "$d" ] && [ "$d" != "$r" ] && ! test -e "$d" && ! test -L "$d"; '
+            "do d=${d%/*}; done; "
+            'if [ -n "$d" ] && [ "$d" != "$a" ] && (cd -P -- "$d") 2>/dev/null; '
             "then echo 'nest-input missing'; else echo 'nest-input noenter'; fi; exit 0; }; "
             '[ "$(pwd -P)" = "$a" ] || { echo \'nest-input mismatch path\'; exit 0; }; '
             "if test -L input.pkl; then echo 'nest-input mismatch link'; "

@@ -35,7 +35,7 @@ from nest.backends.slurm import (
 from nest.config import ConfigError, load_controller_config
 from nest.db.connection import DatabaseError
 from nest.db.scratch import InputJob, ScratchIndex
-from nest.errors import InfrastructureError
+from nest.errors import InfrastructureError, ResultTooLargeError
 from nest.gpu_types import ARCHITECTURES
 from nest.proto import execution_pb2
 from nest.scratch import ENV_GC_PER_PASS, DiskThresholds, ScratchMaintainer, disk_level
@@ -54,7 +54,18 @@ def old(path: Path, days: int = 40) -> None:
 class _Shell(unittest.TestCase):
     """A backend whose login node is a real shell in a temporary directory."""
 
-    def make_backend(self, ssh_timeout: float = 60.0, env: dict | None = None) -> SlurmBackend:
+    def make_backend(
+        self,
+        ssh_timeout: float = 60.0,
+        env: dict | None = None,
+        prelude: str = "",
+        timeout: float | None = None,
+    ) -> SlurmBackend:
+        """
+        `prelude` is shell that runs before each command, as the login node's
+        shell would provide it: a test uses it to make the work root disappear
+        after it was resolved. `timeout` fails a command that runs longer.
+        """
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, True)
         self.workdir = self.root / "nest"
@@ -73,14 +84,29 @@ class _Shell(unittest.TestCase):
 
         def run(command, input=None):
             done = subprocess.run(
-                ["sh", "-c", command], input=input, capture_output=True, env=run_env, check=False
+                ["sh", "-c", prelude + command],
+                input=input,
+                capture_output=True,
+                env=run_env,
+                check=False,
+                timeout=timeout,
             )
             if done.returncode:
                 raise InfrastructureError(f"remote command failed: {done.stderr!r}")
             return done.stdout
 
+        def run_bounded(command, limit):
+            # As the SSH transport answers: what arrived, cut where the limit
+            # was crossed, travels with the error.
+            output = run(command)
+            if len(output) > limit:
+                error = ResultTooLargeError(f"larger than {limit} bytes")
+                error.partial_output = output[: limit + 1]
+                raise error
+            return output
+
         backend._ssh = run
-        backend._ssh_bounded = lambda command, limit: run(command)[:limit]
+        backend._ssh_bounded = run_bounded
         backend._require_session = lambda operation, job_id=None: None
         return backend
 
@@ -131,6 +157,19 @@ class DeleteInputTests(_Shell):
         (self.attempt / "input.pkl").mkdir()
         self.assertEqual(self.backend.delete_input(EXECUTION, 1), "mismatch not-a-file")
         self.assertTrue((self.attempt / "input.pkl").is_dir())
+
+    def test_a_work_root_that_vanished_before_the_walk_up_is_an_error_not_a_hang(self):
+        # The walk up from a missing attempt directory stops at the first
+        # directory that exists, so it can only run past the work root and down
+        # to nothing when the root was a directory directly below `/` (a mount
+        # point such as `/scratch`) and is gone by then: nothing of its path is
+        # left. The root was resolved; `pwd` now answers a path of that shape.
+        vanished = f"/nest-gone-{uuid.uuid4().hex}/jobs"
+        self.backend = self.make_backend(prelude=f"pwd() {{ echo {vanished}; }}\n", timeout=10)
+        for attempt in (1, 9):
+            with self.assertRaises(InfrastructureError):
+                self.backend.delete_input(EXECUTION, attempt)
+        self.assertEqual((self.attempt / "input.pkl").read_bytes(), b"input.pkl")
 
     def test_an_attempt_directory_reached_through_a_link_is_refused(self):
         real = self.root / "real"
