@@ -27,6 +27,7 @@ import os
 import re
 import signal
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -517,7 +518,7 @@ class CredentialStore:
         directory = os.path.dirname(path)
         os.makedirs(directory, mode=0o700, exist_ok=True)
         # mkstemp creates the file with mode 0600.
-        fd, temporary = tempfile.mkstemp(prefix=".credentials-", dir=directory)
+        fd, temporary = tempfile.mkstemp(prefix=self._temporary_prefix(), dir=directory)
         try:
             with os.fdopen(fd, "w") as handle:
                 json.dump(content, handle, indent=2)
@@ -528,6 +529,50 @@ class CredentialStore:
         except BaseException:
             self._delete_temporary(temporary, self.read_limit)
             raise
+
+    def _temporary_prefix(self) -> str:
+        # Names the credentials file: another one in the same directory has its own
+        # lock, so its unfinished files must be told from the leftovers of this one.
+        return f".{os.path.basename(self.path)}.tmp-"
+
+    def temporary_files(self) -> list[str]:
+        """
+        The unfinished files for this credentials file: regular files of this user,
+        named exactly as [`login.CredentialStore`] names them. Under the lock, those
+        that commands left when they were killed.
+        """
+        directory = os.path.dirname(self.path)
+        # The part that `tempfile.mkstemp` adds.
+        name = re.compile(re.escape(self._temporary_prefix()) + "[a-z0-9_]{8}")
+        found = []
+        with contextlib.suppress(OSError):
+            for entry in sorted(os.listdir(directory)):
+                if not name.fullmatch(entry):
+                    continue
+                path = os.path.join(directory, entry)
+                with contextlib.suppress(OSError):
+                    info = os.lstat(path)
+                    if stat.S_ISREG(info.st_mode) and (
+                        os.name != "posix" or info.st_uid == os.getuid()
+                    ):
+                        found.append(path)
+        return found
+
+    def clean_temporary(self, *, limit: float = 0.0) -> list[str]:
+        """
+        Deletes the unfinished files that killed commands left. They may hold a
+        secret, but nothing ever reads them. Needs the lock: without it, another
+        command may be writing one. Returns those that could not be deleted.
+        """
+        left = []
+        for path in self.temporary_files():
+            try:
+                file_lock.retry_open_file(lambda path=path: os.unlink(path), limit)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                left.append(path)
+        return left
 
     def _delete_temporary(self, path: str, limit: float) -> None:
         """Deletes an unfinished file, or leaves that to the end of the lock."""
@@ -578,13 +623,13 @@ class CredentialStore:
         return True
 
     @contextlib.contextmanager
-    def locked(self, *, required: bool = True) -> Generator[None]:
+    def locked(self, *, required: bool = True) -> Generator[bool]:
         """
         Holds an exclusive lock beside the file, so concurrent Nest commands refresh
         one at a time. Without it, two refreshes of one secret would look like a
         replayed secret and end the session. On Windows the wait is limited to
         [`file_lock.WINDOWS_WAIT_LIMIT`]. First deletes leftover files of renewed
-        sessions.
+        sessions and, with the lock, unfinished files. Yields whether it has the lock.
 
         Args:
             required (`bool`): Refuse a system without file locks. Otherwise go on
@@ -594,9 +639,11 @@ class CredentialStore:
             [`login.CredentialsBusyError`]: If the lock cannot be had.
         """
         os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        held = False
         with contextlib.ExitStack() as stack:
             try:
                 stack.enter_context(file_lock.hold(self.path + ".lock", wait=True))
+                held = True
             except file_lock.LockTimeoutError:
                 raise CredentialsBusyError(
                     "Another Nest command has been using the stored login for "
@@ -609,8 +656,10 @@ class CredentialStore:
                         "renewed safely; run nest login"
                     ) from None
             self.clean()
+            if held:
+                self.clean_temporary()
             try:
-                yield
+                yield held
             finally:
                 temporary, self._temporary = self._temporary, []
                 for path in temporary:
@@ -817,7 +866,7 @@ def not_deleted(files: Iterable[str]) -> str:
     """Tells the User which files of renewed sessions are left."""
     return (
         f"nest: could not delete {', '.join(files)}, which holds a login secret. "
-        "The next Nest command tries again, or delete it yourself."
+        "Delete it yourself if it is still there after the next Nest command."
     )
 
 
@@ -1067,7 +1116,8 @@ class LogoutResult:
         busy (`bool`): Whether the session is still stored, because another program
             was using the credentials file (Windows only).
         left (`tuple[str, ...]`): Files beside the credentials file that may still
-            hold a renewed session, because they could not be deleted.
+            hold a renewed session, because they could not be deleted: its own files
+            and unfinished ones.
         http_status (`int | None`): The HTTP status of Nest's answer, when it did not
             say whether the session has ended.
     """
@@ -1092,9 +1142,9 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
     config = config or load_cli_auth_config()
     store = CredentialStore(config.credentials_file)
     with contextlib.ExitStack() as stack:
-        busy = False
+        busy = locked = False
         try:
-            stack.enter_context(store.locked(required=False))
+            locked = stack.enter_context(store.locked(required=False))
         except CredentialsBusyError:
             # Changing the file without the lock could undo another command's refresh.
             # Revoking needs no lock: any secret of the sign-in, rotated or not, ends it.
@@ -1120,6 +1170,7 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
                 http_status = exc.status
         removed = False
         if busy:
+            # Unfinished files are not named: the other command may be writing one.
             left = store.renewed_files()
         else:
             try:
@@ -1131,6 +1182,7 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
                 left = store.renewed_files()
             else:
                 left = store.clean(ended=config.url, limit=READ_LIMIT)
+            left += store.clean_temporary(limit=READ_LIMIT) if locked else store.temporary_files()
     if session is not None:
         logger.info("Signed out of Nest session_id=%s", session.session_id)
     busy = busy and (session is not None or unsafe)

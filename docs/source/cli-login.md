@@ -211,6 +211,9 @@ under a lock on `<credentials file>.lock`, an empty file beside it. The lock end
 the program that holds it, so a killed command never blocks the next one. On Linux and
 macOS a command waits for its turn as long as it takes.
 
+A system without file locks never refreshes: when the access token expires, commands ask
+you to run `nest login`.
+
 Windows differs in two ways. A command waits at most 120 seconds for its turn, and the
 file can't be replaced while another program (a virus scanner, a backup, an editor) has
 it open, which a command retries for up to 10 seconds. When that time is over:
@@ -252,11 +255,24 @@ and deletes them, so normally there are none.
   is possible, the next command sends it, which ends the login.
 - **A command killed at the wrong moment** can still lose the renewed login, on every
   system: while its refresh request is under way, or in the short moment between Nest's
-  answer and the first write. The next command then sends the used secret, which ends the
-  login: run `nest login`. Ctrl-C in that short moment takes effect after the write.
+  answer and the first write. Ctrl-C while the request is under way loses it in the same
+  way. The next command then sends the used secret, which ends the login: run
+  `nest login`. Once the headers of Nest's answer have arrived, Ctrl-C takes effect only
+  after the answer is read and the login is saved. If the answer stalls there, that is
+  when 30 seconds have passed without any data.
 
-A system without file locks never refreshes: when the access token expires, commands ask
-you to run `nest login`.
+#### Unfinished files
+
+Nest writes each of these files under a temporary name first, `.<credentials file
+name>.tmp-` and eight random characters, in the same directory. A command that is killed
+while it writes or waits leaves that file, which can hold a secret but is never used. The
+next command that gets the lock deletes it. If `nest logout` can't delete it, it names it.
+
+Nest deletes only regular files of your own with exactly such a name, for the credentials
+file in use, and none on a system without file locks. Versions before this one named them
+`.credentials-` and eight characters, whatever the credentials file. Nest leaves those
+alone, because they could belong to another credentials file in the same directory:
+delete them yourself while no Nest command runs.
 
 ## How it works
 
