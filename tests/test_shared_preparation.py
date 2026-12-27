@@ -65,8 +65,10 @@ class Registry:
             return frozenset(waiting) - self.cancelled
 
     def join_download(self, attempt, environment):
+        if attempt in self.cancelled:
+            return False
         self.joined.append(attempt)
-        return attempt not in self.cancelled
+        return True
 
     def list_wheels(self, attempts, **listing):
         if self.refuse_list:
@@ -76,9 +78,10 @@ class Registry:
         return found
 
     def finish_downloads(self, attempts, *, reason=None):
-        for attempt in attempts:
-            self.ends.setdefault(attempt, reason)
-        return frozenset(attempts)
+        # Only a waiting run's row, if it has one.
+        found = {a for a in attempts if a in self.joined} - self.cancelled - set(self.ends)
+        self.ends.update(dict.fromkeys(found, reason))
+        return frozenset(found)
 
 
 class Downloads:
@@ -560,6 +563,160 @@ def test_without_a_recorded_list_nothing_runs_and_nothing_spins(world):
     world.settled()
 
 
+def _row_states(registry: Registry) -> set[int]:
+    """The attempts whose row is still open."""
+    return set(registry.joined) - set(registry.ends)
+
+
+@pytest.mark.parametrize("error", [None, DownloadFailed("store_full")])
+@pytest.mark.parametrize("known", [True, False])
+def test_a_run_that_joins_while_the_end_is_recorded_has_its_row_ended(
+    world, monkeypatch, error, known
+):
+    """`known`: the timer recorded it before the end was written, or only comes later."""
+    a = world.waiting("alice")
+    world.downloading()
+    joined: list[Member] = []
+    real = world.registry.finish_downloads
+
+    def finish(attempts, *, reason=None):
+        if not joined:
+            joined.append(world.waiting("bob"))
+            if known:
+                timer = threading.Thread(target=world.shared.pump)
+                timer.start()
+                timer.join(0.1)  # It may have to wait for this call.
+        return real(attempts, reason=reason)
+
+    monkeypatch.setattr(world.registry, "finish_downloads", finish)
+    world.downloads.error = error
+    world.finish_download()
+    world.until(lambda: a.wait(0) is not None and joined)
+    b = joined[0]
+    if error is None:
+        world.until(lambda: not _row_states(world.registry) and 2 in world.registry.ends)
+        assert state(b) is None
+        a.built("ready")
+    world.until(lambda: b.wait(0) is not None)
+    assert _row_states(world.registry) == set()
+    assert world.registry.ends[1] == (error and error.reason)
+    for member in (a, b):
+        member.leave()
+    world.settled()
+
+
+def test_a_row_added_while_the_rows_are_ended(world, monkeypatch):
+    """The timer is about to add bob's row when the download fails."""
+    a = world.waiting("alice")
+    world.downloading()
+    entered, release = threading.Event(), threading.Event()
+    real = world.registry.join_download
+
+    def slow(attempt, environment):
+        entered.set()
+        release.wait(WAIT)
+        return real(attempt, environment)
+
+    monkeypatch.setattr(world.registry, "join_download", slow)
+    b = world.waiting("bob")
+    timer = threading.Thread(target=world.shared.pump)
+    timer.start()
+    assert entered.wait(WAIT)
+    world.downloads.error = DownloadFailed("damaged")
+    world.downloads.end.set()
+    time.sleep(0.05)
+    assert b.wait(0) is None
+    release.set()
+    timer.join(WAIT)
+    assert b.wait(WAIT) == a.wait(WAIT) == Outcome("failed", "damaged")
+    assert world.registry.ends == {1: "damaged", 2: "damaged"}
+    a.leave()
+    b.leave()
+    world.settled()
+
+
+def test_a_late_run_gets_no_row_after_its_end(world):
+    """The download's thread is about to record a run that the timer ends."""
+    world.shared._times = Times(download=100.0)
+    a = world.waiting("alice")
+    world.downloading()
+    b = world.waiting("bob")
+    group = b._group
+
+    class Watched:
+        lock = threading.Lock()
+        left = 2  # The timer ends alice's row first and then bob's.
+
+        def __enter__(self):
+            self.lock.acquire()
+
+        def __exit__(self, *_):
+            self.lock.release()
+            if threading.current_thread() is not threading.main_thread():
+                return
+            self.left -= 1
+            if not self.left:
+                other = threading.Thread(target=world.shared._record, args=(group,))
+                other.start()
+                other.join(WAIT)
+
+    group.recording = cast(threading.Lock, Watched())
+    world.now += 101
+    world.shared.tick()
+    assert state(a) == state(b) == ("failed", "download_timeout")
+    assert _row_states(world.registry) == set()
+    a.leave()
+    b.leave()
+    world.settled()
+
+
+@pytest.mark.parametrize("error", ["store_full", "download_timeout"])
+def test_a_row_is_ended_before_the_run_gets_its_outcome(world, error):
+    """With the outcome the run fails, and then its row can't be ended any more."""
+    if error == "download_timeout":
+        world.shared._times = Times(download=100.0)
+    a = world.waiting()
+    world.downloading()
+    rows: list[dict[int, str | None]] = []
+    a.notify(lambda outcome: rows.append(dict(world.registry.ends)))
+    ended = world.shared._end
+
+    def end(member, outcome):
+        rows.append(dict(world.registry.ends))
+        ended(member, outcome)
+
+    world.shared._end = end
+    if error == "download_timeout":
+        world.now += 101
+        world.shared.tick()
+    else:
+        world.downloads.error = DownloadFailed(error)
+        world.finish_download()
+    world.until(lambda: len(rows) == 2)
+    assert rows == [{1: error}] * 2
+    a.leave()
+    world.settled()
+
+
+def test_an_end_that_the_database_missed_is_written_later(world, monkeypatch):
+    a = world.waiting()
+    world.downloading()
+    real, left = world.registry.finish_downloads, [2]
+
+    def finish(attempts, *, reason=None):
+        if left[0]:
+            left[0] -= 1
+            raise DatabaseError("away")
+        return real(attempts, reason=reason)
+
+    monkeypatch.setattr(world.registry, "finish_downloads", finish)
+    world.finish_download()
+    world.until(lambda: state(a) == ("build", None))
+    assert world.registry.ends == {1: None}
+    a.leave()
+    world.settled()
+
+
 # Time --------------------------------------------------------------------------------------
 
 
@@ -684,6 +841,73 @@ def test_a_download_asks_the_database_as_often_as_it_must(world):
     assert state(a) == state(b) == ("lost", None)
     a.leave()
     b.leave()
+
+
+def test_leaving_ends_a_wait_in_another_thread(world):
+    member = world.waiting()
+    called: list[Outcome] = []
+    member.notify(called.append)
+    results: list[Outcome | None] = []
+    blocked = threading.Thread(target=lambda: results.append(member.wait()), daemon=True)
+    blocked.start()
+    time.sleep(0.05)
+    member.leave()
+    blocked.join(WAIT)
+    assert results == [Outcome("lost")]
+    time.sleep(0.05)
+    assert called == []
+    world.settled()
+
+
+def test_an_unexpected_error_ends_one_group_and_no_other(world, monkeypatch, caplog):
+    real = world.registry.join_download
+
+    def broken(attempt, environment):
+        if environment == KEY.environment_id:
+            raise ValueError("broken")
+        return real(attempt, environment)
+
+    monkeypatch.setattr(world.registry, "join_download", broken)
+    bad = world.waiting("alice")
+    good = world.waiting("bob", OTHER)
+    world.downloading()
+    world.until(lambda: state(bad) == ("failed", "internal"))
+    assert state(good) is None and "failed unexpectedly" in caplog.text
+    bad.leave()
+    good.leave()
+    world.settled()
+
+
+def test_an_error_during_a_download_keeps_its_slot_until_it_has_stopped(world, monkeypatch):
+    a = world.waiting("alice")
+    world.downloading()
+    release = threading.Event()
+    monkeypatch.setattr(world.shared, "_wanted", lambda group, age: not release.is_set())
+
+    def broken(attempt, environment):
+        raise ValueError("broken")
+
+    monkeypatch.setattr(world.registry, "join_download", broken)
+    b = world.waiting("bob")
+    world.until(lambda: state(b) == ("failed", "internal"))
+    assert world.downloads.running == world.slots.held() == 1
+    release.set()
+    world.until(lambda: world.slots.held() == 0)
+    a.leave()
+    b.leave()
+    world.settled()
+
+
+def test_the_time_limits_hold_when_the_update_fails_unexpectedly(world):
+    world.shared._times = Times(download=100.0)
+    with world.waiting() as member:
+        world.downloading()
+        world.registry.errors = [cast(Exception, ValueError("broken"))] * 1000
+        world.now += 101
+        world.shared.tick()
+        assert state(member) == ("failed", "download_timeout")
+    world.registry.errors = []
+    world.settled()
 
 
 def test_callbacks_that_raise_or_block_stop_nobody(world, caplog):

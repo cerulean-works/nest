@@ -252,7 +252,7 @@ class Member:
         self._admitted_at = 0.0
         self._slot_wait: float | None = None
         self._updated = 0.0
-        self._recorded = self._listed = False
+        self._recorded = self._listed = self._ended = False
         self._gone = False
         self._outcome: Outcome | None = None
         self._callback: Callable[[Outcome], None] | None = None
@@ -328,7 +328,11 @@ class Member:
         self._owner._built(self, result)
 
     def leave(self) -> None:
-        """The run is over or goes on without this. A second call does nothing."""
+        """
+        The run is over or goes on without this. A second call does nothing. It may come
+        from another thread, for example for a cancellation: [`wait`] then returns `lost`
+        at once, and no callback is called.
+        """
         self._owner._leave(self)
 
 
@@ -355,9 +359,13 @@ class _Group:
     builder: Member | None = None
     asked_at: float = float("-inf")
     final: Outcome | None = None
+    # Held while rows of this group's runs are written, so that none is added after the
+    # rows were ended. Taken before the state's lock, never while holding it.
+    recording: threading.Lock = field(default_factory=threading.Lock)
 
     def waiting(self) -> list[Member]:
-        """The admitted members without an outcome, the longest-waiting first."""
+        """The admitted members without an outcome, the longest-waiting first. Only with
+        the state's lock held."""
         found = [m for m in self.members if m._attempt is not None and m._outcome is None]
         return sorted(found, key=lambda m: m._admitted_at)
 
@@ -452,6 +460,9 @@ class Preparations:
             if member._gone:
                 return
             member._gone = True
+            if member._outcome is None:
+                # Ends a `wait` in another thread. No callback: whoever leaves knows.
+                member._outcome = Outcome("lost")
             self._bytes -= member._size
             group = member._group
             group.members.remove(member)
@@ -471,6 +482,18 @@ class Preparations:
             group.slot.release()
         self._forget(group)
 
+    def _worked(self, group: _Group) -> None:
+        """A thread's work for the group is over. The lock is held."""
+        group.working = False
+        if group.final is not None and group.slot is not None:
+            group.slot.release()
+        self._tidy(group)
+        self._changed.notify_all()
+
+    def _waiting(self, group: _Group) -> list[Member]:
+        with self._lock:
+            return group.waiting()
+
     def _forget(self, group: _Group) -> None:
         if self._groups.get(group.key) is group:
             del self._groups[group.key]
@@ -485,10 +508,11 @@ class Preparations:
         self._changed.notify_all()
 
     def _finish(self, group: _Group, outcome: Outcome) -> None:
-        """Ends the group for every member. A call that comes later starts a new one."""
+        """Ends the group for every member. A call that comes later starts a new one. The
+        slot of a download that still runs is released when it has stopped."""
         group.final = outcome
         self._forget(group)
-        if group.slot is not None:
+        if group.slot is not None and not group.working:
             group.slot.release()
         for member in group.members:
             if member._attempt is not None:
@@ -566,12 +590,10 @@ class Preparations:
             logger.warning("Environment check got no answer error=%s", type(error).__name__)
         finally:
             with self._lock:
-                group.working = False
                 group.ready = answer
                 group.unanswered = answer is None
                 group.retry_at = self._clock() + self._times.update
-                self._tidy(group)
-                self._changed.notify_all()
+                self._worked(group)
             self._wake.set()
 
     def _choose(self, group: _Group, principal: Hashable) -> None:
@@ -588,7 +610,6 @@ class Preparations:
             logger.error("Wheel selection failed error=%s", type(error).__name__)
         finally:
             with self._lock:
-                group.working = False
                 group.wheels, group.unsupported = wheels, refused
                 group.unanswered = wheels is None and refused is None
                 group.retry_at = self._clock() + (self._times.update if group.unanswered else 0)
@@ -598,8 +619,7 @@ class Preparations:
                 now = self._clock()
                 for member in group.waiting():
                     member._slot_wait = now
-                self._tidy(group)
-                self._changed.notify_all()
+                self._worked(group)
             self._wake.set()
 
     def _admitted(self, member: Member, attempt_id: int) -> None:
@@ -671,8 +691,13 @@ class Preparations:
                 self._update(groups, waiting)
         except DatabaseError as error:
             logger.warning("Cannot update the waiting runs error=%s", error)
+        except Exception:
+            logger.exception("Cannot update the waiting runs")
         for group in groups:
-            self._drop_late(group)
+            try:
+                self._drop_late(group)
+            except Exception:
+                logger.exception("Cannot end the waits of one shared preparation")
         with self._lock:
             since = self._calling_since
         if since is not None and self._clock() - since > self._times.update:
@@ -691,6 +716,10 @@ class Preparations:
                 self._advance(group)
             except DatabaseError as error:
                 logger.warning("A shared preparation waits for the database error=%s", error)
+            except Exception:
+                # Its runs only: the other preparations go on.
+                logger.exception("A shared preparation failed unexpectedly")
+                self._fail(group, Outcome("failed", "internal"))
 
     def _update(
         self, groups: Iterable[_Group], waiting: dict[int, DownloadProgress | None]
@@ -760,11 +789,12 @@ class Preparations:
                 ):
                     late.append((member, "slot_timeout"))
         for member, reason in late:
-            self._record_end([member], reason)
-            with self._lock:
-                self._end(member, Outcome("failed", reason))
-                if group.lead is member:
-                    group.lead = None
+            with group.recording:
+                self._record_end([member], reason)
+                with self._lock:
+                    self._end(member, Outcome("failed", reason))
+                    if group.lead is member:
+                        group.lead = None
 
     def _advance(self, group: _Group) -> None:
         with self._lock:
@@ -794,7 +824,7 @@ class Preparations:
             return
         if group.slot is None and not self._take_slot(group):
             return
-        if group.lead is None or group.lead not in group.waiting():
+        if group.lead is None or group.lead not in self._waiting(group):
             self._choose_lead(group)
         with self._lock:
             if group.working or group.lead is None or self._closed:
@@ -816,7 +846,7 @@ class Preparations:
 
     def _take_slot(self, group: _Group) -> bool:
         """Takes a slot for the longest-waiting run that may have one."""
-        for member in group.waiting():
+        for member in self._waiting(group):
             # Asked first without the database: a full queue is looked at often.
             if self._slots.full_for(member._principal) or not self._still_waits(member):
                 continue
@@ -836,7 +866,7 @@ class Preparations:
         """
         slot = group.slot
         assert slot is not None
-        members = group.waiting()
+        members = self._waiting(group)
         if slot.held:
             members.sort(key=lambda m: not self._slots.allows(m._principal, slot))
         for member in members:
@@ -854,7 +884,7 @@ class Preparations:
         if group.builder is not None:
             return
         lead = group.lead
-        if lead is None or lead not in group.waiting() or not self._still_waits(lead):
+        if lead is None or lead not in self._waiting(group) or not self._still_waits(lead):
             lead = self._choose_lead(group)
         with self._lock:
             if lead is None or lead._gone or lead._outcome is not None or self._closed:
@@ -876,7 +906,7 @@ class Preparations:
                 wanted=lambda age: self._wanted(group, age),
                 progress=lambda progress: self._progress(group, progress),
             )
-            self._record_end(group.waiting(), None)
+            # The timer ends the rows, also of runs that join from now on.
             with self._lock:
                 group.downloaded = done
                 group.downloaded_at = self._clock()
@@ -884,7 +914,6 @@ class Preparations:
             # A run that joined meanwhile starts it again, but never in a tight loop.
             group.retry_at = self._clock() + _POLL
         except DownloadFailed as error:
-            self._record_end(group.waiting(), error.reason)
             outcome = Outcome("failed", error.reason, error.wheels)
         except DatabaseError:
             logger.error("A package download stopped: the database is away")
@@ -893,13 +922,25 @@ class Preparations:
             logger.exception("A package download failed unexpectedly")
             outcome = Outcome("failed", "internal")
         finally:
-            with self._lock:
-                group.working = False
+            try:
                 if outcome is not None:
+                    self._fail(group, outcome)
+            finally:
+                with self._lock:
+                    self._worked(group)
+                self._wake.set()
+
+    def _fail(self, group: _Group, outcome: Outcome) -> None:
+        """
+        Ends the group with a failure. The rows are ended before the runs get their
+        outcome, because only a waiting run's row can be. A run that joins meanwhile has
+        no row yet and gets none.
+        """
+        with group.recording:
+            self._record_end(self._waiting(group), outcome.reason)
+            with self._lock:
+                if group.final is None:
                     self._finish(group, outcome)
-                self._tidy(group)
-                self._changed.notify_all()
-            self._wake.set()
 
     def _progress(self, group: _Group, progress: DownloadProgress) -> None:
         with self._lock:
@@ -929,7 +970,12 @@ class Preparations:
     def _record(
         self, group: _Group, listing: tuple[str, list[str], int | None] | None = None
     ) -> None:
-        """Records the downloads of members that have no row, or no list, yet."""
+        """Records the downloads of members that have no row, or no list, yet, and their
+        end once the download is over."""
+        with group.recording:
+            self._write_rows(group, listing)
+
+    def _write_rows(self, group: _Group, listing: tuple[str, list[str], int | None] | None) -> None:
         with self._lock:
             if listing is not None:
                 group.listing = listing
@@ -945,20 +991,28 @@ class Preparations:
                 for m in group.waiting()
                 if m._recorded and not m._listed and m._attempt is not None
             }
-        if listing is None or not unlisted:
+        if listing is None:
             return
-        digest, hashes, total = listing
-        listed = self._registry.list_wheels(
-            list(unlisted),
-            platform_id=self._platform_id,
-            list_sha256=digest,
-            wheels=hashes,
-            total_bytes=total,
-        )
-        for attempt in listed:
-            unlisted[attempt]._listed = True
-        if group.downloaded is not None and listed:
-            self._registry.finish_downloads(list(listed))
+        if unlisted:
+            digest, hashes, total = listing
+            for attempt in self._registry.list_wheels(
+                list(unlisted),
+                platform_id=self._platform_id,
+                list_sha256=digest,
+                wheels=hashes,
+                total_bytes=total,
+            ):
+                unlisted[attempt]._listed = True
+        with self._lock:
+            over = [
+                m
+                for m in group.waiting()
+                if group.downloaded is not None and m._listed and not m._ended
+            ]
+        if over:
+            self._registry.finish_downloads([m._attempt for m in over if m._attempt is not None])
+            for member in over:
+                member._ended = True
 
     def _record_end(self, members: Iterable[Member], reason: str | None) -> None:
         """Records how the downloads of these runs ended. Never stops the runs."""
@@ -967,6 +1021,8 @@ class Preparations:
             self._registry.finish_downloads(attempts, reason=reason)
         except DatabaseError as error:
             logger.warning("Cannot record the end of a package download error=%s", error)
+        except Exception:
+            logger.exception("Cannot record the end of a package download")
 
     # Callbacks and the end -----------------------------------------------------------------
 
