@@ -828,6 +828,89 @@ def test_a_rank_proves_the_image_and_lock_it_runs(tmp_path, monkeypatch):
     assert record["versions"] == {"python": platform.python_version()}
 
 
+def test_a_writer_stopped_before_the_rename_leaves_no_record(tmp_path, monkeypatch):
+    """A rank's record is published by one rename, as its proof is. The writer
+    of this test is a process of its own that exits at the point before the
+    rename: it sends no signal and reads no parent."""
+    plan, environment = proving_plan(tmp_path)
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(plan))
+    results = tmp_path / "results" / "7"
+    writer = tmp_path / "writer.py"
+    writer.write_text(WRITER)
+    env = {**os.environ, **proving_env(plan)}
+    done = subprocess.run(
+        [sys.executable, str(writer), str(HARNESS), str(plan_file), str(results)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 1 and done.stderr == "", done.stderr
+    final = results / "native.probe.0.rank0.json"
+    assert not final.exists()
+    # No record is left for the step to read, only the proof the writer wrote.
+    assert list(results.glob("*.json")) == [] and (results / "proof" / "rank0.json").is_file()
+    assert [path.name for path in results.glob("*.tmp")] == [final.name + ".tmp"]
+
+    # A writer that reaches the rename publishes the record and leaves no temporary.
+    prove_as(monkeypatch, str(environment))
+    record, status = bench.run_step(
+        plan, results, "native", "probe", 0, env=proving_env(plan), layout=bench.probe_layout(env)
+    )
+    assert status == 0
+    assert json.loads(final.read_text()) == record
+    assert list(results.glob("*.tmp")) == []
+
+
+WRITER = r"""
+import importlib.util
+import json
+import os
+import site
+import sys
+from pathlib import Path
+
+harness, plan_file, results = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("nest_bench", harness)
+bench = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = bench
+spec.loader.exec_module(bench)
+plan = json.loads(Path(plan_file).read_text())
+results = Path(results)
+
+# What the isolated interpreter of the environment reports.
+prefix = Path(plan["runner"]["environment_lock"]["path"]).parent / bench.ENVIRONMENT_NAME
+prefix.mkdir(parents=True, exist_ok=True)
+sys.prefix = str(prefix)
+library = f"{sys.base_prefix}/lib/python{sys.version_info.major}.{sys.version_info.minor}"
+places = site.getsitepackages(prefixes=[str(prefix)])
+sys.path = [library, f"{library}/lib-dynload", *places[:1]]
+(prefix / "pyvenv.cfg").write_text(
+    "home = /placeholder/bin\ninclude-system-site-packages = false\n"
+)
+
+env = {
+    "APPTAINER_CONTAINER": plan["runner"]["image"]["path"],
+    "SLURM_PROCID": "0",
+    "NEST_BENCH_JOB_INDEX": "0",
+    "SLURMD_NODENAME": "hgpn01",
+}
+layout = bench.probe_layout(env)
+results.mkdir(parents=True, exist_ok=True)
+(results / "job-index").write_text("0\n")
+bench.prove_runtime(plan, results, env=env)
+
+
+def stopped_before_the_rename(source, final):
+    sys.exit(1)
+
+
+os.replace = stopped_before_the_rename
+bench.run_step(plan, results, "native", "probe", 0, env=env, layout=layout)
+"""
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [

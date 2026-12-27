@@ -87,7 +87,7 @@ the exact plan. It never cancels a job.
 | `approve --plan … --approver … --expires … --out APPROVAL` | anywhere | Writes the operator's approval record for one plan digest, its Platform and budget. Submits nothing |
 | `submit --plan … --approval … --approval-digest …` | login node, after a GO | Checks the approval, budget and plan directory, then runs `sbatch` once per planned job, one job at a time, recording each in `submissions.json` |
 | `prove …` | inside one `srun` task, before any workload | Proves from inside the task's container which image file and environment lock are in use, and writes `proof/rank<N>.json` |
-| `run …` | inside one `srun` task | Probes the task's layout, runs one workload, writes one JSON record that says which image file, lock and environment its process ran in |
+| `run …` | inside one `srun` task | Probes the task's layout, runs one workload, writes one JSON record that says which image file, lock and environment its process ran in. The record is published by one rename, as a proof record is, so a task stopped while writing leaves none under its final name |
 | `reconcile --plan … --approval …` | login node | Checks every submitted job against `sacct` and writes `accounting.json` |
 | `report --plan … --results … --accounting …` | anywhere | Aggregates records into a report with dispersion, baseline comparison, provenance and a `verdict` |
 

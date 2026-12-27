@@ -2961,11 +2961,12 @@ def run_step(
     layout: dict | None = None,
 ) -> tuple[dict, int]:
     """
-    Runs one rank of one step and writes its record. Returns it and the exit
-    status. Until this rank's proof has accepted the runtime, nothing of the
-    environment is imported: `environment_versions` imports `torch` and `numpy`,
-    so it runs after the proof, and the record of a refused rank has `versions`
-    null.
+    Runs one rank of one step and writes its record, published by one rename as
+    the proof record is: a rank stopped while writing leaves no record under the
+    final name. Returns the record and the exit status. Until this rank's proof
+    has accepted the runtime, nothing of the environment is imported:
+    `environment_versions` imports `torch` and `numpy`, so it runs after the
+    proof, and the record of a refused rank has `versions` null.
     """
     env = dict(os.environ if env is None else env)
     variants = {v["name"]: v for v in plan["variants"]}
@@ -3014,7 +3015,10 @@ def run_step(
     rank = layout.get("rank")
     name = f"{variant}.{workload}.{round_index}.rank{rank if rank is not None else 'x'}.json"
     results.mkdir(parents=True, exist_ok=True)
-    (results / name).write_text(json.dumps(record, sort_keys=True) + "\n")
+    final = results / name
+    temporary = final.with_name(final.name + ".tmp")
+    temporary.write_text(json.dumps(record, sort_keys=True) + "\n")
+    os.replace(temporary, final)
     return record, status
 
 
