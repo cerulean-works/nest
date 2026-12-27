@@ -289,6 +289,12 @@ changes and bootstrap events are kept in an append-only audit log. See
 - Experimental API with potential breaking changes.
 - No isolation between Projects on the HPC side: all Runs share the Controller's
   HPC account and work directory.
+- The wheel store for Platforms without a compute network (#435; it can't be turned on
+  yet) doesn't separate Projects either. Projects may share one HPC user, and file
+  permissions don't separate them. Batch scripts run outside the container and can
+  change the store, even between the hash check and the installation. The finished
+  `.venv` can also be changed by any Project's job, as in any environment today. Only
+  separate HPC users close these gaps.
 - No per-user HPC accounts.
 - No automatic project source or data synchronization.
 - No authentication without a database (`NEST_CONTROLLER_AUTH=none`, the

@@ -387,6 +387,8 @@ class WheelSelector:
         return tuple(wheels)
 
     def _wheel(self, entry: dict[str, Any]) -> Wheel | Refusal:
+        if entry.keys() != _WHEEL_KEYS:
+            raise ValueError("Not a wheel's fields")
         name = _name(entry["name"])
         filename, url, sha256, size = (entry[k] for k in ("filename", "url", "sha256", "size"))
         try:
@@ -441,6 +443,11 @@ _CHILD_LIMITS = frozenset(
 )
 
 
+# What `selection_child` sends for each entry.
+_WHEEL_KEYS = frozenset({"name", "version", "filename", "url", "sha256", "size"})
+_REFUSAL_KEYS = frozenset({"name", "version", "reason"})
+
+
 def _name(value: str) -> str:
     if not is_normalized_name(value) or len(value) > 200:
         raise ValueError("Not a normalized package name")
@@ -448,6 +455,8 @@ def _name(value: str) -> str:
 
 
 def _refusal(entry: dict[str, Any]) -> Refusal:
+    if entry.keys() != _REFUSAL_KEYS:
+        raise ValueError("Not a refusal's fields")
     if entry["reason"] not in _CHILD_REFUSALS:
         raise ValueError("Unknown refusal")
     version = entry["version"]

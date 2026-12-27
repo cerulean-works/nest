@@ -638,6 +638,13 @@ def test_an_allowed_host_must_be_a_plain_name(host):
 # The child's answer is checked again -------------------------------------------------
 
 
+def _without(entry, key):
+    return {k: v for k, v in entry.items() if k != key}
+
+
+_REFUSED = {"name": "p0", "version": None, "reason": "git"}
+
+
 def _entry(**changes):
     return {
         "name": "p0",
@@ -693,6 +700,11 @@ def _entry(**changes):
             {"wheels": [], "refused": [{"name": "p0", "version": v, "reason": "git"}]}
             for v in (False, 0, [], {})
         ),
+        # Every entry has exactly its own fields.
+        {"wheels": [_entry(more=1)], "refused": []},
+        *({"wheels": [_without(_entry(), key)], "refused": []} for key in _entry()),
+        {"wheels": [], "refused": [{**_REFUSED, "more": 1}]},
+        *({"wheels": [], "refused": [_without(_REFUSED, key)]} for key in _REFUSED),
     ],
 )
 def test_an_invalid_answer_is_never_used(answer, caplog):

@@ -4652,6 +4652,7 @@ class SlurmBackend:
         account: str | None = None,
         partition: str | None = None,
         log_in_attempt: tuple[str, int] | None = None,
+        wheel_store: tuple[str, str] | None = None,
     ) -> int:
         """
         Submits the environment build script for a staged environment directory.
@@ -4683,6 +4684,9 @@ class SlurmBackend:
                 attempt number whose own directory gets the build's Slurm output
                 (`env-<job>.out`, see [`backends.slurm.SlurmBackend.log_path`]);
                 unset writes it to the work directory.
+            wheel_store (`tuple[str, str]`, *optional*): The Platform's wheel store and
+                the SHA-256 of this run's list in it (see [`wheel_store`]). The build
+                then installs those wheels only.
 
         Returns:
             `int`: Environment build job ID. Does not wait for completion.
@@ -4732,6 +4736,7 @@ class SlurmBackend:
                 self.config.shape.env_link_mode,
                 self.build_container_executable,
                 self.config.compute_network,
+                *(wheel_store or ()),
             ),
             **output,
         )
