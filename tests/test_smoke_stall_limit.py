@@ -44,7 +44,9 @@ def alive(marker: str) -> list[int]:
     return found
 
 
-@unittest.skipUnless(shutil.which("bash") and shutil.which("timeout"), "needs bash and timeout")
+@unittest.skipUnless(
+    all(shutil.which(c) for c in ("bash", "setsid", "timeout")), "needs bash, setsid and timeout"
+)
 class SmokeStallLimitTest(unittest.TestCase):
     def run_smoke(self, network_create: str) -> tuple[subprocess.CompletedProcess, float]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -71,10 +73,9 @@ class SmokeStallLimitTest(unittest.TestCase):
             if not alive(marker):
                 return
             time.sleep(0.1)
-        pids = alive(marker)
-        for pid in pids:
-            os.kill(pid, 9)
-        self.fail(f"left running past the limit: {pids}")
+        # Not killed here: a command line doesn't prove that this test started it. What the
+        # test left ends by itself, when its sleep does.
+        self.fail(f"left running past the limit: {alive(marker)}")
 
     def test_a_reparented_grandchild_ignoring_term_is_gone_at_the_limit(self):
         # TERM ends the middle bash; its child ignores TERM, is re-parented and holds
