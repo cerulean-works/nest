@@ -61,13 +61,19 @@ def sha256_of(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+MINIMAL_LOCK = (
+    'version = 1\n\n[[package]]\nname = "bench"\nversion = "0"\nsource = { virtual = "." }\n'
+)
+"""A `uv.lock` of a project that depends on nothing."""
+
+
 def runner_on(directory, **changes):
     """A structured runner whose image file and lock exist in `directory`."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     image, lock = directory / "runtime.sif", directory / "uv.lock"
     image.write_bytes(b"fake image\n")
-    lock.write_text("version = 1\n")
+    lock.write_text(MINIMAL_LOCK)
     runner = {
         "container": "apptainer",
         "image": {"path": str(image), "sha256": sha256_of(image)},
@@ -79,11 +85,15 @@ def runner_on(directory, **changes):
 
 def proof_of(plan, rank=0):
     """A proof record in which `rank` established the plan's image, lock and an
-    environment holding exactly what the lock names."""
+    environment holding exactly what the lock installs here."""
     image, lock = plan["runner"]["image"], plan["runner"]["environment_lock"]
     environment = str(Path(lock["path"]).parent / bench.ENVIRONMENT_NAME)
     lock_file = Path(lock["path"])
-    locked = bench.locked_packages(lock_file.read_bytes()) if lock_file.exists() else {}
+    kept = (
+        bench.kept_packages(lock_file.read_bytes(), bench.marker_environment())[0]
+        if lock_file.exists()
+        else {}
+    )
     record = {
         "schema": bench.PROOF_SCHEMA,
         "plan": plan["digest"],
@@ -96,8 +106,8 @@ def proof_of(plan, rank=0):
         "environment": {
             "prefix": environment,
             "expected": environment,
-            "locked": locked,
-            "installed": dict(locked),
+            "kept": kept,
+            "installed": dict(kept),
         },
         "problems": [],
         "matches": True,
@@ -775,10 +785,19 @@ REGISTRY = 'registry = "https://pypi.org/simple"'
 
 
 def lock_text(*packages):
-    """A `uv.lock` that, after its project, names `packages` of `(name, version, source)`."""
-    return LOCK_HEAD + "".join(
-        f'\n[[package]]\nname = "{name}"\nversion = "{version}"\nsource = {{ {source} }}\n'
-        for name, version, source in packages
+    """
+    A `uv.lock` whose project depends on `packages`, each `(name, version, source)`.
+    As in a real lock, a package is installed only because the project's
+    dependencies reach it.
+    """
+    requirements = "".join(f'    {{ name = "{name}" }},\n' for name, _, _ in packages)
+    return (
+        LOCK_HEAD
+        + (f"dependencies = [\n{requirements}]\n" if requirements else "")
+        + "".join(
+            f'\n[[package]]\nname = "{name}"\nversion = "{version}"\nsource = {{ {source} }}\n'
+            for name, version, source in packages
+        )
     )
 
 
@@ -795,7 +814,7 @@ def install(environment: Path, packages: dict) -> None:
 
 
 def environment_of(tmp_path, packages, *, locked=None, rank_plan=None):
-    """A plan whose lock names `locked` (by default `packages`) and whose project
+    """A plan whose lock installs `locked` (by default `packages`) and whose project
     environment holds `packages`; returns the plan, the lock file and the environment."""
     runner = runner_on(tmp_path / "runtime")
     lock = Path(runner["environment_lock"]["path"])
@@ -810,37 +829,270 @@ def environment_of(tmp_path, packages, *, locked=None, rank_plan=None):
     return plan_for(value), lock, environment
 
 
-def test_locked_packages_are_the_locks_installed_packages():
-    """The project itself is installed by nothing when it is virtual; every other
-    package is, from any source. Names are compared as Python normalizes them."""
-    text = lock_text(
-        ("Demo_Math", "1.2.3", REGISTRY),
-        ("local.tool", "0.1", 'editable = "."'),
-        ("from-git", "2.0", 'git = "https://example.invalid/a.git"'),
-        ("from-url", "3", 'url = "https://example.invalid/w.whl"'),
-        ("from-path", "4", 'path = "../pkg"'),
+BOX = {
+    "python_version": "3.14",
+    "python_full_version": "3.14.0",
+    "os_name": "posix",
+    "sys_platform": "linux",
+    "platform_release": "6.8.0",
+    "platform_system": "Linux",
+    "platform_machine": "x86_64",
+    "platform_python_implementation": "CPython",
+    "implementation_name": "cpython",
+    "implementation_version": "3.14.0",
+}
+"""A marker environment of one interpreter: Linux, CPython 3.14.0."""
+
+
+def test_the_marker_environment_is_the_interpreter_s():
+    found = bench.marker_environment()
+    assert sorted(found) == sorted(bench._MARKER_KEYS[:-1])  # no extra is asked for
+    assert found["python_version"] == f"{sys.version_info.major}.{sys.version_info.minor}"
+    import platform
+
+    assert found["python_full_version"] == platform.python_version()
+    assert (found["sys_platform"], found["os_name"], found["implementation_name"]) == (
+        sys.platform,
+        os.name,
+        sys.implementation.name,
     )
-    assert bench.locked_packages(text.encode()) == {
-        "demo-math": "1.2.3",
-        "local-tool": "0.1",
-        "from-git": "2.0",
-        "from-url": "3",
-        "from-path": "4",
+
+
+@pytest.mark.parametrize(
+    ("marker", "holds"),
+    [
+        # every key, with both string operators
+        *[(f"{key} == '{value}'", True) for key, value in BOX.items()],
+        *[(f"{key} != '{value}'", False) for key, value in BOX.items()],
+        ("'linux' == sys_platform", True),
+        ("sys_platform == 'linux' and os_name == 'posix'", True),
+        ("sys_platform == 'win32' or os_name == 'posix'", True),
+        ("sys_platform == 'win32' and os_name == 'posix'", False),
+        ("(sys_platform == 'win32' or (os_name == 'posix')) and sys_platform == 'linux'", True),
+        ("'inux' in sys_platform", True),
+        ("'inux' not in sys_platform", False),
+        # versions as PEP 440 orders them, on the keys compared as versions
+        ("python_version > '3.13'", True),
+        ("python_version > '3.14'", False),
+        ("python_version >= '3.14'", True),
+        ("python_version < '3.14.1'", True),
+        ("python_version <= '3.14'", True),
+        ("python_full_version == '3.14'", True),  # zero-padded
+        ("python_full_version == '3.14.*'", True),
+        ("python_full_version == '3.14.0'", True),
+        ("python_full_version != '3.14'", False),
+        ("python_full_version ~= '3.14.0'", True),
+        ("python_full_version ~= '3.13.0'", False),
+        ("python_full_version < '3.14.0rc1'", False),
+        ("python_full_version > '3.14.0rc1'", True),
+        ("python_full_version < '3.14.0.post1'", True),
+        ("python_full_version < '3.14.0.dev1'", False),
+        ("implementation_version == '3.14'", True),
+        ("python_version === '3.14'", True),
+        # strings where no version is
+        ("platform_release == '6.8.0'", True),
+    ],
+)
+def test_a_marker_is_evaluated_as_packaging_evaluates_it(marker, holds):
+    from packaging.markers import Marker
+
+    assert Marker(marker).evaluate(BOX) is holds
+    assert bench.evaluate_marker(marker, BOX) is holds
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "extra == 's3'",  # no extra is asked for
+        "sys_platform == 'linux' and extra == 's3'",
+        "roof == 'linux'",  # not a key
+        "sys_platform != sys_platform and platform_system < 'Windows'",  # strings are not ordered
+        "python_full_version ~= 'linux'",  # `~=` of no version
+        "sys_platform === 32",  # not a string
+        "python_version == '3.14' or",
+        "(sys_platform == 'linux'",
+        "sys_platform =~ 'linux'",
+        "",
+    ],
+)
+def test_a_marker_the_proof_cannot_decide_names_itself(marker):
+    with pytest.raises(
+        bench.BenchError, match="the lock has a requirement the proof cannot decide"
+    ):
+        bench.evaluate_marker(marker, BOX)
+
+
+def test_kept_packages_are_reached_from_the_project_through_true_markers():
+    """A plain `uv sync` installs what the project's dependencies reach on this
+    platform, with the `dev` group; it installs no other group, no extra and no
+    package that nothing depends on."""
+    text = """
+version = 1
+
+[[package]]
+name = "bench"
+version = "0"
+source = { virtual = "." }
+dependencies = [
+    { name = "plain" },
+    { name = "kept-here", marker = "sys_platform == 'linux'" },
+    { name = "only-elsewhere", marker = "sys_platform == 'win32'" },
+    { name = "with-extra", extra = ["tools"] },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "dev-tool" },
+]
+test = [
+    { name = "test-tool" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "only-elsewhere", marker = "sys_platform == 'win32'" },
+    { name = "optional", marker = "extra == 's3'" },
+]
+
+[[package]]
+name = "plain"
+version = "2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nested" },
+]
+
+[[package]]
+name = "nested"
+version = "0.1"
+source = { path = "../nested" }
+
+[[package]]
+name = "kept-here"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "only-elsewhere"
+version = "3.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "with-extra"
+version = "4.0"
+source = { registry = "https://pypi.org/simple" }
+
+[package.optional-dependencies]
+tools = [
+    { name = "tool", marker = "sys_platform == 'linux'" },
+    { name = "elsewhere-tool", marker = "sys_platform == 'win32'" },
+]
+
+[[package]]
+name = "tool"
+version = "5.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "elsewhere-tool"
+version = "6.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "dev-tool"
+version = "7.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "test-tool"
+version = "8.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "optional"
+version = "9.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "orphan"
+version = "10.0"
+source = { registry = "https://pypi.org/simple" }
+"""
+    kept, problems = bench.kept_packages(text.encode(), BOX)
+    assert problems == []
+    assert kept == {
+        "plain": "2.0",
+        "nested": "0.1",
+        "kept-here": "1.0",
+        "with-extra": "4.0",
+        "tool": "5.0",
+        "dev-tool": "7.0",
     }
-    # A package without a source is installed too; a virtual one is not.
-    assert bench.locked_packages(b'version = 1\n[[package]]\nname = "a"\nversion = "1"\n') == {
-        "a": "1"
-    }
-    assert bench.locked_packages(LOCK_HEAD.encode()) == {}
-    assert bench.locked_packages(b"version = 1\n") == {}
+    # On the other platform the other packages are installed.
+    elsewhere = {**BOX, "sys_platform": "win32", "os_name": "nt", "platform_system": "Windows"}
+    assert bench.kept_packages(text.encode(), elsewhere) == (
+        {
+            "plain": "2.0",
+            "nested": "0.1",
+            "only-elsewhere": "3.0",
+            "with-extra": "4.0",
+            "elsewhere-tool": "6.0",
+            "dev-tool": "7.0",
+        },
+        [],
+    )
+    # An environment with a package of a group that is not installed, or with an
+    # extra's package, holds more than the lock installs here.
+    assert bench.environment_problems({**kept, "test-tool": "8.0"}, kept) == [
+        "the environment holds test-tool 8.0, which the lock does not install here"
+    ]
+    # The project itself is installed when it is built from the project's directory.
+    built = text.replace('source = { virtual = "." }', 'source = { editable = "." }', 1)
+    assert bench.kept_packages(built.encode(), BOX)[0]["bench"] == "0"
+    assert bench.kept_packages(LOCK_HEAD.encode(), BOX) == ({}, [])
     for data, message in [
         (b"version = 1\n[[package]", "not a readable uv.lock"),
         (b"\xff\xfe", "not a readable uv.lock"),
         (b'version = 1\n[[package]]\nname = "a"\n', "without a name or version"),
-        (b'version = 1\n[[package]]\nversion = "1"\n', "without a name or version"),
+        (b"version = 1\n", "names no project package"),
     ]:
-        with pytest.raises(bench.BenchError, match=message):
-            bench.locked_packages(data)
+        kept, problems = bench.kept_packages(data, BOX)
+        assert kept == {} and re.search(message, problems[0]), problems
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("extra", "names an extra"),
+        ("resolution-markers", "more than one package in the lock"),
+        ("fork", "more than one package in the lock"),
+        ("field", "has the fields \\['specifier'\\]"),
+        ("dangling", "names a dependency nobody without a package"),
+        ("marker", "the lock has a requirement the proof cannot decide: .roof == 'linux'"),
+    ],
+)
+def test_a_requirement_the_proof_cannot_decide_is_a_named_problem(change, message):
+    """Nothing is guessed: the kept packages are empty and the problem says what
+    the lock holds that the proof cannot place."""
+    plain = '\n[[package]]\nname = "plain"\nversion = "1.0"\nsource = { registry = "a" }\n'
+    dependency = '    { name = "plain" },\n'
+    text = LOCK_HEAD + "dependencies = [\n" + dependency + "]\n"
+    if change == "extra":
+        text = text.replace(dependency, '    { name = "plain", marker = "extra == \'s3\'" },\n')
+    elif change == "resolution-markers":
+        text += plain + "resolution-markers = [\"python_version < '3.9'\"]\n"
+    elif change == "fork":
+        text += plain + plain.replace('"1.0"', '"2.0"')
+    elif change == "dangling":
+        text = text.replace('name = "plain" }', 'name = "nobody" }')
+    elif change == "field":
+        text = text.replace('{ name = "plain" }', '{ name = "plain", specifier = ">=1" }')
+    elif change == "marker":
+        text = text.replace(
+            '{ name = "plain" }', '{ name = "plain", marker = "roof == \'linux\'" }'
+        )
+    kept, problems = bench.kept_packages(text.encode(), BOX)
+    assert kept == {} and len(problems) == 1 and re.search(message, problems[0]), problems
 
 
 def test_installed_packages_read_the_environment_not_sys_path(tmp_path):
@@ -893,18 +1145,18 @@ def test_installed_packages_are_read_from_every_place_the_interpreter_names(tmp_
 
 
 def test_environment_problems_name_each_difference():
-    locked = {"demo-math": "1.2.3", "numpy": "2.1.0"}
-    assert bench.environment_problems(dict(locked), locked) == []
-    assert bench.environment_problems({"demo-math": "1.2.3", "extra": "1"}, locked) == [
-        "the environment is missing numpy 2.1.0, which the lock names",
-        "the environment holds extra 1, which the lock does not name",
+    kept = {"demo-math": "1.2.3", "numpy": "2.1.0"}
+    assert bench.environment_problems(dict(kept), kept) == []
+    assert bench.environment_problems({"demo-math": "1.2.3", "extra": "1"}, kept) == [
+        "the environment is missing numpy 2.1.0, which the lock installs here",
+        "the environment holds extra 1, which the lock does not install here",
     ]
-    assert bench.environment_problems({"demo-math": "1.2.4", "numpy": "2.1.0"}, locked) == [
-        "the environment holds demo-math 1.2.4; the lock names 1.2.3"
+    assert bench.environment_problems({"demo-math": "1.2.4", "numpy": "2.1.0"}, kept) == [
+        "the environment holds demo-math 1.2.4; the lock installs 1.2.3 here"
     ]
-    assert bench.environment_problems({}, locked) == [
-        "the environment is missing demo-math 1.2.3, which the lock names",
-        "the environment is missing numpy 2.1.0, which the lock names",
+    assert bench.environment_problems({}, kept) == [
+        "the environment is missing demo-math 1.2.3, which the lock installs here",
+        "the environment is missing numpy 2.1.0, which the lock installs here",
     ]
 
 
@@ -914,32 +1166,141 @@ def test_environment_problems_name_each_difference():
         ({"demo-math": "1.2.3", "other-pkg": "0.1"}, None),
         ({"demo-math": "1.2.3"}, "the environment is missing other-pkg 0.1"),
         ({}, "the environment is missing demo-math 1.2.3"),
-        ({"demo-math": "1.2.3", "other-pkg": "0.2"}, "other-pkg 0.2; the lock names 0.1"),
+        ({"demo-math": "1.2.3", "other-pkg": "0.2"}, "other-pkg 0.2; the lock installs 0.1 here"),
         ({"demo-math": "1.2.3", "other-pkg": "0.1", "extra": "9"}, "holds extra 9"),
     ],
 )
-def test_a_rank_proves_that_the_environment_holds_what_the_lock_names(
+def test_a_rank_proves_that_the_environment_holds_what_the_lock_installs(
     tmp_path, monkeypatch, packages, message
 ):
     """uv's words do not check the environment against the lock: one that is empty,
     partly installed, at another version or holding more runs all the same."""
-    locked = {"demo-math": "1.2.3", "other-pkg": "0.1"}
-    plan, _, environment = environment_of(tmp_path, packages, locked=locked)
+    wanted = {"demo-math": "1.2.3", "other-pkg": "0.1"}
+    plan, _, environment = environment_of(tmp_path, packages, locked=wanted)
     monkeypatch.setattr(sys, "prefix", str(environment))
     results = tmp_path / "results" / "7"
     record, status = bench.prove_runtime(plan, results, env=proving_env(plan))
     if message is None:
-        assert status == 0 and record["problems"] == [], record
+        assert status == 0 and record["problems"] == [], record["problems"]
         assert record["environment"] == {
             "prefix": str(environment.resolve()),
             "expected": str(environment.resolve()),
-            "locked": locked,
-            "installed": locked,
+            "kept": wanted,
+            "installed": wanted,
         }
     else:
         assert status == 1 and record["matches"] is False
         assert [problem for problem in record["problems"] if message in problem], record["problems"]
         assert bench.check_job_proof(plan, results)[0]["matches"] is False
+
+
+def marker_lock(here: str) -> str:
+    """A lock whose project depends on one package on this platform (`here` is its
+    `sys.platform`) and on another only elsewhere."""
+    return f"""version = 1
+
+[[package]]
+name = "bench"
+version = "0"
+source = {{ virtual = "." }}
+dependencies = [
+    {{ name = "on-here", marker = "sys_platform == '{here}'" }},
+    {{ name = "only-elsewhere", marker = "sys_platform != '{here}'" }},
+]
+
+[[package]]
+name = "on-here"
+version = "1.0"
+source = {{ registry = "https://pypi.org/simple" }}
+
+[[package]]
+name = "only-elsewhere"
+version = "2.0"
+source = {{ registry = "https://pypi.org/simple" }}
+"""
+
+
+@pytest.mark.parametrize(
+    ("packages", "message"),
+    [
+        ({"on-here": "1.0"}, None),
+        ({}, "the environment is missing on-here 1.0"),
+        ({"on-here": "1.0", "only-elsewhere": "2.0"}, "only-elsewhere 2.0"),
+        ({"on-here": "0.9"}, "on-here 0.9; the lock installs 1.0 here"),
+    ],
+)
+def test_a_rank_proves_against_what_the_lock_installs_on_its_platform(
+    tmp_path, monkeypatch, packages, message
+):
+    """A lock names a package for every platform, Python version and extra the project
+    allows; a marker says where each is installed. On this platform only `on-here`
+    is installed by anything, so an environment without `only-elsewhere` is the
+    right one, and an environment that holds it holds more than the lock installs."""
+    runner = runner_on(tmp_path / "runtime")
+    lock = Path(runner["environment_lock"]["path"])
+    lock.write_text(marker_lock(sys.platform))
+    runner["environment_lock"]["sha256"] = sha256_of(lock)
+    value = matrix(runner=runner, variants=[{"name": "native", "srun": {}}])
+    value["allocation"].update(gpus_per_node=2, cpus_per_task=2)
+    environment = lock.parent / ".venv"
+    environment.mkdir()
+    install(environment, packages)
+    monkeypatch.setattr(sys, "prefix", str(environment))
+    plan = plan_for(value)
+    results = tmp_path / "results" / "7"
+    for rank in range(plan["allocation"]["world_size"]):
+        record, status = bench.prove_runtime(plan, results, env=proving_env(plan, rank))
+        if message is None:
+            assert status == 0 and record["problems"] == [], record["problems"]
+        else:
+            assert status == 1 and [p for p in record["problems"] if message in p], record[
+                "problems"
+            ]
+    assert bench.check_job_proof(plan, results)[0]["matches"] is (message is None)
+
+
+def test_this_repository_s_lock_is_resolved_as_uv_resolves_it():
+    """What the proof keeps from the lock of this repository equals what uv exports
+    from it for this machine without the network: the default group, no extra, and
+    the markers that hold here."""
+    if shutil.which("uv") is None:
+        pytest.skip("uv is not installed")
+    from packaging.markers import Marker
+
+    done = subprocess.run(
+        [
+            "uv",
+            "export",
+            "--frozen",
+            "--offline",
+            "--no-hashes",
+            "--no-emit-project",
+            "--no-header",
+            "--no-annotate",
+            "--format",
+            "requirements.txt",
+            "--quiet",
+        ],
+        check=False,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    exported = {}
+    for line in filter(None, (line.strip() for line in done.stdout.splitlines())):
+        requirement, _, marker = line.partition(";")
+        if marker and not Marker(marker).evaluate():
+            continue
+        name, version = requirement.strip().split("==")
+        exported[bench._normalize_name(name)] = version
+    data = (ROOT / "uv.lock").read_bytes()
+    kept, problems = bench.kept_packages(data, bench.marker_environment())
+    assert problems == []
+    for package in bench._read_lock(data):
+        if bench._project(package):  # the project itself is not exported
+            del kept[bench._normalize_name(package["name"])]
+    assert kept == exported
 
 
 def test_a_proof_reads_the_lock_with_the_python_it_runs_in(tmp_path, monkeypatch):
@@ -948,7 +1309,7 @@ def test_a_proof_reads_the_lock_with_the_python_it_runs_in(tmp_path, monkeypatch
     monkeypatch.setattr(sys, "prefix", str(environment))
     monkeypatch.setitem(sys.modules, "tomllib", None)
     record, status = bench.prove_runtime(plan, tmp_path / "results" / "7", env=proving_env(plan))
-    assert status == 1 and record["environment"]["locked"] == {}
+    assert status == 1 and record["environment"]["kept"] == {}
     assert any("no tomllib" in problem for problem in record["problems"]), record["problems"]
 
 
@@ -969,7 +1330,7 @@ def test_the_proof_checker_compares_the_environment_with_the_lock_again(tmp_path
             {"installed": {"demo-math": "1.2.3", "extra": "1"}},
             "rank 0: the environment holds extra",
         ),
-        ({"locked": None}, "rank 0: the proof does not record"),
+        ({"kept": None}, "rank 0: the proof does not record"),
         ({"installed": {"Demo_Math": "1.2.3"}}, "rank 0: the proof does not record"),
         ({"installed": "demo-math 1.2.3"}, "rank 0: the proof does not record"),
     ]:

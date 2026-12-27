@@ -42,6 +42,7 @@ import importlib.metadata
 import json
 import math
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -1789,13 +1790,12 @@ def _normalize_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def locked_packages(data: bytes) -> dict[str, str]:
-    """
-    The packages a `uv.lock` installs, as `{name: version}` with the names as
-    Python normalizes them. A package with a `virtual` source (the project and
-    its workspace members when they are not built) is installed by nothing;
-    every other package is, from a registry, a URL, Git or a local path.
-    """
+_UNDECIDABLE = "the lock has a requirement the proof cannot decide"
+"""How a problem the proof cannot resolve starts, as against one it resolved and found."""
+
+
+def _read_lock(data: bytes) -> list:
+    """The `[[package]]` entries of a `uv.lock`."""
     try:
         import tomllib
     except ImportError:
@@ -1806,14 +1806,335 @@ def locked_packages(data: bytes) -> dict[str, str]:
         packages = tomllib.loads(data.decode("utf-8")).get("package")
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         raise _fail("the approved environment lock is not a readable uv.lock") from None
-    locked = {}
-    for package in packages or []:
+    packages = [] if packages is None else packages
+    if not isinstance(packages, list) or any(not isinstance(p, dict) for p in packages):
+        raise _fail("the approved environment lock is not a readable uv.lock")
+    return packages
+
+
+_MARKER_KEYS = (
+    "python_version",
+    "python_full_version",
+    "os_name",
+    "sys_platform",
+    "platform_release",
+    "platform_system",
+    "platform_machine",
+    "platform_python_implementation",
+    "implementation_name",
+    "implementation_version",
+    "extra",
+)
+"""The environment keys a PEP 508 marker may name; the last names an optional extra."""
+_VERSION_KEYS = (
+    "python_version",
+    "python_full_version",
+    "platform_release",
+    "implementation_version",
+)
+"""The keys compared as versions when both sides are one, as packaging compares them."""
+_MARKER_TOKEN = re.compile(
+    r"\s*(?:(?P<word>[A-Za-z_][A-Za-z0-9_.]*)|(?P<string>'[^']*'|\"[^\"]*\")"
+    r"|(?P<op>===|==|!=|~=|<=|>=|<|>)|(?P<brace>[()]))"
+)
+_VERSION_TEXT = re.compile(
+    r"^\s*v?(?:(?P<epoch>\d+)!)?(?P<release>\d+(?:\.\d+)*)"
+    r"(?P<pre>[._-]?(?P<pre_l>a|b|c|alpha|beta|pre|preview|rc)[._-]?(?P<pre_n>\d+)?)?"
+    r"(?P<post>-(?P<post_n1>\d+)|[._-]?(?P<post_l>post|rev|r)[._-]?(?P<post_n2>\d*)?)?"
+    r"(?P<dev>[._-]?dev[._-]?(?P<dev_n>\d*)?)?"
+    r"(?:\+(?P<local>[a-z0-9]+(?:[._-][a-z0-9]+)*))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def marker_environment() -> dict[str, str]:
+    """The values of the interpreter that runs, for every key a marker names but `extra`."""
+    version = sys.version_info
+    return {
+        "python_version": f"{version.major}.{version.minor}",
+        "python_full_version": platform.python_version(),
+        "os_name": os.name,
+        "sys_platform": sys.platform,
+        "platform_release": platform.release(),
+        "platform_system": platform.system(),
+        "platform_machine": platform.machine(),
+        "platform_python_implementation": platform.python_implementation(),
+        "implementation_name": sys.implementation.name,
+        "implementation_version": ".".join(str(part) for part in sys.implementation.version[:3]),
+    }
+
+
+def _version_key(text: str) -> tuple | None:
+    """
+    What orders `text` as a PEP 440 version: its epoch, its release, and where it
+    stands before, at or after a release (pre-release, post-release, development
+    release). The local part takes no part. None when `text` is no such version.
+    """
+    found = _VERSION_TEXT.match(text)
+    if not found:
+        return None
+    letters = {"alpha": "a", "beta": "b", "c": "rc", "pre": "rc", "preview": "rc"}
+    if found.group("pre"):
+        letter = found.group("pre_l").lower()
+        stage = (1, letters.get(letter, letter), int(found.group("pre_n") or 0))
+    elif found.group("dev") and not found.group("post"):
+        stage = (0, "", 0)  # a development release sorts before the release
+    else:
+        stage = (2, "", 0)
+    if found.group("post"):
+        after = (1, int(found.group("post_n1") or found.group("post_n2") or 0))
+    else:
+        after = (0, 0)
+    before = (0, int(found.group("dev_n") or 0)) if found.group("dev") else (1, 0)
+    release = tuple(int(part) for part in found.group("release").split("."))
+    return (int(found.group("epoch") or 0), release, stage, after, before)
+
+
+def _version_matches(left: str, op: str, right: str) -> bool | None:
+    """
+    Whether the version `left` meets `op` and `right` as packaging reads them
+    (`== 3.10.*` is a prefix match). None when either is no version, so that the
+    comparison is left to strings.
+    """
+    prefix = op == "==" and right.endswith(".*")
+    whole, spec = _version_key(left), _version_key(right[:-2] if prefix else right)
+    if whole is None or spec is None:
+        return None
+    size = max(len(whole[1]), len(spec[1]))  # `3.10` equals `3.10.0`
+    release, wanted = (
+        whole[1] + (0,) * (size - len(whole[1])),
+        spec[1] + (0,) * (size - len(spec[1])),
+    )
+    whole_key, spec_key = (whole[0], release, *whole[2:]), (spec[0], wanted, *spec[2:])
+    if op == "~=":
+        depth = max(len(spec[1]) - 1, 1)  # `~= 3` is `>= 3, == 3.*`
+        return whole_key >= spec_key and release[:depth] == wanted[:depth]
+    if op == "==" and (prefix or spec[1][-1] == 0):
+        # A prefix match: `== 3.10.*`, and `== 3.10.0` as packaging reads it.
+        depth = len(spec[1]) - 1 if prefix else len(spec[1]) - (1 if spec[1][-1] == 0 else 0)
+        return whole[0] == spec[0] and release[:depth] == wanted[:depth]
+    if op == "!=":
+        return not _version_matches(left, "==", right)
+    return {
+        "==": whole_key == spec_key,
+        "<": whole_key < spec_key,
+        "<=": whole_key <= spec_key,
+        ">": whole_key > spec_key,
+        ">=": whole_key >= spec_key,
+    }[op]
+
+
+def _marker_tokens(text: str) -> list:
+    tokens, position = [], 0
+    while position < len(text) and text[position:].strip():
+        found = _MARKER_TOKEN.match(text, position)
+        if not found or found.lastgroup is None:
+            raise _fail(f"{_UNDECIDABLE}: {text!r}")
+        tokens.append((found.lastgroup, found.group(found.lastgroup)))
+        position = found.end()
+    return tokens
+
+
+class _Marker:
+    """A PEP 508 marker, read and evaluated for one environment."""
+
+    def __init__(self, text: str, environment: dict[str, str]):
+        self.text, self.environment, self.tokens = text, environment, _marker_tokens(text)
+        self.position = 0
+
+    def peek(self) -> tuple[str, str] | None:
+        return self.tokens[self.position] if self.position < len(self.tokens) else None
+
+    def take(self, kind: str) -> tuple[str, str]:
+        found = self.peek()
+        if found is None or found[0] != kind:
+            raise _fail(f"{_UNDECIDABLE}: {self.text!r}")
+        self.position += 1
+        return found
+
+    def word(self, word: str) -> bool:
+        """Takes the word `word` when it comes next, in either case."""
+        found = self.peek()
+        if found and found[0] == "word" and found[1].lower() == word:
+            self.position += 1
+            return True
+        return False
+
+    def expression(self) -> bool:
+        value = self.term()
+        while self.word("or"):
+            value = self.term() or value
+        return value
+
+    def term(self) -> bool:
+        value = self.comparison()
+        while self.word("and"):
+            value = self.comparison() and value
+        return value
+
+    def comparison(self) -> bool:
+        if self.peek() and self.peek() == ("brace", "("):
+            self.take("brace")
+            value = self.expression()
+            if self.take("brace")[1] != ")":
+                raise _fail(f"{_UNDECIDABLE}: {self.text!r}")
+            return value
+        key, left = self.operand()
+        if self.word("in"):
+            return left in self.operand()[1]
+        if self.word("not"):
+            self.take("word")  # `in`
+            return left not in self.operand()[1]
+        op = self.take("op")[1]
+        other_key, right = self.operand()
+        return self.compare(key or other_key, left, op, right)
+
+    def operand(self) -> tuple[str | None, str]:
+        """The environment key a side names (None for a string) and the side's value."""
+        found = (
+            self.take("word")
+            if (peek := self.peek()) and peek[0] == "word"
+            else self.take("string")
+        )
+        if found[0] == "string":
+            return None, found[1][1:-1]
+        if found[1].lower() not in _MARKER_KEYS:
+            raise _fail(f"{_UNDECIDABLE}: {self.text!r}")
+        key = found[1].lower()
+        if key == "extra":
+            raise _fail(f"{_UNDECIDABLE}: {self.text!r} names an extra")
+        return key, self.environment[key]
+
+    def compare(self, key: str | None, left: str, op: str, right: str) -> bool:
+        if key == "extra":
+            raise _fail(f"{_UNDECIDABLE}: {self.text!r} names an extra")
+        if op == "===":
+            return left == right
+        if key in _VERSION_KEYS:
+            decided = _version_matches(left, op, right)
+            if decided is not None:
+                return decided
+        if op in ("==", "!="):
+            return (left == right) if op == "==" else left != right
+        # As packaging reads it: strings are only ever equal or different, never ordered.
+        raise _fail(f"{_UNDECIDABLE}: {self.text!r} compares strings with {op}")
+
+
+def evaluate_marker(marker: str, environment: dict[str, str]) -> bool:
+    """Whether `marker` holds in `environment`; one the proof cannot decide is a problem."""
+    reader = _Marker(marker, environment)
+    value = reader.expression()
+    if reader.peek() is not None:
+        raise _fail(f"{_UNDECIDABLE}: {marker!r}")
+    return value
+
+
+def _project(package: dict) -> bool:
+    """Whether a package is built from the project: the project itself or a member of it."""
+    source = package.get("source")
+    return isinstance(source, dict) and ("virtual" in source or "editable" in source)
+
+
+def _dependency(entry: Any, environment: dict[str, str]) -> tuple[str, list[str]] | None:
+    """
+    (name, extras) of a dependency entry of the lock, or None when its marker does
+    not hold in `environment`.
+    """
+    if not isinstance(entry, dict):
+        raise _fail(f"{_UNDECIDABLE}: {entry!r}")
+    unknown = sorted(set(entry) - {"name", "version", "source", "extra", "marker"})
+    if unknown:
+        raise _fail(f"{_UNDECIDABLE}: {entry!r} has the fields {unknown}")
+    name, extras = entry.get("name"), entry.get("extra") or []
+    marker = entry.get("marker")
+    if not isinstance(name, str) or not isinstance(extras, list):
+        raise _fail(f"{_UNDECIDABLE}: {entry!r}")
+    if marker is not None and not isinstance(marker, str):
+        raise _fail(f"{_UNDECIDABLE}: {entry!r}")
+    if marker is not None and not evaluate_marker(marker, environment):
+        return None
+    if any(not isinstance(extra, str) for extra in extras):
+        raise _fail(f"{_UNDECIDABLE}: {entry!r}")
+    return name, extras
+
+
+def _resolve_lock(packages: list, environment: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    by_name: dict[str, list] = {}
+    for package in packages:
         name, version = package.get("name"), package.get("version")
         if not isinstance(name, str) or not isinstance(version, str):
             raise _fail("the approved environment lock names a package without a name or version")
-        if "virtual" not in (package.get("source") or {}):
-            locked[_normalize_name(name)] = version
-    return locked
+        by_name.setdefault(_normalize_name(name), []).append(package)
+    projects = [package for package in packages if _project(package)]
+    if not projects:
+        raise _fail("the approved environment lock names no project package")
+    kept: dict[str, str] = {}
+    stack: list[tuple[dict, tuple[str, ...]]] = [(project, ()) for project in projects]
+    visited: set[int] = set()
+    activated: dict[int, set[str]] = {}
+
+    def reach(entry: Any) -> None:
+        found = _dependency(entry, environment)
+        if found is None:
+            return
+        name, extras = found
+        entries = by_name.get(_normalize_name(name), [])
+        if not entries:
+            raise _fail(
+                f"the approved environment lock names a dependency {name} without a package"
+            )
+        if len(entries) > 1 or "extra" in entries[0] or "resolution-markers" in entries[0]:
+            raise _fail(
+                f"{_UNDECIDABLE}: {name} has more than one package in the lock, for other "
+                "platforms or Python versions"
+            )
+        stack.append((entries[0], tuple(extras)))
+
+    while stack:
+        package, extras = stack.pop()
+        if id(package) not in visited:
+            visited.add(id(package))
+            if "virtual" not in (package.get("source") or {}):
+                kept[_normalize_name(package["name"])] = package["version"]
+            for entry in package.get("dependencies", []):
+                reach(entry)
+            groups = package.get("dev-dependencies")
+            if not groups and isinstance(package.get("metadata"), dict):
+                groups = package["metadata"].get("requires-dev")
+            if (
+                _project(package)
+                and isinstance(groups, dict)
+                and isinstance(groups.get("dev"), list)
+            ):
+                for entry in groups["dev"]:
+                    reach(entry)
+        done = activated.setdefault(id(package), set())
+        fresh = [name for name in extras if name not in done]
+        done.update(fresh)
+        table = package.get("optional-dependencies") or {}
+        for name in fresh:
+            if not isinstance(table, dict) or not isinstance(table.get(name), list):
+                raise _fail(
+                    f"the approved environment lock names no extra {name} of {package['name']}"
+                )
+            for entry in table[name]:
+                reach(entry)
+    return kept, []
+
+
+def kept_packages(data: bytes, environment: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """
+    What a plain `uv sync` installs from the `uv.lock` in `data`, in `environment`:
+    every package reachable from a project package's dependencies through the
+    markers that hold there, as `{name: version}` with names as Python normalizes
+    them. The `dev` group is installed, no other group and no extra is. Returns
+    the packages and the problems met: with a requirement the proof cannot decide
+    the packages are empty and the problems say which.
+    """
+    try:
+        return _resolve_lock(_read_lock(data), environment)
+    except BenchError as error:
+        return {}, [str(error)]
 
 
 def installed_packages(prefix: Path) -> tuple[dict[str, str], list[str]]:
@@ -1847,19 +2168,21 @@ def installed_packages(prefix: Path) -> tuple[dict[str, str], list[str]]:
     return installed, problems
 
 
-def environment_problems(installed: dict[str, str], locked: dict[str, str]) -> list[str]:
-    """What keeps `installed` from being exactly `locked`."""
+def environment_problems(installed: dict[str, str], kept: dict[str, str]) -> list[str]:
+    """What keeps `installed` from being exactly what the lock keeps (`kept`)."""
     problems = []
-    for name in sorted(set(locked) - set(installed)):
-        problems.append(f"the environment is missing {name} {locked[name]}, which the lock names")
-    for name in sorted(set(installed) - set(locked)):
+    for name in sorted(set(kept) - set(installed)):
         problems.append(
-            f"the environment holds {name} {installed[name]}, which the lock does not name"
+            f"the environment is missing {name} {kept[name]}, which the lock installs here"
         )
-    for name in sorted(set(installed) & set(locked)):
-        if installed[name] != locked[name]:
+    for name in sorted(set(installed) - set(kept)):
+        problems.append(
+            f"the environment holds {name} {installed[name]}, which the lock does not install here"
+        )
+    for name in sorted(set(installed) & set(kept)):
+        if installed[name] != kept[name]:
             problems.append(
-                f"the environment holds {name} {installed[name]}; the lock names {locked[name]}"
+                f"the environment holds {name} {installed[name]}; the lock installs {kept[name]} here"
             )
     return problems
 
@@ -1892,6 +2215,8 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
         )
     lock = runner["environment_lock"]["path"]
     lock_data = _read_bytes(Path(lock))
+    kept: dict[str, str] = {}
+    undecided: list[str] = []
     lock_sha = hashlib.sha256(lock_data).hexdigest() if lock_data is not None else None
     if lock_data is None:
         problems.append(f"cannot read the environment lock {lock} inside the container")
@@ -1907,14 +2232,16 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
             f"the process runs in the environment {prefix}, not the lock's project "
             f"environment {expected}"
         )
-    locked = {}
     if lock_data is not None:
-        try:
-            locked = locked_packages(lock_data)
-        except BenchError as error:
-            problems.append(str(error))
+        # What the lock installs on this platform, Python and implementation, from the
+        # bytes whose SHA-256 is approved above; a requirement the proof cannot decide
+        # leaves nothing to compare the environment with.
+        kept, undecided = kept_packages(lock_data, marker_environment())
+        problems += undecided
     installed, own = installed_packages(prefix)
-    problems += own + environment_problems(installed, locked)
+    problems += own
+    if not undecided:
+        problems += environment_problems(installed, kept)
     record = {
         "schema": PROOF_SCHEMA,
         "plan": plan["digest"],
@@ -1931,7 +2258,7 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
         "environment": {
             "prefix": str(prefix),
             "expected": str(expected),
-            "locked": locked,
+            "kept": kept,
             "installed": installed,
         },
         "problems": problems,
@@ -2050,7 +2377,7 @@ def job_proofs(plan: dict, results: Path) -> tuple[list, list]:
         )
         found = record.get("environment") or {}
         prefix = found.get("prefix")
-        locked, installed = _package_map(found.get("locked")), _package_map(found.get("installed"))
+        locked, installed = _package_map(found.get("kept")), _package_map(found.get("installed"))
         recorded = record.get("problems")
         own = [str(problem) for problem in recorded] if isinstance(recorded, list) else []
         if (

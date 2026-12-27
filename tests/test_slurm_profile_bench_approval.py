@@ -51,11 +51,19 @@ LOCK_HEAD = (
 
 
 def lock_text(packages):
-    """A `uv.lock` whose project is virtual and which names `packages` (`name: version`)."""
-    return LOCK_HEAD + "".join(
-        f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
-        'source = { registry = "https://pypi.org/simple" }\n'
-        for name, version in packages.items()
+    """
+    A `uv.lock` whose project is virtual and depends on `packages` (`name: version`). As
+    in a real lock, a package is installed only because the project depends on it.
+    """
+    requirements = "".join(f'    {{ name = "{name}" }},\n' for name in packages)
+    return (
+        LOCK_HEAD
+        + (f"dependencies = [\n{requirements}]\n" if requirements else "")
+        + "".join(
+            f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+            for name, version in packages.items()
+        )
     )
 
 
@@ -935,21 +943,27 @@ def test_a_completed_job_without_a_proof_is_not_reconciled():
     ("change", "message"),
     [
         ("in-sync", None),
-        ("missing-environment", "the environment is missing demo-math 1.2.3"),
-        ("empty-environment", "the environment is missing demo-math 1.2.3"),
+        (
+            "missing-environment",
+            "the environment is missing demo-math 1.2.3, which the lock installs here",
+        ),
+        (
+            "empty-environment",
+            "the environment is missing demo-math 1.2.3, which the lock installs here",
+        ),
         (
             "another-version",
-            "the environment holds demo-math 1.2.4; the lock names 1.2.3",
+            "the environment holds demo-math 1.2.4; the lock installs 1.2.3 here",
         ),
-        ("extra-package", "the environment holds other 1.0, which the lock does not name"),
-        ("missing-package", "the environment is missing other 1.0, which the lock names"),
+        ("extra-package", "the environment holds other 1.0, which the lock does not install here"),
+        ("missing-package", "the environment is missing other 1.0, which the lock installs here"),
     ],
 )
 def test_a_job_whose_environment_is_not_the_locks_cannot_prove_it(tmp_path, hpc, change, message):
     """The job's uv words (`--frozen --no-sync`) never compare the environment with
     the lock, and uv makes an empty environment when there is none. The proof does
-    compare them: only an environment holding exactly the lock's packages and
-    versions passes, and any other stops the job before a workload step."""
+    compare them: only an environment holding exactly what the lock
+    installs here, at the same versions, passes, and any other stops the job before a workload step."""
     locked = {**PACKAGES, "other": "1.0"} if change == "missing-package" else None
     candidate, runner = make_candidate(tmp_path / "candidate", locked)
     environment = Path(runner["environment_lock"]["path"]).parent / ".venv"
