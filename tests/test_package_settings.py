@@ -8,6 +8,7 @@ from types import MappingProxyType
 
 import pytest
 
+from nest import config_file
 from nest.config import (
     ConfigError,
     ControllerConfig,
@@ -17,7 +18,8 @@ from nest.config import (
     _Reader,
     load_controller_config,
 )
-from nest.controller import recovery_threshold
+from nest.controller import package_times, recovery_threshold
+from nest.shared_preparation import Times
 
 
 def _profile(**changes) -> PlatformProfile:
@@ -137,3 +139,18 @@ def test_recovery_waits_long_enough_for_the_check_of_a_large_wheel(
         ssh_timeout=ssh,
     )
     assert recovery_threshold(config) == timedelta(seconds=seconds)
+
+
+def test_no_setting_changes_the_ten_minutes_for_a_download_slot():
+    settings = {
+        "NEST_LIMIT_PACKAGE_DOWNLOADS": "1",
+        "NEST_PACKAGE_DOWNLOAD_TIMEOUT": "123",
+        "NEST_ENVIRONMENT_TIMEOUT": "45",
+        "NEST_SSH_TIMEOUT": "17",
+    }
+    # A new package setting must be added here.
+    package = {s.env for s in config_file.SETTINGS if "PACKAGE" in s.env}
+    assert package <= set(settings)
+    assert package_times(load_controller_config(settings)) == Times(download=123.0, build=90.0)
+    assert Times().slot == 600.0
+    assert package_times(load_controller_config({})) == Times(download=7200.0, build=3600.0)

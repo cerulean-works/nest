@@ -172,6 +172,7 @@ from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .scratch import DiskThresholds, ScratchMaintainer
 from .settings_monitor import SettingsMonitor
+from .shared_preparation import Times
 from .slurm_options import SlurmOptionError, SlurmOptions
 from .source import InvalidSourceError
 from .source import verify as verify_source
@@ -3856,6 +3857,17 @@ def recovery_threshold(config: ControllerConfig) -> timedelta:
     if any(platform.wheel_store is not None for platform in config.platforms.values()):
         build = max(build, MIN_SUBMISSION_WITH_STORE)
     return timedelta(seconds=build + 4 * config.ssh_timeout + 300)
+
+
+def package_times(config: ControllerConfig) -> Times:
+    """
+    The time limits of runs that wait for packages. Only the total and the wait for another
+    run's build follow the settings: the wait for a download slot is a constant.
+    """
+    return Times(
+        download=config.package_download_timeout,
+        build=2 * config.environment_timeout,
+    )
 
 
 def build_admission(
