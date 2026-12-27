@@ -3221,9 +3221,14 @@ class SlurmBackend:
             'e() { test -e "$1" || test -L "$1"; }; '
             # A quarantine is a directory below the prefix that holds something. An
             # empty one is not counted and never removed: nothing says that Nest
-            # made it, since anything running as the HPC identity can (#431).
+            # made it, since anything running as the HPC identity can (#431). What
+            # `ls` prints is counted, not read as a name: every entry ends with a
+            # newline, so a name of newlines alone is still one line or more. A
+            # listing that fails prints one line (`x`), so it counts as holding
+            # something.
             'c=0; for x in ./"$p"*; do test -d "$x" && ! test -L "$x" '
-            '&& { s=$(ls -A -- "$x") || s=x; } && test -n "$s" '
+            '&& { m=$({ ls -A -- "$x" 2>/dev/null || echo x; } | wc -l); } '
+            '&& [ "$m" -gt 0 ] '
             "&& { c=$((c + 1)); qd=$x; }; done; "
             'if e "$n"; then '
             "[ $c -eq 0 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "

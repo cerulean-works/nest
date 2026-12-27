@@ -943,6 +943,24 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.assertEqual(self.delete(), "mismatch quarantine-busy")
         self.assertTrue(os.path.isfile(self.path))
 
+    def test_a_directory_with_an_entry_named_with_newlines_only_still_refuses(self):
+        # The name of an entry cannot make the directory look empty.
+        for name in ("\n", "\n\n", "a\nb"):
+            with open(self.path, "wb") as f:
+                f.write(b"the output\n")
+            directory = self.empty_directory()
+            entry = os.path.join(directory, name)
+            try:
+                with open(entry, "wb"):
+                    pass
+                with self.subTest(length=len(name)):
+                    self.assertEqual(self.delete(), "mismatch quarantine-busy", repr(name))
+                    self.assertTrue(os.path.isfile(self.path))
+            finally:
+                if os.path.lexists(entry):
+                    os.unlink(entry)
+                os.rmdir(directory)
+
     def test_a_link_of_that_shape_is_left_alone(self):
         elsewhere = os.path.join(self.root, "elsewhere")
         os.makedirs(elsewhere)
