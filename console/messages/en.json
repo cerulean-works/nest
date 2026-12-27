@@ -1511,6 +1511,7 @@
 	"interconnect_reason_inconclusive_generic": "the interconnect preflight could not finish",
 	"interconnect_reason_unsupported_generic": "a required interconnect capability is unavailable",
 	"interconnect_reason_warning_generic": "the interconnect preflight reported a warning",
+	"interconnect_reason_unknown": "No recognized reason was given.",
 	"nav_platforms": "Platforms",
 	"platforms_col_slug": "Slug",
 	"platforms_col_operator": "Operator",

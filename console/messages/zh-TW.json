@@ -1511,6 +1511,7 @@
 	"interconnect_reason_inconclusive_generic": "無法完成互連預檢",
 	"interconnect_reason_unsupported_generic": "缺少必要的互連能力",
 	"interconnect_reason_warning_generic": "互連預檢回報了警告",
+	"interconnect_reason_unknown": "未提供可辨識的原因。",
 	"nav_platforms": "平台列表",
 	"platforms_col_slug": "簡稱",
 	"platforms_col_operator": "營運單位",

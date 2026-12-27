@@ -1,10 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { render } from 'vitest-browser-svelte';
+import '#lib/i18n.ts';
 import { short, when } from '#lib/messages.ts';
 import type { InterconnectResult } from '#lib/types.ts';
 import TrendHarness from './TrendHarness.svelte';
 
 const WIDE = 1000;
+
+function page(lang: string, locales: string) {
+	document.documentElement.lang = lang;
+	document.documentElement.dataset.locales = locales;
+}
+
+afterEach(() => page('en', 'en'));
 
 const r1: InterconnectResult = {
 	attempt_id: 'a1',
@@ -24,7 +32,7 @@ const r2: InterconnectResult = {
 	project_name: 'Lab Beta',
 	attempt: 2,
 	status: 'WARN',
-	reason: 'ibv_devinfo reports no active port',
+	reason: 'no_active_port',
 	node_count: 4,
 	recorded_at: '2026-12-09T11:30:00Z'
 };
@@ -92,9 +100,7 @@ describe('InterconnectTrend', () => {
 			`PASS · Lab Gamma · ${when(r4.recorded_at)}`
 		]);
 		expect(points[1].getAttribute('aria-description')).toContain('Nodes: 4');
-		expect(points[1].getAttribute('aria-description')).toContain(
-			'ibv_devinfo reports no active port'
-		);
+		expect(points[1].getAttribute('aria-description')).toContain('no RDMA port is active');
 		expect(points[1].className).toContain('bg-state-preempting');
 		expect(points[0].className).toContain('bg-state-finished');
 		const strip = view.getByTestId('trend-strip').element();
@@ -120,7 +126,7 @@ describe('InterconnectTrend', () => {
 		expect(tableRows[2].textContent).toContain('Lab Beta');
 		expect(tableRows[2].textContent).toContain('Attempt 2');
 		expect(tableRows[2].textContent).toContain('4');
-		expect(tableRows[2].textContent).toContain('ibv_devinfo reports no active port');
+		expect(tableRows[2].textContent).toContain('no RDMA port is active');
 		expect(tableRows[2].textContent).toContain(short(r2.recorded_at));
 		expect(
 			tableRows[2].querySelector('[data-testid="trend-project-link"]')?.getAttribute('href')
@@ -128,6 +134,35 @@ describe('InterconnectTrend', () => {
 		expect(
 			tableRows[2].querySelector('[data-testid="trend-status"]')?.getAttribute('aria-description')
 		).toContain('TCP sockets');
+	});
+
+	it('shows reason codes in the page language in the trend table and hints', async () => {
+		page('zh-TW', 'en zh-TW');
+		const view = render(TrendHarness, {
+			width: WIDE,
+			results: [{ ...r2, reason: 'no_active_port' }]
+		});
+		await expect.element(view.getByTestId('trend-results')).toBeVisible();
+		const [row] = rows(view.container);
+		expect(row.textContent).toContain('沒有作用中的 RDMA 連接埠');
+		expect(row.textContent).not.toContain('no RDMA port is active');
+		expect(
+			view.container.querySelector('[data-testid="trend-point"]')?.getAttribute('aria-description')
+		).toContain('沒有作用中的 RDMA 連接埠');
+	});
+
+	it('shows a generic localized reason for an unknown code instead of the stored phrase', async () => {
+		const view = render(TrendHarness, {
+			width: WIDE,
+			results: [{ ...r2, reason: 'CPU-only call' }]
+		});
+		await expect.element(view.getByTestId('trend-results')).toBeVisible();
+		const tableRows = rows(view.container);
+		expect(tableRows[0].textContent).toContain('No recognized reason was given.');
+		expect(tableRows[0].textContent).not.toContain('CPU-only call');
+		expect(
+			view.container.querySelector('[data-testid="trend-point"]')?.getAttribute('aria-description')
+		).toContain('No recognized reason was given.');
 	});
 
 	it('shows an honest empty state when no results have been recorded', async () => {

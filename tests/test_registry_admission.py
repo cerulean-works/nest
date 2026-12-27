@@ -2053,6 +2053,9 @@ class InterconnectPersistenceTests(_Base):
         self.assertEqual(report["status"], status)
         self.assertEqual(report["node_count"], node_count)
         self.assertIn(report["reason"], interconnect.REASON_PHRASES.values())
+        self.assertIn(report["reason_code"], interconnect.REASON_STATUS)
+        if reason_code is not None:
+            self.assertEqual(report["reason_code"], reason_code)
         return report
 
     def test_single_process_gpu_attempt_stores_its_report(self):
@@ -2114,9 +2117,11 @@ class InterconnectPersistenceTests(_Base):
         )
         self.assertTrue(all(node["checks"]["fabric"] == "PASS" for node in report["nodes"]))
         self.assertEqual(report["reason"], interconnect.REASON_PHRASES["all_passed"])
+        self.assertEqual(report["reason_code"], "all_passed")
         self.assertTrue(
             all(
                 node["reason"] == interconnect.REASON_PHRASES["all_passed"]
+                and node["reason_code"] == "all_passed"
                 for node in report["nodes"]
             )
         )
@@ -2242,7 +2247,9 @@ class InterconnectPersistenceTests(_Base):
         [attempt] = self.attempts()
         report = self.assert_recorded(attempt, "PASS", 1, "all_passed")
         self.assertEqual(report["reason"], interconnect.REASON_PHRASES["all_passed"])
+        self.assertEqual(report["reason_code"], "all_passed")
         self.assertEqual(report["nodes"][0]["reason"], interconnect.REASON_PHRASES["all_passed"])
+        self.assertEqual(report["nodes"][0]["reason_code"], "all_passed")
         self.assertNotIn("SECRET-SENTINEL", json.dumps(attempt, default=str))
 
 

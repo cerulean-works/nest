@@ -184,6 +184,7 @@ def interconnect_report():
     return execution_pb2.ExecutionInterconnect(
         status="WARN",
         reason="uncorrected ECC errors are reported",
+        reason_code="ecc_uncorrected",
         mode="fail",
         node_count=2,
         recorded_at="2026-01-02T03:04:06+00:00",
@@ -199,6 +200,7 @@ def interconnect_report():
                 hostname="node0",
                 status="WARN",
                 reason="uncorrected ECC errors are reported",
+                reason_code="ecc_uncorrected",
                 started_at="2026-01-02T03:04:05+00:00",
                 finished_at="2026-01-02T03:04:06+00:00",
                 devices=["uverbs0"],
@@ -257,6 +259,7 @@ def interconnect_report():
                 hostname="node1",
                 status="PASS",
                 reason="all applicable checks passed",
+                reason_code="all_passed",
             ),
         ],
     )
@@ -267,6 +270,7 @@ def normalized_interconnect():
     return {
         "status": "WARN",
         "reason": "uncorrected ECC errors are reported",
+        "reason_code": "ecc_uncorrected",
         "mode": "fail",
         "node_count": 2,
         "recorded_at": "2026-01-02T03:04:06+00:00",
@@ -282,6 +286,7 @@ def normalized_interconnect():
                 "hostname": "node0",
                 "status": "WARN",
                 "reason": "uncorrected ECC errors are reported",
+                "reason_code": "ecc_uncorrected",
                 "started_at": "2026-01-02T03:04:05+00:00",
                 "finished_at": "2026-01-02T03:04:06+00:00",
                 "devices": ["uverbs0"],
@@ -332,6 +337,7 @@ def normalized_interconnect():
                 "hostname": "node1",
                 "status": "PASS",
                 "reason": "all applicable checks passed",
+                "reason_code": "all_passed",
                 "started_at": None,
                 "finished_at": None,
                 "devices": [],

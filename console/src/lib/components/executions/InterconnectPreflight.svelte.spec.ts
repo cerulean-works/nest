@@ -15,35 +15,36 @@ function page(lang: string, locales: string) {
 
 afterEach(() => page('en', 'en'));
 
-const REASON_PHRASES = [
-	'all applicable checks passed',
-	'disabled by the Platform',
-	'CPU-only call',
-	'preflight skipped',
-	'no usable GPU is visible in the container',
-	'the NVIDIA driver library libcuda.so.1 is not available',
-	'the CUDA driver reported an error',
-	'the GPUs visible to CUDA do not match the Slurm allocation',
-	'GPU model and driver details could not be read',
-	'some GPU details could not be read',
-	'uncorrected ECC errors are reported',
-	'XID errors are recorded in the kernel log',
-	'some NVLink links are inactive',
-	'nvidia_peermem is not loaded',
-	'no RDMA device is visible in the container',
-	'the RDMA verbs library is unavailable',
-	'the RDMA verbs library lists no device',
-	'no RDMA user verbs device is visible',
-	'HCA port states are unreadable',
-	'no RDMA port is active',
-	'the RDMA stack is incomplete',
-	'RDMA fabric check passed',
-	'one or more nodes did not report within the preflight time limit',
-	'one or more nodes did not report',
-	'the interconnect preflight could not finish',
-	'a required interconnect capability is unavailable',
-	'the interconnect preflight reported a warning'
+const REASONS: [string, string][] = [
+	['all_passed', 'all applicable checks passed'],
+	['skipped_off', 'disabled by the Platform'],
+	['skipped_cpu_only', 'CPU-only call'],
+	['skipped_other', 'preflight skipped'],
+	['gpu_not_visible', 'no usable GPU is visible in the container'],
+	['gpu_driver_missing', 'the NVIDIA driver library libcuda.so.1 is not available'],
+	['gpu_driver_error', 'the CUDA driver reported an error'],
+	['gpu_count_mismatch', 'the GPUs visible to CUDA do not match the Slurm allocation'],
+	['gpu_details_unreadable', 'GPU model and driver details could not be read'],
+	['gpu_details_partial', 'some GPU details could not be read'],
+	['ecc_uncorrected', 'uncorrected ECC errors are reported'],
+	['xid_errors', 'XID errors are recorded in the kernel log'],
+	['nvlink_inactive', 'some NVLink links are inactive'],
+	['peermem_missing', 'nvidia_peermem is not loaded'],
+	['no_rdma', 'no RDMA device is visible in the container'],
+	['verbs_unavailable', 'the RDMA verbs library is unavailable'],
+	['verbs_no_device', 'the RDMA verbs library lists no device'],
+	['no_uverbs', 'no RDMA user verbs device is visible'],
+	['ports_unreadable', 'HCA port states are unreadable'],
+	['no_active_port', 'no RDMA port is active'],
+	['fabric_warn', 'the RDMA stack is incomplete'],
+	['rdma_passed', 'RDMA fabric check passed'],
+	['nodes_missing_timeout', 'one or more nodes did not report within the preflight time limit'],
+	['nodes_missing', 'one or more nodes did not report'],
+	['inconclusive_generic', 'the interconnect preflight could not finish'],
+	['unsupported_generic', 'a required interconnect capability is unavailable'],
+	['warning_generic', 'the interconnect preflight reported a warning']
 ];
+const SKIPPED_CODES = new Set(['skipped_off', 'skipped_cpu_only', 'skipped_other']);
 
 function node(overrides: Partial<InterconnectNode> = {}): InterconnectNode {
 	return {
@@ -51,6 +52,7 @@ function node(overrides: Partial<InterconnectNode> = {}): InterconnectNode {
 		hostname: 'gpu-01',
 		status: 'PASS',
 		reason: 'all applicable checks passed',
+		reason_code: 'all_passed',
 		started_at: null,
 		finished_at: null,
 		devices: ['uverbs0'],
@@ -93,6 +95,7 @@ function report(overrides: Partial<InterconnectReport> = {}): InterconnectReport
 	return {
 		status: 'PASS',
 		reason: 'all applicable checks passed',
+		reason_code: 'all_passed',
 		mode: 'warn',
 		node_count: 1,
 		recorded_at: '2026-12-27T10:00:00+00:00',
@@ -168,7 +171,14 @@ describe('InterconnectPreflight', () => {
 					interconnect: report({
 						status: 'WARN',
 						reason: 'nvidia_peermem is not loaded',
-						nodes: [node({ status: 'WARN', reason: 'nvidia_peermem is not loaded' })]
+						reason_code: 'peermem_missing',
+						nodes: [
+							node({
+								status: 'WARN',
+								reason: 'nvidia_peermem is not loaded',
+								reason_code: 'peermem_missing'
+							})
+						]
 					})
 				},
 				{ attempt: 3, interconnect: null }
@@ -190,6 +200,7 @@ describe('InterconnectPreflight', () => {
 					interconnect: report({
 						status: 'SKIPPED',
 						reason: 'CPU-only call',
+						reason_code: 'skipped_cpu_only',
 						mode: null,
 						node_count: 0,
 						nodes: []
@@ -205,16 +216,37 @@ describe('InterconnectPreflight', () => {
 		expect(text).not.toContain('No per-node details were recorded.');
 	});
 
-	it('says every stored reason in the page language, leaving unknown phrases as sent', () => {
+	it('says every reason code in the page language on the summary and every node', () => {
 		page('zh-TW', 'en zh-TW');
-		for (const phrase of REASON_PHRASES) {
-			const shown = interconnectReason(phrase);
-			expect(shown, phrase).not.toBe(phrase);
-			expect(shown, phrase).toMatch(/[\u4e00-\u9fff]/);
+		const attempts = REASONS.map(([code, phrase], i) => {
+			const skipped = SKIPPED_CODES.has(code);
+			const reason_node = node({ status: 'PASS', reason: phrase, reason_code: code });
+			return {
+				attempt: i + 1,
+				interconnect: report({
+					status: skipped ? 'SKIPPED' : 'PASS',
+					reason: phrase,
+					reason_code: code,
+					mode: skipped ? null : 'warn',
+					node_count: skipped ? 0 : 1,
+					nodes: skipped ? [] : [reason_node]
+				})
+			};
+		});
+		const view = render(InterconnectPreflight, { attempts });
+		const text = view.container.textContent ?? '';
+		for (const [code, phrase] of REASONS) {
+			const shown = interconnectReason(code);
+			expect(shown, code).not.toBe(phrase);
+			expect(shown, code).toMatch(/[\u4e00-\u9fff]/);
+			expect(text, code).toContain(shown);
+			expect(text, code).not.toContain(phrase);
 		}
-		expect(interconnectReason('a phrase from a newer Controller')).toBe(
-			'a phrase from a newer Controller'
-		);
+	});
+
+	it('shows a generic localized reason for an unknown code instead of the stored phrase', () => {
+		page('zh-TW', 'en zh-TW');
+		expect(interconnectReason('a code from a newer Controller')).toBe('未提供可辨識的原因。');
 		const view = render(InterconnectPreflight, {
 			attempts: [
 				{
@@ -222,6 +254,7 @@ describe('InterconnectPreflight', () => {
 					interconnect: report({
 						status: 'SKIPPED',
 						reason: 'CPU-only call',
+						reason_code: 'a code from a newer Controller',
 						mode: null,
 						node_count: 0,
 						nodes: []
@@ -230,8 +263,9 @@ describe('InterconnectPreflight', () => {
 			]
 		});
 		const text = view.container.textContent ?? '';
-		expect(text).toContain('僅 CPU 的呼叫');
+		expect(text).toContain('未提供可辨識的原因。');
 		expect(text).not.toContain('CPU-only call');
+		expect(text).not.toContain('a code from a newer Controller');
 	});
 
 	it('says plainly when a report has no per-node details', () => {

@@ -169,8 +169,8 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   there).
 - **Interconnect preflight**: for every GPU call (single-process, single-node
   and multi-node), a compact status badge (`PASS`, `WARN`, `UNSUPPORTED`,
-  `INCONCLUSIVE`, or `SKIPPED`) with the constant reason phrase. Expanding it
-  shows each checked node: its status and reason, GPU model and visibility,
+  `INCONCLUSIVE`, or `SKIPPED`) with a reason localized in the page's language.
+  Expanding it shows each checked node: its status and reason, GPU model and visibility,
   driver and CUDA version, ECC and XID state, NVLink state and topology,
   `nvidia_peermem`, RDMA devices and verbs, HCA ports, communication library
   versions (NCCL, UCX, MPI) and the `NCCL_*` variables. A Platform with the
@@ -178,8 +178,9 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   multiple attempts shows a section per attempt that has a stored report. The
   report is metadata: every role that can open the run sees it, including a
   Viewer who cannot read the output, and it never contains user output or log
-  text. Reasons are the Controller's constant phrases, shown in the page's
-  language; a phrase this Console doesn't know stays as sent. Attempts from
+  text. Reasons are chosen by the Controller's closed reason code and shown in
+  the page's language (English and Traditional Chinese); an unknown code shows
+  a generic localized sentence, never the stored English phrase. Attempts from
   before Nest stored the report, or whose worker wrote none, show nothing for
   it. See [Interconnect preflight](multinode#interconnect-preflight).
 - **Build log** (under **Error**, when Slurm reported the build failed): the last

@@ -531,6 +531,7 @@ def test_parse_report_normalizes_a_valid_summary_and_drops_unknown_content():
     normalized = interconnect.parse_report(json.dumps(raw))
     assert normalized["status"] == interconnect.PASS
     assert normalized["reason"] == interconnect.REASON_PHRASES["all_passed"]
+    assert normalized["reason_code"] == "all_passed"
     assert normalized["mode"] is None
     assert normalized["platform_id"] is None
     assert normalized["slurm_job_id"] is None
@@ -541,6 +542,7 @@ def test_parse_report_normalizes_a_valid_summary_and_drops_unknown_content():
     assert normalized["recorded_at"] == normalized["finished_at"]
     assert normalized["node_count"] == 1
     assert normalized["nodes"][0]["reason"] == interconnect.REASON_PHRASES["all_passed"]
+    assert normalized["nodes"][0]["reason_code"] == "all_passed"
     assert "secret" not in normalized
     assert "extra" not in normalized["nodes"][0]
     assert normalized["nodes"][0]["libraries"] == {
@@ -584,7 +586,9 @@ def test_parse_report_replaces_mismatched_reason_codes_with_a_constant_phrase():
     node["checks"] = {}
     normalized = interconnect.parse_report(raw)
     assert normalized["reason"] == interconnect.REASON_PHRASES["warning_generic"]
+    assert normalized["reason_code"] == "warning_generic"
     assert normalized["nodes"][0]["reason"] == interconnect.REASON_PHRASES["warning_generic"]
+    assert normalized["nodes"][0]["reason_code"] == "warning_generic"
 
 
 def test_parse_report_accepts_an_incomplete_inconclusive_summary():
@@ -598,6 +602,7 @@ def test_parse_report_accepts_an_incomplete_inconclusive_summary():
     assert normalized["node_count"] == 2
     assert len(normalized["nodes"]) == 1
     assert normalized["reason"] == interconnect.REASON_PHRASES["nodes_missing_timeout"]
+    assert normalized["reason_code"] == "nodes_missing_timeout"
 
 
 def test_parse_report_normalizes_an_older_worker_summary_shape():
@@ -633,8 +638,10 @@ def test_parse_report_normalizes_an_older_worker_summary_shape():
     assert normalized["status"] == interconnect.UNSUPPORTED
     assert normalized["node_count"] == 1
     assert normalized["reason"] == interconnect.REASON_PHRASES["unsupported_generic"]
+    assert normalized["reason_code"] == "unsupported_generic"
     node = normalized["nodes"][0]
     assert node["reason"] == interconnect.REASON_PHRASES["unsupported_generic"]
+    assert node["reason_code"] == "unsupported_generic"
     assert node["gpu"]["count"] is None
     assert node["ecc"] == {"readable": False, "uncorrected": None, "corrected": None}
     assert node["xid"] == {"readable": False, "errors": None, "codes": []}
@@ -674,6 +681,7 @@ def test_parse_report_normalizes_skipped_reports(raw_reason, code):
     assert normalized["node_count"] == 0
     assert normalized["nodes"] == []
     assert normalized["reason"] == interconnect.REASON_PHRASES[code]
+    assert normalized["reason_code"] == code
     assert normalized["recorded_at"] == "2026-01-02T03:04:05+00:00"
     assert normalized["platform_id"] == "nano4"
     assert normalized["slurm_job_id"] == "12"
@@ -859,6 +867,7 @@ def test_parse_report_normalizes_a_real_summarize_report(gpu_node, tmp_path):
     normalized = interconnect.parse_report(raw)
     assert normalized["status"] == interconnect.PASS
     assert normalized["reason"] == interconnect.REASON_PHRASES["all_passed"]
+    assert normalized["reason_code"] == "all_passed"
     assert normalized["platform_id"] == "nano4"
     assert normalized["slurm_job_id"] == "978471"
     assert normalized["image"] == "/nest/images/uv-python314.sif"

@@ -838,8 +838,13 @@ class StatusViewTests(_DetachedBase):
         seen = self.get(cpu.execution_id)
         self.assertTrue(seen.HasField("interconnect"))
         self.assertEqual(
-            (seen.interconnect.status, seen.interconnect.reason, seen.interconnect.node_count),
-            ("SKIPPED", "CPU-only call", 0),
+            (
+                seen.interconnect.status,
+                seen.interconnect.reason,
+                seen.interconnect.reason_code,
+                seen.interconnect.node_count,
+            ),
+            ("SKIPPED", "CPU-only call", "skipped_cpu_only", 0),
         )
         self.assertEqual(list(seen.interconnect.nodes), [])
         gpu = self.stub.SubmitExecution(
@@ -851,10 +856,13 @@ class StatusViewTests(_DetachedBase):
         seen = self.get(gpu.execution_id)
         report = seen.interconnect
         self.assertEqual(
-            (report.status, report.reason, report.node_count),
-            ("PASS", "all applicable checks passed", 1),
+            (report.status, report.reason, report.reason_code, report.node_count),
+            ("PASS", "all applicable checks passed", "all_passed", 1),
         )
         [node] = report.nodes
+        self.assertEqual(
+            (node.reason, node.reason_code), ("all applicable checks passed", "all_passed")
+        )
         self.assertEqual(node.gpu.visible, ["0"])
         self.assertEqual(node.gpu.models, ["NVIDIA H100 80GB HBM3"])
         self.assertEqual(node.checks["gpu_visibility"], "PASS")

@@ -254,13 +254,20 @@ def test_status_shows_a_failed_builds_log_tail(controller, capsys):
     assert "build log" not in out
 
 
-def preflight(status="WARN", *, node_count=2, reason="uncorrected ECC errors are reported"):
+def preflight(
+    status="WARN",
+    *,
+    node_count=2,
+    reason="uncorrected ECC errors are reported",
+    reason_code="ecc_uncorrected",
+):
     nodes = [
         execution_pb2.ExecutionInterconnectNode(
             node=0,
             hostname="node0",
             status=status,
             reason=reason,
+            reason_code=reason_code,
             gpu=execution_pb2.ExecutionInterconnectGpu(driver="570.86.15", visible=["0"]),
             ecc=execution_pb2.ExecutionInterconnectEcc(readable=True, uncorrected=1, corrected=0),
             checks={"gpu_visibility": "PASS", "ecc": status},
@@ -270,6 +277,7 @@ def preflight(status="WARN", *, node_count=2, reason="uncorrected ECC errors are
             hostname="node1",
             status="PASS",
             reason="all applicable checks passed",
+            reason_code="all_passed",
             gpu=execution_pb2.ExecutionInterconnectGpu(driver="570.86.15", visible=["0"]),
             checks={"gpu_visibility": "PASS"},
         ),
@@ -277,6 +285,7 @@ def preflight(status="WARN", *, node_count=2, reason="uncorrected ECC errors are
     return execution_pb2.ExecutionInterconnect(
         status=status,
         reason=reason,
+        reason_code=reason_code,
         mode="fail",
         node_count=node_count,
         recorded_at="2026-01-02T03:04:06+00:00",
@@ -297,6 +306,7 @@ def test_status_shows_the_interconnect_preflight_in_text_and_json(controller, ca
     seen = Execution.attach(EXECUTION_ID).status()
     assert seen.interconnect is not None
     assert seen.interconnect["status"] == "WARN"
+    assert seen.interconnect["reason_code"] == "ecc_uncorrected"
     assert seen.interconnect["node_count"] == 2
     assert seen.interconnect["nodes"][0]["checks"] == {"gpu_visibility": "PASS", "ecc": "WARN"}
     code, out, _ = run(capsys, "status", EXECUTION_ID)
@@ -306,6 +316,9 @@ def test_status_shows_the_interconnect_preflight_in_text_and_json(controller, ca
     payload = json.loads(out)
     assert payload["interconnect"]["status"] == "WARN"
     assert payload["interconnect"]["reason"] == "uncorrected ECC errors are reported"
+    assert payload["interconnect"]["reason_code"] == "ecc_uncorrected"
+    assert payload["interconnect"]["nodes"][0]["reason_code"] == "ecc_uncorrected"
+    assert payload["interconnect"]["nodes"][1]["reason_code"] == "all_passed"
     assert payload["interconnect"]["node_count"] == 2
     assert [node["gpu"]["driver"] for node in payload["interconnect"]["nodes"]] == [
         "570.86.15",
@@ -321,7 +334,10 @@ def test_status_shows_the_interconnect_preflight_in_text_and_json(controller, ca
         status(
             "SUCCEEDED",
             interconnect=execution_pb2.ExecutionInterconnect(
-                status="SKIPPED", reason="CPU-only call", node_count=0
+                status="SKIPPED",
+                reason="CPU-only call",
+                reason_code="skipped_cpu_only",
+                node_count=0,
             ),
         )
     ]

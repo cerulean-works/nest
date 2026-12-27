@@ -236,16 +236,21 @@ it is never backfilled. Attempts that have a stored report show it as metadata
 
 - `GetExecution` returns it in `ExecutionStatus.interconnect` (field 28), and
   the SDK exposes the same normalized report as `ExecutionStatus.interconnect`;
-  `nest execution status <ID>` prints `interconnect: <STATUS> — <reason>
-  (<N> nodes)` and includes the full report in `--json`;
+  each report and node carries the constant English `reason` phrase and its
+  closed `reason_code` (proto fields 13 and 21), so clients can localize text
+  without parsing the phrase. `nest execution status <ID>` prints
+  `interconnect: <STATUS> — <reason> (<N> nodes)` and includes the full report
+  in `--json`;
 - the Console's run page shows a compact status badge that expands to per-node
   details (GPU, driver/CUDA, ECC/XID, NVLink, peermem, RDMA/HCA, libraries and
   `NCCL_*`); attempts without a report show nothing;
 - the channel execution detail API (`/api/executions/...`) includes the report
   as each attempt's `interconnect` metadata;
 - Platform administrators read recent summary rows for a Platform through
-  `GET /api/admin/platforms/<platform>/interconnect`; the Console's Platform status
-  page shows the same recent results beside run storage health. See
+  `GET /api/admin/platforms/<platform>/interconnect`; its `reason` is the
+  closed reason code, or `null`. The Console's Platform status page shows the
+  same recent results beside run storage health and localizes each reason by
+  code, with a generic localized sentence for an unknown code. See
   [Privileged API](privileged-api).
 
 In `warn` mode the preflight never stops a call: if the summary step itself fails,

@@ -36,11 +36,13 @@ describe('interconnect', () => {
 		expect(interconnectTone('SKIPPED')).toBe('idle');
 	});
 
-	it('leaves a reason phrase this Console does not know as the server sent it', () => {
-		expect(interconnectReason('all applicable checks passed')).toBe('all applicable checks passed');
-		expect(interconnectReason('a phrase from a newer Controller')).toBe(
-			'a phrase from a newer Controller'
+	it('chooses reason text by code and never echoes an unknown stored phrase', () => {
+		expect(interconnectReason('all_passed')).toBe('all applicable checks passed');
+		expect(interconnectReason('skipped_cpu_only')).toBe('CPU-only call');
+		expect(interconnectReason('a code from a newer Controller')).toBe(
+			'No recognized reason was given.'
 		);
+		expect(interconnectReason('CPU-only call')).toBe('No recognized reason was given.');
 	});
 
 	it('says what GPUs the container sees beside the Slurm assignment', () => {

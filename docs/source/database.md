@@ -514,10 +514,11 @@ with `off` records `SKIPPED`. The Controller validates the untrusted worker JSON
 (`nest.interconnect.parse_report`) into a bounded normalized report and stores it
 with its status, constant reason phrase, node count and completion time, all
 together. The columns are written once and never updated; the report holds only
-bounded diagnostic fields and constant reason phrases, never user output or log
-text. `GetExecution`, the Console run page and the channel execution detail API
-read it under `run.read` as metadata, without the sensitive-output permission;
-the Platform administrator recent-results route reads the summary columns.
+bounded diagnostic fields, constant reason phrases and their closed reason codes,
+never user output or log text. `GetExecution`, the Console run page and the
+channel execution detail API read it under `run.read` as metadata, without the
+sensitive-output permission; the Platform administrator recent-results route
+reads the summary columns and returns the closed reason code from the report.
 
 **Rollback.** Restore the backup taken before the upgrade, as for every
 migration. Results recorded since are lost with the backup; a Controller from

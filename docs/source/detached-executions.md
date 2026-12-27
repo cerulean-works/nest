@@ -333,8 +333,9 @@ Every command also exits `1` when you are not signed in, or the execution is not
 found or not yours to read, `2` for an invalid argument, and `3` when the
 Controller is unreachable. A failure to read never exits `0`. `--json` from
 `status` holds every `ExecutionStatus` field plus `succeeded`; `interconnect` is
-the stored preflight report (`null` when the attempt has none) and `build_log_tail`
-is the build failure excerpt described above.
+the stored preflight report (`null` when the attempt has none), with each report
+and node carrying the constant English `reason` and its closed `reason_code`, and
+`build_log_tail` is the build failure excerpt described above.
 
 A CI service identity uses the same commands once its service principal is
 granted `run.read` in the Project; until then, service tokens are refused on every

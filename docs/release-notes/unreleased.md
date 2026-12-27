@@ -255,7 +255,11 @@
   the SDK, `nest execution status` (text and `--json`), the Console run page
   (status badge expanding to per-node details, visible as metadata to every role
   that may open the run) and the Platform administrator route
-  `GET /api/admin/platforms/<platform>/interconnect` expose it. On an older
+  `GET /api/admin/platforms/<platform>/interconnect` expose it. Reports and
+  nodes carry a closed `reason_code` beside the constant reason phrase; the
+  Console uses that code to show localized reasons (run page, per-node details
+  and the Platform trend section), falling back to a generic localized sentence
+  for an unknown code, and the administrator route returns the reason code. On an older
   worker script, a GPU call on a `fail` Platform is refused with
   `WorkerProtocolError` before staging. See *Interconnect preflight* in the
   multinode docs.

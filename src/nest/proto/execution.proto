@@ -427,6 +427,9 @@ message ExecutionInterconnect {
     string status = 1;
     // A constant, API-safe reason phrase, never free-form worker text.
     string reason = 2;
+    // The closed reason code the phrase summarizes (such as "all_passed"), so
+    // clients can render localized text without parsing the English phrase.
+    string reason_code = 13;
     // "warn", "fail" or "off"; empty for a report that did not record it.
     string mode = 3;
     // Nodes checked: 0 when SKIPPED, otherwise 1 to 256.
@@ -449,6 +452,8 @@ message ExecutionInterconnectNode {
     string hostname = 2;
     string status = 3;
     string reason = 4;
+    // The closed reason code for this node's phrase.
+    string reason_code = 21;
     string started_at = 5;
     string finished_at = 6;
     repeated string devices = 7;

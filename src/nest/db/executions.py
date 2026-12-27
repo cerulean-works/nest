@@ -1506,7 +1506,7 @@ class InterconnectResult:
         project_name (`str`): That Project's name (kept even when deleted).
         attempt (`int`): The attempt number.
         status (`str`): `PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`.
-        reason (`str | None`): The constant, API-safe reason phrase, or `None`.
+        reason (`str | None`): The constant, API-safe reason code, or `None`.
         node_count (`int`): Nodes checked (`0` when `SKIPPED`).
         recorded_at (`datetime`): When the preflight finished.
     """
@@ -3536,7 +3536,9 @@ class ExecutionRegistry:
             rows = cursor.execute(
                 "SELECT a.id AS attempt_id, a.execution_id, e.project_id, "
                 "p.name AS project_name, a.attempt_number AS attempt, "
-                "a.interconnect_status AS status, a.interconnect_reason AS reason, "
+                "a.interconnect_status AS status, "
+                "COALESCE(a.interconnect_report ->> 'reason_code', '') AS reason_code, "
+                "a.interconnect_reason AS reason_phrase, "
                 "a.interconnect_node_count AS node_count, "
                 "a.interconnect_recorded_at AS recorded_at "
                 "FROM execution_attempts a "
@@ -3546,7 +3548,12 @@ class ExecutionRegistry:
                 "ORDER BY a.interconnect_recorded_at DESC, a.id DESC LIMIT %s",
                 (as_uuid(platform_id, "platform_id"), limit),
             ).fetchall()
-        return [InterconnectResult(**row) for row in rows]
+        results = []
+        for row in rows:
+            phrase = row.pop("reason_phrase")
+            reason = row.pop("reason_code") or interconnect.REASON_CODE_BY_PHRASE.get(phrase or "")
+            results.append(InterconnectResult(**row, reason=reason))
+        return results
 
     def gpu_type_usage(self, project_id: UUID | str, platform_id: UUID | str) -> dict[str, int]:
         """

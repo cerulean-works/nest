@@ -247,6 +247,7 @@ def _interconnect_node_from_proto(
         "hostname": node.hostname,
         "status": node.status,
         "reason": node.reason,
+        "reason_code": node.reason_code or None,
         "started_at": node.started_at or None,
         "finished_at": node.finished_at or None,
         "devices": [str(device) for device in node.devices],
@@ -315,6 +316,7 @@ def _interconnect_from_proto(message: execution_pb2.ExecutionInterconnect) -> di
     return {
         "status": message.status,
         "reason": message.reason,
+        "reason_code": message.reason_code or None,
         "mode": message.mode or None,
         "node_count": message.node_count,
         "recorded_at": message.recorded_at,

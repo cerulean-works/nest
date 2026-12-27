@@ -819,8 +819,8 @@ class DetailTests(_ConsoleExecutionsBase):
         [attempt] = answer["attempts"]
         report = attempt["interconnect"]
         self.assertEqual(
-            (report["status"], report["reason"], report["node_count"]),
-            ("SKIPPED", "CPU-only call", 0),
+            (report["status"], report["reason"], report["reason_code"], report["node_count"]),
+            ("SKIPPED", "CPU-only call", "skipped_cpu_only", 0),
         )
         self.assertEqual(report["nodes"], [])
         # A viewer may not read the output, but the report is metadata under run.read.
@@ -846,10 +846,11 @@ class DetailTests(_ConsoleExecutionsBase):
         [attempt] = seen["attempts"]
         report = attempt["interconnect"]
         self.assertEqual(
-            (report["status"], report["reason"], report["node_count"]),
-            ("PASS", "all applicable checks passed", 1),
+            (report["status"], report["reason"], report["reason_code"], report["node_count"]),
+            ("PASS", "all applicable checks passed", "all_passed", 1),
         )
         [node] = report["nodes"]
+        self.assertEqual(node["reason_code"], "all_passed")
         self.assertEqual(node["gpu"]["visible"], ["0"])
         self.assertEqual(node["gpu"]["models"], ["NVIDIA H100 80GB HBM3"])
         self.assertEqual((node["ecc"]["readable"], node["ecc"]["uncorrected"]), (True, 0))

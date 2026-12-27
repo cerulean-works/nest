@@ -437,6 +437,7 @@ def interconnect_message(attempt: Attempt) -> execution_pb2.ExecutionInterconnec
                 hostname=str(node.get("hostname") or ""),
                 status=str(node.get("status") or ""),
                 reason=str(node.get("reason") or ""),
+                reason_code=str(node.get("reason_code") or ""),
                 started_at=str(node.get("started_at") or ""),
                 finished_at=str(node.get("finished_at") or ""),
                 devices=[str(v) for v in node.get("devices") or []],
@@ -522,6 +523,7 @@ def interconnect_message(attempt: Attempt) -> execution_pb2.ExecutionInterconnec
         message = execution_pb2.ExecutionInterconnect(
             status=str(report.get("status") or ""),
             reason=str(report.get("reason") or ""),
+            reason_code=str(report.get("reason_code") or ""),
             mode=str(report.get("mode") or ""),
             node_count=int(report.get("node_count") or 0),
             recorded_at=str(report.get("recorded_at") or ""),

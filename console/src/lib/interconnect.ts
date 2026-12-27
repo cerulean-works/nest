@@ -77,7 +77,10 @@ export interface InterconnectNode {
 	node: number;
 	hostname: string;
 	status: InterconnectNodeStatus;
+	/** Constant API-safe phrase kept for callers that need the stored text. */
 	reason: string;
+	/** Closed reason code used to choose localized Console text. */
+	reason_code?: string | null;
 	started_at: string | null;
 	finished_at: string | null;
 	devices: string[];
@@ -97,7 +100,10 @@ export interface InterconnectNode {
 
 export interface InterconnectReport {
 	status: InterconnectStatus;
+	/** Constant API-safe phrase kept for callers that need the stored text. */
 	reason: string;
+	/** Closed reason code used to choose localized Console text. */
+	reason_code?: string | null;
 	mode: 'warn' | 'fail' | 'off' | null;
 	node_count: number;
 	recorded_at: string;
@@ -111,45 +117,42 @@ export interface InterconnectReport {
 }
 
 /**
- * The Controller's constant preflight reason phrases, said in the page's language. The server
- * stores only these phrases (never free text); one this Console doesn't know stays as sent.
+ * The Controller's closed preflight reason codes, said in the page's language. The server's
+ * stored English phrase is never shown; an unknown code gets a generic localized sentence.
  */
 const REASONS: Record<string, () => string> = {
-	'all applicable checks passed': m.interconnect_reason_all_passed,
-	'disabled by the Platform': m.interconnect_reason_skipped_off,
-	'CPU-only call': m.interconnect_reason_skipped_cpu_only,
-	'preflight skipped': m.interconnect_reason_skipped_other,
-	'no usable GPU is visible in the container': m.interconnect_reason_gpu_not_visible,
-	'the NVIDIA driver library libcuda.so.1 is not available':
-		m.interconnect_reason_gpu_driver_missing,
-	'the CUDA driver reported an error': m.interconnect_reason_gpu_driver_error,
-	'the GPUs visible to CUDA do not match the Slurm allocation':
-		m.interconnect_reason_gpu_count_mismatch,
-	'GPU model and driver details could not be read': m.interconnect_reason_gpu_details_unreadable,
-	'some GPU details could not be read': m.interconnect_reason_gpu_details_partial,
-	'uncorrected ECC errors are reported': m.interconnect_reason_ecc_uncorrected,
-	'XID errors are recorded in the kernel log': m.interconnect_reason_xid_errors,
-	'some NVLink links are inactive': m.interconnect_reason_nvlink_inactive,
-	'nvidia_peermem is not loaded': m.interconnect_reason_peermem_missing,
-	'no RDMA device is visible in the container': m.interconnect_reason_no_rdma,
-	'the RDMA verbs library is unavailable': m.interconnect_reason_verbs_unavailable,
-	'the RDMA verbs library lists no device': m.interconnect_reason_verbs_no_device,
-	'no RDMA user verbs device is visible': m.interconnect_reason_no_uverbs,
-	'HCA port states are unreadable': m.interconnect_reason_ports_unreadable,
-	'no RDMA port is active': m.interconnect_reason_no_active_port,
-	'the RDMA stack is incomplete': m.interconnect_reason_fabric_warn,
-	'RDMA fabric check passed': m.interconnect_reason_rdma_passed,
-	'one or more nodes did not report within the preflight time limit':
-		m.interconnect_reason_nodes_missing_timeout,
-	'one or more nodes did not report': m.interconnect_reason_nodes_missing,
-	'the interconnect preflight could not finish': m.interconnect_reason_inconclusive_generic,
-	'a required interconnect capability is unavailable': m.interconnect_reason_unsupported_generic,
-	'the interconnect preflight reported a warning': m.interconnect_reason_warning_generic
+	all_passed: m.interconnect_reason_all_passed,
+	skipped_off: m.interconnect_reason_skipped_off,
+	skipped_cpu_only: m.interconnect_reason_skipped_cpu_only,
+	skipped_other: m.interconnect_reason_skipped_other,
+	gpu_not_visible: m.interconnect_reason_gpu_not_visible,
+	gpu_driver_missing: m.interconnect_reason_gpu_driver_missing,
+	gpu_driver_error: m.interconnect_reason_gpu_driver_error,
+	gpu_count_mismatch: m.interconnect_reason_gpu_count_mismatch,
+	gpu_details_unreadable: m.interconnect_reason_gpu_details_unreadable,
+	gpu_details_partial: m.interconnect_reason_gpu_details_partial,
+	ecc_uncorrected: m.interconnect_reason_ecc_uncorrected,
+	xid_errors: m.interconnect_reason_xid_errors,
+	nvlink_inactive: m.interconnect_reason_nvlink_inactive,
+	peermem_missing: m.interconnect_reason_peermem_missing,
+	no_rdma: m.interconnect_reason_no_rdma,
+	verbs_unavailable: m.interconnect_reason_verbs_unavailable,
+	verbs_no_device: m.interconnect_reason_verbs_no_device,
+	no_uverbs: m.interconnect_reason_no_uverbs,
+	ports_unreadable: m.interconnect_reason_ports_unreadable,
+	no_active_port: m.interconnect_reason_no_active_port,
+	fabric_warn: m.interconnect_reason_fabric_warn,
+	rdma_passed: m.interconnect_reason_rdma_passed,
+	nodes_missing_timeout: m.interconnect_reason_nodes_missing_timeout,
+	nodes_missing: m.interconnect_reason_nodes_missing,
+	inconclusive_generic: m.interconnect_reason_inconclusive_generic,
+	unsupported_generic: m.interconnect_reason_unsupported_generic,
+	warning_generic: m.interconnect_reason_warning_generic
 };
 
-/** A stored preflight reason in words; a phrase this Console doesn't know stays as sent. */
-export function interconnectReason(reason: string): string {
-	return Object.hasOwn(REASONS, reason) ? REASONS[reason]() : reason;
+/** A reason code in the page's language; an unknown code gets a generic localized sentence. */
+export function interconnectReason(code: string | null | undefined): string {
+	return code && Object.hasOwn(REASONS, code) ? REASONS[code]() : m.interconnect_reason_unknown();
 }
 
 /** The status dot and colour: pass finished, warning amber, unsupported failed, else quiet. */

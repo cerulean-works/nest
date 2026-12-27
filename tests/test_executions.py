@@ -1872,10 +1872,12 @@ class InterconnectReportTests(_Base):
         report = loaded.interconnect
         self.assertEqual(report["status"], "PASS")
         self.assertEqual(report["reason"], interconnect.REASON_PHRASES["all_passed"])
+        self.assertEqual(report["reason_code"], "all_passed")
         self.assertEqual(report["node_count"], 1)
         self.assertEqual(report["recorded_at"], "2026-01-02T03:04:06+00:00")
         self.assertEqual(report["nodes"][0]["gpu"]["models"], ["NVIDIA H100 80GB HBM3"])
         self.assertEqual(report["nodes"][0]["reason"], interconnect.REASON_PHRASES["all_passed"])
+        self.assertEqual(report["nodes"][0]["reason_code"], "all_passed")
         # The raw free-form worker text was never stored.
         self.assertNotIn("free-form", json.dumps(report))
         [listed] = self.registry.attempts(attempt.execution_id, project_id=self.project)
@@ -1935,6 +1937,7 @@ class InterconnectReportTests(_Base):
         self.assertEqual(
             loaded.interconnect["reason"], interconnect.REASON_PHRASES["skipped_cpu_only"]
         )
+        self.assertEqual(loaded.interconnect["reason_code"], "skipped_cpu_only")
         self.assertEqual(loaded.interconnect["node_count"], 0)
         self.assertEqual(loaded.interconnect["nodes"], [])
 
@@ -1982,7 +1985,7 @@ class InterconnectReportTests(_Base):
             self.assertEqual(result.attempt, 1)
             self.assertEqual(result.status, status)
             self.assertEqual(result.node_count, 0 if status == "SKIPPED" else 1)
-            self.assertIsNotNone(result.reason)
+            self.assertIn(result.reason, interconnect.REASON_STATUS)
             self.assertEqual(result.recorded_at.isoformat(), recorded_at)
         self.assertEqual(
             [
@@ -2000,6 +2003,18 @@ class InterconnectReportTests(_Base):
         )
         [beta] = self.registry.interconnect_results(self.beta.id)
         self.assertEqual((beta.attempt_id, beta.status), (other_attempt.id, "PASS"))
+
+    def test_interconnect_results_maps_a_legacy_stored_phrase_to_its_reason_code(self):
+        _execution, attempt = self.finished_attempt()
+        self.sql_record(
+            attempt.id,
+            report={"status": "PASS", "node_count": 1},
+            status="PASS",
+            reason=interconnect.REASON_PHRASES["all_passed"],
+            node_count=1,
+        )
+        [result] = self.registry.interconnect_results(self.alpha.id)
+        self.assertEqual((result.status, result.reason), ("PASS", "all_passed"))
 
     def test_interconnect_results_rejects_invalid_limits(self):
         for limit in (0, -1, 101, True, "10", 1.5):

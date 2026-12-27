@@ -42,7 +42,6 @@ from postgres_fixture import PostgresTestCase, connect
 from test_google_auth import free_port
 from test_registry_admission import _Base as _AdmissionBase
 
-from nest import interconnect
 from nest.admission import AdmissionRefusedError, RegistryAdmission, SubmissionRequest
 from nest.audit import AuditLog
 from nest.auth import INSECURE_SESSION_COOKIE, GoogleSignIn, start_auth_service
@@ -1587,11 +1586,7 @@ class AdminInterconnectServiceTests(_AdmissionBase):
         self.assertEqual([result.node_count for result in results], [1, 0, 1])
         self.assertEqual(
             [result.reason for result in results],
-            [
-                interconnect.REASON_PHRASES["ecc_uncorrected"],
-                "CPU-only call",
-                "all applicable checks passed",
-            ],
+            ["ecc_uncorrected", "skipped_cpu_only", "all_passed"],
         )
         newest = results[0]
         self.assertEqual(
@@ -1746,11 +1741,7 @@ class AdminInterconnectHTTPTests(_AdmissionBase):
                 self.assertIsNotNone(datetime.fromisoformat(row["recorded_at"]).tzinfo)
         self.assertEqual(
             [row["reason"] for row in results],
-            [
-                interconnect.REASON_PHRASES["ecc_uncorrected"],
-                "CPU-only call",
-                "all applicable checks passed",
-            ],
+            ["ecc_uncorrected", "skipped_cpu_only", "all_passed"],
         )
         status, limited = self.http_call(
             "/api/admin/platforms/nano/interconnect?limit=2", cookie=admin

@@ -1550,7 +1550,7 @@ class AdminService:
         A Platform's recent interconnect preflight results, newest first, at most
         `limit` (1 to 100, default 50). Each names its execution, Project and
         attempt (the numeric `execution_attempts.id`, a bigint, not a UUID), and
-        the recorded status and reason, never node names or report contents.
+        the recorded status and reason code, never node names or report contents.
 
         Raises:
             `ValueError`: If `limit` is not an integer from 1 to 100.

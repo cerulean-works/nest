@@ -55,7 +55,8 @@ function nor any rank starts.
 
 The Controller re-validates the bounded report before storing it per attempt
 ([`interconnect.parse_report`]); only constant reason phrases from
-[`interconnect.REASON_PHRASES`] are exposed through APIs.
+[`interconnect.REASON_PHRASES`] and their closed `reason_code` values are exposed
+through APIs.
 
 Set `NEST_INTERCONNECT_ROOT` to inspect another directory than `/` (tests only; the
 worker script never passes it into the container). `NEST_INTERCONNECT_NODES` tells
@@ -174,6 +175,9 @@ REASON_PHRASES: dict[str, str] = {
     "warning_generic": "the interconnect preflight reported a warning",
 }
 """Constant, API-safe reason phrases, keyed by a closed code set."""
+
+REASON_CODE_BY_PHRASE: dict[str, str] = {phrase: code for code, phrase in REASON_PHRASES.items()}
+"""Reverse lookup used only for reports stored before reason codes were exposed."""
 
 REASON_STATUS: dict[str, str] = {
     "all_passed": PASS,
@@ -1481,6 +1485,7 @@ def parse_report(raw: bytes | bytearray | str | Mapping[str, Any]) -> dict[str, 
     normalized = {
         "status": status,
         "reason": REASON_PHRASES[code],
+        "reason_code": code,
         "mode": mode,
         "node_count": expected,
         "recorded_at": _iso_time(data.get("finished_at"))
@@ -1500,7 +1505,10 @@ def parse_report(raw: bytes | bytearray | str | Mapping[str, Any]) -> dict[str, 
 
 def _normalize_skipped(data: Mapping[str, Any]) -> dict[str, Any]:
     raw_reason = str(data.get("reason") or "")
-    if raw_reason == "disabled by the Platform":
+    code_in = data.get("reason_code")
+    if isinstance(code_in, str) and REASON_STATUS.get(code_in) == SKIPPED:
+        code = code_in
+    elif raw_reason == "disabled by the Platform":
         code = "skipped_off"
     elif raw_reason == "CPU-only call":
         code = "skipped_cpu_only"
@@ -1509,6 +1517,7 @@ def _normalize_skipped(data: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "status": SKIPPED,
         "reason": REASON_PHRASES[code],
+        "reason_code": code,
         "mode": None,
         "node_count": 0,
         "recorded_at": _iso_time(data.get("recorded_at")) or _now(),
@@ -1619,6 +1628,7 @@ def _normalize_node(node: Any) -> dict[str, Any]:
         "hostname": hostname,
         "status": status,
         "reason": REASON_PHRASES[code],
+        "reason_code": code,
         "started_at": _iso_time(node.get("started_at")),
         "finished_at": _iso_time(node.get("finished_at")),
         "devices": devices,
