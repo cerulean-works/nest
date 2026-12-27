@@ -1019,6 +1019,25 @@ def test_close_wakes_everyone_and_starts_nothing(world):
     assert world.registry.ends == {}  # Left to recovery.
 
 
+def test_no_step_starts_when_close_comes_during_the_question(world, monkeypatch):
+    """The database is asked before a step, and the answer comes after `close`. The run
+    that isn't admitted yet, for which a download goes on, doesn't count any more."""
+    member, undecided = world.join("alice"), world.join("bob")
+    world.admit(member)
+    group = member._group
+    assert world.shared._wanted(group, 0)
+    keep = world.registry.keep_waiting
+
+    def answer(waiting):
+        found = keep(waiting)
+        world.shared.close()
+        return found
+
+    monkeypatch.setattr(world.registry, "keep_waiting", answer)
+    assert undecided.wait(0) is None
+    assert not world.shared._wanted(group, 0)
+
+
 # Many threads at once -----------------------------------------------------------------------------
 
 

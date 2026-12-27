@@ -960,7 +960,7 @@ class Preparations:
                 if age <= 0:
                     raise
         with self._lock:
-            return bool(group.waiting()) or undecided
+            return not self._closed and (bool(group.waiting()) or undecided)
 
     def _begin(self, group: _Group, digest: str, hashes: list[str], total: int | None) -> bool:
         self._record(group, listing=(digest, hashes, total))
