@@ -17,11 +17,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 RUNNER_KIT = ROOT / "scripts" / "ci-runner"
+KILL_MARKED = ROOT / "tests" / "kill_marked.sh"
 if not WORKFLOWS.is_dir() or not RUNNER_KIT.is_dir():
     # Inside the Controller image only tests/ is present.
     raise unittest.SkipTest("requires the repository's .github/workflows and scripts/")
@@ -554,23 +554,24 @@ FORK_RUNS = runs_fixture("pull_request", "main", REPOSITORY_ID + 1)
 # file, else STUB_JOBS; or fails (STUB_API=fail), and compares a push's head with its
 # branch's tip as STUB_COMPARE says. The container's init process is its session's leader, recorded with its
 # real PID and start time, and a cgroup that never exists in the fake hierarchy.
-HOST_GATE_STUBS = r"""
-# Kills the simulated container: the session that container.sh recorded. Anything but a
-# number above 1 that is neither the test runner's session or group nor this shell's
-# session is refused, and so is a missing record (container.sh writes it first, whole):
-# nothing is killed, and run_job fails on the file kill-refused.
+HOST_GATE_STUBS = (
+    f". {KILL_MARKED}\n"
+    + r"""
+# Kills the simulated container: the session that container.sh recorded, if all of it
+# was started with this test's WORK (kill_marked). The tests' own session and group are
+# refused too, and so is a missing record (container.sh writes it first, whole). On any
+# refusal nothing is signalled, and run_job fails on the file kill-refused.
 kill_session() {
-    local session='' own=''
+    local session=''
     session=$(cat "$WORK/session" 2>/dev/null) || true
-    own=$(ps -o sid= -p $$ | tr -d ' ') || true
-    if ! [[ $session =~ ^[1-9][0-9]{0,9}$ ]] || [ "$session" -le 1 ] \
-        || [ -z "$own" ] || [ "$session" = "$own" ] \
-        || [ -z "${TESTS_SESSION:-}" ] || [ "$session" = "$TESTS_SESSION" ] \
+    if [ -z "${TESTS_SESSION:-}" ] || [ "$session" = "$TESTS_SESSION" ] \
         || [ -z "${TESTS_GROUP:-}" ] || [ "$session" = "$TESTS_GROUP" ]; then
-        printf "refused to kill session '%s'\n" "$session" >>"$WORK/kill-refused"
+        echo "refused to kill the tests' own session '$session'" >>"$WORK/kill-refused"
         return 1
     fi
-    pkill -KILL -s "$session"
+    kill_marked session "$session" "WORK=$WORK" 2>>"$WORK/kill-errors" && return
+    cat "$WORK/kill-errors" >>"$WORK/kill-refused"
+    return 1
 }
 docker() {
     printf '%s\n' "docker $1" >> "$LOG"
@@ -750,6 +751,7 @@ github_api() {
     esac
 }
 """
+)
 
 # Pieces of a simulated runner container. The worker is held from the job's start;
 # the gate can reach root only after root released it, and its steps run only after
@@ -926,60 +928,66 @@ class HostGateTest(unittest.TestCase):
             )
 
     def kill_session(self, session: Path) -> None:
-        """kill_session of the stubs, for what is left at the end: fails, and kills
-        nothing, unless the record is a number above 1 that isn't the tests' own."""
+        """Ends what is left of the simulated container. Fails, and signals nothing, if
+        the recorded session isn't, or is no longer, this test's (kill_marked)."""
         recorded = session.read_text().removesuffix("\n")
-        own = {1, os.getsid(0), os.getpgrp()}
-        if not re.fullmatch(r"[1-9][0-9]{0,9}", recorded) or int(recorded) in own:
-            self.fail(f"refused to kill session {recorded!r}")
-        subprocess.run(["pkill", "-KILL", "-s", recorded], check=False)
+        ended = subprocess.run(
+            ["bash", "-c", '. "$1"; kill_marked session "$2" "$3"', "bash"]
+            + [str(KILL_MARKED), recorded, f"WORK={session.parent}"],
+            capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        self.assertEqual(ended.returncode, 0, ended.stderr)
 
-    def test_only_a_recorded_session_of_another_is_killed(self) -> None:
-        # pkill only writes down its arguments here.
+    def test_only_the_simulated_containers_session_is_killed(self) -> None:
+        # Of the stubs and of run_job. test_kill_marked.py tests kill_marked itself.
         script = (
             f". {RUNNER_KIT / 'lib.sh'}\n{HOST_GATE_STUBS}\n"
-            'pkill() { echo "$*" >>"$WORK/pkill"; }\n'
-            '[ "$1" != own ] || ps -o sid= -p $$ | tr -d " " >"$WORK/session"\n'
+            'pkill() { echo "$*" >>"$WORK/signals"; command pkill "$@"; }\n'
             "kill_session\n"
         )
-        own = {"runner's session": str(os.getsid(0)), "runner's group": str(os.getpgrp())}
-        refused = {"empty": "", "0": "0", "1": "1", "-5": "-5", "text": "text", "two": "7\n8"}
-        # Never signalled; no process can have it (the kernel's limit is 2**22).
-        other = "4999999"
-        for name, recorded in (
-            refused | own | {"missing": None, "own": "", "other": other}
-        ).items():
-            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+        for case in ("missing", "empty", "tests' session", "tests' group", "reused", "ours"):
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
                 session = Path(tmp) / "session"
-                if recorded is not None:
-                    session.write_text(f"{recorded}\n" if recorded else "")
-                result = subprocess.run(
-                    ["bash", "-c", script, "bash", name],
-                    env={
-                        "PATH": os.environ["PATH"],
-                        "WORK": tmp,
-                        "TESTS_SESSION": str(os.getsid(0)),
-                        "TESTS_GROUP": str(os.getpgrp()),
-                    },
-                    capture_output=True, text=True, check=False, start_new_session=True,
-                )  # fmt: skip
-                killed, marker = Path(tmp) / "pkill", Path(tmp) / "kill-refused"
-                with mock.patch.object(subprocess, "run") as run:
-                    if name == "other":
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertEqual(killed.read_text(), f"-KILL -s {other}\n")
-                        self.assertFalse(marker.exists())
-                        self.kill_session(session)
-                        run.assert_called_once_with(["pkill", "-KILL", "-s", other], check=False)
-                        continue
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertFalse(killed.exists())
-                    self.assertIn("refused to kill session", marker.read_text())
-                    # The stub shell's own session is another one than this process's.
-                    if name not in ("missing", "own"):
-                        with self.assertRaisesRegex(AssertionError, "refused to kill session"):
-                            self.kill_session(session)
-                    run.assert_not_called()
+                # Another test's container has the number now, or this one's own.
+                work = tmp if case == "ours" else f"{tmp}-other"
+                with subprocess.Popen(
+                    ["sleep", "60"],
+                    env={"PATH": os.environ["PATH"], "WORK": work},
+                    start_new_session=True,
+                ) as process:
+                    try:
+                        recorded = {
+                            "empty": "",
+                            "tests' session": os.getsid(0),
+                            "tests' group": os.getpgrp(),
+                        }.get(case, process.pid)
+                        if case != "missing":
+                            session.write_text(f"{recorded}\n")
+                        result = subprocess.run(
+                            ["bash", "-c", script],
+                            env={
+                                "PATH": os.environ["PATH"],
+                                "WORK": tmp,
+                                "TESTS_SESSION": str(os.getsid(0)),
+                                "TESTS_GROUP": str(os.getpgrp()),
+                            },
+                            capture_output=True, text=True, check=False, start_new_session=True,
+                        )  # fmt: skip
+                        refused = Path(tmp) / "kill-refused"
+                        if case == "ours":
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertFalse(refused.exists())
+                            self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+                            continue
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("refused to kill", refused.read_text())
+                        self.assertFalse((Path(tmp) / "signals").exists())
+                        if case != "missing":
+                            with self.assertRaisesRegex(AssertionError, "refused to kill"):
+                                self.kill_session(session)
+                        self.assertIsNone(process.poll())
+                    finally:
+                        process.kill()
 
     def left_in(self, session: Path) -> list[str] | None:
         """The processes of the recorded session (PID and state) that haven't ended. A

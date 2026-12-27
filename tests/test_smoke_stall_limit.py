@@ -75,28 +75,6 @@ class SmokeStallLimitTest(unittest.TestCase):
         # test left ends by itself, when its sleep does.
         self.fail(f"left running past the limit: {alive(marker)}")
 
-    def test_only_another_group_than_the_scripts_own_is_killed(self):
-        # The script's own check, alone; nothing is signalled.
-        source = SMOKE.read_text()
-        start = source.index("other_group() {")
-        check = source[start : source.index("\n}\n", start) + 3]
-        script = check + (
-            "case $1 in\n"
-            "group) set -- $(ps -o pgid= -p $$) ;;\n"
-            "session) set -- $(ps -o sid= -p $$) ;;\n"
-            "esac\n"
-            'if other_group "$1"; then echo kill; else echo refuse; fi\n'
-        )
-        # No process can have the last one (the kernel's limit is 2**22).
-        for group in ("", "0", "1", "-5", "text", "group", "session", "4999999"):
-            with self.subTest(group=group):
-                result = subprocess.run(
-                    ["bash", "-c", script, "bash", group],
-                    capture_output=True, text=True, check=False,
-                )  # fmt: skip
-                expected = "kill\n" if group == "4999999" else "refuse\n"
-                self.assertEqual(result.stdout, expected, result.stderr)
-
     def test_a_reparented_grandchild_ignoring_term_is_gone_at_the_limit(self):
         # TERM ends the middle bash; its child ignores TERM, is re-parented and holds
         # the output pipe. Only the process group's KILL reaches it.

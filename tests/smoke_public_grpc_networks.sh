@@ -35,6 +35,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 fixture=${NEST_SMOKE_FIXTURE:-$(mktemp -d)}
 . tests/smoke_isolation.sh
+. tests/kill_marked.sh
 export COMPOSE_PROJECT_NAME=$(smoke_name nest-grpc-smoke)
 export NEST_CONTROLLER_IMAGE=${NEST_CONTROLLER_IMAGE:-nest-controller:test}
 project=$COMPOSE_PROJECT_NAME
@@ -61,15 +62,6 @@ fail() {
 # outer part names the command that was running, prints the services' state and logs
 # and cleans up, every Docker call bounded: Docker itself may be what stalled.
 
-# Whether $1 can be the group `timeout` made: a number above 1 that is neither this
-# script's own group nor its session. If ps can't tell those, it is not.
-other_group() {
-    local own_group='' own_session=''
-    [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && [ "$1" -gt 1 ] || return 1
-    read -r own_group own_session < <(ps -o pgid=,sid= -p $$) || return 1
-    [ -n "$own_session" ] && [ "$1" != "$own_group" ] && [ "$1" != "$own_session" ]
-}
-
 if [ -z "${NEST_SMOKE_FIXTURE:-}" ]; then
     limit=${NEST_SMOKE_LIMIT_SECONDS:-600}
     status=0
@@ -77,11 +69,9 @@ if [ -z "${NEST_SMOKE_FIXTURE:-}" ]; then
     group=$! # timeout leads the group of its own it creates
     wait "$group" || status=$?
     refused=
-    if other_group "$group"; then
-        kill -KILL -- "-$group" 2>/dev/null || true # whatever outlived the body
-    else
-        refused=yes # fails below, once everything is cleaned up
-    fi
+    # Whatever outlived the body: only processes that inherited this run's own fixture
+    # directory. A refusal fails below, once everything is cleaned up.
+    kill_marked group "$group" "NEST_SMOKE_FIXTURE=$fixture" || refused=yes
     if [ "$status" = 124 ] || { [ "$status" = 137 ] && [ "$SECONDS" -ge "$limit" ]; }; then
         echo "FAIL: stopped after $limit s in: $(cat "$fixture/step" 2>/dev/null)" >&2
         status=124
@@ -96,7 +86,7 @@ if [ -z "${NEST_SMOKE_FIXTURE:-}" ]; then
     "${bounded[@]}" "${compose[@]}" down --timeout 10 --volumes --remove-orphans >/dev/null 2>&1 || true
     "${bounded[@]}" docker network rm "$edge_network" >/dev/null 2>&1 || true
     rm -rf "$fixture"
-    [ -z "$refused" ] || fail "refused to kill process group '$group'"
+    [ -z "$refused" ] || fail "process group '$group' was not ended"
     exit "$status"
 fi
 # The body records each command before it runs, for the outer part to name a stall.

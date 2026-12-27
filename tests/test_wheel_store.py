@@ -197,10 +197,13 @@ class Node:
 
     def kill_shell(self) -> str:
         """For a tool's body: kills the shell that `LocalShell` started and recorded,
-        and nothing without a record. The tool runs in that shell's session, so no other
-        process can have its PID meanwhile."""
+        and nothing without a record or if that isn't the leader of the tool's own
+        session. The tool runs in it, so no other process can have its PID meanwhile."""
         self.shell.record = self.tools.parent / "shell"
-        return f'{{ read -r shell < {self.shell.record} && kill -KILL "$shell"; }}'
+        return (
+            f"{{ read -r shell < {self.shell.record} && [[ $shell =~ ^[1-9][0-9]{{0,9}}$ ]] && "
+            '(( shell > 1 && shell == $(ps -o sid= -p $$) )) && kill -KILL "$shell"; }'
+        )
 
     def serve(self, wheel: Wheel, data: bytes = DATA) -> Wheel:
         self.server.files[f"/{wheel.filename}"] = data
@@ -1114,6 +1117,26 @@ def test_a_file_that_appears_again_before_the_restore_is_checked(stored, again):
     assert stored.step() == "ok"
     assert stored.path.read_bytes() == stored.good
     assert stored.private() == []
+
+
+@pytest.mark.parametrize("record", [None, "", "0", "1", "-5", "text", "other", "session"])
+def test_a_tool_kills_only_the_leader_of_its_own_session(node, record):
+    body = node.kill_shell()
+    if record is not None:
+        node.shell.record.write_text(f"{os.getpid() if record == 'other' else record}\n")
+    # Its kill only writes down what it would signal. $$ is a session leader here.
+    script = (
+        f'kill() {{ echo "$*"; }}\n[[ {record} != session ]] || echo $$ > {node.shell.record}\n'
+    )
+    done = subprocess.run(
+        ["bash", "-c", script + body],
+        stdout=subprocess.PIPE,
+        text=True,
+        check=False,
+        start_new_session=True,
+    )
+    assert bool(done.stdout) == (record == "session")
+    assert (done.returncode == 0) == (record == "session")
 
 
 @pytest.mark.usefixtures("links")
