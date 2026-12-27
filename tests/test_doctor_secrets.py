@@ -258,11 +258,13 @@ class SecretsRuntimeTests(unittest.TestCase):
         def old(label):
             return dict.fromkeys(SERVICES, label)
 
+        # Counted on the printed lines, not on one line per subject: when the one-off
+        # is checked too, every subject is printed twice.
         # The service's own container and an older one-off both run.
         code, out, _ = Deployment(values, values, oneoff=old("True")).check()
-        lines = self.lines(out)
-        self.assertEqual((code, len(lines)), (0, every), out)
-        self.assertTrue(all(status == "PASS" for status, _ in lines.values()), out)
+        self.assertEqual((code, len(out.splitlines())), (0, every), out)
+        self.assertEqual(out.count(": yes"), every, out)
+        self.assertNotIn("FAIL ", out)
 
         # Only the one-off runs: the service is not running, so nothing is checked.
         code, out, _ = Deployment(values, values, stopped=SERVICES, oneoff=old("True")).check()
@@ -272,11 +274,12 @@ class SecretsRuntimeTests(unittest.TestCase):
         self.assertNotIn(": yes", out)
         self.assertNotIn(": no;", out)
 
-        # Any other label value is a container of the service itself, and is checked.
+        # Any other label value is a container of the service itself, and is checked:
+        # the service's container says yes to every secret, the one-off no.
         code, out, _ = Deployment(values, values, oneoff=old("False")).check()
-        lines = self.lines(out)
         self.assertEqual(code, 1)
-        self.assertEqual([status for status, _ in lines.values()], ["FAIL"] * every, out)
+        self.assertEqual(len(out.splitlines()), 2 * every, out)
+        self.assertEqual((out.count(": yes"), out.count(": no;")), (every, every), out)
 
     def test_the_file_is_asked_to_be_absent_only_after_cat_failed_with_an_exit_code(self):
         """#501: `test ! -e` runs after `cat` exited with a code, which is how Compose
