@@ -30,7 +30,7 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import IO, Any
@@ -43,6 +43,8 @@ from .config import DEFAULT_CLI_SCOPE, CLIAuthConfig, load_cli_auth_config
 logger = get_logger("nest.login")
 
 CREDENTIALS_KIND = "nest-cli-session"
+RENEWED_KIND = "nest-cli-renewed-session"
+"""Marks a file that holds one renewed session, beside the credentials file."""
 """Marks a credentials file as holding a Nest session, never HPC credentials."""
 
 CREDENTIALS_VERSION = 1
@@ -197,6 +199,23 @@ def _secret(value: object) -> str:
     return value
 
 
+@dataclass(frozen=True)
+class NewestSession:
+    """
+    What [`login.CredentialStore.newest`] found.
+
+    Attributes:
+        session (`NestSession | None`): The newest session that can be read.
+        files (`list[str]`): The files of renewed sessions from the stored session on.
+        problem (`AuthError | None`): Why the last of `files` cannot be read. The
+            secret of `session` was used then, and must not be sent to refresh it.
+    """
+
+    session: NestSession | None
+    files: list[str]
+    problem: AuthError | None
+
+
 class CredentialStore:
     """
     Keeps CLI sessions in a JSON file readable only by its owner, at most one per
@@ -207,6 +226,13 @@ class CredentialStore:
     mode `0700`. A file that other users can read or write is refused. A file
     written by an earlier Nest, holding a single session, is still read.
 
+    Windows cannot replace the file while another program has it open. A session
+    renewed then goes into a file of its own, `<path>.next-<ID of the session it
+    replaces>`, so the used secret is never sent again. The same is tried when writing
+    the file fails for another reason, on every system. These files form a chain from
+    the session in the credentials file to the newest one. They are written, read and
+    deleted only under the lock.
+
     Args:
         path (`str`): Absolute path of the credentials file.
     """
@@ -214,6 +240,42 @@ class CredentialStore:
     def __init__(self, path: str):
         self.path = path
         self.replace_limit = REPLACE_LIMIT
+
+    def _read(self, path: str) -> object:
+        """
+        The JSON value in the file `path`, or `None` when it holds none.
+
+        Raises:
+            `FileNotFoundError`: If there is no such file.
+            [`login.CredentialsFileError`]: If the file is accessible to other users.
+        """
+        try:
+            # Non-blocking, so a FIFO in its place cannot hang the command.
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = file_lock.retry_open_file(lambda: os.open(path, flags), READ_LIMIT)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            if file_lock.WINDOWS and isinstance(exc, PermissionError):
+                # In use, not unsafe: login and logout must not delete it for this.
+                raise CredentialsBusyError(
+                    f"Cannot read the Nest credentials file {path}: another program has it "
+                    "open. Try again, or end that program."
+                ) from None
+            raise CredentialsFileError(
+                f"Cannot read the Nest credentials file {path}: {exc.strerror}"
+            ) from None
+        with os.fdopen(fd) as handle:
+            info = os.fstat(handle.fileno())
+            if os.name == "posix" and (info.st_mode & 0o077 or info.st_uid != os.getuid()):
+                raise CredentialsFileError(
+                    f"The Nest credentials file {path} is accessible to other users; "
+                    "remove it with 'nest logout --local' and sign in again"
+                )
+            try:
+                return json.loads(handle.read(_MAX_RESPONSE_BYTES))
+            except ValueError, RecursionError:
+                return None
 
     def _entries(self) -> dict[str, dict[str, Any]]:
         """
@@ -224,32 +286,11 @@ class CredentialStore:
             [`login.CredentialsFileError`]: If the file is accessible to other users.
         """
         try:
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            fd = file_lock.retry_open_file(lambda: os.open(self.path, flags), READ_LIMIT)
+            data = self._read(self.path)
         except FileNotFoundError:
             return {}
-        except OSError as exc:
-            if file_lock.WINDOWS and isinstance(exc, PermissionError):
-                # In use, not unsafe: login and logout must not delete it for this.
-                raise CredentialsBusyError(
-                    f"Cannot read the Nest credentials file {self.path}: another program has it "
-                    "open. Try again, or end that program."
-                ) from None
-            raise CredentialsFileError(
-                f"Cannot read the Nest credentials file {self.path}: {exc.strerror}"
-            ) from None
-        with os.fdopen(fd) as handle:
-            info = os.fstat(handle.fileno())
-            if os.name == "posix" and (info.st_mode & 0o077 or info.st_uid != os.getuid()):
-                raise CredentialsFileError(
-                    f"The Nest credentials file {self.path} is accessible to other users; "
-                    "remove it with 'nest logout --local' and sign in again"
-                )
-            try:
-                data = json.loads(handle.read(_MAX_RESPONSE_BYTES))
-            except ValueError, UnicodeDecodeError:
-                logger.warning("Ignoring an unreadable Nest credentials file")
-                return {}
+        if data is None:
+            logger.warning("Ignoring an unreadable Nest credentials file")
         if not isinstance(data, dict) or data.get("kind") != CREDENTIALS_KIND:
             return {}
         if data.get("version") == CREDENTIALS_VERSION:
@@ -275,7 +316,7 @@ class CredentialStore:
         """
         Returns the stored session for `auth_url`, or `None` when there is none
         for that Nest or it cannot be parsed. Sessions of other Nests are never
-        returned.
+        returned. Reads the credentials file only, which needs no lock.
 
         Raises:
             [`login.CredentialsFileError`]: If the file is accessible to other users.
@@ -289,32 +330,174 @@ class CredentialStore:
             logger.warning("Ignoring an unreadable Nest credentials file")
             return None
 
+    def _next_path(self, replaces: UUID) -> str:
+        return f"{self.path}.next-{replaces}"
+
+    def _read_next(self, path: str, before: NestSession) -> NestSession:
+        """The session in the file `path`, if it is the one that replaced `before`."""
+        data = self._read(path)
+        if (
+            not isinstance(data, dict)
+            or data.get("kind") != RENEWED_KIND
+            or data.get("version") != 1
+            or data.get("auth_url") != before.auth_url
+            or data.get("replaces") != str(before.session_id)
+            or not isinstance(data.get("session"), dict)
+        ):
+            raise ValueError("not the session that replaced this one")
+        return NestSession.from_response(before.auth_url, data["session"])
+
+    def newest(self, auth_url: str) -> NewestSession:
+        """
+        Follows the files of renewed sessions from the stored session of `auth_url` to
+        the newest one. Needs the lock.
+
+        Raises:
+            [`login.CredentialsFileError`]: If the credentials file is accessible to
+                other users. A file of a renewed session never raises.
+        """
+        session = self.load(auth_url)
+        files: list[str] = []
+        seen: set[UUID] = set()
+        problem: AuthError | None = None
+        while session is not None:
+            seen.add(session.session_id)
+            path = self._next_path(session.session_id)
+            try:
+                following = self._read_next(path, session)
+                if following.session_id in seen:
+                    raise ValueError("a loop")
+            except FileNotFoundError:
+                break
+            except CredentialsBusyError as exc:
+                problem = exc
+            except AuthError, OSError, ValueError:
+                problem = NotSignedInError(
+                    f"The renewed Nest login in {path} cannot be read; run nest login"
+                )
+            files.append(path)
+            if problem is not None:
+                break
+            session = following
+        return NewestSession(session, files, problem)
+
+    def peek(self, auth_url: str) -> NestSession | None:
+        """
+        The newest session of `auth_url`, for showing it: without waiting for the lock.
+        While another command has it, the one in the credentials file.
+        """
+        session = self.load(auth_url)
+        if session is None or not os.path.lexists(self._next_path(session.session_id)):
+            return session
+        with (
+            contextlib.suppress(OSError, AuthError, file_lock.LockUnavailableError),
+            file_lock.hold(self.path + ".lock", wait=False),
+        ):
+            return self.newest(auth_url).session
+        return session
+
+    def renewed_files(self) -> list[str]:
+        """The files of renewed sessions that exist, whatever they hold."""
+        directory, name = os.path.split(self.path)
+        with contextlib.suppress(OSError):
+            return sorted(
+                os.path.join(directory, entry)
+                for entry in os.listdir(directory)
+                if entry.startswith(name + ".next-")
+            )
+        return []
+
+    def clean(self, *, ended: str | None = None, limit: float = 0.0) -> list[str]:
+        """
+        Deletes the files of renewed sessions that no stored session leads to, and
+        those of the origin `ended`. Needs the lock. Never raises `OSError`.
+
+        Args:
+            ended (`str`, *optional*): Origin whose login has ended.
+            limit (`float`): Seconds to retry on Windows while a file is open.
+
+        Returns:
+            `list[str]`: The files that could not be deleted or told from leftovers.
+        """
+        files = self.renewed_files()
+        if not files:
+            return []
+        keep: set[str] = set()
+        try:
+            for auth_url in self._entries():
+                if auth_url != ended:
+                    newest = self.newest(auth_url)
+                    keep.update(newest.files)
+                    if isinstance(newest.problem, CredentialsBusyError):
+                        # The files after it cannot be told from leftovers now.
+                        return [path for path in files if path not in keep]
+        except CredentialsBusyError, CredentialsFileError:
+            return files
+        left = []
+        for path in files:
+            if path in keep:
+                continue
+            try:
+                file_lock.retry_open_file(lambda path=path: os.unlink(path), limit)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                left.append(path)
+        return left
+
+    def save_next(self, replaces: UUID, session: NestSession) -> bool:
+        """
+        Stores `session` in a file of its own, as the one that replaced the session
+        `replaces`. Needs the lock. When that fails, leaves an empty file if it can,
+        which stops every command from sending the used secret, and returns `False`.
+        """
+        path = self._next_path(replaces)
+        try:
+            self._write_file(
+                path,
+                {
+                    "kind": RENEWED_KIND,
+                    "version": 1,
+                    "auth_url": session.auth_url,
+                    "replaces": str(replaces),
+                    "session": session.to_json(),
+                },
+            )
+        except OSError, CredentialsBusyError:
+            with contextlib.suppress(OSError):
+                os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            return False
+        return True
+
     def _write(self, entries: Mapping[str, Mapping[str, Any]]) -> None:
         if not entries:
             self.clear()
             return
-        directory = os.path.dirname(self.path)
+        self._write_file(
+            self.path,
+            {
+                "kind": CREDENTIALS_KIND,
+                "version": CREDENTIALS_FILE_VERSION,
+                "sessions": [entries[url] for url in sorted(entries)],
+            },
+        )
+
+    def _write_file(self, path: str, content: Mapping[str, Any]) -> None:
+        """Writes a new private file, then gives it the name `path` once it is complete."""
+        directory = os.path.dirname(path)
         os.makedirs(directory, mode=0o700, exist_ok=True)
         # mkstemp creates the file with mode 0600.
         fd, temporary = tempfile.mkstemp(prefix=".credentials-", dir=directory)
         try:
             with os.fdopen(fd, "w") as handle:
-                json.dump(
-                    {
-                        "kind": CREDENTIALS_KIND,
-                        "version": CREDENTIALS_FILE_VERSION,
-                        "sessions": [entries[url] for url in sorted(entries)],
-                    },
-                    handle,
-                    indent=2,
-                )
+                json.dump(content, handle, indent=2)
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            self._change(lambda: os.replace(temporary, self.path))
+            self._change(lambda: os.replace(temporary, path))
         except BaseException:
             with contextlib.suppress(FileNotFoundError):
-                os.unlink(temporary)
+                file_lock.retry_open_file(lambda: os.unlink(temporary), READ_LIMIT)
             raise
 
     def _change(self, action: Callable[[], None]) -> None:
@@ -362,7 +545,8 @@ class CredentialStore:
         Holds an exclusive lock beside the file, so concurrent Nest commands refresh
         one at a time. Without it, two refreshes of one secret would look like a
         replayed secret and end the session. On Windows the wait is limited to
-        [`file_lock.WINDOWS_WAIT_LIMIT`].
+        [`file_lock.WINDOWS_WAIT_LIMIT`]. First deletes leftover files of renewed
+        sessions.
 
         Args:
             required (`bool`): Refuse a system without file locks. Otherwise go on
@@ -386,6 +570,7 @@ class CredentialStore:
                         "This system cannot lock the stored Nest login, so it cannot be "
                         "renewed safely; run nest login"
                     ) from None
+            self.clean()
             yield
 
 
@@ -550,11 +735,12 @@ def login(
     try:
         with store.locked(required=False):
             try:
-                previous = store.load(config.url)
+                previous = store.newest(config.url).session
             except CredentialsFileError:
                 previous = None
                 store.clear()
             store.save(session)
+            left = store.clean(limit=READ_LIMIT)
     except CredentialsBusyError:
         # It cannot be stored, so no one could use or end it later.
         with contextlib.suppress(AuthError):
@@ -570,8 +756,18 @@ def login(
             flush=True,
         )
     print("Signed in to Nest.", file=out, flush=True)
+    if left:
+        print(not_deleted(left), file=out, flush=True)
     logger.info("Signed in to Nest user_id=%s session_id=%s", session.user_id, session.session_id)
     return session
+
+
+def not_deleted(files: Iterable[str]) -> str:
+    """Tells the User which files of renewed sessions are left."""
+    return (
+        f"nest: could not delete {', '.join(files)}, which holds a login secret. "
+        "The next Nest command tries again, or delete it yourself."
+    )
 
 
 def _refresh(client: AuthClient, session: NestSession) -> NestSession | None:
@@ -583,18 +779,16 @@ def _refresh(client: AuthClient, session: NestSession) -> NestSession | None:
 
 
 _unsaved: dict[tuple[str, str], tuple[UUID, NestSession]] = {}
-"""Refreshed sessions this process could not store, by credentials file and origin,
-each with the ID of the stored session it replaced, whose secret must not be sent again."""
+"""Refreshed sessions this process could not store anywhere, by credentials file and
+origin, each with the ID of the newest stored session, whose secret was used."""
 
 
-def _load_current(store: CredentialStore, auth_url: str) -> NestSession | None:
-    """The stored session, or this process's unsaved successor of exactly that one."""
-    session = store.load(auth_url)
-    replaced, successor = _unsaved.get((store.path, auth_url), (None, None))
-    if session is not None and session.session_id == replaced:
-        return successor
-    _unsaved.pop((store.path, auth_url), None)
-    return session
+def _unsaved_after(store: CredentialStore, stored: NestSession | None) -> NestSession | None:
+    """This process's unsaved successor of exactly the session `stored`."""
+    if stored is None:
+        return None
+    replaced, successor = _unsaved.get((store.path, stored.auth_url), (None, None))
+    return successor if stored.session_id == replaced else None
 
 
 def has_unsaved_login() -> bool:
@@ -604,21 +798,29 @@ def has_unsaved_login() -> bool:
 
 
 def _save_refreshed(store: CredentialStore, stored: UUID, refreshed: NestSession) -> None:
-    """Stores a refreshed session, or keeps it for this process when the file cannot
-    be replaced. `stored` is the ID of the session the file holds. Warns once."""
+    """
+    Stores a refreshed session: in the credentials file, else in a file of its own,
+    else only in this process, with one warning. `stored` is the ID of the newest
+    session stored so far.
+    """
     key = (store.path, refreshed.auth_url)
     try:
         store.save(refreshed)
-    except CredentialsBusyError as exc:
+    except (OSError, CredentialsBusyError) as exc:
+        if store.save_next(stored, refreshed):
+            _unsaved.pop(key, None)
+            return
         known, _unsaved[key] = key in _unsaved, (stored, refreshed)
         if known:
             return
         logger.warning(
-            "The renewed Nest login could not be saved, so you may have to run nest login again. %s",
+            "The renewed Nest login could not be saved, so the next program may need a new "
+            "sign-in (nest login). %s",
             exc,
         )
     else:
         _unsaved.pop(key, None)
+        store.clean()
 
 
 def ensure_session(
@@ -639,7 +841,9 @@ def ensure_session(
         **login_options: Passed to [`login.login`].
 
     Raises:
-        [`login.NotSignedInError`]: If not signed in and `interactive` is `False`.
+        [`login.NotSignedInError`]: If not signed in and `interactive` is `False`, or
+            if the session must be refreshed and the file with its newest secret is
+            damaged.
         [`login.CredentialsBusyError`]: If the session must be refreshed and the
             credentials file cannot be locked.
         [`login.AuthError`]: If signing in fails.
@@ -651,29 +855,41 @@ def ensure_session(
             stack.enter_context(store.locked())
         except CredentialsBusyError:
             # Never refresh without the lock, but a usable access token needs none.
-            session = _load_current(store, config.url)
+            session = store.load(config.url)
+            session = _unsaved_after(store, session) or session
             if session is not None and session.access_usable():
                 return session
             raise
         # Read under the lock: another command may have just refreshed.
-        session = _load_current(store, config.url)
-        pending = _unsaved.get((store.path, config.url))
+        newest = store.newest(config.url)
+        unsaved = _unsaved_after(store, newest.session)
+        if unsaved is None and newest.problem is None:
+            _unsaved.pop((store.path, config.url), None)
+        session = unsaved or newest.session
+        problem = None if unsaved else newest.problem
         if session is not None and session.access_usable():
-            if pending is not None:
-                # Try again, without another wait on every call.
-                store.replace_limit = 0
-                _save_refreshed(store, pending[0], session)
+            # Try to store it again, without another wait on every call.
+            store.replace_limit = 0
+            with contextlib.suppress(OSError, CredentialsBusyError):
+                if unsaved is not None and newest.session is not None:
+                    _save_refreshed(store, newest.session.session_id, unsaved)
+                elif newest.files and problem is None:
+                    store.save(session)
+                    store.clean()
             return session
-        if session is not None and session.refreshable():
+        if session is not None and newest.session is not None and session.refreshable():
+            if problem is not None:
+                raise problem
             refreshed = _refresh(AuthClient(config.url), session)
             if refreshed is not None:
-                _save_refreshed(store, pending[0] if pending else session.session_id, refreshed)
+                _save_refreshed(store, newest.session.session_id, refreshed)
                 return refreshed
             logger.info("The stored Nest session has ended")
         if session is not None:
             # Left in place when the file is in use: Nest refuses it, whoever sends it.
             with contextlib.suppress(CredentialsBusyError):
                 store.remove(config.url)
+                store.clean()
     if not interactive:
         raise NotSignedInError("Not signed in to Nest; run nest login")
     return login(config, **login_options)
@@ -691,11 +907,14 @@ class LogoutResult:
             reached or refused to answer.
         busy (`bool`): Whether the session is still stored, because another program
             was using the credentials file (Windows only).
+        left (`tuple[str, ...]`): Files beside the credentials file that may still
+            hold a renewed session, because they could not be deleted.
     """
 
     removed: bool
     revoked: bool | None
     busy: bool = False
+    left: tuple[str, ...] = ()
 
 
 def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> LogoutResult:
@@ -720,7 +939,7 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
             busy = True
         unsafe = False
         try:
-            session = store.load(config.url)
+            session = store.load(config.url) if busy else store.newest(config.url).session
         except CredentialsFileError:
             # Not trusted, so its sessions are not sent anywhere; deleting it is
             # the advertised way out.
@@ -736,14 +955,22 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
             except NestUnavailableError:
                 revoked = None
         removed = False
-        if not busy:
+        if busy:
+            left = store.renewed_files()
+        else:
             try:
                 removed = store.clear() if unsafe else store.remove(config.url)
             except CredentialsBusyError:
                 busy = True
+            if busy and revoked is None:
+                # The login goes on, and needs its newest secret.
+                left = store.renewed_files()
+            else:
+                left = store.clean(ended=config.url, limit=READ_LIMIT)
     if session is not None:
         logger.info("Signed out of Nest session_id=%s", session.session_id)
-    return LogoutResult(removed, revoked, busy=busy and (session is not None or unsafe))
+    busy = busy and (session is not None or unsafe)
+    return LogoutResult(removed, revoked, busy=busy, left=tuple(left))
 
 
 def status(config: CLIAuthConfig | None = None, *, check: bool = False) -> dict[str, object]:
@@ -762,7 +989,7 @@ def status(config: CLIAuthConfig | None = None, *, check: bool = False) -> dict[
     """
     config = config or load_cli_auth_config()
     store = CredentialStore(config.credentials_file)
-    session = store.load(config.url)
+    session = store.peek(config.url)
     info: dict[str, object] = {
         "signed_in": session is not None and session.refreshable(),
         "auth_url": config.url,

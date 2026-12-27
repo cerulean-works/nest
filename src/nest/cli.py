@@ -132,6 +132,7 @@ from .login import (
     has_unsaved_login,
     login,
     logout,
+    not_deleted,
     status,
 )
 from .login_notice import remaining_text, show_login_warning, write_line
@@ -1691,13 +1692,14 @@ def _run(args) -> int:
             if result.busy and result.revoked is not None:
                 print(
                     "Signed out of Nest. The ended login is still in the credentials file, "
-                    "because another command is using it; nest login replaces it.",
+                    "because another command is using it; nest login replaces it."
+                    + _also_stored(result.left),
                     file=sys.stderr,
                 )
             elif result.busy:
                 print(
                     "nest: the login is still stored, because another command is using the "
-                    "credentials file. Try again, or end that command.",
+                    "credentials file. Try again, or end that command." + _also_stored(result.left),
                     file=sys.stderr,
                 )
                 return 1
@@ -1711,6 +1713,8 @@ def _run(args) -> int:
                 )
             else:
                 print("Signed out of Nest.", file=sys.stderr)
+            if result.left and not result.busy:
+                print(not_deleted(result.left), file=sys.stderr)
             return 0
         return _status(config, args)
     except (LoginDeniedError, LoginExpiredError) as exc:
@@ -1734,6 +1738,10 @@ def _run(args) -> int:
         return 130
 
 
+def _also_stored(files: tuple[str, ...]) -> str:
+    return f" A renewed login may also be stored in {', '.join(files)}." if files else ""
+
+
 def _warn_login_unsaved() -> None:
     """
     Prints one line on standard error when this command renewed the login but could
@@ -1745,8 +1753,8 @@ def _warn_login_unsaved() -> None:
     with contextlib.suppress(OSError, ValueError):
         write_line(
             sys.stderr,
-            "nest: the renewed login could not be saved, because another program has the "
-            "credentials file open. You may have to run nest login again.",
+            "nest: the renewed login could not be saved, because the credentials file cannot "
+            "be written now. The next command may need a new sign-in: run nest login.",
         )
 
 

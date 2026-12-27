@@ -211,14 +211,36 @@ it open, which a command retries for up to 10 seconds. When that time is over:
 - **No turn:** a command whose access token is still valid goes on with it. Otherwise it
   fails with exit status 1 and sends no refresh, so the login stays valid: try again, or
   end the other command.
-- **A refreshed login can't be saved:** the command goes on with it and, at its end,
-  prints one line on standard error, also with `--json`. The SDK logs a warning on the
-  `nest.login` logger instead. The file still holds the old login, so you may have to
-  run `nest login` again.
+- **The file can't be replaced after a refresh:** the renewed login goes into a second
+  file, `<credentials file>.next-<session ID>` (see below), and nothing is lost.
 - **`nest login`** ends the new login again and fails with exit status 1.
 - **`nest logout`** still ends the login at Nest and says that the ended login is still in
   the file. With `--local`, or when Nest can't be reached or refuses to answer, it
-  changes nothing and exits with status 1.
+  changes nothing, names the files that hold the login, and exits with status 1.
+
+#### The second file
+
+`<credentials file>.next-<session ID>` holds a login that was renewed while the
+credentials file couldn't be replaced. That is mostly a program that has it open on
+Windows, but any failed write counts, on every system. The ID is that of the session it
+replaces. If the file stays open during several refreshes, there is one such file for each
+of them, and every command uses the newest. The next command that can replace the
+credentials file moves the login there and deletes them, so normally there are none.
+
+- **It holds a secret**, with the same protection as the credentials file. Treat it the
+  same way when you copy, back up or delete credentials: a copy of the credentials file
+  without it holds a used secret, and using that ends the login.
+- `nest login` and `nest logout` delete these files. If one can't be deleted, they name it.
+- If one is empty or damaged, commands stop refreshing and ask you to run `nest login`,
+  which repairs it.
+- **Older versions of Nest don't know these files.** While one exists, an older version
+  that uses the same credentials file can send the used secret, which ends the login.
+- If the second file can't be written either (for example on a full disk), the command
+  goes on and says at its end, on standard error and also with `--json`, that the login
+  couldn't be saved and that the next command may need a new sign-in. The SDK logs a
+  warning on the `nest.login` logger instead. Nest then leaves an empty second file, so
+  later commands ask for `nest login` and don't send the used secret. If not even that
+  is possible, the next command sends it, which ends the login.
 
 A system without file locks never refreshes: when the access token expires, commands ask
 you to run `nest login`.

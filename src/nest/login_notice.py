@@ -237,7 +237,7 @@ def login_warning(config: CLIAuthConfig, now: datetime | None = None) -> str | N
     Never contacts Nest and never changes the exit status of anything.
     """
     now = now or datetime.now(UTC)
-    session = CredentialStore(config.credentials_file).load(config.url)
+    session = CredentialStore(config.credentials_file).peek(config.url)
     if session is None or not session.refreshable(now):
         return None
     left = session.session_expires_at - now

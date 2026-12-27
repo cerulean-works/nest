@@ -19,6 +19,7 @@ import time
 import unittest
 import unittest.mock
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -28,7 +29,7 @@ from nest import cli as nest_cli
 from nest import file_lock
 from nest import login as nest_login
 from nest.config import CLIAuthConfig
-from nest.login import CredentialsBusyError, CredentialStore, NestSession
+from nest.login import CredentialsBusyError, CredentialStore, NestSession, NotSignedInError
 from nest.login_notice import NoticeStore
 
 OTHER = "https://other.example.com"
@@ -45,6 +46,7 @@ class FakeNest:
         self.refreshes = 0
         self.logouts: list[str] = []
         self.delay = 0.0
+        self.usable = True  # Whether new access tokens outlive the command.
         self.lock = threading.Lock()
         nest = self
 
@@ -95,7 +97,7 @@ class FakeNest:
             self.refreshes += 1
             if self.revoked is None and secret == self.secrets[-1]:
                 self.secrets.append(f"refresh-{len(self.secrets)}-" + "r" * 40)
-                return 200, self.session(usable=True)
+                return 200, self.session(usable=self.usable)
             if self.revoked is None and secret in self.secrets:
                 self.revoked = "refresh_reuse"
             return 401, {"error": "unauthenticated"}
@@ -162,11 +164,45 @@ def refuse_changes(path: str) -> contextlib.ExitStack:
     return stack
 
 
+def refuse_renewed_files(*, empty: bool = True) -> contextlib.ExitStack:
+    """Makes writing a file of a renewed login fail, and with `empty=False` creating
+    an empty one too."""
+    replace, open_file = os.replace, os.open
+
+    def refuse_replace(source, target):
+        if ".next-" in str(target):
+            raise OSError(28, "No space left on device")
+        replace(source, target)
+
+    def refuse_open(path, flags, *args, **kwargs):
+        if ".next-" in str(path) and flags & os.O_CREAT:
+            raise OSError(28, "No space left on device")
+        return open_file(path, flags, *args, **kwargs)
+
+    stack = contextlib.ExitStack()
+    stack.enter_context(unittest.mock.patch.object(os, "replace", refuse_replace))
+    if not empty:
+        stack.enter_context(unittest.mock.patch.object(os, "open", refuse_open))
+    return stack
+
+
+def disk_full() -> contextlib.AbstractContextManager:
+    """Every file written in this process fails; an empty one can still be created."""
+    return unittest.mock.patch.object(os, "fsync", side_effect=OSError(28, "No space left"))
+
+
 def cli_with_the_file_open(*argv: str) -> int:
     """Runs `nest` in a process of its own, whose test keeps the file open."""
     nest_login.REPLACE_LIMIT = 0.3
     path = os.environ["NEST_CLI_CREDENTIALS_FILE"]
-    with contextlib.nullcontext() if os.name == "nt" else refuse_changes(path):
+    with contextlib.ExitStack() as stack:
+        if os.name != "nt" and not os.environ.get("TEST_FILE_CLOSED"):
+            stack.enter_context(refuse_changes(path))
+        if os.environ.get("TEST_NO_RENEWED_FILE"):
+            stack.enter_context(refuse_renewed_files())
+        if os.environ.get("TEST_NOTHING_WRITABLE"):
+            stack.enter_context(disk_full())
+            stack.enter_context(refuse_renewed_files(empty=False))
         return nest_cli.main(list(argv))
 
 
@@ -202,7 +238,7 @@ class CredentialsLockTests(unittest.TestCase):
     def stored(self) -> NestSession | None:
         return self.store.load(self.nest.url)
 
-    def run_nest(self, *argv: str) -> tuple[int, str]:
+    def run_nest(self, *argv: str, stdout: bool = False) -> tuple[int, str]:
         out, err = io.StringIO(), io.StringIO()
         environment = {"NEST_CLI_CREDENTIALS_FILE": self.path, "NEST_AUTH_URL": self.nest.url}
         with (
@@ -211,6 +247,8 @@ class CredentialsLockTests(unittest.TestCase):
             contextlib.redirect_stderr(err),
         ):
             code = nest_cli.main(list(argv))
+        if stdout:
+            return code, out.getvalue()
         self.assertEqual(out.getvalue(), "")
         return code, err.getvalue()
 
@@ -309,27 +347,217 @@ class CredentialsLockTests(unittest.TestCase):
         self.assertEqual(self.stored(), refreshed)
         self.assertEqual(refreshed.refresh_token, self.nest.secrets[-1])
 
-    def test_a_login_that_cannot_be_saved_is_kept_and_saved_later(self):
-        session = self.sign_in()
-        other = self.store.load(OTHER)
-        with self.file_is_open():
-            with self.assertLogs("nest.login", "WARNING") as logs:
-                refreshed = self.ensure()
-            self.assertIn("you may have to run nest login again", logs.output[0])
-            for secret in (refreshed.refresh_token, refreshed.access_token):
-                self.assertNotIn(secret, "".join(logs.output))
-            self.assertEqual(self.stored(), session)
-            # The same program goes on with it, never with the stored, used secret.
-            with self.assertNoLogs("nest.login", "WARNING"):
-                self.assertEqual(self.ensure(), refreshed)
-        self.assertEqual(self.nest.refreshes, 1)
-        self.assertEqual(self.ensure(), refreshed)
-        self.assertEqual(self.stored(), refreshed)
-        self.assertEqual(self.store.load(OTHER), other)
-        self.assertIsNone(self.nest.revoked)
-        self.assertEqual(nest_login._unsaved, {})
+    def renewed(self) -> list[str]:
+        return self.store.renewed_files()
 
-    def platforms(self, stderr, *argv: str) -> subprocess.CompletedProcess:
+    def newest(self) -> NestSession | None:
+        with self.store.locked():
+            return self.store.newest(self.nest.url).session
+
+    def renew(self, times: int = 1, *, usable: bool = False) -> list[NestSession]:
+        """Refreshes the login `times` times while the credentials file is open."""
+        self.nest.usable = usable
+        with self.file_is_open(), self.assertNoLogs("nest.login", "WARNING"):
+            return [self.ensure() for _ in range(times)]
+
+    def test_processes_go_on_with_a_login_renewed_while_the_file_is_open(self):
+        """The case of the review of #510: each command is a process that has ended,
+        and released the lock, before the next one starts."""
+        old = self.sign_in()
+        with open(self.path):
+            first = self.platforms(subprocess.PIPE)
+            second = self.platforms(subprocess.PIPE)
+            for result in (first, second):
+                self.assertEqual((result.returncode, result.stderr), (0, b""))
+            self.assertEqual(self.nest.refreshes, 1)
+            self.assertEqual(self.store.load(self.nest.url), old)
+            self.assertEqual(len(self.renewed()), 1)
+        self.assertIsNone(self.nest.revoked)
+        self.assertEqual(self.platforms(subprocess.PIPE, TEST_FILE_CLOSED="1").returncode, 0)
+        self.assertEqual((self.nest.refreshes, self.renewed()), (1, []))
+        stored = self.stored()
+        assert stored is not None
+        self.assertEqual(stored.refresh_token, self.nest.secrets[-1])
+
+    def test_processes_refresh_with_the_newest_secret_while_the_file_is_open(self):
+        old = self.sign_in()
+        self.nest.usable = False
+        with open(self.path):
+            for count in range(1, 4):
+                result = self.platforms(subprocess.PIPE)
+                self.assertEqual((result.returncode, result.stderr), (0, b""))
+                self.assertEqual((self.nest.refreshes, self.nest.revoked), (count, None))
+                self.assertEqual(len(self.renewed()), count)
+            self.assertEqual(self.store.load(self.nest.url), old)
+        self.nest.usable = True
+        self.assertEqual(self.platforms(subprocess.PIPE, TEST_FILE_CLOSED="1").returncode, 0)
+        self.assertEqual((self.nest.refreshes, self.nest.revoked), (4, None))
+        stored = self.stored()
+        assert stored is not None
+        self.assertEqual(stored.refresh_token, self.nest.secrets[-1])
+        self.assertEqual(self.renewed(), [])
+        self.assertIsNotNone(self.store.load(OTHER))
+
+    def test_a_renewed_file_is_private_and_says_what_it_belongs_to(self):
+        old = self.sign_in()
+        [new] = self.renew()
+        [path] = self.renewed()
+        self.assertEqual(path, f"{self.path}.next-{old.session_id}")
+        if os.name == "posix":
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with open(path) as handle:
+            content = json.load(handle)
+        self.assertEqual(content["replaces"], str(old.session_id))
+        self.assertEqual(content["auth_url"], self.nest.url)
+        self.assertEqual(self.newest(), new)
+
+    def test_a_damaged_renewed_file_stops_refreshing_until_a_new_login(self):
+        old = self.sign_in()
+        self.renew()
+        [path] = self.renewed()
+        with open(path) as handle:
+            good = json.load(handle)
+        loop = {**good, "session": old.to_json()}
+        damaged = {
+            "empty": "",
+            "half": json.dumps(good)[:100],
+            "deep": "[" * 60_000,
+            "another session": json.dumps({**good, "replaces": str(uuid.uuid4())}),
+            "another Nest": json.dumps({**good, "auth_url": OTHER}),
+            "loop": json.dumps(loop),
+        }
+        for name, text in damaged.items():
+            with self.subTest(name):
+                with open(path, "w") as handle:
+                    handle.write(text)
+                with self.assertRaisesRegex(NotSignedInError, "next-.*run nest login"):
+                    self.ensure()
+                self.assertEqual(self.nest.refreshes, 1)
+                self.assertTrue(os.path.exists(path))
+                # A usable access token needs no secret.
+                usable = replace(old, access_expires_at=datetime.now(UTC) + timedelta(minutes=9))
+                self.store.save(usable)
+                self.assertEqual(self.ensure(), usable)
+                self.store.save(old)
+        self.assertTrue(self.run_nest("auth", "status", stdout=True)[1])
+        # Signing in again repairs it.
+        new = self.log_in()
+        self.assertEqual((self.ensure(), self.renewed()), (new, []))
+        self.assertIsNone(self.nest.revoked)
+
+    if os.name == "posix":  # Defined, not skipped: CI lets no test be skipped on Windows.
+
+        def test_a_link_or_an_exposed_renewed_file_is_not_followed(self):
+            self.sign_in()
+            self.renew()
+            [path] = self.renewed()
+            os.chmod(path, 0o644)
+            with self.assertRaises(NotSignedInError):
+                self.ensure()
+            os.chmod(path, 0o600)
+            os.rename(path, self.path + ".moved")
+            os.symlink(self.path + ".moved", path)
+            with self.assertRaises(NotSignedInError):
+                self.ensure()
+            os.unlink(path)
+            os.mkfifo(path, 0o600)
+            with self.assertRaises(NotSignedInError):
+                self.ensure()
+            self.assertEqual(self.nest.refreshes, 1)
+
+    def refuse_open(self, path: str):
+        """`path` as Windows shows it while a program opened it without sharing."""
+        self.patch(file_lock, WINDOWS=True)
+        self.patch(nest_login, READ_LIMIT=0.2)
+        real = os.open
+
+        def refuse(name, *args, **kwargs):
+            if name == path:
+                raise PermissionError(13, "Access is denied")
+            return real(name, *args, **kwargs)
+
+        return unittest.mock.patch.object(os, "open", refuse)
+
+    def test_a_renewed_file_in_use_is_busy_and_nothing_after_it_is_deleted(self):
+        old = self.sign_in()
+        *_, last = self.renew(3)
+        files = self.renewed()
+        with (
+            self.refuse_open(f"{self.path}.next-{old.session_id}"),
+            self.assertRaisesRegex(CredentialsBusyError, "Try again"),
+        ):
+            self.ensure()
+        self.assertEqual(self.renewed(), files)
+        self.assertEqual((self.newest(), self.nest.refreshes), (last, 3))
+
+    def test_an_unsaved_login_survives_a_renewed_file_in_use(self):
+        old = self.sign_in()
+        self.renew()
+        self.nest.usable = True
+        with self.file_is_open(), refuse_renewed_files(), self.assertLogs("nest.login", "WARNING"):
+            last = self.ensure()
+        with (
+            self.refuse_open(f"{self.path}.next-{old.session_id}"),
+            self.assertRaises(CredentialsBusyError),
+        ):
+            self.ensure()
+        self.assertEqual((self.ensure(), self.stored()), (last, last))
+        self.assertEqual((self.nest.refreshes, self.renewed()), (2, []))
+
+    def test_a_leftover_is_never_used_and_is_deleted_by_the_next_command(self):
+        self.sign_in()
+        self.renew(2)
+        # A command that died after it replaced the file, before it deleted the others.
+        with unittest.mock.patch.object(CredentialStore, "clean", return_value=[]):
+            newer = self.sign_in(usable=True)
+            self.assertEqual(self.ensure(), newer)
+            self.assertEqual(len(self.renewed()), 2)
+        self.assertEqual((self.ensure(), self.renewed()), (newer, []))
+
+    def test_status_and_the_reminder_read_without_waiting(self):
+        old = self.sign_in()
+        [new] = self.renew()
+        self.assertEqual(self.store.peek(self.nest.url), new)
+        self.lock_is_taken()
+        self.patch(file_lock, WINDOWS_WAIT_LIMIT=60.0)
+        started = time.monotonic()
+        self.assertEqual(self.store.peek(self.nest.url), old)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(self.nest.refreshes, 1)
+
+    def test_a_login_that_cannot_be_saved_anywhere_is_kept_and_saved_later(self):
+        for empty in (True, False):
+            with self.subTest(empty_file=empty):
+                session = self.sign_in()
+                other = self.store.load(OTHER)
+                before = self.nest.refreshes
+                with self.file_is_open(), refuse_renewed_files(empty=empty):
+                    with self.assertLogs("nest.login", "WARNING") as logs:
+                        refreshed = self.ensure()
+                    self.assertIn("the next program may need a new sign-in", logs.output[0])
+                    for secret in (refreshed.refresh_token, refreshed.access_token):
+                        self.assertNotIn(secret, "".join(logs.output))
+                    self.assertEqual(self.store.load(self.nest.url), session)
+                    self.assertEqual(
+                        [os.path.getsize(path) for path in self.renewed()], [0] if empty else []
+                    )
+                    # The same program goes on with it, never with the used secret.
+                    self.assertEqual(self.ensure(), refreshed)
+                    if empty:
+                        # Another program cannot send that one either.
+                        with (
+                            unittest.mock.patch.dict(nest_login._unsaved, clear=True),
+                            self.assertRaises(NotSignedInError),
+                        ):
+                            self.ensure()
+                self.assertEqual(self.nest.refreshes, before + 1)
+                self.assertEqual(self.ensure(), refreshed)
+                self.assertEqual(self.stored(), refreshed)
+                self.assertEqual(self.store.load(OTHER), other)
+                self.assertIsNone(self.nest.revoked)
+                self.assertEqual((nest_login._unsaved, self.renewed()), ({}, []))
+
+    def platforms(self, stderr, *argv: str, **env: str) -> subprocess.CompletedProcess:
         """`nest platforms list` in a real process. `stderr` `None` starts it closed."""
         script = (
             "import sys, test_credentials_lock as t; "
@@ -342,6 +570,7 @@ class CredentialsLockTests(unittest.TestCase):
                 "PYTHONPATH": os.path.dirname(os.path.abspath(__file__)),
                 "NEST_CLI_CREDENTIALS_FILE": self.path,
                 "NEST_AUTH_URL": self.nest.url,
+                **env,
             },
             stdout=subprocess.PIPE,
             stderr=stderr,
@@ -355,20 +584,53 @@ class CredentialsLockTests(unittest.TestCase):
         quiet = self.platforms(subprocess.PIPE)
         self.assertEqual((quiet.returncode, quiet.stderr), (0, b""))
         warning = (
-            "nest: the renewed login could not be saved, because another program has the "
-            "credentials file open. You may have to run nest login again."
+            "nest: the renewed login could not be saved, because the credentials file cannot "
+            "be written now. The next command may need a new sign-in: run nest login."
         )
         for argv in ([], ["--json"]):
             with self.subTest(argv=argv):
                 self.sign_in()
                 before = self.nest.refreshes
                 with open(self.path):
-                    result = self.platforms(subprocess.PIPE, *argv)
+                    result = self.platforms(subprocess.PIPE, *argv, TEST_NO_RENEWED_FILE="1")
                 self.assertEqual(self.nest.refreshes, before + 1)
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(result.stderr.decode().splitlines(), [warning])
                 self.assertIn(b"example", result.stdout)
                 self.assertNotIn(b"renewed login", result.stdout)
+
+    def test_a_full_disk_stops_the_next_command_from_refreshing(self):
+        """On every system, without the stand-ins for Windows."""
+        old = self.sign_in()
+        with disk_full(), self.assertLogs("nest.login", "WARNING") as logs:
+            refreshed = self.ensure()
+            self.assertEqual(self.ensure(), refreshed)
+        self.assertEqual(len(logs.output), 1)
+        self.assertEqual(self.store.load(self.nest.url), old)
+        self.assertEqual([os.path.getsize(path) for path in self.renewed()], [0])
+        # No temporary file with the secret is left.
+        names = os.listdir(os.path.dirname(self.path))
+        self.assertEqual([name for name in names if name.startswith(".credentials-")], [])
+        result = self.platforms(subprocess.PIPE, TEST_FILE_CLOSED="1")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"run nest login", result.stderr)
+        self.assertEqual((self.nest.refreshes, self.nest.revoked), (1, None))
+        # The program that renewed it saves it once there is room.
+        self.assertEqual((self.ensure(), self.stored()), (refreshed, refreshed))
+        self.assertEqual(self.renewed(), [])
+
+    def test_when_nothing_can_be_written_the_command_says_so(self):
+        self.sign_in(usable=True)
+        expected = self.platforms(subprocess.PIPE, TEST_FILE_CLOSED="1").stdout
+        old = self.sign_in()
+        environment = {"TEST_FILE_CLOSED": "1", "TEST_NOTHING_WRITABLE": "1"}
+        result = self.platforms(subprocess.PIPE, **environment)
+        self.assertEqual((result.returncode, result.stdout), (0, expected))
+        [line] = result.stderr.decode().splitlines()
+        self.assertIn("the renewed login could not be saved", line)
+        self.assertIn("The next command may need a new sign-in", line)
+        self.assertEqual((self.nest.refreshes, self.renewed()), (1, []))
+        self.assertEqual(self.store.load(self.nest.url), old)
 
     def test_an_unusable_stderr_changes_neither_stdout_nor_the_exit_status(self):
         self.sign_in(usable=True)
@@ -388,29 +650,24 @@ class CredentialsLockTests(unittest.TestCase):
                 self.sign_in()
                 before = self.nest.refreshes
                 with open(self.path):
-                    result = self.platforms(stderr)
+                    result = self.platforms(stderr, TEST_NO_RENEWED_FILE="1")
                 self.assertEqual(self.nest.refreshes, before + 1)
                 self.assertEqual((result.returncode, result.stdout), (0, expected))
 
     def test_an_unsaved_login_gives_way_to_a_newer_stored_one(self):
         self.sign_in()
-        with self.file_is_open(), self.assertLogs("nest.login", "WARNING"):
+        with (
+            self.file_is_open(),
+            refuse_renewed_files(),
+            self.assertLogs("nest.login", "WARNING"),
+        ):
             self.ensure()
         newer = self.sign_in(usable=True)
         self.assertEqual(self.ensure(), newer)
 
     def test_a_blocked_read_deletes_nothing(self):
         self.sign_in()
-        self.patch(file_lock, WINDOWS=True)
-        self.patch(nest_login, READ_LIMIT=0.2)
-        real = os.open
-
-        def refuse(path, *args, **kwargs):
-            if path == self.path:
-                raise PermissionError(13, "Access is denied")
-            return real(path, *args, **kwargs)
-
-        with unittest.mock.patch.object(os, "open", refuse):
+        with self.refuse_open(self.path):
             code, text = self.run_nest("logout")
         self.assertEqual(code, 1)
         self.assertIn("another program has it open", text)
@@ -471,6 +728,91 @@ class CredentialsLockTests(unittest.TestCase):
         self.assertEqual(self.run_nest("logout"), (0, "Signed out of Nest.\n"))
         self.assertIsNone(self.stored())
         self.assertIsNotNone(self.store.load(OTHER))
+
+    def test_logout_ends_a_renewed_login_and_deletes_its_files(self):
+        self.sign_in()
+        self.renew(2)
+        self.assertEqual(self.run_nest("logout"), (0, "Signed out of Nest.\n"))
+        self.assertEqual((self.nest.revoked, self.renewed()), ("logout", []))
+        self.assertIsNone(self.stored())
+        self.assertIsNotNone(self.store.load(OTHER))
+
+    def test_logout_keeps_the_renewed_files_only_while_the_login_goes_on(self):
+        self.sign_in()
+        [new] = self.renew()
+        files = self.renewed()
+        with self.file_is_open():
+            code, text = self.run_nest("logout", "--local")
+            self.assertEqual((code, self.renewed()), (1, files))
+            self.assertIn("the login is still stored", text)
+            self.assertIn(files[0], text)
+            self.assertEqual(self.newest(), new)
+            self.assertEqual(self.run_nest("logout")[0], 0)
+            self.assertEqual((self.nest.revoked, self.renewed()), ("logout", []))
+
+    def test_logout_works_with_a_damaged_renewed_file(self):
+        self.sign_in()
+        self.renew()
+        with open(self.renewed()[0], "w"):
+            pass
+        self.assertEqual(self.run_nest("logout"), (0, "Signed out of Nest.\n"))
+        self.assertEqual((self.nest.revoked, self.renewed()), ("logout", []))
+
+    def keep_renewed_files(self):
+        """The files of renewed logins cannot be deleted while this lasts."""
+        self.patch(nest_login, READ_LIMIT=0.2)
+        real = os.unlink
+
+        def refuse(path, *args, **kwargs):
+            if ".next-" in str(path):
+                raise PermissionError(13, "Access is denied")
+            real(path, *args, **kwargs)
+
+        return unittest.mock.patch.object(os, "unlink", refuse)
+
+    def test_login_and_logout_name_a_renewed_file_they_cannot_delete(self):
+        self.sign_in()
+        self.renew()
+        [path] = self.renewed()
+        out = io.StringIO()
+        with self.keep_renewed_files():
+            new = self.log_in(out)
+            self.assertIn(f"could not delete {path}", out.getvalue())
+            # It never overrides the new login.
+            self.assertEqual(self.ensure(), new)
+            code, text = self.run_nest("logout")
+        self.assertEqual(code, 0)
+        self.assertIn(f"could not delete {path}", text)
+        self.assertEqual(self.run_nest("logout"), (0, "Not signed in to Nest.\n"))
+        self.assertEqual(self.renewed(), [])
+
+    def test_a_new_login_that_cannot_be_stored_keeps_the_renewed_files(self):
+        self.sign_in()
+        [new] = self.renew()
+        with self.file_is_open(), self.assertRaises(CredentialsBusyError):
+            self.log_in()
+        self.assertEqual(self.newest(), new)
+
+    def log_in(self, out: io.StringIO | None = None) -> NestSession:
+        """`nest login`, approved at once. Ending a login is not sent to the fake."""
+        started = {
+            "device_code": "d" * 40,
+            "user_code": "BCDF-GHJK",
+            "verification_uri_complete": f"{self.nest.url}/auth/cli/approve?code=BCDF-GHJK",
+            "expires_in": 600,
+            "interval": 1,
+        }
+        answers = {
+            nest_login.START_PATH: (200, started),
+            nest_login.TOKEN_PATH: (200, self.nest.session(usable=True)),
+            nest_login.LOGOUT_PATH: (200, {"signed_out": True}),
+        }
+        with unittest.mock.patch.object(
+            nest_login.AuthClient, "request", lambda _client, route, *_a, **_k: answers[route]
+        ):
+            return nest_login.login(
+                self.config, open_browser=False, out=out or io.StringIO(), sleep=lambda _: None
+            )
 
     def test_a_new_login_that_cannot_be_stored_is_ended(self):
         old = self.sign_in(usable=True)
