@@ -2267,9 +2267,12 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
     record["digest"] = digest(record)
     results.mkdir(parents=True, exist_ok=True)
     (results / "proof").mkdir(exist_ok=True)
-    (results / "proof" / f"rank{int(rank)}.json").write_text(
-        json.dumps(record, sort_keys=True) + "\n"
-    )
+    # Published by one rename: a rank stopped while writing (another rank's failure
+    # ends the step) leaves no half-written proof behind.
+    proof = results / "proof" / f"rank{int(rank)}.json"
+    temporary = proof.with_name(proof.name + ".tmp")
+    temporary.write_text(json.dumps(record, sort_keys=True) + "\n")
+    os.replace(temporary, proof)
     return record, 0 if not problems else 1
 
 

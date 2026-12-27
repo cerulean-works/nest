@@ -1259,6 +1259,28 @@ def test_a_rank_proves_against_what_the_lock_installs_on_its_platform(
     assert bench.check_job_proof(plan, results)[0]["matches"] is (message is None)
 
 
+def test_a_proof_record_is_published_whole_or_not_at_all(tmp_path, monkeypatch):
+    """A rank stopped while it writes its record (another rank's failure ends the step)
+    must not leave a half-written proof behind."""
+    plan, environment = proving_plan(tmp_path)
+    monkeypatch.setattr(sys, "prefix", str(environment))
+    results = tmp_path / "results" / "7"
+    write_text = Path.write_text
+
+    def stopped(self, text, *args, **kwargs):
+        write_text(self, text[:20], *args, **kwargs)  # as far as the rank got
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "write_text", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        bench.prove_runtime(plan, results, env=proving_env(plan))
+    assert list((results / "proof").iterdir()) == [results / "proof" / "rank0.json.tmp"]
+    assert bench.job_proofs(plan, results) == (
+        [],
+        ["rank(s) [0, 1] left no proof of this plan: 0 of 2 ranks proved the runtime"],
+    )
+
+
 def test_this_repository_s_lock_is_resolved_as_uv_resolves_it():
     """What the proof keeps from the lock of this repository equals what uv exports
     from it for this machine without the network: the default group, no extra, and
