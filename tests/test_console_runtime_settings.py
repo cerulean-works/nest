@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import ClassVar
 
 from fake_oidc import Account
@@ -84,6 +85,20 @@ class _RuntimeSettingsBrowserBase(_BrowserBase):
             }"""
         )
         return status, body
+
+    def expire_hint(self) -> None:
+        """Keep the session, but put the readable expiry hint in the past."""
+        [hint] = [c for c in self.context.cookies() if c["name"] == "nest_access_exp"]
+        self.context.clear_cookies(name="nest_access_exp")
+        self.context.add_cookies(
+            [
+                {
+                    "name": "nest_access_exp",
+                    "value": str(int(hint["value"]) - 3600),
+                    "url": self.base,
+                }
+            ]
+        )
 
 
 class RuntimeSettingsBrowserTests(_RuntimeSettingsBrowserBase):
@@ -530,6 +545,67 @@ class RuntimeSettingsBrowserTests(_RuntimeSettingsBrowserBase):
         self.page.get_by_role("button", name="Try again", exact=True).click()
         self.table().wait_for()
         self.row("console.controller_address")
+        self.assert_clean()
+
+    def test_a_hung_auth_probe_is_best_effort_and_settings_load_within_ten_seconds(self):
+        self.sign_in_admin()
+        self.context.clear_cookies(name="nest_access_exp")
+        probes: list[str] = []
+        held = []
+
+        def session(route):
+            if route.request.method != "GET":
+                route.continue_()
+                return
+            probes.append(route.request.method)
+            held.append(route)
+
+        self.page.route("**/auth/session", session)
+        self.page.get_by_role("navigation", name="Main").get_by_role(
+            "link", name="Runtime settings"
+        ).click()
+        self.table().wait_for(timeout=10_000)
+        self.row("console.controller_address")
+        self.assertGreaterEqual(len(probes), 1)
+        self.page.unroute("**/auth/session")
+        self.assert_clean()
+
+    def test_a_hung_auth_refresh_is_not_repeated_by_a_timed_out_caller(self):
+        self.sign_in_admin()
+        self.expire_hint()
+        refreshes: list[str] = []
+        held = []
+
+        def refresh(route):
+            refreshes.append(route.request.method)
+            if len(refreshes) == 1:
+                held.append(route)
+            else:
+                route.continue_()
+
+        self.page.route("**/auth/session/refresh", refresh)
+        self.page.get_by_role("navigation", name="Main").get_by_role(
+            "link", name="Runtime settings"
+        ).click()
+        error = self.page.get_by_text("Nest didn’t answer the settings read in time. Try again.")
+        error.wait_for(timeout=15_000)
+        self.page.wait_for_timeout(1000)
+        self.assertEqual(refreshes, ["POST"])
+        self.page.unroute("**/auth/session/refresh")
+        self.assert_clean()
+
+    def test_a_slow_answer_on_another_page_is_still_shown(self):
+        self.sign_in_admin()
+
+        def slow_usage(route):
+            time.sleep(10.5)
+            route.continue_()
+
+        self.page.route("**/api/usage", slow_usage)
+        self.page.goto(f"{self.base}/console#/usage")
+        self.page.get_by_role("heading", name="GPU usage", level=1).wait_for(timeout=15_000)
+        self.page.get_by_role("group", name="Your GPU-hours").wait_for(timeout=15_000)
+        self.page.unroute("**/api/usage")
         self.assert_clean()
 
     def test_settings_save_times_out_and_reads_the_version_before_retry(self):

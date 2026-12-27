@@ -2,8 +2,15 @@
 	import { Button, EmptyState, hint, Input, Label, Section, Select } from '@cerulean-works/ui';
 	import { invalidateAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { ApiError, MalformedResponseError, RequestTimeoutError, SignedOut } from '#lib/api.ts';
-	import { adminChange } from '#lib/components/admin/admin.ts';
+	import {
+		ApiError,
+		MalformedResponseError,
+		post,
+		RequestTimeoutError,
+		SignedOut
+	} from '#lib/api.ts';
+	import { revoked } from '#lib/components/admin/admin.ts';
+	import { change } from '#lib/change.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
@@ -13,6 +20,7 @@
 	import {
 		parseSettingsChange,
 		readRuntimeSettings,
+		SETTINGS_TIMEOUT_MS,
 		SettingsAnswerError,
 		type SettingsChangeResult
 	} from '#lib/runtime-settings.ts';
@@ -246,13 +254,35 @@
 		throw failure;
 	}
 
+	/**
+	 * A settings write carries the page's 10-second limit, unlike other Platform changes; a lost
+	 * admin role or session reads the shell again like `adminChange`.
+	 */
+	async function writeSettings(
+		path: string,
+		body: Record<string, unknown>,
+		done: string | ((r: SettingsChangeResult) => string)
+	): Promise<SettingsChangeResult> {
+		try {
+			return await change(
+				async () =>
+					parseSettingsChange(
+						await post<unknown>(path, body, globalThis.fetch, SETTINGS_TIMEOUT_MS)
+					),
+				done
+			);
+		} catch (failure) {
+			revoked((failure as Error).cause);
+			throw failure;
+		}
+	}
+
 	async function importConsole(reason: string) {
 		try {
-			await adminChange<SettingsChangeResult>(
+			await writeSettings(
 				'/api/admin/settings/import',
 				{ scope: 'deployment', section: 'console', reason },
-				(r) => m.settings_imported_done({ version: String(r.version) }),
-				parseSettingsChange
+				(r) => m.settings_imported_done({ version: String(r.version) })
 			);
 		} catch (failure) {
 			await settingsFailure(failure);
@@ -264,11 +294,10 @@
 		const document = documentOf(form);
 		const expected = editing.version;
 		try {
-			await adminChange<SettingsChangeResult>(
+			await writeSettings(
 				'/api/admin/settings/console',
 				{ document, expected_version: expected, reason },
-				(r) => m.settings_saved_done({ version: String(r.version) }),
-				parseSettingsChange
+				(r) => m.settings_saved_done({ version: String(r.version) })
 			);
 		} catch (failure) {
 			await settingsFailure(failure);

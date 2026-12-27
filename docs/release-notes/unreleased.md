@@ -209,7 +209,7 @@
   can be repaired by writing a valid version. Before its first successful read of
   stored settings, a Controller answers `/api/connect` with `503 config_unavailable`
   and never uses env or file values. The Console validates the shape of every
-  settings answer and times out requests after 10 seconds, so a malformed or
+  settings answer and gives settings requests 10 seconds, so a malformed or
   unfinished answer is shown as an error, never as success, and after a timed-out
   or malformed save the page reads the current version before enabling another
   attempt. Values with surrounding whitespace or control characters are refused,

@@ -78,17 +78,16 @@ function parseStored(value: unknown): RuntimeSettingSection['stored'] | undefine
 	if (value === null) return null;
 	if (!isRecord(value)) return undefined;
 	const { version, schema_version, actor, reason, created_at } = value;
-	if (!isPositiveInt(version)) return undefined;
-	if (schema_version !== undefined && !isPositiveInt(schema_version)) return undefined;
-	if (actor !== undefined && !isString(actor)) return undefined;
+	if (!isPositiveInt(version) || !isPositiveInt(schema_version)) return undefined;
+	if (!isString(actor)) return undefined;
 	if (reason !== undefined && !isNullableString(reason)) return undefined;
-	if (created_at !== undefined && !isNullableString(created_at)) return undefined;
+	if (!isNullableString(created_at)) return undefined;
 	return {
 		version,
-		schema_version: schema_version ?? 1,
-		actor: actor ?? '',
+		schema_version,
+		actor,
 		reason: reason ?? null,
-		created_at: created_at ?? null
+		created_at
 	};
 }
 
@@ -98,8 +97,8 @@ function parseSection(value: unknown): RuntimeSettingSection | null {
 		value;
 	if (scope !== 'deployment' && scope !== 'platform') return null;
 	if (!isString(section) || !isString(title)) return null;
-	if (schema_version !== undefined && !isPositiveInt(schema_version)) return null;
-	if (owner !== undefined && owner !== 'database' && owner !== 'bootstrap') return null;
+	if (!isPositiveInt(schema_version)) return null;
+	if (owner !== 'database' && owner !== 'bootstrap') return null;
 	if (!isBoolean(applied) || !isBoolean(valid)) return null;
 	const parsedStored = parseStored(stored);
 	if (parsedStored === undefined) return null;
@@ -110,8 +109,8 @@ function parseSection(value: unknown): RuntimeSettingSection | null {
 		scope,
 		section,
 		title,
-		schema_version: schema_version ?? 1,
-		owner: owner ?? 'bootstrap',
+		schema_version,
+		owner,
 		applied,
 		stored: parsedStored,
 		valid,
@@ -138,15 +137,14 @@ function parseReport(value: unknown): ReplicaReport | null {
 		!isPositiveInt(document_version)
 	)
 		return null;
-	if (schema_version !== undefined && schema_version !== null && !isPositiveInt(schema_version))
-		return null;
+	if (schema_version !== null && !isPositiveInt(schema_version)) return null;
 	const drifted = parseStringArray(drifted_fields);
 	if (!drifted) return null;
 	if (reported_at !== undefined && !isNullableString(reported_at)) return null;
 	return {
 		section: section ?? '',
 		document_version: document_version ?? null,
-		schema_version: schema_version ?? null,
+		schema_version,
 		bootstrap_digest: bootstrap_digest ?? '',
 		drifted_fields: drifted,
 		reported_at: reported_at ?? null

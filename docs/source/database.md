@@ -581,7 +581,9 @@ Console. After the upgrade, each Controller records its lease and drift report
 every 30 seconds.
 
 **Rollback.** Restore the backup taken before the upgrade. While `config_versions`
-is empty, only heartbeats are lost.
+is empty, only heartbeats are lost. After an import, restoring a backup is also the
+only way back to an earlier Controller release: see the import fence under
+[Controller requirements](#controller-requirements).
 
 #### 0045: Run archive
 
