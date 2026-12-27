@@ -1111,6 +1111,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
             except (InfrastructureError, RuntimeError, ValueError) as exc:
                 if packages is not None:
+                    # Also when the outcome is unknown: the next run may then submit a
+                    # second job while this one still runs. That is safe, because the
+                    # build script locks the runtime and looks at `.ready` again before
+                    # it builds. Holding the group instead would let one lost answer
+                    # stop every Project with the same files.
                     shown = packages.build_failed(exc)
                     if shown is not exc:
                         raise shown from exc

@@ -12,10 +12,12 @@ import dataclasses
 import hashlib
 import shutil
 import signal
+import threading
 import time
 from collections.abc import Callable
 from concurrent import futures
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, ClassVar, cast
 from unittest import mock
 
@@ -962,6 +964,105 @@ class BuildTests(_StoreBase):
             ready.side_effect = [False, True]
             self.ended_there(other, "SUCCEEDED")
         self.assertEqual((len(self.builds()), self.marks()), (2, 0))
+
+    def unknown_build(self, install: str) -> tuple[int, int, str]:
+        """
+        The first Project's build job runs and holds the lock, but the answer to its
+        `sbatch` was lost, and the second Project's job waits for that lock.
+
+        Args:
+            install (`str`): Shell that the first job runs instead of an install, once
+                `self.install_gate` exists.
+
+        Returns:
+            `tuple`: The two build jobs, and the second Project's run.
+        """
+        root = self.hpc.base.parent
+        self.installs, self.install_gate = root / "installs", root / "install-gate"
+        self.addCleanup(self.install_gate.touch)
+        uv = self.hpc.bin / "uv"
+        uv.write_text(
+            '#!/bin/bash\nif [[ "$1" == pip ]]; then\n'
+            f"echo x >> {self.installs}\n"
+            f"(( $(wc -l < {self.installs}) == 1 )) || exit 0\n"
+            f"for _ in {{1..600}}; do [[ ! -e {self.install_gate} ]] || break; sleep 0.05; done\n"
+            f"{install}\nfi\n" + uv.read_text().split("\n", 1)[1]
+        )
+        submit, holds, calls = SlurmBackend.build_environment, threading.Event(), []
+
+        def in_turn(backend, *args, **kwargs):
+            calls.append(args)
+            if len(calls) > 1:
+                self.assertTrue(holds.wait(30))
+            return submit(backend, *args, **kwargs)
+
+        patcher = mock.patch.object(
+            SlurmBackend, "build_environment", autospec=True, side_effect=in_turn
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.hpc.hold_jobs("RUNNING")
+        self.hpc.drop_ssh("environment-smoke.sbatch")
+        call, other = self.two_projects()
+        self.failure(call)
+        for name in ("hold-state", "ssh-fault.json"):
+            (self.hpc.state / name).unlink()
+        [build] = self.builds()
+        first = threading.Thread(target=self.hpc.release_job, args=(build["job_id"],))
+        first.start()
+        self.addCleanup(first.join)
+        self.until(self.installs.exists)
+        [self.runtime] = self.hpc.base.glob("environments/*/runtimes/*")
+        self.assertFalse(self.waits_for_the_lock())
+        holds.set()
+        self.until(self.waits_for_the_lock)
+        [_, second] = self.builds()
+        # It has the job's own output only at its end, so this reads the shim's.
+        self.assertNotIn("Environment cache", self.output(second["job_id"]))
+        self.assertFalse((self.runtime / ".ready").exists())
+        return build["job_id"], second["job_id"], other
+
+    def waits_for_the_lock(self) -> bool:
+        """Whether the kernel lists a process that is blocked on the runtime's lock."""
+        inode = str((self.runtime / ".build.lock").stat().st_ino)
+        locks = [line.split() for line in Path("/proc/locks").read_text().splitlines()]
+        return any(
+            line[1:3] == ["->", "FLOCK"] and line[6].rsplit(":", 1)[-1] == inode for line in locks
+        )
+
+    def output(self, job_id: int) -> str:
+        return (self.hpc.state / f"job-{job_id}.out").read_text()
+
+    def assert_unknown_and_held(self) -> None:
+        """The first Project's attempt."""
+        [attempt] = [a for a in self.attempts() if a["status"] != "succeeded"]
+        self.assertEqual(
+            (attempt["status"], attempt["error_kind"]), ("unknown", "environment_build_unknown")
+        )
+        self.assertEqual(len(self.held()), 1)
+
+    def test_a_build_with_an_unknown_outcome_is_not_repeated_by_the_next_project(self):
+        first, second, other = self.unknown_build(install="exit 0")
+        venv = (self.runtime / ".venv").stat()
+        self.install_gate.touch()
+        self.ended_there(other, "SUCCEEDED")
+        self.assertIn("Environment cache miss", self.output(first))
+        self.assertIn("Environment cache hit", self.output(second))
+        # Nothing was installed again: it is the first job's own directory.
+        self.assertEqual(self.installs.read_text(), "x\n")
+        self.assertEqual((self.runtime / ".venv").stat().st_ino, venv.st_ino)
+        self.assertEqual(len(self.builds()), 2)
+        self.assert_unknown_and_held()
+
+    def test_a_build_with_an_unknown_outcome_that_fails_is_built_by_the_next_project(self):
+        first, second, other = self.unknown_build(install="exit 1")
+        self.install_gate.touch()
+        self.ended_there(other, "SUCCEEDED")
+        self.assertIn("installing the wheels failed", self.output(first))
+        self.assertIn("Environment ready", self.output(second))
+        self.assertEqual(self.installs.read_text(), "x\nx\n")
+        self.assertEqual(len(self.builds()), 2)
+        self.assert_unknown_and_held()
 
     def test_another_projects_run_learns_nothing_about_the_leader(self):
         self.fail_builds("FAILED", (1, 0))
