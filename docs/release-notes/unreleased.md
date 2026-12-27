@@ -342,21 +342,6 @@
   Database migration
   `0049_scratch_maintenance` adds `attempt_input_deletions` and
   `platform_disk_reports`.
-- **Scratch maintenance review findings (#454).** No setting changes; both
-  tasks stay off and behind `NEST_MAINTENANCE_ALLOW_UNSAFE`.
-  - `input.pkl` is now checked and removed in a private directory inside the
-    attempt's directory, which the name is moved into in one step, so what is
-    removed is the file that was checked and not something put at the name in
-    between. A try that stops after that move is tried again, and the next try
-    puts the file back first. Only a directory of exactly that shape left by
-    an earlier try is put back or removed; anything else in the attempt's
-    directory is left alone, also when its name starts the same way. The walk
-    that decides whether an absent attempt directory is `missing` stops at the
-    work directory, so it cannot run without end when the work directory has
-    disappeared.
-  - Environment GC records (signals and the audit count) what each command
-    removed as soon as that command has answered, so a later command that fails
-    no longer loses the record of what was removed before it.
 
 ## Platforms
 

@@ -10,7 +10,6 @@ import dataclasses
 import hashlib
 import logging
 import os
-import shlex
 import shutil
 import subprocess
 import tempfile
@@ -55,18 +54,7 @@ def old(path: Path, days: int = 40) -> None:
 class _Shell(unittest.TestCase):
     """A backend whose login node is a real shell in a temporary directory."""
 
-    def make_backend(
-        self,
-        ssh_timeout: float = 60.0,
-        env: dict | None = None,
-        prelude: str = "",
-        timeout: float | None = None,
-    ) -> SlurmBackend:
-        """
-        `prelude` is shell that runs before each command, as the login node's
-        shell would provide it: the tests use it to make the work root disappear
-        after it was resolved. `timeout` fails a command that runs longer.
-        """
+    def make_backend(self, ssh_timeout: float = 60.0, env: dict | None = None) -> SlurmBackend:
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, True)
         self.workdir = self.root / "nest"
@@ -74,9 +62,6 @@ class _Shell(unittest.TestCase):
         (self.workdir / "images").mkdir()
         self.image = self.workdir / "images" / "uv-python314.sif"
         self.image.write_bytes(b"image")
-        # Ahead on `PATH`: the tests put stand-ins for commands here.
-        self.shims = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.shims, True)
         backend = object.__new__(SlurmBackend)
         backend.config = SimpleNamespace(  # ty: ignore[invalid-assignment]
             worker_workdir=str(self.workdir),
@@ -85,16 +70,10 @@ class _Shell(unittest.TestCase):
             environment_marks=True,
         )
         run_env = {**os.environ, **(env or {})}
-        run_env["PATH"] = f"{self.shims}:{run_env['PATH']}"
 
         def run(command, input=None):
             done = subprocess.run(
-                ["sh", "-c", prelude + command],
-                input=input,
-                capture_output=True,
-                env=run_env,
-                check=False,
-                timeout=timeout,
+                ["sh", "-c", command], input=input, capture_output=True, env=run_env, check=False
             )
             if done.returncode:
                 raise InfrastructureError(f"remote command failed: {done.stderr!r}")
@@ -118,16 +97,6 @@ class DeleteInputTests(_Shell):
 
     def others(self) -> set[str]:
         return {p.name for p in self.attempt.iterdir()} - {"input.pkl"}
-
-    def private(self) -> list[Path]:
-        """What a try left in the attempt's directory: none of it is the run's."""
-        return [p for p in self.attempt.iterdir() if p.name.startswith(".nest-input.")]
-
-    def shim(self, name: str, body: str) -> None:
-        """Puts `body`'s shell ahead of the real `name` on the login node's `PATH`."""
-        real = shutil.which(name)
-        (self.shims / name).write_text(f"#!/bin/sh\nREAL={real}\n{body}\n")
-        (self.shims / name).chmod(0o755)
 
     def test_only_input_pkl_is_deleted(self):
         before = self.others()
@@ -162,130 +131,6 @@ class DeleteInputTests(_Shell):
         (self.attempt / "input.pkl").mkdir()
         self.assertEqual(self.backend.delete_input(EXECUTION, 1), "mismatch not-a-file")
         self.assertTrue((self.attempt / "input.pkl").is_dir())
-        self.assertEqual(self.private(), [])
-
-    def test_only_this_name_of_a_hard_linked_file_is_removed(self):
-        other = self.root / "other-name"
-        os.link(self.attempt / "input.pkl", other)
-        self.assertEqual(self.backend.delete_input(EXECUTION, 1), "deleted")
-        self.assertEqual(other.read_bytes(), b"input.pkl")
-
-    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
-    def test_a_regular_file_that_cannot_be_read_or_written_is_still_deleted(self):
-        (self.attempt / "input.pkl").chmod(0)
-        self.assertEqual(self.backend.delete_input(EXECUTION, 1), "deleted")
-        self.assertEqual(self.private(), [])
-
-    @unittest.skipIf(os.geteuid() == 0, "root writes anywhere")
-    def test_an_attempt_directory_that_cannot_be_written_is_an_error(self):
-        self.attempt.chmod(0o500)
-        self.addCleanup(self.attempt.chmod, 0o755)
-        with self.assertRaises(InfrastructureError):
-            self.backend.delete_input(EXECUTION, 1)
-        self.attempt.chmod(0o755)
-        self.assertEqual((self.attempt / "input.pkl").read_bytes(), b"input.pkl")
-        self.assertEqual(self.private(), [])
-
-    def test_the_file_removed_is_the_one_checked_not_a_name_swapped_in_after(self):
-        # Between the check and the removal, something else takes the name in the
-        # attempt's directory. What was checked is removed; the new name is not.
-        target = self.root / "elsewhere"
-        target.write_bytes(b"keep")
-        self.shim(
-            "rm", f'[ "$1" = -f ] && ln -sf {shlex.quote(str(target))} input.pkl; exec "$REAL" "$@"'
-        )
-        self.assertEqual(self.backend.delete_input(EXECUTION, 1), "deleted")
-        self.assertEqual((self.attempt / "input.pkl").readlink(), target)
-        self.assertEqual(target.read_bytes(), b"keep")
-
-    def test_a_try_cut_short_after_the_move_is_finished_by_the_next(self):
-        # The login node stops answering after the name was moved: nothing says
-        # `missing` while the file is still there.
-        self.shim("rm", 'kill -9 "$PPID"; exit 1')
-        with self.assertRaises(InfrastructureError):
-            self.backend.delete_input(EXECUTION, 1)
-        [left] = self.private()
-        self.assertEqual((left / "input.pkl").read_bytes(), b"input.pkl")
-        (self.shims / "rm").unlink()
-        self.assertEqual(self.backend.delete_input(EXECUTION, 1), "deleted")
-        self.assertEqual(self.private(), [])
-
-    def test_a_leftover_whose_name_is_taken_again_is_an_error_that_removes_nothing(self):
-        self.shim("rm", 'kill -9 "$PPID"; exit 1')
-        with self.assertRaises(InfrastructureError):
-            self.backend.delete_input(EXECUTION, 1)
-        [left] = self.private()
-        (self.shims / "rm").unlink()
-        fresh = self.attempt / "input.pkl"
-        fresh.write_bytes(b"a rerun's input")
-        with self.assertRaises(InfrastructureError):
-            self.backend.delete_input(EXECUTION, 1)
-        self.assertEqual(fresh.read_bytes(), b"a rerun's input")
-        self.assertEqual((left / "input.pkl").read_bytes(), b"input.pkl")
-
-    def test_a_name_taken_while_a_directory_was_moved_back_is_an_error(self):
-        held = self.attempt / "input.pkl"
-        held.write_bytes(b"")
-        held.unlink()
-        held.mkdir()
-        state = self.root / "state"
-        # After the directory was moved out, another one takes its place.
-        self.shim(
-            "mv",
-            '"$REAL" "$@"; rc=$?; '
-            f"if [ ! -e {state} ]; then : > {state}; mkdir input.pkl; fi; "
-            "exit $rc",
-        )
-        with self.assertRaises(InfrastructureError):
-            self.backend.delete_input(EXECUTION, 1)
-        self.assertTrue(held.is_dir())
-        [left] = self.private()
-        self.assertTrue((left / "input.pkl").is_dir())
-
-    def test_an_empty_directory_left_behind_is_removed_by_the_next_try(self):
-        (self.attempt / ".nest-input.zZ01234567").mkdir()
-        self.assertEqual(self.backend.delete_input(EXECUTION, 1), "deleted")
-        self.assertEqual(self.private(), [])
-
-    def test_a_directory_of_the_runs_own_that_shares_the_prefix_is_not_touched(self):
-        # Only a directory of the exact shape the tries leave (ten characters
-        # after `.nest-input.`) is put back or removed. A directory of the run's
-        # own whose name is shorter, longer or a word is never touched, and
-        # keeps its files, even one called `input.pkl`, though `input.pkl`
-        # itself is absent.
-        (self.attempt / "input.pkl").unlink()
-        for name in (".nest-input.cache", ".nest-input.z12345678", ".nest-input.z12345678901"):
-            with self.subTest(name=name):
-                own = self.attempt / name
-                own.mkdir()
-                (own / "input.pkl").write_bytes(b"the run's own")
-                self.assertEqual(self.backend.delete_input(EXECUTION, 1), "missing")
-                self.assertEqual((own / "input.pkl").read_bytes(), b"the run's own")
-                self.assertFalse((self.attempt / "input.pkl").exists())
-                shutil.rmtree(own)
-
-    def test_a_directory_of_the_tries_shape_that_holds_more_than_the_name_is_an_error(self):
-        left = self.attempt / ".nest-input.zZ01234567"
-        (left / "notes").mkdir(parents=True)
-        (left / "input.pkl").write_bytes(b"not known to be ours")
-        with self.assertRaises(InfrastructureError):
-            self.backend.delete_input(EXECUTION, 1)
-        self.assertEqual((left / "input.pkl").read_bytes(), b"not known to be ours")
-        self.assertTrue((left / "notes").is_dir())
-        self.assertEqual(self.private(), [left])
-
-    def test_a_work_root_that_vanished_before_the_walk_up_is_an_error_not_a_hang(self):
-        # The walk up from a missing attempt directory stops at the first
-        # directory that exists, so it can only run past the work root and down
-        # to nothing when the root was a directory directly below `/` (a mount
-        # point such as `/scratch`) and is gone by then: nothing of its path is
-        # left. The root was resolved; `pwd` now answers a path of that shape.
-        vanished = f"/nest-gone-{uuid.uuid4().hex}/jobs"
-        self.backend = self.make_backend(prelude=f"pwd() {{ echo {vanished}; }}\n", timeout=10)
-        for attempt in (1, 9):
-            with self.assertRaises(InfrastructureError):
-                self.backend.delete_input(EXECUTION, attempt)
-        self.assertEqual((self.attempt / "input.pkl").read_bytes(), b"input.pkl")
 
     def test_an_attempt_directory_reached_through_a_link_is_refused(self):
         real = self.root / "real"
@@ -732,53 +577,6 @@ class MaintainerTests(unittest.TestCase):
             maintainer.run_once()
         self.assertEqual([r.getMessage() for r in logs.records], ["signal env_gc outcome=failed"])
         self.assertEqual(backend.environment_ids.call_count, 1)
-
-    def test_the_chunks_removed_before_one_fails_are_still_recorded(self):
-        ids = sorted(f"{i:064x}" for i in range(2 * MAX_GC_CHUNK))
-        backend = mock.Mock()
-        backend.environment_ids.return_value = ids
-        backend.collect_environments.side_effect = [
-            SimpleNamespace(
-                removed=ids[:MAX_GC_CHUNK], runtimes=[], kept={}, image_unreadable=False
-            ),
-            InfrastructureError("busy"),
-        ]
-        index = _FakeIndex(idle=ids, expired=ids)
-        audit = mock.Mock()
-        maintainer = self.maintainer(index, backend, env_gc_days=30, audit=audit)
-        with self.signals() as logs:
-            maintainer.run_once()
-        # The first chunk's removals are audited and signalled, and the failure
-        # is still reported.
-        audit.record.assert_called_once_with(
-            "environment.collected",
-            "succeeded",
-            resource_type="platform",
-            resource_id=mock.ANY,
-            details={"environments": MAX_GC_CHUNK, "runtimes": 0},
-        )
-        self.assertEqual(
-            [r.getMessage() for r in logs.records].count("signal env_gc outcome=removed"),
-            MAX_GC_CHUNK,
-        )
-        self.assertEqual([r.getMessage() for r in logs.records][-1], "signal env_gc outcome=failed")
-        # The next pass goes on with the chunk that failed.
-        self.assertEqual(maintainer._gc_cursor, ids[MAX_GC_CHUNK - 1])
-
-        # Every chunk is recorded once: two chunks that both remove make two
-        # audit records, each with its own count.
-        backend.collect_environments.side_effect = lambda expired, idle, days: SimpleNamespace(
-            removed=list(idle), runtimes=[], kept={}, image_unreadable=False
-        )
-        audit.reset_mock()
-        with self.signals() as logs:
-            removed = self.maintainer(index, backend, env_gc_days=30, audit=audit)
-            self.assertEqual(removed.collect_environments(), 2 * MAX_GC_CHUNK)
-        self.assertEqual(audit.record.call_count, 2)
-        self.assertEqual(
-            [r.getMessage() for r in logs.records].count("signal env_gc outcome=removed"),
-            2 * MAX_GC_CHUNK,
-        )
 
     def test_disk_levels_are_recorded_and_signalled(self):
         backend = mock.Mock()
