@@ -21,7 +21,6 @@ credentials are configured separately.
 from __future__ import annotations
 
 import contextlib
-import functools
 import http.client
 import json
 import math
@@ -46,7 +45,7 @@ from types import FrameType
 from typing import IO, Any
 from uuid import UUID
 
-from . import file_lock
+from . import file_lock, no_redirect
 from ._logging import get_logger, register_secret
 from .config import DEFAULT_CLI_SCOPE, CLIAuthConfig, load_cli_auth_config
 
@@ -672,15 +671,6 @@ class CredentialStore:
                     self._delete_temporary(path, READ_LIMIT)
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Makes a redirect an answer like any other status."""
-
-    def http_error_302(self, req: Any, fp: Any, code: Any, msg: Any, headers: Any) -> None:
-        return None  # Not handled here, so it is raised as an `HTTPError`.
-
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
-
-
 def _redirect_origin(auth_url: str, location: str | None) -> str | None:
     """The scheme, host and port that a redirect of `auth_url` names, and nothing else
     of it: the rest can hold secrets. `None` when it names no usable ones."""
@@ -701,13 +691,6 @@ def _never_sent(error: Exception) -> bool:
     return isinstance(error, urllib.error.URLError) and not isinstance(
         error.reason, ConnectionResetError | ConnectionAbortedError | BrokenPipeError
     )
-
-
-@functools.cache
-def _opener() -> urllib.request.OpenerDirector:
-    """What `urllib.request.urlopen` uses, with the same proxy and TLS settings, but
-    without following redirects."""
-    return urllib.request.build_opener(_NoRedirect)
 
 
 class AuthClient:
@@ -752,7 +735,7 @@ class AuthClient:
             headers=headers,
         )
         try:
-            response = _opener().open(request, timeout=self.timeout)
+            response = no_redirect.opener().open(request, timeout=self.timeout)
         except urllib.error.HTTPError as exc:
             response = exc
         except (OSError, ValueError, http.client.HTTPException) as exc:

@@ -17,11 +17,13 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 import jwt
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, DROP, Account, FakeGoogle, new_key
+from local_server import REDIRECTS, LocalServer
 from postgres_fixture import PostgresTestCase, connect
 
 from nest.auth import (
@@ -564,6 +566,19 @@ class GoogleSignInFlowTests(PostgresTestCase):
         _, status, _, body = self.login()
         self.assert_refused(status, body, 502, "did not confirm")
         self.assertEqual(self.count("users"), 0)
+
+    def test_the_code_exchange_follows_no_redirect(self):
+        other = LocalServer(self, 200, {"id_token": "example"})
+        for redirect in REDIRECTS:
+            with self.subTest(status=redirect):
+                google = LocalServer(self, redirect, location=other.url + "/token")
+                self.sign_in.endpoints = replace(self.fake.endpoints, token_url=google.url)
+                with self.assertLogs("nest.auth.google", "WARNING") as logs:
+                    _, status, _, body = self.login()
+                self.assert_refused(status, body, 502, "did not confirm")
+                self.assertIn(f"code exchange refused status={redirect}", logs.output[0])
+                self.assertEqual(google.requests, ["POST"])
+        self.assertEqual((other.requests, self.count("users")), ([], 0))
 
     # ID-token checks through the whole flow -------------------------------------
 
