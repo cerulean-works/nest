@@ -57,6 +57,7 @@ from nest.db import (
     load_migrations,
     upgrade,
 )
+from nest.db.cli_logins import CLI_LOGIN_CAP_LOCK_CLASS
 from nest.db.sessions import lock_session_family
 from nest.session_cleanup import BATCHES_PER_PASS, SessionCleaner
 
@@ -1832,24 +1833,6 @@ class SessionMigrationTests(PostgresTestCase):
             ).fetchone()
         self.assertEqual(stored, now)
 
-    # Each of these locks the User's row FOR UPDATE first and updates the User's
-    # sessions second: the order that could make the migration wait for it while
-    # it waits for the migration.
-    # (name, the change, what it leaves the User's status as)
-    USER_CHANGES = (
-        (
-            "disable",
-            lambda store, user, conn: store.set_user_status(user, "disabled", conn=conn),
-            "disabled",
-        ),
-        ("delete", lambda store, user, conn: store.delete_user(user, conn=conn), "deleted"),
-        (
-            "sign_out_everywhere",
-            lambda store, user, conn: store.revoke_user_sessions(user, conn=conn),
-            "active",
-        ),
-    )
-
     # The order in which migration 0054 takes its locks on these tables, and the
     # transactions of the application that touch them.
     TABLES = ("users", "user_sessions", "cli_login_requests")
@@ -1994,26 +1977,6 @@ class SessionMigrationTests(PostgresTestCase):
                 )
         return user, now - 8 * day
 
-    def assert_stored(self, conn, user, expected, status):
-        """After the upgrade: the change's effect is there and the fill holds the User's time."""
-        self.assertEqual(
-            conn.execute("SELECT status FROM users WHERE id = %s", (user,)).fetchone(),
-            (status,),
-        )
-        self.assertEqual(
-            conn.execute(
-                "SELECT count(*) FROM user_sessions WHERE user_id = %s AND revoked_at IS NULL",
-                (user,),
-            ).fetchone(),
-            (0,),
-        )
-        self.assertEqual(
-            conn.execute(
-                "SELECT last_active_at FROM user_last_active WHERE user_id = %s", (user,)
-            ).fetchone(),
-            (expected,),
-        )
-
     def wait_for_lock_wait(self, conn):
         """Waits until a connection of this database waits for a lock."""
         deadline = time.monotonic() + 5
@@ -2129,48 +2092,84 @@ class SessionMigrationTests(PostgresTestCase):
                         self.assertEqual(conn.execute(query, params).fetchone(), expected)
 
     def test_a_transaction_started_after_the_upgrade_took_its_locks_waits_for_it(self):
-        """A change of a User started while the upgrade holds its three locks
-        waits for the whole upgrade, then goes through; neither is aborted."""
+        """
+        Each transaction that touches one of the three tables, and a CLI sign-in
+        among them, started while the upgrade holds its locks, waits for the whole
+        upgrade and then goes through; neither is aborted.
+        """
         migration = next(m for m in load_migrations() if m.version == 54)
         end = 0
-        for table in self.TABLES:
-            end = migration.sql.index(f"LOCK TABLE {table} IN", end)
+        for statement in (
+            "SELECT pg_advisory_xact_lock(",
+            *(f"LOCK TABLE {table} IN" for table in self.TABLES),
+        ):
+            end = migration.sql.index(statement, end)
             end = migration.sql.index(";", end) + 1
         with_locks, after_the_locks = migration.sql[:end], migration.sql[end:]
         self.assertNotIn("LOCK TABLE", after_the_locks)
         self.assertIn("CREATE TABLE", after_the_locks)
-        for name, change, status in self.USER_CHANGES:
-            with self.subTest(change=name):
+        for name in self.TRANSACTIONS:
+            with self.subTest(transaction=name):
                 url = self.database()
-                user, expected = self.user_with_sessions(url)
+                user, _ = self.user_with_sessions(url)
                 other = self.opened(url)
+                work, query, params, expected = self.transactions(other, user)[name]
                 results, failures = [], []
-                changing = IdentityStore(other)
 
-                def change_user(
-                    change=change, store=changing, user=user, results=results, failures=failures
-                ):
+                def run(work=work, other=other, results=results, failures=failures):
                     try:
-                        results.append(change(store, user, None))
+                        results.append(work(other))
                     except DatabaseError as exc:
                         failures.append(exc)
 
                 with connect(url) as upgrading, upgrading.transaction():
                     upgrading.execute(with_locks.encode())
-                    thread = threading.Thread(target=change_user, daemon=True)
+                    thread = threading.Thread(target=run, daemon=True)
                     thread.start()
-                    # The change waits for its User's row: it needs a lock on users.
+                    # The transaction waits for its first lock: the lock of the
+                    # sign-in cap or a lock on one of the three tables.
                     self.wait_for_lock_wait(upgrading)
                     self.assertEqual(results, [])
                     upgrading.execute(after_the_locks.encode())
-                # The upgrade committed: the change goes through, and neither was
-                # aborted as the deadlocked transaction.
+                # The upgrade committed: the transaction goes through, and neither
+                # was aborted as the deadlocked transaction.
                 thread.join(timeout=30)
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(failures, [])
-                self.assertEqual(len(results), 1)
                 with connect(url) as conn:
-                    self.assert_stored(conn, user, expected, status)
+                    self.assertEqual(conn.execute(query, params).fetchone(), expected)
+
+    def test_the_migration_takes_the_lock_the_code_uses_for_the_sign_in_cap(self):
+        """
+        The migration names the key of its advisory lock as a number; the code has
+        it as `CLI_LOGIN_CAP_LOCK_CLASS`. A change of either one fails here: the
+        number is the constant, and the migration waits for a connection that holds
+        the lock the code takes, before it holds any table.
+        """
+        sql = next(m for m in load_migrations() if m.version == 54).sql
+        # Comments are left out: they name the key in its hexadecimal form.
+        statements = "\n".join(line for line in sql.splitlines() if not line.startswith("--"))
+        [key] = re.findall(r"^SELECT pg_advisory_xact_lock\((\d+), 0\);$", statements, re.MULTILINE)
+        self.assertEqual(int(key), CLI_LOGIN_CAP_LOCK_CLASS)
+
+        url = self.database()
+        self.user_with_sessions(url)
+        with connect(url) as signing_in, signing_in.transaction():
+            # The first lock of a new sign-in request of the command line
+            # (CLILoginStore.create).
+            signing_in.execute("SELECT pg_advisory_xact_lock(%s, 0)", (CLI_LOGIN_CAP_LOCK_CLASS,))
+            migration, failures, state = self.migrate_in_thread(url)
+            self.assertTrue(
+                self.wait_for(
+                    lambda: "pid" in state and self.locks_of(url, state["pid"])[1] is not None
+                )
+            )
+            # The upgrade waits for that lock, and so holds no table.
+            self.assertEqual(self.locks_of(url, state["pid"]), (set(), "an advisory lock"))
+            self.assertTrue(migration.is_alive())
+        migration.join(timeout=30)
+        self.assertFalse(migration.is_alive())
+        self.assertEqual(failures, [])
 
 
 class BrowserSessionHTTPTests(PostgresTestCase):

@@ -519,11 +519,13 @@ waits for the whole migration.
 
 Each of them then needs nothing the migration holds, so none is aborted as a
 deadlocked transaction. A statement that starts after the migration took its
-locks waits at its first lock on one of these tables until the migration commits.
-That covers every statement that locks a row of `users` or writes to it, and
-every insert of a row that references a User: the sign-in of a new User, a
-sign-in, a refresh, a submission's check of its submitter, a change of status or
-of the Console language, a deletion. Plain reads go on.
+locks waits at its first lock, the lock of the sign-in cap or one of these
+tables, until the migration commits. So CLI sign-ins (a new sign-in request and a
+redeem), disabling and deleting Users, sign-out everywhere and refreshes wait
+until the migration has finished. So does every other statement that locks a row
+of `users` or writes to it, and every insert of a row that references a User: the
+sign-in of a new User, a submission's check of its submitter, a change of status
+or of the Console language. Plain reads go on.
 
 The lock on `users` is first and in a mode that `SELECT ... FOR UPDATE` does not
 pass, on purpose. The fill inserts rows that reference Users, and a disabling, a
@@ -538,10 +540,12 @@ table (see [Database user](#database-user)) grants `INSERT` and `UPDATE` on it
 once the migration has run, before the Controller starts; without them every
 sign-in and every refresh fails.
 
-How long the writes wait depends on the size of the tables. The review of this
-migration built the indexes in 0.58 seconds on 725,000 sessions, on a test
-server with `fsync` off, which is a lower bound. No existing row changes, and
-nothing is deleted by the upgrade.
+How long they wait depends on the size of the tables. In a measurement on this
+change, the whole migration took 0.7 to 0.9 seconds (three runs) on 25,000 Users
+with 725,000 sessions (218 MB) and 50,000 sign-in requests. It ran on a shared
+test server with `fsync` off, which is faster than a server with its default
+settings, so take it as a lower bound. No existing row changes, and nothing is
+deleted by the upgrade.
 
 **What is deleted.** Nothing unless `NEST_AUTH_SESSION_CLEANUP_INTERVAL` is set.
 Then the Controller deletes the sessions of a login once every session of that

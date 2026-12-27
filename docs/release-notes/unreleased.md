@@ -207,14 +207,16 @@
   migration adds a table, a trigger and indexes only; it deletes nothing and
   changes no existing row. It takes the lock of the sign-in cap and table locks on
   `users`, `user_sessions` and `cli_login_requests` first, and holds them until
-  it commits. While it runs, new sign-in requests of the command line wait, and
-  so do statements that lock a User, which includes sign-ins, refreshes and
-  submissions, and sign-outs of one login. A deployment that grants per table grants the Controller's
-  role `INSERT` and `UPDATE` on the new table `user_last_active` once the
-  migration has run, before the Controller starts: its trigger runs at every
-  sign-in and refresh with the setting off too, and without the grants they
-  fail. The first pass with the setting on
-  deletes ended logins of existing Users in the background.
+  it commits. While it runs, CLI sign-ins, disabling and deleting Users, sign-out
+  everywhere and refreshes wait until the migration has finished: 0.7 to 0.9
+  seconds in a measurement on 25,000 Users with 725,000 sessions, on a test
+  server with `fsync` off, so a lower bound. Submissions wait as well, as they
+  lock a User. A deployment that grants per table grants the Controller's role
+  `INSERT` and `UPDATE` on the new table `user_last_active` once the migration
+  has run, before the Controller starts: its trigger runs at every sign-in and
+  refresh with the setting off too, and without the grants they fail. The first
+  pass with the setting on deletes ended logins of existing Users in the
+  background.
   **Rollback:** restore the backup taken before the upgrade before starting a
   Controller of an earlier version; it does not start on the upgraded database,
   as `nest-db verify` refuses a migration that version does not have. See
