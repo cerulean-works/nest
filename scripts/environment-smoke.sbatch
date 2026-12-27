@@ -13,6 +13,17 @@
 
 set -euo pipefail
 
+# Exit status 9: this node can't run builds, whoever's environment it is (#435). The
+# Controller reads this line for operators: one of a few fixed reasons and the node, never
+# a path or a program's output.
+nest_own_exit=0
+node_failed() {
+    echo "error: this node can't run builds: $1 on $(hostname)." >&2
+    echo "Environment build failed; the runtime was not marked ready." >&2
+    nest_own_exit=9
+    exit 9
+}
+
 ENV_ID="${1:?Missing environment ID}"
 BASE="${2:?Missing Nest work directory}"
 # The Controller's ENV_LINK_MODE for this Platform.
@@ -71,8 +82,7 @@ if [[ "$BASE" != /* ]]; then
 fi
 
 if [[ ! -d "$BASE" ]]; then
-    echo "Nest work directory does not exist: $BASE"
-    exit 1
+    node_failed "the work directory is missing"
 fi
 
 # A batch job gets no login shell, so a PATH entry or module that puts apptainer on
@@ -102,9 +112,7 @@ if [[ "${APPTAINER##*/}" == singularity ]]; then
     if [[ "$CONTAINER_VERSION" =~ ^singularity-ce\ version\ ([4-9]|[1-9][0-9]+)\. ]]; then
         CONTAINER_RUN=("$APPTAINER_PATH" exec --no-oci)
     elif [[ ! "$CONTAINER_VERSION" =~ ^apptainer\ version\  ]]; then
-        echo "error: $APPTAINER on $(hostname) is neither Apptainer nor SingularityCE 4 or later (it reports '${CONTAINER_VERSION:0:80}')." >&2
-        echo "Environment build failed; the runtime was not marked ready." >&2
-        exit 1
+        node_failed "the container program is neither Apptainer nor SingularityCE 4 or later"
     fi
 fi
 
@@ -114,14 +122,21 @@ fi
 # means only that `uv sync` failed with the network disabled, and 6 to 8 only what
 # store_failed says about the wheel store (#435): nest_own_exit is set just before
 # those exits, so the same status from anywhere else (a dependency's .pth in the verify
-# step's Python, a cache-hit check) also leaves with 1.
-nest_own_exit=0
+# step's Python, a cache-hit check) also leaves with 1. So does 9 from anywhere but
+# node_failed.
+#
+# The steps up to the cache check are the script's own and run nothing of the caller's:
+# while nest_node_steps is 1, any failure is this node's.
+nest_node_steps=1
 JOB_WHEELS=""
 nest_leave() {
     local status=$?
     # This job's links to the wheels. A job killed hard leaves them (#435).
     if [[ -n "$JOB_WHEELS" ]]; then rm -rf -- "$JOB_WHEELS" 2>/dev/null || true; fi
-    if (( status >= 4 && status <= 8 && status != nest_own_exit )); then exit 1; fi
+    if (( nest_node_steps && status != 0 && status != nest_own_exit )); then
+        node_failed "a step before the build failed"
+    fi
+    if (( status >= 4 && status <= 9 && status != nest_own_exit )); then exit 1; fi
 }
 trap nest_leave EXIT
 
@@ -134,8 +149,10 @@ ENV_DIR="$BASE/environments/$ENV_ID"
 # SingularityCE lets --env set HOME, so --home names it; the job's host working
 # directory is not in the container, so --pwd starts it in /workspace.
 mkdir -p "$BASE/home" "$BASE/cache/uv"
+# CONTAINER_LIMIT is empty but for try_container.
+CONTAINER_LIMIT=()
 container_exec() {
-    "${CONTAINER_RUN[@]}" \
+    ${CONTAINER_LIMIT[@]+"${CONTAINER_LIMIT[@]}"} "${CONTAINER_RUN[@]}" \
         --cleanenv \
         --home "$BASE/home" \
         --pwd /workspace \
@@ -288,6 +305,46 @@ collect_wheels() {
 # store_failed writes to 4 is shown.
 } 4>&2 2>/dev/null
 
+# Ends what is left of the trial's process group $1, after up to $2 tenths of a second in
+# which it may end by itself.
+end_trial() {
+    local group=$1 tries=$2 own
+    # Never every process, nor this script's own group.
+    own=$(< "/proc/$$/stat") || return 0
+    read -r _ _ own _ <<< "${own##*) }"
+    [[ "$group" =~ ^[1-9][0-9]*$ && "$own" =~ ^[0-9]+$ ]] || return 0
+    (( group != 1 && group != own && group != $$ )) || return 0
+    while (( tries-- > 0 )); do
+        kill -0 -- "-$group" || return 0
+        sleep 0.1
+    done
+    kill -KILL -- "-$group" || true
+}
+
+# Starts the container once as install_from_store does, with a command that needs nothing
+# from the caller. So a node that can't start it isn't taken for a wheel that can't be
+# installed, which would fail every run that waits for this build. It doesn't keep the
+# runtime's lock.
+#
+# A start that takes 60 seconds gets TERM, and KILL 10 seconds later. timeout only waits
+# for the process it started, so what that leaves is killed here: at once after a failure,
+# and after 2 seconds if the container started. A process that made its own session or
+# group isn't found, and is ended by Slurm, if at all.
+try_container() {
+    # exec makes timeout the background process itself. It leads its own process group, so
+    # $! is also the group's ID.
+    local CONTAINER_LIMIT=(exec timeout --kill-after=10 60) group status=0
+    container_exec --bind "$JOB_WHEELS:/wheels:ro" "$IMAGE" true \
+        < /dev/null > /dev/null 2>&1 9>&- &
+    group=$!
+    # An empty group is normal, and nobody needs bash's words about it or a killed process.
+    {
+        wait "$group" || status=$?
+        end_trial "$group" "$(( status ? 0 : 20 ))"
+    } 2> /dev/null
+    (( status == 0 )) || node_failed "the container doesn't start"
+}
+
 install_from_store() {
     local status=0
     # Offline, without builds, dependencies, configuration or the shared uv cache,
@@ -371,6 +428,8 @@ unshare_files() {
     make_private_writable
 }
 
+# From here on the caller's code can run.
+nest_node_steps=0
 if [[ -f "$READY" && -d "$RUNTIME_DIR/.venv/lib" ]] && runtime_usable; then
     echo "Environment cache hit"
     if [[ "$LINK_MODE" == copy ]] && grep -qxF "$SHARED_MARK" "$READY"; then
@@ -386,7 +445,10 @@ else
 
     # Before anything is installed.
     WHEELS=()
-    if [[ -n "$STORE" ]]; then collect_wheels; fi
+    if [[ -n "$STORE" ]]; then
+        collect_wheels
+        try_container
+    fi
 
     if [[ -z "$STORE" ]] && uses_git && ! container_exec "$IMAGE" git --version >/dev/null 2>&1; then
         echo "error: uv.lock pins Git dependencies, but $IMAGE has no git executable." >&2

@@ -23,7 +23,11 @@ from test_registry_admission import browser
 from nest import _logging
 from nest.auth.executions_api import ExecutionConsole
 from nest.authz import AccessDeniedError, Principal
-from nest.backends.slurm import OPERATOR_SIDE_BUILD_REASON, operator_side_build_message
+from nest.backends.slurm import (
+    BUILD_NODE_FAILED_REASON,
+    OPERATOR_SIDE_BUILD_REASON,
+    operator_side_build_message,
+)
 from nest.client import _controller_error
 from nest.db import ExecutionRegistry
 from nest.errors import SlurmJobError
@@ -310,6 +314,32 @@ class BuildStepTests(_BuildBase):
         self.assertIsInstance(exc, SlurmJobError)
         self.assertIn(sync_id, str(exc))
         hidden(str(exc))
+
+    def test_a_node_that_cannot_run_builds_is_withheld_from_members_only(self):
+        # #435: exit status 9, here because the node can't lock files in the work directory.
+        (self.hpc.bin / "flock").write_text("#!/bin/sh\nexit 1\n")
+        (self.hpc.bin / "flock").chmod(0o755)
+        host = socket.gethostname()
+        with self.assertLogs("nest.signal", "INFO") as logs:
+            execution_id = self.submit_env(self.member)
+            self.finish(execution_id)
+            self.wait_for_signals(logs, "signal env_build outcome=failed side=operator")
+        self.assertNotIn(host, "\n".join(r.getMessage() for r in logs.records))
+        [row] = self.wait_for_state(execution_id, "failed")
+        self.assertIn(f"a step before the build failed on {host}.", row["log_tail"])
+        self.assertIn(f"set {host} in the Platform's ENV_BUILD_EXCLUDE", row["log_tail"])
+        self.assertTrue(row["failure_reason"].endswith(BUILD_NODE_FAILED_REASON))
+        message = operator_side_build_message(execution_id)
+        status = self.get(execution_id, self.token(self.member))
+        self.assertEqual(status.error_message, message)
+        self.assertEqual(status.environment_build.failure_reason, message)
+        self.assertEqual(status.environment_build.log_tail, "")
+        detail = json.dumps(self.ok("GET", self.path(execution_id), self.member))
+        for hidden in (host, "this node", "ENV_BUILD"):
+            self.assertNotIn(hidden, str(status) + detail)
+        self.identities.grant_platform_role(self.owner, operator="tests", reason="#435")
+        [attempt] = self.ok("GET", self.path(execution_id), self.owner)["attempts"]
+        self.assertIn(f"failed on {host}.", attempt["environment_build"]["log_tail"])
 
     def test_a_dependency_mimicking_the_scripts_line_is_shown_as_the_callers_own(self):
         # #427 review: a uv sync whose output contains the script's own apptainer line.

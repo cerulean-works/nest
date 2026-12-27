@@ -1314,6 +1314,40 @@ class BuildTests(_StoreBase):
         self.assertEqual(len(self.builds()), 2)
         self.assert_unknown_and_held()
 
+    def test_a_build_on_a_node_that_cannot_run_it_is_that_runs_own_failure(self):
+        """Or where the store can't be used: another node may do it, so the run of another
+        Project that waits builds."""
+        real = SlurmBackend.wait_environment
+        for status in ((9, 0), (7, 0)):
+            with self.subTest(status):
+                ended: list[int] = []
+
+                def failed_once(backend, job_id, ended=ended, **kwargs):
+                    if ended:
+                        return real(backend, job_id, **kwargs)
+                    # The job ran in truth, so its end is awaited first.
+                    real(backend, job_id, **kwargs)
+                    shutil.rmtree(self.hpc.base / "environments")
+                    ended.append(job_id)
+                    error = SlurmJobError(f"Environment build {job_id} failed", job_id=job_id)
+                    error.slurm_state = "FAILED"
+                    raise error
+
+                before = len(self.builds())
+                with (
+                    mock.patch.object(
+                        SlurmBackend, "wait_environment", autospec=True, side_effect=failed_once
+                    ),
+                    mock.patch.object(SlurmBackend, "_build_exit", return_value=status),
+                ):
+                    call, other = self.two_projects()
+                    self.failure(call)
+                    self.ended_there(other, "SUCCEEDED")
+                self.assertEqual((len(self.builds()) - before, self.marks()), (2, 0))
+                shutil.rmtree(self.hpc.base / "environments")
+                shutil.rmtree(self.store_path)
+                self.curl_log.unlink()
+
     def test_a_build_that_could_not_be_submitted_is_that_runs_own_failure(self):
         """Its cause may be that run's own, such as its account, so another Project's run
         builds. Also when nobody knows whether Slurm has the job."""

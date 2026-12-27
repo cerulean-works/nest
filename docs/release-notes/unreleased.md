@@ -396,6 +396,17 @@
   a Platform has a wheel store, which this release doesn't accept yet. See *0053:
   Package downloads* in the database docs.
 
+## Environment builds
+
+- **A node that can't run builds has its own exit status, 9 (#435).** The build ended
+  with 1 before, like a failed installation. When Slurm's accounting reports 9, the
+  Controller attributes the failure to the operator, as it does for a missing
+  `apptainer` (4): it logs the reason and the node, suggests `ENV_BUILD_EXCLUDE`, and
+  counts the build as `side="operator"`, so the `NestEnvBuildOperatorFailure` alert
+  fires. Operator lines are filtered for members. The alert's text changed: render and
+  provision the rules again. Deploy the `scripts/` (the worker bundle) and the
+  Controller of the same commit. See *A node that can't run builds* in the deploy docs.
+
 ## Run archive
 
 - **Run archive, Phase 1 (#392, #431).** Do not enable it on a deployment yet:

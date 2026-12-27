@@ -364,6 +364,21 @@ not found, not necessarily `apptainer`, so check the job log before excluding a 
 | `CONTAINER_EXECUTABLE` | when `ENV_BUILD_APPTAINER` is unset | the program it runs |
 | `ENV_BUILD_APPTAINER` | the program it runs | not applied |
 
+### A node that can't run builds
+
+A build that fails with exit status 9 and `this node can't run builds: <reason> on <node>`
+didn't fail because of its packages. As for a missing `apptainer`, the Controller
+attributes it to the operator when Slurm accounting reports that status, suggests
+`ENV_BUILD_EXCLUDE`, and tells a Project member only that the build failed for an
+operator-side reason. The reason is one of these:
+
+| Reason | What to check on the node |
+| --- | --- |
+| `the work directory is missing` | Is the filesystem with the Platform's work directory mounted? |
+| `the container program is neither Apptainer nor SingularityCE 4 or later` | `<program> --version` |
+| `a step before the build failed` | Can the job's user read the runtime image, write to the work directory and lock files there? The build log has the failing command's own error. |
+| `the container doesn't start` | Only with a wheel store. Run `scripts/apptainer-smoke.sbatch` there. The script gives the container 60 seconds to start. |
+
 ### Worker bundle
 
 The Controller image carries a *worker bundle* for its own version, at
