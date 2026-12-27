@@ -3,17 +3,24 @@
 Against a real PostgreSQL named by `NEST_TEST_DATABASE_URL`, as `test_executions.py`.
 """
 
+import shutil
+import tempfile
 import threading
 import time
 from datetime import timedelta
+from pathlib import Path
 
 import psycopg
 from postgres_fixture import connect
 from test_executions import _Base
+from test_wheel_store import DATA, SYSTEM, LocalShell, _wheel
 
 from nest.db import ExecutionNotFoundError
 from nest.db.packages import DownloadProgress, PackageRegistry
+from nest.package_download import PackageDownloader, Turns
+from nest.shared_preparation import DownloadSlots, Key, Outcome, Preparations
 from nest.wheel_selection import Refusal
+from nest.wheel_store import WheelStore
 
 ENV = "e" * 64
 LIST = "1" * 64
@@ -541,3 +548,70 @@ class ScopeTests(_PackagesBase):
         self.assertTrue(
             {row[0] for row in set(new["triggers"]) - set(old["triggers"])} <= set(TABLES)
         )
+
+
+class SharedPreparationTests(_PackagesBase):
+    """The shared preparation, the download loop, the login-node script and this
+    registry together. Only `curl` is a stand-in: it copies the wheel."""
+
+    def test_two_runs_share_a_download_and_a_third_is_cancelled(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "tools").mkdir()
+        (root / "fs").mkdir()
+        (root / "wheel").write_bytes(DATA)
+        curl = root / "tools" / "curl"
+        curl.write_text(
+            '#!/bin/bash\nwhile [[ "$1" != --output ]]; do shift; done\n'
+            f'cat {root}/wheel > "$2"; printf 200\n'
+        )
+        curl.chmod(0o755)
+        store = WheelStore(
+            LocalShell(),
+            str(root / "fs/store"),
+            str(root / "work"),
+            tools=f"{curl.parent}:{SYSTEM}",
+        )
+        wheel, slots = _wheel(), DownloadSlots(4)
+        downloader = PackageDownloader(store, self.packages, self.alpha.id, Turns())
+        shared = Preparations(
+            lambda key, timeout: False,
+            lambda files, architecture, principal: (wheel,),
+            downloader,
+            self.packages,
+            self.alpha.id,
+            slots,
+        )
+        self.addCleanup(shared.close)
+        key = Key(ENV, "x86_64")
+        attempts = [self.attempt() for _ in range(3)]
+        self.cancel(attempts[2])
+        members = [shared.join(key, (b"", b""), n, size=1) for n in ("alice", "bob", "carol")]
+        for member, attempt in zip(members, attempts, strict=True):
+            member.admitted(attempt)
+        timer = threading.Thread(target=shared.serve)
+        timer.start()
+        first, second, cancelled = members
+        build = first.wait(30)
+        assert build is not None and build.list_sha256 is not None
+        self.assertEqual(build.state, "build")
+        self.assertTrue((root / "fs/store/lists" / build.list_sha256).exists())
+        shared.tick()
+        self.assertEqual(cancelled.wait(30), Outcome("lost"))
+        for attempt in attempts[:2]:
+            row = self.download(attempt)
+            self.assertEqual(
+                (row.phase, row.files_done, row.bytes_done, row.list_sha256),
+                ("ready", 1, len(DATA), build.list_sha256),
+            )
+        self.assertEqual(
+            self.packages.downloads(self.execution_of(attempts[2]), project_id=self.project), {}
+        )
+        first.build_slot_taken()
+        first.built("ready")
+        self.assertEqual(second.wait(30), Outcome("ready"))
+        for member in members:
+            member.leave()
+        shared.close()
+        timer.join(20)
+        self.assertEqual(slots.held(), 0)
