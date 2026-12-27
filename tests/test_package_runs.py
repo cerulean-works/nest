@@ -599,16 +599,27 @@ class AuthorizationTests(_SameAnswer):
             self.assertEqual(self.answers(keys=("one", "two"), known=True), before)
         self.assertEqual(before[0][0][0], grpc.StatusCode.ALREADY_EXISTS)
         self.assertEqual(before[1][0], (execution_id, "SUCCEEDED"))
-        # Without the permission nobody learns from the answer whether a key is known.
+        # Without the permission `Execute` refuses every key. `SubmitExecution` looks up the
+        # caller's own runs first, so a known key still gets its run, with or without a store.
         self.platforms.revoke_project(self.platform_id, self.project, **OPS)
+        attempts, ssh = self.attempts(), len(self.hpc.calls("ssh"))
         for keys in (("one", "two"), ("three", "four")):
             with mock.patch.object(self.service, "packages", None):
                 before = self.answers(keys=keys)
             with mock.patch.object(Preparations, "join", side_effect=AssertionError):
                 now = self.answers(keys=keys)
             self.assertEqual(now, before, keys)
-            self.assertEqual(now[0][0][0], grpc.StatusCode.FAILED_PRECONDITION)
-            self.assertIn("[none_authorized]", now[0][0][1])
+            blocking, detached = (told for told, _ in now)
+            refused = [blocking]
+            if keys == ("one", "two"):
+                self.assertEqual(detached, (execution_id, "SUCCEEDED"))
+            else:
+                refused.append(detached)
+            for told in refused:
+                self.assertEqual(told[0], grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertIn("[none_authorized]", told[1])
+        # No repeat started an attempt or reached the login node.
+        self.assertEqual((self.attempts(), len(self.hpc.calls("ssh"))), (attempts, ssh))
         self.free()
 
     def test_a_permission_that_is_withdrawn_during_the_check_is_refused(self):
