@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from nest import cli as nest_cli
 from nest import login as nest_login
+from nest import no_redirect
 from nest.config import CLIAuthConfig
 from nest.login import CredentialStore, NestSession, NestUnavailableError, NotSignedInError
 
@@ -272,7 +273,7 @@ class RefreshRefusalTests(unittest.TestCase):
     def test_after_ctrl_c_this_program_does_not_send_the_secret_again(self):
         _, before = self.sign_in(-1)
         with (
-            unittest.mock.patch.object(nest_login._opener(), "open", side_effect=KeyboardInterrupt),
+            unittest.mock.patch.object(no_redirect.opener(), "open", side_effect=KeyboardInterrupt),
             self.assertRaises(KeyboardInterrupt),
         ):
             self.ensure()
@@ -507,7 +508,7 @@ class RefreshRefusalTests(unittest.TestCase):
     def test_requests_keep_the_proxy_and_tls_settings_of_urlopen(self):
         proxy = {"https_proxy": "http://proxy.example:3128", "no_proxy": "localhost"}
         with unittest.mock.patch.dict(os.environ, proxy):
-            ours = nest_login._opener.__wrapped__()
+            ours = no_redirect.opener.__wrapped__()
             standard = urllib.request.build_opener()
 
         def handlers(opener):

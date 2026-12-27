@@ -457,7 +457,13 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   file that does not match is linked back to its name (or, if something took
   that name meanwhile, left in its `.nest-sweep-` directory for an operator).
   An interrupted sweep is finished or restored by the next one; a file whose
-  destruction had begun is never restored. Each run is
+  destruction had begun is never restored. One that stopped after making its
+  private directory and before moving the file into it leaves that directory,
+  empty, beside the file. The sweep leaves it there and goes on: a directory
+  beside the file is a quarantine, which refuses the sweep, only when it holds
+  something, because nothing says that Nest and not a process running as the
+  HPC identity made an empty one. Each stop of that kind leaves one empty
+  directory behind. Each run is
   claimed by one Controller at a time (renewed before every deletion and
   checked when the outcome is recorded), and every claim has a newer
   generation: before deleting anything the sweep records it in the attempt
@@ -470,8 +476,10 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   An unreadable fence is retried, never settled as a refusal. The fence, lock
   and quarantine guard against Nest's own Controllers acting late; they do not
   defend against processes running as the HPC identity, which in Mode A can
-  already change or delete any run file.
-  replicas never sweep the same run. A mismatch anywhere keeps every
+  already change or delete any run file. Replicas never sweep the same
+  run at once: one holds the claim, and the login node refuses a step of an
+  older generation before it deletes anything.
+  A mismatch anywhere keeps every
   remaining file of that run for good (`sweep_refused` in the log); an error
   reaching the store, the database or the login node deletes nothing more and
   tries again later. The source archive and `input.pkl` are never swept, and
@@ -497,7 +505,12 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   - *Fence and lock hardening:* `.nest-sweep.lock` and `.nest-sweep.fence`
     live in the attempt's own, mutable directory.
   - *flock site validation:* the work directory's file system must make
-    `flock` exclude across login nodes (Phase 0 site check).
+    `flock` exclude across login nodes (Phase 0 site check). The rule for an
+    empty directory beside the file depends on this gate too: such a
+    directory is known to be left by a sweep that stopped only under the
+    lock. Where `flock` does not exclude across login nodes, a sweep on
+    another login node may still be about to move the file into a directory
+    that is empty when it is counted.
   - *Same-UID tampering* (the name windows and fence above, by a process
     running as the HPC identity) is outside the trusted Mode A model and
     becomes a blocking (P2) gate before any layout where the sweep runs as

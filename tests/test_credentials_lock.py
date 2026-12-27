@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from test_file_lock import LOCKS, FakeMsvcrt, use_lock
 
 from nest import cli as nest_cli
-from nest import file_lock
+from nest import file_lock, no_redirect
 from nest import login as nest_login
 from nest.config import CLIAuthConfig
 from nest.login import CredentialsBusyError, CredentialStore, NestSession, NotSignedInError
@@ -762,7 +762,7 @@ class CredentialsLockTests(unittest.TestCase):
             time.sleep(0.01)
             self.fail("the request went on")
 
-        with unittest.mock.patch.object(nest_login._opener(), "open", request):
+        with unittest.mock.patch.object(no_redirect.opener(), "open", request):
             self.ensure_interrupted()
         self.assertEqual((self.stored(), self.renewed()), (old, []))
 
@@ -853,6 +853,19 @@ class CredentialsLockTests(unittest.TestCase):
                     self.no_secret_was_sent_twice()
                 self.assertEqual((self.temporary_files(), self.renewed()), ([], []))
                 self.assertEqual(self.nest.refreshes, before + 1)
+
+    def test_an_interrupted_write_deletes_its_own_file(self):
+        """At once, not only through the next command."""
+        self.sign_in()
+        old = self.stored()
+        new = NestSession.from_response(self.nest.url, self.nest.session(usable=True))
+        with (
+            unittest.mock.patch.object(os, "replace", side_effect=KeyboardInterrupt) as replaced,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.store.save(new)
+        replaced.assert_called_once()
+        self.assertEqual((self.temporary_files(), self.stored()), ([], old))
 
     def test_only_unfinished_files_of_this_credentials_file_are_deleted(self):
         self.sign_in(usable=True)

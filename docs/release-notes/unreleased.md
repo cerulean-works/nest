@@ -171,6 +171,9 @@
   that the session ended. The refusal must be complete: an answer that breaks off keeps the
   login. The CLI's sign-in requests don't follow redirects; if the Nest address answers with
   one, the message asks you to check it (`NEST_AUTH_URL`).
+- **CI sign-in and the Google sign-in exchange don't follow redirects.** Requests that
+  carry credentials don't follow redirects. If the Nest address answers a CI job with one,
+  the error asks to check `NEST_AUTH_URL`.
 - **Unfinished login files are deleted (#511).** A `nest` command that was killed while it
   wrote the login could leave a private file with a secret in it beside the credentials
   file. The next command now deletes it. Files that earlier versions left, named
@@ -350,7 +353,11 @@
   files the archive holds whole, `NEST_RETENTION_DAYS` after the run ended and
   was archived, only once the archived bytes and the cluster file both match
   the recorded size and sha256; any mismatch keeps the run's remaining files
-  for good. It is not yet safe to enable: a Controller with the sweep on
+  for good. A sweep that stops between making its private directory and
+  moving the file into it no longer makes the next one refuse the run for
+  good: the empty directory it leaves beside the file is not a quarantine
+  and stays there, so the next goes on. A directory beside the file that
+  holds something still refuses the run. It is not yet safe to enable: a Controller with the sweep on
   refuses to start unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development
   and test only) until its enablement gates, listed in the run archive
   documentation, are resolved. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
