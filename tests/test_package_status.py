@@ -4,7 +4,8 @@ import threading
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
+from pathlib import Path
+from types import FunctionType, SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -246,6 +247,27 @@ def test_a_filter_that_raises_costs_no_result(none_warned, caplog):
         warnings.simplefilter("error")
         warn_rebuild(_notice("e"), None)
     assert "can't be rebuilt on this Platform: demo has no usable wheel." in caplog.text
+
+
+def test_a_warning_that_cant_be_shown_costs_no_result(none_warned, caplog, monkeypatch):
+    def broken(*args, **kwargs):
+        raise OSError("closed")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", broken)
+        warn_rebuild(_notice("e"), None)
+    assert "can't be rebuilt on this Platform: demo has no usable wheel." in caplog.text
+    assert "OSError: closed" in caplog.text
+
+
+def test_the_warning_points_at_a_caller_beside_the_package(none_warned):
+    caller = f"{Path(package_status.__file__).parent}_project/train.py"
+    code = compile("warn_rebuild(notice, None)", caller, "exec")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        FunctionType(code, {"warn_rebuild": warn_rebuild, "notice": _notice("e")})()
+    assert [w.filename for w in caught] == [caller]
 
 
 def test_an_older_sdk_and_an_older_controller_leave_the_new_fields_alone():

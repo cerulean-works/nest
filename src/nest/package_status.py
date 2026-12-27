@@ -11,6 +11,7 @@ its caller asks for them.
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -248,8 +249,8 @@ def warn_rebuild(notice: execution_pb2.RebuildNotice | None, execution_id: str |
     Shows a notice as an [`package_status.EnvironmentRebuildWarning`] that points at the
     caller's code, once per environment in this process (for the last 1,000 of them).
 
-    Never raises: with a filter that makes it an error, it is logged, because the run's
-    result would be lost otherwise.
+    Never raises, because the run's result would be lost otherwise: with a filter that
+    makes it an error, or a `warnings.showwarning` that fails, it is logged.
     """
     if notice is None:
         return
@@ -262,10 +263,15 @@ def warn_rebuild(notice: execution_pb2.RebuildNotice | None, execution_id: str |
     text = notice_text(notice, limit=MAX_SHOWN_NAMES, execution_id=execution_id or "")
     try:
         warnings.warn(
-            text, EnvironmentRebuildWarning, skip_file_prefixes=(str(Path(__file__).parent),)
+            text,
+            EnvironmentRebuildWarning,
+            # With the separator: not a caller's `nest_project` directory beside it.
+            skip_file_prefixes=(f"{Path(__file__).parent}{os.sep}",),
         )
     except EnvironmentRebuildWarning:
         logger.warning("%s", text)
+    except Exception:
+        logger.exception("%s", text)
 
 
 def _amount(count: int) -> str:
