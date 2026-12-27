@@ -910,6 +910,7 @@ def test_a_marker_is_evaluated_as_packaging_evaluates_it(marker, holds):
         "python_full_version ~= 'linux'",  # `~=` of no version
         "sys_platform === 32",  # not a string
         "python_version == '3.14' or",
+        "python_full_version == '3.14.0+build1'",  # a local part on the marker's side
         "(sys_platform == 'linux'",
         "sys_platform =~ 'linux'",
         "",
@@ -920,6 +921,91 @@ def test_a_marker_the_proof_cannot_decide_names_itself(marker):
         bench.BenchError, match="the lock has a requirement the proof cannot decide"
     ):
         bench.evaluate_marker(marker, BOX)
+
+
+@pytest.mark.parametrize(
+    ("left", "op", "right", "holds"),
+    [
+        # The prefix of `== X.*` is the whole release part of `X`
+        ("3.14.8", "==", "3.10.*", False),
+        ("3.1.0", "==", "3.10.*", False),
+        ("3.10.2", "==", "3.10.*", True),
+        ("3.10.0rc1", "==", "3.10.*", True),
+        ("3.10", "==", "3.*", True),
+        ("4.0", "==", "3.*", False),
+        # Only `.*` is a prefix match: `== 3.10.0` is one version
+        ("3.10.2", "==", "3.10.0", False),
+        ("3.10.0rc1", "==", "3.10.0", False),
+        ("3.10.0.post1", "==", "3.10.0", False),
+        ("3.10.0.dev1", "==", "3.10.0", False),
+        ("3.10", "==", "3.10.0", True),
+        # `<` and `>` compare the releases: a pre- or post-release of the named
+        # version is neither below nor above it
+        ("3.10.0rc1", "<", "3.10", False),
+        ("3.10.0.dev3", "<", "3.10", False),
+        ("3.10.0.post1", ">", "3.10", False),
+        ("3.10.0.post1", ">", "3.10.0", False),
+        ("3.10.0rc1", "<=", "3.10", True),
+        ("3.10.0.post1", ">=", "3.10", True),
+        ("3.10.0.post1", "<=", "3.10", False),
+        ("3.10.0rc1", ">=", "3.10", False),
+        ("3.9.9.post1", "<", "3.10", True),
+        ("3.10.1rc1", ">", "3.10", True),
+        ("3.11.0a1", ">", "3.10", True),
+        ("3.10.1", ">", "3.10.0.post1", True),
+    ],
+)
+def test_a_version_compares_as_packaging_compares_it(left, op, right, holds):
+    """The release part of `== X.*`, one version for `== X`, and `<` and `>` over the
+    releases alone: as the `packaging` module reads them. Checked for the comparison
+    on its own and through a marker, where `left` is the interpreter's version."""
+    assert bench._version_matches(left, op, right) is holds
+    assert (
+        bench.evaluate_marker(
+            f"python_full_version {op} '{right}'", {**BOX, "python_full_version": left}
+        )
+        is holds
+    )
+
+
+def test_a_marker_is_evaluated_as_packaging_evaluates_it_on_many_versions():
+    """Every ordering of the versions a lock and an interpreter can have, against the
+    `packaging` module: the reference the proof mirrors, a dependency of the project.
+    The interpreter's version may have a local part; the marker's may not (that is a
+    problem the proof names)."""
+    from packaging.markers import Marker
+
+    versions = [
+        "3.14.8",
+        "3.10",
+        "3.10.0",
+        "3.10.2",
+        "3.10.0rc1",
+        "3.10.0.dev3",
+        "3.10.0.post1",
+        "3.10.0.post1.dev2",
+        "3.10.1rc1",
+        "3.9.9.post1",
+        "3.11.0a1",
+        "3!1.0",
+        "1.0+local",
+        "1.0a1.post1",
+        "0.0",
+        "3.10.0.0",
+        "3.1",
+        "4.0",
+        "3.10.0rc1.post2",
+    ]
+    sides = [version for version in versions if "+" not in version]
+    for left, right in itertools.product(versions, [*sides, "3.10.*", "3.*"]):
+        for op in ("==", "!=", "<", "<=", ">", ">=", "~="):
+            if right.endswith(".*") and op not in ("==", "!="):
+                continue
+            marker = f"python_full_version {op} '{right}'"
+            environment = {**BOX, "python_full_version": left}
+            assert bench.evaluate_marker(marker, environment) is Marker(marker).evaluate(
+                environment
+            ), (left, op, right)
 
 
 def test_kept_packages_are_reached_from_the_project_through_true_markers():

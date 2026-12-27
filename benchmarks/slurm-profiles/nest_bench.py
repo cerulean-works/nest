@@ -1896,7 +1896,7 @@ def _version_matches(left: str, op: str, right: str) -> bool | None:
     (`== 3.10.*` is a prefix match). None when either is no version, so that the
     comparison is left to strings.
     """
-    prefix = op == "==" and right.endswith(".*")
+    prefix = op in ("==", "!=") and right.endswith(".*")
     whole, spec = _version_key(left), _version_key(right[:-2] if prefix else right)
     if whole is None or spec is None:
         return None
@@ -1908,20 +1908,35 @@ def _version_matches(left: str, op: str, right: str) -> bool | None:
     whole_key, spec_key = (whole[0], release, *whole[2:]), (spec[0], wanted, *spec[2:])
     if op == "~=":
         depth = max(len(spec[1]) - 1, 1)  # `~= 3` is `>= 3, == 3.*`
-        return whole_key >= spec_key and release[:depth] == wanted[:depth]
-    if op == "==" and (prefix or spec[1][-1] == 0):
-        # A prefix match: `== 3.10.*`, and `== 3.10.0` as packaging reads it.
-        depth = len(spec[1]) - 1 if prefix else len(spec[1]) - (1 if spec[1][-1] == 0 else 0)
-        return whole[0] == spec[0] and release[:depth] == wanted[:depth]
+        return whole_key >= spec_key and whole[0] == spec[0] and release[:depth] == wanted[:depth]
     if op == "!=":
         return not _version_matches(left, "==", right)
-    return {
-        "==": whole_key == spec_key,
-        "<": whole_key < spec_key,
-        "<=": whole_key <= spec_key,
-        ">": whole_key > spec_key,
-        ">=": whole_key >= spec_key,
-    }[op]
+    if prefix:
+        # A prefix match over the whole release of the spec: `== 3.10.*` is `3.10`,
+        # `== 3.*` is `3`.
+        return whole[0] == spec[0] and release[: len(spec[1])] == wanted[: len(spec[1])]
+    if op in ("<=", ">="):
+        return whole_key <= spec_key if op == "<=" else whole_key >= spec_key
+    if op == "<":
+        # `< V` leaves out V's own family (its development and pre-releases, and V
+        # itself) unless V is a pre-release itself.
+        if spec[2] != (2, "", 0) or spec[4][0] == 0:
+            return whole_key < spec_key
+        # V as a development release: the first of its family.
+        first = spec[2] if spec[3] != (0, 0) else (0, "", 0)
+        return whole_key < (spec[0], wanted, first, spec[3], (0, 0))
+    if op == ">":
+        # `> V` leaves out V's own family (V, its pre-releases and its post-releases)
+        # unless V is a pre-release itself; above a development or post-release of
+        # V starts its next one.
+        if spec[4][0] == 0:
+            return whole_key >= (spec[0], wanted, *spec[2:4], (0, spec[4][1] + 1))
+        if spec[3] != (0, 0):
+            return whole_key >= (spec[0], wanted, spec[2], (1, spec[3][1] + 1), (1, 0))
+        # What is left is V's post-releases and the later pre-releases of its
+        # release; only the latter are above V's post-releases.
+        return (whole[0], release, whole[2]) > (spec[0], wanted, spec[2])
+    return whole_key == spec_key
 
 
 def _marker_tokens(text: str) -> list:
@@ -2011,6 +2026,9 @@ class _Marker:
         if op == "===":
             return left == right
         if key in _VERSION_KEYS:
+            if "+" in right:
+                # The proof compares no local part, and one on this side changes the answer.
+                raise _fail(f"{_UNDECIDABLE}: {self.text!r} compares with a local version")
             decided = _version_matches(left, op, right)
             if decided is not None:
                 return decided

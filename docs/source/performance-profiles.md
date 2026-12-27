@@ -425,6 +425,8 @@ decide: …`: the job fails, and nothing wrong passes. That is the case for:
   when the project depends on a package with that extra;
 - a package resolved by markers (`resolution-markers`), as a package with a fork
   for other platforms or Python versions is;
+- a marker that compares a version with one that has a local part
+  (`python_full_version == '3.14.0+build1'`), as the proof compares no local part;
 - a dependency entry with a field or a marker the proof does not read.
 
 **Limits.** Only the project's `dev` group is installed. A dependency group with
