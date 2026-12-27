@@ -68,6 +68,8 @@ KEPT = {
         "stdout",
         "stderr",
     ],
+    # Domain literals kept as written in hints: the Tailnet term and the main branch ref.
+    *["Tailnet", "main"],
     # The fixture's own data: names, addresses, Platforms, GPU types.
     *[
         "alpha",

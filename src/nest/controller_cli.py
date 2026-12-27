@@ -27,7 +27,7 @@ from collections.abc import Callable, Sequence
 from . import config_file, runtime_settings
 from .config import ConfigError, load_controller_config
 from .db.connection import DatabaseError
-from .runtime_settings import DEPLOYMENT, SECTIONS, SectionState, bootstrap_problems, evaluate
+from .runtime_settings import DEPLOYMENT, SECTIONS, SectionState, evaluate
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -146,9 +146,8 @@ def _stored(resolution: config_file.Resolution) -> dict[str, SectionState]:
             + ", which this Controller does not support; it would refuse to start",
             file=sys.stderr,
         )
-    baseline = bootstrap_problems(resolution.environ)
     return {
-        name: evaluate(schema, stored.get(name), resolution.environ, baseline=baseline)
+        name: evaluate(schema, stored.get(name), resolution.environ)
         for name, schema in SECTIONS.items()
     }
 
