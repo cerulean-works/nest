@@ -22,6 +22,7 @@ from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from postgres_fixture import PostgresTestCase, connect
 from test_google_auth import Browser, free_port
 
+from nest import config_file
 from nest.auth import (
     INSECURE_REFRESH_COOKIE,
     INSECURE_SESSION_COOKIE,
@@ -73,7 +74,7 @@ class SessionPolicyConfigTests(unittest.TestCase):
     def test_defaults(self):
         google = load_controller_config(google_env()).google
         assert google is not None
-        self.assertEqual(google.sessions, SessionPolicy(900, 86_400, 604_800))
+        self.assertEqual(google.sessions, SessionPolicy(900, 2_592_000, 2_592_000))
         self.assertEqual(google.summary()["sessions"], google.sessions.summary())
 
     def test_custom_lifetimes(self):
@@ -86,6 +87,52 @@ class SessionPolicyConfigTests(unittest.TestCase):
         ).google
         assert google is not None
         self.assertEqual(google.sessions, SessionPolicy(300, 3600, 86_400))
+
+    def test_unset_refresh_lifetime_follows_a_shorter_session_lifetime(self):
+        day, month = 86_400, 2_592_000
+        refresh, lifetime = "NEST_AUTH_REFRESH_TTL", "NEST_AUTH_SESSION_MAX_LIFETIME"
+        for settings, expected in [
+            # The compose files pass unset settings as empty strings.
+            ({refresh: "", lifetime: ""}, (month, month)),
+            ({refresh: "", lifetime: "604800"}, (7 * day, 7 * day)),
+            ({refresh: " ", lifetime: "604800"}, (7 * day, 7 * day)),
+            ({lifetime: "604800"}, (7 * day, 7 * day)),
+            ({lifetime: "900"}, (900, 900)),
+            ({lifetime: "7776000"}, (month, 90 * day)),
+            ({refresh: "86400"}, (day, month)),
+            ({refresh: "86400", lifetime: ""}, (day, month)),
+            ({refresh: "86400", lifetime: "604800"}, (day, 7 * day)),
+            ({refresh: "7776000", lifetime: "7776000"}, (90 * day, 90 * day)),
+        ]:
+            with self.subTest(settings=settings):
+                google = load_controller_config({**google_env(), **settings}).google
+                assert google is not None
+                self.assertEqual(google.sessions, SessionPolicy(900, *expected))
+
+    def test_configuration_file_lifetimes(self):
+        for auth, environ, expected in [
+            ("session_max_lifetime = 604800", {}, (604_800, 604_800)),
+            ("session_max_lifetime = 604800", {"NEST_AUTH_REFRESH_TTL": ""}, (604_800, 604_800)),
+            ("refresh_ttl = 86400", {}, (86_400, 2_592_000)),
+            ("refresh_ttl = 86400\nsession_max_lifetime = 604800", {}, (86_400, 604_800)),
+            ("", {}, (2_592_000, 2_592_000)),
+        ]:
+            with self.subTest(auth=auth, environ=environ):
+                resolution = config_file.resolve(
+                    {**google_env(), **environ, "NEST_CONFIG_TOML": f"[auth]\n{auth}\n"}
+                )
+                google = load_controller_config(resolution.environ).google
+                assert google is not None
+                self.assertEqual(google.sessions, SessionPolicy(900, *expected))
+
+    def test_a_session_lifetime_below_the_access_token_is_named_itself(self):
+        message = config_problems(google_env(NEST_AUTH_SESSION_MAX_LIFETIME="600"))
+        self.assertIn(
+            "NEST_AUTH_SESSION_MAX_LIFETIME (600 seconds) must be at least "
+            "NEST_AUTH_ACCESS_TOKEN_TTL (900 seconds)",
+            message,
+        )
+        self.assertNotIn("NEST_AUTH_REFRESH_TTL", message)
 
     def test_invalid_lifetimes(self):
         for overrides, expected in [
@@ -100,6 +147,10 @@ class SessionPolicyConfigTests(unittest.TestCase):
             (
                 {"NEST_AUTH_REFRESH_TTL": "7200", "NEST_AUTH_SESSION_MAX_LIFETIME": "3600"},
                 "NEST_AUTH_SESSION_MAX_LIFETIME (3600 seconds) must be at least",
+            ),
+            (
+                {"NEST_AUTH_REFRESH_TTL": "2678400"},
+                "NEST_AUTH_SESSION_MAX_LIFETIME (2592000 seconds) must be at least",
             ),
             ({"NEST_AUTH_SESSION_MAX_LIFETIME": "99999999"}, "at most 7776000 seconds"),
         ]:
@@ -304,6 +355,45 @@ class SessionStoreTests(_StoreBase):
         self.sql("UPDATE users SET status = 'disabled', disabled_at = now() WHERE id = %s", alice)
         self.assertFalse(self.authenticated(access))
         self.assertEqual(self.refused(refresh), "user_disabled")
+
+    def old_login(self, user_id):
+        """A 30-day login made 8 days ago and refreshed once since. Returns (first
+        session, its rotated refresh secret, the current refresh and access secrets)."""
+        first, rotated, _ = self.sign_in(user_id, refresh_hours=24 * 22, family_hours=24 * 22)
+        self.sql(
+            "UPDATE user_sessions SET created_at = now() - interval '8 days' WHERE id = %s",
+            first.id,
+        )
+        _, refresh, access = self.rotate(rotated, refresh_ttl=2_592_000)
+        self.assertTrue(self.authenticated(access))
+        return first, rotated, refresh, access
+
+    def test_a_login_older_than_seven_days_ends_at_once(self):
+        def replay(_user, _first, rotated):
+            self.assertEqual(self.refused(rotated), "reused")
+
+        for name, end in {
+            "logout": lambda _, first, __: self.identities.revoke_session(first.id),
+            "revoke_user": lambda user, *_: self.identities.revoke_user_sessions(user),
+            "disable": lambda user, *_: self.identities.set_user_status(user, "disabled"),
+            "delete": lambda user, *_: self.identities.delete_user(user),
+            "reuse": replay,
+        }.items():
+            with self.subTest(end=name):
+                user = self.user(name)
+                first, rotated, refresh, access = self.old_login(user)
+                end(user, first, rotated)
+                self.assertFalse(self.authenticated(access))
+                self.assertEqual(self.refused(refresh), "revoked")
+                self.assertEqual(self.sessions.active_sessions(user), [])
+
+    def test_refreshing_an_old_login_keeps_its_end(self):
+        user = self.user()
+        first, _, refresh, _ = self.old_login(user)
+        for _ in range(3):
+            rotation, refresh, _ = self.rotate(refresh, refresh_ttl=2_592_000)
+            self.assertEqual(rotation.session.expires_at, first.family_expires_at)
+            self.assertEqual(rotation.session.family_expires_at, first.family_expires_at)
 
     def test_revoked_session_cannot_be_restored(self):
         alice = self.user()

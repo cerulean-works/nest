@@ -75,6 +75,10 @@ class NotSignedInError(AuthError):
     """There is no usable Nest session and an interactive sign-in was not allowed."""
 
 
+class SessionRefusedError(AuthError):
+    """Nest no longer accepts the stored session, for example because it was revoked."""
+
+
 class LoginDeniedError(AuthError):
     """The CLI sign-in was denied in the browser."""
 

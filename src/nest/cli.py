@@ -39,6 +39,10 @@ when there is none. Sessions are kept in `NEST_CLI_CREDENTIALS_FILE` (default
 `~/.config/nest/credentials.json`), one per Nest, readable only by you. No command takes a token
 or password as an argument.
 
+A login has a fixed end that using it does not extend; `nest auth status` shows it.
+From 3 days before, commands that use the login say so on standard error, at most once
+a day, except with `--json` or a CI service identity.
+
 `nest platforms` lists only the HPC Platforms granted to your Projects.
 `nest platforms default` shows which of a Project's eligible Platforms a job that
 names none runs on, and why; a Project Owner or Admin chooses it in a browser.
@@ -96,7 +100,8 @@ import json
 import os
 import re
 import sys
-from datetime import datetime
+from dataclasses import replace
+from datetime import UTC, datetime
 from uuid import UUID
 
 import grpc
@@ -114,7 +119,7 @@ from .config import (
     load_client_profiles,
     save_client_profile,
 )
-from .errors import ProjectSelectionError
+from .errors import AuthenticationRequiredError, ProjectSelectionError
 from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES, error_text
 from .login import (
     AuthError,
@@ -122,10 +127,12 @@ from .login import (
     LoginDeniedError,
     LoginExpiredError,
     NestUnavailableError,
+    SessionRefusedError,
     login,
     logout,
     status,
 )
+from .login_notice import login_warning, remaining_text
 from .platforms import (
     PlatformInfo,
     PlatformNotAvailableError,
@@ -496,6 +503,15 @@ def _optional_id(value: UUID | None) -> str | None:
     return str(value) if value else None
 
 
+def _status_time(value: object) -> str:
+    """An ISO time of `status()` in local time to the minute; `value` if it cannot be converted."""
+    text = str(value)
+    try:
+        return datetime.fromisoformat(text).astimezone().isoformat(sep=" ", timespec="minutes")
+    except OverflowError, OSError, ValueError:
+        return text
+
+
 def _status(config, args) -> int:
     info = status(config, check=args.check)
     if args.json:
@@ -503,14 +519,31 @@ def _status(config, args) -> int:
     elif "user_id" not in info:
         print(f"Not signed in to {info['auth_url']}.")
     else:
+        now = datetime.now(UTC)
+        session_end = datetime.fromisoformat(str(info["session_expires_at"]))
+        refresh_end = datetime.fromisoformat(str(info["refresh_expires_at"]))
         state = "Signed in" if info["signed_in"] else "Session ended; run nest login"
         print(f"{state}: {info['auth_url']}")
         print(f"  user:          {info['user_id']}")
         print(f"  session:       {info['session_id']}")
         print(f"  scope:         {info['scope']}")
-        print(f"  access token:  expires {info['access_expires_at']}")
-        print(f"  refresh:       expires {info['refresh_expires_at']}")
-        print(f"  sign-in ends:  {info['session_expires_at']}")
+        print(f"  access token:  expires {_status_time(info['access_expires_at'])}")
+        print(f"  refresh:       expires {_status_time(info['refresh_expires_at'])}")
+        if session_end <= now:
+            print(f"  login ended:   {_status_time(info['session_expires_at'])}")
+        else:
+            print(
+                f"  login ends:    {_status_time(info['session_expires_at'])} "
+                f"({remaining_text(session_end - now)}); using Nest doesn't extend it"
+            )
+        if refresh_end < session_end:
+            if refresh_end > now:
+                print(f"  if unused:     ends earlier, {_status_time(info['refresh_expires_at'])}")
+            elif session_end > now:
+                print(
+                    f"  if unused:     ended {_status_time(info['refresh_expires_at'])}, "
+                    "because Nest wasn't used"
+                )
         if "accepted" in info:
             print(f"  accepted by Nest: {'yes' if info['accepted'] else 'no'}")
         print(f"  stored in:     {info['credentials_file']}")
@@ -649,6 +682,7 @@ def _projects(args) -> int:
             tls=client.tls,
             submits=False,  # listing Projects submits nothing
         )
+        _note_refusal(args, error)
         print(f"nest: {error or _rpc_text(exc)}", file=sys.stderr)
         return 3 if isinstance(error, ConnectionError) else 1
     if eligible is None:
@@ -888,6 +922,7 @@ def _partitions(args) -> int:
             tls=client.tls,
             submits=False,  # listing partitions submits nothing
         )
+        _note_refusal(args, error)
         print(f"nest: {error or _rpc_text(exc)}", file=sys.stderr)
         return 3 if isinstance(error, ConnectionError) else 1
     assert platform is not None
@@ -1094,6 +1129,7 @@ def _gpu_types(args) -> int:
                 submits=False,  # asking capabilities submits nothing
             )
             if platform is None or args.action == "list":
+                _note_refusal(args, error)
                 print(f"nest: {error or _rpc_text(exc)}", file=sys.stderr)
                 return 3 if isinstance(error, ConnectionError) else 1
             served, features = "", frozenset()
@@ -1525,9 +1561,74 @@ def _rpc_text(exc: grpc.RpcError) -> str:
     return _reason(exc) or "request failed"
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Runs `nest`. Returns the exit status."""
-    args = _parser().parse_args(argv)
+_WARNED_COMMANDS = frozenset(
+    {
+        "platforms",
+        "projects",
+        "project",
+        "partitions",
+        "partition",
+        "gpu-types",
+        "gpu-type",
+        "limits",
+        "execution",
+    }
+)
+
+_SERVICE_IDENTITY_SETTINGS = (
+    "NEST_SERVICE_TOKEN",
+    "NEST_SERVICE_PRINCIPAL_ID",
+    "NEST_WORKLOAD_AUDIENCE",
+)
+
+
+def _note_refusal(args, error: BaseException | None) -> None:
+    """Records that the command failed because its login is no longer accepted. The
+    error then says to sign in again, so [`_warn_login_ends`] stays quiet."""
+    if isinstance(error, (AuthenticationRequiredError, SessionRefusedError)) or (
+        isinstance(error, grpc.Call) and error.code() == grpc.StatusCode.UNAUTHENTICATED
+    ):
+        args.login_refused = True
+
+
+def _warn_login_ends(args, code: int) -> None:
+    """
+    Prints one line on standard error when the stored Nest login a command uses
+    ends within [`login_notice.WARNING_WINDOW`], at most once a day per sign-in
+    origin (see [`login_notice.login_warning`]).
+
+    `login`, `logout` and `auth status` do not warn: `login` has just renewed the
+    login, `logout` ends it, and `auth status` shows its end itself. Nothing is
+    printed for `--json` output, for `version` or profiles, when a CI service
+    identity is configured, after invalid arguments or settings (`code` 2, where no
+    login was used) or Ctrl-C (130), or when the login was just refused. Best effort: no failure changes the exit status or
+    prints an error.
+    """
+    try:
+        if args.command not in _WARNED_COMMANDS or getattr(args, "json", False):
+            return
+        if code in (2, 130) or getattr(args, "login_refused", False):
+            return
+        environment = apply_client_profile()
+        if any(str(environment.get(name, "")).strip() for name in _SERVICE_IDENTITY_SETTINGS):
+            return
+        if args.command == "platforms":
+            config = load_cli_auth_config(url=args.url)
+        else:
+            client = load_client_config()
+            if client.auth_url is None:
+                return
+            config = load_cli_auth_config(url=client.auth_url)
+            config = replace(config, url_source=client.auth_url_source)
+        warning = login_warning(config)
+        if warning is not None:
+            print(warning, file=sys.stderr)
+    except Exception:  # noqa: BLE001 - a notice never changes a command's result
+        return
+
+
+def _run(args) -> int:
+    """Runs the parsed command `args`. Returns the exit status."""
     if args.command == "version":
         print(_version_line())
         return 0
@@ -1545,6 +1646,7 @@ def main(argv: list[str] | None = None) -> int:
             return 130
         except (PermissionError, RuntimeError, OSError, AuthError, grpc.RpcError) as exc:
             # Refused, not found, not signed in, or a Controller error: never a pass.
+            _note_refusal(args, exc)
             plain = isinstance(exc, grpc.RpcError) and not isinstance(exc, RuntimeError)
             print(f"nest: {_rpc_text(exc) if plain else exc}", file=sys.stderr)
             return 1
@@ -1611,11 +1713,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"nest: {exc}", file=sys.stderr)
         return 2
     except AuthError as exc:
+        _note_refusal(args, exc)
         print(f"nest: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("\nnest: cancelled", file=sys.stderr)
         return 130
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Runs `nest`. Returns the exit status."""
+    args = _parser().parse_args(argv)
+    code = _run(args)
+    _warn_login_ends(args, code)
+    return code
 
 
 if __name__ == "__main__":
