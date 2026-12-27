@@ -194,9 +194,15 @@ def test_a_build_cancelled_while_it_waits_for_the_lock_is_not_the_nodes_fault(bu
 
 
 def test_the_trial_starts_the_container_as_the_installation_does(logged):
+    limits = logged.bin.parent / "limits"
+    logged.tool(
+        "timeout", f'echo "$1 $2" >> {limits}; exec {shutil.which("timeout", path=SYSTEM)} "$@"'
+    )
     done = _run(logged, store=True)
     assert done.returncode == 0, done.stdout + done.stderr
     trial, install, *_ = _starts(logged)
+    # The trial alone has a limit: an installation may take longer.
+    assert limits.read_text() == "--kill-after=10 60\n"
     image = trial.index(str(logged.base / "images" / "uv-python314.sif"))
     assert trial[: image + 1] == install[: image + 1]
     assert f"{logged.node.path}/builds/7:/wheels:ro" in trial
@@ -235,7 +241,8 @@ def _hangs(build: Build, body: str) -> None:
         "exit 255",
         "kill -KILL $$",
         "exec sleep 50",
-        "trap '' TERM; echo canary; while :; do sleep 0.1; done",
+        # Ends by itself, so that nothing stays if the script doesn't end it.
+        "trap '' TERM; echo canary; for (( i = 0; i < 500; i++ )); do sleep 0.1; done",
     ],
     ids=["fails", "255", "killed", "hangs", "ignores TERM"],
 )

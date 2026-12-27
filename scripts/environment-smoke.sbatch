@@ -149,17 +149,17 @@ ENV_DIR="$BASE/environments/$ENV_ID"
 # SingularityCE lets --env set HOME, so --home names it; the job's host working
 # directory is not in the container, so --pwd starts it in /workspace.
 mkdir -p "$BASE/home" "$BASE/cache/uv"
-CONTAINER=(
-    "${CONTAINER_RUN[@]}"
-    --cleanenv
-    --home "$BASE/home"
-    --pwd /workspace
-    --env "UV_CACHE_DIR=/workspace/cache/uv"
-    --env "XDG_CACHE_HOME=/workspace/cache"
-    --bind "$BASE:/workspace"
-)
+# CONTAINER_LIMIT is empty but for try_container.
+CONTAINER_LIMIT=()
 container_exec() {
-    "${CONTAINER[@]}" "$@"
+    ${CONTAINER_LIMIT[@]+"${CONTAINER_LIMIT[@]}"} "${CONTAINER_RUN[@]}" \
+        --cleanenv \
+        --home "$BASE/home" \
+        --pwd /workspace \
+        --env "UV_CACHE_DIR=/workspace/cache/uv" \
+        --env "XDG_CACHE_HOME=/workspace/cache" \
+        --bind "$BASE:/workspace" \
+        "$@"
 }
 
 # Masks credentials that uv, Git or SSH may echo back from a URL, such as
@@ -310,9 +310,10 @@ collect_wheels() {
 # installed, which would fail every run that waits for this build. A start that hangs is
 # killed after 70 seconds; it doesn't keep the runtime's lock.
 try_container() {
-    if ! { timeout --kill-after=10 60 \
-        "${CONTAINER[@]}" --bind "$JOB_WHEELS:/wheels:ro" "$IMAGE" true \
-        < /dev/null 9>&-; } > /dev/null 2>&1; then
+    if ! (
+        CONTAINER_LIMIT=(timeout --kill-after=10 60)
+        container_exec --bind "$JOB_WHEELS:/wheels:ro" "$IMAGE" true
+    ) < /dev/null > /dev/null 2>&1 9>&-; then
         node_failed "the container doesn't start"
     fi
 }
