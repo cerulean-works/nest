@@ -1,0 +1,292 @@
+"""The run page on a Platform whose compute nodes have no network (#435): how far the
+download of its packages is, and the notice that its environment can't be built again.
+
+In Chromium against the real auth listener. The runs, the shared download and who may see
+the names are real; answers are edited only for what a server doesn't send today.
+"""
+
+import json
+import re
+from typing import ClassVar
+
+from test_console_executions import _ExecutionsBrowserBase
+from test_package_runs import WHEEL, _StoreBase
+from test_rebuild_notice import NAMES, _NoticeBase
+
+from nest.auth.console import LOCALE_COOKIE
+from nest.proto import execution_pb2
+from nest.wheel_selection import Refusal
+
+LONG = "averylongpackagename" * 9  # Without a place to break it.
+MANY = [LONG, *(f"package-{n:02}" for n in range(1, 35))]
+START = "This environment works, but it can’t be rebuilt on this Platform: "
+WHO = " The run’s submitter and the Project’s Owners and Admins can see their names."
+
+
+class _PackagesBase(_ExecutionsBrowserBase):
+    def in_language(self, user, language: str, theme: str = "light"):
+        page = self.open_as(user)
+        page.context.add_cookies(
+            [
+                {"name": LOCALE_COOKIE, "value": language, "url": self.base},
+                {"name": "nest-theme", "value": theme, "url": self.base},
+            ]
+        )
+        return page
+
+    def run_page(self, execution_id, page=None, language: str = "en", project=None):
+        title = {"en": "Execution", "zh-TW": "執行"}[language]
+        return self.go(
+            f"/projects/{project or self.project}/executions/{execution_id}",
+            f"{title} {execution_id[:12]}",
+            page,
+        )
+
+    def edit(self, page, change) -> None:
+        """The server's answers about one run reach `page` as `change` leaves them."""
+
+        def answer(route):
+            response = route.fetch()
+            body = response.json()
+            change(body)
+            route.fulfill(response=response, json=body)
+
+        page.route(re.compile(r"/api/projects/[^/]+/executions/[0-9a-f]{32}$"), answer)
+
+
+class NoticeTests(_PackagesBase, _NoticeBase):
+    def unbuildable(self, names=NAMES) -> str:
+        execution_id = self.submit_as(self.member)
+        self.refuse(execution_id, tuple(Refusal(name, "1.0", "no_wheel") for name in names))
+        self.store()
+        return execution_id
+
+    def test_who_may_read_the_output_sees_the_names_and_others_their_number(self):
+        execution_id = self.unbuildable()
+        for user in (self.member, self.owner, self.admin):
+            with self.subTest(user=user):
+                page = self.run_page(execution_id, self.open_as(user))
+                notice = page.get_by_test_id("rebuild-notice")
+                notice.wait_for()
+                self.assertEqual(
+                    notice.inner_text(), f"{START}{', '.join(NAMES)} have no usable wheel."
+                )
+                # A notice about a run that succeeded, not an error.
+                self.assertIn("Succeeded", page.get_by_label("Execution summary").inner_text())
+                self.assertEqual(page.locator("[role=alert]").count(), 0)
+                self.assertEqual(page.get_by_role("button", name="Show all").count(), 0)
+        answers = []
+        page = self.open_as(self.viewer)
+        page.on("response", lambda r: answers.append(r) if "/api/" in r.url else None)
+        self.run_page(execution_id, page)
+        notice = page.get_by_test_id("rebuild-notice")
+        notice.wait_for()
+        self.assertEqual(notice.inner_text(), f"{START}2 packages have no usable wheel.{WHO}")
+        self.assertNotIn("canary", page.content())
+        self.assertTrue(answers)
+        for answer in answers:
+            self.assertNotIn("canary", answer.text())
+        page = self.in_language(self.viewer, "zh-TW")
+        self.run_page(execution_id, page, "zh-TW")
+        self.assertEqual(
+            page.get_by_test_id("rebuild-notice").inner_text(),
+            "這個環境可以正常使用，但無法在這個平台上重新建置：有 2 個套件沒有可用的 wheel。"
+            "只有這次執行的提交者，以及專案的擁有者和管理員看得到套件名稱。",
+        )
+        self.assertNotIn("canary", page.content())
+        self.assertEqual(self.problems, [])
+
+    def test_a_long_list_opens_and_closes_from_the_keyboard(self):
+        execution_id = self.unbuildable(MANY)
+        page = self.run_page(execution_id)
+        page.set_viewport_size({"width": 390, "height": 900})
+        notice = page.get_by_test_id("rebuild-notice")
+        notice.wait_for()
+        shown = sorted(MANY)
+        self.assertIn(f"{', '.join(shown[:20])}, … have no usable wheel.", notice.inner_text())
+        self.assertNotIn(shown[20], page.content())
+        button = page.get_by_role("button", name="Show all 35", expanded=False)
+        self.assertEqual(button.get_attribute("aria-controls"), notice.get_attribute("id"))
+        button.focus()
+        page.keyboard.press("Enter")
+        fewer = page.get_by_role("button", name="Show fewer", expanded=True)
+        fewer.wait_for()
+        self.assertEqual(notice.inner_text(), f"{START}{', '.join(shown)} have no usable wheel.")
+        # A refresh, as every 10 seconds for a live run, leaves the list and the focus alone.
+        with page.expect_response(re.compile(rf"/executions/{execution_id}$")):
+            page.evaluate(
+                "[...document.querySelectorAll('button')]"
+                ".find((b) => b.textContent.trim() === 'Refresh').click()"
+            )
+        page.wait_for_timeout(200)
+        self.assertTrue(fewer.evaluate("(b) => b === document.activeElement"))
+        self.shoot("packages-notice-all", page)  # Fails if anything scrolls sideways.
+        page.keyboard.press("Space")
+        page.get_by_role("button", name="Show all 35", expanded=False).wait_for()
+        self.assertNotIn(shown[20], notice.inner_text())
+        self.assertEqual(self.problems, [])
+
+    def test_a_name_is_text_whatever_the_server_says(self):
+        execution_id = self.unbuildable()
+        xss = "<img src=x onerror=alert(1)><b>bold</b>"
+
+        def change(body):
+            body["attempts"][-1]["rebuild_notice"]["names"] = [xss, "demo"]
+
+        self.edit(self.page, change)
+        self.run_page(execution_id)
+        notice = self.page.get_by_test_id("rebuild-notice")
+        notice.wait_for()
+        self.assertIn(f"{xss}, demo have", notice.inner_text())
+        self.assertEqual(notice.locator("img, b").count(), 0)
+        self.assertEqual(self.problems, [])
+
+    def test_twenty_names_need_no_button(self):
+        execution_id = self.unbuildable(MANY[:20])
+        self.run_page(execution_id)
+        notice = self.page.get_by_test_id("rebuild-notice")
+        notice.wait_for()
+        self.assertIn(f"{', '.join(sorted(MANY[:20]))} have", notice.inner_text())
+        self.assertEqual(self.page.get_by_role("button", name="Show all").count(), 0)
+        self.assertEqual(self.problems, [])
+
+    def test_only_the_latest_attempt_counts_and_an_older_server_shows_nothing(self):
+        execution_id = self.unbuildable()
+
+        def another_attempt(body):
+            [first] = body["attempts"]
+            body["attempts"].append({**first, "attempt": 2, "rebuild_notice": None})
+
+        def older_server(body):
+            for row in (body["execution"], *body["attempts"]):
+                row.pop("package_download")
+                row.pop("rebuild_notice", None)
+
+        for change in (another_attempt, older_server):
+            with self.subTest(change.__name__):
+                page = self.open_as(self.member)
+                self.edit(page, change)
+                self.run_page(execution_id, page)
+                page.get_by_label("Execution summary").wait_for()
+                self.assertEqual(page.get_by_test_id("rebuild-notice").count(), 0)
+                self.assertEqual(page.get_by_test_id("package-progress").count(), 0)
+                self.assertNotIn("rebuilt", page.locator("#main").inner_text())
+        self.assertEqual(self.problems, [])
+
+    def photograph(self, name: str, user, execution_id: str) -> None:
+        for language in ("en", "zh-TW"):
+            for theme in ("light", "dark"):
+                with self.subTest(language=language, theme=theme):
+                    page = self.in_language(user, language, theme)
+                    self.run_page(execution_id, page, language)
+                    page.get_by_test_id("rebuild-notice").wait_for()
+                    self.assertEqual(page.evaluate("document.documentElement.dataset.theme"), theme)
+                    self.shoot(f"packages-{name}-{language}-{theme}", page)
+        self.assertEqual(self.problems, [])
+
+    def test_a_short_notice_is_photographed_in_each_language_and_theme(self):
+        execution_id = self.unbuildable()
+        self.photograph("names", self.member, execution_id)
+        self.photograph("withheld", self.viewer, execution_id)
+
+    def test_a_long_notice_is_photographed_in_each_language_and_theme(self):
+        self.photograph("many", self.member, self.unbuildable(MANY))
+
+
+class ProgressTests(_PackagesBase, _StoreBase):
+    __test__ = True
+
+    WORDS: ClassVar[dict[str, tuple[str, str]]] = {
+        "en": ("Downloading packages", "0 kB of {}"),
+        "zh-TW": ("下載套件中", "已下載 0 kB，共 {}"),
+    }
+
+    def test_a_waiting_run_shows_its_progress_and_nothing_about_the_leader(self):
+        self.hold_download()
+        call = self.blocking()
+        self.downloading()
+        waits = self.detached(token=self.token_outsider, project=self.other)
+        self.waiting(2)
+        metadata = self.metadata(self.token_outsider, self.other)
+        ref = execution_pb2.ExecutionRef(execution_id=waits)
+        self.until(
+            lambda: (
+                self.stub.GetExecution(ref, metadata=metadata).package_download.phase
+                == "downloading"
+            )
+        )
+        [leader] = self.sql(
+            "SELECT execution_id, project_id, owner_user_id FROM executions "
+            "WHERE execution_id <> %s",
+            waits,
+        )
+        assert WHEEL.size is not None
+        size = f"{WHEEL.size // 1000} kB"
+        pages = {}
+        for language, (stage, progress) in self.WORDS.items():
+            page = pages[language] = self.in_language(self.outsider, language)
+            self.run_page(waits, page, language, self.other)
+            shown = page.get_by_test_id("package-progress")
+            shown.wait_for()
+            self.assertEqual(shown.inner_text(), progress.format(size))
+            # In the state's row and in the timeline.
+            self.assertEqual(page.locator("#main").inner_text().count(stage), 2)
+            for secret in (*leader.values(), self.store_path):
+                self.assertNotIn(str(secret), page.content())
+        # Let go, the run ends, and the page that polls it says so by itself.
+        self.curl_gate.touch()
+        self.assertEqual(self.value(call), 42)
+        page = pages["en"]
+        page.get_by_test_id("package-progress").wait_for(state="detached", timeout=40_000)
+        self.assertNotIn("Downloading packages", page.locator("#main").inner_text())
+        self.assertEqual(self.problems, [])
+
+    def test_each_phase_is_photographed(self):
+        self.hold_download()
+        execution_id = self.detached()
+        self.downloading()
+        self.until(lambda: self.get(execution_id).package_download.phase == "downloading")
+        known = {
+            "phase": "downloading",
+            "files": 148,
+            "files_done": 41,
+            "bytes": 3_140_000_000,
+            "bytes_done": 812_400_000,
+        }
+        phases = {
+            "waiting": {**known, "phase": "waiting", "files": None, "bytes": None},
+            "downloading": known,
+            "files": {**known, "bytes": None},
+            "checking": {**known, "phase": "checking"},
+        }
+        said = {
+            "waiting": "Waiting to download packages",
+            "downloading": "812 MB of 3.1 GB",
+            "files": "41 of 148 files",
+            "checking": "Checking the downloaded files",
+        }
+        for language in self.WORDS:
+            for theme in ("light", "dark"):
+                for phase, download in phases.items():
+                    with self.subTest(language=language, theme=theme, phase=phase):
+                        page = self.in_language(self.member, language, theme)
+                        text = json.dumps(download)
+
+                        def change(body, text=text):
+                            for row in (body["execution"], *body["attempts"]):
+                                row["package_download"] = json.loads(text)
+
+                        self.edit(page, change)
+                        self.run_page(execution_id, page, language)
+                        shown = page.get_by_test_id("package-progress")
+                        shown.wait_for()
+                        if language == "en":
+                            self.assertEqual(shown.inner_text(), said[phase])
+                        if phase == "downloading" or (language, theme) == ("en", "light"):
+                            self.shoot(f"packages-{phase}-{language}-{theme}", page)
+                        # The page polls: its last edited answer ends before it goes away.
+                        page.unroute_all(behavior="wait")
+                        page.context.close()
+        self.curl_gate.touch()
+        self.ended(execution_id)
+        self.assertEqual(self.problems, [])
