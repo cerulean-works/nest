@@ -308,7 +308,20 @@ def test_slurm_forwards_context_without_payload_in_logs(backend, monkeypatch, ca
     with request_context("f" * 32):
         assert backend.submit_payload(b"private-payload", environment_id="a" * 64)[0] == 789
     # The seventh argument, the attempt number, is empty: the shared execution directory.
-    assert captured["script_args"] == ("e" * 32, "a" * 64, "/nest", "f" * 32, "DEBUG", "1", "")
+    # A single-process GPU call also carries the preflight mode, timeout and Platform ID.
+    assert captured["script_args"] == (
+        "e" * 32,
+        "a" * 64,
+        "/nest",
+        "f" * 32,
+        "DEBUG",
+        "1",
+        "",
+        "",
+        "warn",
+        "60",
+        "",
+    )
     assert "job_id=789" in caplog.text
     assert "private-payload" not in caplog.text
 
