@@ -1,0 +1,1071 @@
+"""When a wheel store is cleaned, and for whom (`store_cleanup.StoreCleaner`, #435), with a
+store and a database in memory. `test_store_cleanup.py` has the real ones."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import timedelta
+from typing import Any, cast
+from uuid import uuid4
+
+import pytest
+from test_wheel_store import _wheel
+
+from nest import package_download, store_cleanup
+from nest.audit import AuditLog
+from nest.db import DatabaseError
+from nest.db.packages import PackageRegistry, StoreUse
+from nest.errors import DatabaseUnavailableError, SSHTimeoutError
+from nest.package_audit import CleanupAudit
+from nest.package_download import (
+    DownloadFailed,
+    DownloadStopped,
+    PackageDownloader,
+    Space,
+    Turns,
+)
+from nest.store_cleanup import StoreCleaner
+from nest.wheel_selection import Wheel
+from nest.wheel_store import (
+    FetchResult,
+    StoreFile,
+    StoreState,
+    Survey,
+    Swept,
+    WheelStore,
+    WheelStoreError,
+    partial_name,
+)
+
+GB = 1024**3
+LIMIT = 99 * GB
+DAY = timedelta(days=1)
+
+
+def _sha(number: int) -> str:
+    return f"{number:064x}"
+
+
+def _new(number: int, size: int | None = 3 * GB) -> Wheel:
+    return _wheel(f"new {number}".encode(), f"new{number}-1.0-py3-none-any.whl", size=size)
+
+
+class World:
+    """A store, what the database says about it, and the cleaner. A wheel's number is its
+    hash and how many days nobody used it."""
+
+    def __init__(self, limit: int = LIMIT):
+        self.files: dict[str, StoreFile] = {}
+        self.deleted: list[str] = []
+        self.steps: list[str] = []
+        self.on: Callable[[str], None] = lambda step: None
+        self.uses: dict[str, StoreUse] = {}
+        self.stuck: set[str] = set()
+        self.swept = Swept(0, 0, 0)
+        self.free = 10**15
+        self.max_store_bytes, self.max_wheel_bytes = limit, limit
+        self.lock = threading.Lock()
+        self.now = 0.0
+        self.records: list[tuple[str, str, str, dict[str, int]]] = []
+        self.audit_fails = False
+        self.turns, self.space = Turns(), Space(limit)
+        self.cleaner = StoreCleaner(
+            cast(WheelStore, self),
+            cast(PackageRegistry, self),
+            uuid4(),
+            self.turns,
+            self.space,
+            CleanupAudit(cast(AuditLog, self), uuid4()),
+            clock=lambda: self.now,
+        )
+
+    # What is there ------------------------------------------------------------------
+
+    def put(self, path: str, size: int = 3 * GB, *, links: int = 1, days: float = 0) -> str:
+        # The size of the file itself, which must not count, is something else.
+        file = StoreFile(path, "1", "1.0", 1, size, links, timedelta(days=days))
+        with self.lock:
+            self.files[path] = file
+        return path
+
+    def wheel(self, number: int, size: int = 3 * GB, *, protected: bool = False) -> str:
+        self.uses[_sha(number)] = StoreUse(protected, number * DAY)
+        return self.put(f"wheels/{_sha(number)}", size)
+
+    def partial(self, sha256: str, size: int = GB, *, tag: str = "1" * 32, days=0.0) -> str:
+        return self.put(f"partial/{sha256}.{tag}.login-1", size, days=days)
+
+    @property
+    def used(self) -> int:
+        with self.lock:
+            return sum(file.disk for file in self.files.values())
+
+    @property
+    def passes(self) -> int:
+        return self.steps.count("survey aside")
+
+    # The registry and the audit log ---------------------------------------------------
+
+    def _use(self, items, having, platform, hashes):
+        self._step("use")
+        return {sha256: self.uses[sha256] for sha256 in hashes if sha256 in self.uses}
+
+    def marks(self, platform, wheels):
+        return {}
+
+    def record(self, event, outcome, *, reason, details, required=False, **fields):
+        assert fields["resource_type"] == "platform" and "actor_user_id" not in fields
+        assert required == (event == "wheel_store.collecting")
+        if required and self.audit_fails:
+            raise DatabaseUnavailableError("away")
+        self.records.append((event.partition(".")[2], outcome, reason, details))
+
+    # The store ------------------------------------------------------------------------
+
+    def _step(self, step: str) -> None:
+        self.steps.append(step)
+        self.on(step)
+
+    def survey(self, what, *, after="", limit=3):
+        assert self.turns._queue, "a step without a turn"
+        self._step(f"survey {what}")
+        with self.lock:
+            found = sorted(
+                (
+                    file
+                    for path, file in self.files.items()
+                    if (".gc." in path) == (what == "aside")
+                    and (what == "aside" or file.kind == what)
+                    and path > after
+                ),
+                key=lambda file: file.path,
+            )
+        return Survey(tuple(found[:limit]), len(found) > limit, 0)
+
+    def _rename(self, old: str, new: str) -> None:
+        file = self.files.pop(old)
+        self.files[new] = replace(file, path=new)
+
+    def set_aside(self, files, token):
+        assert self.turns._queue and len({file.kind for file in files}) == 1
+        self._step("take")
+        with self.lock:
+            taken = tuple(file.path in self.files for file in files)
+            for file, there in zip(files, taken, strict=True):
+                if there:
+                    self._rename(file.path, store_cleanup.aside_path(file.path, token))
+        return taken
+
+    def settle(self, asides):
+        assert self.turns._queue
+        self._step("settle")
+        ends = []
+        with self.lock:
+            for path, delete in asides:
+                directory, name = path.split("/")
+                name = name.split(".", 3)[3]
+                if path not in self.files:
+                    ends.append("gone")
+                elif name.partition(".")[0] in self.stuck:
+                    ends.append("aside")
+                elif delete:
+                    del self.files[path]
+                    self.deleted.append(f"{directory}/{name}")
+                    ends.append("deleted")
+                else:
+                    self._rename(path, f"{directory}/{name}")
+                    ends.append("back")
+        return tuple(ends)
+
+    def sweep(self):
+        assert self.turns._queue
+        self._step("sweep")
+        return self.swept
+
+    # And its download steps: one slice for each wheel.
+
+    def prepare(self, wheels):
+        self._step("prepare")
+        with self.lock:
+            present = tuple(f"wheels/{wheel.sha256}" in self.files for wheel in wheels)
+        return StoreState(self.used, self.free, present, (0,) * len(wheels))
+
+    def fetch(self, wheel):
+        self._step("fetch")
+        size = wheel.size or 3 * GB
+        name = partial_name(wheel.sha256, wheel.size, wheel.url)
+        self.put(f"partial/{name}login-1", size)
+        assert self.used <= self.max_store_bytes or wheel.size is None
+        return FetchResult("complete", size, size)
+
+    def verify(self, wheel, *, check=None):
+        name = partial_name(wheel.sha256, wheel.size, wheel.url)
+        with self.lock:
+            self._rename(f"partial/{name}login-1", f"wheels/{wheel.sha256}")
+            return self.files[f"wheels/{wheel.sha256}"].disk
+
+    def write_list(self, wheels):
+        return "0" * 64
+
+    # Who uses them --------------------------------------------------------------------
+
+    def download(self, *wheels: Wheel, wanted=lambda age: True) -> str | None:
+        """What a run gets: nothing when it succeeds."""
+        downloader = PackageDownloader(
+            cast(WheelStore, self),
+            cast(PackageRegistry, self),
+            uuid4(),
+            self.turns,
+            space=self.space,
+            make_room=self.cleaner.make_room,
+            sleep=lambda seconds: None,
+        )
+
+        def begin(*values) -> bool:
+            self.uses.update((wheel.sha256, StoreUse(True, timedelta())) for wheel in wheels)
+            return True
+
+        try:
+            downloader.run(wheels, begin=begin, wanted=wanted, progress=lambda progress: None)
+        except DownloadFailed as error:
+            return error.reason
+        return None
+
+    def ask(self, short: int, wanted=lambda age: True, needed: int | None = None) -> str:
+        needed = short if needed is None else needed
+        run = object()
+        try:
+            return self.cleaner.make_room(run, short, needed, wanted)
+        finally:
+            self.space.end(run)
+
+    def requests_end(self) -> None:
+        until = time.monotonic() + 20
+        while self.cleaner._requests:
+            assert time.monotonic() < until
+            time.sleep(0.005)
+
+    def requests(self, count: int) -> None:
+        """Waits until so many runs wait for room."""
+        until = time.monotonic() + 20
+        while len(self.cleaner._requests) < count:
+            assert time.monotonic() < until
+            time.sleep(0.005)
+
+
+def _together(*calls: Callable[[], Any], world: World | None = None) -> list[Any]:
+    """What calls on threads of their own return. Each has to end. The cleaner of `world`
+    starts once all of them wait for room."""
+    answers: list[Any] = [None] * len(calls)
+
+    def work(number: int) -> None:
+        try:
+            answers[number] = calls[number]()
+        except BaseException as error:  # noqa: BLE001
+            answers[number] = error
+
+    threads = [threading.Thread(target=work, args=(n,), daemon=True) for n in range(len(calls))]
+    for thread in threads:
+        thread.start()
+    if world is not None:
+        world.requests(len(calls))
+        world.cleaner.start()
+    for thread in threads:
+        thread.join(60)
+        assert not thread.is_alive(), "a run waits for ever"
+    return answers
+
+
+@pytest.fixture
+def world(monkeypatch):
+    monkeypatch.setattr(store_cleanup, "BUSY_PAUSE", 0.0)
+    made = World()
+    yield made
+    made.cleaner.close()
+    assert not made.turns._queue, "a turn was not given back"
+    assert not made.space._promised and not made.space._files, "room stays reserved"
+
+
+@contextmanager
+def _signals(caplog):
+    """The outcomes that a pass signalled."""
+    outcomes: list[str] = []
+    caplog.clear()
+    with caplog.at_level(logging.INFO, "nest"):
+        yield outcomes
+    start = "signal wheel_store_gc outcome="
+    outcomes += [m.removeprefix(start) for m in caplog.messages if m.startswith(start)]
+
+
+# Room for a download ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("spare", [0, 2])
+def test_one_pass_makes_room_for_twenty_runs(world, spare):
+    """Together, with what is free already counted once. It isn't enough for any of them."""
+    world.wheel(2, (3 - spare) * GB)
+    for number in range(3, 35):
+        world.wheel(number)
+    assert world.used == LIMIT - spare * GB
+    runs = [_new(number) for number in range(20)]
+    calls = [lambda w=wheel: world.download(w) for wheel in runs]
+    assert _together(*calls, world=world) == [None] * 20
+    assert all(f"wheels/{wheel.sha256}" in world.files for wheel in runs)
+    # Those unused for longest went first, and no more than were needed.
+    gone = [int(path.removeprefix("wheels/"), 16) for path in world.deleted]
+    assert gone == list(range(34, 14, -1)) and world.passes == 1
+
+
+def test_twenty_runs_that_come_at_any_time_all_get_their_room(world):
+    for number in range(2, 35):
+        world.wheel(number)
+    world.cleaner.start()
+    runs = [_new(number) for number in range(20)]
+
+    def run(number: int) -> str | None:
+        time.sleep(number * 0.003)
+        return world.download(runs[number])
+
+    assert _together(*(lambda n=n: run(n) for n in range(20))) == [None] * 20
+    assert 20 <= len(world.deleted) <= 33
+
+
+@pytest.mark.parametrize(("faster", "answer"), [(5, None), (6, "store_full")])
+def test_a_run_whose_room_others_take_every_time_ends(world, faster, answer):
+    """After five passes that did delete something."""
+    for number in range(2, 35):
+        world.wheel(number)
+    left = [faster - 1]
+
+    def on(step: str) -> None:
+        if step == "prepare" and world.deleted and left[0]:
+            left[0] -= 1
+            world.wheel(100 + left[0], 3 * GB, protected=True)
+
+    world.on = on
+    world.cleaner.start()
+    assert world.download(_new(1)) == answer
+    assert world.passes == len(world.deleted) == 5
+
+
+def test_as_many_runs_as_possible_get_their_room(world):
+    """Not all of them can."""
+    for number in range(2, 5):
+        world.wheel(number)
+    world.wheel(50, LIMIT - 9 * GB, protected=True)
+    runs = [_new(1, 8 * GB), *(_new(number) for number in range(2, 5))]
+    answers = _together(*(lambda w=wheel: world.download(w) for wheel in runs), world=world)
+    assert answers == ["store_full", None, None, None] and len(world.deleted) == 3
+
+
+def test_room_is_kept_for_the_run_it_was_made_for():
+    """Until it looks again, or ends."""
+    space = Space(50 * GB)
+    full = StoreState(45 * GB, 10**15, (False,), (0,))
+    unsized = _new(9, None)
+    assert space.admit("unsized", full, [unsized]) == 0
+    space.promise("A", 3 * GB)
+    space.promise("B", GB)
+    assert space.admit("C", full, [_new(3, 2 * GB)]) == GB
+    space.holds("unsized", unsized, 2 * GB)
+    assert space.exceeded("unsized") == GB
+    # Its own promise doesn't count, and is used up.
+    assert space.exceeded("A") == 0 and space.exceeded("unsized") == 0
+    space.promise("A", 3 * GB)
+    space.holds("unsized", unsized, 0)
+    assert space.admit("A", full, [_new(1)]) == 0
+    assert space.admit("C", full, [_new(3, 2 * GB)]) == GB
+    space.end("B")
+    assert space.admit("C", full, [_new(3, 2 * GB)]) == 0
+    space.end("A")
+    space.end("C")
+    space.end("unsized")
+    assert space._promised == {} and space._files == {}
+
+
+@pytest.mark.parametrize("asks", [((1, 2), (3, 3)), ((2, 2), (2, 3))])
+def test_the_smallest_free_room_counts(world, asks):
+    """What one run found free, another may have taken before the next one looked."""
+    for number in range(2, 9):
+        world.wheel(number, GB)
+    calls = [lambda s=short, n=needed: world.ask(s * GB, needed=n * GB) for short, needed in asks]
+    assert _together(*calls, world=world) == ["freed", "freed"]
+    assert len(world.deleted) == 5
+
+
+def test_a_promise_ends_when_the_run_looks_again():
+    """Also when something else took the room meanwhile, and the run is short again."""
+    space = Space(50 * GB)
+    space.promise("A", 3 * GB)
+    full = StoreState(50 * GB, 10**15, (False,), (0,))
+    assert space.admit("A", full, [_new(1)]) == 3 * GB
+    assert space._promised == {}
+    assert space.admit("B", full, [_new(3, 2 * GB)]) == 2 * GB
+
+
+def test_a_run_that_lost_its_room_takes_none_from_others(world):
+    """A build took what was freed for the first run, which can't be helped any more. The
+    second one can, and only what it needs goes."""
+    world.put("builds/x", LIMIT - 4 * GB)
+    kept, gone = world.wheel(2, 2 * GB), world.wheel(3, 2 * GB)
+    first, second = object(), object()
+    world.space.promise(first, 5 * GB)
+    state = StoreState(world.used, world.free, (False,), (0,))
+
+    def ask(run: object, needed: int) -> str:
+        short = world.space.admit(run, state, [_new(needed // GB, needed)])
+        try:
+            return world.cleaner.make_room(run, short, needed, lambda age: True)
+        finally:
+            world.space.end(run)
+
+    # The first one looks before the second one does.
+    calls = [lambda: ask(first, 5 * GB), lambda: (world.requests(1), ask(second, 2 * GB))[1]]
+    assert _together(*calls, world=world) == ["freed", "freed"]
+    assert world.deleted == [gone] and kept in world.files
+
+
+@pytest.fixture
+def promised(world, monkeypatch):
+    """The bytes kept for all runs, after each time that some were."""
+    kept: list[int] = []
+    promise = world.space.promise
+
+    def spy(run, needed: int) -> None:
+        promise(run, needed)
+        kept.append(sum(world.space._promised.values()))
+
+    monkeypatch.setattr(world.space, "promise", spy)
+    return kept
+
+
+@pytest.mark.parametrize(
+    "end", ["stored", "cancelled", "store fails", "bug", "gone in the pass", "gone at its end"]
+)
+def test_no_room_stays_reserved(world, monkeypatch, promised, end):
+    """However a run ends after a pass has made room for it."""
+    world.wheel(2, LIMIT)
+    gone, over = threading.Event(), threading.Event()
+    missing, tell = world.cleaner._missing, world.cleaner._answer
+
+    def leave() -> None:
+        gone.set()
+        world.requests_end()
+
+    def measured(left: int) -> int:
+        result = missing(left)
+        if world.cleaner._helped and end == "gone at its end":
+            leave()
+        return result
+
+    def answered(possible: int | None) -> None:
+        tell(possible)
+        over.set()
+
+    def on(step: str) -> None:
+        if step == "prepare" and promised and end == "store fails":
+            raise SSHTimeoutError("cut off")
+        if step == "prepare" and promised and end == "bug":
+            raise RuntimeError("a bug")
+        if step == "settle" and end == "gone in the pass":
+            leave()
+
+    monkeypatch.setattr(world.cleaner, "_missing", measured)
+    monkeypatch.setattr(world.cleaner, "_answer", answered)
+    world.on = on
+    world.cleaner.start()
+
+    def wanted(age: float) -> bool:
+        return not gone.is_set() and not (promised and end == "cancelled")
+
+    [answer] = _together(lambda: world.download(_new(1), wanted=wanted))
+    if end == "stored":
+        assert answer is None
+    elif end == "store fails":
+        assert answer == "no_progress"
+    else:
+        assert isinstance(answer, RuntimeError if end == "bug" else DownloadStopped)
+    # Nothing is kept for a run that ended before the pass did.
+    assert over.wait(20)
+    assert promised == ([] if gone.is_set() else [3 * GB])
+    assert world.space._promised == {} and world.space._files == {}
+    # So all of it is there for the next one.
+    world.files.clear()
+    world.on = lambda step: None
+    assert world.download(_new(3, LIMIT)) is None
+
+
+def test_a_failed_pass_promises_nothing(world, promised):
+    """It has chosen the run, and then couldn't delete anything."""
+
+    def on(step: str) -> None:
+        if step == "take":
+            raise SSHTimeoutError("cut off")
+
+    world.on = on
+    world.wheel(2)
+    world.cleaner.start()
+    assert world.ask(GB) == "failed" and promised == []
+
+
+def test_those_that_need_least_come_first(world):
+    """All three need more than there is, and the largest one alone would take everything."""
+    for number in range(2, 5):
+        world.wheel(number)
+    calls = [lambda size=size: world.ask(size * GB) for size in (8, 2, 2)]
+    assert _together(*calls, world=world) == ["freed"] * 3 and len(world.deleted) == 2
+
+
+@pytest.mark.parametrize("unused", [0, 9])
+def test_a_run_that_can_never_fit_costs_no_wheel(world, unused):
+    """But unfinished downloads that nobody needs go all the same."""
+    for number in range(2, 2 + unused):
+        world.wheel(number)
+    world.wheel(50, LIMIT - world.used - 2 * GB, protected=True)
+    partial = world.partial(_sha(99), GB)
+    world.cleaner.start()
+    assert world.download(_new(1, 30 * GB)) == "store_full"
+    assert world.deleted == [partial]
+    assert "take" in world.steps
+
+
+def test_a_run_that_is_larger_than_the_store_starts_no_pass(world):
+    world.wheel(2)
+    world.cleaner.start()
+    assert world.download(_new(1, LIMIT + 1)) == "store_full"
+    assert world.passes == 0
+
+
+def test_what_cannot_be_reached_does_not_count(world):
+    """One run needs more than there is. It must not keep the others from getting theirs,
+    nor cost more wheels than they need."""
+    for number in range(2, 8):
+        world.wheel(number)
+    answers = _together(*(lambda n=n: world.ask(n * GB) for n in (40, 5, 2)), world=world)
+    assert answers == ["freed"] * 3 and len(world.deleted) == 3
+    # What is still short asks again, and now nothing helps.
+    assert world.ask(40 * GB) == "nothing" and len(world.deleted) == 3
+
+
+def test_runs_that_do_not_fit_share_one_pass(world, monkeypatch):
+    """Also those that come later, for two minutes."""
+    monkeypatch.setattr(store_cleanup, "FIRST", 1e9)
+    world.wheel(2)
+    assert _together(*[lambda: world.ask(4 * GB)] * 20, world=world) == ["nothing"] * 20
+    assert [world.ask(4 * GB) for _ in range(20)] == ["nothing"] * 20
+    assert world.passes == 1
+    world.now = 119.9
+    assert world.ask(4 * GB) == "nothing" and world.passes == 1
+    world.now = 120.0
+    assert world.ask(4 * GB) == "nothing" and world.passes == 2
+    assert world.deleted == []
+
+
+def test_a_smaller_run_is_not_refused_for_a_larger_one(world):
+    """The pass before freed nothing, because it wasn't enough for that one."""
+    path = world.wheel(2)
+    world.cleaner.start()
+    assert world.ask(4 * GB) == "nothing"
+    assert world.ask(3 * GB) == "freed" and world.deleted == [path]
+
+
+def test_wheels_go_only_as_long_as_that_is_needed(world):
+    """Not the ones in use, linked, used today or unknown."""
+    keep = [world.wheel(90, protected=True), world.wheel(0), world.put(f"wheels/{_sha(91)}")]
+    world.uses[_sha(92)] = StoreUse(False, 92 * DAY)
+    keep.append(world.put(f"wheels/{_sha(92)}", links=2))
+    paths = [world.wheel(number) for number in range(2, 60)]
+    world.cleaner.start()
+    # Two groups of files.
+    assert world.ask(63 * GB) == "freed"
+    assert world.deleted == paths[:-22:-1]
+    assert world.ask(1) == "freed" and world.deleted == paths[:-23:-1]
+    assert set(keep) <= world.files.keys()
+
+
+def test_a_wheel_that_goes_back_does_not_count_as_room(world):
+    """A run lists it right after it was set aside, so another one goes instead."""
+    first, second = world.wheel(9), world.wheel(8)
+
+    def on(step: str) -> None:
+        if step == "take" and world.deleted == []:
+            world.uses[_sha(9)] = StoreUse(True, timedelta())
+
+    world.on = on
+    world.cleaner.start()
+    assert world.ask(3 * GB) == "freed"
+    assert world.deleted == [second] and first in world.files
+
+
+def test_a_wheel_that_goes_back_can_end_the_pass(world):
+    """What is left isn't enough any more. The run looks again, and may ask again."""
+    first, second = world.wheel(9), world.wheel(8)
+
+    def on(step: str) -> None:
+        if step == "take":
+            world.uses[_sha(9)] = StoreUse(True, timedelta())
+
+    world.on = on
+    world.cleaner.start()
+    assert _together(lambda: world.ask(6 * GB)) == ["freed"]
+    assert world.deleted == [second] and first in world.files
+    assert world.ask(3 * GB) == "nothing"
+
+
+def test_a_linked_wheel_is_no_room(world):
+    """Deleting it frees nothing, so the other alone isn't enough."""
+    world.wheel(2)
+    world.uses[_sha(3)] = StoreUse(False, 3 * DAY)
+    world.put(f"wheels/{_sha(3)}", links=2)
+    world.cleaner.start()
+    assert world.ask(6 * GB) == "nothing" and world.deleted == []
+
+
+def test_unfinished_downloads_go_first_and_can_be_enough(world):
+    wheel = world.wheel(2)
+    old, new = world.partial(_sha(98), GB, days=3), world.partial(_sha(97), 2 * GB, days=1)
+    # When its wheel was used says nothing about the partial file.
+    world.uses[_sha(98)] = StoreUse(False, timedelta())
+    world.uses[_sha(96)] = StoreUse(True, timedelta())
+    needed = world.partial(_sha(96), GB, days=9)
+    world.cleaner.start()
+    assert world.ask(3 * GB) == "freed"
+    assert world.deleted == [old, new] and {wheel, needed} <= world.files.keys()
+
+
+def test_a_run_that_comes_when_a_pass_is_over_gets_the_next_one(world):
+    """The pass has decided already that nothing more has to go."""
+    first, second = world.wheel(9), world.wheel(8)
+    late: list[Any] = []
+    thread = threading.Thread(target=lambda: late.append(world.ask(3 * GB)))
+    real = world.cleaner._answer
+
+    def answer(possible):
+        if not late and thread.ident is None:
+            thread.start()
+            world.requests(2)
+        real(possible)
+
+    world.cleaner._answer = answer
+    world.cleaner.start()
+    assert world.ask(3 * GB) == "freed"
+    thread.join(20)
+    assert late == ["freed"] and world.deleted == [first, second] and world.passes == 2
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_a_cancelled_run_waits_for_no_pass(world, first):
+    """And the pass goes on for the other, which needs just as much."""
+    path = world.wheel(2)
+    ended = threading.Event()
+    begun = threading.Event()
+
+    def on(step: str) -> None:
+        if step == "take":
+            begun.set()
+            assert ended.wait(20)
+
+    world.on = on
+
+    def cancelled():
+        world.requests(0 if first else 1)
+        try:
+            return world.ask(3 * GB, lambda age: not begun.is_set())
+        finally:
+            ended.set()
+
+    def other():
+        world.requests(1 if first else 0)
+        return world.ask(3 * GB)
+
+    def start():
+        world.requests(2)
+        world.cleaner.start()
+
+    answers = _together(cancelled, other, start)
+    assert isinstance(answers[0], DownloadStopped)
+    assert answers[1] == "freed" and world.deleted == [path]
+    assert world.cleaner._requests == []
+
+
+def test_a_run_waits_no_longer_when_the_controller_stops(world):
+    world.on = lambda step: world.cleaner.close()
+    world.wheel(2)
+    world.cleaner.start()
+    [answer] = _together(lambda: world.ask(GB))
+    assert isinstance(answer, DownloadStopped) and world.deleted == []
+
+
+@pytest.mark.parametrize(("failures", "answer"), [(1, None), (2, None), (3, "store_busy")])
+@pytest.mark.parametrize("what", ["ssh", "database", "busy", "bug"])
+def test_a_pass_that_fails_is_not_the_answer(world, failures, answer, what):
+    """Unused files may still be there, so the store isn't said to be full."""
+    error = {
+        "ssh": SSHTimeoutError("cut off"),
+        "database": DatabaseError("away"),
+        "busy": WheelStoreError("busy"),
+        "bug": RuntimeError("bug"),
+    }[what]
+    step = "use" if what == "database" else "survey aside"
+    left = [failures * (3 if what == "busy" else 1)]
+
+    def on(now: str) -> None:
+        if now == step and left[0]:
+            left[0] -= 1
+            raise error
+
+    world.on = on
+    world.wheel(2, LIMIT)
+    world.cleaner.start()
+    assert world.download(_new(1)) == answer
+    assert left == [0] and (len(world.deleted) == 1) == (answer is None)
+
+
+def test_a_wheel_of_unknown_size_gets_room_when_it_needs_it(world):
+    old = world.wheel(2)
+    world.wheel(50, LIMIT - 4 * GB, protected=True)
+    world.cleaner.start()
+    assert world.download(_new(1, None)) is None and world.deleted == [old]
+    assert world.download(_new(2, None)) == "store_full"
+
+
+def _slices(world: World, sizes: list[int]) -> None:
+    """The steps in which a wheel of unknown size arrives."""
+
+    def fetch(wheel):
+        size = sizes.pop(0)
+        path = f"partial/{partial_name(wheel.sha256, wheel.size, wheel.url)}login-1"
+        gained = size - (world.files[path].disk if path in world.files else 0)
+        world.put(path, size)
+        return FetchResult("partial" if sizes else "complete", size, gained)
+
+    world.fetch = fetch
+
+
+@pytest.mark.parametrize(("spare", "answer"), [(0, None), (1, "store_full")])
+def test_a_wheel_of_unknown_size_asks_in_steps(world, spare, answer):
+    """It gets what the largest wheel can need, and then no more."""
+    step = package_download.ROOM_STEP
+    world.max_wheel_bytes = 3 * step
+    # Two of them for each step.
+    for number in range(2, 22):
+        world.wheel(number, step // 2)
+    # Room for one byte.
+    world.wheel(50, LIMIT - world.used - 1, protected=True)
+    # Meanwhile others take what was made: only then does it ask more often.
+    taken = [spare] * 9
+    real = world.space.removed
+
+    def removed(bytes, files=()):
+        real(bytes, files)
+        real(-taken.pop(0))
+
+    world.space.removed = removed
+    _slices(world, [2, step + 1, 2 * step + 1, 3 * step + 1])
+    world.cleaner.start()
+    assert world.download(_new(1, None)) == answer
+    assert len(world.deleted) == 6
+
+
+def test_a_wheel_of_unknown_size_takes_what_there_is(world):
+    """Less than a step is unused, and it is enough."""
+    small = world.wheel(2, 10)
+    world.wheel(50, LIMIT - 11, protected=True)
+    _slices(world, [5, 11])
+    world.cleaner.start()
+    assert world.download(_new(1, None)) is None and world.deleted == [small]
+    # And without anything to delete it ends.
+    _slices(world, [5, 11])
+    assert world.download(_new(2, None)) == "store_full"
+
+
+def test_the_free_space_is_a_reason_too(world):
+    world.free = 2 * GB
+    path = world.wheel(2)
+
+    def on(step: str) -> None:
+        if step == "prepare" and world.deleted:
+            world.free = 5 * GB
+
+    world.on = on
+    world.cleaner.start()
+    assert world.download(_new(1)) is None and world.deleted == [path]
+
+
+# Bytes ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("aside", [False, True])
+def test_deleted_bytes_are_not_taken_off_twice(aside):
+    """The partial file of a download goes while its last step still runs."""
+    space, wheel = Space(50 * GB), _new(1, 10 * GB)
+    other = _new(2, 10 * GB)
+    state = StoreState(20 * GB, 10**15, (False,), (0,))
+    assert space.admit("A", state, [wheel]) == space.admit("B", state, [other]) == 0
+    space.holds("A", wheel, 4 * GB)
+    space.holds("B", other, 5 * GB)
+    name = partial_name(wheel.sha256, wheel.size, wheel.url) + "login-1"
+    path = f"partial/.gc.{'7' * 32}.{name}" if aside else f"partial/{name}"
+    space.removed(4 * GB, [StoreFile(path, "1", "1.0", 1, 4 * GB, 1, timedelta())])
+    # 25 are there, and 10 and 5 are still needed.
+    unknown = StoreState(None, 10**15, (False,), (0,))
+    assert space.admit("C", unknown, [_new(3, 10 * GB + 1)]) == 1
+    space.holds("A", wheel, GB)
+    assert space.admit("C", unknown, [_new(3, 10 * GB)]) == 0
+    assert space.admit("D", unknown, [_new(4, GB)]) == GB
+
+
+def test_more_than_was_known_can_be_deleted():
+    """What comes next counts in full all the same."""
+    space = Space(50 * GB)
+    space.removed(GB)
+    space.holds("A", _new(2, None), 50 * GB + 2)
+    assert space.exceeded("A") == 2
+
+
+# The daily pass --------------------------------------------------------------------------
+
+
+def test_the_daily_pass(world, caplog):
+    wheel = world.wheel(90)
+    old, new = world.partial(_sha(98), days=7), world.partial(_sha(97), days=7 - 1 / 86400)
+    world.uses[_sha(5)], world.uses[_sha(0)] = StoreUse(False, DAY), StoreUse(False, DAY / 2)
+    world.uses[_sha(6)] = StoreUse(False, DAY)
+    also = world.put(f"lists/{_sha(6)}", 4)
+    listed, recent = world.put(f"lists/{_sha(5)}", 5), world.put(f"lists/{_sha(0)}", 9)
+    aside = store_cleanup.aside_path(world.partial(_sha(96), 5), "7" * 32)
+    world._rename(f"partial/{_sha(96)}.{'1' * 32}.login-1", aside)
+    world.swept = Swept(2, 7, 0)
+    world.space.removed(-60 * GB)
+    with _signals(caplog) as outcomes:
+        world.cleaner.clean(room=False)
+    assert outcomes == ["removed"]
+    assert set(world.deleted) == {f"partial/{_sha(96)}.{'1' * 32}.login-1", old, listed, also}
+    assert world.files.keys() == {wheel, new, recent}
+    assert world.records == [
+        ("collecting", "succeeded", "leftovers", {"partial_files": 1, "partial_bytes": 5}),
+        ("collected", "succeeded", "leftovers", {"partial_files": 1, "partial_bytes": 5}),
+        ("collecting", "succeeded", "leftovers", {}),
+        ("collected", "succeeded", "leftovers", {"leftovers_files": 2, "leftovers_bytes": 7}),
+        ("collecting", "succeeded", "age", {"partial_files": 1, "partial_bytes": GB}),
+        ("collected", "succeeded", "age", {"partial_files": 1, "partial_bytes": GB}),
+        ("collecting", "succeeded", "age", {"lists_files": 2, "lists_bytes": 9}),
+        ("collected", "succeeded", "age", {"lists_files": 2, "lists_bytes": 9}),
+    ]
+    # Everything that went is taken off what is known.
+    assert world.space._used == 60 * GB - GB - 5 - 7 - 9
+
+
+def test_claims_that_stay_are_said_once_a_day(world, caplog):
+    world.swept = Swept(0, 0, 2)
+    with _signals(caplog) as outcomes:
+        world.cleaner.clean(room=False)
+    assert outcomes == []
+    [warning] = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warning.endswith("claims=2") and "nest-store" not in warning
+
+
+@pytest.mark.parametrize(
+    ("error", "failed"),
+    [
+        (WheelStoreError("too_young"), False),
+        (WheelStoreError("missing", {"what": "store"}), False),
+        (WheelStoreError("missing", {"what": "marker"}), False),
+        (WheelStoreError("missing", {"what": "wheels"}), True),
+        (WheelStoreError("unsafe", {"rule": "platform", "what": "marker"}), True),
+        (WheelStoreError("busy"), True),
+        (SSHTimeoutError("cut off"), True),
+        (DatabaseError("away"), True),
+        (RuntimeError("bug"), True),
+    ],
+)
+def test_how_a_pass_ends(world, caplog, error, failed):
+    def on(step: str) -> None:
+        if step == "sweep":
+            raise error
+
+    world.on = on
+    with _signals(caplog) as outcomes:
+        world.cleaner.clean(room=False)
+    assert outcomes == ["failed"] * failed
+    assert any(record.levelno >= logging.ERROR for record in caplog.records) == failed
+    assert world.steps.count("sweep") == (3 if str(error).endswith("busy") else 1)
+    assert not any(step.startswith("survey partial") for step in world.steps)
+
+
+@pytest.mark.parametrize(
+    ("reason", "outcome"), [("too_young", "succeeded"), ("no_answer", "failed")]
+)
+def test_a_sweep_without_a_result_is_recorded(world, reason, outcome):
+    def on(step: str) -> None:
+        if step == "sweep":
+            raise WheelStoreError(reason)
+
+    world.on = on
+    world.cleaner.clean(room=False)
+    assert world.records == [
+        ("collecting", "succeeded", "leftovers", {}),
+        ("collected", outcome, "leftovers", {}),
+    ]
+
+
+def test_a_store_that_is_too_young_gives_no_room(world, caplog):
+    world.wheel(2)
+
+    def on(step: str) -> None:
+        if step == "take":
+            raise WheelStoreError("too_young")
+
+    world.on = on
+    world.cleaner.start()
+    with _signals(caplog) as outcomes:
+        assert (world.ask(GB), world.ask(GB)) == ("nothing", "nothing")
+    assert outcomes == [] and world.passes == 1
+
+
+def test_a_short_wait_for_a_busy_store(world):
+    left = [2]
+
+    def on(step: str) -> None:
+        if step == "take" and left[0]:
+            left[0] -= 1
+            raise WheelStoreError("busy")
+
+    world.on = on
+    path = world.wheel(2)
+    world.cleaner.start()
+    assert world.ask(GB) == "freed" and world.deleted == [path]
+
+
+def test_without_an_audit_record_nothing_is_deleted(world, caplog):
+    path = world.partial(_sha(98), days=9)
+    world.audit_fails = True
+    for room in (True, False):
+        with _signals(caplog) as outcomes:
+            world.cleaner.clean(room=room)
+        assert outcomes == ["failed"]
+        assert world.files.keys() == {path} and world.deleted == [] and world.records == []
+
+
+@pytest.mark.parametrize(("count", "failed"), [(20, False), (21, True)])
+def test_a_few_files_that_stay_aside_do_not_stop_the_cleanup(
+    world, caplog, monkeypatch, count, failed
+):
+    monkeypatch.setattr(World.survey, "__defaults__", None)
+    monkeypatch.setattr(World.survey, "__kwdefaults__", {"after": "", "limit": 500})
+    for number in range(100, 100 + count):
+        world.stuck.add(_sha(number))
+        world.partial(_sha(number))
+        name = f"partial/{_sha(number)}.{'1' * 32}.login-1"
+        world._rename(name, store_cleanup.aside_path(name, "7" * 32))
+    other = world.wheel(2)
+    world.cleaner.start()
+    with _signals(caplog) as outcomes:
+        assert world.ask(GB) == ("failed" if failed else "freed")
+    assert outcomes == (["failed", "kept"] if failed else ["kept", "removed"])
+    assert (other in world.files) == failed
+
+
+def test_a_file_that_stays_aside_after_an_error_ends_the_pass(world, caplog):
+    """The error counts, not that there is only one such file."""
+    first, second = world.partial(_sha(98), days=9), world.put(f"lists/{_sha(5)}", 9)
+    world.uses[_sha(5)] = StoreUse(False, DAY)
+    world.stuck.add(_sha(98))
+
+    def on(step: str) -> None:
+        if step == "use" and "take" in world.steps:
+            raise DatabaseError("away")
+
+    world.on = on
+    with _signals(caplog) as outcomes:
+        world.cleaner.clean(room=False)
+    assert outcomes == ["failed", "kept"]
+    assert first not in world.files and second in world.files
+    assert world.steps[-1] == "settle"
+    assert any("DatabaseError" in message for message in caplog.messages)
+
+
+def test_leftovers_are_ended_before_anything_else(world, caplog):
+    """More than one look finds, and one that a run needs again."""
+    for number in range(100, 107):
+        path = world.partial(_sha(number))
+        world._rename(path, store_cleanup.aside_path(path, "7" * 32))
+    world.uses[_sha(103)] = StoreUse(True, timedelta())
+    with _signals(caplog) as outcomes:
+        world.cleaner.clean(room=False)
+    assert outcomes == ["put_back", "removed"]
+    assert len(world.deleted) == 6 and len(world.files) == 1
+    assert world.steps.index("sweep") > max(
+        n for n, step in enumerate(world.steps) if step == "survey aside"
+    )
+
+
+def test_a_lost_end_stops_the_pass_and_is_recorded(world, caplog):
+    def on(step: str) -> None:
+        if step == "settle":
+            raise SSHTimeoutError("cut off")
+
+    world.on = on
+    world.partial(_sha(98), days=9)
+    listed = world.put(f"lists/{_sha(5)}", 9)
+    world.uses[_sha(5)] = StoreUse(False, DAY)
+    with _signals(caplog) as outcomes:
+        world.cleaner.clean(room=False)
+    assert outcomes == ["failed", "kept"] and listed in world.files
+    assert world.records[-1] == ("collected", "failed", "age", {})
+    # The next one ends it.
+    world.on = lambda step: None
+    world.cleaner.clean(room=False)
+    assert world.files == {}
+
+
+def test_a_pass_each_day(world, monkeypatch):
+    monkeypatch.setattr(store_cleanup, "FIRST", 0.0)
+    done = threading.Semaphore(0)
+    real = world.cleaner.clean
+    rooms: list[bool] = []
+
+    def clean(*, room):
+        rooms.append(room)
+        real(room=room)
+        done.release()
+
+    def tick() -> None:
+        with world.cleaner._changed:
+            world.cleaner._changed.notify_all()
+
+    world.cleaner.clean = clean
+    world.cleaner.start()
+    assert done.acquire(timeout=20)
+    world.now = store_cleanup.EVERY - 1
+    tick()
+    assert not done.acquire(timeout=0.3)
+    world.now += 1
+    tick()
+    assert done.acquire(timeout=20)
+    # A run that needs room doesn't move the daily one.
+    world.now += 100
+    assert world.ask(GB) == "nothing" and done.acquire(timeout=20)
+    world.now += store_cleanup.EVERY - 100
+    tick()
+    assert done.acquire(timeout=20)
+    assert rooms == [False, False, True, False]
+
+
+def test_the_first_pass_is_not_at_once(world):
+    world.cleaner.start()
+    time.sleep(0.2)
+    assert world.steps == []
+
+
+def test_a_closed_cleaner_stops_after_its_files(world):
+    paths = [world.partial(_sha(number), days=9) for number in range(100, 125)]
+    world.on = lambda step: world.cleaner.close() if step == "take" else None
+    world.cleaner.clean(room=False)
+    assert len(world.deleted) == 20 and set(world.files) | set(world.deleted) == set(paths)
+    assert not any(".gc." in path for path in world.files)

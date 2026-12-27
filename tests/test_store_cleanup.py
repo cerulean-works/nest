@@ -8,6 +8,7 @@ import dataclasses
 import os
 import shutil
 import tempfile
+import time
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -19,9 +20,18 @@ from test_package_registry import ENV, _PackagesBase
 from test_wheel_store import SYSTEM, LocalShell, _wheel
 
 from nest import store_cleanup, wheel_store
+from nest.audit import AuditLog
 from nest.db import DatabaseError
 from nest.errors import SSHTimeoutError
-from nest.store_cleanup import Collected, UnsettledError, collect, settle_leftovers
+from nest.package_audit import CleanupAudit
+from nest.package_download import DownloadFailed, PackageDownloader, Space, Turns
+from nest.store_cleanup import (
+    Collected,
+    StoreCleaner,
+    UnsettledError,
+    collect,
+    settle_leftovers,
+)
 from nest.wheel_store import StoreFile, WheelStore, WheelStoreError, aside_path
 
 DATA = b"data"
@@ -186,8 +196,8 @@ class CollectTests(_CleanupBase):
         self.known()
         path = self.put()
         [file] = self.files()
-        [listed] = [StoreFile(f"lists/{LIST}", "1", "1.0", 1, 1, timedelta())]
-        build = StoreFile("builds/12", "1", "1.0", 1, 1, timedelta(days=9))
+        [listed] = [StoreFile(f"lists/{LIST}", "1", "1.0", 1, 1, 1, timedelta())]
+        build = StoreFile("builds/12", "1", "1.0", 1, 1, 1, timedelta(days=9))
         for files in ([file, listed], [file] * 21, [build]):
             with self.assertRaises(ValueError):
                 self.collect(files=files)
@@ -218,6 +228,134 @@ class CollectTests(_CleanupBase):
         self.conn.execute("UPDATE execution_attempts SET updated_at = '2020-01-01'")
         self.assert_untouched(self.collect(), path)
         self.assertEqual(self.store.prepare([WHEEL]).present, (True,))
+
+
+class CleanerTests(_CleanupBase):
+    """Whole passes on the real store and database."""
+
+    def setUp(self):
+        super().setUp()
+        self.turns, self.space = Turns(), Space(self.store.max_store_bytes)
+        self.cleaner = StoreCleaner(
+            self.store,
+            self.packages,
+            self.alpha.id,
+            self.turns,
+            self.space,
+            CleanupAudit(AuditLog(self.packages.database), self.alpha.id),
+        )
+        self.addCleanup(self.cleaner.close)
+        (self.root / "wheel").write_bytes(b"other")
+        curl = self.root / "tools/curl"
+        curl.write_text(
+            '#!/bin/bash\nwhile [[ "$1" != --output ]]; do shift; done\n'
+            f'cat {self.root}/wheel > "$2"; printf "200 5"\n'
+        )
+        curl.chmod(0o755)
+
+    def limit(self, spare: int) -> None:
+        """The store has room for so much more than is in it now."""
+        used = self.store.prepare([OTHER]).used
+        assert used is not None
+        self.space.limit = used + spare
+
+    def fetch(self) -> str | None:
+        """What a run gets that needs `OTHER`, 5 bytes."""
+        attempt = self.joined()
+        downloader = PackageDownloader(
+            self.store,
+            self.packages,
+            self.alpha.id,
+            self.turns,
+            space=self.space,
+            make_room=self.cleaner.make_room,
+            sleep=lambda seconds: None,
+        )
+        try:
+            downloader.run(
+                [OTHER],
+                begin=lambda name, wheels, size: bool(
+                    self.list_for(attempt, list_sha256=name, wheels=wheels)
+                ),
+                wanted=lambda age: True,
+                progress=lambda progress: None,
+            )
+        except DownloadFailed as error:
+            return error.reason
+        return None
+
+    def records(self) -> list[tuple[str, str, dict[str, int]]]:
+        rows = self.conn.execute(
+            "SELECT event, reason, details FROM security_audit_events "
+            "WHERE event LIKE 'wheel_store.%' ORDER BY id"
+        ).fetchall()
+        return [(row[0].partition(".")[2], row[1], row[2]) for row in rows]
+
+    def test_a_run_gets_the_room_of_a_wheel_that_nobody_uses(self):
+        self.known(wheels=("a" * 64,))
+        data = bytes(100_000)
+        old, needed = self.put(sha256="a" * 64, data=data), self.put(data=data)
+        self.lists(self.joined(), "2" * 64)
+        self.limit(0)
+        disk = old.stat().st_blocks * 512
+        self.assertGreater(disk, 100_000)
+        self.cleaner.start()
+        self.assertIsNone(self.fetch())
+        self.assertFalse(old.exists())
+        self.assertTrue(needed.exists())
+        self.assertEqual((self.path / "wheels" / OTHER.sha256).read_bytes(), b"other")
+        # As the limit counts them: whole blocks.
+        numbers = {"wheels_files": 1, "wheels_bytes": disk}
+        self.assertEqual(
+            self.records(), [("collecting", "space", numbers), ("collected", "space", numbers)]
+        )
+
+    def test_a_file_counts_with_what_it_takes_on_disk(self):
+        """One with a hole frees nothing, however large it is. Small ones free a block each."""
+        self.known(wheels=("a" * 64,))
+        hole = self.put(sha256="a" * 64, data=b"")
+        os.truncate(hole, 10_000_000)
+        self.limit(0)
+        self.cleaner.start()
+        self.assertEqual(self.fetch(), "store_full")
+        self.assertTrue(hole.exists())
+        self.known("2" * 64, ("b" * 64,), hours=50)
+        small = self.put(sha256="b" * 64, data=b"x")
+        # The first answer counts for two minutes.
+        self.cleaner.clock = lambda: time.monotonic() + 121
+        self.limit(0)
+        self.assertIsNone(self.fetch())
+        self.assertFalse(small.exists())
+
+    def test_a_run_ends_when_everything_is_in_use(self):
+        needed = self.put(data=bytes(100_000))
+        self.lists(self.joined(), "2" * 64)
+        self.limit(0)
+        self.cleaner.start()
+        self.assertEqual(self.fetch(), "store_full")
+        self.assertTrue(needed.exists())
+        self.assertEqual(self.records(), [])
+
+    def test_a_daily_pass_ends_what_a_controller_left(self):
+        """It ended between setting aside and settling."""
+        self.known()
+        self.put("lists", LIST)
+        wheel, old, new = self.put(), self.put("partial", "a" * 64), self.put("partial", "b" * 64)
+        week = time.time() - 7 * 86400
+        os.utime(old, (week - 1, week - 1))
+        os.utime(new, (week + 60, week + 60))
+        self.assertEqual(self.store.set_aside(self.files(), "7" * 32), (True,))
+        self.cleaner.clean(room=False)
+        self.assertEqual((self.files("aside"), self.files("lists")), ([], []))
+        self.assertEqual((wheel.exists(), old.exists(), new.exists()), (False, False, True))
+        self.assertEqual(
+            [record[:2] for record in self.records()],
+            [
+                (event, reason)
+                for reason in ("leftovers", "leftovers", "age", "age")
+                for event in ("collecting", "collected")
+            ],
+        )
 
 
 class RaceTests(_CleanupBase):

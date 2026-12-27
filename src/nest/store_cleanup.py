@@ -1,6 +1,7 @@
 """
-Deletes files of a wheel store that no run needs any more (#435). Nothing calls it yet: a
-later change decides when, and what comes first.
+Deletes files of a wheel store that no run needs any more (#435).
+
+[`store_cleanup.StoreCleaner`] decides when: once a day, and when a download needs room.
 
 The lock on the login node may not work across nodes, and builds take none. So nothing
 depends on it. [`store_cleanup.collect`] does four things, in this order:
@@ -23,30 +24,61 @@ one ended.
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from uuid import UUID
 
+from . import signals
 from ._logging import get_logger
+from .db.connection import DatabaseError
 from .db.packages import PackageRegistry, StoreUse
 from .errors import InfrastructureError
+from .package_audit import CleanupAudit
+from .package_download import PAUSE_AGE, DownloadStopped, Room, Space, Turns
 from .wheel_store import (
     ASIDE_FILES,
+    SURVEY_FILES,
     StoreFile,
     Survey,
+    Swept,
     WheelStore,
     WheelStoreError,
     aside_path,
     new_token,
 )
 
-__all__ = ["Collected", "UnsettledError", "collect", "settle_leftovers"]
+__all__ = ["Collected", "StoreCleaner", "UnsettledError", "collect", "settle_leftovers"]
 
 logger = get_logger(__name__)
 
 IDLE = timedelta(hours=24)
 """How long no run may have used a wheel or a list before it is deleted."""
+
+PARTIAL_AGE = timedelta(days=7)
+"""How long nothing was added to a partial file before the daily pass deletes it. One that a
+run may continue saves its download, so it stays for a while."""
+
+EVERY = 24 * 3600.0
+"""Seconds between two daily passes."""
+
+FIRST = 60.0
+"""Seconds from the start to the first one, which also settles what the last Controller
+left."""
+
+STUCK_FILES = 20
+"""How many files may stay aside, because deleting or putting them back failed, before a
+pass ends. A few must not stop the cleanup for good."""
+
+BUSY_TRIES = 3
+BUSY_PAUSE = 15.0
+"""How often a step is tried while another login node holds the store, and the seconds in
+between."""
+
+NOTHING_SECONDS = 120.0
+"""How long the answer of a pass that freed nothing counts for later runs too."""
 
 
 @dataclass(frozen=True)
@@ -71,11 +103,27 @@ class UnsettledError(Exception):
     Attributes:
         collected ([`store_cleanup.Collected`] | None): What became of the others, or
             `None` when nobody knows.
+        aside (`int`): How many are, or may be.
     """
 
-    def __init__(self, collected: Collected | None = None):
+    def __init__(self, aside: int, collected: Collected | None = None):
         super().__init__("Files may still be set aside")
+        self.aside = aside
         self.collected = collected
+
+
+class Steps:
+    """
+    How [`store_cleanup.collect`] runs its steps on the store. Here: at once.
+
+    [`store_cleanup.StoreCleaner`] has its own, which takes turns.
+    """
+
+    def run[T](self, step: Callable[[], T]) -> T:
+        return step()
+
+    def deleted(self, files: Sequence[StoreFile]) -> None:
+        """Told what was deleted, during the step that did."""
 
 
 def collect(
@@ -85,6 +133,7 @@ def collect(
     files: Sequence[StoreFile],
     *,
     before_delete: Callable[[Sequence[StoreFile]], None],
+    steps: Steps | None = None,
 ) -> Collected:
     """
     Deletes those of `files` that are unused.
@@ -94,6 +143,7 @@ def collect(
             [`wheel_store.ASIDE_FILES`].
         before_delete (`Callable`): Called with what will be deleted, right before that.
             If it raises, everything goes back and nothing is deleted.
+        steps ([`store_cleanup.Steps`], *optional*): Runs each step on the store.
 
     Raises:
         [`store_cleanup.UnsettledError`]: If files may still be set aside.
@@ -103,6 +153,7 @@ def collect(
             But when `set_aside` got no answer, it may still be running and set files aside
             again.
     """
+    steps = steps or Steps()
     kinds = {file.kind for file in files}
     if len(files) > ASIDE_FILES or len(kinds) > 1 or not kinds <= _QUESTIONS.keys():
         raise ValueError("Too many files, or not of one kind that can be collected")
@@ -114,7 +165,7 @@ def collect(
     token = new_token()
     doomed: list[StoreFile] = []
     try:
-        taken = store.set_aside(chosen, token)
+        taken = steps.run(lambda: store.set_aside(chosen, token))
         aside = [file for file, is_aside in zip(chosen, taken, strict=True) if is_aside]
         if not aside:
             return Collected()
@@ -127,11 +178,11 @@ def collect(
         if not (isinstance(error, WheelStoreError) and error.reason in _NOTHING_DONE):
             # Also those that were not said to be aside: there may be no answer at all.
             back = [(aside_path(file.path, token), False) for file in chosen]
-            _settle(store, chosen, back, error)
+            _settle(store, steps, chosen, back, error)
         raise
     paths = {file.path for file in doomed}
     asides = [(aside_path(file.path, token), file.path in paths) for file in aside]
-    return _settle(store, aside, asides)
+    return _settle(store, steps, aside, asides)
 
 
 def settle_leftovers(
@@ -140,6 +191,7 @@ def settle_leftovers(
     platform_id: UUID,
     *,
     before_delete: Callable[[Sequence[StoreFile]], None],
+    steps: Steps | None = None,
 ) -> Collected:
     """
     Ends what an earlier cleanup set aside and didn't finish, also another Controller's.
@@ -152,7 +204,8 @@ def settle_leftovers(
     Raises:
         [`store_cleanup.UnsettledError`]: If some are still aside. The others are settled.
     """
-    found: Survey = store.survey("aside")
+    steps = steps or Steps()
+    found: Survey = steps.run(lambda: store.survey("aside"))
     if not found.files:
         return Collected()
     unused = _unused(registry, platform_id, found.files)
@@ -160,7 +213,8 @@ def settle_leftovers(
     if doomed:
         before_delete(doomed)
     paths = {file.path for file in doomed}
-    return _settle(store, found.files, [(file.path, file.path in paths) for file in found.files])
+    asides = [(file.path, file.path in paths) for file in found.files]
+    return _settle(store, steps, found.files, asides)
 
 
 def _unused(
@@ -202,21 +256,438 @@ _NOTHING_DONE = ("busy", "too_young")
 
 def _settle(
     store: WheelStore,
+    steps: Steps,
     files: Sequence[StoreFile],
     asides: list[tuple[str, bool]],
     error: BaseException | None = None,
 ) -> Collected:
     """`asides` says for each of `files` where it is and whether to delete it."""
-    try:
+
+    def step() -> tuple[tuple[str, ...], tuple[StoreFile, ...]]:
         ends = store.settle(asides)
+        deleted = tuple(file for file, end in zip(files, ends, strict=True) if end == "deleted")
+        steps.deleted(deleted)
+        return ends, deleted
+
+    try:
+        ends, deleted = steps.run(step)
     except InfrastructureError as failure:
         logger.error("Files of the wheel store may still be set aside files=%s", len(asides))
-        raise UnsettledError from (error or failure)
-    done = Collected(
-        tuple(file for file, end in zip(files, ends, strict=True) if end == "deleted"),
-        ends.count("back"),
-    )
-    if "aside" in ends:
-        logger.error("Files of the wheel store are still set aside files=%s", ends.count("aside"))
-        raise UnsettledError(done) from error
+        raise UnsettledError(len(asides)) from (error or failure)
+    done = Collected(deleted, ends.count("back"))
+    if aside := ends.count("aside"):
+        logger.error("Files of the wheel store are still set aside files=%s", aside)
+        raise UnsettledError(aside, done) from error
     return done
+
+
+class _Closed(Exception):
+    """The Controller stops. Ends a pass between two groups of files."""
+
+
+class _Failed(Exception):
+    """A pass can't go on. The log says why already."""
+
+
+@dataclass
+class _Request:
+    """
+    A download that waits for room.
+
+    Attributes:
+        run (`object`): Which one, for [`package_download.Space`]. It also tells two that
+            need the same apart.
+        needed (`int`): What it still has to download.
+        goal (`int`): Enough for it once `StoreCleaner` has freed so many bytes in all, if
+            no other run gets any.
+        freed (`int`): What it had freed when the download asked.
+        answer (`str` | None): Of the pass that ended meanwhile.
+    """
+
+    run: object
+    needed: int
+    goal: int
+    freed: int
+    answer: Room | None = None
+
+
+class StoreCleaner(Steps):
+    """
+    Cleans one Platform's wheel store, on a thread of its own: once a day, and when a
+    download needs room. One pass runs at a time. Another Controller's can run beside it.
+
+    A pass first settles what an earlier one left. For room it then deletes the partial
+    files that no run needs and, as long as that isn't enough, the wheels, those unused
+    for longest first. Wheels go only when that helps a run that waits.
+
+    Args:
+        store ([`wheel_store.WheelStore`]): The store.
+        registry ([`db.packages.PackageRegistry`]): Knows what is in use.
+        platform_id (`UUID`): The catalog Platform.
+        turns ([`package_download.Turns`]), space ([`package_download.Space`]): Those of the
+            Platform's downloads. Each step takes a turn of its own, so downloads go on
+            between them.
+        audit ([`package_audit.CleanupAudit`]): Has to say yes before anything is deleted.
+        clock (`Callable`): Replaced only in tests.
+    """
+
+    def __init__(
+        self,
+        store: WheelStore,
+        registry: PackageRegistry,
+        platform_id: UUID,
+        turns: Turns,
+        space: Space,
+        audit: CleanupAudit,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.store = store
+        self.registry = registry
+        self.platform_id = platform_id
+        self.turns = turns
+        self.space = space
+        self.audit = audit
+        self.clock = clock
+        self._changed = threading.Condition()
+        # All of these only with the lock held.
+        self._closed = False
+        self._requests: list[_Request] = []
+        self._freed = 0
+        self._helped: list[_Request] = []
+        """Those that the pass has made room for."""
+        self._nothing: tuple[float, int] | None = None
+        """When a pass last freed nothing, and how much it could have."""
+        # Only the thread that runs the pass has these.
+        self._stuck = 0
+        self._outcomes: set[str] = set()
+
+    def start(self) -> None:
+        threading.Thread(target=self._serve, name="nest-store-cleanup", daemon=True).start()
+
+    def close(self) -> None:
+        """Ends the pass after its current files. Doesn't wait for it."""
+        with self._changed:
+            self._closed = True
+            self._changed.notify_all()
+
+    # For downloads ----------------------------------------------------------------
+
+    def make_room(
+        self, run: object, short: int, needed: int, wanted: Callable[[float], bool]
+    ) -> Room:
+        """
+        Asks for more room, and waits for the pass that answers. Runs that ask while one
+        runs share it, and it makes room for all of them as far as that goes. That room is
+        kept for them until they look again. To the others, `freed` only says that
+        something was deleted.
+
+        Never call it during a turn: the pass takes turns, and would wait for this one.
+
+        Args:
+            run (`object`): As for [`package_download.Space.admit`].
+            short (`int`): How many bytes are missing.
+            needed (`int`): How many the run still has to download. The rest of them has
+                room, but another run that waits may count on the same.
+            wanted (`Callable`): As for [`package_download.PackageDownloader.run`].
+
+        Raises:
+            [`package_download.DownloadStopped`]: When nobody waits for the download any
+                more. The pass goes on.
+        """
+        with self._changed:
+            if self._nothing is not None:
+                when, possible = self._nothing
+                if short > possible and self.clock() - when < NOTHING_SECONDS:
+                    return "nothing"
+            request = _Request(run, needed, self._freed + short, self._freed)
+            self._requests.append(request)
+            self._changed.notify_all()
+        try:
+            while True:
+                if not wanted(PAUSE_AGE):
+                    raise DownloadStopped
+                with self._changed:
+                    if request.answer is not None:
+                        return request.answer
+                    if self._closed:
+                        raise DownloadStopped
+                    self._changed.wait(1.0)
+        finally:
+            with self._changed:
+                if request in self._requests:
+                    self._requests.remove(request)
+
+    # The thread -------------------------------------------------------------------
+
+    def _serve(self) -> None:
+        due = self.clock() + FIRST
+        while True:
+            with self._changed:
+                while not (self._closed or self._requests or self.clock() >= due):
+                    self._changed.wait(min(due - self.clock(), 60.0))
+                if self._closed:
+                    return
+                asked = bool(self._requests)
+            # A run that waits comes first.
+            if not asked:
+                due = self.clock() + EVERY
+            self.clean(room=asked)
+
+    def clean(self, *, room: bool) -> None:
+        """
+        One pass. Never raises.
+
+        Args:
+            room (`bool`): For the downloads that wait, instead of the daily one.
+        """
+        self._stuck = 0
+        self._outcomes = set()
+        possible: int | None = 0
+        try:
+            self._settle_all()
+            if room:
+                self._collect_all(self._unused("partial"), "space")
+                possible = self._make_room()
+            else:
+                self._sweep()
+                old = [file for file in self._unused("partial") if file.age >= PARTIAL_AGE]
+                self._collect_all(old, "age")
+                self._collect_all(self._unused("lists"), "age")
+        except _Closed:
+            return
+        except WheelStoreError as error:
+            what = error.fields.get("what")
+            if error.reason == "too_young":
+                logger.info("The wheel store is not cleaned yet: it is too new")
+            elif error.reason == "missing" and what in ("store", "marker"):
+                logger.info("The wheel store is not cleaned: there is none yet")
+            else:
+                logger.error("Cleaning the wheel store failed reason=%s", error)
+                possible = None
+        except _Failed:
+            possible = None
+        except (DatabaseError, InfrastructureError) as error:
+            logger.error("Cleaning the wheel store failed error=%s", type(error).__name__)
+            possible = None
+        except Exception:
+            logger.exception("Cleaning the wheel store failed")
+            possible = None
+        if possible is None:
+            self._outcomes.add("failed")
+        for outcome in sorted(self._outcomes):
+            signals.emit("wheel_store_gc", outcome=outcome)
+        if room:
+            self._answer(possible)
+
+    def _answer(self, possible: int | None) -> None:
+        """Tells every run that waits. `possible` is what could still be freed; `None`
+        after a failure."""
+        with self._changed:
+            for request in self._helped:
+                # Otherwise one that needs more could take the room of several.
+                if request in self._requests:
+                    self.space.promise(request.run, request.needed)
+            self._helped = []
+            waiting = self._requests
+            for request in list(waiting):
+                if self._freed > request.freed:
+                    request.answer = "freed"
+                elif possible is None:
+                    request.answer = "failed"
+                elif request.goal - self._freed > possible:
+                    request.answer = "nothing"
+                    self._nothing = (self.clock(), possible)
+                else:
+                    continue  # It came when this pass was over: the next one is for it.
+                waiting.remove(request)
+            self._changed.notify_all()
+
+    # What a pass does -------------------------------------------------------------
+
+    def _settle_all(self) -> None:
+        """What earlier passes left aside, also another Controller's."""
+        while True:
+            self._check_open()
+            done = self._settled(
+                lambda before: settle_leftovers(
+                    self.store, self.registry, self.platform_id, before_delete=before, steps=self
+                ),
+                "leftovers",
+            )
+            # The files that stay are found again each time.
+            if not done.deleted and not done.back:
+                break
+            self._stuck = 0
+
+    def _sweep(self) -> None:
+        self._check_open()
+        self.audit.collecting("leftovers", ())
+
+        def step() -> Swept:
+            swept = self.store.sweep()
+            self._gained(swept.bytes, ())
+            return swept
+
+        try:
+            swept = self.run(step)
+        except InfrastructureError as error:
+            nothing = isinstance(error, WheelStoreError) and error.reason in _NOTHING_DONE
+            self.audit.collected("leftovers", () if nothing else None)
+            raise
+        self.audit.collected("leftovers", {"leftovers": (swept.removed, swept.bytes)})
+        if swept.removed:
+            self._outcomes.add("removed")
+        if swept.kept:
+            logger.warning(
+                "Claims of the wheel store can't be removed: something else is in them claims=%s",
+                swept.kept,
+            )
+
+    def _unused(self, kind: str) -> list[StoreFile]:
+        """The files of a kind that may go now, those unused for longest first. A partial
+        file's age is that of its last bytes."""
+        files: list[StoreFile] = []
+        after = ""
+        while True:
+            self._check_open()
+            last = after
+            found = self.run(lambda last=last: self.store.survey(kind, after=last))
+            files += [file for file in found.files if file.links == 1]
+            if not found.more or not found.files:
+                break
+            after = found.files[-1].path
+        ask, may_go = _QUESTIONS[kind]
+        unused: list[tuple[timedelta, StoreFile]] = []
+        for start in range(0, len(files), SURVEY_FILES):
+            group = files[start : start + SURVEY_FILES]
+            use = ask(self.registry, self.platform_id, {file.sha256 for file in group})
+            for file in group:
+                found_use = use.get(file.sha256)
+                if may_go(found_use):
+                    known = found_use is not None and kind != "partial"
+                    unused.append((found_use.idle if known else file.age, file))
+        return [file for _, file in sorted(unused, key=lambda item: item[0], reverse=True)]
+
+    def _collect_all(self, files: Sequence[StoreFile], reason: str) -> None:
+        for start in range(0, len(files), ASIDE_FILES):
+            self._collect(files[start : start + ASIDE_FILES], reason)
+
+    def _make_room(self) -> int:
+        """Deletes wheels until there is room for as many of the runs that wait as can get
+        it. Returns how many bytes of unused wheels are left."""
+        files = self._unused("wheels")
+        left = sum(file.disk for file in files)
+        while (missing := self._missing(left)) > 0:
+            group: list[StoreFile] = []
+            while files and len(group) < ASIDE_FILES and missing > 0:
+                group.append(files.pop(0))
+                missing -= group[-1].disk
+            left -= sum(file.disk for file in group)
+            self._collect(group, "space")
+        return left
+
+    def _missing(self, left: int) -> int:
+        """
+        What to free for the runs that wait now, when `left` bytes can be. If that isn't
+        enough for all, for as many as possible, those that need least first. The others
+        don't count: deleting wheels for them would help nobody.
+
+        A wheel that two of them need counts twice, which costs at most some old wheels.
+        """
+        with self._changed:
+            goal = needed = 0
+            spare: int | None = None
+            helped = []
+            for request in sorted(self._requests, key=lambda request: request.needed):
+                # Each of them counted on the same room that is there already.
+                own = request.needed - request.goal
+                least = own if spare is None else min(spare, own)
+                if needed + request.needed - least <= self._freed + left:
+                    needed, spare = needed + request.needed, least
+                    goal = needed - spare
+                    helped.append(request)
+            self._helped = helped if goal <= self._freed else []
+            return goal - self._freed
+
+    def _collect(self, files: Sequence[StoreFile], reason: str) -> None:
+        self._check_open()
+        self._settled(
+            lambda before: collect(
+                self.store,
+                self.registry,
+                self.platform_id,
+                files,
+                before_delete=before,
+                steps=self,
+            ),
+            reason,
+        )
+
+    def _settled(
+        self,
+        work: Callable[[Callable[[Sequence[StoreFile]], None]], Collected],
+        reason: str,
+    ) -> Collected:
+        """Runs `work` with its audit records. A few files that stay aside don't end the
+        pass."""
+        said = False
+
+        def before(files: Sequence[StoreFile]) -> None:
+            nonlocal said
+            self.audit.collecting(reason, files)
+            said = True
+
+        stuck: UnsettledError | None = None
+        try:
+            done: Collected | None = work(before)
+        except UnsettledError as error:
+            stuck, done = error, error.collected
+        if said:
+            self.audit.collected(reason, None if done is None else done.deleted)
+        if done is not None:
+            if done.deleted:
+                self._outcomes.add("removed")
+            if done.back:
+                self._outcomes.add("put_back")
+        if stuck is not None:
+            self._stuck += stuck.aside
+            self._outcomes.add("kept")
+            cause = stuck.__cause__
+            if cause is not None:
+                logger.error("Cleaning the wheel store failed error=%s", type(cause).__name__)
+            # With a cause, something failed before that, and what is aside is unclear.
+            if done is None or cause is not None or self._stuck > STUCK_FILES:
+                raise _Failed from stuck
+        assert done is not None
+        return done
+
+    def _check_open(self) -> None:
+        with self._changed:
+            if self._closed:
+                raise _Closed
+
+    # Steps ------------------------------------------------------------------------
+
+    def run[T](self, step: Callable[[], T]) -> T:
+        """A step in a turn of its own. Also when the Controller stops: what is aside
+        should still go back."""
+        for _ in range(BUSY_TRIES - 1):
+            try:
+                with self.turns.turn(lambda age: True):
+                    return step()
+            except WheelStoreError as error:
+                if error.reason != "busy":
+                    raise
+            with self._changed:
+                self._changed.wait_for(lambda: self._closed, BUSY_PAUSE)
+        with self.turns.turn(lambda age: True):
+            return step()
+
+    def deleted(self, files: Sequence[StoreFile]) -> None:
+        self._gained(sum(file.disk for file in files), files)
+
+    def _gained(self, bytes: int, files: Sequence[StoreFile]) -> None:
+        self.space.removed(bytes, files)
+        with self._changed:
+            self._freed += bytes
