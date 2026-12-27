@@ -792,7 +792,7 @@ def test_of_two_deployments_that_start_at_once_one_is_refused(node, how):
 
 def test_a_kill_before_the_marker_has_its_name_leaves_none(node):
     naming, go = node.tools / "naming", node.tools / "go"
-    node.tool("ln", f"touch {naming}\n{_wait(go)}\nexit 1")
+    node.tool("ln", f"touch {naming}\n{_hold(go)}\nexit 1")
     reasons: list[str] = []
     step = threading.Thread(target=lambda: reasons.append(node.reason(node.store.prepare, [])))
     step.start()
