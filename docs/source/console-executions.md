@@ -474,7 +474,9 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   An unreadable fence is retried, never settled as a refusal. The fence, lock
   and quarantine guard against Nest's own Controllers acting late; they do not
   defend against processes running as the HPC identity, which in Mode A can
-  already change or delete any run file.
+  already change or delete any run file. Replicas never sweep the same
+  run at once: one holds the claim, and the login node refuses a step of an
+  older generation before it deletes anything.
   A mismatch anywhere keeps every
   remaining file of that run for good (`sweep_refused` in the log); an error
   reaching the store, the database or the login node deletes nothing more and
