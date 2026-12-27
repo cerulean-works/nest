@@ -1132,11 +1132,27 @@ def build_fake_libibverbs(directory: Path) -> Path:
     return _compile(directory, "libibverbs", _FAKE_LIBIBVERBS, "fake verbs library")
 
 
+def _runs_hung_command(pid: int, state: Path) -> bool:
+    """Whether `pid` is still the shell that the fake ssh of `state` started for a command."""
+    try:
+        command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+        leads = os.getpgid(pid) == os.getsid(pid) == pid != os.getpgrp()
+    except OSError:
+        return False
+    # bash -c SCRIPT remote COMMAND FIFO STATE
+    return leads and len(command) == 7 and command[-1] == os.fsencode(state)
+
+
 def _kill_hung_commands(state: Path) -> None:
-    """Kills the sessions of `hang_ssh(after=True)` commands that are still running."""
+    """Kills the sessions of `hang_ssh(after=True)` commands that are still running.
+
+    A `.running` file can outlive its command, and its PID be another process's by now:
+    only a process that is provably the command's own shell gets a signal."""
     for marker in state.glob("after-*.running"):
         try:
-            os.killpg(int(marker.name.split("-")[1].split(".")[0]), signal.SIGKILL)
+            pid = int(marker.name.split("-")[1].split(".")[0])
+            if _runs_hung_command(pid, state):
+                os.killpg(pid, signal.SIGKILL)
         except ValueError, ProcessLookupError, PermissionError:
             pass
 
