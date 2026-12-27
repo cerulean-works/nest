@@ -233,6 +233,14 @@
   a user's page list and revoke anyone's. Disabling or deleting a User, or
   revoking all their sessions, revokes their tokens. See *Read GPU usage from a
   service*.
+- **CPU-hours beside the GPU-hours (#460).** Every figure of the GPU usage pages,
+  their CSV exports and `GET /api/v1/usage` now also carries the CPU-hours of
+  the same attempts: CPUs allocated × the time the allocation ran, for jobs with
+  or without GPUs (`cpu_hours`, `cpu_seconds`, `cpu_attempts` and what is left
+  out of them). It measures what was allocated, not what the job used; a job
+  without `cpu=` in its record is left out as `incomplete`, never counted as
+  zero. No migration, setting or reader change. See *CPU-hours* in the GPU usage
+  docs.
 - **GPU usage: mixed-type allocations map each type through the inventory**
   (#458 follow-up): accounting recorded from now on keeps each typed GRES's
   logical GPU type, so a job with H100s and A100s counts under the inventory's

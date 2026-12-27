@@ -59,7 +59,7 @@ from ..db.api_tokens import (
     IssuedToken,
 )
 from ..db.connection import Database
-from ..db.gpu_usage import GROUPS, GpuUsage, Uncounted, UsageFilter
+from ..db.gpu_usage import GROUPS, CpuUsage, GpuUsage, Uncounted, UsageFilter
 from ..db.projects import LIVE_MEMBERSHIP, PROJECT_ROLES
 from ..errors import DatabaseUnavailableError
 from .policy import Decision, Principal
@@ -252,7 +252,12 @@ class UsageRow:
             yet recorded, which have no GPU type.
         period (`date`, *optional*).
         gpu_seconds, attempts_counted (`int`): Counted.
-        uncounted ([`db.gpu_usage.Uncounted`]): Left out, and why.
+        uncounted ([`db.gpu_usage.Uncounted`]): Left out of the GPU-hours, and why.
+        cpu_seconds, cpu_attempts (`int`, *optional*): CPU-hours counted and the
+            attempts that added time to them; `None` when the query groups or
+            filters by GPU type, which the CPU-hours cannot be split by.
+        cpu_uncounted ([`db.gpu_usage.Uncounted`], *optional*): Left out of the
+            CPU-hours, and why.
         email, display_name (`str`, *optional*): With `users.read_identity`, for
             people the owner may see.
     """
@@ -270,6 +275,9 @@ class UsageRow:
     period: Any = None
     email: str | None = None
     display_name: str | None = None
+    cpu_seconds: int | None = None
+    cpu_attempts: int | None = None
+    cpu_uncounted: Uncounted | None = None
 
 
 @dataclass(frozen=True)
@@ -742,6 +750,12 @@ class ApiTokenService:
         left_out = gpu_usage.uncounted(
             cursor, usage_filter, tuple(g for g in inner if g != "gpu_type")
         )
+        # The CPU-hours are by owner, Project, Platform and period, never by GPU
+        # type: a query that groups or filters by GPU type has none of them.
+        by_type = "gpu_type" in inner or query.gpu_types is not None
+        cpu_inner = tuple(g for g in inner if g != "gpu_type")
+        cpu_counted = () if by_type else gpu_usage.cpu_usage(cursor, usage_filter, cpu_inner)
+        cpu_left_out = () if by_type else gpu_usage.cpu_uncounted(cursor, usage_filter, cpu_inner)
 
         def visible(project_id: UUID | None, user_id: UUID | None) -> str | None:
             """The owner kind of a (Project, person) pair the token may see, else None."""
@@ -764,7 +778,12 @@ class ApiTokenService:
 
         rows: dict[tuple[str, ...], _Bucket] = {}
 
-        def bucket(part: GpuUsage | Uncounted, gpu_type: str | None) -> _Bucket | None:
+        def bucket(
+            part: GpuUsage | CpuUsage | Uncounted,
+            gpu_type: str | None,
+            *,
+            typed: bool = True,
+        ) -> _Bucket | None:
             kind = visible(part.project_id, part.user_id) if per_user else None
             if per_user and kind is None:
                 return None
@@ -779,7 +798,7 @@ class ApiTokenService:
                 values["project_id"] = part.project_id
             if "platform" in group_by:
                 values["platform_id"] = part.platform_id
-            if "gpu_type" in group_by:
+            if "gpu_type" in group_by and typed:
                 values["gpu_type"] = gpu_type
             if "day" in group_by or "month" in group_by:
                 values["period"] = part.period
@@ -803,6 +822,18 @@ class ApiTokenService:
                     (part.running, part.pending, part.unavailable, part.incomplete)
                 ):
                     entry.uncounted[i] += n
+        for part in cpu_counted:
+            entry = bucket(part, None, typed=False)
+            if entry is not None:
+                entry.cpu_seconds += part.cpu_seconds
+                entry.cpu_attempts += part.attempts
+        for part in cpu_left_out:
+            entry = bucket(part, None, typed=False)
+            if entry is not None:
+                for i, n in enumerate(
+                    (part.running, part.pending, part.unavailable, part.incomplete)
+                ):
+                    entry.cpu_uncounted[i] += n
 
         ordered = sorted(rows)
         if query.after is not None:
@@ -870,6 +901,18 @@ class ApiTokenService:
                     period=values.get("period"),
                     email=email,
                     display_name=name,
+                    cpu_seconds=entry.cpu_seconds if not by_type else None,
+                    cpu_attempts=entry.cpu_attempts if not by_type else None,
+                    cpu_uncounted=(
+                        Uncounted(
+                            entry.cpu_uncounted[0],
+                            entry.cpu_uncounted[1],
+                            entry.cpu_uncounted[2],
+                            entry.cpu_uncounted[3],
+                        )
+                        if not by_type
+                        else None
+                    ),
                 )
             )
         ids = {r.platform_id for r in result if r.platform_id is not None}
@@ -902,6 +945,9 @@ class _Bucket:
     attempts: int = 0
     uncounted: list[int] = field(default_factory=lambda: [0, 0, 0, 0])
     projects: set[UUID] = field(default_factory=set)
+    cpu_seconds: int = 0
+    cpu_attempts: int = 0
+    cpu_uncounted: list[int] = field(default_factory=lambda: [0, 0, 0, 0])
 
 
 def _now(cursor: psycopg.Cursor[dict[str, Any]]) -> datetime:
