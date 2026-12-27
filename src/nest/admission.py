@@ -3108,7 +3108,7 @@ class RegistryAdmission:
     ) -> None:
         """
         Stores a final execution attempt's interconnect preflight report
-        (`interconnect.json`, migration 0054) once, read from its artifact
+        (`interconnect.json`, migration 0056) once, read from its artifact
         directory and re-validated by
         [`db.ExecutionRegistry.record_interconnect`]. Best effort: a missing,
         unreadable or malformed (including deeply nested) report, or any error

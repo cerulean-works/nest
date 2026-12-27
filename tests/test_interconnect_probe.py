@@ -5,7 +5,6 @@ import json
 import os
 import shutil
 import sys
-from datetime import UTC, datetime
 
 import pytest
 from fake_hpc import FakeHpc
@@ -334,54 +333,24 @@ def test_xid_errors_are_recorded_but_informational(gpu_node):
     assert report["reason_code"] == "all_passed"
     assert report["xid"]["errors"] == 2
     assert report["xid"]["codes"] == [48, 79]
-    assert report["xid"]["job_errors"] is None
+    assert "job_errors" not in report["xid"]
     assert report["checks"]["xid"] == interconnect.WARN
 
 
-def _job_start_env(btime: int, offset: int) -> dict[str, str]:
-    return {
-        "NEST_PREFLIGHT_JOB_STARTED_AT": datetime.fromtimestamp(btime + offset, UTC).isoformat()
-    }
-
-
-def test_a_recent_xid_on_the_jobs_own_gpu_warns_a_single_gpu_probe(gpu_node):
-    hpc, root, environ = gpu_node
-    hpc.gpu_diagnostics(xid_lines=["[1500.000000] NVRM: Xid (PCI:0000:01:00): 79, recent"])
-    (root / "proc/stat").write_text("cpu  0\nbtime 1700000000\n")
-    report = _probe(root, environ, **_job_start_env(1_700_000_000, 1000))
-    assert (report["status"], report["reason_code"]) == (interconnect.WARN, "xid_errors")
-    assert report["checks"]["xid"] == interconnect.WARN
-    assert report["xid"]["errors"] == 1
-    assert report["xid"]["job_errors"] == 1
-    assert "on this job's GPUs since the job started" in report["reason"]
-
-
-def test_an_old_xid_or_an_xid_on_another_gpu_is_information_not_a_warning(gpu_node):
+def test_xid_lines_are_always_information_whatever_their_gpu_or_time(gpu_node):
     hpc, root, environ = gpu_node
     hpc.gpu_diagnostics(
         xid_lines=[
             "[100.000000] NVRM: Xid (PCI:0000:01:00): 48, old",
-            "[2000.000000] NVRM: Xid (PCI:0000:02:00): 79, another GPU",
+            "[2000.000000] NVRM: Xid (PCI:0000:02:00): 79, another GPU and recent",
         ]
     )
     (root / "proc/stat").write_text("btime 1700000000\n")
-    report = _probe(root, environ, **_job_start_env(1_700_000_000, 1000))
-    assert (report["status"], report["reason_code"]) == (interconnect.PASS, "all_passed")
-    assert report["checks"]["xid"] == interconnect.PASS
-    assert report["xid"]["errors"] == 2
-    assert report["xid"]["codes"] == [48, 79]
-    assert report["xid"]["job_errors"] == 0
-
-
-def test_an_xid_whose_job_attribution_cannot_be_told_stays_information(gpu_node):
-    hpc, root, environ = gpu_node
-    hpc.gpu_diagnostics(xid_lines=["NVRM: Xid (PCI:0000:01:00): 79, no timestamp"])
-    (root / "proc/stat").write_text("btime 1700000000\n")
-    report = _probe(root, environ, **_job_start_env(1_700_000_000, 1000))
+    report = _probe(root, environ)
     assert (report["status"], report["reason_code"]) == (interconnect.PASS, "all_passed")
     assert report["checks"]["xid"] == interconnect.WARN
-    assert report["xid"]["errors"] == 1
-    assert report["xid"]["job_errors"] is None
+    assert report["xid"]["errors"] == 2
+    assert report["xid"]["codes"] == [48, 79]
 
 
 def test_xid_falls_back_to_kern_log_when_dmesg_is_unreadable(gpu_node):
@@ -400,11 +369,12 @@ def test_xid_falls_back_to_kern_log_when_dmesg_is_unreadable(gpu_node):
     assert report["xid"]["errors"] == 2
     assert report["xid"]["codes"] == [48]
     assert report["checks"]["xid"] == interconnect.WARN
+    assert (report["status"], report["reason_code"]) == (interconnect.PASS, "all_passed")
 
 
-def test_inactive_nvlink_links_warn_when_the_job_holds_two_gpus(gpu_node):
+def test_inactive_nvlink_links_warn_when_the_job_holds_the_node_gpus(gpu_node):
     hpc, root, environ = gpu_node
-    hpc.gpu_diagnostics(nvlink_links=4, nvlink_active=2)
+    hpc.gpu_diagnostics(gpu_count=2, nvlink_links=4, nvlink_active=2)
     report = _probe(
         root,
         environ,
@@ -414,8 +384,76 @@ def test_inactive_nvlink_links_warn_when_the_job_holds_two_gpus(gpu_node):
     )
     assert report["status"] == interconnect.WARN
     assert report["reason_code"] == "nvlink_inactive"
-    assert report["nvlink"]["links"] == 4 and report["nvlink"]["active"] == 2
+    assert report["nvlink"]["links"] == 8 and report["nvlink"]["active"] == 4
     assert report["checks"]["nvlink"] == interconnect.WARN
+
+
+def test_ecc_is_information_only_when_the_node_lists_more_gpus_than_the_job_holds(gpu_node):
+    hpc, root, environ = gpu_node
+    hpc.gpu_diagnostics(gpu_count=2, ecc_uncorrected=[0, 1])
+    report = _probe(root, environ)
+    assert (report["status"], report["reason_code"]) == (
+        interconnect.PASS,
+        "gpu_scope_unattributed",
+    )
+    assert report["ecc"]["uncorrected"] == 1
+    assert report["checks"]["ecc"] == interconnect.WARN
+    assert report["gpu_scope"]["own"] is False
+
+
+def test_ecc_decides_when_the_node_lists_only_the_jobs_gpu(gpu_node):
+    hpc, root, environ = gpu_node
+    hpc.gpu_diagnostics(gpu_count=1, ecc_uncorrected=1)
+    report = _probe(root, environ)
+    assert (report["status"], report["reason_code"]) == (interconnect.WARN, "ecc_uncorrected")
+    assert report["checks"]["ecc"] == interconnect.WARN
+    assert report["gpu_scope"]["own"] is True
+
+
+def test_nvlink_is_information_only_when_the_node_lists_other_gpus(gpu_node):
+    hpc, root, environ = gpu_node
+    hpc.gpu_diagnostics(gpu_count=4, nvlink_links=4, nvlink_active=0)
+    report = _probe(
+        root,
+        environ,
+        CUDA_VISIBLE_DEVICES="0,1",
+        NEST_GPU_REQUESTED="2",
+        cuda_options={"count": 2},
+    )
+    assert (report["status"], report["reason_code"]) == (
+        interconnect.PASS,
+        "gpu_scope_unattributed",
+    )
+    assert report["nvlink"]["links"] == 16 and report["nvlink"]["active"] == 0
+    assert report["checks"]["nvlink"] == interconnect.WARN
+
+
+def test_a_shared_node_reports_the_unattributed_scope_even_when_ecc_is_clean(gpu_node):
+    hpc, root, environ = gpu_node
+    hpc.gpu_diagnostics(gpu_count=2)
+    report = _probe(root, environ)
+    assert (report["status"], report["reason_code"]) == (
+        interconnect.PASS,
+        "gpu_scope_unattributed",
+    )
+    assert report["ecc"]["uncorrected"] == 0
+    assert report["checks"]["ecc"] == interconnect.PASS
+
+
+def test_mig_mode_makes_ecc_and_nvlink_information_only(gpu_node):
+    hpc, root, environ = gpu_node
+    hpc.gpu_diagnostics(
+        gpu_count=1, mig_mode=True, ecc_uncorrected=1, nvlink_links=4, nvlink_active=0
+    )
+    report = _probe(root, environ)
+    assert (report["status"], report["reason_code"]) == (
+        interconnect.PASS,
+        "gpu_scope_unattributed",
+    )
+    assert report["ecc"]["uncorrected"] == 1
+    assert report["checks"]["ecc"] == interconnect.WARN
+    assert report["checks"]["nvlink"] == interconnect.WARN
+    assert report["gpu_scope"]["mig"] is True
 
 
 def test_inactive_nvlink_is_informational_on_a_one_gpu_call(gpu_node):
@@ -927,6 +965,21 @@ def test_parse_report_bounds_and_sanitizes_nested_fields():
     assert "CANARY_TOPO" not in json.dumps(normalized)
 
 
+def test_parse_report_keeps_gpu_scope_unattributed_and_drops_probe_only_scope():
+    raw = _summary()
+    raw["reason"] = interconnect.REASON_PHRASES["gpu_scope_unattributed"]
+    raw["reason_code"] = "gpu_scope_unattributed"
+    raw["gpu_scope"] = {"own": False, "nvidia_smi_gpus": 2, "job_gpus": 1, "mig": False}
+    raw["nodes"][0]["reason"] = raw["reason"]
+    raw["nodes"][0]["reason_code"] = "gpu_scope_unattributed"
+    normalized = interconnect.parse_report(raw)
+    assert normalized["status"] == interconnect.PASS
+    assert normalized["reason_code"] == "gpu_scope_unattributed"
+    assert normalized["nodes"][0]["reason_code"] == "gpu_scope_unattributed"
+    assert "gpu_scope" not in normalized
+    assert "gpu_scope" not in normalized["nodes"][0]
+
+
 def test_parse_report_normalizes_a_real_summarize_report(gpu_node, tmp_path):
     _hpc, root, environ = gpu_node
 
@@ -1020,3 +1073,239 @@ def test_summarize_treats_a_deeply_nested_node_report_as_missing(tmp_path):
     assert normalized["status"] == interconnect.INCONCLUSIVE
     assert normalized["reason_code"] == "nodes_missing"
     assert normalized["nodes"] == []
+
+
+# Retained text formats, drops and real values
+
+
+REAL_GPU_MODELS = [
+    "NVIDIA H100 80GB HBM3",
+    "NVIDIA H200",
+    "NVIDIA L40S",
+    "V100-SXM2",
+    "NVIDIA RTX 6000 Ada Generation",
+    "MIG 1g.10gb",
+    "NVIDIA A100-SXM4-40GB MIG 1g.10gb",
+    "1g.10gb",
+]
+REAL_HCA_NAMES = ["mlx5_0", "mlx5_bond_0", "bnxt_re0", "irdma0"]
+UNTRUSTED_TEXT = (
+    "/home/alice/private/runtime.sif",
+    "NCCL_DEBUG=INFO",
+    "nvidia-smi: GPU 0000:01:00.0 lost /dev/nvidia0",
+)
+
+
+def _text_field_cases():
+    def top(key):
+        def apply(raw, canary):
+            raw[key] = canary
+
+        return apply
+
+    def node(key):
+        def apply(raw, canary):
+            raw["nodes"][0][key] = canary
+
+        return apply
+
+    def nested(group, key):
+        def apply(raw, canary):
+            raw["nodes"][0][group][key] = canary
+
+        return apply
+
+    def hca(key):
+        def apply(raw, canary):
+            raw["nodes"][0]["hcas"][0][key] = canary
+
+        return apply
+
+    def port(key):
+        def apply(raw, canary):
+            raw["nodes"][0]["hcas"][0]["ports"][0][key] = canary
+
+        return apply
+
+    def library_key(raw, canary):
+        raw["nodes"][0]["libraries"][canary] = {"loaded": True}
+
+    def library_version(raw, canary):
+        raw["nodes"][0]["libraries"]["libnccl.so.2"]["version"] = canary
+
+    def library_providers(raw, canary):
+        raw["nodes"][0]["libraries"]["libibverbs.so.1"]["providers"] = [canary]
+
+    def check_name(raw, canary):
+        raw["nodes"][0]["checks"][canary] = interconnect.PASS
+
+    def check_status(raw, canary):
+        raw["nodes"][0]["checks"]["ecc"] = canary
+
+    return [
+        ("report.mode", top("mode"), True),
+        ("report.recorded_at", top("recorded_at"), True),
+        ("report.started_at", top("started_at"), True),
+        ("report.finished_at", top("finished_at"), True),
+        ("report.platform_id", top("platform_id"), True),
+        ("report.slurm_job_id", top("slurm_job_id"), True),
+        ("report.image_sha256", top("image_sha256"), True),
+        ("report.reason", top("reason"), False),
+        ("report.reason_code", top("reason_code"), False),
+        ("node.started_at", node("started_at"), True),
+        ("node.finished_at", node("finished_at"), True),
+        ("node.devices", lambda raw, c: raw["nodes"][0].update(devices=[c]), True),
+        ("node.hcas.name", hca("name"), True),
+        ("node.hcas.port", port("port"), True),
+        ("node.hcas.state", port("state"), True),
+        ("node.hcas.link_layer", port("link_layer"), True),
+        ("node.hcas.rate", port("rate"), True),
+        ("node.verbs.devices", lambda raw, c: raw["nodes"][0]["verbs"].update(devices=[c]), True),
+        ("node.gpu.visible", lambda raw, c: raw["nodes"][0]["gpu"].update(visible=[c]), True),
+        ("node.gpu.driver", nested("gpu", "driver"), True),
+        ("node.gpu.cuda", nested("gpu", "cuda"), True),
+        ("node.gpu.models", lambda raw, c: raw["nodes"][0]["gpu"].update(models=[c]), True),
+        ("node.gpu.names", lambda raw, c: raw["nodes"][0]["gpu"].update(names=[c]), True),
+        ("node.libraries.name", library_key, True),
+        ("node.libraries.version", library_version, True),
+        ("node.libraries.providers", library_providers, True),
+        ("node.nccl_env", lambda raw, c: raw["nodes"][0].update(nccl_env=[c]), True),
+        ("node.checks.name", check_name, True),
+        ("node.checks.status", check_status, True),
+        ("node.reason", node("reason"), False),
+        ("node.reason_code", node("reason_code"), False),
+    ]
+
+
+def test_parse_report_accepts_real_gpu_hca_and_provider_names_without_drops():
+    raw = _summary()
+    node = raw["nodes"][0]
+    node["gpu"]["models"] = list(REAL_GPU_MODELS)
+    node["gpu"]["names"] = list(REAL_GPU_MODELS)
+    node["gpu"]["visible"] = ["0", "1", "0000:3b:00.0", "PCI:0000:3b:00.0", "GPU-1234abcd"]
+    node["hcas"] = [
+        {
+            "name": name,
+            "ports": [
+                {
+                    "port": "1",
+                    "state": "ACTIVE",
+                    "link_layer": "InfiniBand" if index % 2 == 0 else "Ethernet",
+                    "rate": "400 Gb/sec (4X NDR)",
+                }
+            ],
+        }
+        for index, name in enumerate(REAL_HCA_NAMES)
+    ]
+    node["verbs"]["devices"] = list(REAL_HCA_NAMES)
+    node["devices"] = ["rdma_cm", "uverbs0", "uverbs1"]
+    node["libraries"]["libibverbs.so.1"]["providers"] = [
+        "libmlx5-rdmav34.so",
+        "libbnxt_re-rdmav34.so",
+        "libirdma-rdmav34.so",
+    ]
+    normalized = interconnect.parse_report(raw)
+    assert normalized["status"] == interconnect.PASS
+    assert normalized["dropped_values"] == 0
+    normalized_node = normalized["nodes"][0]
+    assert normalized_node["gpu"]["models"] == REAL_GPU_MODELS
+    assert normalized_node["gpu"]["names"] == REAL_GPU_MODELS
+    assert normalized_node["gpu"]["visible"] == [
+        "0",
+        "1",
+        "0000:3b:00.0",
+        "PCI:0000:3b:00.0",
+        "GPU-1234abcd",
+    ]
+    assert [hca["name"] for hca in normalized_node["hcas"]] == REAL_HCA_NAMES
+    assert normalized_node["verbs"]["devices"] == REAL_HCA_NAMES
+    assert normalized_node["libraries"]["libibverbs.so.1"]["providers"] == [
+        "libmlx5-rdmav34.so",
+        "libbnxt_re-rdmav34.so",
+        "libirdma-rdmav34.so",
+    ]
+    stored = interconnect.normalize_stored_report(raw)
+    assert stored["dropped_values"] == 0
+    assert stored["nodes"][0]["gpu"]["models"] == REAL_GPU_MODELS
+    assert [hca["name"] for hca in stored["nodes"][0]["hcas"]] == REAL_HCA_NAMES
+
+
+def test_parse_report_drops_untrusted_values_in_every_text_field_and_counts_them():
+    for name, mutate, counted in _text_field_cases():
+        for canary in UNTRUSTED_TEXT:
+            raw = _summary()
+            mutate(raw, canary)
+            normalized = interconnect.parse_report(raw)
+            serialized = json.dumps(normalized)
+            assert canary not in serialized, (name, canary)
+            assert normalized["status"] == interconnect.PASS, (name, canary)
+            assert normalized["reason_code"] == "all_passed", (name, canary)
+            assert normalized["nodes"][0]["status"] == interconnect.PASS, (name, canary)
+            if counted:
+                assert normalized["dropped_values"] >= 1, (name, canary)
+            stored = interconnect.normalize_stored_report(normalized)
+            assert stored == normalized, (name, canary)
+            relisted = json.dumps(stored)
+            assert canary not in relisted, (name, canary)
+
+
+def test_normalize_stored_report_drops_untrusted_values_idempotently_and_keeps_status():
+    raw = _summary()
+    raw["dropped_values"] = 3
+    for _name, mutate, _counted in _text_field_cases():
+        mutate(raw, UNTRUSTED_TEXT[0])
+    raw["mode"] = UNTRUSTED_TEXT[1]
+    raw["started_at"] = UNTRUSTED_TEXT[2]
+    raw["nodes"][0]["checks"]["ecc"] = UNTRUSTED_TEXT[2]
+    normalized = interconnect.normalize_stored_report(raw)
+    serialized = json.dumps(normalized)
+    for canary in UNTRUSTED_TEXT:
+        assert canary not in serialized
+    assert normalized["status"] == interconnect.PASS
+    assert normalized["reason"] is None
+    assert normalized["reason_code"] is None
+    assert normalized["nodes"][0]["status"] == interconnect.PASS
+    assert normalized["nodes"][0]["reason"] is None
+    assert normalized["nodes"][0]["reason_code"] is None
+    assert normalized["dropped_values"] > 3
+    assert interconnect.normalize_stored_report(normalized) == normalized
+    # An untrusted stored status is dropped (and counted), never exposed.
+    bad_status = _summary()
+    bad_status["dropped_values"] = 0
+    bad_status["status"] = UNTRUSTED_TEXT[0]
+    bad_status["nodes"][0]["status"] = UNTRUSTED_TEXT[0]
+    sanitized = interconnect.normalize_stored_report(bad_status)
+    assert UNTRUSTED_TEXT[0] not in json.dumps(sanitized)
+    assert sanitized["status"] is None
+    assert sanitized["nodes"][0]["status"] is None
+    assert sanitized["dropped_values"] == 2
+
+
+def test_dropped_values_do_not_change_a_warning_report_or_its_reason():
+    raw = _summary()
+    raw.update(
+        status=interconnect.WARN,
+        reason=interconnect.REASON_PHRASES["ecc_uncorrected"],
+        reason_code="ecc_uncorrected",
+    )
+    node = raw["nodes"][0]
+    node.update(
+        status=interconnect.WARN,
+        reason=raw["reason"],
+        reason_code="ecc_uncorrected",
+    )
+    node["checks"]["ecc"] = interconnect.WARN
+    node["ecc"]["uncorrected"] = 2
+    node["gpu"]["models"] = [UNTRUSTED_TEXT[0], "NVIDIA H100 80GB HBM3"]
+    node["hcas"][0]["name"] = UNTRUSTED_TEXT[1]
+    node["libraries"]["libnccl.so.2"]["version"] = UNTRUSTED_TEXT[2]
+    normalized = interconnect.parse_report(raw)
+    assert normalized["status"] == interconnect.WARN
+    assert normalized["reason_code"] == "ecc_uncorrected"
+    assert normalized["nodes"][0]["status"] == interconnect.WARN
+    assert normalized["nodes"][0]["reason_code"] == "ecc_uncorrected"
+    assert normalized["nodes"][0]["gpu"]["models"] == ["NVIDIA H100 80GB HBM3"]
+    assert normalized["nodes"][0]["hcas"] == []
+    assert normalized["dropped_values"] == 3
+    stored = interconnect.normalize_stored_report(normalized)
+    assert stored == normalized

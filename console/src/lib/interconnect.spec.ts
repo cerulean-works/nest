@@ -42,6 +42,9 @@ describe('interconnect', () => {
 		expect(interconnectReason('skipped_cpu_only')).toBe('CPU-only call');
 		expect(interconnectReason('CPU-only call')).toBe('CPU-only call');
 		expect(interconnectReason('no RDMA port is active')).toBe('no RDMA port is active');
+		expect(interconnectReason('gpu_scope_unattributed')).toBe(
+			"ECC and NVLink are information only because the GPUs on the node cannot be told apart from this job's GPUs"
+		);
 		expect(interconnectReason('a code from a newer Controller')).toBe(
 			'No recognized reason was given.'
 		);
@@ -109,12 +112,15 @@ describe('interconnect', () => {
 				{
 					name: 'mlx5_0',
 					ports: [
-						{ port: '1', state: '4: ACTIVE', link_layer: 'InfiniBand', rate: '200 Gb/s' },
+						{ port: '1', state: 'ACTIVE', link_layer: 'InfiniBand', rate: '400 Gb/sec (4X NDR)' },
 						{ port: '2', state: null, link_layer: null, rate: null }
 					]
 				}
 			])
-		).toEqual(['mlx5_0 port 1: 4: ACTIVE · InfiniBand · 200 Gb/s', 'mlx5_0 port 2: Not recorded']);
+		).toEqual([
+			'mlx5_0 port 1: ACTIVE · InfiniBand · 400 Gb/sec (4X NDR)',
+			'mlx5_0 port 2: Not recorded'
+		]);
 		expect(interconnectLibraryName('libnccl.so.2')).toBe('NCCL');
 		expect(interconnectLibraryName('libucp.so.0')).toBe('UCX');
 		expect(interconnectLibraryName('libmpi.so.40')).toBe('MPI');
@@ -249,5 +255,225 @@ describe('interconnect', () => {
 			reason: 'a phrase from a newer Controller'
 		});
 		expect(unknown?.reason_code).toBeNull();
+	});
+});
+
+type RawObject = Record<string, unknown>;
+
+function rawReport(): RawObject {
+	return {
+		status: 'PASS',
+		reason: 'all applicable checks passed',
+		reason_code: 'all_passed',
+		mode: 'warn',
+		node_count: 1,
+		recorded_at: '2026-01-02T03:04:06+00:00',
+		started_at: '2026-01-02T03:04:05+00:00',
+		finished_at: '2026-01-02T03:04:06+00:00',
+		platform_id: 'nano4',
+		slurm_job_id: '4242',
+		image_sha256: 'a'.repeat(64),
+		nodes: [
+			{
+				node: 0,
+				status: 'PASS',
+				reason: 'all applicable checks passed',
+				reason_code: 'all_passed',
+				started_at: '2026-01-02T03:04:05+00:00',
+				finished_at: '2026-01-02T03:04:06+00:00',
+				devices: ['uverbs0'],
+				hcas: [
+					{
+						name: 'mlx5_0',
+						ports: [
+							{
+								port: '1',
+								state: 'ACTIVE',
+								link_layer: 'InfiniBand',
+								rate: '400 Gb/sec (4X NDR)'
+							}
+						]
+					}
+				],
+				verbs: { loaded: true, devices: ['mlx5_0'] },
+				node_gpus: 1,
+				gpu: {
+					requested: 1,
+					visible: ['0'],
+					expected: 1,
+					count: 1,
+					driver: '570.86.15',
+					cuda: '13.2',
+					models: ['NVIDIA H100 80GB HBM3'],
+					names: ['NVIDIA H100 80GB HBM3']
+				},
+				ecc: { readable: true, uncorrected: 0, corrected: 0 },
+				xid: { readable: true, errors: 0, codes: [] },
+				nvlink: { readable: true, links: 1, active: 1 },
+				peermem: { readable: true, loaded: true },
+				checks: { gpu_visibility: 'PASS' },
+				libraries: {
+					'libibverbs.so.1': { loaded: true, providers: ['libmlx5-rdmav34.so'] },
+					'libnccl.so.2': { loaded: true, version: '2.21.5' }
+				},
+				nccl_env: ['NCCL_DEBUG']
+			}
+		]
+	};
+}
+
+function step(root: unknown, key: string | number): unknown {
+	return (root as Record<string | number, unknown>)[key];
+}
+
+function setAt(root: RawObject, path: (string | number)[], value: unknown): void {
+	let target: unknown = root;
+	for (const key of path.slice(0, -1)) target = step(target, key);
+	const last = path[path.length - 1];
+	(target as Record<string | number, unknown>)[last] = value;
+}
+
+describe('retained text formats', () => {
+	const canaries = [
+		'/home/alice/private/runtime.sif',
+		'NCCL_DEBUG=INFO',
+		'nvidia-smi: GPU 0000:01:00.0 lost /dev/nvidia0'
+	];
+	const node = ['nodes', 0];
+
+	const cases: [string, (root: RawObject, canary: string) => void][] = [
+		['report.mode', (r, c) => setAt(r, ['mode'], c)],
+		['report.recorded_at', (r, c) => setAt(r, ['recorded_at'], c)],
+		['report.started_at', (r, c) => setAt(r, ['started_at'], c)],
+		['report.finished_at', (r, c) => setAt(r, ['finished_at'], c)],
+		['report.platform_id', (r, c) => setAt(r, ['platform_id'], c)],
+		['report.slurm_job_id', (r, c) => setAt(r, ['slurm_job_id'], c)],
+		['report.image_sha256', (r, c) => setAt(r, ['image_sha256'], c)],
+		['report.reason', (r, c) => setAt(r, ['reason'], c)],
+		['report.reason_code', (r, c) => setAt(r, ['reason_code'], c)],
+		['node.started_at', (r, c) => setAt(r, [...node, 'started_at'], c)],
+		['node.finished_at', (r, c) => setAt(r, [...node, 'finished_at'], c)],
+		['node.devices', (r, c) => setAt(r, [...node, 'devices'], [c])],
+		['node.hcas.name', (r, c) => setAt(r, [...node, 'hcas', 0, 'name'], c)],
+		['node.hcas.port', (r, c) => setAt(r, [...node, 'hcas', 0, 'ports', 0, 'port'], c)],
+		['node.hcas.state', (r, c) => setAt(r, [...node, 'hcas', 0, 'ports', 0, 'state'], c)],
+		['node.hcas.link_layer', (r, c) => setAt(r, [...node, 'hcas', 0, 'ports', 0, 'link_layer'], c)],
+		['node.hcas.rate', (r, c) => setAt(r, [...node, 'hcas', 0, 'ports', 0, 'rate'], c)],
+		['node.verbs.devices', (r, c) => setAt(r, [...node, 'verbs', 'devices'], [c])],
+		['node.gpu.visible', (r, c) => setAt(r, [...node, 'gpu', 'visible'], [c])],
+		['node.gpu.driver', (r, c) => setAt(r, [...node, 'gpu', 'driver'], c)],
+		['node.gpu.cuda', (r, c) => setAt(r, [...node, 'gpu', 'cuda'], c)],
+		['node.gpu.models', (r, c) => setAt(r, [...node, 'gpu', 'models'], [c])],
+		['node.gpu.names', (r, c) => setAt(r, [...node, 'gpu', 'names'], [c])],
+		[
+			'node.libraries.name',
+			(r, c) => {
+				const libraries = step(step(r, 'nodes'), 0);
+				const entries = step(libraries, 'libraries') as RawObject;
+				entries[c] = { loaded: true };
+			}
+		],
+		[
+			'node.libraries.version',
+			(r, c) => setAt(r, [...node, 'libraries', 'libnccl.so.2', 'version'], c)
+		],
+		[
+			'node.libraries.providers',
+			(r, c) => setAt(r, [...node, 'libraries', 'libibverbs.so.1', 'providers'], [c])
+		],
+		['node.nccl_env', (r, c) => setAt(r, [...node, 'nccl_env'], [c])],
+		[
+			'node.checks.name',
+			(r, c) => {
+				const checks = step(step(step(r, 'nodes'), 0), 'checks') as RawObject;
+				checks[c] = 'PASS';
+			}
+		],
+		['node.checks.status', (r, c) => setAt(r, [...node, 'checks', 'ecc'], c)],
+		['node.reason', (r, c) => setAt(r, [...node, 'reason'], c)],
+		['node.reason_code', (r, c) => setAt(r, [...node, 'reason_code'], c)]
+	];
+
+	it('drops every untrusted text field value and counts it without changing a status', () => {
+		for (const [name, mutate] of cases) {
+			for (const canary of canaries) {
+				const raw = rawReport();
+				mutate(raw, canary);
+				const parsed = parseInterconnectReport(raw);
+				expect(parsed, `${name}: ${canary}`).not.toBeNull();
+				expect(JSON.stringify(parsed), `${name}: ${canary}`).not.toContain(canary);
+				expect(parsed?.status, `${name}: ${canary}`).toBe('PASS');
+				expect(parsed?.nodes[0].status, `${name}: ${canary}`).toBe('PASS');
+				expect(parsed?.dropped_values, `${name}: ${canary}`).toBeGreaterThanOrEqual(1);
+			}
+		}
+	});
+
+	it('keeps a base dropped counter and rejects an invalid report status', () => {
+		const raw = rawReport();
+		raw.dropped_values = 7;
+		setAt(raw, ['gpu'], null);
+		setAt(raw, [...node, 'gpu', 'models'], ['/home/alice/private/runtime.sif']);
+		const parsed = parseInterconnectReport(raw);
+		expect(parsed?.dropped_values).toBe(8);
+		const negative = parseInterconnectReport({ ...rawReport(), dropped_values: -3 });
+		expect(negative?.dropped_values).toBe(0);
+		const badStatus = rawReport();
+		badStatus.status = '/home/alice/private/runtime.sif';
+		expect(parseInterconnectReport(badStatus)).toBeNull();
+		const badNodeStatus = rawReport();
+		setAt(badNodeStatus, [...node, 'status'], 'nvidia-smi: GPU lost');
+		expect(parseInterconnectReport(badNodeStatus)).toBeNull();
+	});
+
+	it('accepts real GPU, HCA and provider names without drops', () => {
+		const raw = rawReport();
+		const models = [
+			'NVIDIA H100 80GB HBM3',
+			'NVIDIA H200',
+			'NVIDIA L40S',
+			'V100-SXM2',
+			'NVIDIA RTX 6000 Ada Generation',
+			'MIG 1g.10gb',
+			'NVIDIA A100-SXM4-40GB MIG 1g.10gb',
+			'1g.10gb'
+		];
+		const hcas = ['mlx5_0', 'mlx5_bond_0', 'bnxt_re0', 'irdma0'];
+		setAt(raw, [...node, 'gpu', 'models'], models);
+		setAt(raw, [...node, 'gpu', 'names'], models);
+		setAt(raw, [...node, 'gpu', 'visible'], ['0', '0000:3b:00.0', 'PCI:0000:3b:00.0']);
+		setAt(
+			raw,
+			[...node, 'hcas'],
+			hcas.map((name, index) => ({
+				name,
+				ports: [
+					{
+						port: '1',
+						state: 'ACTIVE',
+						link_layer: index % 2 === 0 ? 'InfiniBand' : 'Ethernet',
+						rate: '400 Gb/sec (4X NDR)'
+					}
+				]
+			}))
+		);
+		setAt(raw, [...node, 'verbs', 'devices'], hcas);
+		setAt(
+			raw,
+			[...node, 'libraries', 'libibverbs.so.1', 'providers'],
+			['libmlx5-rdmav34.so', 'libbnxt_re-rdmav34.so', 'libirdma-rdmav34.so']
+		);
+		const parsed = parseInterconnectReport(raw);
+		expect(parsed?.dropped_values).toBe(0);
+		expect(parsed?.nodes[0].gpu?.models).toEqual(models);
+		expect(parsed?.nodes[0].gpu?.names).toEqual(models);
+		expect(parsed?.nodes[0].gpu?.visible).toEqual(['0', '0000:3b:00.0', 'PCI:0000:3b:00.0']);
+		expect(parsed?.nodes[0].hcas.map((hca) => hca.name)).toEqual(hcas);
+		expect(parsed?.nodes[0].verbs?.devices).toEqual(hcas);
+		expect(parsed?.nodes[0].libraries['libibverbs.so.1'].providers).toEqual([
+			'libmlx5-rdmav34.so',
+			'libbnxt_re-rdmav34.so',
+			'libirdma-rdmav34.so'
+		]);
 	});
 });

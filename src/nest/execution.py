@@ -45,6 +45,7 @@ from typing import Any, cast
 
 import grpc
 
+from . import interconnect
 from ._logging import get_logger, operation, request_context, strip_sgr
 from .client import (
     ControllerFeatures,
@@ -307,7 +308,7 @@ def _interconnect_node_from_proto(
 
 def _interconnect_from_proto(message: execution_pb2.ExecutionInterconnect) -> dict[str, Any]:
     """The normalized report shape an `ExecutionStatus.interconnect` carries."""
-    return {
+    raw = {
         "status": message.status,
         "reason": message.reason,
         "reason_code": message.reason_code or None,
@@ -320,7 +321,9 @@ def _interconnect_from_proto(message: execution_pb2.ExecutionInterconnect) -> di
         "slurm_job_id": message.slurm_job_id or None,
         "image_sha256": message.image_sha256 or None,
         "nodes": [_interconnect_node_from_proto(node) for node in message.nodes],
+        "dropped_values": message.dropped_values,
     }
+    return interconnect.normalize_stored_report(raw)
 
 
 @dataclass(frozen=True)

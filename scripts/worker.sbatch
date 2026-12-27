@@ -35,11 +35,6 @@
 
 set -euo pipefail
 
-# When this job started, so the preflight can tell XID errors since this job started
-# from older errors in the kernel log.
-JOB_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%S+00:00)"
-export JOB_STARTED_AT
-
 # Receive unique execution ID
 JOB_ID="${1:?Missing execution ID}"
 
@@ -524,8 +519,7 @@ probe_node() {
     gpu_setup
     nest_python no-sync "${GPU_ARGS[@]}" \
         --env "NEST_GPU_REQUESTED=$GPU_REQUEST" \
-        --env "NEST_INTERCONNECT_NODES=${NEST_PREFLIGHT_NODES:-1}" \
-        --env "NEST_PREFLIGHT_JOB_STARTED_AT=$JOB_STARTED_AT" -- \
+        --env "NEST_INTERCONNECT_NODES=${NEST_PREFLIGHT_NODES:-1}" -- \
         -m nest.interconnect probe \
         "/workspace/jobs/$JOB_PATH/interconnect/node-${node}.json"
 }

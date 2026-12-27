@@ -208,7 +208,7 @@ def interconnect_report():
                         ports=[
                             execution_pb2.ExecutionInterconnectPort(
                                 port="1",
-                                state="4: ACTIVE",
+                                state="ACTIVE",
                                 link_layer="InfiniBand",
                                 rate="400 Gb/sec (4X NDR)",
                             )
@@ -271,6 +271,7 @@ def normalized_interconnect():
         "platform_id": "nano4",
         "slurm_job_id": "4242",
         "image_sha256": "ab" * 32,
+        "dropped_values": 0,
         "nodes": [
             {
                 "node": 0,
@@ -286,7 +287,7 @@ def normalized_interconnect():
                         "ports": [
                             {
                                 "port": "1",
-                                "state": "4: ACTIVE",
+                                "state": "ACTIVE",
                                 "link_layer": "InfiniBand",
                                 "rate": "400 Gb/sec (4X NDR)",
                             }

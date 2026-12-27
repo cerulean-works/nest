@@ -245,7 +245,7 @@ class ExecutionStatus(_message.Message):
     def __init__(self, execution_id: _Optional[str] = ..., state: _Optional[str] = ..., acknowledgement: _Optional[str] = ..., attempt: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., slurm_state: _Optional[str] = ..., platform: _Optional[str] = ..., error_kind: _Optional[str] = ..., error_message: _Optional[str] = ..., cancel_requested: _Optional[bool] = ..., evidence: _Optional[str] = ..., terminal: _Optional[bool] = ..., created_at: _Optional[str] = ..., updated_at: _Optional[str] = ..., exit_code_known: _Optional[bool] = ..., exit_code: _Optional[int] = ..., exit_signal: _Optional[int] = ..., outcome: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ..., runtime_digest: _Optional[str] = ..., accounting: _Optional[_Union[AttemptAccounting, _Mapping]] = ..., stage: _Optional[str] = ..., environment_build: _Optional[_Union[EnvironmentBuild, _Mapping]] = ..., observed_gpu_type: _Optional[str] = ..., observed_slurm: _Optional[_Union[ObservedSlurm, _Mapping]] = ..., placement: _Optional[_Union[PartitionPlacement, _Mapping]] = ..., interconnect: _Optional[_Union[ExecutionInterconnect, _Mapping]] = ...) -> None: ...
 
 class ExecutionInterconnect(_message.Message):
-    __slots__ = ("status", "reason", "reason_code", "mode", "node_count", "recorded_at", "started_at", "finished_at", "platform_id", "slurm_job_id", "image_sha256", "nodes")
+    __slots__ = ("status", "reason", "reason_code", "mode", "node_count", "recorded_at", "started_at", "finished_at", "platform_id", "slurm_job_id", "image_sha256", "nodes", "dropped_values")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     REASON_FIELD_NUMBER: _ClassVar[int]
     REASON_CODE_FIELD_NUMBER: _ClassVar[int]
@@ -258,6 +258,7 @@ class ExecutionInterconnect(_message.Message):
     SLURM_JOB_ID_FIELD_NUMBER: _ClassVar[int]
     IMAGE_SHA256_FIELD_NUMBER: _ClassVar[int]
     NODES_FIELD_NUMBER: _ClassVar[int]
+    DROPPED_VALUES_FIELD_NUMBER: _ClassVar[int]
     status: str
     reason: str
     reason_code: str
@@ -270,7 +271,8 @@ class ExecutionInterconnect(_message.Message):
     slurm_job_id: str
     image_sha256: str
     nodes: _containers.RepeatedCompositeFieldContainer[ExecutionInterconnectNode]
-    def __init__(self, status: _Optional[str] = ..., reason: _Optional[str] = ..., reason_code: _Optional[str] = ..., mode: _Optional[str] = ..., node_count: _Optional[int] = ..., recorded_at: _Optional[str] = ..., started_at: _Optional[str] = ..., finished_at: _Optional[str] = ..., platform_id: _Optional[str] = ..., slurm_job_id: _Optional[str] = ..., image_sha256: _Optional[str] = ..., nodes: _Optional[_Iterable[_Union[ExecutionInterconnectNode, _Mapping]]] = ...) -> None: ...
+    dropped_values: int
+    def __init__(self, status: _Optional[str] = ..., reason: _Optional[str] = ..., reason_code: _Optional[str] = ..., mode: _Optional[str] = ..., node_count: _Optional[int] = ..., recorded_at: _Optional[str] = ..., started_at: _Optional[str] = ..., finished_at: _Optional[str] = ..., platform_id: _Optional[str] = ..., slurm_job_id: _Optional[str] = ..., image_sha256: _Optional[str] = ..., nodes: _Optional[_Iterable[_Union[ExecutionInterconnectNode, _Mapping]]] = ..., dropped_values: _Optional[int] = ...) -> None: ...
 
 class ExecutionInterconnectNode(_message.Message):
     __slots__ = ("node", "status", "reason", "reason_code", "started_at", "finished_at", "devices", "hcas", "verbs_loaded", "verbs_devices", "node_gpus", "gpu", "ecc", "xid", "nvlink", "peermem", "checks", "libraries", "nccl_env")

@@ -872,29 +872,45 @@ does not prove that NCCL will use RDMA. A missing optional tool or unreadable
 optional file is recorded as `UNSUPPORTED`, never as success. It runs on each
 allocated node inside the call's own container before the user's function or
 ranks start; a single-node call's node reports its GPU model, driver and CUDA
-version, ECC and XID state, NVLink state (when the node holds two or more GPUs),
-`nvidia_peermem` (which matters only on a multi-node call), RDMA/HCA ports,
-communication library versions and `NCCL_*` variable names — never their values,
-node hostnames, interface names, NVLink topology lines or the image path. The
-inter-node fabric is informational rather than a failure on a single-node call.
-XID errors count only when they can be attributed to the job's own GPUs since it
-started; old entries, entries for other GPUs and entries whose attribution cannot
-be told are information only and never decide the result, in `warn` and `fail`
-alike. The worker reuses the environment's real image SHA-256 when it computes one
-for the runtime identity; when a GPU call has no project environment, it caches a
-digest by the image file's size, mtime and inode for preflight provenance only, so
-repeated calls do not hash the whole SIF again. The environment's runtime identity
-always hashes the image itself, never the cache. Use `fail` only on a Platform whose nodes are expected to pass: on a
+version, ECC and XID state, NVLink state, `nvidia_peermem` (which matters only on
+a multi-node call), RDMA/HCA ports, communication library versions and `NCCL_*`
+variable names — never their values, node hostnames, interface names, NVLink
+topology lines or the image path. The inter-node fabric is informational rather
+than a failure on a single-node call. XID errors are always information only and
+never decide the result, in `warn` and `fail` alike: the kernel log covers the
+whole boot and every GPU on the node, and its timestamps cannot be compared
+reliably with the job's start. ECC and NVLink decide the result only when
+`nvidia-smi` lists the job's own GPUs — it ignores `CUDA_VISIBLE_DEVICES`, so the
+node must list exactly as many GPUs as the job holds there and none may be in MIG
+mode. Otherwise they are information only, and a call that would pass records the
+`gpu_scope_unattributed` reason code because the node's GPUs cannot be told
+apart from the job's. On a site that does not limit a job to its GPUs (for
+example with device cgroups), ECC and NVLink are therefore information only for
+jobs that hold part of a node. The worker reuses the environment's real image
+SHA-256 when it computes one for the runtime identity; when a GPU call has no
+project environment, it caches a digest by the image file's size, mtime and inode
+for preflight provenance only, so repeated calls do not hash the whole SIF again.
+The environment's runtime identity always hashes the image itself, never the
+cache. Use `fail` only on a Platform whose nodes are expected to pass: on a
 site without RDMA every multi-node GPU call could fail (single-node calls do not
 require the inter-node fabric or peermem, and NVLink counts only when the job
-holds two or more GPUs on the node). `fail` also requires a deployed worker
+holds two or more of the node's GPUs and `nvidia-smi` lists them all and none is
+in MIG mode). `fail` also requires a deployed worker
 script that runs the preflight; with an older script, a GPU call is refused with
 `WorkerProtocolError` before anything is staged. In `warn` mode a failure of the
 check or its summary never stops the call. The recorded result is stored with
 the attempt (the Controller's collection time is `recorded_at`) and shown by
 `GetExecution`, the Console and the SDK/CLI; the job's own code can change the
-file after the preflight, so treat the report as a troubleshooting hint, not
-evidence. See [Interconnect preflight](multinode#interconnect-preflight).
+file after the preflight. Its trust boundary is simple: the report is what the job says about its node; its author can write into it, so it is no proof.
+Retained text must fit the format table shared by report validation and stored
+reads (fixed lists for statuses, modes, port states, link layers, check names
+and library names; letters, digits, `_`, `-` and `.` for device, HCA and provider
+names, starting with a letter or digit, with `:` only in a PCI address; digits
+with fixed units or separators for rates and versions; letters, digits, spaces
+and `()._+-` for GPU models, starting with a letter or digit); a value that does
+not fit is dropped and counted in `dropped_values`, the rest of the report stays,
+and a dropped value never changes a status. See
+[Interconnect preflight](multinode#interconnect-preflight).
 
 #### Migrating from Compute Provider settings
 

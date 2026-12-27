@@ -536,6 +536,7 @@ def test_fail_mode_refuses_a_single_process_gpu_call_before_the_function(start, 
 
 
 def test_a_single_node_gpu_call_is_checked_and_passes_in_fail_mode(start, hpc):
+    hpc.gpu_diagnostics(gpu_count=2)
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
 
     @nest.remote(gpu=2, nodes=1)
@@ -548,7 +549,7 @@ def test_a_single_node_gpu_call_is_checked_and_passes_in_fail_mode(start, hpc):
     job = _worker(hpc)
     assert job["args"][7:] == ["distributed", "fail", "60", "default", hpc.bundle_id]
     report = _report(hpc, job)
-    assert report["status"] == interconnect.PASS
+    assert (report["status"], report["reason_code"]) == (interconnect.PASS, "all_passed")
     assert report["node_count"] == 1
     assert [node["node"] for node in report["nodes"]] == [0]
     assert report["nodes"][0]["gpu"]["count"] == 2
@@ -558,7 +559,7 @@ def test_a_single_node_gpu_call_is_checked_and_passes_in_fail_mode(start, hpc):
 
 
 def test_fail_mode_refuses_a_single_node_gpu_call_before_any_rank(start, hpc):
-    hpc.gpu_diagnostics(ecc_uncorrected=1)
+    hpc.gpu_diagnostics(gpu_count=2, ecc_uncorrected=1)
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
 
     @nest.remote(gpu=2, nodes=1)
@@ -583,7 +584,7 @@ def test_fail_mode_refuses_a_single_node_gpu_call_before_any_rank(start, hpc):
 
 
 def test_a_single_node_gpu_warning_proceeds_in_warn_mode(start, hpc):
-    hpc.gpu_diagnostics(ecc_uncorrected=1)
+    hpc.gpu_diagnostics(gpu_count=2, ecc_uncorrected=1)
     start()
 
     @nest.remote(gpu=2, nodes=1)
@@ -603,16 +604,12 @@ def test_a_single_node_gpu_warning_proceeds_in_warn_mode(start, hpc):
 
 
 def test_fail_mode_runs_a_one_gpu_call_when_only_inapplicable_checks_warn(start, hpc):
-    import time
-
     hpc.gpu_diagnostics(
         peermem=False,
-        xid_lines=["[100.000000] NVRM: Xid (PCI:0000:01:00): 48, old XID"],
+        xid_lines=["[100.000000] NVRM: Xid (PCI:0000:01:00): 48, node XID"],
         nvlink_links=18,
         nvlink_active=0,
     )
-    root = hpc.state / "fabric"
-    (root / "proc/stat").write_text(f"btime {int(time.time()) - 10000}\n")
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
     marker = hpc.state / "function-started"
 
@@ -630,8 +627,8 @@ def test_fail_mode_runs_a_one_gpu_call_when_only_inapplicable_checks_warn(start,
     assert (report["status"], report["reason_code"]) == (interconnect.PASS, "all_passed")
     [node] = report["nodes"]
     assert node["checks"]["peermem"] == interconnect.WARN
-    # The old XID is information only, so it passes as a healthy single-GPU run.
-    assert node["checks"]["xid"] == interconnect.PASS
+    # XID errors are always information only, even on this job's own GPU.
+    assert node["checks"]["xid"] == interconnect.WARN
     assert node["checks"]["nvlink"] == interconnect.WARN
     assert node["peermem"]["loaded"] is False
     assert node["xid"]["errors"] == 1
@@ -639,12 +636,8 @@ def test_fail_mode_runs_a_one_gpu_call_when_only_inapplicable_checks_warn(start,
     assert node["nvlink"]["active"] == 0
 
 
-def test_fail_mode_refuses_a_one_gpu_call_with_a_recent_xid_on_its_own_gpu(start, hpc):
-    import time
-
+def test_fail_mode_runs_a_one_gpu_call_with_an_xid_on_its_own_gpu(start, hpc):
     hpc.gpu_diagnostics(xid_lines=["[20000.000000] NVRM: Xid (PCI:0000:01:00): 79, recent XID"])
-    root = hpc.state / "fabric"
-    (root / "proc/stat").write_text(f"btime {int(time.time()) - 10000}\n")
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
     marker = hpc.state / "function-started"
 
@@ -655,20 +648,136 @@ def test_fail_mode_refuses_a_one_gpu_call_with_a_recent_xid_on_its_own_gpu(start
         Path(marker).write_text("yes")
         return "ok"
 
-    with pytest.raises(RemoteExecutionError) as caught:
-        single.remote()
-    assert caught.value.remote_type == PREFLIGHT_ERROR
-    assert "Interconnect preflight WARN on node 0: XID errors are recorded in the kernel log" in (
-        caught.value.remote_message
-    )
-    assert "recent XID" not in caught.value.remote_message
-    assert not marker.exists()
+    assert single.remote() == "ok"
+    assert marker.read_text() == "yes"
     report = _report(hpc, _worker(hpc))
-    assert (report["status"], report["reason_code"]) == (interconnect.WARN, "xid_errors")
+    assert (report["status"], report["reason_code"]) == (interconnect.PASS, "all_passed")
     [node] = report["nodes"]
     assert node["checks"]["xid"] == interconnect.WARN
     assert node["xid"]["errors"] == 1
     assert node["xid"]["codes"] == [79]
+
+
+@pytest.mark.parametrize("mode", ["warn", "fail"])
+@pytest.mark.parametrize("fault", ["ecc", "nvlink", "xid"])
+def test_another_gpu_fault_on_a_shared_node_is_information_only(start, hpc, mode, fault):
+    if fault == "ecc":
+        hpc.gpu_diagnostics(gpu_count=2, ecc_uncorrected=[0, 1])
+    elif fault == "nvlink":
+        hpc.gpu_diagnostics(gpu_count=2, nvlink_links=4, nvlink_active=[4, 0])
+    else:
+        hpc.gpu_diagnostics(
+            gpu_count=2,
+            xid_lines=["[12345.000000] NVRM: Xid (PCI:0000:02:00): 79, other GPU"],
+        )
+    start(NEST_SLURM_INTERCONNECT_PREFLIGHT=mode)
+    marker = hpc.state / "function-started"
+
+    @nest.remote(gpu=1)
+    def single():
+        from pathlib import Path
+
+        Path(marker).write_text("yes")
+        return "ok"
+
+    assert single.remote() == "ok"
+    assert marker.read_text() == "yes"
+    job = _worker(hpc)
+    report = _report(hpc, job)
+    # The node lists two GPUs and the job holds GPU 0 only, so the checks cannot
+    # tell the job's GPU from the other one and never turn the call into a WARN.
+    assert (report["status"], report["reason_code"]) == (
+        interconnect.PASS,
+        "gpu_scope_unattributed",
+    )
+    [node] = report["nodes"]
+    assert node["status"] == interconnect.PASS
+    assert node["gpu"]["requested"] == 1
+    assert node["gpu"]["visible"] == ["0"]
+    if fault == "ecc":
+        assert node["checks"]["ecc"] == interconnect.WARN
+        assert node["ecc"]["uncorrected"] == 1
+    elif fault == "nvlink":
+        assert node["checks"]["nvlink"] == interconnect.WARN
+        assert node["nvlink"]["links"] == 8 and node["nvlink"]["active"] == 4
+    else:
+        assert node["checks"]["xid"] == interconnect.WARN
+        assert node["xid"]["errors"] == 1
+        assert node["xid"]["codes"] == [79]
+    assert f"Interconnect preflight status=PASS mode={mode} nodes=1" in hpc.job_output(
+        job["job_id"]
+    )
+
+
+@pytest.mark.parametrize("mode", ["warn", "fail"])
+def test_ecc_on_a_node_listing_only_the_jobs_gpu_counts(start, hpc, mode):
+    hpc.gpu_diagnostics(gpu_count=1, ecc_uncorrected=1)
+    start(NEST_SLURM_INTERCONNECT_PREFLIGHT=mode)
+    marker = hpc.state / "function-started"
+
+    @nest.remote(gpu=1)
+    def single():
+        from pathlib import Path
+
+        Path(marker).write_text("yes")
+        return "ok"
+
+    if mode == "fail":
+        with pytest.raises(RemoteExecutionError) as caught:
+            single.remote()
+        assert caught.value.remote_type == PREFLIGHT_ERROR
+        assert "uncorrected ECC error" in caught.value.remote_message
+        assert not marker.exists()
+    else:
+        assert single.remote() == "ok"
+        assert marker.read_text() == "yes"
+    job = _worker(hpc)
+    report = _report(hpc, job)
+    assert (report["status"], report["reason_code"]) == (interconnect.WARN, "ecc_uncorrected")
+    [node] = report["nodes"]
+    assert node["status"] == interconnect.WARN
+    assert node["checks"]["ecc"] == interconnect.WARN
+    assert node["ecc"]["uncorrected"] == 1
+
+
+@pytest.mark.parametrize("mode", ["warn", "fail"])
+def test_mig_makes_ecc_and_nvlink_information_only(start, hpc, mode):
+    hpc.gpu_diagnostics(
+        gpu_count=1,
+        mig_mode=True,
+        ecc_uncorrected=1,
+        nvlink_links=4,
+        nvlink_active=0,
+    )
+    hpc.gpu_environment(CUDA_VISIBLE_DEVICES="MIG-11111111-1111-2222-3333-444444444444")
+    start(NEST_SLURM_INTERCONNECT_PREFLIGHT=mode)
+    marker = hpc.state / "function-started"
+
+    @nest.remote(gpu=1)
+    def single():
+        from pathlib import Path
+
+        Path(marker).write_text("yes")
+        return "ok"
+
+    assert single.remote() == "ok"
+    assert marker.read_text() == "yes"
+    job = _worker(hpc)
+    report = _report(hpc, job)
+    assert (report["status"], report["reason_code"]) == (
+        interconnect.PASS,
+        "gpu_scope_unattributed",
+    )
+    [node] = report["nodes"]
+    assert node["status"] == interconnect.PASS
+    assert node["gpu"]["visible"] == ["MIG-11111111-1111-2222-3333-444444444444"]
+    assert node["checks"]["ecc"] == interconnect.WARN
+    assert node["checks"]["nvlink"] == interconnect.WARN
+    assert node["ecc"]["uncorrected"] == 1
+    assert node["nvlink"]["active"] == 0
+    assert f"Interconnect preflight status=PASS mode={mode} nodes=1" in hpc.job_output(
+        job["job_id"]
+    )
 
 
 def test_fail_mode_still_refuses_a_multi_node_call_without_peermem(start, hpc):

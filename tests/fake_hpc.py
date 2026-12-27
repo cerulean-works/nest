@@ -840,35 +840,42 @@ gpu = json.loads(config_path.read_text()) if config_path.exists() else {}
 if not gpu.get("nvidia_smi", True):
     print("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.", file=sys.stderr)
     sys.exit(9)
-visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-if visible is None:
-    devices = [0]
-elif not visible.strip():
-    devices = []
-else:
-    devices = [part.strip() for part in visible.split(",") if part.strip()]
+# Like the real nvidia-smi (NVML), list the whole node, never filtered by
+# CUDA_VISIBLE_DEVICES. The node's GPU count is configured independently.
+node_gpus = int(gpu.get("gpu_count", 1))
 model = gpu.get("model", "NVIDIA H100 80GB HBM3")
 driver_version = gpu.get("driver", "570.86.15")
 cuda = gpu.get("cuda", "13.2")
+def per_gpu(name):
+    raw = gpu.get(name, 0)
+    if isinstance(raw, list):
+        return lambda index: raw[index] if index < len(raw) else 0
+    return lambda index: raw
 if args[:1] == ["--query-gpu=index,name,uuid,driver_version,memory.total"]:
-    for index, _device in enumerate(devices):
+    for index in range(node_gpus):
         print(f"{index}, {model}, GPU-00000000-0000-0000-0000-{index:012d}, {driver_version}, 81559")
     sys.exit(0)
-if args[:1] == ["--query-gpu=index,pci.bus_id"]:
-    configured = gpu.get("pci_bus_ids") or []
-    for index, _device in enumerate(devices):
-        bus = configured[index] if index < len(configured) else f"00000000:{index + 1:02d}:00.0"
-        print(f"{index}, {bus}")
+if args[:1] == ["--query-gpu=index,mig.mode.current"]:
+    mode = "Enabled" if gpu.get("mig_mode") else "Disabled"
+    for index in range(node_gpus):
+        print(f"{index}, {mode}")
     sys.exit(0)
 if args[:1] == ["--query-gpu=index,ecc.errors.uncorrected.volatile.total,ecc.errors.corrected.volatile.total"]:
-    for index, _device in enumerate(devices):
-        print(f"{index}, {gpu.get('ecc_uncorrected', 0)}, {gpu.get('ecc_corrected', 0)}")
+    uncorrected = per_gpu("ecc_uncorrected")
+    corrected = per_gpu("ecc_corrected")
+    for index in range(node_gpus):
+        print(f"{index}, {uncorrected(index)}, {corrected(index)}")
     sys.exit(0)
 if args == ["nvlink", "-s"]:
     links = int(gpu.get("nvlink_links", 1))
-    active = int(gpu.get("nvlink_active", links))
-    if devices:
-        print(f"GPU 0: {model}")
+    raw_active = gpu.get("nvlink_active", links)
+    if isinstance(raw_active, list):
+        active_for = lambda index: raw_active[index] if index < len(raw_active) else 0
+    else:
+        active_for = lambda index: int(raw_active)
+    for index in range(node_gpus):
+        active = active_for(index)
+        print(f"GPU {index}: {model}")
         for link in range(links):
             speed = "25.781 GB/s" if link < active else "inactive"
             print(f"\\tLink {link}: {speed}")
@@ -1260,13 +1267,14 @@ class FakeHpc:
         model: str = "NVIDIA H100 80GB HBM3",
         driver: str = "570.86.15",
         cuda: str = "13.2",
-        ecc_uncorrected: int = 0,
-        ecc_corrected: int = 0,
+        ecc_uncorrected: int | list[int] = 0,
+        ecc_corrected: int | list[int] = 0,
         xid_codes: list[int] | None = None,
         xid_lines: list[str] | None = None,
-        pci_bus_ids: list[str] | None = None,
         nvlink_links: int = 1,
-        nvlink_active: int | None = None,
+        nvlink_active: int | list[int] | None = None,
+        gpu_count: int = 1,
+        mig_mode: bool = False,
         peermem: bool = True,
         nvidia_smi: bool = True,
         dmesg: bool = True,
@@ -1281,15 +1289,20 @@ class FakeHpc:
             model (`str`): GPU model reported by procfs and `nvidia-smi`.
             driver (`str`): Driver version reported by procfs and `nvidia-smi`.
             cuda (`str`): CUDA version reported by `nvidia-smi`.
-            ecc_uncorrected (`int`): Uncorrected volatile ECC errors per GPU.
-            ecc_corrected (`int`): Corrected volatile ECC errors per GPU.
+            ecc_uncorrected (`int | list[int]`): Uncorrected volatile ECC errors per
+                listed GPU: one value for every GPU or a value per GPU index.
+            ecc_corrected (`int | list[int]`): Corrected volatile ECC errors per GPU,
+                the same way.
             xid_codes (`list[int]`, *optional*): XID codes `dmesg` reports.
             xid_lines (`list[str]`, *optional*): Raw `dmesg` lines reported instead of
-                `xid_codes`, for timestamps and PCI bus ids in tests.
-            pci_bus_ids (`list[str]`, *optional*): PCI bus ids `nvidia-smi`
-                `--query-gpu=index,pci.bus_id` reports per visible GPU.
-            nvlink_links (`int`): NVLink links `nvidia-smi nvlink -s` lists.
-            nvlink_active (`int`, *optional*): Active links; defaults to all.
+                `xid_codes`, for describing XID entries in tests.
+            nvlink_links (`int`): NVLink links `nvidia-smi nvlink -s` lists per GPU.
+            nvlink_active (`int | list[int]`, *optional*): Active links per GPU: one
+                value for every GPU or a value per GPU index; defaults to all.
+            gpu_count (`int`, *optional*, defaults to `1`): GPUs `nvidia-smi` lists on
+                the node, regardless of `CUDA_VISIBLE_DEVICES`.
+            mig_mode (`bool`, *optional*, defaults to `False`): Whether
+                `nvidia-smi` reports MIG mode enabled for the node's GPUs.
             peermem (`bool`, *optional*, defaults to `True`): Whether
                 `nvidia_peermem` is in `/sys/module`.
             nvidia_smi (`bool`, *optional*, defaults to `True`): Whether
@@ -1315,13 +1328,24 @@ class FakeHpc:
             "model": model,
             "driver": driver,
             "cuda": cuda,
-            "ecc_uncorrected": ecc_uncorrected,
-            "ecc_corrected": ecc_corrected,
+            "ecc_uncorrected": (
+                list(ecc_uncorrected) if isinstance(ecc_uncorrected, list) else ecc_uncorrected
+            ),
+            "ecc_corrected": (
+                list(ecc_corrected) if isinstance(ecc_corrected, list) else ecc_corrected
+            ),
             "xid_codes": list(xid_codes or []),
             "xid_lines": list(xid_lines) if xid_lines is not None else None,
-            "pci_bus_ids": list(pci_bus_ids) if pci_bus_ids is not None else None,
             "nvlink_links": nvlink_links,
-            "nvlink_active": nvlink_links if nvlink_active is None else nvlink_active,
+            "nvlink_active": (
+                list(nvlink_active)
+                if isinstance(nvlink_active, list)
+                else nvlink_links
+                if nvlink_active is None
+                else nvlink_active
+            ),
+            "gpu_count": gpu_count,
+            "mig_mode": mig_mode,
             "nvidia_smi": nvidia_smi,
             "dmesg": dmesg,
         }

@@ -180,13 +180,18 @@ as `SKIPPED`. The check reads, and never sends traffic:
   (from `nvidia-smi` when present and from the driver's procfs files where
   readable);
 - ECC error counts and XID error state where readable (a bounded `dmesg` or
-  kernel-log fallback). XID entries count against a call only when they are on
-  the job's own GPUs (from `nvidia-smi`'s PCI bus IDs) and happened since the job
-  started (kernel-log timestamps, boot time and the worker's UTC job start time);
-  old entries and entries for other GPUs are not counted, and where that
-  attribution cannot be told they are recorded as information only;
-- NVLink state (`nvidia-smi nvlink -s`), where available. The topology output
-  is only used to tell whether the tool works; its lines are not recorded;
+  kernel-log fallback). XID entries are always information only: the kernel log
+  covers the whole boot and every GPU on the node, and its timestamps cannot be
+  compared reliably with the job's start. ECC errors decide a result only when
+  `nvidia-smi` lists this job's own GPUs — the number of GPUs it lists on the
+  node equals the number the job holds there and none is in MIG mode; otherwise
+  they are recorded as information only;
+- NVLink state (`nvidia-smi nvlink -s`), where available, subject to the same
+  attribution rule as ECC. `nvidia-smi` ignores `CUDA_VISIBLE_DEVICES`, so on a
+  site that does not limit a job to its GPUs (for example with device cgroups),
+  ECC and NVLink are information only for jobs that hold part of a node. The
+  topology output is only used to tell whether the tool works; its lines are not
+  recorded;
 - whether the `nvidia_peermem` module is loaded;
 - the RDMA devices in `/dev/infiniband`;
 - each HCA in `/sys/class/infiniband`, with its ports' state, link layer
@@ -208,7 +213,7 @@ Each node, and the call (its worst node), gets one of:
 | Result | Meaning |
 | --- | --- |
 | `PASS` | Every applicable required check passed: the requested GPUs are visible and healthy on a single-node call, and on a multi-node call HCAs are also visible, the verbs library loads and lists them, and at least one port is active. The stack NCCL needs for RDMA is present; whether NCCL uses it is not checked. |
-| `WARN` | An applicable, readable health check reports a problem — for example uncorrected ECC errors, XID errors on the job's own GPUs since the job started, inactive NVLink links when the node holds two or more GPUs, or `nvidia_peermem` not loaded on a multi-node call — or on a multi-node call HCAs are visible but the fabric stack is incomplete, for example the image lacks `libibverbs` or its provider, there is no `uverbs` device, or no port is active. NCCL would likely fall back to TCP sockets. Like every result, this is a static capability check, not the transport the application actually uses. XID entries that cannot be attributed to the job's own GPUs since it started are recorded as `WARN` in the node's checks for information only and never decide the call's status. |
+| `WARN` | An applicable, readable health check reports a problem — for example uncorrected ECC errors when `nvidia-smi` lists the job's own GPUs, inactive NVLink links when the job holds two or more of the node's GPUs and `nvidia-smi` lists them all and none is in MIG mode, or `nvidia_peermem` not loaded on a multi-node call — or on a multi-node call HCAs are visible but the fabric stack is incomplete, for example the image lacks `libibverbs` or its provider, there is no `uverbs` device, or no port is active. NCCL would likely fall back to TCP sockets. Like every result, this is a static capability check, not the transport the application actually uses. XID entries are recorded as `WARN` in the node's checks for information only and never decide the call's status. |
 | `UNSUPPORTED` | No RDMA device is visible in the container for a multi-node call, or an optional diagnostic (a tool or file such as `nvidia-smi`, ECC/XID state, NVLink, peermem) is unavailable or unreadable. An unsupported check is not success and never becomes `PASS`; an unavailable optional check on its own does not downgrade an otherwise passing call. |
 | `INCONCLUSIVE` | The check could not finish: a node did not report within the time limit, a required value or port state was unreadable, or the check itself failed. |
 | `SKIPPED` | Not checked: a CPU-only call (`gpu=0`) or the Platform set `off`. An older worker that wrote no report leaves the attempt unset instead. |
@@ -216,18 +221,26 @@ Each node, and the call (its worst node), gets one of:
 On a single-node call the inter-node fabric checks are informational: a node
 with no RDMA device or no active port does not fail or warn a single-node GPU
 call. `nvidia_peermem` matters only across nodes, and NVLink only when the job
-holds two or more GPUs on the node (the largest of the requested, assigned,
-visible and reported GPU counts). XID errors count only for the job's own GPUs
-and only since the job started; where that cannot be told (no job start time, no
-GPU PCI map, an XID line without a PCI address or time) they stay informational
-and never change the status. The same rules apply in `warn` and `fail`, so a
+holds two or more GPUs on the node. ECC and NVLink decide the result only when
+`nvidia-smi` lists the job's own GPUs: it ignores `CUDA_VISIBLE_DEVICES`, so the
+node must list exactly as many GPUs as the job holds there and none may be in MIG
+mode. Otherwise the observed ECC and NVLink results are information only, and a
+call that would pass records the `gpu_scope_unattributed` reason code: "ECC and
+NVLink are information only because the GPUs on the node cannot be told apart
+from this job's GPUs". This means that on a site that does not limit a job to
+its GPUs (for example with device cgroups), ECC and NVLink are information only
+for jobs that hold part of a node. XID errors are always information only and
+never change the status, in `warn` and `fail` alike: the kernel log covers the
+whole boot and every GPU on the node, and its timestamps cannot be compared
+reliably with the job's start. The same rules apply in `warn` and `fail`, so a
 healthy single-GPU call is not shown as `WARN` for checks that do not apply to
-it: in `fail` mode a single-GPU call on a node without `nvidia_peermem`, with an
-old XID entry, or with inactive NVLink still passes and runs, while a recent XID
-on its own GPU is a `WARN` that refuses the call. Required GPU visibility and
-health, and (on a multi-node call) the fabric classification, decide the result.
-A node's individual result can be `UNSUPPORTED` for an optional check while the
-call still passes on its required checks.
+it: in `fail` mode a single-GPU call on a node without `nvidia_peermem`, with any
+XID entry, with inactive NVLink, on a node listing more GPUs than the job holds,
+or in MIG mode still passes and runs, while an uncorrected ECC error on a node
+listing only the job's GPU is a `WARN` that refuses the call. Required GPU
+visibility and health, and (on a multi-node call) the fabric classification,
+decide the result. A node's individual result can be `UNSUPPORTED` for an
+optional check while the call still passes on its required checks.
 
 The result is logged in the job's output (`Interconnect preflight status=...`,
 plus one `Interconnect node=...` line per node) and written to
@@ -247,7 +260,7 @@ a distributed call, the Platform ID.
 The Controller re-validates that untrusted file when the attempt reaches a final
 state (including a `fail`-mode refusal and a run whose function or ranks failed)
 and stores the bounded, sanitized report with the attempt (migration
-`0054_attempt_interconnect`; see [Database](database#0054-interconnect-preflight-results)).
+`0056_attempt_interconnect`; see [Database](database#0056-interconnect-preflight-results)).
 The report JSON is bounded in size and nesting depth (at most 32 levels), so a
 malformed or deeply nested file is rejected without affecting the run's outcome.
 The Controller records `recorded_at` (and `interconnect_recorded_at`) from its own
@@ -257,20 +270,40 @@ A missing, unreadable or malformed report is logged (by exception type only) and
 leaves the attempt unset; it is never backfilled. The report is written inside
 the job's own container, and the job's own code runs in the same attempt
 directory after the preflight, so its code can change the file before the
-Controller collects it. Treat the report as a hint for troubleshooting, not
-evidence: its checks and status reflect what the worker wrote and are not proof
-of the node's state. Stored reports from earlier
-shapes are sanitized on read the same way: hostnames, interface names, NVLink
-topology lines, `NCCL_*` values and the image path are dropped, `NCCL_*`
-variable names are kept, and a missing `reason_code` is filled from the constant
-phrase. Attempts that have a stored report show it as metadata (`run.read`),
+Controller collects it. Its trust boundary is simple: the report is what the job says about its node; its author can write into it, so it is no proof.
+
+Retained report text must fit one format table, used both when `parse_report`
+validates the worker file and when a stored report is read: statuses, modes,
+reason codes, port states, link layers, check names and statuses and library
+names are fixed lists (reason phrases are always the Controller's constant
+phrases for closed reason codes); device, HCA and provider names use letters,
+digits, `_`, `-` and `.`, starting with a letter or digit, with `:` only where a
+PCI address belongs; rates are digits with their fixed unit (`Gb/sec` and its
+separators); versions are digits with their fixed separators; GPU models use
+letters, digits, spaces and `()._+-`, starting with a letter or digit; and
+timestamps, platform IDs, Slurm job IDs, SHA-256 digests and `NCCL_*` variable
+names use their fixed shapes. No field allows `/`, `\`, `=`, `@`, quotes or line
+breaks, except that a rate contains `Gb/sec`. A value that does not fit is
+dropped from its field and counted in the report's `dropped_values` counter; the
+rest of the report stays, and a dropped value never changes a status or the
+run's result. Common real values are retained, including GPU models such as
+`NVIDIA H100 80GB HBM3`, `NVIDIA H200`, `NVIDIA L40S`, `V100-SXM2`,
+`NVIDIA RTX 6000 Ada Generation` and `MIG 1g.10gb`, and names such as `mlx5_0`,
+`mlx5_bond_0`, `bnxt_re0` and `irdma0`. Stored reports from earlier shapes are
+sanitized on read the same way: values that do not fit the format table are
+dropped and counted, hostnames, interface names, NVLink topology lines, `NCCL_*`
+values and the image path are dropped, `NCCL_*` variable names are kept, and a
+missing `reason_code` is filled from the constant phrase. Attempts that have a
+stored report show it as metadata (`run.read`),
 without needing permission to read the run's output:
 
 - `GetExecution` returns it in `ExecutionStatus.interconnect` (field 28), and
   the SDK exposes the same normalized report as `ExecutionStatus.interconnect`;
   each report and node carries the constant English `reason` phrase and its
   closed `reason_code` (proto fields 13 and 21), so clients can localize text
-  without parsing the phrase. `nest execution status <ID>` prints
+  without parsing the phrase, and the report carries `dropped_values` (proto
+  field 14) beside the fields that passed the format table. `nest execution
+  status <ID>` prints
   `interconnect: <STATUS> — <reason> (<N> nodes)` and includes the full report
   in `--json`;
 - the Console's run page shows a compact status badge that expands to per-node

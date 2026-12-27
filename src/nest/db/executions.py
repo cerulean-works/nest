@@ -168,7 +168,7 @@ _ATTEMPT_COLUMNS = (
     "to_jsonb(a) ->> 'function_module' AS function_module, "
     "to_jsonb(a) ->> 'function_name' AS function_name"
 )
-# The per-attempt preflight report (0054) is up to 512 KiB, so it is selected only
+# The per-attempt preflight report (0056) is up to 512 KiB, so it is selected only
 # where a caller may see it, never by a listing. Read through to_jsonb so a
 # database not yet upgraded reads NULL.
 _ATTEMPT_DETAIL_COLUMNS = (
@@ -1412,7 +1412,7 @@ class Attempt:
             name the caller sent; empty for an attempt recorded before 0030 or
             from an SDK that did not send them.
         interconnect (`dict | None`): The attempt's validated interconnect
-            preflight report (migration 0054, see
+            preflight report (migration 0056, see
             [`interconnect.parse_report`]), or `None` when none was recorded
             (an older worker or attempt, a call that did not reach the check, or
             a listing that does not load it).
@@ -1497,7 +1497,7 @@ class Attempt:
 class InterconnectResult:
     """
     One recorded interconnect preflight result, for a Platform's recent-results
-    view (0054).
+    view (0056).
 
     Attributes:
         attempt_id (`int`): The execution attempt's record ID.
@@ -2526,7 +2526,7 @@ class ExecutionRegistry:
         """
         Re-validates an untrusted worker `interconnect.json` report
         ([`interconnect.parse_report`]) and stores its bounded, normalized form on
-        the attempt, once (migration 0054). A repeated or late write changes
+        the attempt, once (migration 0056). A repeated or late write changes
         nothing.
 
         Returns:

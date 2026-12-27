@@ -30,6 +30,10 @@ const REASONS: [string, string][] = [
 	['ecc_uncorrected', 'uncorrected ECC errors are reported'],
 	['xid_errors', 'XID errors are recorded in the kernel log'],
 	['nvlink_inactive', 'some NVLink links are inactive'],
+	[
+		'gpu_scope_unattributed',
+		"ECC and NVLink are information only because the GPUs on the node cannot be told apart from this job's GPUs"
+	],
 	['peermem_missing', 'nvidia_peermem is not loaded'],
 	['no_rdma', 'no RDMA device is visible in the container'],
 	['verbs_unavailable', 'the RDMA verbs library is unavailable'],
@@ -59,7 +63,9 @@ function node(overrides: Partial<InterconnectNode> = {}): InterconnectNode {
 		hcas: [
 			{
 				name: 'mlx5_0',
-				ports: [{ port: '1', state: '4: ACTIVE', link_layer: 'InfiniBand', rate: '200 Gb/s' }]
+				ports: [
+					{ port: '1', state: 'ACTIVE', link_layer: 'InfiniBand', rate: '400 Gb/sec (4X NDR)' }
+				]
 			}
 		],
 		verbs: { loaded: true, devices: ['mlx5_0'] },
@@ -80,7 +86,7 @@ function node(overrides: Partial<InterconnectNode> = {}): InterconnectNode {
 		peermem: { readable: true, loaded: true },
 		checks: { gpu_visibility: 'PASS', gpu_details: 'PASS' },
 		libraries: {
-			'libibverbs.so.1': { loaded: true, version: '55.0', providers: ['mlx5'] },
+			'libibverbs.so.1': { loaded: true, version: '55.0', providers: ['libmlx5-rdmav34.so'] },
 			'libnccl.so.2': { loaded: true, version: '2.21.5' },
 			'libucp.so.0': { loaded: true, version: '1.17.0' },
 			'libmpi.so.40': { loaded: false }
@@ -103,6 +109,7 @@ function report(overrides: Partial<InterconnectReport> = {}): InterconnectReport
 		platform_id: 'nano',
 		slurm_job_id: '12',
 		image_sha256: null,
+		dropped_values: 0,
 		nodes: [node()],
 		...overrides
 	};
@@ -145,7 +152,7 @@ describe('InterconnectPreflight', () => {
 			'Errors recorded 0',
 			'18 of 18 links active',
 			'uverbs0',
-			'mlx5_0 port 1: 4: ACTIVE · InfiniBand · 200 Gb/s',
+			'mlx5_0 port 1: ACTIVE · InfiniBand · 400 Gb/sec (4X NDR)',
 			'NCCL',
 			'2.21.5',
 			'UCX',

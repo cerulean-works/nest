@@ -876,15 +876,64 @@ class DetailTests(_ConsoleExecutionsBase):
             if raw is None:
                 return None
             report = json.loads(raw)
-            report["image"] = "/CANARY-IMAGE/secret/runtime.sif"
+            report.update(
+                image="/CANARY-IMAGE/secret/runtime.sif",
+                mode="/CANARY-MODE",
+                platform_id="NCCL_DEBUG=CANARY",
+                slurm_job_id="nvidia-smi: CANARY",
+                image_sha256="/CANARY-SHA",
+                started_at="NCCL_DEBUG=CANARY",
+                finished_at="nvidia-smi: CANARY",
+                recorded_at="/CANARY-TIME",
+                reason="/CANARY-REASON",
+                reason_code="/CANARY-CODE",
+            )
             node = report["nodes"][0]
-            node["hostname"] = "CANARY-HOST"
-            node["interfaces"] = ["CANARY-IFACE"]
+            node.update(
+                hostname="CANARY-HOST",
+                interfaces=["CANARY-IFACE"],
+                started_at="NCCL_DEBUG=CANARY",
+                finished_at="nvidia-smi: CANARY",
+                devices=["/CANARY-DEVICE"],
+                hcas=[
+                    {
+                        "name": "NCCL_DEBUG=CANARY",
+                        "ports": [
+                            {
+                                "port": "/CANARY-PORT",
+                                "state": "nvidia-smi: CANARY",
+                                "link_layer": "NCCL_DEBUG=CANARY",
+                                "rate": "/CANARY-RATE",
+                            }
+                        ],
+                    }
+                ],
+                nccl_env={
+                    "NCCL_DEBUG": "CANARY-NCCL-VALUE",
+                    "NCCL_IB_DISABLE": "CANARY-NCCL-VALUE",
+                    "/CANARY-NCCL": "x",
+                },
+                reason="/CANARY-NODE-REASON",
+                reason_code="/CANARY-NODE-CODE",
+            )
             node["nvlink"]["topology"] = ["CANARY-TOPOLOGY"]
-            node["nccl_env"] = {
-                "NCCL_DEBUG": "CANARY-NCCL-VALUE",
-                "NCCL_IB_DISABLE": "CANARY-NCCL-VALUE",
+            node["verbs"]["devices"] = ["nvidia-smi: CANARY"]
+            node["gpu"].update(
+                visible=["/CANARY-VISIBLE"],
+                driver="NCCL_DEBUG=CANARY",
+                cuda="/CANARY-CUDA",
+                models=["/CANARY-MODEL", "NVIDIA H100 80GB HBM3"],
+                names=["NCCL_DEBUG=CANARY"],
+            )
+            node["libraries"] = {
+                "libnccl.so.2": {"loaded": True, "version": "/CANARY-VERSION"},
+                "libibverbs.so.1": {
+                    "loaded": True,
+                    "providers": ["NCCL_DEBUG=CANARY"],
+                },
+                "/CANARY-LIBRARY": {"loaded": True},
             }
+            node["checks"]["/CANARY-CHECK"] = "PASS"
             return json.dumps(report)
 
         with mock.patch.object(
@@ -907,6 +956,15 @@ class DetailTests(_ConsoleExecutionsBase):
         self.assertEqual((report["status"], report["reason_code"]), ("PASS", "all_passed"))
         [node] = report["nodes"]
         self.assertEqual(node["nccl_env"], ["NCCL_DEBUG", "NCCL_IB_DISABLE"])
+        self.assertEqual(node["gpu"]["models"][-1], "NVIDIA H100 80GB HBM3")
+        self.assertGreater(report["dropped_values"], 0)
+        [stored] = self.sql(
+            "SELECT interconnect_report::text, interconnect_status "
+            "FROM execution_attempts WHERE execution_id = %s",
+            status.execution_id,
+        )
+        self.assertEqual(stored["interconnect_status"], "PASS")
+        self.assertNotIn("CANARY", stored["interconnect_report"])
         raw_answer = json.dumps(seen)
         rpc = self.stub.GetExecution(
             execution_pb2.ExecutionRef(execution_id=status.execution_id),

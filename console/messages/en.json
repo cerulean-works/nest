@@ -1496,6 +1496,7 @@
 	"interconnect_reason_ecc_uncorrected": "uncorrected ECC errors are reported",
 	"interconnect_reason_xid_errors": "XID errors are recorded in the kernel log",
 	"interconnect_reason_nvlink_inactive": "some NVLink links are inactive",
+	"interconnect_reason_gpu_scope_unattributed": "ECC and NVLink are information only because the GPUs on the node cannot be told apart from this job's GPUs",
 	"interconnect_reason_peermem_missing": "nvidia_peermem is not loaded",
 	"interconnect_reason_no_rdma": "no RDMA device is visible in the container",
 	"interconnect_reason_verbs_unavailable": "the RDMA verbs library is unavailable",

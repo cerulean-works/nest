@@ -30,15 +30,15 @@ The call is classified:
   visible, the verbs library loads and lists them, and a port is active (the stack
   NCCL needs for RDMA is present; whether the application uses it is not checked).
   For a GPU call it also means the CUDA driver sees the GPUs Slurm assigned, their
-  model, driver and CUDA version were read, and no readable health check reported a
-  fault.
+  model, driver and CUDA version were read, and no applicable readable health check
+  reported a fault.
 - `WARN`: a capability is present but incomplete or unhealthy (for example the image
   lacks `libibverbs`, no port is active, the GPU count visible to CUDA differs from
-  the allocation, an uncorrected ECC error was recorded, an XID counts for this
-  job's own GPUs since it started, a node with two or more GPUs has inactive NVLink
-  links, or on a multi-node call `nvidia_peermem` is not loaded). Every result is a
-  static capability check: what transport or code path the application actually
-  uses is not observed.
+  the allocation, an uncorrected ECC error is reported when the node's GPUs can be
+  attributed to the job, a node with two or more GPUs that are the job's own has
+  inactive NVLink links, or on a multi-node call `nvidia_peermem` is not loaded).
+  Every result is a static capability check: what transport or code path the
+  application actually uses is not observed.
 - `UNSUPPORTED`: a required capability or device is not visible (`no RDMA device`
   for a multi-node call, no usable GPU for a GPU call), or its driver library is
   absent. A check the hardware or commands could not report is marked `UNSUPPORTED`
@@ -48,20 +48,24 @@ The call is classified:
   state was unreadable, or the driver could not be queried).
 
 Single-node and single-process GPU calls are checked (GPU visibility, model, driver,
-CUDA, ECC health, XID state attributable to the job's own GPUs since the job started,
-NVLink when the job holds two or more GPUs on the node, and the recorded
-RDMA/communication environment). Their inter-node RDMA fabric classification,
-`nvidia_peermem` state (needed only across nodes), XID errors that cannot be
-attributed to this job's own GPUs since it started (recorded for information, since
-the kernel log can cover the whole boot and every GPU on the node) and NVLink state
-on a one-GPU allocation are recorded without failing them. A CPU-only call or `off`
-mode records `SKIPPED`, written by the worker script. The call's status is its worst
-node's. `summarize` writes the report to `interconnect.json` in the attempt's
-artifact directory, with the Platform ID, Slurm job ID, runtime image SHA-256 and
-timestamps, and logs it in the job's output. The job runs in its own container, so
-its code can change that file despite best-effort checks: treat the report as a
-troubleshooting hint, not evidence. In `fail` mode (see [`config.JobShapePolicy`]) a
-status other than `PASS` publishes an
+CUDA, ECC and NVLink health, and the recorded RDMA/communication environment). ECC
+and NVLink decide the result only when `nvidia-smi` lists the job's own GPUs: it
+ignores `CUDA_VISIBLE_DEVICES`, so the node must list exactly as many GPUs as the
+job holds there and none may be in MIG mode. Otherwise the observed ECC and NVLink
+results are recorded as information only, and a call that would pass reports the
+`gpu_scope_unattributed` reason code because the node's GPUs cannot be told apart
+from the job's. XID errors are always information only and never change the status:
+the kernel log covers the whole boot and every GPU on the node, and its timestamps
+cannot be compared reliably with the job's start. Their inter-node RDMA fabric
+classification, `nvidia_peermem` state (needed only across nodes), XID errors and
+NVLink state on a one-GPU allocation are recorded without failing them. A CPU-only
+call or `off` mode records `SKIPPED`, written by the worker script. The call's
+status is its worst node's. `summarize` writes the report to `interconnect.json` in
+the attempt's artifact directory, with the Platform ID, Slurm job ID, runtime image
+SHA-256 and timestamps, and logs it in the job's output. The job runs in its own
+container, so its code can change that file despite best-effort checks: treat the
+report as a troubleshooting hint, not evidence. In `fail` mode (see
+[`config.JobShapePolicy`]) a status other than `PASS` publishes an
 [`interconnect.InterconnectPreflightError`] as the call's result, built from the
 constant reason phrase and the node's number, and neither the function nor any rank
 starts.
@@ -169,6 +173,10 @@ REASON_PHRASES: dict[str, str] = {
     "ecc_uncorrected": "uncorrected ECC errors are reported",
     "xid_errors": "XID errors are recorded in the kernel log",
     "nvlink_inactive": "some NVLink links are inactive",
+    "gpu_scope_unattributed": (
+        "ECC and NVLink are information only because the GPUs on the node cannot be told apart "
+        "from this job's GPUs"
+    ),
     "peermem_missing": "nvidia_peermem is not loaded",
     "no_rdma": "no RDMA device is visible in the container",
     "verbs_unavailable": "the RDMA verbs library is unavailable",
@@ -203,6 +211,7 @@ REASON_STATUS: dict[str, str] = {
     "ecc_uncorrected": WARN,
     "xid_errors": WARN,
     "nvlink_inactive": WARN,
+    "gpu_scope_unattributed": PASS,
     "peermem_missing": WARN,
     "no_rdma": UNSUPPORTED,
     "verbs_unavailable": WARN,
@@ -219,6 +228,168 @@ REASON_STATUS: dict[str, str] = {
     "warning_generic": WARN,
 }
 """The single status each constant reason code describes."""
+
+
+# Retained report text formats -------------------------------------------------
+#
+# One format table is used both when `parse_report` validates an untrusted worker
+# report and when a stored report is read back (`normalize_stored_report`). A text
+# value that does not fit its field's format is dropped; the rest of the report
+# stays, and `_Drops` counts it for the report's `dropped_values` counter.
+
+_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_VERSION_RE = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,6}){0,3}")
+_RATE_RE = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,2})? Gb/sec \([0-9]{1,2}X [A-Za-z0-9_.+-]{1,24}\)")
+_GPU_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ()._+-]{0,127}")
+_PORT_RE = re.compile(r"[0-9]{1,3}")
+_PCI_RE = re.compile(r"(?:PCI:)?(?:[0-9A-Fa-f]{4,8}:)?[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9]")
+_PLATFORM_RE = re.compile(r"[a-z0-9_-]{1,64}")
+_SLURM_RE = re.compile(r"[0-9]{1,20}")
+_SHA_RE = re.compile(r"[0-9A-Fa-f]{64}")
+_NCCL_RE = re.compile(r"NCCL_[A-Za-z0-9_]{1,59}")
+
+PORT_STATES = ("NOP", "DOWN", "INIT", "ARMED", "ACTIVE", "ACTIVE_DEFER")
+LINK_LAYERS = ("InfiniBand", "Ethernet", "Unspecified")
+
+
+def _has_control(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _choice_format(values: tuple[str, ...] | frozenset[str]) -> Callable[[Any], str | None]:
+    allowed = frozenset(values)
+
+    def validate(value: Any) -> str | None:
+        if not isinstance(value, str) or _has_control(value) or value not in allowed:
+            return None
+        return value
+
+    return validate
+
+
+def _pattern_format(pattern: re.Pattern[str]) -> Callable[[Any], str | None]:
+    def validate(value: Any) -> str | None:
+        if not isinstance(value, str) or _has_control(value):
+            return None
+        return value if pattern.fullmatch(value) is not None else None
+
+    return validate
+
+
+def _time_format(value: Any) -> str | None:
+    if not isinstance(value, str) or _has_control(value) or value != value.strip():
+        return None
+    return _iso_time(value)
+
+
+def _slurm_format(value: Any) -> str | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        value = str(value)
+    return _pattern_format(_SLURM_RE)(value)
+
+
+def _sha_format(value: Any) -> str | None:
+    if not isinstance(value, str) or _has_control(value):
+        return None
+    text = value.strip().lower()
+    return text if _SHA_RE.fullmatch(text) is not None else None
+
+
+def _gpu_visible_format(value: Any) -> str | None:
+    if not isinstance(value, str) or _has_control(value):
+        return None
+    if _NAME_RE.fullmatch(value) is not None or _PCI_RE.fullmatch(value) is not None:
+        return value
+    return None
+
+
+TEXT_FORMATS: dict[str, Callable[[Any], str | None]] = {
+    "report.status": _choice_format((PASS, WARN, UNSUPPORTED, INCONCLUSIVE, SKIPPED)),
+    "report.reason": _choice_format(tuple(REASON_PHRASES.values())),
+    "report.reason_code": _choice_format(tuple(REASON_PHRASES)),
+    "report.mode": _choice_format(MODES),
+    "report.recorded_at": _time_format,
+    "report.started_at": _time_format,
+    "report.finished_at": _time_format,
+    "report.platform_id": _pattern_format(_PLATFORM_RE),
+    "report.slurm_job_id": _slurm_format,
+    "report.image_sha256": _sha_format,
+    "node.status": _choice_format((PASS, WARN, UNSUPPORTED, INCONCLUSIVE)),
+    "node.reason": _choice_format(tuple(REASON_PHRASES.values())),
+    "node.reason_code": _choice_format(tuple(REASON_PHRASES)),
+    "node.started_at": _time_format,
+    "node.finished_at": _time_format,
+    "node.devices": _pattern_format(_NAME_RE),
+    "node.hcas.name": _pattern_format(_NAME_RE),
+    "node.hcas.port": _pattern_format(_PORT_RE),
+    "node.hcas.state": _choice_format(PORT_STATES),
+    "node.hcas.link_layer": _choice_format(LINK_LAYERS),
+    "node.hcas.rate": _pattern_format(_RATE_RE),
+    "node.verbs.devices": _pattern_format(_NAME_RE),
+    "node.gpu.visible": _gpu_visible_format,
+    "node.gpu.driver": _pattern_format(_VERSION_RE),
+    "node.gpu.cuda": _pattern_format(_VERSION_RE),
+    "node.gpu.models": _pattern_format(_GPU_MODEL_RE),
+    "node.gpu.names": _pattern_format(_GPU_MODEL_RE),
+    "node.libraries.name": _choice_format(LIBRARIES),
+    "node.libraries.version": _pattern_format(_VERSION_RE),
+    "node.libraries.providers": _pattern_format(_NAME_RE),
+    "node.nccl_env": _pattern_format(_NCCL_RE),
+    "node.checks.name": _choice_format(CHECK_NAMES),
+    "node.checks.status": _choice_format((PASS, WARN, UNSUPPORTED, INCONCLUSIVE)),
+}
+"""The only formats retained report text fields may have; all other values are dropped."""
+
+
+class _Drops:
+    """Counts text values dropped by the format table (fits the report's integer field)."""
+
+    __slots__ = ("count",)
+
+    def __init__(self, initial: int = 0) -> None:
+        self.count = min(max(initial, 0), 2**31 - 1)
+
+    def add(self) -> None:
+        self.count = min(self.count + 1, 2**31 - 1)
+
+
+def _clean_text(value: Any, field: str, drops: _Drops) -> str | None:
+    """A retained text value in `field`'s format, or None when dropped and counted."""
+    if value is None:
+        return None
+    clean = TEXT_FORMATS[field](value)
+    if clean is None:
+        drops.add()
+    return clean
+
+
+def _string_list(value: Any, field: str, limit: int, drops: _Drops, *, strict: bool) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > limit:
+        if strict:
+            raise InvalidInterconnectReport("report field is not a bounded string list")
+        drops.add()
+        return []
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            if strict:
+                raise InvalidInterconnectReport("report field is not a string list")
+            drops.add()
+            continue
+        clean = TEXT_FORMATS[field](item)
+        if clean is None:
+            drops.add()
+        else:
+            out.append(clean)
+    return out
+
+
+def _initial_dropped(value: Any) -> int:
+    if type(value) is int and value >= 0:
+        return min(value, 2**31 - 1)
+    return 0
 
 
 def normalize_reason_code(code: Any, phrase: Any, status: Any = None) -> str | None:
@@ -246,45 +417,71 @@ def normalize_stored_report(report: Mapping[str, Any]) -> dict[str, Any]:
     """
     Returns a copy of a stored preflight report safe to expose to Viewers.
 
-    Fills missing reason codes from constant phrases (the Platform results route
-    uses the same resolution) and removes any fields earlier shapes stored but
-    APIs never expose: node hostnames, network interface names, NVLink topology
-    lines, `NCCL_*` values and the runtime image path.
+    Applies the same retained-text format table as `parse_report`: values that do
+    not fit their field are dropped and counted in `dropped_values`. Fills missing
+    reason codes from constant phrases (the Platform results route uses the same
+    resolution) and rebuilds only known fields, so node hostnames, network
+    interface names, NVLink topology lines, `NCCL_*` values, runtime image paths
+    and any other unknown stored field are never exposed.
     """
-    out = dict(report)
-    out.pop("image", None)
-    code = normalize_reason_code(out.get("reason_code"), out.get("reason"), out.get("status"))
-    out["reason_code"] = code
-    if code is not None:
-        out["reason"] = REASON_PHRASES[code]
-    nodes_raw = out.get("nodes")
+    drops = _Drops(_initial_dropped(report.get("dropped_values")))
+    raw_status = report.get("status")
+    status = _clean_text(raw_status, "report.status", drops)
+    code = normalize_reason_code(report.get("reason_code"), report.get("reason"), raw_status)
+    nodes_raw = report.get("nodes")
+    nodes: list[dict[str, Any]] = []
     if isinstance(nodes_raw, list):
-        nodes: list[Any] = []
         for item in nodes_raw:
-            if not isinstance(item, Mapping):
-                continue
-            node = dict(item)
-            node.pop("hostname", None)
-            node.pop("interfaces", None)
-            nvlink = node.get("nvlink")
-            if isinstance(nvlink, Mapping):
-                clean_nvlink = dict(nvlink)
-                clean_nvlink.pop("topology", None)
-                node["nvlink"] = clean_nvlink
-            env = node.get("nccl_env")
-            if isinstance(env, Mapping | list):
-                node["nccl_env"] = sorted({name for name in env if _valid_nccl_name(name)})[:64]
-            elif "nccl_env" in node:
-                node["nccl_env"] = []
-            node_code = normalize_reason_code(
-                node.get("reason_code"), node.get("reason"), node.get("status")
-            )
-            node["reason_code"] = node_code
-            if node_code is not None:
-                node["reason"] = REASON_PHRASES[node_code]
-            nodes.append(node)
-        out["nodes"] = nodes
-    return out
+            if isinstance(item, Mapping):
+                nodes.append(_sanitize_stored_node(item, drops))
+    return {
+        "status": status,
+        "reason": REASON_PHRASES[code] if code is not None else None,
+        "reason_code": code,
+        "mode": _clean_text(report.get("mode"), "report.mode", drops),
+        "node_count": _bounded_int(report.get("node_count"), 0, MAX_NODES),
+        "recorded_at": _clean_text(report.get("recorded_at"), "report.recorded_at", drops),
+        "started_at": _clean_text(report.get("started_at"), "report.started_at", drops),
+        "finished_at": _clean_text(report.get("finished_at"), "report.finished_at", drops),
+        "platform_id": _clean_text(report.get("platform_id"), "report.platform_id", drops),
+        "slurm_job_id": _clean_text(report.get("slurm_job_id"), "report.slurm_job_id", drops),
+        "image_sha256": _clean_text(report.get("image_sha256"), "report.image_sha256", drops),
+        "nodes": nodes,
+        "dropped_values": drops.count,
+    }
+
+
+def _sanitize_stored_node(item: Mapping[str, Any], drops: _Drops) -> dict[str, Any]:
+    raw_status = item.get("status")
+    status = _clean_text(raw_status, "node.status", drops)
+    code = normalize_reason_code(item.get("reason_code"), item.get("reason"), raw_status)
+    raw_number = item.get("node")
+    if type(raw_number) is int and 0 <= raw_number < MAX_NODES:
+        number: int | None = raw_number
+    elif raw_number is None:
+        number = 0
+    else:
+        number = None
+    return {
+        "node": number,
+        "status": status,
+        "reason": REASON_PHRASES[code] if code is not None else None,
+        "reason_code": code,
+        "started_at": _clean_text(item.get("started_at"), "node.started_at", drops),
+        "finished_at": _clean_text(item.get("finished_at"), "node.finished_at", drops),
+        "devices": _string_list(item.get("devices"), "node.devices", 64, drops, strict=False),
+        "hcas": _normalize_hcas(item.get("hcas"), drops, strict=False),
+        "verbs": _normalize_verbs(item.get("verbs"), drops, strict=False),
+        "node_gpus": _bounded_int(item.get("node_gpus"), 0, 100000),
+        "gpu": _normalize_gpu(item.get("gpu"), drops, strict=False),
+        "ecc": _normalize_ecc(item.get("ecc"), strict=False),
+        "xid": _normalize_xid(item.get("xid"), strict=False),
+        "nvlink": _normalize_nvlink(item.get("nvlink"), strict=False),
+        "peermem": _normalize_peermem(item.get("peermem"), strict=False),
+        "checks": _normalize_checks(item.get("checks"), drops, strict=False),
+        "libraries": _normalize_libraries(item.get("libraries"), drops, strict=False),
+        "nccl_env": _normalize_nccl_env(item.get("nccl_env"), drops, strict=False),
+    }
 
 
 _SUMMARY_PHRASE = "interconnect preflight"
@@ -592,7 +789,11 @@ def probe(
     nodes_requested = _nodes_requested(environ, nodes, gpu_requested)
     cuda_info = (cuda or load_cuda)(environ) if gpu_requested else _empty_cuda_info(environ)
     driver_info = _proc_gpu_info(root)
-    smi = _smi_gpu_info(environ) if gpu_requested else {"models": [], "driver": None, "error": None}
+    smi = (
+        _smi_gpu_info(environ)
+        if gpu_requested
+        else {"models": [], "driver": None, "count": None, "error": None}
+    )
     models = _unique_clipped([*smi["models"], *driver_info["models"]], 32, 128)
     driver = smi["driver"] or driver_info["driver"]
     cuda_version = cuda_info.get("cuda")
@@ -624,6 +825,11 @@ def probe(
             :_MAX_ENTRIES
         ],
         "gpu": gpu,
+        "gpu_scope": (
+            _gpu_scope(gpu, smi.get("count"), _smi_mig_mode(environ))
+            if gpu_requested
+            else {"own": True}
+        ),
         "ecc": _ecc_state(environ, gpu_requested),
         "xid": _xid_state(root, environ, gpu_requested),
         "nvlink": _nvlink_state(environ, gpu_requested),
@@ -715,19 +921,88 @@ def _smi_gpu_info(environ: Mapping[str, str]) -> dict[str, Any]:
         environ,
     )
     if out is None:
-        return {"models": [], "driver": None, "error": error}
+        return {"models": [], "driver": None, "count": None, "error": error}
     models: list[str] = []
     driver: str | None = None
+    count = 0
     for line in out.splitlines():
         parts = [part.strip() for part in line.split(",")]
         if len(parts) >= 4:
+            count += 1
             if parts[1]:
                 models.append(_clip(parts[1]))
             if not driver and parts[3]:
                 driver = _clip(parts[3])
     if not models and not driver:
-        return {"models": [], "driver": None, "error": "nvidia-smi returned no GPU rows"}
-    return {"models": models, "driver": driver, "error": None}
+        return {
+            "models": [],
+            "driver": None,
+            "count": 0,
+            "error": "nvidia-smi returned no GPU rows",
+        }
+    return {"models": models, "driver": driver, "count": count, "error": None}
+
+
+def _smi_mig_mode(environ: Mapping[str, str]) -> bool | None:
+    """Whether any node GPU `nvidia-smi` lists is in MIG mode; `None` when unreadable."""
+    out, _error = _run_command(
+        [
+            "nvidia-smi",
+            "--query-gpu=index,mig.mode.current",
+            "--format=csv,noheader",
+        ],
+        environ,
+    )
+    if out is None:
+        return None
+    seen = False
+    mig = False
+    for line in out.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2:
+            continue
+        seen = True
+        if parts[-1].lower() == "enabled":
+            mig = True
+    return mig if seen else None
+
+
+def _gpu_scope(gpu: Mapping[str, Any], listed: int | None, mig_mode: bool | None) -> dict[str, Any]:
+    """
+    Whether the GPUs `nvidia-smi` lists can be attributed to this job.
+
+    `nvidia-smi` ignores `CUDA_VISIBLE_DEVICES`, so it lists every GPU on the node.
+    ECC and NVLink checks are about the job's own GPUs only when that number equals
+    the number the job holds here and none is in MIG mode; otherwise their results
+    are information only. A visible `MIG-` device id also marks the job as using a
+    MIG instance when the driver's MIG mode could not be read.
+    """
+    expected = gpu.get("expected")
+    requested = gpu.get("requested")
+    job_gpus = (
+        expected
+        if type(expected) is int and expected > 0
+        else requested
+        if type(requested) is int and requested > 0
+        else None
+    )
+    visible = gpu.get("visible")
+    visible_mig = isinstance(visible, list) and any(
+        isinstance(part, str) and part.strip().upper().startswith("MIG-") for part in visible
+    )
+    own = (
+        listed is not None
+        and job_gpus is not None
+        and listed == job_gpus
+        and mig_mode is False
+        and not visible_mig
+    )
+    return {
+        "own": own,
+        "nvidia_smi_gpus": listed,
+        "job_gpus": job_gpus,
+        "mig": mig_mode,
+    }
 
 
 def _smi_cuda_version(environ: Mapping[str, str]) -> str | None:
@@ -791,134 +1066,6 @@ def _ecc_state(environ: Mapping[str, str], gpu_requested: bool) -> dict[str, Any
     return {"readable": True, "uncorrected": uncorrected, "corrected": corrected, "error": None}
 
 
-_XID_PCI_RE = re.compile(r"PCI:\s*([0-9A-Fa-f]+:[0-9A-Fa-f]+:[0-9A-Fa-f]+(?:\.[0-9A-Fa-f])?)")
-_DMESG_TIME_RE = re.compile(r"^\s*\[\s*(\d+(?:\.\d+)?)\]\s*")
-_ISO_TIME_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b"
-)
-
-
-def _pci_key(text: str | None) -> tuple[int, int, int, int] | None:
-    if not isinstance(text, str):
-        return None
-    match = re.fullmatch(
-        r"(?:([0-9a-f]+):)?([0-9a-f]{2}):([0-9a-f]{2})(?:\.([0-9a-f]))?",
-        text.strip().lower(),
-    )
-    if match is None:
-        return None
-    domain = int(match.group(1), 16) if match.group(1) else 0
-    return (
-        domain,
-        int(match.group(2), 16),
-        int(match.group(3), 16),
-        int(match.group(4) or "0", 16),
-    )
-
-
-def _gpu_pci_keys(environ: Mapping[str, str]) -> set[tuple[int, int, int, int]] | None:
-    out, _error = _run_command(
-        ["nvidia-smi", "--query-gpu=index,pci.bus_id", "--format=csv,noheader"], environ
-    )
-    if out is None:
-        return None
-    keys: set[tuple[int, int, int, int]] = set()
-    for line in out.splitlines():
-        parts = [part.strip() for part in line.split(",")]
-        if len(parts) < 2:
-            continue
-        key = _pci_key(parts[-1])
-        if key is not None:
-            keys.add(key)
-    return keys or None
-
-
-def _boot_epoch(root: Path) -> int | None:
-    text = _read_text(root / "proc/stat", 65536)
-    if not text:
-        return None
-    for line in text.splitlines():
-        if line.startswith("btime "):
-            parts = line.split()
-            if len(parts) == 2 and parts[1].isdecimal():
-                try:
-                    value = int(parts[1])
-                except ValueError:
-                    return None
-                return value if value > 0 else None
-    return None
-
-
-def _job_start_epoch(environ: Mapping[str, str]) -> float | None:
-    raw = environ.get("NEST_PREFLIGHT_JOB_STARTED_AT")
-    if not raw:
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw.strip())
-    except ValueError:
-        return None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        return None
-    return parsed.timestamp()
-
-
-def _xid_line_epoch(line: str, boot: int | None) -> float | None:
-    match = _DMESG_TIME_RE.match(line)
-    if match is not None and boot is not None:
-        try:
-            return boot + float(match.group(1))
-        except ValueError:
-            return None
-    match = _ISO_TIME_RE.match(line)
-    if match is not None:
-        try:
-            parsed = datetime.fromisoformat(match.group(1))
-        except ValueError:
-            return None
-        if parsed.tzinfo is not None and parsed.utcoffset() is not None:
-            return parsed.timestamp()
-    return None
-
-
-def _xid_job_errors(
-    root: Path,
-    environ: Mapping[str, str],
-    lines: list[str],
-) -> int | None:
-    """
-    Counts XID errors on this job's own GPUs since the job started.
-
-    Returns `None` when that cannot be told (no job start, no GPU PCI map, a
-    missing PCI bus id, an unparseable timestamp on an own-GPU line, or no boot
-    time for a monotonic kernel timestamp). An older XID or one on another GPU
-    does not count, and a caller treating `None` as information only never lets an
-    unattributable XID change the call's status.
-    """
-    job_start = _job_start_epoch(environ)
-    if job_start is None:
-        return None
-    gpu_keys = _gpu_pci_keys(environ)
-    if not gpu_keys:
-        return None
-    boot = _boot_epoch(root)
-    count = 0
-    for line in lines:
-        pci_match = _XID_PCI_RE.search(line)
-        if pci_match is None:
-            return None
-        key = _pci_key(pci_match.group(1))
-        if key is None:
-            return None
-        if key not in gpu_keys:
-            continue
-        timestamp = _xid_line_epoch(line, boot)
-        if timestamp is None:
-            return None
-        if timestamp >= job_start:
-            count += 1
-    return count
-
-
 def _xid_state(root: Path, environ: Mapping[str, str], gpu_requested: bool) -> dict[str, Any]:
     if not gpu_requested:
         return {
@@ -937,12 +1084,10 @@ def _xid_state(root: Path, environ: Mapping[str, str], gpu_requested: bool) -> d
         return {"readable": False, "errors": None, "codes": [], "error": error}
     errors = 0
     codes: set[int] = set()
-    xid_lines: list[str] = []
     for line in out.splitlines():
         if not re.search(r"NVRM:\s*Xid\b", line):
             continue
         errors += 1
-        xid_lines.append(line)
         match = re.search(r"NVRM:\s*Xid[^)]*\):\s*([0-9]+)", line)
         if match is None:
             match = re.search(r"NVRM:\s*Xid[^:]*:\s*([0-9]+)", line)
@@ -951,14 +1096,12 @@ def _xid_state(root: Path, environ: Mapping[str, str], gpu_requested: bool) -> d
                 codes.add(int(match.group(1)))
             except ValueError:
                 pass
-    job_errors = _xid_job_errors(root, environ, xid_lines) if errors else 0
     return {
         "readable": True,
         "errors": errors,
         "codes": sorted(codes)[:32],
         "error": None,
         "source": source,
-        "job_errors": job_errors,
     }
 
 
@@ -1083,9 +1226,11 @@ def classify_full(
         claimed as success, but do not fail an otherwise passing call. Checks
         that do not apply to the call's shape stay recorded but do not decide its
         status: `nvidia_peermem` matters only across nodes, NVLink only when the
-        node holds two or more GPUs, and XID errors count only on this job's own
-        GPUs since the job started. When that attribution cannot be told, XID
-        errors are informational and never change the status.
+        node holds two or more GPUs. ECC and NVLink decide only when nvidia-smi
+        lists the job's own GPUs (the node has as many as the job holds there and
+        none is in MIG mode); otherwise they are informational and the node passes
+        with the `gpu_scope_unattributed` reason code when nothing else decides it.
+        XID errors are informational only and never change the status.
     """
     fabric_status, fabric_reason = _classify_fabric(report)
     gpu = report.get("gpu")
@@ -1209,23 +1354,13 @@ def classify_full(
 
     xid_raw = report.get("xid")
     xid: Mapping[str, Any] = xid_raw if isinstance(xid_raw, Mapping) else {}
-    job_errors = xid.get("job_errors")
-    job_xid = type(job_errors) is int and job_errors > 0
     codes = xid.get("codes") or []
     listed = f" ({', '.join(str(code) for code in codes[:8])})" if codes else ""
     if xid.get("readable") and type(xid.get("errors")) is int:
-        if job_xid:
-            checks["xid"] = WARN
-            gpu_reasons["xid"] = (
-                "xid_errors",
-                f"{job_errors} XID error(s) on this job's GPUs since the job started{listed}",
-            )
-        elif type(job_errors) is int:
-            # Attributed to the job's own GPUs since it started, with no errors.
-            checks["xid"] = PASS
-        elif xid["errors"] > 0:
-            # The log covers the whole boot and every GPU on the node; without
-            # attribution it is information and never decides the status.
+        if xid["errors"] > 0:
+            # The kernel log covers the whole boot and every GPU on the node, and
+            # its timestamps cannot be compared reliably with this job's start, so
+            # XID entries are always information and never decide the status.
             checks["xid"] = WARN
             gpu_reasons["xid"] = (
                 "xid_errors",
@@ -1269,21 +1404,26 @@ def classify_full(
 
     checks["fabric"] = fabric_status
 
-    # Which health checks apply to this job's shape. A node can hold more GPUs than
-    # the request (Slurm deals out whole nodes), so use the largest assigned,
-    # requested, visible or reported count. XID applies only when it could be
-    # attributed to this job's own GPUs since the job started.
+    # ECC and NVLink decide the result only when nvidia-smi lists the job's own
+    # GPUs: the node has as many GPUs as this job holds there and none is in MIG
+    # mode. Otherwise they are recorded for information only and never change the
+    # status. XID errors are information only always, since a kernel log line
+    # cannot be attributed to a job reliably.
+    scope_raw = report.get("gpu_scope")
+    scope_own = True
+    if isinstance(scope_raw, Mapping) and "own" in scope_raw:
+        scope_own = scope_raw.get("own") is True
     assigned = [
         value
         for value in (requested, expected, count, len(visible) if isinstance(visible, list) else 0)
         if type(value) is int and value > 0
     ]
     gpus_on_node = max(assigned, default=0)
-    applicable_health = ["ecc"]
-    if job_xid:
-        applicable_health.append("xid")
-    if gpus_on_node >= 2:
-        applicable_health.append("nvlink")
+    applicable_health: list[str] = []
+    if scope_own:
+        applicable_health.append("ecc")
+        if gpus_on_node >= 2:
+            applicable_health.append("nvlink")
     if multi_node:
         applicable_health.append("peermem")
 
@@ -1304,6 +1444,9 @@ def classify_full(
         candidates.append((fabric_status, fabric_reason, _fabric_code(report, fabric_status)))
 
     if not candidates or all(status == PASS for status, _r, _c in candidates):
+        if not scope_own:
+            code = "gpu_scope_unattributed"
+            return PASS, REASON_PHRASES[code], code, checks
         if multi_node:
             return PASS, fabric_reason, "all_passed", checks
         count_text = gpu.get("count")
@@ -1694,12 +1837,14 @@ def _reject_constant(value: str) -> Any:
 def parse_report(raw: bytes | bytearray | str | Mapping[str, Any]) -> dict[str, Any]:
     """
     Re-validates an untrusted worker `interconnect.json` and returns a bounded,
-    sanitized report for storage and APIs.
+    sanitized report for storage and APIs. Retained text fields must fit the format
+    table in `TEXT_FORMATS`; values that do not fit are dropped, the rest of the
+    report stays, and `dropped_values` counts them without changing a status.
 
     Raises:
         [`interconnect.InvalidInterconnectReport`]: If the report exceeds
             [`interconnect.MAX_REPORT_BYTES`], is not valid JSON, has an unknown
-            status or misses required fields, or is inconsistent.
+            status or misses required fields, or is structurally inconsistent.
     """
     if isinstance(raw, Mapping):
         data: Any = dict(raw)
@@ -1721,13 +1866,14 @@ def parse_report(raw: bytes | bytearray | str | Mapping[str, Any]) -> dict[str, 
     if data.get("nest_interconnect") != REPORT_VERSION:
         raise InvalidInterconnectReport("unsupported interconnect report version")
     status = data.get("status")
-    reason = data.get("reason")
-    if status not in (PASS, WARN, UNSUPPORTED, INCONCLUSIVE, SKIPPED):
+    if TEXT_FORMATS["report.status"](status) is None:
         raise InvalidInterconnectReport("unknown interconnect status")
+    reason = data.get("reason")
     if not isinstance(reason, str) or len(reason) > 1024:
         raise InvalidInterconnectReport("interconnect report reason is missing or too long")
+    drops = _Drops()
     if status == SKIPPED:
-        normalized = _normalize_skipped(data)
+        normalized = _normalize_skipped(data, drops)
         _check_normalized_size(normalized)
         return normalized
     nodes_raw = data.get("nodes")
@@ -1738,7 +1884,7 @@ def parse_report(raw: bytes | bytearray | str | Mapping[str, Any]) -> dict[str, 
         raise InvalidInterconnectReport("interconnect report has an invalid node_count")
     if expected < len(nodes_raw):
         raise InvalidInterconnectReport("interconnect report lists more nodes than node_count")
-    nodes = [_normalize_node(item) for item in nodes_raw]
+    nodes = [_normalize_node(item, drops) for item in nodes_raw]
     if len({node["node"] for node in nodes}) != len(nodes):
         raise InvalidInterconnectReport("interconnect report has duplicate node numbers")
     nodes.sort(key=lambda node: node["node"])
@@ -1755,30 +1901,30 @@ def parse_report(raw: bytes | bytearray | str | Mapping[str, Any]) -> dict[str, 
             code = "nodes_missing"
         else:
             code = _fallback_code(status, nodes)
-    mode = data.get("mode")
-    if mode not in ("warn", "fail", "off"):
-        mode = None
+    mode = _clean_text(data.get("mode"), "report.mode", drops)
+    started_at = _clean_text(data.get("started_at"), "report.started_at", drops)
+    finished_at = _clean_text(data.get("finished_at"), "report.finished_at", drops)
+    reported_at = _clean_text(data.get("recorded_at"), "report.recorded_at", drops)
     normalized = {
         "status": status,
         "reason": REASON_PHRASES[code],
         "reason_code": code,
         "mode": mode,
         "node_count": expected,
-        "recorded_at": _iso_time(data.get("finished_at"))
-        or _iso_time(data.get("recorded_at"))
-        or _now(),
-        "started_at": _iso_time(data.get("started_at")),
-        "finished_at": _iso_time(data.get("finished_at")),
-        "platform_id": _safe_platform(data.get("platform_id")),
-        "slurm_job_id": _safe_digits(data.get("slurm_job_id"), 20),
-        "image_sha256": _safe_sha256(data.get("image_sha256")),
+        "recorded_at": finished_at or reported_at or _now(),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "platform_id": _clean_text(data.get("platform_id"), "report.platform_id", drops),
+        "slurm_job_id": _clean_text(data.get("slurm_job_id"), "report.slurm_job_id", drops),
+        "image_sha256": _clean_text(data.get("image_sha256"), "report.image_sha256", drops),
         "nodes": nodes,
+        "dropped_values": drops.count,
     }
     _check_normalized_size(normalized)
     return normalized
 
 
-def _normalize_skipped(data: Mapping[str, Any]) -> dict[str, Any]:
+def _normalize_skipped(data: Mapping[str, Any], drops: _Drops) -> dict[str, Any]:
     raw_reason = str(data.get("reason") or "")
     code_in = data.get("reason_code")
     if isinstance(code_in, str) and REASON_STATUS.get(code_in) == SKIPPED:
@@ -1795,13 +1941,14 @@ def _normalize_skipped(data: Mapping[str, Any]) -> dict[str, Any]:
         "reason_code": code,
         "mode": None,
         "node_count": 0,
-        "recorded_at": _iso_time(data.get("recorded_at")) or _now(),
+        "recorded_at": _clean_text(data.get("recorded_at"), "report.recorded_at", drops) or _now(),
         "started_at": None,
         "finished_at": None,
-        "platform_id": _safe_platform(data.get("platform_id")),
-        "slurm_job_id": _safe_digits(data.get("slurm_job_id"), 20),
+        "platform_id": _clean_text(data.get("platform_id"), "report.platform_id", drops),
+        "slurm_job_id": _clean_text(data.get("slurm_job_id"), "report.slurm_job_id", drops),
         "image_sha256": None,
         "nodes": [],
+        "dropped_values": drops.count,
     }
 
 
@@ -1815,81 +1962,44 @@ def _check_normalized_size(report: Mapping[str, Any]) -> None:
         )
 
 
-def _normalize_node(node: Any) -> dict[str, Any]:
+def _normalize_node(node: Any, drops: _Drops) -> dict[str, Any]:
     if not isinstance(node, dict):
         raise InvalidInterconnectReport("node report must be an object")
     number = node.get("node")
     status = node.get("status")
     if type(number) is not int or not 0 <= number < MAX_NODES:
         raise InvalidInterconnectReport("node report has an invalid node number")
-    if status not in (PASS, WARN, UNSUPPORTED, INCONCLUSIVE):
+    if TEXT_FORMATS["node.status"](status) is None:
         raise InvalidInterconnectReport("node report has an invalid status")
-    devices = _string_list(node.get("devices"), 64, 64)
-    verbs_in = node.get("verbs")
-    if not isinstance(verbs_in, dict) or not isinstance(verbs_in.get("loaded"), bool):
-        raise InvalidInterconnectReport("node report has invalid verbs state")
-    hcas_in = node.get("hcas")
-    if not isinstance(hcas_in, list) or len(hcas_in) > 64:
-        raise InvalidInterconnectReport("node report has invalid hcas")
-    hcas = []
-    for hca in hcas_in:
-        if not isinstance(hca, dict):
-            raise InvalidInterconnectReport("node report has an invalid HCA")
-        name = _safe_token(hca.get("name"), 64)
-        if not name or not isinstance(hca.get("ports"), list) or len(hca["ports"]) > 32:
-            raise InvalidInterconnectReport("node report has an invalid HCA")
-        ports = []
-        for port in hca["ports"]:
-            if not isinstance(port, dict):
-                raise InvalidInterconnectReport("node report has an invalid HCA port")
-            port_name = _safe_token(port.get("port"), 16)
-            if not port_name:
-                raise InvalidInterconnectReport("node report has an invalid HCA port")
-            ports.append(
-                {
-                    "port": port_name,
-                    "state": _safe_text(port.get("state"), 32),
-                    "link_layer": _safe_text(port.get("link_layer"), 32),
-                    "rate": _safe_text(port.get("rate"), 64),
-                }
-            )
-        hcas.append({"name": name, "ports": ports})
+    devices = _string_list(node.get("devices"), "node.devices", 64, drops, strict=True)
+    verbs = _normalize_verbs(node.get("verbs"), drops, strict=True)
+    hcas = _normalize_hcas(node.get("hcas"), drops, strict=True)
     node_gpus = node.get("node_gpus")
     if node_gpus is not None and (type(node_gpus) is not int or not 0 <= node_gpus <= 100000):
         raise InvalidInterconnectReport("node report has an invalid node_gpus count")
-    checks_in = node.get("checks")
-    checks: dict[str, str] = {}
-    if checks_in is not None:
-        if not isinstance(checks_in, dict):
-            raise InvalidInterconnectReport("node report has invalid checks")
-        for name, value in checks_in.items():
-            if isinstance(name, str) and name in CHECK_NAMES and value in _SEVERITY:
-                checks[name] = value
-    gpu = _normalize_gpu(node.get("gpu"))
-    ecc = _normalize_ecc(node.get("ecc"))
-    xid = _normalize_xid(node.get("xid"))
-    nvlink = _normalize_nvlink(node.get("nvlink"))
-    peermem = _normalize_peermem(node.get("peermem"))
+    checks = _normalize_checks(node.get("checks"), drops, strict=True)
+    gpu = _normalize_gpu(node.get("gpu"), drops, strict=True)
+    ecc = _normalize_ecc(node.get("ecc"), strict=True)
+    xid = _normalize_xid(node.get("xid"), strict=True)
+    nvlink = _normalize_nvlink(node.get("nvlink"), strict=True)
+    peermem = _normalize_peermem(node.get("peermem"), strict=True)
     code_in = node.get("reason_code")
     if isinstance(code_in, str) and REASON_STATUS.get(code_in) == status:
         code = code_in
     else:
         code = _fallback_code(status, [{"status": status, "checks": checks}])
-    libraries = _normalize_libraries(node.get("libraries"))
-    nccl_env = _normalize_nccl_env(node.get("nccl_env"))
+    libraries = _normalize_libraries(node.get("libraries"), drops, strict=True)
+    nccl_env = _normalize_nccl_env(node.get("nccl_env"), drops, strict=True)
     return {
         "node": number,
         "status": status,
         "reason": REASON_PHRASES[code],
         "reason_code": code,
-        "started_at": _iso_time(node.get("started_at")),
-        "finished_at": _iso_time(node.get("finished_at")),
+        "started_at": _clean_text(node.get("started_at"), "node.started_at", drops),
+        "finished_at": _clean_text(node.get("finished_at"), "node.finished_at", drops),
         "devices": devices,
         "hcas": hcas,
-        "verbs": {
-            "loaded": bool(verbs_in["loaded"]),
-            "devices": _string_list(verbs_in.get("devices"), 64, 64),
-        },
+        "verbs": verbs,
         "node_gpus": node_gpus,
         "gpu": gpu,
         "ecc": ecc,
@@ -1902,41 +2012,143 @@ def _normalize_node(node: Any) -> dict[str, Any]:
     }
 
 
-def _normalize_gpu(value: Any) -> dict[str, Any]:
+def _normalize_verbs(value: Any, drops: _Drops, *, strict: bool) -> dict[str, Any]:
+    if not isinstance(value, Mapping) or not isinstance(value.get("loaded"), bool):
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid verbs state")
+        drops.add()
+        return {"loaded": False, "devices": []}
+    return {
+        "loaded": value["loaded"],
+        "devices": _string_list(
+            value.get("devices"), "node.verbs.devices", 64, drops, strict=strict
+        ),
+    }
+
+
+def _normalize_hcas(value: Any, drops: _Drops, *, strict: bool) -> list[dict[str, Any]]:
     if value is None:
-        return {
-            "requested": None,
-            "visible": None,
-            "expected": None,
-            "count": None,
-            "driver": None,
-            "cuda": None,
-            "models": [],
-            "names": [],
-        }
-    if not isinstance(value, dict):
-        raise InvalidInterconnectReport("node report has invalid GPU state")
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid hcas")
+        return []
+    if not isinstance(value, list) or len(value) > 64:
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid hcas")
+        drops.add()
+        return []
+    hcas: list[dict[str, Any]] = []
+    for hca in value:
+        clean = _normalize_hca(hca, drops, strict=strict)
+        if clean is not None:
+            hcas.append(clean)
+    return hcas
+
+
+def _normalize_hca(hca: Any, drops: _Drops, *, strict: bool) -> dict[str, Any] | None:
+    if not isinstance(hca, Mapping):
+        if strict:
+            raise InvalidInterconnectReport("node report has an invalid HCA")
+        drops.add()
+        return None
+    ports_in = hca.get("ports")
+    ports: list[dict[str, Any]] = []
+    if not isinstance(ports_in, list) or len(ports_in) > 32:
+        if strict:
+            raise InvalidInterconnectReport("node report has an invalid HCA")
+        if ports_in is not None:
+            drops.add()
+    else:
+        for port in ports_in:
+            clean = _normalize_port(port, drops, strict=strict)
+            if clean is not None:
+                ports.append(clean)
+    name = _clean_text(hca.get("name"), "node.hcas.name", drops)
+    if name is None:
+        return None
+    return {"name": name, "ports": ports}
+
+
+def _normalize_port(port: Any, drops: _Drops, *, strict: bool) -> dict[str, Any] | None:
+    if not isinstance(port, Mapping):
+        if strict:
+            raise InvalidInterconnectReport("node report has an invalid HCA port")
+        drops.add()
+        return None
+    port_name = _clean_text(port.get("port"), "node.hcas.port", drops)
+    state = _clean_text(port.get("state"), "node.hcas.state", drops)
+    link_layer = _clean_text(port.get("link_layer"), "node.hcas.link_layer", drops)
+    rate = _clean_text(port.get("rate"), "node.hcas.rate", drops)
+    if port_name is None:
+        return None
+    return {"port": port_name, "state": state, "link_layer": link_layer, "rate": rate}
+
+
+def _normalize_checks(value: Any, drops: _Drops, *, strict: bool) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid checks")
+        drops.add()
+        return {}
+    checks: dict[str, str] = {}
+    for name, status in value.items():
+        clean_name = _clean_text(name, "node.checks.name", drops)
+        clean_status = _clean_text(status, "node.checks.status", drops)
+        if clean_name is not None and clean_status is not None:
+            checks[clean_name] = clean_status
+    return checks
+
+
+def _normalize_gpu(value: Any, drops: _Drops, *, strict: bool) -> dict[str, Any]:
+    default: dict[str, Any] = {
+        "requested": None,
+        "visible": None,
+        "expected": None,
+        "count": None,
+        "driver": None,
+        "cuda": None,
+        "models": [],
+        "names": [],
+    }
+    if value is None:
+        return default
+    if not isinstance(value, Mapping):
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid GPU state")
+        drops.add()
+        return default
     visible_in = value.get("visible")
-    if visible_in is not None and not (isinstance(visible_in, list) and len(visible_in) <= 64):
-        raise InvalidInterconnectReport("node report has invalid visible GPU list")
-    visible = _string_list(visible_in, 64, 64) if visible_in is not None else None
+    if visible_in is None:
+        visible: list[str] | None = None
+    elif isinstance(visible_in, list) and len(visible_in) <= 64:
+        visible = _string_list(visible_in, "node.gpu.visible", 64, drops, strict=strict)
+    else:
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid visible GPU list")
+        drops.add()
+        visible = None
+    models = _string_list(value.get("models"), "node.gpu.models", 32, drops, strict=strict)
+    names = _string_list(value.get("names"), "node.gpu.names", 32, drops, strict=strict)
     return {
         "requested": _bounded_int(value.get("requested"), 0, 10000),
         "visible": visible,
         "expected": _bounded_int(value.get("expected"), 0, 10000),
         "count": _bounded_int(value.get("count"), 0, 10000),
-        "driver": _safe_token(value.get("driver"), 64),
-        "cuda": _safe_token(value.get("cuda"), 32),
-        "models": _string_list(value.get("models"), 32, 128),
-        "names": _string_list(value.get("names"), 32, 128),
+        "driver": _clean_text(value.get("driver"), "node.gpu.driver", drops),
+        "cuda": _clean_text(value.get("cuda"), "node.gpu.cuda", drops),
+        "models": models,
+        "names": names,
     }
 
 
-def _normalize_ecc(value: Any) -> dict[str, Any]:
+def _normalize_ecc(value: Any, *, strict: bool) -> dict[str, Any]:
     if value is None:
         return {"readable": False, "uncorrected": None, "corrected": None}
-    if not isinstance(value, dict):
-        raise InvalidInterconnectReport("node report has invalid ECC state")
+    if not isinstance(value, Mapping):
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid ECC state")
+        return {"readable": False, "uncorrected": None, "corrected": None}
     readable = value.get("readable") is True
     return {
         "readable": readable,
@@ -1945,18 +2157,22 @@ def _normalize_ecc(value: Any) -> dict[str, Any]:
     }
 
 
-def _normalize_xid(value: Any) -> dict[str, Any]:
+def _normalize_xid(value: Any, *, strict: bool) -> dict[str, Any]:
     if value is None:
         return {"readable": False, "errors": None, "codes": []}
-    if not isinstance(value, dict):
-        raise InvalidInterconnectReport("node report has invalid XID state")
+    if not isinstance(value, Mapping):
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid XID state")
+        return {"readable": False, "errors": None, "codes": []}
     readable = value.get("readable") is True
     codes_in = value.get("codes")
     if codes_in is None:
         codes_in = []
     if not isinstance(codes_in, list) or len(codes_in) > 32:
-        raise InvalidInterconnectReport("node report has invalid XID codes")
-    codes = []
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid XID codes")
+        codes_in = []
+    codes: list[int] = []
     for code in codes_in:
         parsed = _bounded_int(code, 0, 2**31 - 1)
         if parsed is not None and parsed not in codes:
@@ -1968,11 +2184,13 @@ def _normalize_xid(value: Any) -> dict[str, Any]:
     }
 
 
-def _normalize_nvlink(value: Any) -> dict[str, Any]:
+def _normalize_nvlink(value: Any, *, strict: bool) -> dict[str, Any]:
     if value is None:
         return {"readable": False, "links": None, "active": None}
-    if not isinstance(value, dict):
-        raise InvalidInterconnectReport("node report has invalid NVLink state")
+    if not isinstance(value, Mapping):
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid NVLink state")
+        return {"readable": False, "links": None, "active": None}
     readable = value.get("readable") is True
     return {
         "readable": readable,
@@ -1981,11 +2199,13 @@ def _normalize_nvlink(value: Any) -> dict[str, Any]:
     }
 
 
-def _normalize_peermem(value: Any) -> dict[str, Any]:
+def _normalize_peermem(value: Any, *, strict: bool) -> dict[str, Any]:
     if value is None:
         return {"readable": False, "loaded": None}
-    if not isinstance(value, dict):
-        raise InvalidInterconnectReport("node report has invalid peermem state")
+    if not isinstance(value, Mapping):
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid peermem state")
+        return {"readable": False, "loaded": None}
     readable = value.get("readable") is True
     loaded = value.get("loaded")
     return {
@@ -1994,54 +2214,78 @@ def _normalize_peermem(value: Any) -> dict[str, Any]:
     }
 
 
-def _normalize_libraries(value: Any) -> dict[str, Any]:
+def _normalize_libraries(value: Any, drops: _Drops, *, strict: bool) -> dict[str, Any]:
     if value is None:
         return {}
-    if not isinstance(value, dict):
-        raise InvalidInterconnectReport("node report has invalid libraries")
+    if not isinstance(value, Mapping):
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid libraries")
+        drops.add()
+        return {}
     out: dict[str, Any] = {}
+    for name in value:
+        if TEXT_FORMATS["node.libraries.name"](name) is None:
+            drops.add()
     for name in LIBRARIES:
         entry = value.get(name)
-        if not isinstance(entry, dict) or not isinstance(entry.get("loaded"), bool):
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("loaded"), bool):
             continue
         item: dict[str, Any] = {"loaded": entry["loaded"]}
-        version = _safe_token(entry.get("version"), 64)
-        if version:
-            item["version"] = version
+        version_raw = entry.get("version")
+        if version_raw is not None:
+            version = _clean_text(version_raw, "node.libraries.version", drops)
+            if version is not None:
+                item["version"] = version
         if name == "libibverbs.so.1":
-            item["providers"] = _string_list(entry.get("providers"), 32, 64)
+            providers_in = entry.get("providers")
+            if providers_in is None:
+                item["providers"] = []
+            elif not isinstance(providers_in, list) or len(providers_in) > 32:
+                if strict:
+                    raise InvalidInterconnectReport("report field is not a bounded string list")
+                drops.add()
+                item["providers"] = []
+            else:
+                item["providers"] = _string_list(
+                    providers_in, "node.libraries.providers", 32, drops, strict=strict
+                )
         out[name] = item
     return out
 
 
 def _valid_nccl_name(name: Any) -> bool:
     """An environment variable name only: `NCCL_*`, never a `NAME=value` string."""
-    return (
-        isinstance(name, str)
-        and len(name) <= 64
-        and re.fullmatch(r"NCCL_[A-Za-z0-9_]+", name) is not None
-    )
+    return TEXT_FORMATS["node.nccl_env"](name) is not None
 
 
-def _normalize_nccl_env(value: Any) -> list[str]:
+def _normalize_nccl_env(value: Any, drops: _Drops, *, strict: bool) -> list[str]:
     """The names of set `NCCL_*` variables, never their values."""
     if value is None:
         return []
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         names = list(value.keys())
     elif isinstance(value, list):
         if len(value) > 64:
-            raise InvalidInterconnectReport("node report has invalid nccl_env")
-        names = value
+            if strict:
+                raise InvalidInterconnectReport("node report has invalid nccl_env")
+            drops.add()
+            names = value[:64]
+        else:
+            names = value
     else:
-        raise InvalidInterconnectReport("node report has invalid nccl_env")
+        if strict:
+            raise InvalidInterconnectReport("node report has invalid nccl_env")
+        drops.add()
+        return []
     out: set[str] = set()
     for name in names:
-        if not _valid_nccl_name(name):
+        clean = _clean_text(name, "node.nccl_env", drops)
+        if clean is None:
             continue
-        clean = _safe_text(name, 64)
-        if clean and _valid_nccl_name(clean) and len(out) < 64:
-            out.add(clean)
+        if len(out) >= 64:
+            drops.add()
+            continue
+        out.add(clean)
     return sorted(out)
 
 
@@ -2076,60 +2320,6 @@ def _fallback_code(status: str, nodes: list[dict[str, Any]]) -> str:
     return "warning_generic"
 
 
-def _safe_text(value: Any, limit: int) -> str | None:
-    if not isinstance(value, str):
-        return None
-    cleaned = "".join(ch for ch in value if ch >= " " and ch != "\x7f").strip()
-    if not cleaned:
-        return ""
-    return cleaned[:limit]
-
-
-def _safe_token(value: Any, limit: int) -> str | None:
-    text = _safe_text(value, limit)
-    if not text:
-        return None
-    return text
-
-
-def _safe_platform(value: Any) -> str | None:
-    if not isinstance(value, str):
-        return None
-    return value if re.fullmatch(r"[a-z0-9_-]{1,64}", value) else None
-
-
-def _safe_digits(value: Any, limit: int) -> str | None:
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        text = str(value)
-    elif isinstance(value, str):
-        text = value.strip()
-    else:
-        return None
-    return text if re.fullmatch(rf"[0-9]{{1,{limit}}}", text) else None
-
-
-def _safe_sha256(value: Any) -> str | None:
-    if not isinstance(value, str):
-        return None
-    text = value.strip().lower()
-    return text if re.fullmatch(r"[0-9a-f]{64}", text) else None
-
-
-def _string_list(value: Any, limit: int, width: int) -> list[str]:
-    if value is None:
-        return []
-    if not isinstance(value, list) or len(value) > limit:
-        raise InvalidInterconnectReport("report field is not a bounded string list")
-    out = []
-    for item in value:
-        if not isinstance(item, str):
-            raise InvalidInterconnectReport("report field is not a string list")
-        text = _safe_text(item, width)
-        if text:
-            out.append(text)
-    return out
-
-
 def _bounded_int(value: Any, low: int, high: int) -> int | None:
     if type(value) is int and low <= value <= high:
         return value
@@ -2137,11 +2327,12 @@ def _bounded_int(value: Any, low: int, high: int) -> int | None:
 
 
 def _iso_time(value: Any) -> str | None:
-    if not isinstance(value, str) or len(value) > 64:
+    if not isinstance(value, str) or len(value) > 64 or _has_control(value):
         return None
-    text = value.strip()
+    if value != value.strip():
+        return None
     try:
-        moment = datetime.fromisoformat(text)
+        moment = datetime.fromisoformat(value)
     except ValueError:
         return None
     if moment.tzinfo is None:

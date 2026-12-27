@@ -1836,7 +1836,7 @@ class AbandonedAdmissionUpgradeTests(_Base):
 
 
 class InterconnectReportTests(_Base):
-    """0054 stores a bounded, validated interconnect report once per attempt."""
+    """0056 stores a bounded, validated interconnect report once per attempt."""
 
     def finished_attempt(self, key=None):
         execution, _ = self.register(key=key)
@@ -1912,6 +1912,88 @@ class InterconnectReportTests(_Base):
         again = self.registry.get_attempt(attempt.id)
         assert again is not None
         self.assertEqual(again.interconnect, report)
+
+    def test_record_interconnect_drops_untrusted_text_without_changing_the_result(self):
+        _execution, attempt = self.finished_attempt()
+        raw = _interconnect_report("PASS")
+        nodes = raw["nodes"][0]
+        raw.update(
+            mode="/home/alice/private/runtime.sif",
+            platform_id="NCCL_DEBUG=INFO",
+            slurm_job_id="nvidia-smi: GPU lost",
+            image_sha256="/home/alice/private/runtime.sif",
+            started_at="NCCL_DEBUG=INFO",
+            finished_at="nvidia-smi: GPU lost",
+            recorded_at="/home/alice/private/runtime.sif",
+        )
+        nodes.update(
+            started_at="NCCL_DEBUG=INFO",
+            finished_at="nvidia-smi: GPU lost",
+            devices=["/home/alice/private/runtime.sif"],
+            hcas=[
+                {
+                    "name": "NCCL_DEBUG=INFO",
+                    "ports": [
+                        {
+                            "port": "/home/alice/private/runtime.sif",
+                            "state": "nvidia-smi: GPU lost",
+                            "link_layer": "NCCL_DEBUG=INFO",
+                            "rate": "/home/alice/private/runtime.sif",
+                        }
+                    ],
+                }
+            ],
+            nccl_env={"NCCL_DEBUG": "CANARY-NCCL-VALUE", "/CANARY-NCCL": "x"},
+        )
+        nodes["verbs"]["devices"] = ["nvidia-smi: GPU lost"]
+        nodes["gpu"].update(
+            visible=["/home/alice/private/runtime.sif"],
+            driver="NCCL_DEBUG=INFO",
+            cuda="nvidia-smi: GPU lost",
+            models=["/home/alice/private/runtime.sif", "NVIDIA H100 80GB HBM3"],
+            names=["NCCL_DEBUG=INFO"],
+        )
+        nodes["libraries"] = {
+            "libnccl.so.2": {"loaded": True, "version": "/home/alice/private/runtime.sif"},
+            "libibverbs.so.1": {
+                "loaded": True,
+                "providers": ["NCCL_DEBUG=INFO"],
+            },
+            "/home/alice/private/runtime.sif": {"loaded": True},
+        }
+        nodes["checks"]["nvidia-smi: GPU lost"] = "PASS"
+        nodes["checks"]["ecc"] = "NCCL_DEBUG=INFO"
+        self.assertTrue(self.registry.record_interconnect(attempt.id, json.dumps(raw)))
+        loaded = self.registry.get_attempt(attempt.id)
+        assert loaded is not None and loaded.interconnect is not None
+        report = loaded.interconnect
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["reason"], interconnect.REASON_PHRASES["all_passed"])
+        self.assertEqual(report["reason_code"], "all_passed")
+        self.assertEqual(report["nodes"][0]["status"], "PASS")
+        self.assertEqual(report["nodes"][0]["reason_code"], "all_passed")
+        self.assertEqual(report["nodes"][0]["gpu"]["models"], ["NVIDIA H100 80GB HBM3"])
+        self.assertEqual(report["nodes"][0]["nccl_env"], ["NCCL_DEBUG"])
+        self.assertGreater(report["dropped_values"], 0)
+        row = self.conn.execute(
+            "SELECT interconnect_status, interconnect_reason, interconnect_report::text "
+            "FROM execution_attempts WHERE id = %s",
+            (attempt.id,),
+        ).fetchone()
+        assert row is not None
+        self.assertEqual(row[:2], ("PASS", interconnect.REASON_PHRASES["all_passed"]))
+        stored_text = row[2]
+        for canary in (
+            "/home/alice/private/runtime.sif",
+            "NCCL_DEBUG=INFO",
+            "nvidia-smi: GPU lost",
+            "CANARY-NCCL-VALUE",
+            "/CANARY-NCCL",
+        ):
+            self.assertNotIn(canary, stored_text)
+            self.assertNotIn(canary, json.dumps(report))
+        [listed] = self.registry.attempts(attempt.execution_id, project_id=self.project)
+        self.assertEqual(listed.interconnect, report)
 
     def test_record_interconnect_revalidates_and_leaves_invalid_reports_unset(self):
         _execution, attempt = self.finished_attempt()
@@ -2233,7 +2315,7 @@ class InterconnectReportTests(_Base):
 
 
 class InterconnectUpgradeTests(_Base):
-    """0054 is additive: old attempts stay unset and are never backfilled."""
+    """0056 is additive: old attempts stay unset and are never backfilled."""
 
     UP_TO = "0053_package_downloads"
 
@@ -2248,7 +2330,7 @@ class InterconnectUpgradeTests(_Base):
         assert loaded is not None
         self.assertIsNone(loaded.interconnect)
         with connect(self.url) as conn:
-            self.assertEqual(next(m.label for m in upgrade(conn)), "0054_attempt_interconnect")
+            self.assertEqual(next(m.label for m in upgrade(conn)), "0056_attempt_interconnect")
             verify(conn)
         self.assertEqual(self.conn.execute(query).fetchall(), before)
         row = self.conn.execute(

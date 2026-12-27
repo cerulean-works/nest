@@ -447,6 +447,9 @@ message ExecutionInterconnect {
     reserved "image";
     string image_sha256 = 11;
     repeated ExecutionInterconnectNode nodes = 12;
+    // How many retained text values were dropped because they did not fit
+    // their field's format. A dropped value never changes a status.
+    int32 dropped_values = 14;
 }
 
 // One checked node's report. Optional checks that the hardware or commands did

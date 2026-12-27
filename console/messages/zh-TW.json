@@ -1496,6 +1496,7 @@
 	"interconnect_reason_ecc_uncorrected": "回報了未修正的 ECC 錯誤",
 	"interconnect_reason_xid_errors": "核心記錄中出現 XID 錯誤",
 	"interconnect_reason_nvlink_inactive": "部分 NVLink 連結未啟用",
+	"interconnect_reason_gpu_scope_unattributed": "ECC 與 NVLink 僅供參考，因為無法區分節點上的 GPU 與此作業的 GPU",
 	"interconnect_reason_peermem_missing": "nvidia_peermem 未載入",
 	"interconnect_reason_no_rdma": "容器內看不到 RDMA 裝置",
 	"interconnect_reason_verbs_unavailable": "無法使用 RDMA 程式庫",

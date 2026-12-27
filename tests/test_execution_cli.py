@@ -343,6 +343,69 @@ def test_status_never_exposes_reserved_legacy_interconnect_wire_fields(controlle
     assert json.loads(json_out)["interconnect"]["nodes"][0]["nccl_env"] == ["NCCL_DEBUG"]
 
 
+def _canary_preflight(canary):
+    report = preflight()
+    report.status = canary
+    report.reason = canary
+    report.reason_code = canary
+    report.mode = canary
+    report.recorded_at = canary
+    report.started_at = canary
+    report.finished_at = canary
+    report.platform_id = canary
+    report.slurm_job_id = canary
+    report.image_sha256 = canary
+    report.dropped_values = 0
+    node = report.nodes[0]
+    node.status = canary
+    node.reason = canary
+    node.reason_code = canary
+    node.started_at = canary
+    node.finished_at = canary
+    node.devices.append(canary)
+    hca = node.hcas.add(name=canary)
+    hca.ports.add(port=canary, state=canary, link_layer=canary, rate=canary)
+    node.verbs_devices.append(canary)
+    node.gpu.driver = canary
+    node.gpu.cuda = canary
+    node.gpu.visible.append(canary)
+    node.gpu.models.append(canary)
+    node.gpu.names.append(canary)
+    node.libraries.add(name="libnccl.so.2", loaded=True, version=canary)
+    node.libraries.add(name="libibverbs.so.1", loaded=True, providers=[canary])
+    node.libraries.add(name=canary, loaded=True)
+    node.checks[canary] = "PASS"
+    node.checks["ecc"] = canary
+    node.nccl_env.append(canary)
+    return report
+
+
+def test_status_drops_untrusted_text_in_every_interconnect_field(controller, capsys):
+    for canary in (
+        "/home/alice/private/runtime.sif",
+        "NCCL_DEBUG=INFO",
+        "nvidia-smi: GPU 0000:01:00.0 lost /dev/nvidia0",
+    ):
+        controller.states = [
+            status(
+                "SUCCEEDED",
+                exit_code_known=True,
+                outcome="returned",
+                interconnect=_canary_preflight(canary),
+            )
+        ]
+        seen = Execution.attach(EXECUTION_ID).status()
+        assert seen.interconnect is not None
+        assert seen.interconnect["dropped_values"] > 0
+        serialized = json.dumps(seen.as_dict())
+        code, out, _ = run(capsys, "status", EXECUTION_ID)
+        assert code == 0
+        code, json_out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+        assert code == 0
+        for text in (serialized, out, json_out):
+            assert canary not in text
+
+
 def test_status_shows_the_interconnect_preflight_in_text_and_json(controller, capsys):
     controller.states = [
         status(

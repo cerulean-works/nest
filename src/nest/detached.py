@@ -378,15 +378,32 @@ def _optional_int(target: Any, name: str, value: Any) -> None:
 
 def interconnect_message(attempt: Attempt) -> execution_pb2.ExecutionInterconnect | None:
     """
-    An attempt's validated interconnect preflight report (migration 0054), as
+    An attempt's validated interconnect preflight report (migration 0056), as
     `ExecutionStatus.interconnect`; `None` when the attempt has none or its stored
     record is malformed.
     """
     raw_report = attempt.interconnect
     if not isinstance(raw_report, dict):
         return None
-    report = interconnect.normalize_stored_report(raw_report)
     try:
+        # A stored report with a malformed structural value stays out of APIs and
+        # the wire, as before; text values are sanitized by normalize_stored_report.
+        raw_nodes = raw_report.get("nodes")
+        if isinstance(raw_nodes, list):
+            for raw_node in raw_nodes:
+                if (
+                    isinstance(raw_node, dict)
+                    and "node" in raw_node
+                    and (
+                        type(raw_node["node"]) is not int
+                        or not 0 <= raw_node["node"] < interconnect.MAX_NODES
+                    )
+                ):
+                    raise ValueError("malformed node number")
+        raw_node_count = raw_report.get("node_count")
+        if raw_node_count is not None and type(raw_node_count) is not int:
+            raise ValueError("malformed node_count")
+        report = interconnect.normalize_stored_report(raw_report)
         nodes = []
         for node in report.get("nodes") or []:
             if not isinstance(node, dict):
@@ -519,6 +536,7 @@ def interconnect_message(attempt: Attempt) -> execution_pb2.ExecutionInterconnec
             slurm_job_id=str(report.get("slurm_job_id") or ""),
             image_sha256=str(report.get("image_sha256") or ""),
             nodes=nodes,
+            dropped_values=int(report.get("dropped_values") or 0),
         )
         return message
     except AttributeError, KeyError, TypeError, ValueError:

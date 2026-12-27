@@ -1,4 +1,4 @@
--- 0054: Interconnect preflight result per execution attempt.
+-- 0056: Interconnect preflight result per execution attempt.
 --
 -- Applied migrations are immutable: never edit this file. Change the schema by
 -- adding the next numbered file (see "Database migrations" in the docs).

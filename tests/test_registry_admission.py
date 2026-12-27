@@ -2087,6 +2087,7 @@ class InterconnectPersistenceTests(_Base):
 
     def test_single_node_distributed_gpu_attempt_stores_one_node_report(self):
         self.configure()
+        self.hpc.gpu_diagnostics(gpu_count=2)
         result = self.call(lambda: 42, rpc="ExecuteDistributed", gpu=2, nodes=1)
         self.assertEqual(result, 42)
         [attempt] = self.attempts()
@@ -2098,6 +2099,7 @@ class InterconnectPersistenceTests(_Base):
 
     def test_multi_node_gpu_attempt_stores_both_nodes(self):
         self.configure()
+        self.hpc.gpu_diagnostics(gpu_count=2)
         self.hpc.fabric(
             {
                 "mlx5_0": ("4: ACTIVE", "InfiniBand"),
@@ -2407,12 +2409,60 @@ class InterconnectPersistenceTests(_Base):
             result = original(backend, job_id, job_dir, *args, **kwargs)
             path = Path(job_dir) / "interconnect.json"
             report = json.loads(path.read_text())
-            report["image"] = "/CANARY-IMAGE/secret/image.sif"
+            report.update(
+                image="/CANARY-IMAGE/secret/image.sif",
+                mode="/CANARY-MODE",
+                platform_id="NCCL_DEBUG=CANARY",
+                slurm_job_id="nvidia-smi: CANARY",
+                image_sha256="/CANARY-SHA",
+                started_at="NCCL_DEBUG=CANARY",
+                finished_at="nvidia-smi: CANARY",
+                recorded_at="/CANARY-TIME",
+                reason="/CANARY-REASON",
+                reason_code="/CANARY-CODE",
+            )
             node = report["nodes"][0]
-            node["hostname"] = "CANARY-HOST"
-            node["interfaces"] = ["CANARY-IFACE"]
+            node.update(
+                hostname="CANARY-HOST",
+                interfaces=["CANARY-IFACE"],
+                started_at="NCCL_DEBUG=CANARY",
+                finished_at="nvidia-smi: CANARY",
+                devices=["/CANARY-DEVICE"],
+                hcas=[
+                    {
+                        "name": "NCCL_DEBUG=CANARY",
+                        "ports": [
+                            {
+                                "port": "/CANARY-PORT",
+                                "state": "nvidia-smi: CANARY",
+                                "link_layer": "NCCL_DEBUG=CANARY",
+                                "rate": "/CANARY-RATE",
+                            }
+                        ],
+                    }
+                ],
+                nccl_env={"NCCL_DEBUG": "CANARY-NCCL-VALUE", "/CANARY-NCCL": "x"},
+                reason="/CANARY-NODE-REASON",
+                reason_code="/CANARY-NODE-CODE",
+            )
             node["nvlink"]["topology"] = ["CANARY-TOPOLOGY"]
-            node["nccl_env"] = {"NCCL_DEBUG": "CANARY-NCCL-VALUE"}
+            node["verbs"]["devices"] = ["nvidia-smi: CANARY"]
+            node["gpu"].update(
+                visible=["/CANARY-VISIBLE"],
+                driver="NCCL_DEBUG=CANARY",
+                cuda="/CANARY-CUDA",
+                models=["/CANARY-MODEL", "NVIDIA H100 80GB HBM3"],
+                names=["NCCL_DEBUG=CANARY"],
+            )
+            node["libraries"] = {
+                "libnccl.so.2": {"loaded": True, "version": "/CANARY-VERSION"},
+                "libibverbs.so.1": {
+                    "loaded": True,
+                    "providers": ["NCCL_DEBUG=CANARY"],
+                },
+                "/CANARY-LIBRARY": {"loaded": True},
+            }
+            node["checks"]["/CANARY-CHECK"] = "PASS"
             path.write_text(json.dumps(report))
             return result
 
@@ -2421,6 +2471,10 @@ class InterconnectPersistenceTests(_Base):
         [attempt] = self.attempts()
         report = self.assert_recorded(attempt, "PASS", 1, "all_passed")
         self.assertEqual(report["nodes"][0]["nccl_env"], ["NCCL_DEBUG"])
+        self.assertEqual(report["nodes"][0]["gpu"]["models"][-1], "NVIDIA H100 80GB HBM3")
+        self.assertGreater(report["dropped_values"], 0)
+        stored_text = json.dumps(attempt["interconnect_report"])
+        self.assertEqual(attempt["interconnect_status"], "PASS")
         serialized_attempt = json.dumps(attempt, default=str)
         status = self.stub.GetExecution(
             execution_pb2.ExecutionRef(execution_id=attempt["execution_id"]),
@@ -2429,6 +2483,7 @@ class InterconnectPersistenceTests(_Base):
         )
         serialized_status = status.SerializeToString().decode("utf-8", "ignore")
         for canary in ("CANARY", "hostname", "interfaces", "topology"):
+            self.assertNotIn(canary, stored_text)
             self.assertNotIn(canary, serialized_attempt)
             self.assertNotIn(canary, serialized_status)
         self.assertEqual(status.interconnect.reason_code, "all_passed")
