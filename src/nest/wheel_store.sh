@@ -838,6 +838,28 @@ sweep() {
     result ok "removed=$count" "bytes=$bytes"
 }
 
+MACHINE_ID=/etc/machine-id
+
+# Sets NODE, the part of this node's own file names that tells it from other nodes. Two
+# login nodes can have the same name, so a short hash of the machine's ID follows. The ID
+# is not to be shown, so it never appears itself. A machine without a usable ID has only
+# its name.
+name_node() {
+    local id="" hash
+    NODE=$(uname -n) || result tool_failed tool=uname
+    NODE=${NODE//[^A-Za-z0-9-]/_}
+    # A FIFO or a device could block. More than the ID is never read.
+    if [[ -f "$MACHINE_ID" ]]; then
+        { IFS= read -r -n 33 id < "$MACHINE_ID"; } || :
+    fi
+    if [[ "$id" =~ ^[0-9a-fA-F]{32}$ ]]; then
+        hash=$(printf '%s' "$id" | sha256sum) || result tool_failed tool=sha256sum
+        [[ "$hash" =~ ^[0-9a-f]{64}\  ]] || result tool_failed tool=sha256sum
+        NODE=${NODE:0:55}-${hash:0:8}
+    fi
+    NODE=${NODE:0:64}
+}
+
 main() {
     set -uf
     umask 077
@@ -845,9 +867,7 @@ main() {
     # connects, but `result`.
     exec 3>&1 > /dev/null 2>&1 < /dev/null
     # Before the lock and the partial files of this node are named.
-    NODE=$(uname -n) || result tool_failed tool=uname
-    NODE=${NODE//[^A-Za-z0-9-]/_}
-    NODE=${NODE:0:64}
+    name_node
     case "$OP" in
         prepare) prepare ;;
         fetch) fetch ;;

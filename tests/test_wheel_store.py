@@ -71,14 +71,23 @@ class LocalShell(SlurmTransport):
         self.processes: list[subprocess.Popen[bytes]] = []
         # Where to write the PID of each shell started, if a test needs it.
         self.record: Path | None = None
+        # Where the script finds the machine's ID. Without one, a node has only its name.
+        self.machine_id = "/nonexistent"
         # The seconds since the script's start, if a test sets them. See `Node.clock`.
         self.clock: Path | None = None
 
+    def script(self, input: bytes | None) -> bytes:
+        """The script, with the test's machine ID instead of this machine's."""
+        real = b"\nMACHINE_ID=/etc/machine-id\n"
+        assert input is not None and input.count(real) == 1
+        return input.replace(real, f"\nMACHINE_ID={self.machine_id}\n".encode())
+
     def run(self, command, input=None, *, timeout=None):
         self.timeouts.append(timeout)
+        input = self.script(input)
         if self.clock is not None:
             # Bash counts SECONDS itself until it is unset. Read before every command.
-            assert input is not None and input.endswith(b"\nmain\n")
+            assert input.endswith(b"\nmain\n")
             clock = f"unset SECONDS\nset -T\ntrap 'read -r SECONDS < {self.clock}' DEBUG\n"
             input = input.removesuffix(b"main\n") + clock.encode() + b"main\n"
         process = subprocess.Popen(
@@ -93,7 +102,7 @@ class LocalShell(SlurmTransport):
         if self.record is not None:
             # Before the shell gets its script, so before any tool runs.
             self.record.write_text(f"{process.pid}\n")
-        out, err = process.communicate((input or b"")[: self.cut], timeout=60)
+        out, err = process.communicate(input[: self.cut], timeout=60)
         return CommandResult(process.returncode, out, err)
 
 
@@ -2981,6 +2990,144 @@ def test_two_real_processes_repair_the_same_file(stored, tmp_path, certificate, 
     assert repaired >= 20
 
 
+# The name of a login node ------------------------------------------------------------------
+
+MACHINES = "0123456789abcdef" * 2, "fedcba9876543210" * 2
+
+
+def _machine(node: Node, text: str | bytes) -> str:
+    """Gives the node a machine ID. Returns what follows the node's name."""
+    path = node.tools.parent / "machine-id"
+    path.write_bytes(text if isinstance(text, bytes) else text.encode())
+    node.shell.machine_id = str(path)
+    return hashlib.sha256(path.read_bytes().strip()).hexdigest()[:8]
+
+
+@pytest.fixture
+def twin(other):
+    """The other login node, with the same name as the first one."""
+    (other.tools / "uname").unlink()
+    return other
+
+
+def test_two_nodes_with_one_name_never_share_a_partial_file(node, twin):
+    wheel = node.serve(_wheel())
+    name = node.partial(wheel).name.rpartition(".")[2]
+    mine, theirs = (
+        node.partial(wheel, f"{name[:55]}-{_machine(one, f'{id}\n')}")
+        for one, id in zip((node, twin), MACHINES, strict=True)
+    )
+    node.store.prepare([wheel])
+    node.server.mode = "cut"
+    first = node.store.fetch(wheel)
+    assert [p.name for p in (node.path / "partial").iterdir()] == [mine.name]
+    # It neither counts nor continues the other one's file.
+    assert twin.store.prepare([wheel]).partial == (0,)
+    second = twin.store.fetch(wheel)
+    assert second.gained == second.size > 0 and node.server.requests[-1][1] is None
+    assert (mine.stat().st_size, theirs.stat().st_size) == (first.size, second.size)
+    # The same name and ID continue it.
+    assert node.store.prepare([wheel]).partial == (first.size,)
+    node.server.mode = ""
+    assert node.store.fetch(wheel).gained == len(DATA) - first.size
+    assert node.server.requests[-1][1] == f"bytes={first.size}-"
+    assert node.store.verify(wheel) == len(DATA)
+    assert not mine.exists() and theirs.stat().st_size == second.size
+
+
+def test_a_machine_id_is_never_shown(node):
+    wheel = node.serve(_wheel())
+    _machine(node, f"{MACHINES[0]}\n")
+    node.store.prepare([wheel])
+    node.store.fetch(wheel)
+    names = " ".join(str(path) for path in node.path.rglob("*"))
+    assert MACHINES[0] not in names and MACHINES[0][:8] not in names
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "\n", "uninitialized\n", MACHINES[0][:31], MACHINES[0] + "0\n", MACHINES[0] + " \n"]
+    + ["g" * 32, f"\n{MACHINES[0]}\n", b"\xff" * 32, "0" * 100_000],
+)
+def test_a_node_without_a_usable_machine_id_has_only_its_name(node, text):
+    wheel = node.serve(_wheel())
+    _machine(node, text)
+    node.store.prepare([wheel])
+    node.store.fetch(wheel)
+    assert node.partial(wheel).exists()
+
+
+@pytest.mark.parametrize("what", ["missing", "unreadable", "directory", "fifo", "link", "device"])
+def test_a_machine_id_that_cannot_be_read_blocks_nothing(node, tmp_path, what):
+    wheel = node.serve(_wheel())
+    _machine(node, MACHINES[0])
+    path = Path(node.shell.machine_id)
+    if what == "unreadable":
+        path.chmod(0)
+    else:
+        path.unlink()
+    if what == "directory":
+        path.mkdir()
+    elif what == "fifo":
+        os.mkfifo(path)
+    elif what == "link":
+        os.mkfifo(tmp_path / "pipe")
+        path.symlink_to(tmp_path / "pipe")
+    elif what == "device":
+        path.symlink_to("/dev/zero")
+    node.store.prepare([wheel])
+    node.store.fetch(wheel)
+    assert node.partial(wheel).exists()
+
+
+@pytest.mark.parametrize("text", [MACHINES[0], f"{MACHINES[0]}\n", f"{MACHINES[0]}\nmore\n"])
+def test_a_machine_id_may_end_with_its_file(node, text):
+    wheel = node.serve(_wheel())
+    _machine(node, text)
+    node.store.prepare([wheel])
+    node.store.fetch(wheel)
+    assert not node.partial(wheel).exists()
+
+
+def test_a_failing_hash_of_the_machine_id_is_reported(node):
+    """Otherwise the node would have another name for one step."""
+    _machine(node, MACHINES[0])
+    for how in ("exit 1", "kill -KILL $$", "echo canary", "exit 0"):
+        node.tool("sha256sum", how)
+        with pytest.raises(WheelStoreError) as caught:
+            node.store.prepare([])
+        assert caught.value.fields == {"tool": "sha256sum"}
+
+
+@pytest.mark.parametrize("length", [1, 54, 55, 56, 64, 100])
+def test_a_long_node_name_keeps_its_hash_and_is_known_to_the_cleanup(node, length):
+    wheel = node.serve(_wheel())
+    node.tool("uname", f"echo {'n' * length}")
+    node.store.prepare([wheel])
+    node.store.fetch(wheel)
+    old = node.partial(wheel, "n" * length)
+    name = f"{'n' * min(length, 55)}-{_machine(node, MACHINES[0])}"
+    assert len(name) <= 64
+    new = node.partial(wheel, name)
+    node.store.fetch(wheel)
+    # Files with only the node's name, as nodes without an ID have, are known too.
+    found = node.store.survey("partial")
+    assert {file.path for file in found.files} == {_below(node, old), _below(node, new)}
+    assert found.other == 0
+    # What a check killed at the right moment leaves.
+    node.final(wheel).write_bytes(b"wrong")
+    node.tool("rm", node.kill_shell())
+    assert node.reason(node.store.verify, wheel) == "no_answer"
+    (node.tools / "rm").unlink()
+    [left] = (node.path / "wheels").glob(".aside.*")
+    assert f".{name}." in left.name
+    unfinished = node.path / "lists" / f".{A}.{name}.12"
+    unfinished.touch()
+    _days_later(node, 2)
+    assert node.store.sweep() == (2, 5)
+    assert not left.exists() and not unfinished.exists() and old.exists() and new.exists()
+
+
 # A stored wheel that must be checked again -----------------------------------------------
 
 ID, OTHER_ID = "1" * 32, "2" * 32
@@ -3148,7 +3295,7 @@ def test_a_check_that_outlives_ssh_still_decides(node, monkeypatch, found):
             ["/bin/bash", "-c", command], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL
         )
         assert process.stdin is not None
-        process.stdin.write(input)
+        process.stdin.write(node.shell.script(input))
         process.stdin.close()
         left.append(process)
         time.sleep(0.5)

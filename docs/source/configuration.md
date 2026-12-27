@@ -893,6 +893,10 @@ The store that is being built for this has requirements to check with the site e
 - The login node needs `bash`, `curl`, `flock`, GNU coreutils and findutils in `/usr/bin`
   or `/bin`, and direct HTTPS access to `files.pythonhosted.org`: a proxy set in the
   account's environment is not used.
+- Login nodes may have the same host name (`uname -n`) when their `/etc/machine-id`
+  differs: Nest adds a short hash of it to the names of a node's own files. Compare both
+  on all login nodes. Cloned machines can have the same in both, and Nest can't notice
+  that.
 - If the SSH host name leads to several login nodes, `flock` on the store's filesystem
   should exclude across them (a Lustre mount with `localflock` does not). Without that,
   two nodes can repair the same file at once. No wrong file is ever used, but a step then
