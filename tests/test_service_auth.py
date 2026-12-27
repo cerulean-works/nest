@@ -12,9 +12,12 @@ import tempfile
 import threading
 import unittest
 import uuid
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from unittest import mock
+
+from local_server import REDIRECTS, LocalServer
 
 from nest import client, service_auth
 from nest.config import HOSTED_AUTH_URL, ClientConfig, ConfigError, load_client_config
@@ -193,6 +196,37 @@ class ExchangeTests(unittest.TestCase):
             service_auth.service_credential(self.config)
         self.assertIn("untrusted_workload", str(caught.exception))
         self.assertNotIn("github-oidc-jwt", str(caught.exception))
+
+    def assert_redirect_refused(self, config, status, *parts):
+        with self.assertRaises(AuthenticationRequiredError) as caught:
+            service_auth.service_credential(config)
+        message = str(caught.exception)
+        for part in ("with a redirect", f"(HTTP {status})", "not followed", *parts):
+            self.assertIn(part, message)
+        for hidden in ("hidden", "github-oidc-jwt", "gh-request-secret", "trust policy"):
+            self.assertNotIn(hidden, message)
+
+    def test_the_oidc_request_follows_no_redirect(self):
+        other = LocalServer(self, 200, {"value": "github-oidc-jwt"})
+        for status in REDIRECTS:
+            with self.subTest(status=status):
+                github = LocalServer(self, status, location=other.url + "/hidden?b=hidden")
+                config = replace(self.config, github_oidc=(github.url, "gh-request-secret"))
+                self.assert_redirect_refused(
+                    config, status, "GitHub Actions", "ACTIONS_ID_TOKEN_REQUEST_URL"
+                )
+                self.assertEqual(github.requests, ["GET"])
+        self.assertEqual((other.requests, self.server.seen), ([], []))
+
+    def test_the_exchange_follows_no_redirect(self):
+        other = LocalServer(self, 200, {"access_token": TOKEN, "expires_in": 600})
+        for status in REDIRECTS:
+            with self.subTest(status=status):
+                nest = LocalServer(self, status, location=other.url + "/hidden?b=hidden")
+                config = replace(self.config, auth_url=nest.url)
+                self.assert_redirect_refused(config, status, f"Nest at {nest.url}", "NEST_AUTH_URL")
+                self.assertEqual(nest.requests, ["POST"])
+        self.assertEqual(other.requests, [])
 
     def test_the_sdk_session_is_the_service_credential_and_never_signs_in(self):
         with mock.patch("nest.login.ensure_session") as ensure:

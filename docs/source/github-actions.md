@@ -155,6 +155,7 @@ the run with what you sent the operator.
 | `NEST_SERVICE_PRINCIPAL_ID and NEST_WORKLOAD_AUDIENCE must be set together` | Set both, or neither. |
 | `A CI service identity needs NEST_AUTH_URL` | Set `NEST_AUTH_URL` to the deployment's sign-in origin (or `NEST_PROFILE=hosted`). |
 | `HTTP 404` | The deployment hasn't enabled the token exchange (`NEST_WORKLOAD_OIDC_AUDIENCE` is unset), or `NEST_AUTH_URL` names the wrong origin. |
+| `Nest at … answered … with a redirect` | The SDK doesn't follow it. Check that `NEST_AUTH_URL` is the deployment's exact sign-in origin, with `https://`. |
 | `HTTP 401, invalid_token` | The token failed verification: usually the wrong `NEST_WORKLOAD_AUDIENCE`, or a token that expired while the job waited. |
 | `HTTP 401, replayed` | That OIDC token was already exchanged. Let the SDK request a fresh one; don't reuse a token across steps. |
 | `HTTP 403, not_trusted` | No active trust policy of that principal matches this run: check the repository IDs, ref, workflow file, environment and event, and that the principal ID is right. |

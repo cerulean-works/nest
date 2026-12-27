@@ -19,6 +19,7 @@ from typing import Any
 from unittest import mock
 
 import psycopg
+from local_server import REDIRECTS, LocalServer
 from test_authz import _Base, browser, cli
 
 from nest.auth.ci_access import GitHubRepositoryLookup, ci_workflow
@@ -813,6 +814,17 @@ class GitHubLookupTests(unittest.TestCase):
                 self.assertIsNone(lookup.lookup(f"a/bad{i}"))
         with self.assertRaises(ValueError):
             lookup.lookup("../../etc")
+
+    def test_a_renamed_repository_is_found_through_a_redirect(self):
+        found = {"full_name": "a/new", "id": 1, "owner": {"id": 2}}
+        for status in REDIRECTS:
+            with self.subTest(status=status):
+                renamed = LocalServer(self, 200, found)
+                github = LocalServer(self, status, location=renamed.url + "/repositories/1")
+                with mock.patch("nest.auth.ci_access.GITHUB_API", github.url + "/repos/"):
+                    ids = GitHubRepositoryLookup().lookup("a/old")
+                self.assertEqual(ids, RepositoryIds("a/new", "1", "2"))
+                self.assertEqual((github.requests, renamed.requests), (["GET"], ["GET"]))
 
 
 class WorkflowTests(unittest.TestCase):
