@@ -2474,6 +2474,12 @@ def submit_plan(
                 f"job {index} results: {p}"
                 for p in check_job_results(plan, directory / "results" / job, index)
             ]
+        elif entry["state"] in TERMINAL_STATES and (directory / "results" / job).is_dir():
+            # A job that stopped at its proof says why, from the proofs it left.
+            problems += [
+                f"job {index} proof: {p}"
+                for p in check_job_proof(plan, directory / "results" / job)[1]
+            ]
         used += gpu_seconds
         remaining = len(plan["jobs"]) - index - 1
         if used + remaining * per_job > cap_seconds:

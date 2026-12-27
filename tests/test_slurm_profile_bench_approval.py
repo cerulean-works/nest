@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -887,6 +888,130 @@ def test_a_completed_job_without_a_proof_is_not_reconciled():
     assert any("job 1 (Slurm job 101)" in p and "no proof" in p for p in accounting["problems"])
 
 
+# ---------------------------------------------------------------- the in-job proof
+
+
+def runtime_of(tmp_path, container="apptainer"):
+    """A candidate whose runner starts `container`, and its image file and lock."""
+    candidate, runner = make_candidate(tmp_path / "candidate")
+    runner["container"] = container
+    return (
+        candidate,
+        runner,
+        Path(runner["image"]["path"]),
+        Path(runner["environment_lock"]["path"]),
+    )
+
+
+def job_results(plan_dir, job):
+    """What the job left under `results/<job>`: its proofs, its steps and its records."""
+    results = plan_dir / "results" / str(job)
+    proofs = {p.name: json.loads(p.read_text()) for p in sorted((results / "proof").glob("*.json"))}
+    return (
+        results,
+        proofs,
+        (results / "steps.txt").read_text() if (results / "steps.txt").exists() else "",
+        [p.name for p in sorted(results.glob("*.rank*.json"))],
+    )
+
+
+@pytest.mark.parametrize("container", ["apptainer", "singularity"])
+@pytest.mark.parametrize(
+    ("replaced", "what"),
+    [("image", "the image file"), ("environment_lock", "the environment lock")],
+)
+def test_a_job_whose_runtime_is_swapped_after_the_host_check_stops_unproved(
+    tmp_path, hpc, container, replaced, what
+):
+    """The approved paths pass the job's own check on the host, and are the words on
+    the command line; then a site wrapper, or a file changed on the shared file
+    system, puts another runtime in use. The proof reads what is in use inside the
+    container, so it fails and no workload step starts."""
+    candidate, runner, image, lock = runtime_of(tmp_path, container)
+    approved = runner[replaced]["sha256"]
+    if replaced == "image":
+        other = tmp_path / "other.sif"
+        other.write_bytes(b"an image nobody approved\n")
+        hpc.container_starts(other)
+        found = sha256_of(other)
+    else:
+        hpc.container_replaces(lock, "version = 2\n")
+        found = hashlib.sha256(b"version = 2\n").hexdigest()
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1, done.stderr
+    assert len(hpc.calls("sbatch")) == 1  # stopped at the first job
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    job = ledger["entries"][0]["job_id"]
+    assert ledger["entries"][0]["state"] == "FAILED" and ledger["finished"] is False
+    assert (
+        f"{what} " in ledger["stopped"]
+        and f"SHA-256 {found}, not the approved {approved}" in (ledger["stopped"])
+    ), ledger["stopped"]
+    # The job output says the same, before any step.
+    output = (plan_dir / f"nest-bench-{job}.out").read_text()
+    assert "cannot prove the approved image and environment lock; no workload ran" in output
+    # The ranks that proved before srun stopped the step left a proof that says why;
+    # no workload step or record exists.
+    _, proofs, steps, records = job_results(plan_dir, job)
+    assert proofs
+    for name, record in proofs.items():
+        assert name == f"rank{record['rank']}.json"
+        assert record["matches"] is False and record["problems"], record
+        assert record[replaced]["sha256"] == found and approved not in record[replaced]["sha256"]
+    assert steps == "" and records == []
+    # The approved image was the operand every time: the swap is not in the argv.
+    started = [c for c in hpc.calls(container) if "image" in c]
+    assert started and all(str(image) in c["argv"] for c in started)
+    if replaced == "image":
+        assert all(c["image"] == str(other) for c in started)
+    other_program = "apptainer" if container == "singularity" else "singularity"
+    assert hpc.calls(other_program) == []
+
+    # Reconciliation and the report refuse the run for the same reason.
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 1
+    accounting = json.loads((plan_dir / "accounting.json").read_text())
+    assert accounting["reconciled"] is False
+    problems = " ".join(accounting["problems"])
+    assert re.search(rf"rank \d+: {what}", problems), problems
+    assert accounting["jobs"][0]["proof"]["matches"] is False
+    reported = report_of(plan_dir)
+    assert reported.returncode == 1
+    report = json.loads(reported.stdout)
+    assert report["verdict"] == "failed"
+    assert re.search(rf"rank \d+: {what}", " ".join(report["problems"])), report["problems"]
+    proof = report["proof"]["jobs"][str(job)]
+    assert proof["matches"] is False and proof["ranks"] == 0
+    assert proof["image_sha256"] is None and proof["environment_lock_sha256"] is None
+    assert {v["status"] for v in report["variants"].values()} <= {"unreconciled", "failed"}
+    assert {v.get("summary") for v in report["variants"].values()} <= {None, "not-comparable"}
+
+
+def test_a_job_started_with_singularity_proves_its_runtime(tmp_path, hpc):
+    """The runner names the Platform's container program; SingularityCE reports the
+    image it started under its own variable, which the proof reads."""
+    candidate, runner, image, _ = runtime_of(tmp_path, "singularity")
+    runner["options"] = ["--no-oci"]
+    plan_dir, plan = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 0, done.stderr
+    assert hpc.calls("apptainer") == [] and len(hpc.calls("singularity")) > len(plan["jobs"])
+    assert all(c["image"] == str(image) for c in hpc.calls("singularity") if "image" in c)
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    report = json.loads(report_of(plan_dir).stdout)
+    assert report["verdict"] == "ok", report["problems"]
+    assert report["proof"]["approved"]["container"] == "singularity"
+    for job in report["proof"]["jobs"].values():
+        assert job["matches"] is True and job["ranks"] == plan["allocation"]["world_size"]
+        assert job["image_sha256"] == runner["image"]["sha256"]
+    assert all(
+        p["versions"] == ["slurm 25.11.1", "singularity-ce version 4.6.0-noble"]
+        for p in report["provenance"]
+    )
+
+
 # ---------------------------------------------------------------- budget rules
 
 
@@ -1094,17 +1219,26 @@ def test_a_job_failing_reconciliation_stops_before_the_next_sbatch(tmp_path, hpc
     assert len(hpc.calls("sbatch")) == 1
 
 
-def test_a_failed_step_fails_the_job_and_stops_the_run(tmp_path, hpc):
+def test_a_proof_that_cannot_run_stops_the_job_before_any_workload(tmp_path, hpc):
+    """The proof starts the first container of each rank: a container that cannot
+    start leaves no proof, so the job fails before any workload step and the run
+    stops."""
     plan_dir, _ = planned(tmp_path)
     approval_path, approval = approve(tmp_path, plan_dir)
-    # The proof starts the first container of each rank: a container that cannot
-    # start fails the job before any workload step.
     hpc.bin.joinpath("apptainer").write_text(
         "#!/bin/sh\necho 'fake apptainer: exec failed' >&2\nexit 1\n"
     )
     done = submit(hpc, plan_dir, approval_path, approval["digest"])
     assert done.returncode == 1 and "ended FAILED" in done.stderr
     assert len(hpc.calls("sbatch")) == 1
+    job = json.loads((plan_dir / "submissions.json").read_text())["entries"][0]["job_id"]
+    assert "job 0 proof: rank(s) [0, 1] left no proof of this plan" in done.stderr
+    _, proofs, steps, records = job_results(plan_dir, job)
+    assert proofs == {} and steps == "" and records == []
+    assert (
+        "cannot prove the approved image and environment lock; no workload ran"
+        in (plan_dir / f"nest-bench-{job}.out").read_text()
+    )
 
 
 def test_a_broken_rank_layout_stops_the_run(tmp_path, hpc):

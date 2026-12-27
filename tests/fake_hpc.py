@@ -608,6 +608,11 @@ flags = []
 while args and args[0].startswith("--"):
     flags.append(args.pop(0))
 log("srun", flags=flags, argv=args)
+if flags == ["--version"] and not args:
+    # `srun --version` prints Slurm's version and runs nothing.
+    version = STATE / "srun-version.txt"
+    print(version.read_text() if version.exists() else "slurm 25.11.1")
+    sys.exit(0)
 nodes = int(os.environ["SLURM_NNODES"])
 per_node = int(os.environ["SLURM_NTASKS_PER_NODE"])
 for flag in flags:
