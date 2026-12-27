@@ -133,13 +133,14 @@ nest logout --local        # only delete it here
 ```
 
 `nest auth status` never prints a token. `nest logout` deletes the local session
-even when Nest cannot be reached, and says so (on Windows, see also
+even when Nest cannot be reached or doesn't confirm it, and says so with the HTTP status
+of the answer (on Windows, see also
 [Several commands at once](#several-commands-at-once)). Signing in again with `nest login`
 revokes the previous session (see
 [One account per sign-in origin](#one-account-per-sign-in-origin)).
 
 Exit status: 0 on success, 1 when not signed in or the sign-in was denied or
-expired, 2 for invalid configuration, 3 when Nest is unreachable.
+expired, 2 for invalid configuration, 3 when Nest is unreachable or gave no usable answer.
 
 ## Sessions
 
@@ -148,6 +149,12 @@ with the same lifetimes: a short-lived access token (`NEST_AUTH_ACCESS_TOKEN_TTL
 15 minutes by default), a refresh secret rotated on every use, with reuse detection
 (`NEST_AUTH_REFRESH_TTL`, 30 days), and an end however often it is refreshed
 (`NEST_AUTH_SESSION_MAX_LIFETIME`, 30 days). The CLI refreshes it automatically.
+
+Only Nest's own refusal (`401` with `{"error": "unauthenticated"}`) removes the stored
+login. Any other answer to a refresh, such as a rate limit or a proxy's `404` while Nest is
+being upgraded, keeps it: the command goes on while its access token is still valid, and
+otherwise fails with exit status 3, the HTTP status and when to try again. It doesn't
+repeat the refresh by itself, because the refresh secret may already be used.
 
 ### When a login ends
 

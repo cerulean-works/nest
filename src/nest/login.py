@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
+import re
 import signal
 import socket
 import sys
@@ -35,6 +37,7 @@ import webbrowser
 from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from types import FrameType
 from typing import IO, Any
 from uuid import UUID
@@ -97,7 +100,15 @@ class LoginExpiredError(AuthError):
 
 
 class NestUnavailableError(AuthError):
-    """Nest's sign-in service could not be reached."""
+    """Nest's sign-in service could not be reached, or gave no usable answer.
+
+    Attributes:
+        status (`int | None`): The HTTP status, when there was an answer.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 class CredentialsFileError(AuthError):
@@ -620,6 +631,8 @@ class AuthClient:
         self.timeout = timeout
         self.on_answer: Callable[[], None] = lambda: None
         """Called as soon as Nest answers a request, before the answer is read."""
+        self.retry_after: str | None = None
+        """The `Retry-After` header of the last answer."""
 
     def request(
         self,
@@ -654,6 +667,7 @@ class AuthClient:
         with response:
             raw = response.read(_MAX_RESPONSE_BYTES)
             status = int(response.status or 0)
+            self.retry_after = response.headers.get("Retry-After")
         try:
             body = json.loads(raw) if raw else {}
         except ValueError:
@@ -661,7 +675,9 @@ class AuthClient:
         if not isinstance(body, dict):
             body = {}
         if status >= 500:
-            raise NestUnavailableError(f"Nest at {self.auth_url} is unavailable (HTTP {status})")
+            raise NestUnavailableError(
+                f"Nest at {self.auth_url} is unavailable (HTTP {status})", status=status
+            )
         return status, body
 
 
@@ -805,12 +821,45 @@ def not_deleted(files: Iterable[str]) -> str:
     )
 
 
+def _when(retry_after: str | None) -> str:
+    """When to try again, from a `Retry-After` header: seconds or an HTTP date."""
+    value = (retry_after or "").strip()
+    seconds = None
+    if re.fullmatch(r"[0-9]{1,6}", value):
+        seconds = int(value)
+    elif value:
+        with contextlib.suppress(ValueError, OverflowError):
+            moment = parsedate_to_datetime(value)
+            if moment.tzinfo is not None:
+                seconds = math.ceil((moment - datetime.now(UTC)).total_seconds())
+    return f"in {seconds} seconds" if seconds is not None and seconds > 1 else "shortly"
+
+
 def _refresh(client: AuthClient, session: NestSession) -> NestSession | None:
-    """Rotates the session; `None` when Nest refuses it (expired or revoked)."""
+    """
+    Rotates the session; `None` when Nest itself refuses it (expired or revoked).
+
+    Raises:
+        [`login.NestUnavailableError`]: On any other answer, such as one from a proxy
+            or a rate limit. It says nothing about the login, which may go on.
+    """
     status, answer = client.request(REFRESH_PATH, {"refresh_token": session.refresh_token})
-    if status != 200:
+    if status == 401 and answer.get("error") == "unauthenticated":
         return None
-    return NestSession.from_response(session.auth_url, answer)
+    if status == 200:
+        with contextlib.suppress(AuthError):
+            return NestSession.from_response(session.auth_url, answer)
+    detail = f"HTTP {status}, without a session" if status == 200 else f"HTTP {status}"
+    raise NestUnavailableError(
+        f"Nest at {session.auth_url} could not renew the login ({detail}); "
+        f"try again {_when(client.retry_after if status == 429 else None)}",
+        status=status,
+    )
+
+
+_not_renewed: dict[tuple[str, str], UUID] = {}
+"""Sessions this process could not renew, by credentials file and origin. Their secret
+may be used, so it is not sent again while the access token lasts."""
 
 
 _unsaved: dict[tuple[str, str], tuple[UUID, NestSession]] = {}
@@ -938,6 +987,8 @@ def ensure_session(
             damaged.
         [`login.CredentialsBusyError`]: If the session must be refreshed and the
             credentials file cannot be locked.
+        [`login.NestUnavailableError`]: If the access token has expired and Nest gives
+            no usable answer to the refresh. The stored session stays.
         [`login.AuthError`]: If signing in fails.
     """
     config = config or load_cli_auth_config()
@@ -973,12 +1024,22 @@ def ensure_session(
         if session is not None and newest.session is not None and session.refreshable():
             if problem is not None:
                 raise problem
+            key = (store.path, config.url)
+            unexpired = session.access_expires_at > datetime.now(UTC)
+            if unexpired and _not_renewed.get(key) == session.session_id:
+                return session
             client = AuthClient(config.url)
             stored, saved = newest.session.session_id, False
-            with _interrupts_held() as client.on_answer:
-                refreshed = _refresh(client, session)
-                if refreshed is not None:
-                    saved = _save_at_once(store, stored, refreshed)
+            try:
+                with _interrupts_held() as client.on_answer:
+                    refreshed = _refresh(client, session)
+                    if refreshed is not None:
+                        saved = _save_at_once(store, stored, refreshed)
+            except NestUnavailableError:
+                if session.access_expires_at <= datetime.now(UTC):
+                    raise
+                _not_renewed[key] = session.session_id
+                return session
             if refreshed is not None:
                 _finish_saving(store, stored, refreshed, saved=saved, warn=unsaved is None)
                 return refreshed
@@ -1007,12 +1068,15 @@ class LogoutResult:
             was using the credentials file (Windows only).
         left (`tuple[str, ...]`): Files beside the credentials file that may still
             hold a renewed session, because they could not be deleted.
+        http_status (`int | None`): The HTTP status of Nest's answer, when it did not
+            say whether the session has ended.
     """
 
     removed: bool
     revoked: bool | None
     busy: bool = False
     left: tuple[str, ...] = ()
+    http_status: int | None = None
 
 
 def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> LogoutResult:
@@ -1042,7 +1106,7 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
             # Not trusted, so its sessions are not sent anywhere; deleting it is
             # the advertised way out.
             session, unsafe = None, True
-        revoked = None
+        revoked = http_status = None
         if session is not None and revoke:
             try:
                 status, answer = AuthClient(config.url).request(
@@ -1050,8 +1114,10 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
                 )
                 if status == 200 and isinstance(answer.get("signed_out"), bool):
                     revoked = answer["signed_out"]
-            except NestUnavailableError:
-                revoked = None
+                else:
+                    http_status = status
+            except NestUnavailableError as exc:
+                http_status = exc.status
         removed = False
         if busy:
             left = store.renewed_files()
@@ -1068,7 +1134,7 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
     if session is not None:
         logger.info("Signed out of Nest session_id=%s", session.session_id)
     busy = busy and (session is not None or unsafe)
-    return LogoutResult(removed, revoked, busy=busy, left=tuple(left))
+    return LogoutResult(removed, revoked, busy=busy, left=tuple(left), http_status=http_status)
 
 
 def status(config: CLIAuthConfig | None = None, *, check: bool = False) -> dict[str, object]:

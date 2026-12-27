@@ -164,6 +164,11 @@
   need a new sign-in.
   A system without file locks no longer refreshes: it asks for `nest login`. See *Several
   commands at once* in the command-line sign-in guide.
+- **Only Nest's own refusal signs you out (#511).** A `404`, `429` or a proxy's page in
+  answer to a refresh, for example during an upgrade, no longer deletes the stored login.
+  The command goes on while its access token is valid, and otherwise fails with exit
+  status 3 and the HTTP status. `nest logout` shows the status when Nest doesn't confirm
+  that the session ended.
 
 ## Console
 
