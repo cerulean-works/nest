@@ -303,9 +303,11 @@ never changes how a past run is described or retried.
 - **Export is admin-only.** An export holds operator metadata (operator labels,
   Slurm accounts, work directories), so only platform admins may export or diff,
   and each export is audited as `settings.exported`.
-- **Recovery path:** `nest-db settings show|import|set|revert|release` for when no
+- **Recovery path (proposed, not shipped):** `nest-db settings show|import|set|revert|release` for when no
   admin can sign in. It writes the same versions and audit events with today's
-  `--operator` and `--reason`, which are self-asserted (see #213).
+  `--operator` and `--reason`, which are self-asserted (see #213). Until it ships
+  there is no command to release a scope; going back after an import means
+  restoring a backup taken before it.
 - **Reason.** Optional by default, required for changes that widen what jobs may do
   or where they run: raising a deployment limit, changing `ACCOUNT` or `WORKDIR`,
   importing, releasing a scope and reverting. This follows the high-risk principle
@@ -484,8 +486,12 @@ between them. It makes a difference visible and cheap to remove:
   - The first import writes the entry `config_db_settings` in the same transaction,
     and each schema bump writes `config_schema_<scope>_vN` when its first document is
     stored. A Controller that does not know an entry refuses to start.
-  - `nest-db` removes `config_db_settings` only when no scope is DB-owned, so every
-    scope must be released first.
+  - Batch 1 has no command to release a scope. Importing the deployment `console`
+    section fences every earlier Controller release: after the import, every
+    earlier release refuses to start on this database, and going back then means
+    restoring a backup taken before the import, so take a backup first. A future
+    recovery command would remove `config_db_settings` only when no scope is
+    DB-owned, so every scope must be released first.
   - **Below the guard release** (a Controller that predates `controller_requirements`)
     a downgrade is unsupported while any entry exists. Release every scope, remove
     the entries, then downgrade; that Controller reads env and file, which the
@@ -499,7 +505,7 @@ between them. It makes a difference visible and cheap to remove:
 | A compromised or careless platform admin changes a setting to harm users (wrong install ref or Controller address in the Console, an exclude list that drops all nodes) | Platform admins are already trusted with Platforms, limits and grants. Every change is validated, versioned, attributed and revertible in one step. Console connection values pass the hosted-session checks, so a plaintext public address or a mixed profile is refused. |
 | A secret leaks through the database, API or audit | No secret field exists in any document; secret keys and `*_FILE` paths are refused at write time. The API returns only what is stored. |
 | Privilege widening through settings | Startup-only covers the network, TLS, sign-in, SSH identity, login nodes and execution authority. Slurm's account, QoS and partition limits stay the final authority, as today. |
-| Database write access bypasses the Console | Same as today's catalog: triggers audit every write whoever makes it, and documents are validated again on load. An invalid current version fails closed: admission for that scope is refused with `config_invalid` and an alert, never served from an earlier or cached version. |
+| Database write access bypasses the Console | The Console path audits every write; the insert trigger enforces immutability, version numbering and forward-guard requirements, and documents are validated again on load. The trigger does not write the security audit log yet, so a direct SQL write leaves no audit row. An invalid current version fails closed: admission for that scope is refused with `config_invalid` and an alert, never served from an earlier or cached version. |
 | Self-asserted operator name on the `nest-db` path | Recorded as declared, as today; #213 proposes authenticated operator identity. |
 | An older Controller ignores DB settings after a rollback | Forward guard (#436 Phase 2b). |
 
@@ -524,7 +530,7 @@ version). Items 1 and 3 (batch 1) are implemented; the others remain proposals:
 6. **Remaining Slurm placement fields** (batch 3).
 7. **Deployment limits** in the admission read (batch 3).
 8. **Hosted pilot approvals Console view** (batch 4; storage unchanged).
-9. **`nest-db settings` recovery commands.**
+9. **`nest-db settings` recovery commands (proposed, not shipped).**
 
 ### Acceptance tests (for the implementation issues)
 

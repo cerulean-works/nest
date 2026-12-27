@@ -284,6 +284,69 @@ nothing. Anyone holding the database credentials can grant the role with
 changes and bootstrap events are kept in an append-only audit log. See
 [Bootstrap and recover platform administration](platform-admin).
 
+## Reading lockfiles for offline packages
+
+For a Platform whose compute nodes have no network, the Controller reads a user's
+`uv.lock` in a separate child process, never in the Controller itself, so a bug in
+uv's parser can't read the Controller's secrets (#435 Phase 2). The child gets an
+empty environment, resource limits, its own session and, where the kernel supports
+it, a Linux Landlock filesystem restriction (#500). It needs no new dependency or
+privilege: the restriction uses the standard library and `prctl(PR_SET_NO_NEW_PRIVS)`
+with the raw Landlock syscalls, and no image or container capability changes.
+
+**Which kernels get the restriction.** Linux 5.13 or later when Landlock is enabled
+in the kernel (`landlock` appears in `/sys/kernel/security/lsm`) and the container's
+seccomp profile allows `landlock_create_ruleset`, `landlock_add_rule`,
+`landlock_restrict_self` and `prctl`. That includes Linux 5.13 with Landlock ABI 1,
+where the kernel always refuses to rename or link a file across directories, even
+inside the allowed temporary directory; Linux 5.19 (ABI 2) handles those
+cross-directory operations; and Linux 6.2 (ABI 3) or later also restricts
+`truncate(2)`. Kernels before 6.2 (ABI 1 and 2) don't mediate `truncate(2)` on paths
+outside the allowed tree, though opening them for reading or writing is still
+refused. The live restriction tests run on an ABI 4 kernel; ABI 1–3 masking is
+covered by unit tests, not a live kernel. Later ABIs add no further filesystem right
+used here: network rights and device `ioctl` are not handled. The limitation is
+filesystem access only; the kernel's Landlock does not mediate metadata calls such as
+`stat(2)`, `chmod(2)`, `chown(2)`, `utime(2)`, `flock(2)`, `fcntl(2)` or `access(2)`,
+and the child still relies on `uv export --offline` and its fixed empty environment
+against the network.
+
+**What the child and uv may open.** All other paths are denied for reading,
+writing, creating, removing and executing, including `/proc`, `/sys`, home
+directories and the Controller's environment, configuration, database or secret
+files. The child's Landlock rules allow:
+
+- the selection's private temporary directory (`project/`, `home/`, `cache/`): read,
+  write, create regular files and directories, remove, rename and truncate, as the
+  kernel's ABI allows, but not execute or create symlinks, FIFOs, sockets or device
+  files;
+- the configured `uv` binary: read and execute;
+- the child's Python interpreter (`sys.executable`) and the dynamic loader
+  (`ld-linux-x86-64.so.2` on x86_64, `ld-linux-aarch64.so.1` on aarch64): read and
+  execute;
+- the Python standard library and shared library under `sys.base_prefix/lib` or
+  `lib64`, and the shared-library directories `/lib`, `/lib64`, `/usr/lib`,
+  `/usr/lib64` and `/usr/local/lib`: read only;
+- the `packaging` package directory: read, the child's only third-party import;
+- `/etc/ld.so.cache` and, if present, `/etc/ld.so.preload`: read;
+- `/dev/null`: read and write, for the child's `stdin`.
+
+The child reports this on a dedicated pipe file descriptor that the Controller passes
+to it: the child writes one fixed status word and closes the descriptor before it
+reads the lock or starts uv, so uv never holds the channel. The Controller closes its
+copy of the write end, reads at most 16 bytes non-blocking after ending the child
+group, and treats any missing, oversized or unknown status as a failure; the status
+is not part of the checked JSON answer and names no path or lock data. On a kernel
+without Landlock (older than 5.13, not Linux, disabled, or the probe syscall reports
+`ENOSYS`, `EOPNOTSUPP` or `EPERM` because seccomp blocks it), the child keeps the
+earlier behavior with its empty environment, limits and separate session, and the
+Controller logs one fixed warning per process. Any other probe failure — including
+`EINVAL` or `EIO`, an unexpected exception, a failure to load libc on Linux, a
+missing required Landlock right, or any failure applying the ruleset — does not leave
+the child running unrestricted: it stops before reading the lock or starting uv, the
+selection is reported as unavailable, and the Controller logs one fixed error per
+process.
+
 ## Known limitations
 
 - Experimental API with potential breaking changes.

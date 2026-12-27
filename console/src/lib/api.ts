@@ -67,11 +67,31 @@ export class SignedOut extends Error {
 	}
 }
 
+/** A request that did not finish within its time limit. */
+export class RequestTimeoutError extends Error {
+	constructor() {
+		super('request_timeout');
+		this.name = 'RequestTimeoutError';
+	}
+}
+
+/** A successful answer whose body was not a JSON object. */
+export class MalformedResponseError extends Error {
+	constructor(readonly status: number) {
+		super('malformed_response');
+		this.name = 'MalformedResponseError';
+	}
+}
+
+/** How long one page request may take before it is abandoned. */
+export const REQUEST_TIMEOUT_MS = 10_000;
+
 const send = (
 	fetch: typeof globalThis.fetch,
 	method: 'GET' | 'POST',
 	path: string,
-	body: Record<string, unknown> = {}
+	body: Record<string, unknown> = {},
+	signal?: AbortSignal
 ) =>
 	fetch(path, {
 		method,
@@ -83,8 +103,65 @@ const send = (
 				? { Accept: 'application/json', 'Content-Type': 'application/json' }
 				: { Accept: 'application/json' },
 		// Every change is a JSON POST: the server refuses any other content type.
-		body: method === 'POST' ? JSON.stringify(body) : undefined
+		body: method === 'POST' ? JSON.stringify(body) : undefined,
+		signal
 	});
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isAbortFailure = (failure: unknown): boolean => {
+	if (typeof failure !== 'object' || failure === null || !('name' in failure)) return false;
+	const name = (failure as { name?: unknown }).name;
+	return name === 'TimeoutError' || name === 'AbortError';
+};
+
+const textOrNull = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+
+/**
+ * Runs one request with a time limit, including reading its body. An injected fetch that ignores
+ * the abort signal still times out, because the deadline races it; the signal is only a courtesy
+ * so a real browser cancels the request too.
+ */
+async function withTimeout<T>(
+	timeoutMs: number,
+	run: (signal?: AbortSignal) => Promise<T>
+): Promise<T> {
+	if (!(timeoutMs > 0)) return run();
+	const controller = new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const deadline = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			const failure = new RequestTimeoutError();
+			controller.abort(failure);
+			reject(failure);
+		}, timeoutMs);
+	});
+	try {
+		return await Promise.race([run(controller.signal), deadline]);
+	} catch (failure) {
+		if (failure instanceof RequestTimeoutError) throw failure;
+		if (controller.signal.aborted || isAbortFailure(failure)) throw new RequestTimeoutError();
+		throw failure;
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
+/** Reads a JSON object answer; invalid JSON is kept as an empty object for error answers. */
+async function answerOf(
+	response: Response
+): Promise<{ answer: Record<string, unknown>; valid: boolean }> {
+	let parsed: unknown;
+	try {
+		const text = await response.text();
+		parsed = text.trim() ? JSON.parse(text) : undefined;
+	} catch (failure) {
+		if (isAbortFailure(failure)) throw failure;
+		return { answer: {}, valid: false };
+	}
+	return isRecord(parsed) ? { answer: parsed, valid: true } : { answer: {}, valid: false };
+}
 
 let refreshing: Promise<boolean> | null = null;
 
@@ -179,28 +256,47 @@ export async function read<T>(fetch: typeof globalThis.fetch, path: string): Pro
 /**
  * A page's read or a change: `read`, but a 401 that refreshing can't fix throws `SignedOut`, so
  * callers never mistake an ended session for an answer. Pages catch it in `change` or let their
- * load fail; the layout then reads the shell again and shows the sign-in page.
+ * load fail; the layout then reads the shell again and shows the sign-in page. Every request is
+ * bounded by `timeoutMs`; a successful answer that is not a JSON object throws
+ * `MalformedResponseError` instead of becoming an empty answer.
  */
 export async function call<T>(
 	method: 'GET' | 'POST',
 	path: string,
 	body: Record<string, unknown> = {},
-	f: typeof globalThis.fetch = fetch
+	f: typeof globalThis.fetch = fetch,
+	timeoutMs: number = REQUEST_TIMEOUT_MS
 ): Promise<T> {
-	await renewAhead(f);
-	let response = await send(f, method, path, body);
-	if (response.status === 401 && (await refresh(f))) response = await send(f, method, path, body);
-	if (response.status === 401) throw new SignedOut();
-	const answer = await response.json().catch(() => ({}));
-	if (!response.ok)
-		throw new ApiError(response.status, answer?.error ?? null, answer?.reason ?? null, answer);
-	return answer as T;
+	return withTimeout(timeoutMs, async (signal) => {
+		await renewAhead(f);
+		let response = await send(f, method, path, body, signal);
+		if (response.status === 401 && (await refresh(f)))
+			response = await send(f, method, path, body, signal);
+		if (response.status === 401) throw new SignedOut();
+		const { answer, valid } = await answerOf(response);
+		if (!response.ok)
+			throw new ApiError(
+				response.status,
+				textOrNull(answer.error),
+				textOrNull(answer.reason),
+				answer
+			);
+		if (!valid) throw new MalformedResponseError(response.status);
+		return answer as T;
+	});
 }
 
-export const get = <T>(path: string, f: typeof globalThis.fetch = fetch) =>
-	call<T>('GET', path, {}, f);
-export const post = <T>(path: string, body: Record<string, unknown> = {}) =>
-	call<T>('POST', path, body);
+export const get = <T>(
+	path: string,
+	f: typeof globalThis.fetch = fetch,
+	timeoutMs: number = REQUEST_TIMEOUT_MS
+) => call<T>('GET', path, {}, f, timeoutMs);
+export const post = <T>(
+	path: string,
+	body: Record<string, unknown> = {},
+	f: typeof globalThis.fetch = fetch,
+	timeoutMs: number = REQUEST_TIMEOUT_MS
+) => call<T>('POST', path, body, f, timeoutMs);
 
 /** A path segment or query value, encoded. */
 export const q = encodeURIComponent;

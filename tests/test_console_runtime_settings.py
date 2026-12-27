@@ -112,6 +112,9 @@ class RuntimeSettingsBrowserTests(_RuntimeSettingsBrowserBase):
         self.assertIn("Import the Console connection settings?", text)
         self.assertIn("copies the Console connection values set in the environment or file", text)
         self.assertIn("Built-in defaults aren’t copied.", text)
+        self.assertIn("every earlier Controller release refuses to start on this database", text)
+        self.assertIn("restoring a backup taken before the import", text)
+        self.assertIn("so take a backup first", text)
         dialog.get_by_role("button", name="Import settings", exact=True).click()
         dialog.get_by_text("Say why: the reason goes into the security audit log.").wait_for()
         dialog.get_by_label("Reason", exact=True).fill("Adopt env settings")
@@ -425,6 +428,149 @@ class RuntimeSettingsBrowserTests(_RuntimeSettingsBrowserBase):
         )
         self.assert_clean()
 
+    def test_malformed_settings_answers_show_errors_and_never_success(self):
+        self.sign_in_admin()
+        # A 200 whose stored version has the wrong type is not rendered as a version.
+        malformed = {
+            "database": True,
+            "sections": [
+                {
+                    "scope": "deployment",
+                    "section": "console",
+                    "title": "Console connection",
+                    "schema_version": 1,
+                    "owner": "bootstrap",
+                    "applied": True,
+                    "stored": "1",
+                    "valid": True,
+                    "problems": [],
+                    "fields": [],
+                }
+            ],
+            "replicas": [],
+        }
+        self.page.route(
+            "**/api/admin/settings",
+            lambda route: route.fulfill(
+                status=200, content_type="application/json", json=malformed
+            ),
+        )
+        self.go("/admin/settings", "Runtime settings")
+        notice = self.page.get_by_text("Nest sent a settings answer this Console can’t read.")
+        notice.wait_for()
+        main = self.page.locator("#main").inner_text()
+        self.assertIn("Nest sent a settings answer this Console can’t read.", main)
+        self.assertNotIn("Stored vundefined", main)
+        self.assertEqual(
+            self.page.get_by_role("button", name="Edit settings", exact=True).count(), 0
+        )
+        self.assertEqual(
+            self.page.get_by_role("button", name="Import settings", exact=True).count(), 0
+        )
+        self.page.unroute("**/api/admin/settings")
+        self.page.get_by_role("button", name="Try again", exact=True).click()
+        self.table().wait_for()
+        self.row("console.controller_address")
+
+        # A 200 that isn't JSON after a save shows an error, never success, and reads the
+        # current version again before enabling another attempt.
+        gets: list[str] = []
+
+        def count_get(route):
+            gets.append(route.request.method)
+            route.continue_()
+
+        self.page.route("**/api/admin/settings", count_get)
+        self.page.route(
+            "**/api/admin/settings/import",
+            lambda route: route.fulfill(
+                status=200, content_type="text/html", body="<html>ok</html>"
+            ),
+        )
+        self.page.get_by_role("button", name="Import settings", exact=True).click()
+        dialog = self.dialog()
+        dialog.get_by_label("Reason", exact=True).fill("adopt env settings")
+        before = len(gets)
+        dialog.get_by_role("button", name="Import settings", exact=True).click()
+        error = dialog.get_by_text(
+            "Nest sent a settings answer this Console can’t read. The page has read the current "
+            "version: check the values, then try again."
+        )
+        error.wait_for()
+        self.assertGreater(len(gets), before)
+        self.assertEqual(
+            self.page.locator("[data-sonner-toaster]").get_by_text("imported as version").count(), 0
+        )
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM config_versions").fetchone()[0], 0)
+        submit = dialog.get_by_role("button", name="Import settings", exact=True)
+        self.assertTrue(submit.is_enabled())
+
+        # With the real route back, the retry imports version 1.
+        self.page.unroute("**/api/admin/settings/import")
+        self.page.unroute("**/api/admin/settings")
+        submit.click()
+        dialog.wait_for(state="detached")
+        self.note("Console connection settings imported as version 1.")
+        self.page.get_by_role("columnheader", name="Stored v1").wait_for()
+        self.assert_clean()
+
+    def test_settings_read_times_out_and_try_again_recovers(self):
+        self.sign_in_admin()
+        held = []
+        self.page.route("**/api/admin/settings", lambda route: held.append(route))
+        # The route load waits for the 10-second client limit before rendering the error.
+        self.page.goto(f"{self.base}/console#/admin/settings")
+        error = self.page.get_by_text("Nest didn’t answer the settings read in time. Try again.")
+        error.wait_for(timeout=15_000)
+        self.page.get_by_role("heading", name="Runtime settings", level=1).wait_for()
+        self.assertEqual(
+            self.page.get_by_role("button", name="Edit settings", exact=True).count(), 0
+        )
+        self.page.unroute("**/api/admin/settings")
+        self.page.get_by_role("button", name="Try again", exact=True).click()
+        self.table().wait_for()
+        self.row("console.controller_address")
+        self.assert_clean()
+
+    def test_settings_save_times_out_and_reads_the_version_before_retry(self):
+        self.sign_in_admin()
+        self.open_settings()
+        self.table().wait_for()
+        gets: list[str] = []
+
+        def count_get(route):
+            gets.append(route.request.method)
+            route.continue_()
+
+        self.page.route("**/api/admin/settings", count_get)
+        held = []
+        self.page.route("**/api/admin/settings/import", lambda route: held.append(route))
+        self.page.get_by_role("button", name="Import settings", exact=True).click()
+        dialog = self.dialog()
+        dialog.get_by_label("Reason", exact=True).fill("adopt env settings")
+        before = len(gets)
+        dialog.get_by_role("button", name="Import settings", exact=True).click()
+        error = dialog.get_by_text(
+            "Nest didn’t answer the settings save in time. The page has read the current "
+            "version: check the values, then try again."
+        )
+        error.wait_for(timeout=15_000)
+        self.assertGreater(len(gets), before)
+        self.assertEqual(
+            self.page.locator("[data-sonner-toaster]").get_by_text("imported as version").count(), 0
+        )
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM config_versions").fetchone()[0], 0)
+        submit = dialog.get_by_role("button", name="Import settings", exact=True)
+        self.assertTrue(submit.is_enabled())
+
+        self.page.unroute("**/api/admin/settings/import")
+        self.page.unroute("**/api/admin/settings")
+        submit.click()
+        dialog.wait_for(state="detached")
+        self.note("Console connection settings imported as version 1.")
+        self.page.get_by_role("columnheader", name="Stored v1").wait_for()
+        self.assert_clean()
+
     def test_a_non_admin_cannot_see_or_change_settings(self):
         self.sign_in()
         self.go("/admin/settings", "Administration not available")
@@ -481,6 +627,10 @@ class RuntimeSettingsChineseBrowserTests(_RuntimeSettingsBrowserBase):
         import_button.click()
         dialog = self.dialog()
         dialog.get_by_text("要匯入主控台連線設定嗎？").wait_for()
+        text = dialog.inner_text()
+        self.assertIn("所有較早版本都會拒絕在此資料庫啟動", text)
+        self.assertIn("只能還原匯入前建立的備份", text)
+        self.assertIn("請先備份", text)
         self.assert_chinese("import dialog")
         dialog.get_by_label("原因", exact=True).fill("採用環境設定")
         dialog.get_by_role("button", name="匯入設定", exact=True).click()
@@ -492,6 +642,9 @@ class RuntimeSettingsChineseBrowserTests(_RuntimeSettingsBrowserBase):
         self.page.get_by_role("button", name="編輯設定", exact=True).click()
         dialog = self.dialog()
         dialog.get_by_text("編輯主控台連線設定").wait_for()
+        text = dialog.inner_text()
+        self.assertIn("Tailnet 名稱", text)
+        self.assertIn("：main，", text)
         self.assert_chinese("edit dialog")
         dialog.get_by_role("button", name="取消", exact=True).click()
         dialog.wait_for(state="detached")

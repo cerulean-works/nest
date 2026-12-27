@@ -583,6 +583,54 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(view["database"])
         self.assertEqual({s["owner"] for s in view["sections"]}, {"bootstrap"})
 
+    def test_before_the_first_stored_read_env_never_falls_back(self):
+        store = FakeStore(
+            [
+                stored(
+                    "console",
+                    {
+                        "controller_address": "stored.example.ts.net:50051",
+                        "controller_tls": True,
+                    },
+                    version=1,
+                )
+            ]
+        )
+        env = signed_in(
+            NEST_CONSOLE_CONTROLLER_ADDRESS="env.example.ts.net:50051",
+            NEST_CONSOLE_CONTROLLER_TLS="true",
+        )
+        monitor = monitor_with(store, env)
+        self.assertTrue(monitor.unavailable)
+        connect, problems = monitor.effective_console(env["NEST_GOOGLE_REDIRECT_URL"])
+        self.assertIsNone(connect)
+        self.assertTrue(problems)
+        self.assertNotIn("env.example.ts.net", " ".join(problems))
+        monitor.refresh()
+        self.assertFalse(monitor.unavailable)
+        connect, problems = monitor.effective_console(env["NEST_GOOGLE_REDIRECT_URL"])
+        self.assertEqual(problems, [])
+        assert connect is not None
+        self.assertEqual(connect.controller_address, "stored.example.ts.net:50051")
+
+    def test_first_read_failure_keeps_the_monitor_unavailable_until_recovery(self):
+        store = FakeStore([stored("console", {"install_ref": "main"}, version=1)])
+        env = signed_in(NEST_CONSOLE_CONTROLLER_ADDRESS="env.example.ts.net:50051")
+        monitor = monitor_with(store, env)
+        store.fail = True
+        with self.assertRaises(DatabaseError):
+            monitor.refresh()
+        self.assertTrue(monitor.unavailable)
+        connect, problems = monitor.effective_console(env["NEST_GOOGLE_REDIRECT_URL"])
+        self.assertIsNone(connect)
+        self.assertTrue(problems)
+        store.fail = False
+        monitor.refresh()
+        self.assertFalse(monitor.unavailable)
+        connect, problems = monitor.effective_console(env["NEST_GOOGLE_REDIRECT_URL"])
+        self.assertEqual(problems, [])
+        self.assertIsNotNone(connect)
+
 
 def _closed_port() -> int:
     with socket.socket() as sock:

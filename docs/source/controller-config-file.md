@@ -71,8 +71,11 @@ The deployment `console` section can also be imported into the database from the
 Console's *Runtime settings* page. Once stored there, the database owns its four
 runtime fields (`controller_address`, `controller_tls`, `hosted_profile` and
 `install_ref`), and env and file values for them are ignored with a warning naming
-each field, never its value. `languages` stays startup-only. The other sections'
-precedence is unchanged until they are imported; see
+each field, never its value. `languages` stays startup-only. Importing fences
+every earlier Controller release: after the import, every earlier release refuses
+to start on this database, and going back then means restoring a backup taken
+before the import, so take a backup first. The other sections' precedence is
+unchanged until they are imported; see
 [Runtime settings](database#runtime-settings).
 
 ## Secrets stay in the environment

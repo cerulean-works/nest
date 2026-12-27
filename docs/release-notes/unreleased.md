@@ -164,9 +164,31 @@
   need a new sign-in.
   A system without file locks no longer refreshes: it asks for `nest login`. See *Several
   commands at once* in the command-line sign-in guide.
+- **Only Nest's own refusal signs you out (#511).** A `404`, `429` or a proxy's page in
+  answer to a refresh, for example during an upgrade, no longer deletes the stored login.
+  The command goes on while its access token is valid, and otherwise fails with exit
+  status 3 and the HTTP status. `nest logout` shows the status when Nest doesn't confirm
+  that the session ended. The refusal must be complete: an answer that breaks off keeps the
+  login. The CLI's sign-in requests don't follow redirects; if the Nest address answers with
+  one, the message asks you to check it (`NEST_AUTH_URL`).
+- **CI sign-in and the Google sign-in exchange don't follow redirects.** Requests that
+  carry credentials don't follow redirects. If the Nest address answers a CI job with one,
+  the error asks to check `NEST_AUTH_URL`.
+- **Unfinished login files are deleted (#511).** A `nest` command that was killed while it
+  wrote the login could leave a private file with a secret in it beside the credentials
+  file. The next command now deletes it. Files that earlier versions left, named
+  `.credentials-` and eight characters, stay: delete them yourself. See *Unfinished files*
+  in the command-line sign-in guide.
 
 ## Console
 
+- **Platform status pages (#455).** *Platform → Platforms* lists the Platform catalog
+  (name, slug, operator, scheduler, source, status, CPU-only and default markers), and each
+  Platform's page shows its summary at once and loads its run storage health from
+  `GET /api/admin/platforms/<slug>/storage` in its own section (archive, sweep and input deletion
+  counts, latest disk check, and why all-zero counts may just mean the scratch features are off).
+  The Console checks the storage answer's shape before showing it, shows an error in the section
+  if the answer is malformed, and gives the read 10 seconds before showing a timeout error.
 - **Runtime settings: import and edit the Console connection (#428 items 1 and 3).**
   *Platform → Runtime settings* shows each deployment setting (`console.*`,
   `limits.*`) with its effective value and source, and every Controller replica's
@@ -175,15 +197,28 @@
   edits `console.install_ref`, `controller_address`, `controller_tls` and
   `hosted_profile` with optimistic concurrency, startup validation and
   `settings.imported` / `settings.changed` audit; refused writes are audited as
-  `admin.settings.*` with outcome `denied`. Changes apply on the next Console
+  `admin.settings.*` with outcome `denied`. Cross-origin refusals of the two
+  settings writes are also audited as denied with reason `cross_origin` and no
+  request values. Before the import is confirmed, its dialog warns that importing
+  fences every earlier Controller release: after the import, every earlier release
+  refuses to start on this database. Going back to an earlier release then means
+  restoring a backup taken before the import, so take a backup first; this release
+  has no settings release or rollback command. Changes apply on the next Console
   render without a restart, env/file values for the section are ignored with a
   drift warning, and an invalid stored version fails closed (`config_invalid`) and
-  can be repaired by writing a valid version. `limits.*` stays read-only.
-  Migration 0046 adds `config_versions`, the immutable settings store shared with
-  Platforms (#436 Phase 3), and the replica heartbeat; `nest-controller config show
-  --database` reports the source `database vN`. This release supports
-  `config_db_settings` and `config_schema_console_v1` (written by the import) and
-  refuses to start on any other requirement it does not support.
+  can be repaired by writing a valid version. Before its first successful read of
+  stored settings, a Controller answers `/api/connect` with `503 config_unavailable`
+  and never uses env or file values. The Console validates the shape of every
+  settings answer and times out requests after 10 seconds, so a malformed or
+  unfinished answer is shown as an error, never as success, and after a timed-out
+  or malformed save the page reads the current version before enabling another
+  attempt. Values with surrounding whitespace or control characters are refused,
+  and a lost unique or sequence version race answers `409 version_conflict`.
+  `limits.*` stays read-only. Migration 0046 adds `config_versions`, the immutable
+  settings store shared with Platforms (#436 Phase 3), and the replica heartbeat;
+  `nest-controller config show --database` reports the source `database vN`. This
+  release supports `config_db_settings` and `config_schema_console_v1` (written by
+  the import) and refuses to start on any other requirement it does not support.
 
 - **The Release Console derives its install ref (#424).** With
   `NEST_BUILD_CHANNEL=release` (set once in the Release deployment's environment),
@@ -249,7 +284,11 @@
   `controller_replicas` and `config_drift_reports` for each Controller's lease and
   drift report, written every 30 seconds. The Console's *Runtime settings* page
   imports and edits the deployment `console` section (see *Runtime
-  settings* in the database docs).
+  settings* in the database docs). Importing fences every earlier Controller
+  release: after the import, every earlier release refuses to start on this
+  database, and going back then means restoring a backup taken before the import,
+  so take a backup first. Manual SQL inserts into `config_versions` are validated on
+  load but are not recorded by a database audit trigger yet.
 - **Personal API tokens (#457).** Database migration `0051_api_tokens` adds
   `api_tokens` (salted HMAC-SHA256 per token, never the secret),
   `execution_attempt_accounting.observed_gpu_types` and three partial indexes for
@@ -310,7 +349,11 @@
   files the archive holds whole, `NEST_RETENTION_DAYS` after the run ended and
   was archived, only once the archived bytes and the cluster file both match
   the recorded size and sha256; any mismatch keeps the run's remaining files
-  for good. It is not yet safe to enable: a Controller with the sweep on
+  for good. A sweep that stops between making its private directory and
+  moving the file into it no longer makes the next one refuse the run for
+  good: the empty directory it leaves beside the file is not a quarantine
+  and stays there, so the next goes on. A directory beside the file that
+  holds something still refuses the run. It is not yet safe to enable: a Controller with the sweep on
   refuses to start unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development
   and test only) until its enablement gates, listed in the run archive
   documentation, are resolved. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
@@ -426,3 +469,16 @@
   hint from its recorded exception type. The build script takes a fifth argument,
   so deploy `scripts/` (the worker bundle) of the same commit. See *Run where
   compute nodes have no network*.
+
+## Offline packages
+
+- **The lock-reading child is confined with Landlock where the kernel supports it
+  (#500).** For Platforms without a compute network, the Controller reads a user's
+  `uv.lock` in a separate child process. On Linux 5.13 or later with Landlock enabled
+  and its syscalls allowed by the container, that child and `uv` can open only the
+  selection's temporary directory, the `uv` binary, the Python runtime and the
+  system libraries; other files, `/proc` included, are refused. Kernels without
+  Landlock keep the earlier behavior and log one fixed warning per Controller
+  process; if the kernel supports it but the restriction can't be applied, the
+  selection fails closed. No new dependency or privilege, and no image change. See
+  *Reading lockfiles for offline packages* in the security docs.

@@ -32,8 +32,9 @@ Every authorization refusal (`browser_only`, `platform_admin_required`,
 validation or state refusal (unknown or inactive User, last administrator, a
 blocked deletion, a bad reason) changes nothing and is not recorded. Runtime
 settings writes are the exception: their refused actions (`invalid_settings`,
-`version_conflict`, `not_imported`, `invalid_request`, `invalid_reason`) are also
-audited as `admin.settings.*` with outcome `denied`. Being a `platform_admin`
+`version_conflict`, `not_imported`, `invalid_request`, `invalid_reason` and the
+HTTP `cross_origin` guard) are also audited as `admin.settings.*` with outcome
+`denied`. Being a `platform_admin`
 grants no Project role, Platform, Slurm account, Provider approval or HPC
 identity: creating a Project for someone else does not make the administrator a
 member, and an approval made here is one of three independent checks a
@@ -1702,6 +1703,46 @@ class AdminService:
         """Checks that `principal` may read the runtime settings view (#428)."""
         self._read(principal, "admin.settings.read", "read the runtime settings")
 
+    def record_settings_refusal(
+        self,
+        principal: Principal,
+        action: str,
+        reason: str,
+        details: Mapping[str, object] | None = None,
+    ) -> None:
+        """
+        Records a runtime settings write refused before its service method ran,
+        such as the HTTP same-origin guard. The actor, session and action come from
+        `principal` and `action`; `details` must never include request values.
+        """
+        if action not in ("admin.settings.import", "admin.settings.update"):
+            raise ValueError(f"Not a runtime settings write action: {action}")
+        self._denied_settings(principal, action, reason, details or {})
+
+    @staticmethod
+    def _is_settings_version_race(exc: DatabaseError) -> bool:
+        """Whether a database error is a competing write on `config_versions`."""
+        if exc.sqlstate == "23505":
+            return True
+        constraints = (
+            "config_versions_sequence",
+            "config_versions_deployment_version",
+            "config_versions_platform_version",
+        )
+        if exc.constraint in constraints:
+            return True
+        message = str(exc)
+        return any(name in message for name in constraints)
+
+    def _version_after_race(self, *, scope: str, section: str) -> int | None:
+        """Reads the winning version in a fresh transaction after a write lost a race."""
+        try:
+            with transaction(self.database, None, "read the stored settings version") as cursor:
+                current = current_version(cursor, scope=scope, section=section)
+        except DatabaseError:
+            return None
+        return current.version if current is not None else None
+
     def _denied_settings(
         self,
         principal: Principal,
@@ -1836,6 +1877,20 @@ class AdminService:
                 {**base, "current_version": exc.current_version},
             )
             raise
+        except DatabaseError as exc:
+            if not self._is_settings_version_race(exc):
+                raise
+            current_after = self._version_after_race(scope=scope, section=section)
+            if current_after is None:
+                raise
+            conflict = SettingsVersionConflictError(current_after)
+            self._denied_settings(
+                principal,
+                action,
+                "version_conflict",
+                {**base, "current_version": current_after},
+            )
+            raise conflict from None
         except SettingsNotStoredError:
             self._denied_settings(principal, action, "not_imported", base)
             raise
@@ -1972,6 +2027,20 @@ class AdminService:
                 {**base, "current_version": exc.current_version},
             )
             raise
+        except DatabaseError as exc:
+            if not self._is_settings_version_race(exc):
+                raise
+            current_after = self._version_after_race(scope=scope, section=section)
+            if current_after is None:
+                raise
+            conflict = SettingsVersionConflictError(current_after)
+            self._denied_settings(
+                principal,
+                action,
+                "version_conflict",
+                {**base, "current_version": current_after},
+            )
+            raise conflict from None
         except SettingsNotStoredError:
             self._denied_settings(principal, action, "not_imported", base)
             raise

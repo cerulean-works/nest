@@ -42,6 +42,7 @@ import copy
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -498,6 +499,12 @@ def check_document(schema: SectionSchema, document: object) -> list[str]:
             problems.append(f"{key} must be {article} {allowed}, got {_type_name(value)}")
         elif isinstance(value, str) and not value.strip():
             problems.append(f"{key} must not be empty")
+        elif isinstance(value, str) and (
+            value != value.strip() or any(unicodedata.category(ch) in ("Cc", "Cf") for ch in value)
+        ):
+            problems.append(
+                f"{key} must not have leading or trailing whitespace or control characters"
+            )
         elif spec.choices and value not in spec.choices:
             problems.append(f"{key} must be one of {', '.join(spec.choices)}")
         elif isinstance(value, str) and value == UNLIMITED:

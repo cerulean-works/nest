@@ -61,6 +61,9 @@ NOTIFY_CHANNEL = "nest_config_changed"
 CHECK_INTERVAL = 5.0
 """Seconds between periodic checks for a changed version when no notification arrives."""
 
+COLD_START_PROBLEM = "the stored console settings have not been loaded yet"
+"""Why `/api/connect` fails closed until the first stored read succeeds."""
+
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
@@ -191,6 +194,17 @@ class SettingsMonitor:
         with self._lock:
             return dict(self._states)
 
+    @property
+    def loaded(self) -> bool:
+        """Whether the first read of the stored settings succeeded."""
+        with self._lock:
+            return self._loaded_at is not None
+
+    @property
+    def unavailable(self) -> bool:
+        """Whether the database owns the console settings but has not been read yet."""
+        return self.store is not None and not self.loaded
+
     def reports(self) -> list[DriftReport]:
         """This replica's drift report for every section."""
         environ = self.resolution.environ
@@ -306,8 +320,11 @@ class SettingsMonitor:
         `(None, [])` while env and file own the section. A stored version that is
         invalid or that this Controller cannot apply returns `(None, problems)` so
         the caller fails closed, never falling back to env, file or an earlier
-        version.
+        version. With a database configured but never read successfully, the stored
+        section is unknown rather than absent, so this also fails closed.
         """
+        if self.unavailable:
+            return None, [COLD_START_PROBLEM]
         state = self.states.get("console")
         if state is None or state.stored is None:
             return None, []

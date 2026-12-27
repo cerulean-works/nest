@@ -63,9 +63,12 @@ class DatabaseError(RuntimeError):
     Attributes:
         sqlstate (`str | None`): The driver error's SQLSTATE, such as `40P01` for a
             deadlock, when one caused it.
+        constraint (`str | None`): The constraint or trigger name the driver
+            reported, when one caused it.
     """
 
     sqlstate: str | None = None
+    constraint: str | None = None
 
 
 _QUOTED = re.compile(r"\"([^\"]*)\"|'([^']*)'")

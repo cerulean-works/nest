@@ -2,7 +2,7 @@
 	import { Button, EmptyState, hint, Input, Label, Section, Select } from '@cerulean-works/ui';
 	import { invalidateAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { ApiError } from '#lib/api.ts';
+	import { ApiError, MalformedResponseError, RequestTimeoutError, SignedOut } from '#lib/api.ts';
 	import { adminChange } from '#lib/components/admin/admin.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import Notice from '#lib/components/Notice.svelte';
@@ -10,7 +10,18 @@
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { short, when } from '#lib/messages.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { Replica, RuntimeSettingField, RuntimeSettingSection } from '#lib/types.ts';
+	import {
+		parseSettingsChange,
+		readRuntimeSettings,
+		SettingsAnswerError,
+		type SettingsChangeResult
+	} from '#lib/runtime-settings.ts';
+	import type {
+		Replica,
+		RuntimeSettingField,
+		RuntimeSettingSection,
+		RuntimeSettings
+	} from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -117,6 +128,7 @@
 	let importOpen = $state(false);
 	let editOpen = $state(false);
 	let editing = $state<{ version: number } | null>(null);
+	let retryBlocked = $state(false);
 	let form = $state<EditForm>({
 		controller_address: '',
 		controller_tls: 'unset',
@@ -166,13 +178,47 @@
 		return document;
 	}
 
+	const isPositiveVersion = (value: unknown): value is number =>
+		typeof value === 'number' && Number.isInteger(value) && value >= 1;
+
+	/**
+	 * A write did not confirm whether it landed: read the current version again before allowing
+	 * a retry, so a timed-out or malformed answer never leads to a blind second write.
+	 */
+	async function readVersionAfterUnknown(kind: 'timeout' | 'malformed' | 'other'): Promise<never> {
+		retryBlocked = true;
+		let refreshed: RuntimeSettings;
+		try {
+			refreshed = await readRuntimeSettings(globalThis.fetch);
+		} catch {
+			throw new Error(m.settings_uncertain_unreloaded());
+		}
+		if (editing) {
+			const section = refreshed.sections.find(isConsole) ?? null;
+			const current = section?.stored?.version;
+			if (!isPositiveVersion(current)) {
+				throw new Error(m.settings_uncertain_unreloaded());
+			}
+			editing.version = current;
+		}
+		try {
+			await invalidateAll();
+		} catch {
+			// The refreshed view already gave us the current version; keep the dialog usable.
+		}
+		retryBlocked = false;
+		if (kind === 'timeout') throw new Error(m.settings_timeout_refreshed());
+		if (kind === 'malformed') throw new Error(m.settings_malformed_refreshed());
+		throw new Error(m.settings_uncertain_refreshed());
+	}
+
 	async function settingsFailure(failure: unknown): Promise<never> {
 		const cause = failure instanceof Error ? failure.cause : undefined;
 		if (cause instanceof ApiError) {
 			if (cause.code === 'version_conflict') {
 				await invalidateAll();
 				const current = cause.body.current_version;
-				if (typeof current === 'number') {
+				if (isPositiveVersion(current)) {
 					if (editing) editing.version = current;
 					throw new Error(m.settings_conflict({ version: String(current) }));
 				}
@@ -189,16 +235,24 @@
 				await invalidateAll();
 				throw new Error(m.settings_not_imported());
 			}
+			if (cause.status >= 500) return readVersionAfterUnknown('other');
+			throw failure;
 		}
+		if (cause instanceof SignedOut) throw failure;
+		if (cause instanceof RequestTimeoutError) return readVersionAfterUnknown('timeout');
+		if (cause instanceof SettingsAnswerError) return readVersionAfterUnknown(cause.kind);
+		if (cause instanceof MalformedResponseError) return readVersionAfterUnknown('malformed');
+		if (cause instanceof Error) return readVersionAfterUnknown('other');
 		throw failure;
 	}
 
 	async function importConsole(reason: string) {
 		try {
-			await adminChange<{ version: number }>(
+			await adminChange<SettingsChangeResult>(
 				'/api/admin/settings/import',
 				{ scope: 'deployment', section: 'console', reason },
-				(r) => m.settings_imported_done({ version: String(r.version) })
+				(r) => m.settings_imported_done({ version: String(r.version) }),
+				parseSettingsChange
 			);
 		} catch (failure) {
 			await settingsFailure(failure);
@@ -210,10 +264,11 @@
 		const document = documentOf(form);
 		const expected = editing.version;
 		try {
-			await adminChange<{ version: number }>(
+			await adminChange<SettingsChangeResult>(
 				'/api/admin/settings/console',
 				{ document, expected_version: expected, reason },
-				(r) => m.settings_saved_done({ version: String(r.version) })
+				(r) => m.settings_saved_done({ version: String(r.version) }),
+				parseSettingsChange
 			);
 		} catch (failure) {
 			await settingsFailure(failure);
@@ -305,7 +360,14 @@
 	title={m.nav_runtime_settings()}
 	breadcrumbs={[{ label: m.nav_platform(), href: resolve('/admin') }]}
 >
-	{#if view}
+	{#if data.loadError}
+		<Notice tone="bad" class="max-w-2xl">
+			<p>{data.loadError}</p>
+			<Button size="sm" class="mt-2" onclick={() => void invalidateAll()}
+				>{m.common_try_again()}</Button
+			>
+		</Notice>
+	{:else if view}
 		{#if view.stale}
 			<Notice tone="warn" class="max-w-2xl">
 				{m.admin_settings_db_unreadable()}
@@ -376,6 +438,7 @@
 	submit={m.settings_import()}
 	run={importConsole}
 	reason=""
+	ready={!retryBlocked}
 />
 
 {#if editVersion !== null}
@@ -387,6 +450,7 @@
 		run={saveConsole}
 		reason=""
 		reasonOptional
+		ready={!retryBlocked}
 	>
 		{#if consoleSection && !consoleSection.valid}
 			<Notice tone="bad">

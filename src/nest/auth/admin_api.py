@@ -95,8 +95,13 @@ browser session in the same transaction as the write (other callers are refused
 with `403 forbidden`, `reason` `browser_only` or `platform_admin_required`), and
 every write is recorded in `security_audit_events` as `settings.imported` or
 `settings.changed` with the scope, section, version and changed field values
-(old and new, passed through [`audit.redact_details`]); refused writes are
-`admin.settings.import` / `admin.settings.update` with outcome `denied`.
+(old and new, passed through [`audit.redact_details`]); refused writes, including
+a cross-origin `cross_origin` refusal of the two settings routes, are
+`admin.settings.import` / `admin.settings.update` with outcome `denied`, and a
+cross-origin refusal records no request values. Importing the deployment
+`console` section fences every earlier Controller release: every earlier release
+refuses to start on this database, and going back then means restoring a backup
+taken before the import, so take a backup first.
 Import requires a non-blank `reason` of 1 to 1000 characters; the edit's reason
 is optional and recorded when given. Import answers `200` with the updated view
 plus `changed: true` and `version`; refusals: `409 version_conflict` with

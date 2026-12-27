@@ -88,6 +88,7 @@ import html
 import json
 import secrets
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -955,13 +956,20 @@ class _Handler(BaseHTTPRequestHandler):
             )
         )
 
-    def _same_origin(self, *, require_origin: bool = False, expected: str | None = None) -> bool:
+    def _same_origin(
+        self,
+        *,
+        require_origin: bool = False,
+        expected: str | None = None,
+        on_refuse: Callable[[], None] | None = None,
+    ) -> bool:
         """
         Refuses a cross-site POST. Browsers send `Origin` on every POST and
         `Sec-Fetch-Site` on most; a client that sends neither is not a browser that
         another site could drive. With `require_origin`, a POST without `Origin` is
         refused too, for routes only a browser form uses. `expected` is the exact
-        origin the request must come from: the canonical one unless given.
+        origin the request must come from: the canonical one unless given. `on_refuse`
+        runs before the refusal is sent, so a required audit row is stored first.
         """
         origin = self.headers.get("Origin")
         site = self.headers.get("Sec-Fetch-Site")
@@ -971,6 +979,8 @@ class _Handler(BaseHTTPRequestHandler):
             or (site is not None and site != "same-origin")
         ):
             logger.warning("Session request refused reason=cross_origin")
+            if on_refuse is not None:
+                on_refuse()
             self._json(HTTPStatus.FORBIDDEN, {"error": "cross_origin"})
             return False
         return True
@@ -1775,7 +1785,10 @@ class _Handler(BaseHTTPRequestHandler):
         payload: dict = {}
         if method == "POST":
             # A browser session's change must come from Nest's own pages.
-            if principal.session_kind == "browser" and not self._same_origin(require_origin=True):
+            if principal.session_kind == "browser" and not self._same_origin(
+                require_origin=True,
+                on_refuse=lambda: self._audit_settings_cross_origin(principal, path),
+            ):
                 return
             content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if content_type != "application/json":
@@ -2032,21 +2045,53 @@ class _Handler(BaseHTTPRequestHandler):
                 service.remove_member(who, pid, uid)
                 self._json(HTTPStatus.OK, {"removed": True})
 
+    def _audit_settings_cross_origin(self, principal: Principal, path: str) -> None:
+        """Records a refused settings write after the same-origin check, without its body."""
+        clean = path.split("?", 1)[0].rstrip("/")
+        if clean == f"{ADMIN_API_PATH}/settings/import":
+            action = "admin.settings.import"
+        elif clean == f"{ADMIN_API_PATH}/settings/console":
+            action = "admin.settings.update"
+        else:
+            return
+        self.app.admin.record_settings_refusal(
+            principal,
+            action,
+            "cross_origin",
+            {"scope": "deployment", "section": "console"},
+        )
+
     def _connect_api(self, method: str, who: Principal):
         """
         `GET /api/connect`: the Console's *Connect to Project* answer (G02c).
 
         The connection profiles are the effective settings: the stored `console`
         section when its version applies (and a platform admin may edit it), else
-        env and file. An invalid applied version fails closed with `config_invalid`
-        and its value-free problems, never falling back to env or an earlier
-        version and never showing an install command. The eligibility is the
-        Controller's own [`authz.ExecutionAccess.project_eligibility`], evaluated
-        now for this caller, or `evaluated: false` where this listener has no
-        execution access to ask (a Controller without session authentication, or
-        tests).
+        env and file. Before the first successful read of a database-backed
+        Controller, the stored section is unknown, so this answers
+        `config_unavailable` and never uses env or file values. An invalid applied
+        version fails closed with `config_invalid` and its value-free problems,
+        never falling back to env or an earlier version and never showing an
+        install command. The eligibility is the Controller's own
+        [`authz.ExecutionAccess.project_eligibility`], evaluated now for this
+        caller, or `evaluated: false` where this listener has no execution access
+        to ask (a Controller without session authentication, or tests).
         """
         if not self._route(method, ("GET",)):
+            return
+        monitor = getattr(self.app, "runtime_settings", None)
+        if monitor is not None and getattr(monitor, "unavailable", False):
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {
+                    "error": "config_unavailable",
+                    "section": "console",
+                    "message": (
+                        "The stored console settings have not been loaded yet; connection "
+                        "settings are hidden until this Controller can read the database"
+                    ),
+                },
+            )
             return
         connect, problems = self._effective_connect()
         if problems:
@@ -2961,9 +3006,10 @@ class AuthHTTPServer(ThreadingHTTPServer):
         """
         The Console connection settings in force now. With a runtime settings
         monitor and an applied stored `console` section, the effective settings are
-        built from that document merged with the current bootstrap; an invalid
-        applied version returns `(None, problems)` and does not fall back to env,
-        file or an earlier version. Otherwise env and file stay in force.
+        built from that document merged with the current bootstrap; before the
+        first successful stored read, or when the applied version is invalid, this
+        returns `(None, problems)` and does not fall back to env, file or an
+        earlier version. Otherwise env and file stay in force.
         """
         monitor = self.runtime_settings
         if monitor is None:

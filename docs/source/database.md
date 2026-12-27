@@ -1069,10 +1069,16 @@ malformed row is reported the same way and the Controller exits with status 3.
 Restore the database from a backup taken with this release or later. A database
 whose 0044 is still pending only reports the pending migration.
 
-To roll back below the version that wrote a requirement, first remove it with the
-command its feature provides, which refuses while data still depends on it, then
-deploy the older version. Only someone with the `nest-db` (schema owner)
-credentials can run that command; never remove a row with a hand-written `DELETE`.
+To roll back below the version that wrote a requirement, its feature must provide
+a command that removes it and refuses while data still depends on it, then you
+deploy the older version. This release provides no such command for
+`config_db_settings` or `config_schema_console_v1`: importing the deployment
+`console` section fences every earlier Controller release, so every earlier
+release refuses to start on this database after the import. Going back to an
+earlier release then means restoring a backup taken before the import; take a
+backup before importing. Only someone with the `nest-db` (schema owner)
+credentials could run such a command; never remove a row with a hand-written
+`DELETE`.
 
 The check runs at startup only. A Controller that is already running when a newer
 one writes a requirement keeps serving, so the feature that writes a requirement's
@@ -1115,20 +1121,29 @@ role checked in the same transaction, and every write audited:
   and `*_FILE` paths are refused with the same validators and value-free messages
   as startup; `console.install_ref` naming a release newer than the running
   Controller and the hosted-session binding checks are refused too. Importing an
-  already stored section is a `version_conflict`. The transition is audited as
+  already stored section is a `version_conflict`. Before the import is confirmed,
+  the Console dialog warns that importing fences every earlier Controller release:
+  after the import, every earlier release refuses to start on this database, and
+  going back to an earlier release then means restoring a backup taken before the
+  import, so take a backup first. The transition is audited as
   `settings.imported` with scope, section, version and new field values.
 - **Edit** (`POST /api/admin/settings/console`) writes version `n+1` of the four
   `console.*` fields (`install_ref`, `controller_address`, `controller_tls`,
   `hosted_profile`) with `expected_version` optimistic concurrency. A stale or
   malformed version is refused, a stale one with `409 version_conflict` and
-  `current_version`, so concurrent edits leave one winner and one conflict.
-  Validation runs the same startup loaders and cross-checks as import; the reason
-  is optional. Each changed field's old and new value is audited as
-  `settings.changed` with scope, section and version; `audit.redact_details` still
-  applies. Refused writes are audited as `admin.settings.import` /
-  `admin.settings.update` with outcome `denied` and a machine-readable reason
-  (`invalid_settings`, `version_conflict`, `not_imported`, `invalid_request`,
-  `invalid_reason`, `platform_admin_required` or `browser_only`).
+  `current_version`, so concurrent edits leave one winner and one conflict. A
+  writer that loses a race on the `config_versions` unique index or the
+  `config_versions_sequence` guard is mapped to the same `409 version_conflict`
+  with `current_version`. Validation runs the same startup loaders and
+  cross-checks as import and refuses values with surrounding whitespace or control
+  characters; the reason is optional. Each changed field's old and new value is
+  audited as `settings.changed` with scope, section and version;
+  `audit.redact_details` still applies. Refused writes are audited as
+  `admin.settings.import` / `admin.settings.update` with outcome `denied` and a
+  machine-readable reason (`invalid_settings`, `version_conflict`, `not_imported`,
+  `invalid_request`, `invalid_reason`, `cross_origin`, `platform_admin_required`
+  or `browser_only`). A cross-origin refusal records only the actor, session,
+  action, scope and section, never the request values.
 - **Ownership and reload.** Once a section is stored, env and file values for its
   runtime fields are ignored, and each replica logs a drift warning naming the
   differing fields, never their values. Opening the section's stored version is
@@ -1136,11 +1151,18 @@ role checked in the same transaction, and every write audited:
   checks, not hosted pilot eligibility or approvals. Each replica refreshes on
   `NOTIFY nest_config_changed` (emitted in the writer's transaction) and on a
   periodic check, so the next Console render or `/api/connect` request uses the
-  new version without a restart. A stored version that does not load fails closed
-  (`config_invalid` on `/api/connect`) and never falls back to env, file or an
-  earlier version; a later valid version repairs it. `config_versions` rows are
-  immutable whatever writes them, and manual SQL inserts are validated on load and
-  audited by the triggers.
+  new version without a restart. Before a replica's first successful read of stored
+  settings, the section is unavailable: `/api/connect` answers
+  `503 config_unavailable` and the replica never uses env or file values for it.
+  After that first read, an empty store means env and file own the section. A
+  stored version that does not load fails closed (`config_invalid` on
+  `/api/connect`) and never falls back to env, file or an earlier version; a later
+  valid version repairs it. `config_versions` rows are immutable whatever writes
+  them; the insert trigger enforces numbering and records the forward-guard
+  requirements for whoever writes the row, and manual SQL inserts are validated on
+  load. The trigger does not write the security audit log, so a direct SQL insert
+  leaves no audit row yet; writes through the Console are audited by the admin
+  service.
 
 The `limits` section remains read-only in this release: editing deployment limits
 is not implemented yet.

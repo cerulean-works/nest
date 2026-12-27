@@ -14,7 +14,9 @@ import threading
 import time
 import unittest
 import uuid
+from collections.abc import Callable
 from typing import Any, ClassVar, cast
+from unittest import mock
 
 from postgres_fixture import PostgresTestCase, connect
 from test_authz import _Base
@@ -28,7 +30,9 @@ from nest.auth.console import connection_profiles, missing_profile
 from nest.authz import AccessDeniedError, AdminService, Principal
 from nest.authz.admin import SettingsChange
 from nest.config import HOSTED_AUTH_URL, load_database_config
-from nest.db import Database, upgrade
+from nest.db import Database, DatabaseError, upgrade
+from nest.db.config_versions import append_version as real_append_version
+from nest.db.config_versions import current_version as real_current_version
 from nest.runtime_settings import (
     CONSOLE,
     LIMITS,
@@ -142,6 +146,32 @@ class BootstrapDocumentTests(unittest.TestCase):
         )
         self.assertTrue(any("console.controller_address" in p for p in problems), problems)
         self.assertNotIn("bad", " ".join(problems))
+
+    def test_validation_refuses_leading_or_trailing_whitespace_and_control_characters(self):
+        cases = [
+            ("install_ref", "main "),
+            ("install_ref", " main"),
+            ("install_ref", "main\n"),
+            ("controller_address", "evil.example.org:443\r"),
+            ("controller_address", " evil.example.org:443"),
+            ("hosted_profile", "pilot\n"),
+        ]
+        for key, value in cases:
+            with self.subTest(key=key, value=repr(value)):
+                problems = check_document(CONSOLE, {key: value})
+                self.assertEqual(
+                    problems,
+                    [
+                        (
+                            f"console.{key} must not have leading or trailing whitespace or "
+                            "control characters"
+                        )
+                    ],
+                )
+                self.assertNotIn("evil.example.org", " ".join(problems))
+                state = evaluate(CONSOLE, stored("console", {key: value}), signed_in())
+                self.assertIsNone(state.document)
+                self.assertEqual(list(state.problems), problems)
 
     def test_validation_refuses_allowlisted_fields_secrets_paths_and_startup_settings(self):
         cases = {
@@ -286,6 +316,85 @@ class _SettingsServiceBase(_Base):
             scope=scope,
             section=section,
         )
+
+    def make_admin(self, name: str = "second admin") -> Principal:
+        user_id = self.user(name)
+        self.identities.grant_platform_role(user_id, **OPS)
+        return Principal(user_id, "browser", session_id=uuid.uuid4())
+
+    def run_overlapping(
+        self,
+        first_call: Callable[[], object],
+        second_call: Callable[[], object],
+    ) -> tuple[dict[str, object], dict[str, BaseException], bool]:
+        """Runs two writes with a pause between the first's read and its write, so a missing
+        section lock lets the second read the same version while the first transaction is open."""
+        results: dict[str, object] = {}
+        errors: dict[str, BaseException] = {}
+        first_read = threading.Event()
+        second_read = threading.Event()
+        release = threading.Event()
+        overlap = {"seen": False}
+
+        def hooked(cursor, *, scope, section, platform_id=None):
+            value = real_current_version(
+                cursor, scope=scope, section=section, platform_id=platform_id
+            )
+            if threading.current_thread().name == "first-settings-writer":
+                first_read.set()
+                if not release.wait(15):
+                    raise RuntimeError("the first settings writer was not released")
+            elif first_read.is_set() and not release.is_set():
+                overlap["seen"] = True
+                second_read.set()
+            return value
+
+        def run(name: str, call: Callable[[], object]) -> None:
+            try:
+                results[name] = call()
+            except BaseException as exc:  # noqa: BLE001 - recorded for the assertion
+                errors[name] = exc
+
+        def advisory_waiter() -> bool:
+            try:
+                with connect(self.url) as conn:
+                    row = conn.execute(
+                        "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'advisory' "
+                        "AND database = (SELECT oid FROM pg_database WHERE datname = "
+                        "current_database())"
+                    ).fetchone()
+                return bool(row and row[0])
+            except Exception:  # noqa: BLE001 - polling only
+                return False
+
+        first_thread = threading.Thread(
+            target=run, args=("first", first_call), name="first-settings-writer"
+        )
+        second_thread = threading.Thread(
+            target=run, args=("second", second_call), name="second-settings-writer"
+        )
+        started_second = False
+        with mock.patch("nest.authz.admin.current_version", side_effect=hooked):
+            first_thread.start()
+            try:
+                if not first_read.wait(10):
+                    raise AssertionError("the first writer never reached current_version")
+                second_thread.start()
+                started_second = True
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    if second_read.is_set() or not second_thread.is_alive() or advisory_waiter():
+                        break
+                    time.sleep(0.02)
+            finally:
+                release.set()
+                if started_second:
+                    second_thread.join(timeout=30)
+                first_thread.join(timeout=30)
+        if started_second:
+            self.assertFalse(second_thread.is_alive(), "the second writer did not finish")
+        self.assertFalse(first_thread.is_alive(), "the first writer did not finish")
+        return results, errors, overlap["seen"]
 
     def rows(self, section="console"):
         with self.conn.cursor() as cursor:
@@ -740,47 +849,138 @@ class UpdateSettingsTests(_SettingsServiceBase):
                 self.update_console({}, expected_version=1, scope=scope, section=section)
         self.assertEqual(len(self.rows()), 1)
 
-    def test_concurrent_updates_have_one_winner_and_one_conflict(self):
+    def test_concurrent_updates_are_serialized_and_one_conflicts(self):
         self.import_console()
-        barrier = threading.Barrier(2)
-        results: list[object] = []
-        errors: list[BaseException] = []
-        lock = threading.Lock()
-
-        def run(document: dict[str, object]) -> None:
-            barrier.wait(timeout=5)
-            try:
-                result = self.update_console(document, expected_version=1)
-            except BaseException as exc:  # noqa: BLE001 - recorded for the assertion
-                with lock:
-                    errors.append(exc)
-            else:
-                with lock:
-                    results.append(result)
-
-        threads = [
-            threading.Thread(target=run, args=({"install_ref": "main"},)),
-            threading.Thread(target=run, args=({"hosted_profile": "off"},)),
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=30)
-        self.assertTrue(all(not t.is_alive() for t in threads))
-        self.assertEqual(len(results), 1, errors)
-        self.assertEqual(len(errors), 1, errors)
-        winner = cast(SettingsChange, results[0])
+        first = self.principal
+        second = self.make_admin("other admin")
+        results, errors, overlap = self.run_overlapping(
+            lambda: self.update_console(
+                {"install_ref": "main"}, expected_version=1, principal=first, reason="first"
+            ),
+            lambda: self.update_console(
+                {"hosted_profile": "off"}, expected_version=1, principal=second, reason="second"
+            ),
+        )
+        self.assertFalse(
+            overlap,
+            "the second writer read version 1 before the first transaction committed: "
+            "lock_section did not serialize the writers",
+        )
+        self.assertEqual(set(errors), {"second"}, errors)
+        self.assertEqual(set(results), {"first"}, errors)
+        winner = cast(SettingsChange, results["first"])
         self.assertEqual(winner.version, 2)
-        conflict = errors[0]
+        conflict = errors["second"]
         self.assertIsInstance(conflict, SettingsVersionConflictError)
         self.assertEqual(cast(SettingsVersionConflictError, conflict).current_version, 2)
         self.assertEqual([r[0] for r in self.rows()], [1, 2])
         changed = self.audit.events(event="settings.changed", limit=10)
-        self.assertEqual([e.outcome for e in changed], ["succeeded"])
+        self.assertEqual(
+            [(e.outcome, e.actor_user_id, e.details["version"]) for e in changed],
+            [("succeeded", first.user_id, 2)],
+        )
         denied = self.audit.events(event="admin.settings.update", limit=10)
         self.assertEqual(
-            [(e.outcome, e.reason) for e in denied],
-            [("denied", "version_conflict")],
+            [
+                (e.outcome, e.reason, e.actor_user_id, e.session_id, e.details["current_version"])
+                for e in denied
+            ],
+            [("denied", "version_conflict", second.user_id, second.session_id, 2)],
+        )
+
+    def test_concurrent_imports_are_serialized_and_one_conflicts(self):
+        first = self.principal
+        second = self.make_admin("other importer")
+        results, errors, overlap = self.run_overlapping(
+            lambda: self.admin.import_settings(first, bootstrap=signed_in(), reason="first import"),
+            lambda: self.admin.import_settings(
+                second, bootstrap=signed_in(), reason="second import"
+            ),
+        )
+        self.assertFalse(
+            overlap,
+            "the second importer read the empty section before the first transaction committed: "
+            "lock_section did not serialize the writers",
+        )
+        self.assertEqual(set(errors), {"second"}, errors)
+        self.assertEqual(set(results), {"first"}, errors)
+        winner = cast(SettingsChange, results["first"])
+        self.assertEqual(winner.version, 1)
+        conflict = errors["second"]
+        self.assertIsInstance(conflict, SettingsVersionConflictError)
+        self.assertEqual(cast(SettingsVersionConflictError, conflict).current_version, 1)
+        self.assertEqual([r[0] for r in self.rows()], [1])
+        imported = self.audit.events(event="settings.imported", limit=10)
+        self.assertEqual(
+            [(e.outcome, e.actor_user_id, e.details["version"]) for e in imported],
+            [("succeeded", first.user_id, 1)],
+        )
+        denied = self.audit.events(event="admin.settings.import", limit=10)
+        self.assertEqual(
+            [
+                (e.outcome, e.reason, e.actor_user_id, e.session_id, e.details["current_version"])
+                for e in denied
+            ],
+            [("denied", "version_conflict", second.user_id, second.session_id, 1)],
+        )
+
+    def test_unique_violation_race_maps_to_version_conflict_and_is_audited(self):
+        self.import_console()
+
+        def competing_append(cursor, **kwargs):
+            with connect(self.url) as conn:
+                conn.execute(
+                    "INSERT INTO config_versions (scope, section, version, schema_version, "
+                    "document, actor) VALUES ('deployment', 'console', 2, 1, %s, 'winner')",
+                    (json.dumps({}),),
+                )
+            error = DatabaseError(
+                "Cannot change the runtime settings in tests: UniqueViolation "
+                "sqlstate=23505 constraint=config_versions_deployment_version"
+            )
+            error.sqlstate = "23505"
+            error.constraint = "config_versions_deployment_version"
+            raise error
+
+        with (
+            mock.patch("nest.authz.admin.append_version", side_effect=competing_append),
+            self.assertRaises(SettingsVersionConflictError) as raised,
+        ):
+            self.update_console({"install_ref": "main"}, expected_version=1)
+        self.assertEqual(raised.exception.current_version, 2)
+        self.assertEqual([r[0] for r in self.rows()], [1, 2])
+        audit = self.event("admin.settings.update")
+        self.assertEqual(
+            (audit.outcome, audit.reason, audit.details["current_version"]),
+            ("denied", "version_conflict", 2),
+        )
+
+    def test_sequence_violation_race_maps_to_version_conflict_and_is_audited(self):
+        self.import_console()
+        inserted = {"done": False}
+
+        def racing_append(cursor, **kwargs):
+            if not inserted["done"]:
+                inserted["done"] = True
+                with connect(self.url) as conn:
+                    conn.execute(
+                        "INSERT INTO config_versions (scope, section, version, schema_version, "
+                        "document, actor) VALUES ('deployment', 'console', 2, 1, %s, 'winner')",
+                        (json.dumps({}),),
+                    )
+            return real_append_version(cursor, **kwargs)
+
+        with (
+            mock.patch("nest.authz.admin.append_version", side_effect=racing_append),
+            self.assertRaises(SettingsVersionConflictError) as raised,
+        ):
+            self.update_console({"hosted_profile": "off"}, expected_version=1)
+        self.assertEqual(raised.exception.current_version, 2)
+        self.assertEqual([r[0] for r in self.rows()], [1, 2])
+        audit = self.event("admin.settings.update")
+        self.assertEqual(
+            (audit.outcome, audit.reason, audit.details["current_version"]),
+            ("denied", "version_conflict", 2),
         )
 
 
@@ -1123,6 +1323,106 @@ class ConsoleSettingsHTTPTests(_ConsoleBase):
             {"document": {}, "expected_version": 2},
         )
         self.assertEqual((status, answer["current_version"]), (409, 3))
+
+    def test_cross_origin_settings_writes_are_audited_without_request_values(self):
+        canary = "cross-origin-request-value-7f3a"
+        for path, body, event in (
+            (
+                "/api/admin/settings/import",
+                {"reason": canary},
+                "admin.settings.import",
+            ),
+            (
+                "/api/admin/settings/console",
+                {
+                    "document": {"install_ref": "main"},
+                    "expected_version": 1,
+                    "reason": canary,
+                },
+                "admin.settings.update",
+            ),
+        ):
+            for origin in (EVIL, None):
+                with self.subTest(path=path, origin=origin):
+                    status, answer = self.call("POST", path, self.admin_cookie, body, origin=origin)
+                    self.assertEqual((status, answer), (403, {"error": "cross_origin"}))
+                    self.assertEqual(self.rows(), [])
+                    events = self.audit_events(event)
+                    self.assertTrue(events, event)
+                    latest = events[0]
+                    self.assertEqual(latest["outcome"], "denied")
+                    self.assertEqual(latest["reason"], "cross_origin")
+                    self.assertEqual(latest["actor_user_id"], self.admin_id)
+                    self.assertIsNotNone(latest["session_id"])
+                    self.assertEqual(latest["details"].get("session_kind"), "browser")
+                    self.assertEqual(latest["details"].get("scope"), "deployment")
+                    self.assertEqual(latest["details"].get("section"), "console")
+                    serialized = json.dumps(latest, default=str)
+                    self.assertNotIn(canary, serialized)
+                    self.assertNotIn("install_ref", serialized)
+
+    def test_connect_is_unavailable_until_the_first_stored_read_succeeds(self):
+        stored_address = "stored-before-read.example.ts.net:50051"
+        with connect(self.url) as conn:
+            conn.execute(
+                "INSERT INTO config_versions (scope, section, version, schema_version, document, "
+                "actor) VALUES ('deployment', 'console', 1, 1, %s, 'tests')",
+                (
+                    json.dumps(
+                        {
+                            "controller_address": stored_address,
+                            "controller_tls": True,
+                            "hosted_profile": "off",
+                            "install_ref": "main",
+                        }
+                    ),
+                ),
+            )
+        monitor = SettingsMonitor(
+            config_file.resolve(signed_in(origin=self.base, **self.console_env)),
+            self.db,
+            interval=3600,
+            check_interval=3600,
+        )
+        self.addCleanup(monitor.stop)
+        real_current = monitor.store.current
+        failing = {"first": True}
+
+        def current():
+            if failing["first"]:
+                failing["first"] = False
+                raise DatabaseError("Cannot read the stored settings: down")
+            return real_current()
+
+        monitor.store.current = current  # type: ignore[method-assign]
+        with self.assertLogs("nest.settings", "WARNING"):
+            monitor.start()
+        self.assertTrue(monitor.unavailable)
+        server = self.http.server
+        assert server is not None
+        server.runtime_settings = monitor
+
+        connect_config, problems = server.effective_connect()
+        self.assertIsNone(connect_config)
+        self.assertTrue(problems)
+        status, answer = self.connect()
+        self.assertEqual(status, 503, answer)
+        self.assertEqual(answer["error"], "config_unavailable")
+        self.assertEqual(answer["section"], "console")
+        self.assertNotIn("profiles", answer)
+        self.assertNotIn("install", answer)
+        self.assertNotIn(self.console_env["NEST_CONSOLE_CONTROLLER_ADDRESS"], json.dumps(answer))
+
+        # Recovery happens on a refresh before any periodic poll (3600 seconds).
+        monitor.refresh()
+        self.assertFalse(monitor.unavailable)
+        status, answer = self.connect()
+        self.assertEqual(status, 200, answer)
+        profile = next(p for p in answer["profiles"] if p["id"] == "direct-tls")
+        self.assertIn(["NEST_CONTROLLER_ADDRESS", stored_address], profile["settings"])
+        self.assertNotIn(
+            self.console_env["NEST_CONSOLE_CONTROLLER_ADDRESS"], json.dumps(profile["settings"])
+        )
 
     def rows(self):
         with self.conn.cursor() as cursor:

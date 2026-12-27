@@ -20,11 +20,19 @@ What the child gets, and what each limit is for:
   [`wheel_selection.SelectionLimits`]). The CPU limit and a timer also end a child
   whose Controller has died.
 - A session of its own, killed as a group on every way out.
+- On Linux where the kernel supports Landlock, a deny-by-default filesystem
+  restriction for the child and uv: only the temporary directory, the uv binary, the
+  Python runtime and the system libraries may be opened. A kernel without Landlock
+  keeps the limits above; the child reports that and one warning is logged per
+  Controller process. If the kernel supports Landlock but the restriction fails, the
+  selection fails closed. See `security.md`.
 
 What this does not do:
 
-- The child has the Controller's user ID. A bug in uv's parser could reach the
-  Controller's secret files; the limits don't prevent that.
+- Landlock restricts opening files, not every metadata operation (the kernel doesn't
+  mediate `stat`, `chmod` or `flock`), and it does not restrict network access. On a
+  kernel without Landlock the child has the Controller's user ID, so a bug in uv's
+  parser could reach the Controller's secret files; the limits don't prevent that.
 - `RLIMIT_NPROC` is not a private quota. Linux counts every process and thread of the
   user ID, other containers' included, so the child measures that count and allows a
   few more. Other processes can use up the margin, and then uv can't start, which is
@@ -85,6 +93,20 @@ MIN_PACKAGING = "26.3"
 older ones, since the bound would apply to every project that uses the SDK."""
 
 _CHILD = Path(__file__).with_name("selection_child.py")
+
+# How `selection_child` reports its Landlock restriction on a dedicated pipe fd.
+_LANDLOCK_ACTIVE = "active"
+_LANDLOCK_UNSUPPORTED = "unsupported"
+_LANDLOCK_FAILED = "failed"
+_LANDLOCK_STATUSES = frozenset({_LANDLOCK_ACTIVE, _LANDLOCK_UNSUPPORTED, _LANDLOCK_FAILED})
+_LANDLOCK_STATUS_BYTES = 16
+_LANDLOCK_WARNING = (
+    "Wheel selection child runs without Landlock filesystem restrictions: "
+    "this kernel doesn't support Landlock or the syscall is blocked"
+)
+_LANDLOCK_ERROR = "Wheel selection child could not apply Landlock filesystem restrictions"
+_landlock_reported: set[str] = set()
+_landlock_lock = threading.Lock()
 
 BUSY = "busy"
 COULD_NOT_START = "could_not_start"
@@ -354,7 +376,7 @@ class WheelSelector:
             (project / "uv.lock").write_bytes(uv_lock)
             options = {k: v for k, v in asdict(self.limits).items() if k in _CHILD_LIMITS}
             argv = [sys.executable, "-I", str(_CHILD), self._uv, machine, tmp, json.dumps(options)]
-            return _run_group(argv, project, self.limits, wanted)
+            return _run_group(argv, project, self.limits, wanted, landlock_status=True)
 
     def _checked(self, answer: bytes) -> tuple[Wheel, ...]:
         """The child's answer, with every value checked as if the user had sent it."""
@@ -443,6 +465,30 @@ _CHILD_LIMITS = frozenset(
 )
 
 
+def _read_landlock_status(fd: int) -> str:
+    """Reads at most 16 bytes from the child's status pipe; anything unexpected fails."""
+    try:
+        raw = os.read(fd, _LANDLOCK_STATUS_BYTES)
+        status = raw.decode("ascii")
+    except OSError, UnicodeError:
+        return _LANDLOCK_FAILED
+    return status if status in _LANDLOCK_STATUSES else _LANDLOCK_FAILED
+
+
+def _report_landlock(status: str) -> None:
+    """Logs once per process when the child couldn't apply its filesystem restriction."""
+    if status not in {_LANDLOCK_UNSUPPORTED, _LANDLOCK_FAILED}:
+        return
+    with _landlock_lock:
+        if status in _landlock_reported:
+            return
+        _landlock_reported.add(status)
+    if status == _LANDLOCK_UNSUPPORTED:
+        logger.warning(_LANDLOCK_WARNING)
+    else:
+        logger.error(_LANDLOCK_ERROR)
+
+
 # What `selection_child` sends for each entry.
 _WHEEL_KEYS = frozenset({"name", "version", "filename", "url", "sha256", "size"})
 _REFUSAL_KEYS = frozenset({"name", "version", "reason"})
@@ -471,12 +517,28 @@ def _refusal(entry: dict[str, Any]) -> Refusal:
 
 
 def _run_group(
-    argv: list[str], cwd: Path, limits: SelectionLimits, wanted: Callable[[], bool]
+    argv: list[str],
+    cwd: Path,
+    limits: SelectionLimits,
+    wanted: Callable[[], bool],
+    *,
+    landlock_status: bool = False,
 ) -> bytes:
     """
     The standard output of `argv`, run in a session of its own. Every way out kills
     the whole process group first.
+
+    With `landlock_status`, a pipe fd is appended to `argv`; the child writes its fixed
+    Landlock status there and closes it before touching the lock or starting uv. The
+    parent closes its copy of the write end, reads a bounded non-blocking status after
+    killing the group, and refuses the answer unless the status is active or
+    unsupported.
     """
+    read_fd = write_fd = None
+    if landlock_status:
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        argv = [*argv, str(write_fd)]
     try:
         process = subprocess.Popen(
             argv,
@@ -486,20 +548,44 @@ def _run_group(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
+            pass_fds=() if write_fd is None else (write_fd,),
         )
     except OSError as exc:
+        if read_fd is not None:
+            os.close(read_fd)
+        if write_fd is not None:
+            os.close(write_fd)
         logger.warning("Wheel selection could not start error=%s", type(exc).__name__)
         raise SelectionError(COULD_NOT_START) from None
+    except BaseException:
+        if read_fd is not None:
+            os.close(read_fd)
+        if write_fd is not None:
+            os.close(write_fd)
+        raise
+    if write_fd is not None:
+        os.close(write_fd)
+    lock_status = None
     try:
         # The child stops itself at `seconds`; the rest covers a child that can't.
         output = _read_output(process, limits, wanted, time.monotonic() + limits.seconds + 2)
     finally:
-        status = _kill_group(process)
+        try:
+            status = _kill_group(process)
+        finally:
+            if read_fd is not None:
+                try:
+                    lock_status = _read_landlock_status(read_fd)
+                finally:
+                    os.close(read_fd)
+                _report_landlock(lock_status)
     if status == -signal.SIGXCPU:
         raise SelectionError("time_limit")
     if status != 0:
         logger.error("Wheel selection child failed status=%s", status)
         raise SelectionError("failed")
+    if landlock_status and lock_status not in {_LANDLOCK_ACTIVE, _LANDLOCK_UNSUPPORTED}:
+        raise SelectionError("unavailable")
     return output
 
 
