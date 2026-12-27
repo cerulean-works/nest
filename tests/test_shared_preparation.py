@@ -1100,7 +1100,7 @@ def one_slot():
 
     def block(outcome):
         called.set()
-        release.wait(WAIT)
+        release.wait(3 * WAIT)  # Longer than any test waits for a slot.
 
     blocker = world.waiting("dave", Key("e" * 64, "x86_64"))
     blocker.notify(block)
@@ -1146,6 +1146,7 @@ def test_a_run_that_ended_holds_no_slot_although_it_has_not_left(one_slot, how):
         return found
 
     world.shared._wanted = slow
+    world.until(lambda: group.progress is not None)  # The list is recorded.
     _end_all(world, how, a, b)
     assert stopping.wait(WAIT)
     # Before its admission: refused, because the step still runs.
