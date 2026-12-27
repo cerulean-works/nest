@@ -685,6 +685,11 @@ REQUEUED_JOB_STATES = ("REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED")
 """States Slurm logs only for a run it requeued: a next run follows under the same
 job ID."""
 
+MAYBE_REQUEUED_JOB_STATES = ("PREEMPTED", "NODE_FAIL")
+"""States Slurm logs both for a job's last run and for a run it requeued: whether
+another record follows under the job ID is known only once it is there, or once
+Slurm was seen to report that state as the job's."""
+
 
 def latest_job_state(states: Sequence[str]) -> str:
     """
@@ -2795,6 +2800,11 @@ class SlurmBackend:
         accounting does not know yet (slurmdbd lags behind the controller) is absent
         from the result, never `UNKNOWN`.
 
+        A job whose latest run ended [`backends.slurm.MAYBE_REQUEUED_JOB_STATES`] is
+        left out too: Slurm may have requeued it while its next run has no record
+        yet, and this read cannot tell that from a job that ended there.
+        [`backends.slurm.SlurmBackend.job_info`] still reports such a state.
+
         Args:
             job_ids (`list[int]`): Slurm job IDs, each positive.
 
@@ -2818,7 +2828,12 @@ class SlurmBackend:
                 job, _, state = line.partition("|")
                 if job.strip().isdigit() and int(job) in wanted and state.strip():
                     states.setdefault(int(job), []).append(state.strip())
-        return {job: latest_job_state(found) for job, found in states.items()}
+        settled = {}
+        for job, found in states.items():
+            state = latest_job_state(found)
+            if state.split()[0] not in MAYBE_REQUEUED_JOB_STATES:
+                settled[job] = state
+        return settled
 
     def _queue_info(self, job_id: int, fields: list[str]) -> SlurmJobInfo:
         # Fields `squeue` left out are empty, as before this was shared with the

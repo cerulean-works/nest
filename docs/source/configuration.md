@@ -945,7 +945,10 @@ What it does not change:
 
 - Only a state Slurm reports settles an attempt. A failed query, a job Slurm no
   longer knows (`UNKNOWN`) or has no accounting record for yet, leaves the attempt
-  as it was until a later pass.
+  as it was until a later pass. A job whose latest run ended `PREEMPTED` or
+  `NODE_FAIL` is left to the recovery sweep and to status queries, which settle it
+  as before: Slurm may have requeued it while its next run has no accounting record
+  yet. A later pass records the next run once the queue lists it.
 - An attempt an `Execute` call of the same Controller is still waiting on is not
   observed by the pass. An attempt whose outcome record is missing stays
   `remote_outcome_pending` for the same grace as with the sweep before it is

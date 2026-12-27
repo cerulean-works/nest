@@ -224,6 +224,43 @@ class PassTests(_Observing):
             self.signals(logs.output)[-1], "signal observe outcome=ok observed=few changed=some"
         )
 
+    def test_a_job_that_may_have_been_requeued_is_left_to_the_sweep(self):
+        # Only PREEMPTED or NODE_FAIL: Slurm may have requeued the job while its
+        # next run has no record yet, so the pass cannot call it final.
+        for state in ("PREEMPTED", "NODE_FAIL"):
+            with self.subTest(state=state):
+                (job_id,) = self.held_jobs()
+                self.hpc.set_job_state(job_id, state)
+                self.open_lease()
+                with self.observing() as logs:
+                    self.assertTrue(self.observer().observe())
+                self.assertEqual(self.commands("sacct")[-1], [job_id])
+                self.assert_live(job_id)
+                self.assertEqual(self.states()[-1], ("submitted", None))
+                self.assertEqual(
+                    self.signals(logs.output)[-1],
+                    "signal observe outcome=ok observed=none changed=none",
+                )
+                # The sweep settles it from the same state, as before.
+                self.assertEqual(self.admission.settle(timedelta(0)), 1)
+                self.assertEqual(self.states()[-1], ("failed", state))
+
+    def test_a_preempted_job_that_runs_again_is_running(self):
+        (job_id,) = self.held_jobs()
+        self.hpc.accounting_from_request()
+        self.hpc.requeue(job_id, state="PREEMPTED")
+        self.hpc.set_job_state(job_id, "PREEMPTED")
+        self.open_lease()
+        with self.observing():
+            self.assertTrue(self.observer().observe())
+        self.assert_live(job_id)
+        # Its next run starts: the queue lists it, and the pass records that.
+        self.hpc.set_job_state(job_id, "RUNNING")
+        self.open_lease()
+        with self.observing():
+            self.assertTrue(self.observer().observe())
+        self.assertEqual(self.states(), [("running", "RUNNING")])
+
     def test_a_pending_job_leaves_its_attempt_submitted(self):
         self.hpc.hold_jobs("PENDING", reason="Priority")
         self.submit()
