@@ -761,8 +761,8 @@ def gate_dir(tmp: Path, token: str = TOKEN) -> Path:
 
 
 @unittest.skipUnless(
-    all(shutil.which(c) for c in ("bash", "jq", "setsid", "pkill")),
-    "needs bash, jq, setsid and pkill",
+    all(shutil.which(c) for c in ("bash", "jq", "setsid", "pkill", "ps")),
+    "needs bash, jq, setsid, pkill and ps",
 )
 class HostGateTest(unittest.TestCase):
     """Root on the host (run_runner) holds a job's worker from the job's start,
@@ -775,6 +775,9 @@ class HostGateTest(unittest.TestCase):
     # whether it left the runner marked unusable.
     last_marker = ""
     last_unusable = False
+    # With run_ends: the simulated container's processes left once run_runner returned,
+    # or None if it recorded no session.
+    last_left: list[str] | None = None
 
     def run_job(
         self,
@@ -885,6 +888,8 @@ class HostGateTest(unittest.TestCase):
             assert found is not None, result.stdout
             # What a hung docker kill left running.
             session = tmp / "session"
+            if run_ends:
+                self.last_left = self.left_in(session)
             if session.exists():
                 subprocess.run(["pkill", "-KILL", "-s", session.read_text().strip()], check=False)
             marker = tmp / "marker"
@@ -896,6 +901,24 @@ class HostGateTest(unittest.TestCase):
                 result.stdout + result.stderr,
                 not (run / "env").exists(),
             )
+
+    def left_in(self, session: Path) -> list[str] | None:
+        """The processes of the recorded session (PID and state) that haven't ended. A
+        process sent SIGKILL gets a moment to end (at most 2 s)."""
+        leader = session.read_text().strip() if session.exists() else ""
+        if not leader.isdigit():
+            return None
+        deadline = time.monotonic() + 2
+        while True:
+            listed = subprocess.run(
+                ["ps", "-s", leader, "-o", "pid=,stat="],
+                capture_output=True, text=True, check=False,
+            )  # fmt: skip
+            self.assertEqual(listed.stderr, "")
+            left = [p for p in listed.stdout.splitlines() if not p.split()[1].startswith("Z")]
+            if not left or time.monotonic() > deadline:
+                return left
+            time.sleep(0.05)
 
     def test_an_accepted_trusted_job_runs_to_its_end(self) -> None:
         # The job outlasts the bound: an accepted job is not killed.
@@ -1065,8 +1088,8 @@ class HostGateTest(unittest.TestCase):
         # evidence shows the container still running, so root kills it through its
         # cgroup (cgroup.kill). The step it would run after 5 s never runs, and once
         # the host shows it gone the runner stays in service. (docker run returns
-        # first here, so the watcher may be stopped before it logs the confirmation;
-        # the next test checks that line.)
+        # first here, so the watcher may be stopped before it logs the confirmation: the
+        # container's own processes show it gone. The next test checks that line.)
         status, log, out, _ = self.run_job(
             JOB_STARTS + 'sleep 5\necho step >> "$WORK/marker"\n' + HOLDS,
             FORK_RUNS,
@@ -1076,6 +1099,7 @@ class HostGateTest(unittest.TestCase):
         )
         self.assertNotEqual(status, 0, out)
         self.assertEqual(log.count("docker kill"), 2, log)
+        self.assertEqual(self.last_left, [], out)
         self.assertIn("docker kill returned status 124", out)
         self.assertIn("its container still runs after docker kill; killing it outside Docker", out)
         self.assertFalse(self.last_unusable, out)
@@ -1096,6 +1120,7 @@ class HostGateTest(unittest.TestCase):
         )
         self.assertNotEqual(status, 0, out)
         self.assertEqual(log.count("docker kill"), 4, log)
+        self.assertEqual(self.last_left, [], out)
         self.assertIn("GitHub records a job the pool does not run; killing the container", out)
         self.assertIn("root killed its container outside Docker; the host confirms it gone", out)
         # What root says only when docker run ended first.
