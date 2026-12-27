@@ -3179,6 +3179,15 @@ class SlurmBackend:
         file stays in its quarantine directory for an operator). A sweep interrupted after step 2
         is finished or restored by the next: one quarantine directory and no
         file at the old name are checked the same way; more than one is refused.
+        When that directory holds no file named `f`, the answer is `missing` and
+        the directory is left exactly as it is: Nest removes nothing in it, not
+        a file named `t` nor the directory when it is empty, since it knows the
+        directory by its name's shape only and nothing says Nest made it.
+        A file `t` in that directory counts as Nest's mark only when it is an
+        empty regular file that is not a link and has a link count of exactly 1,
+        read without following links. When it is there and is not that, the
+        answer is `mismatch quarantine-busy` and nothing in the directory is
+        touched.
         A marked quarantine is never restored: its file is removed when it is
         empty (the destruction finished) and otherwise kept for an operator.
         One interrupted between the `mktemp -d` of step 2 and the rename leaves
@@ -3254,8 +3263,20 @@ class SlurmBackend:
             'mv -- "$n" "$qd/f" || exit 1; '
             "else [ $c -eq 0 ] && { echo 'nest-sweep missing'; exit 0; }; "
             "[ $c -eq 1 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
-            'e "$qd/f" || { rm -f -- "$qd/t"; rmdir -- "$qd" 2>/dev/null; '
-            "echo 'nest-sweep missing'; exit 0; }; "
+            # No file in that directory: nothing is finished or restored, and
+            # nothing there is removed. The directory is known by its name's
+            # shape only, so Nest did not show that it made it or a `t` in it.
+            "e \"$qd/f\" || { echo 'nest-sweep missing'; exit 0; }; "
+            # Nest's mark is an empty regular file with no other hard link: the
+            # one Nest makes always has a link count of 1. A `t` that is there and
+            # is not exactly that is not shown to be Nest's, so nothing in the
+            # directory is touched: not by the marked branch below, and not by
+            # the mark the resume path makes. The link count is read without
+            # following a link (`stat` without `-L`).
+            'if e "$qd/t" && ! { test -f "$qd/t" && ! test -L "$qd/t" '
+            '&& ! test -s "$qd/t" '
+            '&& [ "$(stat -c \'%h\' -- "$qd/t")" = 1 ]; }; '
+            "then echo 'nest-sweep mismatch quarantine-busy'; exit 0; fi; "
             # Marked: an earlier sweep verified this file and began destroying
             # it. Its emptied inode is never put back under the old name.
             'if test -e "$qd/t" && test -f "$qd/f" && ! test -L "$qd/f" '

@@ -327,7 +327,19 @@
   moving the file into it no longer makes the next one refuse the run for
   good: the empty directory it leaves beside the file is not a quarantine
   and stays there, so the next goes on. A directory beside the file that
-  holds something still refuses the run. It is not yet safe to enable: a Controller with the sweep on
+  holds something still refuses the run. A sweep that finds the cluster file
+  gone and one directory of the quarantine's shape beside it answers
+  `missing` and leaves that directory as it is: it removes neither a file
+  named `t` in it nor the directory when it is empty, because nothing says
+  that Nest made them. An operator looks at what such a directory holds and
+  removes it by hand when nothing there is needed. A file `t` in
+  such a directory counts as Nest's mark only when it is an empty regular
+  file that is not a link and has a link count of exactly 1, read without
+  following links; when it is there and is not, the sweep refuses the run and
+  touches nothing in the directory. A sweep stopped while it removes an
+  emptied file and its mark can leave the directory with that mark alone,
+  empty; the next sweep answers `missing` for the file, and the leftover is
+  safe to remove. It is not yet safe to enable: a Controller with the sweep on
   refuses to start unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development
   and test only) until its enablement gates, listed in the run archive
   documentation, are resolved. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
